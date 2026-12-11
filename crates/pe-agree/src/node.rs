@@ -27,23 +27,20 @@
 //! Back-stamp verdicts read only the new segment (the node keeps each chain's highest final stamp), so pe-log may
 //! later prune final chains.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
-use pe_log::{ChainKey, ChainLog, Inserted, Rejected, Verdict};
+use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
 use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, FinalCut, Outgoing, SubmitError};
 use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
-    MemberKey, PeerId, SelfTest, SignedEntry, Signer, Verifier, VoteResult,
+    MemberKey, PeerId, SignedEntry, Signer, Verifier,
 };
 
-use crate::codec::{self, MAX_FETCH, MAX_HOLDS, Wire};
-use crate::core::{self, Block, BlockId, Config as CoreConfig, Core, CoreEvent, CoreFault, Mutation, Qc, Timing, To};
-use pe_seams::package::{
-    LandingView, MergeOutcome, MergePayload, MergeRefusal, OfferError, PackageId, ReadyPayload, SegmentId,
-    SignedCommitment, SignedIntent,
-};
+use crate::codec::{self, MAX_FETCH, Wire};
+use crate::core::{self, Timing};
+use crate::mutants::Mutation;
 
 /// The NoSignatureCheck mutation's verifier.
 struct AcceptAll;
@@ -53,7 +50,20 @@ impl Verifier for AcceptAll {
         true
     }
 }
-use crate::cuts::{self, Check};
+
+/// [`NodeConfig::first_phase`]'s default: an `Input` entry applies first, as in pe-replica's mock world.
+pub fn input_class_first(e: &SignedEntry) -> bool {
+    e.entry.class == Class::Input
+}
+
+/// (M2 F6.) Where a joiner's node starts: the image's frame, the member table there (key, role bits, as the world's
+/// snapshot gives it), and the heads at that frame, each chain's last entry the image includes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinBase {
+    pub frame: Frame,
+    pub table: Vec<(MemberKey, u32)>,
+    pub heads: Vec<pe_seams::ChainHead>,
+}
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -67,6 +77,11 @@ pub struct NodeConfig {
     /// member an admin. Like `genesis`, it is
     /// only the start: the node keeps the current epoch's state, which each epoch's changes update.
     pub genesis_gov: pe_seams::GovState,
+    /// The world model's apply phase (M2 F4b, the member filter): whether an entry applies in its frame's first phase,
+    /// before every other entry of the frame, as pe-world's hand inputs do. The filter judges such an entry against
+    /// the membership table at its frame, and every other entry against the table just before its place, as the
+    /// world does. pe-app sets pe-world's rule; the default is `Class::Input`, as pe-replica's mock world.
+    pub first_phase: fn(&SignedEntry) -> bool,
     pub timing: Timing,
     /// How far beyond its present frame a voter accepts a cut's frame, in seconds (a world setting).
     pub frame_tolerance_s: f64,
@@ -98,6 +113,11 @@ pub struct NodeConfig {
     pub cap_hold_refill: f64,
     /// Ask again for missing entries after this long, ns.
     pub fetch_retry_ns: i64,
+    /// (Row 5's tick budget, @engine-architect) The host time a tick may spend taking in received entries (their
+    /// checks, holds and links), ns; the rest wait, in order, for the next tick. A relink's range answers arrive in
+    /// bursts, and the serve budget sets its rate anyway, so spreading them costs no drain time. Local. Unlimited by
+    /// default; pe-app's nodes take 4 ms ([`INGEST_BUDGET_NS`], its `world_node`).
+    pub ingest_budget_ns: i64,
     /// The time cap on final entries kept behind the final frame: `T_diverge` plus `T_keep`, seconds.
     pub keep_s: f64,
     /// The byte limit on final entries kept below the replica's floor.
@@ -163,7 +183,7 @@ pub struct NodeConfig {
     pub sig_every: u64,
     /// A planted defect for the harness's mutation tests (feature `mutants` only).
     #[cfg(feature = "mutants")]
-    pub mutation: Option<core::Mutation>,
+    pub mutation: Option<crate::mutants::Mutation>,
 }
 
 /// (S3 v1.19.) The least time [`NodeConfig::validate`] leaves between the `Ready` age limit and `keep_s` for a
@@ -206,6 +226,7 @@ impl NodeConfig {
         NodeConfig {
             line,
             genesis_gov: pe_seams::GovState::genesis(members.iter().map(|m| (*m, pe_seams::ROLE_ADMIN))),
+            first_phase: input_class_first,
             members,
             genesis,
             timing: Timing::default(),
@@ -219,6 +240,7 @@ impl NodeConfig {
             cap_hold_s: 3.0,
             cap_hold_refill: 0.5,
             fetch_retry_ns: 500_000_000,
+            ingest_budget_ns: i64::MAX,
             keep_s: 60.0 + 10.0,
             keep_bytes: 64 << 20,
             body_bytes: core::BODY_BYTES,
@@ -282,6 +304,8 @@ impl NodeConfig {
             non_voters: _,
             genesis: _,
             genesis_gov: _,
+            // The world model's rule, fixed by the build like the model itself.
+            first_phase: _,
             // Must match.
             timing,
             frame_tolerance_s,
@@ -319,6 +343,7 @@ impl NodeConfig {
             cap_hold_s: _,
             cap_hold_refill: _,
             fetch_retry_ns: _,
+            ingest_budget_ns: _,
             keep_s: _,
             keep_bytes: _,
             body_bytes: _,
@@ -475,35 +500,6 @@ const TRIM_PER_TICK: usize = 5_000;
 /// nothing reads a part of them.
 const APPLY_PER_TICK: usize = 5_000;
 
-/// A cut of the final queue, judged and being read out of the log over several ticks ([`APPLY_PER_TICK`]). What it
-/// gathers takes effect only when it's published, in the order finalize has always used.
-struct Applying {
-    block: BlockId,
-    /// Tests: the `finalize` call that judged it (a batch whose read-out began in an earlier call was read out over
-    /// ticks).
-    #[cfg(test)]
-    began: u64,
-    verdicts: Vec<(ChainKey, EntryRef, Verdict)>,
-    highs: Vec<(ChainKey, Frame)>,
-    /// The verdicts read out so far.
-    next: usize,
-    /// In verdict order: the effective entries, and those void as back-stamped.
-    effective: Vec<SignedEntry>,
-    back_stamped: Vec<SignedEntry>,
-    /// Per stamp, each judged entry: its place, id, whether it is a fork (never final), and whether it is effective
-    /// before the membership and merge rules (final unless they void it).
-    judged: BTreeMap<Frame, Vec<(ChainPlace, EntryRef, bool, bool)>>,
-    /// Per author, its entries judged (no longer pending once published).
-    pending: BTreeMap<MemberKey, usize>,
-    /// The effective entries again, per stamp, each with its key in [`Node::order`]'s order (tie ranks hashed here,
-    /// once per stamp and author), so the publish puts a frame in order without hashing.
-    groups: BTreeMap<Frame, Vec<(OrderKey, SignedEntry)>>,
-    ranks: HashMap<(Frame, MemberKey), u64>,
-}
-
-/// An entry's key in a frame's order ([`Node::order`]): its tie rank, author, chain and seq.
-type OrderKey = (u64, MemberKey, pe_seams::ChainId, u64);
-
 /// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
 /// cap's span, so the bucket is unchanged at the defaults.
 const CHECK_BURST_S: f64 = 40.0;
@@ -528,65 +524,6 @@ fn within_msg_bytes(mut es: Vec<SignedEntry>) -> Vec<SignedEntry> {
     es
 }
 
-/// [`EntrySource::entries_for_cut`]'s verdicts for one cut, valid while the final block and the cut's ancestry are
-/// the ones it was built from. Built only from a complete ancestry, whose verdicts later entries can't change: an
-/// entry's verdict depends on its segment's entries and the final block's state, and a fork adds only a void for the
-/// fork (@shader-lang, @fable-reviewer, 2026-12-04). So it isn't dropped when an entry arrives (at two players with
-/// nothing final for minutes, that rebuilt the whole unconfirmed span on every entry, and pe-replica's walk read
-/// about a frame a tick: the 5-minute absence, v0.1.3).
-struct RootCache {
-    /// What the fold reads besides the blocks: the final block it starts from, the epoch, and the grid's rate
-    /// (`silence_frames` is in frames). Any change empties the memo.
-    final_block: BlockId,
-    epoch: u64,
-    rate_hz: u32,
-    /// The last ancestry folded, oldest first: the block above `final_block`, then each child. A block's id commits to
-    /// its parent and its cut, so a later ancestry with the same ids up to some block folds the same up to there.
-    blocks: Vec<FoldBlock>,
-    /// The kept blocks' effective entries (after the membership rules), by stamp, each with its block's index in
-    /// `blocks`, in block order: one map read answers a frame for any prefix of the ancestry.
-    by_frame: BTreeMap<Frame, Vec<(usize, SignedEntry)>>,
-}
-
-/// Tests: [`Node::fold_both`]'s answer: the reconfiguring cut or the missing ids, from the memo and afresh; the blocks
-/// the memo keeps after it; the ancestry's length; the blocks the memo's fold judged.
-#[cfg(test)]
-#[derive(Debug)]
-pub(crate) struct FoldBoth {
-    pub memo: Result<Option<Cut>, Vec<EntryRef>>,
-    pub fresh: Result<Option<Cut>, Vec<EntryRef>>,
-    /// Per block of the ancestry, the effective entries served, as ids by stamp (empty on an error).
-    pub memo_entries: Vec<BTreeMap<Frame, Vec<EntryRef>>>,
-    pub fresh_entries: Vec<BTreeMap<Frame, Vec<EntryRef>>>,
-    pub kept: usize,
-    pub len: usize,
-    pub judged: u64,
-    /// Before the fold: the memo's blocks still valid (same final block, epoch and rate), and how many of them lead
-    /// the ancestry (the fork point; blocks past it are truncated).
-    pub had: usize,
-    pub prefix: usize,
-}
-
-/// One block of the effective-set fold ([`Node::fold`]), fully judged (no entry missing).
-struct FoldBlock {
-    id: BlockId,
-    /// The stamps of its effective entries in the memo's `by_frame` (to drop them when the block is).
-    frames: Vec<Frame>,
-    /// Whether the membership changes grew in it (the epoch's reconfiguring cut E is the first such block).
-    reconfig: bool,
-    /// The fold's state after it.
-    after: FoldState,
-}
-
-/// The fold's running state: per chain, the highest stamp through the heads so far; the membership changes; the
-/// silence tally.
-#[derive(Clone)]
-struct FoldState {
-    highs: BTreeMap<ChainKey, Frame>,
-    changes: Changes,
-    tally: Tally,
-}
-
 /// (S2 v1.28) The bytes of trimmed final frames no spill covers that a node holds for its replica's note of what its
 /// import lacks ([`Node::hold_below`]), over two report periods. A joiner's replica doesn't advance while it imports,
 /// so every frame trimmed then is held at once; the pe-app refresh row measures that against this cap.
@@ -600,7 +537,6 @@ pub struct Node {
     me: MemberKey,
     signer: Box<dyn Signer>,
     verifier: Box<dyn Verifier>,
-    core: Core,
     log: ChainLog,
     by_ref: BTreeMap<EntryRef, ChainKey>,
     /// This member's chain: its key and head.
@@ -608,26 +544,9 @@ pub struct Node {
     out: Vec<Outgoing>,
     events: Vec<AgreeEvent>,
 
-    /// Final by the core, waiting for their entries.
-    final_queue: Vec<(Block, Qc)>,
     final_cut: Option<FinalCut>,
     /// The last cut reported final (the genesis cut before any), and its block.
     final_heads: Cut,
-    final_block: BlockId,
-    /// The effective-set fold's per-block memo ([`Node::fold`]), read by `entries_for_cut`, the candidate check and the
-    /// leader's reconfiguring-cut check.
-    root_cache: std::cell::RefCell<Option<RootCache>>,
-    /// How many folds judged at least one block (tests: the memo survives inserts).
-    root_cache_builds: std::cell::Cell<u64>,
-    /// How many blocks the fold judged (tests: a waiting block is judged once).
-    fold_blocks_judged: std::cell::Cell<u64>,
-    /// How many folds dropped kept blocks above a fork point (tests).
-    fold_truncations: std::cell::Cell<u64>,
-    /// The last kept check of the votable proposal ([`Node::checked_candidate`]): an `Ok`, a reject that held entries
-    /// can't undo (M1 redo F4), or a `Missing` until every entry it names has arrived.
-    check_cache: std::cell::RefCell<Option<CheckMemo>>,
-    /// How many times the votable proposal was checked afresh (a diagnostic, for F4's test).
-    candidate_checks: std::cell::Cell<u64>,
     /// Per author: checked entries over its budget, admitted as it refills.
     deferred: BTreeMap<MemberKey, Deferred>,
     /// Waiting entries on disk past memory (v0.1.3 P2-2; `None`: memory only, then shed).
@@ -650,6 +569,12 @@ pub struct Node {
     /// Entries shed past a sender's unchecked bound (unverified, so no hole is recorded: a real author's chain still
     /// shows its hole through its head announcements and the range refetch). A diagnostic.
     unchecked_shed: u64,
+    /// (M2 F6) Per (member, chain): the entry its latest receipt named at a seq where this member held another one, asked
+    /// for by id as another branch of a fork there; one at a time ([`Node::take_progress`]).
+    receipt_wants: BTreeMap<(MemberKey, ChainKey), EntryRef>,
+    /// Tests: entries this member forwarded as a fork's branches.
+    #[cfg(test)]
+    pub(crate) forks_forwarded: u64,
     /// Range answers this member gave that started above the seq asked for (it lacks that seq, or no longer indexes
     /// it; a diagnostic, P2-4).
     range_above: u64,
@@ -661,9 +586,10 @@ pub struct Node {
     /// Per chain: the highest seq this member has seen checked (held, waiting or refused). Only the author can raise
     /// it, by signing.
     seen_high: BTreeMap<ChainKey, u64>,
-    /// Per chain: the highest seq a verified vote's heads name, and the voter that named it. A claim, not evidence:
-    /// it is forgotten once its asks run out unanswered (@design-reviewer's Low 1), and each author has at most
-    /// [`MAX_VOTE_CHAINS`] chains claimed this way.
+    /// Per chain: the highest seq another member's heads name (a vote's before F6; its `Progress` receipts since,
+    /// [`Node::claim_from_receipt`]), and the member that named it. A claim, not evidence: it is forgotten once its
+    /// asks run out unanswered (@design-reviewer's Low 1), and each author has at most [`MAX_VOTE_CHAINS`] chains
+    /// claimed this way.
     vote_high: BTreeMap<ChainKey, (u64, MemberKey)>,
     /// Per (chain, voter): a voter whose claim on the chain went unanswered, with the seq it claimed. Its claims on
     /// that chain are ignored until the chain's checked seq reaches that (an honest voter's claim is answered by the
@@ -677,9 +603,12 @@ pub struct Node {
     /// Per chain: the range refetch asked (from seq, when, how many times).
     range_asked: BTreeMap<ChainKey, (u64, i64, u32)>,
     /// Per requester: the entries this member will still serve it by range refetch, in thousandths, and when
-    /// (@design-reviewer's Medium 2 and later Low 1): one author's rate and burst across all authors, so a requester
-    /// can't make this member upload more than about one author's stream.
+    /// (@design-reviewer's Medium 2 and later Low 1; row 5's ruling, coordinator): 2 x the sum of the
+    /// present members' rate budgets, with one author's burst, so a member re-fetching history catches up.
     serve_budget: BTreeMap<PeerId, (u64, HostTime)>,
+    /// (Row 5's ruling, after @design-reviewer) The same bucket shared by every requester: a donor serves the smaller of
+    /// the two, so its total upload by range refetch doesn't grow with n squared.
+    serve_total: Option<(u64, HostTime)>,
     /// Per other member: the highest seq of this member's own chain its verified votes name as held, for pacing.
     acked: BTreeMap<MemberKey, u64>,
     /// Per other member: how long its votes take to name this member's entries (from the entry to the vote naming it),
@@ -692,13 +621,20 @@ pub struct Node {
     /// takes the judged ones out by id, with no hashing).
     predicted: BTreeMap<Frame, Vec<(EntryRef, SignedEntry)>>,
     pred_head: BTreeMap<ChainKey, (u64, EntryRef)>,
+    /// (M2 F6) Per chain, the highest stamp along it through `pred_head`: an entry linked below it is void
+    /// `BackStamped`, judged as it links now that no cut judges it.
+    pred_high: BTreeMap<ChainKey, Frame>,
     view_by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
+    /// The membership fold (M2 F4b) over every membership entry of the unfiltered view (final and predicted), from
+    /// the line's start: what the member filter reads. Kept in step frame by frame in [`Node::rebuild_reporting`],
+    /// from `gov_at`.
+    fold: pe_seams::Membership,
+    /// Per frame, the membership entries of the unfiltered view last folded in (to take out what leaves it).
+    gov_at: BTreeMap<Frame, Vec<SignedEntry>>,
+    /// Per frame, the entries the member filter holds there (each reported [`AgreeEvent::Held`] once).
+    held_at: BTreeMap<Frame, Vec<(EntryRef, MemberKey)>>,
     /// The highest horizon given out (S2 v1.15): it never goes back.
     horizon_high: std::cell::Cell<Option<Frame>>,
-    /// Per member admitted at a reconfiguring cut, that cut's frame (its latest admission; S3 v1.20): from this
-    /// member's own epoch switches, and a joiner's start record. Its entries stamped below it have no effect
-    /// (`BeforeAdmission`), so it counts in the horizon from there until its chain says more.
-    admitted_at: BTreeMap<MemberKey, Frame>,
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
     /// Per final entry kept: the height of the cut that made it final (`final_entries` between two cuts, S3 v1.20). Keyed
@@ -711,8 +647,6 @@ pub struct Node {
     late_low: BTreeMap<u64, (Frame, Frame)>,
     changed_from: Option<Frame>,
     kept_from: Frame,
-    keep_cv: Frame,
-    keep_floor: Frame,
     /// The frame this node started from (genesis, or a joiner's join cut E), for good: below it no spill serves.
     started_at: Frame,
     /// (S2 v1.28, the joiner refresh item; @shader-lang's two-slot shape) Every final frame the trim removes that no
@@ -745,11 +679,6 @@ pub struct Node {
     /// Per entry a final cut voided: its stamp and the reason, kept while its frame is kept (`kept_from`), for
     /// S2's `void_reason`.
     void_reasons: BTreeMap<EntryRef, (Frame, pe_seams::agree::VoidReason)>,
-    holds: BTreeMap<Frame, u32>,
-    /// This member's newest root and verdict for each cut it was asked to vote on (by a vote or a revote answered
-    /// `AlreadyVotedThisView`), above the final height: cast again on a pinned re-proposal of the cut (L4'), whose
-    /// driver votes each cut once (agreement.md 3).
-    pinned_roots: BTreeMap<CutRef, (Hash, SelfTest)>,
     /// The frame the driver's replica has stepped to (S3's `stepped`); none if the driver never says, which counts as
     /// keeping up with the present (F3 S2).
     stepped: Option<Frame>,
@@ -760,6 +689,77 @@ pub struct Node {
     /// 18:05Z run) took them about 1 s late and reported that, and the inviter's stamp-ahead lead held its own actions
     /// 0.8 s back for about 4 s.
     pub(crate) importing: bool,
+    /// (M2 F6, F5's live join) A joiner's node before its `rebase`: it announces itself, keeps what members send,
+    /// serves nothing, refuses `submit`, and its present set is empty.
+    awaiting: bool,
+    /// (M2 F5 D) The frame the last `rebase` started from (`None` for a genesis node), and per author the lowest stamp
+    /// below it already reported as `BelowBase`.
+    base: Option<Frame>,
+    below_base: BTreeMap<MemberKey, Frame>,
+    /// Rebases so far: `present_rev` rises with each.
+    rebases: u64,
+    /// (M2 F6, ticket site 1) Raised whenever the present set (`cfg.members`, from the fold) changes.
+    present_changes: u64,
+    /// (M2 F6, the keep rule, site 2) Keys whose entries this member takes and links: the genesis members, the
+    /// starting table at its base, and every key a linked `Admit` names, on any branch, whatever its effect. Grows
+    /// only (memory only: the member filter decides what is served). Others' messages are dropped quietly.
+    kept: BTreeSet<MemberKey>,
+    /// Keys reported kicked (`AgreeEvent::Kicked`): one coming back is reported as the kick undone.
+    kicked_reported: BTreeSet<MemberKey>,
+    /// (M2 F6) The keys reported `Left`, so a closing that loses its effect is reported `Left { undone }`.
+    left_reported: BTreeSet<MemberKey>,
+    /// (M2 F6) While `rebase` folds again: the present set follows the fold without events; `rebase` reports the
+    /// change across the re-base once at its end.
+    quiet_present: bool,
+    /// (Row 5's history fetch, @engine-architect) After a re-base below what this node held: the present
+    /// set from before, each chain's seq linked before, and the relink's progress. Until every chain links through that
+    /// seq again, the present set stays as before and nothing is reported: a membership entry above the gap, this
+    /// member's own `Admit` say, isn't lost while the gap is fetched, however long that takes.
+    relinking: Option<Relink>,
+    /// (M2 F6 E, `EntrySource::voided_on`) Per chain, the seqs this node declared void and never serves (back-stamped),
+    /// so the replica counts them as filled places in the chain, not holes. Few: one per bad entry.
+    void_seqs: BTreeMap<pe_seams::ChainId, BTreeSet<u64>>,
+    /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
+    /// and arrival time: taken in first at the next tick, under its budget.
+    ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
+    /// (Row 5's tick budget; diagnostics) Where `receive` spends its time ([`AgreeStats`]'s `receive_*_ns`).
+    receive_times: ReceiveTimes,
+    /// (Row 5's tick budget) Chains whose linking stopped at this tick's link budget with entries still to link: the
+    /// next tick goes on ([`Node::repredict`]). Their held entries aren't asked for again meanwhile (`ask_ranges`
+    /// asks only below the first held seq).
+    relink_more: BTreeSet<ChainKey>,
+    /// (Row 5's tick budget) The lowest frame still to judge again after the fold changed below it
+    /// ([`Node::rejudge_above`]): frames from it up are judged again under the tick's budget, and h stays below it.
+    rejudge_from: Option<Frame>,
+    /// A [`Node::rejudge_step`] is running: a fold change inside it only lowers the cursor.
+    rejudging: bool,
+    /// (Row 5's tick budget, @engine-architect: one budget for the tick) Host time spent since the last tick ended on
+    /// verifying and linking entries, wherever it ran: received entries, the unchecked and waiting queues, the queue
+    /// of entries a budget left, and `repredict`'s chunks. Against `NodeConfig::ingest_budget_ns`, and set to 0 as
+    /// [`Agreement::tick`] ends, so pe-app's messages in (step 1) and its agreement tick (step 3) share one budget.
+    work_spent_ns: i64,
+    /// The outermost budgeted section running now ([`Node::work_begin`]): one nested in it (linking inside an admitted
+    /// entry) is timed by it, not twice.
+    work_open: Option<std::time::Instant>,
+    /// (Join alignment A2/A3) Per key, when this node last took a message from it on its own clock: direct, or a
+    /// relayed head announcement it signed. Local only ([`Agreement::last_heard`]).
+    last_heard: BTreeMap<MemberKey, HostTime>,
+    /// (Join alignment A1) Per sender outside `kept`, when its last Admit message was taken (host ns): at most one
+    /// every [`STRANGER_ADMIT_NS`].
+    stranger_admits: BTreeMap<MemberKey, i64>,
+    /// (Join alignment A1, C4 (b); @neon-reviewer's finding) The held `Admit`s naming this node's own key, the newest
+    /// by stamp of each author (never this node's own): a joiner hands them to donors and members
+    /// ([`Agreement::admit_message`]) while it awaits its base, when its fold is empty, and after it starts from a base
+    /// above them, when its fold holds only what is above. One per author, so a member without the right can't evict
+    /// an admin's with later-stamped forgeries (@neon-reviewer, @fable-reviewer). Any may be one the session voided (a
+    /// late `Admit`, an admin's losing fork branch): they go out as an entries message, which the receiver inserts,
+    /// links and folds under its own rules, so they are proof the receiver checks, never an admission by themselves
+    /// (@engine-architect).
+    own_admits: BTreeMap<MemberKey, SignedEntry>,
+    /// (Join alignment C3, @engine-architect's narrow (ii)) Keys this node folded out of its present set: the closing
+    /// action's stamp and when (host time). A donor answers such a key's image asks at or below that stamp for a
+    /// bounded time ([`Agreement::folded_out`]); cleared when the key is present again.
+    folded_out: BTreeMap<MemberKey, (Frame, HostTime)>,
     /// Each other member's highest stepped frame, from its `Progress`.
     progress: BTreeMap<MemberKey, Frame>,
     /// When this member last sent its own `Progress` (ns).
@@ -774,24 +774,14 @@ pub struct Node {
     /// (M2 F5 B) The author's signature on each of `announced`, so this member can pass the announcement on to a joiner
     /// as it was signed ([`Node::announcements`]).
     announced_sigs: BTreeMap<MemberKey, pe_seams::Signature>,
-    /// (S3 v1.17; agreement.md 8a) The packages this member holds or is fetching.
-    packages: crate::packages::Packages,
-    /// Each other member's latest holder hint (ruling B): counted only while that member votes.
-    holder_hints: BTreeMap<MemberKey, Vec<PackageId>>,
-    /// Merge entries in the log that aren't final yet, by chain and seq.
-    pending_m: BTreeMap<(ChainKey, u64), PendingM>,
-    /// Packages accepted within the merge window: each id's segment hash and `F_M`.
-    merged: BTreeMap<PackageId, (Hash, Frame)>,
-    /// The accepted package of each segment within the window.
-    merged_segments: BTreeMap<Hash, PackageId>,
-    /// Checkpoint cuts within the window, by height: each one's frame and the running byte count through it.
-    checkpoints: BTreeMap<u64, (Frame, u64)>,
-    /// The running byte count of effective final entries through the final cut (each its payload plus 200).
-    final_total: u64,
-    /// (S3 v1.19; agreement.md 8a.3) Grid cuts, the landing queue and this member's own `Ready` signing.
-    pub(crate) landings: crate::ready::Landings,
-    /// (S3 v1.17, Part 3) The driver's history pins: each key's first kept frame.
-    pins: BTreeMap<Hash, Frame>,
+    /// (M2 F6, @engine-architect's (a)) Authors whose announcement this member holds an entry against (beyond the
+    /// announced head, or on an unnamed chain, stamped below the announced next), with the admission it broke and the
+    /// lowest stamp reported for it: their announcements no longer raise h under that admission
+    /// ([`Node::member_horizon`]).
+    broken_promises: BTreeMap<MemberKey, (Frame, Frame)>,
+    /// (M2 F6, @engine-architect on the back-dated scenario) The author's admission frame ([`Node::opened_at`]) when
+    /// each of `announced` was taken in: an announcement from before a kick and a new `Admit` counts for nothing.
+    announced_opened: BTreeMap<MemberKey, Frame>,
     /// Trim passes (about one per tick: a tick that resumes a trim under way and then publishes a cut runs two) that a
     /// pin stopped while the kept bytes were over `keep_bytes` (the coordinator's ruling C: kept, reported): how long a
     /// pin held over the cap, in ticks, not how many entries it kept.
@@ -804,57 +794,16 @@ pub struct Node {
     /// (in queue order), and the most read out in one tick so far.
     apply_per_tick: usize,
     apply_budget: usize,
-    applying: Vec<Applying>,
     applied_this_tick: usize,
     max_applied_per_tick: usize,
-    /// How many queued cuts the batch being read out takes: those queued when its read-out began.
-    batch_cuts: usize,
-    /// Tests: `finalize` calls so far, the cuts the current one published, whether it stopped at a cut naming an entry
-    /// not held, and whether cuts that went final after its batch's read-out began waited for the next batch.
-    #[cfg(test)]
-    finalize_calls: u64,
-    #[cfg(test)]
-    published_in_call: u64,
-    #[cfg(test)]
-    head_lacks_entries: bool,
-    #[cfg(test)]
-    deferred_in_call: bool,
-    /// Tests: `finalize` calls that published a cut while a cut of its batch it could judge waited (none); calls that
-    /// published two cuts or more, one read out over ticks; cuts left for the next batch; and cuts read out behind a cut
-    /// that ended the epoch, dropped unpublished.
-    #[cfg(test)]
-    published_apart: u64,
-    #[cfg(test)]
-    batches_over_ticks: u64,
-    #[cfg(test)]
-    deferred_to_next_batch: u64,
-    #[cfg(test)]
-    dropped_behind_switch: u64,
-    /// (9.2, a deferred merge) The driver's held merges: each package's base, and the final frame past which the hold
-    /// lapses (twice the window past the merge's final cut).
-    held_merges: BTreeMap<PackageId, (Frame, Frame)>,
     /// Holds that lapsed before the driver released them.
     merges_lapsed: u64,
-    /// The packages whose `M` this member's own proposal included, and the view it proposed in (ruling B).
-    led_m: BTreeMap<PackageId, u64>,
-    /// Voters whose hint for a package this member ignores, until when (ns): they hinted it, but offered no root for
-    /// this member's cut that included its `M` (ruling B).
-    distrust: BTreeMap<(PackageId, MemberKey), i64>,
-    /// (S3 v1.17) This member's own packages offered by the driver, each with when `take_protocol` last offered its
-    /// `M` (None: not yet): `M` is offered only once q voters hold the package, and again a second later while no `M`
-    /// of it is in the log (the driver may not have signed it), until one is.
-    own_offers: BTreeMap<PackageId, Option<i64>>,
-    /// Own offered packages with an `M` in the log that is neither decided nor void: not offered again meanwhile (M1).
-    own_in_log: std::collections::BTreeSet<PackageId>,
-    /// When each own offered package's first chunk last went to the voters: again every second until q hold it.
-    offer_pushed: BTreeMap<PackageId, i64>,
     /// Votes cast again on a pinned re-proposal.
     recasts: u64,
     /// Proposals whose frame the cut floor raised above the lagged one ([`plan_cut`]).
     floored: u64,
     /// Views spared that the lag alone also stopped (the old rule neither proposed nor spared them), and the last.
     floor_spared: u64,
-    floor_spared_view: u64,
     /// Per author, its entries made final by a cut after an earlier final cut had passed their stamp (each one a
     /// change below every replica's floor: a late re-run).
     late_finals: BTreeMap<MemberKey, u64>,
@@ -919,17 +868,8 @@ pub struct Node {
     /// The other members' latest reports on this member's own chains: per reporter, the (epoch, view) of the vote or
     /// timeout that carried it (views restart in each epoch), the chain, frames and seq.
     reported: BTreeMap<MemberKey, ((u64, u64), ChainKey, i64, u64)>,
-    /// The outage rule's voter side (agreement.md 3): the views this member abstained in, per own entry.
-    abstained: AbstainBook,
-    /// The outage rule's leader side: per chain whose claimed head is ahead of what this member holds, when it began
-    /// capping its cuts for it and how long it waits. Kept once the wait runs out, so a chain is waited for once,
-    /// until it reaches its claim.
-    /// (b), scale fix 5.1: also the linked seq last seen and when it last advanced, so the wait runs on while the
-    /// chain drains.
-    cap_wait: BTreeMap<ChainKey, CapWait>,
-    /// Since when each chain claimed ahead of what is held has had its held stamp more than the lag cap below the
-    /// parent frame (host ns; v0.1.3's far-below-the-parent rule in `backlog_cap`).
-    cap_below: BTreeMap<ChainKey, i64>,
+    /// (M2 F6) This member's lateness reports, sent in its `Progress`.
+    lateness_out: Vec<crate::codec::Lateness>,
     /// Per author, the backlog cap's hold bucket (v0.1.4, agreement.md 3; @fable-reviewer's direction): the time its
     /// chains may still hold this member's cut at the parent. Every other rule of the cap judges how the chain looks,
     /// which its author steers; this one budgets the harm. Kept across epochs, joins and leaves: a member that leaves
@@ -937,19 +877,6 @@ pub struct Node {
     hold_bucket: BTreeMap<MemberKey, HoldBucket>,
     /// Every bucket's empties, a running total (`AgreeStats::cap_empties`): it keeps counting past a pruned bucket.
     cap_empties_total: u64,
-    /// When `backlog_cap` last ran (host ns): the buckets drain and refill over the time since.
-    hold_last: Option<i64>,
-    /// (Tests only) time the buckets drained while this member led no view, ns: the drain counts every tick.
-    #[cfg(test)]
-    hold_drained_unled: i64,
-    /// (Tests only) the authors whose chains made the last cap.
-    #[cfg(test)]
-    cap_last_authors: Vec<MemberKey>,
-    /// (Tests only) the lowest level any hold bucket reached, ns (the honest rows' margin).
-    #[cfg(test)]
-    hold_low: i64,
-    /// Abstentions noted (a diagnostic: v0.1.3's far-below measurement).
-    abstentions: u64,
     /// Per author, the halving memory (coordinator, after @fable-reviewer): its chains whose last wait ended with the
     /// gap unfilled and that haven't reached that claim since. Each halves the author's next wait, down to none at
     /// [`MAX_HALVINGS`]; such a chain reaching its claim undoes its halving. A fill on another chain undoes nothing: an
@@ -992,8 +919,6 @@ pub struct Node {
     /// (Tests only) `submit` signs past the own budget: the sim's flooder.
     #[cfg(test)]
     pub(crate) own_unbudgeted: bool,
-    /// The epoch before this one, while it may still be needed (agreement.md 8).
-    old_epoch: Option<OldEpoch>,
     /// The current epoch's governance state (agreement.md 8): who may admit.
     gov: GovState,
     /// The start record of the epoch this member is in, if it began at a reconfiguring cut: what a joiner admitted at
@@ -1006,15 +931,15 @@ pub struct Node {
     spill_misses: std::cell::Cell<u64>,
     /// A joiner's: the world's root at E, certified by the start it joined from.
     start_root: Option<Hash>,
-    /// A joiner's: the members that left at the E it started from, told that it has E final (as a remaining member
-    /// tells them, `Wire::EpochFinal`), every [`EPOCH_FINAL_EVERY_NS`] until the deadline, ns: (to, until, last told).
-    greet: Option<(Vec<MemberKey>, i64, i64)>,
     /// Members that left in an earlier epoch: their stray messages and entries are dropped without a fault.
     former: Vec<MemberKey>,
     /// This member signed its own `Leave`: it signs nothing after it.
     left: bool,
-    /// The epoch's silence tally (agreement.md 8, "Silent members"), from the final log.
-    tally: Tally,
+    /// (M2 F6) This member's own `Leave`: its chain, seq and the host time it was signed (`leave_settled`).
+    my_leave: Option<(ChainKey, u64, i64)>,
+    /// (M2 F6) Per member, the seq it reports holding through on each chain, from the heads of its `Progress`: the
+    /// receipts a leaver waits for.
+    receipts: BTreeMap<MemberKey, BTreeMap<ChainKey, u64>>,
     /// The silence clock: per member, the newest frame of new content signed by it that this member holds (an entry's
     /// stamp, or the present for a current vote or timeout). Set to the present when first looked at.
     heard_new: BTreeMap<MemberKey, Frame>,
@@ -1026,28 +951,6 @@ pub struct Node {
     acting: BTreeMap<MemberKey, Frame>,
     /// (S3 v1.20.) Members admitted that this member hasn't heard acting since their admission: [`pe_seams::agree::NotHeard::joining`].
     joined: BTreeSet<MemberKey>,
-    /// Per member, when this member's next silence vote against it may be offered in this epoch (host ns): `silence_s`
-    /// after one it signed, or [`SILENCE_RETRY_NS`] after an offer the driver didn't sign (@chunks-reviewer's Low 2 on
-    /// 544655cf).
-    voted: BTreeMap<MemberKey, i64>,
-    /// Per key awaiting departure (the tally's `awaiting`), when this member last offered its `Remove{k, Departed}`
-    /// (host ns). Created lazily, so a member admitted or restarted after the drop offers one too (@chunks-reviewer's
-    /// Low 1 on 544655cf).
-    departed_due: BTreeMap<MemberKey, i64>,
-    /// Per epoch: the members that told this one the reconfiguring cut starting it is final there.
-    settled: BTreeMap<u64, std::collections::BTreeSet<MemberKey>>,
-    /// The epochs this member ended, newest last, at most [`RETIRED_EPOCHS`]: each one's certificate and committed
-    /// blocks, served to a member that missed its reconfiguring cut (agreement.md 8).
-    retired: std::collections::VecDeque<Retired>,
-    /// Per member whose messages are of a later epoch: this member's ask for the certificate ending its own epoch
-    /// (the epoch asked for, when it may ask again, the back-off), ns.
-    epoch_asks: BTreeMap<MemberKey, (u64, i64, i64)>,
-    /// Per (requester, epoch): when this member last sent it that epoch's certificate, ns.
-    epoch_served: BTreeMap<(PeerId, u64), i64>,
-    /// Ranged answers from ended epochs sent per requester this second (core::RANGE_SERVE_BYTES_PER_S).
-    range_served: core::ServeBudget,
-    /// Core messages of later epochs, the latest [`LATER_KEPT`]: replayed once this member reaches their epoch.
-    later: std::collections::VecDeque<(PeerId, u64, core::Msg, HostTime)>,
     now: HostTime,
     present: Option<Frame>,
     rate_hz: u32,
@@ -1091,184 +994,19 @@ pub struct LatenessCounts {
 }
 /// At most this many entries fetched on a vote's hint at once.
 const MAX_HINTS: usize = 256;
-/// A hinted fetch is dropped after this long if the entry hasn't come (no cut named it).
-const HINT_TTL_NS: i64 = 5_000_000_000;
 /// Samples needed before the lag adapts.
 const LATENESS_MIN: usize = 32;
 /// The payload of a `Leave` entry, class Protocol (agreement.md 8), the leaver's last entry, and its test. They live in
 /// pe-seams, so that S2's replica reads a `Leave` without depending on S3's implementation.
 pub use pe_seams::{ADMIT, Admit, GovState, GovVerdict, LEAVE, ROLE_ADMIN, is_leave};
 
-/// An entry's place in the final log's order: stamp, tie rank, author, chain, seq (the membership rules' sort key).
-/// A removed key's entries are compared with its `Remove`'s place by the whole key, so "after the `Remove`" is after
-/// it in the log (@chunks-reviewer's Low on b5343f29); for a `Leave` the author is the leaver, and it orders as
-/// (stamp, chain, seq) did.
-type Place = (Frame, u64, MemberKey, pe_seams::ChainId, u64);
-
-/// The membership changes made effective in an epoch so far (agreement.md 8), each key to its change's place in the
-/// final log's order ([`Place`]).
-#[derive(Clone, Default)]
-struct Changes {
-    leaves: BTreeMap<MemberKey, Place>,
-    /// Each admitted key's place and the role its verdict names.
-    admits: BTreeMap<MemberKey, (Place, u32)>,
-    /// The keys among `leaves` that the silence tally removed: the world follows them by `Remove{k, Departed}`.
-    silent: std::collections::BTreeSet<MemberKey>,
-    /// (S3 v1.16) Members whose vote changes at the next epoch: each key's place and whether it then votes.
-    voters: BTreeMap<MemberKey, (Place, bool)>,
-}
-
-/// A merge entry in the log, not final yet.
-#[derive(Clone, Copy, Debug)]
-struct PendingM {
-    id: PackageId,
-    /// Its segment's base frame: the merge window counts from it (L2).
-    base: Frame,
-}
-
-/// One epoch's silence tally (agreement.md 8, "Silent members"), folded from the final log alone, so every member
-/// counts the same.
-#[derive(Clone, Default)]
-struct Tally {
-    /// The epoch's first cut's frame: a vote stamped below it is void (`NoChange`), so no vote combines across epochs.
-    from: Frame,
-    /// Each member's newest final entry's stamp in this epoch.
-    newest: BTreeMap<MemberKey, Frame>,
-    /// Each member with counted votes against it: each voter and its vote's stamp, always above `newest`.
-    votes: BTreeMap<MemberKey, BTreeMap<MemberKey, Frame>>,
-    /// Keys the tally removed whose `Remove{k, Departed}` isn't final yet ("awaiting departure"; coordinator): an `Admit` of one is void as `NoChange`, and a `Departed` is effective only for one. Unlike the
-    /// rest it carries over epochs, and a joiner takes it from its `EpochStart`.
-    awaiting: std::collections::BTreeSet<MemberKey>,
-    /// (S3 v1.16) Each voter with counted demotions of it by other voters, this epoch: each voter that signed one and
-    /// its newest such vote's stamp, always above `newest`. Like `votes`, a vote goes stale once k has a final entry
-    /// stamped at or after it (k caught up; @design-reviewer's M1 on Part 1).
-    demote: BTreeMap<MemberKey, BTreeMap<MemberKey, Frame>>,
-}
-
-impl Tally {
-    fn new(from: Frame) -> Tally {
-        Tally { from, ..Tally::default() }
-    }
-
-    /// The next epoch's tally, from its first cut's frame: empty but for the keys still awaiting departure.
-    fn next(&mut self, from: Frame, removed: impl IntoIterator<Item = MemberKey>) -> Tally {
-        let mut awaiting = std::mem::take(&mut self.awaiting);
-        awaiting.extend(removed);
-        Tally { from, awaiting, ..Tally::default() }
-    }
-
-    /// An entry of `k` stamped `stamp` became final: a vote against k stamped at or before it no longer counts (k was
-    /// heard then).
-    fn heard(&mut self, k: MemberKey, stamp: Frame) {
-        let n = self.newest.entry(k).or_insert(stamp);
-        if stamp <= *n && !self.votes.contains_key(&k) && !self.demote.contains_key(&k) {
-            return;
-        }
-        *n = (*n).max(stamp);
-        for map in [&mut self.votes, &mut self.demote] {
-            if let Some(v) = map.get_mut(&k) {
-                v.retain(|_, f| *f > stamp);
-                if v.is_empty() {
-                    map.remove(&k);
-                }
-            }
-        }
-    }
-
-    /// Whether a vote against `k` stamped `stamp` is stale: below the epoch's first cut, or at or below k's newest final
-    /// entry (k was alive at that frame, so a tie goes to k staying; @design-reviewer's L2 on 544655cf).
-    fn stale(&self, k: &MemberKey, stamp: Frame) -> bool {
-        stamp < self.from || self.newest.get(k).is_some_and(|n| stamp <= *n)
-    }
-
-    /// Count `voter`'s vote against `k`; the distinct voters now counted.
-    fn count(&mut self, k: MemberKey, voter: MemberKey, stamp: Frame) -> usize {
-        let v = self.votes.entry(k).or_default();
-        let f = v.entry(voter).or_insert(stamp);
-        *f = (*f).max(stamp);
-        v.len()
-    }
-
-    /// Count `voter`'s silence vote against `k`, a non-voter, keeping only the votes stamped within `window` frames of
-    /// the newest counted one; the distinct voters now counted (S3 v1.17, the coordinator's ruling on case 1). A
-    /// non-voter in package mode has no final entries to make votes stale, so without the window votes from separate
-    /// link blips, minutes apart, would add up to q (@design-reviewer's (a)).
-    fn count_within(&mut self, k: MemberKey, voter: MemberKey, stamp: Frame, window: u64) -> usize {
-        let v = self.votes.entry(k).or_default();
-        let f = v.entry(voter).or_insert(stamp);
-        *f = (*f).max(stamp);
-        let newest = v.values().copied().max().unwrap_or(stamp);
-        v.retain(|_, f| f.0.saturating_add(window) >= newest.0);
-        v.len()
-    }
-
-    /// Count `voter`'s demotion of `k` (S3 v1.16); the distinct voters now counted. The caller checks `stale` first.
-    fn count_demote(&mut self, k: MemberKey, voter: MemberKey, stamp: Frame) -> usize {
-        let v = self.demote.entry(k).or_default();
-        let f = v.entry(voter).or_insert(stamp);
-        *f = (*f).max(stamp);
-        v.len()
-    }
-}
-
-impl Changes {
-    fn len(&self) -> usize {
-        self.leaves.len() + self.admits.len() + self.voters.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// How long a member keeps its previous epoch's core after its reconfiguring cut E became final there, so members that
-/// missed E's finality can still finish it (agreement.md 8: a member that missed it fetches it like a committed block).
-const OLD_EPOCH_KEEP_NS: i64 = 30_000_000_000;
-
-/// A vote or timeout for a view at least this far below this member's own is old content: it doesn't reset its
-/// signer's silence clock ("Silent members").
-const SILENCE_VIEWS: u64 = 4;
+/// (M2 F6) How long a leaver waits for every present member's receipt of its `Leave` before it quits anyway (a
+/// setting [I]; it only bounds how long a quitting machine lingers).
+const LEAVE_SETTLE_LIMIT_NS: i64 = 5_000_000_000;
 
 /// (S3 v1.20, "Not responding".) Seconds of not hearing a member acting before pe-app says it isn't responding, at
 /// least; twice the current view's timeout when that is longer ([`Agreement::not_heard`]).
 const NOT_RESPONDING_S: f64 = 5.0;
-
-/// How soon a silence vote the driver didn't sign is offered again (host ns).
-const SILENCE_RETRY_NS: i64 = 1_000_000_000;
-
-/// How often a member offers a `Remove{k, Departed}` again while none is final (host ns).
-const DEPARTED_EVERY_NS: i64 = 1_000_000_000;
-
-/// How often a member that switched epochs tells the leavers that E is final here, while its old core is kept.
-const EPOCH_FINAL_EVERY_NS: i64 = 1_000_000_000;
-
-/// The epoch that ended at E: its core, kept for [`OLD_EPOCH_KEEP_NS`] to finish E's suffix with members that lag.
-struct OldEpoch {
-    core: Core,
-    members: Vec<MemberKey>,
-    until: i64,
-    /// E's cut, which every suffix cut repeats, and its root.
-    cut: Cut,
-    root: Hash,
-    /// The members that left at E, told that E is final here every [`EPOCH_FINAL_EVERY_NS`].
-    leavers: Vec<MemberKey>,
-    told: i64,
-}
-
-/// An epoch this member ended (agreement.md 8): the certificate that proves its reconfiguring cut E final, and the
-/// proposals of the committed blocks the core still held (E and its ancestors, at most the core's 256), served to a
-/// member that missed E: it takes the certificate in, and fetches E's ancestors it lacks block by block.
-struct Retired {
-    epoch: u64,
-    /// E and its certified suffix, oldest first, and the top's certificate ([`crate::epoch::chain_of`]).
-    proposals: Vec<core::Proposal>,
-    top: Qc,
-    bodies: BTreeMap<BlockId, core::Proposal>,
-    /// The epoch's committed bodies in commit order (id, height, encoded bytes), served to ranged catch-ups and
-    /// trimmed oldest first so that these and the current core's stay within one [`core::BODY_BYTES`].
-    order: std::collections::VecDeque<(BlockId, u64, usize)>,
-    bytes: usize,
-}
 
 /// (v0.1.3 P2-3; design note 5.) A member announces its chains' heads to every other member this often, on a timer of
 /// its own: cuts stop in a stall, and a lost tail (a burst's last entries lost, the author quiet since) shows nowhere
@@ -1278,66 +1016,6 @@ const HEADS_EVERY_NS: i64 = 250_000_000;
 /// one per link back, and one ignored costs only until the next.
 const HEADS_MIN_NS: i64 = 100_000_000;
 
-/// How many ended epochs a member keeps to serve members that missed them (each at most 256 committed blocks).
-const RETIRED_EPOCHS: usize = 8;
-// (Each keeps the committed bodies its core kept, within one byte budget with the current core's: `trim_retired`.)
-/// A member still in an ended epoch asks again for its certificate after this, doubling up to [`EPOCH_ASK_MAX_NS`].
-const EPOCH_ASK_FIRST_NS: i64 = 1_000_000_000;
-const EPOCH_ASK_MAX_NS: i64 = 8_000_000_000;
-/// A member sends one requester one epoch's certificate at most this often.
-const EPOCH_SERVE_EVERY_NS: i64 = 500_000_000;
-/// How many core messages of later epochs a member keeps to replay once it reaches their epoch.
-const LATER_KEPT: usize = 64;
-
-/// A member abstains for one own entry in at most this many views, then votes (the outage rule's bound).
-const ABSTAIN_VIEWS: usize = 2;
-/// The outage rule's bounds (agreement.md 3). By progress (coordinator, @fable-reviewer's concern): at
-/// most [`ABSTAIN_VIEWS`] abstentions between two final cuts, so a link that keeps every cut a fresh entry short
-/// (a sustained one-way delay above the lag) can't stop finality. Per entry (@design-reviewer's L1): the highest own
-/// seq whose abstentions are used up, never abstained for again, nor anything below it.
-#[derive(Default)]
-pub(crate) struct AbstainBook {
-    spent: u64,
-    views: BTreeMap<u64, Vec<u64>>,
-    since_final: usize,
-}
-
-impl AbstainBook {
-    /// Whether this member abstains in `view` for its own entry `seq`.
-    pub(crate) fn abstains(&self, seq: u64, view: u64) -> bool {
-        if self.views.get(&seq).is_some_and(|v| v.contains(&view)) {
-            return true;
-        }
-        if seq <= self.spent || self.since_final >= ABSTAIN_VIEWS {
-            return false;
-        }
-        self.views.get(&seq).is_none_or(|v| v.len() < ABSTAIN_VIEWS)
-    }
-
-    /// A cut became final, covering this member's own chain through `own_final`: abstaining is allowed again
-    /// (within the per-entry bound), and entries it covers are forgotten.
-    pub(crate) fn progressed(&mut self, own_final: u64) {
-        self.since_final = 0;
-        self.views.retain(|s, _| *s > own_final);
-    }
-
-    /// Record an abstention in `view` for `seq`: false if it was recorded already.
-    pub(crate) fn note(&mut self, seq: u64, view: u64) -> bool {
-        let v = self.views.entry(seq).or_default();
-        if v.contains(&view) {
-            return false;
-        }
-        v.push(view);
-        self.since_final += 1;
-        if v.len() >= ABSTAIN_VIEWS {
-            self.spent = self.spent.max(seq);
-            let spent = self.spent;
-            self.views.retain(|s, _| *s > spent);
-        }
-        true
-    }
-}
-
 /// Pacing's ack delay is the least of a member's latest this many samples (one per vote that names a new own entry,
 /// so about 3 to 10 s of votes). A count, not a time, so an outage of any length keeps the samples from before it,
 /// and the one sampled from the flush (the outage's age) is the only outsized one.
@@ -1345,26 +1023,46 @@ const ACK_SAMPLES: usize = 32;
 /// How long the own chain's times are kept for sampling ack delays: longer than any delay pacing needs to allow.
 const OWN_TIMES_NS: i64 = 10_000_000_000;
 
-/// The leader's wait for a claimed backlog: its entries at the author's rate, plus this; and the longest it waits for a
-/// chain whose held stamp is more than the lag cap below its parent frame (v0.1.3).
-const CAP_WAIT_EXTRA_NS: i64 = 1_000_000_000;
-
-/// The most one tick drains an author's hold bucket (v0.1.4, @fable-reviewer): a few ticks' worth, so a member that
-/// didn't tick for seconds charges no author for the gap.
-const HOLD_DRAIN_MAX_NS: i64 = 250_000_000;
-
-/// After this many unanswered waits in a row, an author's claims are waited for no more (the halving memory).
-const MAX_HALVINGS: u32 = 6;
-
-/// At most this many own entries pushed when abstaining (the rest come by the range refetch the heads start).
-const ABSTAIN_PUSH: usize = 256;
-/// At most this many chains per author tracked from votes' heads alone.
+/// At most this many chains per author tracked from other members' heads alone (votes' before F6, `Progress`
+/// receipts since).
 const MAX_VOTE_CHAINS: usize = 4;
 /// A range refetch claimed only by a vote's heads is given up after this many unanswered asks (the retry doubles,
 /// so about 15 s at the default retry).
 const RANGE_GIVE_UP: u32 = 5;
 /// A gap is asked for by range only once it has lasted this long (a reorder in flight closes sooner).
 const GAP_WAIT_NS: i64 = 150_000_000;
+/// How long a hinted fetch stays asked for before it is dropped.
+const HINT_TTL_NS: i64 = 5_000_000_000;
+/// (Join alignment A1) The least gap between two Admit messages taken from one sender outside the kept keys.
+const STRANGER_ADMIT_NS: i64 = 250_000_000;
+/// At most this many such senders remembered.
+const MAX_STRANGERS: usize = 1024;
+/// (Join alignment A1, C4 (b)) The most `Admit`s naming one key an `Admit` message carries when none the fold holds
+/// admits it ([`Node::own_admits`]): the session's member cap, as `own_admits` holds at most one per member, so before
+/// its base, when a joiner can't tell admins apart, later-stamped forgeries can't push the real one out
+/// (@engine-architect).
+const OWN_ADMITS: usize = pe_seams::MAX_MEMBERS;
+/// (Row 5's tick budget, @engine-architect) The ingest budget a session's node takes ([`NodeConfig::ingest_budget_ns`]):
+/// about a quarter of a 60 Hz tick, 4 ms, in a release build. The debug value (40 ms) exists only for the test rows'
+/// pace: a debug build checks entries about ten times slower, and at 4 ms a debug pe-app session row's join slipped.
+pub const INGEST_BUDGET_NS: i64 = if cfg!(debug_assertions) { 40_000_000 } else { 4_000_000 };
+/// (Join alignment C3) At most this many closing entries sent to a folded-out key at once.
+const MAX_CLOSING: usize = 32;
+/// (Row 5; @engine-architect's M1 on 33f98dd8e) A relink with no chain advancing for this long is reported stalled
+/// (a fault), once per stall. It goes on waiting: a gap that doesn't fill is a desync to repair, never grounds for
+/// reporting this member's own removal.
+const RELINK_STALL_NS: i64 = 30_000_000_000;
+
+/// A re-base's relink ([`Node::rebase`]): the present set from before, each short chain's seq linked before, the sum
+/// of their linked seqs when last advanced and when (host ns), and whether this stall was reported.
+#[derive(Clone, Debug)]
+struct Relink {
+    before: Vec<MemberKey>,
+    short: BTreeMap<ChainKey, u64>,
+    linked: u64,
+    since: i64,
+    stalled: bool,
+}
 /// At most this many holes of one chain asked for in one round of the range refetch (v0.1.3 P2-3).
 const MAX_HOLES: usize = 32;
 /// (A'), scale fix 5.1: the gap wait for an author whose link to this member is silent or lossy. Nothing relays its
@@ -1392,41 +1090,22 @@ const RELAY_TRAIL_MIN_NS: i64 = 500_000_000;
 /// (B): a peer that refused, or was left for trailing, isn't asked again for that author for this long.
 const RELAY_AVOID_NS: i64 = 10_000_000_000;
 
-/// The leader's wait for one chain's claimed backlog (agreement.md 3, "The leader caps its cut"; (b), scale fix 5.1).
-#[derive(Clone, Copy, Debug)]
-struct CapWait {
-    /// When it began, and its sized length (the claimed backlog at the author's rate, plus the extra, halved per
-    /// the author's halving memory), host ns.
-    since: i64,
-    wait: i64,
-    /// The chain's linked seq when last looked at, and when it last advanced (host ns).
-    linked: u64,
-    advanced: i64,
-    /// The claim it waits for, as bounded when it began: reached, the gap was filled.
-    claim: u64,
-    /// It stopped holding with the gap unfilled (counted once in the author's halving memory).
-    lapsed: bool,
+/// (Row 5's tick budget) Entries [`Node::repredict`] links between two checks of the tick's link budget.
+const LINK_CHUNK: usize = 32;
+
+/// (Row 5's tick budget; diagnostics) Running totals of `receive`'s parts, ns, and its longest single entry.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReceiveTimes {
+    decode: u64,
+    entries: u64,
+    deferred: u64,
+    other: u64,
+    longest_entry: u64,
 }
 
-impl CapWait {
-    /// Whether the cap still holds for its chain at `now`: within its sized wait; past it while the chain keeps
-    /// advancing (it moved in the last `CAP_WAIT_EXTRA_NS`), up to `bound` from the wait's start, the pending cap's
-    /// worth at the author's rate plus the extra ((b), scale fix 5.1: without the relay a backlog drains by fetch,
-    /// slower than the author's rate after a blackout of everyone; a drip-feeding author holds cuts back no longer than
-    /// the bound already allowed). `unbounded` is the `CapWaitUnbounded` mutant.
-    fn holds(&self, now: i64, bound: i64, unbounded: bool) -> bool {
-        let age = now.saturating_sub(self.since);
-        let draining = now.saturating_sub(self.advanced) <= CAP_WAIT_EXTRA_NS;
-        (age <= bound || unbounded) && (age <= self.wait || draining)
-    }
-
-    /// [`CapWait::holds`] for a chain whose held stamp is more than the lag cap below the leader's parent frame: at
-    /// most `CAP_WAIT_EXTRA_NS` from `since`, when it was first seen there, and never longer than otherwise. The
-    /// parent already passed what the chain lacks up to it, so a long wait there only stalls (v0.1.3: @shader-lang's
-    /// 30 s stand-still at n = 3 after a member's 60 s dark).
-    fn holds_below(&self, now: i64, since: i64, bound: i64, unbounded: bool) -> bool {
-        now.saturating_sub(since) <= CAP_WAIT_EXTRA_NS && self.holds(now, bound, unbounded)
-    }
+/// Nanoseconds since `start`, saturating.
+fn nanos_since(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// One author's hold bucket (v0.1.4, [`Node::backlog_cap`]): its level (ns), whether it emptied and waits to refill to
@@ -1434,8 +1113,6 @@ impl CapWait {
 /// claims hold nothing at or below the parent (the lockout).
 #[derive(Clone, Copy, Debug)]
 struct HoldBucket {
-    level: i64,
-    empty: bool,
     empties: u64,
     last_empty: i64,
 }
@@ -1470,17 +1147,6 @@ fn rejected_kind(r: &Rejected) -> FaultKind {
     }
 }
 
-fn fault_kind(f: &CoreFault) -> FaultKind {
-    match f {
-        CoreFault::NotMember => FaultKind::NotMember,
-        CoreFault::BadSignature => FaultKind::BadSignature,
-        CoreFault::Equivocation => FaultKind::Equivocation,
-        CoreFault::BadCertificate | CoreFault::BadBlock | CoreFault::BadReport | CoreFault::BadVote => {
-            FaultKind::Protocol
-        }
-    }
-}
-
 impl Node {
     /// The lowest, over every chain of member `m` held here, of the stamp its contiguous prefix reaches, as
     /// [`EntrySource::horizon`] takes it (the horizon is the lowest of these over the present members, held from going
@@ -1493,8 +1159,14 @@ impl Node {
             return self.own_next();
         }
         let mut any = false;
-        let admitted = self.admitted_at.get(m).copied();
-        let ann = self.announced.get(m);
+        let admitted = Some(self.opened_at(m));
+        // (M2 F6, @engine-architect's (a)) An author that broke its stamping promise here is counted by its real
+        // entries alone.
+        // Nor does an announcement from before its current admission.
+        let ann = (self.announced.get(m)).filter(|_| {
+            self.broken_promises.get(m).map(|b| &b.0) != admitted.as_ref()
+                && self.announced_opened.get(m) == admitted.as_ref()
+        });
         // An announced next-stamp frame counts at most up to this member's present plus the frame tolerance, and
         // not at all before it has a present.
         let cap = self.present.map(|p| Frame(p.0.saturating_add(self.tolerance_frames())));
@@ -1549,7 +1221,7 @@ impl Node {
             // A member with no chain here counts from its admission, or else from the first frame this member
             // knows (the line's first cut, or E for a joiner): never above a stamp it can still send
             // (@fable-reviewer's Low on 67e61e31b: a member that never inputs left the horizon `None`).
-            let f = self.admitted_at.get(m).copied().unwrap_or(self.cfg.genesis.at.frame);
+            let f = self.opened_at(m);
             // An author that announced no chain at all has signed nothing it hasn't sent: it counts from its
             // next-stamp frame, as an idle author's held chain does, so a member that never inputs doesn't hold the
             // horizon at its admission (@fable-reviewer's M3 on P2-6' 7a8443a6c: a live member who had made no entry
@@ -1566,115 +1238,179 @@ impl Node {
 
 impl Node {
     pub fn new(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
-        Node::build(cfg, signer, verifier, now, 0)
+        Node::build(cfg, signer, verifier, now)
     }
 
-    /// A joiner's node (agreement.md 8), from the start record its inviter sent ([`Node::epoch_start`]), checked
-    /// against the epoch its invite pins (`pinned`, with `pinned_members`). `cfg` is the line's configuration as at
-    /// genesis (line and settings); its members, genesis and governance state are replaced by the start's. The node
-    /// starts in epoch `pinned + 1` with E as its genesis. The world's root at E, which the joiner's import must match,
-    /// is [`Node::start_root`].
-    pub fn join(
-        mut cfg: NodeConfig,
-        start: &[u8],
-        pinned: u64,
-        pinned_members: &[MemberKey],
+    /// (M2 F6, F5's live join; not built yet.) A joiner's node from an image at `base.frame` (F5 step 5): the fold
+    /// starts at `Membership::at(base.frame, base.table)` (the imported world's member table, the fold's base rule),
+    /// the log holds `base.heads` as its starting heads, h counts from `base.frame`, and every entry at or after it
+    /// comes by the hole fetch. `cfg` carries the session's settings; its members are ignored (the table is the
+    /// members). A refresh re-bases through the same rule. The body comes with F6's present-set and served-set
+    /// commits; @api-eng codes the live join against this signature.
+    pub fn join_at(
+        cfg: NodeConfig,
+        base: JoinBase,
         signer: Box<dyn Signer>,
         verifier: Box<dyn Verifier>,
         now: HostTime,
-    ) -> Result<Node, crate::epoch::StartError> {
-        use crate::epoch::StartError;
-        let start = codec::decode_start(start).map_err(|_| StartError::Malformed)?;
-        // Sorted and distinct, as `verify` expects (@design-reviewer's Low 2 on b84295a2).
-        let mut pinned_members = pinned_members.to_vec();
-        pinned_members.sort();
-        pinned_members.dedup();
-        let pinned_members = &pinned_members[..];
-        let e = start.verify(cfg.line, pinned, pinned_members, signer.key(), verifier.as_ref())?.clone();
-        let (_, eqc) = start.chain[0].clone();
-        cfg.members = start.members.clone();
-        cfg.non_voters = start.non_voters.clone();
-        cfg.genesis = e.clone();
-        cfg.genesis_gov = start.gov.clone();
-        let mut node = Node::build(cfg, signer, verifier, now, pinned + 1);
-        node.former = pinned_members.iter().filter(|m| !start.members.contains(m)).copied().collect();
-        for h in start.heads {
-            let _ = node.log.insert(h, node.verifier.as_ref());
-        }
-        node.final_high = start.final_high.into_iter().collect();
-        node.admitted_at = start.admitted.into_iter().collect();
-        node.tally.awaiting = start.awaiting.into_iter().collect();
-        // The merge records at E (start v4): E's own row is the record's, with its running byte count.
-        node.checkpoints = start.checkpoints.iter().map(|(h, f, t)| (*h, (*f, *t))).collect();
-        node.checkpoints.insert(node.final_heads.at.height, (node.final_heads.at.frame, start.total));
-        node.final_total = start.total;
-        node.landings = crate::ready::Landings::restore(
-            node.cfg.ready_age as u64,
-            start.landings.g,
-            start.landings.grid,
-            start.landings.queue,
-            start.landings.last_verdict,
-        );
-        for (id, seg, f) in start.merged {
-            node.merged.insert(id, (seg, f));
-            node.merged_segments.insert(seg, id);
-        }
-        node.sync_kept();
-        node.final_cut = Some(FinalCut { cut: e, root: eqc.root, voters: eqc.votes });
-        node.start_root = Some(eqc.root);
-        node.importing = true;
-        if !node.former.is_empty() {
-            node.greet = Some((node.former.clone(), now.0 + OLD_EPOCH_KEEP_NS, i64::MIN));
-        }
-        Ok(node)
+    ) -> Node {
+        let mut node = Node::awaiting_base(cfg, signer, verifier, now);
+        node.rebase(base);
+        node
     }
 
-    fn build(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime, epoch: u64) -> Node {
+    /// (M2 F6, F5's live join; not built yet.) A joiner between its `Admit` and its image (@api-eng's proposal): it
+    /// announces itself as an idle author (a signed chainless `Heads`, `next` at its clock's present, every 250 ms) so
+    /// h passes it, keeps what members send within the usual pending caps, serves nothing, refuses `submit`, and has an
+    /// empty present set. [`Node::rebase`] then starts it from the image.
+    pub fn awaiting_base(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
+        // `cfg.members` here are the members the joiner's welcome named: whose messages it takes until its base.
+        let mut node = Node::build(cfg, signer, verifier, now);
+        node.awaiting = true;
+        node
+    }
+
+    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at
+    /// `Membership::at(base.frame, base.table)` and takes the membership entries at or above it that it holds, the log
+    /// takes `base.heads` as its starting heads, and h counts from `base.frame`. Used at the join and at every re-base
+    /// (a history fetch to an earlier frame, a refresh). `base.table` is read from the imported world after its root
+    /// matched, never from a donor's offer. A re-base below the old base relies on the spill covering from this node's
+    /// start (its first trim runs while it awaits its base, at genesis), so a gap relinked below `kept_from` reads back
+    /// from it; the row `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it.
+    pub fn rebase(&mut self, base: JoinBase) {
+        let line = self.cfg.line;
+        let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
+        heads.sort_by_key(|h| h.chain);
+        let cut = Cut { at: CutRef { line, height: 0, frame: base.frame }, heads };
+        let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
+        members.sort();
+        members.dedup();
+        // The present set before: a running node's, or for a joiner awaiting its first base, the base's table.
+        let before = if self.awaiting { members.clone() } else { self.cfg.members.clone() };
+        self.kept.extend(members.iter().copied());
+        self.cfg.members = members;
+        self.cfg.genesis = cut.clone();
+        self.final_heads = cut.clone();
+        // The fold starts at the imported world's table at the base (the fold's base rule); every membership entry at
+        // or above it that this node holds is folded again as its chain is predicted below.
+        self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
+        self.gov_at.clear();
+        self.held_at.clear();
+        self.rejudge_from = None;
+        self.view_by_frame.clear();
+        self.final_by_frame.clear();
+        self.final_bytes = 0;
+        self.predicted.clear();
+        // Each chain's seq linked before the re-base: it relinks through these before the present set may change.
+        let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
+        self.pred_head.clear();
+        self.pred_high.clear();
+        for h in &cut.heads {
+            let key = ChainKey { author: h.author, chain: h.chain };
+            if let Some(e) = self.log.get(&key, &h.entry) {
+                self.pred_high.insert(key, e.entry.stamp);
+            }
+        }
+        self.started_at = base.frame;
+        self.kept_from = base.frame;
+        self.base = Some(base.frame);
+        // (Row 5's history fetch) The world starts again at the base: h, never back otherwise, is taken again from
+        // what links from here. During a relink it sits at the lowest point a short chain has relinked to, so a history
+        // job reading frames below h reads complete frames, and the replica signs none in the gap.
+        self.horizon_high.set(None);
+        self.below_base.clear();
+        // This member's signature pairs start again from the base (its world was replaced).
+        self.sigs.restart_pairs_of(self.me, base.frame);
+        self.awaiting = false;
+        self.rebases += 1;
+        self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
+        self.quiet_present = true;
+        for key in self.log.keys() {
+            self.repredict(key);
+        }
+        self.quiet_present = false;
+        // (Row 5) Chains that don't link through what they held before: a gap below the old base. The present set
+        // stays as before until they do, and their fetch starts at once (no gap wait).
+        let short: BTreeMap<ChainKey, u64> = targets.into_iter().filter(|(k, seq)| self.linked_seq(k) < *seq).collect();
+        // (A joiner's first base too, @engine-architect) A chain held past a hole above the base's head
+        // (entries that came while this node awaited its base, or before a re-base) is asked for at once, with no gap
+        // wait: the hole may hold this member's own `Admit`.
+        let now_ns = self.now.0;
+        let holes: Vec<(ChainKey, u64)> = (self.by_seq.iter())
+            .filter_map(|(k, m)| {
+                let linked = self.linked_seq(k);
+                m.keys().next_back().filter(|high| **high > linked + 1).map(|_| (*k, linked + 1))
+            })
+            .collect();
+        for (k, next) in holes {
+            self.gap_since.insert(k, (next, now_ns.saturating_sub(GAP_WAIT_NS)));
+        }
+        self.cfg.members = before.clone();
+        if short.is_empty() {
+            self.relinking = None;
+            self.end_relink(before);
+        } else {
+            let now = self.now.0;
+            for k in short.keys() {
+                let next = self.linked_seq(k) + 1;
+                self.gap_since.insert(*k, (next, now.saturating_sub(GAP_WAIT_NS)));
+            }
+            let linked = short.keys().map(|k| self.linked_seq(k)).sum();
+            self.relinking = Some(Relink { before, short, linked, since: now, stalled: false });
+        }
+    }
+
+    /// (Join alignment A7, C3) The change of the present set across a re-base, once, from the present set `before`:
+    /// a joiner whose `Admit` is void at the new base (its admitter's late kick, stamped below its old base) is told so
+    /// here, from its own fold.
+    fn end_relink(&mut self, before: Vec<MemberKey>) {
+        let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+        self.report_present(&before, &now);
+        if now != self.cfg.members {
+            self.present_changes += 1;
+        }
+        self.cfg.members = now;
+    }
+
+    /// (Row 5) Each tick after a re-base below what this node held: once every chain links through its seq from before,
+    /// the present set follows the fold again. With no chain advancing for [`RELINK_STALL_NS`] the stall is reported
+    /// once (a fault), and the present set stays as before.
+    fn check_relink(&mut self) {
+        let Some(r) = &self.relinking else { return };
+        let done = r.short.iter().all(|(k, seq)| self.linked_seq(k) >= *seq);
+        if done {
+            let r = self.relinking.take().expect("checked above");
+            self.end_relink(r.before);
+            return;
+        }
+        let linked: u64 = r.short.keys().map(|k| self.linked_seq(k)).sum();
+        let now = self.now.0;
+        let me = self.me;
+        let r = self.relinking.as_mut().expect("checked above");
+        if linked > r.linked {
+            (r.linked, r.since, r.stalled) = (linked, now, false);
+        } else if !r.stalled && now.saturating_sub(r.since) >= RELINK_STALL_NS {
+            r.stalled = true;
+            let detail =
+                format!("relink stalled: {} chains short of what this member held before its re-base", r.short.len());
+            self.events.push(AgreeEvent::Fault(Fault { from: me, author: None, kind: FaultKind::Protocol, detail }));
+        }
+    }
+
+    fn build(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
         let me = signer.key();
-        let core = Core::new(
-            CoreConfig {
-                line: cfg.line,
-                // The core runs over the voters only: q, the rotation and timeouts count them (agreement.md 8).
-                members: cfg.voters(),
-                genesis: cfg.genesis.clone(),
-                timing: cfg.timing,
-                epoch,
-            },
-            me,
-            now,
-        );
-        let mut core = core;
-        core.set_followers(cfg.non_voters.clone());
-        core.set_body_cap(cfg.body_bytes);
-        #[cfg(feature = "mutants")]
-        let core = {
-            let mut core = core;
-            core.set_mutation(cfg.mutation);
-            core
-        };
         let start = cfg.genesis.at.frame;
-        let start_height = cfg.genesis.at.height;
-        let final_block = core.committed().0;
         Node {
             me,
             signer,
             verifier,
-            core,
             log: ChainLog::new(cfg.line),
             by_ref: BTreeMap::new(),
             my_head: None,
             out: Vec::new(),
             events: Vec::new(),
-            final_queue: Vec::new(),
             final_cut: None,
             final_heads: cfg.genesis.clone(),
-            final_block,
-            root_cache: std::cell::RefCell::new(None),
-            root_cache_builds: std::cell::Cell::new(0),
-            fold_blocks_judged: std::cell::Cell::new(0),
-            fold_truncations: std::cell::Cell::new(0),
-            check_cache: std::cell::RefCell::new(None),
-            candidate_checks: std::cell::Cell::new(0),
             deferred: BTreeMap::new(),
             defer_store: None,
             shed_from: BTreeMap::new(),
@@ -1684,6 +1420,9 @@ impl Node {
             verify_budget: BTreeMap::new(),
             unchecked: BTreeMap::new(),
             unchecked_shed: 0,
+            #[cfg(test)]
+            forks_forwarded: 0,
+            receipt_wants: BTreeMap::new(),
             range_above: 0,
             #[cfg(test)]
             by_id_inserted: 0,
@@ -1695,22 +1434,24 @@ impl Node {
             own_times: std::collections::VecDeque::new(),
             range_asked: BTreeMap::new(),
             serve_budget: BTreeMap::new(),
+            serve_total: None,
             acked: BTreeMap::new(),
             ack_delay: BTreeMap::new(),
             final_by_frame: BTreeMap::new(),
             final_bytes: 0,
             predicted: BTreeMap::new(),
             pred_head: BTreeMap::new(),
+            pred_high: BTreeMap::new(),
             view_by_frame: BTreeMap::new(),
+            fold: pe_seams::Membership::at(cfg.genesis.at.frame, cfg.genesis_gov.roles()),
+            gov_at: BTreeMap::new(),
+            held_at: BTreeMap::new(),
             horizon_high: std::cell::Cell::new(None),
-            admitted_at: BTreeMap::new(),
             keep_tail: None,
             final_at: HashMap::new(),
             late_low: BTreeMap::new(),
             changed_from: None,
             kept_from: start,
-            keep_cv: start,
-            keep_floor: start,
             started_at: start,
             held_below: [BTreeMap::new(), BTreeMap::new()],
             held_short: [Default::default(), Default::default()],
@@ -1723,10 +1464,30 @@ impl Node {
             final_high: BTreeMap::new(),
             arrived: BTreeMap::new(),
             void_reasons: BTreeMap::new(),
-            holds: BTreeMap::new(),
-            pinned_roots: BTreeMap::new(),
             stepped: None,
             importing: false,
+            awaiting: false,
+            base: None,
+            below_base: BTreeMap::new(),
+            rebases: 0,
+            present_changes: 0,
+            kept: cfg.members.iter().copied().collect(),
+            kicked_reported: BTreeSet::new(),
+            left_reported: BTreeSet::new(),
+            quiet_present: false,
+            relinking: None,
+            void_seqs: BTreeMap::new(),
+            ingest_queue: std::collections::VecDeque::new(),
+            receive_times: ReceiveTimes::default(),
+            relink_more: BTreeSet::new(),
+            rejudge_from: None,
+            rejudging: false,
+            work_spent_ns: 0,
+            work_open: None,
+            last_heard: BTreeMap::new(),
+            stranger_admits: BTreeMap::new(),
+            own_admits: BTreeMap::new(),
+            folded_out: BTreeMap::new(),
             progress: BTreeMap::new(),
             progress_sent: None,
             heads_sent: None,
@@ -1735,53 +1496,21 @@ impl Node {
             sigs: crate::sigs::Sigs::new(pe_seams::sig_interval(cfg.sig_every, cfg.cut_every(60))),
             announced: BTreeMap::new(),
             announced_sigs: BTreeMap::new(),
-            packages: crate::packages::Packages::default(),
-            holder_hints: BTreeMap::new(),
-            pending_m: BTreeMap::new(),
-            merged: BTreeMap::new(),
-            merged_segments: BTreeMap::new(),
+            broken_promises: BTreeMap::new(),
+            announced_opened: BTreeMap::new(),
             // Genesis (or a joiner's E) is a checkpoint (@fable-reviewer's fix 1).
-            checkpoints: BTreeMap::from([(start_height, (start, 0))]),
-            final_total: 0,
-            landings: crate::ready::Landings::new(cfg.ready_age as u64),
-            pins: BTreeMap::new(),
             pinned_over_cap: 0,
             trim_per_tick: TRIM_PER_TICK,
             trim_budget: TRIM_PER_TICK,
             trim_pending: false,
             apply_per_tick: APPLY_PER_TICK,
             apply_budget: APPLY_PER_TICK,
-            applying: Vec::new(),
             applied_this_tick: 0,
             max_applied_per_tick: 0,
-            batch_cuts: 0,
-            #[cfg(test)]
-            finalize_calls: 0,
-            #[cfg(test)]
-            published_in_call: 0,
-            #[cfg(test)]
-            head_lacks_entries: false,
-            #[cfg(test)]
-            deferred_in_call: false,
-            #[cfg(test)]
-            published_apart: 0,
-            #[cfg(test)]
-            batches_over_ticks: 0,
-            #[cfg(test)]
-            deferred_to_next_batch: 0,
-            #[cfg(test)]
-            dropped_behind_switch: 0,
-            held_merges: BTreeMap::new(),
             merges_lapsed: 0,
-            led_m: BTreeMap::new(),
-            distrust: BTreeMap::new(),
-            own_offers: BTreeMap::new(),
-            own_in_log: std::collections::BTreeSet::new(),
-            offer_pushed: BTreeMap::new(),
             recasts: 0,
             floored: 0,
             floor_spared: 0,
-            floor_spared_view: 0,
             late_finals: BTreeMap::new(),
             budget: BTreeMap::new(),
             pending_by_author: BTreeMap::new(),
@@ -1792,6 +1521,7 @@ impl Node {
             lateness_dirty: false,
             lateness_counts: BTreeMap::new(),
             reported: BTreeMap::new(),
+            lateness_out: Vec::new(),
             heard: BTreeMap::new(),
             started: None,
             lossy_until: BTreeMap::new(),
@@ -1803,19 +1533,8 @@ impl Node {
             outage_mark: BTreeMap::new(),
             outage_allow: BTreeMap::new(),
             outage_allow_at: BTreeMap::new(),
-            abstained: AbstainBook::default(),
-            cap_wait: BTreeMap::new(),
-            cap_below: BTreeMap::new(),
             hold_bucket: BTreeMap::new(),
             cap_empties_total: 0,
-            hold_last: None,
-            #[cfg(test)]
-            hold_drained_unled: 0,
-            #[cfg(test)]
-            cap_last_authors: Vec::new(),
-            #[cfg(test)]
-            hold_low: i64::MAX,
-            abstentions: 0,
             wait_halvings: BTreeMap::new(),
             implausible: BTreeMap::new(),
             implausible_at: BTreeMap::new(),
@@ -1826,27 +1545,18 @@ impl Node {
             own_tokens: None,
             #[cfg(test)]
             own_unbudgeted: false,
-            old_epoch: None,
             start: None,
             spill: None,
             spill_misses: std::cell::Cell::new(0),
             start_root: None,
-            greet: None,
             gov: cfg.genesis_gov.clone(),
             former: Vec::new(),
             left: false,
-            tally: Tally::new(start),
+            my_leave: None,
+            receipts: BTreeMap::new(),
             heard_new: BTreeMap::new(),
             acting: BTreeMap::new(),
             joined: BTreeSet::new(),
-            voted: BTreeMap::new(),
-            departed_due: BTreeMap::new(),
-            settled: BTreeMap::new(),
-            retired: std::collections::VecDeque::new(),
-            epoch_asks: BTreeMap::new(),
-            epoch_served: BTreeMap::new(),
-            range_served: core::ServeBudget::default(),
-            later: std::collections::VecDeque::new(),
             now,
             present: None,
             rate_hz: 60,
@@ -1860,42 +1570,15 @@ impl Node {
         self.recasts
     }
 
-    /// How many times this member checked the votable proposal afresh, walking from the final cut to its cut.
-    pub fn candidate_checks(&self) -> u64 {
-        self.candidate_checks.get()
-    }
-
-    /// Cast this member's newest root again when the current view re-proposes a split cut it was asked to vote on (the
-    /// pin, L4'): a driver votes each cut once, and a revote after a repair counts only from the next view, so without
-    /// this nobody would vote in the pinned views. Never sends a self-test report (the report went out with the
-    /// verdict's own vote), so a long repair doesn't walk into the per-member report bound.
-    fn recast_pinned(&mut self) {
-        let committed = self.core.committed().1;
-        self.pinned_roots.retain(|c, _| c.height > committed);
-        let Some((p, Check::Ok)) = self.candidate() else { return };
-        let (id, parent, cut) = (p.block.id(), p.block.parent, p.block.cut.clone());
-        if self.held(cut.at.frame) || self.core.split_cut_on(&parent).as_ref() != Some(&cut) {
-            return;
-        }
-        let Some(&(root, self_test)) = self.pinned_roots.get(&cut.at) else { return };
-        let heads = self.heads_beyond(&cut.at);
-        if self.core.vote(id, root, self_test, heads, self.now, self.signer.as_ref()).is_some() {
-            self.recasts += 1;
-            self.events.push(AgreeEvent::Voted { cut: cut.at, root, self_test });
-        }
-    }
-
-    pub fn core(&self) -> &Core {
-        &self.core
-    }
-
-    #[cfg(test)]
-    pub(crate) fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
     fn final_frame(&self) -> Frame {
-        self.final_heads.at.frame
+        self.settled_frame()
+    }
+
+    /// (M2 F6, note 3) The settled frame: below it, every present member's announcement says nothing earlier is still
+    /// to come (the horizon h). Local, never back. What "final" was read as before F6. Before any announcement, the
+    /// node's start frame.
+    pub fn settled_frame(&self) -> Frame {
+        pe_seams::EntrySource::horizon(self).unwrap_or(self.cfg.genesis.at.frame).max(self.cfg.genesis.at.frame)
     }
 
     fn frames(&self, s: f64) -> u64 {
@@ -1952,32 +1635,20 @@ impl Node {
         lag.clamp(self.frames(self.cfg.cut_lag_floor_s), self.frames(self.cfg.cut_lag_cap_s))
     }
 
-    /// The quorum lag (v0.1.3, bounding the cut floor): each other voter's lag from its own entries' lateness, by
-    /// [`Node::cut_lag_frames`]'s rule, and the q-1-th smallest of them, so that with this member's own entries a quorum
-    /// of authors' entries is in by then. One author's stale stamps move [`Node::cut_lag_frames`] but not this; at n = 2
-    /// it is the other member's lag, the same as `cut_lag_frames`, so the floor never moves a cut there.
-    pub fn quorum_lag_frames(&self) -> u64 {
-        let q = self.core.quorum();
-        let empty: LateSamples = (std::collections::VecDeque::new(), std::collections::VecDeque::new());
-        let mut lags: Vec<u64> = self
-            .cfg
-            .members
-            .iter()
-            .filter(|m| **m != self.me && !self.cfg.non_voters.contains(m))
-            .map(|m| {
-                let (samples, win) = self.author_late.get(m).unwrap_or(&empty);
-                self.lag_from(samples, win)
-            })
-            .collect();
-        lags.sort_unstable();
-        match q.checked_sub(2) {
-            Some(i) => lags.get(i).copied().unwrap_or_else(|| self.cut_lag_frames()),
-            None => self.frames(self.cfg.cut_lag_floor_s),
-        }
+    /// Whether this node was given planted defect `m` (feature `mutants` only; always `false` without it).
+    #[cfg(feature = "mutants")]
+    fn mutated(&self, m: crate::mutants::Mutation) -> bool {
+        self.cfg.mutation == Some(m)
+    }
+
+    #[cfg(not(feature = "mutants"))]
+    #[inline(always)]
+    fn mutated(&self, _m: crate::mutants::Mutation) -> bool {
+        false
     }
 
     fn tolerance_frames(&self) -> u64 {
-        if self.core.mutated(Mutation::HorizonRuleOff) {
+        if self.mutated(Mutation::HorizonRuleOff) {
             return u64::MAX / 2;
         }
         (self.cfg.frame_tolerance_s * self.rate_hz as f64).ceil().max(0.0) as u64
@@ -2012,7 +1683,7 @@ impl Node {
     fn hold_with(&mut self, e: SignedEntry, from: PeerId, at: HostTime, paid: bool) -> Result<bool, Fault> {
         let id = e.id();
         let author = e.entry.author;
-        if self.former.contains(&author) || !self.cfg.members.contains(&author) {
+        if self.former.contains(&author) || !self.kept.contains(&author) {
             // Asked for before its author left (a cut of the old epoch named it): never fetched again.
             self.wanted.remove(&id);
             self.hinted.remove(&id);
@@ -2021,9 +1692,11 @@ impl Node {
             // A leaver's entry after its epoch ended: void anyway, and honest stragglers aren't faults.
             return Ok(false);
         }
-        if !self.cfg.members.contains(&author) {
+        if !self.kept.contains(&author) {
+            // (M2 F6, the keep rule) A key no held Admit names: dropped quietly, no fault on the peer that relayed it
+            // (it may hold an Admit this member doesn't yet). The `Refused` event stays, for admins.
             self.events.push(AgreeEvent::Refused { entry: id, author, kind: FaultKind::NotMember });
-            return Err(self.fault(from, Some(author), FaultKind::NotMember, "entry by a non-member".into()));
+            return Ok(false);
         }
         let key = ChainKey::of(&e);
         let solicited = self.wanted.contains_key(&id);
@@ -2041,7 +1714,7 @@ impl Node {
             return Ok(false);
         }
         let unchecked = AcceptAll;
-        let skip_sig = self.core.mutated(Mutation::NoSignatureCheck);
+        let skip_sig = self.mutated(Mutation::NoSignatureCheck);
         let checked = {
             let verifier: &dyn Verifier = if skip_sig { &unchecked } else { self.verifier.as_ref() };
             self.log.check(&e, verifier)
@@ -2094,13 +1767,23 @@ impl Node {
     }
 
     /// Check waiting unverified entries, each sender's in arrival order, while its check budget allows.
-    fn check_unchecked(&mut self, at: HostTime) {
+    ///
+    /// (Row 5's tick budget) Under the tick's ingest budget, shared with received entries: after an entries message,
+    /// none past it; at the tick (`at_least_one`), at least one entry, so a queue always drains [V: one call took 30 ms
+    /// of a joiner's 43 ms tick in row 5's 180 s case before the budget].
+    fn check_unchecked(&mut self, at: HostTime, at_least_one: bool) {
+        let work = self.work_begin();
+        let mut took = !at_least_one;
         let senders: Vec<PeerId> = self.unchecked.iter().filter(|(_, q)| !q.0.is_empty()).map(|(s, _)| *s).collect();
-        for from in senders {
+        'senders: for from in senders {
             while let Some(author) = self.unchecked.get(&from).and_then(|q| q.0.front()).map(|(e, _)| e.entry.author) {
+                if took && self.work_over() {
+                    break 'senders;
+                }
                 if !self.may_verify(from, author, at) {
                     break;
                 }
+                took = true;
                 let Some((e, arrived)) = self.unchecked.get_mut(&from).and_then(|q| {
                     let x = q.0.pop_front();
                     if let Some((e, _)) = &x {
@@ -2119,6 +1802,32 @@ impl Node {
             }
         }
         self.unchecked.retain(|_, q| !q.0.is_empty());
+        self.work_end(work);
+    }
+
+    /// (Row 5's tick budget) Opens a budgeted section, unless one is open already (this one is then nested in it and
+    /// timed by it): the token [`Node::work_end`] closes it with.
+    fn work_begin(&mut self) -> Option<std::time::Instant> {
+        if self.work_open.is_some() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        self.work_open = Some(now);
+        Some(now)
+    }
+
+    /// Closes the section `work_begin` opened (nothing for a nested one), adding its time to the tick's.
+    fn work_end(&mut self, token: Option<std::time::Instant>) {
+        if let Some(t) = token {
+            self.work_spent_ns = self.work_spent_ns.saturating_add(nanos_since(t) as i64);
+            self.work_open = None;
+        }
+    }
+
+    /// Whether the tick's budget is spent, the open section's time so far included.
+    fn work_over(&self) -> bool {
+        let open = self.work_open.map_or(0, |t| nanos_since(t) as i64);
+        self.work_spent_ns.saturating_add(open) > self.cfg.ingest_budget_ns
     }
 
     /// Whether `peer`'s unverified queue has room for an answer: below half its bound (a range ask goes to a target only
@@ -2192,7 +1901,7 @@ impl Node {
     /// entries.
     fn defer_allowance(&self, author: MemberKey, stamp: Frame) -> usize {
         let b = self.cfg.rate_budget(self.rate_hz);
-        let from = self.held_high.get(&author).copied().or_else(|| self.admitted_at.get(&author).copied());
+        let from = self.held_high.get(&author).copied().or_else(|| Some(self.opened_at(&author)));
         let to = self.present.map_or(stamp, |p| p.max(stamp));
         let frames = from.map_or(to.0, |f| to.0.saturating_sub(f.0));
         let per_frame = b.per_s / f64::from(self.rate_hz.max(1));
@@ -2253,11 +1962,20 @@ impl Node {
 
     /// Admit waiting entries, each author's in chain order, while its budget allows; relay each one admitted that its
     /// author sent.
-    fn admit_deferred(&mut self, at: HostTime) {
+    ///
+    /// (Row 5's tick budget) Under the tick's ingest budget as [`Node::check_unchecked`] is: what is left waits, in order,
+    /// for the next tick.
+    fn admit_deferred(&mut self, at: HostTime, at_least_one: bool) {
+        let work = self.work_begin();
+        let mut took = !at_least_one;
         let authors: Vec<MemberKey> =
             self.deferred.iter().filter(|(_, q)| !q.entries.is_empty()).map(|(a, _)| *a).collect();
-        for a in authors {
+        'authors: for a in authors {
             loop {
+                if took && self.work_over() {
+                    break 'authors;
+                }
+                took = true;
                 let Some((k, (w, from, arrived))) =
                     self.deferred.get(&a).and_then(|q| q.entries.iter().next().map(|(k, v)| (*k, v.clone())))
                 else {
@@ -2301,6 +2019,7 @@ impl Node {
             }
         }
         self.deferred.retain(|_, q| !q.entries.is_empty());
+        self.work_end(work);
     }
 
     /// Whether an entry at `seq` on chain `key` extends the linked head while entries beyond it are already held: it
@@ -2371,28 +2090,10 @@ impl Node {
         self.hold_bucket.get(author).map_or(0, |b| b.empties)
     }
 
-    /// The hold bucket's level for `author` (seconds) and whether it is empty, waiting to refill to full.
+    /// [`Node::opening_admit`]: the stamp of the `Admit` that last made `k` a member.
     #[cfg(test)]
-    pub(crate) fn hold_bucket_for_test(&self, author: &MemberKey) -> (f64, bool) {
-        self.hold_bucket.get(author).map_or((self.cfg.cap_hold_s, false), |b| (b.level as f64 / 1e9, b.empty))
-    }
-
-    /// Whether a chain of `author` made this member's last cap.
-    #[cfg(test)]
-    pub(crate) fn cap_held_by_for_test(&self, author: &MemberKey) -> bool {
-        self.cap_last_authors.contains(author)
-    }
-
-    /// The lowest level any hold bucket reached (s), or `None` if none ever drained.
-    #[cfg(test)]
-    pub(crate) fn hold_low_for_test(&self) -> Option<f64> {
-        (self.hold_low < i64::MAX).then(|| self.hold_low as f64 / 1e9)
-    }
-
-    /// Time the hold buckets drained while this member led no view (s).
-    #[cfg(test)]
-    pub(crate) fn hold_drained_unled_for_test(&self) -> f64 {
-        self.hold_drained_unled as f64 / 1e9
+    pub(crate) fn opening_admit_for_test(&self, k: &MemberKey) -> Option<Frame> {
+        self.opening_admit(k)
     }
 
     /// Implausible pairs found in `author`'s chains (see `implausible`).
@@ -2405,15 +2106,10 @@ impl Node {
         self.wait_halvings.get(author).map_or(0, |c| c.len() as u32)
     }
 
-    /// The halving memory, less what has lapsed.
-    fn expire_halvings(&mut self) {
-        let keep = (self.cfg.halving_keep_s.max(0.0) * 1e9) as i64;
-        let now = self.now.0;
-        for c in self.wait_halvings.values_mut() {
-            c.retain(|_, at| now.saturating_sub(*at) <= keep);
-        }
-        self.wait_halvings.retain(|_, c| !c.is_empty());
-        self.implausible_at.retain(|_, at| now.saturating_sub(*at) <= keep);
+    /// The chain's head in this node's base (genesis, or its last re-base's heads): 0 if the base names none.
+    fn base_seq(&self, key: &ChainKey) -> u64 {
+        let i = self.final_heads.heads.binary_search_by(|h| h.chain.cmp(&key.chain)).ok();
+        i.map(|i| self.final_heads.heads[i]).filter(|h| h.author == key.author).map_or(0, |h| h.seq)
     }
 
     /// The seq this member's chain `key` links through, from the final cut's head on.
@@ -2507,14 +2203,55 @@ impl Node {
         to
     }
 
-    /// A verified vote or timeout of `voter` names `seq` on `key` as held: whose votes show an author's newest head.
-    fn note_vote_head(&mut self, voter: MemberKey, key: ChainKey, seq: u64) {
-        if voter == self.me || voter == key.author {
+    /// Member `holder`'s receipt names `seq` on `key` as held (a vote's heads before F6; `Progress` since): whose
+    /// receipts show an author's newest head, for [`Node::holders_by_link`].
+    fn note_vote_head(&mut self, holder: MemberKey, key: ChainKey, seq: u64) {
+        if holder == self.me || holder == key.author {
             return;
         }
-        let e = self.vote_heads.entry((voter, key.author)).or_insert((key.chain, 0));
+        let e = self.vote_heads.entry((holder, key.author)).or_insert((key.chain, 0));
         if e.0 != key.chain || seq > e.1 {
             *e = (key.chain, seq);
+        }
+    }
+
+    /// Member `holder`'s receipt names `seq` on `key`: remember the claim, within the bounds (see `vote_high`). As a
+    /// vote's heads did before F6.
+    fn claim_from_receipt(&mut self, holder: MemberKey, key: ChainKey, seq: u64) {
+        let checked = self.seen_high.get(&key).copied().unwrap_or(0);
+        if holder == self.me || seq <= checked {
+            return;
+        }
+        match self.vote_ignored.get(&(key, holder)) {
+            Some(&claimed) if checked < claimed => return,
+            Some(_) => {
+                self.vote_ignored.remove(&(key, holder));
+            }
+            None => {}
+        }
+        match self.vote_high.get_mut(&key) {
+            Some(c) => {
+                if seq > c.0 {
+                    *c = (seq, holder);
+                }
+            }
+            None => {
+                let known = self.seen_high.contains_key(&key) || self.by_seq.contains_key(&key);
+                // Given-up claims keep their slot, so fabricated chain ids can't cycle through it.
+                let claimed: std::collections::BTreeSet<ChainKey> = (self.vote_high.keys())
+                    .chain(self.vote_ignored.keys().map(|(k, _)| k))
+                    .filter(|k| k.author == key.author)
+                    .copied()
+                    .collect();
+                if known || claimed.len() < MAX_VOTE_CHAINS {
+                    self.vote_high.insert(key, (seq, holder));
+                }
+            }
+        }
+        // Each member's claim, for corroboration: only on chains `vote_high` tracks, so at most n per such chain.
+        if self.vote_high.contains_key(&key) {
+            let c = self.vote_claims.entry(key).or_default().entry(holder).or_default();
+            *c = (*c).max(seq);
         }
     }
 
@@ -2847,7 +2584,7 @@ impl Node {
         let ff = self.final_frame().0;
         let final_high = &self.final_high;
         let silent = |k: &ChainKey| final_high.get(k).is_some_and(|f| ff.saturating_sub(f.0) > silent_frames);
-        let mut out: Vec<crate::core::Lateness> = self
+        let mut out: Vec<crate::codec::Lateness> = self
             .chain_lateness
             .iter()
             .filter(|(k, w)| k.author != self.me && w.len() >= CHAIN_LATENESS_MIN && !silent(k))
@@ -2855,37 +2592,12 @@ impl Node {
                 let mut v: Vec<(i64, u64)> = w.iter().copied().collect();
                 v.sort_unstable();
                 let (frames, seq) = v[(v.len() * 95 / 100).min(v.len() - 1)];
-                crate::core::Lateness { author: k.author, chain: k.chain, frames, seq }
+                crate::codec::Lateness { author: k.author, chain: k.chain, frames, seq }
             })
             .collect();
         out.sort_unstable_by_key(|l| (l.author, l.chain.0));
         out.truncate(crate::codec::MAX_HEADS);
-        self.core.set_lateness(out);
-    }
-
-    /// A verified vote's or timeout's lateness reports: keep the voter's latest on this member's own chain.
-    fn take_lateness(
-        &mut self,
-        voter: MemberKey,
-        view: u64,
-        mine: Option<ChainKey>,
-        lateness: &[crate::core::Lateness],
-    ) {
-        let Some(mine) = mine else { return };
-        if voter == self.me || !self.cfg.members.contains(&voter) {
-            return;
-        }
-        // Only the current epoch's messages reach here (older ones go to the old core), and its views restart at 1:
-        // compare (epoch, view), so a stale report from a high view of the old epoch can't win (@engine-architect).
-        let view = (self.core.epoch(), view);
-        for l in lateness.iter().filter(|l| l.author == mine.author && l.chain == mine.chain) {
-            let r = self.reported.entry(voter).or_insert((view, mine, l.frames, l.seq));
-            // Messages can arrive out of order: keep the report of the latest (epoch, view). Not the highest seq, since the
-            // percentile sample's seq can fall from one report to the next.
-            if r.1 != mine || view >= r.0 {
-                *r = (view, mine, l.frames, l.seq);
-            }
-        }
+        self.lateness_out = out;
     }
 
     /// Per author: how its entries counted toward the lateness samples.
@@ -2893,53 +2605,11 @@ impl Node {
         self.lateness_counts.iter().map(|(k, v)| (*k, *v)).collect()
     }
 
-    /// A verified vote's heads name `seq` on `key`: remember the claim, within the bounds (see `vote_high`).
-    fn claim_from_vote(&mut self, voter: MemberKey, key: ChainKey, seq: u64) {
-        let checked = self.seen_high.get(&key).copied().unwrap_or(0);
-        if seq <= checked {
-            return;
-        }
-        match self.vote_ignored.get(&(key, voter)) {
-            Some(&claimed) if checked < claimed => return,
-            Some(_) => {
-                self.vote_ignored.remove(&(key, voter));
-            }
-            None => {}
-        }
-        match self.vote_high.get_mut(&key) {
-            Some(c) => {
-                if seq > c.0 {
-                    *c = (seq, voter);
-                }
-            }
-            None => {
-                let known = self.seen_high.contains_key(&key) || self.by_seq.contains_key(&key);
-                // Given-up claims keep their slot, so fabricated chain ids can't cycle through it.
-                let claimed: std::collections::BTreeSet<ChainKey> = self
-                    .vote_high
-                    .keys()
-                    .chain(self.vote_ignored.keys().map(|(k, _)| k))
-                    .filter(|k| k.author == key.author)
-                    .copied()
-                    .collect();
-                let claimed = claimed.len();
-                if known || claimed < MAX_VOTE_CHAINS {
-                    self.vote_high.insert(key, (seq, voter));
-                }
-            }
-        }
-        // Each voter's claim, for corroboration: only on chains `vote_high` tracks, so at most n per such chain.
-        if self.vote_high.contains_key(&key) {
-            let c = self.vote_claims.entry(key).or_default().entry(voter).or_default();
-            *c = (*c).max(seq);
-        }
-    }
-
     /// Whether this member will check one more entry `from` sends claiming `author`: twice the author's rate, with a
     /// burst of twice its pending cap plus its burst, so a flush the queue can take is checked whole, and a flood
     /// from one sender overflows the queue (a fault) before it is dropped unchecked.
     fn may_verify(&mut self, from: PeerId, author: MemberKey, at: HostTime) -> bool {
-        if self.core.mutated(Mutation::RateLimitRemoved) {
+        if self.mutated(Mutation::RateLimitRemoved) {
             return true;
         }
         let b = self.cfg.rate_budget(self.rate_hz);
@@ -2958,15 +2628,22 @@ impl Node {
     /// How many entries this member will serve `from` in one range answer, at most `want`, and takes them from its
     /// serving budget (one author's rate and burst per requester, whatever chains it asks for). An answer it can't
     /// give now is simply short; the requester asks again (@design-reviewer's Medium 2).
-    fn may_serve(&mut self, from: PeerId, want: usize, at: HostTime) -> usize {
+    pub(crate) fn may_serve(&mut self, from: PeerId, want: usize, at: HostTime) -> usize {
         let b = self.cfg.rate_budget(self.rate_hz);
         let cap = b.burst as u64 * 1000;
-        let rate = (b.per_s * 1000.0).round() as u128;
-        let (tokens, last) = self.serve_budget.get(&from).copied().unwrap_or((cap, at));
-        let dt = at.0.saturating_sub(last.0).max(0) as u128;
-        let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
-        let n = ((tokens / 1000) as usize).min(want);
-        self.serve_budget.insert(from, (tokens - n as u64 * 1000, at.max(last)));
+        // (Row 5's ruling) 2 x the sum of the present members' rate budgets: a re-fetch of every author's history
+        // while they go on catches up. Quoted as "2x the rate budget", not production: the budget is about 4x a
+        // player's hand rate at the defaults.
+        let rate = (2.0 * b.per_s * self.cfg.members.len().max(1) as f64 * 1000.0).round() as u128;
+        let refill = |(tokens, last): (u64, HostTime)| {
+            let dt = at.0.saturating_sub(last.0).max(0) as u128;
+            ((tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64, at.max(last))
+        };
+        let (mine, last) = refill(self.serve_budget.get(&from).copied().unwrap_or((cap, at)));
+        let (all, all_last) = refill(self.serve_total.unwrap_or((cap, at)));
+        let n = ((mine.min(all) / 1000) as usize).min(want);
+        self.serve_budget.insert(from, (mine - n as u64 * 1000, last));
+        self.serve_total = Some((all - n as u64 * 1000, all_last));
         n
     }
 
@@ -2986,7 +2663,7 @@ impl Node {
         let hinted_by = self.hinted.get(&id).map(|h| h.1);
         let hinted = hinted_by.is_some();
         let unchecked = AcceptAll;
-        let skip_sig = self.core.mutated(Mutation::NoSignatureCheck);
+        let skip_sig = self.mutated(Mutation::NoSignatureCheck);
         let inserted = {
             let verifier: &dyn Verifier = if skip_sig { &unchecked } else { self.verifier.as_ref() };
             self.log.insert(e, verifier)
@@ -2994,18 +2671,34 @@ impl Node {
         match inserted {
             Ok(Inserted::Duplicate) => Ok(false),
             Ok(Inserted::New) => {
-                if let Some(m) = self.check_cache.get_mut() {
-                    m.absent.remove(&id);
+                if let Some(e) = self.log.get(&key, &id).cloned() {
+                    self.check_promise(author, Some(&e));
+                    if author != self.me
+                        && pe_seams::Admit::of(&e).flatten().is_some_and(|a| a.key == self.me)
+                        && self.own_admits.get(&author).is_none_or(|o| o.entry.stamp <= e.entry.stamp)
+                    {
+                        self.own_admits.insert(author, e);
+                    }
                 }
                 // Lateness from unsolicited entries only: a fetched one arrives late by construction.
-                // Nor from a claimed backlog (the outage rule): its entries arrive late by construction too.
+                // Nor from a claimed backlog (the outage rule): its entries arrive late by construction too. (M2 F6) Not
+                // from another member's receipt: receipts come every Progress, so they claim most entries before
+                // they arrive here, and the samples would go blind (a stale-stamp attack on some members no longer
+                // moved their lag, hostile.rs).
                 let stamp_of = self.log.get(&key, &id).map(|e| e.entry.stamp);
-                let backlog = self.importing
-                    || self.vote_high.get(&key).is_some_and(|(s, _)| *s >= e_seq)
-                    || self.outage_mark.get(&author).zip(stamp_of).is_some_and(|(m, st)| st < *m);
+                // (M2 F6) Nor from another member's answer to a range ask: at or above the seq a range ask for its chain is
+                // out from, an entry another member sends arrives late by construction too (receipts claim gaps since
+                // F6, so a member the author never sent to fetches its entries this way; sampled, they read as the
+                // author's lateness on this link). The author's own sends stay samples: on a slow link a range ask is
+                // nearly always out for its chain.
+                // (@engine-architect's L3) A relay colluding with a late author could keep its entries out of samples
+                // this way: Byzantine collusion, outside M2's fault model.
+                let ranged = from != author && self.range_asked.get(&key).is_some_and(|(f, _, _)| e_seq >= *f);
+                let backlog =
+                    self.importing || self.outage_mark.get(&author).zip(stamp_of).is_some_and(|(m, st)| st < *m);
                 if let Some(p) = self.frame_of(at).filter(|_| author != self.me) {
                     let c = self.lateness_counts.entry(author).or_default();
-                    if solicited || hinted {
+                    if solicited || hinted || ranged {
                         c.fetched += 1;
                     } else if backlog {
                         c.backlog += 1;
@@ -3059,22 +2752,33 @@ impl Node {
                 }
                 self.by_ref.insert(id, key);
                 self.by_seq.entry(key).or_default().entry(e_seq).or_insert(id);
-                self.note_merge(&key, &id);
                 self.arrived.entry(id).or_insert(at);
                 self.wanted.remove(&id);
                 self.hinted.remove(&id);
                 *self.pending_by_author.entry(author).or_default() += 1;
-                // A fetched entry past a hole: fetch the one before it too, so the chain can link.
-                if let Some(p) = prev.filter(|p| !self.by_ref.contains_key(p)) {
+                // A fetched entry past a hole: fetch the one before it too, so the chain can link. (Row 5) Never below
+                // the chain's head in this node's base: history below its base isn't linked through, and fetching it
+                // walked a joiner's every chain back to its first entry, one answer at a time. The head itself is
+                // fetched: linking needs its entry held [V: without it a joiner's h never passed its base].
+                let base_seq = self.base_seq(&key);
+                if let Some(p) = prev.filter(|p| !self.by_ref.contains_key(p) && e_seq.saturating_sub(1) >= base_seq) {
                     if solicited {
                         self.want([p]);
                     } else if let Some(voter) = hinted_by {
                         self.hint(voter, author, p);
+                    } else if e_seq.saturating_sub(1) <= self.linked_seq(&key) {
+                        // (M2 F6) Its predecessor is a sibling of the linked path (a fork below the linked seq), which
+                        // the range ask, by seq from the linked seq up, never covers: fetched by id.
+                        self.want([p]);
                     }
                 }
                 if self.log.next_of(&key, prev).len() > 1 {
-                    let seq = self.log.get(&key, &id).map(|e| e.entry.seq).unwrap_or(0);
-                    self.events.push(AgreeEvent::Equivocation { author, chain: key.chain, seq });
+                    self.found_fork(author, key, prev, e_seq, Some(id));
+                }
+                // (M2 F6, the many-forks row) Its successors too: branches of a fork that arrived before their
+                // predecessor (a late entry) went unseen, since `next_of` lists nothing after an entry not held.
+                if self.log.next_of(&key, Some(id)).len() > 1 {
+                    self.found_fork(author, key, Some(id), e_seq + 1, None);
                 }
                 self.repredict(key);
                 // The allowance starts from the author's linked head, not the newest entry held: a flush arrives out of
@@ -3124,7 +2828,7 @@ impl Node {
     /// `stamp`: the entry's. One stamped below the author's outage mark takes its outage allowance when the tokens are
     /// out (F3 K8).
     fn within_budget(&mut self, author: MemberKey, solicited: bool, stamp: Frame, at: HostTime) -> bool {
-        if self.core.mutated(Mutation::RateLimitRemoved) {
+        if self.mutated(Mutation::RateLimitRemoved) {
             return true;
         }
         // Tokens in thousandths of an entry; the rate in thousandths of an entry per second.
@@ -3195,6 +2899,8 @@ impl Node {
         self.hinted.insert(id, (author, voter, self.now.0, i64::MIN));
     }
 
+    /// Fetch by id what is wanted (a fetched entry's missing predecessor, a fork's other branch) and hinted, at most
+    /// [`MAX_FETCH`] at once, each again after `fetch_retry_ns`. (M2 F6: run every tick; the vote's pump ran it before.)
     fn ask(&mut self) {
         let now = self.now.0;
         self.hinted.retain(|_, (_, _, since, _)| now.saturating_sub(*since) < HINT_TTL_NS);
@@ -3262,9 +2968,25 @@ impl Node {
             self.final_by_frame.insert(f, fv);
         }
         if f < self.kept_from {
-            // Not served from memory any more; still a change the replica routes (S2 v1.15).
-            if changed {
+            // Not served from memory any more; still a change the replica routes (S2 v1.15). Its membership entries
+            // are folded all the same (a kick or an Admit back from a long time dark): the frame's set is what was
+            // folded there and is still on its chain's linked path, and what linked there since (M2 F6; row 5's 180 s
+            // false withdrawal: a late entry at a joiner's Admit frame once dropped the Admit, as nothing is final).
+            let fin: Vec<SignedEntry> =
+                self.gov_at.get(&f).into_iter().flatten().filter(|e| self.on_linked_path(e)).cloned().collect();
+            let mut v = fin;
+            v.extend(self.final_by_frame.get(&f).into_iter().flatten().cloned());
+            v.extend(self.predicted.get(&f).into_iter().flatten().map(|(_, e)| e.clone()));
+            let mut seen = std::collections::HashSet::new();
+            v.retain(|e| seen.insert(e.id()));
+            self.order(&mut v);
+            let folded = self.fold_frame(f, &v);
+            if changed || folded {
                 self.changed_from = Some(self.changed_from.map_or(f, |c| c.min(f)));
+            }
+            if folded {
+                self.rejudge_above(f);
+                self.refresh_present();
             }
             return;
         }
@@ -3275,6 +2997,8 @@ impl Node {
             v.extend(p.iter().map(|(_, e)| e.clone()));
         }
         self.order(&mut v);
+        let folded = self.fold_frame(f, &v);
+        let v = self.member_filter(f, v);
         let old = self.view_by_frame.get(&f);
         if old.map(|o| o.as_slice()) != Some(v.as_slice()) && !(old.is_none() && v.is_empty()) {
             self.changed_from = Some(self.changed_from.map_or(f, |c| c.min(f)));
@@ -3284,12 +3008,366 @@ impl Node {
                 self.view_by_frame.insert(f, v);
             }
         }
+        if folded {
+            self.rejudge_above(f);
+            self.refresh_present();
+        }
+    }
+
+    /// The table changed from `f`: every frame above is judged again (M2 F4b). Their own membership entries are
+    /// folded in already, so this changes the fold no further. Below `kept_from` the filter runs on each read.
+    /// (M2 F6, site 1) The present set is the fold's table at its end: the keys whose membership is open. It replaces
+    /// `cfg.members` (links, prediction, h, the hint shares, the signatures), changes only when a membership entry
+    /// is folded in or out, and raises `Joined` / `Left` / `Kicked` (or the kick undone) for each change.
+    fn refresh_present(&mut self) {
+        if self.awaiting || self.relinking.is_some() {
+            return;
+        }
+        let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+        if now == self.cfg.members {
+            return;
+        }
+        let old = std::mem::take(&mut self.cfg.members);
+        if !self.quiet_present {
+            self.report_present(&old, &now);
+        }
+        self.cfg.members = now;
+        self.present_changes += 1;
+    }
+
+    /// (M2 F6) The events for a change of the present set from `old` to `now`, each key's by its newest membership
+    /// action in the fold: an opening `Joined` (with the `Admit`'s author), a closing `Kicked` or `Left`, and either
+    /// undone; an `Admit` that lost its effect is `Joined { undone }`, with `full` when the cap voided it (join
+    /// alignment C1). The node's own key included (A7).
+    fn report_present(&mut self, old: &[MemberKey], now: &[MemberKey]) {
+        let last_of = |fold: &pe_seams::Membership, k: &MemberKey| {
+            fold.ops()
+                .filter(|(p, op)| match op {
+                    pe_seams::GovOp::Admit { key, .. }
+                    | pe_seams::GovOp::Kick { key }
+                    | pe_seams::GovOp::Departed { key } => key == k,
+                    pe_seams::GovOp::Leave => p.2 == *k,
+                })
+                .map(|(p, op)| (*p, *op))
+                .last()
+        };
+        // The newest `Admit` naming `k`: its place.
+        let admit_of = |fold: &pe_seams::Membership, k: &MemberKey| {
+            fold.ops()
+                .filter(|(_, op)| matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k))
+                .map(|(p, _)| *p)
+                .last()
+        };
+        for k in now.iter().filter(|k| !old.contains(k)) {
+            self.folded_out.remove(k);
+            let at = last_of(&self.fold, k).map_or(Frame(0), |(p, _)| p.0);
+            if self.kicked_reported.remove(k) {
+                self.events.push(AgreeEvent::Kicked { member: *k, at, undone: true });
+            } else if self.left_reported.remove(k) {
+                self.events.push(AgreeEvent::Left { member: *k, at, undone: true });
+            } else {
+                let by = admit_of(&self.fold, k).map_or(*k, |p| p.2);
+                self.events.push(AgreeEvent::Joined { member: *k, at, undone: false, by, full: false });
+            }
+        }
+        let mut closing: Vec<(MemberKey, Vec<pe_seams::GovPlace>)> = Vec::new();
+        for k in old.iter().filter(|k| !now.contains(k)) {
+            let last = last_of(&self.fold, k);
+            let at = last.map_or(Frame(0), |(p, _)| p.0);
+            self.folded_out.insert(*k, (at, self.now));
+            closing.push((*k, self.closing_places(k, last.map(|(p, _)| p))));
+            match last {
+                Some((_, pe_seams::GovOp::Kick { .. })) => {
+                    self.kicked_reported.insert(*k);
+                    self.events.push(AgreeEvent::Kicked { member: *k, at, undone: false });
+                }
+                Some((_, pe_seams::GovOp::Leave | pe_seams::GovOp::Departed { .. })) => {
+                    self.left_reported.insert(*k);
+                    self.events.push(AgreeEvent::Left { member: *k, at, undone: false });
+                }
+                // Its newest action admits it, yet it is out: the opening lost its effect (a late kick of the admin
+                // who admitted it, a fork's losing branch, or the cap filled first: `full`).
+                _ => {
+                    let place = admit_of(&self.fold, k);
+                    let by = place.map_or(*k, |p| p.2);
+                    let full = place.is_some_and(|p| {
+                        let t = self.fold.table_before(&p);
+                        t.get(&p.2).is_some_and(|r| r & pe_seams::ROLE_ADMIN != 0)
+                            && !t.contains_key(k)
+                            && t.len() >= pe_seams::MAX_MEMBERS
+                    });
+                    self.events.push(AgreeEvent::Joined { member: *k, at, undone: true, by, full });
+                }
+            }
+        }
+        // (Join alignment C3, @engine-architect's narrow (ii)) The folded-out key gets the signed entries that closed it,
+        // once per change, so its own fold decides why: no machine's word for it is taken.
+        for (k, places) in closing {
+            if k == self.me || self.quiet_present {
+                continue;
+            }
+            let es: Vec<SignedEntry> = places.iter().filter_map(|p| self.entry_at_place(p)).collect();
+            if !es.is_empty() {
+                let bytes = Bytes::from(codec::encode(&Wire::Entries(es)));
+                self.out.push(Outgoing { to: k, lane: Lane::Action, bytes });
+            }
+        }
+    }
+
+    /// The membership entries that closed `k`, whose newest action naming it is at `last`: that action itself (a kick,
+    /// a `Leave`), and for an `Admit` that lost its effect what voided it, which sits before it: the admitter's newest
+    /// action closing it (its kick, its `Leave`, a forged claim of its own), and for the cap every `Admit` of another
+    /// key placed in the 10 s before it. At most [`MAX_CLOSING`].
+    fn closing_places(&self, k: &MemberKey, last: Option<pe_seams::GovPlace>) -> Vec<pe_seams::GovPlace> {
+        let Some(last) = last else { return Vec::new() };
+        let mut out = vec![last];
+        let is_admit = self.fold.ops().any(|(p, op)| *p == last && matches!(op, pe_seams::GovOp::Admit { .. }));
+        if is_admit {
+            let admitter = last.2;
+            let closes_admitter = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| match op {
+                pe_seams::GovOp::Kick { key } | pe_seams::GovOp::Departed { key } => *key == admitter,
+                pe_seams::GovOp::Leave | pe_seams::GovOp::Admit { .. } => p.2 == admitter,
+            };
+            let window = Frame(last.0.0.saturating_sub(10 * u64::from(self.rate_hz.max(1))));
+            let before: Vec<(pe_seams::GovPlace, pe_seams::GovOp)> =
+                self.fold.ops().filter(|(p, _)| **p < last).map(|(p, op)| (*p, *op)).collect();
+            if let Some((p, _)) = before.iter().rev().find(|(p, op)| closes_admitter(p, op)) {
+                out.push(*p);
+            }
+            out.extend(
+                (before.iter().rev())
+                    .filter(|(p, op)| p.0 >= window && matches!(op, pe_seams::GovOp::Admit { key, .. } if key != k))
+                    .map(|(p, _)| *p),
+            );
+        }
+        out.sort();
+        out.dedup();
+        out.truncate(MAX_CLOSING);
+        out
+    }
+
+    /// The linked entry at a membership place.
+    fn entry_at_place(&self, p: &pe_seams::GovPlace) -> Option<SignedEntry> {
+        let chain = ChainKey { author: p.2, chain: p.3 };
+        let id = *self.by_seq.get(&chain)?.get(&p.4)?;
+        self.log.get(&chain, &id).cloned()
+    }
+
+    ///
+    /// (Row 5's tick budget [V: one linked chunk that folded a membership entry judged 4,215 frames again, 14.6 ms of a
+    /// joiner's tick]) Frames are judged again from a cursor, lowest first, under the tick's budget, at least one a
+    /// call; the next tick goes on ([`Node::rejudge_step`]). Meanwhile two things wait at the cursor: h (the settled
+    /// frame) stays below it, and with it every frame signature above it, so nothing is settled or signed on a frame
+    /// judged under the old table. Frames the replica already stepped above it come back as ordinary changes.
+    fn rejudge_above(&mut self, f: Frame) {
+        // Nothing is above the last frame (a member may stamp up to `u64::MAX`).
+        let Some(next) = f.0.checked_add(1).map(Frame) else { return };
+        self.rejudge_from = Some(self.rejudge_from.map_or(next, |r| r.min(next)));
+        if !self.rejudging {
+            self.rejudge_step();
+        }
+    }
+
+    /// Judges frames again from `rejudge_from` up, while the tick's budget lasts (at least one).
+    fn rejudge_step(&mut self) {
+        self.rejudging = true;
+        let work = self.work_begin();
+        let mut took = false;
+        while let Some(from) = self.rejudge_from {
+            if took && self.work_over() {
+                break;
+            }
+            let g = [
+                self.final_by_frame.range(from..).next().map(|(g, _)| *g),
+                self.predicted.range(from..).next().map(|(g, _)| *g),
+                self.held_at.range(from..).next().map(|(g, _)| *g),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let Some(g) = g else {
+                self.rejudge_from = None;
+                break;
+            };
+            took = true;
+            // Past `g` first: a fold change while judging it lowers the cursor again. Past the last frame there is
+            // nothing (an entry may be stamped at `u64::MAX`): `g + 1` must not wrap the cursor to frame 0, which would
+            // judge every frame again forever.
+            self.rejudge_from = g.0.checked_add(1).map(Frame);
+            self.rebuild_reporting(g, true);
+        }
+        self.work_end(work);
+        self.rejudging = false;
+    }
+
+    /// (M2 F6) Whether `e` is on its chain's linked path, through [`Node::pred_head`]: below `kept_from` a folded
+    /// membership entry stays in its frame's set while it is, and leaves it when a refork or a re-base takes its chain
+    /// off it. The only entry held at its seq is on the path when the head is at or past it; at a fork the path is
+    /// walked back from the head.
+    fn on_linked_path(&self, e: &SignedEntry) -> bool {
+        let key = ChainKey::of(e);
+        let seq = e.entry.seq;
+        let Some(&(high, head)) = self.pred_head.get(&key) else { return false };
+        if high < seq {
+            return false;
+        }
+        if let Some((s, at)) = self.log.after_by_seq(&key, seq.saturating_sub(1)).next()
+            && s == seq
+            && at.len() == 1
+        {
+            return at[0].id() == e.id();
+        }
+        let mut id = head;
+        loop {
+            let Some(x) = self.log.get(&key, &id) else { return false };
+            if x.entry.seq <= seq {
+                return x.entry.seq == seq && id == e.id();
+            }
+            let Some(prev) = x.entry.prev else { return false };
+            id = prev;
+        }
+    }
+
+    /// Brings frame `f`'s membership entries in the fold in step with `v`, the frame's unfiltered set (M2 F4b): at or
+    /// above `kept_from` its view, below it what [`Node::rebuild_reporting`] gathers. Whether the fold changed.
+    fn fold_frame(&mut self, f: Frame, v: &[SignedEntry]) -> bool {
+        let now: Vec<SignedEntry> = v.iter().filter(|e| pe_seams::GovOp::of(e).is_some()).cloned().collect();
+        // The keep rule: any linked Admit's key is kept from now on, whatever the Admit's effect.
+        for e in &now {
+            if let Some(pe_seams::GovOp::Admit { key, .. }) = pe_seams::GovOp::of(e) {
+                self.kept.insert(key);
+            }
+        }
+        let was = self.gov_at.remove(&f).unwrap_or_default();
+        let mut changed = false;
+        if now != was {
+            for e in was.iter().filter(|e| !now.contains(e)) {
+                changed |= self.fold.remove(e).is_some();
+            }
+            for e in now.iter().filter(|e| !was.contains(e)) {
+                changed |= self.fold.insert(e).is_some();
+            }
+        }
+        if !now.is_empty() {
+            self.gov_at.insert(f, now);
+        }
+        changed
+    }
+
+    /// The member filter (M2 F4b; agreement.md 8): of frame `f`'s view `v`, the entries whose author is a member at
+    /// the entry's place in the fold. A first-phase entry ([`NodeConfig::first_phase`]) is judged against the table at
+    /// `f`, any other against the table just before its place, as the world applies them. The rest are held, each
+    /// reported [`AgreeEvent::Held`] once; one held before and served now is reported [`AgreeEvent::Served`].
+    fn member_filter(&mut self, f: Frame, v: Vec<SignedEntry>) -> Vec<SignedEntry> {
+        let (served, held) = members_only(&self.fold, self.cfg.first_phase, f, v);
+        let was = self.held_at.remove(&f).unwrap_or_default();
+        for (id, author) in &held {
+            if !was.iter().any(|(w, _)| w == id) {
+                self.events.push(AgreeEvent::Held {
+                    entry: *id,
+                    author: *author,
+                    reason: pe_seams::agree::HoldReason::NotMemberAtPlace,
+                });
+            }
+        }
+        for (id, author) in was.iter().filter(|(w, _)| !held.iter().any(|(h, _)| h == w)) {
+            if served.iter().any(|e| e.id() == *id) {
+                self.events.push(AgreeEvent::Served { entry: *id, author: *author });
+            }
+        }
+        if !held.is_empty() {
+            self.held_at.insert(f, held);
+        }
+        served
+    }
+
+    /// A fork at `seq` of chain `key`, after `prev` (M2 F4b, the design note's 5.4): if the prediction went down a
+    /// branch that isn't the lowest id, take it back from `seq` on, so [`Node::repredict`] follows the winner. A branch
+    /// already final stays: while the vote decides, the final log wins.
+    fn refork(&mut self, key: ChainKey, prev: Option<EntryRef>, seq: u64) {
+        let Some(winner) = self.log.next_of(&key, prev).first().map(|e| e.id()) else { return };
+        // (M2 F6, from F4b's reviews) Whether the prediction went down another branch at `seq`: walked back from its
+        // head, since the entry there may be one it skipped and doesn't serve (back-stamped). Past what the log
+        // holds, the predicted entries tell.
+        let on_path = self.pred_head.get(&key).copied().filter(|(hs, _)| *hs >= seq).and_then(|(_, mut id)| {
+            loop {
+                let e = self.log.get(&key, &id)?;
+                if e.entry.seq == seq {
+                    return Some(id);
+                }
+                id = e.entry.prev?;
+            }
+        });
+        let on_loser = match on_path {
+            Some(id) => id != winner,
+            None => self.predicted.values().flatten().any(|(id, e)| {
+                e.entry.author == key.author && e.entry.chain == key.chain && e.entry.seq == seq && *id != winner
+            }),
+        };
+        if !on_loser {
+            return;
+        }
+        let mut touched: BTreeSet<Frame> = BTreeSet::new();
+        let mut lost: Vec<(EntryRef, Frame)> = Vec::new();
+        for (f, v) in self.predicted.iter_mut() {
+            let before = v.len();
+            v.retain(|(id, e)| {
+                let gone = e.entry.author == key.author && e.entry.chain == key.chain && e.entry.seq >= seq;
+                if gone {
+                    lost.push((*id, e.entry.stamp));
+                }
+                !gone
+            });
+            if v.len() != before {
+                touched.insert(*f);
+            }
+        }
+        // (M2 F6, the coordinator's ruling on void reasons) What the fork rule took off the prediction is void as
+        // `Fork`, not unexplained: a replica that applied it says so (it once fell back to `Late`). What the winning
+        // branch serves again at or above `seq` is linked back below, and its reason cleared.
+        for (id, stamp) in lost {
+            if self.void_reasons.insert(id, (stamp, pe_seams::agree::VoidReason::Fork)).is_none() {
+                let reason = pe_seams::agree::VoidReason::Fork;
+                let cut = CutRef { line: self.cfg.line, height: 0, frame: stamp };
+                self.events.push(AgreeEvent::Voided { entry: id, author: key.author, reason, cut });
+            }
+        }
+        self.predicted.retain(|_, v| !v.is_empty());
+        match prev.and_then(|p| self.log.get(&key, &p).map(|e| (e.entry.seq, p))) {
+            Some(h) => {
+                self.pred_head.insert(key, h);
+                // (M2 F6) The chain's highest stamp through the kept head again, as pe-log judges it.
+                match self.log.judge(&key, None, h.1, None) {
+                    Ok((_, Some(high))) => {
+                        self.pred_high.insert(key, high);
+                    }
+                    _ => {
+                        self.pred_high.remove(&key);
+                    }
+                }
+            }
+            None => {
+                self.pred_head.remove(&key);
+                self.pred_high.remove(&key);
+            }
+        }
+        for f in touched {
+            self.rebuild(f);
+        }
     }
 
     /// Extend the prediction along chain `key` from its predicted (or final) head. Never a non-member's chain: a cut
     /// after a leaver's E still lists its chain at its head, and nothing it signed past E is ever judged.
+    ///
+    /// (Row 5's tick budget, @engine-architect) A long held tail links over ticks under the link budget, a chunk at a
+    /// time: until its rest links, the fold doesn't take the rest's membership entries, h doesn't pass it, and no frame
+    /// signature is made above its first unlinked entry (the hole rule), so pairs read catching up, never desynced.
     fn repredict(&mut self, key: ChainKey) {
-        if !self.cfg.members.contains(&key.author) {
+        // A joiner before its base serves nothing: its chains are predicted from the base at `rebase`.
+        if self.awaiting {
+            return;
+        }
+        if !self.kept.contains(&key.author) {
             return;
         }
         let fin = self
@@ -3305,816 +3383,116 @@ impl Node {
             (None, f) => f,
         };
         let mut touched = Vec::new();
+        // (Row 5's tick budget [V: one admitted entry that filled a hole linked a 3-minute held tail, 29 ms of a
+        // joiner's tick]) Linked in chunks of LINK_CHUNK, the touched frames rebuilt after each, until this tick's link
+        // budget is spent: the rest of the chain goes on at the next tick (`relink_more`). At least one chunk a call.
+        self.relink_more.remove(&key);
+        let work = self.work_begin();
+        let mut linked = 0usize;
         loop {
-            let next = self.log.next_of(&key, head.map(|h| h.1));
-            if next.len() != 1 {
-                break;
+            if linked > 0 && linked.is_multiple_of(LINK_CHUNK) {
+                if let Some(h) = head {
+                    self.pred_head.insert(key, h);
+                }
+                for f in std::mem::take(&mut touched) {
+                    self.rebuild(f);
+                }
+                if self.work_over() {
+                    self.relink_more.insert(key);
+                    break;
+                }
             }
-            let e = next[0].clone();
+            // At a fork the lower entry id wins (M2 F4b, the design note's 5.4): `next_of` lists the branches by id, so
+            // the prediction follows the first, and the other branch, with everything chained after it, is never
+            // served.
+            let next = self.log.next_of(&key, head.map(|h| h.1));
+            let Some(e) = next.first() else { break };
+            linked += 1;
+            let e = (*e).clone();
             let id = e.id();
             head = Some((e.entry.seq, id));
-            if self.before_admission(&e) {
-                // Void at its cut whatever comes (S3 v1.20): never served, so never applied and then taken back
-                // (@fable-reviewer's point 1 on the M3 plan).
+            // (M2 F6) BackStamped, judged in chain order as it links (pe-log's rule): stamped below the chain's highest
+            // stamp so far. Never served; the chain goes on past it.
+            let high = self.pred_high.get(&key).copied();
+            if high.is_some_and(|h| e.entry.stamp < h) {
+                let reason = pe_seams::agree::VoidReason::BackStamped;
+                self.void_seqs.entry(key.chain).or_default().insert(e.entry.seq);
+                if self.void_reasons.insert(id, (e.entry.stamp, reason)).is_none() {
+                    // (M2 F6) Decided at link, in chain order, the same on every member; until step 4 reshapes the
+                    // event, its `cut` names the entry's own frame (no final cut decides it any more).
+                    let cut = CutRef { line: self.cfg.line, height: 0, frame: e.entry.stamp };
+                    self.events.push(AgreeEvent::Voided { entry: id, author: e.entry.author, reason, cut });
+                }
                 continue;
+            }
+            // A chain's served stamps never go down along its seqs: `past_by_chain`'s early stop rests on it.
+            debug_assert!(high.is_none_or(|h| e.entry.stamp >= h), "a served stamp below its chain's high");
+            self.pred_high.insert(key, high.map_or(e.entry.stamp, |h| h.max(e.entry.stamp)));
+            // (M2 F5 D) Below the base: this replica can't apply it; pe-app fetches history. Once per author and lower
+            // stamp; the entry stays predicted, so after a re-base below it it is served at its stamp.
+            if let Some(b) = self.base
+                && e.entry.stamp < b
+                && self.below_base.get(&e.entry.author).is_none_or(|low| e.entry.stamp < *low)
+            {
+                self.below_base.insert(e.entry.author, e.entry.stamp);
+                self.events.push(AgreeEvent::BelowBase { at: e.entry.stamp, author: e.entry.author });
             }
             // At any stamp: one below the final frame is pending, and applied at its stamp (S2 v1.15).
             touched.push(e.entry.stamp);
+            // Served again after a fork's choice moved back to its branch: no longer void.
+            if matches!(self.void_reasons.get(&id), Some((_, pe_seams::agree::VoidReason::Fork))) {
+                self.void_reasons.remove(&id);
+            }
             self.predicted.entry(e.entry.stamp).or_default().push((id, e));
         }
         if let Some(h) = head {
             self.pred_head.insert(key, h);
+            // (M2 F6, @harness-eng's hostile row, seed 13) Linking stopped at the head while entries are held at the next
+            // seq: one that names another predecessor names a sibling of the head, another branch of a fork at the
+            // head's seq. Asked for by id, so the fork is found by every member that links this far, whichever entry
+            // arrived first (asking only as an entry arrived, a member not yet linked there never asked, and linked
+            // on along its own branch of each later fork).
+            if !self.relink_more.contains(&key) {
+                let siblings: Vec<EntryRef> = (self.log.after_by_seq(&key, h.0).next())
+                    .filter(|(s, _)| *s == h.0 + 1)
+                    .map(|(_, es)| es.iter().filter_map(|e| e.entry.prev).filter(|p| *p != h.1).collect())
+                    .unwrap_or_default();
+                let missing: Vec<EntryRef> = siblings.into_iter().filter(|p| !self.by_ref.contains_key(p)).collect();
+                self.want(missing);
+            }
         }
         for f in touched {
             self.rebuild(f);
         }
+        self.work_end(work);
     }
 
     // ---- finality ----
 
-    /// The judge walk of `block`, the cut at `i` in the final queue ([`Applying`]), from the cut before it: the final
-    /// heads, or the queued cut at `i - 1`, with the chain highs the read-outs before it gather (a publish moves only
-    /// those two of what the judge reads; the log isn't trimmed). `None` while an entry it names isn't held (asked
-    /// for), or for a chain that doesn't link (a fault).
-    fn judge_final(&mut self, block: &Block, i: usize) -> Option<Applying> {
-        let parent = if i == 0 { self.final_heads.clone() } else { self.final_queue[i - 1].0.cut.clone() };
-        let mut verdicts: Vec<(ChainKey, EntryRef, Verdict)> = Vec::new();
-        let mut highs: Vec<(ChainKey, Frame)> = Vec::new();
-        let mut missing = Vec::new();
-        for h in &block.cut.heads {
-            let key = ChainKey { author: h.author, chain: h.chain };
-            let from = parent.heads.binary_search_by(|p| p.chain.cmp(&h.chain)).ok().map(|i| parent.heads[i].entry);
-            if from == Some(h.entry) {
-                continue;
-            }
-            let high = self.applying[..i]
-                .iter()
-                .rev()
-                .find_map(|a| a.highs.iter().rev().find(|(k, _)| *k == key).map(|(_, f)| *f))
-                .or_else(|| self.final_high.get(&key).copied());
-            match self.log.judge(&key, from, h.entry, high) {
-                Ok((v, high)) => {
-                    verdicts.extend(v.into_iter().map(|(id, v)| (key, id, v)));
-                    if let Some(f) = high {
-                        highs.push((key, f));
-                    }
-                }
-                Err(pe_log::SegmentError::Missing(x)) => missing.push(x),
-                Err(_) => {
-                    // A certified cut this member can't walk: more than t faulty voters. Never expected.
-                    self.events.push(AgreeEvent::Fault(Fault {
-                        from: block.proposer,
-                        author: Some(h.author),
-                        kind: FaultKind::Protocol,
-                        detail: "a final cut's chain does not link".into(),
-                    }));
-                    return None;
-                }
-            }
-        }
-        if !missing.is_empty() {
-            self.want(missing);
-            return None;
-        }
-        Some(Applying {
-            block: block.id(),
-            #[cfg(test)]
-            began: self.finalize_calls,
-            verdicts,
-            highs,
-            next: 0,
-            effective: Vec::new(),
-            back_stamped: Vec::new(),
-            judged: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            groups: BTreeMap::new(),
-            ranks: HashMap::new(),
-        })
+    /// (M2 F6, site 4; replaces S3 v1.20's `admitted_at` and `before_admission`) The frame `k`'s current membership
+    /// opened at in the fold: the stamp of the `Admit` that last made it a member (the member filter holds its entries
+    /// stamped below, and a joiner counts in the horizon from there), else the fold's base (genesis, or this node's
+    /// re-base). An `Admit` of a key already a member (a role change) opens nothing.
+    fn opened_at(&self, k: &MemberKey) -> Frame {
+        let opened = self.opening_admit(k);
+        opened.unwrap_or(self.fold.base()).max(self.cfg.genesis.at.frame)
     }
 
-    /// Report the core's final blocks whose entries are all held, in order: each judged, read out of the log over as
-    /// many ticks as [`APPLY_PER_TICK`] needs, then published at once.
-    fn finalize(&mut self) {
-        #[cfg(test)]
-        {
-            self.finalize_calls += 1;
-            self.published_in_call = 0;
-            self.head_lacks_entries = false;
-            self.deferred_in_call = false;
-        }
-        self.finalize_queue();
-        // A cut that waits for entries it names, or went final after the batch's read-out began, was never published
-        // with the ones before it.
-        #[cfg(test)]
-        if self.published_in_call > 0
-            && !self.final_queue.is_empty()
-            && !self.head_lacks_entries
-            && !self.deferred_in_call
-        {
-            self.published_apart += 1;
-        }
-    }
-
-    fn finalize_queue(&mut self) {
-        if !self.ticked {
-            return;
-        }
-        // The read-outs follow the queue from its head: one the queue no longer holds there goes, with those after it.
-        let keep = self.applying.iter().zip(&self.final_queue).take_while(|(a, (b, _))| a.block == b.id()).count();
-        self.applying.truncate(keep);
-        // The batch: every cut queued when its read-out begins that can be judged, read out in order under this tick's
-        // allowance, none published until all are. That is what one call published before reading out, so the cuts
-        // that went final together reach the replica together: pe-replica's driver finalizes the newest final cut, and
-        // handed the first of them alone, it re-based on it and the next started a held-over re-run of the whole
-        // backlog (condition 1 on (i-2), @fable-reviewer's main unit). Cuts that go final meanwhile form the next
-        // batch, so finality lags under a flood of cuts but never stops (@fable-reviewer's Low 1).
-        if self.applying.is_empty() {
-            self.batch_cuts = self.final_queue.len();
-        }
-        let cuts = self.final_queue.len().min(self.batch_cuts);
-        let mut ready = 0;
-        while ready < cuts {
-            if ready == self.applying.len() {
-                if self.apply_budget == 0 {
-                    // This tick's allowance is spent: the cuts wait for the next tick.
-                    return;
-                }
-                let block = self.final_queue[ready].0.clone();
-                let Some(a) = self.judge_final(&block, ready) else {
-                    // It names an entry not held (asked for): the cuts before it are published, as before.
-                    #[cfg(test)]
-                    {
-                        self.head_lacks_entries = true;
-                    }
-                    break;
-                };
-                self.apply_budget = self.apply_budget.saturating_sub(a.verdicts.len());
-                self.applying.push(a);
-            }
-            if !self.read_out(ready) {
-                return;
-            }
-            ready += 1;
-        }
-        #[cfg(test)]
-        {
-            if ready > 1 && self.applying[..ready].iter().any(|a| a.began < self.finalize_calls) {
-                self.batches_over_ticks += 1;
-            }
-            if self.final_queue.len() > cuts {
-                self.deferred_in_call = true;
-                self.deferred_to_next_batch += (self.final_queue.len() - cuts) as u64;
-            }
-        }
-        // Published together, in order.
-        for _ in 0..ready {
-            let Some((block, qc)) = self.final_queue.first().cloned() else { break };
-            if self.applying.first().is_none_or(|a| a.block != block.id()) {
-                break;
-            }
-            let a = self.applying.remove(0);
-            self.publish(block, qc, a);
-        }
-        // A cut that ends the epoch clears the queue, and what was read out behind it goes unpublished. A defence: the
-        // core never queues a cut behind one that ends the epoch (the cuts after E carry E's heads and aren't
-        // reported), so it never fires in the rows.
-        #[cfg(test)]
-        {
-            self.dropped_behind_switch += self.applying.len() as u64;
-        }
-        self.applying.clear();
-    }
-
-    /// Read the judged cut at `i` in the queue out of the log, under this tick's allowance: whether it is read out.
-    fn read_out(&mut self, i: usize) -> bool {
-        let mut a = self.applying.remove(i);
-        let done = loop {
-            if a.next >= a.verdicts.len() {
-                break true;
-            }
-            if self.apply_budget == 0 {
-                break false;
-            }
-            let (key, id, v) = a.verdicts[a.next];
-            a.next += 1;
-            self.apply_budget -= 1;
-            self.applied_this_tick += 1;
-            self.max_applied_per_tick = self.max_applied_per_tick.max(self.applied_this_tick);
-            let Some(e) = self.log.get(&key, &id).cloned() else { continue };
-            let fork = v == Verdict::Void(pe_log::VoidReason::Fork);
-            let candidate = v == Verdict::Effective;
-            a.judged.entry(e.entry.stamp).or_default().push((place_of(&e), id, fork, candidate));
-            *a.pending.entry(key.author).or_default() += 1;
-            match v {
-                Verdict::Effective => {
-                    let (f, author) = (e.entry.stamp, e.entry.author);
-                    let line = self.cfg.line;
-                    let rank = *a.ranks.entry((f, author)).or_insert_with(|| tie_rank(line, f, &author));
-                    a.groups.entry(f).or_default().push(((rank, author, e.entry.chain, e.entry.seq), e.clone()));
-                    a.effective.push(e)
-                }
-                Verdict::Void(pe_log::VoidReason::BackStamped) => a.back_stamped.push(e),
-                // A fork of an included entry: the equivocation was reported when it arrived; it never applies.
-                Verdict::Void(pe_log::VoidReason::Fork) => {}
-            }
-        };
-        self.applying.insert(i, a);
-        done
-    }
-
-    /// Publish a read-out cut, all at once, in the order finalize has always used.
-    fn publish(&mut self, block: Block, qc: Qc, a: Applying) {
-        let Applying { highs, effective, back_stamped, judged, pending, groups, .. } = a;
-        let old_ff = self.final_heads.at.frame;
-        self.final_queue.remove(0);
-        #[cfg(test)]
-        {
-            self.published_in_call += 1;
-        }
-        self.final_high.extend(highs);
-        // A final cut can make a chain silent, or restore it: rebuild the reports (scale fix 5.3).
-        self.lateness_dirty = true;
-        let at = block.cut.at;
-        for (author, n) in pending {
-            if let Some(c) = self.pending_by_author.get_mut(&author) {
-                *c = c.saturating_sub(n);
-            }
-        }
-        for e in &back_stamped {
-            self.voided(e, pe_seams::agree::VoidReason::BackStamped, at);
-        }
-        let mut touched: Vec<Frame> = Vec::new();
-        // The epoch's final log has no earlier change: the epoch ends at the first cut with one.
-        let mut changes = Changes::default();
-        let mut tally = std::mem::take(&mut self.tally);
-        let (effective, mut after) = self.membership_rules(effective, &mut changes, &mut tally);
-        self.tally = tally;
-        let effective = self.merge_rules(effective, &mut after, &block.cut, old_ff, !changes.is_empty());
-        // The rules split their input between what they keep and `after`: a judged entry is final iff it was
-        // effective before them and isn't among the places they voided.
-        let voided: HashSet<ChainPlace> = after.iter().map(|(e, _)| place_of(e)).collect();
-        self.final_at.reserve(effective.len());
-        // Late ones (below the previous final frame): per author, and the lowest stamp.
-        let mut late: Vec<(MemberKey, u64)> = Vec::new();
-        let mut late_low: Option<Frame> = None;
-        for e in effective {
-            if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Departed })) =
-                pe_seams::Remove::of(&e)
-            {
-                // The world follows k's departure from this entry on: no member need sign another.
-                self.departed_due.remove(&key);
-            }
-            // Its stamp is a judged one: `touched` takes it with the judged stamps below.
-            self.final_bytes += e.entry.payload.len() + 200;
-            self.final_at.insert(place_of(&e), at.height);
-            if e.entry.stamp < old_ff {
-                match late.iter_mut().find(|(a, _)| *a == e.entry.author) {
-                    Some((_, n)) => *n += 1,
-                    None => late.push((e.entry.author, 1)),
-                }
-                late_low = Some(late_low.map_or(e.entry.stamp, |l| l.min(e.entry.stamp)));
-            }
-        }
-        // Into final_by_frame, a frame at a time: a frame with no final entries yet takes its group in order (by the
-        // keys the read-out made: no hashing), and needs no ordering below; one with some is put in order below.
-        let mut in_order: HashSet<Frame> = HashSet::new();
-        for (f, mut g) in groups {
-            if !voided.is_empty() {
-                g.retain(|(_, e)| !voided.contains(&place_of(e)));
-            }
-            if g.is_empty() {
-                continue;
-            }
-            g.sort_by_key(|x| x.0);
-            let fv = self.final_by_frame.entry(f).or_default();
-            if fv.is_empty() {
-                in_order.insert(f);
-            }
-            fv.extend(g.into_iter().map(|(_, e)| e));
-        }
-        for (a, n) in late {
-            *self.late_finals.entry(a).or_default() += n;
-        }
-        if let Some(low) = late_low {
-            let row = self.late_low.entry(at.height).or_insert((at.frame, low));
-            row.1 = row.1.min(low);
-        }
-        for (e, reason) in after {
-            if reason == pe_seams::agree::VoidReason::LastMember && e.entry.author == self.me {
-                // This member's Leave didn't apply: it stays, and may sign again.
-                self.left = false;
-            }
-            self.voided(&e, reason, at);
-        }
-        if changes.leaves.contains_key(&self.me) {
-            // This member departs at this cut: its own Leave, or another's Remove of it (@chunks-reviewer's
-            // Medium on b5343f29). From here `submit` refuses as after a Leave, and `leave_settled` waits for the
-            // remaining members' word that E is final, as a leaver's does. Its app sees `members()` without it.
-            self.left = true;
-        }
-        self.final_heads = block.cut.clone();
-        let own_final = self.my_head.map_or(0, |(key, _, _)| {
-            let i = self.final_heads.heads.binary_search_by(|h| h.chain.cmp(&key.chain)).ok();
-            i.map(|i| self.final_heads.heads[i]).filter(|h| h.author == key.author).map_or(0, |h| h.seq)
-        });
-        self.abstained.progressed(own_final);
-        self.final_block = block.id();
-        self.final_cut = Some(FinalCut { cut: block.cut.clone(), root: qc.root, voters: qc.votes.clone() });
-        // The entries this cut judged leave the prediction: final now, or void. The rest stay predicted at their
-        // stamps, pending ones below the new final frame included (S2 v1.15). Below `kept_from` no view is kept to
-        // compare, so a frame is reported only if its set changed: an entry served and now final, or never served
-        // and now void, changes nothing (@fable-reviewer's M1 on 67e61e31b: it was reported on arrival and again here).
-        // A frame's view (final and predicted, in an order that depends on the set alone) changes only where a
-        // judged entry was served and isn't final, or is final and wasn't served; elsewhere a predicted entry became
-        // final, so only the frame's final entries are put in order. One pass per stamp, by the ids the prediction
-        // keeps: nothing is hashed here.
-        let mut changed_below: HashSet<Frame> = HashSet::new();
-        for (stamp, js) in judged {
-            // A stamp's judged entries are usually a handful: a short scan, no set built per stamp (a set past 16,
-            // so a burst at one stamp stays linear).
-            let mut served: Vec<EntryRef> = Vec::new();
-            if let Some(v) = self.predicted.get_mut(&stamp) {
-                let big: Option<HashSet<EntryRef>> = (js.len() > 16).then(|| js.iter().map(|j| j.1).collect());
-                let judged_id = |id: &EntryRef| match &big {
-                    Some(set) => set.contains(id),
-                    None => js.iter().any(|j| j.1 == *id),
-                };
-                v.retain(|(id, _)| {
-                    if judged_id(id) {
-                        served.push(*id);
-                        return false;
-                    }
-                    true
-                });
-                if v.is_empty() {
-                    self.predicted.remove(&stamp);
-                }
-            }
-            let served_set: Option<HashSet<EntryRef>> = (served.len() > 16).then(|| served.iter().copied().collect());
-            let was_served = |id: &EntryRef| match &served_set {
-                Some(set) => set.contains(id),
-                None => served.contains(id),
-            };
-            if js.iter().any(|(place, id, _, candidate)| was_served(id) != (*candidate && !voided.contains(place))) {
-                changed_below.insert(stamp);
-            }
-            touched.push(stamp);
-        }
-        touched.sort();
-        touched.dedup();
-        for f in touched {
-            if changed_below.contains(&f) {
-                self.rebuild_reporting(f, true);
-            } else if in_order.contains(&f) {
-                // Put in order as it went in.
-            } else if let Some(mut fv) = self.final_by_frame.remove(&f) {
-                self.order(&mut fv);
-                self.final_by_frame.insert(f, fv);
-            }
-        }
-        let keys: Vec<ChainKey> =
-            block.cut.heads.iter().map(|h| ChainKey { author: h.author, chain: h.chain }).collect();
-        for k in keys {
-            self.repredict(k);
-        }
-        self.trim();
-        if !changes.is_empty() {
-            self.switch_epoch(&block, qc.root, changes);
-        }
-    }
-
-    /// The membership rules over one cut's newly effective entries (agreement.md 8), with `changes` the changes made
-    /// effective earlier in this epoch. First, an entry stamped below its author's latest admission frame is void as
-    /// `BeforeAdmission` (S3 v1.20). Then, in the final log's order:
-    /// - an entry of a key after its `Leave` is void as `AfterLeave`;
-    /// - a member's first `Leave` takes effect, unless it would leave the epoch with no members (void as `LastMember`,
-    ///   @design-reviewer's L1), counting the admits made effective before it;
-    /// - an `Admit` takes effect if its author is a member and the epoch's governance fold allows it
-    ///   ([`GovState::step`]; else void as `NotAuthorized`), and its key is neither a member nor admitted earlier in the
-    ///   epoch (else void as `NoChange`);
-    /// - a `Remove` (S3 v1.13) takes effect if its author is a member and the fold allows it (else `NotAuthorized`), its
-    ///   key is a member that hasn't left or been removed earlier in the epoch (else `NoChange`), and it wouldn't leave
-    ///   the epoch with no members (else `LastMember`). The key then departs as a leaver does, from the `Remove`'s place:
-    ///   its later entries are void as `AfterLeave`, and the next epoch starts without it.
-    /// - a silence vote, `Remove{k, Silent}` (S3 v1.14, "Silent members"), by a member about another counts in the
-    ///   epoch's `tally`, unless k isn't a member or is departing already, or the vote is stamped before k's newest
-    ///   final entry in the epoch or below its first cut (void as `NoChange`). Each entry of k that becomes final
-    ///   drops the counted votes stamped before it, and k's entries in a cut count before the votes in it. The vote that brings the distinct voters to `quorum(n)` (n the
-    ///   epoch's members, k included) takes k out as a `Remove` does (`LastMember` as there);
-    /// - a `Remove{k, Departed}` (S3 v1.14) by a member is effective only if the tally removed k and no `Departed{k}`
-    ///   was effective since (k awaits departure); void as `NotAuthorized` if k is a current member, else as
-    ///   `NoChange` (a duplicate, or a key never removed). It changes no membership: it is the world's;
-    /// - an `Admit` of a key awaiting departure is void as `NoChange`: k comes back once the world has followed.
-    ///
-    /// Returns the effective entries and the voided ones with their reasons.
-    fn membership_rules(
-        &self,
-        mut es: Vec<SignedEntry>,
-        changes: &mut Changes,
-        tally: &mut Tally,
-    ) -> (Vec<SignedEntry>, Vec<(SignedEntry, pe_seams::agree::VoidReason)>) {
-        // Before anything else: an entry stamped below its author's admission frame has no effect at all (S3 v1.20),
-        // so it is neither a change nor heard by the tally.
-        let mut before = Vec::new();
-        if !self.admitted_at.is_empty() {
-            let (b, rest): (Vec<_>, Vec<_>) = es.into_iter().partition(|e| self.before_admission(e));
-            before = b.into_iter().map(|e| (e, pe_seams::agree::VoidReason::BeforeAdmission)).collect();
-            es = rest;
-        }
-        let (eff, mut after) = self.membership_rules_admitted(es, changes, tally);
-        after.extend(before);
-        (eff, after)
-    }
-
-    /// Whether `e` is stamped below its author's latest admission frame (S3 v1.20; v0.1.3 note 2.3): void as
-    /// `BeforeAdmission`, and never served. Strictly below: an entry stamped at the frame is effective. On any chain:
-    /// an honest key that left has every entry before its `Leave` final by then (a cut includes a chain's prefix), so
-    /// on a chain from before only a removed key's unsent entries, or ones signed after leaving, meet this.
-    fn before_admission(&self, e: &SignedEntry) -> bool {
-        self.admitted_at.get(&e.entry.author).is_some_and(|f| e.entry.stamp < *f)
-    }
-
-    /// [`Node::membership_rules`] over entries past the admission rule.
-    fn membership_rules_admitted(
-        &self,
-        mut es: Vec<SignedEntry>,
-        changes: &mut Changes,
-        tally: &mut Tally,
-    ) -> (Vec<SignedEntry>, Vec<(SignedEntry, pe_seams::agree::VoidReason)>) {
-        if changes.leaves.is_empty()
-            && !es.iter().any(|e| {
-                is_leave(e)
-                    || Admit::of(e).is_some()
-                    || pe_seams::Remove::of(e).is_some()
-                    || pe_seams::Voter::of(e).is_some()
+    /// The stamp of the `Admit` that last made `k` a member, if the fold holds one (none for a member since genesis or
+    /// this node's base).
+    fn opening_admit(&self, k: &MemberKey) -> Option<Frame> {
+        (self.fold.ops())
+            .filter_map(|(p, op)| matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k).then_some(p.0))
+            // An `Admit` stamped at the last frame (a member may stamp up to `u64::MAX`) opens nothing: no frame
+            // follows.
+            .filter(|f| {
+                !self.fold.is_member_at(k, *f)
+                    && f.0.checked_add(1).is_some_and(|n| self.fold.is_member_at(k, Frame(n)))
             })
-        {
-            for e in &es {
-                tally.heard(e.entry.author, e.entry.stamp);
-            }
-            return (es, Vec::new());
-        }
-        // k's entries in this cut count before any vote in it: an entry of k stamped after a vote outweighs it
-        // whatever their order, so votes made before k came back never decide in the cut that shows it back.
-        for e in &es {
-            if !changes.leaves.contains_key(&e.entry.author) {
-                tally.heard(e.entry.author, e.entry.stamp);
-            }
-        }
-        let line = self.cfg.line;
-        es.sort_by_cached_key(|e| {
-            (e.entry.stamp, tie_rank(line, e.entry.stamp, &e.entry.author), e.entry.author, e.entry.chain, e.entry.seq)
-        });
-        let (mut eff, mut after) = (Vec::new(), Vec::new());
-        for e in es {
-            let author = e.entry.author;
-            let place = (e.entry.stamp, tie_rank(line, e.entry.stamp, &author), author, e.entry.chain, e.entry.seq);
-            if changes.leaves.get(&author).is_some_and(|l| place > *l) {
-                after.push((e, pe_seams::agree::VoidReason::AfterLeave));
-                continue;
-            }
-            if is_leave(&e) && self.cfg.members.contains(&author) && !changes.leaves.contains_key(&author) {
-                if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len()
-                    || self.voters_after(changes, Some(author)) == 0
-                {
-                    after.push((e, pe_seams::agree::VoidReason::LastMember));
-                    continue;
-                }
-                changes.leaves.insert(author, place);
-            }
-            match self.gov.step(&e) {
-                None => {}
-                Some(GovVerdict::Admit { key, role }) if self.cfg.members.contains(&author) => {
-                    // A key the tally removed comes back only once the world has followed (coordinator).
-                    if self.cfg.members.contains(&key)
-                        || changes.admits.contains_key(&key)
-                        || tally.awaiting.contains(&key)
-                    {
-                        after.push((e, pe_seams::agree::VoidReason::NoChange));
-                        continue;
-                    }
-                    changes.admits.insert(key, (place, role));
-                }
-                Some(GovVerdict::Remove { key }) if self.cfg.members.contains(&author) => {
-                    if !self.cfg.members.contains(&key) || changes.leaves.contains_key(&key) {
-                        after.push((e, pe_seams::agree::VoidReason::NoChange));
-                        continue;
-                    }
-                    if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len()
-                        || self.voters_after(changes, Some(key)) == 0
-                    {
-                        after.push((e, pe_seams::agree::VoidReason::LastMember));
-                        continue;
-                    }
-                    changes.leaves.insert(key, place);
-                }
-                Some(GovVerdict::Silent { key }) if self.cfg.members.contains(&author) => {
-                    // Only voters count (S3 v1.16): the quorum is the epoch's, over its voters.
-                    if self.cfg.non_voters.contains(&author) {
-                        after.push((e, pe_seams::agree::VoidReason::NotAuthorized));
-                        continue;
-                    }
-                    if !self.cfg.members.contains(&key)
-                        || changes.leaves.contains_key(&key)
-                        || tally.stale(&key, e.entry.stamp)
-                    {
-                        after.push((e, pe_seams::agree::VoidReason::NoChange));
-                        continue;
-                    }
-                    let voters = if self.cfg.non_voters.contains(&key) {
-                        tally.count_within(key, author, e.entry.stamp, self.silence_frames())
-                    } else {
-                        tally.count(key, author, e.entry.stamp)
-                    };
-                    if voters >= pe_seams::agree::quorum(self.cfg.voters().len()) {
-                        if changes.leaves.len() + 1 >= self.cfg.members.len() + changes.admits.len()
-                            || self.voters_after(changes, Some(key)) == 0
-                        {
-                            after.push((e, pe_seams::agree::VoidReason::LastMember));
-                            continue;
-                        }
-                        changes.leaves.insert(key, place);
-                        changes.silent.insert(key);
-                    }
-                }
-                Some(GovVerdict::Departed { key }) if self.cfg.members.contains(&author) => {
-                    // Decided by the awaiting set, which a joiner holds too (its `former` holds only its start's
-                    // leavers): a current member's is never effective; once the first is, the rest change nothing.
-                    if self.cfg.members.contains(&key) {
-                        after.push((e, pe_seams::agree::VoidReason::NotAuthorized));
-                        continue;
-                    }
-                    if !tally.awaiting.remove(&key) {
-                        after.push((e, pe_seams::agree::VoidReason::NoChange));
-                        continue;
-                    }
-                }
-                Some(GovVerdict::Voter { key, votes }) if self.cfg.members.contains(&author) => {
-                    match self.voter_change(&e, key, votes, changes, tally) {
-                        Ok(true) => {
-                            changes.voters.insert(key, (place, votes));
-                        }
-                        Ok(false) => {}
-                        Err(reason) => {
-                            after.push((e, reason));
-                            continue;
-                        }
-                    }
-                }
-                Some(_) => {
-                    after.push((e, pe_seams::agree::VoidReason::NotAuthorized));
-                    continue;
-                }
-            }
-            eff.push(e);
-        }
-        (eff, after)
+            .last()
     }
 
     // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
-
-    /// The merge window in frames at the world's rate.
-    fn merge_window_frames(&self) -> u64 {
-        (self.cfg.merge_window_s.max(0.0) * self.rate_hz.max(1) as f64).ceil() as u64
-    }
-
-    /// An entry just inserted: a well-formed merge entry waits in `pending_m` until a cut passes it, and its package
-    /// is fetched unless held (rule 7's pre-fetch), from its author and from the members that hint they hold it.
-    fn note_merge(&mut self, key: &ChainKey, id: &EntryRef) {
-        let Some(e) = self.log.get(key, id) else { return };
-        if e.entry.author == self.me
-            && let Some(Some(r)) = ReadyPayload::of(e)
-        {
-            // Not offered again while it is pending; again if it goes late.
-            self.landings.own(&r, true);
-            return;
-        }
-        let Some(Some(m)) = MergePayload::of(e) else { return };
-        let c = m.commitment;
-        let (author, seq) = (e.entry.author, e.entry.seq);
-        if c.p.segment.author != author {
-            return;
-        }
-        let pid = c.id();
-        if author == self.me && self.own_offers.contains_key(&pid) {
-            // Not offered again while this `M` is pending; again if it goes void (M1).
-            self.own_in_log.insert(pid);
-        }
-        self.pending_m.insert((*key, seq), PendingM { id: pid, base: c.p.segment.base.frame });
-        self.want_pending(pid, author);
-        self.sync_kept();
-    }
-
-    /// Fetch `pid`, which a pending `M` by `author` names, unless held: from the author, then from the members that
-    /// hint they hold it.
-    fn want_pending(&mut self, pid: PackageId, author: MemberKey) {
-        if !self.packages.holds(&pid) {
-            let holders: Vec<MemberKey> =
-                self.holder_hints.iter().filter(|(_, ids)| ids.contains(&pid)).map(|(k, _)| *k).collect();
-            self.packages.want(pid, author, &holders);
-            self.packages.needed(&pid);
-        }
-    }
-
-    /// The packages a pending `M`, or an accepted one within the window, needs: the store never evicts them (H1).
-    fn sync_kept(&mut self) {
-        let kept = self
-            .pending_m
-            .values()
-            .map(|m| m.id)
-            .chain(self.merged.keys().copied())
-            .chain(self.held_merges.keys().copied())
-            .collect();
-        self.packages.set_kept(kept);
-    }
-
-    /// Past the merge window from its base, an `M` no longer holds its author's chain, nor a voter's root (L2): it is
-    /// then included, and refused as `BaseNotKept`. Judged at `frame`, the frame of the cut a leader builds or a voter
-    /// roots: `merge_verdict` refuses by the including cut's frame, so a cut that could still accept `M` (its frame
-    /// within the window) is held to rule 7 and the vote gate whatever the present. Judged by the present, a cut that
-    /// lags it could include `M` with no holder quorum and accept it (seen once v1.20 stopped voiding a delayed `M`).
-    fn merge_expired_at(&self, m: &PendingM, frame: Frame) -> bool {
-        frame.0 > m.base.0.saturating_add(self.merge_window_frames())
-    }
-
-    /// Whether q voters hold `id`, this member included (ruling B: only current voters' hints count).
-    fn quorum_holds(&self, id: &PackageId) -> bool {
-        let voters = self.cfg.voters();
-        let n = voters
-            .iter()
-            .filter(|v| {
-                if **v == self.me {
-                    self.packages.holds(id)
-                } else {
-                    self.holder_hints.get(v).is_some_and(|h| h.contains(id))
-                        && self.distrust.get(&(*id, **v)).is_none_or(|until| *until <= self.now.0)
-                }
-            })
-            .count();
-        n >= pe_seams::agree::quorum(voters.len())
-    }
-
-    /// Push the first chunk of each own offered package that q voters don't hold yet to the voters that don't hint
-    /// it, at most once a second (a push lost to a dark link goes again).
-    fn push_offers(&mut self, now: HostTime) {
-        self.offer_pushed.retain(|id, _| self.own_offers.contains_key(id));
-        let due: Vec<PackageId> = self
-            .own_offers
-            .keys()
-            .copied()
-            .filter(|id| {
-                !self.quorum_holds(id)
-                    && self.offer_pushed.get(id).is_none_or(|t| now.0.saturating_sub(*t) >= SILENCE_RETRY_NS)
-            })
-            .collect();
-        for id in due {
-            self.offer_pushed.insert(id, now.0);
-            let Some((p, chunk)) = self.packages.chunk(&id, 0, MAX_FETCH) else { continue };
-            let b = Bytes::from(codec::encode(&Wire::Package { p, from: 0, intents: chunk }));
-            for v in self.cfg.voters() {
-                if v != self.me && !self.holder_hints.get(&v).is_some_and(|h| h.contains(&id)) {
-                    self.out.push(Outgoing { to: v, lane: Lane::Action, bytes: b.clone() });
-                }
-            }
-        }
-    }
-
-    /// The `M` due now for one of this member's own offered packages, if any: once q voters hold it (so a leader
-    /// includes `M` at the next cut, and it never waits past one and goes late), at most once a second, until an `M`
-    /// of it is in the log. Packages no longer held are dropped.
-    fn merge_due(&mut self) -> Option<Bytes> {
-        let now = self.now.0;
-        let held: Vec<PackageId> = self.own_offers.keys().copied().filter(|id| self.packages.holds(id)).collect();
-        self.own_offers.retain(|id, _| held.contains(id));
-        self.own_in_log.retain(|id| held.contains(id));
-        let id = held.into_iter().filter(|id| !self.own_in_log.contains(id)).find(|id| {
-            self.quorum_holds(id) && self.own_offers[id].is_none_or(|t| now.saturating_sub(t) >= SILENCE_RETRY_NS)
-        })?;
-        self.own_offers.insert(id, Some(now));
-        let (commitment, _) = self.packages.get(&id)?;
-        Some(MergePayload { commitment }.encode())
-    }
-
-    /// The merge entries a leader's cut stops before (rule 7, amendment 1): unexpired, and not yet known to be held by
-    /// q voters. Only their authors' chains wait.
-    fn merges_waiting(&self, frame: Frame) -> std::collections::BTreeSet<(ChainKey, u64)> {
-        self.pending_m
-            .iter()
-            .filter(|(_, m)| !self.merge_expired_at(m, frame) && !self.quorum_holds(&m.id))
-            .map(|(k, _)| *k)
-            .collect()
-    }
-
-    /// Whether `cut` includes an unexpired merge entry whose package this member doesn't hold: a voter then offers no
-    /// root for it (the vote gate, rule 7; L5), so a final cut with `M` means q voters hold its package (rule 8).
-    fn lacks_package(&self, cut: &Cut) -> bool {
-        if self.pending_m.is_empty() {
-            return false;
-        }
-        self.pending_m.iter().any(|((key, seq), m)| {
-            !self.packages.holds(&m.id)
-                && !self.merge_expired_at(m, cut.at.frame)
-                && cut
-                    .heads
-                    .binary_search_by(|h| h.chain.cmp(&key.chain))
-                    .ok()
-                    .map(|i| cut.heads[i])
-                    .is_some_and(|h| h.author == key.author && h.seq >= *seq)
-        })
-    }
-
-    /// A member's holder hint on `Progress` (ruling B): unsigned, link-authenticated, at most [`MAX_HOLDS`] ids. Kept
-    /// for any member, counted only while it votes; a wanted package is also fetched from it.
-    fn take_hint(&mut self, from: MemberKey, mut holds: Vec<PackageId>) {
-        if from == self.me || !self.cfg.members.contains(&from) {
-            return;
-        }
-        holds.truncate(MAX_HOLDS);
-        for id in &holds {
-            if self.packages.is_wanted(id) {
-                self.packages.want(*id, from, &[from]);
-            }
-        }
-        self.holder_hints.insert(from, holds);
-    }
-
-    /// A cut this member proposes: note the pending merge entries it includes, with the view (ruling B).
-    fn note_led(&mut self, cut: &Cut) {
-        if self.pending_m.is_empty() {
-            return;
-        }
-        let view = self.core.view();
-        for ((key, seq), m) in &self.pending_m {
-            let i = cut.heads.binary_search_by(|h| h.chain.cmp(&key.chain)).ok();
-            if i.map(|i| cut.heads[i]).is_some_and(|h| h.author == key.author && h.seq >= *seq) {
-                self.led_m.insert(m.id, view);
-            }
-        }
-    }
-
-    /// Once the view of this member's cut with `M` has passed while `M` is still pending (the cut timed out), the
-    /// voters that hinted its package but offered no root in that view are ignored for that package for the longest
-    /// timeout (the coordinator's ruling B; how long is this build's choice [I]).
-    fn judge_led(&mut self) {
-        if self.led_m.is_empty() {
-            return;
-        }
-        let view = self.core.view();
-        let pending: std::collections::BTreeSet<PackageId> = self.pending_m.values().map(|m| m.id).collect();
-        let until = self.now.0.saturating_add(self.cfg.timing.max_timeout_ns);
-        let mut out = Vec::new();
-        self.led_m.retain(|id, v| {
-            if !pending.contains(id) {
-                return false;
-            }
-            if *v >= view {
-                return true;
-            }
-            out.push((*id, *v));
-            false
-        });
-        for (id, v) in out {
-            let silent: Vec<MemberKey> = self
-                .holder_hints
-                .iter()
-                .filter(|(k, ids)| ids.contains(&id) && !self.core.voted_in(v, k))
-                .map(|(k, _)| *k)
-                .collect();
-            for k in silent {
-                self.distrust.insert((id, k), until);
-            }
-        }
-        let now = self.now.0;
-        self.distrust.retain(|_, until| *until > now);
-    }
-
-    /// The first frame the history pins keep (S3 v1.17, Part 3; agreement.md 8a.2), if any: the lowest of the
-    /// driver's pins, and the merge window's start while a member doesn't vote or a merge entry is pending (the
-    /// oldest base a later `M` can name and still be accepted, @design-reviewer's M2), never below the window's start.
-    /// Pins that fell out of the window are dropped.
-    fn pin_floor(&mut self) -> Option<Frame> {
-        let start = Frame(self.final_frame().0.saturating_sub(self.merge_window_frames()));
-        self.pins.retain(|_, f| *f >= start);
-        let auto = (!self.cfg.non_voters.is_empty() || !self.pending_m.is_empty()).then_some(start);
-        let windowed = self.pins.values().copied().chain(auto).min().map(|f| f.max(start));
-        // A held merge keeps from its base past the window, until released or its bound passes (counted).
-        let ff = self.final_frame();
-        let lapsed: Vec<(PackageId, Frame)> =
-            self.held_merges.iter().filter(|(_, (_, until))| *until < ff).map(|(id, (_, u))| (*id, *u)).collect();
-        if !lapsed.is_empty() {
-            for (package, at) in lapsed {
-                self.held_merges.remove(&package);
-                self.merges_lapsed += 1;
-                self.events.push(AgreeEvent::MergeLapsed { package, at });
-            }
-            self.sync_kept();
-        }
-        let held = self.held_merges.values().map(|(base, _)| *base).min();
-        match (windowed, held) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
 
     /// Holds on deferred merges that lapsed at their bound before the driver released them (9.2).
     pub fn merges_lapsed(&self) -> u64 {
@@ -4126,735 +3504,34 @@ impl Node {
         self.pinned_over_cap
     }
 
-    /// The package fetches due now. A pending `M`'s package that is neither held nor wanted (its fetch lapsed, or it
-    /// was forgotten) is wanted again first, so a gap heals on its own (H1).
-    fn ask_packages(&mut self, now: HostTime) {
-        let lost: Vec<(PackageId, MemberKey)> = self
-            .pending_m
-            .iter()
-            .filter(|(_, m)| {
-                let present = self.present.unwrap_or(Frame(0));
-                !self.merge_expired_at(m, present) && !self.packages.holds(&m.id) && !self.packages.is_wanted(&m.id)
-            })
-            .map(|((key, _), m)| (m.id, key.author))
-            .collect();
-        for (id, author) in lost {
-            self.want_pending(id, author);
-        }
-        for (to, id, from) in self.packages.due(now) {
-            if to == self.me {
-                continue;
-            }
-            let b = Bytes::from(codec::encode(&Wire::FetchPackage { id, from }));
-            self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: b });
-        }
-    }
-
-    /// (Tests.) The highest certified cut, if its parent is this member's final cut: what a voter under two-chain
-    /// finality would ask `would_land` about.
-    #[cfg(test)]
-    pub(crate) fn certified_child_of_final(&self) -> Option<Cut> {
-        let b = self.core.block(&self.core.high_qc().block)?;
-        (b.parent == self.final_block).then(|| b.cut.clone())
-    }
-
-    /// The landing `cut` would place if it were the next final cut (S3's `would_land`): the final-cut path's rules
-    /// for `Ready` (the chain verdicts, the membership rules, then the landing rules) run on copies. `None` unless
-    /// `cut` is the child of this member's final cut and every entry it covers is held.
-    fn landing_at(&self, cut: &Cut) -> Option<(PackageId, CutRef, Hash)> {
-        // Before the first tick the grid's rate isn't known (as `finalize`; @chunks-reviewer's nit).
-        if !self.ticked {
-            return None;
-        }
-        let parent = &self.final_heads;
-        if cut.at.line != self.cfg.line || cut.at.height != parent.at.height + 1 || self.landings.queue.is_empty() {
-            return None;
-        }
-        if !self.final_queue.is_empty() {
-            return None;
-        }
-        let mut effective = Vec::new();
-        for h in &cut.heads {
-            let key = ChainKey { author: h.author, chain: h.chain };
-            let from = parent.heads.binary_search_by(|p| p.chain.cmp(&h.chain)).ok().map(|i| parent.heads[i].entry);
-            if from == Some(h.entry) {
-                continue;
-            }
-            let (v, _) = self.log.judge(&key, from, h.entry, self.final_high.get(&key).copied()).ok()?;
-            for (id, v) in v {
-                if v == Verdict::Effective {
-                    effective.push(self.log.get(&key, &id)?.clone());
-                }
-            }
-        }
-        let mut tally = self.tally.clone();
-        let (effective, _) = self.membership_rules(effective, &mut Changes::default(), &mut tally);
-        let line = self.cfg.line;
-        let mut readies: Vec<(Place, MemberKey, ReadyPayload)> = effective
-            .iter()
-            .filter_map(|e| {
-                let r = ReadyPayload::of(e)??;
-                let a = e.entry.author;
-                Some(((e.entry.stamp, tie_rank(line, e.entry.stamp, &a), a, e.entry.chain, e.entry.seq), a, r))
-            })
-            .collect();
-        readies.sort_by_key(|r| r.0);
-        let mut l = self.landings.clone();
-        let is_grid = l.on_cut(&cut.at, parent.at.frame, self.cfg.ready_every(self.rate_hz));
-        let voters = self.cfg.voters();
-        for (_, a, r) in readies {
-            let _ = l.ready(a, &r, &cut.at, &voters);
-        }
-        match l.verdict(&cut.at, is_grid, &self.cfg.members, &voters)? {
-            AgreeEvent::Landed { package, x, root, .. } => Some((package, x, root)),
-            _ => None,
-        }
-    }
-
-    /// The merge rules over one final cut's effective entries, after the membership rules (agreement.md 8a):
-    /// - a malformed merge entry is void as `NotAuthorized`;
-    /// - the running byte count takes the cut's entries, and the cut becomes a checkpoint if it is the first final cut
-    ///   in its 1 s bucket of frames or a reconfiguring cut (the ruling, with @fable-reviewer's fixes 1 and 2);
-    /// - each well-formed `M`, in the final log's order, gets its verdict ([`Node::merge_verdict`]) as
-    ///   [`AgreeEvent::Merged`], and stays effective whatever the verdict.
-    ///
-    /// Returns the entries that stay effective.
-    fn merge_rules(
-        &mut self,
-        effective: Vec<SignedEntry>,
-        after: &mut Vec<(SignedEntry, pe_seams::agree::VoidReason)>,
-        cut: &Cut,
-        old_ff: Frame,
-        reconfig: bool,
-    ) -> Vec<SignedEntry> {
-        let line = self.cfg.line;
-        let is_grid = self.landings.on_cut(&cut.at, old_ff, self.cfg.ready_every(self.rate_hz));
-        let (members, voters) = (self.cfg.members.clone(), self.cfg.voters());
-        // `Ready` entries, in the final log's order, before this cut's `M` verdicts (agreement.md 8a.3): a `Ready`
-        // never names a merge accepted at its own cut, whose `X` would have to lie below it.
-        let mut readies: Vec<(Place, EntryRef, MemberKey, ReadyPayload)> = Vec::new();
-        let mut ready_void: BTreeMap<EntryRef, pe_seams::agree::VoidReason> = BTreeMap::new();
-        for e in &effective {
-            match ReadyPayload::of(e) {
-                None => {}
-                Some(None) => {
-                    ready_void.insert(e.id(), pe_seams::agree::VoidReason::NotAuthorized);
-                }
-                Some(Some(r)) => {
-                    let a = e.entry.author;
-                    let place = (e.entry.stamp, tie_rank(line, e.entry.stamp, &a), a, e.entry.chain, e.entry.seq);
-                    readies.push((place, e.id(), a, r));
-                }
-            }
-        }
-        readies.sort_by_key(|r| r.0);
-        for (_, id, author, r) in readies {
-            if let Err(reason) = self.landings.ready(author, &r, &cut.at, &voters) {
-                ready_void.insert(id, reason);
-            }
-        }
-        let mut keep = Vec::with_capacity(effective.len());
-        let mut ms: Vec<(Place, SignedEntry, MergePayload)> = Vec::new();
-        for e in effective {
-            if let Some(reason) = (!ready_void.is_empty()).then(|| ready_void.get(&e.id())).flatten() {
-                after.push((e, *reason));
-                continue;
-            }
-            match MergePayload::of(&e) {
-                None => keep.push(e),
-                Some(None) => after.push((e, pe_seams::agree::VoidReason::NotAuthorized)),
-                Some(Some(m)) => {
-                    let a = e.entry.author;
-                    let place = (e.entry.stamp, tie_rank(line, e.entry.stamp, &a), a, e.entry.chain, e.entry.seq);
-                    ms.push((place, e.clone(), m));
-                    keep.push(e);
-                }
-            }
-        }
-        self.final_total =
-            self.final_total.saturating_add(keep.iter().map(|e| e.entry.payload.len() as u64 + 200).sum::<u64>());
-        let rate = self.rate_hz.max(1) as u64;
-        if reconfig || cut.at.frame.0 / rate > old_ff.0 / rate {
-            self.checkpoints.insert(cut.at.height, (cut.at.frame, self.final_total));
-        }
-        ms.sort_by_key(|a| a.0);
-        for (_, e, m) in ms {
-            let outcome = self.merge_verdict(&e, &m, cut);
-            let package = m.commitment.id();
-            if outcome != MergeOutcome::Accepted && !self.packages.holds(&package) {
-                // Nothing will apply it: stop fetching.
-                self.packages.forget(&package);
-            }
-            if outcome == MergeOutcome::Accepted {
-                self.landings.accept(package, cut.at, voters.clone());
-            }
-            let segment: SegmentId = m.commitment.p.segment;
-            if segment.author == self.me {
-                self.own_offers.remove(&package);
-                self.own_in_log.remove(&package);
-            }
-            self.events.push(AgreeEvent::Merged {
-                entry: e.id(),
-                package,
-                segment,
-                final_frame: cut.at.frame,
-                outcome,
-            });
-        }
-        // The open merge's verdict at this cut, after its `Merged` events (r12: `S_A` before a `Branch` at `A`).
-        if let Some(ev) = self.landings.verdict(&cut.at, is_grid, &members, &voters) {
-            self.events.push(ev);
-        }
-        let heads = &cut.heads;
-        self.pending_m.retain(|(key, seq), _| {
-            heads
-                .binary_search_by(|h| h.chain.cmp(&key.chain))
-                .ok()
-                .map(|i| heads[i])
-                .is_none_or(|h| h.author != key.author || h.seq < *seq)
-        });
-        // The window: no later `M` can name a base, or retry a package, older than this (age is judged first).
-        let floor = Frame(cut.at.frame.0.saturating_sub(self.merge_window_frames()));
-        self.merged.retain(|_, (_, f)| *f >= floor);
-        let merged = &self.merged;
-        self.merged_segments.retain(|_, id| merged.contains_key(id));
-        self.checkpoints.retain(|_, (f, _)| *f >= floor);
-        self.sync_kept();
-        keep
-    }
-
-    /// S3's verdict on a well-formed merge entry `e` at its final cut (rules 1-5; agreement.md 8a), decided from the
-    /// final log, the window's records and `M` alone, so every member reaches the same one. In order:
-    /// `NotAuthorized`, `AlreadyMerged`, `MBelowIntents`, `SecondPackage`, `PredecessorNotMerged`, `BaseNotKept`
-    /// (age first, then: the base is a checkpoint of this line), `HistoryBudget`, else `Accepted`.
-    fn merge_verdict(&mut self, e: &SignedEntry, m: &MergePayload, cut: &Cut) -> MergeOutcome {
-        use MergeRefusal::*;
-        let c = &m.commitment;
-        let seg = &c.p.segment;
-        let id = c.id();
-        // The id doesn't cover the signature, so the signature is checked here (@design-reviewer's L1 on Part 0).
-        if seg.author != e.entry.author
-            || c.p.head.is_some_and(|h| h.author != seg.author)
-            || !self.cfg.members.contains(&e.entry.author)
-            || !c.verify(self.verifier.as_ref())
-        {
-            return MergeOutcome::Refused(NotAuthorized);
-        }
-        if self.merged.contains_key(&id) {
-            return MergeOutcome::AlreadyMerged;
-        }
-        if e.entry.stamp <= c.p.top {
-            return MergeOutcome::Refused(MBelowIntents);
-        }
-        let sh = seg.hash();
-        if self.merged_segments.contains_key(&sh) {
-            return MergeOutcome::Refused(SecondPackage);
-        }
-        if seg.pred.is_some_and(|p| !self.merged.contains_key(&p)) {
-            return MergeOutcome::Refused(PredecessorNotMerged);
-        }
-        let window = self.merge_window_frames();
-        if seg.line != self.cfg.line
-            || seg.base.line != self.cfg.line
-            || seg.base.frame > cut.at.frame
-            || cut.at.frame.0 - seg.base.frame.0 > window
-        {
-            return MergeOutcome::Refused(BaseNotKept);
-        }
-        let total = match self.checkpoints.get(&seg.base.height) {
-            Some(&(frame, total)) if frame == seg.base.frame => total,
-            _ => return MergeOutcome::Refused(BaseNotKept),
-        };
-        if self.final_total.saturating_sub(total) > self.cfg.history_budget_bytes {
-            return MergeOutcome::Refused(HistoryBudget);
-        }
-        self.merged.insert(id, (sh, cut.at.frame));
-        self.merged_segments.insert(sh, id);
-        MergeOutcome::Accepted
-    }
-
-    /// The voters the next epoch would have with `changes`, and without `less` too if given.
-    fn voters_after(&self, changes: &Changes, less: Option<MemberKey>) -> usize {
-        let votes = |k: &MemberKey| match changes.voters.get(k) {
-            Some((_, v)) => *v,
-            None => !self.cfg.non_voters.contains(k),
-        };
-        let kept = self
-            .cfg
-            .members
-            .iter()
-            .filter(|k| !changes.leaves.contains_key(k) && Some(**k) != less && votes(k))
-            .count();
-        kept + changes.admits.keys().filter(|k| Some(**k) != less).count()
-    }
-
-    /// A `Voter{key, votes}` by `e`'s author, a member (S3 v1.16; agreement.md 8, "Non-voters"): `Ok(true)` if it
-    /// takes effect at this epoch's end, `Ok(false)` if it is counted in the demotion tally without deciding yet, or
-    /// the void's reason.
-    /// - A promotion is k's own only (@design-reviewer's H1 on Part 1): a voter's promotion of another would turn that
-    ///   member's crash into a voter fault, so one faulty voter could stall a session within t. k signing it is the
-    ///   evidence that k is alive; pe-app's dwell decides when k asks. A demotion follows `voter_rule` (ruling A).
-    /// - A demotion by the tally is stale (`NoChange`) when stamped at or below k's newest final entry, and drops from
-    ///   the tally once k has a final entry stamped at or after it (M1 on Part 1).
-    /// - `NoChange`: `key` isn't a member, is leaving, or already votes as asked; or this epoch's end already changes
-    ///   its vote (a second valid one is a no-op).
-    /// - `LastMember`: the demotion would leave the next epoch with no voter.
-    fn voter_change(
-        &self,
-        e: &SignedEntry,
-        key: MemberKey,
-        votes: bool,
-        changes: &Changes,
-        tally: &mut Tally,
-    ) -> Result<bool, pe_seams::agree::VoidReason> {
-        use pe_seams::agree::VoidReason;
-        let author = e.entry.author;
-        let author_votes = !self.cfg.non_voters.contains(&author);
-        if votes && author != key {
-            return Err(VoidReason::NotAuthorized);
-        }
-        if !self.cfg.members.contains(&key)
-            || changes.leaves.contains_key(&key)
-            || changes.voters.contains_key(&key)
-            || self.cfg.non_voters.contains(&key) != votes
-        {
-            return Err(VoidReason::NoChange);
-        }
-        if votes {
-            return Ok(true);
-        }
-        if self.voters_after(changes, Some(key)) == 0 {
-            return Err(VoidReason::LastMember);
-        }
-        match self.cfg.voter_rule {
-            _ if author == key => Ok(true),
-            VoterRule::SelfOnly => Err(VoidReason::NotAuthorized),
-            VoterRule::AnyVoter => {
-                if author_votes {
-                    Ok(true)
-                } else {
-                    Err(VoidReason::NotAuthorized)
-                }
-            }
-            VoterRule::SelfOrTally => {
-                if !author_votes {
-                    return Err(VoidReason::NotAuthorized);
-                }
-                if tally.stale(&key, e.entry.stamp) {
-                    return Err(VoidReason::NoChange);
-                }
-                // q of the epoch's voters, none of them k (@design-reviewer's M1 on the plan); stamped, so a vote from
-                // k's old lag goes once k catches up (M1 on Part 1).
-                let signed = tally.count_demote(key, author, e.entry.stamp);
-                Ok(signed >= pe_seams::agree::quorum(self.cfg.voters().len()))
-            }
-        }
-    }
-
-    /// E, the reconfiguring cut, became final with `changes`: the epoch ends at it, and the next starts from it with the
-    /// members less the leavers and with the admitted keys (agreement.md 8). The old core is kept a while to finish E's
-    /// suffix with members that lag.
-    /// At an epoch switch (E at `at`): what a leaver signed past E and this member took in before it switched (a
-    /// member that had switched refuses it as NotMember) leaves the prediction, as it would have at a member that
-    /// switched first, and its chain leaves `pred_head`, so this member's vote and timeout heads (`heads_beyond`) claim
-    /// nothing a switched member can hold. No cut will ever judge such an entry, so each is void as `AfterLeave` at E:
-    /// only here, where it was held and served (local: a member that never held it records nothing). Each frame that
-    /// lost one is reported changed.
-    fn sweep_non_members(&mut self, at: CutRef) {
-        let members = &self.cfg.members;
-        let mut swept: Vec<SignedEntry> = Vec::new();
-        let mut frames: Vec<Frame> = Vec::new();
-        for (f, v) in self.predicted.iter_mut() {
-            let before = v.len();
-            v.retain(|(_, e)| {
-                let keep = members.contains(&e.entry.author);
-                if !keep {
-                    swept.push(e.clone());
-                }
-                keep
-            });
-            if v.len() != before {
-                frames.push(*f);
-            }
-        }
-        self.predicted.retain(|_, v| !v.is_empty());
-        self.pred_head.retain(|k, _| members.contains(&k.author));
-        self.hinted.retain(|_, (author, _, _, _)| members.contains(author));
-        for e in &swept {
-            self.voided(e, pe_seams::agree::VoidReason::AfterLeave, at);
-        }
-        for f in frames {
-            self.rebuild_reporting(f, true);
-        }
-    }
-
-    fn switch_epoch(&mut self, e: &Block, root: Hash, changes: Changes) {
-        let old_members = self.cfg.members.clone();
-        // The tally is per epoch; the world follows the silence tally's removals by `Remove{k, Departed}`, which every
-        // member offers while k awaits departure (`take_protocol`; duplicates are harmless).
-        self.tally = self.tally.next(e.cut.at.frame, changes.silent.iter().copied());
-        self.voted.clear();
-        let leavers: Vec<MemberKey> = changes.leaves.into_keys().collect();
-        for k in &leavers {
-            self.heard_new.remove(k);
-            self.acting.remove(k);
-            self.joined.remove(k);
-            // Its entries past E are never judged, so its count would never come down.
-            self.pending_by_author.remove(k);
-        }
-        let admitted_roles: Vec<(MemberKey, u32)> = changes.admits.into_iter().map(|(k, (_, r))| (k, r)).collect();
-        let admitted: Vec<MemberKey> = admitted_roles.iter().map(|(k, _)| *k).collect();
-        // Its entries stamped below E's frame have no effect (S3 v1.20), and the horizon counts it from E's frame until
-        // its chain says more (S2 v1.15). Leavers first, so a key in both would keep its admission (not reachable: an
-        // `Admit` of a current member is `NoChange`; @fable-reviewer's Low on 390fcb0e1).
-        for k in &leavers {
-            self.admitted_at.remove(k);
-        }
-        for k in &admitted {
-            self.admitted_at.insert(*k, e.cut.at.frame);
-        }
-        self.gov = self.gov.next(&admitted_roles, &leavers);
-        // Not heard acting yet: the joiner's clock starts at the next tick, and pe-app gives it `T_join` (S3 v1.20).
-        self.joined.extend(admitted.iter().copied().filter(|k| *k != self.me));
-        self.cfg.members.retain(|m| !leavers.contains(m));
-        self.cfg.members.extend(admitted.iter().copied());
-        self.cfg.members.sort();
-        // The voter bit (S3 v1.16): a leaver's goes with it; an admitted key votes.
-        for (k, (_, votes)) in &changes.voters {
-            if *votes {
-                self.cfg.non_voters.retain(|m| m != k);
-            } else if !self.cfg.non_voters.contains(k) {
-                self.cfg.non_voters.push(*k);
-            }
-        }
-        let members = self.cfg.members.clone();
-        self.cfg.non_voters.retain(|m| members.contains(m));
-        self.cfg.non_voters.sort();
-        self.former.extend(leavers.iter().copied());
-        self.former.retain(|m| !admitted.contains(m));
-        self.sweep_non_members(e.cut.at);
-        self.start = self.core.certified_chain(e.id()).map(|chain| {
-            let heads = e
-                .cut
-                .heads
-                .iter()
-                .filter_map(|h| self.log.get(&ChainKey { author: h.author, chain: h.chain }, &h.entry).cloned())
-                .collect();
-            let final_high = e
-                .cut
-                .heads
-                .iter()
-                .map(|h| ChainKey { author: h.author, chain: h.chain })
-                .filter_map(|k| self.final_high.get(&k).map(|f| (k, *f)))
-                .collect();
-            codec::encode_start(&crate::epoch::EpochStart {
-                epoch: self.core.epoch(),
-                chain,
-                members: self.cfg.members.clone(),
-                gov: self.gov.clone(),
-                heads,
-                final_high,
-                awaiting: self.tally.awaiting.iter().copied().collect(),
-                non_voters: self.cfg.non_voters.clone(),
-                checkpoints: self.checkpoints.iter().map(|(h, (f, t))| (*h, *f, *t)).collect(),
-                total: self.final_total,
-                merged: self.merged.iter().map(|(id, (seg, f))| (*id, *seg, *f)).collect(),
-                landings: self.landings.for_start(),
-                admitted: self.admitted_at.iter().map(|(k, f)| (*k, *f)).collect(),
-            })
-        });
-        // Kept to serve a member that misses E once the old core is gone (agreement.md 8).
-        if let Some((proposals, top)) = self.core.certified_proposals(e.id()) {
-            let mut bodies = BTreeMap::new();
-            let mut order = std::collections::VecDeque::new();
-            let mut bytes = 0;
-            for (p, b) in self.core.committed_bodies() {
-                let id = p.block.id();
-                order.push_back((id, p.block.height(), b));
-                bytes += b;
-                bodies.insert(id, p);
-            }
-            bodies.extend(proposals.iter().map(|p| (p.block.id(), p.clone())));
-            self.retired.push_back(Retired { epoch: self.core.epoch(), proposals, top, bodies, order, bytes });
-            while self.retired.len() > RETIRED_EPOCHS {
-                self.retired.pop_front();
-            }
-            let kept: Vec<u64> = self.retired.iter().map(|r| r.epoch).collect();
-            self.epoch_served.retain(|(_, e), _| kept.contains(e));
-        }
-        #[allow(unused_mut)]
-        let mut core = Core::new(
-            CoreConfig {
-                line: self.cfg.line,
-                members: self.cfg.voters(),
-                genesis: e.cut.clone(),
-                timing: self.cfg.timing,
-                epoch: self.core.epoch() + 1,
-            },
-            self.me,
-            self.now,
-        );
-        core.set_followers(self.cfg.non_voters.clone());
-        core.set_body_cap(self.cfg.body_bytes);
-        #[cfg(feature = "mutants")]
-        core.set_mutation(self.cfg.mutation);
-        let old = std::mem::replace(&mut self.core, core);
-        self.final_block = self.core.committed().0;
-        self.final_queue.clear();
-        self.abstained = AbstainBook::default();
-        self.old_epoch = Some(OldEpoch {
-            core: old,
-            members: old_members,
-            until: self.now.0 + OLD_EPOCH_KEEP_NS,
-            cut: e.cut.clone(),
-            root,
-            leavers,
-            told: i64::MIN,
-        });
-        self.tell_leavers();
-    }
-
-    /// Tell the members that left at E that E is final here (agreement.md 8: a leaver quits once every remaining
-    /// member has), every [`EPOCH_FINAL_EVERY_NS`] while the old core is kept.
-    fn tell_leavers(&mut self) {
-        let now = self.now.0;
-        let epoch = self.core.epoch();
-        if !self.cfg.members.contains(&self.me) {
-            return;
-        }
-        let Some(old) = self.old_epoch.as_mut() else { return };
-        if now.saturating_sub(old.told) < EPOCH_FINAL_EVERY_NS {
-            return;
-        }
-        old.told = now;
-        let bytes = Bytes::from(codec::encode(&Wire::EpochFinal { epoch }));
-        for m in old.leavers.clone() {
-            self.out.push(Outgoing { to: m, lane: Lane::Protocol, bytes: bytes.clone() });
-        }
-    }
-
-    /// A joiner: tell the members that left at its E that it has started from E (see `greet`).
-    fn greet_former(&mut self) {
-        let now = self.now.0;
-        let epoch = self.core.epoch();
-        let Some((to, until, told)) = self.greet.as_mut() else { return };
-        if now > *until {
-            self.greet = None;
-            return;
-        }
-        if now.saturating_sub(*told) < EPOCH_FINAL_EVERY_NS {
-            return;
-        }
-        *told = now;
-        let bytes = Bytes::from(codec::encode(&Wire::EpochFinal { epoch }));
-        for m in to.clone() {
-            self.out.push(Outgoing { to: m, lane: Lane::Protocol, bytes: bytes.clone() });
-        }
-    }
-
-    /// A core message of a later epoch `e` from `from`, a member of this one (see `later`): keep it, and ask `from`
-    /// for the certificate that ended this member's epoch.
-    fn note_later(&mut self, from: PeerId, e: u64, m: core::Msg, at: HostTime) {
-        if self.later.len() >= LATER_KEPT {
-            self.later.pop_front();
-        }
-        self.later.push_back((from, e, m, at));
-        let cur = self.core.epoch();
-        let ask = self.epoch_asks.entry(from).or_insert((cur, at.0, 0));
-        if ask.0 != cur {
-            *ask = (cur, at.0, 0);
-        }
-        self.ask_epoch_certs(at.0);
-    }
-
-    /// Ask, of each member seen in a later epoch, for the certificate that ended this member's epoch: at once, then
-    /// again after [`EPOCH_ASK_FIRST_NS`], doubling up to [`EPOCH_ASK_MAX_NS`], until this member is past it.
-    fn ask_epoch_certs(&mut self, now: i64) {
-        let cur = self.core.epoch();
-        self.epoch_asks.retain(|_, (e, _, _)| *e == cur);
-        let bytes = Bytes::from(codec::encode(&Wire::FetchEpochCert { epoch: cur }));
-        for (m, (_, next, gap)) in self.epoch_asks.iter_mut() {
-            if now >= *next {
-                *gap = (*gap * 2).clamp(EPOCH_ASK_FIRST_NS, EPOCH_ASK_MAX_NS);
-                *next = now.saturating_add(*gap);
-                self.out.push(Outgoing { to: *m, lane: Lane::Protocol, bytes: bytes.clone() });
-            }
-        }
-    }
-
-    /// Replay the kept core messages of the epoch this member has now reached; drop those of earlier ones.
-    fn replay_later(&mut self) {
-        let cur = self.core.epoch();
-        if !self.later.iter().any(|(_, e, _, _)| *e <= cur) {
-            return;
-        }
-        let (due, keep): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.later).into_iter().partition(|(_, e, _, _)| *e <= cur);
-        self.later = keep.into();
-        for (from, e, m, at) in due {
-            if e == cur && self.cfg.members.contains(&from) {
-                let _ = self.core.receive(from, m, at, self.verifier.as_ref());
-            }
-        }
-        // Members still ahead (several epochs missed): ask them for the certificate ending this epoch too.
-        let now = self.now.0;
-        let ahead: Vec<PeerId> =
-            self.later.iter().map(|(f, _, _, _)| *f).filter(|f| self.cfg.members.contains(f)).collect();
-        for f in ahead {
-            let ask = self.epoch_asks.entry(f).or_insert((cur, now, 0));
-            if ask.0 != cur {
-                *ask = (cur, now, 0);
-            }
-        }
-    }
-
-    /// The certificate that ended `epoch`, as this member serves it (tests).
-    #[cfg(test)]
-    pub(crate) fn retired_cert(&self, epoch: u64) -> Option<(Vec<core::Proposal>, Qc)> {
-        self.retired.iter().find(|r| r.epoch == epoch).map(|r| (r.proposals.clone(), r.top.clone()))
-    }
-
-    /// An epoch certificate for this member's own epoch (agreement.md 8: it missed the reconfiguring cut E): check it
-    /// against the epoch's members, then take it into the core, which commits E by the two-chain rule and fetches the
-    /// ancestors this member lacks. E's entries come by fetch as any final cut's, and the switch to the next epoch is
-    /// this member's own, from E's changes. A certificate for another epoch is stale or early: dropped.
-    fn take_epoch_cert(
-        &mut self,
-        from: PeerId,
-        epoch: u64,
-        proposals: Vec<core::Proposal>,
-        top: Qc,
-        at: HostTime,
-    ) -> Result<(), Fault> {
-        if epoch != self.core.epoch() {
-            return Ok(());
-        }
-        let mut members = self.cfg.members.clone();
-        members.sort();
-        members.dedup();
-        let chain = crate::epoch::chain_of(&proposals, &top);
-        if let Err(why) =
-            crate::epoch::verify_certificate(&chain, self.cfg.line, epoch, &members, self.verifier.as_ref())
-        {
-            return Err(self.fault(from, None, FaultKind::Protocol, format!("an epoch certificate refused: {why}")));
-        }
-        match self.core.adopt(proposals, &top, at, self.verifier.as_ref()) {
-            Ok(()) => Ok(()),
-            Err(f) => Err(self.fault(from, None, fault_kind(&f), format!("an epoch certificate refused: {f:?}"))),
-        }
-    }
-
-    /// The previous epoch's core, while kept: time it out, propose and vote suffix cuts (E's frame and heads, with
-    /// E's root), and send what it says to the old members.
-    /// One byte budget for committed bodies (@fable-reviewer): the ended epochs' are dropped oldest first while they and
-    /// the current core's exceed `body_bytes` ([`core::BODY_BYTES`] by default). An ended epoch's certificate and E's
-    /// suffix stay.
-    fn trim_retired(&mut self) {
-        let mut total = self.core.body_bytes() + self.retired.iter().map(|r| r.bytes).sum::<usize>();
-        for r in self.retired.iter_mut() {
-            while total > self.cfg.body_bytes {
-                let Some((id, _, b)) = r.order.pop_front() else { break };
-                if !r.proposals.iter().any(|p| p.block.id() == id) {
-                    r.bodies.remove(&id);
-                }
-                r.bytes -= b;
-                total -= b;
-            }
-        }
-    }
-
-    fn tick_old_epoch(&mut self) {
-        let now = self.now;
-        let Some(old) = self.old_epoch.as_mut() else { return };
-        if now.0 > old.until {
-            self.old_epoch = None;
-            return;
-        }
-        self.tell_leavers();
-        let Some(old) = self.old_epoch.as_mut() else { return };
-        old.core.tick(now, self.signer.as_ref());
-        if let Some(lead) = old.core.lead()
-            && now >= lead.not_before
-        {
-            let cut = Cut {
-                at: CutRef { line: old.cut.at.line, height: lead.parent.height() + 1, frame: old.cut.at.frame },
-                heads: old.cut.heads.clone(),
-            };
-            old.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref());
-        }
-        let suffix = old
-            .core
-            .votable()
-            .filter(|p| p.block.cut.at.frame == old.cut.at.frame && p.block.cut.heads == old.cut.heads)
-            .map(|p| p.block.id());
-        if let Some(id) = suffix {
-            old.core.vote(id, old.root, SelfTest::NotRun, Vec::new(), now, self.signer.as_ref());
-        }
-        let epoch = old.core.epoch();
-        let members = old.members.clone();
-        let out = old.core.take_out();
-        let _ = old.core.take_events();
-        for (to, msg) in out {
-            let w = if epoch == 0 { Wire::Core(msg) } else { Wire::Epoch(epoch, msg) };
-            let bytes = Bytes::from(codec::encode(&w));
-            match to {
-                To::All => {
-                    for m in members.iter().filter(|m| **m != self.me) {
-                        self.out.push(Outgoing { to: *m, lane: Lane::Protocol, bytes: bytes.clone() });
-                    }
-                }
-                To::One(k) => self.out.push(Outgoing { to: k, lane: Lane::Protocol, bytes }),
-            }
-        }
-    }
-
-    /// E, the epoch's reconfiguring cut, if `cut`'s ancestry from the final cut (itself included) has one: the first
-    /// block that makes a membership change (a `Leave` or an `Admit`) effective. Its descendants in this epoch must be
-    /// suffix cuts.
-    fn reconfig_of(&self, cut: &Cut) -> Result<Option<Cut>, Vec<EntryRef>> {
-        let Some((chain, ids)) = self.ancestry_ids(cut) else { return Ok(None) };
-        let at = self.fold(&chain, &ids)?;
-        Ok(at.map(|i| chain[i].cut.clone()))
-    }
-
-    /// A final cut at `cut` voided `e`: report it, and keep the reason for `void_reason`.
-    fn voided(&mut self, e: &SignedEntry, reason: pe_seams::agree::VoidReason, cut: CutRef) {
-        self.void_reasons.insert(e.id(), (e.entry.stamp, reason));
-        self.events.push(AgreeEvent::Voided { entry: e.id(), author: e.entry.author, reason, cut });
-    }
-
     fn trim(&mut self) {
+        // (M2 F6) Nothing is final: the served (linked) entries leave memory below the present less `keep_s`, and above
+        // it while over `keep_bytes` below the replica's tail, each frame to the spill first. The chain log keeps
+        // every entry (spec 5), so this bounds memory only. A silent member holds h still but not this.
+        let Some(present) = self.present else { return };
         let window = (self.cfg.keep_s * self.rate_hz as f64).ceil() as u64;
-        let cap = Frame(self.final_frame().0.saturating_sub(window));
-        let pin = self.pin_floor();
-        let mut to = self.keep_cv.max(cap).min(self.final_frame());
-        if let Some(p) = pin {
-            to = to.min(p);
-        }
-        // The replica's tail (S2 v1.15) pins down to the time cap only.
+        let cap = Frame(present.0.saturating_sub(window));
+        let mut to = cap;
         let tail = self.keep_tail.map(|t| t.max(cap));
-        if let Some(t) = tail {
-            to = to.min(t);
-        }
         if let Some(spill) = &self.spill {
             // The log covers every frame trimmed from here on, empty ones too (L2 on d8f524ae0).
             spill.borrow_mut().start(self.kept_from);
         }
-        // The first frame left in memory for want of this tick's allowance.
         let mut stopped = None;
         loop {
-            let first = self.final_by_frame.keys().next().copied();
+            let first = self
+                .final_by_frame
+                .keys()
+                .next()
+                .copied()
+                .into_iter()
+                .chain(self.predicted.keys().next().copied())
+                .min();
             match first {
                 Some(f) if f < to => {}
-                Some(f)
-                    if self.final_bytes > self.cfg.keep_bytes && f < self.keep_floor && tail.is_none_or(|t| f < t) =>
-                {
-                    if pin.is_some_and(|p| f >= p) {
-                        // Kept over the cap (ruling C): the merge window bounds how long.
-                        self.pinned_over_cap += 1;
-                        break;
-                    }
-                    to = Frame(f.0 + 1)
+                Some(f) if self.final_bytes > self.cfg.keep_bytes && tail.is_none_or(|t| f < t) => {
+                    // Saturating: `f` may be an entry's stamp at `u64::MAX`, and `f` is trimmed below either way.
+                    to = Frame(f.0.saturating_add(1))
                 }
                 _ => break,
             }
@@ -4863,24 +3540,24 @@ impl Node {
                 stopped = Some(f);
                 break;
             }
-            // Not below the node's start frame: no spill reads there (a joiner's starts at E), so it goes to the hold.
+            let mut v = self.final_by_frame.remove(&f).unwrap_or_default();
+            v.extend(self.predicted.remove(&f).into_iter().flatten().map(|(_, e)| e));
+            self.order(&mut v);
             if f >= self.started_at
-                && let (Some(v), Some(spill)) = (self.final_by_frame.get(&f), &self.spill)
+                && let Some(spill) = &self.spill
             {
                 // On disk before it leaves memory (P2-8): a re-run below `kept_from` reads it back.
-                spill.borrow_mut().append(f, v);
+                spill.borrow_mut().append(f, &v);
             }
-            // No spill read covers it afterwards: held for the replica's next note (S2 v1.28).
             let covered = f >= self.started_at && self.spill.as_ref().is_some_and(|s| s.borrow().covers(f));
-            if let Some(v) = self.final_by_frame.remove(&f) {
-                self.final_bytes = self.final_bytes.saturating_sub(v.iter().map(entry_bytes).sum());
-                for e in &v {
-                    self.final_at.remove(&place_of(e));
-                }
-                self.trim_budget = self.trim_budget.saturating_sub(v.len().max(1));
-                if !covered {
-                    self.hold_below(f, v);
-                }
+            self.final_bytes = self.final_bytes.saturating_sub(v.iter().map(entry_bytes).sum());
+            for e in &v {
+                self.final_at.remove(&place_of(e));
+            }
+            self.trim_budget = self.trim_budget.saturating_sub(v.len().max(1));
+            self.held_at.remove(&f);
+            if !covered && !v.is_empty() {
+                self.hold_below(f, v);
             }
             self.view_by_frame.remove(&f);
         }
@@ -4927,280 +3604,6 @@ impl Node {
 
     // ---- the core's output ----
 
-    fn pump(&mut self) {
-        let epoch = self.core.epoch();
-        for (to, msg) in self.core.take_out() {
-            let w = if epoch == 0 { Wire::Core(msg) } else { Wire::Epoch(epoch, msg) };
-            match to {
-                To::All => self.send_all(Lane::Protocol, &w, &[]),
-                To::One(k) => {
-                    self.out.push(Outgoing { to: k, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(&w)) })
-                }
-            }
-        }
-        for e in self.core.take_events() {
-            match e {
-                CoreEvent::Proposed { block, proposer } => {
-                    if let Some(cut) = self.core.cut_ref(&block) {
-                        self.events.push(AgreeEvent::Proposed { cut, proposer });
-                    }
-                }
-                CoreEvent::Final { block, qc } => {
-                    // A suffix cut (its parent's frame and heads) is never reported: the epoch's final log ends at E.
-                    let parent = self.core.block(&block.parent).map(|p| p.cut.clone());
-                    if parent.is_some_and(|p| p.at.frame == block.cut.at.frame && p.heads == block.cut.heads) {
-                        continue;
-                    }
-                    self.events.push(AgreeEvent::CutFinal {
-                        cut: block.cut.at,
-                        root: qc.root,
-                        voters: qc.votes.iter().map(|v| v.0).collect(),
-                    });
-                    self.final_queue.push((block, qc));
-                }
-                CoreEvent::RootSplit { block, roots } => {
-                    if let Some(cut) = self.core.cut_ref(&block) {
-                        self.events.push(AgreeEvent::RootSplit { cut, roots });
-                    }
-                }
-                CoreEvent::Conflict { block } => {
-                    self.events.push(AgreeEvent::Fault(Fault {
-                        from: self.me,
-                        author: None,
-                        kind: FaultKind::Protocol,
-                        detail: format!("conflicting final block {:?}: more than t faulty", block),
-                    }));
-                }
-                CoreEvent::Equivocation { member, view } => {
-                    self.events.push(AgreeEvent::Fault(Fault {
-                        from: member,
-                        author: Some(member),
-                        kind: FaultKind::Equivocation,
-                        detail: format!("two messages in view {view}"),
-                    }));
-                }
-                CoreEvent::VerdictEquivocation { member, cut } => {
-                    self.events.push(AgreeEvent::Fault(Fault {
-                        from: member,
-                        author: Some(member),
-                        kind: FaultKind::Equivocation,
-                        detail: format!("two self-test verdicts for the split at height {}", cut.height),
-                    }));
-                }
-                CoreEvent::CannotCatchUp => self.events.push(AgreeEvent::CannotCatchUp),
-            }
-        }
-        self.finalize();
-        self.ask();
-    }
-
-    fn cast(&mut self, cut: &CutRef, root: Hash, self_test: SelfTest) -> VoteResult {
-        // The current view's proposal for this cut, if this member may still vote for it; else a revote of the cut its
-        // latest vote went to (the new root counts from the next view; the verdict went out as a report).
-        let id = match self.candidate() {
-            Some((p, Check::Ok)) if p.block.cut.at == *cut && !self.held(cut.frame) => p.block.id(),
-            _ if self.core.last_vote_on(cut) => return VoteResult::AlreadyVotedThisView,
-            _ => return VoteResult::NotVotable,
-        };
-        let heads = self.heads_beyond(cut);
-        if self.core.vote(id, root, self_test, heads, self.now, self.signer.as_ref()).is_some() {
-            self.events.push(AgreeEvent::Voted { cut: *cut, root, self_test });
-            VoteResult::Voted
-        } else {
-            VoteResult::NotVotable
-        }
-    }
-
-    /// The proposal the core allows a vote for, with the node's check of its cut; none while this member abstains
-    /// from it (the outage rule).
-    fn candidate(&self) -> Option<(&core::Proposal, Check)> {
-        let (p, c) = self.checked_candidate()?;
-        if matches!(c, Check::Ok) && self.abstains(p).is_some() {
-            return None;
-        }
-        Some((p, c))
-    }
-
-    /// The own entry's seq this member abstains from `p` for (agreement.md 3, coordinator): the lowest
-    /// one the cut omits, stamped at or above the parent's frame and below the cut's, while its bound allows
-    /// ([`AbstainBook`]).
-    fn abstains(&self, p: &core::Proposal) -> Option<u64> {
-        if self.core.mutated(Mutation::NoAbstention) {
-            return None;
-        }
-        let parent = self.core.block(&p.block.parent)?;
-        let seq = self.omitted_own(&parent.cut, &p.block.cut).first().map(|e| e.entry.seq)?;
-        self.abstained.abstains(seq, p.block.view).then_some(seq)
-    }
-
-    /// This member's own entries `cut` omits, stamped at or above `parent`'s frame and below `cut`'s, oldest first
-    /// (at most [`ABSTAIN_PUSH`]). An own chain's stamps never fall, so they are the first ones above the cut's head.
-    fn omitted_own(&self, parent: &Cut, cut: &Cut) -> Vec<SignedEntry> {
-        let Some((key, _, _)) = self.my_head else { return Vec::new() };
-        let from = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map_or(0, |h| h.seq);
-        let Some(seqs) = self.by_seq.get(&key) else { return Vec::new() };
-        let mut out = Vec::new();
-        for id in seqs.range(from.saturating_add(1)..).map(|(_, id)| id) {
-            let Some(e) = self.log.get(&key, id) else { break };
-            if e.entry.stamp >= cut.at.frame || out.len() >= ABSTAIN_PUSH {
-                break;
-            }
-            if e.entry.stamp >= parent.at.frame {
-                out.push(e.clone());
-            }
-        }
-        out
-    }
-
-    /// Record an abstention from the current proposal, if this member abstains from it: time out its view at once,
-    /// carrying this member's heads, and push the omitted entries (lost in the outage, or still in flight).
-    fn note_abstention(&mut self) {
-        let Some((p, Check::Ok)) = self.checked_candidate() else { return };
-        let Some(seq) = self.abstains(p) else { return };
-        let view = p.block.view;
-        let parent = self.core.block(&p.block.parent).map(|b| b.cut.clone());
-        let cut = p.block.cut.clone();
-        if !self.abstained.note(seq, view) {
-            return;
-        }
-        self.abstentions += 1;
-        if view == self.core.view() {
-            self.core.abstain();
-        }
-        let push = parent.map(|parent| self.omitted_own(&parent, &cut)).unwrap_or_default();
-        if !push.is_empty() {
-            self.send_all(Lane::Action, &Wire::Entries(within_msg_bytes(push)), &[]);
-        }
-    }
-
-    /// The proposal the core allows a vote for, with the node's check of its cut (before the outage rule).
-    ///
-    /// The check walks every entry from the final cut to the cut. It runs for each message received (the outage rule
-    /// and the pinned re-cast ask for it) and a few times a tick, so a member that votes late, because its replica steps
-    /// behind or it is back from a long dark, would pay for its whole finality lag each time (M1 redo F4; about 20 ms a
-    /// walk and 2,000 walks a tick after a 5-minute absence). So an answer is kept while the epoch and the final block
-    /// stay the same:
-    /// - an `Ok`, or a reject other than `FrameInFuture` (which the present can lift), for the same proposal: arriving
-    ///   entries can't change it;
-    /// - a `Missing`, while any entry it names is still absent, for the same proposal or one descending from it
-    ///   ([`Node::missing_carries`]): the cut needs every named entry (the walk names, per chain segment, the first one
-    ///   it can't find going back from the head), so it can't be `Ok` without them. Each arrival strikes its name
-    ///   ([`Node::insert_checked`]), so the answer names a shrinking set; once every name has arrived, the cut is
-    ///   checked afresh, which may name the next gap down a segment. A kept `Missing` can hide a reject: if some named
-    ///   entries arrive and a fresh walk would now refuse the cut, this member answers `Missing` until the rest arrive or
-    ///   the proposal moves to another branch. That only delays a refusal; nothing unchecked is voted for, since a vote
-    ///   needs an `Ok`.
-    ///
-    /// `None` is checked again each time: before the walk it is cheap (no parent block or no present yet), and after it
-    /// (the fold answering an empty error) a certified chain doesn't link, which takes more than t faulty voters.
-    /// A kept `Ok` assumes the present never moves back past the frame tolerance: pe-net's clock is steered gradually,
-    /// and the cut was checked once at an honest present (@chunks-reviewer's note on 02bdd909).
-    fn checked_candidate(&self) -> Option<(&core::Proposal, Check)> {
-        let p = self.core.votable()?;
-        let key = (self.core.epoch(), self.final_block, p.block.id());
-        let carries =
-            self.check_cache.borrow().as_ref().is_some_and(|m| !m.absent.is_empty() && self.missing_carries(m, p));
-        if let Some(m) = self.check_cache.borrow_mut().as_mut() {
-            if carries && let Check::Missing(ids) = &m.check {
-                if m.absent.len() < ids.len() {
-                    m.check = Check::Missing(ids.iter().filter(|id| m.absent.contains(id)).copied().collect());
-                }
-                (m.key, m.height) = (key, p.block.height());
-                return Some((p, m.check.clone()));
-            }
-            if m.key == key && !matches!(m.check, Check::Missing(_)) {
-                return Some((p, m.check.clone()));
-            }
-        }
-        let (p, c) = self.check_candidate(p)?;
-        let absent = match &c {
-            Check::Ok => HashSet::new(),
-            Check::Reject(r) if *r != cuts::Reject::FrameInFuture => HashSet::new(),
-            Check::Missing(ids) if !ids.is_empty() => ids.iter().copied().collect(),
-            _ => return Some((p, c)),
-        };
-        *self.check_cache.borrow_mut() =
-            Some(CheckMemo { key, height: p.block.height(), check: c.clone(), absent, walked: self.now });
-        Some((p, c))
-    }
-
-    /// Whether the `Missing` kept in `m` is for the votable proposal `p` or one of its ancestors, with the same epoch and
-    /// final block. A descendant's check walks every block from the final cut to its cut, the kept proposal's
-    /// included, so it needs every entry the kept one named: while one is absent, `p` can't be `Ok` either. (A returner
-    /// takes in a run of new proposals as it catches up: checked afresh, each would walk its whole lag again.)
-    fn missing_carries(&self, m: &CheckMemo, p: &core::Proposal) -> bool {
-        if !matches!(m.check, Check::Missing(_)) || m.key.0 != self.core.epoch() || m.key.1 != self.final_block {
-            return false;
-        }
-        let mut x = p.block.id();
-        loop {
-            if x == m.key.2 {
-                return true;
-            }
-            let Some(b) = self.core.block(&x) else { return false };
-            if b.height() <= m.height {
-                return false;
-            }
-            x = b.parent;
-        }
-    }
-
-    /// Whether `receive`'s per-message abstention and re-cast may take the votable proposal as not `Ok` with no walk and no
-    /// copy of the names: a `Missing` kept for it or an ancestor ([`Node::missing_carries`]) that still names an
-    /// absent entry, or any `Missing` walked since this tick began. The second bounds a returner's walks on this path
-    /// to one a tick: as it catches up, each message can bring the one entry the last walk named, or move its final
-    /// block (which ends a carry), and each walk costs its whole lag (about 56 walks a tick after a 5-minute absence,
-    /// each about 17 ms). Both callers act only on `Ok`, so this only puts off an abstention or a re-cast on a proposal
-    /// that became `Ok` within the tick to the tick's own call, which checks afresh; the vote is never gated.
-    fn kept_missing(&self) -> bool {
-        let Some(p) = self.core.votable() else { return false };
-        self.check_cache.borrow().as_ref().is_some_and(|m| {
-            let walked_now = m.walked == self.now && matches!(m.check, Check::Missing(_));
-            walked_now || (!m.absent.is_empty() && self.missing_carries(m, p))
-        })
-    }
-
-    /// [`Node::checked_candidate`]'s check of the votable proposal `p`, done afresh.
-    fn check_candidate<'a>(&self, p: &'a core::Proposal) -> Option<(&'a core::Proposal, Check)> {
-        self.candidate_checks.set(self.candidate_checks.get() + 1);
-        let parent = self.core.block(&p.block.parent)?;
-        let present = self.present?;
-        if self.core.mutated(Mutation::AcceptProposalUnchecked) {
-            return Some((p, Check::Ok));
-        }
-        // Past the epoch's reconfiguring cut E, only a suffix cut: E's frame and heads (agreement.md 8).
-        match self.reconfig_of(&parent.cut) {
-            Ok(Some(e)) => {
-                let suffix = p.block.cut.at.frame == e.at.frame
-                    && p.block.cut.heads == e.heads
-                    && p.block.cut.at.height == parent.cut.at.height + 1;
-                return Some((p, if suffix { Check::Ok } else { Check::Reject(cuts::Reject::AfterReconfig) }));
-            }
-            Err(missing) if !missing.is_empty() => return Some((p, Check::Missing(missing))),
-            _ => {}
-        }
-        let mut c = if !p.block.cut.at.frame.0.is_multiple_of(self.cfg.cut_every(self.rate_hz)) {
-            Check::Reject(cuts::Reject::OffGrid)
-        } else {
-            cuts::check(&self.log, &parent.cut, &p.block.cut, present, self.tolerance_frames(), &self.cfg.members)
-        };
-        // The d1 rule counts from the previous final cut, not the parent: every entry the cut's uncommitted ancestry
-        // includes must be held too, or the root can't be the final log's (the pipelined-void fix).
-        if matches!(c, Check::Ok) {
-            let (chain, ids) = self.ancestry_ids(&p.block.cut)?;
-            if let Err(missing) = self.fold(&chain, &ids) {
-                if missing.is_empty() {
-                    return None;
-                }
-                c = Check::Missing(missing);
-            }
-        }
-        if self.core.mutated(Mutation::VoteWithoutChainValidation) && matches!(c, Check::Missing(_)) {
-            return Some((p, Check::Ok));
-        }
-        Some((p, c))
-    }
-
     /// This member's linked chain heads beyond its final cut (for its timeouts).
     fn heads_beyond_final(&self) -> Vec<pe_seams::ChainHead> {
         let fin = &self.final_heads;
@@ -5245,7 +3648,7 @@ impl Node {
     /// frame (the line's first frame if it has none). Never back.
     pub(crate) fn own_next(&self) -> Frame {
         let last = self.my_head.and_then(|(k, _, id)| self.log.get(&k, &id)).map(|e| e.entry.stamp);
-        let floor = self.admitted_at.get(&self.me).copied().unwrap_or(self.cfg.genesis.at.frame);
+        let floor = self.opened_at(&self.me);
         [last, self.stepped].into_iter().flatten().fold(floor, Frame::max)
     }
 
@@ -5311,6 +3714,39 @@ impl Node {
     /// (its next-stamp frame never goes back). Its heads count as known seqs for the range refetch, so a lost tail is
     /// fetched and asked again until it fills; with them held, the author's chains no longer hold the horizon below
     /// its next-stamp frame.
+    /// (M2 F6) A fork of `author`'s chain `key` at `seq`, after `prev`: record it, send its branches to every other
+    /// member, and take the fork rule's choice. The branches go to every other member because a member that holds one
+    /// only never learns of the other otherwise (cuts naming heads forced it before F6), and the fork rule then picks
+    /// differently on the two, which serve different sets for good (@harness-eng's hostile row). Both are the author's
+    /// own signatures, so this is its proof as well. Bounded so a fork crosses each link a bounded number of times
+    /// (@engine-architect's M2 on b8d714418): the first two branches once, when the fork is found (`new` the entry just
+    /// taken in that made it a fork, or `None` when its predecessor came last: then the two lowest ids), and after that
+    /// a new branch only when it becomes the rule's choice (the lowest id), the only one a member still needs. pe-log
+    /// keeps every branch; the author's check budget bounds how many arrive.
+    fn found_fork(
+        &mut self,
+        author: MemberKey,
+        key: ChainKey,
+        prev: Option<EntryRef>,
+        seq: u64,
+        new: Option<EntryRef>,
+    ) {
+        self.events.push(AgreeEvent::Equivocation { author, chain: key.chain, seq });
+        let branches: Vec<SignedEntry> = self.log.next_of(&key, prev).into_iter().cloned().collect();
+        let send: Vec<SignedEntry> = match new {
+            Some(id) if branches.len() > 2 => branches.into_iter().take(1).filter(|w| w.id() == id).collect(),
+            _ => branches.into_iter().take(2).collect(),
+        };
+        #[cfg(test)]
+        {
+            self.forks_forwarded += send.len() as u64;
+        }
+        if !send.is_empty() {
+            self.send_all(Lane::Action, &Wire::Entries(send), &[]);
+        }
+        self.refork(key, prev, seq);
+    }
+
     fn take_heads(&mut self, from: PeerId, h: codec::Heads, at: HostTime) -> Result<(), Fault> {
         if h.author != from || self.relaying.is_some() {
             let detail = "a head announcement not from its author".to_string();
@@ -5318,6 +3754,12 @@ impl Node {
         }
         if h.author == self.me || !self.cfg.members.contains(&h.author) {
             return Ok(());
+        }
+        // (M2 F6) An announcement held from before the author's current admission is dropped, so the never-back
+        // check below doesn't hold a re-admitted author to its old next-stamp frame.
+        let opened = self.opened_at(&h.author);
+        if self.announced_opened.get(&h.author).is_some_and(|f| *f != opened) {
+            self.forget_announcement(&h.author);
         }
         if let Some((next, _, when)) = self.announced.get(&h.author)
             && (h.next < *next || at.0.saturating_sub(when.0) < HEADS_MIN_NS)
@@ -5332,8 +3774,152 @@ impl Node {
         // counts it, at the present plus the frame tolerance, as `Progress` is clamped, so one lie moves the horizon no
         // further than that (@fable-reviewer and @engine-architect on e69000341).
         self.announced_sigs.insert(h.author, h.sig);
+        let author = h.author;
         self.announced.insert(h.author, (h.next, h.chains, at));
+        self.announced_opened.insert(author, opened);
+        self.check_promise(author, None);
         Ok(())
+    }
+
+    /// (M2 F6, @engine-architect's (a)) Whether `author`'s announcement is contradicted by an entry this member holds:
+    /// an announcement promises "nothing more of mine below `next`", so an entry beyond a named chain's head, or on a
+    /// chain it didn't name, stamped below its next-stamp frame breaks it (@engine-architect on the back-dated
+    /// scenario). Promises are per admission: only entries stamped at or above the author's current admission count,
+    /// judged only by an announcement taken in under it (a kick and a new `Admit` is a fresh promise). That makes the
+    /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit` (a member back
+    /// after a drop is refused, pe-app's join), so an honest author signs on one chain per admission, and its
+    /// announcement names its current chain first; its older chains' entries are all below the admission. Four fake
+    /// named chains hide nothing. `only`: check just that entry (one just taken in); else every held entry of the
+    /// current admission. Raises [`AgreeEvent::BrokenPromise`] once per author and admission, and again for an entry
+    /// of it stamped lower than any reported (a relayed proof may name a higher entry than one that arrives later, and
+    /// the record keeps the lowest frame the breach reaches).
+    fn check_promise(&mut self, author: MemberKey, only: Option<&SignedEntry>) {
+        if author == self.me {
+            return;
+        }
+        // Breakers are rare, so reading the admission for each of their entries is cheap.
+        let mut below = None;
+        if let Some((f, low)) = self.broken_promises.get(&author).copied()
+            && f == self.opened_at(&author)
+        {
+            if only.is_none() {
+                return;
+            }
+            below = Some(low);
+        }
+        let Some((next, cs, _)) = self.announced.get(&author) else { return };
+        let next = *next;
+        let named = |chain: &ChainId| cs.iter().find(|c| c.chain == *chain).map(|c| c.seq);
+        let found = match only {
+            // Every entry taken in passes here, so the admission is read only for a candidate.
+            Some(e) => {
+                let beyond = named(&e.entry.chain).is_none_or(|seq| e.entry.seq > seq);
+                let lower = below.is_none_or(|low| e.entry.stamp < low);
+                (beyond && lower && e.entry.stamp < next).then(|| e.clone()).filter(|_| {
+                    let opened = self.opened_at(&author);
+                    e.entry.stamp >= opened
+                })
+            }
+            // Once per announcement (at most every `HEADS_MIN_NS`). A chain whose newest entry is below the
+            // admission is skipped unread (@engine-architect's perf Low on cf8c224fb): the log keeps a departed
+            // author's old chains, and none of their entries can count.
+            None => {
+                let opened = self.opened_at(&author);
+                let mut found = None;
+                for key in self.log.keys().into_iter().filter(|k| k.author == author) {
+                    let from = named(&key.chain).unwrap_or(0);
+                    let newest = (self.by_seq.get(&key).and_then(|m| m.last_key_value()))
+                        .and_then(|(_, id)| self.log.get(&key, id))
+                        .map(|e| e.entry.stamp);
+                    if named(&key.chain).is_none() && newest.is_some_and(|st| st < opened) {
+                        continue;
+                    }
+                    let mut es = self.log.after_by_seq(&key, from).flat_map(|(_, es)| es);
+                    if let Some(e) = es.find(|e| e.entry.stamp < next && e.entry.stamp >= opened) {
+                        found = Some(e.clone());
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        let Some(e) = found else { return };
+        let opened = self.opened_at(&author);
+        if self.announced_opened.get(&author) != Some(&opened) {
+            // An announcement from before the key's current admission judges none of its entries.
+            self.forget_announcement(&author);
+            return;
+        }
+        self.broken_promises.insert(author, (opened, e.entry.stamp));
+        let (chain, seq, stamp) = (e.entry.chain, e.entry.seq, e.entry.stamp);
+        self.events.push(AgreeEvent::BrokenPromise { author, chain, seq, stamp, next });
+        // (The coordinator's ruling) The proof goes to every other member, so each raises the same misbehaviour.
+        let chains = self.announced.get(&author).map(|(_, cs, _)| cs.clone()).unwrap_or_default();
+        if let Some(sig) = self.announced_sigs.get(&author).copied() {
+            let heads = codec::Heads { author, next, chains, sig };
+            self.send_all(Lane::Protocol, &Wire::PromiseProof { heads, entry: e }, &[]);
+        }
+    }
+
+    /// (M2 F6, the coordinator's ruling on the hole scenario) A relayed proof of a broken stamping promise: both
+    /// signatures the author's, the entry its own, and the entry contradicting the announcement as
+    /// [`Node::check_promise`] judges it. A valid one raises the same `BrokenPromise` here, goes on once to every other
+    /// member, and its entry is taken in like any other (it is served, as ruled). A bad signature is the relayer's
+    /// fault; a proof that doesn't contradict is ignored, since an honest relayer may judge under an admission this
+    /// member hasn't folded yet.
+    ///
+    /// An announcement carries no admission, so a relayed one could be from before a kick and a new `Admit`: its
+    /// author stamped nothing past its present then plus the stamp lead. For a key with an opening `Admit` in the fold,
+    /// a relayed proof counts only for an entry stamped at least the frame tolerance above that admission, where no
+    /// earlier admission's announcement can reach. This member's own detection, by tagged announcements, isn't bound
+    /// so.
+    fn take_promise_proof(
+        &mut self,
+        from: PeerId,
+        heads: codec::Heads,
+        e: SignedEntry,
+        at: HostTime,
+    ) -> Result<(), Fault> {
+        let author = heads.author;
+        if e.entry.author != author {
+            let detail = "a promise proof whose entry isn't its announcer's".to_string();
+            return Err(self.fault(from, Some(author), FaultKind::Malformed, detail));
+        }
+        if author == self.me || !self.cfg.members.contains(&author) || self.relaying.is_some() {
+            return Ok(());
+        }
+        let opened = self.opened_at(&author);
+        // Recorded already at this stamp or lower: the entry is still taken in, as any other.
+        if self.broken_promises.get(&author).is_some_and(|(f, low)| *f == opened && *low <= e.entry.stamp) {
+            let _ = self.hold(e, from, at);
+            return Ok(());
+        }
+        let skip_sig = self.mutated(Mutation::NoSignatureCheck);
+        let heads_ok = self.verifier.verify(&author, &codec::heads_signing_bytes(self.cfg.line, &heads), &heads.sig);
+        if !skip_sig && !(heads_ok && e.verify(self.verifier.as_ref())) {
+            return Err(self.fault(from, Some(author), FaultKind::BadSignature, "a promise proof".into()));
+        }
+        let floor = match self.opening_admit(&author) {
+            Some(_) => Frame(opened.0.saturating_add(self.tolerance_frames())),
+            None => opened,
+        };
+        let named = heads.chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
+        let st = e.entry.stamp;
+        if !(named.is_none_or(|seq| e.entry.seq > seq) && st < heads.next && st >= floor) {
+            return Ok(());
+        }
+        self.broken_promises.insert(author, (opened, st));
+        let (chain, seq, next) = (e.entry.chain, e.entry.seq, heads.next);
+        self.events.push(AgreeEvent::BrokenPromise { author, chain, seq, stamp: st, next });
+        self.send_all(Lane::Protocol, &Wire::PromiseProof { heads, entry: e.clone() }, &[from]);
+        let _ = self.hold(e, from, at);
+        Ok(())
+    }
+
+    fn forget_announcement(&mut self, author: &MemberKey) {
+        self.announced.remove(author);
+        self.announced_sigs.remove(author);
+        self.announced_opened.remove(author);
     }
 
     /// (M2 F1) A frame signature: only from its signer, a member of this epoch, on the signature grid within the window,
@@ -5344,7 +3930,7 @@ impl Node {
             let detail = "a frame signature not from its signer".to_string();
             return Err(self.fault(from, Some(f.signer), FaultKind::Protocol, detail));
         }
-        if f.signer == self.me || !self.cfg.members.contains(&f.signer) {
+        if f.signer == self.me || !self.signs_at(&f.signer, f.frame) {
             return Ok(());
         }
         let present = self.sig_present();
@@ -5361,6 +3947,129 @@ impl Node {
         }
         self.sigs.take(&f, present);
         Ok(())
+    }
+
+    /// Take in received entries from `es` until this tick's ingest budget is spent; the rest stay in `es`. The first
+    /// fault, if any.
+    fn ingest(&mut self, from: PeerId, es: &mut impl Iterator<Item = SignedEntry>, at: HostTime) -> Option<Fault> {
+        let work = self.work_begin();
+        let mut first_err = None;
+        while !self.work_over() {
+            let Some(e) = es.next() else { break };
+            let author = e.entry.author;
+            let one = std::time::Instant::now();
+            match self.hold(e.clone(), from, at) {
+                Ok(true) if from == author => self.relay_entry(e, from),
+                Ok(_) => {}
+                Err(f) => {
+                    first_err.get_or_insert(f);
+                }
+            }
+            self.receive_times.longest_entry = self.receive_times.longest_entry.max(nanos_since(one));
+        }
+        self.work_end(work);
+        first_err
+    }
+
+    /// (Row 5's tick budget) At a tick: the entries left from earlier ticks, in order, under what is left of the tick's
+    /// budget, at least one. A sender's faults among them were reported when they arrived queued, so they are only
+    /// counted here.
+    fn drain_ingest(&mut self) {
+        let work = self.work_begin();
+        let mut took = false;
+        loop {
+            if took && self.work_over() {
+                break;
+            }
+            let Some((from, relaying, e, at)) = self.ingest_queue.pop_front() else { break };
+            took = true;
+            let author = e.entry.author;
+            // As it arrived: a relayed entry's faults are its forwarder's, and it is never forwarded again.
+            self.relaying = relaying;
+            let one = std::time::Instant::now();
+            let held = self.hold(e.clone(), from, at);
+            self.relaying = None;
+            if let Ok(true) = held
+                && from == author
+                && relaying.is_none()
+            {
+                self.relay_entry(e, from);
+            }
+            self.receive_times.longest_entry = self.receive_times.longest_entry.max(nanos_since(one));
+        }
+        self.work_end(work);
+    }
+
+    /// (Row 5's tick budget, tests) Entries waiting for a later tick's ingest.
+    #[cfg(test)]
+    pub(crate) fn ingest_queued(&self) -> usize {
+        self.ingest_queue.len()
+    }
+
+    /// (Join alignment A1) Whether an Admit message from `from`, a sender outside the kept keys, may be taken now.
+    fn stranger_admit_due(&self, from: MemberKey, at: HostTime) -> bool {
+        self.stranger_admits.get(&from).is_none_or(|t| at.0.saturating_sub(*t) >= STRANGER_ADMIT_NS)
+    }
+
+    /// (Join alignment A1, C4 (b)) The `Admit` naming `key`, as an entries message to a member: the newest the fold
+    /// holds that admits it (an admin's, taking effect). Failing that, every candidate: the fold's `Admit`s naming
+    /// `key` and, for this node's own key, those it holds ([`Node::own_admits`]); with a table to judge by, only those
+    /// whose author is an admin there, if any is (@neon-reviewer). Before its base a joiner has none (its fold is the
+    /// genesis table, which may name a demoted founder and not a later admin), so it judges nothing then and sends
+    /// them all. At most [`OWN_ADMITS`], newest first with any oversize one last, packed within
+    /// [`ENTRIES_MSG_BYTES`], so a bloated forgery neither pushes the message past the lane's limit nor an honest
+    /// `Admit` out of it (@neon-reviewer). The receiver judges what it takes.
+    fn admit_message_of(&self, key: MemberKey) -> Option<(Lane, Vec<u8>)> {
+        let held: Vec<(pe_seams::GovPlace, SignedEntry)> = (self.fold.ops())
+            .filter(|(_, op)| matches!(op, pe_seams::GovOp::Admit { key: k, .. } if *k == key))
+            .filter_map(|(p, _)| self.entry_at_place(p).map(|e| (*p, e)))
+            .collect();
+        // One that admits: by an admin where it applies, and changing the table (a forged admin claim changes it too,
+        // closing its author's own row).
+        let admits = |(p, e): &(pe_seams::GovPlace, SignedEntry)| {
+            let before = self.fold.table_before(p);
+            before.get(&e.entry.author).is_some_and(|r| r & pe_seams::ROLE_ADMIN != 0)
+                && self.fold.takes_effect(e) == Some(true)
+        };
+        if !self.awaiting
+            && let Some((_, e)) = held.iter().rev().find(|x| admits(x))
+        {
+            return Some((Lane::Action, codec::encode(&Wire::Entries(vec![e.clone()]))));
+        }
+        let mut es: Vec<SignedEntry> = held.into_iter().map(|(_, e)| e).collect();
+        if key == self.me {
+            let own: Vec<SignedEntry> =
+                self.own_admits.values().filter(|o| !es.iter().any(|e| e.id() == o.id())).cloned().collect();
+            es.extend(own);
+        }
+        if !self.awaiting {
+            let table = self.fold.table_at(Frame(u64::MAX));
+            let admin = |e: &SignedEntry| table.get(&e.entry.author).is_some_and(|r| r & pe_seams::ROLE_ADMIN != 0);
+            if es.iter().any(admin) {
+                es.retain(admin);
+            }
+        }
+        // Every candidate at or under an eighth of the cap fits together (at most OWN_ADMITS of them), so the pack only
+        // ever leaves out an oversize one: an admin's normal-sized `Admit` always goes (@engine-architect).
+        let big = ENTRIES_MSG_BYTES / OWN_ADMITS;
+        es.sort_by_key(|e| (entry_bytes(e) > big, std::cmp::Reverse(e.entry.stamp)));
+        let mut total = 0;
+        let mut out = Vec::new();
+        for e in es.into_iter().take(OWN_ADMITS) {
+            let b = entry_bytes(&e);
+            if !out.is_empty() && total + b > ENTRIES_MSG_BYTES {
+                break;
+            }
+            total += b;
+            out.push(e);
+        }
+        (!out.is_empty()).then(|| (Lane::Action, codec::encode(&Wire::Entries(out))))
+    }
+
+    /// (M2 F6) Whether `key`'s frame signature for `frame` counts: it is a member at that frame by the fold (a key
+    /// kicked at s signs through s), or, while this node awaits its base, one of the members its welcome named.
+    fn signs_at(&self, key: &MemberKey, frame: Frame) -> bool {
+        if self.awaiting { self.cfg.members.contains(key) } else { self.fold.is_member_at(key, frame) }
     }
 
     /// The present frame the frame signatures' window counts from: the world clock's, else the frame the replica has
@@ -5411,8 +4120,44 @@ impl Node {
         let Some(stepped) = self.own_stepped() else { return };
         self.progress_sent = Some(now);
         let heads = self.heads_beyond_final();
-        let holds = self.packages.held_ids(MAX_HOLDS);
-        self.send_all(Lane::Protocol, &Wire::Progress { stepped, heads, holds }, &[]);
+        let lateness = self.lateness_out.clone();
+        let w = Wire::Progress { stepped, heads, lateness };
+        self.send_all(Lane::Protocol, &w, &[]);
+        // (M2 F6) A member this node folded out lately (its own `Leave`, say) still gets the receipts: its
+        // `leave_settled` waits on this node's receipt for its `Leave`, which this node's present set no longer covers.
+        let recent: Vec<MemberKey> = (self.folded_out.iter())
+            .filter(|(k, (_, t))| **k != self.me && now.saturating_sub(t.0) < 2 * LEAVE_SETTLE_LIMIT_NS)
+            .map(|(k, _)| *k)
+            .collect();
+        if !recent.is_empty() {
+            let bytes = Bytes::from(codec::encode(&w));
+            for to in recent {
+                self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: bytes.clone() });
+            }
+        }
+    }
+
+    /// (M2 F6) A member's lateness reports on this member's own chain, from its `Progress` (votes carried them
+    /// before). Keep the report of the latest `stepped` (a Progress's frame never goes back on one link), not the highest
+    /// seq, since the percentile sample's seq can fall from one report to the next.
+    fn take_lateness(
+        &mut self,
+        from: MemberKey,
+        stepped: Frame,
+        mine: Option<ChainKey>,
+        lateness: &[crate::codec::Lateness],
+    ) {
+        let Some(mine) = mine else { return };
+        if from == self.me || !self.cfg.members.contains(&from) {
+            return;
+        }
+        let order = (0, stepped.0);
+        for l in lateness.iter().filter(|l| l.author == mine.author && l.chain == mine.chain) {
+            let r = self.reported.entry(from).or_insert((order, mine, l.frames, l.seq));
+            if r.1 != mine || order >= r.0 {
+                *r = (order, mine, l.frames, l.seq);
+            }
+        }
     }
 
     /// A member's `Progress`: keep its stepped frame, and take its head on this member's own chain as an
@@ -5422,6 +4167,40 @@ impl Node {
             return;
         }
         let mine = self.my_head.map(|(k, _, _)| k);
+        let got = self.receipts.entry(from).or_default();
+        for h in &heads {
+            let r = got.entry(ChainKey { author: h.author, chain: h.chain }).or_insert(h.seq);
+            *r = (*r).max(h.seq);
+        }
+        // (M2 F6 plan 2.5, the coordinator's go on the flood measurement) The heads a vote carried ride on Progress, and
+        // claim gaps as they did: a member that never checked the far end of a chain (shed unverified past a sender's
+        // bound, no hole recorded) learns another holds it, and the range refetch asks that member for it. Without
+        // this, two honest members that shed different parts of a flood never converged [V: @harness-eng's twin-flood
+        // rows, seeds 11 and 13].
+        for h in &heads {
+            if h.author == self.me || !self.cfg.members.contains(&h.author) {
+                continue;
+            }
+            let key = ChainKey { author: h.author, chain: h.chain };
+            self.note_vote_head(from, key, h.seq);
+            self.claim_from_receipt(from, key, h.seq);
+            // (M2 F6, the many-forks row) A head another member holds at a seq where this member holds another entry is
+            // another branch of a fork there: asked for by id, so a fork at a chain's tip, which no later entry
+            // reveals, is found as well.
+            // (@engine-architect's L1 on 74a96fdf8) A receipt can name an id that doesn't exist, and `wanted` never
+            // expires: at most one such ask is out per (member, chain), the newest replacing the one before.
+            if self.by_seq.get(&key).and_then(|m| m.get(&h.seq)).is_some_and(|held| *held != h.entry)
+                && !self.by_ref.contains_key(&h.entry)
+            {
+                if let Some(old) = self.receipt_wants.insert((from, key), h.entry)
+                    && old != h.entry
+                    && !self.by_ref.contains_key(&old)
+                {
+                    self.wanted.remove(&old);
+                }
+                self.want([h.entry]);
+            }
+        }
         for h in &heads {
             if Some(ChainKey { author: h.author, chain: h.chain }) == mine {
                 let a = self.acked.entry(from).or_default();
@@ -5440,12 +4219,13 @@ impl Node {
         let before = self.progress.get(&from).copied();
         let s = self.progress.entry(from).or_insert(stepped);
         *s = (*s).max(stepped);
-        // (S3 v1.17, the coordinator's ruling on case 1) A non-voter in package mode signs no chain entries and no
-        // votes, so its sign of life is its Progress: one whose frame advances, on k's own link (`from` is the link's
-        // authenticated peer; Progress is never relayed), moves k's silence clock here. This member then signs no
-        // `Remove{k, Silent}` while k is heard so; once it stops, `silence_s` applies as for anyone. Voter side only:
-        // the tally is unchanged.
-        if self.cfg.non_voters.contains(&from) && before.is_some_and(|b| stepped > b) {
+        // (M2 F6; @api-eng's finding: with no vote, an idle member was "not responding" everywhere after 5 s) Any
+        // member's sign of life, idle or not, is its Progress: a first one, or one whose stepped frame advances, on
+        // k's own link (`from` is the link's authenticated peer; Progress is never relayed), moves k's acting frame
+        // here to this member's present. A member whose replica stops stepping, or whose link goes silent, stops
+        // moving it, and `not_heard` reports it past the bound. (Before F6 only a non-voter's counted; votes covered
+        // the rest.)
+        if before.is_none_or(|b| stepped > b) {
             let h = self.heard_new.entry(from).or_insert(p);
             *h = (*h).max(p);
             let a = self.acting.entry(from).or_insert(p);
@@ -5459,271 +4239,6 @@ impl Node {
         self.progress.get(member).copied()
     }
 
-    /// The progress cap (F3 S2): the highest frame a cut may name so that a quorum can root and vote it without
-    /// waiting, the q-th highest stepped frame among the members (this one included). The q-th member, not the slowest:
-    /// a healthy quorum never waits on its slowest member. None until q members have reported (this one counts).
-    ///
-    /// The cap is on the frame only. A second clause, below the stamp of each chain's first entry fewer than q members
-    /// report holding, stalled a slow link: B's `Progress` reaches A a one-way delay late, so A's cuts fell below the
-    /// B-led parent and A's views timed out (9.1 s stand-still on B -> A +1.2 s [V]). A voter that lacks an entry a cut
-    /// names fetches it, as before; a solicited fetch is exempt from the pending cap.
-    fn progress_cap(&self) -> Option<Frame> {
-        if self.core.mutated(Mutation::NoProgressCap) {
-            return None;
-        }
-        let q = self.core.quorum();
-        let mut stepped: Vec<Frame> = self
-            .progress
-            .iter()
-            .filter(|(m, _)| self.cfg.members.contains(m) && !self.cfg.non_voters.contains(m) && **m != self.me)
-            .map(|(_, s)| *s)
-            .collect();
-        // A non-voter's own stepped frame holds no cut back either (S3 v1.16).
-        if self.core.voting() {
-            stepped.push(self.own_stepped()?);
-        }
-        if q == 0 || stepped.len() < q {
-            return None;
-        }
-        stepped.sort_unstable_by(|a, b| b.cmp(a));
-        Some(stepped[q - 1])
-    }
-
-    /// The outage rule's leader side (agreement.md 3, @fable-reviewer's form in coordinator): the
-    /// highest frame a cut may name, the lowest last-held stamp among other members' chains whose claimed head is
-    /// ahead of what this member holds, so their backlog isn't void as late when it arrives. Each such chain is waited
-    /// for once, for its claimed backlog at the author's rate plus a second, until it reaches its claim.
-    ///
-    /// The claim counts only as far as it is plausible (the coordinator's ruling, options 1 and 3):
-    /// - one seen checked beyond a hole, up to the author's budget from the held head's stamp to the seen entry's own
-    ///   signed stamp, clamped at this member's present plus the lag cap (a far-future stamp buys nothing);
-    /// - one from votes only if the author itself claims it or t + 1 voters do, up to the budget from the held head's
-    ///   stamp to the present plus the lag cap (the margin for an honest vote that saw the entry before it reached us).
-    ///
-    /// A wait that ends with the gap unfilled halves the author's next one, down to none (the halving memory), and an
-    /// author found implausible is waited for no more while the flag holds (`halving_keep_s`).
-    ///
-    /// Far below the parent (v0.1.3, after @fable-reviewer's (b')): a chain whose held stamp is more than the lag cap
-    /// (`cut_lag_cap_s`) below `parent` (the frame of the block this member's highest certificate names, which a
-    /// proposal of its builds on) is waited for at most `CAP_WAIT_EXTRA_NS` from when it is first seen there. The
-    /// parent already passed what the chain lacks up to it, so a long wait to link it only stalls (a member back from a
-    /// long dark while a quorum went on). The halving memory counts a wait as anywhere else, once the wait itself stops
-    /// holding.
-    /// Within the lag cap (in flight, a slow link, a blackout of everyone, whose backlog lies above the parent) the
-    /// wait is as before. Leader-local: no wire or hashed setting changes.
-    ///
-    /// The hold bucket (v0.1.4, @fable-reviewer's direction, agreement.md 3): each author's time holding this member's
-    /// cut at the parent (its chain's cap alone stops the proposal) drains a bucket of `cap_hold_s`, which refills at
-    /// `cap_hold_refill` a second. Once it is empty, that author's claims hold nothing until it is full again. Every
-    /// other bound here can be renewed by the author (a filled wait starts afresh, a drip counts as draining, a chain
-    /// back within the lag cap forgets its time far below); this one can't.
-    fn backlog_cap(&mut self, parent: Frame) -> Option<Frame> {
-        if self.core.mutated(Mutation::NoBacklogCap) {
-            return None;
-        }
-        let now = self.now.0;
-        let dt = self.hold_last.map_or(0, |t| now.saturating_sub(t).max(0));
-        self.hold_last = Some(now);
-        self.refill_buckets(dt);
-        let budget = self.cfg.rate_budget(self.rate_hz);
-        let per_s = budget.per_s.max(1.0);
-        let (per_frame, burst) = self.plausible_budget();
-        let horizon = self.claim_horizon();
-        let far = self.frames(self.cfg.cut_lag_cap_s);
-        let n = self.cfg.members.len();
-        let t = n.saturating_sub(1) / 3;
-        let plausible = |held: u64, from: u64, to: u64| -> u64 {
-            let more = (per_frame * to.saturating_sub(from) as f64).ceil() as u64;
-            held.saturating_add(more).saturating_add(burst)
-        };
-        // Claimed by a vote's or timeout's heads, or seen checked beyond a hole: either way not yet linked here.
-        let keys: std::collections::BTreeSet<ChainKey> =
-            self.vote_high.keys().chain(self.seen_high.keys()).copied().collect();
-        self.vote_claims.retain(|k, _| self.vote_high.contains_key(k));
-        let mut claims: Vec<(ChainKey, u64, u64, Frame)> = Vec::new();
-        for key in keys {
-            if key.author == self.me || !self.cfg.members.contains(&key.author) {
-                continue;
-            }
-            let held = self.linked_seq(&key);
-            let stamp = match self.pred_head.get(&key) {
-                Some((_, id)) => self.log.get(&key, id).map(|e| e.entry.stamp),
-                None => self.final_high.get(&key).copied(),
-            }
-            .unwrap_or(self.final_frame());
-            let seen = match (self.seen_high.get(&key), self.seen_stamp.get(&key)) {
-                (Some(&s), Some(f)) => s.min(plausible(held, stamp.0, f.0.min(horizon))),
-                _ => 0,
-            };
-            let voted = self.vote_claims.get(&key).map_or(0, |by| {
-                let own = by.get(&key.author).copied().unwrap_or(0);
-                let mut all: Vec<u64> =
-                    by.iter().filter(|(v, _)| self.cfg.members.contains(v)).map(|(_, s)| *s).collect();
-                all.sort_unstable_by(|a, b| b.cmp(a));
-                own.max(all.get(t).copied().unwrap_or(0))
-            });
-            let voted = voted.min(plausible(held, stamp.0, horizon));
-            claims.push((key, seen.max(voted), held, stamp));
-        }
-        // A wait ends when its chain reaches the claim it waited for (filled in time, even if the claim has grown
-        // since: a fresh wait starts for the rest), or when the chain leaves the claims unreached (unanswered).
-        let ended: Vec<(ChainKey, CapWait)> = self
-            .cap_wait
-            .iter()
-            .filter(|(k, w)| {
-                self.linked_seq(k) >= w.claim || !claims.iter().any(|(c, claim, held, _)| c == *k && claim > held)
-            })
-            .map(|(k, w)| (*k, *w))
-            .collect();
-        for (key, w) in ended {
-            self.cap_wait.remove(&key);
-            let filled = self.linked_seq(&key) >= w.claim;
-            // A lapsed wait was counted unanswered when it ran out; its chain reaching the claim later undoes that.
-            if !w.lapsed || filled {
-                self.note_wait_end(key, filled);
-            }
-        }
-        self.expire_halvings();
-        // A chain's time far below the parent counts from when it was first seen there, across waits; it is forgotten
-        // once the chain is within the lag cap of the parent or no longer claimed ahead of what is held.
-        let below_now: std::collections::BTreeSet<ChainKey> = claims
-            .iter()
-            .filter(|(_, claim, held, stamp)| claim > held && parent.0.saturating_sub(stamp.0) > far)
-            .map(|(key, ..)| *key)
-            .collect();
-        self.cap_below.retain(|key, _| below_now.contains(key));
-        let k = self.cfg.cut_every(self.rate_hz).max(1);
-        let mut holding: Vec<(ChainKey, Frame)> = Vec::new();
-        for (key, claim, held, stamp) in claims {
-            if claim <= held || self.implausible_now(&key.author) || self.bucket_empty(&key.author) {
-                continue;
-            }
-            let halvings = self.wait_halvings(&key.author);
-            if halvings >= MAX_HALVINGS && !self.cap_wait.contains_key(&key) {
-                continue;
-            }
-            // The wait is sized once, from the backlog claimed when it begins, at most the author's pending cap: a
-            // growing or inflated claim can't stretch it.
-            let backlog = ((claim - held) as usize).min(budget.backlog);
-            let full = (backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
-            let w = self.cap_wait.entry(key).or_insert(CapWait {
-                since: now,
-                wait: full >> halvings.min(62),
-                linked: held,
-                advanced: now,
-                claim,
-                lapsed: false,
-            });
-            if held > w.linked {
-                w.linked = held;
-                w.advanced = now;
-            }
-            let w = *w;
-            let below = parent.0.saturating_sub(stamp.0) > far && !self.core.mutated(Mutation::CapHeldBelowParent);
-            let since = if below { Some(*self.cap_below.entry(key).or_insert(now)) } else { None };
-            let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
-            let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
-            let base = w.holds(now, bound, unbounded);
-            let holds = since.map_or(base, |since| w.holds_below(now, since, bound, unbounded));
-            if !holds {
-                // The halving is counted as anywhere else, once the wait itself stops holding: far below the parent
-                // only shortens how long the cap holds. A return still draining keeps `base` while it advances, so it
-                // isn't counted; a chain that advanced once and stopped is (@neon-reviewer, @fable-reviewer).
-                if !base && !w.lapsed {
-                    if let Some(c) = self.cap_wait.get_mut(&key) {
-                        c.lapsed = true;
-                    }
-                    self.note_wait_end(key, false);
-                }
-                continue;
-            }
-            holding.push((key, stamp));
-        }
-        // Each author whose chain alone stops a proposal (its stamp on the grid at or below the parent) drains its
-        // bucket by the time since the last look, on every tick, whether this member leads or not: the parent counts
-        // across views. An author whose bucket this empties holds nothing from this tick on.
-        // The lockout (@fable-reviewer, the coordinator): an author whose bucket emptied within `halving_keep_s` holds
-        // nothing at or below the parent, even once its bucket has refilled. A resumed hold there would cap the cut
-        // below a parent that passed its stale stamp while it was out, and stop every proposal (at 20-30 frames back
-        // the bucket alone stood the honest members still 1.6-6 s at a time after each refill, where without it
-        // nothing stood still [V]). Its claims above the parent still hold: they stop no proposal and drain nothing.
-        let (now_ns, keep) = (self.now.0, self.lockout_ns());
-        let bucket = &self.hold_bucket;
-        let lockout = !self.core.mutated(Mutation::NoLockout);
-        holding.retain(|(key, stamp)| {
-            !(lockout
-                && stamp.0 / k * k <= parent.0
-                && bucket.get(&key.author).is_some_and(|b| Self::locked(b, now_ns, keep)))
-        });
-        let at_parent: std::collections::BTreeSet<MemberKey> =
-            holding.iter().filter(|(_, stamp)| stamp.0 / k * k <= parent.0).map(|(key, _)| key.author).collect();
-        for author in at_parent {
-            self.drain_bucket(author, dt);
-        }
-        let mut cap: Option<Frame> = None;
-        #[cfg(test)]
-        self.cap_last_authors.clear();
-        for (key, stamp) in holding {
-            if !self.bucket_empty(&key.author) {
-                cap = Some(cap.map_or(stamp, |c: Frame| c.min(stamp)));
-                #[cfg(test)]
-                self.cap_last_authors.push(key.author);
-            }
-        }
-        cap
-    }
-
-    /// The hold buckets refill by `dt` (ns) at `cap_hold_refill`; an empty one holds again once full. A bucket of an
-    /// author no longer a member goes once it is full and its lockout has run out (a fresh one is the same).
-    fn refill_buckets(&mut self, dt: i64) {
-        let full = self.hold_full();
-        let rate = if self.cfg.cap_hold_refill.is_finite() { self.cfg.cap_hold_refill.max(0.0) } else { 0.5 };
-        let more = (dt as f64 * rate) as i64;
-        for b in self.hold_bucket.values_mut() {
-            b.level = b.level.saturating_add(more).min(full);
-            if b.empty && b.level >= full {
-                b.empty = false;
-            }
-        }
-        let members = &self.cfg.members;
-        let (now, keep) = (self.now.0, self.lockout_ns());
-        self.hold_bucket.retain(|a, b| members.contains(a) || b.level < full || b.empty || Self::locked(b, now, keep));
-    }
-
-    /// `author`'s bucket drains by `dt` (ns) of holding at the parent, at most [`HOLD_DRAIN_MAX_NS`] a tick; at zero it
-    /// is empty (counted).
-    fn drain_bucket(&mut self, author: MemberKey, dt: i64) {
-        if self.core.mutated(Mutation::NoHoldBucket) || self.hold_full() == 0 {
-            return;
-        }
-        // Time this member wasn't looking (a hitch, a debugger, a laptop resuming) isn't time the author held it
-        // (@fable-reviewer): on the first tick back, every author with a backlog towards it is claimed ahead.
-        let dt = dt.min(HOLD_DRAIN_MAX_NS);
-        #[cfg(test)]
-        if self.core.lead().is_none() {
-            self.hold_drained_unled += dt;
-        }
-        let full = self.hold_full();
-        let b = self.hold_bucket.entry(author).or_insert(HoldBucket {
-            level: full,
-            empty: false,
-            empties: 0,
-            last_empty: i64::MIN / 2,
-        });
-        b.level = b.level.saturating_sub(dt);
-        #[cfg(test)]
-        {
-            self.hold_low = self.hold_low.min(b.level.max(0));
-        }
-        if b.level <= 0 && !b.empty {
-            b.level = 0;
-            b.empty = true;
-            b.empties += 1;
-            b.last_empty = self.now.0;
-            self.cap_empties_total += 1;
-        }
-    }
-
     /// How long an empty locks its author's claims out of holding at or below the parent: `halving_keep_s`, ns.
     fn lockout_ns(&self) -> i64 {
         let s = if self.cfg.halving_keep_s.is_finite() { self.cfg.halving_keep_s.max(0.0) } else { 300.0 };
@@ -5735,164 +4250,10 @@ impl Node {
         b.empties > 0 && now.saturating_sub(b.last_empty) <= keep
     }
 
-    /// Whether `author`'s hold bucket is empty, waiting to refill to full (always, for a bucket of 0 s).
-    fn bucket_empty(&self, author: &MemberKey) -> bool {
-        self.hold_full() == 0 || self.hold_bucket.get(author).is_some_and(|b| b.empty)
-    }
-
-    /// A full hold bucket, ns.
-    fn hold_full(&self) -> i64 {
-        let s = if self.cfg.cap_hold_s.is_finite() { self.cfg.cap_hold_s.max(0.0) } else { 3.0 };
-        (s * 1e9) as i64
-    }
-
-    /// The frame a proposal of this member's would build on: its highest certificate's block's (as `Core::lead`'s
-    /// parent), whether or not it leads now, so a chain's time below it counts across views.
-    fn cap_parent(&self) -> Frame {
-        let qc = self.core.high_qc();
-        self.core.block(&qc.block).map_or(Frame(0), |b| b.frame())
-    }
-
-    /// The halving memory: a wait for chain `key` ended, its gap filled or not.
-    fn note_wait_end(&mut self, key: ChainKey, filled: bool) {
-        if filled {
-            if let Some(c) = self.wait_halvings.get_mut(&key.author) {
-                c.remove(&key);
-                if c.is_empty() {
-                    self.wait_halvings.remove(&key.author);
-                }
-            }
-        } else {
-            let now = self.now.0;
-            let c = self.wait_halvings.entry(key.author).or_default();
-            if c.len() < MAX_HALVINGS as usize || c.contains_key(&key) {
-                c.insert(key, now);
-            }
-        }
-    }
-
-    /// This member's linked chain heads beyond the cut `at` names (for its vote).
-    fn heads_beyond(&self, at: &CutRef) -> Vec<pe_seams::ChainHead> {
-        let cut = self.core.votable().map(|p| &p.block.cut).filter(|c| c.at == *at);
-        let mut out: Vec<pe_seams::ChainHead> = self
-            .pred_head
-            .iter()
-            .filter(|(k, (seq, _))| {
-                let in_cut = cut.and_then(|c| c.heads.iter().find(|h| h.chain == k.chain && h.author == k.author));
-                in_cut.is_none_or(|h| h.seq < *seq)
-            })
-            .map(|(k, (seq, id))| pe_seams::ChainHead { chain: k.chain, author: k.author, seq: *seq, entry: *id })
-            .collect();
-        out.sort();
-        out.truncate(crate::codec::MAX_HEADS);
-        out
-    }
-
-    /// The effective-set fold over `chain` (an ancestry from [`Node::ancestry_refs`], oldest first): each block's
-    /// effective entries above its parent, with the `Leave` rules applied block by block. Returns the index of the first
-    /// block that makes a membership change effective (the epoch's reconfiguring cut E), if any, or the entries missing
-    /// to judge the ancestry (empty: a certified chain that doesn't link, more than t faulty voters).
-    ///
-    /// Each fully judged block is kept in `root_cache` with the fold's state after it, so a later fold over an ancestry
-    /// with the same blocks up to some point resumes there: a big block waiting above the final one is judged once,
-    /// whichever cut above it is asked about. From the first block with a missing entry on, nothing is kept, but the
-    /// missing ids of every block above it are still collected, as a full fold does.
-    fn fold(&self, chain: &[&Block], ids: &[BlockId]) -> Result<Option<usize>, Vec<EntryRef>> {
-        debug_assert_eq!(chain.len(), ids.len());
-        // Held across `judge` and `membership_rules`: neither reads the memo, and nothing they call may (a second
-        // borrow would panic).
-        let mut memo = self.root_cache.borrow_mut();
-        let (epoch, rate_hz) = (self.core.epoch(), self.rate_hz);
-        if !memo.as_ref().is_some_and(|m| m.final_block == self.final_block && m.epoch == epoch && m.rate_hz == rate_hz)
-        {
-            *memo = Some(RootCache {
-                final_block: self.final_block,
-                epoch,
-                rate_hz,
-                blocks: Vec::new(),
-                by_frame: BTreeMap::new(),
-            });
-        }
-        let memo = memo.as_mut().expect("set above");
-        let kept = memo.blocks.iter().zip(ids).take_while(|(m, id)| m.id == **id).count();
-        let reconfig_in = |blocks: &[FoldBlock]| blocks.iter().position(|b| b.reconfig);
-        if kept == chain.len() {
-            return Ok(reconfig_in(&memo.blocks[..kept]));
-        }
-        if kept < memo.blocks.len() {
-            self.fold_truncations.set(self.fold_truncations.get() + 1);
-            let mut frames: Vec<Frame> = memo.blocks[kept..].iter().flat_map(|b| b.frames.iter().copied()).collect();
-            frames.sort();
-            frames.dedup();
-            for f in frames {
-                if let Some(v) = memo.by_frame.get_mut(&f) {
-                    v.retain(|(i, _)| *i < kept);
-                    if v.is_empty() {
-                        memo.by_frame.remove(&f);
-                    }
-                }
-            }
-            memo.blocks.truncate(kept);
-        }
-        let mut st = match memo.blocks.last() {
-            Some(b) => b.after.clone(),
-            None => {
-                FoldState { highs: self.final_high.clone(), changes: Changes::default(), tally: self.tally.clone() }
-            }
-        };
-        let mut parent = if kept == 0 { &self.final_heads } else { &chain[kept - 1].cut };
-        let mut missing = Vec::new();
-        self.root_cache_builds.set(self.root_cache_builds.get() + 1);
-        for (b, id) in chain[kept..].iter().zip(&ids[kept..]) {
-            self.fold_blocks_judged.set(self.fold_blocks_judged.get() + 1);
-            let mut block_out = Vec::new();
-            for h in &b.cut.heads {
-                let key = ChainKey { author: h.author, chain: h.chain };
-                let from = parent.heads.binary_search_by(|p| p.chain.cmp(&h.chain)).ok().map(|i| parent.heads[i].entry);
-                if from == Some(h.entry) {
-                    continue;
-                }
-                match self.log.judge(&key, from, h.entry, st.highs.get(&key).copied()) {
-                    Ok((verdicts, high)) => {
-                        if let Some(f) = high {
-                            st.highs.insert(key, f);
-                        }
-                        if missing.is_empty() {
-                            for (id, v) in verdicts {
-                                if v == Verdict::Effective {
-                                    block_out.extend(self.log.get(&key, &id).cloned());
-                                }
-                            }
-                        }
-                    }
-                    Err(pe_log::SegmentError::Missing(x)) => missing.push(x),
-                    // A certified chain that doesn't link: more than t faulty voters; never rooted.
-                    Err(_) => return Err(Vec::new()),
-                }
-            }
-            parent = &b.cut;
-            if !missing.is_empty() {
-                // Partial: neither kept nor folded on; only the missing ids above it matter now.
-                continue;
-            }
-            let had = st.changes.len();
-            let (eff, _) = self.membership_rules(block_out, &mut st.changes, &mut st.tally);
-            let index = memo.blocks.len();
-            let mut frames = Vec::new();
-            for e in eff {
-                frames.push(e.entry.stamp);
-                memo.by_frame.entry(e.entry.stamp).or_default().push((index, e));
-            }
-            frames.dedup();
-            let reconfig = st.changes.len() > had;
-            memo.blocks.push(FoldBlock { id: *id, frames, reconfig, after: st.clone() });
-        }
-        if missing.is_empty() { Ok(reconfig_in(&memo.blocks[..chain.len()])) } else { Err(missing) }
-    }
-
     /// The epoch this member is in (agreement.md 8; 0 from genesis).
+    /// (M2 F6) No epochs: always 0. Kept until pe-app's last reader goes with F5's live join.
     pub fn epoch(&self) -> u64 {
-        self.core.epoch()
+        0
     }
 
     /// A frame below `kept_from`: its final entries from the spill, with any made final there since it was spilled,
@@ -5977,6 +4338,35 @@ impl Node {
 
     /// Whether this member holds entry `id` of chain `key` (P2-4's horizon check).
     #[cfg(test)]
+    /// Tests: the entry `id` on chain `key`, if held.
+    pub(crate) fn entry_by_id(&self, key: &ChainKey, id: &EntryRef) -> Option<SignedEntry> {
+        self.log.get(key, id).cloned()
+    }
+
+    /// Tests: the per-tick ingest budget, ns.
+    #[cfg(test)]
+    pub(crate) fn set_ingest_budget_for_test(&mut self, ns: i64) {
+        self.cfg.ingest_budget_ns = ns;
+    }
+
+    /// (Row 5's tick budget, tests) Chains whose linking waits for a later tick, and the tick's budget spent so far.
+    #[cfg(test)]
+    pub(crate) fn relink_parked(&self) -> usize {
+        self.relink_more.len()
+    }
+
+    /// (Tests) The lowest frame still to judge again after a fold change.
+    #[cfg(test)]
+    pub(crate) fn rejudge_pending(&self) -> Option<Frame> {
+        self.rejudge_from
+    }
+
+    #[cfg(test)]
+    pub(crate) fn work_spent_for_test(&self) -> i64 {
+        self.work_spent_ns
+    }
+
+    #[cfg(test)]
     pub(crate) fn holds_entry(&self, key: &ChainKey, id: &EntryRef) -> bool {
         self.log.get(key, id).is_some()
     }
@@ -6034,7 +4424,7 @@ impl Node {
         let Some((key, _, _)) = self.my_head else { return 0 };
         // Until a quorum's worth of peers have named this member's chain in a vote (the session's first cut lag)
         // there is nothing to count against.
-        let need = self.core.quorum().saturating_sub(1);
+        let need = pe_seams::agree::quorum(self.cfg.members.len()).saturating_sub(1);
         if self.acked.len() < need {
             return 0;
         }
@@ -6092,68 +4482,6 @@ impl Node {
         }
     }
 
-    /// Record when the own chain reached `seq`, keeping a little over the pacing grace of history.
-    /// A vote or timeout signed by `voter` for `view` passed the core's checks: new content if the view is current
-    /// (within [`SILENCE_VIEWS`] of this member's), so `voter`'s silence clock moves to the present. A replayed old
-    /// vote, relayed by anyone, moves nothing ("Silent members").
-    fn heard_vote(&mut self, voter: MemberKey, view: u64) {
-        // `acting` (S3 v1.20): a vote or timeout in this view or the one before moves it to the present, a relayed
-        // duplicate included. While views move on that is bounded by a view, and the bound is at least two view
-        // timeouts, so it can't hide a frozen member. Only something re-delivering k's last vote again and again within
-        // a stuck view could, and nothing does (@world-chunks' Low on f96bf00d).
-        if let Some(p) = self.present
-            && view.saturating_add(1) >= self.core.view()
-        {
-            let a = self.acting.entry(voter).or_insert(p);
-            *a = (*a).max(p);
-            self.joined.remove(&voter);
-        }
-        if view.saturating_add(SILENCE_VIEWS) < self.core.view() {
-            return;
-        }
-        if let Some(p) = self.present {
-            let h = self.heard_new.entry(voter).or_insert(p);
-            *h = (*h).max(p);
-        }
-    }
-
-    /// `silence_s` in frames at the world's rate; `u64::MAX` when silence never removes (not finite, or not above 0).
-    /// It is also the window within which silence votes against a non-voter count together (S3 v1.17).
-    fn silence_frames(&self) -> u64 {
-        let s = self.cfg.silence_s;
-        if s.is_finite() && s > 0.0 { (s * self.rate_hz.max(1) as f64).ceil() as u64 } else { u64::MAX }
-    }
-
-    /// The silence vote due now, if any ("Silent members"): a member other than this one that this member has heard
-    /// nothing new signed by for `silence_s`, at most once per `silence_s` per member and epoch. None at n <= 2, where
-    /// a quorum needs the silent member's own vote, after this member's leave, or before the present is known.
-    fn silence_vote_due(&mut self) -> Option<MemberKey> {
-        let p = self.present?;
-        let n = self.cfg.voters().len();
-        if self.left || !self.core.voting() || n.saturating_sub(1) < pe_seams::agree::quorum(n) {
-            return None;
-        }
-        let frames = self.silence_frames();
-        if frames == u64::MAX {
-            return None;
-        }
-        let now = self.now.0;
-        for k in self.cfg.members.clone() {
-            if k == self.me {
-                continue;
-            }
-            let h = *self.heard_new.entry(k).or_insert(p);
-            let silent = p.0.saturating_sub(h.0) >= frames;
-            let due = self.voted.get(&k).is_none_or(|t| now >= *t);
-            if silent && due {
-                // Until the driver signs it (`submit` then defers the next one by `silence_s`).
-                self.voted.insert(k, now.saturating_add(SILENCE_RETRY_NS));
-                return Some(k);
-            }
-        }
-        None
-    }
-
     fn note_own(&mut self, seq: u64) {
         let now = self.now.0;
         // Long enough to look up an ack's delay over a slow link as well as the pacing grace.
@@ -6201,35 +4529,6 @@ impl Node {
         (self.vote_high.len(), self.vote_ignored.len())
     }
 
-    /// As a verified vote from `voter` naming `seq` on `key` would (a test of a Byzantine voter's heads).
-    #[cfg(test)]
-    pub(crate) fn claim_for_test(&mut self, voter: MemberKey, key: ChainKey, seq: u64) {
-        self.claim_from_vote(voter, key, seq);
-    }
-
-    /// Whether the leader's cap holds for chain `key` now (scale fix 5.1's (b); a test of the wait).
-    #[cfg(test)]
-    pub(crate) fn cap_holds_for_test(&mut self, key: ChainKey) -> bool {
-        let _ = self.backlog_cap(self.cap_parent());
-        let budget = self.cfg.rate_budget(self.rate_hz);
-        let per_s = budget.per_s.max(1.0);
-        let bound = (budget.backlog as f64 / per_s * 1e9) as i64 + CAP_WAIT_EXTRA_NS;
-        let unbounded = self.core.mutated(Mutation::CapWaitUnbounded);
-        let now = self.now.0;
-        self.range_high(&key) > self.linked_seq(&key)
-            && !self.bucket_empty(&key.author)
-            && self.cap_wait.get(&key).is_some_and(|w| match self.cap_below.get(&key) {
-                Some(&since) => w.holds_below(now, since, bound, unbounded),
-                None => w.holds(now, bound, unbounded),
-            })
-    }
-
-    /// Abstentions noted (a diagnostic; read only by a measurement row behind the `mutants` feature).
-    #[cfg(all(test, feature = "mutants"))]
-    pub(crate) fn abstentions(&self) -> u64 {
-        self.abstentions
-    }
-
     /// Entries admitted on an outage allowance rather than a token (F3 K8; a diagnostic).
     pub fn outage_admitted(&self) -> u64 {
         self.outage_admitted
@@ -6256,118 +4555,6 @@ impl Node {
         self.deferred.values().map(|q| q.entries.values().filter(|w| matches!(w.0, Waiting::Disk { .. })).count()).sum()
     }
 
-    /// How many blocks from just above the final cut up to `cut`'s, if it descends from the final cut (a diagnostic:
-    /// 1 is a cut on the final cut, 2 or more a pipeline).
-    pub fn rooting_depth(&self, cut: &Cut) -> Option<usize> {
-        self.ancestry(cut).map(|c| c.len())
-    }
-
-    /// The blocks from just above this member's final cut up to the one carrying `cut`, oldest first: the core's
-    /// blocks, then, below the core's committed block (it prunes there), the final blocks still waiting here for
-    /// their entries. `None` if `cut` doesn't descend from the final cut, or a block between is not held.
-    fn ancestry(&self, cut: &Cut) -> Option<Vec<Block>> {
-        self.ancestry_refs(cut).map(|chain| chain.into_iter().cloned().collect())
-    }
-
-    /// [`Node::ancestry`], borrowed.
-    fn ancestry_refs(&self, cut: &Cut) -> Option<Vec<&Block>> {
-        self.ancestry_ids(cut).map(|(chain, _)| chain)
-    }
-
-    /// [`Node::ancestry_refs`] with each block's id, as the walk finds them: a held block's id is its child's
-    /// `parent`, the queued ones' are hashed for the lookup anyway, and only the cut's own block is hashed for this.
-    fn ancestry_ids(&self, cut: &Cut) -> Option<(Vec<&Block>, Vec<BlockId>)> {
-        let fin = &self.final_heads;
-        if *cut == *fin {
-            return Some((Vec::new(), Vec::new()));
-        }
-        let queued: Vec<BlockId> = self.final_queue.iter().map(|(b, _)| b.id()).collect();
-        let top = self.core.block_with_cut(cut)?;
-        let (mut chain, mut ids) = (vec![top], vec![top.id()]);
-        loop {
-            let b = chain.last().expect("never empty");
-            if b.cut.at.height <= fin.at.height + 1 {
-                break;
-            }
-            let parent = b.parent;
-            if let Some(i) = queued.iter().position(|id| *id == parent) {
-                chain.extend(self.final_queue[..=i].iter().rev().map(|(b, _)| b));
-                ids.extend(queued[..=i].iter().rev());
-                break;
-            }
-            chain.push(self.core.block(&parent)?);
-            ids.push(parent);
-        }
-        let oldest = chain.last().expect("never empty");
-        if oldest.cut.at.height != fin.at.height + 1 {
-            return None;
-        }
-        if oldest.parent != self.final_block {
-            return None;
-        }
-        chain.reverse();
-        ids.reverse();
-        Some((chain, ids))
-    }
-
-    /// Tests: how many times the root cache was built, and the cut it holds.
-    #[cfg(test)]
-    pub(crate) fn root_cache_builds(&self) -> u64 {
-        self.root_cache_builds.get()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn root_cache_cut(&self) -> Option<Cut> {
-        let id = self.root_cache.borrow().as_ref()?.blocks.last()?.id;
-        self.core.block(&id).map(|b| b.cut.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fold_blocks_judged(&self) -> u64 {
-        self.fold_blocks_judged.get()
-    }
-
-    /// Tests: the fold over `cut`'s ancestry as the memo answers it, then afresh (the memo left as the first left it).
-    /// `None` where `cut` has no ancestry.
-    #[cfg(test)]
-    pub(crate) fn fold_both(&self, cut: &Cut) -> Option<FoldBoth> {
-        let (chain, ids) = self.ancestry_ids(cut)?;
-        let as_cut = |r: Result<Option<usize>, Vec<EntryRef>>| r.map(|at| at.map(|i| chain[i].cut.clone()));
-        // Per block of the ancestry, its effective entries as the memo serves them, as ids by stamp.
-        let served = |n: &Node| -> Vec<BTreeMap<Frame, Vec<EntryRef>>> {
-            let memo = n.root_cache.borrow();
-            let mut out = vec![BTreeMap::new(); chain.len()];
-            for (f, v) in memo.as_ref().map(|m| &m.by_frame).into_iter().flatten() {
-                for (i, e) in v.iter().filter(|(i, _)| *i < chain.len()) {
-                    out[*i].entry(*f).or_insert_with(Vec::new).push(e.id());
-                }
-            }
-            out
-        };
-        let (had, prefix) = self
-            .root_cache
-            .borrow()
-            .as_ref()
-            .filter(|m| m.final_block == self.final_block && m.epoch == self.core.epoch() && m.rate_hz == self.rate_hz)
-            .map_or((0, 0), |m| (m.blocks.len(), m.blocks.iter().zip(&ids).take_while(|(b, id)| b.id == **id).count()));
-        let judged = self.fold_blocks_judged.get();
-        let memo = as_cut(self.fold(&chain, &ids));
-        let judged = self.fold_blocks_judged.get() - judged;
-        let kept = self.root_cache.borrow().as_ref().map_or(0, |m| m.blocks.len());
-        let memo_entries = if memo.is_ok() { served(self) } else { Vec::new() };
-        let (fresh, fresh_entries) = self.with_fresh_root_cache(|n| {
-            let r = as_cut(n.fold(&chain, &ids));
-            let e = if r.is_ok() { served(n) } else { Vec::new() };
-            (r, e)
-        });
-        Some(FoldBoth { memo, fresh, memo_entries, fresh_entries, kept, len: chain.len(), judged, had, prefix })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fold_truncations(&self) -> u64 {
-        self.fold_truncations.get()
-    }
-
     /// How many judged entries finalize reads out of the log a tick, at most ([`APPLY_PER_TICK`]), from the next tick
     /// on: a setting for tests (1 reads a final cut out over as many ticks as it has entries), not for tuning.
     pub fn set_apply_per_tick(&mut self, n: usize) {
@@ -6377,20 +4564,6 @@ impl Node {
     /// The most judged entries finalize read out in one tick so far (the judge walk itself not counted).
     pub fn max_applied_per_tick(&self) -> usize {
         self.max_applied_per_tick
-    }
-
-    /// Tests: `finalize` calls that published a cut while a cut of its batch it could judge waited (none), calls that
-    /// published a batch read out over ticks, cuts left for the next batch, and cuts dropped behind a cut that ended the
-    /// epoch.
-    #[cfg(test)]
-    pub(crate) fn batch_counts(&self) -> (u64, u64, u64, u64) {
-        (self.published_apart, self.batches_over_ticks, self.deferred_to_next_batch, self.dropped_behind_switch)
-    }
-
-    /// Tests: whether a final cut is being read out (judged, not yet published).
-    #[cfg(test)]
-    pub(crate) fn applying(&self) -> bool {
-        !self.applying.is_empty()
     }
 
     /// Tests: how many final entries a tick may trim ([`TRIM_PER_TICK`]), from now on.
@@ -6410,13 +4583,8 @@ impl Node {
     /// spilled: a reader gets them from memory and the rest from the spill).
     #[cfg(test)]
     pub(crate) fn final_in_memory_below_kept(&self) -> usize {
-        self.final_by_frame.range(..self.kept_from).count()
-    }
-
-    /// Tests: the entries asked for (`wanted`) and the hinted ones not yet held.
-    #[cfg(test)]
-    pub(crate) fn fetches_open(&self) -> (usize, usize) {
-        (self.wanted.len(), self.hinted.len())
+        // (M2 F6) Linked entries below kept_from (late ones taken in there since), final or predicted.
+        self.final_by_frame.range(..self.kept_from).count() + self.predicted.range(..self.kept_from).count()
     }
 
     /// Tests: every predicted entry keeps its own id, none is also final at its frame, and every predicted entry and
@@ -6425,7 +4593,8 @@ impl Node {
     pub(crate) fn check_predicted(&self) -> usize {
         let mut n = 0;
         for (f, v) in &self.predicted {
-            let finals: HashSet<EntryRef> = self.final_by_frame.get(f).into_iter().flatten().map(|e| e.id()).collect();
+            let finals: std::collections::HashSet<EntryRef> =
+                self.final_by_frame.get(f).into_iter().flatten().map(|e| e.id()).collect();
             for (id, e) in v {
                 assert_eq!(*id, e.id(), "frame {f:?}: a predicted entry keeps another id");
                 assert!(!finals.contains(id), "frame {f:?}: an entry both final and predicted");
@@ -6438,87 +4607,9 @@ impl Node {
         }
         n
     }
-
-    /// Tests: empty the fold's memo (its answers are a cache: a fresh fold gives the same).
-    #[cfg(test)]
-    pub(crate) fn clear_fold_memo(&self) {
-        self.root_cache.take();
-    }
-
-    /// Tests: the grid's rate as if the clock had changed it (no tick).
-    #[cfg(test)]
-    pub(crate) fn set_rate_hz(&mut self, rate: u32) {
-        self.rate_hz = rate;
-    }
-
-    /// Tests: `f` run with nothing cached, as a fresh build sees it; the cache and its count are then put back.
-    #[cfg(test)]
-    pub(crate) fn with_fresh_root_cache<T>(&self, f: impl FnOnce(&Self) -> T) -> T {
-        let (saved, builds, judged, cuts) = (
-            self.root_cache.take(),
-            self.root_cache_builds.get(),
-            self.fold_blocks_judged.get(),
-            self.fold_truncations.get(),
-        );
-        let out = f(self);
-        *self.root_cache.borrow_mut() = saved;
-        self.root_cache_builds.set(builds);
-        self.fold_blocks_judged.set(judged);
-        self.fold_truncations.set(cuts);
-        out
-    }
-
-    fn held(&self, frame: Frame) -> bool {
-        self.holds.keys().next().is_some_and(|h| frame >= *h)
-    }
 }
 
 impl EntrySource for Node {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.final_cut.as_ref()
-    }
-
-    /// A cut's own final log (pe-seams v1.6; the pipelined-void fix, coordinator): exactly what the final
-    /// log would hold at `frame` were `cut` final, with the same entries, verdicts and order. Computed from the cut's
-    /// own ancestry, never from local in-flight state: each block from just above the final cut up to the cut's is
-    /// judged against its parent, as at finalization. The verdicts are computed once per cut, and kept while the final
-    /// block and the cut's ancestry stand (pe-replica asks for every frame up to the cut; @design-reviewer): each call
-    /// walks the ancestry again, which judges nothing, and an entry arriving keeps them ([`RootCache`]).
-    /// (S2 v1.15) Below the cut's frame, at any depth: the final entries the cut includes (for the final cut or an
-    /// older one, those its heads include, so an entry made final only by a later cut is not in an older cut's log),
-    /// plus, for a cut above the final one, the entries its blocks make effective. `None` below `kept_from`, or for a
-    /// cut that doesn't descend from the final cut or whose entries aren't all held (`wants_roots` never hands such a
-    /// cut out).
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
-        // Below `kept_from` the frame's final entries come from the entry log on disk (P2-8), or there are none to give.
-        let spilled = if frame < self.kept_from { Some(self.spilled_final(frame)?) } else { None };
-        if frame >= cut.at.frame {
-            return match spilled {
-                Some(v) => Some(self.with_pending(frame, v)),
-                None => self.entries_at(frame).map(|v| v.to_vec()),
-            };
-        }
-        let fin: Option<&Vec<SignedEntry>> = match &spilled {
-            Some(v) => Some(v),
-            None => self.final_by_frame.get(&frame),
-        };
-        if cut.at.height <= self.final_heads.at.height {
-            // The final cut or an older final one: its final log is the final entries its heads include.
-            let all = fin.map(|v| v.as_slice()).unwrap_or(&[]);
-            return Some(all.iter().filter(|e| cut.includes(&e.entry.chain, e.entry.seq)).cloned().collect());
-        }
-        // The ancestry, as a fresh build would take it: `None` here is `None` there (a cut under two parents, or one
-        // whose branch a commit abandoned).
-        let (chain, ids) = self.ancestry_ids(cut)?;
-        self.fold(&chain, &ids).ok()?;
-        let memo = self.root_cache.borrow();
-        let more = memo.as_ref().expect("the fold keeps it").by_frame.get(&frame).into_iter().flatten();
-        let more = more.filter(|(i, _)| *i < chain.len()).map(|(_, e)| e);
-        let mut out: Vec<SignedEntry> = fin.into_iter().flatten().chain(more).cloned().collect();
-        self.order(&mut out);
-        Some(out)
-    }
-
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         if frame < self.kept_from {
             return None;
@@ -6528,12 +4619,6 @@ impl EntrySource for Node {
 
     fn kept_from(&self) -> Frame {
         self.kept_from
-    }
-
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-        self.keep_cv = self.keep_cv.max(cv);
-        self.keep_floor = self.keep_floor.max(floor);
-        self.trim();
     }
 
     fn take_changed_from(&mut self) -> Option<Frame> {
@@ -6559,8 +4644,23 @@ impl EntrySource for Node {
     /// chain held through the head its author last announced counts from the announcement's next-stamp frame, which
     /// also lets the horizon pass an idle author. A chain announced but not held at all counts from the admission
     /// frame, and this member's own chains from its own next-stamp frame.
+    fn horizon_holder(&self) -> Option<(MemberKey, Frame)> {
+        let (low, key) = self.cfg.members.iter().map(|m| (self.member_horizon(m), *m)).min()?;
+        // Not when h is held lower by a frame still to judge again (row 5's tick budget), which is no member's doing.
+        if self.rejudge_from.is_some_and(|r| Frame(r.0.saturating_sub(1)) < low) {
+            return None;
+        }
+        // h itself, which never goes back, so may stand above that member's own horizon (@engine-architect's Low).
+        Some((key, self.horizon_high.get().map_or(low, |h| h.max(low))))
+    }
+
     fn horizon(&self) -> Option<Frame> {
         let low = self.cfg.members.iter().map(|m| self.member_horizon(m)).min();
+        // (Row 5's tick budget) Not past a frame still to judge again under a changed fold.
+        let low = match self.rejudge_from {
+            Some(r) => low.map(|l| l.min(Frame(r.0.saturating_sub(1)))),
+            None => low,
+        };
         let h = low.max(self.horizon_high.get());
         self.horizon_high.set(h);
         h
@@ -6593,7 +4693,8 @@ impl EntrySource for Node {
             self.spill_misses.set(self.spill_misses.get() + 1);
             return None;
         };
-        Some(self.with_pending(frame, v))
+        // Served by the member filter, as at or above `kept_from` (M2 F4b): a re-run from here never steps a held one.
+        Some(members_only(&self.fold, self.cfg.first_phase, frame, self.with_pending(frame, v)).0)
     }
 
     /// (S2 v1.28) Below `kept_from`: the frame's entries still in memory, final ones not trimmed yet, those the hold
@@ -6621,16 +4722,23 @@ impl EntrySource for Node {
         for slot in &self.held_below {
             v.extend(slot.get(&frame).into_iter().flatten().cloned());
         }
-        Some(self.with_pending(frame, v))
+        // Served by the member filter (M2 F4b), as `entries_spilled`.
+        Some(members_only(&self.fold, self.cfg.first_phase, frame, self.with_pending(frame, v)).0)
     }
 
-    /// (S2 v1.29) From the chain log, which nothing prunes, so it always answers: [`past_by_chain`].
+    /// (S2 v1.29) From the chain log, which nothing prunes, so it always answers: [`past_by_chain`], less what the
+    /// member filter holds (M2 F4b). The list is what an import lacks of the entries this machine stepped before it;
+    /// a held entry was never stepped, and one served later comes in as a late entry from its stamp, so listing it
+    /// would only wait the import for a refresh it doesn't need.
     fn entries_past(
         &self,
         heads: &[pe_seams::ChainHead],
         below: Frame,
     ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
-        Some(past_by_chain(&self.log, heads, below))
+        Some(past_by_chain(&self.log, heads, below, |e| {
+            let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
+            self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
+        }))
     }
 
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final
@@ -6638,9 +4746,20 @@ impl EntrySource for Node {
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::agree::VoidReason> {
         self.void_reasons.get(entry).map(|(_, r)| *r)
     }
+
+    fn voided_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        if through <= after {
+            return 0;
+        }
+        self.void_seqs.get(chain).map_or(0, |s| s.range(after + 1..=through).count() as u64)
+    }
 }
 
 impl Agreement for Node {
+    fn implausible_now(&self, author: &MemberKey) -> bool {
+        Node::implausible_now(self, author)
+    }
+
     fn line(&self) -> LineId {
         self.cfg.line
     }
@@ -6665,6 +4784,9 @@ impl Agreement for Node {
     }
 
     fn submit(&mut self, entry: pe_seams::Entry) -> Result<SignedEntry, SubmitError> {
+        if self.awaiting {
+            return Err(SubmitError::NoBase);
+        }
         if entry.author != self.me || entry.line != self.cfg.line {
             return Err(SubmitError::NotNext);
         }
@@ -6691,7 +4813,7 @@ impl Agreement for Node {
         let unbudgeted = self.own_unbudgeted;
         #[cfg(not(test))]
         let unbudgeted = false;
-        let tokens = if unbudgeted || self.core.mutated(Mutation::RateLimitRemoved) {
+        let tokens = if unbudgeted || self.mutated(Mutation::RateLimitRemoved) {
             None
         } else {
             let b = self.cfg.rate_budget(self.rate_hz);
@@ -6718,26 +4840,60 @@ impl Agreement for Node {
         if tokens.is_some() {
             self.own_tokens = tokens;
         }
-        self.left |= is_leave(&e);
-        self.note_own(e.entry.seq);
-        if let Some(Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Silent })) = pe_seams::Remove::of(&e) {
-            // A signed silence vote: the next one against `key` is due `silence_s` from now.
-            let ns = (self.cfg.silence_s.max(0.0) * 1e9) as i64;
-            self.voted.insert(key, self.now.0.saturating_add(ns));
+        if is_leave(&e) {
+            self.left = true;
+            self.my_leave = Some((key, e.entry.seq, self.now.0));
         }
+        self.note_own(e.entry.seq);
         self.send_all(Lane::Action, &Wire::Entries(vec![e.clone()]), &[]);
         Ok(e)
     }
 
     fn receive(&mut self, from: PeerId, lane: Lane, bytes: &[u8], at: HostTime) -> Result<(), Fault> {
         let _ = lane;
-        if !self.cfg.members.contains(&from) && !self.former.contains(&from) {
-            return Err(self.fault(from, None, FaultKind::NotMember, "not a member".into()));
+        // (M2 F6, the keep rule) A kept key (a member, or one a held Admit names: a joiner) may send; any other's
+        // messages are dropped quietly (pe-net refuses its session links, piece A).
+        let stranger = !self.kept.contains(&from) && !self.former.contains(&from);
+        if stranger && !(self.relaying.is_none() && self.stranger_admit_due(from, at)) {
+            return Ok(());
         }
+        let decoding = std::time::Instant::now();
         let w = match codec::decode(bytes) {
             Ok(w) => w,
+            Err(_) if stranger => return Ok(()),
             Err(_) => return Err(self.fault(from, None, FaultKind::Malformed, "undecodable message".into())),
         };
+        self.receive_times.decode += nanos_since(decoding);
+        // (Join alignment A1, C4 (b); @engine-architect) From a sender outside the kept keys, only its own `Admit`s,
+        // signed by kept authors, at most one message every STRANGER_ADMIT_NS: a joiner hands a donor that hasn't
+        // linked its `Admit` yet the entry that makes it a member. Its signature and chain are judged as any entry's.
+        let w = match w {
+            // Its own `Admit`s only, any other entry in the message left out (a joiner hands out each it holds; one by
+            // an author this member doesn't keep mustn't cost it the rest, @neon-reviewer).
+            Wire::Entries(es) if stranger => Wire::Entries(
+                es.into_iter()
+                    .filter(|e| {
+                        self.kept.contains(&e.entry.author)
+                            && pe_seams::Admit::of(e).flatten().is_some_and(|a| a.key == from)
+                    })
+                    .collect(),
+            ),
+            w => w,
+        };
+        if stranger {
+            if !matches!(&w, Wire::Entries(es) if !es.is_empty()) {
+                return Ok(());
+            }
+            if self.stranger_admits.len() >= MAX_STRANGERS {
+                let oldest = self.stranger_admits.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k);
+                if let Some(k) = oldest {
+                    self.stranger_admits.remove(&k);
+                }
+            }
+            self.stranger_admits.insert(from, at.0);
+        } else if self.relaying.is_none() {
+            self.last_heard.insert(from, at);
+        }
         // After silence from this peer, its entries stamped before now are an outage's backlog. They are admitted
         // without a token up to the silence's length at the author's rate (F3 K8): a flush taken at the token rate
         // spread over seconds, and each tick's batch rolled the replica back by the outage's length (6.2-6.6 s
@@ -6760,6 +4916,27 @@ impl Agreement for Node {
             // At the arrival's frame, as the lateness sample is (@design-reviewer's N1 on 57c9b27b): on a late read
             // the present would count entries that arrived on time as backlog.
             self.outage_mark.insert(from, p);
+            // (M2 F6) The author is back: its chains' holes are asked for again at once, not after a backoff that grew
+            // while it was silent [V: seed 72 of the lossy dark window, a hole both others lost held h for 11 s, its
+            // asks 4 s then 8 s apart and the author's answers lost]. A gap claimed by receipts alone (no entry
+            // checked beyond it, none announced) keeps its try count, so it is still given up after `RANGE_GIVE_UP`
+            // tries however often the author's link comes back (@engine-architect's M1 on 2f8142ba2: a lying receipt
+            // kept every member asking forever); any other gap is never given up, and starts its backoff over.
+            let back: Vec<(ChainKey, bool)> = (self.range_asked.iter())
+                .filter(|(k, _)| k.author == from)
+                .map(|(k, a)| {
+                    let claimed_only = self.seen_high.get(k).copied().unwrap_or(0) < a.0 && self.announced_seq(k) < a.0;
+                    (*k, claimed_only)
+                })
+                .collect();
+            for (k, claimed_only) in back {
+                if let Some(a) = self.range_asked.get_mut(&k) {
+                    a.1 = 0;
+                    if !claimed_only {
+                        a.2 = 0;
+                    }
+                }
+            }
             let b = self.cfg.rate_budget(self.rate_hz);
             // The silence is also the author's budget's: at n >= 3 an author silent on this link but sending through a
             // relay spent its tokens meanwhile (@design-reviewer's Medium). An author with no entry
@@ -6773,122 +4950,13 @@ impl Agreement for Node {
             let since = at.0.saturating_sub(silence.unwrap_or(0));
             self.set_outage_allow(from, allow, at.0, since);
         }
-        // (B), scale fix 5.1: a core message another member forwarded from its origin, processed as the origin's (its
-        // signature is checked as ever), once: a forwarded message is never forwarded again.
-        if let Wire::Relayed { origin, inner } = w {
-            if self.relaying.is_some() || origin == from || origin == self.me || !self.cfg.members.contains(&origin) {
-                return Ok(());
-            }
-            self.relaying = Some(from);
-            let r = self.receive(origin, lane, &inner, at);
-            self.relaying = None;
-            return r;
-        }
-        // (B): what this member gets first-hand from a member others hear nothing from goes on to them. Core messages
-        // here, entries once held (`relay_entry`).
-        if self.relaying.is_none()
-            && let Some(subs) = self.relay_subs.get(&from).filter(|s| !s.is_empty())
-            && let Wire::Core(m) | Wire::Epoch(_, m) = &w
-            && m.forwardable()
-        {
-            let b = Bytes::from(codec::encode(&Wire::Relayed { origin: from, inner: bytes.to_vec() }));
-            for c in subs.iter().filter(|c| **c != from) {
-                self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
-            }
-        }
-        // A core message counts only in its own epoch (agreement.md 8): the current one, or the previous one while its
-        // core is kept to finish E's suffix. Any other epoch's is dropped, without a fault: honest members lag.
-        let (epoch, w) = match w {
-            Wire::Epoch(e, m) => (Some(e), Wire::Core(m)),
-            Wire::Core(m) => (Some(0), Wire::Core(m)),
-            other => (None, other),
-        };
-        if let (Some(e), Wire::Core(m)) = (epoch, &w)
-            && e != self.core.epoch()
-        {
-            if let Some(old) = self.old_epoch.as_mut().filter(|o| o.core.epoch() == e) {
-                let _ = old.core.receive(from, m.clone(), at, self.verifier.as_ref());
-                self.tick_old_epoch();
-            } else if e > self.core.epoch() && self.cfg.members.contains(&from) {
-                // A member of this epoch is in a later one: this member missed the reconfiguring cut that ended its
-                // own. It asks that member for the certificate (agreement.md 8), and keeps the message to replay.
-                self.note_later(from, e, m.clone(), at);
-            } else if let core::Msg::Fetch(id) = m
-                && let Some(p) = self.retired.iter().find(|r| r.epoch == e).and_then(|r| r.bodies.get(id))
-            {
-                // A block of an epoch this member ended, for a member that is catching up to its end.
-                let m = core::Msg::Propose(p.clone());
-                let w = if e == 0 { Wire::Core(m) } else { Wire::Epoch(e, m) };
-                self.out.push(Outgoing { to: from, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(&w)) });
-            } else if let core::Msg::FetchAfter { after, height } = m
-                && e < self.core.epoch()
-            {
-                // The same ranged catch-up through an ended epoch (@fable-reviewer): from its committed bodies, or
-                // NotKept once they're gone (dropped past RETIRED_EPOCHS, or trimmed), so the asker can be told.
-                let room = self.range_served.room(from, self.now.0);
-                let answer = match self.retired.iter().find(|r| r.epoch == e) {
-                    Some(r) if !r.order.is_empty() => {
-                        let &(top, top_h, _) = r.order.back().expect("not empty");
-                        core::range_from(&r.order, &r.bodies, (top, top_h), *after, *height, room)
-                    }
-                    _ => Some((core::Msg::NotKept { after: *after }, 0)),
-                };
-                if let Some((m, bytes)) = answer
-                    && self.range_served.allow(from, bytes, self.now.0)
-                {
-                    let w = if e == 0 { Wire::Core(m) } else { Wire::Epoch(e, m) };
-                    self.out.push(Outgoing { to: from, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(&w)) });
-                }
-            }
-            return Ok(());
-        }
         if self.former.contains(&from) && !matches!(w, Wire::FetchEntries(_) | Wire::FetchRange { .. }) {
             return Ok(());
         }
+        let handling = std::time::Instant::now();
+        let is_entries = matches!(w, Wire::Entries(_));
         let r = match w {
-            Wire::Core(m) => {
-                // Heads beyond the cut in a vote, once the core has verified the vote: fetch what this member lacks, so
-                // as leader it can include them. A hint only (@design-reviewer's Medium 2): such entries are not
-                // solicited, so they pass the author's budget like any other, and the hint expires.
-                // A timeout's heads count the same (the outage rule: an abstaining member's timeout carries them).
-                let heads = match &m {
-                    core::Msg::Vote(v) => (v.voter, v.heads.clone(), v.view, v.lateness.clone()),
-                    core::Msg::Timeout(t) => (t.voter, t.heads.clone(), t.view, t.lateness.clone()),
-                    _ => (from, Vec::new(), 0, Vec::new()),
-                };
-                let signed_by = matches!(m, core::Msg::Vote(_) | core::Msg::Timeout(_)).then_some((heads.0, heads.2));
-                match self.core.receive(from, m, at, self.verifier.as_ref()) {
-                    Ok(()) => {
-                        let (voter, heads, view, lateness) = heads;
-                        if let Some((voter, view)) = signed_by {
-                            self.heard_vote(voter, view);
-                        }
-                        let mine = self.my_head.map(|(k, _, _)| k);
-                        self.take_lateness(voter, view, mine, &lateness);
-                        for h in heads {
-                            let key = ChainKey { author: h.author, chain: h.chain };
-                            if Some(key) == mine && voter != self.me {
-                                let a = self.acked.entry(voter).or_default();
-                                if h.seq > *a {
-                                    *a = h.seq;
-                                    self.sample_ack_delay(voter, h.seq, at.0);
-                                }
-                            }
-                            if self.cfg.members.contains(&h.author) && h.author != self.me {
-                                self.claim_from_vote(voter, key, h.seq);
-                                self.note_vote_head(voter, key, h.seq);
-                            }
-                            if self.cfg.members.contains(&h.author) && !self.by_ref.contains_key(&h.entry) {
-                                self.hint(voter, h.author, h.entry);
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(f) => Err(self.fault(from, None, fault_kind(&f), format!("{f:?}"))),
-                }
-            }
-            // Routed above: never reaches here.
-            Wire::Epoch(..) | Wire::Relayed { .. } => Ok(()),
+            Wire::PromiseProof { heads, entry } => self.take_promise_proof(from, heads, entry, at),
             Wire::RelayFor { author, on } => {
                 self.serve_relay(from, author, on);
                 Ok(())
@@ -6900,48 +4968,20 @@ impl Agreement for Node {
                 }
                 Ok(())
             }
-            Wire::EpochFinal { epoch } => {
-                // Kept for a few epochs at most: a stray or forged one costs nothing more.
-                if epoch > self.core.epoch().saturating_sub(1) && epoch <= self.core.epoch() + 4 {
-                    self.settled.entry(epoch).or_default().insert(from);
+            Wire::Heads(h) => {
+                let author = h.author;
+                let r = self.take_heads(from, h, at);
+                // A relayed announcement its origin signed is a life sign of the origin's (join alignment A2/A3).
+                if r.is_ok() && self.relaying.is_some() && author == from {
+                    self.last_heard.insert(from, at);
                 }
-                Ok(())
+                r
             }
-            Wire::FetchEpochCert { epoch } => {
-                let due = self
-                    .epoch_served
-                    .get(&(from, epoch))
-                    .is_none_or(|t| at.0.saturating_sub(*t) >= EPOCH_SERVE_EVERY_NS);
-                if due && let Some(r) = self.retired.iter().find(|r| r.epoch == epoch) {
-                    let w = Wire::EpochCert { epoch, proposals: r.proposals.clone(), top: r.top.clone() };
-                    self.epoch_served.insert((from, epoch), at.0);
-                    self.out.push(Outgoing { to: from, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(&w)) });
-                }
-                Ok(())
-            }
-            Wire::EpochCert { epoch, proposals, top } => self.take_epoch_cert(from, epoch, proposals, top, at),
-            Wire::Heads(h) => self.take_heads(from, h, at),
             Wire::FrameSig(f) => self.take_frame_sig(from, f, at),
-            Wire::Progress { stepped, heads, holds } => {
-                self.take_hint(from, holds);
+            Wire::Progress { stepped, heads, lateness } => {
+                let mine = self.my_head.map(|(k, _, _)| k);
+                self.take_lateness(from, stepped, mine, &lateness);
                 self.take_progress(from, stepped, heads, at);
-                Ok(())
-            }
-            Wire::FetchPackage { id, from: start } => {
-                let n = self.may_serve(from, MAX_FETCH, at);
-                if let Some((p, intents)) = self.packages.chunk(&id, start, n) {
-                    let w = Wire::Package { p, from: start, intents };
-                    self.out.push(Outgoing { to: from, lane: Lane::Action, bytes: Bytes::from(codec::encode(&w)) });
-                }
-                Ok(())
-            }
-            Wire::Package { p, from: start, intents } => {
-                let members = self.cfg.members.clone();
-                if start == 0 && !self.packages.is_wanted(&p.id()) {
-                    self.packages.on_offer(from, p, intents, at, &members, self.verifier.as_ref());
-                } else {
-                    self.packages.on_chunk(from, p, start, intents, at, &members, self.verifier.as_ref());
-                }
                 Ok(())
             }
             Wire::FetchEntries(ids) => {
@@ -6958,6 +4998,7 @@ impl Agreement for Node {
             Wire::FetchRange { author, chain, from_seq, count } => {
                 let key = ChainKey { author, chain };
                 let count = self.may_serve(from, count as usize, at);
+
                 let es: Vec<SignedEntry> = self
                     .by_seq
                     .get(&key)
@@ -6980,36 +5021,24 @@ impl Agreement for Node {
                 Ok(())
             }
             Wire::Entries(es) => {
-                let mut first_err = None;
-                for e in es {
-                    let author = e.entry.author;
-                    match self.hold(e.clone(), from, at) {
-                        Ok(true) if from == author => {
-                            self.relay_entry(e, from);
-                        }
-                        Ok(_) => {}
-                        Err(f) => {
-                            first_err.get_or_insert(f);
-                        }
-                    }
-                }
-                self.check_unchecked(at);
-                self.admit_deferred(at);
+                // (Row 5's tick budget) Behind a queue, every entry waits its turn, so arrival order holds.
+                let queued = !self.ingest_queue.is_empty();
+                let mut es = es.into_iter();
+                let intake = std::time::Instant::now();
+                let first_err = if queued { None } else { self.ingest(from, &mut es, at) };
+                let relaying = self.relaying;
+                self.ingest_queue.extend(es.map(|e| (from, relaying, e, at)));
+                self.receive_times.entries += nanos_since(intake);
+                let deferring = std::time::Instant::now();
+                self.check_unchecked(at, false);
+                self.admit_deferred(at, false);
+                self.receive_times.deferred += nanos_since(deferring);
                 first_err.map_or(Ok(()), Err)
             }
         };
-        // Both act only on an `Ok` check: while a kept `Missing` holds (`kept_missing`) they are skipped here, with no
-        // walk and no copy (a returner takes in about 1,000 messages a tick in pe-app); the tick's own calls check
-        // afresh. Running them per message, not once a tick, keeps the outage rule's reaction: once a tick, the hostile
-        // fuzzer's worst stand-still at n = 4 went from 2.0 to 2.7 s.
-        if self.kept_missing() {
-            let committed = self.core.committed().1;
-            self.pinned_roots.retain(|c, _| c.height > committed);
-        } else {
-            self.note_abstention();
-            self.recast_pinned();
+        if !is_entries {
+            self.receive_times.other += nanos_since(handling);
         }
-        self.pump();
         r
     }
 
@@ -7022,42 +5051,36 @@ impl Agreement for Node {
             self.rate_anchor.clear();
         }
         self.rate_hz = rate;
-        // (M2 F1, 4d) The signature interval at this rate: sig_every rounded to the cut grid.
+        // (M2 F1, 4d) The signature interval at this rate: sig_every rounded to the grid.
         self.sigs.set_every(pe_seams::sig_interval(self.cfg.sig_every, self.cfg.cut_every(rate)));
         self.ticked = true;
         self.trim_budget = self.trim_per_tick;
         self.apply_budget = self.apply_per_tick;
         self.applied_this_tick = 0;
-        if self.trim_pending {
-            self.trim();
-        }
         self.present = clock.frame_at(now);
-        if let Some(p) = self.present {
-            for k in &self.cfg.members {
-                if *k != self.me {
-                    self.acting.entry(*k).or_insert(p);
-                }
-            }
-        }
+        self.drain_ingest();
+        // (M2 F6) No vote: memory follows the present, so the trim runs every tick.
+        self.trim();
         let present = self.sig_present();
         self.sigs.prune(present);
-        // A pair with a member that left this epoch goes (@fable-reviewer's Low; F4 makes it "a member at the frame").
-        self.sigs.retain_members(&self.cfg.members);
+        let (awaiting, members, fold) = (self.awaiting, &self.cfg.members, &self.fold);
+        self.sigs.retain_by(members, |k, f| if awaiting { members.contains(k) } else { fold.is_member_at(k, f) });
         self.end_import();
-        self.check_unchecked(now);
-        self.admit_deferred(now);
+        self.check_unchecked(now, true);
+        self.admit_deferred(now, true);
+        // (Row 5's tick budget) Chains whose linking a budget stopped go on, at least one chunk each, and so does
+        // judging frames again after a fold change.
+        for key in std::mem::take(&mut self.relink_more) {
+            self.repredict(key);
+        }
+        if self.rejudge_from.is_some() {
+            self.rejudge_step();
+        }
         self.ask_ranges();
+        self.ask();
+        self.check_relink();
         self.manage_relays();
-        self.note_abstention();
-        let heads = self.heads_beyond_final();
-        self.core.set_timeout_heads(heads);
         self.report_lateness();
-        self.core.tick(now, self.signer.as_ref());
-        let lag = self.cut_lag_frames();
-        let cap = match (self.backlog_cap(self.cap_parent()), self.progress_cap()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
         self.send_progress();
         if self.heads_sent.is_none_or(|t| now.0.saturating_sub(t) >= HEADS_EVERY_NS) {
             self.send_heads(None);
@@ -7066,190 +5089,36 @@ impl Agreement for Node {
         let members = &self.cfg.members;
         self.announced.retain(|k, _| members.contains(k));
         self.announced_sigs.retain(|k, _| members.contains(k));
-        self.judge_led();
-        self.ask_packages(now);
-        self.push_offers(now);
-        self.tick_old_epoch();
-        self.trim_retired();
-        self.greet_former();
-        self.replay_later();
-        self.ask_epoch_certs(now.0);
-        let lead = self.core.lead();
-        let reconfig = lead.as_ref().and_then(|l| self.reconfig_of(&l.parent.cut).ok().flatten());
-        if let (Some(lead), Some(e)) = (&lead, reconfig) {
-            // Past E: only suffix cuts, E's frame and heads, until E is final (agreement.md 8).
-            if now >= lead.not_before {
-                let cut = Cut {
-                    at: CutRef { line: e.at.line, height: lead.parent.height() + 1, frame: e.at.frame },
-                    heads: e.heads.clone(),
-                };
-                self.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref());
-            }
-        } else if let Some(cut) = lead.as_ref().and_then(|l| self.core.split_cut_on(&l.parent.id())) {
-            // A root split at this height: the same cut again, until the height is certified (L4', coordinator). The repair's revote is for that cut, and the episode stays one.
-            if lead.as_ref().is_some_and(|l| now >= l.not_before) {
-                self.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref());
-            }
-        } else if let (Some(lead), Some(present)) = (lead, self.present) {
-            // On the grid: the latest grid frame at or below the present less the lag, but not below the first grid
-            // frame above the parent (the cut floor), and at or below the backlog cap (the outage rule) and the
-            // progress cap (F3 S2). A cap at or below the parent's frame proposes nothing yet ([`plan_cut`]).
-            let plan = plan_cut(
-                present,
-                lag,
-                self.frames(self.cfg.cut_lag_floor_s).max(self.quorum_lag_frames().min(lag)),
-                lead.parent.frame(),
-                self.cfg.cut_every(self.rate_hz),
-                cap,
-                // At n < 4 (t = 0) the floor defends nothing and, at n = 3, moved cuts with one lossy member for mixed
-                // results (@engine-architect's condition): only where a faulty member is in the fault model.
-                !self.core.mutated(Mutation::NoCutFloor) && self.cfg.voters().len().saturating_sub(1) / 3 >= 1,
-            );
-            if let (true, CutPlan::Propose { frame, floored }) = (now >= lead.not_before, plan) {
-                let waiting = self.merges_waiting(frame);
-                let cut = cuts::build_until(&self.log, &lead.parent.cut, frame, &self.cfg.members, &|e| {
-                    !waiting.is_empty() && waiting.contains(&(ChainKey::of(e), e.entry.seq))
-                });
-                self.note_led(&cut);
-                if self.core.propose(cut, now, self.signer.as_ref(), self.verifier.as_ref()).is_some() && floored {
-                    self.floored += 1;
-                }
-            } else if now >= lead.not_before && plan == CutPlan::Spare {
-                // Only the cap stops a cut (coordinator: "no cut possible" isn't a failed leader): if the
-                // view times out, its timeout doesn't grow the next one. The view isn't given up at once: the backlog
-                // may arrive within it, and then this member proposes (measured: giving it up at once tripled the
-                // final frame's longest stand-still on a 1.2 s one-way link).
-                self.core.spare_view();
-                // Counted when the lag alone would also have stopped it: before the floor such a view was neither
-                // proposed nor spared (@fable-reviewer's 4b).
-                let k = self.cfg.cut_every(self.rate_hz).max(1);
-                let view = self.core.view();
-                if present.0.saturating_sub(lag) / k * k <= lead.parent.frame().0 && self.floor_spared_view != view {
-                    self.floor_spared_view = view;
-                    self.floor_spared += 1;
-                }
-            }
-        }
-        self.recast_pinned();
-        let missing = match self.candidate() {
-            Some((_, Check::Missing(ids))) => ids,
-            _ => Vec::new(),
-        };
-        self.want(missing);
-        self.pump();
+        // (@engine-architect's Low on 0f3ee60a4) A promise-breaker that leaves (an admin's kick) is forgotten here: if
+        // its key is admitted again, that admission is a fresh promise, and an idle re-admitted key mustn't hold h at
+        // its admission frame. The `BrokenPromise` already raised stays in the record.
+        self.broken_promises.retain(|k, _| members.contains(k));
+        self.announced_opened.retain(|k, _| members.contains(k));
+        // (Row 5's tick budget) The next messages in and the next tick share a fresh budget.
+        self.work_spent_ns = 0;
         std::mem::take(&mut self.out)
     }
 
-    fn wants_roots(&self) -> Vec<Cut> {
-        match self.candidate() {
-            Some((p, Check::Ok)) if !self.held(p.block.frame()) && !self.lacks_package(&p.block.cut) => {
-                vec![p.block.cut.clone()]
-            }
-            _ => Vec::new(),
+    /// Until F6's present-set commit: the current epoch's members, which change only at an epoch switch.
+    fn present(&self) -> Vec<MemberKey> {
+        if self.awaiting {
+            return Vec::new();
         }
-    }
-
-    fn vote(&mut self, cut: &CutRef, root: Hash, self_test: SelfTest) -> VoteResult {
-        // A verdict naming a split goes out signed, whatever becomes of the vote (S3 v1.3): only signed verdicts
-        // count, so every member shows the same ones.
-        if self_test.split().is_some() {
-            self.core.report(self_test, self.signer.as_ref());
-        }
-        let result = self.cast(cut, root, self_test);
-        if matches!(result, VoteResult::Voted | VoteResult::AlreadyVotedThisView)
-            && cut.height > self.core.committed().1
-        {
-            self.pinned_roots.insert(*cut, (root, self_test));
-        }
-        self.pump();
-        result
-    }
-
-    fn hold_votes_from(&mut self, frame: Frame) {
-        *self.holds.entry(frame).or_default() += 1;
-    }
-
-    fn release_votes_from(&mut self, frame: Frame) {
-        if let Some(n) = self.holds.get_mut(&frame) {
-            *n -= 1;
-            if *n == 0 {
-                self.holds.remove(&frame);
-            }
-        }
-    }
-
-    /// By height (S3 v1.20, @fable-reviewer on 67e61e31b): every entry a final cut in `(from, to]` made final, at its
-    /// stamp, which may lie below `from`'s frame. Ranges that chain cover each final entry exactly once.
-    fn final_entries(&self, from: &CutRef, to: &CutRef) -> Option<Vec<SignedEntry>> {
-        // The whole range must be kept and final: never a partial log.
-        if from.frame < self.kept_from
-            || to.height < from.height
-            || to.frame < from.frame
-            || to.frame > self.final_heads.at.frame
-        {
-            return None;
-        }
-        // How far below `from` the range reaches: an entry stamped below what is kept is served from disk (P2-8), so
-        // the range isn't kept whole.
-        let low = self.late_low.range(from.height + 1..=to.height).map(|(_, (_, l))| *l).min();
-        if low.is_some_and(|l| l < self.kept_from) {
-            return None;
-        }
-        let low = low.map_or(from.frame, |l| l.min(from.frame));
-        let in_range =
-            |e: &&SignedEntry| self.final_at.get(&place_of(e)).is_some_and(|h| *h > from.height && *h <= to.height);
-        Some(self.final_by_frame.range(low..to.frame).flat_map(|(_, v)| v.iter().filter(in_range).cloned()).collect())
-    }
-
-    fn members(&self) -> Vec<MemberKey> {
         self.cfg.members.clone()
     }
 
-    fn voters(&self) -> Vec<MemberKey> {
-        self.cfg.voters()
-    }
-
-    fn package(&self, id: &PackageId) -> Option<(SignedCommitment, Vec<SignedIntent>)> {
-        self.packages.get(id)
-    }
-
-    fn pin_history(&mut self, key: Hash, from: Frame) {
-        self.pins.insert(key, from);
-    }
-
-    fn unpin_history(&mut self, key: &Hash) {
-        self.pins.remove(key);
-    }
-
-    fn hold_merge(&mut self, package: PackageId, base: Frame) -> bool {
-        // The bound counts in final-log frames from the merge's own final cut, so every member lapses alike. With no
-        // record of the merge here (not accepted, or already out of the window) there is nothing to hold.
-        let Some(&(_, accepted)) = self.merged.get(&package) else { return false };
-        let until = Frame(accepted.0.saturating_add(2 * self.merge_window_frames()));
-        self.held_merges.insert(package, (base, until));
-        self.sync_kept();
-        true
-    }
-
-    fn release_merge(&mut self, package: &PackageId) {
-        if self.held_merges.remove(package).is_some() {
-            self.sync_kept();
+    fn present_roles(&self) -> Vec<(MemberKey, u32)> {
+        // Not known before the base (@api-eng's doc: empty means "not known").
+        if self.awaiting {
+            return Vec::new();
         }
-    }
-    fn offer_package(&mut self, p: SignedCommitment, intents: Vec<SignedIntent>) -> Result<PackageId, OfferError> {
-        if p.p.segment.author != self.me {
-            return Err(OfferError::NotMine);
-        }
-        let members = self.cfg.members.clone();
-        let id = self.packages.insert(p, intents, &members, self.verifier.as_ref())?;
-        // The voters fetch it now, before `M` exists: the next tick pushes the first chunk to each, unasked
-        // (`push_offers`), and they ask for the rest. `M` follows from `take_protocol` once q voters hold it.
-        self.own_offers.entry(id).or_insert(None);
-        Ok(id)
+        // The fold's table at its end: every membership action held applied. A BTreeMap, so sorted by key.
+        self.fold.table_at(Frame(u64::MAX)).into_iter().collect()
     }
 
-    fn awaiting_departure(&self) -> Vec<MemberKey> {
-        self.tally.awaiting.iter().copied().collect()
+    /// Until F6's present-set commit: the epoch, which rises exactly when the epoch's members change.
+    fn present_rev(&self) -> u64 {
+        self.present_changes + self.rebases
     }
 
     fn not_heard(&self) -> pe_seams::agree::NotHeard {
@@ -7259,14 +5128,51 @@ impl Agreement for Node {
             .map(|k| (*k, p.0.saturating_sub(self.acting.get(k).map_or(p.0, |f| f.0))))
             .collect();
         let rate = u64::from(self.rate_hz.max(1));
-        let view_timeout = u64::try_from(self.core.timeout()).unwrap_or(0);
         let bound_ns = (NOT_RESPONDING_S * 1e9) as u64;
-        let bound_ns = bound_ns.max(view_timeout.saturating_mul(2));
         pe_seams::agree::NotHeard {
             members,
             bound_frames: (bound_ns.saturating_mul(rate)).div_ceil(1_000_000_000),
             joining: self.joined.iter().copied().collect(),
         }
+    }
+
+    fn donors(&self, dialled: MemberKey, linked: &[MemberKey], present: Frame) -> Vec<(MemberKey, Option<Frame>)> {
+        let heads = self.announcements();
+        let limit = Frame(present.0.saturating_add(self.tolerance_frames()));
+        let order = crate::donor::donors(self.cfg.line, linked, dialled, &heads, self.verifier.as_ref(), limit);
+        let next = |k: &MemberKey| (heads.iter()).filter(|h| h.author == *k && h.next <= limit).map(|h| h.next).max();
+        order.into_iter().map(|k| (k, next(&k))).collect()
+    }
+
+    fn rebase(
+        &mut self,
+        frame: Frame,
+        table: &[(MemberKey, u32)],
+        heads: &[pe_seams::ChainHead],
+    ) -> Result<(), pe_seams::agree::RebaseError> {
+        Node::rebase(self, JoinBase { frame, table: table.to_vec(), heads: heads.to_vec() });
+        Ok(())
+    }
+
+    fn folded_out(&self, key: MemberKey) -> Option<(Frame, HostTime)> {
+        self.folded_out.get(&key).copied()
+    }
+
+    fn last_heard(&self, key: MemberKey) -> Option<HostTime> {
+        self.last_heard.get(&key).copied()
+    }
+
+    fn admit_message(&self, key: MemberKey) -> Option<(Lane, Vec<u8>)> {
+        self.admit_message_of(key)
+    }
+
+    fn chain_nonce(&self, chain: pe_seams::ChainId) -> Option<[u8; 32]> {
+        let key = self.log.keys().into_iter().find(|k| k.chain == chain)?;
+        self.log.next_of(&key, None).first().and_then(|e| e.entry.nonce)
+    }
+
+    fn offer_sig(&mut self, point: pe_seams::SigPoint) -> Option<Vec<u8>> {
+        Some(crate::sigs::encode_offered(&self.sign_on_demand(point)))
     }
 
     fn sign_frame(&mut self, point: pe_seams::SigPoint) {
@@ -7290,6 +5196,11 @@ impl Agreement for Node {
         self.sigs.pair_states()
     }
 
+    fn give_up_hole(&mut self, low: Frame) {
+        let others: Vec<MemberKey> = self.cfg.members.iter().copied().filter(|k| *k != self.me).collect();
+        self.sigs.give_up_pairs_of(self.me, &others, low);
+    }
+
     fn sig_events(&mut self) -> Vec<pe_seams::SigEvent> {
         self.sigs.take_events()
     }
@@ -7302,56 +5213,15 @@ impl Agreement for Node {
         self.cfg.members.iter().filter(|m| **m != self.me && self.member_horizon(m) < frame).copied().collect()
     }
 
-    fn ready_root(&mut self, package: PackageId, x: CutRef, root: Hash) {
-        self.landings.digest(package, x, root);
-    }
-
-    fn ready_reset(&mut self, package: &PackageId) {
-        self.landings.reset(package);
-    }
-
-    fn landing(&self) -> Option<LandingView> {
-        self.landings.view(&self.cfg.members, &self.cfg.voters())
-    }
-
-    fn would_land(&self, cut: &Cut) -> Option<(PackageId, CutRef, Hash)> {
-        self.landing_at(cut)
-    }
-
-    fn take_protocol(&mut self) -> Option<Bytes> {
-        if self.left || !self.cfg.members.contains(&self.me) {
-            return None;
-        }
-        let now = self.now.0;
-        // Every member offers a `Departed` for each key awaiting departure, whenever it joined the line.
-        let awaiting = &self.tally.awaiting;
-        self.departed_due.retain(|k, _| awaiting.contains(k));
-        if let Some(k) = awaiting
-            .iter()
-            .find(|k| self.departed_due.get(*k).is_none_or(|t| now.saturating_sub(*t) >= DEPARTED_EVERY_NS))
-            .copied()
-        {
-            self.departed_due.insert(k, now);
-            return Some(pe_seams::Remove { key: k, reason: pe_seams::RemoveReason::Departed }.encode());
-        }
-        if let Some(k) = self.silence_vote_due() {
-            return Some(pe_seams::Remove { key: k, reason: pe_seams::RemoveReason::Silent }.encode());
-        }
-        if let Some(m) = self.merge_due() {
-            return Some(m);
-        }
-        self.landings.due(self.me, now).map(|r| r.encode())
-    }
-
+    /// (M2 F6, fable's gap on the F6 plan) Settled once every present member's `Progress` names this member's chain
+    /// at or past its `Leave` (the receipts), or after [`LEAVE_SETTLE_LIMIT_NS`] with someone silent. True when this
+    /// member hasn't left.
     fn leave_settled(&self) -> bool {
-        if !self.left {
-            return true;
-        }
-        // Left, and every remaining member has E final: they all told this one so for the epoch it ended. A member
-        // admitted at the same E tells it once it has started from E (`Node::join`), so a leaver never hands the line
-        // to a joiner that hasn't started (@design-reviewer's Low 1 on b84295a2).
-        self.former.contains(&self.me)
-            && self.settled.get(&self.core.epoch()).is_some_and(|s| self.cfg.members.iter().all(|m| s.contains(m)))
+        let Some((key, seq, at)) = self.my_leave else { return true };
+        let all = (self.cfg.members.iter())
+            .filter(|m| **m != self.me)
+            .all(|m| self.receipts.get(m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq));
+        all || self.now.0.saturating_sub(at) >= LEAVE_SETTLE_LIMIT_NS
     }
 
     fn own_lateness(&self) -> Vec<pe_seams::LatenessReport> {
@@ -7369,12 +5239,12 @@ impl Agreement for Node {
     fn stats(&self) -> AgreeStats {
         AgreeStats {
             members: self.cfg.members.len(),
-            quorum: self.core.quorum(),
+            quorum: pe_seams::agree::quorum(self.cfg.members.len()),
             final_height: self.final_heads.at.height,
             final_frame: self.final_cut.as_ref().map(|c| c.cut.at.frame),
             unconfirmed_since: None,
             pending_entries: self.predicted.values().map(|v| v.len()).sum(),
-            view: self.core.view(),
+            view: 0,
             recasts: self.recasts,
             implausible: self.implausible.values().sum(),
             cap_empties: self.cap_empties_total,
@@ -7387,6 +5257,11 @@ impl Agreement for Node {
             defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
             range_answers_above: self.range_above,
             sig_own_off_grid: self.sigs.own_off_grid(),
+            receive_decode_ns: self.receive_times.decode,
+            receive_entries_ns: self.receive_times.entries,
+            receive_deferred_ns: self.receive_times.deferred,
+            receive_other_ns: self.receive_times.other,
+            longest_entry_ns: self.receive_times.longest_entry,
         }
     }
 
@@ -7398,139 +5273,78 @@ impl Agreement for Node {
 /// One author's lateness samples: the last LATENESS_SAMPLES, and the largest per arrival frame over LATENESS_WINDOW_S.
 type LateSamples = (std::collections::VecDeque<u64>, std::collections::VecDeque<(Frame, u64)>);
 
-/// What a leader does with its view on the grid ([`plan_cut`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CutPlan {
-    /// Propose a cut at `frame`; `floored` when the cut floor raised it above the lagged frame.
-    Propose { frame: Frame, floored: bool },
-    /// Only a cap stops the cut: the view's timeout, if it comes, doesn't grow the next one.
-    Spare,
-    /// No cut above the parent yet, and no cap to blame: wait within the view.
-    Wait,
-}
-
-/// A leader's cut on the grid (`k` frames), on a parent at `parent`, at `present` with lag `lag`, under `cap` (the lower
-/// of the backlog and progress caps). `floor_lag` (frames) is how far behind the present the floor stays: the floor
-/// lag, or the quorum lag where that is more ([`Node::quorum_lag_frames`]).
+/// (S2 v1.29; the rung-2 item) Each chain's entries in `log` past `heads` (from a chain's start where `heads` doesn't
+/// name its id), read by seq ([`ChainLog::after_by_seq`]) so a fork or a hole past the head doesn't stop it, with a
+/// stamp below `below`, as (chain, seq, stamp), sorted (@shader-lang's read). A key whose chain id `heads` names under
+/// another author is skipped, as a cut skips it (`cuts::build`: it can't link to the real chain's start, so no cut
+/// includes those entries), or a forger's entries would be noted as the honest chain's (@shader-lang's review of
+/// 0e35326cc). Only the entries `keep` passes: the member filter's served ones (M2 F4b).
 ///
-/// The target is the present less the lag, on the grid. The lag follows how late entries reach this member, and one
-/// author's entries move it, so a member fed stale stamps by one author, or on a slow link, led views with no target
-/// above a low-lag leader's parent; its view timed out, and at n = 4 such views alternated with certified ones, so the
-/// two-chain rule committed nothing for up to 50 s [V, pe-agree-one-hostile-member-at-n-4-can-stall-the]. So the
-/// target is never below the first grid frame above the parent (the cut floor, v0.1.3), as long as that is at least
-/// `floor_lag` behind the present; until it is, the leader waits. With the quorum lag in `floor_lag`, the floor only
-/// overrides the lag that a minority of authors set: at n = 2 the floor never applies (two members on lossy links
-/// finalized later with it [V, pe-app's lossy rows]), and under one author's stale stamps it does. Entries stamped
-/// between the parent and the floor that haven't arrived go into a later cut. The caps apply after the floor: a cap at
-/// or below the parent proposes nothing and spares the view, as before (the outage rule's backlog cap, 10c8cd1ea; F3
-/// S2).
-pub(crate) fn plan_cut(
-    present: Frame,
-    lag: u64,
-    floor_lag: u64,
-    parent: Frame,
-    k: u64,
-    cap: Option<Frame>,
-    floor_on: bool,
-) -> CutPlan {
-    let k = k.max(1);
-    let lagged = present.0.saturating_sub(lag) / k * k;
-    let above = (parent.0 / k + 1) * k;
-    let (target, floored) = if lagged > parent.0 || !floor_on {
-        (lagged, false)
-    } else if above <= present.0.saturating_sub(floor_lag) {
-        (above, true)
-    } else {
-        (lagged, false)
-    };
-    let frame = cap.map_or(target, |c| c.0.min(target)) / k * k;
-    if frame > parent.0 {
-        CutPlan::Propose { frame: Frame(frame), floored: floored && frame == target }
-    } else if target > parent.0 {
-        CutPlan::Spare
-    } else {
-        CutPlan::Wait
-    }
+/// (M2 F6, the donor's history ask, @engine-architect) The read stops at the first seq whose every entry is stamped at
+/// or above `below`. It rests on one invariant: a chain's served stamps never go down along its seqs (a back-stamped
+/// entry is void and never served; `Node::repredict` asserts it as it records the chain's high stamp). So every served
+/// entry past that seq, on any branch, is stamped at or above `below`, and the read costs the answer, not the chain's
+/// whole tail. A back-stamped entry past that seq is no longer listed: it was never served.
+pub(crate) fn past_by_chain(
+    log: &ChainLog,
+    heads: &[pe_seams::ChainHead],
+    below: Frame,
+    keep: impl Fn(&SignedEntry) -> bool,
+) -> Vec<(pe_seams::ChainId, u64, Frame)> {
+    past_by_chain_counted(log, heads, below, keep).0
 }
 
-#[cfg(test)]
-mod cut_floor_tests {
-    use super::{CutPlan, Frame, plan_cut};
-
-    // 60 Hz: the cut grid is 6 frames, the floor lag 3. A low-lag leader's parent at 438; this leader's lag is the 1 s
-    // cap (60), so its lagged target, (present - 60) on the grid, is below the parent (@engine-architect's rows a-d).
-    const K: u64 = 6;
-    const FLOOR: u64 = 3;
-    const PARENT: Frame = Frame(438);
-
-    #[test]
-    fn a_lagged_target_below_the_parent_proposes_the_first_grid_frame_above_it() {
-        // (a) caps above the floor, the floor reachable: the floor, marked floored.
-        for cap in [None, Some(Frame(450)), Some(Frame(1_000))] {
-            assert_eq!(
-                plan_cut(Frame(450), 60, FLOOR, PARENT, K, cap, true),
-                CutPlan::Propose { frame: Frame(444), floored: true },
-                "cap {cap:?}"
-            );
+/// [`past_by_chain`], with how many entries it read (tests: the read costs the answer).
+pub(crate) fn past_by_chain_counted(
+    log: &ChainLog,
+    heads: &[pe_seams::ChainHead],
+    below: Frame,
+    keep: impl Fn(&SignedEntry) -> bool,
+) -> (Vec<(pe_seams::ChainId, u64, Frame)>, usize) {
+    let mut out = Vec::new();
+    let mut read = 0usize;
+    for key in log.keys() {
+        let named = heads.iter().find(|h| h.chain == key.chain);
+        if named.is_some_and(|h| h.author != key.author) {
+            continue;
         }
-        // A lag that leaves the target above the parent is unchanged by the floor.
-        assert_eq!(
-            plan_cut(Frame(460), 4, FLOOR, PARENT, K, None, true),
-            CutPlan::Propose { frame: Frame(456), floored: false }
-        );
-        // The floor off (the mutation, and the rule before v0.1.3): the view waits and times out.
-        assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, None, false), CutPlan::Wait);
-        // A quorum lag as high as the lag (n = 2, or most authors late): the floor stays that far back, so no floor.
-        assert_eq!(plan_cut(Frame(450), 60, 60, PARENT, K, None, true), CutPlan::Wait);
-        // A quorum lag between: the floor once it is that far behind the present.
-        assert_eq!(plan_cut(Frame(450), 60, 10, PARENT, K, None, true), CutPlan::Wait);
-        assert_eq!(
-            plan_cut(Frame(454), 60, 10, PARENT, K, None, true),
-            CutPlan::Propose { frame: Frame(444), floored: true }
-        );
-    }
-
-    #[test]
-    fn a_cap_at_or_below_the_parent_still_proposes_nothing_and_spares_the_view() {
-        // (b) the backlog cap and (c) the progress cap reach `plan_cut` as their lower one; either at or below the
-        // parent proposes nothing and spares the view, as before the floor (10c8cd1ea; F3 S2). The floor never lifts
-        // a cut above a cap.
-        for cap in [Frame(438), Frame(400), Frame(0)] {
-            assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, Some(cap), true), CutPlan::Spare, "cap {cap:?}");
-        }
-        // A cap between the parent and the floor rounds down to the grid: at most the parent, so spared too.
-        assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, Some(Frame(443)), true), CutPlan::Spare);
-        // The lower of the two caps binds (here the progress cap below, the backlog cap above).
-        let (backlog, progress) = (Frame(1_000), Frame(438));
-        assert_eq!(plan_cut(Frame(450), 60, FLOOR, PARENT, K, Some(backlog.min(progress)), true), CutPlan::Spare);
-    }
-
-    #[test]
-    fn a_floor_not_yet_reachable_waits_one_grid_step_well_inside_the_view() {
-        // (d) present - floor lag below the floor: no proposal and no spare; a grid step later, the floor.
-        assert_eq!(plan_cut(Frame(446), 60, FLOOR, PARENT, K, None, true), CutPlan::Wait);
-        assert_eq!(
-            plan_cut(Frame(447), 60, FLOOR, PARENT, K, None, true),
-            CutPlan::Propose { frame: Frame(444), floored: true }
-        );
-        // With the floor lag alone, the longest such wait is a grid step plus the floor lag from the parent's frame,
-        // well inside the shortest view timeout (the cadence plus the minimum timeout) at every rate, as below. With a
-        // quorum lag above the floor lag (`floor_lag` is the larger), it is a grid step plus the quorum lag: near the
-        // lag cap that can pass the view's timeout, and the view times out as it did before the floor, no worse
-        // (@engine-architect's Low).
-        let t = crate::core::Timing::default();
-        for rate in [60u32, 72, 90, 120] {
-            let line = pe_seams::LineId::origin();
-            let genesis = pe_seams::agree::Cut {
-                at: pe_seams::agree::CutRef { line, height: 0, frame: Frame(0) },
-                heads: Vec::new(),
-            };
-            let c = super::NodeConfig::new(line, Vec::new(), genesis);
-            let frames = c.cut_every(rate) + (c.cut_lag_floor_s * f64::from(rate)).ceil() as u64;
-            let wait_ns = frames as i64 * 1_000_000_000 / i64::from(rate);
-            assert!(wait_ns * 2 < t.cadence_ns + t.min_timeout_ns, "{rate} Hz: {wait_ns} ns");
+        let from = named.map_or(0, |h| h.seq);
+        for (_, es) in log.after_by_seq(&key, from) {
+            read += es.len();
+            if es.iter().all(|e| e.entry.stamp >= below) {
+                break;
+            }
+            let past = es.into_iter().filter(|e| e.entry.stamp < below && keep(e));
+            out.extend(past.map(|e| (key.chain, e.entry.seq, e.entry.stamp)));
         }
     }
+    out.sort();
+    out.dedup();
+    (out, read)
+}
+
+/// The member filter's judgement (M2 F4b): of frame `f`'s entries `v`, in order, those whose author is a member at
+/// the entry's place in `fold` (served), and the ids and authors of the rest (held). A first-phase entry is judged
+/// against the table at `f`, any other against the table just before its place, as the world applies them.
+fn members_only(
+    fold: &pe_seams::Membership,
+    first: fn(&SignedEntry) -> bool,
+    f: Frame,
+    v: Vec<SignedEntry>,
+) -> (Vec<SignedEntry>, Vec<(EntryRef, MemberKey)>) {
+    let mut held: Vec<(EntryRef, MemberKey)> = Vec::new();
+    let mut served = Vec::with_capacity(v.len());
+    for e in v {
+        let author = e.entry.author;
+        let place = (!first(&e)).then(|| pe_seams::gov_place(&e));
+        let member = fold.is_member_at_place(&author, f, place.as_ref());
+        if member {
+            served.push(e);
+        } else {
+            held.push((e.id(), author));
+        }
+    }
+    (served, held)
 }
 
 #[cfg(test)]
@@ -7544,116 +5358,4 @@ mod outage_silence_tests {
         assert_eq!(f(f64::NAN), 300_000_000);
         assert_eq!(f(f64::INFINITY), 10_000_000_000);
     }
-}
-
-#[cfg(test)]
-mod tally_tests {
-    use super::*;
-
-    /// @design-reviewer's L2 on 544655cf: k was alive at the frame of its newest final entry, so a vote stamped at that
-    /// frame is stale (the tie goes to k staying), and an entry of k drops the votes stamped at or before it.
-    #[test]
-    fn a_vote_stamped_at_ks_newest_entry_is_stale() {
-        let (k, v) = (MemberKey([1; 32]), MemberKey([2; 32]));
-        let mut t = Tally::new(Frame(10));
-        assert!(t.stale(&k, Frame(9)), "below the epoch's first cut");
-        t.heard(k, Frame(20));
-        assert!(t.stale(&k, Frame(20)), "stamped at k's newest entry");
-        assert!(!t.stale(&k, Frame(21)));
-        assert_eq!(t.count(k, v, Frame(21)), 1);
-        t.heard(k, Frame(21));
-        assert!(!t.votes.contains_key(&k), "an entry of k at the vote's frame keeps it");
-    }
-
-    /// The coordinator's ruling on case 1: silence votes against a non-voter count together only within the window.
-    #[test]
-    fn silence_votes_against_a_non_voter_count_only_within_the_window() {
-        let k = MemberKey([1; 32]);
-        let v: Vec<MemberKey> = (2..6).map(|b| MemberKey([b; 32])).collect();
-        let mut t = Tally::new(Frame(0));
-        assert_eq!(t.count_within(k, v[0], Frame(100), 120), 1);
-        assert_eq!(t.count_within(k, v[1], Frame(400), 120), 1, "a vote 300 frames older still counted");
-        assert_eq!(t.count_within(k, v[2], Frame(500), 120), 2);
-        assert_eq!(t.count_within(k, v[0], Frame(520), 120), 3, "a fresh vote by the first voter counts again");
-        assert_eq!(t.count_within(k, v[3], Frame(300), 120), 3, "an old vote counts nothing");
-    }
-
-    /// @design-reviewer's M1 on Part 1: a demotion from k's old lag no longer counts once k is heard after it, so later
-    /// votes reaching q don't demote a k that caught up.
-    #[test]
-    fn a_demotion_vote_goes_stale_once_k_is_heard_after_it() {
-        let k = MemberKey([1; 32]);
-        let v: Vec<MemberKey> = (2..6).map(|b| MemberKey([b; 32])).collect();
-        let mut t = Tally::new(Frame(10));
-        t.heard(k, Frame(20));
-        assert!(t.stale(&k, Frame(20)));
-        assert_eq!(t.count_demote(k, v[0], Frame(100)), 1);
-        t.heard(k, Frame(100));
-        assert!(!t.demote.contains_key(&k), "k caught up to the vote's frame");
-        assert!(t.stale(&k, Frame(100)), "a vote at k's newest entry is stale");
-        assert_eq!(t.count_demote(k, v[1], Frame(200)), 1, "the old vote still counted");
-        assert_eq!(t.count_demote(k, v[2], Frame(201)), 2);
-        t.heard(k, Frame(200));
-        assert_eq!(t.demote[&k].len(), 1, "only the vote after k's newest entry is left");
-    }
-}
-
-#[cfg(test)]
-impl Node {
-    /// Keep at most `bytes` of committed bodies, as `NodeConfig::body_bytes` would.
-    pub(crate) fn set_body_cap(&mut self, bytes: usize) {
-        self.cfg.body_bytes = bytes;
-        self.core.set_body_cap(bytes);
-    }
-
-    /// As if this member's ended epochs had been trimmed to nothing (`drop` false) or dropped past
-    /// `RETIRED_EPOCHS` (`drop` true).
-    pub(crate) fn forget_retired(&mut self, drop: bool) {
-        if drop {
-            self.retired.clear();
-        } else {
-            for r in self.retired.iter_mut() {
-                r.order.clear();
-                r.bytes = 0;
-            }
-        }
-    }
-}
-
-/// [`Node::checked_candidate`]'s kept answer: the check of proposal `key.2` with the final block `key.1` in epoch
-/// `key.0`, and, for a `Missing`, the names it gave that are still absent.
-struct CheckMemo {
-    key: (u64, BlockId, BlockId),
-    /// The proposal's height.
-    height: u64,
-    /// When the check was walked (the tick's host time).
-    walked: HostTime,
-    check: Check,
-    absent: HashSet<EntryRef>,
-}
-
-/// (S2 v1.29; the rung-2 item) Each chain's entries in `log` past `heads` (from a chain's start where `heads` doesn't
-/// name its id), ranged by seq ([`ChainLog::after`]) so a fork or a hole past the head doesn't stop it, filtered on a
-/// stamp below `below` along the whole chain (a back-stamped one can follow a higher stamp), as (chain, seq, stamp),
-/// sorted (@shader-lang's read). A key whose chain id `heads` names under another author is skipped, as a cut skips it
-/// (`cuts::build`: it can't link to the real chain's start, so no cut includes those entries), or a forger's entries
-/// would be noted as the honest chain's (@shader-lang's review of 0e35326cc).
-pub(crate) fn past_by_chain(
-    log: &ChainLog,
-    heads: &[pe_seams::ChainHead],
-    below: Frame,
-) -> Vec<(pe_seams::ChainId, u64, Frame)> {
-    let mut out = Vec::new();
-    for key in log.keys() {
-        let named = heads.iter().find(|h| h.chain == key.chain);
-        if named.is_some_and(|h| h.author != key.author) {
-            continue;
-        }
-        let from = named.map_or(0, |h| h.seq);
-        let past = log.after(&key, from).into_iter().filter(|e| e.entry.stamp < below);
-        out.extend(past.map(|e| (key.chain, e.entry.seq, e.entry.stamp)));
-    }
-    out.sort();
-    out.dedup();
-    out
 }

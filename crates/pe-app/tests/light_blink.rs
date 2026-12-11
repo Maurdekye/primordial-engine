@@ -169,7 +169,7 @@ async fn author(dir: &Path) -> Value {
     let cursor = now(&c).await;
     let bind = apply(
         &c,
-        json!({"label": "light: the lamp blinks", "wait": "final", "ops": [
+        json!({"label": "light: the lamp blinks", "wait": "settled", "ops": [
             {"op": "attach", "script": script, "to": [lamp], "mode": "linked"},
             {"op": "add", "id": lamp, "component": "Light", "replace": true,
              "fields": {"kind": 0, "intensity": 1, "range": 3, "color": {"linear": [1, 0.8, 0.6]},
@@ -178,7 +178,7 @@ async fn author(dir: &Path) -> Value {
         ]}),
     )
     .await;
-    if bind["status"] != "final" && !settled(&c, cursor, &change(&bind)).await {
+    if bind["status"] != "settled" && !settled(&c, cursor, &change(&bind)).await {
         let session = call(&c, "session_info", json!({})).await;
         panic!("the attach never became final: {bind}\nsession: {session:?}");
     }
@@ -213,7 +213,7 @@ async fn read_light(c: &Client, lamp: &str) -> Vec<(u64, f64)> {
             said = Instant::now();
         }
         let q =
-            match call(c, "world_query", json!({"where": {"id": lamp}, "fields": ["Light", "Blink"], "at": "final"}))
+            match call(c, "world_query", json!({"where": {"id": lamp}, "fields": ["Light", "Blink"], "at": "settled"}))
                 .await
             {
                 Ok(q) | Err(q) => q,

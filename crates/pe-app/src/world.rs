@@ -71,7 +71,10 @@ pub fn with_reruns(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> 
 
 /// [`with_reruns`] as a build runs it: each job on a thread of its own, below normal priority.
 pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
-    replica.with_threaded_reruns(Some(lower_priority)).with_swaps(SWAP_WITHIN)
+    // (M2 F6 E) A donor's near-ask re-step runs on a thread of its own too (@engine-architect's ruling on the donor's
+    // hitch): the driver answers the ask when it completes (`Sim::drive_hold`). One place turns on every off-thread
+    // job.
+    replica.with_threaded_reruns(Some(lower_priority)).with_hold_thread(Some(lower_priority)).with_swaps(SWAP_WITHIN)
 }
 
 /// [`with_reruns`] as v0.1.3 and v0.1.4 ran it, and as pe-app's lockstep unit rows do: each job steps on the simulation

@@ -13,6 +13,10 @@
 //! - **Ids:** [`BASE`] + a player's slot × [`PER`] + the action. A player keeps their slot for the page's life, so a
 //!   press names who the player saw even if the list has changed since.
 //!
+//! - **Worlds split** (M2 F6, crate::desync_choice): while this machine is desynced, a section above lists the
+//!   members it differs from, each with why, and **Take their world** where the choice is open. The menu fires it
+//!   only after a 1.5 s hold, drawn as the button filling ([`PeoplePage::set_fill`]).
+//!
 //! It draws through pe-render's list page (page_list.rs), like the Sessions page.
 
 use std::collections::BTreeMap;
@@ -32,6 +36,7 @@ const PER: u32 = 4;
 const QUIETER: u32 = 0;
 const LOUDER: u32 = 1;
 const MUTE: u32 = 2;
+const TAKE: u32 = 3;
 /// The most slots before the page starts over.
 const SLOTS: u32 = 0x1000;
 const LAST: u32 = BASE + SLOTS * PER;
@@ -43,6 +48,11 @@ const MAX: i64 = 200;
 /// Whether a press is the page's.
 pub fn owns(id: u32) -> bool {
     (BASE..LAST).contains(&id)
+}
+
+/// Whether `id` is a row's Take their world (held, not pressed: menu.rs).
+pub fn is_take(id: u32) -> bool {
+    owns(id) && (id - BASE) % PER == TAKE
 }
 
 /// A player as the page names them.
@@ -65,6 +75,10 @@ pub struct PeoplePage {
     slots: BTreeMap<MemberKey, u32>,
     /// The last press's result, under the list.
     message: Option<String>,
+    /// The members this machine's world has split from (crate::desync_choice), shown above the voice rows.
+    split: Vec<crate::desync_choice::Row>,
+    /// A Take their world being held, and how far, in percent.
+    fill: Option<(u32, u8)>,
 }
 
 impl Default for PeoplePage {
@@ -73,6 +87,8 @@ impl Default for PeoplePage {
             shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
             slots: BTreeMap::new(),
             message: None,
+            split: Vec::new(),
+            fill: None,
         }
     }
 }
@@ -110,8 +126,36 @@ impl PeoplePage {
         *self.slots.entry(*k).or_insert(next)
     }
 
+    /// The split rows to show (crate::desync_choice's view).
+    pub fn set_split(&mut self, rows: Vec<crate::desync_choice::Row>) {
+        self.split = rows;
+    }
+
+    /// The Take their world being held and how far, in percent; `None` when nothing is held.
+    pub fn set_fill(&mut self, fill: Option<(u32, u8)>) {
+        self.fill = fill;
+    }
+
+    /// Whose world `id` (a Take their world, [`is_take`]) takes.
+    pub fn take_of(&self, id: u32) -> Option<MemberKey> {
+        if !is_take(id) {
+            return None;
+        }
+        let slot = (id - BASE) / PER;
+        self.slots.iter().find(|(_, s)| **s == slot).map(|(k, _)| *k)
+    }
+
     /// What the page shows now.
     pub fn spec(&mut self, others: &[MemberKey], settings: Option<&Settings>) -> ListSpec {
+        let split = self.split.clone();
+        let split_rows: Vec<Row> = split
+            .iter()
+            .map(|r| {
+                let id = BASE + self.slot(&r.who) * PER + TAKE;
+                let buttons = if r.take { vec![Button::new(id, "Take their world")] } else { Vec::new() };
+                Row { text: name(&r.who), detail: r.detail.clone(), dim: false, buttons }
+            })
+            .collect();
         let rows = others
             .iter()
             .map(|k| {
@@ -133,16 +177,21 @@ impl PeoplePage {
                 }
             })
             .collect();
-        let mut lines = vec!["Only you hear these changes; no one is told.".to_string()];
+        let mut lines = Vec::new();
+        if split.iter().any(|r| r.take) {
+            lines.push("Hold Take their world until it fills. Your world becomes theirs:".to_string());
+            lines.push("everything you both did is in it, but things may have ended up".into());
+            lines.push("differently where the worlds differed.".into());
+        }
+        lines.push("Only you hear these changes; no one is told.".to_string());
         lines.push("Contacts come later: friends, requests, confidants, blocked".into());
         lines.extend(self.message.iter().cloned());
-        ListSpec {
-            title: "People".into(),
-            sections: vec![Section { heading: "In this domain".into(), rows, empty: "No one else is here".into() }],
-            field: None,
-            keypad: false,
-            lines,
+        let mut sections = Vec::new();
+        if !split_rows.is_empty() {
+            sections.push(Section { heading: "Worlds split".into(), rows: split_rows, empty: String::new() });
         }
+        sections.push(Section { heading: "In this domain".into(), rows, empty: "No one else is here".into() });
+        ListSpec { title: "People".into(), sections, field: None, keypad: false, lines, fill: self.fill }
     }
 
     /// A press of `id` ([`owns`]): changes the store and says what changed, or `None` if the press names no one.
@@ -258,5 +307,35 @@ mod tests {
         assert_eq!(p.press(b_mute, None), None);
         assert!(p.spec(&[], Some(&s)).sections[0].rows.is_empty());
         assert_eq!(p.spec(&[], Some(&s)).sections[0].empty, "No one else is here");
+    }
+
+    /// While worlds are split, a section above the voice rows lists who with, and Take their world only where the
+    /// choice is open; its id names the player and is a hold, not a press; the fill shows on it.
+    #[test]
+    fn a_split_shows_above_the_voice_rows_with_take_where_open() {
+        use crate::desync_choice::Row as Split;
+        let s = Settings::in_memory();
+        let mut p = PeoplePage::default();
+        p.set_split(vec![
+            Split { who: A, detail: "Worlds split".into(), take: true },
+            Split { who: B, detail: "Player b2b2b2b2 is taking your world".into(), take: false },
+        ]);
+        let spec = p.spec(&[A, B], Some(&s));
+        assert_eq!(spec.sections.len(), 2);
+        assert_eq!(spec.sections[0].heading, "Worlds split");
+        let take = &spec.sections[0].rows[0].buttons;
+        assert_eq!(take.len(), 1);
+        assert_eq!(take[0].label, "Take their world");
+        assert!(is_take(take[0].id) && owns(take[0].id));
+        assert_eq!(p.take_of(take[0].id), Some(A));
+        assert!(spec.sections[0].rows[1].buttons.is_empty(), "no take while they take ours");
+        assert_eq!(spec.sections[1].rows.len(), 2, "the voice rows stay");
+        assert!(!is_take(spec.sections[1].rows[0].buttons[0].id));
+        assert!(spec.lines[0].starts_with("Hold Take their world until it fills"));
+        assert_eq!(p.press(take[0].id, Some(&s)), None, "a press alone takes nothing");
+        p.set_fill(Some((take[0].id, 40)));
+        assert_eq!(p.spec(&[A, B], Some(&s)).fill, Some((take[0].id, 40)));
+        p.set_split(Vec::new());
+        assert_eq!(p.spec(&[A, B], Some(&s)).sections.len(), 1);
     }
 }

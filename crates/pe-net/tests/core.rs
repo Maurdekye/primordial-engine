@@ -931,6 +931,38 @@ fn t_welcome_closes_a_connection_nobody_decides_on() {
     assert!(refused(&net.nodes[b]).is_some(), "the joiner is told: {:?}", net.nodes[b].life);
 }
 
+/// (Join alignment A5) A joiner welcomed by A, whose welcome also names C at an address that never answers, is ready
+/// on A alone well inside `T_ready`: core passes the welcome's sender as the clock's welcomer (@engine-architect's
+/// L2: the wiring the user-facing behaviour rests on).
+#[test]
+fn a_joiner_welcomed_by_one_member_is_ready_with_another_never_reachable() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let kc = pe_seams::MemberKey(Identity::from_seed(&[3; 32]).public());
+    let c_addr: SocketAddr = "10.0.0.3:4433".parse().unwrap();
+    net.dead.push(c_addr);
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    let epoch = net.now.0 + 1_000_000_000;
+    let now = net.now;
+    net.nodes[a].core.start_first_member(now, epoch, SimRate::DEFAULT);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    let w = Welcome {
+        line: [9; 32],
+        epoch_ns: epoch,
+        rate_hz: 60,
+        members: vec![(ka, vec![]), (kc, vec![c_addr])],
+        agree: vec![],
+    };
+    let now = net.now;
+    net.nodes[a].core.admit(now, kb, &w);
+    net.run(3_000);
+    assert!(net.nodes[b].life.contains(&Lifecycle::ClockReady), "ready on A alone: {:?}", net.nodes[b].life);
+}
+
 #[test]
 fn a_joiner_converges_on_the_first_members_clock() {
     // B's host clock runs 3.7 s ahead of A's. After the welcome and a few sample rounds, both read the same session

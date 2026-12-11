@@ -1,6 +1,8 @@
 # Divergence and recovery (WS-diverge)
 
-Status: v1.12, 2026-11-25 (v1.12: blobs and records past the reply budget are named and pulled, 4.2 step 3;
+Status: v2.0, 2026-12-10 (v2.0, M2 F6's rekey: sections 3-7 rewritten for frame signatures' pair states, the
+recheck, a world taken and standing episodes; the vote, final cuts, root splits, the join from a cut, the refresh,
+the resync and the stop rule are gone). v1.12, 2026-11-25 (v1.12: blobs and records past the reply budget are named and pulled, 4.2 step 3;
 v1.11: `T_peer` 1 s and record replies under `T_join_peer`, 4.2; K4 R4').
 v1.10, 2026-11-10. Approved as a design by @design-reviewer, after their review of v0
 (bf94698), @vdw-physics's answer on R-H1 and the coordinator's rulings of 20:40Z. v1.6 records the user's answers
@@ -25,26 +27,25 @@ Marks: **[V]** verified in the repository or the named record; **[R]** a user ru
   as possible".
 - **pe-diverge is sans-IO.** It takes events, messages and time, drives a replica through seam S2, and returns
   messages for the repair lane. It owns no thread, socket or clock.
-- **M1 builds four things:**
-  1. detection: every final cut's root is compared with this machine's own root at that cut (section 3);
-  2. the repair ladder's rungs 1 and 2: replay locally from the last cut that matched, then fetch only the objects
-     that differ, verified by hash, and replay forward (section 4);
-  3. the fault bundle: a self-contained, offline-replayable record of each repair past rung 1 (section 6);
+- **It builds four things** (M2 F6):
+  1. detection: frame signatures' pair states show a desync, the same set with different roots (section 3);
+  2. the ladder: check myself by re-running my own history; take the others' world as the odd one out or when I know
+     I couldn't apply a late action; otherwise the desync stands until a player chooses (section 4);
+  3. the fault bundle: a self-contained, offline-replayable record of each episode (section 6);
   4. the counters (section 7).
 - **It also hands WS-render the display layer's requirements** (section 8): corrections are blended, a player's own
   hands and what they hold are never corrected, one-shot effects fire once.
 - **M2 builds the merge engine v1 and M3 v2** (section 9): one pure function, a three-way merge at main's final
   frontier [C 20:05Z]. It is drafted here for WS-model to model before anything is built.
-- **What it needs from the seams** (section 11): a vote that carries the voter's root, a root-split event, roots
-  kept for the last few cuts, tree nodes and object records served by hash, and a guarantee that equal roots give
-  equal futures.
+- **What it needs from the seams** (section 11): pair states from frame signatures, a recheck through the re-run
+  queue, a signed image held and imported, tree nodes and object records served by hash, and a guarantee that equal
+  roots give equal futures.
 
 ## 1. Scope
 
 **pe-diverge does:**
-- compare roots at final cuts and classify a mismatch;
-- run the repair ladder (rungs 1-2 in M1; 3-5 in M3);
-- resolve a root split where no root has a quorum (section 5);
+- read the pair states this machine is in, and run a desync's episode (sections 3-4);
+- run the repair ladder (rungs 1-2; 3-5 in M3);
 - write fault bundles and keep the counters;
 - compute merges (M2, M3), as a pure function that WS-agree calls [C 20:05Z];
 - run the background self-check (M3).
@@ -58,100 +59,106 @@ Marks: **[V]** verified in the repository or the named record; **[R]** a user ru
 
 ## 2. Terms
 
-- **Cut:** a frame `f`, the last entry included for each author, and a root. Final once a quorum has voted for it
-  (file 11, 3.3). Quorum: `t = floor((n-1)/3)`, `q = floor((n+t)/2) + 1` [C 20:05Z]; so `q = 2` at `n = 2` and
-  `n = 3`.
 - **Root:** the hash, 256 bits, of the replica's whole state at a frame (S1, S2). The tree under it runs from the
   world to cells to objects (file 11, 3.2).
-- **My root at a cut:** the root this replica computes at frame `f` with exactly the cut's entries in effect, and no
-  others. Entries this machine predicted with that are void under the cut are removed first (section 3.1).
-- **Verified cut (`Cv`):** the newest final cut whose root this machine has matched. It is the base for rung 1 and
-  for every merge.
-- **Diverged:** a final cut's root differs from my root at that cut.
-- **Main:** the line a quorum finalizes. It is never a host (R1; plan 5.2).
-- **Branch:** a run of frames that one machine, or one group, simulated without a final cut it matched.
+- **Signature frame, frame signature:** a frame at every `sig_every` (a world setting), and what a member signs there:
+  the frame, the digest of the set of entries its state applied, and its root (3.1).
+- **In step, desynced:** two members whose newest frame both signed has one digest and equal roots are in step; one
+  digest and two roots, desynced from that frame (`since`, k) until a later frame matches. The last frame they were in
+  step is j.
+- **Episode:** from this machine's first desynced pair until it has none (4).
+- **Group:** present members in step with each other at or above the latest `since` of my pairs (4.3).
+- **Settled frame (h):** the frame below which no honest entry still arrives; records below it are final (replica.md
+  14.1). No machine is a host, and there is no shared "now" (the user's engine facts, 2026-11-30).
+- **Line:** the history a session's members share; a world branched or rejoined starts another (9.6).
 
-## 3. Detection
+## 3. Detection (M2 F6: frame signatures)
 
-### 3.1 When a root is compared
+The vote, its final cuts and `RootSplit` are gone (F6). A divergence is now found by comparing frame signatures, and
+nothing in it assumes a host or a shared "now" (the user's engine facts, 2026-11-30): each machine judges itself from
+what it holds.
 
-- On each final cut `C` (S3 event `CutFinal`), pe-diverge asks the replica for its root at `C` (S2
-  `root_at_cut`). The replica conforms first: it rolls back past any entry stamped at or before `C.frame` that the
-  cut voids, and replays with the cut's entries only.
-- A machine computes its root at `C` only once it holds every entry in `C`: the d1 rule [plan 4.2]. Before that
-  it neither votes nor compares.
-- Equal roots: `Cv := C`. The replica may release the roots of final cuts older than `T_keep` (section 14).
-- Different roots: this machine has diverged at `C`. The ladder starts (section 4).
+### 3.1 Pair states
 
-[I] Comparing at every final cut, not every frame, costs one hash per cut and finds a fault within one cut interval
-(about 0.15 s on good links: 9 frames at 60 Hz [V file 12]).
+- **Signatures** (S2 `sig_points_due`, design note 2.3): at each signature frame (`sig_every`, a world setting, 2 s by
+  default, rounded to the cut grid) a member signs the frame, the digest of the set of entries its state there
+  applied, and its root there, once no rollback can change that state any more (below its rollback floor).
+  pe-agree exchanges them.
+- **Pair states** (S3 `Agreement::pair_states`): for each pair of present members, the newest frame both signed
+  decides how they stand:
+  - `InStep { at }`: a digest matched and the roots were equal;
+  - `CatchingUp`: no digest has matched for a few periods: one of them lacks entries. Not a fault;
+  - `Desynced { since, roots, last_in_step }`: the same set gave different roots at `since`. **This is a desync.**
+- **What pe-diverge reads** (`Diverge::on_pairs`, from pe-app each tick, after `tick`): the pairs it is in, with the
+  present set (`set_members`) and the session's line (`set_line`). A pair of two other members opens nothing here.
+- **An episode** opens at my first desynced pair, keyed by that pair's `since` (k). A pair leaves the episode only
+  when it compares in step again at a newer frame, or its peer has left the present set; a pair that reads `Unknown`
+  (after a re-base) stays [V `tests/desync.rs`]. The episode ends when no desynced pair is left.
+- **Re-signing** [@engine-architect's conditions on Q1]: after a swap, a member re-signs a frame whose root changed
+  under a higher revision (pe-replica's `sig_signed` keeps each signed digest with its root, and the thinning past 10
+  frames stays). An episode never relies on re-signing to end: only a newer frame in step ends a pair.
 
-### 3.2 The vote carries the root
+### 3.2 Kinds of desync
 
-Detection needs agreement to say which root a quorum holds. The proposal to WS-agree (S3, section 11.2) [I]:
-- A proposal names the cut and the proposer's root.
-- A member that holds every entry votes with one hash over `(cut, my root)`.
-- Only votes with equal hashes count toward the quorum. So a cut is final only with a root that a quorum computed
-  for itself.
-- A member whose root differs still sends its vote. It counts for nothing, and every member sees the
-  disagreement.
-- If votes for one cut split so that no root can reach a quorum, agreement emits `RootSplit { cut, roots: [(root,
-  voters)] }` to every member (section 5).
-
-**Why a vote never waits for repair:** up to `n - q` diverged members do not block the quorum: one at `n = 3` to
-`n = 5`, two at `n = 6`. At `n = 2` (`q = 2`) one faulty member blocks it, as do three members whose roots all
-differ. Section 5 settles those cases.
-
-Two consequences [design-reviewer, review of bf94698]:
-- an honest member that has diverged counts toward `t`, exactly as a faulty one does;
-- roots are visible in votes, so a voter could copy one without computing it. That is a fault within `t`, like
-  any other lie; the background self-check (M3) is what catches it, on the copier's own machine.
-
-### 3.3 Kinds of mismatch
-
-pe-diverge only sees "my root is not the quorum's". It learns which kind of fault from what cures it:
+pe-diverge only sees "my root is not theirs at a set we share". It learns which kind of fault from what cures it:
 
 | Cured by | Kind of fault (file 14, 2.3) | Example |
 |---|---|---|
-| Rung 1 | Transient, in live state only | A bit flip in a body; a replay-order bug that does not recur |
-| Rung 2, once | Persistent in this machine's saved state | A corrupted saved root (F4) |
-| Rung 2, then it recurs | Computational: this machine computes differently | A build or CPU that differs (F1, F3); a logic module that behaves differently (F2) |
+| Step 1, the recheck (rung 1) | Transient, in live state only | A bit flip in a body; a replay-order bug that does not recur |
+| Step 2, a world taken (rung 2), once | In this machine's kept state, or a late action it couldn't apply | A corrupted saved state (F4); an entry that arrived after the state it belonged to was gone |
+| Step 2, then it recurs | Computational: this machine computes differently | A build or CPU that differs (F1, F3); a logic module that behaves differently (F2) |
+| Nothing: it stands (step 3) | Undecidable from here | One against one with both self-tests passing; no single largest group |
 | Not by repair | State outside the hash (F5) | Shows as two equal roots whose futures differ. Section 10 requires it never to exist |
 
-## 4. The repair ladder
+## 4. The repair ladder (M2 F6, design note 4.3; the user's ruling U1 (a))
 
-Each rung is tried only if the one before has failed. A rung succeeds when the replica's root at the diverged cut
-equals the quorum's root. Throughout, the machine keeps simulating and drawing: no rung pauses the local user
-[R]. The display layer blends whatever the repair moves (section 8).
+An episode runs three steps [R U1 (a)]:
+1. **Check myself:** re-run my own history from before the desync (the recheck, rung 1, 4.1).
+2. **Take the others' world** if the episode shows I'm the odd one out, or I know I couldn't apply a late action
+   (rung 2, 4.2 and 4.3).
+3. **Otherwise it stands:** shown to the players, and nothing runs until a player chooses (4.3).
 
-### 4.1 Rung 1: replay locally from the verified cut (M1)
+Throughout, the machine keeps simulating and drawing: no step pauses the local user [R]. The display layer blends
+whatever a repair moves (section 8). As built, the episode's steps are `Check`, `Checking`, `Settling`, `Decide`,
+`SelfTest`, `Taking` and `Standing` (`crate::desync`). Health reads `Repairing` only while a rung runs (`Check`,
+`Checking`, `Settling`, `Taking`); a standing episode is a steady desynced state in which settled reads go on, with no
+flag [C].
 
-1. Restore the root at `Cv` (S2 `restore`) on the replica.
-2. **Verify it:** recompute its hashes from the records, ignoring every cached hash (S2 `verify`), **and
-   recompute the physics hashes from the restored physics world itself**: a stored `physics_global` or `BodyState`
-   hash proves nothing about the physics bytes behind it [@vdw-physics, `docs/spec/replica.md` 6.1, d21a809 on
-   `ws/state`]. If either does not equal `Cv`'s root, the saved state itself is damaged: go to rung 2 at once.
-3. Replay from `Cv.frame` to `C.frame` with the final log's entries (S3 `final_entries(Cv, C)`).
-4. Compare the root with `C`'s.
-   - Equal: the fault was transient. Replay on from `C` to the current frame with the entries held, predictions
-     included, and carry on. Count a rung-1 cure (section 7). No bundle is written; a log line is.
-   - Different: go to rung 2.
+### 4.1 Step 1: the recheck (rung 1)
 
-- **Network:** none. **Cost:** `C.frame - Cv.frame` frames of replay, normally one cut interval, plus one full
-  rehash. [I] At M1's size (500 balls) this fits in the frame; from M2 it runs on a second copy (S2 `fork`) and is
-  swapped in, as every deep replay does (file 14, 4.2).
-- **On the seam (S2 v1.2):** steps 1-4 are one call, `Replica::replay_to(&C)`. It moves neither `Cv` nor the floor;
-  pe-diverge compares the root it returns with `C`'s and, if equal, calls `finalize(C)` again, the only call that
-  moves `Cv`. The replica replays within a per-call budget and answers `Pending` meanwhile; pe-diverge asks again
-  with the same cut on each tick, and a later cut that agrees meanwhile counts as the rung's cure.
-- **If the entries from `Cv` are no longer kept** (`NotKept`: S3 trimmed past `Cv`, S3 v1.2), or `Cv`'s saved state
-  fails its rehash (`Damaged`), rung 1 fails at once and rung 2 runs.
-- **pe-diverge never reads entries itself.** It does not assume that the entries stamped in `[floor, C.frame)` are
-  the ones `C` covers (they need not be: a cut may include void entries and leave pending ones out, S3 v1.1). The
-  replica replays `C` with exactly `C`'s entries, and pe-diverge only ever hands it cuts S3 gave this member in full
-  (its final cut, or a cut it voted on, as a root split's).
+1. **From where:** the lowest `last_in_step` of my desynced pairs, or their lowest `since` where none was ever in step.
+   pe-diverge calls `Replica::recheck(from)` once per episode [@engine-architect].
+2. **What runs** (pe-replica, replica.md 14): a change at `from` with no new entry, through the re-run queue, so it
+   composes with a job running or pending. The job starts from the newest kept state at or below `from`, below the
+   time floor too, and re-steps my own entries to the present on a copy. `NotKept` when no kept state can be its base.
+3. **What it reports** (`RerunStatus::recheck`: `from`, `done`, `changed`, `failed`):
+   - `changed`: the copy's roots differ from those my live line recorded or signed at a frame it passed. The swap
+     brings the re-stepped history in, and the members re-sign. The episode waits `t_settle` (10 s) for my pairs to
+     compare in step at a newer frame: a rung-1 cure, with no bundle.
+   - not changed: the recheck reproduced my state, so my history is what I computed. A recheck alone installs
+     nothing (`Installed::Twin`), so a donor's state stays servable.
+   - `failed`, `NotKept`, or nothing within `t_recheck` (30 s): the rung failed.
+   A recheck whose job can't even start ends `failed`, never waits.
+4. Not cured: step 2 decides (4.3). After `NotKept`, a world taken is asked with no floor (4.2).
 
-### 4.2 Rung 2: fetch what differs, patch, replay forward (M1)
+- **Network:** none. **Cost:** the re-run from the base to the present, off the frame loop.
+
+### 4.2 Rung 2: taking a world, and the pull
+
+**Taking a world** (M2 F6). pe-diverge emits `Action::TakeWorld { from, at_least }`, the members to ask in order and
+the frame the image must be at or above (the episode's `since`, k; none after a recheck answered `NotKept`
+[@fable-reviewer]). pe-app runs it as a history fetch (4.5c, M2 A4): it asks each member in turn for an image at a
+signed frame at or below its take bound, `min(h, my live frame)`, waiting while that bound is below `at_least`. The
+image is pulled as below and becomes a re-run job's base (`Replica::rerun_from_signed`), so my live world stays mine
+until the job swaps in. The swap is the take (`Diverge::world_taken`). Agreement is not re-based: a desync is the same
+set with different roots, so nothing in agreement's keeping is wrong. The episode then waits `t_settle` for my pairs to
+compare in step at a newer frame: a rung-2 cure, with a bundle naming the sources. A take that fails at every member,
+or doesn't bring the pairs in step, leaves the episode standing (`TakeFailed`).
+
+**The pull** is always a whole image at a signed frame now: every leaf and the physics image, imported from empty,
+checked against the signed root, as a join's (4.5c). The rest of this section is the pull's machinery, written when
+rung 2 descended toward a final cut `C`. Read `C` as the signed frame and its root, and "voters" as the members asked.
+The descent that fetches only what differs comes back as the tree-walk diff, a follow-up within M2 [C].
 
 1. **Choose a source:** one of the voters of `C`, the members that hold its root. Prefer the lowest measured
    delay; on a timeout of `T_peer`, the next one. A source is trusted for nothing: every byte is checked against
@@ -396,375 +403,240 @@ pair: body and contact ids come from free-list pools [V `crates/box3d-fork/src/i
   the chunks whose hashes differ. Still exact, with traffic in proportion to what changed;
 - the repair record format treats physics as "one blob tree per domain, by hash" from the start.
 
-### 4.3 When rung 2 does not hold
+### 4.3 Step 2 or 3: who takes whose world
 
-- **The same objects diverge again** within `T_recur` of a rung-2 cure: this machine computes them
-  differently. In M1, pe-diverge keeps curing them by rung 2 at each cut, at most `N_recur_max` times, marks the
-  objects "repeatedly diverging" in the counters and the bundle, and raises a `RepeatedDivergence` event that
-  pe-app shows the user, plainly: "this machine computes <object> differently; it is being kept in step from the
-  others". [I]
-- **A repair refused again and again stops the ladder** (@coordinator-opus item 5;
-  @fable-reviewer's point 4). The case: rung 2 fetches and checks the agreed state, and the replica still cannot
-  take it, for instance a joiner whose world config differs. Without a stop, every final cut starts the same
-  repair again and writes another bundle.
-  - **What counts:** a rung-2 failure with the agreed state in hand: the import refused (the patch stayed
-    incomplete), the cut's state no longer kept, the physics image not enough, finalize not agreeing after an
-    import that matched, or a rate mismatch. A failure for want of data does not count, and does not reset the
-    count either: every source silent or busy, no source at all, a repair overtaken. No inputs arrived, and a
-    network outage must not stop repair. A root split's repair is not counted; section 5's rules end it.
-  - **The key:** the rung, the failure's reason, and the differing leaves found, sorted (`Config` among them when
-    the world's config differs).
-  - **The stop:** after `N_stuck` counted failures in a row with one key, or `N_stuck_any` in a row with no cure
-    whatever the key (a failure whose key alternates, A, B, A, B, would otherwise never stop). A rate mismatch
-    stops at once: every honest source holds the same config, so no retry or other source can cure it
-    (@design-reviewer). Its key's leaves are `Config` alone, its whole cause: the other differing
-    leaves drift from probe to probe in a live world and must not make each probe a new key (@shader-reviewer).
-  - **On a stop:** one bundle, its `stuck` list naming each key (for `N_stuck_any`, every key seen since the last
-    cure), and one `RepairStuck { cut, rung, differing, why }` event (S3.8 v1.4), which pe-app shows the user as it
-    shows `RepeatedDivergence`. The config leaf is named first. Final cuts are still compared (`stuck_skipped`).
-  - **While stopped:** no rung runs, except one probe repair every `T_stuck_probe` [I: detecting "the key changed"
-    needs a repair attempt, and an attempt costs a fetch]. A probe that fails with the same key writes nothing new.
-    One that fails with a different key restarts the ladder, counting that key from one (not after an
-    `N_stuck_any` stop or a rate mismatch, which only a cure ends). A `Damaged` final cut waits for the probe too,
-    up to `T_stuck_probe`, like any other diverged cut.
-  - **A cure ends it:** a cure by any rung, or a final cut whose roots agree, clears both counts and the stop.
-  - **Unchanged:** the case above, where cures hold and the same objects diverge again, keeps curing. Nothing in M1
-    freezes or disconnects.
-- **M3 adds the higher rungs** (file 14, 4.3):
-  - rung 3, reload the whole cell (or contact group) at the newest cut, behind a brief fade;
-  - rung 4, rejoin from a cut, a visible reconnect;
-  - rung 5, quarantine: the object or module that keeps diverging is frozen on every machine, by an ordinary
-    entry, and reported.
-- Until M3, M1's escalation stops at the event above: nothing in M1 freezes or disconnects.
+When the recheck didn't cure the desync (`Decide`), pe-diverge first writes the episode's bundle (rung 0, once, with
+the replay evidence, section 6), then decides, in this order:
+
+1. **A script module this machine can't run** (one the world names that it lacks, or whose build failed here,
+   `Diverge::module_build_failed`): the episode stands (`Standing::Module`), at any `n`, and the notice names the
+   script. A gone module takes no world: the world it would take names the same module [C].
+2. **A late action this machine couldn't apply** (its replica reports it: `RerunStatus::unapplied_from`, a lost change, and
+   a module that was gone and has since arrived counts too [C]): a failed self-check. It takes the
+   desynced peers' world at any `n`, with no prompt. Such a machine also refuses an image ask whose lower bound is at
+   or above that frame (`NotHeld`), so nobody takes a world lacking it [C, condition 3]; an ask with a
+   lower bound below it is served a state below it (`hold_at` passes over the rest).
+3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
+   other present members are grouped by being in step with each other at or above the latest `since` of my desynced
+   pairs.
+   - **The odd one out:** nobody is in step with me, and there is exactly one largest group, of two or more. I take
+     that group's world, asking my desynced peers in it first. Not while a present member's pair with me is still
+     undecided (none of desynced, in step at or above that `since`, or catching up: its signature in flight): the
+     decision waits up to `t_pairs` (4 s, two signature periods), then goes as the pairs stand [@fable-reviewer's
+     item 4].
+   - **Alone, with no single largest group** (one against one at `n = 2`; me against two groups of two): the
+     self-check runs, once an episode. The physics self-test (`Action::RunSelfTest`, pe-app's: a fixed scene's digest
+     now against start-up; one that never answers within `t_recheck` counts as passed). Failed: I take a world from
+     those I'm desynced with, the largest group's first. Passed: the episode stands (`Standing::Choice`) until a
+     player chooses [R, Q3 (a): nothing tells which of two machines computed correctly]. 4.6's old resync is not
+     rebuilt for this [C].
+   - **Tied, or in a smaller group** (in step with someone, but my group isn't the single largest: 2 v 2, the two
+     against three): the self-check runs as above. Failed, I take a world; passed, the episode stands
+     (`Standing::Tied`) with a player's choice open [@fable-reviewer's item 3, ruled].
+   - **In the single largest group:** it stands, with no choice. Every member I differ from alone: their machines take
+     ours (`Standing::Majority`). Another group of two or more: its players may take ours (`Standing::Larger`).
+
+**Standing.** A standing episode runs nothing and is shown (pe-app's notice and health; @gnosarium-ux's design).
+`Diverge::take_world(peer)` is a player's choice, open only in `Choice`, `Tied`, or after a failed take, never for a
+script this machine can't run nor in the single largest group [C, O1]. pe-app reads why it stands, the script's
+label, those taking this machine's world now (`takers`, an observed fact that grants nothing) and the groups
+(`Sim::desync_standing`).
+
+**Deciding again** [@fable-reviewer's item 1]. Each tick a standing episode works out what it would decide now; when
+that differs from why it stands (a script arrived, a late action turned out unapplied, the groups changed) it decides
+again. A take that failed (no member's world came, the pairs still desynced after `t_settle`, or no answer within
+`t_take`) stands as `TakeFailed` and decides again after `t_settle`, doubling up to eight times that, with a jitter
+from the member's key (`take_retries`). While this machine takes a world it refuses image asks at or above the
+episode's frame, so two members taking from each other at once both fail and retry apart rather than swap worlds
+[item 5]. The episode still ends when every pair is in step at a newer frame.
+
+**An image lacking an entry I hold** [@fable-reviewer's question 9]. A world is taken only if its heads include every
+entry this machine holds stamped below the image's frame (S3's `entries_past`); otherwise the offer is refused and
+the next member asked. The taken world would lack that entry for good: its job is fed from the image's frame up, and a
+recheck re-runs only my own history.
+
+**Why no one is right by rule.** No machine has authority over a synchronized action (the user's "no authority",
+2026-11-30): the rule is evidence each machine holds about itself (its own re-run, a late action it couldn't apply,
+its self-test) plus a majority it can see. At `n = 2` with both self-checks passing there is no such evidence, so the
+choice is the players'.
+
+- M3 adds the higher rungs (file 14, 4.3): reload a cell behind a fade; quarantine an object that keeps diverging.
 
 ### 4.4 Rules that hold on every rung
 
-1. **No final frame is undone.** Repair moves this machine's state to the final root; it never changes a final
-   cut, and never rolls back below `Cv`.
-2. **No unverified byte is imported.** Every record crosses a hash check against a quorum's root.
+1. **No settled frame is undone.** A repair moves only this machine's own state; it never changes what agreement
+   settled.
+2. **No unverified byte is imported.** Every record crosses a hash check against a signed root.
 3. **Repair never blocks the frame.** Replays reaching back further than `W_fg` run on a second copy (M2 on), and
    shallower ones in the foreground within the frame budget.
 4. **The local player's own entries survive.** A repair replays them; it never drops them.
 5. **Repair serves others while it runs.** A machine that is itself repairing still serves tree nodes and records
    of roots it has verified.
 
-### 4.5 A join from a final cut (M1)
+### 4.5 Joins
 
-A machine that joins a running world (app.md 4, "B's state at E") starts with an empty replica at the reconfiguring
-cut `E`, a final cut whose certified root it holds (S3 `Node::join`, `Node::start_root`). It must not step until it
-holds `E`'s state. `Diverge::join(e, inviter, replica, now)` fetches that state by rung 2's whole-state path, the one
-a `Damaged` cut takes (4.2): every leaf and the physics image, nothing named absent, imported from empty
-[R @engine-architect]. The small blobs the rows reference arrive with the records
-(4.2 step 3), so a joiner holds its world's names.
-- **Sources:** the inviter first, then `E`'s other voters. Every record is checked against `E`'s certified root,
-  whoever serves it, so a wrong peer costs a retry and is never trusted (4.4 rule 2).
-- **Waiting:** a join waits `T_join_peer` for its source, not `T_peer`. Its replies are the whole state, the physics
-  image among them (about 1.2 MB for M1's pit, about 1 s at 10 Mbit/s [I]), and a reply arrives only whole. When
-  every source has failed, the join asks them again in turn, after `T_peer`, until `T_join` from its start, and only
-  then reads `Failed`. At `n = 2` the inviter is its only source, so one slow reply ended a join that waited `T_peer`
-  [V @engine-architect: the two-process demo's join failed after 250 ms, and passed with 5 s]. A
-  donor serves one peer a root's physics image again only after `T_join_peer`.
-- **No divergence:** nothing diverged, so a join captures no evidence, writes no bundle, opens no episode, emits no
-  trace event and never counts toward the stop rule (4.3). It counts only `joins` and `join_failures` (7).
-- **Its state:** `Diverge::join_state()` reads `Joining { cut }`, then `Joined { cut }` once the import matched
-  `E`'s root and the replica's finalize agreed at `E`, so `Cv` is `E` (a finalize answered `NotReady` is asked again
-  on a later tick; @engine-architect). It reads `Failed { cut, why }` when every source failed or the replica
-  refused the import. A state, not an event: S3.8's `DivergeEvent` is a seam type, and a join needs no seam change
-  [I].
-- **Until it ends** the embedding runs no driver and calls only `tick` and `receive`, never `on_final`. The joiner
-  votes from the first cut after `E` (`E` is already final for it). At `n = 2` nothing after `E` becomes final
-  until it votes, so `E` stays servable. On `Failed`, pe-app gives up: the joiner says it couldn't join and quits
-  [R @engine-architect]. A join again at a newer cut matters only at `n >= 3` (M2).
-- **Script modules: the held start** (app.md 4; built by @logic-eng, on main): a joiner waits until
-  `Replica::vote_holds()` names nothing at or below `E` before it steps, so it never steps a world whose modules it
-  lacks. The wait is `min(T_module, merge_window_s - 30 s)`: 4.2's `T_module` over the imported world's modules (an
-  upper bound: all of them, not only those it lacks), and never past 570 s with pe-agree's default 600 s merge window,
-  since a history pin past the window lapses (S3 v1.17) and the joiner would have nothing to catch up from. Past it
-  the join fails, naming why. While it is held, the final log is pinned at `E`, so the history it catches up from
-  stays (@shader-reviewer, @logic-eng). A join's rung-2 import is not held by 4.2's repair wait: the held start
-  covers it.
+A join takes a member's image at a signed frame (4.5c). The M1 join from a final cut and v0.1.3's refresh went with
+the vote (F6): there are no final cuts to join at, and a late entry below a joiner's import is a change its re-run
+path takes in (or one it knows it couldn't apply, 4.3 step 2).
 
-### 4.5b A joiner's refresh (v0.1.3; a stopgap that M2's frame signatures remove)
+### 4.5c A joiner's image at a signed frame (M2 F5)
 
-The v0.1.3 design note's 4 (`v013-late-rerun-design.md`, outside the repo); the user kept the refresh for
-v0.1.3 (2026-11-30); @engine-architect's three guards for `n = 2` (2026-12-01).
+F6 has no final cut to join at: a joiner takes the world from a member's image at a frame that member signs on
+demand, and pe-app checks the signature, the digest of the heads and each head's chain nonce before taking it
+(@api-eng's F5 plan, section 3; the checks are pe-app's and pe-agree's, not this crate's). pe-diverge carries the ask,
+the offer and the pull; pe-replica holds the donor's state and imports the joiner's.
 
-- **Why.** Under stamps-alone an entry stamped below a joiner's import frame j can reach it after the import: it came
-  late to everyone, so `E`'s set left it out. The imported state lacks it, and the joiner has no history below j to
-  re-run. Any later cut that includes it would get a wrong root from the joiner, every time. The same holds for any
-  member after a rung-2 import.
-- **The replica** (S2 v1.17) notes each such entry (past the import cut's head on its chain, stamped below j) instead
-  of counting a protocol fault. A cut that includes one gets no root (`root_at_cut` answers `Pending`, `finalize`
-  `NotReady`), and the newest such cut is `Replica::refresh_wanted()`. An import at or past it brings the entries.
-- **`n >= 3`:** such a cut goes final without the joiner's vote. Its `finalize` answers `NotReady` and
-  `refresh_wanted` names a cut at or below it, so pe-diverge runs rung 2 at that final cut against its agreed root.
-- **No final cut comes** (`n = 2`, or `n = 3` with a member silent: the quorum then needs the joiner's own vote).
-  Once the replica has wanted a refresh for `t_peer` with none under way, pe-diverge (told the members by
-  `Diverge::set_members`) sends one other member `RootAsk` with the cut and its heads. The donor answers `RootAt` with
-  its own root at the cut only from `root_at_cut`, a root of exactly the cut's set, never its live state there (guard
-  1), and only if it holds that root's state to serve. A covered cut its own re-run copy rooted has the root but not
-  the state there (counted `refresh_unservable`). Otherwise it answers `NotYet`. Unanswered, `NotYet` or a failed
-  rung 2: the next member is asked `t_peer` after the last ask.
-  - **A cut stuck this way is replaced** [V @world-chunks, code read on main 1587da1e; the bound is I]. A withheld vote
-    leaves C uncertified, so the view times out (pe-agree core.rs `on_timeout`), and the next leader builds on its
-    highest certificate, C's parent, at the latest grid frame at or below the present less the lag (node.rs `tick`,
-    `cuts::build_until`): a new cut at a later frame, never C again. The donor holds its root there once its swap has
-    passed it. The view timeout is 0.1 s + max(3 x the measured view time, 2 x the proposal wait, 0.3 s), x1.5 per
-    timeout in a row, capped at 10 s (core.rs `timeout_ns`). Two exceptions don't apply: a root split re-proposes C
-    (a withheld vote is no split), and a backlog or progress cap at or below the parent's frame proposes nothing. The
-    progress cap follows the members' stepped frames, and the joiner steps live meanwhile. S3 v1.20 changes none of
-    this. The joiner runs rung 2 against that root on
-  trust and votes it. At `n >= 3` with every member live the final cut's path comes first. Its vote there is a root it didn't compute: the cut
-  and donor go into a note, `Diverge::trusted_votes` and every later bundle's `trusted_imports` (bundle v5), so a
-  divergence through it points at the trust step (guard 2).
-- **No divergence.** A refresh writes no evidence, bundle, episode or event and counts nothing toward the stop rule.
-  It counts `refreshes`, `refresh_trusted` (`n = 2`) and `refresh_failures` (asked again later) (guard 3). A steadily
-  late member can make refreshes recur cut after cut: the stopgap's known cost, a count only, the status line silent.
-- **Messages** (tags 12-14 within repair-lane version 3): an older decoder refuses them as an unknown tag, and the rest
-  of the lane still works between versions.
-- Tests [V]: pe-replica `a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault`; pe-diverge
-  `tests/refresh.rs` (real replicas, joined at 64, one author's entries stamped 40-119 arriving at 120): at `n = 3`
-  against the agreed root; at `n = 2` on trust from the other member; at `n = 2` with the donor's root at the cut its
-  copy's (`NotYet` until the cut is proposed again); at `n = 3` with a member silent, on trust from the live one. No
-  divergence, fault or bundle, every live `Cv` at the last cut, the members alike. A later import keeps as lacked only
-  entries stamped below its own frame that its cut leaves out (@engine-architect's L2).
+- **The ask** (`Diverge::ask_image(from, line, at_or_below, now)`): one at a time, a newer one replacing whatever was
+  under way, an accepted image's pull included. The donor refuses an asker outside its present set
+  (`Diverge::set_members`, F6 piece C) `NotPresent`, and one over its serving budget (4.2 step 2) `Busy` with the
+  wait. Each answer costs the donor a re-step on its live thread, so asks are rationed [@fable-reviewer]: one ask per
+  asker stands (a newer one before the answer replaces it without surfacing again), and an asker whose ask was
+  answered is told `Busy` for the rest of `T_peer` from that ask. Any other ask surfaces to the donor's driver as
+  `ImageEvent::Asked`: pe-diverge is sans-IO and holds no key. pe-diverge keeps no wait for an ask unanswered (a
+  donor silent before its offer): pe-app's joiner times it and asks the next donor. Under admit-first a donor may not
+  have applied the joiner's `Admit` yet, so `NotPresent` can be a race: pe-app asks the same donor again after a short
+  wait before moving to a worse one [I, @fable-reviewer].
+- **The donor's answer** (pe-app): `Replica::hold_at(at_or_below, source)` gives the newest state it keeps at or below
+  the frame asked, a held root's or a ring keyframe's at or above its base re-stepped with exactly the set it stepped
+  (F1's `root_of_set` path), with its root and the set's heads, and holds it while a serve names it (released once
+  none does: no final cut is there to release it; @neon-reviewer). It serves no state whose set lacks an entry the
+  donor holds stamped below its frame (S3's `entries_past`): a joiner taking one would hold an entry below its base at
+  once [@fable-reviewer]. That passes over a cut's held state that left out an entry applied since, and the keys of
+  the line a standing swap replaced, which it skips outright: nothing below a standing swap's frame is served
+  [@neon-reviewer]. And never at or above the activation of a module it lacks, its own preview
+  (`not_canonical_from`), or the lowest late change its live line lacks (a job's, a pending start's, a follow-up's,
+  a lost re-run's, or a held-over entry's no job has taken yet) [I: such a state is a set's all the same, but the
+  joiner would take a state its sources step differently, or lack an entry below its import]. At most 16 states are
+  looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
+  so the driver serves each ask (`serve_image`, which names it) before it takes the next one; otherwise the earlier
+  ask's root is no longer held and `serve_image` refuses it `NotHeld`, which fails safe [@fable-reviewer]. pe-app adds each head's
+  chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`
+  (`NotHeld`) when nothing is held or a nonce or the signature can't be had. `serve_image` answers only an ask it
+  surfaced, once, and refuses `NotHeld` a frame above the one asked, a root whose state isn't held, or a signature over
+  512 bytes. The served root is then servable to the asker as an open serve from the ask (4.5a).
+- **The pull** (`Diverge::accept_offer`): after pe-app's checks the joiner pulls the image as rung 2 pulls a `Damaged`
+  cut's whole state (4.5), keyed by the signed-frame key `CutRef { line, height: u64::MAX, frame }` instead of a cut,
+  from the donor alone, waiting `T_join_peer` on it as a join does, and imports it with
+  `Replica::import_signed(frame, root, ..)`: `import_at_cut` at the signed frame, checked against the signed root.
+  It is planned: no divergence, evidence, bundle, event or stop-rule count, and only `images_offered`,
+  `image_refused`, `images_imported` and `image_failures` count it (7).
+- **How it ends** (`Diverge::image_events`): `Imported { frame, root }`; `ImportFailed` with `RootMismatch` (the image
+  isn't the signed one: the donor's fault, never re-descended, since the joiner holds nothing to trust) or a local
+  error; or `Lost`: the donor's parts stopped coming (silent past `T_join_peer`, `NotHeld`, busy past `n_busy_max`, or
+  parts that failed their proofs, a physics image's check included), the donor's fault too; a line switch or a root
+  key on another line ends the pull as `Lost` as well. pe-app asks the next donor after either donor's fault. A
+  `PhysicsCheck` after every proof passed can also be the joiner's own: if every donor ends that way, pe-app says the
+  fault may be its own rather than blaming them all [I, @fable-reviewer].
+- **Messages** (tags 15-17 within repair-lane version 3, as 4.5b's): `ImageAsk`, `ImageAt` (the signature, opaque, and
+  the heads, each with its chain's nonce) and `ImageRefused`. The parts travel as 4.2's.
+- Tests [V]: pe-diverge `tests/image.rs` (real replicas over a pushed 24-ball pit, the donor at frame 200, the ask at
+  or below 190): the whole path, after which the joiner steps on from the signed frame and ends alike; an asker
+  outside the present set; nothing held (the joiner, asked below its import); a root other than the signed one; a
+  donor silent after the accept, and one silent before its offer; a flood of asks surfacing once, and `Busy` for
+  `T_peer` after an answer; no state lacking an entry the donor holds below its frame; a line switch during the
+  pull; the state released with its serve. pe-replica `restore.rs`: `hold_at` below a late entry waiting for its job
+  (measured: 144 for an entry at 150), and at or above a standing swap's frame (168-176 for T at 168).
+- **A history fetch (M2 A4, the user's C5 (b): no freeze during it):** a member with a live world that needs history
+  below its base pulls the image as above, but with `Diverge::accept_history`: the pull ends in
+  `Replica::rerun_from_signed` instead of `import_signed`, so the image becomes a re-run job's base (replica.md 14.6)
+  and the live world stays the member's while the parts come. `Imported` means the job is based: its root is checked
+  on the job's own thread, and pe-app re-bases agreement once `RerunStatus::history` reports it checked, reading the
+  member table from `history_base_snapshot`. A wrong root then ends the job (`history_mismatches`: the donor's fault,
+  ask another), another failure counts `history_failed` (the no-keeper desync), and `cancel_history` ends a job pe-app
+  couldn't re-base onto. A first join still imports. Test [V]: `tests/image.rs`'s
+  `a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports` (the member's line lacks a push the donor holds; the
+  pull ends `Imported` with the member's frame its own, the job swaps in, and both end alike).
 
-### 4.6 A resync of a member that can't keep real time (M1, F3)
+### 4.6 A member that can't keep real time
 
-@item:primordial-engine/a-member-that-can-t-simulate-in-real-time-freeze; the user's rulings; the design and its rulings are in the item (v2, @coordinator-opus).
+M1's resync at the newest final cut went with the vote, and is not rebuilt [C]: a slow member keeps
+playing, and the others go on without waiting (the user's slow-player rulings, on the A4 item). Its re-run that
+stalls far behind rebases on a newer signed image (S1, after the rekey; @item:primordial-engine/re-found-primordial-engine-above-the-determinism's
+A4 scope).
 
-- **Lag and slow.** A member's lag is the age of the world it shows: the session clock's present frame less the newest
-  frame its live history has completed (S5's published view). A rollback's re-simulation doesn't count, since the
-  shown world stays at that frame meanwhile (@coordinator-opus, after K4's R3': a 124-frame rollback
-  re-stepped within 4 ticks read as 2 s behind under the earlier measure, the frame the replica had stepped). A replay
-  does count (rung 1's, or an import's below the newest frame): it publishes no view until it ends, so the shown world
-  ages meanwhile, and a long repair can show "Behind by" on a machine that keeps real time (@design-reviewer's N1 on
-  8852ad06). It is slow while the lag is over 2 s, a local hint, never a vote. Its slow timer runs while it is slow,
-  and resets once the lag has stayed under 1 s for 5 s. The slow member's status line shows how far behind it is, the
-  whole time it is behind by 0.5 s or more (pe-app).
-- **After 60 s slow, nobody freezes** (the user's, "players should never have their actions
-  interrupted", and; @coordinator-opus). At the first moment it is then more than 2 s
-  behind, the member is told once per slow stint and keeps playing. At `n = 2` its status says the session confirms
-  at its pace; at `n >= 3` the others confirm without it. Its automatic catch-up, a snapshot plus its changes merged
-  as one package (9.2/9.3), is F3's package work (diverge-eng's package delta). **The resync below is the
-  snapshot fetch it will use; pe-app doesn't start it yet.** As built in pe-diverge, a resync is at the newest final cut `E`, which the
-  others certified without it: `Diverge::resync`, exactly a join at `E` (4.5). The whole state is fetched from `E`'s
-  other voters, checked against `E`'s certified root (4.4 holds: nothing unverified is imported), and imported
-  above its stepped frame. It then re-simulates to the present from its log, and steps and votes again. Its own
-  entries stamped below `E`'s frame are void as late by the ordinary rule; it stamps above it afterwards. Anything
-  the ladder had open is dropped first. It is no divergence: no evidence, bundle, episode or event, and only
-  `resyncs` / `resync_failures` count it.
-- **Not at `n = 2` this way.** There every cut needs the slow member's own vote, so no `E` newer than its stepped
-  frame exists. The way back at `n = 2` is a fresh line under the other member (4.7; @fable-reviewer's and
-  @astra-deliberator's option (F), the user's ruling).
+### 4.7 Lines
 
-### 4.7 A line switch: the `n = 2` branch (F3, design v5 L4)
+Every message names its key, `Key { line, frame }` (repair-lane version 4), and a root is served only under the line
+it was signed on: a request naming another line is `NotHeld`. The world root hashes the line id, so the same state
+never has one root on two lines.
 
-The design is approved v5 (@coordinator-opus; @fable-reviewer with @astra-deliberator).
-pe-agree's `Branch` is @world-chunks's (agreement.md 9), and pe-world's ids are @world-model's. pe-diverge's part is
-`Diverge::switch_line(to)`, which the embedding calls when its session moves to the fresh line `to`. That is on the
-brancher once its `Branch` entry is published, and on the rejoiner before it resyncs (4.6) at a final cut of `to`.
+## 5. Who is right
 
-- **Nothing on the old line survives the switch, and nothing fails.** These end with one note ("line switch ...
-  ended"), and no `RungFailed`:
-  - a replay, repair or join under way;
-  - a root split's episode and a re-ask;
-  - replay evidence and a kept final cut.
-  Cv goes too: it is a cut of the old line, and rung 1 replays only from a verified cut of the current line. So the
-  next final cut on `to` is compared as a first one. The counter is `line_switches`.
-- **Old-line traffic is stale.** The session's line is the first final cut's, and it moves only by a switch. A final
-  cut or root split of another line is counted in `stale_replies` and ignored. At `n = 2` the old line may go on
-  under other members after the fork (agreement.md 8: a reconfiguration takes effect where its proof arrives).
-  That history stays under that line, and this machine no longer repairs toward it.
-- **Serving is keyed by line.** A root is served only at a cut of the line it was agreed on. A request naming a cut
-  of another line is `NotHeld`. At the switch, roots servable at old-line cuts are dropped, and with them their
-  physics re-serve windows. The world root hashes the line id (pe-world `config_bytes` [V, @vdw-physics]), so the same state never has one root on two lines anyway.
-- **A donor error is not found here.** A rejoiner imports the brancher's state at a final cut of `to`, which the
-  brancher alone certified (q = 1), and steps forward from it. If the brancher's state was wrong, the rejoiner's own
-  roots follow it, so no split ever shows the error. Only a cold replay from an older trusted anchor finds it: the
-  session's genesis, or a cut both certified on the old line, run off the frame loop (v5 L4, L6). Corruption in
-  transit is still refused at the import by the root check (4.4).
-- **A non-voter** (v5: the rejoiner plays before it is promoted to voter) still compares every final cut's root with
-  its own, as every member does (3.1). A mismatch is a divergence like any other: the ladder runs, and its notice and
-  bundle are written.
-
-## 5. Who is right: root splits
-
-- **With a quorum root** (at most `n - q` members differ): the quorum's root is right. The minority repairs
-  toward it (section 4).
-- **With no quorum root** (S3 `RootSplit`): typically two players, or three that all differ. Every member applies
-  the same rule [I]:
-  1. Every member runs rung 1 from its own `Cv` (`replay_to` at the split cut, which moves neither `Cv` nor the
-     floor, since the cut is not final) and votes again with the root it gives. Transient faults end here. It then
-     asks the replica for its root at the cut (S2 `root_at_cut`), which holds that root's state again: a replay
-     forgets the votes that kept it, and the reference must still serve it when a rung 2 toward it asks, which can
-     be before the reference's own pick has asked (@item:primordial-engine/at-n-2-a-root-split-s-first-rung-2-repair-fails-t).
-     If it answers `Pending`, it is asked again each tick. While the member cannot serve that root yet, its replay
-     still running or its root still `Pending`, it answers a request for it `Busy` for 250 ms, not `NotHeld`: at
-     `n = 2` the reference is a rung 2's only source, and a `NotHeld` would fail the rung (@design-reviewer's L1, L2).
-     A replay or repair that a root split at a newer cut overtakes is no failure: the work moves to the newer split,
-     `Diverge::notes` says so for the log, and `split_overtook` counts it (a join's import still fails the join, 4.5).
-     **The split cut is pinned** (agreement.md L4'; @coordinator-opus): agreement re-proposes the
-     split block's cut unchanged, frame and heads, until its height is certified, and in each such view casts every
-     member's newest root for that cut again, its revote included, without a new self-test report. So the episode
-     stays one, however many views a repair lasts, and the curing revote lands on the cut it was taken at. Gauges:
-     `split_overtaken_in_a_row` (0 while the cut is pinned) and `split_reports` / `split_reports_max`, the
-     `RootSplit` reports an episode took, one per view that split again plus one per newly shown verdict.
-  2. Every member **runs the physics self-test** for the split, once per episode, rather than reading its last
-     result. Its verdict names the split cut (S3 v1.3 `SelfTest::{Passed, Failed} { split }`) and is final for the
-     split: a second, different verdict from one member for one split is equivocation, which agreement shows as
-     `Failed` and reports. The verdict reaches every member in the step-1 revote, or, if the member already voted
-     in that view, in a signed self-test report that changes no vote; agreement then emits `RootSplit` again with
-     every voter's newest verdict, and the newest supersedes the older. A member whose verdict is `Failed`, or
-     whose connection guard reported a difference (WS-net, section 10), adopts another's root. At `n = 2` a failed
-     self-test is the only real evidence of which machine is wrong.
-     **M1's self-test** (pe-physics `self_test_digest`; @coordinator-opus) steps a fixed scene a fixed
-     number of frames and takes its whole-state check hash. pe-app takes the digest at start-up and again for each
-     split, each after pe-physics resets the thread's floating-point mode to the default, the mode every simulated
-     frame runs in (app.md 3, step 5): `Passed` if they are equal, `Failed` otherwise or if either run fails. A vote
-     never claims a test that did not run. The scene is a fresh world, so it sees how the machine computes now (CPU
-     and code), never a fault in the session's state, which the pick decides; a mode that wasn't the default is
-     reported beside the result. The start-up digest is the value the hello carries (G1), taken before the hello.
-  3. A **reference member** is chosen (@coordinator-opus's L4' rulings, on
-     @fable-reviewer's rule):
-     - **The latch:** a member any of whose verdicts for this split shows `Failed` is out for the rest of the
-       episode.
-     - **The pick:** among the members not latched out, the one with the smallest `H(the newest final cut's line,
-       height and frame ‖ member key)`. Nothing becomes final during an episode, so every member hashes the same
-       cut, and it stays fixed for the episode.
-     - **When:** only once step 1's replay is done, every voter's verdict names this split, and the member is not
-       behind on finality: `EntrySource::final_cut` names the newest cut S3 reported final (the driver passes every
-       `CutFinal` to `Diverge::on_cut_final` as it arrives). Without the wait, at `n = 2` the correct member could
-       pick before the faulty member's failed verdict reached it, import the faulty state, and the cut would go final
-       on it (@design-reviewer). A voter that never sends its verdict keeps the cut pending until the liveness rules
-       remove it, and the voter set is then agreed.
-     - Every member that does not hold the reference's root runs rung 2 toward it (an import that moves neither
-       `Cv` nor the floor) and votes again.
-     - **"Most voters hold" is not used in M1.** It matters from `n = 4` (a 2-1-1 split), and comes back with a
-       model check. It is a known gap until then.
-  4. **The choice is sticky.** It holds until a cut is final with matching roots, which ends the episode. Only a
-     latch that grows (an equivocating member) moves it, and a repair toward the old reference is then dropped.
-     From `n = 4` there is one more way, a known M1 gap beside "most voters hold": S3 can declare a split before
-     every vote is in (1-1-1 with one voter missing), the wait covers only the voters in `RootSplit`, and when the
-     late vote arrives every member recomputes and may move to the new voter. It converges, at the cost of one
-     dropped repair (@design-reviewer, Low). The fix is to wait for the cut's whole voter set from governance, with a
-     missing voter left to the liveness rules; it comes back with the model check. `n = 2` is not affected: both
-     voters have voted before a split exists.
-     Without this, a persistent computational fault changes the roots every cut, so a pick by root hash changes
-     winner every cut, and both players see their machines patched toward each other in turn [design-reviewer].
-  5. The split is reported, with a fault bundle, on every machine.
-- **Why a hash of the newest final cut and the key** [I]: no player is favoured in general, every member computes
-  the same answer from data every voter holds identically once caught up (not its own `Cv`, which differs while
-  one member is still repairing, @design-reviewer and @shader-reviewer on ff37b4fd), and nobody can steer it by
-  changing state. It is arbitrary by design: **at `n = 2` with both self-tests passing, the pick is arbitrary.**
-  Between two machines with no third, nothing tells which computed correctly; the rule makes them agree, and the
-  bundle reports it. A later episode hashes a later final cut, so with a fault neither self-test catches, the
-  reference can differ from one episode to the next.
+Section 4.3: nobody by rule. A machine takes a world only on evidence about itself (step 1's re-run, a late action it
+couldn't apply, a failed self-test) or as the odd one out against one largest group. Everything else stands until a
+player chooses.
 
 ## 6. The fault bundle
 
-Written on every repair past rung 1, and on every root split (file 14, 4.6).
+Written once per episode when it decides (rung 0, with the replay evidence), and at a rung-2 cure (rung 2, naming its
+sources). A rung-1 cure writes none. Format version 7; the name is `fault-<line4>-<at>-r<rung>.pefault`.
 
-**Contents:**
-- the world id, the engine build id, the platform and CPU features, the self-test result;
-- `Cv` and `C`: frames, roots and voters;
-- the state at `Cv` for the cells (M4: contact groups) that hold the differing objects, with the hashes on their
-  path to the root, so it imports into an empty replica. In M1 a world is one cell, so it is the whole state: `Cv`'s
-  cut with its heads, `Cv`'s root, the domain, the world's rate, every record with its proof (the config, the
-  tables, the objects), and the physics image (pe-diverge's `CvState`, its own format version);
-- every entry from `Cv` to `C`, with signatures: those stamped from `Cv`'s frame up to `C`'s, as the entry source
-  serves them, each `SignedEntry::encode`d, and `C`'s heads. The source can hold entries stamped below `C` that only
-  a later cut includes; a replay leaves them out of `C` and of every frame's cut. The state, the entries and the heads
-  go together, and only to a bundle whose `C` is the cut the evidence was last extended to; otherwise the bundle
-  carries none of them, and `evidence_skipped` counts it [shader-reviewer on 18198b28 and 076bb902: a bundle's `C`
-  is always that cut, now checked, not argued];
-- **script modules** [C]: the runner's identity (`Replica::runner_identity`, canonical bytes, 11.1),
-  and the metered bytes of every module that the state at `Cv` or an entry up to `C` names (`Replica::module`),
-  each under its hash. They are taken in hash order until the evidence reaches `B_evidence`, and the rest are kept
-  as hashes only, so two machines' bundles for one fault carry the same modules [design-reviewer, Low 2]. (As built:
-  the modules the world names at the capture, `Replica::module_sources`; hash order, since S2 gives no
-  `activate_at` per module, and it is as deterministic.) A replay then needs a store that holds the rest. A world
+**Contents** (`FaultBundle`):
+- the engine build, platform and self-test line (filled by pe-app), and the session's line;
+- `at`, the signature frame the desync was found at (k); the members I was desynced with there; my root there and
+  the first peer's; the last frame I was in step with it (j), if any;
+- the differing leaves and their records under each root, when known (the tree-walk diff; empty with a whole image);
+- the rung (0, 1 or 2), the members a world was taken from, in order, and the time taken;
+- **the replay evidence** (D7): the base's frame and my root there; my whole state there (`BaseState`: the base's
+  frame and heads, root, domain, the world's rate, every record with its proof, and the physics image; its own format
+  version); the entries I hold stamped from the base up to `at`, each `SignedEntry::encode`d; and my heads at `at`;
+- **script modules** [C]: the runner's identity (`Replica::runner_identity`), and each module the world names, by
+  hash, with its metered bytes while the evidence stays within `evidence_max_bytes`, past it the hash alone. A world
   without modules carries none. The bundle is a local file, so this sends no module anywhere (logic.md Q3c).
-  Bundle format version 6 (`runner`, `modules`). Known gap [I]: a script commit inside `[Cv, C)` whose module the
-  capture's world didn't name yet is not carried, and replay-bundle checks only the modules the imported state names,
-  so such a bundle replays to a false divergence rather than being refused up front (@engine-architect's L3);
-- the ids of the differing objects; their records under my root and under the quorum's;
-- the rung reached, the sources used, and the times taken;
-- for a ladder that stopped (4.3), each repeated failure named: the rung, the reason and the differing leaves
-  (`stuck`; the bundle format's version 2).
 
-**Capture** [I]: pe-diverge takes the state and the entries itself, from the replica's tree at `Cv` (`Tree::export`
-over every leaf, `Replica::physics_image`) and from `EntrySource::entries_at`, when rung 2 first runs after `Cv`
-moved, and extends the entries when a newer cut is repaired toward. `Cv`'s state and the entries from it are kept
-then, and the import that cures moves `Cv` past them, so the embedding could not fetch them afterwards. They go only
-with the repair they were captured for: its cure's bundle takes them, and a stopped ladder's at the same `Cv`
-carries them; a root split's never does, and the bundle's `cv` is the `Cv` the repair started from, the one the
-evidence names. They are left out, and counted once per `Cv` (`evidence_skipped`), when `Cv`'s state or an entry
-frame is no longer kept (a `Damaged` cut may be one), or when the state is over `B_evidence`. Once the cure's bundle
-is written, or `Cv` moves otherwise, they are dropped. A replay starts from `CvState`'s cut, which a repair's bundle
-also names as its `cv`. [I: the capture's cost, a whole-state walk, export and encode on the simulation thread once
-per divergence, is not measured yet; the M1 run measures it.] The tables are numbered from 0 by their place in
-`Node::Tables`, so the walk names each. An entry stamped below `Cv`'s frame that only `C` includes is late and void
-(S3 v1.1), so it changes no state and is not carried.
+**Capture** (`Diverge::capture_evidence`; pe-app calls it on the episode's first bundle, before a world taken
+replaces my state): `hold_at` gives the newest state I hold at or below j (at or below `at` with no j), and pe-diverge
+exports its whole tree and physics image; the entries come from the entry source; a second `hold_at` at `at` gives my
+heads there. pe-app captures only while no serve's hold is pending, since a new `hold_at` cancels a pending one. The
+evidence is left out, and counted (`evidence_skipped`), when the base isn't held at once, an entry frame isn't kept,
+the whole is over `evidence_max_bytes`, or a serve's hold was pending. Measured [V, release, a loaded machine;
+`tests/replay.rs` `the_capture_s_cost_on_the_m1_pit`]: 7-8 ms and about 1 MB at the M1 pit's 200 balls, 21-27 ms
+and about 3 MB at 500, on the simulation thread once per episode: a hitch of one to two frames at 500 balls.
 
 **Rules:**
-- It is self-contained: `replay-bundle <file> [--max-frames N]`, an example of the crate (`cargo run -p pe-diverge
-  --example replay-bundle`), replays it on any machine. It imports the state at `Cv` into an empty replica over the
-  real world (pe-replica's `PeWorld`, at the bundle's rate), steps the entries, and prints this build's root at
-  every frame from `Cv` to `C`: S2's `root_at_cut` on a cut made for each frame, `Cv`'s heads advanced by `C`'s
-  entries stamped below it, after stepping to just past that frame, so every root is taken near the present. Then it says whether the root at `C` is the agreed one, the diverged machine's, or
-  neither, and prints the differing objects' leaf hashes there. Two machines' printouts, or two builds', differ
-  first at the first frame that diverged. [I: this finds the first differing frame offline, so the live repair never
-  waits for it.] Each frame's root re-steps from the nearest keyframe and holds a snapshot, so the frames are capped
-  (600 by default). A state at `Cv` that does not check against its root is refused, not replayed.
-- **Modules on replay** [C]: the replay hands the bundle's module bytes to this build's runner and
-  activates each at its row's frame, as the live world does.
-  - It compares the runner's identity with the bundle's before loading any module (below).
-  - It checks each module's bytes against the hash they are filed under (`Hash::of("pe.logic.module", bytes)`,
-    logic.md 6.2) before the runner sees them, and refuses a mismatch by name: a bundle is evidence, not trusted
-    [design-reviewer, Low 3].
-  - Before stepping, it refuses a runner whose identity differs from the bundle's, and prints both identities, so
-    the printout says what differed. A bundle with no identity recorded, over a state with module rows, is refused
-    the same way, as is a build with no runner.
-  - The identity is the runner's own, not the app's build: a replay on another build of the app with the same
-    runner still runs, which is the cross-build comparison the tool exists for [design-reviewer, Medium].
-    `--allow-runner-mismatch` runs anyway, and marks every line it prints as from a different runner.
-  - A module that neither the bundle nor the local store holds is named, and the replay stops, as for a blob.
-- Blobs are content-addressed and outside the hash tree, so a bundle does not carry them: a world whose objects name
-  blobs replays only where the local store holds them [I]. A mesh the store lacks is named, and the replay stops,
-  rather than showing as a false divergence.
-- It is a local file, in the app's data folder. It is never sent anywhere without the user's action. It holds
-  other players' inputs.
-- On a non-admin's machine it is discarded with the world when they leave, unless they export it on purpose
-  (9.6).
+- It is self-contained: `replay-bundle <file> [--max-frames N] [--allow-runner-mismatch]`, an example of the crate,
+  replays it on any machine. It imports the base's state into an empty replica over the real world (pe-replica's
+  `PeWorld`, at the bundle's rate) as a signed image (`import_signed`, checked against my root there), steps the
+  carried entries that my heads at `at` include (an entry the source held but I hadn't applied is left out and
+  counted), and prints this build's root at every cut-grid frame from the base to `at` (`grid_root`). Then it says
+  whether the root at `at` is this machine's, the peer's, or neither. Two machines' printouts, or two builds', differ
+  first at the first grid frame after the frame that diverged. A state that does not check against its root is
+  refused, not replayed.
+- **Modules on replay** [C]: the replay compares the runner's identity with the bundle's before loading any module,
+  and refuses a mismatch, printing both, unless `--allow-runner-mismatch`, which marks every line. It checks each
+  module's bytes against the hash they are filed under before the runner sees them. A module the state names that the
+  bundle doesn't carry is named, and the replay stops.
+- Blobs are content-addressed and outside the hash tree, so a bundle does not carry them: a mesh the local store
+  lacks is named, and the replay stops, rather than showing as a false divergence.
+- It is a local file, in the app's data folder, never sent anywhere without the user's action. It holds other
+  players' inputs. On a non-admin's machine it goes with the world when they leave, unless they export it (9.6).
 - At most `B_keep` bundles and `B_bytes` in all; the oldest goes first.
-- Its format is versioned, and readable by `pe-harness` and by agents over MCP (WS-api: a `faults` resource).
 
 ## 7. Counters
 
-pe-diverge keeps them, or collects them from their source through the events named; pe-app shows them, and MCP
-exposes them (WS-api). They are measured in every harness scenario (plan 4.1, rule 4).
+pe-diverge keeps them; pe-app shows them, and MCP exposes them (WS-api). They are measured in every harness scenario
+(plan 4.1, rule 4).
 
 | Counter | Definition | Source |
 |---|---|---|
-| `cuts_compared`, `cuts_matched` | Final cuts compared at, and matched | pe-diverge |
-| `diverged` | Mismatches found, by kind of state (field, governance, claim, body; from M2 logic, module) | pe-diverge, from the tree's leaves |
-| `cured_by_rung[1..5]` | Repairs, by the rung that cured them | pe-diverge |
-| `repair_latency` | From the `CutFinal` that showed the mismatch to an equal root, as a distribution | pe-diverge |
-| `repair_bytes` | Bytes fetched for repair | pe-diverge |
+| `desyncs`, `desyncs_ended` | Pairs this machine is in that went desynced, each once; and those that ended (in step at a newer frame, or the peer gone) | pe-diverge |
+| `episodes`, `episodes_ended` | Desync episodes, from my first desynced pair until I have none (4) | pe-diverge |
+| `rechecks`, `rechecks_changed` | Step 1's rechecks, and those whose swap changed my state (4.1) | pe-diverge |
+| `takes`, `takes_failed` | Worlds taken (asked of pe-app's history fetch), and those that failed (4.2) | pe-diverge |
+| `take_retries` | Failed takes decided again after their back-off (4.3) | pe-diverge |
+| `self_checks`, `self_checks_failed` | Self-checks run at step 2-3, and those that failed: the physics self-test, or a late action I couldn't apply (4.3) | pe-diverge |
+| `standing` | Episodes left standing (4.3) | pe-diverge |
+| `cured_by_rung[1..2]` | Cures by the recheck (rung 1) and by a world taken (rung 2) | pe-diverge |
+| `rung_failures` | Rung attempts that failed | pe-diverge |
+| `repair_latency` | From the episode's start to its cure, as a distribution | pe-diverge |
+| `repair_bytes` | Bytes of records and physics images pulled | pe-diverge |
 | `source_faults` | Sources left for a fault: not holding the root, silent, or sending what fails its hash or proof | pe-diverge |
 | `busy_rotations` | Sources left after `N_busy` `Busy` answers in a row: over budget, not faulty | pe-diverge |
-| `repeated_divergence` | Objects marked repeatedly diverging | pe-diverge |
-| `repairs_stuck`, `stuck_skipped` | Times the ladder stopped (4.3); diverged final cuts compared while stopped, with no rung run | pe-diverge |
-| `evidence_skipped` | Divergences whose bundles go without replay evidence (6), once per `Cv`, and each bundle whose `C` is not the cut its evidence was extended to | pe-diverge |
-| `overtaken_in_a_row` | A gauge: repairs toward a final cut overtaken by a newer one, in a row since the last cure or agreeing cut. It tells a world too big to fetch within `W_fg` (4.2) from one unlucky repair | pe-diverge |
-| `blobs_pulled`, `pieces_pulled`, `blobs_reused` | Blobs and record pieces pulled after a record reply named them, and named blobs taken from the cache of an earlier attempt instead (4.2, step 3) | pe-diverge |
-| `link_too_slow` | Runs of three repairs overtaken in a row that kept nothing new: the link is too slow for a rung-2 repair to finish (4.2, step 3) | pe-diverge |
-| `root_splits` | Root-split episodes (distinct split cuts, not `RootSplit` events), and how each ended | pe-diverge |
-| `recasts` | Votes cast again in the pinned views of a split cut (5), at most one a view, not counting pe-diverge's revotes: with `root_splits`, roughly how many views a split episode took | pe-agree, through S3 |
+| `evidence_skipped` | Bundles that went without replay evidence (6) | pe-diverge |
 | `bundles_written` | Bundles written | pe-diverge |
-| `joins`, `join_failures` | Joins from a final cut (4.5) whose import matched its root, and joins that failed. Neither is a divergence, a cure or a rung failure | pe-diverge |
-| `module_missing`, `module_build_failures` | Rung-2 repairs that waited past `T_module` on the holds of modules this machine lacks (toward the stop rule), and those ended at once by a module that failed to build here (build asymmetry, never toward the stop rule) (4.2) | pe-diverge |
+| `blobs_pulled`, `pieces_pulled`, `blobs_reused` | Blobs and record pieces pulled after a record reply named them, and named blobs taken from an earlier attempt's cache (4.2, step 3) | pe-diverge |
+| `images_offered`, `image_refused`, `images_imported`, `image_failures` | Images at a signed frame: as a donor, offered and refused; as a puller, imported and failed (4.5c) | pe-diverge |
+| `bad_messages`, `stale_replies`, `serve_refused`, `encode_refused` | The repair lane's hygiene | pe-diverge |
 | `corrections_per_min` | Drawn objects whose drawn pose had to blend or jump after a correction, per minute | pe-render (section 8) |
 | `visible_error` | Mean and max distance between drawn and simulated pose, over objects in view, per second | pe-render |
 | `snaps_in_view` | Corrections that jumped rather than blended while in view | pe-render |
@@ -774,29 +646,12 @@ exposes them (WS-api). They are measured in every harness scenario (plan 4.1, ru
 | `rollback_depth` | Deepest rollback, and the distribution | pe-replica (WS-state) |
 | `voided_own` | The local player's entries voided as late (P5) | pe-agree, through S3 |
 | `merges`, `merge_conflicts`, `merge_replay_frames` | From M2 | pe-diverge |
-| `unconfirmed_time` | Time played since the last final cut, as a distribution | pe-agree (M3) |
 
-**Health.** The health a machine reports, in its published frame view (so pe-render's "resyncing" line, render.md)
-and in WorldApi's `session` (api.md 5.1), is one value: `Repairing { since }` while either:
-- the replica reports it: a final cut I finalized diverged or was damaged (S5 `Health`); or
-- a root split is open: S3 reported `RootSplit` for a cut above the final cut's frame, and no cut at or past that
-  split's frame is final yet. Every reported split stays open until then, so a revote that settles an early split
-  leaves a later one open (@engine-architect); or
-- pe-diverge has an episode open: a root split not yet settled by an agreed cut, or a replay or repair under way
-  (`Diverge::open_since`, the earlier of the split's cut and the cut it repairs toward).
-
-`since` is the earliest of their frames.
-
-A joiner (4.5) has no health before its import: its replica publishes no view. pe-app shows "joining" from
-`Diverge::join_state`, and pe-api answers not-ready until the replica reaches the present; S5's health is unchanged
-[R @engine-architect].
-
-The replica alone can't show a split: it learns of a divergence only at a final cut, and in a split none is final. At
-`n = 2` every divergence is a split (3.2), so without the second clause a stalled world read "agreed" (found by
-@engine-architect's two-process demo, 2026-11-17). pe-app composes the two and publishes a view carrying the result (`Sim::health_of`), with no seam change
-[R @coordinator-opus, @item:primordial-engine/pe-app-runs-pe-diverge-app-md-step-5-and-health-r]. Until pe-app runs
-pe-diverge, the split clause read S3's events directly. Now pe-app runs it (app.md 3, step 5) and keeps both: S3's
-open splits, and pe-diverge's open episode.
+**Health.** The health a machine reports, in its published frame view and in WorldApi's `session` (api.md 5.1), is
+`Repairing { since }` while pe-diverge's episode runs a rung (`Diverge::is_repairing`, `open_since`), and otherwise
+the replica's. A standing episode is not `Repairing`: it is a steady desynced state, shown as such, in
+which settled reads go on [C; V pe-app
+`a_desync_with_the_self_check_passing_stands_with_the_health_agreed`].
 
 ## 8. The display layer: requirements for WS-render
 
@@ -2065,6 +1920,15 @@ The proposal as sent (names after the plan's Appendix A sketch):
 
 ### 11.1 S2, Replica
 
+**As of the rekey (M2 F6)**, pe-diverge calls on the replica:
+- `recheck(from, source)` and `rerun_status().recheck` (step 1, 4.1); `rerun_status().unapplied_from` for a late action it couldn't
+  apply (4.3);
+- `rerun_from_signed` and `import_signed` for an image's pull (4.2, 4.5c), `tree`, `physics_image` and `set_served`
+  to serve one, and `hold_at` / `cancel_hold` to capture a bundle's evidence (6);
+- `module_sources`, `module`, `runner_identity` for modules and bundles.
+It no longer calls `root_at_cut`, `finalize`, `replay_to`, `import_at_cut`, `saved_at_cut`, `vote_holds` or
+`refresh_wanted`. The rest of this section is M1's design, kept for its history.
+
 The sketch's `differing(&other: &Hash)` cannot be answered locally: a replica holds only its own tree. In its
 place [I]:
 
@@ -2139,6 +2003,10 @@ pub trait Replica {
 
 ### 11.2 S3, Agreement
 
+**As of the rekey (M2 F6)**, pe-diverge reads `pair_states()`, `present()` and `line()` through pe-app, and serves
+images that pe-app has signed (`sign_on_demand`). It no longer reads `final_cut` or votes (`Agreement::vote`). The rest
+of this section is M1's design.
+
 What pe-diverge needs from pe-agree, beyond the sketch:
 - `CutFinal { cut, frame, root, voters }`: the root the quorum signed, and who holds it.
 - Votes over `(cut, the voter's own root)`, and `RootSplit { cut, roots: [(Hash, voters)] }` when no root can reach
@@ -2170,17 +2038,30 @@ What pe-diverge needs from pe-agree, beyond the sketch:
 
 ### 11.4 pe-diverge's own interface
 
+As of the rekey (M2 F6), the calls an embedding makes (pe-app's `DivergeLoop`):
+
 ```rust
-pub struct Diverge { /* state machine: Cv, the ladder's state, counters, peers */ }
 impl Diverge {
-    pub fn on_event(&mut self, ev: &agree::Event, replica: &mut impl Replica);   // CutFinal, RootSplit, Voided...
-    pub fn receive(&mut self, from: PeerId, msg: &[u8], replica: &mut impl Replica) -> Result<(), Fault>;
-    pub fn tick(&mut self, now: Frame, replica: &mut impl Replica) -> Vec<Outgoing>;  // Repair-lane messages
+    pub fn set_members(&mut self, present: &[MemberKey]);  // each tick, agreement's present set
+    pub fn set_line(&mut self, line: LineId);
+    pub fn tick(&mut self, now: HostTime, clock: &dyn FrameClock, replica: &mut dyn Replica,
+                source: &mut dyn EntrySource) -> Vec<Outgoing>;   // repair-lane messages; runs the episode
+    pub fn on_pairs(&mut self, pairs: &[PairView], now: HostTime);  // after tick: opens, updates, ends the episode
+    pub fn receive(&mut self, from: MemberKey, msg: &[u8], replica: &mut dyn Replica, source: &mut dyn EntrySource,
+                   now: HostTime, clock: &dyn FrameClock) -> Result<(), Fault>;
+    pub fn actions(&mut self) -> Vec<Action>;         // RunSelfTest, TakeWorld { from, at_least }, WriteBundle
+    pub fn self_test_done(&mut self, failed: bool, now: HostTime);
+    pub fn world_taken(&mut self, ok: bool, now: HostTime);
+    pub fn take_world(&mut self, peer: MemberKey, now: HostTime) -> bool;   // a player's choice (4.3)
+    pub fn capture_evidence(&mut self, b: &mut FaultBundle, replica: &mut dyn Replica,
+                            source: &dyn EntrySource, rate_hz: u32) -> bool;   // 6
+    pub fn standing(&self) -> Option<&Standing>;      // why the episode stands (4.3)
+    pub fn takers(&self) -> Vec<MemberKey>;           // peers taking my world now (observed, grants nothing)
+    pub fn groups(&self) -> Vec<Vec<MemberKey>>;      // as step 2 groups them, mine first
+    pub fn is_repairing(&self) -> bool; pub fn open_since(&self) -> Option<Frame>; pub fn taking(&self) -> bool;
+    pub fn events(&mut self) -> Vec<DivergeEvent>;    // Desynced, RungStarted/Failed, Repaired, DesyncEnded, ...
     pub fn counters(&self) -> &Counters;
-    pub fn take_bundles(&mut self) -> Vec<FaultBundle>;   // pe-app writes them to disk
-    pub fn events(&mut self) -> Vec<DivergeEvent>;         // Repaired{rung}, RepeatedDivergence, RepairStuck, RootSplitEnded
-    pub fn join(&mut self, e: &FinalCut, inviter: MemberKey, replica: &mut dyn Replica, now: HostTime); // 4.5
-    pub fn join_state(&self) -> Option<&Join>;             // Joining, Joined or Failed, each with E's cut
+    // images (4.5c): ask_image, accept_offer, accept_history, serve_image, refuse_image, image_events
 }
 pub fn merge(base: &Root, ours: &Line, theirs: &Line, rules: &Rules, replica: &mut impl Replica) -> Merged; // M2
 ```
@@ -2189,6 +2070,31 @@ pub fn merge(base: &Root, ours: &Line, theirs: &Line, rules: &Rules, replica: &m
   naming the sender (plan 4.1).
 
 ## 12. Tests and controls
+
+**M2 F6, the rekey, as built** [V, diverge/rekey]:
+- `tests/desync.rs` (a stub replica): the episode's steps; step 1 from j; a rung-1 cure, one recheck per episode;
+  one against one standing and the player's choice; a failed self-check taking a world, and a take that fails
+  standing; `NotKept` taking with no floor; n = 3 odd one out; n = 3 majority standing; 2 v 2 tied, and a failed
+  self-test there taking; 2 against 3; one against two groups of two; a partner's late signature taking nothing; a
+  module that failed to build or never came, standing, and deciding again once it comes; a late action this machine
+  couldn't apply taking a world and refusing image asks for it, found before or while standing; a failed automatic
+  take retried until it cures; a member taking refusing an ask for its own world; a peer leaving ending with no cure;
+  pairs of two others opening nothing.
+- pe-replica `restore.rs`: a recheck joined by a late entry reports no change; a recheck alone folds once a tick and
+  leaves no vouching gap; its `Twin` leaves the late-entry terms as they were.
+- `tests/kinds.rs` (real replicas, real frame signatures): every kind of state damaged after a frame in step is cured
+  by the recheck, and its frame re-signed with the others' root; damaged from the start, by taking the others' world;
+  the physics world both ways; a world taken carries meshes at and past the reply cap.
+- `tests/pull.rs`: an image's pull and its serving side (pacing, `Busy` rotation, lying or silent sources, split
+  replies, blobs and records past the budget, the physics image's window, serving bounds). It replaces
+  `tests/ladder.rs`'s vote-era rows.
+- `tests/replay.rs`: replay-bundle on signed images, and pe-diverge's own capture replaying to the recorder's root.
+- `tests/mutants.rs` (`--features mutants`): sticking with a lying or silent source never imports; unchecked nodes
+  let a liar steer the descent.
+- pe-app's lib rows: a desync healed by the recheck; with no pe-diverge a desync stands and settled reads go on; a
+  desync healed by a take, with a held ball, over a slow physics image; a standing desync with the health agreed.
+
+M1's list, for its history:
 
 In `crates/pe-diverge/tests`, using pe-harness as a library (plan 3.1). Each property runs over the harness's
 network model with random schedules.

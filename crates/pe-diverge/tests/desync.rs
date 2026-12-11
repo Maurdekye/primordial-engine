@@ -1,0 +1,710 @@
+//! (M2 F6) What follows a desync (divergence.md 3-5; design note 4.3, the user's ruling U1 (a)), on a stub replica and
+//! scripted pair states: the episode, step 1's recheck, step 2's groups (@fable-reviewer's rule, adopted by
+//! @coordinator-opus), step 3's self-check, the take, a script this machine can't build, a late action it couldn't
+//! apply, and health. pe-app's rows run the same over pe-agree and pe-replica (sim.rs's split and fault rows).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use pe_diverge::{Action, Config, Diverge, Standing};
+use pe_seams::{
+    Advance, Cut, CutImport, DivergeEvent, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock,
+    FrameView, GroupSel, Hash, HostTime, ImportError, LineId, MemberKey, Outcome, PairState, PairView, PhysicsImage,
+    Recheck, Replica, RerunStatus, RootError, Rung, SignedEntry, Tree,
+};
+
+const NS_PER_FRAME: i64 = 16_666_667;
+
+struct Clock;
+
+impl FrameClock for Clock {
+    fn rate_hz(&self) -> u32 {
+        60
+    }
+    fn frame_at(&self, now: HostTime) -> Option<Frame> {
+        Some(Frame((now.0 / NS_PER_FRAME) as u64))
+    }
+    fn host_time_of(&self, frame: Frame) -> HostTime {
+        HostTime(frame.0 as i64 * NS_PER_FRAME)
+    }
+}
+
+#[derive(Default)]
+struct Source;
+
+impl EntrySource for Source {
+    fn entries_at(&self, _frame: Frame) -> Option<&[SignedEntry]> {
+        Some(&[])
+    }
+    fn kept_from(&self) -> Frame {
+        Frame(0)
+    }
+    fn take_changed_from(&mut self) -> Option<Frame> {
+        None
+    }
+}
+
+/// A replica that answers only what pe-diverge's desync rules ask: the recheck (scripted), the re-run status, and the
+/// script modules the world names.
+#[derive(Default)]
+struct Rep {
+    /// `recheck` answers `Ok` when true (and records each frame asked), `NotKept` when false.
+    keeps: bool,
+    asked: Vec<Frame>,
+    status: RerunStatus,
+    /// Modules the world names, and those this machine holds.
+    named: Vec<Hash>,
+    held: Vec<Hash>,
+}
+
+impl Rep {
+    fn keeping() -> Rep {
+        Rep { keeps: true, ..Rep::default() }
+    }
+    /// The recheck asked last ends, changing my state or not.
+    fn recheck_ends(&mut self, changed: bool) {
+        let from = *self.asked.last().expect("a recheck was asked");
+        self.status.recheck = Some(Recheck { from, done: true, changed, failed: false });
+    }
+}
+
+impl Replica for Rep {
+    fn domain(&self) -> DomainId {
+        DomainId(1)
+    }
+    fn frame(&self) -> Frame {
+        Frame(600)
+    }
+    fn set_budget(&mut self, _simulated: Duration) {}
+    fn advance(&mut self, _present: Frame, _source: &mut dyn EntrySource) -> Advance {
+        Advance::default()
+    }
+    fn outcome(&self, _entry: &EntryRef) -> Option<(Frame, Outcome)> {
+        None
+    }
+    fn root_at_cut(&mut self, _cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
+        Err(RootError::NotKept)
+    }
+    fn finalize(&mut self, _cut: &FinalCut, _source: &mut dyn EntrySource) -> Finalized {
+        Finalized::NotReady
+    }
+    fn replay_to(&mut self, _cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
+        Err(RootError::NotKept)
+    }
+    fn tree(&self, _root: &Hash) -> Option<Box<dyn Tree + '_>> {
+        None
+    }
+    fn physics_image(&self, _root: &Hash) -> Option<PhysicsImage> {
+        None
+    }
+    fn import_at_cut(
+        &mut self,
+        _group: &GroupSel,
+        _import: CutImport,
+        _source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        Err(ImportError::NotKept)
+    }
+    fn view(&self) -> Arc<FrameView> {
+        unreachable!("pe-diverge reads no view")
+    }
+    fn recheck(&mut self, from: Frame, _source: &dyn EntrySource) -> Result<(), RootError> {
+        if !self.keeps {
+            return Err(RootError::NotKept);
+        }
+        self.asked.push(from);
+        self.status.recheck = Some(Recheck { from, ..Recheck::default() });
+        Ok(())
+    }
+    fn rerun_status(&self) -> RerunStatus {
+        self.status
+    }
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        self.named.iter().map(|m| (*m, 100)).collect()
+    }
+    fn module(&self, hash: &Hash) -> Option<Bytes> {
+        self.held.contains(hash).then(|| Bytes::from_static(b"module"))
+    }
+}
+
+fn key(i: u8) -> MemberKey {
+    MemberKey([i + 1; 32])
+}
+
+fn root(i: u8) -> Hash {
+    Hash([i + 1; 32])
+}
+
+/// The pair of `a` and `b`, the lower key first, in `state`.
+fn pair(a: MemberKey, b: MemberKey, state: PairState) -> PairView {
+    PairView { a: a.min(b), b: a.max(b), state }
+}
+
+/// Desynced since frame 240, last in step at 120; the roots in key order.
+fn desynced(a: MemberKey, b: MemberKey) -> PairView {
+    let roots = if a < b { [root(0), root(1)] } else { [root(1), root(0)] };
+    pair(a, b, PairState::Desynced { since: Frame(240), roots, last_in_step: Some(Frame(120)) })
+}
+
+fn in_step(a: MemberKey, b: MemberKey, at: u64) -> PairView {
+    pair(a, b, PairState::InStep { at: Frame(at) })
+}
+
+/// A member's pe-diverge with `members` present, `me` among them.
+struct Me {
+    d: Diverge,
+    rep: Rep,
+    src: Source,
+    frame: u64,
+}
+
+impl Me {
+    fn new(me: MemberKey, members: &[MemberKey], rep: Rep) -> Me {
+        let mut d = Diverge::new(me, Config::default());
+        d.set_members(members);
+        d.set_line(LineId::origin());
+        Me { d, rep, src: Source, frame: 600 }
+    }
+    fn now(&self) -> HostTime {
+        HostTime(self.frame as i64 * NS_PER_FRAME)
+    }
+    /// One tick as pe-app's loop runs it: pe-diverge's time first, then the pairs.
+    fn tick(&mut self, pairs: &[PairView]) -> Vec<Action> {
+        self.frame += 1;
+        let now = self.now();
+        self.d.tick(now, &Clock, &mut self.rep, &mut self.src);
+        self.d.on_pairs(pairs, now);
+        self.d.actions()
+    }
+    fn takes(actions: &[Action]) -> Vec<(Vec<MemberKey>, Option<Frame>)> {
+        (actions.iter())
+            .filter_map(|a| match a {
+                Action::TakeWorld { from, at_least } => Some((from.clone(), *at_least)),
+                _ => None,
+            })
+            .collect()
+    }
+    fn self_tests(actions: &[Action]) -> usize {
+        actions.iter().filter(|a| matches!(a, Action::RunSelfTest { .. })).count()
+    }
+}
+
+/// Step 1 is always first: a desync with me opens one episode, and the recheck goes from the last frame in step;
+/// the health reads `Repairing` while it runs.
+#[test]
+fn a_desync_opens_an_episode_and_step_1_rechecks_from_the_last_frame_in_step() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    assert_eq!(m.d.open_since(), Some(Frame(240)), "step 1 is due");
+    m.tick(&pairs);
+    assert_eq!(m.rep.asked, vec![Frame(120)], "from j");
+    assert!(m.d.is_repairing() && m.d.open_since() == Some(Frame(240)));
+    let ev = m.d.events();
+    assert!(ev.iter().any(|e| matches!(e, DivergeEvent::Desynced { peer, at: Frame(240), .. } if *peer == b)));
+    assert!(ev.iter().any(|e| matches!(e, DivergeEvent::RungStarted { at: Frame(240), rung: Rung(1) })));
+    assert_eq!((m.d.counters().episodes, m.d.counters().rechecks), (1, 1));
+}
+
+/// A recheck whose swap changed my state is a passing fault: the pairs have `t_settle` to compare in step, and once
+/// they do the cure counts as rung 1. A second report of the same desync starts no second recheck
+/// (@engine-architect's condition 3).
+#[test]
+fn a_recheck_that_changed_my_state_is_a_rung_1_cure_once_the_pair_is_in_step() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.tick(&pairs);
+    assert_eq!(m.rep.asked.len(), 1, "one recheck per episode");
+    m.rep.recheck_ends(true);
+    m.tick(&pairs);
+    assert!(m.d.is_repairing(), "settling");
+    assert!(m.tick(&[in_step(a, b, 360)]).is_empty());
+    let c = m.d.counters();
+    assert_eq!((c.cured_by_rung[0], c.episodes_ended, c.rechecks_changed), (1, 1, 1), "{c:?}");
+    assert!(m.d.events().iter().any(|e| matches!(e, DivergeEvent::Repaired { rung: Rung(1), .. })));
+    assert!(!m.d.is_repairing());
+}
+
+/// One against one (n = 2): the recheck changed nothing, so the self-check runs once. Passing, the episode stands for
+/// a player's choice with nothing running (health not `Repairing`: @coordinator-opus's ruling (a)), and the bundle is
+/// written once; a player's choice then takes the other's world.
+#[test]
+fn one_against_one_with_the_self_check_passing_stands_until_a_player_chooses() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::self_tests(&acts), 1, "the self-check runs: {acts:?}");
+    let bundles = acts.iter().filter(|a| matches!(a, Action::WriteBundle(_))).count();
+    assert_eq!(bundles, 1);
+    m.d.self_test_done(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::Choice));
+    assert!(!m.d.is_repairing() && m.d.open_since().is_none(), "nothing runs");
+    for _ in 0..30 {
+        let acts = m.tick(&pairs);
+        assert!(acts.is_empty(), "no second self-test, bundle or take: {acts:?}");
+    }
+    assert!(!m.d.take_world(key(7), m.now()), "only a member I'm desynced with");
+    assert!(m.d.take_world(b, m.now()));
+    let acts = m.d.actions();
+    assert_eq!(Me::takes(&acts), vec![(vec![b], Some(Frame(240)))]);
+    assert!(m.d.is_repairing());
+}
+
+/// One against one, the self-check failing (a failed physics self-test): this machine takes the other's world, at or
+/// above the desync's frame. Taken and in step, the cure counts as rung 2, with a rung-2 bundle naming the source.
+#[test]
+fn a_failed_self_check_takes_the_other_s_world_a_rung_2_cure() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(true, m.now());
+    assert_eq!(Me::takes(&m.d.actions()), vec![(vec![b], Some(Frame(240)))]);
+    m.d.world_taken(true, m.now());
+    // A take re-bases nothing in pe-diverge, but a pair that starts again (`Unknown`) keeps the episode.
+    m.tick(&[pair(a, b, PairState::Unknown)]);
+    assert_eq!(m.d.counters().episodes_ended, 0, "not ended by a pair starting again");
+    let acts = m.tick(&[in_step(a, b, 600)]);
+    let c = m.d.counters();
+    assert_eq!((c.cured_by_rung[1], c.takes, c.self_checks_failed, c.episodes_ended), (1, 1, 1, 1), "{c:?}");
+    let rung2: Vec<_> = (acts.iter())
+        .filter_map(|a| match a {
+            Action::WriteBundle(b) if b.rung == 2 => Some(b.sources.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rung2, vec![vec![b]], "the rung-2 bundle names its source");
+}
+
+/// A take that every member asked failed stands, told; a take that brought no cure within `t_settle` does too.
+#[test]
+fn a_failed_take_stands() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(true, m.now());
+    m.d.world_taken(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
+    assert_eq!(m.d.counters().takes_failed, 1);
+}
+
+/// Step 1 finds no kept state: the take asks for no floor (an image older than the desync's frame is a base for step
+/// 1; @fable-reviewer).
+#[test]
+fn with_no_kept_state_the_take_asks_with_no_floor() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::default());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::self_tests(&acts), 1, "{acts:?}");
+    m.d.self_test_done(true, m.now());
+    assert_eq!(Me::takes(&m.d.actions()), vec![(vec![b], None)]);
+}
+
+/// Step 2 at n = 3: I'm desynced with both others, who are in step with each other at or above the desync's frame, so
+/// I'm the odd one out and take their world with no prompt and no self-test, those I'm desynced with first.
+#[test]
+fn at_three_the_odd_one_out_takes_the_others_world_with_no_prompt() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    let mut m = Me::new(a, &[a, b, c], Rep::keeping());
+    let pairs = [desynced(a, b), desynced(a, c), in_step(b, c, 240)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::self_tests(&acts), 0);
+    assert_eq!(Me::takes(&acts), vec![(vec![b, c], Some(Frame(240)))]);
+}
+
+/// At n = 3 from the majority's side: I'm in step with one other and desynced with the third. The third is the odd one
+/// out and takes a world; I stand as the majority, and no player here may take the third's world.
+#[test]
+fn at_three_the_majority_stands_while_the_odd_one_takes() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    let mut m = Me::new(a, &[a, b, c], Rep::keeping());
+    let pairs = [in_step(a, b, 240), desynced(a, c), desynced(b, c)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert!(Me::takes(&acts).is_empty() && Me::self_tests(&acts) == 0, "{acts:?}");
+    assert_eq!(m.d.standing(), Some(&Standing::Majority));
+    assert!(!m.d.take_world(c, m.now()), "no choice in the single largest group");
+}
+
+/// Two against two (n = 4): each side has someone in step with it, but no group is the largest, so nobody takes a
+/// world on the groups alone: each member's self-check runs, and passing, all four stand tied, a player's choice open
+/// (@fable-reviewer's rows: the note's wording would have had both sides import at once; item 3's split).
+#[test]
+fn two_against_two_nobody_takes_a_world() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    for me in 0..4 {
+        let mine = if me < 2 { [0, 1] } else { [2, 3] };
+        let pairs: Vec<PairView> = (0..4)
+            .flat_map(|i| ((i + 1)..4).map(move |j| (i, j)))
+            .map(|(i, j)| {
+                let same = (i < 2) == (j < 2);
+                if same { in_step(k[i], k[j], 240) } else { desynced(k[i], k[j]) }
+            })
+            .collect();
+        let mut m = Me::new(k[me], &k, Rep::keeping());
+        m.tick(&pairs);
+        m.tick(&pairs);
+        m.rep.recheck_ends(false);
+        let acts = m.tick(&pairs);
+        assert!(Me::takes(&acts).is_empty(), "member {me} (with {mine:?}) took a world: {acts:?}");
+        assert_eq!(Me::self_tests(&acts), 1, "member {me}: the self-check runs");
+        m.d.self_test_done(false, m.now());
+        assert_eq!(m.d.standing(), Some(&Standing::Tied), "member {me}");
+    }
+}
+
+/// The k players' pair states at 2 v 2 (`left` the first two), for the rows below.
+fn two_v_two(k: &[MemberKey]) -> Vec<PairView> {
+    (0..4)
+        .flat_map(|i| ((i + 1)..4).map(move |j| (i, j)))
+        .map(|(i, j)| if (i < 2) == (j < 2) { in_step(k[i], k[j], 240) } else { desynced(k[i], k[j]) })
+        .collect()
+}
+
+/// Two against two with one member's self-test failing (@fable-reviewer's item 3): it takes a world from the members
+/// it's desynced with; the others stand tied.
+#[test]
+fn two_against_two_a_failed_self_test_takes_the_other_group_s_world() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    let pairs = two_v_two(&k);
+    let mut m = Me::new(k[0], &k, Rep::keeping());
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(true, m.now());
+    assert_eq!(Me::takes(&m.d.actions()), vec![(vec![k[2], k[3]], Some(Frame(240)))]);
+}
+
+/// Two against three (n = 5): the two are tied or smaller, so each runs its self-check and, passing, stands with the
+/// choice open; the three are the single largest group against a group of two, so they stand with no choice: the
+/// two's players may take their world (@fable-reviewer's correction to item 3).
+#[test]
+fn two_against_three_the_two_self_check_and_the_three_stand() {
+    let k: Vec<MemberKey> = (0..5).map(key).collect();
+    let small = |i: usize| i < 2;
+    let pairs: Vec<PairView> = (0..5)
+        .flat_map(|i| ((i + 1)..5).map(move |j| (i, j)))
+        .map(|(i, j)| if small(i) == small(j) { in_step(k[i], k[j], 240) } else { desynced(k[i], k[j]) })
+        .collect();
+    for me in [0, 3] {
+        let mut m = Me::new(k[me], &k, Rep::keeping());
+        m.tick(&pairs);
+        m.tick(&pairs);
+        m.rep.recheck_ends(false);
+        let acts = m.tick(&pairs);
+        assert!(Me::takes(&acts).is_empty(), "member {me}: {acts:?}");
+        if small(me) {
+            assert_eq!(Me::self_tests(&acts), 1, "member {me}");
+            m.d.self_test_done(false, m.now());
+            assert_eq!(m.d.standing(), Some(&Standing::Tied));
+        } else {
+            assert_eq!(Me::self_tests(&acts), 0, "member {me}");
+            assert_eq!(m.d.standing(), Some(&Standing::Larger));
+            assert!(!m.d.take_world(k[0], m.now()));
+        }
+    }
+}
+
+/// My partner's signature at the desync's frame is still in flight (its pair with me reads `Unknown`): I'm not the odd
+/// one out while it is (@fable-reviewer's item 4). It comes one period later, in step with me: nobody takes a world.
+#[test]
+fn at_two_against_two_a_partner_s_late_signature_takes_nothing() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    let mut late = two_v_two(&k);
+    late.retain(|p| !(p.a == k[0].min(k[1]) && p.b == k[0].max(k[1])));
+    late.push(pair(k[0], k[1], PairState::Unknown));
+    let mut m = Me::new(k[0], &k, Rep::keeping());
+    m.tick(&late);
+    m.tick(&late);
+    m.rep.recheck_ends(false);
+    for _ in 0..60 {
+        let acts = m.tick(&late);
+        assert!(Me::takes(&acts).is_empty(), "no take while my partner's pair is undecided: {acts:?}");
+    }
+    // The tick decides before it reads the pairs: the decision on the signature that came shows on the next.
+    let mut acts = m.tick(&two_v_two(&k));
+    acts.extend(m.tick(&two_v_two(&k)));
+    assert!(Me::takes(&acts).is_empty() && Me::self_tests(&acts) == 1, "tied once it came: {acts:?}");
+}
+
+/// One alone against two groups of two (n = 5): no single largest group, so it's step 3: the self-check runs, and
+/// passing, it stands and is told.
+#[test]
+fn one_against_two_groups_of_two_is_told_not_taken() {
+    let k: Vec<MemberKey> = (0..5).map(key).collect();
+    let mut pairs = vec![in_step(k[1], k[2], 240), in_step(k[3], k[4], 240)];
+    for i in 1..5 {
+        pairs.push(desynced(k[0], k[i]));
+    }
+    pairs.extend([desynced(k[1], k[3]), desynced(k[1], k[4]), desynced(k[2], k[3]), desynced(k[2], k[4])]);
+    let mut m = Me::new(k[0], &k, Rep::keeping());
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert!(Me::takes(&acts).is_empty());
+    assert_eq!(Me::self_tests(&acts), 1);
+    m.d.self_test_done(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::Choice));
+}
+
+/// A script module the world activates that this machine couldn't build (or never got) is the build-asymmetry case at
+/// any n: no world is taken (it would still activate it), and the notice names the script (@coordinator-opus's
+/// ruling, 2026-12-10). At n = 2 (EA's row) and as the odd one out at n = 3 alike.
+#[test]
+fn a_script_this_machine_couldn_t_build_takes_no_world_and_is_named() {
+    let module = Hash([0xab; 32]);
+    for n in [2u8, 3] {
+        let k: Vec<MemberKey> = (0..n).map(key).collect();
+        let mut pairs: Vec<PairView> = (1..usize::from(n)).map(|i| desynced(k[0], k[i])).collect();
+        if n == 3 {
+            pairs.push(in_step(k[1], k[2], 240));
+        }
+        let rep = Rep { keeps: true, named: vec![module], held: vec![module], ..Rep::default() };
+        let mut m = Me::new(k[0], &k, rep);
+        m.d.module_build_failed(module);
+        m.tick(&pairs);
+        m.tick(&pairs);
+        m.rep.recheck_ends(false);
+        let acts = m.tick(&pairs);
+        assert!(Me::takes(&acts).is_empty() && Me::self_tests(&acts) == 0, "n = {n}: {acts:?}");
+        assert_eq!(m.d.standing(), Some(&Standing::Module { module, failed: true }), "n = {n}");
+        assert!(!m.d.take_world(k[1], m.now()), "n = {n}: no choice for a script this machine can't run");
+        let notes = m.d.notes();
+        assert!(notes.iter().any(|t| t.contains("couldn't build script abababab")), "n = {n}: {notes:?}");
+    }
+    // Never got it: the same.
+    let (a, b) = (key(0), key(1));
+    let rep = Rep { keeps: true, named: vec![module], ..Rep::default() };
+    let mut m = Me::new(a, &[a, b], rep);
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    assert_eq!(m.d.standing(), Some(&Standing::Module { module, failed: false }));
+    // It arrives while the episode stands: the episode decides again (@fable-reviewer's item 1), at n = 2 by the
+    // self-check.
+    m.rep.held.push(module);
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::self_tests(&acts), 1, "decided again once the script came: {acts:?}");
+}
+
+/// A late action this machine couldn't apply turns up while the episode stands for a choice (its re-run's loss
+/// reported after the decision): it decides again and takes the other's world with no prompt (@fable-reviewer's item
+/// 1; the ruled automatic take at n = 2).
+#[test]
+fn an_unapplied_action_found_while_standing_takes_a_world() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::Choice));
+    m.rep.status.unapplied_from = Some(Frame(200));
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::takes(&acts), vec![(vec![b], Some(Frame(240)))], "{acts:?}");
+}
+
+/// An automatic take that failed (the donor busy, the link down) is retried after `t_settle`, doubling, and cures
+/// (@fable-reviewer's item 1): no player needs to act.
+#[test]
+fn a_failed_automatic_take_is_retried_and_cures() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(true, m.now());
+    assert_eq!(Me::takes(&m.d.actions()).len(), 1);
+    m.d.world_taken(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
+    let failed_at = m.frame;
+    let mut retried = None;
+    for _ in 0..2_000 {
+        if !Me::takes(&m.tick(&pairs)).is_empty() {
+            retried = Some(m.frame - failed_at);
+            break;
+        }
+    }
+    let after = retried.expect("the take is retried");
+    assert!((600..=660).contains(&after), "after t_settle plus a jitter: {after} frames");
+    m.d.world_taken(true, m.now());
+    m.tick(&[in_step(a, b, 900)]);
+    let c = m.d.counters();
+    assert_eq!((c.take_retries, c.takes, c.takes_failed, c.cured_by_rung[1]), (1, 2, 1, 1), "{c:?}");
+}
+
+/// Two members taking from each other at once (both self-tests failing at n = 2, or both players choosing) refuse each
+/// other's ask while they take, so neither imports the world it's replacing (@fable-reviewer's item 5).
+#[test]
+fn a_member_taking_a_world_refuses_an_ask_for_its_own() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(true, m.now());
+    assert!(m.d.taking());
+    let ask = pe_diverge::msg::Msg::ImageAsk {
+        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
+        root: Hash::ZERO,
+        at_least: Some(Frame(240)),
+    };
+    let now = m.now();
+    m.d.receive(b, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
+    let out = m.d.tick(now, &Clock, &mut m.rep, &mut m.src);
+    let refused = out
+        .iter()
+        .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
+        .any(|msg| matches!(msg, pe_diverge::msg::Msg::ImageRefused { why: pe_diverge::ImageRefusal::NotHeld, .. }));
+    assert!(refused, "the world being replaced isn't served");
+}
+
+/// Both press at once (one against one): my take is under way when the other's ask for my world comes, so it's refused,
+/// and that member is reported apart (`refused_while_taking`), never among `takers()`, which stays an observed fact.
+/// Both takes fail; a retry can be pressed, and it clears the record (@coordinator-opus's ruling, @gnosarium-ux's
+/// finding).
+#[test]
+fn both_pressing_at_once_is_reported_apart_and_a_retry_can_be_pressed() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(true, m.now());
+    let ask = pe_diverge::msg::Msg::ImageAsk {
+        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
+        root: Hash::ZERO,
+        at_least: Some(Frame(240)),
+    };
+    let now = m.now();
+    m.d.receive(b, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
+    assert_eq!(m.d.refused_while_taking(), vec![b]);
+    assert!(m.d.takers().is_empty(), "b isn't taking anything");
+    assert_eq!(m.d.took_from(), vec![b]);
+    m.d.world_taken(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::TakeFailed));
+    assert_eq!(m.d.refused_while_taking(), vec![b], "kept until the episode decides again");
+    assert!(m.d.take_world(b, m.now()), "a retry can be pressed");
+    assert!(m.d.refused_while_taking().is_empty() && m.d.takers().is_empty());
+}
+
+/// One against one against one, all different: a player here takes A's world, which goes in (in step with A), while
+/// B still differs from both. That is no failed take: the episode decides again, now in the larger group against B
+/// alone (@fable-reviewer's note).
+#[test]
+fn a_take_that_went_in_amid_a_three_way_split_decides_again_not_failed() {
+    let (me, a, b) = (key(0), key(1), key(2));
+    let mut m = Me::new(me, &[me, a, b], Rep::keeping());
+    let split = [desynced(me, a), desynced(me, b), desynced(a, b)];
+    m.tick(&split);
+    m.tick(&split);
+    m.rep.recheck_ends(false);
+    m.tick(&split);
+    m.d.self_test_done(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::Choice));
+    assert!(m.d.take_world(a, m.now()));
+    m.d.world_taken(true, m.now());
+    let after = [in_step(me, a, 900), desynced(me, b), desynced(a, b)];
+    for _ in 0..700 {
+        m.tick(&after);
+    }
+    assert_eq!(m.d.standing(), Some(&Standing::Majority), "{:?}", m.d.counters());
+    assert_eq!(m.d.counters().takes_failed, 0);
+}
+
+/// A late action this machine knows it couldn't apply fails its self-check at once, whoever is in step with it: it
+/// takes the world of a member it's desynced with (@coordinator-opus's rulings). Its own images at or above that frame
+/// are refused, so a group that can't apply an entry never makes the one correct member import its world
+/// (condition 3: n = 3, two can't apply, one can).
+#[test]
+fn a_late_action_this_machine_couldn_t_apply_takes_a_world_and_serves_none() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    // b and c couldn't apply it; a could. From b's side: in step with c, desynced with a.
+    let mut rep = Rep::keeping();
+    rep.status.unapplied_from = Some(Frame(200));
+    let mut m = Me::new(b, &[a, b, c], rep);
+    let pairs = [desynced(a, b), desynced(a, c), in_step(b, c, 240)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert_eq!(Me::takes(&acts), vec![(vec![a], Some(Frame(240)))], "{acts:?}");
+    assert_eq!(m.d.counters().self_checks_failed, 1);
+    // a asks b for its world at or below 300: refused, nothing held there.
+    let ask = pe_diverge::msg::Msg::ImageAsk {
+        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
+        root: Hash::ZERO,
+        at_least: Some(Frame(240)),
+    };
+    let now = m.now();
+    m.d.receive(a, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
+    let out = m.d.tick(now, &Clock, &mut m.rep, &mut m.src);
+    let refused = out
+        .iter()
+        .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
+        .any(|msg| matches!(msg, pe_diverge::msg::Msg::ImageRefused { why: pe_diverge::ImageRefusal::NotHeld, .. }));
+    assert!(refused, "b serves no world lacking what it couldn't apply");
+    assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
+}
+
+/// A pair leaves the episode only once it compares in step again, or its peer leaves the present set (no cure then).
+#[test]
+fn a_peer_leaving_ends_its_pair_with_no_cure() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(true);
+    m.tick(&pairs);
+    m.d.set_members(&[a]);
+    m.tick(&pairs);
+    let c = m.d.counters();
+    assert_eq!((c.episodes_ended, c.cured_by_rung[0], c.desyncs_ended), (1, 0, 1), "{c:?}");
+}
+
+/// Third parties' pairs open nothing here: only a pair this machine is in does.
+#[test]
+fn another_pair_s_desync_opens_nothing() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    let mut m = Me::new(a, &[a, b, c], Rep::keeping());
+    for _ in 0..5 {
+        assert!(m.tick(&[desynced(b, c), in_step(a, b, 240), in_step(a, c, 240)]).is_empty());
+    }
+    assert_eq!((m.d.counters().episodes, m.rep.asked.len()), (0, 0));
+}

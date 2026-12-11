@@ -281,6 +281,20 @@ which fixes the origin's role deliberately.
   Within one line S3 voids an `Admit` of a key already in the epoch (`NoChange`), so a replica that steps one before
   the void is known changes nothing. Whether a member votes is pe-agree's epoch, never a world rule. `m1_session`
   refuses a key listed twice itself (`WorldError::Duplicate`).
+- **An admission from the agreed log records the member whatever its spawn does** (M2 F4b, @world-chunks' proposal;
+  @item:primordial-engine/pe-world-an-admit-whose-spawn-fails-still-record): pe-seams' membership fold reads the
+  member table from the governance entries alone, without a world, so the world can't let anything else decide it.
+  `World::admission` is `admit` with the body and hands as the only all-or-nothing part: when they can't be made (an
+  id already taken, a spawn whose hand leaves the position range, a refused write), the world gets none of them, the
+  member row is written (a returning key keeps its own) and the report (`Admitted { hands, spawn_failed }`) says why;
+  roots differ from `admit`'s only in those cases. Such a member is a member like any other: it governs and signs as
+  its role allows, and its inputs that need a hand or a body are refused until a later admission makes the sides and
+  body it lacks (the returning-member rule above) or it leaves (a leave of a key with no hands just drops its row).
+  `admit` stays all or nothing as a whole, for setting a world up. Both refuse an admission of a non-member with no
+  permission bits (`WorldError::NoRole`), before spawning anything, since it would make no member (@neon-reviewer's
+  F4a finding) [V pe-world `an_admission_whose_spawn_fails_still_records_the_member`,
+  `an_admission_with_no_role_of_a_non_member_is_refused_and_spawns_nothing`,
+  `an_admission_whose_body_id_is_taken_records_the_member_without_a_body`].
 - **The line switch** (`World::switch_line`, trusted; F3 L3): at a branch's frame the replica continues the world on
   the new line. Only the config record's line id changes, so the root moves through it (6.6, config item 2) and every
   object keeps the id it was made with on the old line.

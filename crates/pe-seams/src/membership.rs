@@ -7,8 +7,11 @@
 //!     nothing: a returning member keeps its role and hands (pe-world's `World::admit`);
 //!   - a kick by an admin of another member takes that member out. A kick of oneself, by a non-admin, or of a
 //!     non-member does nothing;
-//!   - while the vote runs (until M2's F6): `Remove{k, Departed}` by a member takes k out if k is a member, and a
-//!     silence vote (`Remove{k, Silent}`) and a `Voter` change no membership.
+//!   - `Remove{k, Departed}` takes k out if k is a member and its author is k itself or an admin there (the
+//!     coordinator's ruling (a) of 2026-12-10, on @design-reviewer's M2: or a modified client could remove anyone
+//!     past admins-hold-kick). A plain member's departure of another key is a forged admin claim, as its kick is
+//!     (Option A, below; the coordinator's ruling on @engine-architect's review). A silence vote (`Remove{k, Silent}`)
+//!     and a `Voter` change no membership.
 //! - **The world decides, this fold mirrors it.** pe-replica's world applies these entries at their frames in the
 //!   replay's order and refuses the ones above that do nothing (pe-replica peworld.rs). So the world's member table at
 //!   a frame is the fold of every entry it was served (but for the known limit below), and a late `Admit`, `Leave` or kick re-runs from its stamp like
@@ -30,12 +33,18 @@
 //!   the joiner's hand or body id is taken, or its spawn place is out of range (`World::admit`). The world then writes
 //!   no row, and this fold adds the key anyway, so "the world's table is this fold" fails in those cases. Nothing reads
 //!   the fold in F4a. pe-replica's tests/membership.rs pins it (`..._known_limit`).
+//! - **The cache** (M2 F4b, world-chunks/f4b-plan.md "The fold's cache"): F4b's member filter asks the fold once per
+//!   served entry, so an answer can't cost a fold from the start. For each frame that holds an action, the fold keeps
+//!   the table after every action stamped at or below it. An `insert` or `remove` drops the tables from its stamp up
+//!   and refolds them from the newest one kept below. A query at a frame is then a lookup, and only the actions in
+//!   the query's own frame are stepped. [`Membership::is_member_at_place`] answers the filter's question without
+//!   cloning a table. The answers are the uncached fold's, exactly (membership/tests.rs's row).
 
 use std::collections::BTreeMap;
 
 use crate::agree::is_leave;
 use crate::entry::{SignedEntry, tie_rank};
-use crate::gov::{Admit, ROLE_ADMIN, Remove, RemoveReason};
+use crate::gov::{Admit, MAX_MEMBERS, ROLE_ADMIN, Remove, RemoveReason};
 use crate::ids::{ChainId, EntryRef, Frame, MemberKey};
 
 /// Where an entry applies among its frame's second-phase entries: stamp, tie rank, author, chain, seq (module doc).
@@ -57,7 +66,7 @@ pub enum GovOp {
     Admit { key: MemberKey, role: u32 },
     /// An admin's kick, `Remove{key, Admin}`.
     Kick { key: MemberKey },
-    /// `Remove{key, Departed}`, the world's side of the silence tally (until F6).
+    /// `Remove{key, Departed}`: the author's own departure, or an admin's of another key (ruling (a)).
     Departed { key: MemberKey },
 }
 
@@ -79,18 +88,104 @@ impl GovOp {
 
     /// Steps `table` by this action of `author` (module doc's rule). Returns whether the table changed.
     pub fn step(self, author: MemberKey, table: &mut BTreeMap<MemberKey, u32>) -> bool {
-        let admin = table.get(&author).is_some_and(|r| r & ROLE_ADMIN != 0);
+        self.step_rows(author, table)
+    }
+
+    /// [`GovOp::step`] over any [`Rows`]: a table, or changes over a borrowed one.
+    fn step_rows(self, author: MemberKey, t: &mut impl Rows) -> bool {
+        fn take(t: &mut impl Rows, k: MemberKey) -> bool {
+            let was = t.role(&k).is_some();
+            if was {
+                t.set(k, None);
+            }
+            was
+        }
+        let admin = t.role(&author).is_some_and(|r| r & ROLE_ADMIN != 0);
         match self {
-            GovOp::Leave => table.remove(&author).is_some(),
+            GovOp::Leave => take(t, author),
             // A role of 0 makes no member row, as pe-world's `set_member` stores none.
-            GovOp::Admit { key, role } if admin && role != 0 && !table.contains_key(&key) => {
-                table.insert(key, role);
+            // (C1) Never past the cap: a new key into a full table opens nothing.
+            GovOp::Admit { key, role } if admin && role != 0 && t.role(&key).is_none() && t.count() < MAX_MEMBERS => {
+                t.set(key, Some(role));
                 true
             }
-            GovOp::Kick { key } if admin && key != author => table.remove(&key).is_some(),
-            GovOp::Departed { key } if table.contains_key(&author) => table.remove(&key).is_some(),
+            GovOp::Kick { key } if admin && key != author => take(t, key),
+            // Ruling (a): another key's departure is an admin's to write; a member's own is as its `Leave`.
+            GovOp::Departed { key } if t.role(&author).is_some() && (key == author || admin) => take(t, key),
+            // Option A (the user's rulings of 2026-12-08): a forged admin claim, an `Admit` or a kick by a member
+            // without ADMIN (its own kick included: the ADMIN check comes first), or (ruling (a), 2026-12-10) its
+            // departure of another key, takes no effect of its own, and its author's row closes here, as by its own
+            // `Leave`. A key with no row is no claimant.
+            GovOp::Admit { .. } | GovOp::Kick { .. } if !admin && t.role(&author).is_some() => take(t, author),
+            GovOp::Departed { key } if key != author && !admin && t.role(&author).is_some() => take(t, author),
             _ => false,
         }
+    }
+}
+
+/// A member table as [`GovOp::step_rows`] steps it: each key's role bits, `None` for no row.
+trait Rows {
+    fn role(&self, k: &MemberKey) -> Option<u32>;
+    fn set(&mut self, k: MemberKey, role: Option<u32>);
+    /// How many keys have a row.
+    fn count(&self) -> usize;
+}
+
+impl Rows for BTreeMap<MemberKey, u32> {
+    fn role(&self, k: &MemberKey) -> Option<u32> {
+        self.get(k).copied()
+    }
+
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn set(&mut self, k: MemberKey, role: Option<u32>) {
+        match role {
+            Some(r) => {
+                self.insert(k, r);
+            }
+            None => {
+                self.remove(&k);
+            }
+        }
+    }
+}
+
+/// Changes over a borrowed table, newest last: one frame's actions stepped without cloning the table
+/// ([`Membership::is_member_at_place`]). A frame holds few actions, so a list is enough.
+struct Overlay<'a> {
+    base: &'a BTreeMap<MemberKey, u32>,
+    changes: Vec<(MemberKey, Option<u32>)>,
+}
+
+impl Rows for Overlay<'_> {
+    fn role(&self, k: &MemberKey) -> Option<u32> {
+        match self.changes.iter().rev().find(|(c, _)| c == k) {
+            Some((_, r)) => *r,
+            None => self.base.get(k).copied(),
+        }
+    }
+
+    fn set(&mut self, k: MemberKey, role: Option<u32>) {
+        self.changes.push((k, role));
+    }
+
+    fn count(&self) -> usize {
+        let mut n = self.base.len();
+        let mut seen: Vec<MemberKey> = Vec::new();
+        for (k, _) in self.changes.iter().rev() {
+            if seen.contains(k) {
+                continue;
+            }
+            seen.push(*k);
+            match (self.base.contains_key(k), self.role(k).is_some()) {
+                (false, true) => n += 1,
+                (true, false) => n -= 1,
+                _ => {}
+            }
+        }
+        n
     }
 }
 
@@ -102,6 +197,16 @@ pub struct Membership {
     base: Frame,
     start: BTreeMap<MemberKey, u32>,
     ops: BTreeMap<(GovPlace, EntryRef), GovOp>,
+    /// The cache (module doc): for each frame that holds an action, the table after every action stamped at or below
+    /// it. A function of the fields above, so the derived equality still compares folds.
+    after: BTreeMap<Frame, BTreeMap<MemberKey, u32>>,
+}
+
+/// The least (place, id) key at frame `s`: every key of an action stamped `s` sorts at or after it. Sound only while
+/// each id type's `Default` is its least value (all-zero bytes under the derived `Ord`); a test pins that
+/// (`the_id_types_defaults_are_their_least_values`, @engine-architect's nit).
+fn first_at(s: Frame) -> (GovPlace, EntryRef) {
+    ((s, 0, MemberKey::default(), ChainId::default(), 0), EntryRef::default())
 }
 
 impl Membership {
@@ -109,7 +214,7 @@ impl Membership {
     /// frame. A key with role bits 0 is no member.
     pub fn at(base: Frame, table: impl IntoIterator<Item = (MemberKey, u32)>) -> Membership {
         let start = table.into_iter().filter(|(_, r)| *r != 0).collect();
-        Membership { base, start, ops: BTreeMap::new() }
+        Membership { base, start, ops: BTreeMap::new(), after: BTreeMap::new() }
     }
 
     pub fn base(&self) -> Frame {
@@ -124,13 +229,19 @@ impl Membership {
             return None;
         }
         let op = GovOp::of(e)?;
-        self.ops.insert((gov_place(e), e.id()), op).is_none().then_some(e.entry.stamp)
+        let new = self.ops.insert((gov_place(e), e.id()), op).is_none();
+        if new {
+            self.refold_from(e.entry.stamp);
+        }
+        new.then_some(e.entry.stamp)
     }
 
     /// Takes out an entry no longer served. Returns its stamp if the fold held it.
     pub fn remove(&mut self, e: &SignedEntry) -> Option<Frame> {
         GovOp::of(e)?;
-        self.ops.remove(&(gov_place(e), e.id())).map(|_| e.entry.stamp)
+        self.ops.remove(&(gov_place(e), e.id()))?;
+        self.refold_from(e.entry.stamp);
+        Some(e.entry.stamp)
     }
 
     /// The membership actions held, in place order, then by entry id within a place.
@@ -141,35 +252,77 @@ impl Membership {
     /// The table of the state at `frame`: every action stamped below it applied, none of its own (module doc). Below
     /// the base it is the starting table.
     pub fn table_at(&self, frame: Frame) -> BTreeMap<MemberKey, u32> {
-        self.fold_while(|(p, _)| p.0 < frame)
+        self.below(frame).clone()
     }
 
     /// The table just before the second-phase place `p` within its frame: what an entry at `p` is judged against.
     /// For a hand input (first phase) at frame f it is [`Membership::table_at`] f. Neither branch of a fork at `p` is
     /// in it.
     pub fn table_before(&self, p: &GovPlace) -> BTreeMap<MemberKey, u32> {
-        self.fold_while(|(q, _)| q < p)
+        let mut table = self.below(p.0).clone();
+        for ((q, _), op) in self.in_frame(p.0).take_while(|((q, _), _)| q < p) {
+            op.step(q.2, &mut table);
+        }
+        table
     }
 
     /// Whether `key` is a member at `frame` ([`Membership::table_at`]).
     pub fn is_member_at(&self, key: &MemberKey, frame: Frame) -> bool {
-        self.table_at(frame).contains_key(key)
+        self.below(frame).contains_key(key)
+    }
+
+    /// The member filter's question (M2 F4b): is `key` a member where an entry of its applies? A hand input (first
+    /// phase, `place` `None`) at `frame` is judged by [`Membership::table_at`]; any other entry by
+    /// [`Membership::table_before`] its place, whose frame is `frame`. Clones no table.
+    pub fn is_member_at_place(&self, key: &MemberKey, frame: Frame, place: Option<&GovPlace>) -> bool {
+        let Some(p) = place else {
+            return self.is_member_at(key, frame);
+        };
+        debug_assert_eq!(p.0, frame, "a place lies in its own frame");
+        let mut rows = Overlay { base: self.below(p.0), changes: Vec::new() };
+        for ((q, _), op) in self.in_frame(p.0).take_while(|((q, _), _)| q < p) {
+            op.step_rows(q.2, &mut rows);
+        }
+        rows.role(key).is_some()
     }
 
     /// Whether the held membership entry `e` changes the table where it applies. `None` if the fold doesn't hold it.
     pub fn takes_effect(&self, e: &SignedEntry) -> Option<bool> {
         let k = (gov_place(e), e.id());
         let op = *self.ops.get(&k)?;
-        let mut table = self.fold_while(|q| q < &k);
-        Some(op.step(e.entry.author, &mut table))
+        let mut rows = Overlay { base: self.below(k.0.0), changes: Vec::new() };
+        for ((q, _), o) in self.in_frame(k.0.0).take_while(|(q, _)| *q < &k) {
+            o.step_rows(q.2, &mut rows);
+        }
+        Some(op.step_rows(e.entry.author, &mut rows))
     }
 
-    fn fold_while(&self, before: impl Fn(&(GovPlace, EntryRef)) -> bool) -> BTreeMap<MemberKey, u32> {
-        let mut table = self.start.clone();
-        for ((p, _), op) in self.ops.iter().take_while(|(k, _)| before(k)) {
+    /// The table at `frame`, after every action stamped below it: the cache's newest table below `frame`, or the
+    /// starting table.
+    fn below(&self, frame: Frame) -> &BTreeMap<MemberKey, u32> {
+        self.after.range(..frame).next_back().map_or(&self.start, |(_, t)| t)
+    }
+
+    /// The actions stamped `s`, in place order.
+    fn in_frame(&self, s: Frame) -> impl Iterator<Item = (&(GovPlace, EntryRef), &GovOp)> + '_ {
+        self.ops.range(first_at(s)..).take_while(move |((p, _), _)| p.0 == s)
+    }
+
+    /// The cache from stamp `s` up: drops every table at or above `s`, and refolds them from the newest kept below.
+    fn refold_from(&mut self, s: Frame) {
+        drop(self.after.split_off(&s));
+        let mut table = self.after.range(..s).next_back().map_or_else(|| self.start.clone(), |(_, t)| t.clone());
+        let mut frame: Option<Frame> = None;
+        for ((p, _), op) in self.ops.range(first_at(s)..) {
+            if let Some(f) = frame.filter(|f| *f != p.0) {
+                self.after.insert(f, table.clone());
+            }
+            frame = Some(p.0);
             op.step(p.2, &mut table);
         }
-        table
+        if let Some(f) = frame {
+            self.after.insert(f, table);
+        }
     }
 }
 

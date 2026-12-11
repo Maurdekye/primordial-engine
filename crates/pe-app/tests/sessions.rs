@@ -171,7 +171,12 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     let settled = |c: &str| c.contains("session 23: open") || c.contains(LET_IN) || c.contains(JOINED);
     let end = Instant::now() + Duration::from_secs(60);
     while !settled(&b.console()) {
-        assert!(Instant::now() < end, "no session 23, refused cancel or finished join; console:\n{}", b.console());
+        assert!(
+            Instant::now() < end,
+            "no session 23, refused cancel or finished join; console:\n{}\nA's console:\n{}",
+            b.console(),
+            a.console()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     if !b.console().contains("session 23: open") {
@@ -183,6 +188,9 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     let left = children(pid);
     let console = b.console();
     eprintln!("threads after session 1: {first}, after session 23: {last}; children: {left:?}");
+    if console.contains("isn't responding") {
+        eprintln!("B said A wasn't responding; A's console:\n{}", a.console());
+    }
     assert!(last <= first, "threads left behind: {first} after session 1, {last} after 23\n{console}");
     assert!(left.is_empty(), "child processes left: {left:?}");
     assert!(!console.contains("was busy"), "a swap used D8's fallback port\n{console}");
@@ -194,8 +202,10 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
 /// What the console says when a cancel comes after the opener let this machine in (pe-app's main.rs).
 const LET_IN: &str = "they've let this machine in: the join can't be cancelled now";
 
-/// What the console says once B's join to A is over (session.rs, `swap_in`).
-const JOINED: &str = "session 22: joined";
+/// What the console says once B's join to A is over (session.rs, `start_with`). Since M2 F5 the swap ends at the
+/// `Admit` and the image is imported in the session, so the line says "admitted at frame" (it said "joined at frame"
+/// after the cut's import before).
+const JOINED: &str = "session 22: admitted at frame";
 
 /// The test fault belongs to session 1 (app.md 4.1, D5): after `new`, the console says it ended, a typed `fault`
 /// is refused as ended, and session 2 runs without it.

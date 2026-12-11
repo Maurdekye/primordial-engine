@@ -90,7 +90,10 @@ fn an_admit_takes_effect_only_from_an_admin_and_only_for_a_non_member() {
         for e in order {
             assert_eq!(m.insert(e), Some(e.entry.stamp));
         }
-        assert_eq!(m.takes_effect(&by_plain), Some(false), "a plain member's Admit");
+        // M2 F4b, option A: a plain member's `Admit` is a forged claim. The joiner isn't admitted by it, and its
+        // author goes.
+        assert_eq!(m.takes_effect(&by_plain), Some(true), "a plain member's Admit takes its author out");
+        assert!(!m.is_member_at(&keys.key(2), Frame(4)), "the claimant is out after its claim");
         assert_eq!(m.takes_effect(&first), Some(true));
         assert_eq!(m.takes_effect(&second), Some(false), "an Admit of a member");
         assert!(!m.is_member_at(&joiner, Frame(5)), "not yet at its own stamp's frame");
@@ -118,18 +121,17 @@ fn two_admins_kicking_each_other_in_one_frame_are_decided_by_place() {
     });
 }
 
-/// A kick by a non-admin, of oneself, or of a non-member does nothing; a `Leave` by a non-member does nothing; a
-/// departure needs a member as its author; a silence vote, a `Voter` and malformed payloads are no membership
-/// actions at all.
+/// An admin's kick of itself or of a non-member does nothing; a key with no row kicking, leaving or departing someone
+/// does nothing; an admin's `Admit` with role 0 does nothing; a silence vote, a `Voter` and malformed payloads are no
+/// membership actions at all. (A plain member's kick is a forged claim since M2 F4b: see the option A row.)
 #[test]
 fn actions_that_do_nothing_and_entries_that_are_none() {
     let keys = TestKeys::new(3, 5);
     let stranger = keys.key(4);
     let mut b0 = EntryBuilder::new(&keys, 0);
-    let mut b2 = EntryBuilder::new(&keys, 2);
     let mut b4 = EntryBuilder::new(&keys, 4);
     let nothing = [
-        b2.next(Class::Protocol, Frame(1), kick(keys.key(1))),
+        b4.next(Class::Protocol, Frame(1), kick(keys.key(1))),
         b0.next(Class::Protocol, Frame(2), kick(keys.key(0))),
         b0.next(Class::Protocol, Frame(3), kick(stranger)),
         b4.next(Class::Protocol, Frame(4), leave()),
@@ -223,4 +225,306 @@ fn a_fork_at_one_place_is_held_whole_in_either_order_and_removing_one_leaves_the
     assert!(!m.is_member_at(&keys.key(2), Frame(6)), "the other branch's kick stays");
     assert_eq!(m.takes_effect(&two), Some(true));
     assert_eq!(m.takes_effect(&one), None);
+}
+
+/// F4a's fold, uncached: the reference the cache must equal (M2 F4b). Steps the starting table by every held action
+/// whose (place, id) satisfies `before`, in order.
+fn uncached(m: &Membership, before: impl Fn(&(GovPlace, EntryRef)) -> bool) -> BTreeMap<MemberKey, u32> {
+    let mut table = m.start.clone();
+    for ((p, _), op) in m.ops.iter().take_while(|(k, _)| before(k)) {
+        op.step(p.2, &mut table);
+    }
+    table
+}
+
+/// Every answer of `m` against the uncached fold: `table_at` and `is_member_at` at every frame up to `frames`,
+/// `table_before`, `takes_effect` and `is_member_at_place` at every held action's place, a hand input's question at
+/// every frame, and the whole fold against a fresh one built from the same entries (so a stale cached table fails
+/// even at a frame no query reaches).
+fn same_as_uncached(m: &Membership, held: &[SignedEntry], keys: &[MemberKey], frames: u64) {
+    for f in (0..=frames).map(Frame) {
+        let want = uncached(m, |(p, _)| p.0 < f);
+        assert_eq!(m.table_at(f), want, "table_at {f:?}");
+        for k in keys {
+            assert_eq!(m.is_member_at(k, f), want.contains_key(k), "is_member_at {f:?}");
+            assert_eq!(m.is_member_at_place(k, f, None), want.contains_key(k), "a hand input at {f:?}");
+        }
+    }
+    for e in held {
+        let k = (gov_place(e), e.id());
+        let Some(op) = m.ops.get(&k).copied() else {
+            assert_eq!(m.takes_effect(e), None);
+            continue;
+        };
+        let before = uncached(m, |(q, _)| q < &k.0);
+        assert_eq!(m.table_before(&k.0), before, "table_before {:?}", k.0);
+        for key in keys {
+            assert_eq!(m.is_member_at_place(key, k.0.0, Some(&k.0)), before.contains_key(key), "at place {:?}", k.0);
+        }
+        let mut t = uncached(m, |q| q < &k);
+        assert_eq!(m.takes_effect(e), Some(op.step(e.entry.author, &mut t)), "takes_effect {:?}", k.0);
+    }
+    let mut fresh = Membership::at(m.base, m.start.clone());
+    for e in held {
+        fresh.insert(e);
+    }
+    assert_eq!(m, &fresh, "the cache equals a fresh fold's");
+}
+
+/// M2 F4b's cache (world-chunks/f4b-plan.md, "The fold's cache"): over shuffled streams of admits, leaves, kicks and
+/// departures by six keys, with forks at one place and removes interleaved (a re-insert later), every answer equals
+/// the uncached fold's after every insert and remove.
+#[test]
+fn cached_answers_equal_the_uncached_fold_over_shuffled_streams_with_removes() {
+    let keys = TestKeys::new(3, 6);
+    let all: Vec<MemberKey> = (0..6).map(|i| keys.key(i)).collect();
+    let mut builders: Vec<EntryBuilder> = (0..6).map(|i| EntryBuilder::new(&keys, i)).collect();
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let mut stream = Vec::new();
+    for i in 0..90 {
+        let author = rnd(6) as usize;
+        let target = keys.key(rnd(6) as usize);
+        // Few frames, so a frame often holds several actions and places within it matter.
+        let stamp = Frame(rnd(24));
+        let payload = match rnd(5) {
+            0 => leave(),
+            1 => admit(target, if rnd(2) == 0 { ADMIN } else { PLAIN }),
+            2 => kick(target),
+            3 => Remove { key: target, reason: RemoveReason::Departed }.encode(),
+            _ => Bytes::from_static(b"not a membership entry"),
+        };
+        if i % 15 == 0 {
+            // A fork: two entries at one place, ordered by id.
+            let one = builders[author].next_unsigned(Class::Protocol, stamp, kick(target));
+            let mut two = one.clone();
+            two.payload = admit(target, ADMIN);
+            stream.push(builders[author].sign(one));
+            stream.push(builders[author].sign(two));
+        } else {
+            stream.push(builders[author].next(Class::Protocol, stamp, payload));
+        }
+    }
+    let mut changed = false;
+    for _ in 0..4 {
+        let mut order = stream.clone();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rnd(i as u64 + 1) as usize);
+        }
+        let mut m = genesis(&keys);
+        let mut held: Vec<SignedEntry> = Vec::new();
+        let mut out: Vec<SignedEntry> = Vec::new();
+        for (n, e) in order.into_iter().enumerate() {
+            m.insert(&e);
+            held.push(e);
+            if n % 3 == 2 {
+                let gone = held.swap_remove(rnd(held.len() as u64) as usize);
+                m.remove(&gone);
+                out.push(gone);
+            }
+            if n % 7 == 6
+                && let Some(back) = out.pop()
+            {
+                m.insert(&back);
+                held.push(back);
+            }
+            same_as_uncached(&m, &held, &all, 26);
+        }
+        for e in out.drain(..) {
+            m.insert(&e);
+            held.push(e);
+        }
+        same_as_uncached(&m, &held, &all, 26);
+        changed |= (0..26).any(|f| m.table_at(Frame(f)) != m.table_at(Frame(f + 1)));
+    }
+    assert!(changed, "the streams change the members somewhere");
+}
+
+/// The cache's cost on the hot path (M2 F4b): 10,000 actions by 64 keys, inserted in stamp order, then the filter's
+/// question at random places and frames. Prints the rates; asserts only that the answers are the uncached fold's on
+/// a sample, so a slow machine can't fail it.
+#[test]
+fn the_cache_answers_the_filter_s_question_quickly_on_10k_actions() {
+    use std::time::Instant;
+    let keys = TestKeys::new(5, 64);
+    let mut builders: Vec<EntryBuilder> = (0..64).map(|i| EntryBuilder::new(&keys, i)).collect();
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let start: Vec<(MemberKey, u32)> = (0..64).map(|i| (keys.key(i), if i % 2 == 0 { ADMIN } else { PLAIN })).collect();
+    let mut stream: Vec<SignedEntry> = (0..10_000)
+        .map(|_| {
+            let author = rnd(64) as usize;
+            let target = keys.key(rnd(64) as usize);
+            let payload = match rnd(3) {
+                0 => leave(),
+                1 => admit(target, ADMIN),
+                _ => kick(target),
+            };
+            builders[author].next(Class::Protocol, Frame(rnd(20_000)), payload)
+        })
+        .collect();
+    stream.sort_by_key(gov_place);
+    let mut m = Membership::at(Frame(0), start);
+    let t = Instant::now();
+    for e in &stream {
+        m.insert(e);
+    }
+    let insert_s = t.elapsed().as_secs_f64();
+    let places: Vec<GovPlace> = stream.iter().map(gov_place).collect();
+    const Q: usize = 200_000;
+    let t = Instant::now();
+    let mut members = 0usize;
+    for i in 0..Q {
+        let key = keys.key(rnd(64) as usize);
+        let member = if i % 2 == 0 {
+            let p = &places[rnd(places.len() as u64) as usize];
+            m.is_member_at_place(&key, p.0, Some(p))
+        } else {
+            m.is_member_at_place(&key, Frame(rnd(20_001)), None)
+        };
+        members += usize::from(member);
+    }
+    let query_s = t.elapsed().as_secs_f64();
+    let late = EntryBuilder::new(&keys, 0).next(Class::Protocol, Frame(1), kick(keys.key(1)));
+    let t = Instant::now();
+    m.insert(&late);
+    let late_s = t.elapsed().as_secs_f64();
+    println!(
+        "MEASURED membership cache, 10k actions by 64 keys: {:.0} in-order inserts/s, {:.0} filter queries/s \
+         ({members} of {Q} members), a late insert below every action in {:.1} ms",
+        stream.len() as f64 / insert_s,
+        Q as f64 / query_s,
+        late_s * 1e3
+    );
+    for p in places.iter().step_by(997) {
+        let want = uncached(&m, |(q, _)| q < p);
+        for k in (0..64).step_by(9).map(|i| keys.key(i)) {
+            assert_eq!(m.is_member_at_place(&k, p.0, Some(p)), want.contains_key(&k));
+        }
+    }
+}
+
+/// `first_at`'s scan starts at each id type's `Default`, so that must be its least value (@engine-architect's nit on
+/// the cache): all-zero bytes, under or equal to an all-0xFF id.
+#[test]
+fn the_id_types_defaults_are_their_least_values() {
+    use crate::ids::Hash;
+    assert_eq!(MemberKey::default(), MemberKey([0; 32]));
+    assert_eq!(ChainId::default(), ChainId(Hash([0; 32])));
+    assert_eq!(EntryRef::default(), EntryRef(Hash([0; 32])));
+    assert!(MemberKey::default() <= MemberKey([0xff; 32]));
+    assert!(ChainId::default() <= ChainId(Hash([0xff; 32])));
+    assert!(EntryRef::default() <= EntryRef(Hash([0xff; 32])));
+    let s = Frame(7);
+    let least = ((s, 0, MemberKey([0; 32]), ChainId(Hash([0; 32])), 0), EntryRef(Hash([0; 32])));
+    assert_eq!(first_at(s), least);
+}
+
+/// Option A (the user's ruling of 2026-12-08, M2 F4b): a forged admin claim, an `Admit` or a kick whose author has a
+/// row without ADMIN at its place, has no effect of its own, and its author's row closes there, as if it had left.
+/// Genesis: keys 0 and 1 admins, key 2 a plain member; keys 3 and 4 have no row.
+#[test]
+fn a_forged_admin_claim_removes_its_author_at_its_place_and_nothing_else() {
+    let keys = TestKeys::new(3, 5);
+    let fold_of = |e: &SignedEntry| {
+        let mut m = genesis(&keys);
+        m.insert(e);
+        m
+    };
+    let k = |i: usize| keys.key(i);
+    let sorted = |mut v: Vec<MemberKey>| {
+        v.sort();
+        v
+    };
+    // B (key 2) kicks A (key 0) at 10: A stays, B is out from 11.
+    let claim = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(10), kick(k(0)));
+    let m = fold_of(&claim);
+    assert_eq!(m.takes_effect(&claim), Some(true), "a claim changes the table: its author goes");
+    assert_eq!(members(&m, 10), sorted(vec![k(0), k(1), k(2)]), "frame 10's own table is before the claim");
+    assert_eq!(members(&m, 11), sorted(vec![k(0), k(1)]), "B out, A stays");
+    // Twin: B admits D (key 3) as an admin: D gets no row, and B is out.
+    let claim = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(10), admit(k(3), ADMIN));
+    assert_eq!(members(&fold_of(&claim), 11), sorted(vec![k(0), k(1)]), "no D, and B out");
+    // B kicks itself: the ADMIN check comes first, so it's a claim, and B is out (as by its own `Leave`).
+    let claim = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(10), kick(k(2)));
+    assert_eq!(members(&fold_of(&claim), 11), sorted(vec![k(0), k(1)]), "B out by its self-kick");
+    // Not claims, and nobody goes: an admin's kick of itself, and a key with no row admitting or kicking.
+    for (i, payload) in [(0, kick(k(0))), (4, admit(k(3), ADMIN)), (4, kick(k(0)))] {
+        let e = EntryBuilder::new(&keys, i).next(Class::Protocol, Frame(10), payload);
+        let m = fold_of(&e);
+        assert_eq!(m.takes_effect(&e), Some(false), "author {i}");
+        assert_eq!(members(&m, 11), sorted(vec![k(0), k(1), k(2)]), "author {i}");
+    }
+    // (Ruling (a), 2026-12-10, and the coordinator's ruling on its review) A plain member's `Departed` of another key
+    // is a forged admin claim: no effect on that key, and its author is out. Its own departure takes it out, and an
+    // admin's departure of another key takes that key out.
+    let departed = |by: usize, of: usize| {
+        let e = EntryBuilder::new(&keys, by).next(
+            Class::Protocol,
+            Frame(10),
+            Remove { key: k(of), reason: RemoveReason::Departed }.encode(),
+        );
+        let m = fold_of(&e);
+        (m.takes_effect(&e), members(&m, 11))
+    };
+    assert_eq!(departed(2, 1), (Some(true), sorted(vec![k(0), k(1)])), "B's Departed of key 1: key 1 stays, B is out");
+    assert_eq!(departed(2, 2), (Some(true), sorted(vec![k(0), k(1)])), "B's own departure takes B out");
+    assert_eq!(departed(0, 2), (Some(true), sorted(vec![k(0), k(1)])), "an admin's departure of B takes B out");
+}
+
+/// (M2, join alignment C1, the user's choice (a)) The cap: an `Admit` of a new key into a table of [`MAX_MEMBERS`]
+/// opens nothing. Two admins each admit a key at the same frame with one place left: the first in the agreed order
+/// opens, the other is void, in either arrival order, and the per-place reading (`Overlay`) agrees with the table's.
+/// A place freed by a `Leave` takes the next new key.
+#[test]
+fn an_admit_past_the_cap_is_void_in_either_arrival_order() {
+    let keys = TestKeys::new(7, 3 + MAX_MEMBERS as u32);
+    let mut b0 = EntryBuilder::new(&keys, 0);
+    let mut b1 = EntryBuilder::new(&keys, 1);
+    let mut b2 = EntryBuilder::new(&keys, 2);
+    // Fill to one short of the cap: genesis holds 3, admin 0 admits keys 3..MAX_MEMBERS-1 at frame 5.
+    let mut fill: Vec<SignedEntry> =
+        (3..MAX_MEMBERS - 1).map(|i| b0.next(Class::Protocol, Frame(5), admit(keys.key(i), PLAIN))).collect();
+    let (x, y) = (keys.key(MAX_MEMBERS - 1), keys.key(MAX_MEMBERS));
+    let ax = b0.next(Class::Protocol, Frame(10), admit(x, PLAIN));
+    let ay = b1.next(Class::Protocol, Frame(10), admit(y, PLAIN));
+    let (first, second) = if gov_place(&ax) < gov_place(&ay) { ((&ax, x), (&ay, y)) } else { ((&ay, y), (&ax, x)) };
+    // A Leave that frees a place for the void key's retry.
+    let left = b2.next(Class::Protocol, Frame(14), leave());
+    let retry_author = if second.1 == y { &mut b1 } else { &mut b0 };
+    let retry = retry_author.next(Class::Protocol, Frame(16), admit(second.1, PLAIN));
+    fill.extend([ax.clone(), ay.clone(), left.clone(), retry.clone()]);
+    let mut tables = Vec::new();
+    for order in [false, true] {
+        let mut m = genesis(&keys);
+        let mut es = fill.clone();
+        if order {
+            es.reverse();
+        }
+        for e in &es {
+            m.insert(e);
+        }
+        assert_eq!(m.table_at(Frame(11)).len(), MAX_MEMBERS, "the cap is reached at 10");
+        assert!(m.is_member_at(&first.1, Frame(11)), "the first in the agreed order opens");
+        assert!(!m.is_member_at(&second.1, Frame(11)), "the second is past the cap");
+        assert_eq!(m.takes_effect(first.0), Some(true));
+        assert_eq!(m.takes_effect(second.0), Some(false), "the Admit past the cap is void");
+        assert!(m.is_member_at(&second.1, Frame(17)), "a place freed by a Leave takes the retried key");
+        assert_eq!(m.table_at(Frame(17)).len(), MAX_MEMBERS);
+        // The per-place reading agrees: the void key's input at 11 is no member's.
+        assert!(!m.is_member_at_place(&second.1, Frame(11), None));
+        assert!(m.is_member_at_place(&first.1, Frame(11), None));
+        tables.push((0..20).map(|f| m.table_at(Frame(f))).collect::<Vec<_>>());
+    }
+    assert_eq!(tables[0], tables[1], "both arrival orders fold alike");
 }

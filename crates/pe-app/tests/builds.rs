@@ -15,7 +15,7 @@ use pe_app::builds::{
     Attest, Attester, BuildConfig, Builder, Built, Failure, attestation, build_failed, spawn_attester,
 };
 use pe_logic::build::Toolchain;
-use pe_replica::logic::{LogicRunner, ModuleInbox};
+use pe_replica::logic::{LogicRunner, ModuleInbox, ScriptRunner};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::world_api::{
     Caller, CodeCheck, ConnectionId, DiagnosticKind, MemberId, Producer, ProducerKind, Scope, Severity,
@@ -138,6 +138,11 @@ fn a_voter_builds_checks_loads_and_attests_once() {
         let pass = b.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
         assert!(pass.failed.is_empty() && pass.failures.is_empty(), "{pass:?}");
         assert_eq!(pass.loaded, [(lamp(), v())]);
+        // (@engine-architect's ruling on row 1, part 2) The pass marked the module building, and its load ended that:
+        // no flag outlives the pass.
+        let runner = inbox.runner();
+        assert!(!runner.building(&built.described.module), "still building after its pass loaded it");
+        assert!(!runner.build_failed(&built.described.module));
         let tx = attestation(lamp(), v(), built.described.module);
         assert_eq!(pass.attest, [Attest { asset: lamp(), version: w.pending()[&lamp()].version, tx }]);
         let again = b.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
@@ -300,6 +305,10 @@ fn a_voter_reports_a_compile_error_at_once() {
         let source = broken();
         let w = commit_world(&source, None, builder.ids(), Hash([5; 32]));
         let pass = Attester::new(keys().key(1)).pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
+        // A failed build is reported to the runner (`ModuleInbox::fail`): the replica counts it gone here, and it is
+        // no longer building.
+        let runner = inbox.runner();
+        assert!(runner.build_failed(&Hash([5; 32])) && !runner.building(&Hash([5; 32])), "the failure not told");
         let v = Hash(BlobRef::of(&source).hash);
         let tx = build_failed(lamp(), v, BuildFailure::Compile, builder.ids(), None);
         let version = w.pending()[&lamp()].version;

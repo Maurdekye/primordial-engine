@@ -152,10 +152,10 @@ fn refused_outcome(snap: &WorldSnapshot, f: Refusal) -> Outcome {
         dry_run: false,
         status: Status::Refused,
         repaired_at: None,
-        is_final: false,
+        is_settled: false,
         change: None,
         frame: None,
-        final_frame: snap.final_frame().0,
+        settled_frame: snap.final_frame().0,
         created: Default::default(),
         changed: vec![],
         count: 0,
@@ -327,6 +327,8 @@ pub struct Api<S: WorldSource> {
     capturing: Mutex<HashSet<String>>,
     /// This machine has been caught up at least once (`caught_up_by`): from then on a lag never refuses a change.
     caught_up_once: std::sync::atomic::AtomicBool,
+    /// The highest `settled_frame` the trait's results have told ([`Api::settled`]).
+    settled_floor: std::sync::atomic::AtomicU64,
 }
 
 fn rate_limited(wait: Duration) -> ApiError {
@@ -375,7 +377,20 @@ impl<S: WorldSource + 'static> Api<S> {
             captures: None,
             capturing: Mutex::new(HashSet::new()),
             caught_up_once: std::sync::atomic::AtomicBool::new(false),
+            settled_floor: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// (S6 v1.19, @engine-architect's M2) `settled_frame` never goes backwards at the surface (api.md 5.1): the
+    /// replica's value is min(h, the first frame this machine can't vouch for), which can step down when a new hold
+    /// appears below a value already shown. Every result the trait returns takes the max with the highest told.
+    fn settled(&self, f: Frame) -> Frame {
+        self.settled_floor.fetch_max(f, std::sync::atomic::Ordering::Relaxed).max(f)
+    }
+
+    fn settled_outcome(&self, mut o: Outcome) -> Outcome {
+        o.settled_frame = self.settled(o.settled_frame);
+        o
     }
 
     /// One transaction from this principal's bucket, or `rate_limited`.
@@ -431,7 +446,7 @@ impl<S: WorldSource + 'static> Api<S> {
     fn base(&self, at: At) -> Result<Arc<WorldSnapshot>, ApiError> {
         match at {
             At::Named(AtName::Latest) => Ok(self.src.latest()),
-            At::Named(AtName::Final) => Ok(self.src.final_()),
+            At::Named(AtName::Settled) => Ok(self.src.final_()),
             At::Frame(f) => self.src.at(f).ok_or_else(|| {
                 let mut e = ApiError::new(ErrorCode::SnapshotGone, format!("frame {f} is no longer retained"));
                 e.field = Some("base".into());
@@ -474,10 +489,10 @@ impl<S: WorldSource + 'static> Api<S> {
             dry_run: opts.mode == Mode::DryRun,
             status: pe_seams::world_api::Status::Refused,
             repaired_at: None,
-            is_final: false,
+            is_settled: false,
             change: None,
             frame: None,
-            final_frame: snap.final_frame().0,
+            settled_frame: snap.final_frame().0,
             created: Default::default(),
             changed: vec![],
             count: 0,
@@ -642,10 +657,10 @@ impl<S: WorldSource + 'static> Api<S> {
                 let mut o = Outcome {
                     status: fate.status,
                     // As watch reports it: a final change is final, as a final refusal is.
-                    is_final: fate.is_final || fate.status == Status::Final,
+                    is_settled: fate.is_final || fate.status == Status::Settled,
                     frame: fate.frame.or(Some(frame)),
                     // As of the answer, not of the read it was checked against: a final change's is past its frame.
-                    final_frame: self.src.latest().final_frame().0.max(queued.final_frame),
+                    settled_frame: self.src.latest().final_frame().0.max(queued.settled_frame),
                     ..queued
                 };
                 crate::watch::backstop(&mut o, fate.resent_as, fate.note);
@@ -701,7 +716,7 @@ impl<S: WorldSource + 'static> Api<S> {
                         // The caller's own change updates its table (api.md 4.2), so its next op on the same object
                         // isn't refused for it. Seen at the snapshot it was read from, so a later query at an older
                         // one (the frame before its step included) can't put the version before it back.
-                        let at = o.frame.map(holding_step).unwrap_or(o.final_frame);
+                        let at = o.frame.map(holding_step).unwrap_or(o.settled_frame);
                         let table = self.table(c.connection);
                         let mut table = table.lock().unwrap_or_else(|e| e.into_inner());
                         for iv in o.created.values().chain(&o.changed) {
@@ -907,7 +922,7 @@ impl<S: WorldSource + 'static> Api<S> {
                     }),
                     label: tx.as_deref().and_then(|t| t.label.clone()),
                     frame,
-                    is_final: f.is_final || f.status == Status::Final,
+                    is_settled: f.is_final || f.status == Status::Settled,
                     status: f.status,
                     repaired_at: match &step.outcome {
                         pe_seams::Outcome::Unknown { repaired_at } => Some(repaired_at.frame.0),
@@ -991,7 +1006,7 @@ impl<S: WorldSource + 'static> Api<S> {
     }
 
     /// `watch` (api.md 5.4): the change stream after `cursor`, described for this caller, waiting up to `wait` (at
-    /// most 30 s) on the caller's thread for something to report. `motion` and `final_only` are not built yet and
+    /// most 30 s) on the caller's thread for something to report. `motion` and `settled_only` are not built yet and
     /// are refused as invalid rather than ignored [I].
     pub fn watch(&self, c: &Caller, f: &Filter, cursor: Option<&Cursor>, wait: Duration) -> Result<Changes, ApiError> {
         if !c.scopes.contains(&Scope::Read) {
@@ -1000,10 +1015,10 @@ impl<S: WorldSource + 'static> Api<S> {
         if f.motion.is_some() {
             return Err(ApiError::arg("motion", "Sampled motion isn't available yet; query the poses instead."));
         }
-        if f.final_only {
+        if f.settled_only {
             return Err(ApiError::arg(
-                "final_only",
-                "final_only isn't available yet; `mine` reports when a change is final.",
+                "settled_only",
+                "settled_only isn't available yet; `mine` reports when a change is settled.",
             ));
         }
         let limit = f.limit.unwrap_or(WATCH_LIMIT).clamp(1, WATCH_LIMIT_MAX) as usize;
@@ -1099,7 +1114,7 @@ impl<S: WorldSource + 'static> Api<S> {
                 }
                 FeedItem::Final { frame } => {
                     if session_on {
-                        out.push(Said::Session(SessionEvent::Final { frame: *frame }));
+                        out.push(Said::Session(SessionEvent::Settled { frame: *frame }));
                     }
                 }
                 FeedItem::Session(e) => {
@@ -1112,7 +1127,7 @@ impl<S: WorldSource + 'static> Api<S> {
                     if is_mine(owner.as_ref(), *change) {
                         let snap = self.src.latest();
                         let frame = self.log.get(*change).and_then(|f| f.frame);
-                        let mut o = mine(*change, (Status::Final, true), None, frame, owner.as_ref(), None, &snap);
+                        let mut o = mine(*change, (Status::Settled, true), None, frame, owner.as_ref(), None, &snap);
                         o.activation = Some(self.note(activation));
                         o.corrected = *corrected;
                         out.push(Said::Mine(Box::new(o)));
@@ -1164,7 +1179,7 @@ impl<S: WorldSource + 'static> Api<S> {
         }
         for o in &out.mine {
             for iv in o.created.values().chain(&o.changed).filter(|iv| !iv.version.0.is_empty()) {
-                table.saw(iv.id, iv.version.clone(), o.frame.map(holding_step).unwrap_or(o.final_frame));
+                table.saw(iv.id, iv.version.clone(), o.frame.map(holding_step).unwrap_or(o.settled_frame));
             }
         }
         Ok(out)
@@ -1289,7 +1304,7 @@ impl<S: WorldSource + 'static> Api<S> {
             },
             members,
             frame: snap.frame().0,
-            final_frame: snap.final_frame().0,
+            settled_frame: snap.final_frame().0,
             tick_hz: facts.tick_hz,
             link: facts.link,
             caught_up: facts.caught_up,
@@ -1543,7 +1558,9 @@ impl<S: WorldSource + 'static> Api<S> {
 /// that they aren't available yet (view.capture with @ballpit-viz; the logic check with WS-logic).
 impl<S: WorldSource + 'static> pe_seams::world_api::WorldApi for Api<S> {
     fn session(&self, c: &Caller) -> pe_seams::world_api::SessionInfo {
-        Api::session(self, c)
+        let mut s = Api::session(self, c);
+        s.settled_frame = self.settled(s.settled_frame);
+        s
     }
     fn schema(
         &self,
@@ -1553,13 +1570,22 @@ impl<S: WorldSource + 'static> pe_seams::world_api::WorldApi for Api<S> {
         Api::schema(self, c, q)
     }
     fn query(&self, c: &Caller, q: &Query) -> Result<QueryResult, ApiError> {
-        Api::query(self, c, q)
+        let mut r = Api::query(self, c, q)?;
+        r.settled_frame = self.settled(r.settled_frame);
+        Ok(r)
     }
     fn apply(&self, c: &Caller, tx: Transaction, opts: &ApplyOpts) -> Result<Outcome, ApiError> {
-        Api::apply(self, c, tx, opts)
+        Api::apply(self, c, tx, opts).map(|o| self.settled_outcome(o))
     }
     fn watch(&self, c: &Caller, f: &Filter, cursor: Option<&Cursor>, wait: Duration) -> Result<Changes, ApiError> {
-        Api::watch(self, c, f, cursor, wait)
+        let mut w = Api::watch(self, c, f, cursor, wait)?;
+        w.mine = w.mine.into_iter().map(|o| self.settled_outcome(o)).collect();
+        for e in &mut w.session {
+            if let pe_seams::world_api::SessionEvent::Settled { frame } = e {
+                *frame = self.settled(*frame);
+            }
+        }
+        Ok(w)
     }
     fn history(
         &self,
@@ -1569,7 +1595,7 @@ impl<S: WorldSource + 'static> pe_seams::world_api::WorldApi for Api<S> {
         Api::history(self, c, q)
     }
     fn revert(&self, c: &Caller, change: TxId, opts: &ApplyOpts) -> Result<Outcome, ApiError> {
-        Api::revert(self, c, change, opts)
+        Api::revert(self, c, change, opts).map(|o| self.settled_outcome(o))
     }
     fn capture(
         &self,
@@ -1583,7 +1609,7 @@ impl<S: WorldSource + 'static> pe_seams::world_api::WorldApi for Api<S> {
         Api::code_check(self, c, r, Instant::now() + CODE_CHECK_WAIT)
     }
     fn held(&self, c: &Caller, handle: &str, action: HeldAction) -> Result<Vec<Outcome>, ApiError> {
-        Api::held(self, c, handle, action)
+        Ok(Api::held(self, c, handle, action)?.into_iter().map(|o| self.settled_outcome(o)).collect())
     }
 }
 
@@ -1790,6 +1816,29 @@ mod tests {
         // The user switched it on.
         MOVE_OK.with(|m| m.set(true));
         assert_eq!(code(&c, move_table, &dry).0, Status::Accepted);
+    }
+
+    #[test]
+    fn the_settled_frame_never_goes_backwards_at_the_surface() {
+        // (S6 v1.19, @engine-architect's M2) The replica's settled value steps down when a new hold appears below it;
+        // the trait's results never report less than they reported before.
+        use pe_seams::world_api::WorldApi;
+        let a = api();
+        let alice = caller(&[Scope::Read]);
+        let w: &dyn WorldApi = &a;
+        let at = |f: u64| {
+            let mut world = table_and_lamp(None);
+            world.set_frame(CoreFrame(40));
+            a.src.publish(world.snapshot(CoreFrame(f)));
+        };
+        at(30);
+        assert_eq!(w.session(&alice).settled_frame, 30);
+        at(20);
+        assert_eq!(w.session(&alice).settled_frame, 30, "the session's settled frame fell");
+        let q = w.query(&alice, &serde_json::from_value(serde_json::json!({"limit": 1})).unwrap()).unwrap();
+        assert_eq!(q.settled_frame, 30, "a query's settled frame fell");
+        at(35);
+        assert_eq!(w.session(&alice).settled_frame, 35, "it moves on again");
     }
 
     #[test]
@@ -2234,6 +2283,32 @@ mod tests {
         }
         *w = after;
         asset
+    }
+
+    /// (S6 v1.19, @neon-reviewer) pe-world's own check on an attach whose script's commit is still pending here: the
+    /// refusal sends the agent to wait for the activation (the half of @gnosarium-ux's M1 a pending commit gives).
+    #[test]
+    fn an_attach_before_its_script_activates_is_told_to_wait() {
+        use pe_world::edit::{Actor, OWN_CHECK, Op, Row, Target, Transaction as WTx};
+        let mut w = table_and_lamp(None);
+        with_script(&mut w, false);
+        let v = v_of_archive(&archive_of("// v1").unwrap());
+        let tag = pe_world::script::tag_desc(&v).id();
+        let snap = w.snapshot(CoreFrame(4));
+        let set = Op::SetRow { id: Target::Existing(id(20)), row: Row { component: tag, instance: 0, bytes: vec![] } };
+        let tx = WTx {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![set],
+            blobs: vec![],
+        };
+        let e = crate::edit::WorldEdit { tx, blobs: vec![], op_of: vec![0], undo: false, replaced: vec![] };
+        let none = pe_seams::Version { entry: pe_core::EntryRef(Hash::ZERO), op: 0 };
+        let stale = pe_seams::Reason::Stale { precondition: OWN_CHECK, current: none, winner: none.entry };
+        let f = crate::outcome::map_refusal(&snap, &e, Some(0), &stale);
+        assert!(f.message.contains("still pending. Wait for its activation"), "{}", f.message);
     }
 
     use pe_seams::world_api::{Schema, SchemaQuery};
@@ -2883,7 +2958,7 @@ mod tests {
         let head = pe_seams::ChainHead { chain, author: ALICE, seq: 3, entry };
         a.log.confirm_cut(&pe_seams::Cut { at, heads: vec![head] }, &[]);
         a.log.record(&[], Some(6));
-        assert_eq!(a.log.get(entry.into()).unwrap().status, Status::Final);
+        assert_eq!(a.log.get(entry.into()).unwrap().status, Status::Settled);
     }
 
     // ---- watch (api.md 5.4) ----
@@ -3167,7 +3242,7 @@ mod tests {
         let w = a.watch(&c, &f, Some(&first.cursor), Duration::ZERO).unwrap();
         let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.change)).collect();
         let ch = Some(TxId::from(entry));
-        assert_eq!(st, vec![(Status::Queued, ch), (Status::Accepted, ch), (Status::Final, ch)]);
+        assert_eq!(st, vec![(Status::Queued, ch), (Status::Accepted, ch), (Status::Settled, ch)]);
         assert_eq!(w.mine[1].created["$cup"].id, id(10).into(), "the caller's own names for what it created");
         assert_eq!(w.changes.len(), 1);
         let item = &w.changes[0];
@@ -3288,13 +3363,13 @@ mod tests {
         let w = a.watch(&c, &Filter::default(), Some(&first), Duration::ZERO).unwrap();
         let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.change, o.resent_as)).collect();
         let (ch, rs) = (Some(TxId::from(entry)), Some(TxId::from(re)));
-        assert_eq!(st, vec![(Status::Queued, ch, None), (Status::Accepted, ch, None), (Status::Final, ch, rs)]);
+        assert_eq!(st, vec![(Status::Queued, ch, None), (Status::Accepted, ch, None), (Status::Settled, ch, rs)]);
         assert_eq!(w.mine[2].frame, Some(7), "the re-sent entry's frame");
         let items: Vec<_> = w.changes.iter().map(|i| i.change).collect();
         assert_eq!(items, vec![TxId::from(entry), TxId::from(entry), TxId::from(re)], "applied, retracted, re-sent");
         assert!(a.session(&c).held.is_empty());
         let f = a.log.get(TxId::from(entry)).unwrap();
-        assert_eq!((f.status, f.resent_as), (Status::Final, rs));
+        assert_eq!((f.status, f.resent_as), (Status::Settled, rs));
     }
 
     fn cut_at(frame: u64, entry: EntryRef) -> pe_seams::Cut {
@@ -3321,7 +3396,7 @@ mod tests {
         a.log.publish(&[stepped(entry, ALICE, 4, unknown)], Some(6), pe_seams::Health::Agreed);
         a.log.publish(&[], Some(9), pe_seams::Health::Agreed);
         let w = a.watch(&c, &Filter::default(), Some(&first), Duration::ZERO).unwrap();
-        let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.is_final, o.repaired_at)).collect();
+        let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.is_settled, o.repaired_at)).collect();
         assert_eq!(
             st,
             vec![(Status::Queued, false, None), (Status::Accepted, false, None), (Status::Unknown, true, Some(6))]
@@ -3332,10 +3407,10 @@ mod tests {
             vec![
                 // Repairing comes before the rest of its view's news.
                 SessionEvent::HealthChanged { health: H::Repairing { since: 3 } },
-                SessionEvent::Final { frame: 2 },
+                SessionEvent::Settled { frame: 2 },
                 SessionEvent::HealthChanged { health: H::Agreed },
-                SessionEvent::Final { frame: 6 },
-                SessionEvent::Final { frame: 9 },
+                SessionEvent::Settled { frame: 6 },
+                SessionEvent::Settled { frame: 9 },
             ]
         );
         assert_eq!(a.session(&c).health, H::Agreed);
@@ -3361,7 +3436,7 @@ mod tests {
                 void();
             }
             let w = a.watch(&c, &Filter::default(), Some(&first), Duration::ZERO).unwrap();
-            let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.is_final)).collect();
+            let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.is_settled)).collect();
             let want = vec![(Status::Queued, false), (Status::Accepted, false), (Status::Dropped, true)];
             assert_eq!(st, want, "void first: {void_first}");
             let retracted: Vec<_> = w.changes.iter().map(|ch| ch.retracted).collect();
@@ -3403,7 +3478,7 @@ mod tests {
         assert_eq!(all.changes[1].deleted, vec![id(10).into()]);
         assert!(!all.changes[0].retracted && all.changes[2].retracted);
         assert_eq!(all.changes[2].change, TxId::from(lamp));
-        assert_eq!(all.session, vec![SessionEvent::Final { frame: 3 }]);
+        assert_eq!(all.session, vec![SessionEvent::Settled { frame: 3 }]);
         assert!(all.mine.is_empty());
         // `where` narrows to the Lamp.
         let lamp_only = Filter { select: Some(Selector::Name("Lamp".into())), ..Default::default() };
@@ -3433,7 +3508,7 @@ mod tests {
         let w = a.watch(&c, &f, Some(&first), Duration::ZERO).unwrap();
         let ch = Some(TxId::from(entry));
         let st: Vec<_> = w.mine.iter().map(|o| (o.status, o.corrected)).collect();
-        assert_eq!(st, vec![(Status::Queued, false), (Status::Accepted, false), (Status::Final, false)]);
+        assert_eq!(st, vec![(Status::Queued, false), (Status::Accepted, false), (Status::Settled, false)]);
         assert!(w.changes.iter().all(|i| !i.corrected));
         // A correction that restates the verdict: nothing new.
         let mut same = stepped(entry, ALICE, 4, applied(vec![id(10)]));
@@ -3447,7 +3522,7 @@ mod tests {
         fixed.corrected = true;
         a.log.record(&[fixed], Some(8));
         let w2 = a.watch(&c, &f, Some(&quiet.cursor), Duration::ZERO).unwrap();
-        let st: Vec<_> = w2.mine.iter().map(|o| (o.status, o.is_final, o.corrected, o.change)).collect();
+        let st: Vec<_> = w2.mine.iter().map(|o| (o.status, o.is_settled, o.corrected, o.change)).collect();
         assert_eq!(st, vec![(Status::Refused, true, true, ch)]);
         assert_eq!(w2.changes.len(), 1);
         assert!(w2.changes[0].retracted && w2.changes[0].corrected, "{:?}", w2.changes[0]);
@@ -3507,7 +3582,7 @@ mod tests {
         let t0 = Instant::now();
         let w = a.watch(&c, &f, Some(&start), Duration::from_secs(5)).unwrap();
         h.join().unwrap();
-        assert_eq!(w.session, vec![SessionEvent::Final { frame: 9 }]);
+        assert_eq!(w.session, vec![SessionEvent::Settled { frame: 9 }]);
         assert!(t0.elapsed() < Duration::from_secs(4), "woken by the record, not the deadline");
         let e = a.watch(&c, &f, Some(&Cursor("c:0.0".into())), Duration::ZERO).unwrap_err();
         assert_eq!((e.code, e.field.as_deref()), (ErrorCode::InvalidArgument, Some("cursor")));
@@ -3518,8 +3593,8 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(e.unwrap_err().field.as_deref(), Some("motion"));
-        let e = a.watch(&c, &Filter { final_only: true, ..f.clone() }, None, Duration::ZERO);
-        assert_eq!(e.unwrap_err().field.as_deref(), Some("final_only"));
+        let e = a.watch(&c, &Filter { settled_only: true, ..f.clone() }, None, Duration::ZERO);
+        assert_eq!(e.unwrap_err().field.as_deref(), Some("settled_only"));
         assert_eq!(a.watch(&caller(&[]), &f, None, Duration::ZERO).unwrap_err().code, ErrorCode::Forbidden);
     }
 
@@ -3549,7 +3624,7 @@ mod tests {
         a.log.record(&[], Some(9));
         let w = a.watch(&c, &f, Some(&start), Duration::ZERO).unwrap();
         let o = w.mine.iter().find(|o| o.change == Some(TxId::from(commit))).expect("told");
-        assert_eq!((o.status, o.is_final), (Status::Final, true));
+        assert_eq!((o.status, o.is_settled), (Status::Settled, true));
         let Some(ActivationNote::Voided { frame: 5, why: VoidWhy::QuorumUnreachable, failed, .. }) = &o.activation
         else {
             panic!("{:?}", o.activation)

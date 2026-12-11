@@ -13,7 +13,7 @@
 
 use pe_core::{LineId, MemberKey, ObjectId};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner};
-use pe_seams::{EntryRef, Frame, Hash, Outcome};
+use pe_seams::{EntryRef, EntrySource, Frame, Hash, Outcome};
 use pe_sim::{ComponentId, FieldKind, SimStore};
 use pe_world::edit::{Actor, Op::AttestBuild, Transaction};
 
@@ -77,7 +77,7 @@ pub struct Scenario {
 /// Why `code.test` refused to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// No agreed state to fork yet.
+    /// No settled state to fork: the live replica's first state is above h (M2 F6 E).
     NoAgreedState,
     TooManyFrames {
         asked: u64,
@@ -114,7 +114,7 @@ pub struct Checked {
 /// What `code.test` found. All of it is the author's machine's data, never world state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
-    /// The frame the forks started at (`Cv`'s), the first frame the candidate ran (the scenario's frame 0), and the
+    /// The frame the forks started at (the live replica's settled state's), the first frame the candidate ran (the scenario's frame 0), and the
     /// frame they ended at.
     pub start: Frame,
     pub runs_from: Frame,
@@ -143,10 +143,13 @@ impl Report {
     }
 }
 
-/// Runs `scenario` in three forks of `live` (logic.md 10.4.2). `candidate` gives the candidate's transaction (its
+/// Runs `scenario` in three forks of `live` at its settled state, checked against `source`'s set (logic.md 10.4.2).
+/// `candidate` gives the candidate's transaction (its
 /// commit) for the forks' start frame, which the commit must name as `activate_at`.
+#[allow(clippy::too_many_arguments)]
 pub fn code_test(
     live: &ReplicaImpl<PeWorld>,
+    source: &dyn EntrySource,
     config: impl Fn() -> ReplicaConfig,
     line: LineId,
     author: MemberKey,
@@ -158,7 +161,7 @@ pub fn code_test(
         return Err(Refusal::TooManyFrames { asked: scenario.frames, max: MAX_FRAMES });
     }
     let cut_every = config().cut_every.max(1);
-    let fork = |per_call| Fork::at_agreed(live, config(), line, author, Some(runner(per_call)));
+    let fork = |per_call| Fork::at_agreed(live, source, config(), line, author, Some(runner(per_call)));
     let (Some(mut a), Some(mut b), Some(mut c)) = (fork(false), fork(false), fork(true)) else {
         return Err(Refusal::NoAgreedState);
     };

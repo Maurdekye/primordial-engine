@@ -125,6 +125,8 @@ impl EntrySource for Source {
 
 fn replica() -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config).expect("a replica")
 }
@@ -287,99 +289,4 @@ fn a_branch_applied_to_a_copy_switches_its_line_and_records_the_branch() {
 fn live_roots(live: &mut ReplicaImpl<PeWorld>, s: &mut Source, from: u64, to: u64) -> Vec<(u64, pe_seams::Hash)> {
     live.advance(Frame(to), s);
     (from..=to).step_by(K as usize).map(|f| (f, live.grid_root(Frame(f)).expect("a live root"))).collect()
-}
-
-/// One ball dropped at `at`, by `b`'s member.
-fn ball_drop(b: &mut EntryBuilder, at: u64, x: f64, y: f64) -> SignedEntry {
-    let rows = vec![
-        row(Transform::at(pos(x, y, 0.0))),
-        row(Body {
-            kind: body_kind::DYNAMIC,
-            friction: 0.6,
-            gravity_scale: 1.0,
-            may_sleep: 1,
-            grabbable: 1,
-            ..Body::default()
-        }),
-        row(Shape { kind: shape_kind::SPHERE, density: 800.0, size: [0.2, 0.0, 0.0], ..Shape::default() }),
-    ];
-    let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }];
-    let tx =
-        Transaction { inline: vec![], actor: Actor::Person, label: None, preconditions: vec![], ops, blobs: vec![] };
-    b.next(Class::Edit, Frame(at), Bytes::from(tx.encode()))
-}
-
-/// A cut of `s`'s entries stamped below `frame`, at `height`.
-fn cut_of(s: &Source, height: u64, frame: u64) -> pe_seams::Cut {
-    let mut heads: BTreeMap<_, pe_seams::ChainHead> = BTreeMap::new();
-    for e in s.entries.range(..Frame(frame)).flat_map(|(_, es)| es) {
-        let h = pe_seams::ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() };
-        if heads.get(&h.chain).is_none_or(|old| old.seq < h.seq) {
-            heads.insert(h.chain, h);
-        }
-    }
-    let at = pe_seams::CutRef { line: pe_seams::LineId::origin(), height, frame: Frame(frame) };
-    pe_seams::Cut { at, heads: heads.into_values().collect() }
-}
-
-/// S7 row 4b, piece 4, the staged switch: an off-loop copy `W` that differs from main at `A` (main has a ball `W`
-/// lacks, and `W` has one main lacks) is installed on the live replica at `A` through `import_at_cut`. The live
-/// replica's root at `A` becomes `W`'s, its roots below `A` stay, and its continuation with main's entries is `W`'s
-/// continuation at every cut. Both forms: the diff against the live replica's own state at `A` (`saved_at_cut`),
-/// and the import from empty that a member with no state of its own at `A` (a joiner) takes.
-#[test]
-fn a_copy_installed_at_a_gives_its_root_there_and_its_continuation() {
-    let keys = keys();
-    let mut world = genesis();
-    world.set_member(keys.key(1), perm::EDIT);
-    let new = |w: World| {
-        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
-        config.cut_every = K;
-        ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica")
-    };
-    let mut s = Source::default();
-    scene().into_iter().for_each(|e| s.add(e));
-    let mut b1 = EntryBuilder::new(&keys, 1);
-    let mains = ball_drop(&mut b1, 30, -0.8, 1.5);
-    let returners = ball_drop(&mut b1, 32, 0.9, 1.8);
-    s.add(mains);
-    let mut live = new(world.clone());
-    live.advance(Frame(24), &mut s);
-    let mut w = OffLoop::of_present(&live, None).expect("a copy");
-    // W: main's entries but the drop at 30, plus the returner's at 32.
-    let mut ws = Source::default();
-    s.entries.values().flatten().filter(|e| e.entry.stamp != Frame(30)).cloned().for_each(|e| ws.add(e));
-    ws.add(returners);
-    step_copy(&mut w, &ws, 40);
-    let (a, wroot) = w.root().expect("W's root at 40");
-    assert_eq!(a, Frame(40));
-    live.advance(Frame(40), &mut s);
-    let cut = cut_of(&s, 5, 40);
-    let root_a = live.root_at_cut(&cut, &mut s).expect("live's root at 40");
-    assert_ne!(root_a, wroot, "W differs from main at A");
-    let saved = live.saved_at_cut(&cut).expect("live's own state at A");
-    let base = saved.downcast_ref::<World>().expect("a pe-world World");
-    let diff = w.diff_from(base);
-    assert!(diff.objects.len() >= 2, "both balls differ: {:?}", diff.objects);
-    let import = w.cut_import(&cut, Some(base)).expect("an import");
-    assert_eq!(import.absent.len(), 1, "main's ball, which W lacks");
-    assert_eq!(live.import_at_cut(&pe_seams::GroupSel::Domain, import, &mut s), Ok(wroot), "S_A is W's state");
-    // Below A the history is final and stays as it was. As for any rung-2 import, the replica no longer serves
-    // live roots below the import's cut.
-    assert_eq!(live.grid_root(Frame(32)), None);
-    // A member with no state of its own at A: the import from empty.
-    let mut joiner = new(world);
-    let full = w.cut_import(&cut, None).expect("an import");
-    assert!(full.absent.is_empty());
-    assert_eq!(joiner.import_at_cut(&pe_seams::GroupSel::Domain, full, &mut s), Ok(wroot), "from empty too");
-    // From A on, all three step main's entries alike.
-    live.advance(Frame(72), &mut s);
-    joiner.advance(Frame(72), &mut s);
-    let want = step_copy(&mut w, &s, 72);
-    let roots = |r: &mut ReplicaImpl<PeWorld>| {
-        (48..=72).step_by(K as usize).map(|f| (f, r.grid_root(Frame(f)).expect("a root"))).collect::<Vec<_>>()
-    };
-    assert_eq!(roots(&mut live), want, "the live replica continues as W does");
-    assert_eq!(roots(&mut joiner), want, "and so does the joiner");
-    assert_eq!((live.faults(), joiner.faults(), w.faults()), (0, 0, 0));
 }

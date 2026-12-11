@@ -79,18 +79,30 @@ pub struct OffLoop<W: WorldModel + Clone> {
     records: Option<BTreeMap<EntryRef, (StepRecord, crate::replica::Seen)>>,
     /// The activation records its steps made, by frame, kept with the change records (P4b).
     acts: BTreeMap<Frame, Vec<pe_seams::Activation>>,
+    /// (M2 A4) No record below this frame is kept: a job's copy can re-step from far below where the live replica's
+    /// views began (its `notes_from`; a history job's always, an ordinary job's once a history fetch put the base
+    /// there), and its swap notes nothing there, so its records there are dropped as they are made, on the job's
+    /// thread (@engine-architect's (a) on the 180 s swap tick, and his ruling of 2026-12-10 for every job).
+    records_from: Frame,
 }
 
 impl<W: WorldModel + Clone> OffLoop<W> {
     /// A copy of `live`'s present, at its frame, stepping its scripts with `runner` (a fork of the live runner over
     /// the same modules, pe-replica's `LogicRunner::fork`; `None` for a world without scripts).
     pub fn of_present(live: &ReplicaImpl<W>, runner: Option<Box<dyn ScriptRunner>>) -> Result<Self, OffLoopError> {
-        Ok(OffLoop { r: live.copy_present(runner)?, open: None, root: None, records: None, acts: BTreeMap::new() })
+        let r = live.copy_present(runner)?;
+        Ok(OffLoop { r, open: None, root: None, records: None, acts: BTreeMap::new(), records_from: Frame(0) })
     }
 
     /// A copy over `r`, a replica built off the live history ([`ReplicaImpl::rerun_copy`]; P3).
     pub(crate) fn of_replica(r: ReplicaImpl<W>) -> Self {
-        OffLoop { r, open: None, root: None, records: None, acts: BTreeMap::new() }
+        OffLoop { r, open: None, root: None, records: None, acts: BTreeMap::new(), records_from: Frame(0) }
+    }
+
+    /// (M2 A4) Keep no change or activation record below `from` ([`Self::records_from`]'s field).
+    pub(crate) fn with_records_from(mut self, from: Frame) -> Self {
+        self.records_from = from;
+        self
     }
 
     /// Keep the change records its steps make, by entry, the newest for each (P4).
@@ -110,7 +122,7 @@ impl<W: WorldModel + Clone> OffLoop<W> {
 
     /// A copy built from a kept final cut at frame `k` with root `root` ([`ReplicaImpl::restore_final`]).
     pub(crate) fn at_cut(r: ReplicaImpl<W>, k: Frame, root: Hash) -> Self {
-        OffLoop { r, open: None, root: Some((k, root)), records: None, acts: BTreeMap::new() }
+        OffLoop { r, open: None, root: Some((k, root)), records: None, acts: BTreeMap::new(), records_from: Frame(0) }
     }
 
     /// S7 row 4b, piece 2: replays the final entries from this copy's frame to `fb` (`Cb`'s frame) and checks the
@@ -155,6 +167,7 @@ impl<W: WorldModel + Clone> OffLoop<W> {
             root: self.root,
             records: None,
             acts: BTreeMap::new(),
+            records_from: self.records_from,
         })
     }
 
@@ -185,8 +198,9 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         };
         let root = self.r.finish_frame(acc, false);
         if let Some(kept) = self.records.as_mut() {
-            kept.extend(self.r.take_scratch_records());
-            self.acts.extend(self.r.take_scratch_acts());
+            let from = self.records_from;
+            kept.extend(self.r.take_scratch_records().into_iter().filter(|(_, (r, _))| r.frame >= from));
+            self.acts.extend(self.r.take_scratch_acts().into_iter().filter(|(f, _)| *f >= from));
         }
         self.r.clear_scratch_records();
         if let Some(h) = root {

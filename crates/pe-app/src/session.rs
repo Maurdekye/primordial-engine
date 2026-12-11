@@ -129,6 +129,9 @@ pub struct Kept {
     /// The dashes' poses for others (crate::dash_pose), which each session's simulation sends and receives; a new
     /// session starts with no one's.
     pub dash_poses: crate::dash_pose::DashPoses,
+    /// A standing desync's view for the dash and the player's takes (crate::desync_choice), which each session's
+    /// simulation reads and writes; a new session starts with none.
+    pub desync_choice: crate::desync_choice::DesyncChoice,
     /// In-game voice (AV1), where it runs: the process's voice thread, which each networked session hands its voice
     /// end at its start and takes back first thing at its stop.
     pub voice: Option<VoiceAttach>,
@@ -281,19 +284,12 @@ pub fn start(spec: &Spec, kept: &Kept, start: &Start, cancel: &AtomicBool, ordin
 /// The first session, which main.rs starts: [`start_with`] as session 1, on a thread of its own with [`SESSION_STACK`],
 /// since the main thread's stack is the platform's (1 MB on Windows). The main thread waits for it, so nothing else
 /// changes: the thread ends before this returns, and the threads the session starts outlive it.
-pub fn start_first(
-    spec: &Spec,
-    kept: &Kept,
-    start: &Start,
-    on_join_failed: Option<Box<dyn FnOnce(String) + Send>>,
-) -> Result<Running, Failed> {
+pub fn start_first(spec: &Spec, kept: &Kept, start: &Start, ends: Option<Ends>) -> Result<Running, Failed> {
     std::thread::scope(|scope| {
         let starting = std::thread::Builder::new()
             .name("pe-session-start".into())
             .stack_size(SESSION_STACK)
-            .spawn_scoped(scope, || {
-                start_with(spec, kept, start, &AtomicBool::new(false), 1, on_join_failed, &mut || true)
-            })
+            .spawn_scoped(scope, || start_with(spec, kept, start, &AtomicBool::new(false), 1, ends, &mut || true))
             .map_err(|e| Failed(format!("the first session's thread did not start: {e}")))?;
         starting.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
@@ -302,13 +298,20 @@ pub fn start_first(
 /// [`start`], with what a join that fails after it starts (at its import) calls with why: the manager's fallback, or
 /// the binary's quit; and `ready`, which a join asks just before it tells the inviter it is ready
 /// ([`net::Endpoint::join_at_cut_with`]): `false` ends the join as cancelled.
+/// What a joining session does when it ends on its own, once each: its join failed while it imported, or (join
+/// alignment A7) this machine's own fold ended its membership. Each gets the reason.
+pub struct Ends {
+    pub join_failed: Box<dyn FnOnce(String) + Send>,
+    pub removed: Box<dyn FnOnce(crate::join::OwnEnd, String) + Send>,
+}
+
 pub fn start_with(
     spec: &Spec,
     kept: &Kept,
     start: &Start,
     cancel: &AtomicBool,
     ordinal: u32,
-    on_join_failed: Option<Box<dyn FnOnce(String) + Send>>,
+    ends: Option<Ends>,
     ready: &mut dyn FnMut() -> bool,
 ) -> Result<Running, Failed> {
     let rate = SimRate::DEFAULT;
@@ -437,12 +440,12 @@ pub fn start_with(
                 voice_end = cj.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
             }
             crate::out!(
-                "session {ordinal}: joined at frame {}, {} members, this machine {}",
-                cj.e.at.frame.0,
+                "session {ordinal}: admitted at frame {}, {} members, this machine {}",
+                cj.admitted.0,
                 cj.members.len(),
                 short(cj.me)
             );
-            let (replies, invite_now) = (cj.replies.clone(), cj.invite_now.clone());
+            let (replies, invite_now, admitted) = (cj.replies.clone(), cj.invite_now.clone(), cj.admitted);
             let replica = cj
                 .record
                 .empty_replica(cj.me, cj.frames.clone(), runner)
@@ -455,11 +458,12 @@ pub fn start_with(
                 .with_linked(linked)
                 .with_record_delays(&cj.record);
             let sim = diverge(sim, &spec.identity)?;
-            let mut sim = match on_join_failed {
-                Some(f) => sim.with_on_join_failed(f),
+            // (Join alignment A7) Its own fold ending its membership takes it back to a session of its own.
+            let mut sim = match ends {
+                Some(Ends { join_failed, removed }) => sim.with_on_join_failed(join_failed).with_on_removed(removed),
                 None => sim,
             };
-            sim.join_at_final(MemberKey(invite.key), (kept.host)())
+            sim.join_from_image(MemberKey(invite.key), admitted, (kept.host)())
                 .map_err(|e| Failed(format!("couldn't join the session: {e}")))?;
             // This member takes joins as every member does (no host; the user, 11-30), so its reply slot and invite
             // are the session's, as the first machine's are.
@@ -677,6 +681,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
     // The last session's note about a link isn't this one's.
     *kept.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
     kept.dash_poses.clear();
+    kept.desync_choice.clear();
     let sim = sim
         .with_shown(kept.display_lead.clone())
         .with_status(kept.status.clone())
@@ -687,6 +692,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_moves(kept.moves.clone())
         .with_link_notes(kept.link_notes.clone(), opener)
         .with_dash_poses(kept.dash_poses.clone())
+        .with_desync_choice(kept.desync_choice.clone())
         .with_slow_frame(crate::slowframe::armed())
         .with_mesh_store(kept.meshes.clone());
     #[cfg(test)]
@@ -889,6 +895,16 @@ impl Running {
     }
 }
 
+/// (Join alignment A7; C3 (b)) What the manager offers after this machine's own fold ended its membership: to ask
+/// again where it last joined, only after a void `Admit`, never after a kick, a closing or a full session
+/// (@coordinator-opus, 2026-12-09).
+fn rejoin_offer(
+    end: crate::join::OwnEnd,
+    last_join: &Option<(crate::address::Target, Option<MemberKey>)>,
+) -> Option<(crate::address::Target, Option<MemberKey>)> {
+    (end == crate::join::OwnEnd::AdmissionVoid).then(|| last_join.clone()).flatten()
+}
+
 // ---- the manager (design d3 section 2) -------------------------------------------------------------------------
 
 /// What the menu and the console ask of the sessions.
@@ -910,6 +926,9 @@ pub enum Want {
     Quit,
     /// The running join failed while it imported (the Sim's callback): back to a session of this machine's own.
     JoinFailed(String),
+    /// (Join alignment A7) This machine's own fold ended its membership (the Sim's callback): back to a session of its
+    /// own, saying why; offered to ask to join again only after a void `Admit` (C3 (b)).
+    Removed(crate::join::OwnEnd, String),
 }
 
 /// A swap's step, for the menu (D2: the step, a count of seconds, the bound when it is long).
@@ -952,6 +971,9 @@ pub struct View {
     pub role: Option<Role>,
     pub step: Option<Step>,
     pub failure: Option<String>,
+    /// (Join alignment A7; the user's C3 (b)) After this machine was removed from a session it joined: where to ask to
+    /// join again at once, as a new join (a kick is not a ban). Cleared with the failure line.
+    pub rejoin: Option<(crate::address::Target, Option<MemberKey>)>,
     /// Why no friend can use the opener's invite now: the session is full, or a player's join holds it
     /// ([`crate::join::Published`]).
     pub invite_unavailable: Option<&'static str>,
@@ -1032,7 +1054,18 @@ impl Asker {
 
     /// The player dismissed the failure line.
     pub fn dismiss(&self) {
-        self.view.lock().unwrap_or_else(|e| e.into_inner()).failure = None;
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        (v.failure, v.rejoin) = (None, None);
+    }
+
+    /// (A7; C3 (b)) The player asked to join again where this machine was removed from: a new join by address.
+    pub fn rejoin(&self) -> bool {
+        let offer = {
+            let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            v.failure = None;
+            v.rejoin.take()
+        };
+        offer.is_some_and(|(target, pinned)| self.ask(Want::JoinAddress(target, pinned)))
     }
 }
 
@@ -1115,6 +1148,8 @@ fn manage(
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
     // waiting (a redial, or what arrived while one waited); and whether it is the manager's own redial.
     let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
+    // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
+    let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
         let w = match pending.take() {
             Some(w) => w,
@@ -1138,6 +1173,15 @@ fn manage(
             Want::JoinAddress(addr, pinned) => Some((addr.clone(), *pinned)),
             _ => None,
         };
+        // (A7; C3 (b)) Where this machine last joined: offered again if it is removed from that session.
+        match &w {
+            Want::JoinAddress(addr, pinned) => last_join = Some((addr.clone(), *pinned)),
+            Want::Join(invite) => {
+                last_join = invite.addrs.first().map(|a| (crate::address::Target::At(*a), Some(MemberKey(invite.key))))
+            }
+            Want::New | Want::Builtins => last_join = None,
+            _ => {}
+        }
         let next = match w {
             // Nothing is under way between wants: a stray Cancel only clears the flag.
             Want::Cancel => {
@@ -1183,6 +1227,11 @@ fn manage(
             }
             Want::JoinFailed(why) => {
                 set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                Start::Open
+            }
+            Want::Removed(end, why) => {
+                let offer = rejoin_offer(end, &last_join);
+                set_view(view, |v| (v.failure, v.rejoin) = (Some(why), offer));
                 Start::Open
             }
         };
@@ -1310,6 +1359,10 @@ fn swap_in(
     let on_failed: Box<dyn FnOnce(String) + Send> = Box::new(move |why| {
         let _ = failed.send(Want::JoinFailed(why));
     });
+    let removed = tx.clone();
+    let on_removed: Box<dyn FnOnce(crate::join::OwnEnd, String) + Send> = Box::new(move |end, why| {
+        let _ = removed.send(Want::Removed(end, why));
+    });
     // The join's last chance to be cancelled (L2): under the view's lock, as Asker::ask's Cancel.
     let mut ready = || {
         // A test's hold of this joiner just before its `JoinReady`, so the session can move meanwhile.
@@ -1327,7 +1380,8 @@ fn swap_in(
         }
         true
     };
-    let started = start_with(spec, kept, next, cancel, *ordinal, Some(on_failed), &mut ready);
+    let ends = Ends { join_failed: on_failed, removed: on_removed };
+    let started = start_with(spec, kept, next, cancel, *ordinal, Some(ends), &mut ready);
     let running = match (started, next) {
         (Ok(r), _) => Some(r),
         (Err(e), Start::Join(_)) if quitting.load(Ordering::Acquire) => {
@@ -1385,6 +1439,20 @@ pub(crate) mod ready_gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (A7; C3 (b)) Only a void `Admit` offers to ask again where this machine last joined; a kick, a closing or a full
+    /// session go home with their message alone (@engine-architect's Low on M2).
+    #[test]
+    fn only_a_withdrawn_admission_offers_to_ask_to_join_again() {
+        use crate::join::OwnEnd;
+        let at: crate::address::Target = crate::address::Target::At("10.0.0.1:4433".parse().unwrap());
+        let last = Some((at.clone(), Some(MemberKey([7; 32]))));
+        assert_eq!(rejoin_offer(OwnEnd::AdmissionVoid, &last), last, "withdrawn: offered");
+        for end in [OwnEnd::Kicked, OwnEnd::Closed, OwnEnd::Full] {
+            assert_eq!(rejoin_offer(end, &last), None, "{end:?}: no offer");
+        }
+        assert_eq!(rejoin_offer(OwnEnd::AdmissionVoid, &None), None, "nowhere joined: nothing to offer");
+    }
     use crate::sim::tests::StillHands;
 
     /// A loopback port nothing holds now.
@@ -1422,6 +1490,7 @@ mod tests {
             replies: Arc::new(Mutex::new(None)),
             link_notes: Default::default(),
             dash_poses: Default::default(),
+            desync_choice: Default::default(),
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
@@ -1441,6 +1510,12 @@ mod tests {
         let attach: VoiceAttach = Arc::new(move |end| l.lock().unwrap().push(end.is_some()));
         (Kept { voice: Some(attach), ..kept() }, log)
     }
+
+    /// A liveness bound for the multi-join rows' waits: a step that must happen (a link comes up, a card counts a
+    /// player, a world holds a hand), not a claim on how fast. About 3x such a row's run alone (14-15 s), so test
+    /// threads at idle priority, starved by other builds' (heavy.sh), don't fail it, while a hang, a link that never
+    /// starts, still does (@engine-architect, 2026-12-10; the three failures seen were all under other agents' load).
+    const LIVENESS: Duration = Duration::from_secs(45);
 
     /// Waits up to `within` for `ok`.
     fn until(within: Duration, mut ok: impl FnMut() -> bool) -> bool {
@@ -1713,7 +1788,7 @@ mod tests {
         // B is in, so that invite is used and a fresh one replaced it: at the end of A's side of B's join, a final cut
         // after B's import, so C's hello with it can't meet B's join still running.
         assert!(
-            until(Duration::from_secs(30), || a.current_invite().is_some_and(|i| i.id != first.id)),
+            until(LIVENESS, || a.current_invite().is_some_and(|i| i.id != first.id)),
             "a fresh invite once B is in"
         );
         let fresh = a.current_invite().unwrap();
@@ -1768,7 +1843,7 @@ mod tests {
         assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         joined(&md.asker(), "D");
         assert!(
-            until(Duration::from_secs(10), || {
+            until(LIVENESS, || {
                 crate::address::query(at_a, Duration::from_millis(300)).is_ok_and(|f| f.card.players == 4)
             }),
             "A's card counts four players"
@@ -1777,14 +1852,22 @@ mod tests {
         // member's side, where only pe-net's `LinkUp` adds a key (a joiner starts with every member listed).
         let here = |k: &Kept| api(k).here();
         let (b_key, c_key, d_key) = (key(&kept_b), key(&kept_c), key(&kept_d));
+        let started = Instant::now();
         for (who, k, later) in
             [("A", &kept_a, vec![b_key, c_key, d_key]), ("B", &kept_b, vec![c_key, d_key]), ("C", &kept_c, vec![d_key])]
         {
+            // On a timeout, every member's links and how long the wait ran: a link still coming up (load) reads
+            // apart from one that never started (a race).
             assert!(
-                until(Duration::from_secs(10), || later.iter().all(|m| here(k).contains(m))),
-                "{who}'s links up: {:?}, of {:?}",
+                until(LIVENESS, || later.iter().all(|m| here(k).contains(m))),
+                "{who}'s links up: {:?}, of {:?}; after {:?}, every member's: A {:?}, B {:?}, C {:?}, D {:?}",
                 here(k),
-                later
+                later,
+                started.elapsed(),
+                here(&kept_a),
+                here(&kept_b),
+                here(&kept_c),
+                here(&kept_d)
             );
         }
         // Every player's hands in every joiner's world: each came from the cut that admitted it, and the earlier ones
@@ -1796,11 +1879,7 @@ mod tests {
         };
         for (who, k) in [("B", &kept_b), ("C", &kept_c), ("D", &kept_d)] {
             assert_eq!(k.slot.world(), 2, "A's world is {who}'s world 2");
-            assert!(
-                until(Duration::from_secs(20), || hands(&k.slot) == 4),
-                "{who}'s world: {} players' hands",
-                hands(&k.slot)
-            );
+            assert!(until(LIVENESS, || hands(&k.slot) == 4), "{who}'s world: {} players' hands", hands(&k.slot));
         }
         md.quit();
         mc.quit();
@@ -1894,7 +1973,7 @@ mod tests {
         let b_key = key_of(&kept_b);
         // B answers at its own address: the same domain, by the same name, two players, joinable.
         let mut b_card = None;
-        let b_answers = until(Duration::from_secs(20), || {
+        let b_answers = until(LIVENESS, || {
             b_card = card_shows(port_b, 2);
             b_card.is_some()
         });
@@ -1906,21 +1985,17 @@ mod tests {
         assert!(mc.asker().ask(Want::JoinAddress(loopback(port_b), Some(b_key))));
         joined_through(&mc.asker(), b_key, "C");
         let c_key = key_of(&kept_c);
-        assert!(until(Duration::from_secs(20), || card_shows(port_a, 3).is_some()), "A counts C");
+        assert!(until(LIVENESS, || card_shows(port_a, 3).is_some()), "A counts C");
         // A leaves: B and C play on, and the session is still joinable through either.
         let _ = a.stop(&AtomicBool::new(false));
-        assert!(until(Duration::from_secs(30), || card_shows(port_b, 2).is_some()), "B's card after A left");
-        assert!(until(Duration::from_secs(10), || card_shows(port_c, 2).is_some()), "C's card after A left");
+        assert!(until(LIVENESS, || card_shows(port_b, 2).is_some()), "B's card after A left");
+        assert!(until(LIVENESS, || card_shows(port_c, 2).is_some()), "C's card after A left");
         // D, through C, after A left; its world holds the three players' hands, B's, C's and its own.
         let (md, kept_d, _) = member(114);
         assert!(md.asker().ask(Want::JoinAddress(loopback(port_c), Some(c_key))));
         joined_through(&md.asker(), c_key, "D");
-        assert!(until(Duration::from_secs(20), || card_shows(port_b, 3).is_some()), "B counts D");
-        assert!(
-            until(Duration::from_secs(20), || hands_in(&kept_d.slot) == 3),
-            "D's world: {}",
-            hands_in(&kept_d.slot)
-        );
+        assert!(until(LIVENESS, || card_shows(port_b, 3).is_some()), "B counts D");
+        assert!(until(LIVENESS, || hands_in(&kept_d.slot) == 3), "D's world: {}", hands_in(&kept_d.slot));
         md.quit();
         mc.quit();
         mb.quit();
@@ -1939,7 +2014,7 @@ mod tests {
         assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
         joined_through(&mb.asker(), a_key, "B");
         let b_key = key_of(&kept_b);
-        assert!(until(Duration::from_secs(20), || card_shows(port_b, 2).is_some()), "B's card");
+        assert!(until(LIVENESS, || card_shows(port_b, 2).is_some()), "B's card");
         let (mc, _kept_c, _) = member(123);
         let (md, _kept_d, _) = member(124);
         assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
@@ -1947,13 +2022,9 @@ mod tests {
         joined_through(&mc.asker(), a_key, "C");
         joined_through(&md.asker(), b_key, "D");
         for (who, port) in [("A", port_a), ("B", port_b)] {
-            assert!(until(Duration::from_secs(20), || card_shows(port, 4).is_some()), "{who}'s card counts four");
+            assert!(until(LIVENESS, || card_shows(port, 4).is_some()), "{who}'s card counts four");
         }
-        assert!(
-            until(Duration::from_secs(20), || hands_in(&kept_a.slot) == 4),
-            "A's world: {}",
-            hands_in(&kept_a.slot)
-        );
+        assert!(until(LIVENESS, || hands_in(&kept_a.slot) == 4), "A's world: {}", hands_in(&kept_a.slot));
         md.quit();
         mc.quit();
         mb.quit();
@@ -1972,7 +2043,7 @@ mod tests {
         assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
         joined_through(&mb.asker(), a_key, "B");
         let b_key = key_of(&kept_b);
-        assert!(until(Duration::from_secs(20), || card_shows(port_b, 2).is_some()), "B's card");
+        assert!(until(LIVENESS, || card_shows(port_b, 2).is_some()), "B's card");
         let (md, _kept_d, port_d) = member(134);
         let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
@@ -1990,11 +2061,7 @@ mod tests {
         joined_through(&mc.asker(), a_key, "C");
         let _ = go_tx.send(());
         joined_through(&md.asker(), b_key, "D");
-        assert!(
-            until(Duration::from_secs(20), || hands_in(&kept_a.slot) == 4),
-            "A's world: {}",
-            hands_in(&kept_a.slot)
-        );
+        assert!(until(LIVENESS, || hands_in(&kept_a.slot) == 4), "A's world: {}", hands_in(&kept_a.slot));
         md.quit();
         mc.quit();
         mb.quit();
@@ -2339,7 +2406,8 @@ mod tests {
         let player = |seed: u8, leave_wait: Option<Duration>| {
             let (spec, kept) = (spec(seed, free_port()), Kept { leave_wait, ..kept() });
             let own = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
-            Manager::spawn(spec, kept, own).expect("its manager")
+            let slot = kept.slot.clone();
+            (Manager::spawn(spec, kept, own).expect("its manager"), slot)
         };
         let joined = |m: &Manager, who: &str| {
             let ask = m.asker();
@@ -2355,16 +2423,25 @@ mod tests {
             assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: a_key }), None), "{who} joined A's session");
         };
         let first = Invite::decode(a.invite().expect("A's invite")).unwrap();
-        let mb = player(82, None);
+        let (mb, _) = player(82, None);
         assert!(mb.asker().ask(Want::Join(first.clone())));
         joined(&mb, "B");
         assert!(
-            until(Duration::from_secs(30), || a.current_invite().is_some_and(|i| i.id != first.id)),
+            until(LIVENESS, || a.current_invite().is_some_and(|i| i.id != first.id)),
             "a fresh invite once B is in"
         );
-        let mc = player(83, Some(QUIT_WAIT));
+        let (mc, c_slot) = player(83, Some(QUIT_WAIT));
         assert!(mc.asker().ask(Want::Join(a.current_invite().unwrap())));
         joined(&mc, "C");
+        // A liveness precondition, not a timing claim (`LIVENESS`): C's world holds all three players' hands, so its
+        // links to A and B are up before it quits. Under pe-app's parallel run on a loaded machine C's join could end
+        // before then, and its quit found nobody to tell (`NotSent { others: [] }` after the whole `QUIT_WAIT`,
+        // @world-chunks, 2026-12-10). The leave's own bound below is unchanged.
+        assert!(
+            until(LIVENESS, || hands_in(&c_slot) == 3),
+            "C's world before its quit: {} players' hands",
+            hands_in(&c_slot)
+        );
         let asked = Instant::now();
         let outcome = mc.quit();
         if asked.elapsed() > crate::leave::MIN_WAIT {
@@ -2380,6 +2457,49 @@ mod tests {
         assert!(asked.elapsed() < QUIT_WAIT, "the quit took {:?}", asked.elapsed());
         mb.quit();
         let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (@engine-architect's ruling 2026-12-10) A quit straight after the join's handshake, before B's import: B can't
+    /// sign a `Leave` yet (the quit row's `NotSent` above), so the join is cancelled instead. B sends `JoinCancelled`
+    /// to A, A ends the join and writes B's departure (its `Admit` is in), and B's player is told the join was
+    /// cancelled. A plays on alone and joinable. Red with the cancel off [V]: B's quit waited for the import
+    /// (agreement refused the `Leave` until then) and ended `Settled` after 0.93 s on an idle machine; under load, an
+    /// import slower than the bound ends `NotSent` (the quit row above). With it, the quit ended in 0.27 s.
+    #[test]
+    fn a_quit_before_the_import_cancels_the_join() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let port_a = free_port();
+        let (mut spec_a, kept_a) = (spec(84, port_a), kept());
+        spec_a.preset = pe_world::preset::Preset::Plane;
+        let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
+        let a_key = a.me.expect("A's member");
+        let (spec_b, kept_b) = (spec(85, free_port()), kept());
+        let own = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
+        let mb = Manager::spawn(spec_b, kept_b, own).expect("its manager");
+        let ask = mb.asker();
+        assert!(ask.ask(Want::Join(Invite::decode(a.invite().expect("A's invite")).unwrap())));
+        // Liveness bound: the handshake's end, not its speed.
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+            }),
+            "B's join ended: {:?}",
+            ask.view()
+        );
+        assert_eq!(ask.view().role, Some(Role::Joiner { opener: a_key }), "B is admitted");
+        // At once: the import waits `DONOR_GRACE` (1 s) before B even asks for the world.
+        let asked = Instant::now();
+        let outcome = mb.quit();
+        let took = asked.elapsed();
+        eprintln!("a_quit_before_the_import: B's quit took {took:?}");
+        assert_eq!(outcome, Some(sim::LeaveOutcome::JoinCancelled), "B's quit after {took:?}");
+        // B's departure (or, on the lost cancel's path, the kick after B's link closed) leaves A alone and joinable.
+        assert!(until(LIVENESS, || card_shows(port_a, 1).is_some()), "A's card after B's cancel");
+        // The cancel itself reached A, not only B's closed link (@design-reviewer's L1): A wrote B's departure.
+        let report = a.stop(&AtomicBool::new(false));
+        let stats = report.stats.expect("A's stats");
+        assert_eq!(stats.join_departures, 1, "A's departure for B's cancel");
     }
 
     /// A first Quit stops a join in flight (`cancel`) but leaves the run's final leave to go out; a second Quit, or a

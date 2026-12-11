@@ -11,12 +11,8 @@
 
 use super::*;
 use crate::codec::{Wire, decode, encode};
-use crate::core::{BlockId, Msg, Qc, epoch_domain, propose_bytes, report_bytes, timeout_bytes, vote_bytes};
 use pe_seams::agree::{ChainHead, Outgoing};
-use pe_seams::package::PackageId;
-use pe_seams::{
-    Admit, ChainId, Entry, GovState, LEAVE, MAX_PAYLOAD, ROLE_ADMIN, Remove, RemoveReason, SignedEntry, Signer,
-};
+use pe_seams::{Admit, ChainId, Entry, GovState, LEAVE, MAX_PAYLOAD, ROLE_ADMIN, Remove, RemoveReason, SignedEntry};
 
 /// The hostile member's own crafted chain: entries it signs outside its node, and those it holds back to fill a gap
 /// late.
@@ -85,17 +81,6 @@ impl Sim {
         }
     }
 
-    fn wild_i(&mut self, v: i64) -> i64 {
-        match self.rng.next() % 6 {
-            0 => i64::MIN,
-            1 => i64::MAX,
-            2 => v.wrapping_neg(),
-            3 => v.wrapping_add(1),
-            4 => 0,
-            _ => self.rng.next() as i64,
-        }
-    }
-
     fn hash(&mut self) -> Hash {
         let mut h = [0u8; 32];
         for c in h.chunks_mut(8) {
@@ -144,135 +129,6 @@ impl Sim {
         heads
     }
 
-    fn twist_cut(&mut self, mut cut: Cut) -> Cut {
-        match self.rng.next() % 4 {
-            0 => cut.at.frame = Frame(self.wild(cut.at.frame.0)),
-            1 => cut.at.height = self.wild(cut.at.height),
-            2 => cut.at.line = LineId(self.hash()),
-            _ => cut.heads = self.twist_heads(cut.heads),
-        }
-        cut
-    }
-
-    fn twist_qc(&mut self, mut qc: Qc) -> Qc {
-        match self.rng.next() % 5 {
-            0 => qc.view = self.wild(qc.view),
-            1 => qc.block = BlockId(self.hash()),
-            2 => qc.root = self.hash(),
-            3 => {
-                if let Some(v) = qc.votes.first().cloned() {
-                    qc.votes.push(v);
-                }
-            }
-            _ => {
-                qc.votes.pop();
-            }
-        }
-        qc
-    }
-
-    fn twist_selftest(&mut self, at: CutRef) -> SelfTest {
-        match self.rng.next() % 3 {
-            0 => SelfTest::NotRun,
-            1 => SelfTest::Passed { split: at },
-            _ => SelfTest::Failed { split: at },
-        }
-    }
-
-    fn sign_as(&self, i: usize, msg: &[u8]) -> pe_seams::Signature {
-        self.keys.signer(i).sign(msg)
-    }
-
-    fn twist_msg(&mut self, i: usize, epoch: u64, m: Msg) -> Msg {
-        let dom = epoch_domain(self.base.line, epoch);
-        match m {
-            Msg::Vote(mut v) => {
-                match self.rng.next() % 6 {
-                    0 => v.view = self.wild(v.view),
-                    1 => v.block = BlockId(self.hash()),
-                    2 => v.root = self.hash(),
-                    3 => v.heads = self.twist_heads(v.heads),
-                    4 => {
-                        if let Some(l) = v.lateness.first_mut().map(|l| l.frames) {
-                            let x = self.wild_i(l);
-                            v.lateness[0].frames = x;
-                        } else {
-                            let author = self.some_key();
-                            v.lateness.push(crate::core::Lateness {
-                                author,
-                                chain: ChainId(self.hash()),
-                                frames: self.wild_i(0),
-                                seq: self.wild(0),
-                            });
-                        }
-                    }
-                    _ => {
-                        let at = CutRef { line: self.base.line, height: self.wild(1), frame: Frame(self.wild(1)) };
-                        v.self_test = self.twist_selftest(at);
-                    }
-                }
-                v.sig = self.sign_as(i, &vote_bytes(dom, v.view, v.block, v.root));
-                Msg::Vote(v)
-            }
-            Msg::Timeout(mut t) => {
-                match self.rng.next() % 3 {
-                    0 => t.view = self.wild(t.view),
-                    1 => t.high_qc = self.twist_qc(t.high_qc),
-                    _ => t.heads = self.twist_heads(t.heads),
-                }
-                t.sig = self.sign_as(i, &timeout_bytes(dom, t.view, t.high_qc.view));
-                Msg::Timeout(t)
-            }
-            Msg::Propose(mut p) => {
-                match self.rng.next() % 5 {
-                    0 => p.block.view = self.wild(p.block.view),
-                    1 => p.block.parent = BlockId(self.hash()),
-                    2 => p.parent_qc = self.twist_qc(p.parent_qc),
-                    3 => {
-                        if let Some(tc) = p.tc.as_mut() {
-                            tc.view = self.rng.next() % (tc.view.saturating_add(3));
-                        } else {
-                            p.block.cut = self.twist_cut(p.block.cut);
-                        }
-                    }
-                    _ => p.block.cut = self.twist_cut(p.block.cut),
-                }
-                p.sig = self.sign_as(i, &propose_bytes(dom, p.block.id()));
-                Msg::Propose(p)
-            }
-            Msg::Fetch(_) => Msg::Fetch(BlockId(self.hash())),
-            Msg::FetchAfter { after, height } => match self.rng.next() % 2 {
-                0 => Msg::FetchAfter { after: BlockId(self.hash()), height },
-                _ => Msg::FetchAfter { after, height: self.wild(height) },
-            },
-            Msg::Blocks { after, mut chain } => {
-                // A holder answering a chain that doesn't link, isn't from `after`, or is cut short.
-                match self.rng.next() % 3 {
-                    0 => Msg::Blocks { after: BlockId(self.hash()), chain },
-                    1 => {
-                        if let Some(p) = chain.last_mut() {
-                            p.block.parent = BlockId(self.hash());
-                        }
-                        Msg::Blocks { after, chain }
-                    }
-                    _ => {
-                        chain.truncate(1);
-                        Msg::Blocks { after, chain }
-                    }
-                }
-            }
-            Msg::NotKept { .. } => Msg::NotKept { after: BlockId(self.hash()) },
-            Msg::Report(mut r) => {
-                match self.rng.next() % 2 {
-                    0 => r.cut.frame = Frame(self.wild(r.cut.frame.0)),
-                    _ => r.verdict = self.twist_selftest(r.cut),
-                }
-                r.sig = self.sign_as(i, &report_bytes(r.cut, r.verdict));
-                Msg::Report(r)
-            }
-        }
-    }
-
     fn twist_entry(&mut self, i: usize, e: &SignedEntry) -> SignedEntry {
         let mut x: Entry = e.entry.clone();
         match self.rng.next() % 7 {
@@ -319,19 +175,6 @@ impl Sim {
 
     fn twist_wire(&mut self, i: usize, w: Wire) -> Wire {
         match w {
-            Wire::Core(m) => match self.rng.next() % 8 {
-                0 => {
-                    let e = self.wild(1);
-                    Wire::Epoch(e, m)
-                }
-                _ => Wire::Core(self.twist_msg(i, 0, m)),
-            },
-            Wire::Epoch(e, m) => match self.rng.next() % 6 {
-                0 => Wire::Epoch(self.wild(e), m),
-                1 => Wire::Core(m),
-                _ => Wire::Epoch(e, self.twist_msg(i, e, m)),
-            },
-            Wire::EpochFinal { epoch } => Wire::EpochFinal { epoch: self.wild(epoch) },
             Wire::FetchEntries(mut v) => {
                 match self.rng.next() % 3 {
                     0 => {
@@ -353,22 +196,6 @@ impl Sim {
                 2 => Wire::FetchRange { author, chain, from_seq: self.wild(from_seq), count },
                 _ => Wire::FetchRange { author, chain, from_seq, count: self.wild(count as u64) as u32 },
             },
-            Wire::FetchEpochCert { epoch } => Wire::FetchEpochCert { epoch: self.wild(epoch) },
-            Wire::EpochCert { epoch, mut proposals, top } => match self.rng.next() % 4 {
-                0 => Wire::EpochCert { epoch: self.wild(epoch), proposals, top },
-                1 => {
-                    proposals.pop();
-                    Wire::EpochCert { epoch, proposals, top }
-                }
-                2 => {
-                    proposals.reverse();
-                    Wire::EpochCert { epoch, proposals, top }
-                }
-                _ => {
-                    let top = self.twist_qc(top);
-                    Wire::EpochCert { epoch, proposals, top }
-                }
-            },
             // (v0.1.3 P2-3) A wild next-stamp frame or wild heads under the old signature, or a stale one again.
             Wire::Heads(mut h) => match self.rng.next() % 3 {
                 0 => {
@@ -380,6 +207,15 @@ impl Sim {
                     Wire::Heads(h)
                 }
                 _ => Wire::Heads(h),
+            },
+            // (M2 F6) A promise proof with its announcement's next or its entry twisted.
+            Wire::PromiseProof { mut heads, entry } => match self.rng.next() % 3 {
+                0 => {
+                    heads.next = Frame(self.wild(heads.next.0));
+                    Wire::PromiseProof { heads, entry }
+                }
+                1 => Wire::PromiseProof { entry: self.twist_entry(i, &entry), heads },
+                _ => Wire::PromiseProof { heads, entry },
             },
             // (M2 F1) Frames off the grid or far away, a stranger's signer, another root under the same revision.
             Wire::FrameSig(mut f) => match self.rng.next() % 4 {
@@ -397,44 +233,25 @@ impl Sim {
                 }
                 _ => Wire::FrameSig(f),
             },
-            Wire::Progress { stepped, heads, mut holds } => match self.rng.next() % 4 {
-                0 => Wire::Progress { stepped: Frame(self.wild(stepped.0)), heads, holds },
+            Wire::Progress { stepped, heads, mut lateness } => match self.rng.next() % 3 {
+                0 => Wire::Progress { stepped: Frame(self.wild(stepped.0)), heads, lateness },
                 1 => {
                     let heads = self.twist_heads(heads);
-                    Wire::Progress { stepped, heads, holds }
+                    Wire::Progress { stepped, heads, lateness }
                 }
-                // Holder hints (S3 v1.17) for packages that don't exist, and repeats.
-                2 => {
-                    let n = 1 + self.rng.next() % 64;
-                    for _ in 0..n {
-                        holds.push(PackageId(self.hash()));
-                    }
-                    Wire::Progress { stepped, heads, holds }
-                }
+                // (M2 F6) Wild lateness reports: a report on another chain, a huge lateness, a repeat.
                 _ => {
-                    if let Some(&h) = holds.first() {
-                        holds.extend(std::iter::repeat_n(h, 16));
+                    for l in lateness.iter_mut() {
+                        l.frames = self.wild(l.frames.unsigned_abs()) as i64;
                     }
-                    Wire::Progress { stepped, heads, holds }
-                }
-            },
-            Wire::FetchPackage { id, from } => match self.rng.next() % 2 {
-                0 => Wire::FetchPackage { id, from: self.wild(from as u64) as u32 },
-                _ => Wire::FetchPackage { id: PackageId(self.hash()), from },
-            },
-            Wire::Package { p, from, mut intents } => match self.rng.next() % 3 {
-                0 => Wire::Package { p, from: self.wild(from as u64) as u32, intents },
-                1 => {
-                    intents.pop();
-                    Wire::Package { p, from, intents }
-                }
-                _ => {
-                    intents.reverse();
-                    Wire::Package { p, from, intents }
+                    if let Some(&l) = lateness.first() {
+                        lateness.extend(std::iter::repeat_n(l, 16));
+                    }
+                    Wire::Progress { stepped, heads, lateness }
                 }
             },
             // Scale fix 5.1's relay requests and relayed messages: passed on unchanged (the relay is off here).
-            w @ (Wire::RelayFor { .. } | Wire::RelayRefused { .. } | Wire::Relayed { .. }) => w,
+            w @ (Wire::RelayFor { .. } | Wire::RelayRefused { .. }) => w,
         }
     }
 
@@ -577,14 +394,17 @@ impl Sim {
 
     /// The final log the given members report agrees, frame by frame, below their lowest final frame: each one's log
     /// of the lowest member's final cut (`entries_at` also serves pending entries, which members may hold differently).
-    fn assert_same_final_log_of(&self, who: &[usize]) -> usize {
-        let lowest = *who.iter().min_by_key(|&&i| self.final_frame(i)).unwrap();
-        let Some(cut) = self.nodes[lowest].final_cut().map(|c| c.cut.clone()) else { return 0 };
-        let low = cut.at.frame;
+    /// (M2 F6) Members `who` serve the same of the honest authors' (`who`'s) entries at every frame below `below`.
+    /// The hostile member's own entries may differ between them (it equivocates and crafts), and with nothing final
+    /// a cut no longer evens that out: the honest authors' entries are what must agree.
+    fn assert_same_final_log_of(&self, who: &[usize], below: Frame) -> usize {
+        let keys: Vec<MemberKey> = who.iter().map(|&i| self.keys.key(i)).collect();
         let mut count = 0;
-        for f in 0..low.0 {
+        for f in 0..below.0 {
             let ids = |i: usize| {
-                self.nodes[i].entries_for_cut(&cut, Frame(f)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>())
+                let n = &self.nodes[i];
+                let v = n.entries_at(Frame(f)).map(|v| v.to_vec()).or_else(|| n.entries_spilled(Frame(f)));
+                v.map(|v| v.iter().filter(|e| keys.contains(&e.entry.author)).map(|e| e.id()).collect::<Vec<_>>())
             };
             let a = ids(who[0]);
             for &i in &who[1..] {
@@ -631,14 +451,11 @@ fn a_hostile_member_cannot_abort_split_or_stall_the_honest_members() {
             let mut s = hostile_sim(n, seed, h, 300);
             let who = honest(n, h);
             let low = |s: &Sim| who.iter().map(|&i| s.final_frame(i)).min().unwrap();
-            // 8 s, then a second at a time up to 30 s until the honest members are final past 6 s of frames.
-            let mut until = 8_000;
+            // (M2 F6) The hostile member can hold the settled frame (note 3, as a silent member does); what it can't do
+            // is abort an honest member or make two of them serve the honest authors' entries differently.
+            let until = 8_000;
             s.run(until);
-            while low(&s).0 < 60 * 6 && until < 30_000 {
-                until += 1_000;
-                s.run(until);
-            }
-            let count = s.assert_same_final_log_of(&who);
+            let count = s.assert_same_final_log_of(&who, Frame(60 * 6));
             let low = low(&s);
             let hs = s.hostile.as_ref().unwrap();
             println!(
@@ -647,7 +464,8 @@ fn a_hostile_member_cannot_abort_split_or_stall_the_honest_members() {
                 hs.altered, hs.crafted, hs.refused
             );
             assert!(hs.altered > 100 && hs.refused > 0, "the hostile member hardly acted");
-            assert!(low.0 >= 60 * 6, "n {n} seed {seed}: honest final frame only {low:?} after 30 s");
+            // Each honest member signs 20 entries a second: at least 5 s of them, served alike, below 6 s.
+            assert!(count >= who.len() * 100, "n {n} seed {seed}: only {count} honest entries served below 6 s");
             for &i in &who {
                 let mine: Vec<_> = s
                     .voids(i)
@@ -820,6 +638,13 @@ fn stale_stamps_to_some_members_cannot_stall_finality() {
                     hs.late_to = Some((vec![0, 1], 90, 250));
                 }
             }
+            // (M2 F6, the coordinator's ruling on the hostile fork) The attacker signs its stale entries on its own
+            // node's chain, and that node signs nothing else, so the row tests stale stamps alone. With its node
+            // inputting as well, the two forked the chain, and since a fork's branches reach every member, a recorded
+            // equivocator holds h until an admin kicks it, as ruled.
+            if attack {
+                s.every_ms[h] = 0;
+            }
             let who = honest(n, h);
             let p = progress(&mut s, &who, ms);
             let lags: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].cut_lag_frames()).collect();
@@ -877,6 +702,9 @@ fn progress_released(s: &mut Sim, who: &[usize], ms: i64, targets: &[usize], att
 fn stale_cell(back: u64, slow: bool, seed: u64, ms: i64, edit: impl FnOnce(&mut Hostile)) -> Progress {
     let (n, h) = (4u32, 2usize);
     let mut s = hostile_sim(n, seed, h, 0);
+    // (M2 F6, as 79578e833 for the stale row) The attacker signs its stale entries on its own node's chain, and that
+    // node signs nothing else, so the cell tests stale stamps alone and not a fork.
+    s.every_ms[h] = 0;
     {
         let hs = s.hostile.as_mut().unwrap();
         hs.kinds = 0;
@@ -963,12 +791,12 @@ fn without_the_lockout_a_refilled_bucket_stalls_finality() {
     assert!(p.still_after(t0) > 1_000, "the control didn't bite: {} ms after {t0} ms", p.still_after(t0));
 }
 
-/// The end of a lockout (@fable-reviewer): after `halving_keep_s` the author's claims hold at or below the parent
-/// again, with a full bucket, so an attacker that persists gets one episode per `halving_keep_s`, not one in all. An
-/// episode is two or three short stand-stills while the resumed hold flaps and the bucket drains to its next empty
-/// (1.2-2.1 s each [V]). With `halving_keep_s` set to 10 s, the back-20 attacker for 60 s (the coordinator's bounds):
-/// at most one empty per target per lockout period, each stand-still within [`BUCKET_STILL_MS`], and at most 3 s stood
-/// still past a second in each lockout period.
+/// The end of a lockout (@fable-reviewer), as it was under the vote: after `halving_keep_s` the author's claims held at
+/// or below the parent again, with a full bucket, so an attacker that persisted got one episode per `halving_keep_s`.
+/// (M2 F6) No cut has a leader's cap or a parent now, so nothing drains the hold bucket and none empties; h passes the
+/// attacker's stale entries as the fault rule judges them. What stays is the bound: the back-20 attacker for 60 s, with
+/// `halving_keep_s` at 10 s, stands the honest members still past a second nowhere, and no bucket empties [V: longest
+/// 200 ms, no stand-still past 1 s].
 #[test]
 #[cfg_attr(debug_assertions, ignore = "a 60 s run of four members: release (--include-ignored)")]
 fn a_persistent_attacker_gets_one_episode_per_lockout() {
@@ -978,51 +806,16 @@ fn a_persistent_attacker_gets_one_episode_per_lockout() {
     hs.kinds = 0;
     hs.late_to = Some((vec![0, 1], 20, 250));
     let a = s.keys.key(h);
-    // Each target's empties, at the 100 ms step they happened.
-    let mut at: [Vec<i64>; 2] = [Vec::new(), Vec::new()];
-    let p = progress_watched(&mut s, &honest(n, h), 60_000, |s, t| {
-        for (i, v) in at.iter_mut().enumerate() {
-            while (v.len() as u64) < s.nodes[i].cap_empties(&a) {
-                v.push(t);
-            }
-        }
-    });
-    // Episodes: runs of consecutive 100 ms steps stood still past a second.
-    let mut runs: Vec<(i64, i64)> = Vec::new();
-    for &t in &p.still_steps {
-        match runs.last_mut() {
-            Some((_, end)) if t - *end <= 100 => *end = t,
-            _ => runs.push((t, t)),
-        }
-    }
+    let p = progress_watched(&mut s, &honest(n, h), 60_000, |_, _| {});
+    let empties: Vec<u64> = (0..2).map(|i| s.nodes[i].cap_empties(&a)).collect();
     println!(
-        "LOCKOUT END back 20 seed 1, halving_keep_s 10 s, 60 s: longest {} ms; stand-stills past 1 s (from, until ms) \
-         {runs:?}; empties at targets 0 and 1 (ms) {at:?}",
-        p.longest_ms
+        "LOCKOUT END back 20 seed 1, halving_keep_s 10 s, 60 s: longest {} ms; steps stood still past 1 s {:?}; \
+         empties at targets 0 and 1 {empties:?}",
+        p.longest_ms, p.still_steps
     );
-    assert!(p.longest_ms <= BUCKET_STILL_MS, "a stand-still of {} ms", p.longest_ms);
-    // Lockout periods from the first empty: at most one empty per target in each, and at most 3 s stood still past a
-    // second in each.
-    // Both targets' buckets must empty, or the check of the time both are locked out below would pass vacuously
-    // (@neon-reviewer).
-    assert!(at.iter().all(|v| !v.is_empty()), "a target's bucket never emptied: {at:?}");
-    let first = at.iter().filter_map(|v| v.first()).copied().max().expect("both targets' buckets empty");
-    let periods = (60_000 - first) / 10_000 + 1;
-    assert!(at.iter().all(|v| v.len() as i64 <= periods), "empties {at:?} in {periods} lockout periods");
-    for k in 0..periods {
-        let (from, until) = (first + k * 10_000, first + (k + 1) * 10_000);
-        let still = 100 * p.still_steps.iter().filter(|&&t| t > from && t <= until).count() as i64;
-        assert!(still <= 3_000, "{still} ms stood still past a second in the lockout period from {from} ms");
-    }
-    // @fable-reviewer: nothing stands still past a second while both targets are locked out (from a second after the
-    // later of two empties to the earlier lockout's end).
-    for &e0 in &at[0] {
-        for &e1 in &at[1] {
-            let (from, until) = (e0.max(e1) + 1_000, (e0 + 10_000).min(e1 + 10_000));
-            let inside: Vec<i64> = p.still_steps.iter().copied().filter(|&t| t > from && t <= until).collect();
-            assert!(inside.is_empty(), "stood still at {inside:?} ms with both targets locked out ({e0}, {e1} ms)");
-        }
-    }
+    assert!(p.longest_ms <= 1_000, "a stand-still of {} ms", p.longest_ms);
+    assert!(p.still_steps.is_empty(), "stood still past a second at {:?} ms", p.still_steps);
+    assert_eq!(empties, [0, 0], "a hold bucket emptied: no cut holds at a parent on M2");
 }
 
 /// The whole sweep (@shader-lang's back.log): back-stamps 20-120 frames, default and ~100 ms links, four seeds. The
@@ -1041,19 +834,58 @@ fn stale_stamp_sweep_at_every_back_stamp_and_link() {
     }
 }
 
-/// @engine-architect's attacker that pauses for the bucket to refill: it sends for 7 s, goes quiet for 6 s and
-/// repeats, for 60 s. It stands the honest members still for one burst at the start and regains no hold after. What
-/// it shows is narrower than its design: without the bucket it too stalls only at the start (1.8-2.2 s from 6 s, then
-/// nothing [V]), since no attacker in the node sim regains a hold once cuts flow. So it guards the start-up burst and a
-/// regained hold, and doesn't test the refill.
+/// @engine-architect's attacker that pauses: it sends entries stamped `back` frames behind for 7 s, goes quiet for 6 s
+/// and repeats, for 60 s. Under the vote it regained no hold after its start-up burst. (M2 F6, the coordinator's
+/// ruling (a)) Its first stale entry breaks its stamping promise, and a breaker's horizon counts its real entries alone
+/// (@engine-architect's rule (a)), so in each quiet phase it holds h at its last stale stamp, as any silent member
+/// does until an admin kicks it [V: 6.2 s stand-stills at back 75, seed 1]. What M2 promises, per cell: every honest
+/// member raises `BrokenPromise` for it; every stand-still past a second lies in one of its quiet phases (or the
+/// second after one), with every honest member's `horizon_holder` naming it; and h moves within about a second of
+/// its resuming, so nothing stands still past a second outside a quiet phase.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "four 60 s runs of four members: release (--include-ignored)")]
-fn an_attacker_that_pauses_and_resumes_regains_no_hold() {
+fn a_promise_breaker_that_pauses_holds_h_only_while_quiet_and_is_named() {
+    use pe_seams::EntrySource;
+    let (on, off) = (7_000i64, 6_000i64);
+    // A quiet phase, with the second after it, as the stand-stills may run on until its next entry links.
+    let in_quiet = |t: i64| {
+        let c = t.rem_euclid(on + off);
+        c > on || (t >= on + off && c <= 1_000)
+    };
     for (back, slow) in [(75u64, false), (90, true)] {
         for seed in [1u64, 3] {
-            let p = stale_cell(back, slow, seed, 60_000, |h| h.late_duty = Some((7_000, 6_000)));
+            let (n, h) = (4u32, 2usize);
+            let mut s = hostile_sim(n, seed, h, 0);
+            s.every_ms[h] = 0;
+            {
+                let hs = s.hostile.as_mut().unwrap();
+                hs.kinds = 0;
+                hs.late_to = Some((vec![0, 1], back, 250));
+                hs.late_duty = Some((on, off));
+            }
+            if slow {
+                s.delay = vec![(95, 105); n as usize];
+            }
+            let who = honest(n, h);
+            let a = s.keys.key(h);
+            let mut holders: BTreeMap<i64, Vec<Option<MemberKey>>> = BTreeMap::new();
+            let p = progress_watched(&mut s, &who, 60_000, |s, t| {
+                holders.insert(t, who.iter().map(|&i| s.nodes[i].horizon_holder().map(|(k, _)| k)).collect());
+            });
             print_cell("PAUSING", back, slow, seed, &p);
-            assert_one_burst(&p, &format!("back {back} slow {slow} seed {seed}"));
+            let what = format!("back {back} slow {slow} seed {seed}");
+            for &i in &who {
+                let broke =
+                    s.events[i].iter().any(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == a));
+                assert!(broke, "{what}: member {i} raised no BrokenPromise for the attacker");
+            }
+            let outside: Vec<i64> = p.still_steps.iter().copied().filter(|&t| t > 6_000 && !in_quiet(t)).collect();
+            assert!(outside.is_empty(), "{what}: stood still past a second outside a quiet phase at {outside:?} ms");
+            for &t in p.still_steps.iter().filter(|&&t| t > 6_000) {
+                let named = holders[&t].iter().all(|k| *k == Some(a));
+                assert!(named, "{what}: at {t} ms h is held by {:?}, not the attacker", holders[&t]);
+            }
+            assert!(p.longest_ms <= off + 2_000, "{what}: stood still {} ms", p.longest_ms);
         }
     }
 }
@@ -1073,56 +905,6 @@ fn stamps_advancing_slower_than_real_time_regain_no_hold() {
             }
         }
     }
-}
-
-/// The hold bucket's unit rows (v0.1.4): the targeted attack at 75 frames back on the default links, seen from member
-/// 0, one of its targets.
-fn bucket_sim() -> Sim {
-    let mut s = hostile_sim(4, 1, 2, 0);
-    let hs = s.hostile.as_mut().unwrap();
-    hs.kinds = 0;
-    hs.late_to = Some((vec![0, 1], 75, 250));
-    s
-}
-
-/// The bucket drains on every tick its author holds the cut at the parent, whether this member leads or not, so a
-/// leader comes into its view with the drain already done (@engine-architect).
-#[test]
-fn the_hold_bucket_drains_while_this_member_leads_no_view() {
-    let mut s = bucket_sim();
-    s.run(4_000);
-    let (level, _) = s.nodes[0].hold_bucket_for_test(&s.keys.key(2));
-    let unled = s.nodes[0].hold_drained_unled_for_test();
-    eprintln!("member 0 at 4 s: the attacker's bucket at {level:.2} s; drained {unled:.2} s while leading no view");
-    assert!(level < 3.0, "the attacker's bucket never drained: {level} s");
-    assert!(unled >= 0.5, "the bucket drained only {unled} s while member 0 led no view");
-}
-
-/// Once the bucket empties, the attacker's chains are out of the cap in that same tick, and stay out until the bucket
-/// has refilled to full, 6 s at 0.5 a second (@fable-reviewer's resume level: refilling a little doesn't hold again).
-#[test]
-fn an_empty_hold_bucket_lets_the_author_go_at_once_and_holds_again_only_when_full() {
-    let mut s = bucket_sim();
-    let a = s.keys.key(2);
-    let mut t = 0i64;
-    while s.nodes[0].cap_empties(&a) == 0 {
-        t += 10;
-        assert!(t <= 20_000, "the attacker's bucket never emptied at member 0");
-        s.run(t);
-    }
-    let (level, empty) = s.nodes[0].hold_bucket_for_test(&a);
-    eprintln!("member 0: the attacker's bucket emptied at {t} ms");
-    assert!(empty && level < 0.05, "emptied: level {level}, empty {empty}");
-    assert!(!s.nodes[0].cap_held_by_for_test(&a), "the attacker still made the cap in the tick its bucket emptied");
-    for dt in [100i64, 3_000, 5_800] {
-        s.run(t + dt);
-        let (level, empty) = s.nodes[0].hold_bucket_for_test(&a);
-        assert!(empty, "at +{dt} ms the bucket holds again at {level} s, short of full");
-        assert!(!s.nodes[0].cap_held_by_for_test(&a), "at +{dt} ms the attacker made the cap");
-    }
-    s.run(t + 6_200);
-    let (level, empty) = s.nodes[0].hold_bucket_for_test(&a);
-    assert!(!empty, "at +6.2 s the bucket ({level} s) still hadn't resumed");
 }
 
 /// The control: without the hold bucket (`NoHoldBucket`), the attack at 75 frames back stalls the honest members past
@@ -1145,8 +927,10 @@ fn without_the_hold_bucket_stale_stamps_stall_finality() {
 /// Two hostile members at n = 7 (5 and 6, neither an admin), each running the targeted stale-stamp attack at the same
 /// targets. With `period` set they take turns: 5 sends for `period` ms and goes quiet for `period` ms, and 6 does the
 /// opposite, so each could hold while the other's bucket refills (@fable-reviewer: at a refill of half, two authors
-/// could hold the cap between them all the time). Returns the progress over `ms` and, per honest member, each
-/// attacker's empties.
+/// could hold the cap between them all the time). Returns the progress over `ms`; per honest member, each attacker's
+/// empties; whether every honest member raised `BrokenPromise` for both attackers; and the still steps past 6 s at
+/// which some honest member's `horizon_holder` wasn't an attacker. (M2 F6) The attackers' nodes sign nothing else, so
+/// the cell tests stale stamps and not forks (as `stale_cell`).
 fn two_hostile_cell(
     seed: u64,
     targets: &[usize],
@@ -1154,7 +938,7 @@ fn two_hostile_cell(
     slow: bool,
     period: Option<i64>,
     ms: i64,
-) -> (Progress, Vec<(u64, u64)>) {
+) -> (Progress, Vec<(u64, u64)>, bool, Vec<i64>) {
     let (n, a, b) = (7u32, 5usize, 6usize);
     let keys = TestKeys::new(seed, n);
     let (ka, kb) = (keys.key(a), keys.key(b));
@@ -1163,6 +947,8 @@ fn two_hostile_cell(
             GovState::genesis(c.members.iter().map(|m| (*m, if *m == ka || *m == kb { 0 } else { ROLE_ADMIN })));
     });
     s.drive_protocol = true;
+    s.every_ms[a] = 0;
+    s.every_ms[b] = 0;
     let attacker = |who: usize, phase: i64| {
         let mut h = Hostile::new(&s.keys, who, 0);
         h.kinds = 0;
@@ -1180,14 +966,30 @@ fn two_hostile_cell(
         s.delay = vec![(95, 105); n as usize];
     }
     let who: Vec<usize> = (0..5).collect();
-    let p = progress_released(&mut s, &who, ms, targets, &[a, b]);
+    let mut holders: BTreeMap<i64, Vec<Option<MemberKey>>> = BTreeMap::new();
+    let p = progress_watched(&mut s, &who, ms, |s, t| {
+        use pe_seams::EntrySource;
+        holders.insert(t, who.iter().map(|&i| s.nodes[i].horizon_holder().map(|(k, _)| k)).collect());
+    });
     let empties = who.iter().map(|&i| (s.nodes[i].cap_empties(&ka), s.nodes[i].cap_empties(&kb))).collect();
-    (p, empties)
+    let broke = |i: usize, k: MemberKey| {
+        s.events[i].iter().any(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == k))
+    };
+    let all_broke = who.iter().all(|&i| broke(i, ka) && broke(i, kb));
+    let attacker_held = |k: &Option<MemberKey>| *k == Some(ka) || *k == Some(kb);
+    let unnamed =
+        (p.still_steps.iter().copied()).filter(|&t| t > 6_000 && !holders[&t].iter().all(attacker_held)).collect();
+    (p, empties, all_broke, unnamed)
 }
 
-/// Two hostile authors at n = 7, at once or taking turns (6.5 s and 8 s). Most shapes are guards: they don't stall
-/// n = 7 without the bucket either (at most 0.2 s from 6 s [V], a scan of 96 shapes). One does: four of the five
-/// honest members targeted, 120 frames back on ~100 ms links, seed 4 (15.9 s stood still without the bucket [V]).
+/// Two hostile authors at n = 7, at once or taking turns (6.5 s and 8 s). Under the vote most shapes were guards
+/// (at most 0.2 s from 6 s [V], a scan of 96 shapes) and one stalled without the bucket (four of five targeted, 120
+/// back on ~100 ms links, seed 4: 15.9 s). (M2 F6, the coordinator's ruling (a)) Each attacker breaks its stamping
+/// promise with its first stale entry, and a breaker's horizon counts its real entries alone, so while one is quiet
+/// it holds h, as any silent member does until an admin kicks it [V: 6.7 s at period 6.5 s]. So: sending at once
+/// (`period` None), one burst at most, as before; taking turns, every honest member raises `BrokenPromise` for both,
+/// every stand-still past a second from 6 s has an attacker as every honest member's `horizon_holder`, and none is
+/// longer than a quiet phase plus 2 s.
 #[test]
 #[ignore = "n = 7, 60 s runs: release (--include-ignored)"]
 fn two_hostile_authors_at_n_7_from_the_start_stand_members_still_one_burst_at_most() {
@@ -1203,17 +1005,24 @@ fn two_hostile_authors_at_n_7_from_the_start_stand_members_still_one_burst_at_mo
     shapes.push((&[0, 1, 2, 3], 120, true, 4));
     for (targets, back, slow, seed) in shapes {
         for period in [None, Some(6_500i64), Some(8_000)] {
-            let (p, empties) = two_hostile_cell(seed, targets, back, slow, period, 60_000);
+            let (p, empties, all_broke, unnamed) = two_hostile_cell(seed, targets, back, slow, period, 60_000);
             println!(
-                "TWO targets {targets:?} back {back} links {} period {period:?} seed {seed}: longest {} ms, {} ms from 6 \
-                 s, released {:?} ms, final {}; empties (5, 6) per honest member {empties:?}",
+                "TWO targets {targets:?} back {back} links {} period {period:?} seed {seed}: longest {} ms, {} ms from \
+                 6 s, final {}; empties (5, 6) per honest member {empties:?}",
                 if slow { "~100 ms" } else { "default" },
                 p.longest_ms,
                 p.longest_after_6s,
-                p.released_at,
                 p.last
             );
-            assert_one_burst(&p, &format!("targets {targets:?} back {back} period {period:?} seed {seed}"));
+            let what = format!("targets {targets:?} back {back} period {period:?} seed {seed}");
+            match period {
+                None => assert_one_burst(&p, &what),
+                Some(q) => {
+                    assert!(all_broke, "{what}: an honest member raised no BrokenPromise for an attacker");
+                    assert!(unnamed.is_empty(), "{what}: stood still with h held by no attacker at {unnamed:?} ms");
+                    assert!(p.longest_ms <= q + 2_000, "{what}: stood still {} ms", p.longest_ms);
+                }
+            }
             worst = worst.max(p.longest_after_6s);
         }
     }
@@ -1334,4 +1143,773 @@ fn a_hostile_member_never_aborts_a_replica_at_two_or_three() {
             assert!(hs.altered > 50);
         }
     }
+}
+
+/// (M2 F6, @engine-architect's (a) on the hole scenario; the coordinator's ruling) A faulty author's announcement that
+/// an entry this member holds contradicts doesn't carry h past the hole. n = 3 (seed 696): member 2 sends no input, so
+/// its node announces its old head while its stepped frame, its announced next, moves on. Member 1 hitches, holding h
+/// at node 0. Meanwhile a twin of member 2's chain signs three entries at s, s + 1 and s + 2, all below member 2's
+/// announced next, and node 0 is handed the first and the third (the second withheld). Node 0 raises one
+/// `BrokenPromise` for member 2 and keeps h at or below s once member 1 is back; handed the second, it serves all three.
+/// Red before: member 2's announcement raised h past s + 2 over the hole.
+#[test]
+fn a_contradicted_announcement_does_not_carry_h_past_the_hole() {
+    let mut s = Sim::new(3, 696);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let t = s.now / MS;
+    s.hitch = Some((1, t, t + 1_000));
+    s.run(t + 500);
+    let k2 = s.keys.key(2);
+    let h0 = pe_seams::EntrySource::horizon(&s.nodes[0]).expect("an h");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let st = Frame(h0.0.max(present.0.saturating_sub(10)) + 1);
+    assert!(st.0 + 2 < present.0, "s {st:?} below the present {present:?}");
+    let mut twin = s.builders[2].clone();
+    let lie: Vec<SignedEntry> =
+        (0..3).map(|i| twin.next(Class::Input, Frame(st.0 + i), Bytes::from(vec![9u8; 8]))).collect();
+    for e in [&lie[0], &lie[2]] {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e.clone()])));
+        s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    }
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    let h = pe_seams::EntrySource::horizon(&s.nodes[0]).expect("an h");
+    let broken: Vec<&AgreeEvent> =
+        s.events[0].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == k2)).collect();
+    eprintln!("s {st:?}, present {present:?}: node 0's h {h:?}; {} broken promise(s)", broken.len());
+    assert!(h <= st, "node 0's h {h:?} passed the hole above s {st:?}");
+    assert_eq!(broken.len(), 1, "one BrokenPromise for member 2: {broken:?}");
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![lie[1].clone()])));
+    s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 200);
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    assert_eq!(s.nodes[0].linked_seq(&chain), lie[2].entry.seq, "the hole filled: all three linked");
+    for e in &lie {
+        let served = s.nodes[0].entries_at(e.entry.stamp).unwrap_or(&[]).iter().any(|x| x.id() == e.id());
+        assert!(served, "the late entry at {:?} is served", e.entry.stamp);
+    }
+}
+
+/// (@engine-architect's Low on 0f3ee60a4) A promise-breaker kicked and admitted again is counted by its announcements
+/// again: an idle re-admitted key doesn't hold h at its admission frame. n = 4 (seed 697): member 2 is idle, a twin of
+/// its chain signs an entry below its announced next, and node 0 raises `BrokenPromise`; member 0 kicks member 2 and
+/// member 1 admits it again. Red before: node 0's h stayed at the admission frame.
+#[test]
+fn a_kicked_promise_breaker_admitted_again_and_idle_does_not_hold_h() {
+    use pe_seams::{Remove, RemoveReason};
+    let mut s = Sim::new(4, 697);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let k2 = s.keys.key(2);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let mut twin = s.builders[2].clone();
+    let lie = twin.next(Class::Input, Frame(present.0 - 5), Bytes::from(vec![9u8; 8]));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![lie])));
+    s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 200);
+    let broken = |s: &Sim| {
+        s.events[0].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == k2)).count()
+    };
+    assert_eq!(broken(&s), 1, "node 0 raised BrokenPromise for member 2");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = Remove { key: k2, reason: RemoveReason::Admin }.encode();
+    let e = s.builders[0].next_unsigned(Class::Protocol, present, payload);
+    s.nodes[0].submit(e).expect("own Remove refused");
+    let t = s.now / MS;
+    s.run(t + 500);
+    let _ = admit(&mut s, 1, 2, 1);
+    let at = *s.submitted_at[1].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 2_000);
+    let h = pe_seams::EntrySource::horizon(&s.nodes[0]).expect("an h");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    eprintln!("Admit at {at:?}, present {present:?}: node 0's h {h:?}; {} broken promise(s)", broken(&s));
+    assert!(h.0 > at.0 + 60, "node 0's h {h:?} held near the admission frame {at:?} (present {present:?})");
+    assert_eq!(broken(&s), 1, "the BrokenPromise stays in the record, raised once");
+}
+
+/// (M2 F6, @engine-architect on @harness-eng's back-dated scenario) An announcement promises "nothing more of mine below
+/// `next`" on every chain, named or not. n = 4 (seed 698): member 3 never inputs, so its announcements name no chain;
+/// a twin of its chain signs a first entry stamped 2, and every other member is handed it. Each raises one
+/// `BrokenPromise` for member 3, and nobody raises one for an honest member. Red before: a chain the announcement didn't
+/// name was never checked.
+#[test]
+fn a_back_dated_first_entry_on_an_unnamed_chain_breaks_the_promise() {
+    let mut s = Sim::new(4, 698);
+    s.every_ms[3] = 0;
+    s.run(1_000);
+    let k3 = s.keys.key(3);
+    let mut twin = s.builders[3].clone();
+    let lie = twin.next(Class::Input, Frame(2), Bytes::from(vec![9u8; 8]));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![lie])));
+    for i in 0..3 {
+        s.nodes[i].receive(k3, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    }
+    let t = s.now / MS;
+    s.run(t + 300);
+    for i in 0..4 {
+        let broken: Vec<&AgreeEvent> =
+            s.events[i].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).collect();
+        eprintln!("node {i}: {broken:?}");
+        if i < 3 {
+            assert_eq!(broken.len(), 1, "node {i}: one BrokenPromise");
+            assert!(matches!(broken[0], AgreeEvent::BrokenPromise { author, stamp: Frame(2), .. } if *author == k3));
+        } else {
+            assert!(broken.is_empty(), "member 3's own node raises none: {broken:?}");
+        }
+    }
+}
+
+/// (M2 F6, @engine-architect on the back-dated scenario) An announcement taken in before a key's kick and new `Admit`
+/// judges none of the new admission's entries. n = 4 (seed 699): node 0 holds a (signed) announcement of member 2's
+/// with a far next-stamp frame, then hears nothing while member 1 kicks member 2 and admits it again; it is handed
+/// member 1's chain (kick and Admit at once, so member 2 is never out of its member list at a tick) and an entry of
+/// member 2's stamped above the new admission but below the old announcement's next. It raises nothing. Red before:
+/// the old announcement raised `BrokenPromise` against the new admission.
+#[test]
+fn an_announcement_from_before_a_new_admit_judges_none_of_its_entries() {
+    use pe_seams::{Remove, RemoveReason};
+    let mut s = Sim::new(4, 699);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+    let line = Agreement::line(&s.nodes[0]);
+    let chain2 = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let seq2 = s.nodes[0].linked_seq(&chain2);
+    let head2 = *s.submitted[2].last().expect("member 2 signed before going idle");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let mut h = crate::codec::Heads {
+        author: k2,
+        next: Frame(present.0 + 400),
+        chains: vec![pe_seams::ChainHead { chain: chain2.chain, author: k2, seq: seq2, entry: head2 }],
+        sig: pe_seams::Signature([0; 64]),
+    };
+    h.sig = pe_seams::Signer::sign(&s.keys.signer(2), &crate::codec::heads_signing_bytes(line, &h));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Heads(h)));
+    s.nodes[0].receive(k2, Lane::Protocol, &bytes, HostTime(s.now + 300 * MS)).expect("taken");
+    s.deaf = Some((0, s.now / MS, i64::MAX));
+    let from = s.submitted[1].len();
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = Remove { key: k2, reason: RemoveReason::Admin }.encode();
+    let e = s.builders[1].next_unsigned(Class::Protocol, present, payload);
+    let e = s.nodes[1].submit(e).expect("own Remove refused");
+    s.submitted[1].push(e.id());
+    s.submitted_at[1].push(present);
+    let t = s.now / MS;
+    s.run(t + 300);
+    let _ = admit(&mut s, 1, 2, 1);
+    let at = *s.submitted_at[1].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 300);
+    let chain1 = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+    let es: Vec<SignedEntry> =
+        s.submitted[1][from..].iter().map(|id| s.nodes[1].entry_by_id(&chain1, id).expect("member 1's own")).collect();
+    for c in es.chunks(40) {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(c.to_vec())));
+        s.nodes[0].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    }
+    let t = s.now / MS;
+    s.run(t + 100);
+    let mut twin = s.builders[2].clone();
+    let stamp = Frame(at.0 + 5);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    assert!(stamp.0 + 100 < present.0 + 400, "the entry {stamp:?} below the old next");
+    let e = twin.next(Class::Input, stamp, Bytes::from(vec![9u8; 8]));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
+    s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 100);
+    let broken: Vec<&AgreeEvent> =
+        s.events[0].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).collect();
+    eprintln!("Admit at {at:?}, entry at {stamp:?}: {broken:?}");
+    assert!(broken.is_empty(), "the old announcement judged the new admission: {broken:?}");
+}
+
+/// (M2 F6, @engine-architect on cf8c224fb's narrowing) Naming four chains hides no fifth: an announcement's unnamed
+/// chain counts whatever it names, since an honest author signs on one chain per admission. n = 4 (seed 700): member 3
+/// never inputs; node 0 is handed a signed announcement of member 3's that names four made-up chains, then an entry on
+/// member 3's real chain stamped below that announcement's next. It raises `BrokenPromise`. Red before: with four
+/// chains named, an unnamed chain wasn't checked.
+#[test]
+fn four_named_chains_hide_no_fifth() {
+    let mut s = Sim::new(4, 700);
+    s.every_ms[3] = 0;
+    s.run(1_000);
+    let k3 = s.keys.key(3);
+    let line = Agreement::line(&s.nodes[0]);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let chains = (0..4u8)
+        .map(|i| pe_seams::ChainHead {
+            chain: pe_seams::ChainId::new(line, k3, [100 + i; 32]),
+            author: k3,
+            seq: 3,
+            entry: EntryRef(Hash([i; 32])),
+        })
+        .collect();
+    let mut h = crate::codec::Heads { author: k3, next: present, chains, sig: pe_seams::Signature([0; 64]) };
+    h.chains.sort();
+    h.sig = pe_seams::Signer::sign(&s.keys.signer(3), &crate::codec::heads_signing_bytes(line, &h));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Heads(h)));
+    s.nodes[0].receive(k3, Lane::Protocol, &bytes, HostTime(s.now + 300 * MS)).expect("taken");
+    let mut twin = s.builders[3].clone();
+    let e = twin.next(Class::Input, Frame(present.0 - 5), Bytes::from(vec![9u8; 8]));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
+    s.nodes[0].receive(k3, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 100);
+    let broken: Vec<&AgreeEvent> =
+        s.events[0].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).collect();
+    eprintln!("present {present:?}: {broken:?}");
+    assert_eq!(broken.len(), 1, "one BrokenPromise: {broken:?}");
+    assert!(matches!(broken[0], AgreeEvent::BrokenPromise { author, .. } if *author == k3));
+}
+
+/// (M2 F6, the coordinator's ruling on the hole scenario) A broken promise's proof is relayed like an equivocation, so
+/// every member raises the same `BrokenPromise`, not only the ones that hold the lower entry. n = 4 (seed 701): member
+/// 3 never inputs; node 0 alone is handed a twin of member 3's chain's first entry stamped 2, by member 1's link (so it
+/// isn't relayed as first-hand). Within 100 ms nodes 1 and 2 raise the same event and hold the entry. Red before: only
+/// node 0 raised it.
+#[test]
+fn a_broken_promise_s_proof_reaches_every_member() {
+    let mut s = Sim::new(4, 701);
+    s.every_ms[3] = 0;
+    s.run(1_000);
+    let (k1, k3) = (s.keys.key(1), s.keys.key(3));
+    let mut twin = s.builders[3].clone();
+    let lie = twin.next(Class::Input, Frame(2), Bytes::from(vec![9u8; 8]));
+    let id = lie.id();
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![lie])));
+    s.nodes[0].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 100);
+    let chain = pe_log::ChainKey { author: k3, chain: s.builders[3].chain() };
+    for i in 0..3 {
+        let b: Vec<&AgreeEvent> =
+            s.events[i].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).collect();
+        eprintln!("node {i}: {} event(s), holds the entry {}", b.len(), s.nodes[i].holds_entry(&chain, &id));
+        assert_eq!(b.len(), 1, "node {i}: one BrokenPromise");
+        assert!(matches!(b[0], AgreeEvent::BrokenPromise { author, stamp: Frame(2), seq: 1, .. } if *author == k3));
+        assert!(s.nodes[i].holds_entry(&chain, &id), "node {i} holds the proof's entry");
+    }
+    let own = s.events[3].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).count();
+    assert_eq!(own, 0, "member 3's own node raises none");
+}
+
+/// (M2 F6) A promise proof that doesn't contradict its announcement raises nothing and faults nobody (an honest relayer
+/// may judge under an admission this member hasn't folded); one whose announcement isn't the author's signature is
+/// the relayer's fault. n = 3 (seed 702).
+#[test]
+fn a_promise_proof_that_proves_nothing_raises_nothing() {
+    let mut s = Sim::new(3, 702);
+    s.run(1_000);
+    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+    let line = Agreement::line(&s.nodes[0]);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let mut twin = s.builders[2].clone();
+    let e = twin.next(Class::Input, Frame(present.0 + 10), Bytes::from(vec![9u8; 8]));
+    let mut heads =
+        crate::codec::Heads { author: k2, next: present, chains: Vec::new(), sig: pe_seams::Signature([0; 64]) };
+    heads.sig = pe_seams::Signer::sign(&s.keys.signer(2), &crate::codec::heads_signing_bytes(line, &heads));
+    let proof = |heads: &crate::codec::Heads| {
+        Bytes::from(crate::codec::encode(&crate::codec::Wire::PromiseProof { heads: heads.clone(), entry: e.clone() }))
+    };
+    // Stamped at or above next: no breach.
+    s.nodes[0].receive(k1, Lane::Protocol, &proof(&heads), HostTime(s.now)).expect("ignored, no fault");
+    // A forged announcement.
+    let mut forged = heads.clone();
+    forged.next = Frame(present.0 + 100);
+    let r = s.nodes[0].receive(k1, Lane::Protocol, &proof(&forged), HostTime(s.now));
+    let t = s.now / MS;
+    s.run(t + 50);
+    let broken = s.events[0].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).count();
+    eprintln!("forged: {r:?}; {broken} BrokenPromise");
+    assert!(
+        matches!(&r, Err(f) if f.kind == pe_seams::FaultKind::BadSignature && f.from == k1),
+        "the relayer's fault: {r:?}"
+    );
+    assert_eq!(broken, 0, "nothing proven");
+}
+
+/// (M2 F6, @harness-eng's hole scenario on 8fdd26595) A relayed proof may name a higher entry than one that arrives
+/// later; the lower one is reported too, so the record reaches the lowest frame the breach changes. n = 4 (seed 703):
+/// member 3 never inputs; a twin of its chain signs entries stamped 5 and 10. Node 0 is handed only the second, and its
+/// proof reaches nodes 1 and 2; then node 1 is handed the first. Every honest node reports stamp 10, then stamp 5.
+/// Red before: the first report was the only one.
+#[test]
+fn a_lower_entry_of_a_breaker_is_reported_again() {
+    let mut s = Sim::new(4, 703);
+    s.every_ms[3] = 0;
+    s.run(1_000);
+    let (k1, k2, k3) = (s.keys.key(1), s.keys.key(2), s.keys.key(3));
+    let mut twin = s.builders[3].clone();
+    let e1 = twin.next(Class::Input, Frame(5), Bytes::from(vec![9u8; 8]));
+    let e2 = twin.next(Class::Input, Frame(10), Bytes::from(vec![9u8; 8]));
+    let wire = |e: &SignedEntry| Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e.clone()])));
+    s.nodes[0].receive(k1, Lane::Action, &wire(&e2), HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 100);
+    s.nodes[1].receive(k2, Lane::Action, &wire(&e1), HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 100);
+    for i in 0..3 {
+        let stamps: Vec<Frame> = s.events[i]
+            .iter()
+            .filter_map(|e| match e {
+                AgreeEvent::BrokenPromise { author, stamp, .. } if *author == k3 => Some(*stamp),
+                _ => None,
+            })
+            .collect();
+        eprintln!("node {i}: {stamps:?}");
+        assert_eq!(stamps, vec![Frame(10), Frame(5)], "node {i}");
+    }
+}
+
+/// (M2 F6 plan 2.5; the coordinator's go on @harness-eng's twin-flood measurement) Another member's `Progress`
+/// receipts claim a gap as a vote's heads did, so a member that never had a record of a chain's far end fetches it
+/// from a member that holds it. n = 3 (seed 704): a twin of member 2's chain (member 2's own node never holds its
+/// entries, so the author can't serve them) signs 300 entries, two a frame; node 0 is handed all of them and node 1 the
+/// first 200 only: the state a tail shed unverified past a sender's bound leaves, with no hole recorded and nothing
+/// announced. Within 3 s node 1 holds and links all 300. Red before: no member's heads reached the gap claim since
+/// the votes went, so node 1 stayed at 200.
+#[test]
+fn a_tail_one_member_never_recorded_is_fetched_from_one_that_holds_it() {
+    let mut s = Sim::new(3, 704);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let (k0, k1, k2) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let base = present.0.saturating_sub(160);
+    let mut twin = s.builders[2].clone();
+    let flood: Vec<SignedEntry> =
+        (0..300u64).map(|i| twin.next(Class::Input, Frame(base + i / 2), Bytes::from(vec![7u8; 8]))).collect();
+    for (to, from, n) in [(0usize, k1, 300usize), (1, k0, 200)] {
+        for c in flood[..n].chunks(40) {
+            let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(c.to_vec())));
+            s.nodes[to].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        }
+    }
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let top = flood.last().unwrap().entry.seq;
+    let t0 = s.now / MS;
+    let mut at = None;
+    while s.now / MS < t0 + 3_000 {
+        let t = s.now / MS;
+        s.run(t + 50);
+        if at.is_none() && (0..2).all(|i| s.nodes[i].linked_seq(&chain) == top) {
+            at = Some(s.now / MS - t0);
+        }
+    }
+    let linked: Vec<u64> = (0..2).map(|i| s.nodes[i].linked_seq(&chain)).collect();
+    eprintln!("top {top}: linked {linked:?}; both at the top after {at:?} ms");
+    assert_eq!(linked, vec![top, top], "both members link the whole flood");
+    for e in &flood {
+        assert!(s.nodes[1].holds_entry(&chain, &e.id()), "node 1 lacks seq {}", e.entry.seq);
+    }
+}
+
+/// (@engine-architect's M1 on 2f8142ba2) A lying receipt about an author whose link keeps coming back is still given
+/// up: the author's return restarts the ask's time, not its try count. n = 3 (seed 705): member 2 is idle, and its link
+/// to node 0 drops for 0.5 s every 1.5 s; member 1 sends node 0 one `Progress` whose receipt claims member 2's chain
+/// at seq 50, which nobody holds. Within 30 s node 0 gives the claim up. Red before: the count restarted with the time,
+/// and the claim was asked about forever.
+#[test]
+fn a_lying_receipt_about_a_flapping_author_is_given_up() {
+    let mut s = Sim::new(3, 705);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+    let t0 = s.now / MS;
+    for i in 0..30 {
+        let a = t0 + 500 + i * 1_500;
+        s.links_down.push((2, 0, a, a + 500));
+    }
+    let key = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let head = pe_seams::ChainHead { chain: key.chain, author: k2, seq: 50, entry: EntryRef(Hash([5; 32])) };
+    let stepped = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let w = crate::codec::Wire::Progress { stepped, heads: vec![head], lateness: Vec::new() };
+    let bytes = Bytes::from(crate::codec::encode(&w));
+    s.nodes[0].receive(k1, Lane::Protocol, &bytes, HostTime(s.now)).expect("taken");
+    assert_eq!(s.nodes[0].vote_claim(&key), Some(50), "the receipt claims the gap");
+    s.run(t0 + 30_000);
+    let claims = s.nodes[0].vote_claims();
+    eprintln!("claim now {:?}; (live, given up) {claims:?}", s.nodes[0].vote_claim(&key));
+    assert_eq!(s.nodes[0].vote_claim(&key), None, "the lying claim is still asked about");
+    assert!(claims.1 >= 1, "given up: {claims:?}");
+}
+
+/// (M2 F6, the twin-flood split; @engine-architect's check) Every entry that becomes served reports its stamp as a
+/// change, on every path that links it: arrival, admission from the deferred queue (over its author's allowance), and
+/// a relink when a hole fills. Otherwise a replica already past that frame never learns of it. n = 3 (seed 706):
+/// member 2 is idle; a twin of its chain signs 300 entries ten a frame up to the present, node 0 is handed all but seq
+/// 150 at once (most wait in the deferred queue), and seq 150 a second later. After each 10 ms step, the change node 0
+/// reports must be at or below the stamp of every entry it linked in that step.
+#[test]
+fn every_entry_that_links_late_reports_its_stamp_as_a_change() {
+    let mut s = Sim::new(3, 706);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let base = present.0.saturating_sub(30);
+    let mut twin = s.builders[2].clone();
+    let flood: Vec<SignedEntry> =
+        (0..300u64).map(|i| twin.next(Class::Input, Frame(base + i / 10), Bytes::from(vec![7u8; 8]))).collect();
+    let hand = |s: &mut Sim, es: &[SignedEntry]| {
+        for c in es.chunks(40) {
+            let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(c.to_vec())));
+            s.nodes[0].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        }
+    };
+    let held: Vec<SignedEntry> = flood.iter().filter(|e| e.entry.seq != 150).cloned().collect();
+    let late = flood.iter().find(|e| e.entry.seq == 150).cloned().unwrap();
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let _ = s.nodes[0].take_changed_from();
+    hand(&mut s, &held);
+    let stamp = |seq: u64| flood[(seq - 1) as usize].entry.stamp;
+    let mut bad = Vec::new();
+    let mut deferred_seen = 0usize;
+    let t0 = s.now / MS;
+    while s.now / MS < t0 + 3_000 {
+        if s.now / MS >= t0 + 1_000 && !s.nodes[0].holds_entry(&chain, &late.id()) {
+            hand(&mut s, std::slice::from_ref(&late));
+        }
+        let before = s.nodes[0].linked_seq(&chain);
+        deferred_seen = deferred_seen.max(s.nodes[0].deferred_entries());
+        let t = s.now / MS;
+        s.run(t + 10);
+        let after = s.nodes[0].linked_seq(&chain);
+        let changed = s.nodes[0].take_changed_from();
+        if after > before {
+            let low = (before + 1..=after).map(stamp).min().unwrap();
+            if changed.is_none_or(|c| c > low) {
+                bad.push((s.now / MS - t0, before, after, low, changed));
+            }
+        }
+    }
+    let top = s.nodes[0].linked_seq(&chain);
+    eprintln!("linked {top} of 300; deferred up to {deferred_seen}; unreported links: {bad:?}");
+    assert_eq!(top, 300, "the whole chain links");
+    assert!(deferred_seen > 0, "nothing waited in the deferred queue: the row doesn't bite");
+    assert!(bad.is_empty(), "links whose stamp no change reported: {bad:?}");
+}
+
+/// (M2 F6, @harness-eng's hostile flood row; the coordinator's ruling) A fork whose branches go to different honest
+/// members ends with both on the fork rule's choice (the lower id) and an equivocation recorded on both. n = 3 (seed
+/// 707): member 2 is idle; a twin of its chain signs seqs 1-3, then two seq 4s (the original and an altered copy), then
+/// seqs 5-10 after the original. Nodes 0 and 1 are handed seqs 1-3 and 5-10; node 0 also gets the original seq 4,
+/// node 1 the altered one. Run once with each copy the lower id (@engine-architect's M1 on b8d714418): if the original
+/// wins, both serve all ten; if the altered one does (the dead end the ruling is about), both serve seqs 1-3 and it.
+/// Each ends holding both branches. Red before: the member holding one branch never learned of the fork.
+#[test]
+fn a_fork_split_between_two_members_ends_with_both_on_the_rule_s_choice() {
+    for altered_wins in [false, true] {
+        let mut s = Sim::new(3, 707);
+        s.every_ms[2] = 0;
+        s.run(1_000);
+        let (k0, k1, k2) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let base = present.0.saturating_sub(20);
+        let mut a = s.builders[2].clone();
+        let early: Vec<SignedEntry> =
+            (0..3u64).map(|i| a.next(Class::Input, Frame(base + i), Bytes::from(vec![1u8; 8]))).collect();
+        let b = a.clone();
+        let orig = a.next(Class::Input, Frame(base + 3), Bytes::from(vec![2u8; 8]));
+        // The altered copy's payload is chosen so that the wanted copy has the lower id.
+        let alt = (3u8..=255)
+            .map(|x| b.clone().next(Class::Input, Frame(base + 3), Bytes::from(vec![x; 8])))
+            .find(|e| (e.id() < orig.id()) == altered_wins)
+            .expect("a payload with the wanted order");
+        let late: Vec<SignedEntry> =
+            (4..10u64).map(|i| a.next(Class::Input, Frame(base + i), Bytes::from(vec![1u8; 8]))).collect();
+        let hand = |s: &mut Sim, to: usize, from: MemberKey, es: Vec<SignedEntry>| {
+            let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+            s.nodes[to].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        };
+        let mut to0 = early.clone();
+        to0.push(orig.clone());
+        to0.extend(late.iter().cloned());
+        let mut to1 = early.clone();
+        to1.push(alt.clone());
+        to1.extend(late.iter().cloned());
+        hand(&mut s, 0, k1, to0);
+        hand(&mut s, 1, k0, to1);
+        let t = s.now / MS;
+        s.run(t + 2_000);
+        let served = |s: &Sim, i: usize| -> Vec<EntryRef> {
+            (base..present.0 + 1)
+                .flat_map(|f| {
+                    let es = s.nodes[i].entries_at(Frame(f)).unwrap_or(&[]);
+                    es.iter().filter(|e| e.entry.author == k2).map(|e| e.id()).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let want: Vec<EntryRef> = if altered_wins {
+            early.iter().map(|e| e.id()).chain([alt.id()]).collect()
+        } else {
+            early.iter().chain([&orig]).chain(late.iter()).map(|e| e.id()).collect()
+        };
+        let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+        for i in 0..2 {
+            let eq = s.events[i]
+                .iter()
+                .filter(|e| matches!(e, AgreeEvent::Equivocation { author, .. } if *author == k2))
+                .count();
+            let v = served(&s, i);
+            eprintln!("altered wins {altered_wins}: node {i} serves {}, {eq} equivocation(s)", v.len());
+            assert!(eq >= 1, "node {i}: no equivocation recorded");
+            assert_eq!(v, want, "node {i} serves the rule's choice");
+            for e in [&orig, &alt] {
+                assert!(s.nodes[i].holds_entry(&chain, &e.id()), "node {i} lacks a branch");
+            }
+        }
+    }
+}
+
+/// (@engine-architect's M2 on b8d714418) A fork's branches cross each link a bounded number of times: a member forwards
+/// the first two once, and after that a branch only when it becomes the rule's choice, not every branch held at every
+/// new one. n = 3 (seed 708): a twin of idle member 2's chain signs 50 variants of seq 1, handed to node 0 one message
+/// at a time. Node 0 forwards 2 plus one per later variant that took the lowest id so far. Red before: every new
+/// variant re-sent all held (2 + 3 + ... + 50 = 1,274 entries).
+#[test]
+fn a_fork_with_many_variants_is_forwarded_a_bounded_number_of_times() {
+    let mut s = Sim::new(3, 708);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let b = s.builders[2].clone();
+    let variants: Vec<SignedEntry> =
+        (0..50u8).map(|x| b.clone().next(Class::Input, Frame(present.0 - 2), Bytes::from(vec![x; 8]))).collect();
+    let mut low: Option<EntryRef> = None;
+    let mut want = 0u64;
+    for (n, e) in variants.iter().enumerate() {
+        let new_low = low.is_none_or(|l| e.id() < l);
+        if n == 1 {
+            want += 2;
+        } else if n > 1 && new_low {
+            want += 1;
+        }
+        if new_low {
+            low = Some(e.id());
+        }
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e.clone()])));
+        s.nodes[0].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        let t = s.now / MS;
+        s.run(t + 20);
+    }
+    let _ = k2;
+    let got = s.nodes[0].forks_forwarded;
+    eprintln!("node 0 forwarded {got} entries for 50 variants (want {want})");
+    assert_eq!(got, want, "forwarded beyond the first two and each new choice");
+}
+
+/// (M2 F6, @harness-eng's hostile row, seed 13; the coordinator's ruling) Every fork is found by every member that links
+/// past it, however many there are. n = 3 (seed 709): a twin of idle member 2's chain signs 80 entries, forked at every
+/// 4th seq: the original (the lower id, so the chain goes on along it) goes to node 0, an altered copy to node 1, and
+/// the entries after it chain on the original. Every 5th seq reaches both nodes 0.5 s late, so a node often holds the
+/// next entry before it has linked up to its own branch. Both record one `Equivocation` per fork, at the same seqs, and
+/// both serve exactly the originals. Red before: a fork found only when an entry's missing predecessor was asked for
+/// as it arrived, which a node not yet linked there never did, so the two served different sets.
+#[test]
+fn many_forks_split_across_members_are_each_found_by_both() {
+    let mut s = Sim::new(3, 709);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let (k0, k1, k2) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let base = present.0.saturating_sub(50);
+    let mut a = s.builders[2].clone();
+    let (mut orig, mut alts) = (Vec::new(), Vec::new());
+    for i in 0..80u64 {
+        let stamp = Frame(base + i / 2);
+        if (i + 1) % 4 == 0 {
+            // Of two copies, the lower id is the original, which the chain goes on along.
+            let b = a.clone();
+            let (p1, p2) = (Bytes::from(vec![1u8; 8]), Bytes::from(vec![2u8; 8]));
+            let c1 = b.clone().next(Class::Input, stamp, p1.clone());
+            let c2 = b.clone().next(Class::Input, stamp, p2.clone());
+            let (keep, other) = if c1.id() < c2.id() { (p1, c2) } else { (p2, c1) };
+            orig.push(a.next(Class::Input, stamp, keep));
+            alts.push(other);
+        } else {
+            orig.push(a.next(Class::Input, stamp, Bytes::from(vec![1u8; 8])));
+        }
+    }
+    let to = |node: usize| -> Vec<SignedEntry> {
+        orig.iter()
+            .map(|e| {
+                if node == 1 && e.entry.seq % 4 == 0 {
+                    alts.iter().find(|x| x.entry.seq == e.entry.seq).unwrap().clone()
+                } else {
+                    e.clone()
+                }
+            })
+            .collect()
+    };
+    let hand = |s: &mut Sim, node: usize, from: MemberKey, es: Vec<SignedEntry>| {
+        for c in es.chunks(20) {
+            let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(c.to_vec())));
+            s.nodes[node].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        }
+    };
+    let (on_time, late): (Vec<usize>, Vec<usize>) = (0..80).partition(|i| (i + 1) % 5 != 0);
+    for (node, from) in [(0usize, k1), (1, k0)] {
+        let es = to(node);
+        hand(&mut s, node, from, on_time.iter().map(|&i| es[i].clone()).collect());
+    }
+    let t = s.now / MS;
+    s.run(t + 500);
+    for (node, from) in [(0usize, k1), (1, k0)] {
+        let es = to(node);
+        hand(&mut s, node, from, late.iter().map(|&i| es[i].clone()).collect());
+    }
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    let served = |s: &Sim, i: usize| -> Vec<EntryRef> {
+        (base..present.0 + 1)
+            .flat_map(|f| {
+                let es = s.nodes[i].entries_at(Frame(f)).unwrap_or(&[]);
+                es.iter().filter(|e| e.entry.author == k2).map(|e| e.id()).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let want: Vec<EntryRef> = orig.iter().map(|e| e.id()).collect();
+    let mut seqs = Vec::new();
+    for i in 0..2 {
+        let eq: Vec<u64> = s.events[i]
+            .iter()
+            .filter_map(|e| match e {
+                AgreeEvent::Equivocation { author, seq, .. } if *author == k2 => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        let v = served(&s, i);
+        eprintln!("node {i}: serves {} of 80, equivocations at {eq:?}", v.len());
+        seqs.push(eq);
+        assert_eq!(v, want, "node {i} serves exactly the originals");
+    }
+    let forks: Vec<u64> = (1..=20).map(|k| 4 * k).collect();
+    for (i, eq) in seqs.iter().enumerate() {
+        let mut eq = eq.clone();
+        eq.sort();
+        eq.dedup();
+        assert_eq!(eq, forks, "node {i}: one equivocation per fork");
+    }
+}
+
+/// (@engine-architect on 74a96fdf8) The link-stop ask alone finds a fork: a member that links its own branch at a seq
+/// while it already holds the next entry, which names the other branch, asks for that branch by id. n = 3 (seed 710):
+/// a twin of idle member 2's chain signs seqs 1-2, two seq 3s and seqs 4-6 after the original, stamped ahead of the present (a
+/// broken promise's proof may still go out, carrying seq 1, never seq 3). Node 0 is handed seq 1, the altered seq 3 and seqs 4-6 first, and seq 2
+/// 100 ms later, so seq 4 arrives before node 0 has linked to seq 3 and asks for nothing then, and seq 2's successor is
+/// its own branch only. Node 1 holds the original chain through seq 6; its receipt names seq 6, which node 0 holds too. Node 0 ends
+/// holding the original seq 3 and records the fork. Red with the link-stop ask off.
+#[test]
+fn a_fork_is_found_when_linking_stops_at_the_member_s_own_branch() {
+    let mut s = Sim::new(3, 710);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let (k0, k1, k2) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    let p = s.clock.frame_at(HostTime(s.now)).unwrap().0;
+    let mut a = s.builders[2].clone();
+    let e1 = a.next(Class::Input, Frame(p + 20), Bytes::from(vec![1u8; 8]));
+    let e2 = a.next(Class::Input, Frame(p + 20), Bytes::from(vec![1u8; 8]));
+    let b = a.clone();
+    let orig = a.next(Class::Input, Frame(p + 21), Bytes::from(vec![2u8; 8]));
+    let alt = b.clone().next(Class::Input, Frame(p + 21), Bytes::from(vec![3u8; 8]));
+    let e4 = a.next(Class::Input, Frame(p + 21), Bytes::from(vec![1u8; 8]));
+    let e5 = a.next(Class::Input, Frame(p + 22), Bytes::from(vec![1u8; 8]));
+    let e6 = a.next(Class::Input, Frame(p + 22), Bytes::from(vec![1u8; 8]));
+    let hand = |s: &mut Sim, to: usize, from: MemberKey, es: Vec<SignedEntry>| {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+        s.nodes[to].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    };
+    hand(&mut s, 1, k0, vec![e1.clone(), e2.clone(), orig.clone(), e4.clone(), e5.clone(), e6.clone()]);
+    hand(&mut s, 0, k1, vec![e1, alt.clone(), e4, e5, e6]);
+    let t = s.now / MS;
+    s.run(t + 100);
+    hand(&mut s, 0, k1, vec![e2]);
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let eq = s.events[0]
+        .iter()
+        .filter(|e| matches!(e, AgreeEvent::Equivocation { author, seq: 3, .. } if *author == k2))
+        .count();
+    let broken = s.events[0].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).count();
+    eprintln!(
+        "node 0: holds the original {}, {eq} equivocation(s) at 3, {broken} broken promise(s)",
+        s.nodes[0].holds_entry(&chain, &orig.id())
+    );
+    assert!(s.nodes[0].holds_entry(&chain, &orig.id()), "node 0 never fetched the other branch");
+    assert!(eq >= 1, "node 0 recorded no fork at seq 3");
+}
+
+/// (M2 F6, @logic-eng's D item 9) `horizon_holder` names the member that holds h still, with its own horizon, which is
+/// h: n = 3 (seed 711), member 2 goes silent at 1 s. A second later member 0's h stands at member 2's and the holder is
+/// member 2; before, with everyone heard, it named whoever was lowest at h.
+#[test]
+fn the_horizon_holder_is_the_silent_member() {
+    let mut s = Sim::new(3, 711);
+    s.run(1_000);
+    let before = pe_seams::EntrySource::horizon_holder(&s.nodes[0]);
+    let h = pe_seams::EntrySource::horizon(&s.nodes[0]);
+    assert_eq!(before.map(|(_, f)| f), h, "the holder's own horizon is h");
+    s.mute = Some((2, s.now / MS, i64::MAX));
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let holder = pe_seams::EntrySource::horizon_holder(&s.nodes[0]);
+    let h = pe_seams::EntrySource::horizon(&s.nodes[0]);
+    eprintln!("before {before:?}; after the silence: holder {holder:?}, h {h:?}");
+    assert_eq!(holder.map(|(k, _)| k), Some(s.keys.key(2)), "the silent member holds h");
+    assert_eq!(holder.map(|(_, f)| f), h, "at h");
+}
+
+/// (M2 F6, the coordinator's ruling on void reasons) An entry already served that loses a fork is void as `Fork`, never
+/// `Late`: n = 3 (seed 712). Node 0 serves a twin's seq 3 (the higher id), then is handed the other seq 3 (the lower).
+/// Its served entry is now void with reason `Fork`, reported once as `Voided`, and `void_reason` says so to the replica.
+#[test]
+fn a_served_entry_that_loses_a_fork_is_void_as_fork() {
+    let mut s = Sim::new(3, 712);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+    let p = s.clock.frame_at(HostTime(s.now)).unwrap().0;
+    let mut a = s.builders[2].clone();
+    let e1 = a.next(Class::Input, Frame(p + 20), Bytes::from(vec![1u8; 8]));
+    let e2 = a.next(Class::Input, Frame(p + 20), Bytes::from(vec![1u8; 8]));
+    let c1 = a.clone().next(Class::Input, Frame(p + 21), Bytes::from(vec![2u8; 8]));
+    let c2 = a.clone().next(Class::Input, Frame(p + 21), Bytes::from(vec![3u8; 8]));
+    let (low, high) = if c1.id() < c2.id() { (c1, c2) } else { (c2, c1) };
+    let hand = |s: &mut Sim, es: Vec<SignedEntry>| {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+        s.nodes[0].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    };
+    hand(&mut s, vec![e1, e2, high.clone()]);
+    let t = s.now / MS;
+    s.run(t + 100);
+    let at = high.entry.stamp;
+    let served = |s: &Sim, id: EntryRef| s.nodes[0].entries_at(at).unwrap_or(&[]).iter().any(|e| e.id() == id);
+    assert!(served(&s, high.id()), "the higher copy served before the fork is known");
+    hand(&mut s, vec![low.clone()]);
+    let t = s.now / MS;
+    s.run(t + 100);
+    let reason = pe_seams::EntrySource::void_reason(&s.nodes[0], &high.id());
+    let voided: Vec<&AgreeEvent> = s.events[0]
+        .iter()
+        .filter(|e| matches!(e, AgreeEvent::Voided { entry, author, .. } if *entry == high.id() && *author == k2))
+        .collect();
+    eprintln!("void reason {reason:?}; events {voided:?}");
+    assert!(served(&s, low.id()) && !served(&s, high.id()), "the lower copy won");
+    assert_eq!(reason, Some(pe_seams::agree::VoidReason::Fork));
+    assert_eq!(voided.len(), 1, "reported once");
 }

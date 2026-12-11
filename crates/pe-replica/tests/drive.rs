@@ -91,8 +91,11 @@ impl Agreement for Agree {
     fn final_entries(&self, _: &CutRef, _: &CutRef) -> Option<Vec<SignedEntry>> {
         None
     }
-    fn members(&self) -> Vec<MemberKey> {
+    fn present(&self) -> Vec<MemberKey> {
         Vec::new()
+    }
+    fn present_rev(&self) -> u64 {
+        0
     }
     fn stats(&self) -> AgreeStats {
         AgreeStats::default()

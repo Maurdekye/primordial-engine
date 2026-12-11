@@ -87,6 +87,10 @@ pub struct Desync {
     misbehaved: BTreeMap<MemberKey, (u64, SigEvent)>,
     /// The signers admins have been told of (once each).
     told: BTreeSet<MemberKey>,
+    /// (F5 owed row 3, @engine-architect's ruling) Why this machine's own pairs go out of sync, when it knows: its
+    /// history fetch failed with no member able to serve it (no keeper is any desync). Said with the notice that its
+    /// pairs went out of sync, and dropped once they are back in step.
+    reason: Option<String>,
 }
 
 /// Two members, the lower key first.
@@ -115,6 +119,18 @@ impl Desync {
                 self.misbehaved.entry(signer).or_insert((0, *e)).0 += 1;
             }
         }
+    }
+
+    /// Why this machine's own pairs are, or are about to be, out of sync, as [`Self::set_reason`] set it (tests).
+    #[cfg(test)]
+    pub(crate) fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// Why this machine's own pairs are, or are about to be, out of sync ([`Desync::reason`]): said with the next
+    /// notice of its own pairs going out of sync.
+    pub fn set_reason(&mut self, why: Option<String>) {
+        self.reason = why;
     }
 
     /// The pairs out of sync now, and what changed since the last reading.
@@ -203,7 +219,15 @@ impl Desync {
             self.shown.remove(k);
         }
         for (who, _) in subjects(r.me, &went_out) {
-            said.notices.push(out_line(r.me, &who));
+            let line = out_line(r.me, &who);
+            said.notices.push(match (&who, &self.reason) {
+                (Who::Me(_), Some(why)) => format!("{} {}", line, capitalized(why.clone()) + "."),
+                _ => line,
+            });
+        }
+        // Back in step with everyone it compares against: the reason no longer holds.
+        if r.me.is_some_and(|me| !self.shown.keys().any(|(a, b)| *a == me || *b == me)) && !came_back.is_empty() {
+            self.reason = None;
         }
         for (who, s) in subjects(r.me, &came_back) {
             said.notices.push(back_line(r.me, &who, s));
@@ -457,6 +481,30 @@ mod tests {
         assert!(s.notices.is_empty(), "{s:?}");
     }
 
+    /// (F5 owed row 3) A reason this machine knows for its own pairs going out of sync (its history fetch found no
+    /// keeper) is said with that notice, and dropped once they are back in sync.
+    #[test]
+    fn a_known_reason_is_said_with_my_out_of_sync_notice_until_i_am_back() {
+        let mut d = Desync::default();
+        d.set_reason(Some(crate::join::NO_HISTORY_KEEPER.to_string()));
+        let s = read(&mut d, &[desynced(A, B, 2520)], A, false, 2520);
+        let want = format!(
+            "Out of sync with player 3c3c3c3c: your worlds differ. {}.",
+            crate::leave::capitalized(crate::join::NO_HISTORY_KEEPER.to_string())
+        );
+        assert_eq!(s.notices, vec![want]);
+        let back = 2520 + 60;
+        let _ = read(&mut d, &[in_step(A, B, 2640)], A, false, back);
+        let s = read(&mut d, &[in_step(A, B, 2880)], A, false, back + HOLD_FRAMES);
+        assert_eq!(s.notices, vec!["Back in sync with player 3c3c3c3c, after 1 s.".to_string()]);
+        let s = read(&mut d, &[desynced(A, B, 4000)], A, false, 4000);
+        assert_eq!(
+            s.notices,
+            vec!["Out of sync with player 3c3c3c3c: your worlds differ.".to_string()],
+            "no reason now"
+        );
+    }
+
     #[test]
     fn a_pair_flipping_each_reading_is_told_out_once_and_never_back() {
         // fable-reviewer's M3: a member alternating a wrong and a corrected root flips the pair at each reading.
@@ -604,7 +652,8 @@ mod tests {
 
     #[test]
     fn a_pair_that_goes_away_comes_down_without_a_back_in_sync() {
-        // A member left: its pairs are dropped (Sigs::retain_members), and nothing claims they matched.
+        // A member left: its pairs are dropped (Sigs::retain_by, once its last signature leaves the window), and nothing
+        // claims they matched.
         let mut d = Desync::default();
         read(&mut d, &[desynced(A, B, 2520)], A, false, 2600);
         let s = read(&mut d, &[], A, false, 2700);

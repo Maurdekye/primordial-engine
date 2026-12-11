@@ -48,7 +48,7 @@ pub async fn progress(c: &Client, who: &str) {
         let here = s["members"].as_array().map_or(0, |m| m.iter().filter(|m| m["here"] == true).count());
         eprintln!(
             "demo {who}: frame {} final {} health {} caught up {} here {here}",
-            s["frame"], s["final_frame"], s["health"], s["caught_up"]
+            s["frame"], s["settled_frame"], s["health"], s["caught_up"]
         );
     }
 }
@@ -124,7 +124,7 @@ pub async fn apply(c: &Client, tx: Value) -> Value {
             continue;
         }
         // `queued` when this machine hasn't applied it within the call's local wait: `mine` reports the rest.
-        assert!(matches!(o["status"].as_str(), Some("queued" | "accepted" | "final")), "{tx}\n-> {o}");
+        assert!(matches!(o["status"].as_str(), Some("queued" | "accepted" | "settled")), "{tx}\n-> {o}");
         return o;
     }
 }
@@ -170,7 +170,7 @@ pub async fn settled(c: &Client, mut cursor: Value, change: &str) -> bool {
         for o in w["mine"].as_array().into_iter().flatten() {
             if o["change"].as_str() == Some(change) {
                 match o["status"].as_str() {
-                    Some("final") => return true,
+                    Some("settled") => return true,
                     Some("queued" | "accepted") => {}
                     _ => panic!("{change}: {o}"),
                 }

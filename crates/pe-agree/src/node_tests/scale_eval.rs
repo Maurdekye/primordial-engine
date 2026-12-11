@@ -135,25 +135,3 @@ fn scale_eval_light_relay_off() {
         run_one("light10-norelay", n, span(), false, None, 100);
     }
 }
-
-/// Scale fix 5.3 (@ticket:primordial-engine/scale-fix-5-3-m2-drop-silent-players-lateness-re): a vote carries a
-/// lateness report on another member's chain only while that author is acting. Everyone streams hands for 1 s, then
-/// goes idle; once the line has been final past their last entries for the silence bound, member 0's votes carry no
-/// report. Member 1 acts again: member 0's votes carry its report again.
-#[test]
-fn a_silent_authors_lateness_report_leaves_the_votes_and_comes_back_when_it_acts() {
-    let n = 4;
-    let mut s = Sim::with(n, 5301, |_| {});
-    s.per_frame = vec![Some((2, 0)); n as usize];
-    s.run(1_000);
-    assert_eq!(s.vote_reports[0], n as usize - 1, "while everyone acts, a vote reports on every other chain");
-    s.per_frame = vec![None; n as usize];
-    // The sim's own periodic entries too (`every_ms`), or nobody is idle.
-    s.every_ms = vec![0; n as usize];
-    s.run(4_000);
-    assert_eq!(s.vote_reports[0], 0, "3 s after everyone went idle, member 0's votes still carry reports");
-    s.per_frame[1] = Some((2, 0));
-    s.run(5_000);
-    assert_eq!(s.vote_reports[0], 1, "member 1 acts again: its report is back, and only its");
-    s.assert_same_final_log();
-}

@@ -245,6 +245,8 @@ impl EntrySource for Source {
 fn replica(world: World, acts: &BTreeMap<u64, Vec<Act>>, workers: i32) -> ReplicaImpl<PeWorld> {
     let templates = [n::BOX, n::SPHERE].into_iter().map(|t| (t, find(&world, t).expect("a template"))).collect();
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.physics = config.physics.with_workers(workers);
     let fake = Fake { acts: acts.clone(), templates };

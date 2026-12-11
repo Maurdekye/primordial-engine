@@ -249,7 +249,7 @@ fn a_backlog_relayed_after_the_direct_return_gets_no_second_allowance() {
     for i in 1..=5i64 {
         let at = HostTime(40 * SEC + i * 100 * MS);
         let _ = node.tick(at, &clock);
-        let p = Wire::Progress { stepped: clock.frame_at(at).unwrap(), heads: Vec::new(), holds: Vec::new() };
+        let p = Wire::Progress { stepped: clock.frame_at(at).unwrap(), heads: Vec::new(), lateness: Vec::new() };
         let _ = node.receive(a_key, Lane::Protocol, &encode(&p), at);
     }
     let at = HostTime(40 * SEC + 500 * MS);
@@ -283,7 +283,7 @@ fn a_sparse_author_on_a_live_link_is_sampled_for_every_entry() {
         let at = HostTime((f as i64) * SEC / 60);
         let _ = node.tick(at, &clock);
         if f.is_multiple_of(6) {
-            let p = Wire::Progress { stepped: Frame(f.saturating_sub(DELAY)), heads: Vec::new(), holds: Vec::new() };
+            let p = Wire::Progress { stepped: Frame(f.saturating_sub(DELAY)), heads: Vec::new(), lateness: Vec::new() };
             let _ = node.receive(a_key, Lane::Protocol, &encode(&p), at);
         }
         if f > 60 && (f - DELAY).is_multiple_of(60) {
@@ -322,7 +322,7 @@ fn an_author_that_pauses_on_a_live_link_resumes_unheld_and_sampled() {
         let at = HostTime((f as i64) * SEC / 60);
         let _ = node.tick(at, &clock);
         if pause.contains(&f) {
-            let p = Wire::Progress { stepped: Frame(f), heads: Vec::new(), holds: Vec::new() };
+            let p = Wire::Progress { stepped: Frame(f), heads: Vec::new(), lateness: Vec::new() };
             let _ = node.receive(a_key, Lane::Protocol, &encode(&p), at);
             continue;
         }
@@ -348,4 +348,116 @@ fn an_author_that_pauses_on_a_live_link_resumes_unheld_and_sampled() {
     assert_eq!(node.outage_admitted(), 0, "a pause on a live link drew on an outage allowance");
     // Entries resume stamped at the pause's end, arriving DELAY_FRAMES later: the first of them is sampled.
     assert_eq!(first_sampled_after, Some(DELAY_FRAMES), "the first entry after the pause wasn't sampled");
+}
+
+/// (F6, @api-eng's row 5 at 180 s, 08ed87901) A member's entries held for three minutes while its other messages pass:
+/// n = 3, keep_s 70 s, member 2's Action lane held from 10 s to 195 s, then released. Thirty seconds on, every
+/// member's settled frame (h) is within 2 s of the present, and members 0 and 1 hold member 2's chain through its
+/// last entry.
+#[test]
+#[ignore = "long (~100 s debug): run by name"]
+fn a_member_s_entries_held_three_minutes_then_released_let_h_catch_up() {
+    for (seed, spill) in [(641u64, true), (642, false)] {
+        let mut s = Sim::with(3, seed, |c| c.keep_s = 70.0);
+        if spill {
+            super::stamps::spill_all(&mut s);
+        }
+        s.run(10_000);
+        s.holding = Some(2);
+        s.hold_lane = Some(Lane::Action);
+        s.run(195_000);
+        s.release();
+        let mut t = s.now / MS;
+        let mut last = Vec::new();
+        while t < 225_000 {
+            t += 5_000;
+            s.run(t);
+            last = (0..3).map(|i| s.final_frame(i).0).collect();
+            eprintln!("seed {seed}: at {} s h = {last:?}", t / 1000);
+        }
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap().0;
+        let chain = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+        for i in [0, 1] {
+            eprintln!(
+                "seed {seed}: member {i}: linked seq {} of {}, kept_from {:?}",
+                s.nodes[i].linked_seq(&chain),
+                s.submitted[2].len(),
+                s.nodes[i].kept_from()
+            );
+        }
+        for (i, h) in last.iter().enumerate() {
+            assert!(h + 120 >= present, "seed {seed}: member {i}'s h {h} is more than 2 s behind {present}");
+        }
+    }
+}
+
+/// (Row 5's tick budget [V: in the 180 s case one tick's admission of waiting entries took 30 ms of a joiner's 43 ms])
+/// Entries waiting for their author's budget are admitted under the tick's ingest budget, at least one a tick, in chain
+/// order, and none is lost. Author A (member 1) sends at twice its rate budget for 2 s, so some wait;
+/// then, with a 1 ns ingest budget, each tick admits exactly one, and the queue drains, every waiting entry held.
+/// Red before: the first tick admitted a whole bucket's worth at once.
+#[test]
+fn waiting_entries_are_admitted_under_the_ingest_budget_at_least_one_a_tick() {
+    let (keys, mut node, _) = lone_node(9);
+    let clock = Clock(60);
+    let a_key = keys.key(1);
+    let mut a = EntryBuilder::new(&keys, 1);
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(60);
+    // Twice A's rate: half of it over the budget.
+    let per_frame = (2.0 * budget.per_s / 60.0).ceil() as usize;
+    for f in 0..120u64 {
+        let at = HostTime(f as i64 * SEC / 60);
+        let _ = node.tick(at, &clock);
+        for _ in 0..per_frame {
+            send(&mut node, a_key, a.next(Class::Input, Frame(f), Bytes::from_static(b"a")), at);
+        }
+    }
+    let waiting = node.deferred_entries();
+    let held = node.held_entries();
+    assert!(waiting > 10, "A's excess waits: {waiting} ({per_frame} a frame, budget {budget:?})");
+    node.set_ingest_budget_for_test(1);
+    let mut at = 2 * SEC + 5 * SEC;
+    let _ = node.tick(HostTime(at), &clock);
+    assert_eq!(node.deferred_entries(), waiting - 1, "one tick past the budget admits exactly one waiting entry");
+    let mut ticks = 1;
+    while node.deferred_entries() > 0 && ticks < waiting + 10 {
+        at += 200 * MS;
+        let _ = node.tick(HostTime(at), &clock);
+        ticks += 1;
+    }
+    eprintln!("{waiting} waiting, admitted over {ticks} ticks");
+    assert_eq!(node.deferred_entries(), 0, "the waiting entries drain");
+    assert_eq!(node.held_entries(), held + waiting, "every waiting entry is held once admitted");
+}
+
+/// (M2 F6; @api-eng's finding, the coordinator's ruling) With no vote, an idle member, one that sends no input, is still
+/// heard: its `Progress`, advancing on its own link as its replica steps, is its sign of life. n = 3, member 2 sends no
+/// entries for 10 s and stays well inside the not-responding bound at members 0 and 1. Then member 2 goes silent
+/// (nothing it sends arrives) for twice the bound, and both report it past the bound.
+/// Red before: member 2 was past the bound at 5 s, idle but healthy.
+#[test]
+fn an_idle_member_that_keeps_stepping_stays_heard_and_a_silent_one_is_reported() {
+    let mut s = Sim::new(3, 695);
+    s.run(1_000);
+    let k2 = s.keys.key(2);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 10_000);
+    let silence = |s: &Sim, i: usize| {
+        let nh = pe_seams::Agreement::not_heard(&s.nodes[i]);
+        let frames = nh.members.iter().find(|(k, _)| *k == k2).map(|(_, f)| *f).expect("member 2 listed");
+        (frames, nh.bound_frames)
+    };
+    for i in [0, 1] {
+        let (frames, bound) = silence(&s, i);
+        assert!(frames < bound / 2, "member {i}: idle member 2 not heard for {frames} frames (bound {bound})");
+    }
+    let t = s.now / MS;
+    let bound_ms = (pe_seams::Agreement::not_heard(&s.nodes[0]).bound_frames * 1000 / 60) as i64;
+    s.mute = Some((2, t, t + 2 * bound_ms));
+    s.run(t + 2 * bound_ms - 100);
+    for i in [0, 1] {
+        let (frames, bound) = silence(&s, i);
+        assert!(frames > bound, "member {i}: silent member 2 heard {frames} frames ago (bound {bound})");
+    }
 }

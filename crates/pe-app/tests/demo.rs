@@ -147,7 +147,7 @@ async fn author(dir: &Path) -> Value {
     let cursor = now(&c).await;
     let bind = apply(
         &c,
-        json!({"label": "demo: the lamp glows", "wait": "final", "ops": [
+        json!({"label": "demo: the lamp glows", "wait": "settled", "ops": [
             {"op": "attach", "script": script, "to": [lamp], "mode": "linked"},
             {"op": "add", "id": lamp, "component": format!("Blink@{script}"),
              "fields": {"period": 1.0e6, "phase": 0.0, "near": 0.0}},
@@ -156,7 +156,7 @@ async fn author(dir: &Path) -> Value {
         ]}),
     )
     .await;
-    if bind["status"] != "final" && !settled(&c, cursor, &change(&bind)).await {
+    if bind["status"] != "settled" && !settled(&c, cursor, &change(&bind)).await {
         let session = call(&c, "session_info", json!({})).await;
         let history = call(&c, "history_list", json!({})).await;
         panic!("the bind never became final: {bind}\nsession: {session:?}\nhistory: {history:?}");
@@ -171,7 +171,7 @@ async fn author(dir: &Path) -> Value {
     // The first state the new code wrote is F + 2, as the observer checks (module doc): a final frame at F + 1, which
     // a cut lands on once in every interval, still shows warm white.
     let fin = loop {
-        match glow(&c, &lamp, json!("final")).await {
+        match glow(&c, &lamp, json!("settled")).await {
             Some((f, g)) if f > f2 + 1 => break (f, g),
             _ if Instant::now() > until => panic!("no final frame past F + 1 = {}", f2 + 1),
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -226,7 +226,7 @@ async fn progress(c: &Client, who: &str) {
         let here = s["members"].as_array().map_or(0, |m| m.iter().filter(|m| m["here"] == true).count());
         eprintln!(
             "demo {who}: frame {} final {} health {} caught up {} here {here}",
-            s["frame"], s["final_frame"], s["health"], s["caught_up"]
+            s["frame"], s["settled_frame"], s["health"], s["caught_up"]
         );
     }
 }
@@ -302,7 +302,7 @@ async fn apply(c: &Client, tx: Value) -> Value {
             continue;
         }
         // `queued` when this machine hasn't applied it within the call's local wait: `mine` reports the rest.
-        assert!(matches!(o["status"].as_str(), Some("queued" | "accepted" | "final")), "{tx}\n-> {o}");
+        assert!(matches!(o["status"].as_str(), Some("queued" | "accepted" | "settled")), "{tx}\n-> {o}");
         return o;
     }
 }
@@ -348,7 +348,7 @@ async fn settled(c: &Client, mut cursor: Value, change: &str) -> bool {
         for o in w["mine"].as_array().into_iter().flatten() {
             if o["change"].as_str() == Some(change) {
                 match o["status"].as_str() {
-                    Some("final") => return true,
+                    Some("settled") => return true,
                     Some("queued" | "accepted") => {}
                     _ => panic!("{change}: {o}"),
                 }

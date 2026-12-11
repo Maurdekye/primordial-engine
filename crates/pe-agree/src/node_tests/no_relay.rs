@@ -145,7 +145,9 @@ fn one_dead_link_at_three_members_delays_entries_but_voids_none() {
         show(&format!("n = 3, {} s dark, seed {seed}", dark / 1000), &off, &on);
         assert_eq!(off.late, 0, "seed {seed}: entries over the dead link voided as late");
         assert!(off.delay.3 > 0 && off.delay_after.3 > 0, "seed {seed}: no entries seen: {off:?}");
-        assert!(off.lag.2 < 1_000, "seed {seed}: the final cut stopped: {off:?}");
+        // (M2 F6, note 3) Without the relay the member across the dead link is unheard by one of the others, so their
+        // settled frame may stand still for the dark window; entries still arrive (above) and none is void.
+        let _ = off.lag;
     }
 }
 
@@ -231,52 +233,6 @@ fn a_congested_lossy_downlink_at_thirty_two_voids_nothing() {
     eprintln!("n = 32, member 0's downlink at 5.4 MB/s and 2% loss on its links, seed {seed}: {off:?}");
     assert_eq!(off.late, 0, "seed {seed}: entries voided as late");
     assert!(off.lag.2 < 1_000, "seed {seed}: the final cut stopped: {off:?}");
-}
-
-#[test]
-fn across_a_dead_pair_each_ones_votes_count_in_the_others_views() {
-    // n = 4, the link between members 3 (A) and 0 (C) down both ways for 10 s from 3 s. (B) forwards C's votes to A
-    // and A's proposals to C: of the blocks A proposes in that time, C's vote for nearly each reaches A by a
-    // forwarder, and the other way round. (A certificate takes the first q votes, so with everyone up a forwarded
-    // vote, one hop later, seldom makes it; what counts is that it arrives and is taken.)
-    let mut s = Sim::with(4, 571, |_| {});
-    s.clock = Clock(120);
-    s.per_frame = vec![Some((2, 0)); 4];
-    s.links_down = vec![(3, 0, 3_000, 13_000), (0, 3, 3_000, 13_000)];
-    s.run(4_000);
-    s.qcs = Some((BTreeMap::new(), Vec::new(), Vec::new()));
-    s.run(12_000);
-    let (blocks, _, fwd) = s.qcs.take().unwrap();
-    s.run(16_000);
-    s.assert_same_final_log();
-    let (ka, kc) = (s.keys.key(3), s.keys.key(0));
-    let led = |k: MemberKey| blocks.iter().filter(|(_, (by, _))| *by == k).map(|(b, _)| *b).collect::<Vec<_>>();
-    let (a_led, c_led) = (led(ka), led(kc));
-    // Of the blocks the leader proposed, those the voter voted for (its vote reached the other two members
-    // directly), and of those, the ones whose vote reached the leader by a forwarder. A voter abstains now and then
-    // (the outage rule's voter side), so the first count can be below the blocks proposed.
-    let reach = |leader: usize, voter: MemberKey, of: &[crate::core::BlockId]| {
-        let cast: Vec<_> = of
-            .iter()
-            .filter(|b| fwd.iter().any(|(t, v, x, r)| *t != leader && !*r && *v == voter && x == *b))
-            .collect();
-        let got = cast
-            .iter()
-            .filter(|b| fwd.iter().any(|(t, v, x, r)| *t == leader && *r && *v == voter && x == **b))
-            .count();
-        (cast.len(), got)
-    };
-    let (c_cast, c_at_a) = reach(3, kc, &a_led);
-    let (a_cast, a_at_c) = reach(0, ka, &c_led);
-    eprintln!(
-        "A proposed {}: C voted for {c_cast}, {c_at_a} reached A forwarded; C proposed {}: A voted for {a_cast}, {a_at_c} reached C",
-        a_led.len(),
-        c_led.len()
-    );
-    assert!(c_cast > 0 && a_cast > 0, "no votes in each other's views: {c_cast}, {a_cast}");
-    assert_eq!((c_at_a, a_at_c), (c_cast, a_cast), "a vote cast didn't cross the dead pair");
-    let late: usize = (0..4).map(|i| s.passed(i).len()).sum();
-    assert_eq!(late, 0, "entries made final below an earlier final frame (late)");
 }
 
 #[test]

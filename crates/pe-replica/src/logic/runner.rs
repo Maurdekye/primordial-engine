@@ -91,6 +91,8 @@ fn refused(message: String) -> LoadError {
 struct Shelf {
     modules: Vec<(Hash, Held)>,
     failed: BTreeMap<Hash, String>,
+    /// The builds the build service has under way ([`ModuleInbox::build_started`]), until each loads or fails.
+    building: BTreeSet<Hash>,
 }
 
 /// One module set: its shelf, and the signal a waiting runner sleeps on.
@@ -111,6 +113,7 @@ fn lock(arrived: &Arrived) -> MutexGuard<'_, Shelf> {
 fn shelve(arrived: &Arrived, hash: Hash, held: Held) {
     let mut shelf = lock(arrived);
     shelf.failed.remove(&hash);
+    shelf.building.remove(&hash);
     shelf.modules.push((hash, held));
     drop(shelf);
     arrived.arrived.notify_all();
@@ -144,8 +147,26 @@ impl ModuleInbox {
     /// stays until then, so a later wait for it in the same session fails at once: the build service doesn't retry a
     /// failed build within a session.
     pub fn fail(&self, module: Hash, why: String) {
-        lock(&self.arrived).failed.insert(module, why);
+        let mut shelf = lock(&self.arrived);
+        shelf.building.remove(&module);
+        shelf.failed.insert(module, why);
+        drop(shelf);
         self.arrived.arrived.notify_all();
+    }
+
+    /// (M2 F6 E, @engine-architect's ruling on F5 row 1, part 2) The build service has started this machine's build
+    /// of `module`: until it loads ([`ModuleInbox::load`] and its kin) or fails ([`ModuleInbox::fail`]), the runner
+    /// says it is building ([`ScriptRunner::building`]), and the replica never counts it as one that won't come. Wakes
+    /// no waiter.
+    pub fn build_started(&self, module: Hash) {
+        lock(&self.arrived).building.insert(module);
+    }
+
+    /// The build service's build of `module` ended with neither a load nor a failure (a pass that skipped it, or one
+    /// whose module came out under another hash): the runner no longer says it is building, and nothing else changes.
+    /// The next build of it marks it again ([`ModuleInbox::build_started`]).
+    pub fn build_stopped(&self, module: Hash) {
+        lock(&self.arrived).building.remove(&module);
     }
 
     /// A new runner over this inbox's module set, with every module loaded so far and the same settings: its own
@@ -716,6 +737,14 @@ impl ScriptRunner for LogicRunner {
 
     fn waited(&self) -> Duration {
         self.waited
+    }
+
+    fn build_failed(&self, module: &Hash) -> bool {
+        lock(&self.arrived).failed.contains_key(module)
+    }
+
+    fn building(&self, module: &Hash) -> bool {
+        lock(&self.arrived).building.contains(module)
     }
 
     /// [`LogicRunner::fork`]: the same module set, shared.

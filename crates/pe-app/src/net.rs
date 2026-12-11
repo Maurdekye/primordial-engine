@@ -39,9 +39,8 @@ use pe_net::core::{Config, Core, Lifecycle};
 use pe_net::lifecycle::{CloseCode, Hello, HelloError, Refusal, Welcome};
 use pe_net::thread::{Arrival, Command, HostClock, NetControl, NetHandle};
 use pe_net_crypto::identity::{Identity, Invite, Pin, Reply, StrictVerifier};
-use pe_seams::agree::{Cut, CutRef};
 use pe_seams::{
-    Agreement, FrameClock, HostTime, Lane, LineId, LinkStats, MemberKey, NetEvent, PeerId, Received, Replica, SimRate,
+    Agreement, FrameClock, HostTime, Lane, LinkStats, MemberKey, NetEvent, PeerId, Received, Replica, SimRate,
     SubmitError, Transport,
 };
 
@@ -628,7 +627,7 @@ pub fn domain_label(record: &Genesis) -> String {
 /// replica empty and imports E's state (pe-diverge's `Diverge::join`).
 pub struct CutJoin {
     pub me: MemberKey,
-    /// The new epoch's members, B among them.
+    /// The session's members as the welcome named them (B's own fold's present set takes over from its image).
     pub members: Vec<MemberKey>,
     pub handle: NetHandle,
     /// What arrived before agreement existed, in order: the simulation takes it before the network's own
@@ -639,8 +638,8 @@ pub struct CutJoin {
     pub frames: Arc<dyn FrameClock>,
     /// The session's genesis record: its line, rate and settings.
     pub record: Genesis,
-    /// E, the cut that admitted B.
-    pub e: Cut,
+    /// The frame B's `Admit` was stamped at (`JoinAdmitted`).
+    pub admitted: pe_seams::Frame,
     /// Where a reply code goes, as [`Opened::replies`]: B takes joins too, as every member does (no member is the
     /// session's host; the user, 11-30).
     pub replies: Sender<Reply>,
@@ -1075,9 +1074,10 @@ impl Endpoint {
     ///   the welcome's members;
     /// - take the world's scripts from the inviter, and build every one (`prebuild`), with no limit while they build;
     ///   one that doesn't build here ends the join, saying which to both sides;
-    /// - tell the inviter it is ready (`JoinReady`), and wait up to `t_join` for pe-agree's start record (`JoinStart`),
-    ///   building a later batch of scripts first if one comes, then ready again;
-    /// - start agreement at E (`Node::join`), whose frame must be within B's bound on its converged clock.
+    /// - tell the inviter it is ready (`JoinReady`), and wait up to `t_join` for its `JoinAdmitted`, building a later
+    ///   batch of scripts first if one comes, then ready again;
+    /// - (M2 F5 on the switch) take the world from a donor at a signed frame (crate::image, [`Sim::join_from_image`])
+    ///   and start agreement there (`Agreement::rebase`).
     ///
     /// pe-net starts converging when the welcome arrives, before these checks, so a welcome that fails them ends the
     /// join here: the thread stops, which closes every connection pe-net opened, and no `JoinReady` was sent.
@@ -1176,14 +1176,13 @@ impl Endpoint {
         let mut start_by = Instant::now() + t_join;
         // Another joiner holds A's join slot: ask again after each `JoinBusy`, backing off (crate::join::BUSY_BACKOFF).
         let (mut busy, mut ask_at) = (0usize, None::<Instant>);
-        let mut waiting_for = Vec::<MemberKey>::new();
-        let start = 'wait: loop {
+        let admitted = 'wait: loop {
             // Only a quit, after `JoinReady` (the manager refuses Cancel from here).
             if cancel.load(Ordering::Acquire) {
                 return self.fail(NetError::Cancelled);
             }
             if Instant::now() >= start_by {
-                return self.fail(NetError::Timeout("the inviter's start record"));
+                return self.fail(NetError::Timeout("the inviter's JoinAdmitted"));
             }
             // The inviter's refusal before its link's close: a refusal closes the link, and its reason is what B says
             // (and what decides a join by address's dial again, session.rs).
@@ -1201,8 +1200,8 @@ impl Endpoint {
             let mut later = None;
             while let Some(r) = self.handle.poll() {
                 match AppMsg::decode(&r.bytes) {
-                    Some(Some(AppMsg::JoinStart { start, ended })) if r.lane == Lane::Protocol && r.from == opener => {
-                        break 'wait (start, ended);
+                    Some(Some(AppMsg::JoinAdmitted { stamp })) if r.lane == Lane::Protocol && r.from == opener => {
+                        break 'wait stamp;
                     }
                     Some(Some(AppMsg::JoinBusy)) if r.lane == Lane::Protocol && r.from == opener => {
                         let wait = crate::join::BUSY_BACKOFF[busy.min(crate::join::BUSY_BACKOFF.len() - 1)];
@@ -1212,15 +1211,6 @@ impl Endpoint {
                         busy += 1;
                         ask_at = Some(Instant::now() + wait);
                         start_by = Instant::now() + wait + t_join;
-                    }
-                    // The `Admit` waits for a member the inviter hasn't heard enough from (v0.1.3's join guard): wait
-                    // on, saying for whom when that changes.
-                    Some(Some(AppMsg::JoinWaiting(ms))) if r.lane == Lane::Protocol && r.from == opener => {
-                        if waiting_for != ms {
-                            crate::out!("{}", crate::join::joiner_waiting_for(&ms));
-                            waiting_for = ms;
-                        }
-                        start_by = start_by.max(Instant::now() + t_join);
                     }
                     // A script newer than the first batch (app.md 4): built, then ready again.
                     Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
@@ -1248,54 +1238,34 @@ impl Endpoint {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        let (start, ended) = start;
-        // E's certificate is checked against the epoch that ended at E and its members as the inviter names them, not
-        // the welcome's: a leave may land between the two (app.md 4, "An invite after the players changed"). That
-        // catches a mistake, not a lying inviter, which M1 trusts as it trusts the import at E.
-        let pinned = match check_ended(&start, &ended, invite, opener, record.line()) {
-            Ok(epoch) => epoch,
-            Err(e) => return self.fail(e),
-        };
-        if ended != members {
-            crate::out!(
-                "join: the players changed since the welcome; the start names {} before this join",
-                ended.len()
-            );
-        }
-        let signer = Box::new(Identity::from_seed(&self.seed));
-        let node = match Node::join(
-            record.node_config(),
-            &start,
-            pinned,
-            &ended,
-            signer,
-            Box::new(StrictVerifier),
-            (self.host)(),
-        ) {
-            Ok(node) => session_node(node, sig_boot()),
-            Err(e) => return self.fail(NetError::Join(format!("{e:?}"))),
-        };
-        let Some(e) = pe_agree::codec::decode_start(&start).ok().and_then(|s| s.e().cloned()) else {
-            return self.fail(NetError::Join("the start record names no cut".into()));
-        };
+        let _ = prebuild;
+        // M2 F5 on the switch (api-eng/f5-live-plan.md): admitted at `admitted`, this machine's agreement waits for its
+        // base (`Node::awaiting_base`): it announces itself as an idle author, so the others' h passes it while it
+        // takes the world, and keeps what members send. The simulation then takes the world from a signed image and
+        // starts agreement there (`Sim::join_from_image`).
         let frames: Arc<dyn FrameClock> = self.handle.frame_clock.clone();
-        // Frame 0 may be hours old: the interim's window holds on E instead.
+        // Frame 0 may be hours old: the window holds on the `Admit`'s stamp instead.
         if let Err(err) =
-            check_start("the cut that admits this machine", frames.host_time_of(e.at.frame), (self.host)())
+            check_start("the frame that admits this machine", frames.host_time_of(admitted), (self.host)())
         {
             return self.fail(err);
         }
-        let members = node.config().members.clone();
+        let signer = Box::new(Identity::from_seed(&self.seed));
+        // Until its base, the node takes messages from the welcome's members (@world-chunks' awaiting_base contract).
+        let mut cfg = record.node_config();
+        cfg.members = members.clone();
+        let node = Node::awaiting_base(cfg, signer, Box::new(StrictVerifier), (self.host)());
+        let node = session_node(node, sig_boot());
         self.command(Command::SetMember(true))?;
-        // The start's members, in place of the welcome's (transport.md 5.4): the joiner's clock counts them from now.
+        // The welcome's members: the joiner's clock counts them from now (transport.md 5.4). Its own fold's present
+        // set takes over once it has started from the image.
         self.command(Command::SetClockMembers(others(&members, self.me)))?;
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
         let mut hook = MemberHook::new(control, self.me, self.addrs.clone(), welcome);
         hook.start_mesh();
         // Every member takes joins, by address and as an admin, as the machine that started the session does: the
         // session stays joinable through any member, and while anyone is in it (the user, 11-30: "there is no host").
-        // Its invite is the same kind the session's first one is, pinned to the session as B joined it.
-        let epoch = node.epoch();
+        let epoch = invite.pin.map_or(0, |p| p.epoch);
         let pin = Pin { epoch, members: members_hash(record.line(), epoch, &members).0 };
         let invite = match self.invite(JOINER_INVITE_VALID, Some(pin)) {
             Ok(i) => i,
@@ -1303,11 +1273,9 @@ impl Endpoint {
         };
         let (replies, taken) = mpsc::channel();
         let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
-        // Its admin grant until its first agreed state: the start record's governance table (M2 F5 piece A).
-        let admin = node.gov().is_admin(&self.me);
+        // Its admin grant is unknown until the imported world says (M2 F5 piece A): no `Admit` on a guess.
         hook.inviter = Some(
             Inviter::new(self.me, record.line(), invite, taken, t_join)
-                .with_start_grant(admin)
                 .with_address(self.seed, domain_label(&record))
                 .with_invite_slot(invite_now.clone()),
         );
@@ -1320,7 +1288,7 @@ impl Endpoint {
             node,
             frames,
             record,
-            e,
+            admitted,
             replies,
             invite_now,
         })
@@ -1557,33 +1525,6 @@ pub fn check_welcome(w: &Welcome, me: MemberKey, opener: MemberKey, rate_pin: Si
     Ok(genesis)
 }
 
-/// The epoch a `JoinStart`'s certificate is checked in: the start record's own, whose members `ended` names. `ended`
-/// must be sorted and distinct, name the inviter, and, when the invite pins that very epoch, be the members it pins.
-fn check_ended(
-    start: &[u8],
-    ended: &[MemberKey],
-    invite: &Invite,
-    opener: MemberKey,
-    line: LineId,
-) -> Result<u64, NetError> {
-    let epoch = pe_agree::codec::decode_start(start)
-        .map_err(|_| NetError::Join("the start record doesn't decode".into()))?
-        .epoch;
-    if ended.windows(2).any(|w| w[0] >= w[1]) || !ended.contains(&opener) {
-        return Err(NetError::Join("the start's ended members aren't sorted, distinct and with the inviter".into()));
-    }
-    if let Some(pin) = invite.pin
-        && pin.epoch == epoch
-        && members_hash(line, epoch, ended).0 != pin.members
-    {
-        return Err(NetError::Join(format!("the start names other members than the invite pins (epoch {epoch})")));
-    }
-    if invite.pin.is_some_and(|p| epoch < p.epoch) {
-        return Err(NetError::Join(format!("the start's epoch {epoch} is older than the invite's")));
-    }
-    Ok(epoch)
-}
-
 /// B's checks on a welcome into a running session (app.md 4, "Joining from a cut"), in order, each naming what
 /// differs: the fixed pre-genesis line; the record (`Genesis::check_joining`: its format, build, preset, members and
 /// pe-agree settings); the welcome's epoch and rate against the record's, and the rate against this machine's; and the
@@ -1592,8 +1533,8 @@ fn check_ended(
 ///
 /// The members aren't refused when they aren't the invite's pin. The invite may be from before the last change of
 /// players (joins at n >= 3), and a welcome names no epoch, so a change can't be told from a later epoch here. That is
-/// only logged; the members are used only to dial and to sample clocks. The refusal comes at the `JoinStart`, which
-/// names its epoch: there, members that differ from the pin's in the pin's own epoch are refused ([`check_ended`]).
+/// only logged; the members are used only to dial and to sample clocks. Membership is the joiner's own fold's, from
+/// the signed image it imports (M2 F5).
 pub fn check_join_welcome(
     w: &Welcome,
     me: MemberKey,
@@ -1741,6 +1682,21 @@ fn short(k: &MemberKey) -> String {
     k.0[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A welcome's member list: `members` with their last addresses, always naming the welcoming member `me` (join
+/// alignment A5: the joiner's clock is ready on its welcomer, which must be on the list; @engine-architect's L2).
+fn welcome_members(
+    members: &[MemberKey],
+    me: MemberKey,
+    book: &BTreeMap<MemberKey, Vec<SocketAddr>>,
+) -> Vec<(MemberKey, Vec<SocketAddr>)> {
+    let mut keys: Vec<MemberKey> = members.to_vec();
+    if !keys.contains(&me) {
+        keys.push(me);
+        keys.sort();
+    }
+    keys.into_iter().map(|m| (m, book.get(&m).cloned().unwrap_or_default())).collect()
+}
+
 /// The simulation's `NetHook` (app.md 3): it owns pe-net's control end.
 /// - A join request from a member of the current epoch is a reconnect, welcomed again.
 /// - On a machine that opened alone ([`Endpoint::open_alone`]), the inviter takes the joiner's ([`Inviter`]), and its
@@ -1790,11 +1746,10 @@ pub struct MemberHook {
     #[cfg(test)]
     blind_until: Option<Option<HostTime>>,
     me: MemberKey,
-    /// The inviter's joiners whose E pe-diverge is to keep servable ([`NetHook::take_expected`]).
-    expected: Vec<(MemberKey, CutRef)>,
-    /// The epoch whose members pe-net's clock list last got from here: every member gives pe-net the new epoch's
-    /// members at a switch, not only the inviter (transport.md 5.4, 6.7: whose rendezvous it takes).
-    clock_epoch: Option<u64>,
+    /// The present set's revision (`Agreement::present_rev`) whose members pe-net's clock list last got from here:
+    /// every member gives pe-net the new set at a change, not only the inviter (transport.md 5.4, 6.7: whose
+    /// rendezvous it takes).
+    clock_rev: Option<u64>,
     /// This member's `Leave` went out ([`NetHook::left`]): a code 9 from another member is then this leave taking
     /// effect there, not a removal (M2 F6 A).
     left: bool,
@@ -1874,8 +1829,7 @@ impl MemberHook {
             #[cfg(test)]
             blind_until: None,
             me,
-            expected: Vec::new(),
-            clock_epoch: None,
+            clock_rev: None,
             left: false,
             left_confirmed: Vec::new(),
         }
@@ -1895,14 +1849,14 @@ impl MemberHook {
 
     /// The joiners' bookkeeping once a tick: an introduction from an admin member admits a held dial; a held dial past
     /// [`HOLD`] is refused; a joiner still not a member [`PENDING`] after its admission is closed.
-    fn tick_joiners(&mut self, introduced: Vec<(MemberKey, MemberKey)>, agree: &dyn Agreement, world: &dyn WorldFacts) {
-        let (now, members) = (self.now, agree.members());
-        // A new epoch (a join or a leave at n >= 3): pe-net's clock counts, and takes rendezvous from, its members.
-        // The first tick's is what the session started with, given already.
-        let epoch = agree.epoch();
-        if self.clock_epoch.replace(epoch).is_some_and(|e| e != epoch) {
+    fn tick_joiners(&mut self, introduced: Vec<(MemberKey, MemberKey)>, agree: &dyn Agreement) {
+        let (now, members) = (self.now, agree.present());
+        // A new present set (a join or a leave): pe-net's clock counts, and takes rendezvous from, its members. The
+        // first tick's is what the session started with, given already. Watched by its revision (no epochs in F6).
+        let rev = agree.present_rev();
+        if self.clock_rev.replace(rev).is_some_and(|r| r != rev) {
             // While this machine invites, its list keeps the joiners whose clocks are ready here: one dropped reads to
-            // pe-net as removed, its link closed mid-join (M2 F6 A; two joins at once, one switching the epoch).
+            // pe-net as removed, its link closed mid-join (M2 F6 A; two joins at once, one changing the present set).
             let list = clock_list(self.inviter.as_ref(), &members, self.me);
             self.command(Command::SetClockMembers(list));
         }
@@ -1911,7 +1865,12 @@ impl MemberHook {
         let mut intros = std::mem::take(&mut self.unjudged);
         intros.extend(introduced.into_iter().map(|(by, peer)| (by, peer, now)));
         if !intros.is_empty() {
-            let admins = world.admins();
+            // Who may introduce: the admins of this member's own fold at its present, as the inviter's grant is read
+            // (M2 F5 on the switch); an empty table is "not known yet".
+            let roles = agree.present_roles();
+            let admins = (!roles.is_empty()).then(|| {
+                (roles.iter()).filter(|(_, r)| r & pe_seams::ROLE_ADMIN != 0).map(|(k, _)| *k).collect::<Vec<_>>()
+            });
             #[cfg(test)]
             let admins = self.blind(admins, fresh);
             for (by, peer, at) in intros {
@@ -1923,7 +1882,8 @@ impl MemberHook {
                     continue;
                 }
                 let Some(admins) = admins.as_ref() else {
-                    // No agreed world yet, so whether `by` is an admin can't be told: kept and judged again, not lost
+                    // No table yet (awaiting its base), so whether `by` is an admin can't be told: kept and judged
+                    // again, not lost
                     // while its joiner's dial runs out (J's n = 4 fault under load, @world-chunks' runs).
                     if self.unjudged.len() < MAX_HELD {
                         self.unjudged.push((by, peer, at));
@@ -2026,12 +1986,9 @@ impl MemberHook {
         self.inviter.as_ref()
     }
 
-    /// The session's welcome naming `members`, the current epoch's, each with its last addresses.
+    /// The session's welcome naming `members`, the present set, each with its last addresses.
     fn welcome_for(&self, members: &[MemberKey]) -> Welcome {
-        Welcome {
-            members: members.iter().map(|m| (*m, self.book.get(m).cloned().unwrap_or_default())).collect(),
-            ..self.welcome.clone()
-        }
+        Welcome { members: welcome_members(members, self.me, &self.book), ..self.welcome.clone() }
     }
 
     fn command(&mut self, c: Command) {
@@ -2071,17 +2028,42 @@ impl MemberHook {
                     self.command(Command::Send { to, lane: Lane::Protocol, bytes: msg.encode().into() })
                 }
                 Act::ClockMembers(list) => self.command(Command::SetClockMembers(list)),
-                Act::ExpectJoin(joiner, e) => self.expected.push((joiner, e)),
             }
         }
     }
 }
 
 impl NetHook for MemberHook {
+    fn on_agree_events(
+        &mut self,
+        events: &[pe_seams::AgreeEvent],
+        agree: &dyn Agreement,
+        present: pe_seams::Frame,
+        rate_hz: u64,
+        now: HostTime,
+    ) {
+        let Some(i) = &mut self.inviter else { return };
+        for e in events {
+            if let pe_seams::AgreeEvent::Joined { member, at, undone, by, .. } = e {
+                i.note_joined(*member, *at, *undone, Some(*by), now);
+            }
+        }
+        // A joiner has caught up once this member holds a frame signature of its: a pair of its compared at a frame.
+        let pairs = agree.pair_states();
+        let signed = |k: MemberKey| {
+            use pe_seams::PairState::{CatchingUp, Unknown};
+            (pairs.iter())
+                .any(|p| (p.a == k || p.b == k) && !matches!(p.state, Unknown | CatchingUp { last_in_step: None }))
+        };
+        i.backup_tick(&agree.present(), &signed, &|k| agree.last_heard(k), present, rate_hz, now);
+        let members = agree.present();
+        self.act(&members);
+    }
+
     fn on_event(&mut self, event: &NetEvent, agree: &mut dyn Agreement, world: &dyn WorldFacts) {
         match event {
             NetEvent::JoinRequest { peer, hello, from } => {
-                let (peer, members, now) = (*peer, agree.members(), self.now);
+                let (peer, members, now) = (*peer, agree.present(), self.now);
                 // Its token: pe-net's dial puts the invite's id there (invite-only). Its addresses, for the welcome's
                 // members once it is one: a join by invite has no reply to take them from. pe-net raised this
                 // request only after its own parse of the same bytes passed, so the decode can't fail here; if it
@@ -2136,7 +2118,7 @@ impl NetHook for MemberHook {
             }
             NetEvent::LinkDown { peer } => {
                 crate::err!("net: link to {} down", short(peer));
-                let (members, now) = (agree.members(), self.now);
+                let (members, now) = (agree.present(), self.now);
                 if let Some(i) = &mut self.inviter {
                     i.on_link_down(*peer, &members, now);
                 }
@@ -2170,20 +2152,25 @@ impl NetHook for MemberHook {
             }
             log_lifecycle_after(&l, self.left);
         }
-        self.tick_joiners(introduced, &*agree, world);
-        self.tick_mesh(&agree.members());
+        self.tick_joiners(introduced, &*agree);
+        self.tick_mesh(&agree.present());
         if let Some(i) = &mut self.inviter {
             // A member without an admin grant lets nobody in (M2 F5 piece A).
-            i.set_admins(world.admins().as_deref(), &agree.members(), now);
-            i.on_tick(&*agree, world.verified_cut(), now);
+            // The grant from this member's own fold at its present (@coordinator-opus's ruling, F5 on the switch), not
+            // the agreed world's: an empty table is "not known", and the last answer stands.
+            let roles = agree.present_roles();
+            let admins: Vec<MemberKey> =
+                (roles.iter()).filter(|(_, r)| r & pe_seams::ROLE_ADMIN != 0).map(|(k, _)| *k).collect();
+            i.set_admins((!roles.is_empty()).then_some(&admins[..]), &agree.present(), now);
+            i.on_tick(&*agree, now);
             self.offer_scripts(world);
-            let members = agree.members();
+            let members = agree.present();
             self.act(&members);
         }
         // Join by address (M2, crate::address): once a second, the world's visibility and admins, and pe-net's card.
         if let Some(i) = self.inviter.as_mut().filter(|i| i.address_due(now)) {
             let (visibility, admins) = world.access();
-            if let Some(card) = i.address_tick(now, visibility, admins, agree.members(), agree.epoch()) {
+            if let Some(card) = i.address_tick(now, visibility, admins, agree.present(), agree.epoch()) {
                 let lan = crate::address::card_visibility(visibility);
                 self.command(Command::SetStatus(card.zip(lan)));
             }
@@ -2194,7 +2181,7 @@ impl NetHook for MemberHook {
         let Some(msg) = AppMsg::decode(bytes) else { return false };
         self.app_messages += 1;
         if let (Some(msg), Some(i)) = (msg, &mut self.inviter) {
-            let members = agree.members();
+            let members = agree.present();
             i.on_message(from, msg, &members, now);
             self.act(&members);
         }
@@ -2203,24 +2190,19 @@ impl NetHook for MemberHook {
 
     fn take_entry(&mut self, world: &dyn WorldFacts, agree: &dyn Agreement, now: HostTime) -> Option<Vec<u8>> {
         let inviter = self.inviter.as_mut()?;
-        // Only an `Admit` waiting is worth the world's snapshot.
-        if inviter.join().is_none_or(|(_, step, _)| step != crate::join::Step::Ready) {
+        // Only a kick or an `Admit` waiting is worth the world's snapshot. v0.1.3's join guard is gone with the
+        // epochs (F6 site 8): an `Admit` takes effect at its own stamp in every fold.
+        let kick = inviter.kick_waiting();
+        if !kick && inviter.join().is_none_or(|(_, step, _)| step != crate::join::Step::Ready) {
             return None;
         }
-        let members = agree.members();
-        // v0.1.3's join guard (U3 b): the `Admit` waits while a member's entries before the joiner's ready aren't all
-        // held here (S3 v1.23).
-        if let Some(stamp) = world.stamp()
-            && inviter.awaits_members(stamp, |f| agree.awaited(f), now)
-        {
+        let stamp = world.stamp()?;
+        let members = agree.present();
+        if !kick && inviter.awaits_departure(&agree.awaiting_departure(), now) {
             self.act(&members);
             return None;
         }
-        if inviter.awaits_departure(&agree.awaiting_departure(), now) {
-            self.act(&members);
-            return None;
-        }
-        let entry = inviter.take_entry(&world.join_scripts(), world.unstepped_script(), now);
+        let entry = inviter.take_entry(&world.join_scripts(), world.unstepped_script(), stamp, now);
         self.act(&members);
         entry
     }
@@ -2237,12 +2219,16 @@ impl NetHook for MemberHook {
         self.inviter.as_ref().is_some_and(Inviter::holds_leave)
     }
 
+    fn join_departures(&self) -> u64 {
+        self.inviter.as_ref().map_or(0, |i| i.stats.departed)
+    }
+
     fn holds_script_commits(&self) -> bool {
         self.inviter.as_ref().is_some_and(Inviter::holds_script_commits)
     }
 
     fn entry_written(&mut self, written: Result<(), SubmitError>, now: HostTime, agree: &dyn Agreement) {
-        let members = agree.members();
+        let members = agree.present();
         if let Some(i) = &mut self.inviter {
             i.entry_written(written, &members, now);
         }
@@ -2255,10 +2241,6 @@ impl NetHook for MemberHook {
 
     fn take_lost(&mut self) -> Vec<MemberKey> {
         std::mem::take(&mut self.lost)
-    }
-
-    fn take_expected(&mut self) -> Vec<(MemberKey, CutRef)> {
-        std::mem::take(&mut self.expected)
     }
 }
 
@@ -2299,6 +2281,20 @@ impl Transport for Replayed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (Join alignment A5) A welcome always names its sender, so the joiner's clock can be ready on it, even when the
+    /// sender's own present set doesn't list it yet (awaiting its base); the others keep their addresses.
+    #[test]
+    fn a_welcome_always_names_the_member_that_sends_it() {
+        let (me, b, c) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let addr: SocketAddr = "10.0.0.2:4433".parse().unwrap();
+        let book: BTreeMap<MemberKey, Vec<SocketAddr>> = [(b, vec![addr])].into_iter().collect();
+        let keys = |v: Vec<(MemberKey, Vec<SocketAddr>)>| v.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(keys(welcome_members(&[b, c], me, &book)), vec![me, b, c], "added, sorted");
+        assert_eq!(keys(welcome_members(&[me, b], me, &book)), vec![me, b], "once");
+        assert_eq!(keys(welcome_members(&[], me, &book)), vec![me], "an empty present set still names the sender");
+        assert_eq!(welcome_members(&[b], me, &book)[1].1, vec![addr], "addresses kept");
+    }
     use crate::leave::LeaveStatus;
     use crate::sim::{Budget, Sim};
     use pe_render::present::FrameSlot;
@@ -2604,7 +2600,7 @@ mod tests {
             for (sim, ..) in &mut sims {
                 let _ = sim.tick(host());
             }
-            if (0..2).all(|i| sims[i].0.stats().finalized > 0 && seen(&sims, i)) {
+            if (0..2).all(|i| sims[i].0.stats().settled.is_some_and(|h| h.0 > 0) && seen(&sims, i)) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(4));
@@ -2640,7 +2636,7 @@ mod tests {
             let st = sim.stats();
             let now = frames.frame_at(host()).expect("past frame 0");
             println!("machine {i}: frame {:?}, final {:?}, now {now:?}; {st:?}", v.frame, v.final_frame);
-            assert!(st.finalized > 0, "machine {i}: nothing final: {st:?}");
+            assert!(st.settled.is_some_and(|h| h.0 > 0), "machine {i}: nothing settled: {st:?}");
             assert_eq!((st.refused, st.unsent), (0, 0), "machine {i}: {st:?}");
         }
     }
@@ -2747,52 +2743,9 @@ mod tests {
         (w, invite, me, g)
     }
 
-    /// The members a `JoinStart`'s certificate is checked against (joins at n >= 3, the coordinator's ruling 11-28):
-    /// the start's own epoch, with the members A names for it. They must name the inviter, sorted and distinct; when
-    /// the invite pins that epoch they must be its members; and the start is never older than the invite.
-    #[test]
-    fn a_start_s_ended_members_are_checked_against_the_invite_where_it_can() {
-        let (_, invite, _, g) = a_running_welcome();
-        let a = MemberKey(invite.key);
-        let c = MemberKey([3; 32]);
-        let start = |epoch| {
-            pe_agree::codec::encode_start(&pe_agree::epoch::EpochStart {
-                epoch,
-                chain: Vec::new(),
-                // At least one voter: a start with no members doesn't decode (S3 v1.16).
-                members: vec![a],
-                gov: pe_seams::GovState::default(),
-                heads: Vec::new(),
-                final_high: Vec::new(),
-                awaiting: Vec::new(),
-                non_voters: Vec::new(),
-                checkpoints: Vec::new(),
-                total: 0,
-                merged: Vec::new(),
-                landings: pe_agree::ready::Landings::new(30),
-                admitted: Vec::new(),
-            })
-        };
-        let line = g.line();
-        assert_eq!(check_ended(&start(0), &[a], &invite, a, line).ok(), Some(0), "the invite's own epoch and members");
-        let two = {
-            let mut m = vec![a, c];
-            m.sort();
-            m
-        };
-        assert!(check_ended(&start(0), &two, &invite, a, line).is_err(), "not the members the invite pins");
-        assert_eq!(check_ended(&start(1), &two, &invite, a, line).ok(), Some(1), "a later epoch: A's word");
-        assert!(check_ended(&start(1), &[c], &invite, a, line).is_err(), "without the inviter");
-        assert!(check_ended(&start(1), &[two[1], two[0]], &invite, a, line).is_err(), "unsorted");
-        let later = Invite { pin: invite.pin.map(|p| Pin { epoch: 2, ..p }), ..invite.clone() };
-        assert!(check_ended(&start(1), &two, &later, a, line).is_err(), "older than the invite");
-        assert!(check_ended(b"not a start", &two, &invite, a, line).is_err());
-    }
-
     /// B's checks on a welcome into a running session (app.md 4): each altered part is refused, naming it, before B
     /// says it is ready. Members other than the invite's pin are taken (an invite from before the players changed,
-    /// joins at n >= 3): they came over the connection the invite's key pinned, and the certificate check takes the
-    /// ended epoch's members from the `JoinStart` ([`check_ended`]).
+    /// joins at n >= 3): they came over the connection the invite's key pinned.
     #[test]
     fn a_welcome_into_a_running_session_is_checked_against_the_invite_s_pin() {
         let (w, invite, me, g) = a_running_welcome();
@@ -2867,11 +2820,11 @@ mod tests {
         let start = Instant::now();
         let before = sim.stats().published;
         run_until(sim, host, notices, Duration::from_secs(180), |s| {
-            s.stats().finalized > 0 || s.stats().published - before >= MAX_PUBLISHED
+            s.stats().settled.is_some_and(|h| h.0 > 0) || s.stats().published - before >= MAX_PUBLISHED
         });
         assert!(
-            sim.stats().finalized > 0,
-            "A did not finalize alone: {}/{MAX_PUBLISHED} publications, {:?} elapsed, {:?}; {notices:?}",
+            sim.stats().settled.is_some_and(|h| h.0 > 0),
+            "A's settled frame never moved alone: {}/{MAX_PUBLISHED} publications, {:?} elapsed, {:?}; {notices:?}",
             sim.stats().published - before,
             start.elapsed(),
             sim.stats()
@@ -2887,8 +2840,6 @@ mod tests {
         cj: CutJoin,
         me_a: MemberKey,
         me_b: MemberKey,
-        /// A's join timeout, ns: a test shortens it once E is final (the held join).
-        t_join: Arc<std::sync::atomic::AtomicU64>,
     }
 
     /// Joining from a cut up to B's agreement (app.md 4). A opens alone, with `t_join` per step, and finalizes by
@@ -2919,7 +2870,6 @@ mod tests {
         let Opened { session: s, invite, replies, .. } =
             a.open_alone(&p, Duration::from_secs(600), t_join, runner()).expect("A opens alone");
         let (me_a, me_b) = (s.me, b.me());
-        let t_join_handle = s.hook.inviter.as_ref().expect("A's inviter").t_join_handle();
         let line = s.node.config().line;
         assert_eq!(invite.pin, Some(Pin { epoch: 0, members: members_hash(line, 0, &[me_a]).0 }), "epoch 0, A alone");
         assert_eq!((s.members.clone(), s.linked.clone()), (vec![me_a], Vec::new()));
@@ -2940,21 +2890,22 @@ mod tests {
         replies.send(reply).unwrap();
         let ended = run_until(&mut sim, &host, &mut notices, Duration::from_secs(30), |_| joiner.is_finished());
         assert!(ended, "B's join didn't end: A {:?}, A's console {notices:?}", sim.stats());
-        let cj = joiner.join().unwrap().expect("B starts agreement at E");
+        let cj = joiner.join().unwrap().expect("B is admitted");
         // A little more of A, so its view shows the frames since the `Admit`.
         run_until(&mut sim, &host, &mut notices, Duration::from_millis(300), |_| false);
         let mut both = vec![me_a, me_b];
         both.sort();
-        assert_eq!((cj.me, cj.members.clone(), cj.node.epoch()), (me_b, both, 1), "B is in the new epoch");
-        assert_eq!(sim.other_members(), vec![me_b], "A's epoch has B");
-        assert_eq!(Some(cj.e.clone()), sim.final_cut(), "B starts at A's final cut, E");
-        assert_eq!(cj.node.start_root(), sim.final_root(), "E's certified root is A's at E");
+        // (M2 F5 on the switch) B is admitted at A's stamp and waits for its base; it starts from a signed image in
+        // its simulation (`Sim::join_from_image`). These rows need F6's core and pe-diverge's image fetch to run.
+        let _ = both;
+        assert_eq!(cj.me, me_b);
+        assert!(cj.admitted.0 > 0, "the Admit's stamp");
         assert!(notices.contains(&joining(me_b)), "A's console says B is joining: {notices:?}");
         let v = slot.newest().expect("a view");
         let hands = v.objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == me_b)).count();
         assert_eq!(hands, 2, "A's world holds B's hands: the Admit's world side");
         assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
-        CutPair { host, sim, notices, cj, me_a, me_b, t_join: t_join_handle }
+        CutPair { host, sim, notices, cj, me_a, me_b }
     }
 
     /// A joiner's builds, as a test sees them: each script's label is recorded, and every build answers `outcome`.
@@ -3025,8 +2976,8 @@ mod tests {
             .with_diverge(pe_diverge::Config::default(), None)
             .expect("A's pe-diverge");
         let mut notices = Vec::new();
-        let alone = run_until(&mut sim, &host, &mut notices, LOADED, |s| s.stats().finalized > 0);
-        assert!(alone, "A alone finalizes by itself: {:?}", sim.stats());
+        let alone = run_until(&mut sim, &host, &mut notices, LOADED, |s| s.stats().settled.is_some_and(|h| h.0 > 0));
+        assert!(alone, "A alone settles by itself: {:?}", sim.stats());
         let archive: bytes::Bytes = pack_source(&[("src/lib.rs", b"// a script\n".as_slice())]).expect("one").into();
         let v = pe_seams::Hash(pe_world::BlobRef::of(&archive).hash);
         let h = |n| pe_seams::Hash([n; 32]);
@@ -3087,7 +3038,10 @@ mod tests {
         let cj = joined.expect("B starts agreement at E");
         let label = seen.lock().unwrap().clone();
         assert_eq!(label.len(), 1, "B built the one script: {label:?}");
-        assert_eq!(cj.members.len(), 2, "B is in the new epoch");
+        // (M2 F6, F5's live join) The welcome goes before A's `Admit` (the joiner builds first), so it names the session
+        // as it was: A. B's own fold counts B once it starts from its image (`CutJoin::members`' doc).
+        let me_a = sim.local_member().expect("A's own member");
+        assert!(cj.members.contains(&me_a), "the welcome's members {:?}, A {me_a:?}", cj.members);
         assert_eq!(sim.other_members(), vec![me_b]);
         assert!(notices.contains(&building(me_b, 1)), "A's console said B was building: {notices:?}");
         assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
@@ -3128,7 +3082,9 @@ mod tests {
             let cj = joined.unwrap_or_else(|e| {
                 panic!("A stood still {stall:?}, and B's join ended: {e:?}; A's console {notices:?}")
             });
-            assert_eq!(cj.members.len(), 2, "A stood still {stall:?}: B is in the new epoch");
+            // (M2 F6) The welcome names the session as it was before A's `Admit`: A.
+            let me_a = sim.local_member().expect("A's own member");
+            assert!(cj.members.contains(&me_a), "A stood still {stall:?}: the welcome's members {:?}", cj.members);
             assert_eq!(sim.other_members(), vec![me_b], "A stood still {stall:?}");
             assert_eq!(seen.lock().unwrap().len(), 1, "A stood still {stall:?}: B built the one script");
         }
@@ -3141,7 +3097,7 @@ mod tests {
         inviter: MemberKey,
         host: &crate::clock::HostClock,
     ) -> (Sim, Arc<FrameSlot>, Arc<pe_render::notices::StatusLine>) {
-        let me = cj.me;
+        let (me, admitted) = (cj.me, cj.admitted);
         let replica = cj.record.empty_replica(me, cj.frames.clone(), runner()).expect("B's empty replica");
         let slot = Arc::new(FrameSlot::new());
         let sim = Sim::new(Box::new(cj.node), replica, cj.frames, slot.clone(), Budget::new(RATE))
@@ -3151,7 +3107,7 @@ mod tests {
             .expect("B's pe-diverge");
         let status = Arc::new(pe_render::notices::StatusLine::default());
         let mut sim = sim.with_status(status.clone());
-        sim.join_at_final(inviter, host()).expect("B's join starts");
+        sim.join_from_image(inviter, admitted, host()).expect("B's join starts");
         (sim, slot, status)
     }
 
@@ -3204,10 +3160,14 @@ mod tests {
         );
     }
 
-    /// Both have the same final cut, past `e`.
-    fn both_past(a: &Sim, b: &Sim, e: pe_seams::agree::CutRef) -> bool {
-        let past = |s: &Sim| s.final_cut().is_some_and(|c| c.at.frame > e.frame);
-        past(a) && past(b) && a.final_cut() == b.final_cut()
+    /// (M2 F6) Both settled past `e`, and each compares in step with the other at a signature frame past it: what "the
+    /// same final cut, with equal roots" was under the vote.
+    fn both_past(a: &Sim, b: &Sim, admitted: pe_seams::Frame) -> bool {
+        let past = |s: &Sim| s.settled_frame().is_some_and(|h| h > admitted);
+        let in_step = |s: &Sim| {
+            s.pair_states().iter().any(|p| matches!(p.state, pe_seams::PairState::InStep { at } if at > admitted))
+        };
+        past(a) && past(b) && in_step(a) && in_step(b)
     }
 
     /// W7 (blobs.md 2): a display blob over 256 B that A's edit named before B joined reaches B after its import.
@@ -3293,7 +3253,7 @@ B's console {notices_b:?}",
         use crate::join::{T_JOIN, joined};
         let balls = std::env::var("PE_JOIN_BALLS").ok().and_then(|b| b.parse().ok()).unwrap_or(8);
         let CutPair { host, mut sim, mut notices, cj, me_a, me_b, .. } = cut_pair(T_JOIN, balls);
-        let e = cj.e.at;
+        let e = cj.admitted;
         let (mut sim_b, slot_b, status_b) = joining_sim(cj, me_a, &host);
         assert_eq!(status_b.get(), Some(crate::join::catching_up_status()), "B's window says it is catching up");
         let mut notices_b = Vec::new();
@@ -3318,10 +3278,9 @@ B's console {notices_b:?}",
             status_b.get()
         );
         assert!(notices.contains(&joined(me_b)), "A's console says B joined: {notices:?}");
-        let finals = (sim.final_cut(), sim_b.final_cut());
-        assert!(both_past(&sim, &sim_b, e), "both finalize the same cut past E: {finals:?}");
-        assert_eq!(sim.final_root(), sim_b.final_root(), "with equal roots");
-        assert_eq!(sim_b.diverge_counters().map(|c| (c.joins, c.join_failures)), Some((1, 0)));
+        let settled = (sim.settled_frame(), sim_b.settled_frame());
+        assert!(both_past(&sim, &sim_b, e), "both settle past E, in step: {settled:?} {:?}", sim.pair_states());
+        assert_eq!(sim_b.diverge_counters().map(|c| (c.images_imported, c.image_failures)), Some((1, 0)));
         let world = sim_b.world().expect("B's world");
         let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
         let rows = (world.perms(me_a), world.perms(me_b));
@@ -3373,7 +3332,7 @@ B's console {notices_b:?}",
         }
         let CutPair { host, sim, mut notices, cj, me_a, me_b, .. } =
             cut_pair_on(T_JOIN, pe_world::preset::Preset::Plane);
-        let e = cj.e.at;
+        let e = cj.admitted;
         let walk = Arc::new(Walk(Mutex::new(None)));
         let mut sim = sim.with_moves(walk.clone());
         let (mut sim_b, slot_b, _) = joining_sim(cj, me_a, &host);
@@ -3398,15 +3357,14 @@ B's console {notices_b:?}",
                 last = Some(a.local_head().expect("A's chain head after the jump"));
             }
             sent = a.stats().moves_sent;
-            last.is_some_and(|(chain, seq)| a.final_cut().is_some_and(|c| c.includes(&chain, seq)))
-                && both_past(a, b, e)
+            last.is_some_and(|(chain, seq)| a.settled_through(&chain, seq)) && both_past(a, b, e)
         });
         println!("A: {:?}; B: {:?}", sim.stats(), sim_b.stats());
         let st = sim.stats();
         assert_eq!(st.moves_refused, 0, "A's Moves: {st:?}");
         for (who, s) in [("A", &sim), ("B", &sim_b)] {
             let c = s.diverge_counters().expect("pe-diverge");
-            assert!(c.cuts_compared > 0 && c.cuts_matched == c.cuts_compared && c.diverged == 0, "{who}: {c:?}");
+            assert!(c.desyncs == 0 && c.episodes == 0, "{who}: {c:?}");
         }
         assert_eq!(sim.final_root(), sim_b.final_root(), "equal roots at the same final cut");
         let on_a = head(&sim.published().expect("A's view")).expect("A's head");
@@ -3417,37 +3375,6 @@ B's console {notices_b:?}",
                 "{who} sees A walked forward: {h:?} from {start:?}"
             );
         }
-    }
-
-    /// A join that takes no step for `T_join` fails at A, and takes the line back once the cut is final after all
-    /// (app.md 4 and 7's reds). With `T_join` shortened, B starts agreement at E but holds off its import past it: A's
-    /// console says the join failed and the session can't confirm changes. Then B imports, catches up and votes, and
-    /// A's console says B joined after all.
-    #[test]
-    #[cfg_attr(debug_assertions, ignore = "release only, as a two-machine run (@coordinator-opus): run with --release")]
-    fn a_join_held_past_t_join_fails_and_joins_after_all_once_the_cut_is_final() {
-        use crate::join::{T_JOIN, join_failed, joined_after_all};
-        const SHORT: Duration = Duration::from_millis(1500);
-        // The setup's steps (B's hello, the welcome, the ready) under the product's T_join: under a loaded parallel run
-        // B's hello can take longer than SHORT, and A would fail the join before the Admit (two-pe-app-join-tests
-        // item). SHORT only once E is final, for the step this test holds back.
-        let CutPair { host, mut sim, mut notices, cj, me_a, me_b, t_join } = cut_pair(T_JOIN, 8);
-        t_join.store(u64::try_from(SHORT.as_nanos()).unwrap(), std::sync::atomic::Ordering::Relaxed);
-        let e = cj.e.at;
-        // B holds off: its node exists, but nothing imports E or votes.
-        let failed = run_until(&mut sim, &host, &mut notices, SHORT * 3, |_| false);
-        assert!(!failed, "nothing to wait for");
-        assert!(notices.contains(&join_failed(me_b)), "A's console says the join failed: {notices:?}");
-        let (mut sim_b, _, _) = joining_sim(cj, me_a, &host);
-        let mut notices_b = Vec::new();
-        let after_all = run_both(
-            &host,
-            [(&mut sim, &mut notices), (&mut sim_b, &mut notices_b)],
-            Duration::from_secs(40),
-            |a, b, la| la.contains(&joined_after_all(me_b)) && both_past(a, b, e),
-        );
-        println!("A's console {notices:?}; B's console {notices_b:?}");
-        assert!(after_all, "A's console takes the failed join back once the cut is final: {notices:?}");
     }
 
     #[test]
@@ -3568,7 +3495,9 @@ B's console {notices_b:?}",
         assert!(ended, "B's join didn't end: A's console {notices:?}");
         let cj = joiner.join().unwrap().expect("B in on the invite alone");
         assert!(notices.contains(&joining_by_invite(me_b)), "A's console: {notices:?}");
-        assert!(cj.members.contains(&me_a) && cj.members.contains(&me_b));
+        // (M2 F6, F5's live join) The welcome goes before A's `Admit` (the joiner builds first), so it names the session
+        // as it was: A. B's own fold counts B once it starts from its image (`CutJoin::members`' doc).
+        assert!(cj.members.contains(&me_a), "the welcome's members {:?}, A {me_a:?}", cj.members);
 
         // A third machine, the same invite: A's inviter answers it itself.
         let mut c = Endpoint::bind([23; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
@@ -3650,7 +3579,7 @@ B's console {notices_b:?}",
         let keys = TestKeys::new(3, 2);
         let line = pe_world::preset::m1_line();
         let genesis = Cut { at: CutRef { line, height: 0, frame: pe_seams::Frame(0) }, heads: Vec::new() };
-        let cfg = pe_agree::NodeConfig::new(line, keys.sorted_keys(), genesis);
+        let cfg = crate::genesis::world_node(line, keys.sorted_keys(), genesis);
         let node = Node::new(cfg, Box::new(keys.signer(0)), Box::new(keys.clone()), pe_seams::HostTime(0));
         let mut node = session_node(node, 7);
         let point = pe_seams::SigPoint {
@@ -3781,7 +3710,11 @@ B's console {notices_b:?}",
         // roots. In wall time at the default timeouts (0.1 s cadence, 0.3-10 s timeout), each view lasts at most
         // about 10.1 s, so 6 views are at most about 61 s; unloaded they took 1-3.4 s each.
         const RESUME_VIEWS: u64 = 6;
-        // Only a hang guard: the bound is in views.
+        // (M2 F6) No views any more: the settled frame resumes within RESUME of the path's return, about the old bound
+        // of RESUME_VIEWS views at their longest (10.1 s each). Measured on the vote: 3.9-13.5 s.
+        const RESUME: Duration = Duration::from_secs(61);
+        let _ = RESUME_VIEWS;
+        // Only a hang guard.
         const HANG: Duration = Duration::from_secs(90);
         let host = crate::clock::shared();
         let DarkPair { mut sims, logs, ports, clocks, dark, relays } = dark_pair_with(&host, tweak);
@@ -3791,20 +3724,16 @@ B's console {notices_b:?}",
         // Both finalize before the blackout: bounded in views, as the resume is, with HANG as a hang guard. A first
         // final cut takes about the resume's views (three times them is allowed, for a start's timeouts); a 20 s
         // wall-time bound failed on main at 12 ms of stepping a frame (logic/load-rows-sim's PE_LOADSIM_FRAME_US).
-        run(
-            &mut sims,
-            &mut |s| {
-                s.iter().all(|(sim, _)| sim.stats().finalized > 0)
-                    || s.iter().any(|(sim, _)| sim.agree_stats().view > 3 * RESUME_VIEWS)
-            },
-            HANG,
-        );
+        run(&mut sims, &mut |s| s.iter().all(|(sim, _)| sim.stats().settled.is_some_and(|h| h.0 > 0)), HANG);
         assert!(
-            sims.iter().all(|(sim, _)| sim.stats().finalized > 0),
+            sims.iter().all(|(sim, _)| sim.stats().settled.is_some_and(|h| h.0 > 0)),
             "nothing final before the blackout: {:?}",
-            sims.iter().map(|(s, _)| (s.stats().clone(), s.agree_stats().view)).collect::<Vec<_>>()
+            sims.iter().map(|(s, _)| s.stats().clone()).collect::<Vec<_>>()
         );
-        println!("first final cuts at views {:?}", sims.iter().map(|(s, _)| s.agree_stats().view).collect::<Vec<_>>());
+        println!(
+            "settled before the blackout at {:?}",
+            sims.iter().map(|(s, _)| s.settled_frame()).collect::<Vec<_>>()
+        );
         dark.store(true, Ordering::Relaxed);
         let dark_since = Instant::now();
         run(&mut sims, &mut |_| false, EDIT_AT);
@@ -3852,34 +3781,27 @@ B's console {notices_b:?}",
         let back = Instant::now();
         // Counted from the path's return, not from before the blackout: a cut voted just before it went dark can
         // finalize during the blackout, and would count as resumed at once.
-        let before: Vec<u64> = sims.iter().map(|(s, _)| s.stats().finalized).collect();
-        let views_back: Vec<u64> = sims.iter().map(|(s, _)| s.agree_stats().view).collect();
+        let before: Vec<Option<pe_seams::Frame>> = sims.iter().map(|(s, _)| s.settled_frame()).collect();
         // Every entry made up to the blackout's end, both chains, must become final on both sides.
         let heads: Vec<_> = sims.iter().map(|(s, _)| s.local_head().expect("a local chain")).collect();
         let made: Vec<u64> = sims.iter().map(|(s, _)| s.stats().inputs).collect();
         let resumed = run(
             &mut sims,
             &mut |s| {
-                // Done once both resumed, or once either is past the bound (it fails below).
-                s.iter().enumerate().all(|(i, (sim, _))| sim.stats().finalized > before[i])
-                    || s.iter().zip(&views_back).any(|((sim, _), v)| sim.agree_stats().view > v + RESUME_VIEWS)
+                // Done once both resumed; past RESUME it fails below.
+                s.iter().enumerate().all(|(i, (sim, _))| sim.settled_frame() > before[i])
             },
-            HANG,
+            RESUME,
         );
-        let resumed = resumed && sims.iter().enumerate().all(|(i, (sim, _))| sim.stats().finalized > before[i]);
+        let resumed = resumed && sims.iter().enumerate().all(|(i, (sim, _))| sim.settled_frame() > before[i]);
         let resumed_after = back.elapsed();
-        let views_to_resume: Vec<u64> =
-            sims.iter().zip(&views_back).map(|((s, _), v)| s.agree_stats().view.saturating_sub(*v)).collect();
         // Every entry final: bounded by progress, as the resume is by views. It fails only once a member's finality
         // stood still for RESUME_VIEWS views; while it advances, a loaded machine is given the time. A 30 s wall-time
         // bound ran out at 38.9 s with finality resumed in one view (@integrator-13's timing-l2-p2.log).
-        let all_in = |s: &Machines| {
-            s.iter().all(|(sim, _)| {
-                sim.final_cut().is_some_and(|c| heads.iter().all(|(chain, seq)| c.includes(chain, *seq)))
-            })
-        };
-        let mut moved: Vec<(u64, u64)> =
-            sims.iter().map(|(s, _)| (s.stats().finalized, s.agree_stats().view)).collect();
+        let all_in =
+            |s: &Machines| s.iter().all(|(sim, _)| heads.iter().all(|(chain, seq)| sim.settled_through(chain, *seq)));
+        let mut moved: Vec<(Option<pe_seams::Frame>, Instant)> =
+            sims.iter().map(|(s, _)| (s.settled_frame(), Instant::now())).collect();
         let mut stood_still = false;
         let all_final = run(
             &mut sims,
@@ -3888,10 +3810,10 @@ B's console {notices_b:?}",
                     return true;
                 }
                 for (i, (sim, _)) in s.iter().enumerate() {
-                    let (fin, view) = (sim.stats().finalized, sim.agree_stats().view);
+                    let fin = sim.settled_frame();
                     if fin > moved[i].0 {
-                        moved[i] = (fin, view);
-                    } else if view > moved[i].1 + RESUME_VIEWS {
+                        moved[i] = (fin, Instant::now());
+                    } else if moved[i].1.elapsed() > RESUME {
                         stood_still = true;
                     }
                 }
@@ -3916,9 +3838,9 @@ B's console {notices_b:?}",
         // Both edits' fates on both machines. In M1 a machine decides finality only for its own changes (api.md 5.4,
         // `mine`), so its own edit must settle as final, and the other's must be stepped here; the final cuts above
         // include both, and the Late count below shows neither was voided.
-        let fate = |p: &Ports, c| p.log.wait(c, Wait::Final, Instant::now());
+        let fate = |p: &Ports, c| p.log.wait(c, Wait::Settled, Instant::now());
         let settled = |s: Status, is_final: bool| {
-            matches!(s, Status::Final | Status::Dropped | Status::Unknown) || (s == Status::Refused && is_final)
+            matches!(s, Status::Settled | Status::Dropped | Status::Unknown) || (s == Status::Refused && is_final)
         };
         let done = |i: usize, j: usize| {
             fate(&ports[i], edits[j]).is_some_and(|f| settled(f.status, f.is_final) || (i != j && f.frame.is_some()))
@@ -3927,7 +3849,7 @@ B's console {notices_b:?}",
         // (it had 10 s, the same class as the final wait above): HANG is only a hang guard.
         run(&mut sims, &mut |_| (0..2).all(|i| (0..2).all(|j| done(i, j))), HANG);
         println!(
-            "after the path came back: finality resumed {resumed} ({resumed_after:?}, views per machine {views_to_resume:?}); every entry final {all_final} ({all_final_after:?})"
+            "after the path came back: the settled frame resumed {resumed} ({resumed_after:?}); every entry settled {all_final} ({all_final_after:?})"
         );
         for (i, p) in ports.iter().enumerate() {
             for (j, c) in edits.iter().enumerate() {
@@ -3935,7 +3857,7 @@ B's console {notices_b:?}",
                 println!("machine {i}: machine {j}'s edit {:?}", f.as_ref().map(|f| (f.status, f.frame, &f.outcome)));
                 // Unknown: in the final order, but a repair replaced the state it was stepped on here (api.md 5.4).
                 let expected: &[Status] =
-                    if i == j { &[Status::Final, Status::Unknown] } else { &[Status::Accepted, Status::Unknown] };
+                    if i == j { &[Status::Settled, Status::Unknown] } else { &[Status::Accepted, Status::Unknown] };
                 assert!(
                     f.as_ref().is_some_and(|f| expected.contains(&f.status)),
                     "machine {i}: machine {j}'s edit, queued during the blackout, is not {expected:?}: {f:?}"
@@ -4013,21 +3935,8 @@ B's console {notices_b:?}",
                 st.lead
             );
         }
-        assert!(
-            resumed,
-            "finality did not resume (views per machine since the return {views_to_resume:?}, {resumed_after:?})"
-        );
-        // Resuming takes a new view at least (the one running at the return can't commit alone); 0 would mean the
-        // agreement reports no view, and the bound below would hold vacuously.
-        assert!(
-            views_to_resume.iter().all(|v| *v >= 1),
-            "no view counted: {views_to_resume:?} (S3 v1.9's view unreported?)"
-        );
-        assert!(
-            views_to_resume.iter().all(|v| *v <= RESUME_VIEWS),
-            "finality took {views_to_resume:?} views to resume, over {RESUME_VIEWS} ({resumed_after:?})"
-        );
-        assert!(all_final, "not every entry made became final on both sides");
+        assert!(resumed, "the settled frame did not resume within {RESUME:?} ({resumed_after:?})");
+        assert!(all_final, "not every entry made settled on both sides");
         // The links: closed and redialled, or never closed.
         for (i, (sim, _)) in sims.iter().enumerate() {
             let st = sim.stats();
@@ -4175,7 +4084,11 @@ B's console {notices_b:?}",
             run_pair(&host, sims, until, max)
         };
         assert!(
-            run(&mut sims, &mut |s| s.iter().all(|(sim, _)| sim.stats().finalized > 0), Duration::from_secs(20)),
+            run(
+                &mut sims,
+                &mut |s| s.iter().all(|(sim, _)| sim.stats().settled.is_some_and(|h| h.0 > 0)),
+                Duration::from_secs(20)
+            ),
             "nothing final before the dropout: {:?}",
             sims.iter().map(|(s, _)| s.stats().clone()).collect::<Vec<_>>()
         );
@@ -4185,10 +4098,10 @@ B's console {notices_b:?}",
         run(&mut sims, &mut |_| false, DROPOUT);
         dark.store(false, Ordering::Relaxed);
         let back = Instant::now();
-        let before: Vec<u64> = sims.iter().map(|(s, _)| s.stats().finalized).collect();
+        let before: Vec<Option<pe_seams::Frame>> = sims.iter().map(|(s, _)| s.settled_frame()).collect();
         let resumed = run(
             &mut sims,
-            &mut |s| s.iter().enumerate().all(|(i, (sim, _))| sim.stats().finalized > before[i]),
+            &mut |s| s.iter().enumerate().all(|(i, (sim, _))| sim.settled_frame() > before[i]),
             resume_within,
         );
         let resumed_after = back.elapsed();

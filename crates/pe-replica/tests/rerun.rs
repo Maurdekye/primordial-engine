@@ -112,6 +112,8 @@ fn pushes(world: &World, to: u64, late: u64) -> (Source, Source, SignedEntry) {
 
 fn replica(world: World) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
 }

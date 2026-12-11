@@ -1,21 +1,18 @@
 //! pe-diverge on the simulation thread (app.md 3, steps 1 and 5; docs/spec/divergence.md).
 //!
-//! The loop owns a [`Diverge`] and what pe-diverge leaves to its embedding:
-//! - the cuts agreement asked a root for, kept by `CutRef` until a cut past them is final, because a `RootSplit`
-//!   names only the cut's `CutRef` and pe-diverge replays to the whole `Cut` (its heads);
-//! - step 5's one ordered list: each `finalize` result right after its cut's `CutFinal` (first if that `CutFinal` came
-//!   in an earlier tick), and `RootSplit`s in the order S3 queued them;
-//! - its actions: revotes go to [`Agreement::vote`] with the current verdict, a self-test runs here, and a fault
-//!   bundle goes to the I/O thread's bounded queue, never written on this thread;
+//! The loop owns a [`Diverge`] and what pe-diverge leaves to its embedding (M2 F6):
+//! - each tick, the frame signatures' pair states (pe-agree's `pair_states()`), the present set and the line;
+//! - its actions: a self-test runs here and its verdict goes back ([`Diverge::self_test_done`]); a world to take
+//!   goes to the Sim, whose history fetch takes it ([`Diverge::world_taken`]); a fault bundle goes to the I/O
+//!   thread's bounded queue, never written on this thread;
 //! - the physics self-test: the digest of pe-physics's fixed scene, taken at start-up and again on each
-//!   `RunSelfTest`. A different digest is `Failed`; the same is `Passed`. A vote never claims a test that did not run.
-//!   Once `--inject-fault-at`'s fault has fired on this machine, the verdict is `Failed` by injection whatever the
-//!   digest ([`crate::fault`]): the notice and every bundle's `build` line say so, beside the real digest's verdict.
+//!   `RunSelfTest`. A different digest fails it; the same passes. Once `--inject-fault-at`'s fault has fired on this
+//!   machine, it fails by injection whatever the digest ([`crate::fault`]): the notice and every bundle's `build` line
+//!   say so, beside the real digest's verdict.
 //!   In M1 it runs on the simulation thread while it takes under a frame on M1's machines (app.md 1), and the
 //!   start-up digest is the value R-G1's hello will carry. Both are taken on the simulation thread (the start-up one
 //!   at the first step), so both see that thread's floating-point mode, which the digest depends on (@vdw-physics).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
@@ -23,20 +20,13 @@ use std::thread::JoinHandle;
 use pe_diverge::{Action, Config, Counters, Diverge, FaultBundle};
 use pe_physics::SelfTestDigest;
 use pe_seams::agree::Fault;
-use pe_seams::{
-    AgreeEvent, Agreement, Cut, CutRef, FinalCut, Finalized, FrameClock, HostTime, MemberKey, Outgoing, Replica,
-    SelfTest, VoteResult,
-};
+use pe_seams::{Agreement, Frame, FrameClock, HostTime, MemberKey, Outgoing, PairView, Replica};
 
 use crate::fault::Fault as InjectedFault;
 use crate::sim::SimStats;
 
 /// Fault bundles waiting for the I/O thread: past this many, a bundle is dropped and counted, never waited for.
 pub const BUNDLE_QUEUE: usize = 8;
-
-/// The most cuts kept for a later `RootSplit`. Agreement asks roots for a handful of cuts above the final one; this
-/// only bounds a run whose finality stopped for good.
-const CUTS_KEPT: usize = 256;
 
 /// The fault-bundle folder of the machine whose identity seed is the file `identity`: `<its name>.bundles` beside it,
 /// as the build folder ([`crate::builds::build_dir`]), so two instances on one PC never write one bundle name twice
@@ -76,17 +66,10 @@ fn cpu_features() -> String {
     }
 }
 
-/// The self-test's verdict for `split`: `Passed` when the digest now equals start-up's, `Failed` otherwise, and
-/// `Failed` when either run could not complete, since nothing then vouches for this machine's physics.
-pub fn verdict(
-    startup: &Result<SelfTestDigest, String>,
-    now: &Result<SelfTestDigest, String>,
-    split: CutRef,
-) -> SelfTest {
-    match (startup, now) {
-        (Ok(a), Ok(b)) if a.digest == b.digest => SelfTest::Passed { split },
-        _ => SelfTest::Failed { split },
-    }
+/// Whether the self-test passed: the digest now equals start-up's. It fails when either run could not complete, since
+/// nothing then vouches for this machine's physics.
+pub fn passed(startup: &Result<SelfTestDigest, String>, now: &Result<SelfTestDigest, String>) -> bool {
+    matches!((startup, now), (Ok(a), Ok(b)) if a.digest == b.digest)
 }
 
 /// The console's line for a self-test that found the thread's floating-point mode other than the default, and reset it
@@ -101,11 +84,12 @@ fn mode_notice(which: &str) -> String {
 
 /// The console's line for a self-test that the injected fault fails ([`crate::fault`]): it names the injection and
 /// the real digest's verdict, so nobody reads it as a physics fault.
-fn injected_notice(cut: CutRef, f: &InjectedFault, real_failed: bool) -> String {
+fn injected_notice(at: Frame, f: &InjectedFault, real_failed: bool) -> String {
     let real = if real_failed { "failed too" } else { "passed" };
     format!(
-        "divergence: the physics self-test for the split at {cut:?} reports Failed BY INJECTION ({}, a deliberate test \
-         fault, not a physics fault); the real self-test {real}",
+        "divergence: the physics self-test for the desync at frame {} reports Failed BY INJECTION ({}, a deliberate \
+         test fault, not a physics fault); the real self-test {real}",
+        at.0,
         f.source()
     )
 }
@@ -134,36 +118,26 @@ pub fn startup_self_test() -> &'static StartupSelfTest {
     })
 }
 
+/// (M2 F6) A world pe-diverge asked to take: the members to ask, in order, and the frame the image must be at or above
+/// (none after a recheck answered `NotKept`).
+pub(crate) type Take = (Vec<MemberKey>, Option<Frame>);
+
 /// pe-diverge's state on the simulation thread, with the I/O thread it writes bundles through.
 pub(crate) struct DivergeLoop {
     pub(crate) d: Diverge,
     /// The self-test digest taken at start-up: at the first step, on the simulation thread.
     startup: Option<Result<SelfTestDigest, String>>,
-    /// The cuts agreement asked a root for, above the final cut.
-    cuts: BTreeMap<CutRef, Cut>,
     /// The bundles' `build` line ([`build_line`]), computed for the first bundle written.
     build: Option<String>,
     io: Option<BundleWriter>,
 }
 
 impl DivergeLoop {
-    /// Keep `e`'s state servable for `joiner` until it has fetched it (joins at n >= 3; pe-diverge's `expect_join`,
-    /// @diverge-eng). `false` if pe-diverge couldn't (E no longer servable here).
-    pub(crate) fn expect_join(
-        &mut self,
-        replica: &mut dyn pe_seams::Replica,
-        joiner: MemberKey,
-        e: pe_seams::agree::CutRef,
-        now: HostTime,
-    ) -> bool {
-        self.d.expect_join(replica, joiner, e, now)
-    }
-
     /// `bundles` is the folder fault bundles are written to, by a `pe-io` thread started here; `None` writes none
     /// (each is counted as dropped and logged).
     pub(crate) fn new(me: MemberKey, cfg: Config, bundles: Option<PathBuf>) -> std::io::Result<DivergeLoop> {
         let io = bundles.map(BundleWriter::start).transpose()?;
-        Ok(DivergeLoop { d: Diverge::new(me, cfg), startup: None, cuts: BTreeMap::new(), build: None, io })
+        Ok(DivergeLoop { d: Diverge::new(me, cfg), startup: None, build: None, io })
     }
 
     /// The start-up digest, taken now if not yet.
@@ -181,16 +155,6 @@ impl DivergeLoop {
         self.d.counters()
     }
 
-    /// Before step 4's `drive`: the cuts agreement wants roots for now, the list the driver walks.
-    pub(crate) fn note_cuts(&mut self, agree: &dyn Agreement) {
-        for c in agree.wants_roots() {
-            self.cuts.entry(c.at).or_insert(c);
-        }
-        while self.cuts.len() > CUTS_KEPT {
-            self.cuts.pop_first();
-        }
-    }
-
     /// Step 1: a Repair-lane message.
     pub(crate) fn receive(
         &mut self,
@@ -204,112 +168,65 @@ impl DivergeLoop {
         self.d.receive(from, bytes, replica, agree, now, clock)
     }
 
-    /// Step 5: S3's events drained this tick and the driver's `finalize` results, as one ordered list; then
-    /// pe-diverge's time, and its actions. Returns the Repair-lane messages to send.
+    /// Step 5: the pair states this tick (pe-agree's `pair_states()`), then pe-diverge's time, and its actions. Returns
+    /// the Repair-lane messages to send, and the world to take, if pe-diverge asked for one ([`Action::TakeWorld`]: the
+    /// members to ask in turn, and the frame its image must be at or above).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
-        events: &[AgreeEvent],
-        finalized: &[(CutRef, Finalized)],
-        passed: Option<&FinalCut>,
+        pairs: &[PairView],
         replica: &mut dyn Replica,
         agree: &mut dyn Agreement,
         now: HostTime,
         clock: &dyn FrameClock,
-        self_test: &mut SelfTest,
         injected: Option<&InjectedFault>,
+        may_hold: bool,
         stats: &mut SimStats,
         notices: &mut Vec<String>,
-    ) -> Vec<Outgoing> {
-        // `--inject-fault-at`'s fault, once it has fired here: every self-test from then on reports `Failed`.
+    ) -> (Vec<Outgoing>, Option<Take>) {
+        // `--inject-fault-at`'s fault, once it has fired here: every self-test from then on fails.
         let injected = injected.filter(|f| f.fired());
         let first = self.startup.is_none();
         if self.startup().as_ref().is_ok_and(|d| d.mode_reset) && first {
             stats.self_test_mode_resets += 1;
             notices.push(mode_notice("start-up"));
         }
-        // `NotReady` is the driver's: it asks `finalize` again on the next tick.
-        let results: Vec<(CutRef, Finalized)> =
-            finalized.iter().filter(|(_, f)| !matches!(f, Finalized::NotReady)).cloned().collect();
-        let fc = agree.final_cut().cloned();
-        let final_frame = fc.as_ref().map(|f| f.cut.at.frame);
-        // A result is for the final cut the driver passed (`passed`): `final_cut()`, or (C) an older one whose root the
-        // replica worked on across calls, passed again after `final_cut()` moved on. Either is compared against its
-        // own root; only a cut neither gives (none today) is told as final without a verdict.
-        let on_final =
-            |d: &mut Diverge, cut: &CutRef, f: Finalized, replica: &mut dyn Replica, agree: &mut dyn Agreement| {
-                match passed.filter(|p| p.cut.at == *cut).or(fc.as_ref().filter(|fc| fc.cut.at == *cut)) {
-                    Some(fc) => d.on_final(fc, f, replica, agree, now, clock),
-                    None => d.on_cut_final(*cut),
-                }
-            };
-        let in_list: BTreeSet<CutRef> = events
-            .iter()
-            .filter_map(|e| match e {
-                AgreeEvent::CutFinal { cut, .. } => Some(*cut),
-                _ => None,
-            })
-            .collect();
-        for (cut, f) in results.iter().filter(|(c, _)| !in_list.contains(c)) {
-            on_final(&mut self.d, cut, *f, replica, agree);
-        }
-        for e in events {
-            match e {
-                AgreeEvent::CutFinal { cut, .. } => match results.iter().find(|(c, _)| c == cut) {
-                    Some((_, f)) => on_final(&mut self.d, cut, *f, replica, agree),
-                    None => self.d.on_cut_final(*cut),
-                },
-                // A split for a cut at or below the final cut's frame is settled already (pe-app's split set skips
-                // it too).
-                AgreeEvent::RootSplit { cut, .. } if final_frame.is_some_and(|f| cut.frame <= f) => {}
-                AgreeEvent::RootSplit { cut, roots } => match self.cuts.get(cut) {
-                    Some(c) => {
-                        let c = c.clone();
-                        self.d.on_root_split(&c, roots, replica, agree, now, clock);
-                    }
-                    None => {
-                        stats.splits_unknown += 1;
-                        notices.push(format!("divergence: a root split at {cut:?}, a cut this machine never voted on"));
-                    }
-                },
-                _ => {}
-            }
-        }
-        if let Some(f) = final_frame {
-            self.cuts.retain(|c, _| c.frame > f);
-        }
-        // v0.1.3's joiner refresh asks the other member at n = 2 (divergence.md 4.5b).
-        self.d.set_members(&agree.members());
+        self.d.set_members(&agree.present());
+        self.d.set_line(agree.line());
+        // The tick first: a rung that ended this tick (a recheck's swap) is seen before the pairs that it brought back
+        // in step end the episode, so its cure is counted.
         let out = self.d.tick(now, clock, replica, agree);
-        // What pe-diverge did, for the log: a handful per final cut while a machine diverges, none while healthy.
+        self.d.on_pairs(pairs, now);
+        // What pe-diverge did, for the log: a handful per desync, none while healthy.
         notices.extend(self.d.events().into_iter().map(|e| format!("divergence: {e:?}")));
         notices.extend(self.d.notes().into_iter().map(|n| format!("divergence: {n}")));
+        stats.desync_episodes = self.d.counters().episodes;
+        stats.desync_episodes_ended = self.d.counters().episodes_ended;
+        let mut take = None;
         for a in self.d.actions() {
             match a {
-                Action::Revote { cut, root } => match agree.vote(&cut, root, *self_test) {
-                    VoteResult::Voted | VoteResult::AlreadyVotedThisView => stats.revotes += 1,
-                    _ => stats.revotes_refused += 1,
-                },
-                Action::RunSelfTest { cut } => {
-                    let now = self_test_digest();
-                    if now.as_ref().is_ok_and(|d| d.mode_reset) {
+                Action::RunSelfTest { at } => {
+                    let now_digest = self_test_digest();
+                    if now_digest.as_ref().is_ok_and(|d| d.mode_reset) {
                         stats.self_test_mode_resets += 1;
-                        notices.push(mode_notice(&format!("split at {cut:?}'s")));
+                        notices.push(mode_notice(&format!("desync at frame {}'s", at.0)));
                     }
-                    let real = verdict(self.startup(), &now, cut);
+                    let real = passed(self.startup(), &now_digest);
                     stats.self_tests += 1;
-                    let failed = matches!(real, SelfTest::Failed { .. });
-                    if failed {
+                    if !real {
                         stats.self_tests_failed += 1;
-                        notices.push(format!("divergence: the physics self-test for the split at {cut:?} failed"));
+                        notices
+                            .push(format!("divergence: the physics self-test for the desync at frame {} failed", at.0));
                     }
-                    *self_test = real;
+                    let mut failed = !real;
                     if let Some(f) = injected {
                         stats.self_tests_injected += 1;
-                        *self_test = SelfTest::Failed { split: cut };
-                        notices.push(injected_notice(cut, f, failed));
+                        failed = true;
+                        notices.push(injected_notice(at, f, !real));
                     }
+                    self.d.self_test_done(failed, now);
                 }
+                Action::TakeWorld { from, at_least } => take = Some((from, at_least)),
                 Action::WriteBundle(mut b) => {
                     let startup = match self.startup() {
                         Ok(h) => format!("{h:?}"),
@@ -319,8 +236,18 @@ impl DivergeLoop {
                     // Only a bundle that will be written needs its build line; the first one computes it here, on the
                     // simulation thread (the hello has computed `build_id` already in a session).
                     if self.io.is_some() {
+                        // (D7) The episode's first bundle carries the replay evidence, taken before a world taken
+                        // replaces my state, unless a serve's hold is pending (`may_hold`): a new hold would cancel
+                        // it. Then it goes without, counted in `evidence_skipped`.
+                        if b.rung == 0 && b.state_at_base.is_empty() {
+                            if may_hold {
+                                self.d.capture_evidence(&mut b, replica, agree, clock.rate_hz());
+                            } else {
+                                self.d.skip_evidence();
+                            }
+                        }
                         let build = self.build.get_or_insert_with(build_line);
-                        b.build = format!("{build}; self-test at start-up {startup}, verdict {self_test:?}");
+                        b.build = format!("{build}; self-test at start-up {startup}");
                         if let Some(f) = injected {
                             let ball = f.ball().map_or_else(|| "none".into(), |b| format!("{:x}", b.to_u128()));
                             b.build.push_str(&format!(
@@ -339,7 +266,7 @@ impl DivergeLoop {
                 }
             }
         }
-        out
+        (out, take)
     }
 }
 
@@ -383,22 +310,16 @@ impl Drop for BundleWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pe_seams::{Frame, LineId};
-
-    fn split() -> CutRef {
-        CutRef { line: LineId::default(), height: 3, frame: Frame(30) }
-    }
-
     /// The same digest passes; a changed digest, or a self-test that could not run, fails (@coordinator-opus).
     #[test]
-    fn a_changed_digest_gives_failed() {
+    fn a_changed_digest_fails() {
         let now = self_test_digest();
-        assert_eq!(verdict(&now, &self_test_digest(), split()), SelfTest::Passed { split: split() });
+        assert!(passed(&now, &self_test_digest()));
         // pe-physics's own test shows a perturbed scene gives another digest; here, any other digest fails.
         let other = Ok(SelfTestDigest { digest: pe_physics::CheckHash([0x5a; 32]), mode_reset: false });
         assert_ne!(other, now);
-        assert_eq!(verdict(&other, &now, split()), SelfTest::Failed { split: split() });
-        assert_eq!(verdict(&Err("no".into()), &now, split()), SelfTest::Failed { split: split() });
+        assert!(!passed(&other, &now));
+        assert!(!passed(&Err("no".into()), &now));
     }
 
     /// A bundle goes to the I/O thread and lands in the folder; dropping the writer waits for it.
@@ -408,7 +329,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().unwrap().join(format!("pe-app-bundles-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let b = FaultBundle { cut: split(), ..FaultBundle::default() };
+        let b = FaultBundle { at: Frame(240), ..FaultBundle::default() };
         let name = b.name();
         let w = BundleWriter::start(dir.clone()).unwrap();
         w.tx.try_send(Box::new(b.clone())).unwrap();

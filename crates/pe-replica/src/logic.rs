@@ -154,6 +154,19 @@ pub trait ScriptRunner: Send {
         let _ = cancel;
         if self.holds(module) { Ok(()) } else { Err(Waited::Failed(MODULE_NOT_HELD.to_string())) }
     }
+    /// (M2 F6 E) Whether this machine's build of `module` failed for good (the build service reported it): the replica
+    /// takes the module as one that won't come, as a lost change. The default never fails.
+    fn build_failed(&self, module: &Hash) -> bool {
+        let _ = module;
+        false
+    }
+    /// (M2 F6 E, @engine-architect's ruling on F5 row 1, part 2) Whether this machine's build of `module` is under
+    /// way (the build service started it and it hasn't loaded or failed): the replica never counts such a module as
+    /// one that won't come, however long it takes (a slow build lags, never splits). The default builds nothing.
+    fn building(&self, module: &Hash) -> bool {
+        let _ = module;
+        false
+    }
     /// How long [`ScriptRunner::wait_loaded`] has waited in all: this machine's, for a progress line. The default never
     /// waits.
     fn waited(&self) -> std::time::Duration {

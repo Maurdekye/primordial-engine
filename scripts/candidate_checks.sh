@@ -118,9 +118,11 @@ if [ "$pass" = ignored ]; then
     a_far_group_s_change_and_what_it_does_to_this_group
   step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
     --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs \
-    --skip resolve_cost::l4_piece4_runs
+    --skip resolve_cost::l4_piece4_runs --skip sim::tests::timed::
   step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
     --include-ignored --test-threads=1
+  # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
+  step timed cargo test -p pe-app --release --locked --lib -- sim::tests::timed:: --include-ignored --test-threads=1
   if [ ${#fails[@]} -gt 0 ]; then
     echo "candidate: FAIL, the ignored pass on $where: ${fails[*]}"
     exit 1
@@ -146,9 +148,11 @@ fi
 if touched crates; then
   step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
     --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs \
-    --skip resolve_cost::l4_piece4_runs
+    --skip resolve_cost::l4_piece4_runs --skip sim::tests::timed::
   step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
     --include-ignored --test-threads=1
+  # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
+  step timed cargo test -p pe-app --release --locked --lib -- sim::tests::timed:: --include-ignored --test-threads=1
 fi
 
 if [ ${#fails[@]} -gt 0 ]; then

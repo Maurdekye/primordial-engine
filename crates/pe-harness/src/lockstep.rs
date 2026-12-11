@@ -1,46 +1,52 @@
-//! `LockstepAgreement`: the lockstep mock behind S3's [`Agreement`] and [`EntrySource`] (DESIGN.md 12, M0 step 2).
+//! `LockstepAgreement`: the lockstep mock behind S3's [`Agreement`] and [`EntrySource`] (DESIGN.md 12, M0 step 2; M2
+//! F6 H, no vote).
 //!
-//! It keeps the old unanimous rule on purpose, so P8 still bites on a real run: a cut is final only when every
-//! member has voted the same root for it, so one silent member stops finality, and the mock reports `Paused` once the
-//! final frame lags its clock by more than the old 2 s window. It exists only to test the harness and the node
-//! driver over the real seam traits. It is never a reference for pe-agree.
-//!
+//! It exists only to test the harness and the node driver over the real seam traits, and is never a reference for
+//! pe-agree. Since M2 F6 there is no vote and nothing is final: a frame is **settled** below h.
 //! - **Entries** are S1's signed entries, verified with test_util's [`TestKeys`]. Two different entries at one
-//!   (chain, seq) are an equivocation. An entry stamped below an earlier stamp of its chain is predicted absent.
+//!   (chain, seq) are an equivocation. An entry stamped below an earlier stamp of its chain is predicted absent, and
+//!   reported void (`BackStamped`) once the frame it would apply in settles.
 //! - **Dissemination** (S3's line, coordinator): each new valid entry is relayed once (the fast path),
-//!   and a member that lacks an entry a known cut names fetches it by name from the others (the guarantee). So every
-//!   honest member holds what a cut covers before it can vote for it, and P4's void sets can be equal.
-//! - **Cuts** come every `cadence_ns` (a duration, converted at the clock's rate). For the cut at frame `f`, each
-//!   member sends a signed mark naming the last entry stamped below `f` in the contiguous held prefix of its own
-//!   chain. With every member's mark the cut is known; a member votes once it holds every entry the cut includes (the
-//!   d1 rule, through `wants_roots`).
-//! - **Only a covered entry can be void** (coordinator). An uncovered entry stamped below a final cut's
-//!   frame is held but never applied (parked), with no event. The first final cut that covers an entry voids it if
-//!   it is back-stamped (`BackStamped`) or stamped below the previous final cut's frame (`Late`), on every member
-//!   alike. Voids are never decided by arrival.
-//! - **The genesis cut** is height 0 at frame 0 and includes nothing, so `final_entries(genesis, c)` is the final
-//!   log up to `c`.
-//! - **Wire:** a tag byte, then an entry (S1's encoding), a mark or a vote. Marks and votes are signed by their
-//!   author and must come from it. A fault blames the sender, except an equivocation, which the two signed
-//!   entries prove against their author. `receive` never panics; bad bytes are a [`Fault`] and an event.
+//!   and a member that lacks an entry a known mark names fetches it by name from the others (the guarantee).
+//! - **Settling, unanimous on purpose:** every `cadence_ns` (a duration, converted at the clock's rate) each member
+//!   sends a signed mark naming the last entry stamped below the grid frame `f` in the contiguous held prefix of its
+//!   own chain. Once every member's mark for `f` is known and every entry they name is held, `f` settles: h moves to
+//!   `f` ([`EntrySource::horizon`]). One silent member stops it, so P8 still bites: the mock reports `Paused` once
+//!   the settled frame lags its clock by more than the old 2 s window.
+//! - **Served:** an entry stamped below the settled frame that no settled mark covers (it reached the author's
+//!   chain after the mark) is held and never served, with no event: it can't change a settled frame.
+//! - **Frame signatures** ([`Agreement::sign_frame`]): a member signs its state at a signature frame and sends it to
+//!   the others. Each pair of members is compared on the frames both signed: with equal digests, equal roots are in
+//!   step and different roots are desynced; digests that differ for [`CATCHING_UP_PERIODS`] frames are catching up.
+//!   Pair changes are [`SigEvent::Pair`]s; [`Agreement::pair_states`] answers the current states.
+//! - **Wire:** a tag byte, then an entry (S1's encoding), a mark, a fetch or a frame signature. Marks and signatures
+//!   are signed by their author and must come from it. A fault blames the sender, except an equivocation, which the
+//!   two signed entries prove against their author. `receive` never panics; bad bytes are a [`Fault`] and an event.
+//! - **The vote's seam methods** (`wants_roots`, `vote`, `final_cut`, `final_entries` and the rest the seam commit
+//!   names) answer nothing until F6's removal commit deletes them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use pe_seams::test_util::{TestKeys, TestSigner};
 use pe_seams::{
-    AgreeEvent, AgreeStats, Agreement, ChainHead, ChainId, Cut, CutRef, Entry, EntryRef, EntrySource, Fault, FaultKind,
-    FinalCut, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing, PeerId, SelfTest, Signature,
-    SignedEntry, Signer, SubmitError, Verifier, VoidReason, VoteResult,
+    AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry, EntryRef,
+    EntrySource, Fault, FaultKind, FinalCut, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing,
+    PairState, PairView, PeerId, SelfTest, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier,
+    VoidReason, VoteResult, is_sig_frame,
 };
 
 /// The final frame lagging the clock by more than this makes the mock pause: the old 2 s window.
 pub const WINDOW_NS: i64 = 2_000_000_000;
 
+/// The signature interval the lockstep harness uses unless told otherwise: every 24 frames, above the driver's
+/// signing gap at 60 Hz (`pe_replica::drive::sign_gap`, 20 frames), so signatures keep up with the settled frame.
+pub const SIG_EVERY: u64 = 24;
+
 const TAG_ENTRY: u8 = 1;
 const TAG_MARK: u8 = 2;
-const TAG_VOTE: u8 = 3;
 const TAG_FETCH: u8 = 4;
+const TAG_SIG: u8 = 5;
 const SIG_CONTEXT: &[u8] = b"pe.mock.lockstep\0";
 
 type Head = Option<(ChainId, u64, EntryRef)>;
@@ -52,26 +58,18 @@ pub struct LockstepAgreement {
     /// Fetch what a known cut names and this member lacks (the default). Off together with `relay`, the mock cannot
     /// disseminate at all: probe-d1's control that the probe sees the stall.
     pub fetch: bool,
-    /// The mock's planted defect for P15's control: hand over cuts in `wants_roots` without holding what they name
-    /// (the d1 defect, `VoteWithoutChainValidation`'s shape). Off by default.
-    pub vote_without_holding: bool,
-    /// Retention (S3 v1.2). Off by default: every frame is kept. On, `keep_final_from(cv, floor)` trims every frame
-    /// below `cv`, the least S3 must keep.
-    pub trim_below_cv: bool,
+    /// The mock's planted defect for P15s's control: settle a frame without holding what its marks name (the d1
+    /// defect's shape). Off by default.
+    pub settle_without_holding: bool,
+    /// Retention. Off by default: every frame is kept. On, every frame below the newest signature frame the replica
+    /// signed is trimmed ([`Agreement::sign_frame`]): below it nothing is read again.
+    pub trim_below_signed: bool,
     /// Retention's time cap, in frames: at each tick, frames older than `now - cap` are trimmed, the floor or not.
     pub trim_cap: Option<u64>,
     /// The planted defect for the retention control: `kept_from` answers frame 0 whatever was trimmed. Off by default.
     pub kept_from_lies: bool,
-    /// The planted defect for P15's void-order control (S3 v1.6): a cut's `Voided` events are held back two ticks,
-    /// so they come after the call in which `final_cut` reported the cut, and after a drain that saw it final (a void
-    /// decided in `receive` would otherwise be released by the very next tick, before the node looks). Off by default.
-    pub voids_late: bool,
-    late_voids: Vec<AgreeEvent>,
-    later_voids: Vec<AgreeEvent>,
-    /// The planted defect for P15's `entries_for_cut` control: below the current final cut's frame only (where a
-    /// pipelining S3's late entries live; design-reviewer's Low on 4eba171a), the answer for a cut leaves out its
-    /// frame's last entry, so it differs from what the final log holds. Off by default.
-    pub cut_answer_lies: bool,
+    /// The signature interval (`pe_seams::is_sig_frame`): a signature off it is ignored.
+    pub sig_interval: u64,
     /// A second retention defect: this one frame is no longer kept, whatever `kept_from` says. Off by default.
     pub drop_frame: Option<u64>,
     /// Frames below this are no longer kept.
@@ -87,14 +85,14 @@ pub struct LockstepAgreement {
     /// My chain: its id and its last (seq, id).
     own: Option<(ChainId, u64, EntryRef)>,
     held: BTreeMap<(ChainId, u64), SignedEntry>,
-    /// Entries predicted absent: back-stamped in their chain, or voided by a final cut.
+    /// Entries predicted absent: back-stamped in their chain.
     absent: BTreeSet<EntryRef>,
     /// Voids already reported.
     reported: BTreeSet<EntryRef>,
     /// The reason each voided entry was voided for, as `AgreeEvent::Voided` gave it: `void_reason`'s answer (S2 v1.5).
     /// Kept for the whole session (a test's), so it answers below `kept_from` too.
     void_reasons: BTreeMap<EntryRef, VoidReason>,
-    /// Uncovered entries stamped below a final cut's frame: held, never applied, not void.
+    /// Uncovered entries stamped below the settled frame: held, never served, not void.
     parked: BTreeSet<EntryRef>,
     /// When each missing (chain, seq) was last asked for, in frames.
     asked: BTreeMap<(ChainId, u64), u64>,
@@ -103,10 +101,16 @@ pub struct LockstepAgreement {
     marks: BTreeMap<u64, BTreeMap<MemberKey, Head>>,
     /// The frame of the last cut I marked (0: none).
     marked: u64,
-    votes: BTreeMap<u64, BTreeMap<MemberKey, (Hash, SelfTest, Signature)>>,
-    splits: BTreeSet<u64>,
-    finals: Vec<FinalCut>,
-    holds: BTreeMap<u64, usize>,
+    /// The settled frame (h) and the newest settled cut (every member's mark there).
+    settled: u64,
+    settled_cut: Option<Cut>,
+    /// Frame signatures: each frame's (digest, root) by signer.
+    sigs: BTreeMap<u64, BTreeMap<MemberKey, (Hash, Hash)>>,
+    /// The newest frame I signed.
+    signed: Option<u64>,
+    /// Each pair's state as last reported (the lower key first).
+    pairs: BTreeMap<(MemberKey, MemberKey), PairState>,
+    sig_events: Vec<SigEvent>,
     outbox: Vec<Outgoing>,
     changed: Option<u64>,
     events: Vec<AgreeEvent>,
@@ -121,14 +125,11 @@ impl LockstepAgreement {
         Self {
             relay: true,
             fetch: true,
-            vote_without_holding: false,
-            trim_below_cv: false,
+            settle_without_holding: false,
+            trim_below_signed: false,
             trim_cap: None,
             kept_from_lies: false,
-            voids_late: false,
-            late_voids: Vec::new(),
-            later_voids: Vec::new(),
-            cut_answer_lies: false,
+            sig_interval: SIG_EVERY,
             drop_frame: None,
             kept: 0,
             keys: keys.clone(),
@@ -149,10 +150,12 @@ impl LockstepAgreement {
             arrived: BTreeMap::new(),
             marks: BTreeMap::new(),
             marked: 0,
-            votes: BTreeMap::new(),
-            splits: BTreeSet::new(),
-            finals: Vec::new(),
-            holds: BTreeMap::new(),
+            settled: 0,
+            settled_cut: None,
+            sigs: BTreeMap::new(),
+            signed: None,
+            pairs: BTreeMap::new(),
+            sig_events: Vec::new(),
             outbox: Vec::new(),
             changed: None,
             events: Vec::new(),
@@ -183,8 +186,9 @@ impl LockstepAgreement {
         CutRef { line: self.line, height: 0, frame: Frame(0) }
     }
 
-    fn final_frame(&self) -> u64 {
-        self.finals.last().map_or(0, |c| c.cut.at.frame.0)
+    /// The settled frame: h. Every entry stamped below it that will ever be served here is held and served.
+    pub fn settled_frame(&self) -> Frame {
+        Frame(self.settled)
     }
 
     fn touch(&mut self, frame: u64) {
@@ -270,10 +274,10 @@ impl LockstepAgreement {
             return if old.id() == e.id() { Ok(false) } else { Err(FaultKind::Equivocation) };
         }
         self.held.insert(key, e.clone());
-        // Stamped below the final frame and not covered: held, never applied, until a cut covers it.
-        if let Some(last) = self.finals.last()
-            && e.entry.stamp < last.cut.at.frame
-            && !last.cut.includes(&e.entry.chain, e.entry.seq)
+        // Stamped below the settled frame and not covered there: held, never served.
+        if let Some(last) = &self.settled_cut
+            && e.entry.stamp < last.at.frame
+            && !last.includes(&e.entry.chain, e.entry.seq)
         {
             self.parked.insert(e.id());
         }
@@ -287,8 +291,7 @@ impl LockstepAgreement {
             self.absent.insert(id);
             self.void_reasons.insert(id, reason);
             self.hide(e);
-            let ev = AgreeEvent::Voided { entry: id, author: e.entry.author, reason, cut };
-            if self.voids_late { self.late_voids.push(ev) } else { self.events.push(ev) }
+            self.events.push(AgreeEvent::Voided { entry: id, author: e.entry.author, reason, cut });
         }
     }
 
@@ -340,13 +343,13 @@ impl LockstepAgreement {
         head
     }
 
-    /// Ask every other member for the entries a known, not yet final cut names and I lack; again after a cut's span.
+    /// Ask every other member for the entries a known, not yet settled mark names and I lack; again after a span.
     fn fetch_missing(&mut self) {
         if !self.fetch || self.k == 0 {
             return;
         }
         let mut want = Vec::new();
-        let mut f = self.final_frame() + self.k;
+        let mut f = self.settled + self.k;
         while let Some(cut) = self.cut_at(f) {
             for h in &cut.heads {
                 for s in 1..=h.seq {
@@ -385,41 +388,18 @@ impl LockstepAgreement {
         b
     }
 
-    fn vote_body(f: u64, author: &MemberKey, root: &Hash, st: SelfTest) -> Vec<u8> {
-        let mut b = Vec::with_capacity(8 + 32 + 32 + 17);
-        b.extend(f.to_le_bytes());
-        b.extend(author.0);
-        b.extend(root.0);
-        put_self_test(&mut b, st);
-        b
-    }
-
-    /// Finalize what the votes allow, in order; report a split once.
+    /// Settle what the marks allow, in order: a frame settles once every member's mark for it is known and every
+    /// entry the marks name is held.
     fn progress(&mut self) {
         while self.k > 0 {
-            let f = self.final_frame() + self.k;
-            let Some(votes) = self.votes.get(&f) else { return };
-            if votes.len() < self.members.len() {
-                return;
-            }
-            let mut by_root: BTreeMap<Hash, Vec<(MemberKey, SelfTest)>> = BTreeMap::new();
-            for (&m, &(root, st, _)) in votes {
-                by_root.entry(root).or_default().push((m, st));
-            }
+            let f = self.settled + self.k;
             let Some(cut) = self.cut_at(f) else { return };
-            if by_root.len() > 1 {
-                if self.splits.insert(f) {
-                    self.events.push(AgreeEvent::RootSplit { cut: cut.at, roots: by_root.into_iter().collect() });
-                }
+            if !(self.settle_without_holding || self.holds_all(&cut)) {
                 return;
             }
-            let root = *by_root.keys().next().unwrap_or(&Hash([0; 32]));
-            let voters: Vec<(MemberKey, Signature)> = votes.iter().map(|(&m, &(_, _, sig))| (m, sig)).collect();
-            let prev = self.finals.last().map(|c| c.cut.clone());
-            self.finals.push(FinalCut { cut: cut.clone(), root, voters: voters.clone() });
-            self.events.push(AgreeEvent::CutFinal { cut: cut.at, root, voters: voters.iter().map(|v| v.0).collect() });
-            // The entries this cut covers for the first time: back-stamped or late ones are void, decided here.
-            let prev_frame = prev.as_ref().map_or(0, |p| p.at.frame.0);
+            let prev = self.settled_cut.take();
+            // Covered here for the first time: a back-stamped entry is reported void now, alike on every member, held
+            // back or not. A held-back entry that isn't back-stamped stays held back, with no event (no `Late` in F6).
             let newly: Vec<SignedEntry> = self
                 .held
                 .values()
@@ -430,14 +410,11 @@ impl LockstepAgreement {
                 .cloned()
                 .collect();
             for e in newly {
-                self.parked.remove(&e.id());
                 if self.absent.contains(&e.id()) {
                     self.void(&e, VoidReason::BackStamped, cut.at);
-                } else if e.entry.stamp.0 < prev_frame {
-                    self.void(&e, VoidReason::Late, cut.at);
                 }
             }
-            // Uncovered and stamped below the frame: parked, never applied, not void.
+            // Uncovered and stamped below the frame: held, never served, not void.
             let park: Vec<SignedEntry> = self
                 .held
                 .values()
@@ -452,6 +429,62 @@ impl LockstepAgreement {
             for e in park {
                 self.parked.insert(e.id());
                 self.hide(&e);
+            }
+            self.settled = f;
+            self.settled_cut = Some(cut);
+        }
+    }
+
+    fn sig_body(f: u64, author: &MemberKey, digest: &Hash, root: &Hash) -> Vec<u8> {
+        let mut b = Vec::with_capacity(8 + 32 + 64);
+        b.extend(f.to_le_bytes());
+        b.extend(author.0);
+        b.extend(digest.0);
+        b.extend(root.0);
+        b
+    }
+
+    /// A pair's state from the frames both signed (module doc), as `a` < `b`.
+    fn pair_state(&self, a: MemberKey, b: MemberKey) -> PairState {
+        let mut last_in_step = None;
+        let mut desync: Option<(u64, [Hash; 2])> = None;
+        let mut unmatched = 0u64;
+        let mut any = false;
+        for (&f, row) in &self.sigs {
+            let (Some(&(da, ra)), Some(&(db, rb))) = (row.get(&a), row.get(&b)) else { continue };
+            any = true;
+            if da != db {
+                unmatched += 1;
+                continue;
+            }
+            unmatched = 0;
+            if ra == rb {
+                last_in_step = Some(Frame(f));
+                desync = None;
+            } else if desync.is_none() {
+                desync = Some((f, [ra, rb]));
+            } else if let Some(d) = &mut desync {
+                d.1 = [ra, rb];
+            }
+        }
+        match (desync, last_in_step) {
+            (Some((since, roots)), last_in_step) => PairState::Desynced { since: Frame(since), roots, last_in_step },
+            (None, last) if unmatched >= CATCHING_UP_PERIODS => PairState::CatchingUp { last_in_step: last },
+            (None, Some(at)) => PairState::InStep { at },
+            (None, None) if any => PairState::CatchingUp { last_in_step: None },
+            (None, None) => PairState::Unknown,
+        }
+    }
+
+    /// Recompute every pair's state and report each change.
+    fn compare(&mut self) {
+        for (x, &a) in self.members.iter().enumerate() {
+            for &b in &self.members[x + 1..] {
+                let state = self.pair_state(a, b);
+                if self.pairs.get(&(a, b)) != Some(&state) {
+                    self.pairs.insert((a, b), state);
+                    self.sig_events.push(SigEvent::Pair(PairView { a, b, state }));
+                }
             }
         }
     }
@@ -497,8 +530,8 @@ impl LockstepAgreement {
                 }
                 Ok(())
             }
-            TAG_MARK | TAG_VOTE => {
-                let fixed = if tag == TAG_MARK { 8 + 32 + 1 } else { 8 + 32 + 32 + 17 };
+            TAG_MARK | TAG_SIG => {
+                let fixed = if tag == TAG_MARK { 8 + 32 + 1 } else { 8 + 32 + 64 };
                 if body.len() < fixed + 64 {
                     return Err((None, FaultKind::Malformed, "short"));
                 }
@@ -534,14 +567,16 @@ impl LockstepAgreement {
                     }
                 } else {
                     if msg.len() != fixed {
-                        return Err((Some(author), FaultKind::Malformed, "vote"));
+                        return Err((Some(author), FaultKind::Malformed, "frame signature"));
                     }
-                    let root = Hash(msg[40..72].try_into().unwrap_or_default());
-                    let Some(st) = self_test_at(&msg[72..89], self.line) else {
-                        return Err((Some(author), FaultKind::Malformed, "self-test"));
-                    };
-                    // A later vote replaces an earlier one: a revote after a repair.
-                    self.votes.entry(f).or_default().insert(author, (root, st, sig));
+                    if !is_sig_frame(Frame(f), self.sig_interval) {
+                        return Ok(());
+                    }
+                    let digest = Hash(msg[40..72].try_into().unwrap_or_default());
+                    let root = Hash(msg[72..104].try_into().unwrap_or_default());
+                    // A later signature of the frame replaces an earlier one (a re-sign after a repair).
+                    self.sigs.entry(f).or_default().insert(author, (digest, root));
+                    self.compare();
                 }
                 Ok(())
             }
@@ -563,25 +598,15 @@ impl LockstepAgreement {
 }
 
 impl EntrySource for LockstepAgreement {
+    /// Nothing is final (M2 F6): goes with F6's removal commit.
     fn final_cut(&self) -> Option<&FinalCut> {
-        self.finals.last()
+        None
     }
 
-    /// The reason a final cut voided `entry` for, from the verdicts `void` reported; `None` for an entry no final cut
-    /// has voided. The mock keeps every reason for its whole session, so this answers below `kept_from` as well.
+    /// The reason `entry` was reported void for (`BackStamped`, once its frame settled); `None` otherwise. The mock
+    /// keeps every reason for its whole session, so this answers below `kept_from` as well.
     fn void_reason(&self, entry: &EntryRef) -> Option<VoidReason> {
         self.void_reasons.get(entry).copied()
-    }
-
-    /// The default answer (the mock finalizes each cut before proposing the next, so `entries_at` already leaves out
-    /// whatever a cut voids), unless `cut_answer_lies` plants the control's defect.
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
-        let mut v: Vec<SignedEntry> =
-            self.entries_at(frame)?.iter().filter(|e| cut.includes(&e.entry.chain, e.entry.seq)).cloned().collect();
-        if self.cut_answer_lies && self.finals.last().is_some_and(|f| frame < f.cut.at.frame) {
-            v.pop();
-        }
-        Some(v)
     }
 
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
@@ -597,10 +622,12 @@ impl EntrySource for LockstepAgreement {
         Frame(if self.kept_from_lies { 0 } else { self.kept })
     }
 
-    fn keep_final_from(&mut self, cv: Frame, _floor: Frame) {
-        if self.trim_below_cv {
-            self.trim_to(cv.0);
-        }
+    /// Goes with F6's removal commit; retention follows the signed frames ([`LockstepAgreement::trim_below_signed`]).
+    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
+
+    /// h: the settled frame (module doc). Every entry stamped below it that will be served here is held.
+    fn horizon(&self) -> Option<Frame> {
+        Some(Frame(self.settled))
     }
 
     fn take_changed_from(&mut self) -> Option<Frame> {
@@ -631,7 +658,7 @@ impl Agreement for LockstepAgreement {
             return Err(SubmitError::NotNext);
         }
         entry.check_shape().map_err(SubmitError::Shape)?;
-        if entry.stamp.0 < self.marked.max(self.final_frame()) {
+        if entry.stamp.0 < self.marked.max(self.settled) {
             return Err(SubmitError::TooLate);
         }
         let signed = entry.sign(&self.signer);
@@ -650,8 +677,6 @@ impl Agreement for LockstepAgreement {
 
     fn tick(&mut self, now: HostTime, clock: &dyn FrameClock) -> Vec<Outgoing> {
         self.rate_hz = clock.rate_hz().max(1);
-        let due = std::mem::replace(&mut self.later_voids, std::mem::take(&mut self.late_voids));
-        self.events.extend(due);
         if self.k == 0 {
             let k = i128::from(self.cadence_ns) * i128::from(self.rate_hz) / 1_000_000_000;
             self.k = k.max(1) as u64;
@@ -674,7 +699,7 @@ impl Agreement for LockstepAgreement {
         }
         self.progress();
         self.fetch_missing();
-        let behind = self.now_frame.saturating_sub(self.final_frame());
+        let behind = self.now_frame.saturating_sub(self.settled);
         let behind_ns = i128::from(behind) * 1_000_000_000 / i128::from(self.rate_hz);
         if behind_ns > i128::from(WINDOW_NS) {
             if !self.paused {
@@ -687,84 +712,71 @@ impl Agreement for LockstepAgreement {
         std::mem::take(&mut self.outbox)
     }
 
+    /// Goes with F6's removal commit: there is no vote.
     fn wants_roots(&self) -> Vec<Cut> {
-        let mut out = Vec::new();
-        if self.k == 0 {
-            return out;
-        }
-        let hold = self.holds.keys().next().copied();
-        let mut f = self.final_frame() + self.k;
-        while let Some(cut) = self.cut_at(f) {
-            if hold.is_some_and(|h| f >= h) || !(self.vote_without_holding || self.holds_all(&cut)) {
-                break;
-            }
-            if !self.votes.get(&f).is_some_and(|v| v.contains_key(&self.me)) {
-                out.push(cut);
-            }
-            f += self.k;
-        }
-        out
+        Vec::new()
     }
 
-    fn vote(&mut self, cut: &CutRef, root: Hash, self_test: SelfTest) -> VoteResult {
-        let f = cut.frame.0;
-        let body = Self::vote_body(f, &self.me, &root, self_test);
+    /// Goes with F6's removal commit: there is no vote.
+    fn vote(&mut self, _cut: &CutRef, _root: Hash, _self_test: SelfTest) -> VoteResult {
+        VoteResult::NotVotable
+    }
+
+    fn hold_votes_from(&mut self, _frame: Frame) {}
+
+    fn release_votes_from(&mut self, _frame: Frame) {}
+
+    /// Goes with F6's removal commit: nothing is final.
+    fn final_entries(&self, _from: &CutRef, _to: &CutRef) -> Option<Vec<SignedEntry>> {
+        None
+    }
+
+    /// Signs my state at `point.frame` and sends it to the others (module doc). A frame off the interval is ignored;
+    /// the same frame again replaces my earlier signature (a re-sign after a repair).
+    fn sign_frame(&mut self, point: SigPoint) {
+        let f = point.frame.0;
+        if !is_sig_frame(point.frame, self.sig_interval) {
+            return;
+        }
+        let body = Self::sig_body(f, &self.me, &point.digest, &point.root);
         let sig = self.sign(&body);
-        self.votes.entry(f).or_default().insert(self.me, (root, self_test, sig));
-        self.events.push(AgreeEvent::Voted { cut: *cut, root, self_test });
-        let mut bytes = vec![TAG_VOTE];
+        self.sigs.entry(f).or_default().insert(self.me, (point.digest, point.root));
+        self.signed = Some(self.signed.map_or(f, |s| s.max(f)));
+        if self.trim_below_signed {
+            self.trim_to(f);
+        }
+        let mut bytes = vec![TAG_SIG];
         bytes.extend(body);
         bytes.extend(sig.0);
         self.broadcast(Lane::Protocol, Bytes::from(bytes));
-        self.progress();
-        // No views here: a revote replaces the earlier vote at once.
-        VoteResult::Voted
+        self.compare();
     }
 
-    fn hold_votes_from(&mut self, frame: Frame) {
-        *self.holds.entry(frame.0).or_default() += 1;
+    fn pair_states(&self) -> Vec<PairView> {
+        self.pairs.iter().map(|(&(a, b), &state)| PairView { a, b, state }).collect()
     }
 
-    fn release_votes_from(&mut self, frame: Frame) {
-        if let Some(n) = self.holds.get_mut(&frame.0) {
-            *n -= 1;
-            if *n == 0 {
-                self.holds.remove(&frame.0);
-            }
-        }
+    fn sig_events(&mut self) -> Vec<SigEvent> {
+        std::mem::take(&mut self.sig_events)
     }
 
-    fn final_entries(&self, from: &CutRef, to: &CutRef) -> Option<Vec<SignedEntry>> {
-        let find = |r: &CutRef| self.finals.iter().find(|c| c.cut.at == *r).map(|c| &c.cut);
-        let lower = if from.height == 0 { None } else { Some(find(from)?) };
-        let upper = find(to)?;
-        let mut out: Vec<SignedEntry> = self
-            .held
-            .values()
-            .filter(|e| {
-                upper.includes(&e.entry.chain, e.entry.seq)
-                    && !lower.is_some_and(|l| l.includes(&e.entry.chain, e.entry.seq))
-                    && !self.absent.contains(&e.id())
-            })
-            .cloned()
-            .collect();
-        out.sort_by(|a, b| {
-            (a.entry.stamp, a.entry.author, a.entry.seq).cmp(&(b.entry.stamp, b.entry.author, b.entry.seq))
-        });
-        Some(out)
-    }
-
-    fn members(&self) -> Vec<MemberKey> {
+    fn present(&self) -> Vec<MemberKey> {
         self.members.clone()
     }
 
+    /// The lockstep harness's members never change.
+    fn present_rev(&self) -> u64 {
+        0
+    }
+
     fn stats(&self) -> AgreeStats {
-        let ff = self.final_frame();
+        let ff = self.settled;
         AgreeStats {
             members: self.members.len(),
             quorum: self.members.len(),
-            final_height: self.finals.last().map_or(0, |c| c.cut.at.height),
-            final_frame: self.finals.last().map(|c| c.cut.at.frame),
+            final_height: 0,
+            // The settled frame, until F8 renames the field.
+            final_frame: Some(Frame(self.settled)),
             unconfirmed_since: None,
             pending_entries: self.held.values().filter(|e| e.entry.stamp.0 >= ff).count(),
             view: 0,
@@ -777,62 +789,11 @@ impl Agreement for LockstepAgreement {
             sig_own_off_grid: 0,
             cap_empties: 0,
             cap_locked: 0,
+            ..AgreeStats::default()
         }
     }
 
     fn events(&mut self) -> Vec<AgreeEvent> {
         std::mem::take(&mut self.events)
-    }
-}
-
-/// A vote's self-test verdict on the wire (S3 v1.3): a tag, then the height and frame of the split it was run for,
-/// the line being this line's; zeros after `NotRun`. 17 bytes.
-fn put_self_test(b: &mut Vec<u8>, st: SelfTest) {
-    let (tag, split) = match st {
-        SelfTest::NotRun => (0, None),
-        SelfTest::Passed { split } => (1, Some(split)),
-        SelfTest::Failed { split } => (2, Some(split)),
-    };
-    b.push(tag);
-    let (height, frame) = split.map_or((0, 0), |c| (c.height, c.frame.0));
-    b.extend(height.to_le_bytes());
-    b.extend(frame.to_le_bytes());
-}
-
-/// The verdict [`put_self_test`] wrote, on `line`; `None` for an unknown tag, a short slice, or a `NotRun` with a
-/// split.
-fn self_test_at(bytes: &[u8], line: LineId) -> Option<SelfTest> {
-    let height = u64::from_le_bytes(bytes.get(1..9)?.try_into().ok()?);
-    let frame = Frame(u64::from_le_bytes(bytes.get(9..17)?.try_into().ok()?));
-    let split = CutRef { line, height, frame };
-    match bytes[0] {
-        0 if height == 0 && frame == Frame(0) => Some(SelfTest::NotRun),
-        1 => Some(SelfTest::Passed { split }),
-        2 => Some(SelfTest::Failed { split }),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A verdict reaches the other members with the split it was run for (S3 v1.3), so pe-diverge can tell this
-    /// episode's verdicts from an earlier one's.
-    #[test]
-    fn a_self_test_verdict_round_trips_with_its_split() {
-        let line = LineId::origin();
-        let split = CutRef { line, height: 3, frame: Frame(24) };
-        for st in [SelfTest::NotRun, SelfTest::Passed { split }, SelfTest::Failed { split }] {
-            let mut b = Vec::new();
-            put_self_test(&mut b, st);
-            assert_eq!(b.len(), 17);
-            assert_eq!(self_test_at(&b, line), Some(st));
-        }
-        let mut with_split = vec![0u8; 17];
-        with_split[5] = 1;
-        assert_eq!(self_test_at(&with_split, line), None, "NotRun carries no split");
-        assert_eq!(self_test_at(&[3; 17], line), None);
-        assert_eq!(self_test_at(&[1; 9], line), None);
     }
 }

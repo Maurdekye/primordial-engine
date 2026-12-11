@@ -171,8 +171,12 @@ pub enum ClockFault {
 pub struct Clock {
     p: ClockParams,
     peers: BTreeMap<PeerId, PeerClock>,
-    /// The members on the start cut's list, besides me (5.4): who must be heard before ready.
+    /// The members on the start cut's list, besides me (5.4): who must be heard before ready, two thirds of them, or
+    /// only the welcomer for a joining clock that has one ([`Clock::begin_joining`]).
     members: Vec<PeerId>,
+    /// (Join alignment A5) A joining clock's welcoming member: heard and steady on it alone, the clock is ready; the
+    /// others count toward its target as their links come up. `None` for every other clock, which needs two thirds.
+    welcomer: Option<PeerId>,
     /// Offset model: `offset(h) = offset_ref + (h - host_ref) * slew_ppb / 1e9`.
     host_ref: HostTime,
     offset_ref: i64,
@@ -208,6 +212,7 @@ impl Clock {
             p,
             peers: BTreeMap::new(),
             members,
+            welcomer: None,
             host_ref: now,
             offset_ref: 0,
             slew_ppb: 0,
@@ -250,9 +255,13 @@ impl Clock {
         self.start(now, epoch_ns, rate);
     }
 
-    /// Begin converging on `members` (5.4), `T_ready` from now. Keeps the published model.
-    pub fn begin_joining(&mut self, now: HostTime, members: Vec<PeerId>) {
+    /// Begin converging on `members` (5.4), `T_ready` from now. Keeps the published model. `welcomer`, the member
+    /// whose welcome this is, is enough to be ready on (join alignment A5, @engine-architect: the joiner trusts the
+    /// clock of the admin who let it in, as the admission itself does; the others pull its target toward their
+    /// middle as they are heard, by the steering limits).
+    pub fn begin_joining(&mut self, now: HostTime, members: Vec<PeerId>, welcomer: Option<PeerId>) {
         self.members = members;
+        self.welcomer = welcomer;
         self.started = Some(now);
         self.ready = false;
         self.host_ref = now;
@@ -311,6 +320,22 @@ impl Clock {
         (2 * self.members.len()).div_ceil(3)
     }
 
+    /// The welcoming member, if it is on the member list (A5).
+    fn listed_welcomer(&self) -> Option<PeerId> {
+        self.welcomer.filter(|w| self.members.contains(w))
+    }
+
+    /// Heard enough to be ready: the welcoming member (a joining clock), or two thirds of the members.
+    fn enough_heard(&self) -> bool {
+        self.listed_welcomer().is_some_and(|w| self.peers.get(&w).and_then(|c| c.estimate()).is_some())
+            || self.heard() >= self.needed()
+    }
+
+    /// What a `NotReady` fault says was needed: the welcomer alone where one is listed (@harness-eng's L1).
+    fn needed_to_say(&self) -> usize {
+        if self.listed_welcomer().is_some() { 1 } else { self.needed() }
+    }
+
     /// One round (call at each sample interval): recompute the target and steer, converge or report (5.3-5.6).
     pub fn tick(&mut self, now: HostTime) {
         let own = self.offset_at(now);
@@ -344,7 +369,7 @@ impl Clock {
                     - self.last_targets.iter().min().copied().unwrap_or(0)
                     < self.p.e_ready.as_nanos() as i64;
             // A clock with no role yet (`idle`, before a welcome) has no members to need: it is never ready.
-            if !self.ready && self.started.is_some() && steady && self.heard() >= self.needed() {
+            if !self.ready && self.started.is_some() && steady && self.enough_heard() {
                 self.ready = true;
                 self.events.push(ClockEvent::Ready);
             }
@@ -353,8 +378,10 @@ impl Clock {
                 && self.started.is_some_and(|s| now.0 - s.0 >= self.p.t_ready.as_nanos() as i64)
             {
                 self.not_ready_reported = true;
-                self.events
-                    .push(ClockEvent::Fault(ClockFault::NotReady { heard: self.heard(), needed: self.needed() }));
+                self.events.push(ClockEvent::Fault(ClockFault::NotReady {
+                    heard: self.heard(),
+                    needed: self.needed_to_say(),
+                }));
             }
         } else {
             // Steer: slew, never jump (5.5).
@@ -564,7 +591,7 @@ mod tests {
         }
         assert!(!c.is_ready());
         assert_eq!(c.events(), vec![]);
-        c.begin_joining(HostTime(20 * S), vec![key(1)]);
+        c.begin_joining(HostTime(20 * S), vec![key(1)], None);
         for r in 20..25 {
             c.on_sample(key(1), sample(r * S, 7_000_000, 1_000_000, 1_000_000));
             c.tick(HostTime(r * S));
@@ -601,6 +628,40 @@ mod tests {
             let real = now - t;
             assert!(s - before >= real - real / 500 - 1 && s - before <= real + real / 500 + 1, "slew within 0.2 %");
         }
+    }
+
+    /// (Join alignment A5) A joining clock is ready on its welcomer alone, with another member never heard; a clock
+    /// without a welcomer still needs two thirds. Once the other member is heard it counts toward the target.
+    #[test]
+    fn a_joining_clock_is_ready_on_its_welcomer_alone() {
+        let members = vec![key(1), key(2)];
+        let run = |welcomer: Option<PeerId>| {
+            let mut c = Clock::idle(ClockParams::default());
+            c.begin_joining(HostTime(0), members.clone(), welcomer);
+            for r in 0..10 {
+                let t = r * S / 5;
+                c.on_sample(key(1), sample(t, 7_000_000, 1_000_000, 1_000_000)); // the welcomer only
+                c.tick(HostTime(t));
+            }
+            c
+        };
+        let mut welcomed = run(Some(key(1)));
+        assert!(welcomed.is_ready(), "ready on the welcomer, the other member unheard");
+        assert_eq!(welcomed.events(), vec![ClockEvent::Ready]);
+        // The other member's link comes up 10 ms further ahead: it counts toward the target, which moves off the
+        // welcomer's 7 ms to between the two (before frame 0 the offset follows the target; @harness-eng's M1).
+        let t = 3 * S;
+        for r in 0..5 {
+            let t = t + r * S / 5;
+            welcomed.on_sample(key(1), sample(t, 7_000_000, 1_000_000, 1_000_000));
+            welcomed.on_sample(key(2), sample(t, 17_000_000, 1_000_000, 1_000_000));
+            welcomed.tick(HostTime(t));
+        }
+        let now = t + 4 * S / 5;
+        let offset = welcomed.session_ns(HostTime(now)) - now;
+        assert!(offset > 8_000_000 && offset < 16_000_000, "toward the middle of 7 ms and 17 ms: {offset}");
+        assert!(!run(None).is_ready(), "no welcomer: two of two needed");
+        assert!(!run(Some(key(9))).is_ready(), "a welcomer off the member list counts for nothing");
     }
 
     #[test]

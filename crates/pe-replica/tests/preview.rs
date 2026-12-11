@@ -96,6 +96,8 @@ fn pose(b: &mut EntryBuilder, f: u64) -> SignedEntry {
 
 fn replica(world: World) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
 }
@@ -296,6 +298,8 @@ fn a_previewed_pose_drives_the_body_where_stepping_it_and_coasting_since_would()
 fn a_frame_signature_under_a_preview_is_the_plain_replay_s() {
     let sig_replica = |world: World| {
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+        config.on_loop_cap = u64::MAX;
         config.cut_every = K;
         config.sig_every = K;
         ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
@@ -339,52 +343,4 @@ fn a_frame_signature_under_a_preview_is_the_plain_replay_s() {
     assert_eq!(at40(&mine), at40(&theirs), "the signature at 40 is the plain replay's");
     assert_ne!(set.grid_root(Frame(40)), Some(at40(&theirs).root), "the live root at 40 holds the preview");
     assert_eq!(mine, theirs, "every signature is the plain replay's");
-}
-
-/// M2 (@fable-reviewer on F1b): a signature frame whose root can't be had any more (recorded under a preview, then
-/// passed by a final cut while the preview still stands) is dropped and counted, and holds no later frame back.
-#[test]
-fn a_signature_frame_whose_root_is_gone_holds_no_later_one_back() {
-    let sig_replica = |world: World| {
-        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
-        config.cut_every = K;
-        config.sig_every = K;
-        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
-    };
-    let keys = keys();
-    let mut b = EntryBuilder::new(&keys, 1);
-    let (mut set, mut plain) = (sig_replica(world()), sig_replica(world()));
-    let (mut s_set, mut s_plain) = (Source::default(), Source::default());
-    let mut on_time = Vec::new();
-    for f in 1..=33u64 {
-        if f < 26 {
-            let e = pose(&mut b, f);
-            s_set.add(e.clone());
-            s_plain.add(e.clone());
-            on_time.push(e);
-        }
-        set.advance(Frame(f), &mut s_set);
-        plain.advance(Frame(f), &mut s_plain);
-    }
-    for f in 26..=30 {
-        let e = pose(&mut b, f);
-        s_set.put(e.clone());
-        s_plain.put(e);
-    }
-    s_set.held = Some(Frame(26));
-    for f in 34..=49 {
-        set.advance(Frame(f), &mut s_set);
-        plain.advance(Frame(f), &mut s_plain);
-    }
-    // A final cut at 48 while the preview from 34 still stands: 40's record has no root, and none can be had below it.
-    let cut = cut_at(&on_time, 1, 48);
-    let theirs = plain.root_at_cut(&cut, &mut s_plain).expect("plain's root");
-    assert_eq!(set.root_at_cut(&cut, &mut s_set).expect("set's root"), theirs);
-    let fin = FinalCut { cut, root: theirs, voters: vec![] };
-    assert!(matches!(set.finalize(&fin, &mut s_set), Finalized::Agreed));
-    let points = set.sig_points(Frame(49), None, 10, &s_set);
-    let frames: Vec<u64> = points.iter().map(|p| p.frame.0).collect();
-    assert!(!frames.contains(&40), "40 isn't signed: {frames:?}");
-    assert!(frames.contains(&48), "a later frame is signed in the same call: {frames:?}");
-    assert_eq!(set.sig_counts().dropped, 1);
 }

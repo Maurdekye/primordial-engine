@@ -12,8 +12,8 @@ use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner};
 use pe_seams::test_util::TestKeys;
 use pe_seams::{
-    ChainHead, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId, MemberKey,
-    ObjectId, Offset, Pos, Replica, SignedEntry, Stage,
+    DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Pos, Replica,
+    SignedEntry, Stage,
 };
 use pe_sim::{ComponentId, SimStore, Transform};
 use pe_world::components::{Body, Shape, body_kind, shape_kind};
@@ -165,6 +165,10 @@ impl EntrySource for Source {
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
+    /// M2 F6 E: h at 16, so the settled state a fork starts from is the state at 16.
+    fn horizon(&self) -> Option<Frame> {
+        Some(Frame(16))
+    }
 }
 
 fn config() -> ReplicaConfig {
@@ -177,16 +181,11 @@ fn genesis() -> World {
     genesis_of(1)
 }
 
-/// A live replica of `members` editors with no entries, stepped to 24 and finalized at 16.
+/// A live replica of `members` editors with no entries, stepped to 24, h at 16.
 fn live_of(members: usize) -> ReplicaImpl<PeWorld> {
     let mut s = Source::default();
     let mut r = ReplicaImpl::new(PeWorld::new(genesis_of(members), DomainId(0)), config()).expect("a replica");
     r.advance(Frame(24), &mut s);
-    let cut =
-        Cut { at: CutRef { line: LineId::origin(), height: 2, frame: Frame(16) }, heads: Vec::<ChainHead>::new() };
-    let root = r.live_root(Frame(16)).expect("live");
-    assert_eq!(r.root_at_cut(&cut, &mut s), Ok(root));
-    assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
     r
 }
 
@@ -200,7 +199,7 @@ fn scenario(frames: u64) -> Scenario {
 
 fn run(leaky: bool, s: &Scenario) -> Result<pe_fork::test::Report, Refusal> {
     let factory = move |per_call: bool| -> Box<dyn ScriptRunner> { Box::new(Fake { leaky, per_call, memory: 0 }) };
-    code_test(&live(), config, LineId::origin(), me(), &factory, &candidate, s)
+    code_test(&live(), &Source::default(), config, LineId::origin(), me(), &factory, &candidate, s)
 }
 
 /// A script that keeps nothing between calls passes all three runs: run B's rollbacks and run C's resets change no
@@ -246,8 +245,10 @@ fn assertions_and_refusals() {
     assert_eq!(run(false, &scenario(1_801)).err(), Some(Refusal::TooManyFrames { asked: 1_801, max: 1_800 }));
     let fresh = ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config()).expect("a replica");
     let factory = |_| -> Box<dyn ScriptRunner> { Box::new(Fake { leaky: false, per_call: false, memory: 0 }) };
-    let none = code_test(&fresh, config, LineId::origin(), me(), &factory, &candidate, &scenario(10));
-    assert_eq!(none.err(), Some(Refusal::NoAgreedState));
+    // M2 F6 E: genesis is settled (no entry is stamped below frame 0), so a fresh replica's forks start there.
+    let fresh =
+        code_test(&fresh, &Source::default(), config, LineId::origin(), me(), &factory, &candidate, &scenario(10));
+    assert_eq!(fresh.map(|r| r.start).ok(), Some(Frame(0)));
 }
 
 /// With two members, the fork's commit needs the other voter's attestation, which only the live session would give:
@@ -257,7 +258,8 @@ fn assertions_and_refusals() {
 fn with_two_members_the_candidate_activates_and_runs() {
     let factory = |per_call: bool| -> Box<dyn ScriptRunner> { Box::new(Fake { leaky: true, per_call, memory: 0 }) };
     let r =
-        code_test(&live_of(2), config, LineId::origin(), me(), &factory, &candidate, &scenario(60)).expect("a report");
+        code_test(&live_of(2), &Source::default(), config, LineId::origin(), me(), &factory, &candidate, &scenario(60))
+            .expect("a report");
     assert_eq!(r.runs_from, Frame(18), "one frame more for the other voter's attestation");
     assert!(r.refused.is_empty(), "the attach isn't stale: {:?}", r.refused);
     assert!(matches!(r.divergences.as_slice(), [Divergence::HiddenState { .. }]), "it ran: {:?}", r.divergences);

@@ -117,6 +117,8 @@ const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: Ho
 
 fn replica() -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config).expect("a replica")
 }
@@ -274,40 +276,75 @@ fn the_worlds_members_and_the_fold_agree_at_every_frame_and_place() {
     }
 }
 
-/// A forged admin claim has no effect (the user's ruling of 2026-12-08: an admin action by a key without a valid admin
-/// grant is refused by every machine, each checking the grant itself). The grant is the table at the entry's place:
-/// admin bits come only from genesis or from an admin's `Admit`. B, an editor, admits C as an admin (refused, so C is
-/// no member); C kicks A (refused, no member); B kicks A (refused, no admin). A stays, A's later edit applies, and the
-/// roots equal a world where none of the claims was written. (What then happens to B, the claimant, is F4b's: by the
-/// user's ruling it is removed at the claim's place on every honest machine.)
+/// Option A, row 1 (the user's rulings of 2026-12-08; M2 F4b): a forged admin claim, an `Admit` or a kick by an author
+/// with a row but without ADMIN at its place, applies as its author's leave with the note `ForgedAdmin`, and the claimed
+/// action does nothing. B, an editor, kicks A at 7: A stays, and B has no row from that place on. B's hand input at 7
+/// applies (first phase). B's edits at 7 apply only if they sort before the claim, and its edit at 8 is refused.
+/// Delivered late, the claim ends at a full replay's roots. Twin: B admits C as an admin, and C gets no row while B is
+/// out. Pin: C, with no row, kicking A is refused, and nobody goes.
 #[test]
-fn a_forged_admin_claim_is_refused_at_its_place_and_changes_nothing() {
+fn a_forged_admin_claim_applies_as_its_authors_leave_at_its_place() {
     let keys = keys();
-    let (mut a, mut b, mut c) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1), EntryBuilder::new(&keys, 2));
-    let grant = b.next(Class::Protocol, Frame(4), pe_seams::Admit::new(keys.key(2), perm::ADMIN | perm::EDIT).encode());
-    let by_c = kick(&mut c, 6, keys.key(0));
-    let by_b = kick(&mut b, 7, keys.key(0));
-    let edit = drop_ball(&mut a, 9, 0.0);
-    let mut r = replayed(&[grant.clone(), by_c.clone(), by_b.clone(), edit.clone()], 24);
-    for e in [&grant, &by_c, &by_b] {
-        assert!(refused(&r, e), "{:?}", pe_seams::GovOp::of(e));
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let pose = HandPose { pos: pos(2.5, 0.1, 0.0), rot: [0.0, 0.0, 0.0, 1.0], grip: 0.5, engaged: true, fingers: None };
+    let hand = b.next(
+        Class::Input,
+        Frame(7),
+        Bytes::from(Input::Hand { hand: oid(B_HAND), poses: vec![pose], hold: 0 }.encode()),
+    );
+    let claim = kick(&mut b, 7, keys.key(0));
+    let at7: Vec<SignedEntry> = (0..4).map(|i| drop_ball(&mut b, 7, i as f64)).collect();
+    let at8 = drop_ball(&mut b, 8, 4.0);
+    let by_a = drop_ball(&mut a, 9, 0.0);
+    let mut all = vec![hand.clone(), claim.clone(), at8.clone(), by_a.clone()];
+    all.extend(at7.iter().cloned());
+    let mut r = replayed(&all, 24);
+    assert!(forged(&r, &claim, keys.key(1)), "the claim: {:?}", r.outcome(&claim.id()));
+    assert!(applied(&r, &hand), "B's hand input at the claim's frame");
+    let before = gov_place(&at7[0]) < gov_place(&claim);
+    for e in &at7 {
+        assert_eq!(applied(&r, e), before, "B's edit at 7 sorts {} the claim", if before { "before" } else { "after" });
     }
-    assert!(applied(&r, &edit));
-    let members: Vec<MemberKey> = members_of(r.world().world()).into_keys().collect();
+    assert!(refused(&r, &at8), "B's edit at 8, after it left");
+    assert!(applied(&r, &by_a), "A stays and edits");
+    assert_eq!(members_of(r.world().world()).into_keys().collect::<Vec<_>>(), vec![keys.key(0)], "A alone");
+    // Delivered late: the same roots as the full replay.
+    let mut s = Source::default();
+    all.iter().filter(|e| e.id() != claim.id()).cloned().for_each(|e| s.add(e));
+    let mut late = replica();
+    late.advance(Frame(24), &mut s);
+    s.add(claim.clone());
+    late.advance(Frame(24), &mut s);
+    assert_eq!(roots(&mut late, 24), roots(&mut r, 24), "the late claim ends at the full replay's roots");
+    // Twin: B admits C as an admin. C gets no row, and B is out.
+    let mut b2 = EntryBuilder::new(&keys, 1);
+    let grant =
+        b2.next(Class::Protocol, Frame(4), pe_seams::Admit::new(keys.key(2), perm::ADMIN | perm::EDIT).encode());
+    let r = replayed(std::slice::from_ref(&grant), 12);
+    assert!(forged(&r, &grant, keys.key(1)), "the forged Admit: {:?}", r.outcome(&grant.id()));
+    assert_eq!(members_of(r.world().world()).into_keys().collect::<Vec<_>>(), vec![keys.key(0)], "no C, no B");
+    // Pin: a key with no row is no claimant. Its kick is refused, and nobody goes.
+    let mut c = EntryBuilder::new(&keys, 2);
+    let by_c = kick(&mut c, 6, keys.key(0));
+    let r = replayed(std::slice::from_ref(&by_c), 12);
+    assert!(refused(&r, &by_c));
     let mut want = vec![keys.key(0), keys.key(1)];
     want.sort();
-    assert_eq!(members, want, "A and B, no C");
-    let mut clean = replayed(&[edit], 24);
-    assert_eq!(roots(&mut r, 24), roots(&mut clean, 24), "the claims left no trace");
+    assert_eq!(members_of(r.world().world()).into_keys().collect::<Vec<_>>(), want, "A and B stay");
 }
 
-/// Known limit (@fable-reviewer's review of F4a): the world can refuse an admin's valid `Admit` for a reason the fold
-/// can't see. Here the joiner's first hand id is taken already, so `World::admit` fails (`Duplicate`), the replica
-/// refuses the entry and writes no row, and the fold adds the key anyway. Nothing reads the fold in F4a. F4b must
-/// close this before pe-agree reads it, by writing the member row in the world even when the hands can't be made
-/// (pe-world's call) or by another rule; this row then turns into "the fold and the world agree".
+/// Whether `e` applied as a forged admin claim of `author` (`Note::ForgedAdmin`).
+fn forged(r: &ReplicaImpl<PeWorld>, e: &SignedEntry, author: MemberKey) -> bool {
+    matches!(r.outcome(&e.id()).map(|o| o.1),
+        Some(Outcome::Applied { notes, .. }) if notes.contains(&pe_seams::Note::ForgedAdmin { author }))
+}
+
+/// An admin's `Admit` whose spawn fails still records the member, as the fold counts it (M2 F4b; pe-world's
+/// `World::admission`). Here the joiner's first hand id is taken already. F4a pinned this as a known limit (the world
+/// wrote no row); now the entry applies with `Note::SpawnFailed`, the joiner is a member with no hands, and the fold
+/// and the world agree.
 #[test]
-fn an_admit_the_world_cant_spawn_leaves_the_fold_and_the_world_apart_known_limit() {
+fn an_admit_whose_spawn_fails_still_records_the_member_as_the_fold_does() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let d = keys.key(3);
@@ -316,15 +353,72 @@ fn an_admit_the_world_cant_spawn_leaves_the_fold_and_the_world_apart_known_limit
     let taken = ObjectId::hand(admit.entry.line, d, 0, Frame(4));
     world.create(taken, None, MemberKey([1; 32]), GENESIS).expect("an object at the joiner's first hand id");
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config).expect("a replica");
     let mut s = Source::default();
     s.add(admit.clone());
     r.advance(Frame(8), &mut s);
-    assert!(refused(&r, &admit), "the world can't make the hands: {:?}", r.outcome(&admit.id()));
-    assert!(!members_of(r.world().world()).contains_key(&d), "so it writes no row");
+    assert!(
+        matches!(r.outcome(&admit.id()).map(|o| o.1),
+            Some(Outcome::Applied { notes, .. }) if notes == [pe_seams::Note::SpawnFailed { key: d }]),
+        "applied, without hands: {:?}",
+        r.outcome(&admit.id())
+    );
+    assert_eq!(members_of(r.world().world()).get(&d), Some(&perm::EDIT), "the member is recorded");
     let mut fold = Membership::at(Frame(0), members_of(&world));
     fold.insert(&admit);
-    assert_eq!(fold.takes_effect(&admit), Some(true), "the fold sees an admin's Admit of a non-member");
-    assert!(fold.is_member_at(&d, Frame(5)), "known limit: the fold holds a member the world doesn't");
+    assert_eq!(fold.takes_effect(&admit), Some(true), "the fold counts an admin's Admit of a non-member");
+    assert_eq!(fold.table_at(Frame(8)), members_of(r.world().world()), "the fold and the world agree");
+}
+
+/// (M2, join alignment C1, the user's choice (a)) The cap in the world: A fills the session to
+/// [`pe_seams::MAX_MEMBERS`] at frame 2, and its `Admit` of one more key at frame 3 is refused `Full`, with no row and
+/// no hands, as the fold voids it. After a member's `Leave` at 4, the same key admitted again at 5 is recorded. The
+/// world's table and the fold's agree at every frame.
+#[test]
+fn an_admit_past_the_cap_is_refused_full_as_the_fold_voids_it() {
+    let keys = keys();
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let world = genesis();
+    let start = members_of(&world).len();
+    let fill: Vec<SignedEntry> = (0..pe_seams::MAX_MEMBERS - start)
+        .map(|i| {
+            a.next(
+                Class::Protocol,
+                Frame(2),
+                pe_seams::Admit::new(MemberKey([0x40 + i as u8; 32]), perm::EDIT).encode(),
+            )
+        })
+        .collect();
+    let extra = MemberKey([0x7f; 32]);
+    let over = a.next(Class::Protocol, Frame(3), pe_seams::Admit::new(extra, perm::EDIT).encode());
+    let left = b.next(Class::Protocol, Frame(4), Bytes::from_static(pe_seams::LEAVE));
+    let again = a.next(Class::Protocol, Frame(5), pe_seams::Admit::new(extra, perm::EDIT).encode());
+    let mut fold = Membership::at(Frame(0), members_of(&world));
+    let mut pw = PeWorld::new(world, DomainId(0));
+    let mut by_frame: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
+    for e in fill.iter().chain([&over, &left, &again]) {
+        fold.insert(e);
+        by_frame.entry(e.entry.stamp.0).or_default().push(e.clone());
+    }
+    for f in 0..8u64 {
+        assert_eq!(members_of(pw.world()), fold.table_at(Frame(f)), "the table at frame {f}");
+        let mut es = by_frame.remove(&f).unwrap_or_default();
+        es.sort_by_key(gov_place);
+        for e in &es {
+            let (outcome, _) = pw.apply(Frame(f), e);
+            if e.id() == over.id() {
+                assert!(
+                    matches!(outcome, Outcome::Refused { reason: pe_seams::Reason::Full { limit }, .. }
+                        if limit as usize == pe_seams::MAX_MEMBERS),
+                    "the Admit past the cap: {outcome:?}"
+                );
+                assert_eq!(fold.takes_effect(e), Some(false), "the fold voids it too");
+            }
+        }
+    }
+    assert_eq!(members_of(pw.world()).len(), pe_seams::MAX_MEMBERS);
+    assert!(members_of(pw.world()).contains_key(&extra), "admitted again once a place was free");
 }

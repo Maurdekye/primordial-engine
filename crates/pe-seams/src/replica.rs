@@ -69,7 +69,7 @@ pub struct FieldPath {
 /// What every machine computes for an entry at its place in the agreed order (world-model.md 7.7). Outcomes are a
 /// function of the state and the entry; they are not hashed, the state they produce is. `Unknown` and `Dropped` are
 /// the replica's, in its change records (S5's `StepRecord`); the world model never returns them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Outcome {
     Applied {
         /// The objects it created, in op order.
@@ -103,7 +103,7 @@ pub enum Outcome {
 
 /// Something an applied entry did that its author may want to know. Like [`Reason`], the list grows, so it is
 /// `non_exhaustive` (@design-reviewer's idea; @world-model, whose pe-world only builds and compares notes, agreed).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Note {
     /// A child it created or reparented under an object deleted earlier in the order became a root
@@ -113,11 +113,21 @@ pub enum Note {
     AlreadyDeleted { object: ObjectId, by: EntryRef },
     /// Op `op` changed nothing: it removed a component instance that was already gone (world-model.md 7.6).
     NoEffect { op: u32 },
+    /// A forged admin claim (M2 F4b, option A; the user's rulings of 2026-12-08): an `Admit` or a `Remove{Admin}` whose
+    /// author had a member row without the ADMIN bit at the entry's place. An entry applied with this note did NOT
+    /// take its claimed effect (nobody was admitted or kicked): its effect is `author`'s own leave at its place, on
+    /// every honest machine. Every reader of an applied `Admit` or `Remove` checks for this note first.
+    ForgedAdmin { author: MemberKey },
+    /// An admin's `Admit` of `key` recorded the member, but its body and hands couldn't be made (an id already taken,
+    /// a spawn out of range, a refused write; pe-world's `World::admission`). The member plays without hands until a
+    /// later admission makes them. For the joiner and the admins to be shown, so a member never silently has no body;
+    /// pe-app doesn't show it yet, and its display is on M2 F6's list.
+    SpawnFailed { key: MemberKey },
 }
 
 /// Why an entry was refused: pe-world's reasons, checked in the order of world-model.md 7.6. A refused entry
 /// changes nothing, the same way on every machine. Provisional: @world-model owns the list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Reason {
     /// The payload does not decode canonically, or breaks a limit (4,096 ops, 1 MiB).
@@ -169,6 +179,10 @@ pub enum Reason {
     RekeyBlocked { objects: Vec<ObjectId>, more: u32 },
     /// A grab of the body the author's player body stands on, or of an ancestor of it (world-model.md 8.1).
     Supports,
+    /// (M2, join alignment C1) An `Admit` of a new key into a session already holding `limit` members
+    /// ([`crate::MAX_MEMBERS`]): it has no effect, as in pe-seams' membership fold, and its joiner is told the session
+    /// is full.
+    Full { limit: u32 },
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------
@@ -216,7 +230,9 @@ pub trait EntrySource {
     /// frame that no final cut includes yet is pending, and applied at its stamp ([`EntrySource::entries_at`]), so its
     /// arrival, or a later void of it, changes those frames ([`EntrySource::take_changed_from`]). Only frames below
     /// [`EntrySource::horizon`] never change again.
-    fn final_cut(&self) -> Option<&FinalCut>;
+    fn final_cut(&self) -> Option<&FinalCut> {
+        None
+    }
     /// The entries to simulate at `frame`: exactly what a step at `frame` applies, world-refused ones included (a
     /// refusal is the world's verdict, taken in the step). (S2 v1.15; v0.1.3 design note 2.3 and 5.) Every entry held
     /// here and stamped at `frame` is in, final, predicted or pending alike (pending: stamped below the final cut's
@@ -267,7 +283,9 @@ pub trait EntrySource {
     /// at or above `floor` except by the time cap, and below it keeps from `cv` unless a cap trimmed past it, so a
     /// member that stays diverged pins only its own memory, and only for a bounded time. Before the first call, both
     /// are frame 0.
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame);
+    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
+        let _ = (cv, floor);
+    }
     /// The earliest frame whose entries changed since the last call, if any. (S2 v1.15) At any depth: below the final
     /// frame, below the replica's floor, and below [`EntrySource::horizon`] too (the last resort: a bug, or a chain
     /// this member wrongly took as gap-free). The replica routes it: ordinary rollback at or above its floor, a
@@ -292,6 +310,24 @@ pub trait EntrySource {
     fn horizon(&self) -> Option<Frame> {
         None
     }
+
+    /// (M2 F6, @logic-eng's D item 9) Who holds [`EntrySource::horizon`] still: the present member whose own `H_a` is
+    /// the lowest (ties to the lowest key), with h, so pe-app can say "not settling because of <player>". h never goes
+    /// back, so that member's own `H_a` may be lower than h; h passes once it rises above.
+    /// `None` when no member does (h is held instead below a frame still to judge again under a changed fold), when
+    /// `horizon` is `None`, and in a source that doesn't know, the default.
+    fn horizon_holder(&self) -> Option<(MemberKey, Frame)> {
+        None
+    }
+    /// (M2 F6, piece E.) D_on, the depth of the on-loop rollback window in frames: how late other members' entries
+    /// arrive here (pe-agree's lateness lag: the 95th percentile of arrival against stamp, or the largest lately, plus
+    /// a margin, clamped to 0.05-1 s). The replica's floor trails the present by `min(D_on, D_cap)`, D_cap being
+    /// `ReplicaConfig::on_loop_cap`; an entry arriving below the floor goes to a re-run instead of an on-loop rollback.
+    /// Members need not agree on it. `None` while there are no samples (a fresh node, a member alone): the replica
+    /// then uses D_cap. The default gives `None`.
+    fn on_loop_lag(&self) -> Option<u64> {
+        None
+    }
     /// What the replica's history below its floor needs (v0.1.3 part (1), P2): the entries from `tail` on, which can
     /// be below the frames [`EntrySource::keep_final_from`] names. Called only while [`EntrySource::horizon`] is
     /// `Some`, and it only moves forward, except after an import, which starts a new history: the replica never drops
@@ -310,6 +346,14 @@ pub trait EntrySource {
     fn void_reason(&self, entry: &EntryRef) -> Option<VoidReason> {
         let _ = entry;
         None
+    }
+    /// (M2 F6 E, @engine-architect) How many entries of `chain` with a seq in `after..=through` the source declared void
+    /// and never serves ([`EntrySource::void_reason`]'s, back-stamped say), while the chain goes on past them. The
+    /// replica counts them as filled places in the chain, not holes: a frame signature above one is signed. The
+    /// default voids none.
+    fn voided_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+        let _ = (chain, after, through);
+        0
     }
     /// (S2 v1.15; v0.1.3 design note 2.3, the last resort.) The entries at `frame` below [`EntrySource::kept_from`],
     /// from the entry log kept on disk since the world's start: the set and order [`EntrySource::entries_at`] would
@@ -711,6 +755,21 @@ pub enum ImportError {
 
 // ---- the trait -----------------------------------------------------------------------------------------------------
 
+/// (M2 F6 E) [`Replica::hold_at`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldAt {
+    /// The state is held: its frame, my root there and the heads of its set.
+    Held(Frame, Hash, Vec<ChainHead>),
+    /// A re-step to find it runs off the simulation thread; [`Replica::hold_done`] gives the answer.
+    Pending,
+    /// I keep no such state (the donor answers `NotHeld`).
+    Nothing,
+    /// (Fix (a), @engine-architect) The ask's `at_least` is above every frame I can serve yet: the newest grid frame at
+    /// or below my bound is under it. My bound reaches it about `retry_after_frames` frames on (the donor answers
+    /// `NotYet`, the joiner asks again).
+    NotYet { retry_after_frames: u64 },
+}
+
 /// S2. Object-safe, so the harness can wrap it (`Recorder<dyn Replica>`); a constructor from a world config and a
 /// seed is pe-replica's, and deterministic.
 ///
@@ -774,6 +833,17 @@ pub trait Replica: Send {
     /// but its ancestry voids is not among them.
     fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError>;
 
+    /// (M2 F6, replica.md 14.1) The root of my kept history at signature frame `frame`: the state at its start, which
+    /// stepped every frame below it with the entries I applied, the root a frame signature there carries
+    /// ([`crate::SigPoint`]). [`RootError::NotYetSimulated`] above my present; [`RootError::NotKept`] when `frame` isn't
+    /// a signature frame or its state is no longer held; [`RootError::Pending`] while a re-step for it is under way
+    /// across calls ([`Replica::set_budget`]). It replaces [`Replica::root_at_cut`] once the vote goes. The default, for
+    /// a replica that keeps no signature frames, is `NotKept`.
+    fn root_at(&mut self, frame: Frame, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
+        let _ = (frame, source);
+        Err(RootError::NotKept)
+    }
+
     /// The source's final cut changed, or a repair at that cut ended: compare my root at it with the quorum's. The
     /// only call that moves `Cv` and the floor. Agreed: the cut becomes the floor and `Cv`, and older state is
     /// released beyond what is kept. Diverged: the floor moves, `Cv` stays, and my own root at the cut stays held
@@ -833,6 +903,115 @@ pub trait Replica: Send {
         import: CutImport,
         source: &mut dyn EntrySource,
     ) -> Result<Hash, ImportError>;
+
+    /// (M2 F5) A donor's frame to serve a joiner from: the newest state I keep at or below `at_or_below` (a held root,
+    /// or a ring keyframe at or above my base, re-stepped with exactly the set it stepped), with my root there and the
+    /// heads of that set; the state is held, so its parts serve until the serve that names it ends
+    /// ([`Replica::set_served`]). Never a state whose set lacks an entry I hold stamped below its frame
+    /// ([`EntrySource::entries_past`]), nor one below a standing swap's frame, nor at or above a frame whose state lacks
+    /// something of mine: a module I lack (whose activation it passed without it), my own preview
+    /// (`not_canonical_from`), or a late change the live line lacks until a re-run brings it in. `None` when I keep no
+    /// such state (the donor answers `NotHeld`). The default keeps none. A state held here and not yet named by a serve
+    /// is released by the next `hold_at` or `set_served`: the driver serves each ask (pe-diverge's `serve_image`,
+    /// which names it) before it takes the next one (@fable-reviewer).
+    ///
+    /// (M2 F6 E, @engine-architect's ruling on the donor's hitch) `HoldAt::Pending` when the state needs a re-step
+    /// below the time floor and the replica runs those on a thread of its own: [`Replica::hold_done`] then gives the
+    /// answer. A new `hold_at` cancels a pending one. The default keeps none (`HoldAt::Nothing`).
+    ///
+    /// (Fix (a), @engine-architect) With `at_least`, a joiner's `Admit` stamp, never a state below it, the near-ask
+    /// re-step and a fallback included: `HoldAt::NotYet` while the newest grid frame at or below my bound is under it.
+    /// A history fetch's ask passes `None`.
+    fn hold_at(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
+        let _ = (at_or_below, at_least, source);
+        HoldAt::Nothing
+    }
+
+    /// (M2 F6 E) The answer of a pending [`Replica::hold_at`]: `None` while it runs (or with none pending); else what
+    /// `hold_at` would have answered at once: `HoldAt::Held` (the state, held), `HoldAt::NotYet` (the ask's `at_least`
+    /// is above what I can serve yet: the donor answers `NotYet`, design-reviewer's M1), or `HoldAt::Nothing` (no state
+    /// found: the donor answers `NotHeld`, with no fresh `hold_at`). Never `HoldAt::Pending`. The default has none
+    /// pending.
+    fn hold_done(&mut self) -> Option<HoldAt> {
+        None
+    }
+
+    /// (M2 F6 E) Drops a pending [`Replica::hold_at`]: its answer is never given. The default has none pending.
+    fn cancel_hold(&mut self) {}
+
+    /// (M2 F6 E, diagnostics) The first frame whose state this machine can't vouch for (a module activation it lacks,
+    /// or whose re-step hasn't landed; its own preview; a late entry its live line lacks): its final reads and images
+    /// stop below it. `None` when it vouches for every frame. The default vouches for all.
+    fn first_unvouched(&self) -> Option<Frame> {
+        None
+    }
+
+    /// (M2 F5) A joiner's import of a donor's image at the signed frame `frame`, whose signed root is `root`: as
+    /// [`Replica::import_at_cut`] (`import.cut`'s heads are the set's at `frame`), but keyed by the frame and checked
+    /// against `root`, whatever `import` names. `ImportError::RootMismatch` is the donor's fault (the image isn't the
+    /// signed one); every other error is local. Replaces `import_at_cut` for joins once F6's piece E removes it. The
+    /// default refuses.
+    fn import_signed(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        import: CutImport,
+        source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        let _ = (frame, root, import, source);
+        Err(ImportError::NotKept)
+    }
+
+    /// (M2 A4, the user's C5 (b): no freeze during a history fetch) A history fetch's image at the signed frame
+    /// `frame`, whose signed root is `root`, made the base of a re-run job instead of the live world. The call only
+    /// starts the job, replacing any job running or pending (its base is below theirs); nothing of the image is built
+    /// on the driver's thread (@engine-architect). The job's first step, on its own thread, builds the image's state
+    /// and checks its root against `root` as [`Replica::import_signed`] does. A mismatch (the donor's fault) ends the
+    /// job and counts `history_mismatches`, with nothing changed. Once the root holds, [`RerunStatus::history`]'s
+    /// `checked` turns true and [`Replica::history_base_snapshot`] answers: the driver then re-bases agreement to
+    /// `frame`, and the job is fed from `source` from the next advance on, lazily. It swaps in at a cut-grid frame near
+    /// the present as a routed job does, and the live line steps on until then; `history_swaps` counts the swap and
+    /// `history_failed` any other end, after which the live line is as it was. `Ok` with `root` once the job is based;
+    /// `Err` if none can start (no re-runs here). For a member with a live world only: a first join imports
+    /// ([`Replica::import_signed`]). The default refuses.
+    fn rerun_from_signed(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        import: CutImport,
+        source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        let _ = (frame, root, import, source);
+        Err(ImportError::NotKept)
+    }
+
+    /// (M2 F6; divergence.md 4.1, design note 4.3 step 1, "check myself first") Re-run my own history from the newest
+    /// kept state at or below `from`, over the entries I applied, on the re-run machinery: its own thread, its swap
+    /// near the present, no hitch. It is a change at `from` with no new entry, so it composes with a job running or
+    /// pending (it joins it, or follows it). Its swap replaces the live line and records again the roots at the
+    /// signature frames it passed, and a root that changed under the same set digest is signed again under a higher
+    /// revision ([`Replica::sig_points_due`]). [`RerunStatus::recheck`] reports the outcome, `changed` included, so the
+    /// caller never infers it from pair states. `Err(RootError::NotKept)` when no kept state at or below `from` can be
+    /// a base: nothing started. The default keeps none.
+    fn recheck(&mut self, from: Frame, source: &dyn EntrySource) -> Result<(), RootError> {
+        let _ = (from, source);
+        Err(RootError::NotKept)
+    }
+
+    /// (M2 A4) The base of the history fetch's job ([`Replica::rerun_from_signed`]) as the world model's read-only
+    /// snapshot, as [`Replica::agreed_snapshot`] gives one, and its signed frame: from the root-checked image, never
+    /// from the offer. There once the job checked the image's root (`RerunStatus::history`'s `checked`) until its swap
+    /// or end, so a driver reads what it re-bases agreement with (the member table) from it (@api-eng). `None`
+    /// otherwise. The default keeps none.
+    fn history_base_snapshot(&self) -> Option<(Frame, Arc<dyn Any + Send + Sync>)> {
+        None
+    }
+
+    /// (M2 A4) End the history fetch's job, if one is based ([`Replica::rerun_from_signed`]), without its swap: the
+    /// live line as it is, nothing counted (`history_swaps`, `history_mismatches` and `history_failed` unmoved), and
+    /// [`RerunStatus::history`] `None` after. For a driver that couldn't re-base agreement at the checked frame, which
+    /// treats the case as its own (@api-eng; @engine-architect's M1 on pe-app's half). The default has none to end.
+    fn cancel_history(&mut self) {}
 
     /// The newest published frame view (S5): published at most once per call, at the newest frame the live history
     /// has completed, whether or not that is the present (v1.10; F3's S5: a replica that trails wall time still shows
@@ -1191,8 +1370,8 @@ pub struct LateChange {
 pub struct RerunStatus {
     /// The running job, if one runs.
     pub job: Option<RerunJob>,
-    /// Jobs whose copy ran at most 1.25x real time (replica.md, P5): each kept chasing, as no faster member's result
-    /// is taken in v0.1.3.
+    /// Jobs whose copy ran at most 1.25x real time (replica.md, P5): each keeps chasing until the driver takes a newer
+    /// signed image as its base (pe-app's catch-up, M2 S1).
     pub stalls: u64,
     /// (S2 v1.19) Runs of cuts stranded at the swap's checks (C1, C2): no root could ever come for them and none
     /// rooted between them, so each run went to rung 2 (replica.md, P4, "Stranded cuts"). Nonzero is a bug to report,
@@ -1241,6 +1420,16 @@ pub struct RerunStatus {
     /// "A re-run that can't be rooted"). Nonzero is to report; honest runs keep it 0.
     pub lost_refused: u64,
     pub lost_since: Option<Frame>,
+    /// (M2 F6 E; @engine-architect's ruling on F5 row 1, part 3; @diverge-eng's rekey) The lowest frame from which this
+    /// machine knows its state lacks something it couldn't apply: a lost late action (`lost_since`), or the first
+    /// activation frame of a module counted gone here that has since arrived (`late_module`): such a module runs
+    /// from its arrival on and is never replayed into the history, so only taking a world cures it. A module still
+    /// gone (not held) is not in it: that is the build asymmetry standing. `None` when neither.
+    pub unapplied_from: Option<Frame>,
+    /// (Part 3) The module counted gone here that has since arrived with the lowest first activation frame, and that
+    /// frame: for the notice that names its script ("arrived too late to apply to past frames"), never "can't
+    /// confirm the game".
+    pub late_module: Option<(Hash, Frame)>,
     /// (S2 v1.25) Roots at cuts worked on across calls (C, the 5-minute absence): the slices of re-step paused or
     /// resumed and the frames they stepped, the longest such slice (wall time, including its restores and saves, and
     /// frames), the works dropped (a lineage or epoch change, a replay, a cut no longer asked for), and the cut's frame
@@ -1275,6 +1464,44 @@ pub struct RerunStatus {
     pub jobs_started: u64,
     pub jobs_failed: u64,
     pub jobs_no_base: u64,
+    /// (M2 A4) The history fetch's job ([`Replica::rerun_from_signed`]) while it is based and not yet swapped in;
+    /// how many such jobs swapped in so far, how many ended because the image's root wasn't the signed one (the
+    /// donor's fault: ask another), and how many failed otherwise (no feed, a feed past a frame the source dropped, a
+    /// refused install), each leaving the live line as it was.
+    pub history: Option<HistoryJob>,
+    pub history_swaps: u64,
+    pub history_mismatches: u64,
+    pub history_failed: u64,
+    /// (M2 A4) Running jobs a history job dropped at its start (a re-run job, or an earlier history job), each counted
+    /// in `jobs_started` and never done: their changes go to the history job, or back pending if it ends without its
+    /// swap (@api-eng: so started = done + missed + the rest adds up).
+    pub history_superseded: u64,
+    /// (M2 F6) The last recheck asked ([`Replica::recheck`]), until the next one; `None` before the first.
+    pub recheck: Option<Recheck>,
+}
+
+/// (M2 A4) A history fetch's re-run job ([`RerunStatus::history`]): the signed frame it is based at, whether its
+/// image's root was checked against the signed one (re-base agreement once it is), and how many frames its copy
+/// trails the live present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryJob {
+    pub base: Frame,
+    pub checked: bool,
+    pub behind: u64,
+}
+
+/// (M2 F6) A recheck's progress and outcome ([`Replica::recheck`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recheck {
+    /// The frame it was asked from.
+    pub from: Frame,
+    /// It ended: its job swapped in, or ended without a swap (`failed`).
+    pub done: bool,
+    /// Its swap changed a root I had recorded at a signature frame it passed, or my live root at its swap frame: my
+    /// state had been wrong, and is now the re-run's.
+    pub changed: bool,
+    /// It ended without a swap (no base after all, a failed or dropped job): nothing was checked, nothing changed.
+    pub failed: bool,
 }
 
 /// (S2 v1.26) Why roots' works were dropped ([`RerunStatus::root_drops`]).

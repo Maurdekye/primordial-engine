@@ -16,278 +16,456 @@ fn remove(s: &mut Sim, i: usize, j: usize, reason: RemoveReason) -> EntryRef {
     e.id()
 }
 
-fn keys_of(s: &Sim, who: &[usize]) -> Vec<MemberKey> {
-    let mut v: Vec<MemberKey> = who.iter().map(|&i| s.keys.key(i)).collect();
-    v.sort();
-    v
-}
-
-fn lowest_final(s: &Sim, who: &[usize]) -> Frame {
-    who.iter().map(|&i| s.final_frame(i)).min().unwrap()
-}
-
-fn faults(s: &Sim, i: usize) -> Vec<&AgreeEvent> {
-    s.events[i].iter().filter(|e| matches!(e, AgreeEvent::Fault(_))).collect()
-}
-
+/// The member filter (M2 F4b): pe-agree serves the replica only entries whose author is a member at the entry's place
+/// in the membership fold. n = 4, member 0 kicks member 3 at s, and member 3 keeps signing until it sees itself out.
+/// On the three, no entry of member 3 stamped above s is ever served, at any time in the run, final or predicted. Its
+/// entries at s apply by place: an `Input` (first phase) at s is served, and its other entries at s only if they sort
+/// before the kick.
 #[test]
-fn an_admin_removes_a_crashed_member_at_4_and_the_three_go_on() {
-    for seed in [401u64, 402] {
+fn a_kicked_members_entries_above_the_kick_are_never_served() {
+    for seed in [441u64, 442] {
         let mut s = Sim::new(4, seed);
-        s.down_from[3] = 1_000;
-        s.run(2_000);
-        let r = remove(&mut s, 0, 3, RemoveReason::Admin);
-        let live = [0, 1, 2];
-        for &i in &live {
-            s.run_to_epoch(i, 1, 3_000);
-        }
-        for &i in &live {
-            assert_eq!(s.nodes[i].members(), keys_of(&s, &live), "seed {seed}: member {i}'s members");
-            assert_eq!(s.nodes[i].epoch(), 1, "seed {seed}: member {i}'s epoch");
-            assert!(s.voids(i).iter().all(|v| v.0 != r), "seed {seed}: the Remove voided at {i}");
-        }
-        let at = s.now / MS;
-        s.run(at + 3_000);
-        let fin = lowest_final(&s, &live);
-        let behind_ms = (s.clock.frame_at(HostTime(s.now)).unwrap().0 - fin.0) * 1000 / 60;
-        eprintln!("seed {seed}: in epoch 1 at {at} ms; 3 s on the three are final {behind_ms} ms behind");
-        assert!(behind_ms < 700, "seed {seed}: the three didn't go on: {behind_ms} ms behind");
-        for &i in &live {
-            assert!(faults(&s, i).is_empty(), "seed {seed}: faults at {i}: {:?}", faults(&s, i));
-        }
-        let all: Vec<usize> = live.to_vec();
-        assert!(scale_same_final_log(&s, &all) > 100);
-    }
-}
-
-/// The final logs of `who` agree below the lowest of their final frames; how many entries that is.
-fn scale_same_final_log(s: &Sim, who: &[usize]) -> usize {
-    let low = lowest_final(s, who);
-    let ids = |i: usize, f: u64| s.nodes[i].entries_at(Frame(f)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>());
-    let mut count = 0;
-    for f in 0..low.0 {
-        for &i in &who[1..] {
-            assert_eq!(ids(who[0], f), ids(i, f), "members {} and {i} differ at frame {f}", who[0]);
-        }
-        count += ids(who[0], f).map_or(0, |v| v.len());
-    }
-    count
-}
-
-#[test]
-fn two_members_down_at_7_are_removed_in_one_cut_and_the_five_go_on() {
-    let mut s = Sim::new(7, 707);
-    s.down_from[5] = 1_000;
-    s.down_from[6] = 1_000;
-    s.run(2_000);
-    remove(&mut s, 0, 5, RemoveReason::Admin);
-    remove(&mut s, 1, 6, RemoveReason::Admin);
-    let live = [0, 1, 2, 3, 4];
-    for &i in &live {
-        s.run_to_epoch(i, 1, 3_000);
-    }
-    for &i in &live {
-        assert_eq!(s.nodes[i].members(), keys_of(&s, &live), "member {i}'s members");
-    }
-    let at = s.now / MS;
-    s.run(at + 3_000);
-    let fin = lowest_final(&s, &live);
-    let behind_ms = (s.clock.frame_at(HostTime(s.now)).unwrap().0 - fin.0) * 1000 / 60;
-    eprintln!("7 -> 5 in one cut: in epoch 1 at {at} ms; 3 s on final {behind_ms} ms behind");
-    assert!(behind_ms < 700, "the five didn't go on: {behind_ms} ms behind");
-    scale_same_final_log(&s, &live);
-}
-
-#[test]
-fn removes_that_may_not_or_change_nothing_are_void_and_the_removed_members_later_entries_too() {
-    // n = 5: member 4 isn't an admin. In one epoch: 4 removes 1 (not an admin), 0 removes itself, 0 removes a key that
-    // was never a member, 0 votes 3 silent (one vote against a live member: changes nothing, at most stale),
-    // 0 removes 2 (takes effect), 1 removes 2 again (no change). Member 2 keeps submitting; what it signs after the removal is void as AfterLeave.
-    // Key 5 is never a member: a joiner that is never started.
-    let keys = TestKeys::new(55, 6);
-    let mut s = Sim::build(6, 5, 55, |_, c| {
-        c.genesis_gov = pe_seams::GovState::genesis(
-            (0..5).map(|i| (keys.key(i), if i == 4 { 3 } else { crate::node::ROLE_ADMIN })),
-        );
-    });
-    s.run(1_500);
-    let by_non_admin = remove(&mut s, 4, 1, RemoveReason::Admin);
-    let own = remove(&mut s, 0, 0, RemoveReason::Admin);
-    let stranger = remove(&mut s, 0, 5, RemoveReason::Admin);
-    let silent = remove(&mut s, 0, 3, RemoveReason::Silent);
-    let first = remove(&mut s, 0, 2, RemoveReason::Admin);
-    s.run(1_520);
-    let again = remove(&mut s, 1, 2, RemoveReason::Admin);
-    let live = [0, 1, 3, 4];
-    for &i in &live {
-        s.run_to_epoch(i, 1, 4_000);
-    }
-    let t = s.now / MS;
-    s.run(t + 2_000);
-    for &i in &live {
-        assert_eq!(s.nodes[i].members(), keys_of(&s, &live), "member {i}'s members");
-        let v: Vec<(EntryRef, VoidReason)> = s.voids(i).iter().map(|v| (v.0, v.1)).collect();
-        assert!(v.contains(&(by_non_admin, VoidReason::NotAuthorized)), "member {i}: the non-admin's Remove: {v:?}");
-        assert!(v.contains(&(own, VoidReason::NotAuthorized)), "member {i}: a Remove of its own key: {v:?}");
-        assert!(v.contains(&(stranger, VoidReason::NoChange)), "member {i}: a Remove of a non-member: {v:?}");
-        // Counted, or stale (`NoChange`) if an entry of 3 stamped after it is final by its cut: never anything else.
-        assert!(
-            v.iter().all(|x| x.0 != silent || x.1 == VoidReason::NoChange),
-            "member {i}: the one silence vote voided otherwise: {v:?}"
-        );
-        assert!(v.contains(&(again, VoidReason::NoChange)), "member {i}: the second Remove of 2: {v:?}");
-        assert!(!v.iter().any(|x| x.0 == first), "member {i}: the Remove of 2 voided: {v:?}");
-        let after_leave = v.iter().filter(|x| x.1 == VoidReason::AfterLeave).count();
-        assert!(after_leave > 0, "member {i}: none of member 2's later entries void: {v:?}");
-        let others: Vec<_> = v
-            .iter()
-            .filter(|x| ![by_non_admin, own, stranger, silent, again].contains(&x.0) && x.1 != VoidReason::AfterLeave)
-            .collect();
-        assert!(others.is_empty(), "member {i}: other voids: {others:?}");
-    }
-    scale_same_final_log(&s, &live);
-}
-
-/// v0.1.3: the row above with member 0's inbound links 100 ms slower, so some members take in member 2's entries past
-/// E (it keeps signing) before they switch, while others have switched and refuse them. At the switch they leave the
-/// prediction, as at a member that switched first: every live member serves the same frames, predicts nothing of a
-/// non-member's, and a swept entry is void as `AfterLeave` at E where it was held (only there). A cut goes final after
-/// the switch (the next publish would have predicted them again without repredict's guard), at the siblings' pace.
-#[test]
-fn a_removed_members_entries_past_e_leave_every_prediction_at_the_switch() {
-    let keys = TestKeys::new(55, 6);
-    let mut s = Sim::build(6, 5, 55, |_, c| {
-        c.genesis_gov = pe_seams::GovState::genesis(
-            (0..5).map(|i| (keys.key(i), if i == 4 { 3 } else { crate::node::ROLE_ADMIN })),
-        );
-    });
-    s.slow_links = (1..5).map(|j| (j, 0, 100, 0)).collect();
-    s.run(1_500);
-    remove(&mut s, 4, 1, RemoveReason::Admin);
-    remove(&mut s, 0, 0, RemoveReason::Admin);
-    remove(&mut s, 0, 5, RemoveReason::Admin);
-    remove(&mut s, 0, 3, RemoveReason::Silent);
-    remove(&mut s, 0, 2, RemoveReason::Admin);
-    s.run(1_520);
-    remove(&mut s, 1, 2, RemoveReason::Admin);
-    let live = [0, 1, 3, 4];
-    // Each member's change report from its switch's own step (drained every step before it).
-    let mut reported: Vec<Option<Frame>> = vec![None; 6];
-    while live.iter().any(|&i| s.nodes[i].epoch() == 0) {
-        assert!(s.now < 4_000 * MS, "the live members didn't all switch by 4 s");
-        let before: Vec<u64> = live.iter().map(|&i| s.nodes[i].epoch()).collect();
-        for &i in &live {
-            if s.nodes[i].epoch() == 0 {
-                let _ = s.nodes[i].take_changed_from();
+        s.run(1_500);
+        let kick = remove(&mut s, 0, 3, RemoveReason::Admin);
+        let at = *s.submitted_at[0].last().unwrap();
+        let k3 = s.keys.key(3);
+        let kept = [0, 1, 2];
+        let mut served_above = 0usize;
+        let end = s.now / MS + 5_000;
+        while s.now / MS < end {
+            let next = s.now / MS + 20;
+            s.run(next);
+            for &i in &kept {
+                let n = &s.nodes[i];
+                let from = n.kept_from().max(Frame(at.0 + 1));
+                let top = s.clock.frame_at(HostTime(s.now)).unwrap();
+                for f in from.0..=top.0 {
+                    if let Some(v) = n.entries_at(Frame(f)) {
+                        served_above += v.iter().filter(|e| e.entry.author == k3).count();
+                    }
+                }
             }
+        }
+        let signed_above = s.submitted_at[3].iter().filter(|f| **f > at).count();
+        eprintln!(
+            "seed {seed}: kick {kick:?} at {at:?}; member 3 signed {signed_above} above it; served {served_above}"
+        );
+        assert!(signed_above > 0, "seed {seed}: the row needs member 3 to sign above the kick");
+        assert_eq!(served_above, 0, "seed {seed}: member 3's entries above its kick were served");
+    }
+}
+
+/// A kick that arrives stamped below what a member keeps in memory is folded all the same (M2 F4b, @fable-reviewer's
+/// review of 102d5c880): a member back from a long time dark. n = 3, `keep_s` 1 s, with a spill on each member (seed
+/// 453) or none (seed 454, so the trim holds what it removes for the import's read): member 0 is cut off and kicks
+/// member 2 at s; members 1 and 2 go on until member 1 keeps nothing at or below s in memory. Then member 0 comes back
+/// and member 1 takes the kick in. Member 2's entries above s are held at member 1 on every read: the re-run's read
+/// below the kept frames (`entries_spilled`), the import's (`entries_held`), the live view, and the import's list of
+/// entries stepped before it (`entries_past`).
+#[test]
+fn a_kick_stamped_below_the_kept_frames_holds_the_kicked_members_entries_on_every_read() {
+    for (seed, spill) in [(453u64, true), (454, false)] {
+        let mut s = Sim::with(3, seed, |c| c.keep_s = 1.0);
+        if spill {
+            super::stamps::spill_all(&mut s);
+        }
+        s.run(1_000);
+        s.cut_off = Some(0);
+        let kick = remove(&mut s, 0, 2, RemoveReason::Admin);
+        let at = *s.submitted_at[0].last().unwrap();
+        let end = s.now / MS + 10_000;
+        while s.nodes[1].kept_from().0 <= at.0 + 30 && s.now / MS < end {
+            let next = s.now / MS + 100;
+            s.run(next);
+        }
+        let kept = s.nodes[1].kept_from();
+        assert!(kept.0 > at.0 + 30, "seed {seed}: member 1 still keeps the kick's frame {at:?} (kept from {kept:?})");
+        let k2 = s.keys.key(2);
+        let of_2 = |v: &[pe_seams::SignedEntry]| v.iter().filter(|e| e.entry.author == k2).count();
+        let chain_2 = s.builders[2].chain();
+        // Member 2's entries above s, by the three reads: below kept_from, from the spill and the hold; above it, live.
+        let reads = |s: &Sim| {
+            let n = &s.nodes[1];
+            let low = (at.0 + 1)..n.kept_from().0;
+            let spilled: usize = low.clone().filter_map(|f| n.entries_spilled(Frame(f))).map(|v| of_2(&v)).sum();
+            let held: usize = low.filter_map(|f| n.entries_held(Frame(f))).map(|v| of_2(&v)).sum();
+            let top = s.final_frame(1).0 + 60;
+            let live: usize = (n.kept_from().0..top).map(|f| of_2(n.entries_at(Frame(f)).unwrap_or(&[]))).sum();
+            let past = n.entries_past(&[], Frame(top)).unwrap_or_default();
+            let past = past.iter().filter(|(c, _, stamp)| *c == chain_2 && *stamp > at).count();
+            (spilled, held, live, past)
+        };
+        let before = reads(&s);
+        let low = if spill { before.0 } else { before.1 };
+        assert!(
+            low > 0 && before.2 > 0 && before.3 > 0,
+            "seed {seed}: member 2's entries above s served before: {before:?}"
+        );
+        s.cut_off = None;
+        let chain = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+        let end = s.now / MS + 3_000;
+        while !s.nodes[1].holds_entry(&chain, &kick) && s.now / MS < end {
+            let next = s.now / MS + 10;
+            s.run(next);
+        }
+        assert!(s.nodes[1].holds_entry(&chain, &kick), "seed {seed}: member 1 never took the kick in");
+        assert!(at < s.nodes[1].kept_from(), "seed {seed}: the kick's frame must be below what member 1 keeps");
+        let t = s.now / MS;
+        s.run(t + 50);
+        let after = reads(&s);
+        eprintln!(
+            "seed {seed}: member 2's entries above s at member 1 (spilled, held, live, past): {before:?} -> {after:?}"
+        );
+        assert_eq!(after, (0, 0, 0, 0), "seed {seed}: a kick below the kept frames left member 2's entries served");
+    }
+}
+
+/// (M2 F6, ticket row "h passes a kicked silent key") Member 2 of 3 goes silent at g; while it is present, every
+/// settled frame stands still at g (note 3). Member 0, an admin, kicks it at f above g: once members 0 and 1 hold the
+/// kick, member 2 leaves the present set, h stops counting it, and the settled frame passes g.
+#[test]
+fn h_passes_a_kicked_silent_key_once_the_kick_is_held() {
+    for seed in [601u64, 602] {
+        let mut s = Sim::new(3, seed);
+        s.run(1_000);
+        s.down_from[2] = s.now / MS;
+        s.run(3_000);
+        let g = s.final_frame(0);
+        assert!(g.0 <= 60 + 15, "seed {seed}: settled should stand still near the silence: {g:?}");
+        let k2 = s.keys.key(2);
+        assert!(Agreement::present(&s.nodes[0]).contains(&k2), "seed {seed}: still present before the kick");
+        let _ = remove(&mut s, 0, 2, RemoveReason::Admin);
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        for i in 0..2 {
+            assert!(!Agreement::present(&s.nodes[i]).contains(&k2), "seed {seed}: member {i} still counts member 2");
+            let after = s.final_frame(i);
+            assert!(after.0 > g.0 + 60, "seed {seed}: member {i}'s settled frame stayed at {after:?} after the kick");
+        }
+        assert!(
+            s.events[0].iter().any(|e| matches!(e, AgreeEvent::Kicked { member, undone: false, .. } if *member == k2)),
+            "seed {seed}: no Kicked event"
+        );
+    }
+}
+
+/// (M2 F6, ticket row 4) The late kick of an admitting admin gives the same served set in both arrival orders. n = 4,
+/// every genesis member an admin. Member 1, cut off, kicks member 0 at f; member 0 then admits a new key D at a above
+/// f. Members 2 and 3 take the `Admit` first: D opens there (`Joined`). When member 1 comes back they take the kick:
+/// member 0 isn't a member at a, so the `Admit` loses its effect (`Joined { undone }`) and D is out. Member 1 takes the
+/// kick first (its own) and the `Admit` after: D never opens there. On 1, 2 and 3: the same present set and roles,
+/// without 0 and D, and the same served entries below the lowest settled frame, which passes a. The replica's digest
+/// and root are of the served set [I: by composition, the replica applies only what pe-agree serves].
+#[test]
+fn a_late_kick_of_an_admitting_admin_gives_the_same_set_in_both_orders() {
+    for seed in [611u64, 612] {
+        let mut s = Sim::new(4, seed);
+        s.run(1_000);
+        s.cut_off = Some(1);
+        let kick = remove(&mut s, 1, 0, RemoveReason::Admin);
+        let f = *s.submitted_at[1].last().unwrap();
+        let t = s.now / MS;
+        s.run(t + 200);
+        let d = MemberKey([0xD0; 32]);
+        let a = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let payload = crate::node::Admit::new(d, pe_seams::ROLE_ADMIN).encode();
+        let e = s.builders[0].next_unsigned(Class::Protocol, a, payload);
+        let admit = s.nodes[0].submit(e).expect("own Admit refused").id();
+        s.submitted[0].push(admit);
+        s.submitted_at[0].push(a);
+        assert!(a > f, "seed {seed}: the Admit at {a:?} must be stamped above the kick at {f:?}");
+        let end = s.now / MS + 2_000;
+        while ![2, 3].iter().all(|&i| Agreement::present(&s.nodes[i]).contains(&d)) && s.now / MS < end {
+            let next = s.now / MS + 10;
+            s.run(next);
+        }
+        for i in [2, 3] {
+            assert!(Agreement::present(&s.nodes[i]).contains(&d), "seed {seed}: D never opened at member {i}");
+        }
+        s.cut_off = None;
+        let (k0, k1) = (s.keys.key(0), s.keys.key(1));
+        let chain_of = |s: &Sim, i: usize| pe_log::ChainKey { author: s.keys.key(i), chain: s.builders[i].chain() };
+        let (kick_chain, admit_chain) = (chain_of(&s, 1), chain_of(&s, 0));
+        let held_both = |s: &Sim, i: usize| {
+            s.nodes[i].holds_entry(&kick_chain, &kick) && s.nodes[i].holds_entry(&admit_chain, &admit)
+        };
+        let end = s.now / MS + 3_000;
+        while ![1, 2, 3].iter().all(|&i| held_both(&s, i)) && s.now / MS < end {
+            let next = s.now / MS + 10;
+            s.run(next);
+        }
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        let want: Vec<MemberKey> = {
+            let mut v = vec![k1, s.keys.key(2), s.keys.key(3)];
+            v.sort();
+            v
+        };
+        for i in [1, 2, 3] {
+            assert!(held_both(&s, i), "seed {seed}: member {i} lacks the kick or the Admit");
+            let mut p = Agreement::present(&s.nodes[i]);
+            p.sort();
+            assert_eq!(p, want, "seed {seed}: member {i}'s present set");
+            let roles: Vec<MemberKey> = Agreement::present_roles(&s.nodes[i]).iter().map(|(k, _)| *k).collect();
+            assert_eq!(roles, want, "seed {seed}: member {i}'s roles");
+            let kicked = s.events[i]
+                .iter()
+                .any(|e| matches!(e, AgreeEvent::Kicked { member, undone: false, .. } if *member == k0));
+            assert!(kicked, "seed {seed}: member {i} never reported member 0 kicked");
+        }
+        let joined = |i: usize, undone: bool| {
+            s.events[i]
+                .iter()
+                .any(|e| matches!(e, AgreeEvent::Joined { member, undone: u, .. } if *member == d && *u == undone))
+        };
+        for i in [2, 3] {
+            assert!(joined(i, false) && joined(i, true), "seed {seed}: member {i}: D's opening and its undoing");
+        }
+        assert!(!joined(1, false), "seed {seed}: D opened at member 1, which took the kick first");
+        let low = [1, 2, 3].iter().map(|&i| s.final_frame(i)).min().unwrap();
+        assert!(low > a, "seed {seed}: the settled frame {low:?} must pass the Admit at {a:?}");
+        let n = s.assert_same_served_below(&[1, 2, 3], low);
+        eprintln!("seed {seed}: kick at {f:?}, Admit at {a:?}; {n} entries served alike below {low:?}");
+        // (Join alignment C3, @engine-architect's narrow (ii)) Members 2 and 3 folded D out: each sent D the entries
+        // that closed it, the admitter's kick and D's Admit, so D's own fold can tell it was withdrawn; each knows it
+        // folded D out at the Admit's stamp. Member 1 never had D present and sends nothing.
+        for i in [1, 2, 3] {
+            let sent: Vec<EntryRef> = (s.to_strangers.iter())
+                .filter(|(from, to, _)| *from == i && *to == d)
+                .filter_map(|(_, _, b)| match crate::codec::decode(b) {
+                    Ok(crate::codec::Wire::Entries(es)) => Some(es.iter().map(|e| e.id()).collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let out = Agreement::folded_out(&s.nodes[i], d);
+            if i == 1 {
+                assert!(!sent.contains(&kick) && out.is_none(), "seed {seed}: member 1 never had D: {out:?}");
+            } else {
+                assert!(sent.contains(&kick) && sent.contains(&admit), "seed {seed}: member {i} sent D {sent:?}");
+                assert_eq!(out.map(|(f, _)| f), Some(a), "seed {seed}: member {i} folded D out at the Admit");
+            }
+        }
+    }
+}
+
+/// (M2 F6; join alignment A7, @api-eng and @engine-architect) A member's own node reports its own removal: n = 3,
+/// member 0 kicks member 2, which is up and listening. Member 2's node holds the kick and reports
+/// `Kicked { member: itself }`, and its present set no longer holds its own key.
+#[test]
+fn a_kicked_member_s_own_node_reports_its_own_kick() {
+    for seed in [621u64, 622] {
+        let mut s = Sim::new(3, seed);
+        s.run(1_000);
+        let kick = remove(&mut s, 0, 2, RemoveReason::Admin);
+        let chain = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+        let t = s.now / MS;
+        s.run(t + 2_000);
+        let k2 = s.keys.key(2);
+        assert!(s.nodes[2].holds_entry(&chain, &kick), "seed {seed}: the kicked member never held its kick");
+        let own =
+            s.events[2].iter().any(|e| matches!(e, AgreeEvent::Kicked { member, undone: false, .. } if *member == k2));
+        assert!(own, "seed {seed}: member 2's node never reported its own kick");
+        assert!(!Agreement::present(&s.nodes[2]).contains(&k2), "seed {seed}: member 2 still counts itself present");
+    }
+}
+
+/// (M2 F6, plan row "`leave_settled` by receipts") A `Leave` settles by the others' receipts, long before the 5 s limit:
+/// at n = 2 and n = 3, member 1 leaves; every other member folds it out at once, and still sends it its `Progress`, whose
+/// receipts name the `Leave`, so member 1's `leave_settled` holds within a second. Before, the others' present sets no
+/// longer covered member 1, so nothing reached it and every graceful leave waited for the limit.
+#[test]
+fn a_leave_settles_by_the_others_receipts_within_a_second() {
+    for (n, seed) in [(2u32, 661u64), (3, 662)] {
+        let mut s = Sim::new(n, seed);
+        s.run(1_000);
+        let _ = super::leave(&mut s, 1);
+        let left = s.now / MS;
+        let mut settled = None;
+        while s.now / MS < left + 3_000 {
+            let next = s.now / MS + 10;
+            s.run(next);
+            if Agreement::leave_settled(&s.nodes[1]) {
+                settled = Some(s.now / MS - left);
+                break;
+            }
+        }
+        eprintln!("n = {n}: the Leave settled after {settled:?} ms");
+        assert!(settled.is_some_and(|ms| ms < 1_000), "n = {n}: the Leave didn't settle within 1 s: {settled:?}");
+    }
+}
+
+/// (M2 F6, row 5's 180 s false withdrawal) A membership entry folded at a frame that has since left memory stays folded
+/// when a late entry at that same frame links: below `kept_from` the frame's membership set is rebuilt from what was
+/// folded there and is still linked, not from the vote's final entries (none since F6). n = 4, `keep_s` 1 s (seed 691):
+/// member 0 kicks member 3 at s while member 2, cut off, writes an entry stamped s; member 1 keeps nothing at or below s,
+/// then member 2 comes back and its entry at s links at member 1. Member 3 stays out, and no `Kicked { undone }` is
+/// reported. Red before the fix: the rebuild dropped the kick from the fold and member 3 came back.
+#[test]
+fn a_late_entry_at_a_kick_s_frame_below_the_kept_frames_leaves_the_kick_folded() {
+    let mut s = Sim::with(4, 691, |c| c.keep_s = 1.0);
+    s.run(1_000);
+    s.cut_off = Some(2);
+    let _kick = remove(&mut s, 0, 3, RemoveReason::Admin);
+    let at = *s.submitted_at[0].last().unwrap();
+    let late = s.builders[2].next_unsigned(Class::Input, at, Bytes::from_static(b"late at the kick's frame"));
+    let late = s.nodes[2].submit(late).expect("member 2's entry refused");
+    s.submitted[2].push(late.id());
+    s.submitted_at[2].push(at);
+    let k3 = s.keys.key(3);
+    let end = s.now / MS + 10_000;
+    while s.nodes[1].kept_from().0 <= at.0 + 30 && s.now / MS < end {
+        let next = s.now / MS + 100;
+        s.run(next);
+    }
+    assert!(s.nodes[1].kept_from().0 > at.0 + 30, "member 1 still keeps the kick's frame {at:?}");
+    assert!(!Agreement::present(&s.nodes[1]).contains(&k3), "member 1 took the kick in before member 2 came back");
+    s.cut_off = None;
+    let chain = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let end = s.now / MS + 5_000;
+    while s.nodes[1].linked_seq(&chain) < late.entry.seq && s.now / MS < end {
+        let next = s.now / MS + 10;
+        s.run(next);
+    }
+    assert!(s.nodes[1].linked_seq(&chain) >= late.entry.seq, "member 1 never linked member 2's entry at s");
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let undone =
+        s.events[1].iter().any(|e| matches!(e, AgreeEvent::Kicked { member, undone: true, .. } if *member == k3));
+    assert!(!undone, "member 1 reported member 3's kick undone after a late entry at its frame linked");
+    for i in 0..3 {
+        assert!(!Agreement::present(&s.nodes[i]).contains(&k3), "member {i} counts kicked member 3 again");
+    }
+}
+
+/// (Row 5's tick budget [V: a linked chunk folding a membership entry judged 4,215 frames again in one call, 14.6 ms])
+/// A fold change judges the frames above it again over ticks, under the tick's budget, with h never past a frame not
+/// judged yet, and ends with the same served entries as a member with no budget. n = 4 (seed 692): member 0 is cut off
+/// and kicks member 3 at s while the others go on for 3 s; then member 0 comes back. Member 1 takes the kick in with a
+/// 1 ns budget, member 2 with none.
+/// Red before: the kick's fold change judged every frame above s again in the one call that linked it.
+#[test]
+fn a_fold_change_judges_the_frames_above_it_again_over_ticks_under_the_budget() {
+    let mut s = Sim::new(4, 692);
+    s.run(1_000);
+    s.cut_off = Some(0);
+    let kick = remove(&mut s, 0, 3, RemoveReason::Admin);
+    let at = *s.submitted_at[0].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    s.nodes[1].set_ingest_budget_for_test(1);
+    s.cut_off = None;
+    let chain = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+    let end = s.now / MS + 3_000;
+    while !s.nodes[1].holds_entry(&chain, &kick) && s.now / MS < end {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    assert!(s.nodes[1].holds_entry(&chain, &kick), "member 1 never took the kick in");
+    let k3 = s.keys.key(3);
+    let mut pending_ticks = 0;
+    let end = s.now / MS + 5_000;
+    while (s.nodes[1].rejudge_pending().is_some() || Agreement::present(&s.nodes[1]).contains(&k3)) && s.now / MS < end
+    {
+        if let Some(r) = s.nodes[1].rejudge_pending() {
+            pending_ticks += 1;
+            let h = pe_seams::EntrySource::horizon(&s.nodes[1]);
+            assert!(h.is_none_or(|h| h < r), "h {h:?} passed a frame not judged again yet ({r:?})");
         }
         let next = s.now / MS + 1;
         s.run(next);
-        for (k, &i) in live.iter().enumerate() {
-            if before[k] == 0 && s.nodes[i].epoch() == 1 {
-                reported[i] = s.nodes[i].take_changed_from();
-            }
-        }
     }
-    let switched: Vec<Frame> = live.iter().map(|&i| s.final_frame(i)).collect();
+    eprintln!("the kick at {at:?}: frames judged again over {pending_ticks} ms of ticks");
+    assert!(s.nodes[1].rejudge_pending().is_none(), "member 1 still has frames to judge again");
+    assert!(pending_ticks >= 2, "judged again in one call: nothing spread over ticks");
+    // The same served entries as member 2, which judged them all at once.
     let t = s.now / MS;
-    s.run(t + 2_000);
-    for (k, &i) in live.iter().enumerate() {
-        assert!(s.final_frame(i) > switched[k], "member {i}: no cut went final after the switch");
-        s.nodes[i].check_predicted();
+    s.run(t + 500);
+    let top = s.final_frame(1).0.min(s.final_frame(2).0);
+    let from = s.nodes[1].kept_from().max(s.nodes[2].kept_from()).0;
+    let mut compared = 0;
+    for f in from.max(at.0)..top {
+        let (a, b) = (s.nodes[1].entries_at(Frame(f)), s.nodes[2].entries_at(Frame(f)));
+        assert_eq!(a, b, "frame {f} served differently by member 1 (budgeted) and member 2");
+        compared += 1;
     }
-    let fin = lowest_final(&s, &live);
-    let behind_ms = (s.clock.frame_at(HostTime(s.now)).unwrap().0 - fin.0) * 1000 / 60;
-    assert!(behind_ms < 700, "the four didn't go on: {behind_ms} ms behind");
-    let n = scale_same_final_log(&s, &live);
-    // Member 2's entries void as AfterLeave at some live member and not at another: swept where held, only there.
-    let after_leave = |i: usize| -> Vec<EntryRef> {
-        s.voids(i).iter().filter(|v| v.1 == VoidReason::AfterLeave).map(|v| v.0).collect()
+    assert!(compared > 0, "no frame compared");
+}
+
+/// (M2 F6, the present-set rows: a late `Admit`, Held then Served) Entries held for a kick are served once a late
+/// `Admit` of their author, stamped below them, is folded in; those between the kick and the `Admit` stay held. n = 4
+/// (seed 693), node 3 watching: member 2 is deaf (it never learns of its kick, so it keeps writing); member 0 kicks it
+/// at s1; member 1, cut off, admits it again at s2 a few frames later. Node 3 holds member 2's entries above s1
+/// (`Held`). Then node 3 alone is handed the `Admit` (nothing else of member 1's): it folds it in and serves member 2's
+/// entries above s2 (`Served`, in its view); none in (s1, s2] is served.
+#[test]
+fn a_late_admit_serves_the_entries_a_kick_held_from_its_own_place() {
+    use pe_seams::agree::HoldReason;
+    let mut s = Sim::new(4, 693);
+    s.run(1_000);
+    let k2 = s.keys.key(2);
+    s.deaf = Some((2, s.now / MS, i64::MAX));
+    let _ = remove(&mut s, 0, 2, RemoveReason::Admin);
+    let s1 = *s.submitted_at[0].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 100);
+    s.cut_off = Some(1);
+    let admit_id = admit(&mut s, 1, 2, 1);
+    let s2 = *s.submitted_at[1].last().unwrap();
+    assert!(s2 > s1, "the Admit after the kick: {s1:?} {s2:?}");
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let held_of = |s: &Sim| -> Vec<EntryRef> {
+        s.events[3]
+            .iter()
+            .filter_map(|e| match e {
+                AgreeEvent::Held { entry, author, reason: HoldReason::NotMemberAtPlace } if *author == k2 => {
+                    Some(*entry)
+                }
+                _ => None,
+            })
+            .collect()
     };
-    let local: Vec<EntryRef> = s.submitted[2]
+    let held = held_of(&s);
+    assert!(!held.is_empty(), "node 3 held none of member 2's entries above the kick");
+    // Only the `Admit` reaches node 3 (member 1 stays cut off): nothing else is linked at the frames above it, so
+    // they are served only if the fold's change judges them again.
+    let chain = pe_log::ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
+    let entry = s.nodes[1].entry_by_id(&chain, &admit_id).expect("member 1's Admit");
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![entry])));
+    s.nodes[3].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 500);
+    assert!(s.nodes[3].holds_entry(&chain, &admit_id), "node 3 took the Admit in");
+    let served: Vec<EntryRef> = s.events[3]
         .iter()
-        .filter(|id| {
-            let at: Vec<bool> = live.iter().map(|&i| after_leave(i).contains(id)).collect();
-            at.iter().any(|b| *b) && !at.iter().all(|b| *b)
+        .filter_map(|e| match e {
+            AgreeEvent::Served { entry, author } if *author == k2 => Some(*entry),
+            _ => None,
         })
-        .copied()
         .collect();
-    let fetches: Vec<(usize, usize)> = live.iter().map(|&i| s.nodes[i].fetches_open()).collect();
+    let stamp_of = |id: &EntryRef| {
+        let j = s.submitted[2].iter().position(|x| x == id).expect("member 2's own entry");
+        s.submitted_at[2][j]
+    };
+    let top = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let view: Vec<EntryRef> = (s1.0..=top.0)
+        .flat_map(|f| s.nodes[3].entries_at(Frame(f)).unwrap_or(&[]).iter().map(|e| e.id()).collect::<Vec<_>>())
+        .collect();
+    let (above, between): (Vec<&EntryRef>, Vec<&EntryRef>) = held.iter().partition(|id| stamp_of(id) > s2);
     eprintln!(
-        "{n} entries served alike; {} of member 2's entries void as AfterLeave only where held; open fetches {fetches:?}; {behind_ms} ms behind",
-        local.len()
+        "kick at {s1:?}, Admit at {s2:?}: node 3 held {} ({} above the Admit), served {}",
+        held.len(),
+        above.len(),
+        served.len()
     );
-    assert!(!local.is_empty(), "no member held one of member 2's entries past E: the row checks nothing");
-    // A swept frame reports as changed at its holder's switch.
-    for id in &local {
-        let k = s.submitted[2].iter().position(|x| x == id).unwrap();
-        let stamp = s.submitted_at[2][k];
-        for &i in &live {
-            if after_leave(i).contains(id) {
-                let r = reported[i];
-                assert!(r.is_some_and(|f| f <= stamp), "member {i}: swept at {stamp:?}, switch reported {r:?}");
-            }
-        }
+    assert!(!above.is_empty(), "no held entry above the Admit: nothing tested");
+    for id in above {
+        assert!(served.contains(id), "an entry above the Admit at {:?} never Served", stamp_of(id));
+        assert!(view.contains(id), "an entry above the Admit isn't in node 3's view");
     }
-}
-
-#[test]
-fn at_2_each_removing_the_other_leaves_exactly_one() {
-    for seed in [21u64, 22, 23] {
-        let mut s = Sim::new(2, seed);
-        s.run(1_500);
-        let a = remove(&mut s, 0, 1, RemoveReason::Admin);
-        let b = remove(&mut s, 1, 0, RemoveReason::Admin);
-        s.run_to_epoch(0, 1, 3_000);
-        s.run_to_epoch(1, 1, 3_000);
-        let m0 = s.nodes[0].members();
-        assert_eq!(m0, s.nodes[1].members(), "seed {seed}: the two disagree on the members");
-        assert_eq!(m0.len(), 1, "seed {seed}: members {m0:?}");
-        let kept = if m0[0] == s.keys.key(0) { 0 } else { 1 };
-        let (effective, voided) = if kept == 0 { (a, b) } else { (b, a) };
-        let v: Vec<(EntryRef, VoidReason)> = s.voids(kept).iter().map(|v| (v.0, v.1)).collect();
-        // The other is void as AfterLeave (its author departs first in the final log's order) or as LastMember (it
-        // sorts before the effective one's place, and would leave no member).
-        assert!(
-            v.contains(&(voided, VoidReason::AfterLeave)) || v.contains(&(voided, VoidReason::LastMember)),
-            "seed {seed}: the other Remove: {v:?}"
-        );
-        assert!(!v.iter().any(|x| x.0 == effective), "seed {seed}: the effective Remove voided: {v:?}");
-        // The one left finalizes alone (quorum(1) = 1).
-        let t = s.now / MS;
-        let before = s.final_frame(kept);
-        s.run(t + 2_000);
-        assert!(s.final_frame(kept).0 > before.0 + 60, "seed {seed}: the one left stopped");
-    }
-}
-
-#[test]
-fn a_live_member_removed_by_an_admin_is_told_refuses_to_sign_and_settles_as_a_leaver_does() {
-    // @chunks-reviewer's Medium on b5343f29: n = 4, member 0 removes member 3, which keeps running. Once its E is final
-    // there, member 3 sees itself out of the members, its `submit` refuses as after a Leave, and `leave_settled` comes
-    // true once the remaining members say E is final; the three go on.
-    for seed in [431u64, 432] {
-        let mut s = Sim::new(4, seed);
-        s.run(1_500);
-        remove(&mut s, 0, 3, RemoveReason::Admin);
-        for i in 0..4 {
-            s.run_to_epoch(i, 1, 3_000);
-        }
-        let kept = [0, 1, 2];
-        assert_eq!(s.nodes[3].members(), keys_of(&s, &kept), "seed {seed}: the removed member's view of the members");
-        // The sim keeps offering member 3's entries every 50 ms; once out, none is signed.
-        let signed = s.submitted[3].len();
-        let t = s.now / MS;
-        s.run(t + 1_000);
-        assert_eq!(s.submitted[3].len(), signed, "seed {seed}: the removed member signed again");
-        let t = s.now / MS;
-        s.run(t + 2_000);
-        assert!(Agreement::leave_settled(&s.nodes[3]), "seed {seed}: the removed member's leave never settled");
-        let fin = lowest_final(&s, &kept);
-        let behind_ms = (s.clock.frame_at(HostTime(s.now)).unwrap().0 - fin.0) * 1000 / 60;
-        assert!(behind_ms < 700, "seed {seed}: the three didn't go on: {behind_ms} ms behind");
-        for &i in &kept {
-            assert!(faults(&s, i).is_empty(), "seed {seed}: faults at {i}: {:?}", faults(&s, i));
-        }
+    for id in between {
+        assert!(!served.contains(id), "an entry between the kick and the Admit, at {:?}, was served", stamp_of(id));
+        assert!(!view.contains(id), "an entry between the kick and the Admit is in node 3's view");
     }
 }

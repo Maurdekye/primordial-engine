@@ -81,11 +81,48 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             f.details = Some(json!({ "owner": MemberId::from(*owner).to_string() }));
             f
         }
-        Reason::Stale { precondition, .. } if *precondition == OWN_CHECK => refusal(
-            RefusalCode::StaleVersion,
-            api_op,
-            "The subtree you copied has changed since you read it; read it again.",
-        ),
+        // pe-world's own checks (no precondition of the caller's): which one depends on the op it refused. A copy's
+        // subtree changed; a script's commit met a newer or pending version; anything else names a script component
+        // (its tag, as an attach does) that the script's active version here doesn't list yet, as when its commit
+        // hasn't activated in the order this machine follows (light_blink's bind, 2026-12-10).
+        Reason::Stale { precondition, .. } if *precondition == OWN_CHECK => {
+            let refused = op.and_then(|o| e.tx.ops.get(o as usize));
+            // The script components the op names (a tag, as an attach does; a create's rows; a field's component or
+            // mode), and whether a commit still pending here registers one: then the script isn't active yet;
+            // otherwise a newer version replaced the one read (@gnosarium-ux's M1: never send an agent to wait for an
+            // activation that won't come). Every op `World::superseded` guards is here (@neon-reviewer).
+            let components: Vec<pe_sim::ComponentId> = match refused {
+                Some(Op::SetRow { row, .. }) => vec![row.component],
+                Some(Op::Create { rows, .. }) => rows.iter().map(|r| r.component).collect(),
+                Some(
+                    Op::SetField { component, .. }
+                    | Op::SetFieldIn { component, .. }
+                    | Op::RemoveRow { component, .. }
+                    | Op::SetFieldMode { component, .. },
+                ) => vec![*component],
+                _ => Vec::new(),
+            };
+            let pending = (snap.pending().values())
+                .any(|p| p.void.is_none() && p.components.iter().any(|c| components.contains(c)));
+            let message = match refused {
+                Some(Op::Copy { .. }) => "The subtree you copied has changed since you read it; read it again.",
+                Some(Op::CommitScript { .. }) => {
+                    "This script has a newer or pending version since you read it; read it again."
+                }
+                _ if pending => {
+                    "This script isn't active here yet: its commit is still pending. Wait for its activation, then \
+                     try again."
+                }
+                _ if !components.is_empty() => {
+                    "A newer version of this script replaced the one you read; read it again."
+                }
+                _ => {
+                    "This script isn't active here: its commit is still pending (wait for its activation, then try \
+                     again), or a newer version replaced it (read it again)."
+                }
+            };
+            refusal(RefusalCode::StaleVersion, api_op, message)
+        }
         Reason::Stale { precondition, current, winner } => {
             let mut f = refusal(RefusalCode::StaleVersion, api_op, "Someone changed this since you read it.");
             match e.tx.preconditions.get(*precondition as usize) {
@@ -395,10 +432,10 @@ pub fn dry_run(snap: &WorldSnapshot, r: &Resolved, e: &WorldEdit, draft: &Draft)
         dry_run: true,
         status: Status::Accepted,
         repaired_at: None,
-        is_final: false,
+        is_settled: false,
         change: None,
         frame: None,
-        final_frame: snap.final_frame().0,
+        settled_frame: snap.final_frame().0,
         created: Default::default(),
         changed: vec![],
         count: r.count,
@@ -796,6 +833,50 @@ mod tests {
         assert_eq!(f.next.as_deref(), Some("Delete at least 1 shape first, or add that many fewer."));
         // One fewer, and the copy reaches the limit exactly.
         assert_eq!(dry(max - 2).status, Status::Accepted);
+    }
+
+    /// pe-world's own check names what it is by the op it refused (light_blink's bind, 2026-12-10): an attach whose
+    /// script's tag no current or pending version here lists is told a newer version replaced it, never "the subtree
+    /// you copied"; a copy keeps its subtree message.
+    #[test]
+    fn an_own_check_says_what_it_is_by_its_op() {
+        let (snap, _) = world();
+        let edit = |ops: Vec<Op>| {
+            let tx = pe_world::edit::Transaction {
+                inline: vec![],
+                actor: pe_world::edit::Actor::Person,
+                label: None,
+                preconditions: vec![],
+                ops,
+                blobs: vec![],
+            };
+            WorldEdit { tx, blobs: vec![], op_of: vec![0], undo: false, replaced: vec![] }
+        };
+        let stale = Reason::Stale { precondition: OWN_CHECK, current: ver(1, 0), winner: ver(1, 0).entry };
+        let id = pe_world::edit::Target::Existing(id(7));
+        let tag = pe_world::edit::Row { component: pe_sim::ComponentId(9), instance: 0, bytes: vec![] };
+        let f = map_refusal(&snap, &edit(vec![Op::SetRow { id, row: tag.clone() }]), Some(0), &stale);
+        assert_eq!((f.code, f.op), (RefusalCode::StaleVersion, Some(0)));
+        // No commit here registers the tag: a newer version replaced the one read (never "wait", @gnosarium-ux's M1).
+        assert!(f.message.contains("replaced the one you read"), "{}", f.message);
+        let copy = Op::Copy { source: id, new: 0, parent: id, index: None, size: 1 };
+        let f = map_refusal(&snap, &edit(vec![copy]), Some(0), &stale);
+        assert!(f.message.contains("subtree you copied"), "{}", f.message);
+        // A create carrying a script row no version here lists: replaced, as for an attach (@neon-reviewer).
+        let create = Op::Create { new: 0, parent: id, index: None, rows: vec![tag.clone()] };
+        let f = map_refusal(&snap, &edit(vec![create]), Some(0), &stale);
+        assert!(f.message.contains("replaced the one you read"), "{}", f.message);
+        let commit = Op::commit_script(
+            pe_world::edit::AssetTarget::New(0),
+            None,
+            vec![1].into(),
+            pe_core::Hash([1; 32]),
+            pe_core::Hash([2; 32]),
+            pe_core::Hash([3; 32]),
+            4,
+        );
+        let f = map_refusal(&snap, &edit(vec![commit]), Some(0), &stale);
+        assert!(f.message.contains("newer or pending version"), "{}", f.message);
     }
 
     #[test]

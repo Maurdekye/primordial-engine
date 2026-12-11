@@ -1,0 +1,988 @@
+//! A joiner's world from a signed image (M2 F5 C, on the F6 switch; design note 6.1; api-eng/f5-live-plan.md): once
+//! admitted, the joiner asks the member furthest forward for its image at a kept frame b about 10 s back, checks the
+//! offer ([`check_offer`]), lets pe-diverge import it at b, reads the member table from the imported world, and starts
+//! agreement there (`Agreement::rebase`). A refused ask, a refused offer or a wrong image moves on to the next donor.
+//!
+//! - **Not yet is not no** (@fable-reviewer, owed before main): an ask unanswered for [`ASK_LIMIT`] moves on; a
+//!   donor's `Busy` is waited out and the same donor asked again, up to [`BUSY_TRIES`] times (a wait past
+//!   [`ASK_LIMIT`] moves on at once); its `NotPresent` (the
+//!   `Admit` not yet in its fold, admit-first's window) is asked again every [`NOT_PRESENT_EVERY`] for up to
+//!   [`NOT_PRESENT_FOR`]. Only then is the donor passed over. Times are counted in the joiner's frames.
+//!
+//! - **The fetch** is pe-diverge's (`Diverge::ask_image` / `accept_offer` / `refuse_offer`, `ImageEvent`,
+//!   @diverge-eng).
+//!   This module holds no I/O: [`Joiner`] turns pe-diverge's events into what the simulation thread does next
+//!   ([`JoinerAct`]), and [`serve`] is the donor's half.
+//! - **What to ask for:** `at_or_below` is the donor's own signed next-stamp frame (its head announcement, piece B)
+//!   less [`BASE_BACK`], never the joiner's clock. A donor that announced nothing is asked at the joiner's present less
+//!   the same, as a last resort.
+//! - **The checks** bind the image to its donor: the signature is the donor's, for exactly this frame and root, over
+//!   the digest of exactly these heads (pe-agree's `sigs::offered`, @fable-reviewer's check), and every head's chain
+//!   id derives from its line, author and nonce, so the heads' authors are the chains' real authors (@fable-reviewer,
+//!   review of the helpers). A wrong set of heads would leave the joiner catching up for ever; a wrong author would
+//!   put a stranger among its kept keys.
+//! - **The member table** at b is read from the imported world once its root matched, never from the offer: the
+//!   signature covers the frame, the heads' digest and the root, and nothing would cover a separate table
+//!   (@fable-reviewer).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use pe_agree::sigs::{FrameSig, OfferRefused, offered};
+use pe_diverge::{ImageAt, ImageEvent, ImageRefusal, Nonce};
+use pe_seams::{ChainHead, ChainId, Frame, Hash, ImportError, LineId, MemberKey, SigPoint, Verifier};
+
+/// How far back of the donor's present the joiner's base is (design note 6.1): far enough that the donor has kept
+/// the state and signs it as settled, near enough that the re-run to the present is short.
+pub const BASE_BACK: Duration = Duration::from_secs(10);
+
+/// How long an ask may go unanswered before the next donor is asked [I]: pe-diverge puts no limit on an ask, and a
+/// donor that went silent or offered above the frame asked sends nothing more (@fable-reviewer).
+pub const ASK_LIMIT: Duration = Duration::from_secs(5);
+
+/// How many `Busy` answers one donor gets waited out before it is passed over [I].
+pub const BUSY_TRIES: u32 = 4;
+
+/// How long a donor's `NotPresent` is asked again before it is passed over [I]: the `Admit` is stamped up to the
+/// stamp-ahead lead (about 3 s) past the inviter's present, and reaches the donor a link delay later.
+pub const NOT_PRESENT_FOR: Duration = Duration::from_secs(5);
+
+/// How often a donor that answered `NotPresent` is asked again [I].
+pub const NOT_PRESENT_EVERY: Duration = Duration::from_millis(500);
+
+/// (Fix (a), @engine-architect's ruling) How far above a joiner's `Admit` its image may be, before rounding up to the
+/// cut grid: the window `[at_least, at_or_below]` then always holds a grid frame, and the image lands within about a
+/// second above the `Admit`, with the joiner's membership and hands in it.
+pub const ABOVE_ADMIT: Duration = Duration::from_secs(1);
+
+/// (Fix (a)) A donor's `NotYet` (nothing at or above the joiner's `Admit` within its bound yet) is waited out for this
+/// long, its own word clamped to these bounds, uncounted against the other limits (it is progress, not a refusal).
+pub const NOT_YET_WAIT: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
+
+/// Why an offer isn't taken ([`check_offer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferCheck {
+    /// For another line than this session's.
+    OtherLine,
+    /// The frame signature doesn't bind this image to its donor (pe-agree's reason).
+    Sig(OfferRefused),
+    /// A head's chain id doesn't derive from its line, author and nonce.
+    NotTheAuthors(ChainId),
+}
+
+/// An offer that passed [`check_offer`]: the frame and heads the joiner's agreement starts from (its table comes from
+/// the imported world), and the signature it was offered with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedImage {
+    pub donor: MemberKey,
+    pub frame: Frame,
+    pub root: Hash,
+    pub heads: Vec<ChainHead>,
+    /// Each head's chain nonce, checked against the chain and its author.
+    pub nonces: Vec<(ChainId, Nonce)>,
+    pub sig: FrameSig,
+}
+
+/// Check `donor`'s offer `at` on line `line` (module doc). The authors first, since `offered`'s digest doesn't cover
+/// them.
+/// (M2 F6, @fable-reviewer's question 9) The entries `source` holds that the image `c` leaves out though they are
+/// stamped below its frame: a world taken from it would lack them for good (its job is fed from the image's frame up).
+/// `None` when there are none, or the source can't tell.
+pub fn lacks_held(c: &CheckedImage, source: &dyn pe_seams::EntrySource) -> Option<usize> {
+    source.entries_past(&c.heads, c.frame).map(|v| v.len()).filter(|n| *n > 0)
+}
+
+pub fn check_offer(
+    line: LineId,
+    donor: MemberKey,
+    at: &ImageAt,
+    verifier: &dyn Verifier,
+) -> Result<CheckedImage, OfferCheck> {
+    if at.line != line {
+        return Err(OfferCheck::OtherLine);
+    }
+    for (head, nonce) in &at.heads {
+        if ChainId::new(line, head.author, *nonce) != head.chain {
+            return Err(OfferCheck::NotTheAuthors(head.chain));
+        }
+    }
+    let heads: Vec<ChainHead> = at.heads.iter().map(|(h, _)| *h).collect();
+    let nonces = at.heads.iter().map(|(h, n)| (h.chain, *n)).collect();
+    let sig = offered(line, &at.sig, donor, at.frame, at.root, &heads, verifier).map_err(OfferCheck::Sig)?;
+    Ok(CheckedImage { donor, frame: at.frame, root: at.root, heads, nonces, sig })
+}
+
+/// What the simulation thread does next for a join ([`Joiner`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinerAct {
+    /// Ask `from` for its image at or below `at_or_below`, and at or above `at_least` (a join's: its `Admit`'s
+    /// stamp; `Diverge::ask_image`).
+    Ask { from: MemberKey, at_or_below: Frame, at_least: Option<Frame> },
+    /// Take `donor`'s offer: pe-diverge pulls and imports it (`Diverge::accept_offer`).
+    Accept { donor: MemberKey },
+    /// Refuse `donor`'s offer (`Diverge::refuse_offer`).
+    Refuse { donor: MemberKey },
+    /// The image is in at `frame`: read the member table from the imported world and start agreement there
+    /// (`Agreement::rebase`), then tell the inviter (`JoinImported`). `nonces` are the heads' chain nonces, checked:
+    /// kept, so this member can serve images of those chains in its turn.
+    Rebase { frame: Frame, heads: Vec<ChainHead>, nonces: Vec<(ChainId, Nonce)> },
+    /// No donor could give this machine the world: the join fails, saying why.
+    Failed(String),
+}
+
+/// Where a [`Joiner`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinerState {
+    /// An ask is out to a donor.
+    Asking,
+    /// The donor asked said not yet (`Busy`, `NotPresent`): it is asked again at `until` ([`Joiner::tick`]).
+    Waiting {
+        until: Frame,
+    },
+    /// An offer passed the checks and pe-diverge imports it.
+    Importing,
+    /// The image is in ([`JoinerAct::Rebase`] went out).
+    Imported,
+    Failed,
+}
+
+/// A joiner's image fetch, sans I/O (module doc): the donors in the order to try them, each tried once.
+#[derive(Clone, Debug)]
+pub struct Joiner {
+    line: LineId,
+    rate_hz: u64,
+    order: Vec<MemberKey>,
+    tried: usize,
+    /// Each donor's signed next-stamp frame, where it announced one.
+    next: BTreeMap<MemberKey, Frame>,
+    /// A history fetch's frame (design note 6.2, [`Joiner::history`]), or a world taken's ([`Joiner::take`]): every
+    /// holder is asked at or below it.
+    fixed: Option<Frame>,
+    /// (Fix (a)) A join's `Admit` stamp, which the image must be at or above, and the cut grid's step in frames
+    /// ([`Joiner::start_above`]).
+    floor: Option<(Frame, u64)>,
+    /// Each donor's first `NotYet`, for [`crate::join::T_JOIN`].
+    not_yet: BTreeMap<MemberKey, Frame>,
+    asked: Option<MemberKey>,
+    /// When the ask out now went (the joiner's present then), for [`ASK_LIMIT`].
+    asked_at: Frame,
+    /// Each donor's `Busy` answers so far, and the frame of its first `NotPresent`.
+    busy: BTreeMap<MemberKey, u32>,
+    not_present: BTreeMap<MemberKey, Frame>,
+    taken: Option<CheckedImage>,
+    state: JoinerState,
+    /// Why each donor tried wasn't used, in order: the join's log, and evidence when a donor sent a wrong image.
+    pub refused: Vec<(MemberKey, String)>,
+}
+
+impl Joiner {
+    /// A joiner on `line` at `rate_hz`, with the donors in the order to try them (`Agreement::donors`), asking the
+    /// first now.
+    pub fn start(
+        line: LineId,
+        rate_hz: u64,
+        donors: Vec<(MemberKey, Option<Frame>)>,
+        present: Frame,
+    ) -> (Joiner, Vec<JoinerAct>) {
+        Joiner::new(line, rate_hz, donors, None, None, present)
+    }
+
+    /// (Fix (a), @engine-architect's ruling) A join whose image must be at or above its `Admit`, stamped at `admit`,
+    /// on a cut grid of `cut_every` frames: each donor is asked at or below the later of its next stamp less
+    /// [`BASE_BACK`] and the first grid frame [`ABOVE_ADMIT`] past the `Admit`, so the image holds this machine's
+    /// membership and hands, and no hole in the inviter's chain lies below them.
+    pub fn start_above(
+        line: LineId,
+        rate_hz: u64,
+        donors: Vec<(MemberKey, Option<Frame>)>,
+        admit: Frame,
+        cut_every: u64,
+        present: Frame,
+    ) -> (Joiner, Vec<JoinerAct>) {
+        Joiner::new(line, rate_hz, donors, None, Some((admit, cut_every.max(1))), present)
+    }
+
+    fn new(
+        line: LineId,
+        rate_hz: u64,
+        donors: Vec<(MemberKey, Option<Frame>)>,
+        fixed: Option<Frame>,
+        floor: Option<(Frame, u64)>,
+        present: Frame,
+    ) -> (Joiner, Vec<JoinerAct>) {
+        let next = donors.iter().filter_map(|(k, f)| f.map(|f| (*k, f))).collect();
+        let mut order: Vec<MemberKey> = Vec::new();
+        for (k, _) in donors {
+            if !order.contains(&k) {
+                order.push(k);
+            }
+        }
+        let mut j = Joiner {
+            line,
+            rate_hz,
+            order,
+            tried: 0,
+            next,
+            fixed,
+            floor,
+            not_yet: BTreeMap::new(),
+            asked: None,
+            asked_at: present,
+            busy: BTreeMap::new(),
+            not_present: BTreeMap::new(),
+            taken: None,
+            state: JoinerState::Asking,
+            refused: Vec::new(),
+        };
+        let acts = j.ask_next(present);
+        (j, acts)
+    }
+
+    /// (M2 F6) A world taken for pe-diverge (a desync's step 2 or 3): `holders` asked in order, each at or below
+    /// `bound`, this member's live frame (`Sim`'s `take_bound`: a take re-bases nothing), and with `at_least` (the
+    /// desync's frame) at or above it. Fetched as a history fetch: its image
+    /// becomes a re-run job's base.
+    pub fn take(
+        line: LineId,
+        rate_hz: u64,
+        holders: Vec<MemberKey>,
+        at_least: Option<Frame>,
+        cut_every: u64,
+        bound: Frame,
+        present: Frame,
+    ) -> (Joiner, Vec<JoinerAct>) {
+        let donors = holders.into_iter().map(|k| (k, None)).collect();
+        Joiner::new(line, rate_hz, donors, Some(bound), at_least.map(|f| (f, cut_every.max(1))), present)
+    }
+
+    /// (M2 F5 D; design note 6.2) A history fetch: this member holds an action stamped at `at`, below its base, so
+    /// it asks `holders` in order (the action's author first) for an image at or below `at`, with the actions from
+    /// there, and re-bases where the image is. The checks and the moves to the next holder are the join's; the ask's
+    /// limits count from `present`, this member's present now, never from `at` (@fable-reviewer).
+    pub fn history(
+        line: LineId,
+        rate_hz: u64,
+        holders: Vec<MemberKey>,
+        at: Frame,
+        present: Frame,
+    ) -> (Joiner, Vec<JoinerAct>) {
+        Joiner::new(line, rate_hz, holders.into_iter().map(|k| (k, None)).collect(), Some(at), None, present)
+    }
+
+    pub fn state(&self) -> JoinerState {
+        self.state
+    }
+
+    /// The donor asked now, if an ask is out.
+    pub fn asked(&self) -> Option<MemberKey> {
+        self.asked
+    }
+
+    /// The frame to ask `donor` at (module doc).
+    fn at_or_below(&self, donor: MemberKey, present: Frame) -> Frame {
+        if let Some(at) = self.fixed {
+            return at;
+        }
+        let back = BASE_BACK.as_secs().saturating_mul(self.rate_hz);
+        let from = self.next.get(&donor).copied().unwrap_or(present);
+        let bound = from.0.saturating_sub(back);
+        match self.floor {
+            // At least the first grid frame `ABOVE_ADMIT` past the `Admit`: the window then holds a grid frame.
+            // The stamp is a remote member's word (`JoinAdmitted`): near `u64::MAX` the round-up would overflow, and
+            // `next_multiple_of` panics on that in every build (@neon-reviewer's High 1). Checked, the bound sticks at
+            // the top grid frame, which no donor reaches, so such a join waits out `T_join`.
+            Some((admit, grid)) => {
+                let grid = grid.max(1);
+                let up = admit.0.saturating_add(self.frames(ABOVE_ADMIT));
+                Frame(bound.max(up.checked_next_multiple_of(grid).unwrap_or(u64::MAX / grid * grid)))
+            }
+            None => Frame(bound),
+        }
+    }
+
+    fn ask_next(&mut self, present: Frame) -> Vec<JoinerAct> {
+        self.asked = None;
+        self.taken = None;
+        let Some(&from) = self.order.get(self.tried) else {
+            self.state = JoinerState::Failed;
+            let why = match self.refused.last() {
+                Some((_, why)) => format!("no member could give this machine the world (the last: {why})"),
+                None => "no member could give this machine the world".into(),
+            };
+            return vec![JoinerAct::Failed(why)];
+        };
+        self.tried += 1;
+        self.ask(from, present)
+    }
+
+    /// Ask `from` (again).
+    fn ask(&mut self, from: MemberKey, present: Frame) -> Vec<JoinerAct> {
+        self.asked = Some(from);
+        self.asked_at = present;
+        self.state = JoinerState::Asking;
+        let at_least = self.floor.map(|(admit, _)| admit);
+        vec![JoinerAct::Ask { from, at_or_below: self.at_or_below(from, present), at_least }]
+    }
+
+    fn frames(&self, d: Duration) -> u64 {
+        u64::try_from(d.as_micros().saturating_mul(u128::from(self.rate_hz)).div_ceil(1_000_000)).unwrap_or(u64::MAX)
+    }
+
+    /// Each tick: an ask unanswered for [`ASK_LIMIT`] moves on to the next donor, and a wait that is over asks the
+    /// same donor again.
+    pub fn tick(&mut self, present: Frame) -> Vec<JoinerAct> {
+        let Some(donor) = self.asked else { return Vec::new() };
+        match self.state {
+            JoinerState::Asking if present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) => {
+                self.give_up_on(donor, format!("no answer in {} s", ASK_LIMIT.as_secs()), present)
+            }
+            JoinerState::Waiting { until } if present >= until => self.ask(donor, present),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `donor` said not yet: wait and ask it again, or pass it over once it has said so too often or too long.
+    fn not_yet(&mut self, donor: MemberKey, why: ImageRefusal, present: Frame) -> Vec<JoinerAct> {
+        let wait = match why {
+            ImageRefusal::Busy { retry_after_us } => {
+                // The wait is the donor's word, off the wire: one longer than an ask may take moves on at once
+                // (@neon-reviewer), as an unanswered ask would.
+                let after = Duration::from_micros(retry_after_us);
+                if after > ASK_LIMIT {
+                    let why = format!("it was busy for {} s, past the ask limit", after.as_secs());
+                    return self.give_up_on(donor, why, present);
+                }
+                let n = self.busy.entry(donor).or_insert(0);
+                *n += 1;
+                if *n > BUSY_TRIES {
+                    return self.give_up_on(donor, format!("it was busy {BUSY_TRIES} times"), present);
+                }
+                self.frames(after).max(1)
+            }
+            ImageRefusal::NotPresent => {
+                let first = *self.not_present.entry(donor).or_insert(present);
+                if present.0 >= first.0.saturating_add(self.frames(NOT_PRESENT_FOR)) {
+                    let why = format!("it didn't count this machine as present for {} s", NOT_PRESENT_FOR.as_secs());
+                    return self.give_up_on(donor, why, present);
+                }
+                self.frames(NOT_PRESENT_EVERY).max(1)
+            }
+            ImageRefusal::NotHeld => return self.give_up_on(donor, format!("it refused: {why:?}"), present),
+            // (Fix (a), @engine-architect) Nothing at or above the `Admit` within the donor's bound yet: progress, not
+            // a refusal. Waited out as told (clamped), counted against nothing, until `T_join` from the donor's first.
+            ImageRefusal::NotYet { retry_after_us } => {
+                let first = *self.not_yet.entry(donor).or_insert(present);
+                if present.0 >= first.0.saturating_add(self.frames(crate::join::T_JOIN)) {
+                    let why = format!(
+                        "it held nothing past this machine's admission for {} s",
+                        crate::join::T_JOIN.as_secs()
+                    );
+                    return self.give_up_on(donor, why, present);
+                }
+                let after = Duration::from_micros(retry_after_us).clamp(NOT_YET_WAIT.0, NOT_YET_WAIT.1);
+                self.frames(after).max(1)
+            }
+        };
+        self.state = JoinerState::Waiting { until: Frame(present.0.saturating_add(wait)) };
+        Vec::new()
+    }
+
+    /// The offer just taken from `donor` is refused after all (the embedding's own check, `why`): the next member is
+    /// asked.
+    pub fn refuse_taken(&mut self, donor: MemberKey, why: String, present: Frame) -> Vec<JoinerAct> {
+        self.taken = None;
+        let mut acts = vec![JoinerAct::Refuse { donor }];
+        acts.extend(self.give_up_on(donor, why, present));
+        acts
+    }
+
+    /// The offer taken, once its checks passed, until the import ends.
+    pub fn taken(&self) -> Option<&CheckedImage> {
+        self.taken.as_ref()
+    }
+
+    fn give_up_on(&mut self, donor: MemberKey, why: String, present: Frame) -> Vec<JoinerAct> {
+        self.refused.push((donor, why));
+        self.ask_next(present)
+    }
+
+    /// pe-diverge's event `ev` ([`ImageEvent`]); events about a donor not asked now, and the donor side's, are
+    /// ignored.
+    pub fn on_event(&mut self, ev: &ImageEvent, verifier: &dyn Verifier, present: Frame) -> Vec<JoinerAct> {
+        match (ev, self.state) {
+            (ImageEvent::Offered { donor, at }, JoinerState::Asking) if self.asked == Some(*donor) => {
+                match check_offer(self.line, *donor, at, verifier) {
+                    Ok(c) => {
+                        self.taken = Some(c);
+                        self.state = JoinerState::Importing;
+                        vec![JoinerAct::Accept { donor: *donor }]
+                    }
+                    Err(why) => {
+                        let mut acts = vec![JoinerAct::Refuse { donor: *donor }];
+                        acts.extend(self.give_up_on(*donor, format!("its offer failed the checks: {why:?}"), present));
+                        acts
+                    }
+                }
+            }
+            (ImageEvent::Refused { donor, why }, JoinerState::Asking) if self.asked == Some(*donor) => {
+                self.not_yet(*donor, *why, present)
+            }
+            (ImageEvent::Imported { donor, frame, root }, JoinerState::Importing) if self.asked == Some(*donor) => {
+                let Some(c) = self.taken.take() else { return Vec::new() };
+                if c.frame != *frame || c.root != *root {
+                    let why = format!("it imported frame {} with another root than signed", frame.0);
+                    return self.give_up_on(*donor, why, present);
+                }
+                self.state = JoinerState::Imported;
+                vec![JoinerAct::Rebase { frame: c.frame, heads: c.heads, nonces: c.nonces }]
+            }
+            // The donor stopped serving the image's parts partway, or sent parts that failed their proofs: its fault,
+            // as a wrong root is (@diverge-eng's bodies, 165b9d1f1).
+            (ImageEvent::Lost { donor, why }, JoinerState::Importing) if self.asked == Some(*donor) => {
+                self.give_up_on(*donor, format!("it stopped serving its image: {why}"), present)
+            }
+            (ImageEvent::ImportFailed { donor, error }, JoinerState::Importing) if self.asked == Some(*donor) => {
+                match error {
+                    ImportError::RootMismatch { got } => {
+                        let why = format!("its image's root {got:?} isn't the root it signed");
+                        self.give_up_on(*donor, why, present)
+                    }
+                    other => {
+                        self.state = JoinerState::Failed;
+                        self.asked = None;
+                        vec![JoinerAct::Failed(format!("this machine couldn't import the world ({other:?})"))]
+                    }
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// `key`'s link dropped: it isn't tried, and if it was being asked, or its offer imported, the next donor is.
+    pub fn on_link_down(&mut self, key: MemberKey, present: Frame) -> Vec<JoinerAct> {
+        if let Some(i) = self.order[self.tried..].iter().position(|k| *k == key) {
+            self.order.remove(self.tried + i);
+        }
+        match self.state {
+            JoinerState::Asking | JoinerState::Waiting { .. } | JoinerState::Importing if self.asked == Some(key) => {
+                self.give_up_on(key, "its link dropped".into(), present)
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// What a donor serves ([`serve`]): the frame, the root, its signature (opaque) and the heads with their nonces.
+pub type Served = (Frame, Hash, Vec<u8>, Vec<(ChainHead, Nonce)>);
+
+/// The donor's half (module doc): from what the replica holds at or below the frame asked (`Replica::hold_at`), each
+/// head's chain nonce (`Agreement::chain_nonce`) and this member's signature for the frame (`Agreement::offer_sig`),
+/// what to serve (`Diverge::serve_image`): the frame, the root, the signature and the heads with their nonces. Nothing
+/// held, a head whose nonce this member doesn't hold, or no signature is `NotHeld`: an image the joiner can't check
+/// isn't worth sending.
+pub fn serve(
+    held: Option<(Frame, Hash, Vec<ChainHead>)>,
+    nonce: impl Fn(ChainId) -> Option<Nonce>,
+    sign: impl FnOnce(SigPoint) -> Option<Vec<u8>>,
+) -> Result<Served, ImageRefusal> {
+    let (frame, root, heads) = held.ok_or(ImageRefusal::NotHeld)?;
+    let with: Vec<(ChainHead, Nonce)> =
+        heads.iter().map(|h| nonce(h.chain).map(|n| (*h, n))).collect::<Option<_>>().ok_or(ImageRefusal::NotHeld)?;
+    let digest = pe_seams::frames::set_digest(heads.iter().map(|h| (h.chain, h.seq, h.entry)));
+    let sig = sign(SigPoint { frame, digest, root }).ok_or(ImageRefusal::NotHeld)?;
+    Ok((frame, root, sig, with))
+}
+
+/// (M2 F6 E) What a donor's finished hold job gave ([`hold_step`]): the frame it held, nothing, or not yet (its bound
+/// was below the ask's `at_least`; fix (a)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldDone {
+    Held(Frame),
+    Nothing,
+    NotYet { retry_after_frames: u64 },
+}
+
+/// (M2 F6 E) What a donor does in a tick with the askers waiting on its pending hold ([`hold_step`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldStep {
+    /// The job still runs: these askers, whose asks still stand, keep waiting.
+    Wait(Vec<MemberKey>),
+    /// The job still runs and no ask is left to answer: it is dropped (`Replica::cancel_hold`).
+    Cancel,
+    /// The job is done. `serve` are answered with its state first, so no new hold releases it before a serve names it.
+    /// `refuse` (`NotHeld`) and `not_yet` (`NotYet`, after `retry_after_frames`) are the asks the job's own bounds
+    /// cover, which a hold of theirs would answer the same way. Each of `fresh`, an ask the result doesn't settle (the
+    /// held frame doesn't fit it, or its bounds are wider than the job's), gets a hold at its own bounds, lowest first.
+    Done {
+        serve: Vec<MemberKey>,
+        refuse: Vec<MemberKey>,
+        not_yet: Vec<MemberKey>,
+        retry_after_frames: u64,
+        fresh: Vec<(MemberKey, Frame, Option<Frame>)>,
+    },
+}
+
+/// (M2 F6 E, @engine-architect's ruling on the donor's hitch and its precisions) The donor's step for the askers
+/// waiting on its pending hold, whose re-step runs off the simulation thread. `done` is what the job gave, `None`
+/// while it runs; `job` its own bounds (`at_or_below`, `at_least`); `open` each waiter whose ask still stands
+/// (`Diverge::image_ask`) with its bounds now, a newer ask's if it was replaced. A held frame fits an ask at or below
+/// its `at_or_below` and at or above its `at_least` (fix (a)). Nothing held, or not yet, settles only the asks the
+/// job's bounds cover (a bound no higher, an `at_least` no lower): any other waiter, one that came during the job
+/// with wider bounds, gets a hold of its own (@neon-reviewer's High 2), never another asker's refusal.
+pub fn hold_step(
+    done: Option<HoldDone>,
+    job: (Frame, Option<Frame>),
+    open: Vec<(MemberKey, Frame, Option<Frame>)>,
+) -> HoldStep {
+    let covered = |b: Frame, least: Option<Frame>| b <= job.0 && least.unwrap_or(Frame(0)) >= job.1.unwrap_or(Frame(0));
+    let (settled, mut fresh): (Vec<_>, Vec<_>) = match done {
+        None if open.is_empty() => return HoldStep::Cancel,
+        None => return HoldStep::Wait(open.into_iter().map(|(k, _, _)| k).collect()),
+        Some(HoldDone::Held(f)) => open.into_iter().partition(|(_, b, least)| *b >= f && least.is_none_or(|l| f >= l)),
+        Some(HoldDone::Nothing | HoldDone::NotYet { .. }) => open.into_iter().partition(|(_, b, l)| covered(*b, *l)),
+    };
+    fresh.sort_by_key(|(_, b, _)| *b);
+    let keys: Vec<MemberKey> = settled.into_iter().map(|(k, _, _)| k).collect();
+    let (mut serve, mut refuse, mut not_yet, mut retry_after_frames) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    match done {
+        Some(HoldDone::Held(_)) => serve = keys,
+        Some(HoldDone::NotYet { retry_after_frames: r }) => (not_yet, retry_after_frames) = (keys, r),
+        _ => refuse = keys,
+    }
+    HoldStep::Done { serve, refuse, not_yet, retry_after_frames, fresh }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pe_agree::codec::frame_sig_signing_bytes;
+    use pe_agree::sigs::encode_offered;
+    use pe_net_crypto::identity::{Identity, StrictVerifier};
+    use pe_seams::{EntryRef, Signer};
+
+    fn line() -> LineId {
+        LineId(Hash([7; 32]))
+    }
+
+    fn id(n: u8) -> Identity {
+        Identity::from_seed(&[n; 32])
+    }
+
+    fn head(author: MemberKey, nonce: u8, seq: u64) -> (ChainHead, Nonce) {
+        let nonce = [nonce; 32];
+        let chain = ChainId::new(line(), author, nonce);
+        (ChainHead { chain, author, seq, entry: EntryRef(Hash([nonce[0] + 100; 32])) }, nonce)
+    }
+
+    fn sign(signer: &Identity, point: SigPoint) -> Vec<u8> {
+        let mut f = FrameSig {
+            signer: signer.key(),
+            frame: point.frame,
+            digest: point.digest,
+            root: point.root,
+            revision: 0,
+            sig: pe_seams::Signature([0; 64]),
+        };
+        f.sig = signer.sign(&frame_sig_signing_bytes(line(), &f));
+        encode_offered(&f)
+    }
+
+    /// The offer at frame 1,200, signed by `signer` over `heads`.
+    fn offer(signer: &Identity, heads: Vec<(ChainHead, Nonce)>) -> ImageAt {
+        let digest = pe_seams::frames::set_digest(heads.iter().map(|(h, _)| (h.chain, h.seq, h.entry)));
+        let (frame, root) = (Frame(1_200), Hash([9; 32]));
+        ImageAt { line: line(), frame, root, sig: sign(signer, SigPoint { frame, digest, root }), heads }
+    }
+
+    /// An image from its donor passes, and its heads are what the joiner's agreement starts from. A head whose chain
+    /// id doesn't derive from its author is refused before the signature is read, and so are another member's
+    /// signature, another root, other heads and another line.
+    #[test]
+    fn an_image_is_taken_only_with_its_donors_signature_and_its_chains_real_authors() {
+        let (a, b) = (id(1), id(2));
+        let heads = vec![head(a.key(), 1, 4), head(b.key(), 2, 9)];
+        let good = offer(&a, heads.clone());
+        let taken = check_offer(line(), a.key(), &good, &StrictVerifier).expect("the donor's own image");
+        assert_eq!((taken.donor, taken.frame), (a.key(), Frame(1_200)));
+        assert_eq!(taken.heads, heads.iter().map(|(h, _)| *h).collect::<Vec<_>>());
+
+        // B's chain claimed for A: same chain id and nonce, another author. The digest doesn't cover the author.
+        let mut stolen = good.clone();
+        stolen.heads[1].0.author = a.key();
+        let chain = stolen.heads[1].0.chain;
+        assert_eq!(check_offer(line(), a.key(), &stolen, &StrictVerifier), Err(OfferCheck::NotTheAuthors(chain)));
+
+        let theirs = offer(&b, heads.clone());
+        let refused = |at: &ImageAt| check_offer(line(), a.key(), at, &StrictVerifier);
+        assert_eq!(refused(&theirs), Err(OfferCheck::Sig(OfferRefused::NotTheDonors)), "B's signature as A's");
+        let mut other_root = good.clone();
+        other_root.root = Hash([8; 32]);
+        assert_eq!(refused(&other_root), Err(OfferCheck::Sig(OfferRefused::NotThisImage)));
+        let mut moved = good.clone();
+        moved.heads[0] = head(a.key(), 1, 5);
+        assert_eq!(refused(&moved), Err(OfferCheck::Sig(OfferRefused::NotTheseHeads)));
+        let mut elsewhere = good.clone();
+        elsewhere.line = LineId(Hash([6; 32]));
+        assert_eq!(refused(&elsewhere), Err(OfferCheck::OtherLine));
+    }
+
+    /// (M2 F6, @fable-reviewer's question 9) A taker that holds an entry stamped below an offered image's frame which
+    /// the image's heads leave out refuses the offer (`lacks_held`, then `refuse_taken`), and asks the next member.
+    #[test]
+    fn an_offer_lacking_an_entry_held_below_its_frame_is_refused_and_the_next_member_asked() {
+        struct Holds(Vec<(pe_seams::ChainId, u64, Frame)>);
+        impl pe_seams::EntrySource for Holds {
+            fn entries_at(&self, _frame: Frame) -> Option<&[pe_seams::SignedEntry]> {
+                Some(&[])
+            }
+            fn kept_from(&self) -> Frame {
+                Frame(0)
+            }
+            fn take_changed_from(&mut self) -> Option<Frame> {
+                None
+            }
+            fn entries_past(&self, _heads: &[ChainHead], below: Frame) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
+                Some(self.0.iter().filter(|e| e.2 < below).copied().collect())
+            }
+        }
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let p = Frame(5_000);
+        let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at: at.clone() }, &v, p);
+        assert_eq!(acts, vec![JoinerAct::Accept { donor: a.key() }]);
+        let taken = j.taken().expect("taken").clone();
+        let held = Holds(vec![(head(b.key(), 2, 7).0.chain, 7, Frame(1_100))]);
+        assert_eq!(lacks_held(&taken, &held), Some(1), "an entry at 1,100 below the image's 1,200");
+        assert_eq!(lacks_held(&taken, &Holds(vec![(head(b.key(), 2, 7).0.chain, 7, Frame(1_300))])), None);
+        let acts = j.refuse_taken(a.key(), "it leaves out an entry held here".into(), p);
+        assert_eq!(acts[0], JoinerAct::Refuse { donor: a.key() });
+        assert!(
+            acts.contains(&JoinerAct::Ask { from: b.key(), at_or_below: Frame(4_400), at_least: None }),
+            "{acts:?}"
+        );
+        assert!(j.taken().is_none());
+    }
+
+    /// The joiner asks the first donor at its signed next-stamp frame less 10 s (at 60 Hz: 600 frames), or at its own
+    /// present less 10 s when the donor announced nothing; takes a good offer and starts from it once imported.
+    #[test]
+    fn a_joiner_asks_at_the_donor_s_signed_frame_and_starts_from_a_good_image() {
+        let (a, b) = (id(1), id(2));
+        let (j, acts) = Joiner::start(line(), 60, vec![(a.key(), Some(Frame(3_000))), (b.key(), None)], Frame(5_000));
+        assert_eq!(acts, vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(2_400), at_least: None }]);
+        let mut j = j;
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let v = StrictVerifier;
+        let other = ImageEvent::Offered { donor: b.key(), at: at.clone() };
+        assert_eq!(j.on_event(&other, &v, Frame(5_000)), vec![], "not the donor asked");
+        let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at: at.clone() }, &v, Frame(5_000));
+        assert_eq!((acts, j.state()), (vec![JoinerAct::Accept { donor: a.key() }], JoinerState::Importing));
+        let done = ImageEvent::Imported { donor: a.key(), frame: at.frame, root: at.root };
+        let heads = vec![at.heads[0].0];
+        // With each head's checked nonce, which the joiner keeps to serve images in its turn (@neon-reviewer).
+        let nonces = vec![(at.heads[0].0.chain, at.heads[0].1)];
+        let want = JoinerAct::Rebase { frame: Frame(1_200), heads, nonces };
+        assert_eq!(j.on_event(&done, &v, Frame(5_010)), vec![want]);
+        assert_eq!(j.state(), JoinerState::Imported);
+        // A donor with no announcement: the joiner's present less 10 s.
+        let (_, acts) = Joiner::start(line(), 60, vec![(b.key(), None)], Frame(5_000));
+        assert_eq!(acts, vec![JoinerAct::Ask { from: b.key(), at_or_below: Frame(4_400), at_least: None }]);
+    }
+
+    /// Each way a donor fails moves on to the next one, each tried once, and says why: a refused ask, an offer that
+    /// fails the checks (refused back), an image whose root isn't the signed one, a donor that stops serving its parts
+    /// (pe-diverge's `Lost`), a dropped link. A local import
+    /// failure fails the join at once (not the donor's fault), and so does running out of donors.
+    #[test]
+    fn a_donor_that_fails_is_passed_over_and_the_join_fails_only_when_none_is_left() {
+        let (a, b, c, d) = (id(1), id(2), id(3), id(4));
+        let v = StrictVerifier;
+        let p = Frame(5_000);
+        let order = vec![(a.key(), None), (b.key(), None), (c.key(), None), (d.key(), None)];
+        let (mut j, _) = Joiner::start(line(), 60, order, p);
+        let ask = |k: MemberKey| vec![JoinerAct::Ask { from: k, at_or_below: Frame(4_400), at_least: None }];
+        let not_held = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotHeld };
+        assert_eq!(j.on_event(&not_held, &v, p), ask(b.key()));
+        let forged = ImageEvent::Offered { donor: b.key(), at: offer(&a, vec![head(a.key(), 1, 4)]) };
+        let mut want = vec![JoinerAct::Refuse { donor: b.key() }];
+        want.extend(ask(c.key()));
+        assert_eq!(j.on_event(&forged, &v, p), want, "A's image offered as B's");
+        let at = offer(&c, vec![head(c.key(), 3, 1)]);
+        assert_eq!(
+            j.on_event(&ImageEvent::Offered { donor: c.key(), at }, &v, p),
+            vec![JoinerAct::Accept { donor: c.key() }]
+        );
+        let wrong =
+            ImageEvent::ImportFailed { donor: c.key(), error: ImportError::RootMismatch { got: Hash([1; 32]) } };
+        assert_eq!(j.on_event(&wrong, &v, p), ask(d.key()));
+        assert_eq!(j.on_link_down(d.key(), p).len(), 1, "D's link dropped while asked: no one is left");
+        assert_eq!(j.state(), JoinerState::Failed);
+        let why: Vec<&str> = j.refused.iter().map(|(_, w)| w.as_str()).collect();
+        assert_eq!(why.len(), 4, "{why:?}");
+        assert!(why[2].contains("isn't the root it signed"), "{why:?}");
+
+        // A donor that stops serving its parts after its offer was taken: the next one is asked.
+        let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let _ = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, p);
+        let lost = ImageEvent::Lost { donor: a.key(), why: "silent past t_join_peer".into() };
+        assert_eq!(j.on_event(&lost, &v, p), ask(b.key()));
+        assert!(j.refused[0].1.contains("stopped serving"), "{:?}", j.refused);
+
+        let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let _ = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, p);
+        let local = ImageEvent::ImportFailed { donor: a.key(), error: ImportError::NotKept };
+        assert!(matches!(&j.on_event(&local, &v, p)[..], [JoinerAct::Failed(_)]), "a local failure: B isn't asked");
+        // A member whose link dropped before its turn isn't asked.
+        let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None), (c.key(), None)], p);
+        assert_eq!(j.on_link_down(b.key(), p), vec![]);
+        assert_eq!(
+            j.on_event(&ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotHeld }, &v, p),
+            ask(c.key())
+        );
+    }
+
+    /// (Fix (a), @engine-architect's rulings) A join's image is at or above its `Admit`: each donor is asked at or
+    /// below the later of its next stamp less [`BASE_BACK`] and the first grid frame [`ABOVE_ADMIT`] past the
+    /// `Admit`, with the `Admit` as `at_least`. A donor's `NotYet` is waited out as told, clamped to
+    /// [`NOT_YET_WAIT`], counted against nothing (not `BUSY_TRIES`), until `T_join` from its first `NotYet`: then the
+    /// next donor. A history fetch asks with no `at_least`. At 60 Hz on a grid of 6 frames.
+    #[test]
+    fn a_join_asks_at_or_above_its_admit_and_waits_out_not_yet_until_t_join() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let (admit, p) = (Frame(2_400), Frame(2_500));
+        // A announced its next stamp at 2_500: 2_500 - 600 is below the Admit, so the bound is 2_460, rounded up to
+        // the grid (2_460 is on it); B announced none: its bound is p - 600, below too.
+        let order = vec![(a.key(), Some(Frame(2_500))), (b.key(), None)];
+        let (mut j, acts) = Joiner::start_above(line(), 60, order.clone(), admit, 6, p);
+        let ask =
+            |k: MemberKey, at: u64| vec![JoinerAct::Ask { from: k, at_or_below: Frame(at), at_least: Some(admit) }];
+        assert_eq!(acts, ask(a.key(), 2_460));
+        let (_, acts) = Joiner::start_above(line(), 60, order.clone(), Frame(2_401), 6, p);
+        assert!(
+            matches!(acts[..], [JoinerAct::Ask { at_or_below: Frame(2_466), .. }]),
+            "rounded up to the grid: {acts:?}"
+        );
+        // A donor well past the Admit: its own bound stands.
+        let (_, acts) = Joiner::start_above(line(), 60, vec![(a.key(), Some(Frame(9_000)))], admit, 6, p);
+        assert!(matches!(acts[..], [JoinerAct::Ask { at_or_below: Frame(8_400), .. }]), "{acts:?}");
+        // NotYet: waited out as told, clamped to [100 ms, 2 s] (6 to 120 frames), far more often than BUSY_TRIES.
+        let not_yet =
+            |us: u64| ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotYet { retry_after_us: us } };
+        let mut at = 2_500;
+        for (n, us) in [1u64, 500_000, u64::MAX, 1_000, 300_000, 1, 1, 1].into_iter().enumerate() {
+            assert_eq!(j.on_event(&not_yet(us), &v, Frame(at)), vec![], "NotYet {n} waits");
+            let wait = match us {
+                1 | 1_000 => 6,
+                u64::MAX => 120,
+                us => us * 60 / 1_000_000,
+            };
+            assert_eq!(j.state(), JoinerState::Waiting { until: Frame(at + wait) }, "NotYet {n}");
+            at += wait;
+            assert_eq!(j.tick(Frame(at)), ask(a.key(), 2_460));
+        }
+        // Past T_join (30 s, 1_800 frames) from A's first NotYet: B.
+        assert_eq!(j.on_event(&not_yet(1), &v, Frame(2_500 + 1_799)), vec![], "inside T_join");
+        assert_eq!(j.tick(Frame(2_500 + 1_805)), ask(a.key(), 2_460));
+        assert_eq!(
+            j.on_event(&not_yet(1), &v, Frame(2_500 + 1_805)),
+            ask(b.key(), 3_705),
+            "past T_join: B, at its own bound now"
+        );
+        assert!(j.refused[0].1.contains("admission"), "{:?}", j.refused);
+        // A history fetch asks with no at_least.
+        let (_, acts) = Joiner::history(line(), 60, vec![a.key()], Frame(700), Frame(9_000));
+        assert_eq!(acts, vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(700), at_least: None }]);
+    }
+
+    /// Not yet is not no (@fable-reviewer): `Busy` is waited out and the same donor asked again, [`BUSY_TRIES`]
+    /// times; `NotPresent` is asked again every [`NOT_PRESENT_EVERY`] for [`NOT_PRESENT_FOR`]; an ask with no answer
+    /// for [`ASK_LIMIT`] moves on. At 60 Hz: 1 s = 60 frames.
+    #[test]
+    fn a_donor_that_says_not_yet_is_asked_again_and_a_silent_one_is_passed_over() {
+        let (a, b, c) = (id(1), id(2), id(3));
+        let v = StrictVerifier;
+        let p = Frame(5_000);
+        let order = vec![(a.key(), None), (b.key(), None), (c.key(), None)];
+        let (mut j, _) = Joiner::start(line(), 60, order, p);
+        let ask =
+            |k: MemberKey, at: u64| vec![JoinerAct::Ask { from: k, at_or_below: Frame(at - 600), at_least: None }];
+        // Busy for 1 s: nothing until then, then A again.
+        let busy = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::Busy { retry_after_us: 1_000_000 } };
+        assert_eq!(j.on_event(&busy, &v, p), vec![]);
+        assert_eq!(j.state(), JoinerState::Waiting { until: Frame(5_060) });
+        assert_eq!(j.tick(Frame(5_059)), vec![]);
+        assert_eq!(j.tick(Frame(5_060)), ask(a.key(), 5_060));
+        for n in 2..=BUSY_TRIES {
+            assert_eq!(j.on_event(&busy, &v, Frame(5_060)), vec![], "busy {n}");
+            assert_eq!(j.tick(Frame(5_200)), ask(a.key(), 5_200));
+        }
+        assert_eq!(j.on_event(&busy, &v, Frame(5_200)), ask(b.key(), 5_200), "busy once too often: B");
+        // B doesn't count this machine as present yet: asked again every 30 frames, for 300.
+        let not_present = ImageEvent::Refused { donor: b.key(), why: ImageRefusal::NotPresent };
+        assert_eq!(j.on_event(&not_present, &v, Frame(5_200)), vec![]);
+        assert_eq!(j.tick(Frame(5_230)), ask(b.key(), 5_230));
+        assert_eq!(j.on_event(&not_present, &v, Frame(5_499)), vec![], "inside the window");
+        assert_eq!(j.tick(Frame(5_529)), ask(b.key(), 5_529));
+        assert_eq!(j.on_event(&not_present, &v, Frame(5_529)), ask(c.key(), 5_529), "past it: C");
+        // C never answers: after 5 s the join has no donor left.
+        assert_eq!(j.tick(Frame(5_828)), vec![]);
+        assert!(matches!(&j.tick(Frame(5_829))[..], [JoinerAct::Failed(_)]));
+        let why: Vec<&str> = j.refused.iter().map(|(_, w)| w.as_str()).collect();
+        assert!(why[0].contains("busy") && why[1].contains("present") && why[2].contains("no answer"), "{why:?}");
+        // A link that drops while its donor is waited on moves on.
+        let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
+        assert_eq!(j.on_event(&busy, &v, p), vec![]);
+        assert_eq!(j.on_link_down(a.key(), p), ask(b.key(), 5_000));
+        // A wait longer than an ask may take, a donor's word off the wire, moves on at once (@neon-reviewer).
+        for retry_after_us in [5_000_001, u64::MAX] {
+            let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
+            let long = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::Busy { retry_after_us } };
+            assert_eq!(j.on_event(&long, &v, p), ask(b.key(), 5_000), "{retry_after_us}");
+        }
+    }
+
+    /// (D) A history fetch asks every holder at the frame of the action below the base, the author first, and moves
+    /// on as the join does.
+    #[test]
+    fn a_history_fetch_asks_each_holder_at_the_action_s_frame() {
+        let (a, b) = (id(1), id(2));
+        let (mut j, acts) = Joiner::history(line(), 60, vec![b.key(), a.key(), b.key()], Frame(700), Frame(9_000));
+        assert_eq!(acts, vec![JoinerAct::Ask { from: b.key(), at_or_below: Frame(700), at_least: None }]);
+        let v = StrictVerifier;
+        let refused = ImageEvent::Refused { donor: b.key(), why: ImageRefusal::NotHeld };
+        assert_eq!(
+            j.on_event(&refused, &v, Frame(9_000)),
+            vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(700), at_least: None }]
+        );
+        let refused = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotHeld };
+        assert!(matches!(&j.on_event(&refused, &v, Frame(9_000))[..], [JoinerAct::Failed(_)]), "each once");
+    }
+
+    /// A history fetch's ask limit counts from this member's present, not from the action's old stamp: ticked in the
+    /// same tick as its start, the first holder is still asked, and a single holder that answers gives its image
+    /// (@fable-reviewer's finding on the fix round: with the stamp as the start, the first holder was struck at once).
+    #[test]
+    fn a_history_fetch_s_first_holder_is_still_asked_when_ticked_at_its_start() {
+        let a = id(1);
+        let v = StrictVerifier;
+        let present = Frame(9_000);
+        let (mut j, acts) = Joiner::history(line(), 60, vec![a.key()], Frame(1_500), present);
+        assert_eq!(acts, vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(1_500), at_least: None }]);
+        assert_eq!(j.tick(present), vec![], "the stamp is 125 s old; the ask was made now");
+        assert_eq!(j.tick(Frame(9_299)), vec![], "4.98 s on: still waited for");
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at: at.clone() }, &v, Frame(9_299));
+        assert_eq!(acts, vec![JoinerAct::Accept { donor: a.key() }]);
+        assert_eq!(j.tick(Frame(9_400)), vec![], "importing: no ask limit");
+        let done = ImageEvent::Imported { donor: a.key(), frame: at.frame, root: at.root };
+        let nonces = vec![(at.heads[0].0.chain, at.heads[0].1)];
+        let want = JoinerAct::Rebase { frame: at.frame, heads: vec![at.heads[0].0], nonces };
+        assert_eq!(j.on_event(&done, &v, Frame(9_400)), vec![want]);
+        // And one that never answers is passed over 5 s after the ask, not at once.
+        let (mut j, _) = Joiner::history(line(), 60, vec![a.key()], Frame(1_500), present);
+        assert_eq!(j.tick(Frame(9_299)), vec![]);
+        assert!(matches!(&j.tick(Frame(9_300))[..], [JoinerAct::Failed(_)]));
+    }
+
+    /// The donor serves what it holds, with each head's nonce and its signature over the frame, the heads' digest
+    /// and the root; the joiner's check takes it. Nothing held, a head without its nonce, or no signature: NotHeld.
+    #[test]
+    fn a_donor_serves_a_checkable_image_or_says_not_held() {
+        let a = id(1);
+        let (h1, n1) = head(a.key(), 1, 4);
+        let held = Some((Frame(1_200), Hash([9; 32]), vec![h1]));
+        let nonce = |c: ChainId| (c == h1.chain).then_some(n1);
+        let (frame, root, sig, heads) = serve(held.clone(), nonce, |p| Some(sign(&a, p))).expect("served");
+        let at = ImageAt { line: line(), frame, root, sig, heads };
+        assert!(check_offer(line(), a.key(), &at, &StrictVerifier).is_ok(), "the joiner takes what was served");
+        assert_eq!(serve(None, nonce, |p| Some(sign(&a, p))), Err(ImageRefusal::NotHeld));
+        assert_eq!(serve(held.clone(), |_| None, |p| Some(sign(&a, p))), Err(ImageRefusal::NotHeld));
+        assert_eq!(serve(held, nonce, |_| None), Err(ImageRefusal::NotHeld));
+    }
+
+    /// (M2 F6 E) A donor's waiters on a pending hold: while the job runs they wait, and with none left the job is
+    /// cancelled (the ask withdrawn before completion serves nothing). Done, every ask at or above the held frame is
+    /// served first; a second ask that came during the job with a lower bound gets a fresh hold after the serves, so
+    /// the first waiter's state is still held when its serve names it (@engine-architect's precision 2). Nothing held,
+    /// or not yet, settles only the asks the job's bounds cover; a waiter with wider bounds, which came during the job,
+    /// gets a hold of its own, never another asker's `NotHeld` (@neon-reviewer's High 2).
+    #[test]
+    fn a_donor_s_waiters_wait_are_served_first_get_a_fresh_hold_below_or_are_refused() {
+        let (a, b, c) = (MemberKey(id(1).public()), MemberKey(id(2).public()), MemberKey(id(3).public()));
+        let done = |serve, refuse, not_yet, retry_after_frames, fresh| HoldStep::Done {
+            serve,
+            refuse,
+            not_yet,
+            retry_after_frames,
+            fresh,
+        };
+        let job = (Frame(96), None);
+        let held = |f| Some(HoldDone::Held(Frame(f)));
+        let two = vec![(a, Frame(96), None), (b, Frame(88), None)];
+        assert_eq!(hold_step(None, job, two.clone()), HoldStep::Wait(vec![a, b]));
+        assert_eq!(hold_step(None, job, vec![]), HoldStep::Cancel, "every ask went: the job is dropped");
+        assert_eq!(
+            hold_step(held(90), job, vec![(a, Frame(96), None), (c, Frame(70), None), (b, Frame(88), None)]),
+            done(vec![a], vec![], vec![], 0, vec![(c, Frame(70), None), (b, Frame(88), None)]),
+            "the fitting ask served first; the asks below the held frame held again, lowest first"
+        );
+        assert_eq!(
+            hold_step(held(90), job, vec![(a, Frame(90), None)]),
+            done(vec![a], vec![], vec![], 0, vec![]),
+            "an ask at the held frame fits"
+        );
+        assert_eq!(
+            hold_step(Some(HoldDone::Nothing), job, two),
+            done(vec![], vec![a, b], vec![], 0, vec![]),
+            "nothing held at or below 96: nothing at or below 88 either"
+        );
+        // (Fix (a)) A join's ask whose `at_least` is above the held frame is asked again at its own bounds.
+        assert_eq!(
+            hold_step(held(90), job, vec![(a, Frame(96), Some(Frame(92))), (b, Frame(96), Some(Frame(90)))]),
+            done(vec![b], vec![], vec![], 0, vec![(a, Frame(96), Some(Frame(92)))]),
+            "below a's Admit: held again; at b's: served"
+        );
+        assert_eq!(
+            hold_step(held(90), job, vec![]),
+            done(vec![], vec![], vec![], 0, vec![]),
+            "a job done after its asks went serves nothing"
+        );
+        // (@neon-reviewer's High 2) A failed job at (500, None) refuses only what it covers: c's ask at 2460, which
+        // came while it ran, is held at its own bound, never refused NotHeld for a's failure.
+        let asks = vec![(a, Frame(500), None), (c, Frame(2_460), Some(Frame(2_400))), (b, Frame(480), None)];
+        assert_eq!(
+            hold_step(Some(HoldDone::Nothing), (Frame(500), None), asks),
+            done(vec![], vec![a, b], vec![], 0, vec![(c, Frame(2_460), Some(Frame(2_400)))])
+        );
+        // Not yet at (2460, 2400): the asks it covers are told NotYet, never NotHeld (@design-reviewer's M1); an ask
+        // with a lower `at_least` is held anew.
+        let early = (Frame(2_460), Some(Frame(2_400)));
+        let asks = vec![
+            (a, Frame(2_460), Some(Frame(2_400))),
+            (b, Frame(2_400), Some(Frame(2_430))),
+            (c, Frame(2_460), Some(Frame(600))),
+        ];
+        assert_eq!(
+            hold_step(Some(HoldDone::NotYet { retry_after_frames: 30 }), early, asks),
+            done(vec![], vec![], vec![a, b], 30, vec![(c, Frame(2_460), Some(Frame(600)))])
+        );
+    }
+
+    /// (@neon-reviewer's High 1) A `JoinAdmitted` stamp is a remote member's word: one near `u64::MAX` must not panic
+    /// the joiner's bound (the grid round-up overflowed `next_multiple_of`, which panics in every build).
+    #[test]
+    fn a_join_admitted_near_the_top_of_the_frames_does_not_panic() {
+        let a = MemberKey(id(1).public());
+        for admit in [u64::MAX, u64::MAX - 1, u64::MAX - 60, u64::MAX / 2] {
+            for grid in [0, 1, 6, 7] {
+                let (mut j, _) = Joiner::start_above(line(), 60, vec![(a, None)], Frame(admit), grid, Frame(100));
+                let _ = j.tick(Frame(200));
+            }
+        }
+    }
+}

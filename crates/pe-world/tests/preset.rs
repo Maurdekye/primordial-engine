@@ -7,8 +7,8 @@ use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Outcome};
 use pe_world::components::{Body, Hand, Shape, SimSize, body_kind, shape_kind};
 use pe_world::preset::{
-    BALLS, MAX_BALLS, Preset, Session, ball_pit, ball_pit_on, ball_pit_with, find, genesis_line, m1_line, m1_session,
-    names,
+    Admitted, BALLS, MAX_BALLS, Preset, Session, ball_pit, ball_pit_on, ball_pit_with, find, genesis_line, m1_line,
+    m1_session, names,
 };
 use pe_world::{BlobStore, HandPose, Input, World, WorldError, perm};
 
@@ -293,4 +293,52 @@ fn a_branch_keeps_every_object_and_a_returning_member_keeps_its_hands() {
     let made = w.admit(fresh, agent, perm::EDIT, Frame(600), origin()).unwrap();
     assert_eq!(made, [0, 1].map(|s| pe_core::ObjectId::hand(fresh, agent, s, Frame(600))));
     assert_eq!(w.snapshot(Frame(600)).perms(agent), Some(perm::AGENT));
+}
+
+/// An admission the agreed log carries (`World::admission`, M2 F4b; @world-chunks' proposal) records the member
+/// whatever its spawn does, so the member table follows the governance entries alone, as pe-seams' membership fold
+/// does. Its hands stay all or nothing, and `admit` (setting a world up) stays all or nothing as a whole. A later
+/// admission makes the hands the member lacks and keeps its own permissions.
+#[test]
+fn an_admission_whose_spawn_fails_still_records_the_member() {
+    let keys = TestKeys::new(1, 2);
+    let (key, line) = (keys.key(0), m1_line());
+    let owned = |w: &World| w.store().iter::<Hand>().filter(|(_, h)| h.owner == key).count();
+    // The joiner's left hand's id already taken.
+    let mut taken = pit(1);
+    let left = pe_core::ObjectId::hand(line, key, 0, Frame(5));
+    taken.create(left, None, MemberKey::LOGIC, pe_world::GENESIS).unwrap();
+    // A spawn whose right hand would leave the position range.
+    let edge = Pos::at_chunk([i64::MAX, 0, 0]).unwrap().checked_add(Offset([1023.9, 0.0, 0.0])).unwrap();
+    for (mut w, spawn, why) in [(taken, origin(), "an id taken"), (pit(1), edge, "out of range")] {
+        let before = w.root();
+        assert!(w.admit(line, key, perm::EDIT, Frame(5), spawn).is_err(), "{why}");
+        assert_eq!((w.root(), w.snapshot(Frame(5)).perms(key)), (before, None), "{why}: admit changes nothing");
+        let a = w.admission(line, key, perm::EDIT, Frame(5), spawn).unwrap();
+        assert_eq!(a.hands, None, "{why}");
+        assert!(matches!(a.spawn_failed, Some(WorldError::Duplicate(_) | WorldError::Store(_))), "{why}: {a:?}");
+        assert_eq!(w.snapshot(Frame(5)).perms(key), Some(perm::EDIT), "{why}: the member recorded");
+        assert_eq!(owned(&w), 0, "{why}: no hand");
+        let a = w.admission(line, key, perm::ADMIN, Frame(6), origin()).unwrap();
+        assert_eq!(a.hands, Some([0, 1].map(|s| pe_core::ObjectId::hand(line, key, s, Frame(6)))), "{why}");
+        assert_eq!((owned(&w), w.snapshot(Frame(6)).perms(key)), (2, Some(perm::EDIT)), "{why}: its own role");
+    }
+}
+
+/// An admission with no permission bits of a key that isn't a member would make no member, so it spawns nothing and
+/// changes nothing (@neon-reviewer's F4a finding: it made hands, then wrote no row). A member admitted again with
+/// none keeps its own, as any returning key does.
+#[test]
+fn an_admission_with_no_role_of_a_non_member_is_refused_and_spawns_nothing() {
+    let keys = TestKeys::new(1, 2);
+    let (key, line) = (keys.key(0), m1_line());
+    let mut w = pit(1);
+    let before = w.root();
+    assert_eq!(w.admission(line, key, 0, Frame(2), origin()), Err(WorldError::NoRole(key)));
+    assert_eq!(w.admit(line, key, 0, Frame(2), origin()), Err(WorldError::NoRole(key)));
+    assert_eq!(w.root(), before);
+    assert!(w.store().iter::<Hand>().all(|(_, h)| h.owner != key));
+    let hands = w.admit(line, key, perm::EDIT, Frame(2), origin()).unwrap();
+    assert_eq!(w.admission(line, key, 0, Frame(3), origin()), Ok(Admitted { hands: Some(hands), spawn_failed: None }));
+    assert_eq!(w.snapshot(Frame(3)).perms(key), Some(perm::EDIT));
 }

@@ -21,6 +21,14 @@ use pe_seams::{
 pub struct PhaseTimes {
     /// Step 1: messages into agreement, the network's events and the hook's tick.
     pub ingest_ns: u64,
+    /// (Row 5's tick budget, @engine-architect) Of `ingest_ns`: agreement's `receive` (Protocol and Action: decode,
+    /// the budgeted entry intake, heads, signatures, progress and the range answers it serves), pe-diverge's `receive`
+    /// (the Repair lane), the blob transport's (Bulk), and pe-app's own hook (its claims, link events and tick). The
+    /// rest is the poll and the link bookkeeping.
+    pub ingest_agree_ns: u64,
+    pub ingest_repair_ns: u64,
+    pub ingest_bulk_ns: u64,
+    pub ingest_hook_ns: u64,
     /// Step 2: the local hands and edits into agreement.
     pub inputs_ns: u64,
     /// Step 3: agreement's tick and handing its messages to the network.
@@ -36,9 +44,21 @@ pub struct PhaseTimes {
     pub finalize_ns: u64,
     /// Step 5: S3's events and the confirmed-cut log.
     pub events_ns: u64,
+    /// (Row 5's tick budget) Of `events_ns`: agreement's `events` drain, the net hook's `on_agree_events`,
+    /// `check_history` (the history fetch's checks), the void and split counts (with `check_own_removal`), the
+    /// roll-back note, and pe-api's change log reading the entries below h and confirming its cut.
+    pub events_drain_ns: u64,
+    pub events_hook_ns: u64,
+    pub events_history_ns: u64,
+    pub events_counts_ns: u64,
+    pub events_rollback_ns: u64,
+    pub events_log_ns: u64,
     /// Step 5's pe-diverge (`Diverge::step`: its events, repairs, self-test and the Repair lane's sends). Step 1's
     /// Repair-lane messages to pe-diverge stay in `ingest_ns`.
     pub diverge_ns: u64,
+    /// Of `diverge_ns`, the image asks and joins (`Sim::drive_images`: a donor's `Replica::hold_at` and serve, a
+    /// joiner's acts), so a donor's hold cost reads apart from pe-diverge's step.
+    pub images_ns: u64,
     /// Step 6: the view, pe-api's feed and the publish.
     pub publish_ns: u64,
     /// The ticks from frame 0 on, end to end, and the longest one.
@@ -113,6 +133,14 @@ impl Replica for Timed<'_> {
         self.inner.outcome(entry)
     }
 
+    fn root_at(&mut self, frame: Frame, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
+        let start = Instant::now();
+        let r = self.inner.root_at(frame, source);
+        self.times.roots_ns += since(start);
+        self.times.roots += 1;
+        r
+    }
+
     fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
         let start = Instant::now();
         let r = self.inner.root_at_cut(cut, source);
@@ -160,6 +188,54 @@ impl Replica for Timed<'_> {
         self.inner.import_at_cut(group, import, source)
     }
 
+    fn hold_at(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> pe_seams::HoldAt {
+        self.inner.hold_at(at_or_below, at_least, source)
+    }
+
+    fn hold_done(&mut self) -> Option<pe_seams::HoldAt> {
+        self.inner.hold_done()
+    }
+
+    fn cancel_hold(&mut self) {
+        self.inner.cancel_hold()
+    }
+
+    fn first_unvouched(&self) -> Option<Frame> {
+        self.inner.first_unvouched()
+    }
+
+    fn import_signed(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        import: CutImport,
+        source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        self.inner.import_signed(frame, root, import, source)
+    }
+
+    fn rerun_from_signed(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        import: CutImport,
+        source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        self.inner.rerun_from_signed(frame, root, import, source)
+    }
+
+    fn history_base_snapshot(&self) -> Option<(Frame, Arc<dyn Any + Send + Sync>)> {
+        self.inner.history_base_snapshot()
+    }
+
+    fn recheck(&mut self, from: Frame, source: &dyn EntrySource) -> Result<(), pe_seams::RootError> {
+        self.inner.recheck(from, source)
+    }
+
+    fn cancel_history(&mut self) {
+        self.inner.cancel_history()
+    }
+
     fn view(&self) -> Arc<FrameView> {
         self.inner.view()
     }
@@ -198,7 +274,18 @@ impl Replica for Timed<'_> {
         max: usize,
         source: &dyn pe_seams::EntrySource,
     ) -> Vec<pe_seams::SigPoint> {
-        self.inner.sig_points_due(horizon, max, source)
+        let points = self.inner.sig_points_due(horizon, max, source);
+        // (M2 F6) `--check-replay`'s log takes each signature frame the driver signs (no final cut any more).
+        for p in &points {
+            if let Some(log) = &mut self.log {
+                log.record_signed(p, source);
+            }
+            #[cfg(test)]
+            if let Some(entries) = self.entries {
+                entries.lock().expect("the final entries").record_signed(p, source);
+            }
+        }
+        points
     }
 
     fn sig_counts(&self) -> pe_seams::SigCounts {
@@ -249,6 +336,21 @@ mod tests {
         Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None }.set_served(&served);
         assert_eq!(inner.served(), served);
         assert_eq!(times, PhaseTimes::default(), "nothing to time");
+    }
+
+    /// And the signed-image pair (M2 F5): `hold_at`'s default `None` would make every donor refuse `NotHeld`, and
+    /// `import_signed`'s default refuses every import (@diverge-eng's finding). An empty replica holds nothing to
+    /// serve and has nothing to import, so both answers must be the replica's own, not the defaults'.
+    #[test]
+    fn timed_passes_the_signed_image_pair_through() {
+        let rate = SimRate::DEFAULT;
+        let config = ReplicaConfig::new(rate, Duration::from_millis(100), Arc::new(MockClock::new(rate)));
+        let mut inner = ReplicaImpl::new(MockWorld::new(DomainId(0), rate), config).expect("a replica");
+        let source = crate::standin::SoloAgreement::new(pe_seams::LineId::origin());
+        let direct = Replica::hold_at(&mut inner, Frame(0), None, &source);
+        let mut times = PhaseTimes::default();
+        let mut timed = Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None };
+        assert_eq!(timed.hold_at(Frame(0), None, &source), direct, "hold_at is the replica's");
     }
 
     /// And `physics_groups` (S2 v1.18): its default `None` would leave the group-tint debug view blank.

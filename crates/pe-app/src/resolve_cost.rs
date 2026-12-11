@@ -18,12 +18,16 @@
 //! Milestone 2: 1-8 members; closed-sway and still tracks; delay jitter and the burst mode on the [`Hub`]; the knobs
 //! (window, physics workers, keyframe policy, `reuse_live`); each replay attributed to the members whose entries were at
 //! its changed frame (from pe-app's cut log, 1.11); red 4 (the worker count changes no root).
+//!
+//! (M2 F6) Roots are compared at the frames the members sign ([`MemberReport::signed`]), one every [`sig_interval`]
+//! frames below each member's settled frame: a 600-frame run's last is frame 480. A run's tail after its last signed
+//! frame goes uncompared, where the vote's cuts came every 6 frames; a divergence there, once made, only shows in a
+//! longer run.
 
 use crate::clock::LocalClock;
 use crate::sim::tests::{Hub, Port, Puppet, RATE, runner};
 use crate::sim::{Budget, Sim, SimStats};
 use pe_render::present::FrameSlot;
-use pe_seams::agree::AgreeEvent;
 use pe_seams::{Frame, FrameClock, HostTime, Pos, Replica};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher};
@@ -338,10 +342,9 @@ pub(crate) struct MemberReport {
     pub tick_ms: Dist,
     pub ticks_over_11_1_ms: u64,
     pub ticks_over_16_7_ms: u64,
-    /// The final cuts' roots it saw, by height.
-    pub roots: BTreeMap<u64, pe_seams::Hash>,
-    /// The frames of the cuts it saw final: above the highest its history is still a prediction.
-    pub final_frames: std::collections::BTreeSet<Frame>,
+    /// (M2 F6) The frame signatures it signed, in order ([`Sim::signed_points`]): what its final cuts' roots were under
+    /// the vote. It signs nothing above its settled frame, so above the highest its history may still be a prediction.
+    pub signed: Vec<pe_seams::SigPoint>,
     /// A hash of every effect in every view it published, in order: red 1's event stream.
     pub effects: u64,
     /// Its rollbacks by cause (from its cut log): for each other member, the rollbacks whose changed frame held that
@@ -373,16 +376,15 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    /// The roots every member agrees on, by height; panics on a split (two members, two roots at one height).
-    pub(crate) fn roots(&self) -> BTreeMap<u64, pe_seams::Hash> {
-        let mut all = BTreeMap::new();
-        for (i, m) in self.members.iter().enumerate() {
-            for (h, r) in &m.roots {
-                let was = all.insert(*h, *r);
-                assert!(was.is_none_or(|w| w == *r), "{}: member {i}'s root at height {h}", self.scenario.mix());
-            }
-        }
-        all
+    /// Each member's signed points ([`MemberReport::signed`]).
+    pub(crate) fn signed(&self) -> Vec<Vec<pe_seams::SigPoint>> {
+        self.members.iter().map(|m| m.signed.clone()).collect()
+    }
+
+    /// The roots the members signed, by (frame, digest) ([`agreed_sig_roots`]); `Err` on a split (two members, two
+    /// roots at one frame and digest).
+    pub(crate) fn sig_roots(&self) -> Result<SigRoots, String> {
+        agreed_sig_roots(&self.signed()).map_err(|e| format!("{}: {e}", self.scenario.mix()))
     }
 
     /// The run as one JSON line (spec 1 and 3). Rates are per second of simulated time.
@@ -428,10 +430,11 @@ impl Report {
                     "resimulated_per_s": st.phases.resimulated as f64 / sim_s,
                     "deepest_rollback": st.deepest_rollback,
                     "advance_ms": st.phases.advance_ns as f64 / 1e6,
-                    "finalized": st.finalized,
+                    "settled": st.settled.map(|f| f.0),
+                    "signed": m.signed.len(),
                     "voided_own": st.voided_own,
                     "voided_others": st.voided_others,
-                    "root_splits": st.root_splits,
+                    "desync_episodes": st.desync_episodes,
                     "tick_ms": m.tick_ms.json(),
                     "ticks_over_11_1_ms": m.ticks_over_11_1_ms,
                     "ticks_over_16_7_ms": m.ticks_over_16_7_ms,
@@ -564,16 +567,14 @@ pub(crate) fn split(c: &pe_replica::costs::ReplayCostSummary) -> Split {
 
 /// Runs `s` to the end and gathers its report.
 pub(crate) fn run(s: &Scenario) -> Report {
-    use pe_agree::{Node, NodeConfig};
+    use pe_agree::Node;
     use pe_seams::agree::{Cut, CutRef};
     use pe_seams::test_util::TestKeys;
-    type Events = Arc<std::sync::Mutex<Vec<AgreeEvent>>>;
     struct Member {
         sim: Sim,
         slot: Arc<FrameSlot>,
         puppet: Puppet,
         lead: Arc<crate::shown::DisplayLead>,
-        events: Events,
         ticks: Vec<f64>,
         effects: DefaultHasher,
         seen: Option<Frame>,
@@ -609,7 +610,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
     for i in 0..n {
         let me = keys.key(i);
         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
-        let config = NodeConfig::new(line, members.clone(), genesis);
+        let config = crate::genesis::world_node(line, members.clone(), genesis);
         let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
         let world = match (s.flood, s.annex) {
             (Some(_), _) => pe_world::preset::plane_on(line, s.seed, pe_world::BlobStore::default(), Pos::ORIGIN),
@@ -659,7 +660,6 @@ pub(crate) fn run(s: &Scenario) -> Report {
         puppet.set(p, closed);
         let feed: Arc<dyn pe_seams::HandFeed> = Arc::new(puppet.clone());
         let lead = Arc::new(crate::shown::DisplayLead::default());
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let cut_log = crate::cutlog::test_util::Shared::default();
         let log = crate::cutlog::CutLog::to_writer(Box::new(cut_log.clone()), HostTime(0)).expect("a cut log");
         let budget = if s.real_budget { Budget::new(RATE) } else { Budget::with_share(RATE, 1e9) };
@@ -668,7 +668,6 @@ pub(crate) fn run(s: &Scenario) -> Report {
             .with_local(me, keys.nonce(i, 0), feed)
             .with_transport(Box::new(Port::new(me, hub.clone())), None)
             .with_shown(lead.clone())
-            .with_event_log(events.clone())
             .with_coalesce_window(std::time::Duration::from_millis(s.window_ms));
         let sim = match probe {
             Some(p) => sim.with_cost_probe(p),
@@ -687,7 +686,6 @@ pub(crate) fn run(s: &Scenario) -> Report {
             slot,
             puppet,
             lead,
-            events,
             ticks: Vec::new(),
             effects: DefaultHasher::new(),
             seen: None,
@@ -774,21 +772,13 @@ pub(crate) fn run(s: &Scenario) -> Report {
                     uncaused.1 += line.depth;
                 }
             }
-            let (mut roots, mut final_frames) = (BTreeMap::new(), std::collections::BTreeSet::new());
-            for e in m.events.lock().expect("the events").iter() {
-                if let AgreeEvent::CutFinal { cut, root, .. } = e {
-                    roots.insert(cut.height, *root);
-                    final_frames.insert(cut.frame);
-                }
-            }
             let over = |ms: f64| m.ticks.iter().filter(|t| **t > ms).count() as u64;
             MemberReport {
                 stats: SimStats { replay_costs: m.sim.replay_costs(), ..m.sim.stats().clone() },
                 ticks_over_11_1_ms: over(1000.0 / 90.0),
                 ticks_over_16_7_ms: over(1000.0 / 60.0),
                 tick_ms: Dist::of(m.ticks.clone()),
-                roots,
-                final_frames,
+                signed: m.sim.signed_points().to_vec(),
                 effects: m.effects.finish(),
                 by_cause,
                 uncaused,
@@ -805,23 +795,34 @@ pub(crate) fn run(s: &Scenario) -> Report {
     Report { scenario: s.clone(), members, wall_s, flood }
 }
 
-/// Whether two runs of one scenario agree bit for bit: the roots at every final height both have, and every
-/// member's effect stream. `Err` says what differs. Red 1's comparison, and the start of `same_as_full_replay`.
+/// (M2 F6) The signature interval in frames at the harness's rate: pe-app's world settings' `sig_every` on its cut
+/// grid ([`pe_seams::sig_interval`]), what every member's replica signs at.
+pub(crate) fn sig_interval() -> u64 {
+    let settings = crate::genesis::settings();
+    pe_seams::sig_interval(settings.sig_every, settings.cut_every(RATE.hz()))
+}
+
+/// (M2 F6) The fewest signed points two runs must compare for a check to count: a 600-frame run at the default
+/// 120-frame interval signs 4 or 5 below its settled frame (the vote's checks asked for 10 final heights of about 60).
+pub(crate) const MIN_SIGNED: usize = 3;
+
+/// Two runs' signed roots compared ([`same_sig_roots`]): `Err` on a split within either run, at the first (frame,
+/// digest) both signed with different roots, or with fewer than [`MIN_SIGNED`] in common. `Ok` gives how many.
+fn same_signed(a: &Report, b: &Report) -> Result<usize, String> {
+    same_sig_roots(&a.sig_roots()?, &b.sig_roots()?, MIN_SIGNED)
+}
+
+/// Whether two runs of one scenario agree bit for bit: the roots at every signed point both have ([`same_signed`]),
+/// and every member's effect stream. `Err` says what differs. Red 1's comparison, and the start of
+/// `same_as_full_replay`.
 pub(crate) fn same_outcome(a: &Report, b: &Report) -> Result<usize, String> {
-    let (ra, rb) = (a.roots(), b.roots());
-    let shared: Vec<u64> = ra.keys().filter(|h| rb.contains_key(h)).copied().collect();
-    if shared.len() < 10 {
-        return Err(format!("only {} final heights in common", shared.len()));
-    }
-    if let Some(h) = shared.iter().find(|h| ra[h] != rb[h]) {
-        return Err(format!("the roots differ at height {h}"));
-    }
+    let shared = same_signed(a, b)?;
     for (i, (x, y)) in a.members.iter().zip(&b.members).enumerate() {
         if x.effects != y.effects {
             return Err(format!("member {i}'s effect stream differs"));
         }
     }
-    Ok(shared.len())
+    Ok(shared)
 }
 
 /// The grids (spec 7). `m1`: the two-member pit, swat and open mixes, window off and 100 ms. `m2-members`: 1, 2, 4 and 8
@@ -910,11 +911,12 @@ fn grid_runs() {
 /// member takes, over the built scenes (swat, hold, a two-player carry, the 200- and 500-ball mixes, 4 workers and the
 /// spawn flood), `PE_RESOLVE_FRAMES` frames each (default 600). One JSON line per scene to
 /// `PE_RESOLVE_OUT/l1-shadow.jsonl`; fails if any scene has a finding (physics_shadow's three-case rule, and a
-/// masked-only frame no fingerprinted kind explains). Members are compared through the highest cut every member saw
-/// final: above it, where the run stops, each still holds a prediction made without the others' latest entries. So
-/// that a scene can't pass by comparing nothing, each fails unless every member saw a cut final within a second of the
-/// run's end and the members are compared at every frame below that all of them saw final (each roots a final cut).
-/// `owed_open` counts the cut frames a re-step passed owing its root and nothing rooted again: those aren't compared.
+/// masked-only frame no fingerprinted kind explains). (M2 F6) Members are compared through the highest signature frame
+/// every member signed with one digest ([`common_sig_frame`]): above it, where the run stops, each still holds a
+/// prediction made without the others' latest entries. So that a scene can't pass by comparing nothing, each fails
+/// unless every member signed within a signature interval and a second of the run's end, and the members are compared
+/// at every frame below that all of them signed (each roots a signature frame). `owed_open` counts the frames a re-step
+/// passed owing its root and nothing rooted again: those aren't compared.
 #[test]
 #[ignore = "L1's shadow over the harness scenes: run on purpose, in release"]
 fn l1_shadow_runs() {
@@ -947,14 +949,20 @@ fn l1_shadow_runs() {
         };
         let r = run(&s);
         let mix = r.scenario.mix();
-        let last = |m: &MemberReport| m.final_frames.last().copied();
-        assert!(r.members.iter().all(|m| last(m).is_some()), "{mix}: a member saw no cut final");
-        let through = r.members.iter().filter_map(last).min().expect("members");
-        assert!(through.0 + u64::from(RATE.hz()) >= frames, "{mix}: finality stops at {through:?} of {frames}");
-        // The cuts every member saw final, through `through`: each member rooted each, so each is compared.
-        let finals = (r.members.iter().map(|m| m.final_frames.range(..=through).count())).min().unwrap_or(0);
+        assert!(r.members.iter().all(|m| !m.signed.is_empty()), "{mix}: a member signed nothing");
+        let through = common_sig_frame(&r.signed()).unwrap_or_else(|| panic!("{mix}: no frame every member signed"));
+        assert!(
+            through.0 + sig_interval() + u64::from(RATE.hz()) >= frames,
+            "{mix}: signing stops at {through:?} of {frames}"
+        );
+        // The signature frames every member signed, through `through`: each member rooted each, so each is compared.
+        let finals = (r.members.iter())
+            .map(|m| m.signed.iter().filter(|p| p.frame <= through).map(|p| p.frame))
+            .map(|f| f.collect::<std::collections::BTreeSet<Frame>>().len())
+            .min()
+            .unwrap_or(0);
         let v = shadow.verdicts_through(through);
-        assert!(v.compared >= finals && finals > 0, "{mix}: {} frames compared, {finals} final cuts", v.compared);
+        assert!(v.compared >= finals && finals > 0, "{mix}: {} frames compared, {finals} signed frames", v.compared);
         let kinds = |f: fn(&pe_replica::physics_shadow::MaskedKinds) -> bool| {
             v.masked_only.iter().filter(|m| m.3.as_ref().is_some_and(f)).count()
         };
@@ -1130,10 +1138,10 @@ fn l4_piece4_runs() {
                         "stepped": m.stats.phases.stepped,
                         "resimulated": m.stats.phases.resimulated,
                         "reruns": reruns_json(&l.reruns),
-                        // Finality, for the Pending caveat of the post-F6 knob: final cuts seen, the highest, and the
+                        // (M2 F6) Signing, for the Pending caveat: signed points, the highest signed frame, and the
                         // cuts a job left unanswered or held waiting.
-                        "final_cuts": m.final_frames.len(),
-                        "final_max": m.final_frames.iter().next_back().map(|f| f.0),
+                        "signed": m.signed.len(),
+                        "signed_max": m.signed.iter().map(|p| p.frame.0).max(),
                         "unmatched": l.reruns.unmatched,
                         "final_waits": l.reruns.final_waits,
                         "jobs": l.jobs.iter().map(job_json).collect::<Vec<_>>(),
@@ -1297,6 +1305,8 @@ fn l4_step0_runs() {
                         })
                     })
                     .collect();
+                // A split fails the row, after its line is written.
+                let roots = r.sig_roots();
                 let line = serde_json::json!({
                     "harness": "resolve_cost/l4-step0",
                     "scene": format!("pit{}", s.balls),
@@ -1308,7 +1318,7 @@ fn l4_step0_runs() {
                         "threads": std::thread::available_parallelism().map_or(0, |n| n.get()) },
                     "build": if cfg!(debug_assertions) { "debug" } else { "release" },
                     "wall_s": r.wall_s,
-                    "roots": r.roots().len(),
+                    "roots": roots.as_ref().map_or(0, |x| x.len()),
                     // The logs change nothing: the same roots and effect streams as the run without them.
                     "same_as_off": off.as_ref().map(|o| same_outcome(o, &r).map_err(|e| e.to_string())),
                     "per_member": members,
@@ -1317,6 +1327,9 @@ fn l4_step0_runs() {
                 lines.push_str(&line.to_string());
                 lines.push('\n');
                 std::fs::write(&path, &lines).expect("the JSON lines");
+                if let Err(e) = roots {
+                    panic!("{mode}: {e}");
+                }
                 if let Some(o) = &off {
                     let same = same_outcome(o, &r);
                     assert!(same.is_ok(), "{} {mode}: {same:?}", s.mix());
@@ -1330,7 +1343,7 @@ fn l4_step0_runs() {
 }
 
 /// Red 1 (spec 4): the probe changes nothing. The same scenario with the probe on and off gives the same roots at
-/// every shared final height and the same effect streams; and the comparison catches a 1 mm change of one member's
+/// every signed point both share and the same effect streams; and the comparison catches a 1 mm change of one member's
 /// hand at one frame, as a probe that perturbed input would make (its own red).
 #[test]
 #[ignore = "two-machine runs: release (module docs)"]
@@ -1340,9 +1353,11 @@ fn the_probe_changes_nothing() {
     let on = run(&s);
     let off = run(&Scenario { probe: false, ..s.clone() });
     let shared = same_outcome(&on, &off).unwrap_or_else(|e| panic!("probe on and off: {e}"));
-    println!("probe on and off agree at {shared} final heights");
+    println!("probe on and off agree at {shared} signed points");
     let perturbed = run(&Scenario { probe: false, perturb_at: Some(200), ..s });
-    assert!(same_outcome(&on, &perturbed).is_err(), "a 1 mm change at frame 200 went unseen");
+    let seen = same_outcome(&on, &perturbed).expect_err("a 1 mm change at frame 200 went unseen");
+    assert!(!seen.contains("in common"), "seen only by comparing too little: {seen}");
+    println!("the 1 mm change: {seen}");
 }
 
 /// Red 3's unread-share answers (spec 4): with two open hands every compared replay finds nothing new for the physics
@@ -1377,7 +1392,7 @@ fn the_worker_count_changes_nothing() {
     for workers in [2, 4] {
         let many = run(&Scenario { workers, ..Scenario::default() });
         let shared = same_outcome(&one, &many).unwrap_or_else(|e| panic!("1 and {workers} workers: {e}"));
-        println!("1 and {workers} workers agree at {shared} final heights");
+        println!("1 and {workers} workers agree at {shared} signed points");
     }
 }
 
@@ -1449,22 +1464,15 @@ pub(crate) fn full_replay(s: &Scenario) -> Scenario {
 }
 
 /// Spec 4's reusable check for every later saving: `variant` (a saving on) gives the same roots as the plain full
-/// replay of the same scenario, at every final height both have and for every member, with the burst mode forcing late
+/// replay of the same scenario, at every signed point both have and for every member, with the burst mode forcing late
 /// packets in both. Roots cover the world and every claim. Effect streams are compared only when the two runs replay at
 /// the same pace (the same window): a different window publishes different predicted views, which changes the stream
-/// without changing what goes final. `Ok` gives the heights compared.
+/// without changing what settles. `Ok` gives the signed points compared.
 pub(crate) fn same_as_full_replay(variant: &Scenario) -> Result<usize, String> {
     let v = Scenario { burst: true, ..variant.clone() };
     let full = full_replay(&v);
     let (a, b) = (run(&v), run(&full));
-    let (ra, rb) = (roots_or_split(&a)?, roots_or_split(&b)?);
-    let shared: Vec<u64> = ra.keys().filter(|h| rb.contains_key(h)).copied().collect();
-    if shared.len() < 10 {
-        return Err(format!("only {} final heights in common", shared.len()));
-    }
-    if let Some(h) = shared.iter().find(|h| ra[h] != rb[h]) {
-        return Err(format!("the root at height {h} differs from the full replay's"));
-    }
+    let shared = same_signed(&a, &b).map_err(|e| format!("against the full replay: {e}"))?;
     if v.window_ms == full.window_ms {
         for (i, (x, y)) in a.members.iter().zip(&b.members).enumerate() {
             if x.effects != y.effects {
@@ -1472,20 +1480,7 @@ pub(crate) fn same_as_full_replay(variant: &Scenario) -> Result<usize, String> {
             }
         }
     }
-    Ok(shared.len())
-}
-
-/// [`Report::roots`], as an `Err` on a split instead of a panic.
-fn roots_or_split(r: &Report) -> Result<BTreeMap<u64, pe_seams::Hash>, String> {
-    let mut all = BTreeMap::new();
-    for (i, m) in r.members.iter().enumerate() {
-        for (h, root) in &m.roots {
-            if all.insert(*h, *root).is_some_and(|w| w != *root) {
-                return Err(format!("{}: member {i}'s root at height {h} splits", r.scenario.mix()));
-            }
-        }
-    }
-    Ok(all)
+    Ok(shared)
 }
 
 /// `same_as_full_replay` on today's savings (the 100 ms window, `reuse_live`, denser keyframes), and its own red: a variant whose
@@ -1502,10 +1497,12 @@ fn todays_savings_match_the_full_replay() {
         ),
     ] {
         let n = same_as_full_replay(&v).unwrap_or_else(|e| panic!("{name}: {e}"));
-        println!("{name}: the same as the full replay at {n} final heights");
+        println!("{name}: the same as the full replay at {n} signed points");
     }
     let broken = Scenario { perturb_at: Some(200), ..Scenario::default() };
-    assert!(same_as_full_replay(&broken).is_err(), "a 1 mm change at frame 200 went unseen");
+    let seen = same_as_full_replay(&broken).expect_err("a 1 mm change at frame 200 went unseen");
+    assert!(!seen.contains("in common"), "seen only by comparing too little: {seen}");
+    println!("the 1 mm change: {seen}");
 }
 
 /// The burst mode bites: with member 0's messages held 150 ms every 2 s, member 1's deepest rollback in the seconds after
@@ -1555,7 +1552,8 @@ fn the_flood_spawns_its_stacks() {
     let r =
         run(&Scenario { tracks: vec![Track::Still, Track::Still], flood: Some(4), frames: 600, ..Scenario::default() });
     assert!(r.flood.asked >= 25 && r.flood.refused == 0 && r.flood.errors == 0, "{:?}", r.flood);
-    assert!(r.roots().len() > 5, "few final cuts");
+    let roots = r.sig_roots().unwrap_or_else(|e| panic!("{e}"));
+    assert!(roots.len() >= MIN_SIGNED, "few signed points: {}", roots.len());
 }
 
 /// E3's saving keeps the roots: skipping the replays' roots gives the same final roots as the full replay.
@@ -1563,5 +1561,102 @@ fn the_flood_spawns_its_stacks() {
 #[ignore = "two-machine runs: release (module docs)"]
 fn skipping_replay_roots_matches_the_full_replay() {
     let n = same_as_full_replay(&Scenario { skip_replay_roots: true, ..Scenario::default() }).expect("the same roots");
-    println!("skip_replay_roots: the same as the full replay at {n} final heights");
+    println!("skip_replay_roots: the same as the full replay at {n} signed points");
+}
+
+// ---- F6: the signed points in place of the final cuts (@world-chunks, 2026-12-09) -------------------------------
+//
+// F6 removes the vote and its final cuts. A member's roots are then the ones it signs at the signature frames: a
+// `SigPoint { frame, digest, root }` for each, the digest naming the entry set its state there holds. Two members at
+// one frame with different digests hold different sets (one is catching up), so their roots may rightly differ: roots
+// are compared per (frame, digest), never per frame alone.
+
+/// Roots by the (frame, set digest) they were signed at.
+pub(crate) type SigRoots = BTreeMap<(Frame, pe_seams::Hash), pe_seams::Hash>;
+
+/// The roots the members signed, by (frame, digest): `Err` at the first (frame, digest) two members signed with
+/// different roots (a desync, what `Report::roots`' split was).
+pub(crate) fn agreed_sig_roots(members: &[Vec<pe_seams::SigPoint>]) -> Result<SigRoots, String> {
+    let mut all = SigRoots::new();
+    for (i, points) in members.iter().enumerate() {
+        for p in points {
+            if all.insert((p.frame, p.digest), p.root).is_some_and(|was| was != p.root) {
+                return Err(format!("member {i}'s root at frame {} (digest {:?}) splits", p.frame.0, p.digest));
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Two runs of one scenario's signed roots compared at every (frame, digest) both signed: `Ok` with how many. `Err` at
+/// the first frame both runs signed with no digest in common (they held different entries there, as a changed input
+/// makes: the vote's cuts differed in their heads), at the first (frame, digest) whose roots differ, or with fewer than
+/// `min` in common.
+pub(crate) fn same_sig_roots(a: &SigRoots, b: &SigRoots, min: usize) -> Result<usize, String> {
+    let frames = |r: &SigRoots| r.keys().map(|k| k.0).collect::<std::collections::BTreeSet<Frame>>();
+    for f in frames(a).intersection(&frames(b)) {
+        if !a.keys().any(|k| k.0 == *f && b.contains_key(k)) {
+            return Err(format!("the runs signed frame {} over different entries", f.0));
+        }
+    }
+    let shared: Vec<&(Frame, pe_seams::Hash)> = a.keys().filter(|k| b.contains_key(k)).collect();
+    if let Some(k) = shared.iter().find(|k| a[k] != b[k]) {
+        return Err(format!("the roots differ at frame {} (digest {:?})", k.0.0, k.1));
+    }
+    if shared.len() < min {
+        return Err(format!("only {} signed points in common", shared.len()));
+    }
+    Ok(shared.len())
+}
+
+/// The highest signature frame every member signed with one digest (the masked rows' "through" frame, which the highest
+/// cut every member saw was).
+pub(crate) fn common_sig_frame(members: &[Vec<pe_seams::SigPoint>]) -> Option<Frame> {
+    let (first, rest) = members.split_first()?;
+    (first.iter())
+        .filter(|p| rest.iter().all(|m| m.iter().any(|q| q.frame == p.frame && q.digest == p.digest)))
+        .map(|p| p.frame)
+        .max()
+}
+
+#[cfg(test)]
+mod sig_points {
+    use super::*;
+    use pe_seams::{Hash, SigPoint};
+
+    fn at(frame: u64, digest: u8, root: u8) -> SigPoint {
+        SigPoint { frame: Frame(frame), digest: Hash([digest; 32]), root: Hash([root; 32]) }
+    }
+
+    #[test]
+    fn members_agree_by_frame_and_digest_and_a_catching_up_member_is_no_split() {
+        // Member 1 signed frame 240 with another set (it lacked entries): a different root there is no split.
+        let members = vec![vec![at(120, 1, 10), at(240, 2, 20)], vec![at(120, 1, 10), at(240, 3, 21)]];
+        let roots = agreed_sig_roots(&members).expect("no split");
+        assert_eq!(roots.len(), 3);
+        assert_eq!(common_sig_frame(&members), Some(Frame(120)), "240 isn't signed with one digest by both");
+    }
+
+    #[test]
+    fn one_digest_two_roots_is_a_split() {
+        let members = vec![vec![at(120, 1, 10)], vec![at(120, 1, 11)]];
+        assert!(agreed_sig_roots(&members).unwrap_err().contains("frame 120"));
+    }
+
+    #[test]
+    fn two_runs_compare_at_the_points_both_signed() {
+        // In run a, member 1 signed 360 catching up (digest 4); both runs' member 0 signed it with digest 5.
+        let a = agreed_sig_roots(&[vec![at(120, 1, 10), at(240, 2, 20), at(360, 5, 41)], vec![at(360, 4, 40)]])
+            .expect("no split");
+        let b = agreed_sig_roots(&[vec![at(120, 1, 10), at(240, 2, 20), at(360, 5, 41), at(480, 6, 60)]])
+            .expect("one member");
+        assert_eq!(same_sig_roots(&a, &b, 3), Ok(3), "(360, 4) is a's alone, and 480 b's alone: not compared");
+        assert!(same_sig_roots(&a, &b, 4).unwrap_err().contains("only 3"));
+        let c = agreed_sig_roots(&[vec![at(120, 1, 10), at(240, 2, 99)]]).expect("one member");
+        assert!(same_sig_roots(&a, &c, 1).unwrap_err().contains("roots differ at frame 240"));
+        // A changed input: frame 240 signed over other entries in each run.
+        let d = agreed_sig_roots(&[vec![at(120, 1, 10), at(240, 3, 20)]]).expect("one member");
+        assert!(same_sig_roots(&a, &d, 1).unwrap_err().contains("frame 240 over different entries"));
+        assert!(same_sig_roots(&d, &a, 1).unwrap_err().contains("frame 240 over different entries"));
+    }
 }

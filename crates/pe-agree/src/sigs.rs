@@ -22,7 +22,7 @@
 //!   periods make a pair that isn't desynced "catching up". Every pair is kept, a third party's too.
 //! - **Members** (F1): the members of this member's current epoch sign; F4 makes it "a member at frame k".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pe_seams::{CATCHING_UP_PERIODS, Frame, Hash, MemberKey, PairState, PairView, SigEvent, SigPoint, Signature};
 
@@ -169,6 +169,10 @@ pub struct Sigs {
     own_off_grid: u64,
     /// On-demand signatures by (frame, digest): the root and revision signed, for reuse.
     on_demand: BTreeMap<(Frame, Hash), (Hash, u64)>,
+    /// (M2 F6, [`Sigs::give_up_pairs_of`]) The member that gave up its history for good, and the hole's low frame:
+    /// every pair with it stays desynced from there, whatever compares in step below it, until a re-base
+    /// ([`Sigs::restart_pairs_of`]) clears it (@engine-architect's M1 on fe479d130).
+    gave_up: Option<(MemberKey, Frame)>,
 }
 
 impl Sigs {
@@ -185,6 +189,7 @@ impl Sigs {
             events_dropped: 0,
             own_off_grid: 0,
             on_demand: BTreeMap::new(),
+            gave_up: None,
         }
     }
 
@@ -374,6 +379,15 @@ impl Sigs {
                 }
             }
         }
+        // A frame in step below the hole says nothing of the frames from it: a given-up pair stays desynced
+        // (a late signature of the giver's below the hole, or a pair rebuilt from the held signatures).
+        if let Some((me, since)) = self.gave_up
+            && (a == me || b == me)
+            && frame < since
+            && !matches!(pair.state, PairState::Desynced { .. })
+        {
+            pair.state = PairState::Desynced { since, roots: [Hash([0; 32]); 2], last_in_step: pair.last_in_step };
+        }
         if pair.state != before {
             let e = SigEvent::Pair(PairView { a, b, state: pair.state });
             self.event(e);
@@ -393,11 +407,99 @@ impl Sigs {
         self.events_dropped
     }
 
-    /// Drop every pair with a key outside `members` (one that left this epoch), and that key's held signatures, so a
-    /// later signature of another member's for one of its frames can't pair it again (@fable-reviewer's follow-up 2).
-    pub fn retain_members(&mut self, members: &[MemberKey]) {
-        self.pairs.retain(|(a, b), _| members.contains(a) && members.contains(b));
-        self.held.retain(|(_, signer), _| members.contains(signer));
+    /// (M2 F6, membership by the fold) Drop each held signature of a frame its signer isn't a member at
+    /// (`member(signer, frame)`): a key kicked at s keeps its signatures at and below s, which still count, and loses
+    /// those above. A pair goes once one of its keys is neither in `present` nor holds a signature still in the window,
+    /// so a kicked key's pairs end at s and go with its last signature; a kick undone takes its signatures again and
+    /// the pairs come back. Another member's signature for a frame the key wasn't a member at pairs with nothing
+    /// (@fable-reviewer's follow-up 2 on F1a).
+    /// A pair already compared at a frame whose signature goes (the kick held after it) is compared again from the
+    /// signatures left, so no pair keeps a state from above s.
+    pub fn retain_by(&mut self, present: &[MemberKey], member: impl Fn(&MemberKey, Frame) -> bool) {
+        let mut lost: BTreeMap<MemberKey, Frame> = BTreeMap::new();
+        self.held.retain(|(f, signer), _| {
+            let keep = member(signer, *f);
+            if !keep {
+                let low = lost.entry(*signer).or_insert(*f);
+                *low = (*low).min(*f);
+            }
+            keep
+        });
+        let redo: Vec<(MemberKey, MemberKey)> = (self.pairs.iter())
+            .filter(|((a, b), p)| {
+                let hit = |k: &MemberKey| lost.get(k).is_some_and(|low| p.newest.is_some_and(|n| n >= *low));
+                hit(a) || hit(b)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for (a, b) in redo {
+            self.pairs.remove(&(a, b));
+            let frames: Vec<Frame> = (self.held.keys())
+                .filter(|(_, k)| *k == a)
+                .map(|(f, _)| *f)
+                .filter(|f| self.held.contains_key(&(*f, b)))
+                .collect();
+            for f in frames {
+                self.evaluate(a, b, f);
+            }
+            // (@engine-architect's M1 on fe479d130) The give-up isn't in the held signatures: it is put back.
+            if let Some((me, since)) = self.gave_up
+                && (a == me || b == me)
+            {
+                self.mark_given_up((a, b), since);
+            }
+        }
+        let signing: BTreeSet<MemberKey> = self.held.keys().map(|(_, k)| *k).collect();
+        let live = |k: &MemberKey| present.contains(k) || signing.contains(k);
+        self.pairs.retain(|(a, b), _| live(a) && live(b));
+    }
+
+    /// (M2 F6, `Node::rebase`; @neon-reviewer's finding 2 on F5's live join) This member's world was replaced from
+    /// `base`: every pair with `me` in it starts again (`Unknown`, compared afresh from `base`), and its own held
+    /// signatures and on-demand ones, which were of the replaced world, go. Other members' pairs are untouched.
+    pub fn restart_pairs_of(&mut self, me: MemberKey, base: Frame) {
+        if self.gave_up.is_some_and(|(m, _)| m == me) {
+            self.gave_up = None;
+        }
+        for ((a, b), p) in self.pairs.iter_mut() {
+            if *a == me || *b == me {
+                *p = Pair { state: PairState::Unknown, newest: None, first: base, last_in_step: None };
+            }
+        }
+        self.held.retain(|(_, signer), _| *signer != me);
+        self.on_demand.clear();
+    }
+
+    /// (M2 F6, [`pe_seams::Agreement::give_up_hole`]) `me` gave up on its history from `since` for good: its pair
+    /// with each of `others` goes `Desynced` from `since`, with no roots compared (all zero), unless already desynced.
+    /// Each change is a [`SigEvent::Pair`]. A later frame in step clears it as any desync clears.
+    pub fn give_up_pairs_of(&mut self, me: MemberKey, others: &[MemberKey], since: Frame) {
+        let since = match self.gave_up {
+            Some((m, s)) if m == me => s.min(since),
+            _ => since,
+        };
+        self.gave_up = Some((me, since));
+        for &k in others.iter().filter(|k| **k != me) {
+            let key = if me < k { (me, k) } else { (k, me) };
+            self.mark_given_up(key, since);
+        }
+    }
+
+    /// Pair `key` desynced from `since` with no roots compared, unless already desynced; a Pair event if it changed.
+    fn mark_given_up(&mut self, key: (MemberKey, MemberKey), since: Frame) {
+        let pair = self.pairs.entry(key).or_insert(Pair {
+            state: PairState::Unknown,
+            newest: None,
+            first: since,
+            last_in_step: None,
+        });
+        if matches!(pair.state, PairState::Desynced { .. }) {
+            return;
+        }
+        let last_in_step = pair.last_in_step;
+        pair.state = PairState::Desynced { since, roots: [Hash([0; 32]); 2], last_in_step };
+        let e = SigEvent::Pair(PairView { a: key.0, b: key.1, state: pair.state });
+        self.event(e);
     }
 
     /// Forget signatures of frames behind the window, with this member's present at `present`.

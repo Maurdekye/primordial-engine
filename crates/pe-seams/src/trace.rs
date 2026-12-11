@@ -4,60 +4,45 @@
 //!
 //! The model (models/cuts) keeps its own action vocabulary; the harness's `conform` maps these onto it.
 
-use crate::agree::{AgreeEvent, CutRef};
-use crate::ids::{Frame, Hash};
-use crate::replica::LeafKey;
+use crate::agree::AgreeEvent;
+use crate::ids::{Frame, Hash, MemberKey};
 
 /// A repair rung (divergence.md 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rung(pub u8);
 
-/// What pe-diverge reports (divergence.md 11.4; @diverge-eng's list in DESIGN.md S3.8).
+/// What pe-diverge reports (divergence.md 11.4; @diverge-eng's list in DESIGN.md S3.8). (M2 F6) Keyed by the
+/// signature frame `at` a desync was found at (note 4.1's `since`), not by a cut: there are none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DivergeEvent {
-    /// My root at a final cut differs from the quorum's.
-    Diverged {
-        cut: CutRef,
+    /// A pair this machine is in went desynced at `at`: a matching set digest, with `mine` and `theirs` as roots.
+    Desynced {
+        peer: MemberKey,
+        at: Frame,
         mine: Hash,
-        agreed: Hash,
+        theirs: Hash,
     },
     RungStarted {
-        cut: CutRef,
+        at: Frame,
         rung: Rung,
     },
     RungFailed {
-        cut: CutRef,
+        at: Frame,
         rung: Rung,
         why: String,
     },
     Repaired {
-        cut: CutRef,
+        at: Frame,
         rung: Rung,
     },
-    /// Diverged again soon after a repair: the fault is not transient.
-    RepeatedDivergence {
-        cut: CutRef,
-    },
-    /// The ladder stopped: repairs kept failing on the same inputs (S3.8 v1.4; @coordinator-opus item
-    /// 5, @diverge-eng). `rung` and `why` are the last failure, as in [`DivergeEvent::RungFailed`], and
-    /// `differing` names the leaves that still differ. pe-diverge raises it once per stop, beside a fault bundle, and
-    /// pe-app shows it to the user as it shows [`DivergeEvent::RepeatedDivergence`]. Cuts are still compared; when
-    /// repair starts again is pe-diverge's stop rule (@diverge-eng, for divergence.md 4.3).
-    RepairStuck {
-        cut: CutRef,
-        rung: Rung,
-        differing: Vec<LeafKey>,
-        why: String,
-    },
-    RootSplitStarted {
-        cut: CutRef,
-    },
-    RootSplitEnded {
-        cut: CutRef,
+    /// The pair with `peer` desynced at `at` compares in step again, or `peer` left the present set.
+    DesyncEnded {
+        peer: MemberKey,
+        at: Frame,
     },
     /// A fault bundle was written (pe-app writes it to disk).
     BundleWritten {
-        cut: CutRef,
+        at: Frame,
         name: String,
     },
     /// A merge was computed (M2).

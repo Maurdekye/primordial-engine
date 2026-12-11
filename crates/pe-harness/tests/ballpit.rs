@@ -1,5 +1,5 @@
 //! render.md 14 test 6's run (src/ballpit.rs): pe-replica members over the network with a ball-pit push. A run keeps
-//! its properties (P2 against a straight S2 replay of the final log among them), every member publishes views, the same (seed, delay) gives the same views, and once the pushes are
+//! its properties (P2s against a straight S2 replay of the served log among them), every member publishes views, the same (seed, delay) gives the same views, and once the pushes are
 //! final every member shows the same poses.
 
 use pe_harness::ballpit::{self, BallPit};
@@ -19,9 +19,12 @@ fn a_ball_pit_run_keeps_its_properties_and_every_member_shows_the_same_poses() {
     let r = ballpit::run(&cfg).expect("the run builds");
     let vs = r.violations();
     assert!(vs.is_empty(), "{vs:#?}");
-    // P2 compared real roots: the straight replay has one at every final frame (about one per 100 ms cut).
+    // P2s compared real roots: the replay has one at each frame signed, every 0.4 s once frames settle, and P2s held
+    // the members' roots to it at those frames (@engine-architect's L3: a digest mismatch would compare none).
     let replay = r.replay();
-    assert!(replay.len() >= 30, "the replay has {} roots", replay.len());
+    assert!(replay.len() >= 6, "the replay has {} roots", replay.len());
+    let compared = pe_harness::props::p2s_compared(&r.run.trace, &replay);
+    assert!(compared >= 6 * cfg.members as usize, "P2s compared {compared} roots");
     for (n, views) in &r.views {
         assert!(views.len() > 100, "member {n} published {} views", views.len());
         assert!(views.windows(2).all(|w| w[0].0 <= w[1].0), "member {n}'s views in time order");
@@ -119,4 +122,42 @@ fn the_same_seed_and_delay_give_the_same_views() {
         assert_eq!(va.len(), vb.len(), "member {n}");
         assert!(va.iter().zip(vb).all(|(x, y)| x.0 == y.0 && x.1.frame == y.1.frame && x.1.objects == y.1.objects));
     }
+}
+
+/// (M2 F6 H2, @engine-architect's note on H1) P15s over pe-replica's real rollback floor. pe-replica signs a frame once
+/// it leaves its own rollback window (note 2.3's rule 1), which follows the present, not h. While a silent member holds
+/// every member's h (member 3, from 1 s to 3 s, over pe-agree), the others go on signing above h. The run keeps P15s
+/// against the floor each signature records (the replica's time floor, or a standing swap's frame), and the row isn't
+/// vacuous: some signatures come at or above h. With h as the floor instead (H1's kv stand-in, wrong for a real
+/// replica), P15s fires.
+#[test]
+fn p15s_holds_signatures_to_pe_replicas_own_floor_not_to_h() {
+    let mut cfg = small(7, 50);
+    cfg.faults.push(pe_harness::sim::NodeFault::Silent { node: 3, at: SEC, until: 3 * SEC });
+    let r = ballpit::run_agree(&cfg).expect("the run builds");
+    let t = &r.run.trace;
+    assert!(pe_harness::props::p15s_source_contract(t).is_empty(), "{:#?}", pe_harness::props::p15s_source_contract(t));
+    // Each signature's frame against the node's settled frame when it signed, and the same trace with h as the floor.
+    let mut settled = std::collections::BTreeMap::new();
+    let mut early = 0;
+    let mut with_h = t.clone();
+    for rec in &mut with_h.records {
+        match &mut rec.ev {
+            Ev::Settled { frame, .. } => {
+                settled.insert(rec.node, *frame);
+            }
+            Ev::SigRoot { frame, floor, .. } => {
+                let h = settled.get(&rec.node).copied().unwrap_or(0);
+                assert!(*frame < *floor || *frame == 0, "node {} signed {frame} at floor {floor}", rec.node);
+                if *frame >= h {
+                    early += 1;
+                }
+                *floor = h;
+            }
+            _ => {}
+        }
+    }
+    assert!(early > 0, "no signature came at or above h, so the floor was never tested");
+    let vs = pe_harness::props::p15s_source_contract(&with_h);
+    assert!(vs.iter().any(|v| v.detail.contains("inside its rollback window")), "h as the floor: {vs:#?}");
 }

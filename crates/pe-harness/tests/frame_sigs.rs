@@ -5,8 +5,8 @@
 //! - a member whose world differs is desynced from every other, and every member sees exactly its pairs desynced;
 //! - a member whose links lag catches up, and is never desynced.
 //!
-//! Each run prints one MEASURED line (design note 13.1): per pair, the signature frames compared and those with no
-//! matching digest, and how many signed roots matched the agreed root of a final cut at the same frame.
+//! Each run prints one MEASURED line per member (design note 13.1): the frames it signed and the signature events it
+//! saw. (M2 F6) There are no final cuts to hold the signed roots to; P2s does that in the ball pit.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,8 +24,6 @@ use pe_seams::{Agreement, Class, DomainId, HostTime, PairState, Pos, SigEvent, S
 use pe_world::{BlobStore, Input, World, perm};
 
 type Node = SeamNode<pe_agree::Node, ReplicaImpl<PeWorld>>;
-/// The agreed roots of the final cuts, by frame.
-type Finals = BTreeMap<u64, Vec<[u8; 32]>>;
 
 const CADENCE_NS: i64 = 100_000_000;
 
@@ -68,7 +66,12 @@ fn node(keys: &TestKeys, id: NodeId, odd: bool) -> Node {
     let mut rc = ReplicaConfig::new(rate, Duration::from_nanos(CADENCE_NS as u64), clock);
     rc.cut_every = cfg.cut_every(rate.hz());
     rc.sig_every = cfg.sig_every;
-    let replica = ReplicaImpl::new(PeWorld::new(world(keys, odd), DomainId(0)), rc).expect("a replica");
+    // Late-entry re-runs on, as pe-app builds a replica (vdw-physics' finding).
+    let replica = ReplicaImpl::new(PeWorld::new(world(keys, odd), DomainId(0)), rc)
+        .expect("a replica")
+        .with_reruns()
+        .with_swaps(pe_harness::ballpit::SWAP_WITHIN)
+        .with_fold_budget(pe_harness::ballpit::RERUN_FOLD_BUDGET);
     let mut n = SeamNode::agree_over(keys, id, cfg, replica, rate);
     // Each member pushes a ball twice a second.
     let ball = pe_world::preset::find(&world(keys, false), &format!("Ball {id}")).expect("a ball");
@@ -80,20 +83,14 @@ fn node(keys: &TestKeys, id: NodeId, odd: bool) -> Node {
 }
 
 /// Runs three members for `secs`, member 3 with another world when `odd`, with `links` overriding the default link,
-/// and gives back the nodes and the final roots by frame.
-fn session(secs: i64, odd: bool, links: Vec<(NodeId, NodeId, LinkCfg)>) -> (BTreeMap<NodeId, Node>, Finals) {
+/// and gives back the nodes.
+fn session(secs: i64, odd: bool, links: Vec<(NodeId, NodeId, LinkCfg)>) -> BTreeMap<NodeId, Node> {
     let keys = TestKeys::new(17, 3);
     let mut nodes: BTreeMap<NodeId, Node> = (1..=3).map(|id| (id, node(&keys, id, odd && id == 3))).collect();
     let mut sc = Scenario::new(17, secs as u64 * SEC);
     sc.links = links;
-    let r = run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
-    let mut finals: Finals = BTreeMap::new();
-    for rec in &r.trace.records {
-        if let Ev::Final { frame, root, .. } = rec.ev {
-            finals.entry(frame).or_default().push(root);
-        }
-    }
-    (nodes, finals)
+    run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
+    nodes
 }
 
 fn key(_nodes: &BTreeMap<NodeId, Node>, id: NodeId) -> pe_seams::MemberKey {
@@ -106,28 +103,17 @@ fn pair(nodes: &BTreeMap<NodeId, Node>, at: NodeId, x: NodeId, y: NodeId) -> Pai
     nodes[&at].agree.pair_states().into_iter().find(|p| p.a == a && p.b == b).map_or(PairState::Unknown, |p| p.state)
 }
 
-/// The MEASURED line: per member, the frames it signed, how many of its signed roots met a final cut's root at the
-/// same frame and matched it or not, and the events it raised.
-fn measure(label: &str, nodes: &mut BTreeMap<NodeId, Node>, finals: &Finals) -> Vec<SigEvent> {
+/// The MEASURED line: per member, the frames it signed and the events it raised.
+fn measure(label: &str, nodes: &mut BTreeMap<NodeId, Node>) -> Vec<SigEvent> {
     let mut all = Vec::new();
     for (id, n) in nodes.iter_mut() {
         let signed = n.signed().to_vec();
-        let (mut same, mut differ) = (0, 0);
-        for p in &signed {
-            if let Some(roots) = finals.get(&p.frame.0) {
-                if roots.contains(&p.root.0) {
-                    same += 1;
-                } else {
-                    differ += 1;
-                }
-            }
-        }
-        let events = n.agree.sig_events();
+        let events = n.sig_events_seen().to_vec();
         let late = events.iter().filter(|e| matches!(e, SigEvent::Late { .. })).count();
         let counts = n.replica.sig_counts();
         println!(
-            "MEASURED frame_sigs {label} member {id}: signed {} (frames {:?}), against final roots {same} same / {differ} \
-             other, events {}, late {late}, dropped {}, replica unrecorded {} dropped {} wrong_set {}",
+            "MEASURED frame_sigs {label} member {id}: signed {} (frames {:?}), events {}, late {late}, dropped {}, \
+             replica unrecorded {} dropped {} wrong_set {}",
             signed.len(),
             signed.iter().map(|p| p.frame.0).collect::<Vec<_>>(),
             events.len(),
@@ -150,8 +136,8 @@ fn measure(label: &str, nodes: &mut BTreeMap<NodeId, Node>, finals: &Finals) -> 
 
 #[test]
 fn honest_members_stay_in_step() {
-    let (mut nodes, finals) = session(10, false, Vec::new());
-    let events = measure("honest", &mut nodes, &finals);
+    let mut nodes = session(10, false, Vec::new());
+    let events = measure("honest", &mut nodes);
     for at in 1..=3 {
         for (x, y) in [(1, 2), (1, 3), (2, 3)] {
             assert!(
@@ -174,8 +160,8 @@ fn honest_members_stay_in_step() {
 
 #[test]
 fn a_member_whose_world_differs_is_desynced_for_exactly_its_pairs() {
-    let (mut nodes, finals) = session(10, true, Vec::new());
-    measure("odd-world", &mut nodes, &finals);
+    let mut nodes = session(10, true, Vec::new());
+    measure("odd-world", &mut nodes);
     for at in 1..=3 {
         assert!(matches!(pair(&nodes, at, 1, 2), PairState::InStep { .. }), "member {at}: 1-2");
         for x in [1, 2] {
@@ -192,8 +178,8 @@ fn a_member_whose_world_differs_is_desynced_for_exactly_its_pairs() {
 fn a_member_whose_links_lag_catches_up_and_is_never_desynced() {
     let slow = LinkCfg { delay_ns: 600_000_000, ..LinkCfg::default() };
     let links = vec![(1, 3, slow.clone()), (3, 1, slow.clone()), (2, 3, slow.clone()), (3, 2, slow)];
-    let (mut nodes, finals) = session(12, false, links);
-    let events = measure("slow-links", &mut nodes, &finals);
+    let mut nodes = session(12, false, links);
+    let events = measure("slow-links", &mut nodes);
     assert!(
         !events
             .iter()
@@ -210,9 +196,9 @@ fn a_member_whose_links_lag_catches_up_and_is_never_desynced() {
     assert!(!nodes[&3].signed().is_empty(), "the lagging member signed");
 }
 
-/// @fable-reviewer's membership row: while the vote runs, membership verdicts are decided at final cuts, so around a
-/// leave a pair can share a digest and differ in root for a frame or two with no fault (design note 2.2's rule 2 holds
-/// only after F4). Member 3 leaves; the two that stay compare as before. Over three network seeds, with the leave
+/// @fable-reviewer's membership row: around a leave a pair could share a digest and differ in root for a frame or two
+/// with no fault while membership was decided at final cuts (before F4). Member 3 leaves; the two that stay compare as
+/// before, and no pair with member 3 is newer than the leave (M2 F6: it ages out of the window, not dropped at once). Over three network seeds, with the leave
 /// stamped just before, at and just after the signature frame at 240 (4 s at 60 Hz) (@fable-reviewer's F1c Low), each
 /// run reports whether any pair showed desynced, which decides whether F2 may show pair states to players before F4.
 #[test]
@@ -226,15 +212,9 @@ fn a_member_that_leaves_drops_out_and_the_others_stay_in_step() {
             let at_ns = (leave_frame * SEC / 60) as i64;
             nodes.insert(3, leaver.submit_at(at_ns, Class::Protocol, pe_seams::LEAVE.to_vec()));
             let sc = Scenario::new(seed, 12 * SEC);
-            let r = run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
-            let mut finals: Finals = BTreeMap::new();
-            for rec in &r.trace.records {
-                if let Ev::Final { frame, root, .. } = rec.ev {
-                    finals.entry(frame).or_default().push(root);
-                }
-            }
+            run(&sc, nodes.iter_mut().map(|(&id, n)| (id, Borrowed(n))).collect());
             let label = format!("leave seed {seed} at frame {leave_frame}");
-            let events = measure(&label, &mut nodes, &finals);
+            let events = measure(&label, &mut nodes);
             let desynced = events
                 .iter()
                 .filter(|e| matches!(e, SigEvent::Pair(pe_seams::PairView { state: PairState::Desynced { .. }, .. })))
@@ -247,8 +227,21 @@ fn a_member_that_leaves_drops_out_and_the_others_stay_in_step() {
                     "{label}, member {at}: 1-2 {:?}",
                     pair(&nodes, at, 1, 2)
                 );
+                // (M2 F6, @world-chunks) The leaver's pairs aren't dropped at once: a pair stays while the leaver has
+                // signatures in the window at frames where it was a member, and goes when they age out. What must
+                // hold is that none is newer than the leave.
                 for x in [1, 2] {
-                    assert_eq!(pair(&nodes, at, x, 3), PairState::Unknown, "{label}, member {at}: pair {x}-3 dropped");
+                    let p = pair(&nodes, at, x, 3);
+                    let newest = match p {
+                        PairState::Unknown => None,
+                        PairState::InStep { at } => Some(at.0),
+                        PairState::CatchingUp { last_in_step } => last_in_step.map(|f| f.0),
+                        PairState::Desynced { since, .. } => Some(since.0),
+                    };
+                    assert!(
+                        newest.is_none_or(|f| f <= leave_frame),
+                        "{label}, member {at}: pair {x}-3 {p:?} is newer than the leave"
+                    );
                 }
             }
         }

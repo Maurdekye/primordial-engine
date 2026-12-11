@@ -113,9 +113,20 @@ impl<K> Ring<K> {
         self.keys.get(&frame)
     }
 
+    /// A test's write access to the keyframe at `frame` (replica.rs `f6e_tests`).
+    #[cfg(test)]
+    pub fn get_mut(&mut self, frame: Frame) -> Option<&mut K> {
+        self.keys.get_mut(&frame)
+    }
+
     /// The newest keyframe at or before `frame`: where a re-simulation of `frame` starts.
     pub fn at_or_before(&self, frame: Frame) -> Option<(Frame, &K)> {
         self.keys.range(..=frame).next_back().map(|(f, k)| (*f, k))
+    }
+
+    /// The keyframes at or before `frame`, newest first.
+    pub fn newest_at_or_before(&self, frame: Frame) -> impl Iterator<Item = (Frame, &K)> + '_ {
+        self.keys.range(..=frame).rev().map(|(f, k)| (*f, k))
     }
 
     /// Drop every keyframe after `frame`: they belong to a history a re-simulation is replacing. Pinned frames stay,

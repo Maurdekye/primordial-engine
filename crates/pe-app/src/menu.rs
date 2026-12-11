@@ -142,6 +142,11 @@ pub trait MenuHost: Send {
     }
     /// The player read the last failure (D3): it leaves the menu.
     fn dismiss(&mut self) {}
+    /// (Join alignment A7; the user's C3 (b)) Ask to join again where this machine was just removed from, as a new
+    /// join: `false` with no offer standing.
+    fn rejoin(&mut self) -> bool {
+        false
+    }
     /// My Domain's page now (crate::mydomain), `None` to show the plain page instead.
     fn my_domain(&self) -> Option<crate::mydomain::Page> {
         None
@@ -186,6 +191,11 @@ pub trait MenuHost: Send {
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
         None
     }
+    /// A standing desync's view and the player's takes (crate::desync_choice): People shows it, and the dial marks
+    /// People while it stands. `None`: a session no one else is in.
+    fn desync_choice(&self) -> Option<crate::desync_choice::DesyncChoice> {
+        None
+    }
 }
 
 /// Button ids.
@@ -210,6 +220,8 @@ pub mod id {
     pub const VOICE_UP: u32 = 15;
     /// Settings: VR's simulate-ahead on or off (crate::shown, the user's option of 2026-12-09, off by default).
     pub const AHEAD: u32 = 16;
+    /// In-game sessions: removed from a session this machine joined, ask to join it again (A7, the user's C3 (b)).
+    pub const REJOIN: u32 = 17;
     /// Settings: the re-sim debug display's parts, in `resimview::Part::ALL`'s order (crate::resimview), past the
     /// sections and the mic.
     pub const RESIM: u32 = 50;
@@ -267,6 +279,8 @@ pub struct Menu {
     /// The other players' heads and hands in the latest frame with a view ([`seen_in`]), which their dashes'
     /// outlines must stand near (crate::dash_pose); kept when a frame has no view, so an outline doesn't flicker.
     seen: Vec<(pe_seams::MemberKey, pe_seams::Pos)>,
+    /// Take their world being held (crate::desync_choice): the button, when the hold began, and whether it fired.
+    take_hold: Option<(u32, pe_seams::HostTime, bool)>,
 }
 
 /// Where `view` shows the other players: each one's head (`heads`, not `own`) and hands (not `OWN_HAND`). Every
@@ -391,6 +405,7 @@ fn button_name(b: u32) -> String {
         id::CLOSE => "Close menu".into(),
         id::CANCEL => "Cancel".into(),
         id::DISMISS => "OK".into(),
+        id::REJOIN => "Ask to join again".into(),
         id::CLEAR => "Clear".into(),
         id::MIC => "Mic".into(),
         id::LAG => "Lag readout".into(),
@@ -437,6 +452,7 @@ impl Menu {
             people_page: Default::default(),
             others: Vec::new(),
             seen: Vec::new(),
+            take_hold: None,
         }
     }
 
@@ -495,6 +511,8 @@ impl Menu {
             }
             Section::People => {
                 let settings = self.host.settings();
+                let split = self.host.desync_choice().map(|c| c.view().rows).unwrap_or_default();
+                self.people_page.set_split(split);
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
             Section::MyDomain => {
@@ -659,6 +677,11 @@ impl Menu {
     }
 
     /// The dial now.
+    /// A desync stands: the dial marks People (crate::desync_choice).
+    fn standing_alert(&self) -> bool {
+        self.host.desync_choice().is_some_and(|c| c.view().alert)
+    }
+
     pub fn dial(&self) -> DialSpec {
         let places = [150.0, 120.0, 90.0, 60.0, 30.0];
         let mut nodes: Vec<Node> = Section::ALL
@@ -669,7 +692,11 @@ impl Menu {
         let (label, glyph) = if self.mic_on() { ("Mic on", Glyph::Mic) } else { ("Mic off", Glyph::MicOff) };
         nodes.push(Node { id: id::MIC, label: label.into(), glyph, place: Place::Left });
         nodes.push(Node { id: id::CLOSE, label: "Close".into(), glyph: Glyph::Close, place: Place::Right });
-        DialSpec { nodes, selected: Some(self.section.node()) }
+        DialSpec {
+            nodes,
+            selected: Some(self.section.node()),
+            alert: self.standing_alert().then_some(Section::People.node()),
+        }
     }
 
     /// The Sessions page's content now.
@@ -703,6 +730,9 @@ impl Menu {
         // The last swap's failure stays until it is dismissed (D3).
         if let Some(f) = view.as_ref().and_then(|v| v.failure.as_ref()) {
             lines.extend(f.lines().map(String::from));
+            if view.as_ref().is_some_and(|v| v.rejoin.is_some()) {
+                b.push(Button::new(id::REJOIN, "Ask to join again"));
+            }
             b.push(Button::new(id::DISMISS, "OK"));
         }
         // D8: the port this session took instead, which others join at.
@@ -754,6 +784,38 @@ impl Menu {
         PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }
 
+    /// Take their world (crate::desync_choice) fires only once held for [`HOLD_S`](crate::desync_choice::HOLD_S),
+    /// like a lever: `held` is the page button a pointer holds down this frame. The button fills as the hold goes; let
+    /// go early and nothing is taken.
+    fn hold_take(&mut self, held: Option<u32>, now: pe_seams::HostTime) {
+        let take = held.filter(|b| self.section == Section::People && crate::people_page::is_take(*b));
+        match (take, self.take_hold) {
+            (Some(b), Some((h, start, fired))) if h == b => {
+                if !fired && now.secs_since(start) >= crate::desync_choice::HOLD_S {
+                    self.take_hold = Some((b, start, true));
+                    if let (Some(who), Some(choice)) = (self.people_page.take_of(b), self.host.desync_choice()) {
+                        choice.press(who);
+                        let them = crate::people_page::name(&who).replacen("Player", "player", 1);
+                        self.host.log(&format!("menu: people: take their world: {them}"));
+                        self.people_page.note(format!("Taking {them}'s world…"));
+                    }
+                }
+            }
+            (Some(b), _) => self.take_hold = Some((b, now, false)),
+            (None, Some((_, _, false))) => {
+                self.take_hold = None;
+                self.people_page.note("Hold Take their world until it fills; nothing was taken.".into());
+            }
+            (None, _) => self.take_hold = None,
+        }
+        let fill = self.take_hold.filter(|(_, _, fired)| !fired).map(|(b, start, _)| {
+            let part = (now.secs_since(start) / crate::desync_choice::HOLD_S).clamp(0.0, 1.0);
+            // In 5 % steps, so the page is drawn again at most 20 times in a hold.
+            (b, ((part * 20.0).floor() as u8) * 5)
+        });
+        self.people_page.set_fill(fill);
+    }
+
     /// Press button `b`.
     pub fn press(&mut self, b: u32) {
         if crate::sessions_page::owns(b) {
@@ -799,6 +861,7 @@ impl Menu {
                 self.host.dismiss();
                 Some(String::new())
             }
+            id::REJOIN => Some(if self.host.rejoin() { "Asking to join again…".into() } else { String::new() }),
             id::QUIT if confirmed => {
                 self.leaving = true;
                 self.host.quit();
@@ -1050,6 +1113,8 @@ impl Ui for Menu {
         // Each ray: the nearest part it meets, and its presses.
         let (mut dial_hover, mut page_hover, mut wrist_hover) = (None, None, None);
         let (mut dial_held, mut page_held, mut wrist_held) = (false, false, false);
+        // The page button a pointer holds down this frame: Take their world fires only after a hold.
+        let mut held_button: Option<u32> = None;
         let mut grip = if self.drag.is_some() { Grip::Held } else { Grip::Plain };
         let mut presses = Vec::new();
         let mut points = Vec::new();
@@ -1119,6 +1184,7 @@ impl Ui for Menu {
                         On::Dash(Part::Page(b)) => {
                             page_hover = page_hover.or(b.map(PageHit::Button));
                             page_held |= held && b.is_some();
+                            held_button = held_button.or(b.filter(|_| held));
                             presses.extend(b.filter(|_| click));
                         }
                         // A custom page's point (`PageView`): My Domain's map takes it (below, in its section only).
@@ -1157,6 +1223,7 @@ impl Ui for Menu {
         for b in presses {
             self.press(b);
         }
+        self.hold_take(held_button, input.now);
         if !self.sessions_shown() {
             self.sessions_page.unfocus();
         } else if !input.typed.is_empty() {
@@ -1221,11 +1288,22 @@ pub struct AppHost {
     settings: Option<crate::settings::Settings>,
     /// The dashes' poses for others (crate::dash_pose).
     dash_poses: Option<crate::dash_pose::DashPoses>,
+    /// A standing desync (crate::desync_choice).
+    desync_choice: Option<crate::desync_choice::DesyncChoice>,
 }
 
 impl AppHost {
     pub fn new(dir: std::path::PathBuf, quit: std::sync::Arc<crate::console::Quit>) -> AppHost {
-        AppHost { dir, quit, sessions: None, notes: None, browser: None, settings: None, dash_poses: None }
+        AppHost {
+            dir,
+            quit,
+            sessions: None,
+            notes: None,
+            browser: None,
+            settings: None,
+            dash_poses: None,
+            desync_choice: None,
+        }
     }
 
     /// Show the simulation's note about members' links: the same `notes` as [`crate::sim::Sim::with_link_notes`].
@@ -1239,6 +1317,13 @@ impl AppHost {
     /// (crate::dash_pose), which the session's simulation sends and receives.
     pub fn with_dash_poses(mut self, poses: crate::dash_pose::DashPoses) -> AppHost {
         self.dash_poses = Some(poses);
+        self
+    }
+
+    /// People shows a standing desync and takes the player's choice through `choice` (crate::desync_choice), which
+    /// the session's simulation reads and writes.
+    pub fn with_desync_choice(mut self, choice: crate::desync_choice::DesyncChoice) -> AppHost {
+        self.desync_choice = Some(choice);
         self
     }
 
@@ -1322,6 +1407,10 @@ impl MenuHost for AppHost {
         self.dash_poses.clone()
     }
 
+    fn desync_choice(&self) -> Option<crate::desync_choice::DesyncChoice> {
+        self.desync_choice.clone()
+    }
+
     fn join_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
     }
@@ -1345,6 +1434,10 @@ impl MenuHost for AppHost {
         if let Some(a) = &self.sessions {
             a.dismiss();
         }
+    }
+
+    fn rejoin(&mut self) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.rejoin())
     }
 
     fn quit(&mut self) {
@@ -1853,6 +1946,86 @@ mod tests {
         fn settings(&self) -> Option<crate::settings::Settings> {
             Some(self.settings.clone())
         }
+    }
+
+    /// A host whose world has split (crate::desync_choice): `FakeHost` with the shared choice slot.
+    struct Split {
+        inner: FakeHost,
+        choice: crate::desync_choice::DesyncChoice,
+    }
+
+    impl MenuHost for Split {
+        fn paste_in(&mut self, prefix: &str) -> Result<String, String> {
+            self.inner.paste_in(prefix)
+        }
+        fn relaunch(&mut self, r: Relaunch) {
+            self.inner.relaunch(r)
+        }
+        fn quit(&mut self) {
+            self.inner.quit()
+        }
+        fn log(&mut self, line: &str) {
+            self.inner.log(line)
+        }
+        fn unix_now(&self) -> u64 {
+            self.inner.unix_now()
+        }
+        fn desync_choice(&self) -> Option<crate::desync_choice::DesyncChoice> {
+            Some(self.choice.clone())
+        }
+    }
+
+    /// The dial marks People while a desync stands; Take their world presses only after a 1.5 s hold, once however
+    /// long it's held, and a hold let go early presses nothing and says so.
+    #[test]
+    fn take_their_world_is_a_hold_and_the_dial_marks_people() {
+        use crate::desync_choice::{DesyncChoice, Row, View};
+        use pe_seams::MemberKey;
+        let a = MemberKey([0xa1; 32]);
+        let log = Log::default();
+        let choice = DesyncChoice::default();
+        let inner = FakeHost {
+            log: log.clone(),
+            paste: Err(String::new()),
+            now: 1_000,
+            spawns: false,
+            note: None,
+            builtins: false,
+        };
+        let mut m = Menu::new(Role::Opener, Box::new(Split { inner, choice: choice.clone() }));
+        assert_eq!(m.dial().alert, None);
+        choice.set_view(View { alert: true, rows: vec![Row { who: a, detail: "Worlds split".into(), take: true }] });
+        assert_eq!(m.dial().alert, Some(Section::People.node()));
+
+        m.press(Section::People.node());
+        assert!(m.sync_custom(1_000).is_some());
+        let spec = m.people_page.spec(&m.others, None);
+        let take = spec.sections[0].rows[0].buttons[0].id;
+        assert!(crate::people_page::is_take(take));
+        let at = |s: f64| HostTime(0).plus(std::time::Duration::from_secs_f64(s));
+
+        // Let go early: nothing is pressed, and the page says why.
+        m.hold_take(Some(take), at(0.0));
+        m.hold_take(Some(take), at(1.0));
+        assert_eq!(m.people_page.spec(&m.others, None).fill, Some((take, 65)));
+        m.hold_take(None, at(1.1));
+        assert!(choice.take_presses().is_empty());
+        let lines = m.people_page.spec(&m.others, None).lines;
+        assert!(lines.iter().any(|l| l == "Hold Take their world until it fills; nothing was taken."), "{lines:?}");
+
+        // Held through: one press, however long it's held.
+        m.hold_take(Some(take), at(2.0));
+        m.hold_take(Some(take), at(3.6));
+        m.hold_take(Some(take), at(5.0));
+        assert_eq!(choice.take_presses(), vec![a]);
+        assert_eq!(m.people_page.spec(&m.others, None).fill, None);
+        m.hold_take(None, at(5.1));
+        assert!(choice.take_presses().is_empty());
+        let lines = m.people_page.spec(&m.others, None).lines;
+        assert!(lines.iter().any(|l| l == "Taking player a1a1a1a1's world…"), "{lines:?}");
+
+        choice.set_view(View::default());
+        assert_eq!(m.dial().alert, None);
     }
 
     /// People's list: other players' bodies and other players' hands, each once, in key order; this player's own head

@@ -54,17 +54,21 @@ pub use agree::{
     NotHeard, Outgoing, SelfTest, SubmitError, VoidReason, VoteResult, is_leave, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
-pub use frames::{CATCHING_UP_PERIODS, PairState, PairView, SigCounts, SigEvent, SigPoint, set_digest, sig_interval};
-pub use gov::{ADMIT, Admit, GovState, GovVerdict, REMOVE, ROLE_ADMIN, Remove, RemoveReason, VOTER, Voter};
+pub use frames::{
+    CATCHING_UP_PERIODS, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest, sig_interval,
+};
+pub use gov::{
+    ADMIT, Admit, GovState, GovVerdict, MAX_MEMBERS, REMOVE, ROLE_ADMIN, Remove, RemoveReason, VOTER, Voter,
+};
 pub use ids::{
     ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,
 };
 pub use membership::{GovOp, GovPlace, Membership, gov_place};
 pub use replica::{
-    Advance, CutImport, EntrySource, FieldPath, Finalized, GroupSel, ImportError, LateChange, LeafKey, Mismatch,
-    Nibbles, Node, Note, Outcome, PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Record, Replica, RerunJob,
-    RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError, RunnerIdentity, Stage, Tree,
-    TreePath, Version, module_wait,
+    Advance, CutImport, EntrySource, FieldPath, Finalized, GroupSel, HistoryJob, HoldAt, ImportError, LateChange,
+    LeafKey, Mismatch, Nibbles, Node, Note, Outcome, PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Recheck,
+    Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError,
+    RunnerIdentity, Stage, Tree, TreePath, Version, module_wait,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};

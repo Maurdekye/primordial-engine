@@ -1,22 +1,26 @@
-//! M1's "What the hash covers", repair half (@item:primordial-engine/m1-test-a-divergence-in-each-hashed-kind-is-foun):
-//! a divergence in each hashed kind `pe_world::test_util` can damage is found at a final cut and repaired by the
-//! ladder, on the real pe-world replica (`ReplicaImpl<PeWorld>`), not the stand-in net of tests/common.
+//! M1's "What the hash covers", repair half (@item:primordial-engine/m1-test-a-divergence-in-each-hashed-kind-is-foun),
+//! on M2 F6's frame signatures: a divergence in each hashed kind `pe_world::test_util` can damage is found as a desync
+//! and repaired, on the real pe-world replica (`ReplicaImpl<PeWorld>`).
 //!
-//! - Rung 1: the victim's live world is damaged once, after a verified cut. The next final cut finds it, and the replay
-//!   from `Cv` cures it with nothing fetched.
-//! - Rung 2: the victim starts from a damaged world, so no replay can cure it. The walk finds exactly the leaf the
-//!   damage names, only that record is fetched and imported, and the roots converge.
+//! - Rung 1 (step 1, "check myself"): the victim's live world is damaged once, after a signature frame in step. The
+//!   next signature frame finds it, and the victim's recheck from its kept state re-runs the honest state with nothing
+//!   fetched.
+//! - Rung 2 (step 2, the odd one out): the victim starts from a damaged world, so no recheck can cure it. Nobody is in
+//!   step with it and the other two are, so it takes their world: a signed image pulled whole (the tree-walk diff that
+//!   would fetch only the damaged leaf is a follow-up within M2), based as a re-run job that swaps in.
 //!
 //! - `BodyState`: the replica rewrites every `BodyState` row from its physics world right before it takes each root
 //!   (pe-replica's `take_root`), so a damaged row never reaches a root and there is nothing to repair. That is
 //!   asserted instead.
 //! - The physics world (@item:primordial-engine/m1-follow-up-a-physics-world-divergence-is-repai): a body's velocity
 //!   is damaged in the replica's own physics world (pe-replica's `test-util` hook `damage_body`), and both rungs cure
-//!   it. Rung 2 fetches the body's object leaf and the honest physics image, which the import builds the new physics
-//!   world from (never from fetched `BodyState` rows).
+//!   it. Rung 2's image brings the honest physics image, which the job builds its physics world from.
 //!
-//! Agreement is a stand-in (as in tests/common): every 8 frames a cut 2 frames back, final with the root a quorum of
-//! the three members hold. The replicas, their trees, their replays and their imports are pe-replica's and pe-world's.
+//! Agreement is a stand-in: each member's frame signatures (`sig_points_due`, as pe-app signs them: below its rollback
+//! floor, re-signed after a swap) are compared pair by pair once all three have signed a frame, giving pe-agree's pair
+//! states (in step, or desynced from a frame with the last frame in step). Only a newer frame moves a pair. The driver
+//! is pe-app's, played here: a self-test (all pass), and a world taken as a history fetch (ask, serve with `hold_at`,
+//! accept as history, the job's swap told back).
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -25,14 +29,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pe_diverge::msg::Msg;
-use pe_diverge::{Action, Config, Diverge};
+use pe_diverge::{Action, Config, Diverge, ImageEvent, ImageRefusal};
 use pe_replica::logic::{ScriptRow, ScriptRunner, StageOutcome, StageWorld};
 use pe_replica::mock::MockClock;
 use pe_replica::world::{BodyRow, BodyStateRow, ClaimRow, Effects, HandRow, LogicFx, PhysicsSettings, Unbuildable};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
 use pe_seams::{
-    Activation, Cut, CutImport, CutRef, DomainId, EntrySource, FinalCut, Frame, FrameClock, Hash, HostTime,
-    ImportError, LeafKey, LineId, MemberKey, ObjectId, Outcome, Pos, Replica, Signature, SignedEntry, SimRate, Stage,
+    Activation, ChainHead, ChainId, CutImport, DomainId, EntrySource, Frame, FrameClock, Hash, HostTime, ImportError,
+    LeafKey, LineId, MemberKey, ObjectId, Outcome, PairState, PairView, Pos, Replica, SignedEntry, SimRate, Stage,
     Tree, ViewObject,
 };
 use pe_sim::{SimStore, Transform};
@@ -42,6 +46,8 @@ use pe_world::{GENESIS, World};
 
 const VICTIM: usize = 2;
 const CUT_EVERY: u64 = 8;
+/// The frame signatures' interval (a world setting; 2 s by default): every 24 frames, so the rows are short.
+const SIG_EVERY: u64 = 24;
 
 /// A runner that holds every module and runs nothing: `five_kinds`' module is not real wasm, and these tests are about
 /// hashed state, not scripts. Every member runs the same one, so the logic stages change nothing anywhere.
@@ -57,6 +63,9 @@ impl ScriptRunner for InertRunner {
     fn module(&self, _module: &Hash) -> Option<Bytes> {
         None
     }
+    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+        Some(Box::new(InertRunner))
+    }
     fn run_stage(
         &mut self,
         _stage: Stage,
@@ -71,6 +80,7 @@ impl ScriptRunner for InertRunner {
 /// `PeWorld`, damaged once in the live history: at the end of frame `at`, `divergence(kind)` damages the world. The plan
 /// is shared and taken when it fires, so a replay of that frame (which restores a saved state and steps again) does not
 /// damage it again: a transient fault.
+#[derive(Clone)]
 struct Faulty {
     inner: PeWorld,
     plan: Arc<Mutex<Option<(Frame, Kind)>>>,
@@ -166,25 +176,27 @@ impl WorldModel for Faulty {
     }
 }
 
-/// No entries: the worlds step empty frames. Only the final cut is the source's.
+/// No entries: the worlds step empty frames, every frame settled as soon as it is stepped.
 #[derive(Default)]
 struct Source {
-    final_cut: Option<FinalCut>,
+    h: Frame,
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.final_cut.as_ref()
-    }
     fn entries_at(&self, _frame: Frame) -> Option<&[SignedEntry]> {
         Some(&[])
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
+    }
+    fn horizon(&self) -> Option<Frame> {
+        Some(self.h)
+    }
+    fn entries_past(&self, _heads: &[ChainHead], _below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
+        Some(Vec::new())
     }
 }
 
@@ -196,6 +208,14 @@ fn key(i: usize) -> MemberKey {
     MemberKey(Hash::of("kinds.member", &[i as u8]).0)
 }
 
+/// A world being taken for pe-diverge, as pe-app's history fetch does it: the members left to ask, the floor, and the
+/// replica's history swaps when it started.
+struct Taking {
+    from: Vec<MemberKey>,
+    at_least: Option<Frame>,
+    swaps: u64,
+}
+
 struct Peer {
     key: MemberKey,
     d: Diverge,
@@ -204,27 +224,40 @@ struct Peer {
     actions: Vec<Action>,
     /// Repair-lane messages this peer sent.
     sent: Vec<Msg>,
+    events: Vec<ImageEvent>,
+    taking: Option<Taking>,
     damaged: Arc<Mutex<Option<(LeafKey, bool)>>>,
 }
 
 impl Peer {
     fn new(i: usize, world: World, plan: Option<(Frame, Kind)>) -> Peer {
         let rate = SimRate::DEFAULT;
-        let config = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(clock()));
+        let mut config = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(clock()));
+        config.cut_every = CUT_EVERY;
+        config.sig_every = SIG_EVERY;
         let damaged = Arc::new(Mutex::new(None));
         let w = Faulty {
             inner: PeWorld::new(world, DomainId(0)),
             plan: Arc::new(Mutex::new(plan)),
             damaged: damaged.clone(),
         };
-        let r = ReplicaImpl::new(w, config).expect("a replica").with_runner(Box::new(InertRunner));
+        let r = ReplicaImpl::new(w, config)
+            .expect("a replica")
+            .with_runner(Box::new(InertRunner))
+            .with_reruns()
+            .with_swaps(15);
+        let mut d = Diverge::new(key(i), Config::default());
+        d.set_members(&[key(0), key(1), key(2)]);
+        d.set_line(LineId::origin());
         Peer {
             key: key(i),
-            d: Diverge::new(key(i), Config::default()),
+            d,
             r,
             src: Source::default(),
             actions: Vec::new(),
             sent: Vec::new(),
+            events: Vec::new(),
+            taking: None,
             damaged,
         }
     }
@@ -250,12 +283,33 @@ impl Peer {
             })
             .collect()
     }
+
+    /// Ask the next member of the world being taken, at or below this member's frame.
+    fn ask_next(&mut self, now: HostTime) -> bool {
+        let Some(t) = self.taking.as_mut() else { return false };
+        if t.from.is_empty() {
+            self.taking = None;
+            self.d.world_taken(false, now);
+            return false;
+        }
+        let donor = t.from.remove(0);
+        let at_least = t.at_least;
+        self.d.ask_image(donor, LineId::origin(), self.r.frame(), at_least, now);
+        true
+    }
 }
 
 struct Net {
     peers: Vec<Peer>,
     frame: u64,
-    height: u64,
+    /// The stand-in's pair states, the lower key first, and each pair's last frame in step.
+    pairs: BTreeMap<(MemberKey, MemberKey), PairState>,
+    last_in_step: BTreeMap<(MemberKey, MemberKey), Frame>,
+    /// Each member's signed roots by frame (a re-signing replaces one), and the newest frame compared.
+    signed: Vec<BTreeMap<Frame, Hash>>,
+    /// Each member's re-signings: a frame it signed again with another root (a swap changed its state there).
+    resigned: Vec<Vec<(Frame, Hash, Hash)>>,
+    compared: Option<Frame>,
 }
 
 impl Net {
@@ -270,41 +324,83 @@ impl Net {
         let peers = (0..3)
             .map(|i| if i == VICTIM { Peer::new(i, victim_world.clone(), plan) } else { Peer::new(i, honest(), None) })
             .collect();
-        Net { peers, frame: 0, height: 0 }
+        Net {
+            peers,
+            frame: 0,
+            pairs: BTreeMap::new(),
+            last_in_step: BTreeMap::new(),
+            signed: vec![BTreeMap::new(); 3],
+            resigned: vec![Vec::new(); 3],
+            compared: None,
+        }
     }
 
     fn now(&self) -> HostTime {
         clock().host_time_of(Frame(self.frame))
     }
 
-    /// The agreement stand-in: final with the root a quorum holds (every test here has one).
-    fn decide(&mut self, cut: Cut) {
-        let now = self.now();
-        let mut groups: BTreeMap<Hash, Vec<MemberKey>> = BTreeMap::new();
-        for p in &mut self.peers {
-            if let Ok(r) = p.r.root_at_cut(&cut, &mut p.src) {
-                groups.entry(r).or_default().push(p.key);
+    /// The signatures' stand-in at `at`: each pair of members whose signed roots there are equal is in step; unequal,
+    /// it is desynced from the first such frame until a later one matches.
+    fn compare(&mut self, at: Frame) {
+        let roots: Vec<Option<Hash>> = self.signed.iter().map(|s| s.get(&at).copied()).collect();
+        for i in 0..self.peers.len() {
+            for j in i + 1..self.peers.len() {
+                let (Some(ri), Some(rj)) = (roots[i], roots[j]) else { continue };
+                let (ki, kj) = (self.peers[i].key, self.peers[j].key);
+                let (k, roots) = if ki < kj { ((ki, kj), [ri, rj]) } else { ((kj, ki), [rj, ri]) };
+                let state = if ri == rj {
+                    self.last_in_step.insert(k, at);
+                    PairState::InStep { at }
+                } else {
+                    match self.pairs.get(&k) {
+                        Some(s @ PairState::Desynced { .. }) => *s,
+                        _ => PairState::Desynced { since: at, roots, last_in_step: self.last_in_step.get(&k).copied() },
+                    }
+                };
+                self.pairs.insert(k, state);
             }
         }
-        let q = pe_seams::quorum(self.peers.len());
-        let (root, voters) = groups.iter().find(|(_, v)| v.len() >= q).expect("a quorum root");
-        let fc = FinalCut { cut, root: *root, voters: voters.iter().map(|k| (*k, Signature([0; 64]))).collect() };
-        for p in &mut self.peers {
-            p.src.final_cut = Some(fc.clone());
-            let f = p.r.finalize(&fc, &mut p.src);
-            p.d.on_final(&fc, f, &mut p.r, &mut p.src, now, &clock());
-        }
+    }
+
+    fn views(&self) -> Vec<PairView> {
+        self.pairs.iter().map(|((a, b), state)| PairView { a: *a, b: *b, state: *state }).collect()
     }
 
     fn step(&mut self) {
         self.frame += 1;
+        let f = Frame(self.frame);
         for p in &mut self.peers {
-            p.r.advance(Frame(self.frame), &mut p.src);
+            p.src.h = f;
+            p.r.advance(f, &mut p.src);
         }
-        if self.frame.is_multiple_of(CUT_EVERY) {
-            self.height += 1;
-            let at = CutRef { line: LineId::origin(), height: self.height, frame: Frame(self.frame - 2) };
-            self.decide(Cut { at, heads: Vec::new() });
+        // Each member signs what is due; a frame all three have signed, newer than the last compared, is compared.
+        for (i, p) in self.peers.iter_mut().enumerate() {
+            for pt in pe_seams::Replica::sig_points_due(&mut p.r, Some(f), 64, &p.src) {
+                if let Some(old) = self.signed[i].insert(pt.frame, pt.root)
+                    && old != pt.root
+                {
+                    self.resigned[i].push((pt.frame, old, pt.root));
+                }
+            }
+        }
+        let due: Vec<Frame> = (self.signed[0].keys())
+            .filter(|g| self.compared.is_none_or(|c| **g > c) && self.signed.iter().all(|s| s.contains_key(g)))
+            .copied()
+            .collect();
+        for g in due {
+            self.compare(g);
+            self.compared = Some(g);
+        }
+        let (now, views) = (self.now(), self.views());
+        for p in &mut self.peers {
+            // A world taken is in once its job swapped.
+            if let Some(t) = &p.taking
+                && pe_seams::Replica::rerun_status(&p.r).history_swaps > t.swaps
+            {
+                p.taking = None;
+                p.d.world_taken(true, now);
+            }
+            p.d.on_pairs(&views, now);
         }
         self.deliver();
     }
@@ -315,10 +411,11 @@ impl Net {
         }
     }
 
+    /// Each peer's tick and actions, played as pe-app does, and the repair lane delivered until it is quiet.
     fn deliver(&mut self) {
         let now = self.now();
         let index = |peers: &[Peer], k: &MemberKey| peers.iter().position(|p| p.key == *k).unwrap();
-        for _ in 0..64 {
+        for _ in 0..256 {
             let mut batch = Vec::new();
             for p in self.peers.iter_mut() {
                 for o in p.d.tick(now, &clock(), &mut p.r, &mut p.src) {
@@ -328,7 +425,19 @@ impl Net {
                     batch.push((p.key, o));
                 }
                 p.d.events();
-                p.actions.extend(p.d.actions());
+                for a in p.d.actions() {
+                    match &a {
+                        Action::RunSelfTest { .. } => p.d.self_test_done(false, now),
+                        Action::TakeWorld { from, at_least } => {
+                            let swaps = pe_seams::Replica::rerun_status(&p.r).history_swaps;
+                            p.taking = Some(Taking { from: from.clone(), at_least: *at_least, swaps });
+                            p.ask_next(now);
+                        }
+                        Action::WriteBundle(_) => {}
+                    }
+                    p.actions.push(a);
+                }
+                Self::drive_images(p, now);
             }
             if batch.is_empty() {
                 break;
@@ -337,11 +446,36 @@ impl Net {
                 let ti = index(&self.peers, &o.to);
                 let p = &mut self.peers[ti];
                 let _ = p.d.receive(from, &o.bytes, &mut p.r, &mut p.src, now, &clock());
+                Self::drive_images(p, now);
             }
         }
         for p in &mut self.peers {
             p.d.events();
             p.actions.extend(p.d.actions());
+        }
+    }
+
+    /// pe-app's image driver for one peer: a donor answers each ask with `hold_at` (a stand-in signature, each head
+    /// with a stand-in nonce), and a taker accepts each offer as a history fetch, or asks the next member.
+    fn drive_images(p: &mut Peer, now: HostTime) {
+        for ev in p.d.image_events() {
+            match &ev {
+                ImageEvent::Asked { asker, at_or_below, at_least, .. } => {
+                    match p.r.hold_at(*at_or_below, &p.src).filter(|(f, _, _)| at_least.is_none_or(|l| *f >= l)) {
+                        Some((frame, root, heads)) => {
+                            let with = heads.iter().map(|h| (*h, [0; 32])).collect();
+                            p.d.serve_image(*asker, frame, root, vec![9; 64], with, &mut p.r);
+                        }
+                        None => p.d.refuse_image(*asker, ImageRefusal::NotHeld),
+                    }
+                }
+                ImageEvent::Offered { donor, .. } => p.d.accept_history(*donor, &mut p.r, now),
+                ImageEvent::Refused { .. } | ImageEvent::ImportFailed { .. } | ImageEvent::Lost { .. } => {
+                    p.ask_next(now);
+                }
+                ImageEvent::Imported { .. } => {}
+            }
+            p.events.push(ev);
         }
     }
 
@@ -352,6 +486,11 @@ impl Net {
     fn converged(&self) -> bool {
         let r = self.roots();
         r.iter().all(|x| *x == r[0])
+    }
+
+    /// Every pair compared in step at the newest signature frame.
+    fn in_step(&self) -> bool {
+        self.pairs.values().all(|s| matches!(s, PairState::InStep { .. }))
     }
 }
 
@@ -381,49 +520,63 @@ fn kinds() -> Vec<Kind> {
 }
 
 #[test]
-fn each_kind_damaged_after_a_verified_cut_is_cured_by_rung_1() {
+fn each_kind_damaged_after_a_frame_in_step_is_cured_by_rung_1() {
     for kind in kinds() {
-        // Cuts at frames 6 and 14 verify; the damage lands at the end of frame 18, the cut at 22 finds it.
+        // Signature frame 0 is in step; the damage lands at the end of frame 18 (before the fixture's cooldown ends at
+        // 30), and frame 24 finds it.
         let mut net = Net::new(fixture(), Some((Frame(18), kind)));
         net.run(16);
-        assert!(net.converged(), "{kind:?}: diverged before the damage");
-        assert_eq!(net.peers[VICTIM].d.verified_cut().map(|(c, _)| c.frame), Some(Frame(14)), "{kind:?}");
+        assert!(net.converged() && net.in_step(), "{kind:?}: diverged before the damage");
         net.run(3);
         let damaged = *net.peers[VICTIM].damaged.lock().unwrap();
         assert!(damaged.is_some_and(|(_, moved)| moved), "{kind:?}: no damage, or it didn't move the world's root");
         assert!(!net.converged(), "{kind:?}: the damage didn't move the victim's root");
-        net.run(13);
+        net.run(150);
         let v = &net.peers[VICTIM];
         let c = v.d.counters().clone();
-        assert_eq!(c.diverged, 1, "{kind:?}: {c:?}");
+        assert_eq!((c.episodes, c.episodes_ended, c.rechecks_changed), (1, 1, 1), "{kind:?}: {c:?}");
         assert_eq!(c.cured_by_rung[..2], [1, 0], "{kind:?}: {c:?}");
         assert!(v.fetched().is_empty(), "{kind:?}: rung 1 fetched {:?}", v.fetched());
         assert!(v.bundles().is_empty(), "{kind:?}: a rung-1 cure writes no bundle");
-        assert!(net.converged(), "{kind:?}: not converged after rung 1");
+        assert!(net.converged() && net.in_step(), "{kind:?}: not converged after rung 1");
         assert!(!v.d.is_repairing(), "{kind:?}");
+        for (i, p) in net.peers.iter().enumerate() {
+            let c = p.d.counters();
+            assert_eq!(c.takes, 0, "{kind:?}: member {i} took a world");
+        }
+        // The recheck's swap re-signed the desynced frame with the root the others signed there (@engine-architect's
+        // re-signing; the episode ended on a newer frame in step, not on this).
+        let honest = net.signed[0].get(&Frame(24)).copied();
+        assert!(
+            net.resigned[VICTIM].iter().any(|(f, _, new)| *f == Frame(24) && Some(*new) == honest),
+            "{kind:?}: frame 24 re-signed with the others' root: {:?}",
+            net.resigned[VICTIM]
+        );
+        assert!(net.resigned[0].is_empty() && net.resigned[1].is_empty(), "{kind:?}: an honest member re-signed");
     }
 }
 
 #[test]
-fn each_kind_damaged_from_the_start_is_cured_by_rung_2_fetching_only_its_leaf() {
+fn each_kind_damaged_from_the_start_is_cured_by_rung_2_taking_the_others_world() {
     for kind in kinds() {
         let mut w = fixture();
         let leaf = divergence(&mut w, kind).expect("checked by kinds()");
         let mut net = Net::new(w, None);
         assert!(!net.converged(), "{kind:?}: the damage didn't move the victim's root");
-        net.run(40);
+        net.run(200);
         let v = &net.peers[VICTIM];
         let c = v.d.counters().clone();
-        assert_eq!(c.diverged, 1, "{kind:?}: {c:?}");
+        assert_eq!((c.episodes, c.takes, c.self_checks), (1, 1, 0), "{kind:?}: the odd one out, no prompt: {c:?}");
         assert_eq!(c.cured_by_rung[..2], [0, 1], "{kind:?}: {c:?}");
-        assert_eq!(v.fetched(), vec![leaf], "{kind:?}: rung 2 must fetch exactly the damaged leaf");
+        assert!(v.fetched().contains(&leaf), "{kind:?}: the image carries the damaged leaf: {:?}", v.fetched());
         let b = v.bundles().pop().unwrap_or_else(|| panic!("{kind:?}: a rung-2 cure writes a bundle"));
-        assert_eq!(b.differing, vec![leaf], "{kind:?}");
-        assert!(net.converged(), "{kind:?}: not converged after rung 2");
+        assert_eq!(b.rung, 2, "{kind:?}");
+        assert!(net.converged() && net.in_step(), "{kind:?}: not converged after rung 2");
         assert!(!v.d.is_repairing(), "{kind:?}");
         for (i, p) in net.peers.iter().enumerate() {
             if i != VICTIM {
-                assert_eq!(p.d.counters().diverged, 0, "{kind:?}: honest member {i} diverged");
+                let c = p.d.counters();
+                assert_eq!((c.takes, c.cured_by_rung[1]), (0, 0), "{kind:?}: honest member {i} took a world");
             }
         }
     }
@@ -431,11 +584,11 @@ fn each_kind_damaged_from_the_start_is_cured_by_rung_2_fetching_only_its_leaf() 
 
 #[test]
 fn a_damaged_body_state_row_never_reaches_a_root() {
-    // Live, after a verified cut: the physics' own row replaces it before the cut at 22 takes its root.
-    let mut net = Net::new(fixture(), Some((Frame(18), Kind::BodyState)));
-    net.run(32);
+    // Live, after a frame in step: the physics' own row replaces it before the next root.
+    let mut net = Net::new(fixture(), Some((Frame(30), Kind::BodyState)));
+    net.run(80);
     let damaged = *net.peers[VICTIM].damaged.lock().unwrap();
-    // The damage was real: it moved the world's own root, and only the replica's rewrite keeps it out of the cuts'.
+    // The damage was real: it moved the world's own root, and only the replica's rewrite keeps it out of the roots.
     assert_eq!(damaged, Some((LeafKey::Object(ObjectId::from_u128(BALL)), true)), "the live damage hit the ball's row");
     // From the start: the replica's first root (frame 0) is taken after the same rewrite.
     let mut w = fixture();
@@ -444,12 +597,12 @@ fn a_damaged_body_state_row_never_reaches_a_root() {
     assert_ne!(w.root(), before, "the damage from the start moves the world's own root");
     let mut start = Net::new(w, None);
     assert!(start.converged(), "the first root already has the physics' rows");
-    start.run(32);
+    start.run(80);
     for net in [&net, &start] {
-        assert!(net.converged());
+        assert!(net.converged() && net.in_step());
         for p in &net.peers {
             let c = p.d.counters();
-            assert_eq!((c.diverged, c.cuts_compared, c.cuts_matched), (0, 4, 4), "{c:?}");
+            assert_eq!((c.desyncs, c.episodes), (0, 0), "{c:?}");
         }
     }
 }
@@ -458,23 +611,22 @@ fn a_damaged_body_state_row_never_reaches_a_root() {
 const DV: [f32; 3] = [0.01, 0.0, 0.0];
 
 #[test]
-fn a_physics_world_divergence_after_a_verified_cut_is_cured_by_rung_1() {
+fn a_physics_world_divergence_after_a_frame_in_step_is_cured_by_rung_1() {
     let ball = ObjectId::from_u128(BALL);
     let mut net = Net::new(fixture(), None);
-    net.run(18);
-    assert!(net.converged());
-    assert_eq!(net.peers[VICTIM].d.verified_cut().map(|(c, _)| c.frame), Some(Frame(14)));
-    // Live, at frame 18: the next cut (22) takes its root after the physics writes the ball's rows.
+    net.run(30);
+    assert!(net.converged() && net.in_step());
+    // Live, at frame 30: the next roots are taken after the physics writes the ball's rows.
     assert!(net.peers[VICTIM].r.damage_body(ball, DV), "the ball has a moving body");
-    net.run(14);
+    net.run(150);
     let v = &net.peers[VICTIM];
     let c = v.d.counters().clone();
-    assert_eq!(c.diverged, 1, "the physics damage reached a root: {c:?}");
+    assert_eq!(c.episodes, 1, "the physics damage reached a root: {c:?}");
     assert_eq!(c.cured_by_rung[..2], [1, 0], "{c:?}");
     assert!(v.fetched().is_empty(), "rung 1 fetched {:?}", v.fetched());
     assert!(!v.sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })), "rung 1 asked for a physics image");
     assert!(v.bundles().is_empty());
-    assert!(net.converged(), "not converged after rung 1");
+    assert!(net.converged() && net.in_step(), "not converged after rung 1");
     assert!(!v.d.is_repairing());
 }
 
@@ -482,31 +634,29 @@ fn a_physics_world_divergence_after_a_verified_cut_is_cured_by_rung_1() {
 fn a_physics_world_divergence_from_the_start_is_cured_by_rung_2_with_the_honest_image() {
     let ball = ObjectId::from_u128(BALL);
     let mut net = Net::new(fixture(), None);
-    // From the start: the damage is in the victim's saved state at frame 0 too, so a replay reproduces it.
+    // From the start: the damage is in the victim's saved state at frame 0 too, so a recheck reproduces it.
     let r = &mut net.peers[VICTIM].r;
     assert!(r.damage_body(ball, DV), "the ball has a moving body");
     r.rekeyframe();
-    net.run(40);
+    net.run(200);
     let v = &net.peers[VICTIM];
     let c = v.d.counters().clone();
-    assert_eq!(c.diverged, 1, "{c:?}");
+    assert_eq!((c.episodes, c.takes), (1, 1), "{c:?}");
     assert_eq!(c.cured_by_rung[..2], [0, 1], "{c:?}");
-    // The walk names the ball's leaf, and only it is fetched; the import needs the honest physics image with it.
-    assert_eq!(v.fetched(), vec![LeafKey::Object(ball)]);
+    assert!(v.fetched().contains(&LeafKey::Object(ball)), "{:?}", v.fetched());
     assert!(v.sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })), "no physics image asked for");
-    let b = v.bundles().pop().expect("a rung-2 cure writes a bundle");
-    assert!(b.differing.contains(&LeafKey::Object(ball)), "{:?}", b.differing);
-    assert!(net.converged(), "not converged after rung 2");
+    assert!(net.converged() && net.in_step(), "not converged after rung 2");
     assert!(!v.d.is_repairing());
-    // It stays cured: the next cuts match (the physics world itself was replaced, not just the rows).
-    let matched = c.cuts_matched;
+    // It stays cured: the next signature frames stay in step (the physics world itself was replaced, not just the
+    // rows).
     let mut net = net;
-    net.run(24);
+    net.run(96);
     let c = net.peers[VICTIM].d.counters().clone();
-    assert_eq!((c.diverged, c.cuts_matched), (1, matched + 3), "{c:?}");
+    assert_eq!(c.episodes, 1, "{c:?}");
+    assert!(net.in_step());
     for (i, p) in net.peers.iter().enumerate() {
         if i != VICTIM {
-            assert_eq!(p.d.counters().diverged, 0, "honest member {i} diverged");
+            assert_eq!(p.d.counters().takes, 0, "honest member {i} took a world");
         }
     }
 }
@@ -540,8 +690,8 @@ fn meshed(n: usize, lens: Option<&[usize]>) -> World {
 /// The largest carried blob, pe-world's `MAX_CARRIED_BLOB`.
 const CAP: usize = 960 * 1024;
 
-/// Repairs a victim whose `n` meshed objects name no mesh toward members whose do, at `lens`, and checks the cure:
-/// only those objects' leaves fetched, and the victim holding every mesh, byte for byte.
+/// Repairs a victim whose `n` meshed objects name no mesh toward members whose do, at `lens`, and checks the cure: a
+/// world taken whole (the meshed objects' leaves among it), and the victim holding every mesh, byte for byte.
 fn repair_meshes(n: usize, lens: &'static [usize]) -> Net {
     fn honest_1() -> World {
         meshed(1, Some(&[CAP]))
@@ -558,15 +708,16 @@ fn repair_meshes(n: usize, lens: &'static [usize]) -> Net {
         refs.iter().all(|r| net.peers[VICTIM].r.world().inner.world().blobs().get(r).is_none()),
         "nor has the meshes"
     );
-    net.run(40);
+    net.run(200);
     let v = &net.peers[VICTIM];
     let c = v.d.counters().clone();
     assert_eq!(c.cured_by_rung[..2], [0, 1], "{c:?}");
-    // Rung 1 fails first (no replay cures a world wrong from the start); rung 2 never asks another source.
+    // Rung 1 fails first (no recheck cures a world wrong from the start); the take never asks another source.
     assert_eq!((c.rung_failures, c.source_faults), (1, 0), "{c:?}");
-    let want: Vec<LeafKey> = MESHED.iter().take(n).map(|id| LeafKey::Object(ObjectId::from_u128(*id))).collect();
-    assert_eq!(v.fetched(), want, "only the meshed objects' leaves");
-    assert!(net.converged(), "not converged after rung 2");
+    let fetched = v.fetched();
+    let want = MESHED.iter().take(n).map(|id| LeafKey::Object(ObjectId::from_u128(*id)));
+    assert!(want.into_iter().all(|k| fetched.contains(&k)), "the meshed objects' leaves: {fetched:?}");
+    assert!(net.converged() && net.in_step(), "not converged after rung 2");
     for (i, r) in refs.iter().enumerate() {
         let got = v.r.world().inner.world().blobs().get(r).expect("the victim now holds the mesh");
         assert!(got[..] == mesh_bytes(i, lens[i])[..], "mesh {i} differs");
@@ -575,11 +726,11 @@ fn repair_meshes(n: usize, lens: &'static [usize]) -> Net {
 }
 
 /// @item:primordial-engine/pe-diverge-join-repair-import-carries-simulation: the victim's meshed object names no mesh,
-/// and it lacks the mesh, a carried blob at the cap. Rung 2 fetches the object's record, and the reply carries the
-/// 960 KiB blob with it (it fits the 1 MiB reply budget), which the import needs (`MissingBlob` otherwise). Before,
-/// pe-diverge's messages refused any blob over 256 bytes, so no reply could be sent and the rung failed.
+/// and it lacks the mesh, a carried blob at the cap. The world it takes carries the object's record, and the reply
+/// carries the 960 KiB blob with it (it fits the 1 MiB reply budget), which the job's build needs (`MissingBlob`
+/// otherwise). Before, pe-diverge's messages refused any blob over 256 bytes, so no reply could be sent.
 #[test]
-fn rung_2_carries_a_mesh_blob_at_the_cap_to_a_member_that_lacks_it() {
+fn a_world_taken_carries_a_mesh_blob_at_the_cap_to_a_member_that_lacks_it() {
     let net = repair_meshes(1, &[CAP]);
     let carried = net.peers.iter().flat_map(|p| &p.sent).any(|m| match m {
         Msg::RecordReply { blobs, .. } => blobs.iter().any(|b| b.len() == CAP),
@@ -589,9 +740,9 @@ fn rung_2_carries_a_mesh_blob_at_the_cap_to_a_member_that_lacks_it() {
 }
 
 /// Two meshes at the cap don't fit one reply: the reply carries one and names the other, which the victim pulls
-/// before it imports (divergence.md 4.2, step 3; @coordinator-opus).
+/// before its job is based (divergence.md 4.2, step 3; @coordinator-opus).
 #[test]
-fn rung_2_pulls_the_mesh_a_record_reply_can_t_carry() {
+fn a_world_taken_pulls_the_mesh_a_record_reply_can_t_carry() {
     let net = repair_meshes(2, &[CAP, CAP]);
     let v = &net.peers[VICTIM];
     assert_eq!(v.d.counters().blobs_pulled, 1, "{:?}", v.d.counters());

@@ -60,10 +60,9 @@ fn delivery_run(seed: u64, impair: Impair, stop_ms: &[i64], end_ms: i64, f: impl
     let missing = (0..n)
         .map(|i| {
             let (chain, last) = (s.builders[i].chain(), s.submitted[i].len() as u64);
-            let head = |j: usize| {
-                s.nodes[j].final_cut().and_then(|c| c.cut.heads.iter().find(|h| h.chain == chain).map(|h| h.seq))
-            };
-            (0..n).map(|j| last.saturating_sub(head(j).unwrap_or(0))).max().unwrap_or(0)
+            // (M2 F6) What each member has linked of member i's chain (nothing is final).
+            let key = pe_log::ChainKey { author: s.keys.key(i), chain };
+            (0..n).map(|j| last.saturating_sub(s.nodes[j].linked_seq(&key))).max().unwrap_or(0)
         })
         .collect();
     let count = |i: usize, p: fn(&AgreeEvent) -> bool| s.events[i].iter().filter(|e| p(e)).count();
@@ -84,8 +83,8 @@ fn delivery_run(seed: u64, impair: Impair, stop_ms: &[i64], end_ms: i64, f: impl
 fn assert_delivered(d: &Delivered, what: &str) {
     eprintln!("{what}: {d:?}");
     assert!(d.signed.iter().all(|&k| k > 0), "{what}: nothing signed");
-    assert!(d.final_frames.iter().all(|&f| f > 0), "{what}: nothing final");
-    assert!(d.missing.iter().all(|&k| k == 0), "{what}: signed entries not in every member's final cut");
+    assert!(d.final_frames.iter().all(|&f| f > 0), "{what}: nothing settled");
+    assert!(d.missing.iter().all(|&k| k == 0), "{what}: signed entries not linked at every member");
     assert!(d.voids.iter().all(|&k| k == 0), "{what}: voids");
     assert!(d.shed.iter().all(|&k| k == 0), "{what}: an honest entry shed");
     assert!(d.refused.iter().all(|&k| k == 0), "{what}: refused");
@@ -181,6 +180,8 @@ fn honest_flush_run(held_s: i64, after_s: i64, outage_off: bool, defer_bytes: Op
     let flushed = s.submitted[2].len() - before;
     // Member 2's last flushed entry: its one chain's seq counts its entries from 1.
     let (chain, last) = (s.builders[2].chain(), s.submitted[2].len() as u64);
+    // (M2 F6) Its stamp is at or below the present at the release: the flush is final once h passes that frame.
+    let last_by = Frame(crate::node_tests::present_frame(&s));
     s.release();
     let start = s.now;
     let mut f = Flush {
@@ -218,7 +219,8 @@ fn honest_flush_run(held_s: i64, after_s: i64, outage_off: bool, defer_bytes: Op
             let linked = [s.nodes[0].linked_seq(&key), s.nodes[1].linked_seq(&key)];
             f.progress.push(((t - 1_000 - held_s * 1_000) / 1_000, linked));
         }
-        let included = |i: usize| s.nodes[i].final_cut().is_some_and(|c| c.cut.includes(&chain, last));
+        // (M2 F6: no cuts) Member i holds the whole flush linked, and its settled frame h is past its last stamp.
+        let included = |i: usize| s.nodes[i].linked_seq(&key) >= last && s.final_frame(i) > last_by;
         if f.caught_up_s.is_none() && included(0) && included(1) {
             f.caught_up_s = Some((s.now - start) as f64 / 1e9);
         }
@@ -228,18 +230,9 @@ fn honest_flush_run(held_s: i64, after_s: i64, outage_off: bool, defer_bytes: Op
         f.shed[i] = s.nodes[i].shed_entries();
         f.refused[i] = s.events[i].iter().filter(|e| matches!(e, AgreeEvent::Refused { .. })).count();
     }
-    // Each member trims its memory at the time cap on its own: compare the lowest final cut's log from the highest
-    // frame all still keep (`entries_for_cut`: `entries_at` also serves pending entries, which members hold apart).
-    let kept = (0..3).map(|i| s.nodes[i].kept_from()).max().unwrap();
-    let lowest = (0..3).min_by_key(|&i| s.final_frame(i)).unwrap();
-    if let Some(cut) = s.nodes[lowest].final_cut().map(|c| c.cut.clone()) {
-        for fr in kept.0..cut.at.frame.0 {
-            let log = |i: usize| {
-                s.nodes[i].entries_for_cut(&cut, Frame(fr)).map(|v| v.iter().map(|e| e.id()).collect::<Vec<_>>())
-            };
-            assert!((1..3).all(|i| log(i) == log(0)), "the final logs differ at frame {fr}");
-        }
-    }
+    // (M2 F6) The receivers serve the same entries at every frame below the lower settled frame.
+    let low = s.final_frame(0).min(s.final_frame(1));
+    s.assert_same_served_below(&[0, 1], low);
     f
 }
 

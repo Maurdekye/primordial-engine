@@ -2,20 +2,24 @@
 //! `Replica`, and the drive loop (DESIGN.md 12, M0 step 2). The same controls as tests/runner.rs, now through the
 //! real seam traits: a clean run passes every property; a silent member makes the unanimous mock pause (P8 only);
 //! garbage is refused; and a late entry is voided by a cut that every member names alike (P4).
+//!
+//! (M2 F6 H) The lockstep mock has no vote: a run is judged by the vote-free properties (`sim::judge_settled`), it
+//! progresses by its settled frame, and an entry back-dated below the settled frame is held and never served, on
+//! every member alike.
 
 use std::collections::BTreeMap;
 
 use pe_harness::clock::{MS, Nanos, SEC};
 use pe_harness::kv::{KvReplica, Op, Template};
 use pe_harness::kvrep::payload;
-use pe_harness::lockstep::LockstepAgreement;
+use pe_harness::lockstep::{LockstepAgreement, SIG_EVERY};
 use pe_harness::net::{LinkCfg, NodeId};
 use pe_harness::props::{self, Prop, Violation};
 use pe_harness::seamnode::SeamNode;
-use pe_harness::sim::{NodeFault, Run, Scenario, reference_log, replay, run};
+use pe_harness::sim::{NodeFault, Run, Scenario, judge_settled, reference_log, run};
 use pe_harness::trace::Ev;
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, Frame, SimRate, VoidReason};
+use pe_seams::{Class, Frame, SimRate};
 
 const HZ: u32 = 60;
 const CADENCE_NS: i64 = 100_000_000;
@@ -32,17 +36,22 @@ fn nodes(n: u32, t: &Template, objects: &[u128]) -> BTreeMap<NodeId, SeamNode<Lo
 
 fn check(r: &Run, n: u32, t: &Template, objects: &[u128]) -> Vec<Violation> {
     let ids: Vec<NodeId> = (1..=n).collect();
-    let rep = replay(KvReplica::new(&ids, t, objects), &reference_log(r));
-    let mut vs = props::defaults(&r.trace, &rep);
+    let mut vs = judge_settled(r, KvReplica::new(&ids, t, objects), SIG_EVERY);
     vs.extend(props::p8_no_pause(&r.trace));
     vs
 }
 
-/// A void as the trace records it: the node, its deciding (line, height) and the reason.
-type Voided = (NodeId, Option<(u64, u64)>, u16);
+/// How far node `n` settled.
+fn settled_of(r: &Run, n: NodeId) -> u64 {
+    r.trace
+        .of(n)
+        .filter_map(|x| if let Ev::Settled { frame, .. } = x.ev { Some(frame) } else { None })
+        .max()
+        .unwrap_or(0)
+}
 
-fn finals_of(r: &Run, n: NodeId) -> usize {
-    r.trace.of(n).filter(|x| matches!(x.ev, Ev::Final { .. })).count()
+fn signed_of(r: &Run, n: NodeId) -> usize {
+    r.trace.of(n).filter(|x| matches!(x.ev, Ev::SigRoot { .. })).count()
 }
 
 #[test]
@@ -60,10 +69,11 @@ fn a_clean_run_over_the_seams_passes_every_property_and_is_deterministic() {
     let a = run(&mk(), nodes(3, &t, &[10]));
     let vs = check(&a, 3, &t, &[10]);
     assert!(vs.is_empty(), "{vs:#?}");
-    // A cut every 100 ms for 3 s, less the last few in flight.
-    assert!(finals_of(&a, 1) >= 25, "the session made progress: {}", finals_of(&a, 1));
+    // A settled step every 100 ms (6 frames) for 3 s, less the last few in flight; a signature every few steps.
+    assert!(settled_of(&a, 1) >= 150, "the session made progress: settled to {}", settled_of(&a, 1));
+    assert!(signed_of(&a, 1) >= 5, "and signed its state: {}", signed_of(&a, 1));
     let log = reference_log(&a);
-    assert_eq!(log.iter().map(|(_, e)| e.len()).sum::<usize>(), 4, "every input is in the final log: {log:?}");
+    assert_eq!(log.iter().map(|(_, e)| e.len()).sum::<usize>(), 4, "every input is served below h: {log:?}");
     let b = run(&mk(), nodes(3, &t, &[10]));
     assert_eq!(a.trace.records, b.trace.records, "same scenario, same trace");
 }
@@ -85,7 +95,7 @@ fn garbage_over_the_seams_is_refused_and_nothing_aborts() {
     let mut sc = Scenario::new(2, 2 * SEC)
         .fault(NodeFault::Garbage { from: 4, to: 1, at: 500 * MS, bytes: vec![0xFF; 5], label: "junk".into() })
         .fault(NodeFault::Garbage { from: 4, to: 2, at: 600 * MS, bytes: vec![1, 0, 0], label: "bad entry".into() })
-        .fault(NodeFault::Garbage { from: 4, to: 3, at: 700 * MS, bytes: vec![3; 200], label: "bad vote".into() });
+        .fault(NodeFault::Garbage { from: 4, to: 3, at: 700 * MS, bytes: vec![3; 200], label: "bad tag".into() });
     sc.faulty.insert(4);
     let r = run(&sc, nodes(4, &t, &[]));
     let vs = check(&r, 4, &t, &[]);
@@ -95,11 +105,11 @@ fn garbage_over_the_seams_is_refused_and_nothing_aborts() {
 }
 
 #[test]
-fn a_back_dated_entry_is_voided_by_the_same_cut_on_every_member() {
-    // Member 4 signs a valid entry stamped at frame 2 and sends it at 1 s, long after the cut at frame 6 is final
-    // without it. Uncovered, it is held and never applied; relayed to member 4's own node, it enters 4's next mark,
-    // and that cut voids it as late on every member alike (P4; only a covered entry is void). No root
-    // moves (P1, P2).
+fn a_back_dated_entry_below_the_settled_frame_is_never_served_on_any_member() {
+    // Member 4 signs a valid entry stamped at frame 2 and sends it at 1 s, long after frame 6 settled without it.
+    // Uncovered by any settled mark, it is held and never served; relayed to member 4's own node, it enters 4's next
+    // mark, and still no member serves it (M2 F6: nothing below h changes, and there is no `Late` void). No root
+    // moves (P1s, P2s), and the served sets stay equal (P4s).
     let t = Template::AllAdmin;
     let keys = TestKeys::new(9, 4);
     let sorted = keys.sorted_keys();
@@ -116,19 +126,12 @@ fn a_back_dated_entry_is_voided_by_the_same_cut_on_every_member() {
     let r = run(&sc, nodes(4, &t, &[10]));
     let vs: Vec<Violation> = check(&r, 4, &t, &[10]).into_iter().filter(|v| v.prop != Prop::P6).collect();
     assert!(vs.is_empty(), "{vs:#?}");
-    let by: Vec<Voided> = r
-        .trace
-        .records
-        .iter()
-        .filter_map(|x| match x.ev {
-            Ev::Voided { by, reason, .. } => Some((x.node, by, reason)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(by.len(), 4, "{by:?}");
-    let first = by[0].1;
-    assert!(first.is_some_and(|(_, h)| h > 1), "decided by a cut after the one it missed: {by:?}");
-    assert!(by.iter().all(|&(_, b, reason)| b == first && reason == VoidReason::Late as u16), "{by:?}");
+    assert!(!r.trace.records.iter().any(|x| matches!(x.ev, Ev::Voided { .. })), "no void: {:?}", r.trace.records);
+    let log = reference_log(&r);
+    assert_eq!(log.iter().map(|(_, e)| e.len()).sum::<usize>(), 0, "never served: {log:?}");
+    for n in 1..=3 {
+        assert!(settled_of(&r, n) >= 90, "member {n} settled on: {}", settled_of(&r, n));
+    }
 }
 
 /// A hand input in the key-value world: an `Add` is signed as `Class::Input`, everything else as an edit.
@@ -158,7 +161,7 @@ fn a_frame_with_an_input_and_an_edit_applies_inputs_first_live_and_in_replay() {
         assert!(vs.is_empty(), "editor {editor}: {vs:#?}");
         let log = reference_log(&r);
         let row: Vec<&Op> = log.iter().flat_map(|(_, e)| e.iter().map(|k| &k.op)).collect();
-        assert_eq!(row.len(), 2, "both entries are final: {log:?}");
+        assert_eq!(row.len(), 2, "both entries are served below h: {log:?}");
         assert!(matches!(row[0], Op::Add { .. }), "the log replays the input first: {row:?}");
         let ids: Vec<NodeId> = (1..=3).collect();
         let mut kv = KvReplica::new(&ids, &t, &[10]);

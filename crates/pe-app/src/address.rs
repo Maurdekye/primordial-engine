@@ -42,7 +42,8 @@ pub const T_STATUS_WAIT: Duration = Duration::from_secs(2);
 /// The gap between a joiner's queries to one address (a lost datagram is asked again).
 pub const RETRY: Duration = Duration::from_millis(600);
 /// The most players a session takes (B5): pe-agree's tested range, n = 3 to 8, now that joins at n >= 3 are built.
-pub const MAX_PLAYERS: usize = 8;
+/// The membership fold's cap (join alignment C1): an `Admit` past it is void on every machine.
+pub const MAX_PLAYERS: usize = pe_seams::MAX_MEMBERS;
 
 /// The card's "not joinable" when the session already has [`MAX_PLAYERS`] (B5).
 pub const FULL: &str = "full: 8 players is the most a domain takes";
@@ -593,7 +594,7 @@ impl AccessEdit {
                 std::thread::sleep(Duration::from_millis(200));
             };
             let said = match outcome {
-                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => {
                     remember(v);
                     format!("Who may join: {} (every member takes it at this change's frame)", v.label())
                 }

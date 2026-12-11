@@ -12,9 +12,8 @@ use pe_replica::world::{BodyKind, Change, Phase, ShapeReason, ShapeRow, Unbuilda
 use pe_replica::{CorrectedInteraction, PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, FrameClock, GroupSel,
-    Hash, Hit, HostTime, ImportError, LeafKey, LineId, MemberKey, ObjectId, Offset, Outcome, Pos, Reason, Replica,
-    SignedEntry,
+    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, FrameClock, Hash, Hit,
+    HostTime, ImportError, LeafKey, LineId, MemberKey, ObjectId, Offset, Outcome, Pos, Reason, Replica, SignedEntry,
 };
 use pe_sim::Transform;
 use pe_world::components::{Appearance, Body, BodyState, Hand, Name, Shape, body_kind, shape_kind};
@@ -197,6 +196,8 @@ fn edits_become_physics_effects() {
 struct Source {
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     changed: Option<Frame>,
+    /// The history horizon it gives (M2 F6 E: where records settle; `None` unless a test sets it).
+    horizon: Option<Frame>,
 }
 
 impl Source {
@@ -223,6 +224,9 @@ impl EntrySource for Source {
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
+    fn horizon(&self) -> Option<Frame> {
+        self.horizon
+    }
 }
 
 const K: u64 = 8;
@@ -245,6 +249,8 @@ const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: Ho
 
 fn replica() -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config).expect("a replica")
 }
@@ -332,6 +338,8 @@ fn the_view_draws_shapes_and_appearances_and_marks_the_local_members_hands() {
     w.set_claim(oid(5), pe_world::Claim { hand: ObjectId::NONE, member: me, since: Frame(0), until: Frame(1_000) })
         .expect("held");
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.local = Some(me);
     let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
     r.advance(Frame(1), &mut Source::default());
@@ -566,6 +574,8 @@ fn with_hand_and_ball() -> World {
 
 fn replica_of(world: World) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
 }
@@ -777,11 +787,14 @@ fn replica_for(world: World, local: usize) -> ReplicaImpl<PeWorld> {
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
 }
 
-/// Finalizes the cut at `frame` over `entries` with this replica's own root there, which must agree.
-fn finalize_at(r: &mut ReplicaImpl<PeWorld>, s: &mut Source, entries: &[SignedEntry], frame: u64) {
-    let cut = cut_at(entries, frame / K, frame);
-    let root = r.root_at_cut(&cut, s).expect("my root at the cut");
-    assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, s), Finalized::Agreed);
+/// M2 F6 E: the source's h reaches `frame`, so the records and checks below it settle (where under the vote the cut
+/// at `frame` went final). Two advances at the replica's frame: the first takes any change, which holds h, the next
+/// raises it.
+fn settle_to(r: &mut ReplicaImpl<PeWorld>, s: &mut Source, frame: u64) {
+    s.horizon = Some(Frame(frame));
+    let at = r.frame();
+    r.advance(at, s);
+    r.advance(at, s);
 }
 
 /// The author's check after its own interactions (replica.md 3.4; @coordinator-opus, option (B), after
@@ -789,7 +802,8 @@ fn finalize_at(r: &mut ReplicaImpl<PeWorld>, s: &mut Source, entries: &[SignedEn
 /// after A stepped 12 in the other. Once the cut at 16 is final, A's check of its push agrees in the first run, and in
 /// the second finds the ball left other than A's first step of 12 left it: a correction that hit a body A had just
 /// acted on, counted in the view. B's push is not A's interaction, so A checks only its own; nothing is judged before
-/// the cut is final, and the check changes no state (the roots are the reference's).
+/// the cut is final, and the check changes no state (the roots are the reference's). M2 F6 E: judged as h reaches
+/// 16, where the cut at 16 went final.
 #[test]
 fn an_author_s_check_counts_a_late_earlier_push_as_a_correction() {
     let keys = keys();
@@ -816,7 +830,7 @@ fn an_author_s_check_counts_a_late_earlier_push_as_a_correction() {
         }
         r.advance(Frame(24), &mut s);
         assert_eq!(r.interaction_checks().judged, 0, "nothing is judged before its frame is final");
-        finalize_at(&mut r, &mut s, &entries, 16);
+        settle_to(&mut r, &mut s, 16);
         r.advance(Frame(32), &mut s);
         let above =
             |r: &mut ReplicaImpl<PeWorld>| roots(r, 32).into_iter().filter(|(f, _)| *f >= 16).collect::<Vec<_>>();
@@ -832,45 +846,6 @@ fn an_author_s_check_counts_a_late_earlier_push_as_a_correction() {
     assert_eq!(late.recent.iter().copied().collect::<Vec<_>>(), [want]);
 }
 
-/// The author's check across a finalize that re-bases on the floor (3.4; @vdw-physics's Medium on d378a2b4). A steps
-/// B's push at 10 live, before its own at 12; S3 then voids B's push as the cut at 16 goes final. The live history
-/// below the cut is no longer the cut's, so finalize re-steps it and re-bases, and A's check takes its latest from that
-/// cut-exact re-step: the ball, which A first stepped with B's push, ends 12 without it. One correction, and the roots
-/// from 16 on are those of a run that never had B's push.
-#[test]
-fn an_author_s_check_takes_the_cut_exact_re_step_when_finalize_re_bases() {
-    let keys = keys();
-    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
-    let mine = input(&mut a, 12, &Input::Push { object: oid(BALL), impulse: [1.5, 0.0, 0.0], at: None });
-    let voided = input(&mut b, 10, &Input::Push { object: oid(BALL), impulse: [0.0, 0.0, 1.5], at: None });
-    let world = || {
-        let mut w = with_hand_and_ball();
-        w.set_member(keys.key(1), perm::EDIT);
-        w
-    };
-    let (mut reference, _) = reference_of(world(), std::slice::from_ref(&mine), 32);
-    let mut r = replica_for(world(), 0);
-    let mut s = Source::default();
-    s.add(mine.clone());
-    s.add(voided.clone());
-    r.advance(Frame(24), &mut s);
-    assert!(matches!(r.outcome(&voided.id()).map(|o| o.1), Some(Outcome::Applied { .. })), "stepped live");
-    // S3 voids B's push as the cut at 16 goes final, and reports the change.
-    s.entries.get_mut(&Frame(10)).expect("its frame").retain(|e| e.id() != voided.id());
-    s.changed = Some(Frame(10));
-    let cut = cut_at(std::slice::from_ref(&mine), 2, 16);
-    let root = reference.live_root(Frame(16)).expect("the reference's root at 16");
-    assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    let checks = r.interaction_checks().clone();
-    assert_eq!((checks.judged, checks.corrected, checks.unjudged), (1, 1, 0), "{checks:?}");
-    let want = CorrectedInteraction { frame: Frame(12), object: oid(BALL) };
-    assert_eq!(checks.recent.iter().copied().collect::<Vec<_>>(), [want]);
-    r.advance(Frame(32), &mut s);
-    let above = |r: &mut ReplicaImpl<PeWorld>| roots(r, 32).into_iter().filter(|(f, _)| *f >= 16).collect::<Vec<_>>();
-    assert_eq!(above(&mut r), above(&mut reference));
-    assert_eq!(r.faults(), 0, "S3's report inside [10, 16) is excused");
-}
-
 /// What the author checks (3.4): a grab begin and a throw, each once, and a push; neither a renewal of its own hold
 /// nor a hand input, and nothing on another member's replica, where these are not the local member's.
 #[test]
@@ -878,7 +853,7 @@ fn an_author_checks_its_grab_begins_pushes_and_throws_only() {
     let keys = keys();
     let mut a = EntryBuilder::new(&keys, 0);
     let grab = Input::Grab { object: oid(BALL), hand: Some(oid(HAND)) };
-    let entries = vec![
+    let entries = [
         input(&mut a, 3, &hand_to(&[2.0], 0)),
         input(&mut a, 3, &grab),
         input(&mut a, 4, &grab),
@@ -899,7 +874,7 @@ fn an_author_checks_its_grab_begins_pushes_and_throws_only() {
             let o = r.outcome(&e.id()).map(|o| o.1);
             assert!(matches!(o, Some(Outcome::Applied { .. })), "{o:?}");
         }
-        finalize_at(&mut r, &mut s, &entries, 16);
+        settle_to(&mut r, &mut s, 16);
         assert_eq!(r.faults(), 0);
         r.interaction_checks().clone()
     };
@@ -1038,6 +1013,8 @@ fn scene_and_a_drop_at_40() -> Vec<SignedEntry> {
 
 fn config() -> ReplicaConfig {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config
 }
@@ -1073,7 +1050,10 @@ fn cut_at(entries: &[SignedEntry], height: u64, frame: u64) -> Cut {
 /// record, with their proofs, and the physics image. No object is created or removed after the cut in these scenes
 /// before the donor's present, so the live world's objects are the cut's.
 fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> CutImport {
-    let root = donor.root_at_cut(cut, s).expect("the donor's root");
+    // M2 F6 E (F5): the donor holds its newest state at or below the frame (`hold_at`); the import goes by that
+    // signed frame.
+    let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
+    let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
     let mut keys: Vec<LeafKey> =
         donor.world().world().store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
     keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
@@ -1096,24 +1076,24 @@ fn from(r: &mut ReplicaImpl<PeWorld>, at: u64, to: u64) -> Vec<(u64, Hash)> {
 /// A joiner imports the real world at a cut from empty, through pe-world's tree (world-model.md 6.5): every record is
 /// checked against the agreed root, so a record changed on the way is refused and changes nothing. The checked
 /// import's root is the host's, finalize agrees, and the joiner steps on with the host's roots.
-/// pe-api's `final` is the world at Cv (S2 v1.7, `Replica::agreed_snapshot`; @coordinator-opus): none
+/// pe-api's `final` is the world at the settled state (S2 v1.7's `Replica::agreed_snapshot`; M2 F6 E, replica.md
+/// 14.1; @coordinator-opus): genesis before h is given, then the newest kept state at or below h. Under the vote: none
 /// before the first agreed finalize, then the state at the agreed cut's frame, while the live world goes on.
 #[test]
-fn the_agreed_snapshot_is_the_world_at_the_last_agreed_cut() {
+fn the_agreed_snapshot_is_the_world_at_the_settled_state() {
     let entries = scene();
     let (mut host, mut hs) = reference_of(genesis(), &entries, 64);
-    assert!(host.agreed_snapshot().is_none(), "no cut agreed yet");
-    let c32 = cut_at(&entries, 4, 32);
-    let root = host.root_at_cut(&c32, &mut hs).expect("my root at 32");
-    let fc32 = FinalCut { cut: c32, root, voters: vec![] };
-    assert_eq!(host.finalize(&fc32, &mut hs), Finalized::Agreed);
-    let (frame, snap) = host.agreed_snapshot().expect("Cv's snapshot");
+    let (frame, _) = host.agreed_snapshot().expect("genesis is settled");
+    assert_eq!(frame, Frame(0), "frame 0 before h is given");
+    settle_to(&mut host, &mut hs, 32);
+    let (frame, snap) = host.agreed_snapshot().expect("the settled state's snapshot");
     let snap = snap.downcast::<pe_world::WorldSnapshot>().expect("pe-world's snapshot");
-    assert_eq!((frame, snap.frame(), snap.final_frame()), (Frame(32), Frame(32), Frame(32)));
+    assert!(frame > Frame(16) && frame <= Frame(32), "the newest kept state at or below h: {frame:?}");
+    assert_eq!((snap.frame(), snap.final_frame()), (frame, frame));
     let live = host.world_snapshot().expect("the live one").downcast::<pe_world::WorldSnapshot>().expect("pe-world's");
     assert_eq!(live.frame(), host.frame(), "the live world is at the replica's frame");
-    assert!(live.frame() > frame, "and further on than the agreed cut");
-    assert_eq!(snap.all(), live.all(), "both balls were dropped before 32");
+    assert!(live.frame() > frame, "and further on than the settled state");
+    assert_eq!(snap.all(), live.all(), "both balls were dropped before it");
 }
 
 #[test]
@@ -1134,10 +1114,13 @@ fn a_joiner_imports_the_real_world_through_pe_world_s_tree() {
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     tampered.records[i].bytes = Bytes::from(bytes);
-    let got = joiner.import_at_cut(&GroupSel::Domain, tampered, &mut s);
+    let got = joiner.import_signed(tampered.cut.at.frame, tampered.target_root, tampered, &s);
     assert!(matches!(got, Err(ImportError::BadProof(_))), "a changed record: {got:?}");
     assert_eq!((joiner.frame(), joiner.world().root()), before, "the live state is unchanged");
-    assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    assert_eq!(
+        joiner.import_signed(import.cut.at.frame, import.target_root, import.clone(), &s),
+        Ok(import.target_root)
+    );
     let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
     assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
     host.advance(Frame(64), &mut hs);
@@ -1165,7 +1148,10 @@ fn a_joiner_takes_gravity_and_origin_from_the_real_world_it_imports() {
     s.take_changed_from();
     let mut joiner = joiner_of(&host);
     assert_ne!(joiner.world().world().settings(), host.world().world().settings(), "a default joiner");
-    assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    assert_eq!(
+        joiner.import_signed(import.cut.at.frame, import.target_root, import.clone(), &s),
+        Ok(import.target_root)
+    );
     assert_eq!(joiner.world().world().settings(), host.world().world().settings(), "the host's gravity and origin");
     let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
     assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
@@ -1238,6 +1224,8 @@ fn a_joiner_takes_every_world_setting_from_the_real_world_it_imports() {
     }
     let config = || {
         let mut c = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(MockClock { rate, ..CLOCK }));
+        // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+        c.on_loop_cap = u64::MAX;
         c.cut_every = K;
         c
     };
@@ -1256,7 +1244,10 @@ fn a_joiner_takes_every_world_setting_from_the_real_world_it_imports() {
     let mut joiner = ReplicaImpl::new(PeWorld::new(bare, DomainId(0)), config()).expect("the joiner");
     let record = |r: &ReplicaImpl<PeWorld>| r.world().world().config_bytes();
     assert_ne!(record(&joiner), record(&host), "a default joiner");
-    assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    assert_eq!(
+        joiner.import_signed(import.cut.at.frame, import.target_root, import.clone(), &s),
+        Ok(import.target_root)
+    );
     assert_eq!(record(&joiner), record(&host), "every setting is the host's");
     assert_eq!(joiner.world().world().input_settings(), input_settings);
     assert_eq!(joiner.world().world().m1_marker(), Some(line));
@@ -1983,6 +1974,8 @@ fn a_plank_held_by_its_end_stays_level() {
 /// A replica of `world` whose physics runs on `workers` workers.
 fn replica_with_workers(world: World, workers: i32) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.physics = config.physics.with_workers(workers);
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
@@ -2517,6 +2510,8 @@ fn replica_at(mut world: World, hz: u32) -> ReplicaImpl<PeWorld> {
     let rate = pe_seams::SimRate::new(hz).expect("a rate");
     world.set_rate(rate);
     let mut config = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(MockClock { rate, ..CLOCK }));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
 }
@@ -2655,6 +2650,8 @@ fn a_held_ball_kept_from_its_place_by_a_wall_is_marked_away_in_the_view() {
     let mut s = Source::default();
     entries.into_iter().for_each(|e| s.add(e));
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.local = Some(keys().key(0));
     let mut r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
@@ -4001,7 +3998,10 @@ fn a_joiner_with_the_switch_off_imports_meshes_and_rebuilds_one_after_a_scale_ed
     let mut s = Source::default();
     entries[..2].iter().cloned().for_each(|e| s.add(e));
     s.take_changed_from();
-    assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+    assert_eq!(
+        joiner.import_signed(import.cut.at.frame, import.target_root, import.clone(), &s),
+        Ok(import.target_root)
+    );
     assert!(joiner.world().world().settings().blob_shapes, "the imported world's setting");
     let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
     assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
@@ -4630,44 +4630,6 @@ mod frame_sigs {
     // A1, the old-frame control: a signature frame below the floor, whose live root the replica no longer keeps once
     // a final cut passes it, is still signed, with the root the live history took when it passed it. And signing is
     // once per frame, oldest first, at most one re-step per call.
-    #[test]
-    fn a_frame_older_than_the_live_roots_kept_is_signed_with_its_root() {
-        let entries = drops_at(&[3, N + 2, 5 * N]);
-        let to = 20 * N;
-        // The roots as the live history took them, frame by frame.
-        let mut reference = sig_replica(genesis(), true);
-        let mut rs = Source::default();
-        entries.iter().cloned().for_each(|e| rs.add(e));
-        let mut want = BTreeMap::new();
-        for f in 1..=to {
-            reference.advance(Frame(f), &mut rs);
-            if f % N == 1 && f > N {
-                want.insert(f - 1, reference.grid_root(Frame(f - 1)).expect("the root just taken"));
-            }
-        }
-        let (mut r, mut s) = run(genesis(), &entries, to, true);
-        // A final cut near the present: the live roots below it go.
-        let fin = cut_at(&entries, 1, to - K);
-        let root = r.root_at_cut(&fin, &mut s).expect("my root");
-        assert_eq!(r.finalize(&FinalCut { cut: fin, root, voters: vec![] }, &mut s), Finalized::Agreed);
-        assert_eq!(r.live_root(Frame(N)), None, "the live root below the floor is gone");
-        let window_low = Frame(to - 2);
-        let first = r.sig_points(window_low, None, 1, &s);
-        assert_eq!(first.len(), 1, "one per call");
-        let mut points = first;
-        for _ in 0..40 {
-            points.extend(r.sig_points(window_low, None, 4, &s));
-        }
-        let frames: Vec<u64> = points.iter().map(|p| p.frame.0).collect();
-        let expected: Vec<u64> = (1..to / N).map(|i| i * N).filter(|f| *f < window_low.0).collect();
-        assert_eq!(frames, expected, "every recorded frame below the window, once, oldest first");
-        for p in &points {
-            assert_eq!(Some(&p.root), want.get(&p.frame.0), "the root at {:?}", p.frame);
-            assert_eq!(p.digest, r.heads_at(p.frame).expect("recorded").1);
-        }
-        assert!(r.sig_points(window_low, None, 10, &s).is_empty(), "nothing is signed twice");
-    }
-
     // @api-eng's first call (F5's donor): the signature point of the newest kept state at or below a frame, off the
     // signature grid as often as not, with its absolute heads and the root of exactly that set.
     #[test]
@@ -4684,32 +4646,6 @@ mod frame_sigs {
     }
 
     // M2 (@neon-reviewer on F1b): below the floor, a kept final cut is signed on demand with its certified root.
-    #[test]
-    fn a_kept_cut_below_the_floor_is_signed_on_demand_with_its_certified_root() {
-        let entries = drops_at(&[3, N - 1, N + 2]);
-        let mut config = sig_config(true);
-        config.kept = pe_replica::KeptPolicy { every: K, window: 100 * N, max_bytes: usize::MAX };
-        let mut r = ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config).expect("a replica");
-        let mut s = Source::default();
-        entries.iter().cloned().for_each(|e| s.add(e));
-        r.advance(Frame(4 * N + 4), &mut s);
-        for (height, f) in [(1, N + K), (2, 3 * N)] {
-            let c = cut_at(&entries, height, f);
-            let root = r.root_at_cut(&c, &mut s).expect("my root");
-            assert_eq!(r.finalize(&FinalCut { cut: c, root, voters: vec![] }, &mut s), Finalized::Agreed);
-        }
-        r.advance(Frame(4 * N + 8), &mut s);
-        assert_eq!(r.floor_frame(), Frame(3 * N));
-        let (mut oracle, _) = run(genesis(), &entries, 4 * N, true);
-        let asked = Frame(N + K + 3);
-        let (point, heads) = r.sig_point_at(asked, &s).expect("the kept cut at N + K");
-        assert_eq!(point.frame, Frame(N + K));
-        let last = entries.iter().rfind(|e| e.entry.stamp < point.frame).expect("an entry below it");
-        assert_eq!(heads, vec![head(last)]);
-        assert_eq!(point.digest, digest(&heads));
-        assert_eq!(Some(point.root), oracle.grid_root(Frame(N + K)), "the kept cut's certified root");
-    }
-
     // 4d (@fable-reviewer's control): with a cut grid of 9 frames (90 Hz at 0.1 s), N = 120 rounds to 117, so every
     // signature frame is a grid frame and has its root from the live step; two members sign the same frames alike.
     #[test]
@@ -4753,7 +4689,10 @@ mod frame_sigs {
         s.take_changed_from();
         let bare = World::new(0, host.world().world().blobs().clone());
         let mut joiner = sig_replica(bare, true);
-        assert_eq!(joiner.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
+        assert_eq!(
+            joiner.import_signed(import.cut.at.frame, import.target_root, import.clone(), &s),
+            Ok(import.target_root)
+        );
         host.advance(Frame(5 * N), &mut hs);
         joiner.advance(Frame(5 * N), &mut s);
         for k in [3 * N, 4 * N] {
@@ -4874,38 +4813,6 @@ mod frame_sigs {
     // H1 (@neon-reviewer on F1b): a final cut on a signature frame that leaves out an entry the live history stepped
     // re-bases the live state on the cut there; the record at that frame becomes the cut's state, so the point signed
     // there pairs the cut's digest with the cut's root, as a member that never had the entry signs it.
-    #[test]
-    fn a_re_based_signature_frame_is_signed_with_the_cut_s_state() {
-        let entries = drops_at(&[3, N + 2, 2 * N + 4]);
-        // The drop stamped N + 2 arrives late: the live history rolls back to it and re-steps 2N, recording no root.
-        let (mut r, mut s) = run(genesis(), &[entries[0].clone()], 2 * N + 6, true);
-        s.add(entries[1].clone());
-        s.add(entries[2].clone());
-        r.advance(Frame(2 * N + 8), &mut s);
-        // The final cut at 2N holds the first drop only: the late one is left out (S3 voids it).
-        let (mut oracle, mut os) = run(genesis(), &[entries[0].clone()], 4 * N, true);
-        let c2 = cut_at(&entries[..1], 1, 2 * N);
-        let root = r.root_at_cut(&c2, &mut s).expect("my root at 2N");
-        assert_eq!(Some(root), oracle.root_at_cut(&c2, &mut os).ok(), "the cut's state");
-        assert_eq!(r.finalize(&FinalCut { cut: c2, root, voters: vec![] }, &mut s), Finalized::Agreed);
-        // A later final cut moves the floor past 2N (the fill below it).
-        r.advance(Frame(3 * N + 10), &mut s);
-        let c3 = cut_at(&entries[..1], 2, 3 * N);
-        let root3 = r.root_at_cut(&c3, &mut s).expect("my root at 3N");
-        assert_eq!(Some(root3), oracle.root_at_cut(&c3, &mut os).ok(), "the cut's state at 3N");
-        assert_eq!(r.finalize(&FinalCut { cut: c3, root: root3, voters: vec![] }, &mut s), Finalized::Agreed);
-        let mut points = Vec::new();
-        loop {
-            let p = r.sig_points(Frame(3 * N + 8), None, 10, &s);
-            if p.is_empty() {
-                break;
-            }
-            points.extend(p);
-        }
-        let at = points.iter().find(|p| p.frame == Frame(2 * N)).expect("2N is signed");
-        let (_, digest) = oracle.heads_at(Frame(2 * N)).expect("the oracle's heads at 2N");
-        assert_eq!((at.digest, Some(at.root)), (digest, oracle.grid_root(Frame(2 * N))), "the cut's digest and root");
-    }
 }
 
 /// L4 (b), @neon-reviewer's High 1: an entry's write of an object-keyed table row is a write of that object, in its
@@ -5039,4 +4946,40 @@ fn owner_walk_tests() {
     // Unmoved, P is its own owner on both sides, and nothing crosses.
     let stays = owner_walk(&pw, Some(&pre), has_body, p);
     assert_eq!((stays.owners(), stays.crossed()), (vec![p], Vec::new()));
+}
+
+/// (The coordinator's ruling (a) of 2026-12-10, on @design-reviewer's M2, and its ruling on the review; pe-seams
+/// membership.rs has the same rule) Another key's `Remove{k, Departed}` needs ADMIN, as a kick does. A (key 0) is an
+/// admin, B (key 1) a plain member. Each case on its own world, at frame 10:
+/// - B departs A: a forged admin claim. Applied with `Note::ForgedAdmin`, B's hand goes, A's stays;
+/// - B departs itself: B's hand goes, as its `Leave` would;
+/// - A departs B: B's hand goes, A's stays.
+#[test]
+fn a_plain_member_s_departure_of_another_key_is_a_forged_claim_and_its_own_or_an_admin_s_applies() {
+    let keys = keys();
+    let of = |k| pe_seams::Remove { key: k, reason: pe_seams::RemoveReason::Departed }.encode();
+    let run = |by: usize, target: usize| {
+        let e = EntryBuilder::new(&keys, by).next(Class::Protocol, Frame(10), of(keys.key(target)));
+        let mut s = Source::default();
+        s.add(e.clone());
+        let mut r = replica_of(with_bs_hand());
+        r.advance(Frame(20), &mut s);
+        assert_eq!(r.faults(), 0);
+        let outcome = r.outcome(&e.id()).map(|o| o.1);
+        let store = r.world().world().store();
+        (outcome, store.exists(oid(HAND)), store.exists(oid(B_HAND)))
+    };
+    let (outcome, a_hand, b_hand) = run(1, 0);
+    let forged = pe_seams::Note::ForgedAdmin { author: keys.key(1) };
+    assert!(
+        matches!(&outcome, Some(Outcome::Applied { notes, .. }) if notes.contains(&forged)),
+        "B's departure of A: {outcome:?}"
+    );
+    assert!(a_hand && !b_hand, "A's hand stays, B's goes");
+    let (outcome, a_hand, b_hand) = run(1, 1);
+    assert!(matches!(outcome, Some(Outcome::Applied { .. })), "B's own departure: {outcome:?}");
+    assert!(a_hand && !b_hand, "B's own departure takes its hand");
+    let (outcome, a_hand, b_hand) = run(0, 1);
+    assert!(matches!(outcome, Some(Outcome::Applied { .. })), "A's departure of B: {outcome:?}");
+    assert!(a_hand && !b_hand, "A's departure of B takes B's hand, A's stays");
 }

@@ -191,7 +191,16 @@ impl<F: Fs> Spill<F> {
             if let (Some(h), Some(low)) = (old.high, self.low)
                 && h >= low
             {
-                let low = Frame(h.0 + 1);
+                // A segment can hold an entry stamped at the last frame (`u64::MAX`): then every frame went with it,
+                // and nothing is covered until the next append.
+                let Some(low) = h.0.checked_add(1).map(Frame) else {
+                    self.index.clear();
+                    self.more.clear();
+                    self.low = None;
+                    let path = self.path(old.n);
+                    self.fs.remove(&path)?;
+                    continue;
+                };
                 while self.index.front().is_some_and(|(f, _)| *f < low) {
                     self.index.pop_front();
                 }
@@ -363,6 +372,27 @@ mod tests {
         assert!((10..15).all(|f| s.read(Frame(f)) == Some(Vec::new())), "the idle stretch reads empty");
         assert_eq!(s.read(Frame(9)), None, "below where trimming began");
         assert_eq!(s.read(Frame(15)).map(|v| v.len()), Some(1));
+    }
+
+    /// (M2 F6, @engine-architect's condition on 4af89dcf3) A segment holding an entry stamped at the last frame
+    /// (`u64::MAX`) goes past the cap: every frame went with it, so nothing reads back and nothing overflows (a debug
+    /// build would panic); the next append covers from its frame again.
+    #[test]
+    fn a_segment_at_the_last_frame_goes_with_every_frame() {
+        let e = entries(1, 900).remove(0);
+        let seg = 3 * (HEAD as u64 + e.encode().len() as u64);
+        let mut s = Spill::create_with(SimFs::new(), Path::new("spill"), 2 * seg, seg).unwrap();
+        s.append(Frame(4), std::slice::from_ref(&e));
+        for _ in 0..12 {
+            s.append(Frame(u64::MAX), std::slice::from_ref(&e));
+        }
+        assert!(s.bytes() <= 2 * seg, "{} bytes", s.bytes());
+        assert!(!s.broken());
+        assert_eq!(s.read(Frame(4)), None);
+        assert_eq!(s.read(Frame(u64::MAX)), None, "never a partial frame");
+        assert!(!s.covers(Frame(u64::MAX)));
+        s.append(Frame(7), std::slice::from_ref(&e));
+        assert_eq!(s.read(Frame(7)).map(|v| v.len()), Some(1));
     }
 
     #[test]

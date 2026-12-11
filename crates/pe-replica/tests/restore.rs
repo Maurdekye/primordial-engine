@@ -9,17 +9,18 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use pe_replica::l4dry::Decided;
 use pe_replica::mock::MockClock;
-use pe_replica::offloop::{OffLoop, RestoreError};
+use pe_replica::offloop::OffLoop;
 use pe_replica::rerun::RerunDone;
 use pe_replica::vector::Vector;
 use pe_replica::world::{WorldModel, apply_order};
 use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, GroupSel, Hash,
-    HostTime, LeafKey, LineId, ObjectId, Pos, Replica, RootError, SignedEntry,
+    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime,
+    LeafKey, LineId, ObjectId, Pos, Replica, RootError, SignedEntry,
 };
 use pe_world::components::{Body, body_kind};
+use pe_world::edit::{Actor, Op, Target, Transaction};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, Input, World, perm};
 
@@ -58,6 +59,10 @@ struct Source {
     tails: Vec<Frame>,
     /// The entries S3 voided, with its reason.
     voids: BTreeMap<pe_seams::EntryRef, pe_seams::agree::VoidReason>,
+    /// (M2 F6 E) A frame it dropped in the middle of what it keeps: `entries_at` there is `None` (a re-run's feed fails).
+    missing: Option<Frame>,
+    /// (M2 F6 E) The (chain, seq) of each voided entry it never serves, for `voided_on`.
+    voided_seqs: std::collections::BTreeSet<(pe_seams::ChainId, u64)>,
     /// The first frame it keeps (S3 v1.2): 0 unless a test trims.
     kept: Frame,
     /// Below this it has no entries at all, whatever it promised (`keep_from`): a source that broke its promise, as
@@ -92,7 +97,7 @@ impl EntrySource for Source {
         None
     }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
-        if frame < self.gone {
+        if frame < self.gone || self.missing == Some(frame) {
             return None;
         }
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
@@ -134,6 +139,9 @@ impl EntrySource for Source {
     fn void_reason(&self, entry: &pe_seams::EntryRef) -> Option<pe_seams::agree::VoidReason> {
         self.voids.get(entry).copied()
     }
+    fn voided_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        self.voided_seqs.range((*chain, after + 1)..=(*chain, through)).count() as u64
+    }
 }
 
 /// Every 6 frames (100 ms at 60 Hz) one member, in turn, pushes a ball picked by a fixed LCG: the pit kept in motion.
@@ -150,12 +158,26 @@ fn pushes_holding(world: &World, to: u64, held: Option<u64>) -> (Source, Option<
     let mut s = Source::default();
     let mut late = None;
     let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let deletes = PIT_DELETES.with(std::cell::Cell::get);
     for (n, f) in (6..to).step_by(6).enumerate() {
         x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         let ball = balls[(x >> 33) as usize % balls.len()];
         let side = if (x >> 13) & 1 == 0 { 1.0 } else { -1.0 };
         let input = Input::Push { object: ball, impulse: [0.3 * side, 0.4, 0.2], at: None };
-        let e = builders[n % 4].next(Class::Input, Frame(f), Bytes::from(input.encode()));
+        let e = if deletes && (f == 60 || f == 102) {
+            let ops = vec![Op::Delete { id: Target::Existing(balls[0]) }];
+            let t = Transaction {
+                inline: vec![],
+                actor: Actor::Person,
+                label: None,
+                preconditions: vec![],
+                ops,
+                blobs: vec![],
+            };
+            builders[n % 4].next(Class::Edit, Frame(f), Bytes::from(t.encode()))
+        } else {
+            builders[n % 4].next(Class::Input, Frame(f), Bytes::from(input.encode()))
+        };
         if held == Some(f) {
             late = Some(e);
         } else {
@@ -239,6 +261,8 @@ fn measure_one_copy_by_world_size() {
         }
         let mut s = Source::default();
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+        config.on_loop_cap = u64::MAX;
         config.cut_every = K;
         let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
         let t = Instant::now();
@@ -270,9 +294,11 @@ fn measure_one_copy_by_world_size() {
 /// The re-sim frame budget item's costs (@ticket:primordial-engine/re-simulation-frame-budget-a-long-re-simulation-o;
 /// run alone, release: `cargo test -p pe-replica --release --locked --test restore -- --ignored --nocapture
 /// measure_resim_costs`). For each pit size (`PE_RESIM_BALLS`, default 200,500), the pushed pit: (1) 600 live frames
-/// stepped one at a time, voting at every cut and finalizing 20 cuts back: the ordinary frame's and the cut root's
-/// cost; (2) inline rollbacks D frames deep (a change reported D frames back, re-stepped on this thread): their cost;
-/// (3) a copy of the present built and stepped 300 frames off the live replica: its build and its replay speed.
+/// stepped one at a time: the ordinary frame's cost and a grid frame's (it takes the root); (2) a change reported D
+/// frames back, as M2 handles it (F6 E): within the time floor's window (`on_loop_cap`, the default) an inline
+/// rollback re-stepped on this thread, its cost; past it a threaded re-run, the live thread's cost of the report and
+/// the wait for its swap; (3) a copy of the present built and stepped 300 frames off the live replica: its build and
+/// its replay speed.
 #[test]
 #[ignore = "a measurement: run alone, in release"]
 fn measure_resim_costs_on_the_ball_pit() {
@@ -297,52 +323,62 @@ fn measure_resim_costs_on_the_ball_pit() {
         };
         let world = m1_session(&session, BlobStore::default()).expect("the pit");
         let mut s = pushes(&world, 2400);
+        // Re-runs need the source's horizon and kept states to base on, as the re-run rows' pit has (`small_pit`).
+        s.horizon = Some(Frame(0));
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
         config.cut_every = K;
-        let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
+        let window = config.on_loop_cap;
+        let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+        let mut live = live.with_threaded_reruns(None).with_swaps(15);
         live.set_budget(Duration::from_secs(600));
         live.advance(Frame(300), &mut s);
-        // (1) Ordinary frames and cut roots.
-        // A cut frame's step takes the cut's root (the live root, later reused by `root_at_cut`), so cut frames and
-        // ordinary frames are kept apart: the threshold's two terms.
-        let (mut steps, mut cut_steps, mut roots) = (Vec::new(), Vec::new(), Vec::new());
-        let mut voted = std::collections::VecDeque::new();
+        // (1) Ordinary frames and grid frames.
+        // A grid frame's step takes its live root, so grid frames and ordinary frames are kept apart: the threshold's
+        // two terms.
+        let (mut steps, mut cut_steps) = (Vec::new(), Vec::new());
         for f in 301..=900u64 {
             let t = Instant::now();
             live.advance(Frame(f), &mut s);
             let ms = t.elapsed().as_secs_f64() * 1e3;
-            if f.is_multiple_of(K) {
-                cut_steps.push(ms)
-            } else {
-                steps.push(ms)
-            }
-            if f.is_multiple_of(K) {
-                let cut = cut_at(&s, f / K, f);
-                let t = Instant::now();
-                let root = live.root_at_cut(&cut, &mut s).expect("a root");
-                roots.push(t.elapsed().as_secs_f64() * 1e3);
-                voted.push_back(FinalCut { cut, root, voters: vec![] });
-                if voted.len() > 20 {
-                    let fc = voted.pop_front().expect("one");
-                    assert_eq!(live.finalize(&fc, &mut s), Finalized::Agreed);
-                }
-            }
+            if f.is_multiple_of(K) { cut_steps.push(ms) } else { steps.push(ms) }
         }
         let hz = pe_seams::SimRate::DEFAULT.hz();
         println!("MEASURED {n} balls at {hz} Hz: an ordinary live frame {}", stats(&mut steps));
-        println!("MEASURED {n} balls: a live cut frame (it takes the root) {}", stats(&mut cut_steps));
-        println!("MEASURED {n} balls: a cut's root asked after its frame (a lookup) {}", stats(&mut roots));
-        // (2) Inline rollbacks, D frames deep, three of each.
+        println!("MEASURED {n} balls: a live grid frame (it takes the root) {}", stats(&mut cut_steps));
+        // (2) A change D frames deep, three of each: inline within the floor's window, a re-run past it (M2 F6 E).
         for d in [2u64, 5, 10, 30, 60, 120] {
-            let mut times = Vec::new();
+            let inline = d <= window;
+            let (mut times, mut waits) = (Vec::new(), Vec::new());
             for _ in 0..3 {
+                let swaps = live.reruns().swaps;
                 s.changed = Some(Frame(900 - d));
                 let t = Instant::now();
                 let out = live.advance(Frame(900), &mut s);
                 times.push(t.elapsed().as_secs_f64() * 1e3);
-                assert!(out.rolled_back_to.is_some_and(|k| k.0 <= 900 - d), "{d}: {out:?}");
+                if inline {
+                    assert!(out.rolled_back_to.is_some_and(|k| k.0 <= 900 - d), "{d}: inline, {out:?}");
+                    continue;
+                }
+                assert_eq!(out.rolled_back_to, None, "{d}: past the window, to a re-run: {out:?}");
+                let t = Instant::now();
+                while live.reruns().swaps == swaps || live.rerun_reads().is_some() {
+                    assert!(t.elapsed() < Duration::from_secs(60), "{d}: the re-run swaps in: {:?}", live.reruns());
+                    std::thread::sleep(Duration::from_millis(1));
+                    live.advance(Frame(900), &mut s);
+                }
+                waits.push(t.elapsed().as_secs_f64() * 1e3);
             }
-            println!("MEASURED {n} balls: an inline rollback {d:>3} frames deep {}", stats(&mut times));
+            if inline {
+                println!("MEASURED {n} balls: an inline rollback {d:>3} frames deep {}", stats(&mut times));
+            } else {
+                println!(
+                    "MEASURED {n} balls: a change {d:>3} frames deep, past the {window}-frame window: the report \
+                     on the live thread {}; until its re-run swapped in {}",
+                    stats(&mut times),
+                    stats(&mut waits)
+                );
+            }
         }
         // (4) R3's split (@engine-architect): a root's parts at the live frame, and what a check off the live thread
         // would cost this thread instead (an image with its registry snapshot, a world save).
@@ -459,6 +495,8 @@ fn measure_a_kept_cut_on_the_ball_pit() {
     let world = pit();
     let mut s = pushes(&world, TO + P);
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
     let mut prev: Option<World> = None;
@@ -569,6 +607,8 @@ fn finalized_pit_holding(
     let world = m1_session(&s, BlobStore::default()).expect("the pit");
     let (mut s, late) = pushes_holding(&world, to + 16, held);
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.kept = KeptPolicy { every: 16, window, max_bytes: usize::MAX };
     let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
@@ -582,55 +622,6 @@ fn finalized_pit_holding(
     }
     assert_eq!(live.faults(), 0);
     (live, s, roots, late)
-}
-
-/// v0.1.3 part (1), P1 (design note 2.1): each kept final cut's state has the vector of the entries stamped below its
-/// frame, and so does the live state after the votes' re-steps, which put the live vector back. A push held back to
-/// 48 arrives after the floor passed it: every kept state above 48 then lacks it, so it is no base for the set as it
-/// is now and its hint says so, while it stays the base for the set without the push. Those below 48 hold everything.
-/// A copy restored at a kept cut steps on with the vector of what it applies.
-#[test]
-fn each_kept_state_has_its_vector_and_a_late_change_invalidates_those_above_it() {
-    let (mut live, mut s, _, late) = finalized_pit_holding(112, 10_000, Some(48));
-    let kept = live.kept_cuts();
-    assert_eq!(kept, [8, 24, 40, 56, 72, 88, 104].map(Frame));
-    for &k in &kept {
-        let want = vector_below(&s, k.0);
-        assert_eq!(live.kept_vector(k), Some((&want, true)), "the kept state at {k:?}");
-        assert!(live.valid_base(k, &want));
-    }
-    assert_eq!(live.vector(), &vector_below(&s, 112), "the live state at 112, after the votes' re-steps");
-    let late = late.expect("held back");
-    let a = late.entry.chain;
-    let behind = live.kept_vector(Frame(88)).and_then(|(v, _)| v.chain(&a).copied()).expect("a's chain");
-    s.add(late);
-    live.advance(Frame(112), &mut s);
-    for &k in &kept {
-        let (vector, valid) = live.kept_vector(k).expect("still kept");
-        let now = vector_below(&s, k.0);
-        assert_eq!(valid, k.0 <= 48, "the state at {k:?} holds everything only below the change");
-        assert_eq!(live.valid_base(k, &now), k.0 <= 48, "a base for the present set at {k:?}");
-        if k.0 > 48 {
-            assert_ne!(vector, &now, "the state at {k:?} lacks the late push");
-            assert!(live.valid_base(k, &vector.clone()), "still the base for the set without it at {k:?}");
-        }
-    }
-    let (copy, from) = live.restore_final(Frame(64), None).expect("kept");
-    assert_eq!((from, copy.replica().vector()), (Frame(56), live.kept_vector(Frame(56)).expect("kept").0));
-    let mut copy = copy;
-    while copy.frame() < Frame(64) {
-        for e in apply_order(s.entries_at(copy.frame()).unwrap_or_default().iter(), <PeWorld as WorldModel>::phase) {
-            copy.apply(e).expect("applied");
-        }
-        copy.end_frame().expect("stepped");
-    }
-    let mut want = live.kept_vector(Frame(56)).expect("kept").0.clone();
-    for f in 56..64 {
-        want.fold_entries(Frame(f), s.entries_at(Frame(f)).unwrap_or_default());
-    }
-    assert_eq!(copy.replica().vector(), &want, "the copy's vector after stepping 56 to 64");
-    // The late push sits in a's chain below entries the kept state at 88 already has: its count says one is missing.
-    assert!(behind.count < behind.seq, "a hole in a's chain at 88: {behind:?}");
 }
 
 /// The 24-ball pushed pit, and a replica over it keeping a cut every `every` frames within `window`, its source giving
@@ -670,6 +661,16 @@ fn small_pit_signing(
     small_pit_with(to, every, window, horizon, held, false, pe_physics::GROUPED_MIN_RESTING, sig_every)
 }
 
+thread_local! {
+    /// For the [`pushes_holding`] calls on this thread while set: the entries at 60 and 102 are edits deleting the
+    /// first ball instead of pushes (the spread-notes rows), so one at 60 that comes late changes the verdict of the
+    /// one at 102 and of the pushes on that ball between: a swap with records that really change.
+    static PIT_DELETES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `ReplicaConfig::on_loop_cap` for the next [`small_pit_with`] built on this thread (`None`: the default). The
+    /// test source gives no D_on, so the floor trails the present by this many frames (M2 F6, replica.md 14.2).
+    static PIT_ON_LOOP_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// The small pit with every option: L4's masked jobs and keyframe threshold, M2 F1's signatures.
 #[allow(clippy::too_many_arguments)]
 fn small_pit_with(
@@ -697,13 +698,23 @@ fn small_pit_with(
     let (mut s, late) = pushes_holding(&world, to + 16, held);
     s.horizon = horizon.map(Frame);
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.kept = KeptPolicy { every, window, max_bytes: usize::MAX };
     config.masked_jobs = masked;
     config.masked_check = masked;
     config.keyframe_min_resting = min_resting;
     config.sig_every = sig_every;
-    let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    if let Some(cap) = PIT_ON_LOOP_CAP.with(std::cell::Cell::get) {
+        config.on_loop_cap = cap;
+    }
+    // The set fold's 2 ms budget is wall time: in a loaded debug run a fold can spread over one more tick and start a
+    // job later (a dry-run row once ended its job at 196 against 200). Rows here compare runs and frames, so the pits
+    // fold with no budget; `a_long_fold_spreads_over_ticks_within_its_budget` sets its own.
+    let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config)
+        .expect("a replica")
+        .with_fold_budget(Duration::from_secs(3_600));
     (live, s, late)
 }
 
@@ -720,6 +731,10 @@ fn drive(
     lag: Option<usize>,
     mut late: Option<(u64, SignedEntry)>,
 ) -> Vec<Step> {
+    // M2 F6 E: the floor trails the present by `lag` cuts by time, as finalizing `lag` cuts late moved it (D2).
+    if let Some(lag) = lag {
+        live.set_on_loop_cap(lag as u64 * K);
+    }
     let mut steps = Vec::new();
     let mut voted = std::collections::VecDeque::new();
     for (height, f) in (K..=to).step_by(K as usize).enumerate() {
@@ -739,6 +754,8 @@ fn drive(
             assert_eq!(live.finalize(&fc, s), Finalized::Agreed);
         }
     }
+    // ... and stays where the last finalize left it once the drive stops finalizing.
+    live.set_on_loop_cap(u64::MAX);
     steps
 }
 
@@ -759,9 +776,10 @@ fn keeping_history_below_the_floor_changes_no_root_view_or_rollback() {
 }
 
 /// P2: with the horizon at 0, the ring keeps a log-thinned tail of keyframes below the floor, down to frame 0, and the
-/// source is told to keep entries from there. A push stamped at 300 that arrives once the floor is at 400 is today's
-/// protocol fault (counted, no rollback below the floor: the tail is for P3's re-run only, @engine-architect), and the
-/// tail above 300 goes.
+/// source is told to keep entries from there. A push stamped at 300 that arrives once the floor is at 400, on this
+/// replica with no re-runs, is lost knowingly (M2 F6, @engine-architect's ruling on the twin flood: `unapplied_from`
+/// 300, no fault counted; before, a protocol fault), with no rollback below the floor (the tail is for P3's re-run
+/// only, @engine-architect), and the tail above 300 goes.
 #[test]
 fn with_a_horizon_below_the_floor_the_ring_keeps_a_thinned_tail_no_rollback_reaches() {
     let (mut live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(300));
@@ -775,7 +793,9 @@ fn with_a_horizon_below_the_floor_the_ring_keeps_a_thinned_tail_no_rollback_reac
     let faults = live.faults();
     s.add(late.expect("held back"));
     let out = live.advance(Frame(400), &mut s);
-    assert_eq!(live.faults(), faults + 1, "below the floor, still a protocol fault");
+    assert_eq!(live.faults(), faults, "below the floor and above the tail: never a protocol fault");
+    let status = pe_seams::Replica::rerun_status(&live);
+    assert_eq!(status.unapplied_from, Some(Frame(300)), "lost, knowingly");
     assert!(out.rolled_back_to.is_none_or(|k| k >= floor), "no rollback below the floor: {out:?}");
     let left: Vec<Frame> = live.ring_frames().into_iter().filter(|f| *f < floor).collect();
     assert!(left.iter().all(|f| f.0 <= 300), "the tail above 300 went: {left:?}");
@@ -835,22 +855,6 @@ fn the_tail_told_to_the_source_never_goes_back_as_finality_returns() {
     assert_eq!(live.faults(), 0);
 }
 
-/// P2: the kept state at or below the horizon outlives the window (@fable-reviewer): with the horizon pinned at 8 and
-/// a 64-frame window, the cut kept at 8 stays while the others go, and it stays a base. A lower horizon is counted and
-/// never lowers the one kept (@engine-architect).
-#[test]
-fn the_state_at_or_below_the_horizon_outlives_the_window_and_regressions_are_counted() {
-    let (mut live, mut s, _) = small_pit(400, 16, 64, Some(8), None);
-    drive(&mut live, &mut s, 400, Some(0), None);
-    let kept = live.kept_cuts();
-    assert_eq!(kept.first(), Some(&Frame(8)), "the cut at the horizon stays past the window: {kept:?}");
-    assert!(kept[1..].iter().all(|f| f.0 >= 400 - 64), "{kept:?}");
-    assert!(live.valid_base(Frame(8), &vector_below(&s, 8)));
-    s.horizon = Some(Frame(4));
-    live.advance(Frame(400), &mut s);
-    assert_eq!(live.horizon_seen(), (Some(Frame(8)), 1, 0));
-}
-
 /// v0.1.3 part (1), P3: with re-runs on and the horizon at 0, a push stamped at 60 that arrives once the floor is at 160
 /// starts a job instead of counting a protocol fault. The job's copy reaches the present with the state of a replica
 /// that held the push from the start: the same vector and the same root at the newest cut frame it reached.
@@ -897,6 +901,653 @@ fn a_late_push_below_the_floor_is_re_run_to_the_oracle_s_state() {
     assert_eq!(&done.vector, oracle.vector(), "the copy holds what the oracle stepped");
     let (at, root) = done.root.expect("a cut frame reached");
     assert_eq!(oracle.grid_root(at), Some(root), "the root at {at:?}");
+}
+
+/// M2 F6, piece E, the time floor's row 1 (replica.md 14.2): with no finalize, the floor trails the present by W =
+/// min(D_on, D_cap). The source gives no D_on, so W is D_cap, 12 frames here: stepped to 172, the floor is the grid
+/// frame at or below 160. A push stamped at 60 that arrives then rolls nothing back inline below the floor. It goes to
+/// a re-run from the newest state at or below 60, whose copy reaches the state of a replica that held the push from
+/// the start. Red before the time floor: without a finalize the floor stayed at 0.
+#[test]
+fn the_floor_trails_the_present_by_the_on_loop_window_and_a_push_below_it_is_re_run() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns();
+    for f in (2..=172).step_by(2) {
+        live.advance(Frame(f), &mut s);
+    }
+    assert_eq!(live.floor_frame(), Frame(160), "the grid frame at or below 172 - 12");
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    let out = live.advance(Frame(174), &mut s);
+    assert!(out.rolled_back_to.is_none_or(|f| f >= Frame(160)), "no inline rollback below the floor: {out:?}");
+    let mut present = 174;
+    while live.last_rerun().is_none() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let done = live.last_rerun().cloned().expect("the job reached the present");
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.done, counts.failed, counts.no_base), (1, 1, 0, 0), "{counts:?}");
+    assert!(done.base <= Frame(60), "a base at or below the push: {done:?}");
+    assert_eq!(live.faults(), faults, "a re-run, not a protocol fault");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(done.frame, &mut all);
+    assert_eq!(&done.vector, oracle.vector(), "the copy holds what the oracle stepped");
+    let (at, root) = done.root.expect("a cut frame reached");
+    assert_eq!(oracle.grid_root(at), Some(root), "the root at {at:?}");
+}
+
+/// M2 F6, piece E, the time floor's row 2 (@engine-architect): many replays leave stale keys near the floor, and the
+/// floor still sits at the grid frame at or below present - W, never at an older unstale key. Every push stamped from
+/// 120 up arrives 4 frames late, so the live line rolls back and re-steps every few frames, leaving its cut frames'
+/// rows unwritten (E3). One more push, stamped at 228, arrives at 240, above the floor at 224: it rolls back inline
+/// from a stale key, and the live line then has a full replay's root. Red before the time floor.
+#[test]
+fn with_stale_keys_near_the_floor_it_stays_at_the_window_and_rolls_back_inline_from_one() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(228));
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns();
+    let mut later: Vec<SignedEntry> = Vec::new();
+    for f in (120..240).step_by(6) {
+        later.extend(s.entries.remove(&Frame(f)).unwrap_or_default());
+    }
+    s.changed = None;
+    for p in (2..=240).step_by(2) {
+        for e in later.extract_if(.., |e| e.entry.stamp.0 + 4 <= p) {
+            s.add(e);
+        }
+        live.advance(Frame(p), &mut s);
+    }
+    assert!(later.is_empty());
+    assert_eq!(live.floor_frame(), Frame(224), "the grid frame at or below 240 - 12, stale keys or not");
+    let stale = live.ring_without_rows();
+    assert!(stale.iter().any(|f| *f >= Frame(224)), "the replays left stale keys above the floor: {stale:?}");
+    s.add(late.expect("held back"));
+    let out = live.advance(Frame(242), &mut s);
+    let back = out.rolled_back_to.expect("an inline rollback");
+    assert!(back >= Frame(224) && back <= Frame(228), "inline, above the floor: {out:?}");
+    assert!(stale.contains(&back), "from a stale key: {back:?} of {stale:?}");
+    for p in (244..=264).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(264), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    assert_eq!(live.grid_root(Frame(256)), oracle.grid_root(Frame(256)), "a full replay's root at 256");
+    assert_eq!(live.reruns().started, 0, "no re-run: every late push was above the floor");
+    assert_eq!(live.faults(), 0);
+}
+
+/// M2 F6, piece E, step 3 (replica.md 14.1): `root_at` gives the root of my kept history at a signature frame (48 at
+/// `sig_every` 48), the root a replica given every entry on time has there, with no finalize and the floor moving by
+/// time. Off the signature grid it is `NotKept`, above the present `NotYetSimulated`.
+#[test]
+fn root_at_gives_a_signature_frame_s_root_and_refuses_other_frames() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (mut live, mut s, _) = small_pit_signing(400, 16, 10_000, Some(0), None, 48);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    for p in (2..=120).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, 48);
+    oracle.advance(Frame(120), &mut all);
+    assert_eq!(live.root_at(Frame(48), &mut s), Ok(oracle.grid_root(Frame(48)).expect("the oracle's root at 48")));
+    assert_eq!(live.root_at(Frame(96), &mut s), Ok(oracle.grid_root(Frame(96)).expect("the oracle's root at 96")));
+    assert_eq!(live.root_at(Frame(56), &mut s), Err(RootError::NotKept), "56 is no signature frame");
+    assert_eq!(live.root_at(Frame(144), &mut s), Err(RootError::NotYetSimulated));
+    assert_eq!(live.faults(), 0);
+}
+
+/// M2 F6, piece E, step 3 (the note's 2.3 rule 1, with the time floor): a signature frame is signed once it leaves
+/// the on-loop window, the time floor, and not before. At `sig_every` 48 and W = 12, frame 48 is due once the floor
+/// passes it (the present at 68, the floor at 56), and only once.
+#[test]
+fn a_signature_frame_is_due_once_the_time_floor_passes_it() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (mut live, mut s, _) = small_pit_signing(400, 16, 10_000, Some(0), None, 48);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut due = Vec::new();
+    for p in 1..=120 {
+        live.advance(Frame(p), &mut s);
+        for point in live.sig_points_due(None, 4, &s) {
+            assert!(point.frame < live.floor_frame(), "{:?} below the floor {:?}", point.frame, live.floor_frame());
+            due.push((p, point.frame));
+        }
+    }
+    let at48: Vec<u64> = due.iter().filter(|(_, f)| *f == Frame(48)).map(|(p, _)| *p).collect();
+    assert_eq!(at48.len(), 1, "48 is signed once: {due:?}");
+    assert_eq!(at48[0], 68, "once the floor passes 48: {due:?}");
+    assert!(due.iter().all(|(_, f)| f.0 % 48 == 0), "{due:?}");
+}
+
+/// M2 F6, piece E, step 4 (@engine-architect's row before `held` changes): a donor's state `hold_at` holds for a
+/// signed-frame join serves its tree and physics image by root (`tree`, `physics_image`) until the serve that names
+/// it ends, and the floor moving by time on every advance in between doesn't release it. Red: `release` on a floor
+/// move dropped it, so the joiner would get nothing to import.
+#[test]
+fn a_state_hold_at_holds_serves_its_tree_and_image_across_floor_moves() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (mut live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    for p in (2..=120).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    let (_, root, _) = live.hold_at(Frame(120), &s).expect("a state to serve");
+    assert!(live.tree(&root).is_some() && live.physics_image(&root).is_some(), "held at once");
+    let floor = live.floor_frame();
+    for p in (122..=200).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    assert!(live.floor_frame() > floor, "the floor moved: {floor:?} to {:?}", live.floor_frame());
+    assert!(live.tree(&root).is_some(), "the tree still served after the floor's moves");
+    assert!(live.physics_image(&root).is_some(), "the physics image still served after the floor's moves");
+    live.set_served(&[root]);
+    live.advance(Frame(202), &mut s);
+    assert!(live.physics_image(&root).is_some(), "named by the serve, it stays");
+    live.set_served(&[]);
+    assert!(live.physics_image(&root).is_none(), "released once no serve names it");
+}
+
+/// M2 F6, piece E, step 4c (replica.md 14.1; @engine-architect): the settled state is the newest kept state at or
+/// below h whose vector is the set's there. The pushed pit at W = 12 and h = 50 keeps derived states above 60; a push
+/// stamped at 60 then arrives late and h rises to 150. While its re-run runs, the settled state is below the push (the
+/// kept states above it went). Once the re-run has swapped in and h passes the present, it is a state of the
+/// swapped-in line above the push, and no key of the replaced line is left below T. Each time, a fork at the settled state, fed every entry, has at each grid frame the
+/// root of a replica that held the push from the start. Red: a settled state above the push before its re-run forks
+/// a history without it; a T release that drops the replaced keys only from the last floor leaves those at 160 to 200
+/// in the ring; before 4c, no fork at all.
+#[test]
+fn a_fork_after_a_late_entry_below_a_kept_state_steps_as_the_full_replay() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(50), Some(60));
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(8);
+    for p in (2..=172).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    let above: Vec<Frame> = live.derived_states().into_iter().filter(|f| f.0 > 60).collect();
+    assert!(!above.is_empty(), "kept states above the push: {:?}", live.derived_states());
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(400), &mut all);
+    // A fork at the settled state, stepped to `to` with every entry: its roots are the oracle's.
+    let fork_steps_as_the_oracle =
+        |live: &ReplicaImpl<PeWorld>, s: &mut Source, oracle: &mut ReplicaImpl<PeWorld>, to| {
+            let (c, _) = live.agreed_state().expect("a settled state");
+            let mut config =
+                ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+            config.on_loop_cap = u64::MAX;
+            config.cut_every = K;
+            let mut fork = live.fork_at_agreed(config, s).expect("a fork at the settled state");
+            assert_eq!((fork.frame(), fork.faults()), (c, 0));
+            fork.advance(Frame(to), s);
+            assert_eq!(fork.faults(), 0);
+            for f in (c.0.div_ceil(K) * K..=to).step_by(K as usize).map(Frame) {
+                assert_eq!(fork.grid_root(f), oracle.grid_root(f), "the root at {f:?}, forked at {c:?}");
+            }
+            c
+        };
+    s.add(late.expect("held back"));
+    s.horizon = Some(Frame(150));
+    live.advance(Frame(174), &mut s);
+    assert_eq!(live.reruns().swaps, 0, "the re-run is still running");
+    let c = fork_steps_as_the_oracle(&live, &mut s, &mut oracle, 240);
+    assert!(c <= Frame(60), "below the push while its re-run runs: {c:?}");
+    let mut present = 174;
+    while live.reruns().swaps == 0 && present < 300 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
+    assert!(live.last_rerun().is_some_and(|d| d.base <= Frame(60)), "re-run from at or below 60");
+    // The replaced line's keys go with T: once it is released, every kept state below the present holds the push.
+    let t = live.rerun_floor().expect("T stands");
+    while live.rerun_floor().is_some() && present < 300 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert!(live.rerun_floor().is_none(), "T released by {present}");
+    for k in live.ring_frames().into_iter().chain(live.derived_states()).filter(|k| *k < t) {
+        assert!(live.valid_base(k, &vector_below(&s, k.0)), "the kept state at {k:?} lacks the push");
+    }
+    s.horizon = Some(Frame(present));
+    for p in (present + 2..=present + 60).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    let c = fork_steps_as_the_oracle(&live, &mut s, &mut oracle, 400);
+    assert!(
+        c > Frame(60) && c <= Frame(present),
+        "a state of the swapped-in line: {c:?}, derived {:?}",
+        live.derived_states()
+    );
+}
+
+/// M2 F6 E (@engine-architect, from @diverge-eng's v0.1.4 patch 1 swaps): two back-to-back swaps, the second job based
+/// above the first's T1. A push stamped at 60 arrives once the floor is at 160 and swaps in at T1; a push stamped at
+/// 246 arrives once the floor has passed it, and its job is based above T1. At every advance from then on, `root_at`
+/// at each signature frame (every 16) between T1 and the second base is the root a replica that held both pushes from
+/// the start has there, or not ready (`Pending`, `NotKept`), never a wrong root; once the second swap is in, each is
+/// the full replica's. On the vote path those cuts stranded; here they go through `root_of_set` from a kept state.
+/// Measured: T1 at 208, the second base at 244, so 224 and 240; T1 is released before the second push arrives.
+#[test]
+fn after_back_to_back_swaps_root_at_between_t1_and_the_second_base_is_never_a_wrong_root() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), 16);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let second = s.entries.get_mut(&Frame(246)).expect("a push at 246").remove(0);
+    let mut live = live.with_reruns().with_swaps(8);
+    let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, 16);
+    oracle.advance(Frame(400), &mut all);
+    let mut present = 0;
+    while present < 172 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    s.add(late.expect("held back"));
+    while live.reruns().swaps == 0 && present < 300 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t1 = live.rerun_floor().expect("T1");
+    assert!(t1 < Frame(246), "T1 {t1:?} below the second push");
+    while live.floor_frame() <= Frame(246) {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    // With the time floor, T1 is released once the floor passes it with no job left, before a change above it can
+    // need one: the second job is based above a released T1 (M2 F6 E).
+    assert!(live.rerun_floor().is_none(), "T1 released before the second push arrives");
+    s.add(second);
+    let mut checked = 0;
+    while live.reruns().swaps < 2 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        for f in (t1.0 + 1..246).filter(|f| f % 16 == 0).map(Frame) {
+            match live.root_at(f, &mut s) {
+                Ok(root) => {
+                    assert_eq!(Some(root), oracle.grid_root(f), "the root at {f:?}, present {present}");
+                    checked += 1;
+                }
+                Err(e) => assert!(matches!(e, RootError::Pending | RootError::NotKept), "{e:?} at {f:?}"),
+            }
+        }
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (2, 0, 0), "{counts:?}");
+    let base2 = live.last_rerun().expect("the second job").base;
+    assert!(base2 > t1, "the second job is based above T1: {base2:?}, T1 {t1:?}");
+    let between: Vec<Frame> = (t1.0 + 1..base2.0).filter(|f| f % 16 == 0).map(Frame).collect();
+    assert!(!between.is_empty(), "a signature frame between T1 {t1:?} and {base2:?}");
+    for &f in &between {
+        assert_eq!(live.root_at(f, &mut s).ok(), oracle.grid_root(f), "the root at {f:?} after both swaps");
+    }
+    assert!(checked > 0, "root_at answered while the second job ran");
+}
+
+/// (M2 F6, @engine-architect's M1 on the rekey) A recheck joined by a real late entry, with nothing damaged. The pushed
+/// pit signing every 16 frames, the push stamped at 60 held back; at 172 (the floor at 160) the member signs what is
+/// due, asks a recheck from 32, and the push arrives on the same advance, riding on the recheck's job. The swap's roots
+/// at 64 and above move for the push, not for a fault, so the recheck reports no change; the roots below 60 it compares
+/// are the live line's. Red when every passed frame is compared.
+#[test]
+fn a_recheck_joined_by_a_late_entry_reports_no_change() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), 16);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(8);
+    let mut present = 0;
+    let mut signed: BTreeMap<Frame, Hash> = BTreeMap::new();
+    fn sign(live: &mut ReplicaImpl<PeWorld>, s: &Source, present: u64, signed: &mut BTreeMap<Frame, Hash>) {
+        for pt in pe_seams::Replica::sig_points_due(live, Some(Frame(present)), 64, s) {
+            signed.insert(pt.frame, pt.root);
+        }
+    }
+    while present < 172 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sign(&mut live, &s, present, &mut signed);
+    }
+    let before: BTreeMap<Frame, Hash> = signed.clone();
+    assert!(before.keys().any(|f| f.0 >= 64), "frames at or above the push signed: {before:?}");
+    live.recheck(Frame(32), &s).expect("a base at or below 32");
+    s.add(late.expect("held back"));
+    while live.reruns().swaps == 0 && present < 300 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sign(&mut live, &s, present, &mut signed);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.failed), (1, 0), "{counts:?}");
+    let r = pe_seams::Replica::rerun_status(&live).recheck.expect("the recheck");
+    assert!(r.done && !r.changed && !r.failed, "a late entry's roots are no fault: {r:?}");
+    // The control: the push did move the signed roots at and above it, and none below.
+    let moved: Vec<Frame> = (before.iter()).filter(|(f, root)| signed.get(f) != Some(root)).map(|(f, _)| *f).collect();
+    assert!(!moved.is_empty() && moved.iter().all(|f| f.0 >= 60), "re-signed at and above the push only: {moved:?}");
+}
+
+/// (M2 F6, @engine-architect's rows (a) and (b) on the rekey, @vdw-physics' M1 and M2) A recheck alone, nothing
+/// damaged: the pushed pit signing every 16 frames, the floor trailing by 12; at 172 a recheck from 32. (a) Its fold
+/// runs once a tick: the advance that starts its job calls the fold once. (b) No vouching gap: while it runs the
+/// member goes on signing, and a donor's hold at the present serves a state above 32; the late-entry terms stay as
+/// they were. It ends `Twin`: done, unchanged, no swap.
+#[test]
+fn a_recheck_alone_folds_once_a_tick_and_leaves_no_vouching_gap() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, _) = small_pit_signing(400, 16, 10_000, Some(0), None, 16);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(8);
+    let mut present = 0;
+    let mut signed = 0usize;
+    while present < 172 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        signed += pe_seams::Replica::sig_points_due(&mut live, Some(Frame(present)), 64, &s).len();
+    }
+    let terms = live.late_terms();
+    live.recheck(Frame(32), &s).expect("a base at or below 32");
+    assert_eq!(live.late_terms(), terms, "a recheck alone leaves the late-entry terms as they were");
+    let calls = live.reruns().fold_calls;
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    assert_eq!(live.reruns().fold_calls, calls + 1, "(a) one fold a tick");
+    let before = signed;
+    let mut served_above = 0;
+    while pe_seams::Replica::rerun_status(&live).recheck.is_some_and(|r| !r.done) && present < 300 {
+        signed += pe_seams::Replica::sig_points_due(&mut live, Some(Frame(present)), 64, &s).len();
+        if let pe_seams::HoldAt::Held(f, _, _) = pe_seams::Replica::hold_at(&mut live, Frame(present), None, &s) {
+            assert!(f > Frame(32), "(b) a donor serves above the recheck's frame: {f:?}");
+            served_above += 1;
+        }
+        assert_eq!(live.late_terms(), terms, "(b) the terms stay while it runs");
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let r = pe_seams::Replica::rerun_status(&live).recheck.expect("the recheck");
+    assert!(r.done && !r.changed && !r.failed, "it ends Twin: {r:?}");
+    assert_eq!(live.reruns().swaps, 0, "Twin installs nothing");
+    assert!(
+        signed > before && served_above > 0,
+        "(b) signing and serving went on: {signed} > {before}, {served_above}"
+    );
+}
+
+/// (M2 F6, @engine-architect's row (c)) `Twin` leaves nothing behind: with an earlier swap's T standing (the push held
+/// at 60 arrives at 172, below the floor, and swaps in), a recheck alone from 32 ends `Twin`, and the late-entry terms
+/// are what they were before it, T still standing.
+#[test]
+fn a_recheck_s_twin_leaves_the_late_entry_terms_as_they_were() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), 16);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(8);
+    let mut present = 0;
+    while present < 172 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    s.add(late.expect("held back"));
+    while live.reruns().swaps == 0 && present < 300 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let t = live.rerun_floor().expect("the earlier swap's T stands");
+    let terms = live.late_terms();
+    live.recheck(Frame(32), &s).expect("a base at or below 32");
+    while pe_seams::Replica::rerun_status(&live).recheck.is_some_and(|r| !r.done) && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let r = pe_seams::Replica::rerun_status(&live).recheck.expect("the recheck");
+    assert!(r.done && !r.changed && !r.failed, "it ends Twin: {r:?}");
+    assert_eq!(live.rerun_floor(), Some(t), "T still stands");
+    assert_eq!(live.late_terms(), terms, "with T standing, the terms are as before the recheck");
+    assert_eq!(live.reruns().swaps, 1, "Twin installs nothing");
+}
+
+/// (M2 F6, @engine-architect's Medium on 73810699a) A recheck alone whose copy differs from my live line, joined
+/// mid-job by a late entry above its frame. The live line stepped one chain's pushes from 42 on, which the source then
+/// drops (its chain ends earlier: no hole), so a re-run from 32 differs from 42 up; the push held at 60 arrives once
+/// the job runs. After the swap the recheck reports a change, and the live roots between the recheck's frame and the
+/// late entry are the copy's (the oracle's, never fed those pushes), re-signed with the copy's root. Red while the
+/// job's low follows the late entry.
+#[test]
+fn a_lone_recheck_joined_by_a_late_entry_takes_the_copy_s_roots_below_it() {
+    let dropped = |s: &mut Source| {
+        let chain = s.entries.get(&Frame(42)).expect("a push at 42")[0].entry.chain;
+        for es in s.entries.range_mut(Frame(42)..).map(|(_, es)| es) {
+            es.retain(|e| e.entry.chain != chain);
+        }
+    };
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), 16);
+    let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, 16);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    dropped(&mut all);
+    oracle.advance(Frame(56), &mut all);
+    let want = Some(oracle.grid_root(Frame(48)).expect("the oracle's root at 48"));
+    let mut live = live.with_reruns().with_swaps(8);
+    let mut present = 0;
+    let mut signed: BTreeMap<Frame, Hash> = BTreeMap::new();
+    fn sign(live: &mut ReplicaImpl<PeWorld>, s: &Source, present: u64, signed: &mut BTreeMap<Frame, Hash>) {
+        for pt in pe_seams::Replica::sig_points_due(live, Some(Frame(present)), 64, s) {
+            signed.insert(pt.frame, pt.root);
+        }
+    }
+    while present < 172 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sign(&mut live, &s, present, &mut signed);
+    }
+    assert!(signed.contains_key(&Frame(48)) && signed.get(&Frame(48)).copied() != want, "the live line differs at 48");
+    dropped(&mut s);
+    live.recheck(Frame(32), &s).expect("a base at or below 32");
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    s.add(late.expect("held back"));
+    while live.reruns().swaps == 0 && present < 300 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sign(&mut live, &s, present, &mut signed);
+    }
+    let r = pe_seams::Replica::rerun_status(&live).recheck.expect("the recheck");
+    assert!(r.done && r.changed, "my state was wrong below the late entry: {r:?}");
+    assert_eq!(live.grid_root(Frame(48)), want, "the live root at 48 is the copy's");
+    for _ in 0..8 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sign(&mut live, &s, present, &mut signed);
+    }
+    assert_eq!(signed.get(&Frame(48)).copied(), want, "48 re-signed with the copy's root");
+}
+
+/// (M2 F6, @neon-reviewer's High) A recheck ends with whatever drops its job: here its copy's swap is refused (C3,
+/// `cancel_rerun`), alone and joined by a late entry above its frame. The live line stepped one chain's pushes from 42
+/// on, which the source then drops, so the copy differs from the live line (no `Twin`); every swap's root is changed
+/// before it is installed, so C3 refuses it. Either way the recheck ends failed, never left waiting (red before:
+/// `cancel_rerun` left it open).
+#[test]
+fn a_recheck_whose_swap_is_refused_ends_failed_alone_or_joined() {
+    for joined in [false, true] {
+        let dropped = |s: &mut Source| {
+            let chain = s.entries.get(&Frame(42)).expect("a push at 42")[0].entry.chain;
+            for es in s.entries.range_mut(Frame(42)..).map(|(_, es)| es) {
+                es.retain(|e| e.entry.chain != chain);
+            }
+        };
+        PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+        let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), 16);
+        PIT_ON_LOOP_CAP.with(|c| c.set(None));
+        let mut live = live.with_reruns().with_wrong_swap_roots(8);
+        let mut present = 0;
+        while present < 172 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            let _ = pe_seams::Replica::sig_points_due(&mut live, Some(Frame(present)), 64, &s);
+        }
+        dropped(&mut s);
+        live.recheck(Frame(32), &s).expect("a base at or below 32");
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        if joined {
+            s.add(late.clone().expect("held back"));
+        }
+        while pe_seams::Replica::rerun_status(&live).recheck.is_some_and(|r| !r.done) && present < 400 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let r = pe_seams::Replica::rerun_status(&live).recheck.expect("the recheck");
+        assert!(r.done && r.failed && !r.changed, "joined {joined}: {r:?}, {:?}", live.reruns());
+        assert!(live.reruns().install_failed >= 1, "joined {joined}: C3 refused the swap");
+    }
+}
+
+/// M2 F6 E (@engine-architect's settle-at-h row, today's behaviour pinned): records settle below h, and an entry that
+/// arrives stamped below an h already settled breaks the source's promise. The pushed pit at W = 12 with h at 100,
+/// stepped to 172; then a stranger's new chain sends a push back-stamped at 30. It is counted as a horizon violation,
+/// the view's final frame stays at 100, and every entry stamped below 100 keeps the outcome it settled with.
+#[test]
+fn an_entry_stamped_below_a_settled_h_is_a_violation_and_changes_no_settled_record() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(100), None);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(8);
+    for p in (2..=172).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    assert_eq!(live.view().final_frame, Some(Frame(100)));
+    let settled: Vec<(pe_seams::EntryRef, Option<(Frame, pe_seams::Outcome)>)> = (s.entries.range(..Frame(100)))
+        .flat_map(|(_, es)| es.iter().map(|e| (e.id(), live.outcome(&e.id()))))
+        .collect();
+    assert!(settled.iter().all(|(_, o)| o.is_some()), "every entry below h has its outcome");
+    let (_, _, violations) = live.horizon_seen();
+    let stranger = TestKeys::new(10, 1);
+    let mut b = EntryBuilder::on_line(&stranger, 0, LINE);
+    let input = Input::Push { object: ObjectId::from_u128(1), impulse: [0.3, 0.4, 0.2], at: None };
+    s.add(b.next(Class::Input, Frame(30), Bytes::from(input.encode())));
+    for p in (174..=240).step_by(2) {
+        live.advance(Frame(p), &mut s);
+        assert_eq!(live.view().final_frame, Some(Frame(100)), "the final frame never goes back (at {p})");
+    }
+    assert_eq!(live.horizon_seen().2, violations + 1, "a horizon violation, counted once");
+    for (id, outcome) in settled {
+        assert_eq!(live.outcome(&id), outcome, "a settled record");
+    }
+}
+
+/// M2 F6 E (@api-eng's e2e panic, `ring.rs:136`): the time floor is a grid frame with no state of its own, and the
+/// ring's thinning keeps only multiples of 16 frames past its young band, so at W = 60 a floor at 680 has no key. A push
+/// stamped at 684 that arrives with the floor at 680 rolls back inline to the newest key at or before 684, 672, below
+/// the floor. That is a valid base (the source keeps every frame from the tail), so the roll-back must not trip on a
+/// pin at the floor's own frame. Red: the floor's frame pinned, the debug build panics "a rollback to Frame(672) below
+/// a pinned frame". The live line then has the root of a replica that held the push from the start.
+#[test]
+fn a_late_push_just_above_a_floor_with_no_key_rolls_back_below_it() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(60)));
+    let (live, mut s, late) = small_pit(800, 16, 10_000, Some(0), Some(684));
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns();
+    for p in (2..=742).step_by(2) {
+        live.advance(Frame(p), &mut s);
+    }
+    assert_eq!(live.floor_frame(), Frame(680));
+    assert!(live.key_vector(Frame(680)).is_none(), "no key at the floor: {:?}", live.ring_frames());
+    s.add(late.expect("held back"));
+    let out = live.advance(Frame(744), &mut s);
+    assert!(out.rolled_back_to.is_some_and(|k| k < Frame(680)), "below the floor, to a kept key: {out:?}");
+    let (mut oracle, mut all, _) = small_pit(800, 16, 10_000, None, None);
+    oracle.advance(Frame(744), &mut all);
+    assert_eq!(live.grid_root(Frame(744)), oracle.grid_root(Frame(744)));
+    assert_eq!(live.faults(), 0);
+}
+
+/// M2 F6 E (@api-eng's row 5 at 180 s: A counted 1499 re-runs with no base while h stayed at 599): with h held at 599
+/// by a member whose entries stamped from 600 on are held back, the floor moves on by time and the kept states follow
+/// the production policy (one per 10 s). When the held entries arrive, 40 s of them, below the floor, one re-run
+/// starts from a base at or below 600, swaps in, and the live line is a replica's that held them all along.
+#[test]
+fn a_long_held_lane_arriving_below_the_floor_is_re_run_from_the_held_horizon() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(60)));
+    let (live, mut s, _) = small_pit(3200, 600, 36_000, Some(599), None);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(15);
+    let m3 = keys().key(3);
+    let mut held = Vec::new();
+    for (_, es) in s.entries.range_mut(Frame(600)..Frame(3000)) {
+        held.extend(es.iter().filter(|e| e.entry.author == m3).cloned());
+        es.retain(|e| e.entry.author != m3);
+    }
+    assert!(held.len() > 50, "{}", held.len());
+    let mut present = 0;
+    while present < 3060 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.floor_frame(), Frame(3000));
+    for e in held {
+        s.add(e);
+    }
+    while live.reruns().swaps == 0 && present < 6000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    eprintln!("MEASURED held lane: {counts:?} at {present}");
+    assert_eq!((counts.no_base, counts.failed, counts.swaps), (0, 0, 1), "{counts:?}");
+    assert!(live.last_rerun().is_some_and(|d| d.base <= Frame(600)), "{:?}", live.last_rerun());
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    let (mut oracle, mut all, _) = small_pit(3200, 600, 36_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector());
+    assert_eq!(live.faults(), 0);
+}
+
+/// M2 F6 E, @engine-architect's two counterparts of the D5 rows (no final cut ends a re-run now), for a member with no
+/// history left: its source has nothing below 100 any more (no disk log, a time cap past it). A push stamped at 60
+/// then arrives below the floor (W = 12):
+/// 1. it is never silently missing: its re-run can't start, and that is counted (`no_base`) with a fault;
+/// 2. nothing waits for it: the re-runs are idle within a bounded number of advances and the live line steps on to
+///    the present;
+/// 3. what this machine signs from then on is pinned: its roots at signature frames past the push are those of the
+///    line without it, never the full replica's, so its pairs show Desynced, the true state, until an import by
+///    signed frame repairs it.
+#[test]
+fn a_late_push_whose_re_run_cannot_start_is_counted_and_nothing_waits_for_it() {
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), 48);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(8);
+    let mut present = 0;
+    while present < 172 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        let _ = live.sig_points_due(None, 64, &s);
+    }
+    let faults = live.faults();
+    s.gone = Frame(100);
+    s.add(late.expect("held back"));
+    let start = present;
+    let mut signed = BTreeMap::new();
+    while present < 360 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        signed.extend(live.sig_points_due(None, 64, &s).into_iter().map(|q| (q.frame, q.root)));
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.no_base, counts.swaps), (1, 0), "counted, never swapped: {counts:?}");
+    assert_eq!(live.faults(), faults + 1, "the lost change is a fault, counted once");
+    assert!(live.rerun_idle(), "nothing waits for it ({} advances on)", (present - start) / 2);
+    assert_eq!(live.frame(), Frame(present), "the live line steps on");
+    let (mut full, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, 48);
+    full.advance(Frame(present), &mut all);
+    assert!(!signed.is_empty(), "it goes on signing");
+    for (f, root) in &signed {
+        assert!(*f > Frame(60), "{f:?}");
+        assert_ne!(full.grid_root(*f), Some(*root), "the line without the push at {f:?}: Desynced, not a wrong match");
+    }
 }
 
 /// L4 piece 3: run the late push's job (held back from 60, arriving once the floor is at 160) with masked jobs as
@@ -1047,7 +1698,11 @@ fn a_swapped_in_entry_that_then_goes_seeds_its_touches() {
     // base K, where the live history's record (its leaves since the cut before) still holds.
     let k = live.l4_dry_runs()[0].k;
     assert!(k > Frame(0), "the first job's base: {k:?}");
-    assert_eq!(live.root_log_has(k), Some(true), "the live record at the swapped job's base K stays");
+    // M2 F6 E: K is a kept state's frame, a ring key's (derived), which is a grid frame only by chance; where it is
+    // one, the live history's root record there stays (under the vote K was always a kept cut's grid frame).
+    if k.0.is_multiple_of(K) {
+        assert_eq!(live.root_log_has(k), Some(true), "the live record at the swapped job's base K stays");
+    }
     let before = live.l4_dry_runs().len();
     s.entries.get_mut(&Frame(60)).expect("the push's frame").retain(|e| e.id() != id);
     s.changed = Some(Frame(60));
@@ -1058,7 +1713,12 @@ fn a_swapped_in_entry_that_then_goes_seeds_its_touches() {
     let d = live.l4_dry_runs().last().expect("the second job's dry run");
     assert_eq!(live.l4_dry_runs().len(), before + 1, "the push's leaving ran a second job");
     assert!(d.k <= Frame(60), "the second job's base is at or below the push: {d:?}");
-    assert!(!matches!(d.b, Decided::Whole(_)), "the live log covers the second job's base: {d:?}");
+    // M2 F6 E: the base is a derived state, whose key may be whole (no kept cut's grouped image): then the dry run is
+    // whole for that alone, never for the log.
+    assert!(
+        !matches!(d.b, Decided::Whole(r) if r != "no_grouped_key_at_k"),
+        "the live log covers the second job's base: {d:?}"
+    );
     assert!(d.removed_seeds > 0, "the swapped-in push's touches are removed seeds: {d:?}");
     // L4 piece 5's F3 (i): the first job chased masked, so its swap handed no physics log, and the second job, based
     // below the swap, runs whole (its dry run, which reads the entry log alone, still ran). Based below the standing
@@ -1266,6 +1926,8 @@ fn near_miss_pit(masked: bool, held: u64) -> (ReplicaImpl<PeWorld>, Source, Sign
     let push = Input::Push { object: a, impulse: [0.0, 0.0, 0.2], at: None };
     let late = EntryBuilder::on_line(&keys, 0, LINE).next(Class::Input, Frame(held), Bytes::from(push.encode()));
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
     config.masked_jobs = masked;
@@ -1453,86 +2115,6 @@ fn backlog_pit(to: u64, m: usize, from: u64) -> (ReplicaImpl<PeWorld>, Source, V
     (live, s, held, world)
 }
 
-/// P3 step 3 (engine-architect, fable): while a backlog stamped below the floor is re-run, a cut proposed before it
-/// arrived (its set lacks the backlog, as the live line does) gets the live line's root; a cut holding the backlog is
-/// `Pending` until the job's copy reaches its frame, then gets the copy's root, which is the oracle's; and its
-/// finalize waits for the swap (P4), counting no fault.
-#[test]
-fn a_covered_cut_is_rooted_by_the_line_whose_vector_it_has() {
-    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
-    let mut live = live.with_reruns();
-    drive(&mut live, &mut s, 160, Some(0), None);
-    live.advance(Frame(170), &mut s);
-    let before = cut_at(&s, 21, 168);
-    let live_root = live.grid_root(Frame(168)).expect("the live root");
-    for e in &backlog {
-        s.add(e.clone());
-    }
-    live.advance(Frame(172), &mut s);
-    assert_eq!(live.reruns().started, 1);
-    assert_eq!(live.root_at_cut(&before, &mut s), Ok(live_root), "the cut without the backlog: the live line's");
-    // At a frame with no ring key (M2): a cut without the backlog at 172 is the live line's at once.
-    live.advance(Frame(176), &mut s);
-    let between = cut_at(&s, 99, 172);
-    let between = Cut { heads: before.heads.clone(), ..between };
-    assert!(live.root_at_cut(&between, &mut s).is_ok(), "the live line's, without Pending");
-    let after = cut_at(&s, 22, 176);
-    assert_eq!(live.root_at_cut(&after, &mut s), Err(RootError::Pending), "the copy hasn't reached 176");
-    let faults = live.faults();
-    let mut present = 172;
-    while live.last_rerun().is_none() && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(present), &mut all);
-    let root = live.root_at_cut(&after, &mut s).expect("the copy's root");
-    assert_eq!(Some(root), oracle.grid_root(Frame(176)), "the copy's root is the oracle's");
-    let fc = FinalCut { cut: after, root, voters: vec![] };
-    assert_eq!(live.finalize(&fc, &mut s), Finalized::NotReady, "final only once P4 swaps the copy in");
-    assert_eq!(live.faults(), faults);
-}
-
-/// C (the 5-minute returner, @shader-lang's counter run, 2026-12-04): while a backlog stamped below the floor is
-/// re-run, each new covered cut's vote folds that cut's set vector. It went from the fold's start below the floor every
-/// time, so a returner far behind read ~10k frames from S3's entry log every 6th frame (0.6-1.6 s a tick). Each new cut
-/// now goes on from the last one's vector, reading only the frames between the two, and the vectors are still the
-/// cuts' sets: the copy's root at the newest cut is the oracle's.
-#[test]
-fn each_new_covered_cut_s_set_is_folded_on_from_the_last_cut_s() {
-    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
-    let mut live = live.with_reruns();
-    drive(&mut live, &mut s, 160, Some(0), None);
-    live.advance(Frame(330), &mut s);
-    for e in &backlog {
-        s.add(e.clone());
-    }
-    live.advance(Frame(332), &mut s);
-    assert_eq!(live.reruns().started, 1);
-    // A cut every 8 frames above the floor (160), each asked once, as each new proposal's vote is; the job's copy is
-    // far below them, so each is `Pending`.
-    let mut reads = Vec::new();
-    for f in (176..=328).step_by(K as usize) {
-        let cut = cut_at(&s, f / K, f);
-        let before = s.reads.get();
-        assert_eq!(live.root_at_cut(&cut, &mut s), Err(RootError::Pending), "the copy hasn't reached {f}");
-        reads.push((f, s.reads.get() - before));
-    }
-    // The first cut folds from the fold's start, at or below the floor; every later one only the 8 frames on.
-    assert!(reads[0].1 >= 176 - 160, "the first cut's fold ran: {reads:?}");
-    assert!(reads[1..].iter().all(|&(_, n)| n <= 2 * K), "each later cut reads only the frames on: {reads:?}");
-    let newest = cut_at(&s, 328 / K, 328);
-    let mut present = 332;
-    while live.last_rerun().is_none() && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(present), &mut all);
-    let root = live.root_at_cut(&newest, &mut s).expect("the copy's root");
-    assert_eq!(Some(root), oracle.grid_root(Frame(328)), "the copy's root is the oracle's");
-}
-
 /// P6 (the user's never-rewind rule): a second late push below the running job's base doesn't rewind or replace it.
 /// The job runs on to the present, and then one follow-up job starts from a base at or below the new push, and
 /// reaches the oracle's state.
@@ -1643,24 +2225,20 @@ fn a_swap_installs_the_copy_and_the_live_line_is_the_oracle_s() {
         "the late push is applied: {:?}",
         live.outcome(&late_id)
     );
-    // Step 3 (C1, C2): a cut holding the push at or above T is re-stepped from T's held state; one below T is the
-    // copy's root there; both are the oracle's. A cut without the push at or above T is Pending.
+    // Steps 3 and 4, M2 F6 E: the live root above T is the oracle's, and T goes once the time floor passes it with no
+    // job left (the swap's line released; under the vote a final cut at or above T did it).
     let above = Frame(t.0 + 8);
-    let c_above = cut_at(&s, above.0 / 8, above.0);
-    assert_eq!(live.root_at_cut(&c_above, &mut s).ok(), oracle.grid_root(above), "the cut above T");
-    let below = Frame(t.0 - 8);
-    let c_below = cut_at(&s, below.0 / 8 + 1000, below.0);
-    assert_eq!(live.root_at_cut(&c_below, &mut s).ok(), oracle.grid_root(below), "the cut below T, from the copy");
-    // Step 4: both go final. Below T the floor moves without a state; at or above T it moves as usual and the swap's
-    // state clears. The late push reads applied, never dropped (pe-api must not re-send it).
-    let r_below = live.root_at_cut(&c_below, &mut s).expect("a root");
-    assert_eq!(live.finalize(&FinalCut { cut: c_below, root: r_below, voters: vec![] }, &mut s), Finalized::Agreed);
-    assert_eq!((live.floor_frame(), live.rerun_floor()), (below, Some(t)));
-    let r_above = live.root_at_cut(&c_above, &mut s).expect("a root");
     live.advance(Frame(above.0 + 2), &mut s);
-    assert_eq!(live.finalize(&FinalCut { cut: c_above, root: r_above, voters: vec![] }, &mut s), Finalized::Agreed);
-    assert_eq!((live.floor_frame(), live.rerun_floor()), (above, None));
-
+    assert_eq!(live.grid_root(above), oracle.grid_root(above), "the live root above T");
+    live.set_on_loop_cap(12);
+    let mut present = above.0 + 2;
+    while live.rerun_floor().is_some() && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.rerun_floor(), None, "T released once the floor passed it");
+    assert!(live.floor_frame() > t);
+    oracle.advance(Frame(present + 2), &mut all);
     let next = (present + 2) / 8 * 8;
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the live root at {next}");
     assert_eq!(live.faults(), faults);
@@ -1696,262 +2274,6 @@ fn a_late_push_and_the_horizon_its_arrival_raised_in_one_advance_are_re_run() {
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(Frame(present), &mut all);
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
-}
-
-/// P2-1's red in pe-app (2026-12-01), the freeze at 204, at the replica: a swap whose T is the floor (pe-app's floor
-/// runs within the swap window of the present) makes the ring's key at the floor the installed state's, with the
-/// copy's vector, so the live and held vectors there are equal and the cut's heads read as both lines'. Before the
-/// fix that took the live line's path, which at or above T is `Pending` (no line without the late push runs there),
-/// for good: no cut went final again. Now such a cut is rooted from T's held state (C1), and every cut from the floor
-/// to well past T goes final, each with the oracle's root.
-#[test]
-fn after_a_swap_a_cut_at_or_above_t_goes_final() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 160, Some(0), None);
-    s.add(late.expect("held back"));
-    // The present waits at the floor while the job reaches it (as in pe-app, whose floor runs within the swap window
-    // of the present). Before fault 3's cure the swap's T was then the floor, its state replacing the floor's key;
-    // now no swap lands there, and it comes at the first grid frame above the floor once the present moves on.
-    let mut present = 160;
-    for _ in 0..200 {
-        live.advance(Frame(present), &mut s);
-    }
-    assert_eq!(live.reruns().swaps, 0, "no swap on the floor");
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let t = live.rerun_floor().expect("a swap frame");
-    assert_eq!(t, Frame(live.floor_frame().0 + K), "the swap at the first grid frame above the floor");
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    // Finalize every cut from the floor on, one at a time, up to well past T: each is rooted and agreed.
-    let mut height = 1000;
-    let mut g = live.floor_frame().0 + K;
-    while g <= t.0 + 4 * K {
-        // At least one advance after each finalize, as each tick has: a final cut at or above T re-bases the live line
-        // on the floor, which the next advance steps back up to the present.
-        loop {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-            if present >= g + 2 {
-                break;
-            }
-        }
-        oracle.advance(Frame(present), &mut all);
-        height += 1;
-        let cut = cut_at(&s, height, g);
-        let root = live.root_at_cut(&cut, &mut s);
-        assert_eq!(root.ok(), oracle.grid_root(Frame(g)), "my root at {g} (T {t:?}): {root:?}");
-        let fc = FinalCut { cut, root: root.expect("a root"), voters: vec![] };
-        assert_eq!(live.finalize(&fc, &mut s), Finalized::Agreed, "the cut at {g} (T {t:?}) goes final");
-        g += K;
-    }
-    assert_eq!(live.floor_frame(), Frame(g - K));
-    assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
-}
-
-/// A cut below a swap's T that lacks the late pushes goes final after the swap (glue item, fault 1: the returner of
-/// pe-app's dark row with every member reading cuts out 32 entries a tick, 2026-12-05). One author's pushes at 36 and
-/// 60 come late, after the floor reached 56: the one below the floor re-runs and swaps in at T, the one above it rolls
-/// the live line back. The cut at 64, made before they came, lacks both. Its finalize found the live history different
-/// at 60 and re-based the live line on the cut's state, which lacks the push at 36: the swap's line was gone above the
-/// floor, and the re-base's change at 60 started a second job. The cuts holding the pushes went final from the copy up
-/// to T (its passed roots, then T's held state), the floor moving onto that held state with nothing to re-base. The
-/// next cut was rooted from live keys stepped without the push at 36: a wrong root, `Diverged`. Every cut must go final
-/// `Agreed`, each at its own set's root. With `skip_t` no cut goes final at T (it is on the cut grid here), so the first
-/// at or above T is above it; with `second_first` the second job swaps in before the next cut is finalized (pe-app's
-/// order), else that cut comes while it runs.
-/// [`rebased_below_t`]'s order: `report` has the source report the re-base's change at the late push's frame on the
-/// next advance, as pe-agree does (the unit source reports only on `add`); `skip_t` finalizes no cut at T;
-/// `second_first` lets the second job swap in before the next cut (only with `old_rebase`: since (ii) there is no
-/// second job); `old_rebase` rolls the live line back to the floor as before (ii) (fix (i)'s backstop);
-/// `two_lacking` finalizes a second cut made before the pushes, at 72.
-#[derive(Clone, Copy, Default)]
-struct Rebased {
-    report: bool,
-    skip_t: bool,
-    second_first: bool,
-    old_rebase: bool,
-    two_lacking: bool,
-}
-
-fn rebased_below_t(o: Rebased) {
-    let Rebased { report, skip_t, second_first, old_rebase, two_lacking } = o;
-    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
-    let mut live = live.with_reruns().with_swaps(15);
-    if old_rebase {
-        live = live.with_rebase_below_t();
-    }
-    let mut take = |f: u64| {
-        let at = s.entries.get_mut(&Frame(f)).expect("a push");
-        let e = at.remove(0);
-        if at.is_empty() {
-            s.entries.remove(&Frame(f));
-        }
-        e
-    };
-    let (early, late) = (take(36), take(60));
-    assert_eq!(early.entry.chain, late.entry.chain, "one author's pushes");
-    // The sets made before they came: the author's chain stops below them.
-    let (mut without, mut ws, _) = small_pit(400, 16, 10_000, None, None);
-    for es in ws.entries.values_mut() {
-        es.retain(|e| e.entry.chain != early.entry.chain || e.entry.seq < early.entry.seq);
-    }
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    drive(&mut live, &mut s, 56, Some(0), None);
-    assert_eq!(live.floor_frame(), Frame(56));
-    s.add(early);
-    s.add(late);
-    let mut present = 136;
-    live.advance(Frame(present), &mut s);
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let t = live.rerun_floor().expect("a swap");
-    assert!(t.0 >= 80 && t.0 % K == 0, "T {t:?} above 72, on the cut grid");
-    without.advance(Frame(present), &mut ws);
-    oracle.advance(Frame(present + 96), &mut all);
-    let mut height = 1000;
-    // The cut at 64 made before the pushes came: without them.
-    height += 1;
-    let lacking = cut_at(&ws, height, 64);
-    let root = without.grid_root(Frame(64)).expect("the set without the pushes");
-    if report {
-        // The live line back at the present first, as in the app, so a report has a line above T to roll back.
-        for _ in 0..200 {
-            if live.frame() >= Frame(present) {
-                break;
-            }
-            live.advance(Frame(present), &mut s);
-        }
-        assert!(live.frame() > t, "the live line above T {t:?}: {:?}", live.frame());
-    }
-    let before = live.frame();
-    assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    // The first lacking cut differs at the late push at 60 (the one at 36 is below the old floor): excused from there.
-    assert_eq!(live.excused_spans(), vec![(Frame(60), Frame(64))], "the first lacking cut's excuse");
-    let started = live.reruns().started;
-    if !old_rebase {
-        // (ii): the live line wasn't rolled back below T, so the late pushes never vanish from it.
-        assert_eq!(live.frame(), before, "(ii): no roll-back");
-        assert_eq!(live.vector(), &vector_below(&s, before.0), "(ii): the live line still holds the late pushes");
-        if report {
-            // The re-base's own report, below the floor and excused: it rolls the live line back to T, not below, and
-            // the line steps to the present again with the same state (@fable-reviewer's needed 2 on (ii)).
-            // At g, the re-base's first difference (the late push at 60; the one at 36 is below the old floor).
-            s.changed = Some(Frame(60));
-            present += 2;
-            let out = live.advance(Frame(present), &mut s);
-            assert_eq!(out.rolled_back_to, Some(t), "(ii): the re-base's report rolls back to T only");
-            assert_eq!(out.changed_from, Some(Frame(60)));
-            for _ in 0..200 {
-                if live.frame() >= Frame(present) {
-                    break;
-                }
-                live.advance(Frame(present), &mut s);
-            }
-            assert_eq!(live.frame(), Frame(present), "back at the present");
-            assert_eq!(live.vector(), &vector_below(&s, present), "(ii): the live line still holds the late pushes");
-            assert_eq!(live.reruns().excuse_lapsed, 0, "the report came while excused");
-        }
-        // And the re-base starts no job: the next advances run no re-run (a later cut that holds the pushes the lacking
-        // cut left out starts one by the held-over rule, which is the author's case, not the re-base's).
-        for _ in 0..4 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-        }
-        assert_eq!(live.reruns().started, started, "(ii): no second job from the re-base: {:?}", live.reruns());
-        // A frame signature's set root at T for the live line's heads, with the kept line's span standing: the live
-        // root, as the oracle's, not a re-step from the floor's key refused as the wrong set (@fable-reviewer's finding
-        // on 3c955001f).
-        assert!(live.frame() >= t, "the live line at or above T");
-        let heads = cut_at(&s, 0, t.0).heads;
-        let want = oracle.grid_root(t).expect("the oracle's root at T");
-        assert_eq!(live.root_of_set(t, &heads, &s), Ok(want), "(ii): the set root at T");
-        assert_eq!(live.sig_counts().wrong_set, 0, "(ii): no set refused as wrong");
-    }
-    let mut g = 72;
-    if two_lacking {
-        // A second cut made before the pushes came, below T: it re-steps from the floor's cut-exact key, not from the
-        // old line's keys in (floor, T), which (ii) dropped (@fable-reviewer's B.1).
-        height += 1;
-        let lacking = cut_at(&ws, height, 72);
-        let root = without.grid_root(Frame(72)).expect("the set without the pushes");
-        let verdict = live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s);
-        assert_eq!(verdict, Finalized::Agreed, "the second lacking cut at its own set's root");
-        // Only the kept line's span differed: no report is coming, so no excuse is armed (@fable-reviewer's Low).
-        assert_eq!(live.excused_spans(), vec![], "(ii): the second lacking cut arms no excuse");
-        g = 80;
-    }
-    let mut finalize = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: &mut u64, g: u64| {
-        height += 1;
-        let cut = cut_at(s, height, g);
-        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
-        let fc = FinalCut { cut, root: want, voters: vec![] };
-        let mut verdict = live.finalize(&fc, s);
-        while verdict == Finalized::NotReady && *present < 600 {
-            *present += 2;
-            live.advance(Frame(*present), s);
-            verdict = live.finalize(&fc, s);
-        }
-        verdict
-    };
-    // The cuts holding them, from 72 (or 80) to the first at or above T.
-    while g < t.0 + K {
-        if skip_t && g == t.0 {
-            // The live line steps on past the cut above T first (one advance to the present, the second job not
-            // swapped yet): its records over [T, at) then match that cut's set, from the line without the pushes, so
-            // only the mark re-bases it (@neon-reviewer's M2).
-            let swaps = live.reruns().swaps;
-            live.advance(Frame(present), &mut s);
-            assert!(live.frame() > Frame(t.0 + K), "the live line past the cut above T: {:?}", live.frame());
-            assert_eq!(live.reruns().swaps, swaps, "the second job not swapped yet");
-            g += K;
-            continue;
-        }
-        let verdict = finalize(&mut live, &mut s, &mut present, g);
-        assert_eq!(verdict, Finalized::Agreed, "the cut at {g} (T {t:?}) at the oracle's root");
-        g += K;
-    }
-    if second_first {
-        let swaps = live.reruns().swaps;
-        while live.reruns().swaps == swaps && present < 600 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-        }
-        let t2 = live.rerun_floor();
-        assert!(t2.is_some_and(|t2| Frame(g) < t2), "the second swap above the next cut at {g}: {t2:?}");
-    }
-    // The next cuts, above T.
-    for _ in 0..3 {
-        let verdict = finalize(&mut live, &mut s, &mut present, g);
-        assert_eq!(verdict, Finalized::Agreed, "the cut at {g} above T {t:?} at the oracle's root");
-        g += K;
-    }
-    // And the live line itself holds the late pushes, once it is back at the present (@fable-reviewer's Low 1).
-    present += 2;
-    for _ in 0..200 {
-        if live.frame() >= Frame(present) {
-            break;
-        }
-        live.advance(Frame(present), &mut s);
-    }
-    assert_eq!(live.frame(), Frame(present), "the live line caught up");
-    assert_eq!(live.vector(), &vector_below(&s, present), "the live line holds the late pushes");
-    let top = (present - 1) / K * K;
-    assert_eq!(live.grid_root(Frame(top)), oracle.grid_root(Frame(top)), "the live root at {top}");
-    let counts = live.reruns();
-    if old_rebase {
-        assert!(counts.live_rebased > 0, "fix (i)'s backstop fired: {counts:?}");
-    } else {
-        assert_eq!(counts.live_rebased, 0, "(ii): the live line never went below T: {counts:?}");
-        // Each lacking cut re-based, the second too: the ids stepped in [64, T) went with the first re-base, so the
-        // second finds its difference (@neon-reviewer's 2 on (ii)).
-        let want = if two_lacking { 2 } else { 1 };
-        assert_eq!(counts.kept_rebases, want, "(ii): a kept re-base per lacking cut: {counts:?}");
-    }
 }
 
 /// A roll-back that landed below a standing T by itself (@neon-reviewer's M1 on fix (i)): the ring's trim dropped T's
@@ -1995,23 +2317,6 @@ fn a_roll_back_below_t_after_its_key_is_trimmed_keeps_the_swap_s_line() {
     present += 2;
     let out = live.advance(Frame(present), &mut s);
     assert_eq!(out.rolled_back_to, Some(t), "(ii): the roll-back lands at T, on the swap's line");
-    oracle.advance(Frame(present + 64), &mut all);
-    let mut height = 1000;
-    let mut g = 64;
-    while g <= t.0 + 3 * K {
-        height += 1;
-        let cut = cut_at(&s, height, g);
-        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
-        let fc = FinalCut { cut, root: want, voters: vec![] };
-        let mut verdict = live.finalize(&fc, &mut s);
-        while verdict == Finalized::NotReady && present < 600 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-            verdict = live.finalize(&fc, &mut s);
-        }
-        assert_eq!(verdict, Finalized::Agreed, "the cut at {g} (T {t:?}) at the oracle's root");
-        g += K;
-    }
     present += 2;
     for _ in 0..200 {
         if live.frame() >= Frame(present) {
@@ -2020,6 +2325,11 @@ fn a_roll_back_below_t_after_its_key_is_trimmed_keeps_the_swap_s_line() {
         live.advance(Frame(present), &mut s);
     }
     assert_eq!(live.vector(), &vector_below(&s, present), "the live line holds every push");
+    // M2 F6 E: the live roots from 64 to past T are the oracle's (under the vote, cuts there went final at them).
+    oracle.advance(Frame(present), &mut all);
+    for g in (64..=t.0 + 3 * K).step_by(K as usize).map(Frame) {
+        assert_eq!(live.grid_root(g), oracle.grid_root(g), "the root at {g:?} (T {t:?})");
+    }
 }
 
 /// (ii)'s pins: T's key is pinned from the swap on, a back-to-back swap moves the pin to its own T, and the re-run's end
@@ -2066,1161 +2376,19 @@ fn t_is_pinned_from_the_swap_and_unpinned_with_the_re_run() {
     oracle.advance(Frame(present), &mut all);
     let c = cut_at(&s, 900, 64);
     let import = full_import(&mut oracle, &mut all, &c);
-    assert!(live.import_at_cut(&GroupSel::Domain, import, &mut s).is_ok(), "the import");
+    assert!(live.import_signed(c.at.frame, import.target_root, import, &s).is_ok(), "the import");
     assert_eq!(live.rerun_floor(), None, "the re-run ended");
     let pins = live.pinned_frames();
     assert!(!pins.contains(&t2) && !pins.contains(&t1), "T unpinned with the re-run: {pins:?}");
 }
 
-/// Back-to-back swaps: the pushed pit with the push at 36 and each push in `later` taken out at the start. The one at
-/// 36 arrives after the floor (56), a late push below it: a job, swapped in at T1, with every cut voted while it runs
-/// (so its copy roots them). Each push in `later` arrives 16 frames after its stamp, above the standing T, and goes to
-/// a job of its own (the re-sim budget's routing, R2) that starts above that T and swaps at a later T. Returns the
-/// replica, its source, the never-late oracle stepped to the present, its source, and each swap's T in order.
-fn back_to_back(later: &[u64]) -> (ReplicaImpl<PeWorld>, Source, ReplicaImpl<PeWorld>, Source, Vec<Frame>) {
-    let (live, mut s, _) = small_pit(500, 16, 10_000, Some(0), None);
-    let mut live = live.with_reruns().with_swaps(15);
-    let mut take = |f: u64| {
-        let at = s.entries.get_mut(&Frame(f)).expect("a push");
-        let e = at.remove(0);
-        if at.is_empty() {
-            s.entries.remove(&Frame(f));
-        }
-        e
-    };
-    let first = take(36);
-    let mut held: Vec<SignedEntry> = later.iter().map(|&f| take(f)).collect();
-    drive(&mut live, &mut s, 56, Some(0), None);
-    s.add(first);
-    let vote = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: u64| {
-        for f in (64..=present).step_by(K as usize) {
-            let _ = live.root_at_cut(&cut_at(s, 1000 + f, f), s);
-        }
-    };
-    let mut present = 136;
-    live.advance(Frame(present), &mut s);
-    while live.reruns().swaps == 0 && present < 500 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        vote(&mut live, &mut s, present);
-    }
-    let mut ts = vec![live.rerun_floor().expect("the first swap")];
-    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    for (i, &g) in later.iter().enumerate() {
-        assert!(Frame(g) > *ts.last().expect("a T"), "the push at {g} lands above the standing T: {ts:?}");
-        while present < g + 16 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-        }
-        live.set_inline_budget(Some(Duration::from_millis(1)));
-        s.add(held.remove(0));
-        while live.reruns().swaps < i as u64 + 2 && present < 500 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-        }
-        let t = live.rerun_floor().expect("a later swap");
-        assert!(t > Frame(g), "a later T above the push at {g}: {t:?} after {ts:?}");
-        ts.push(t);
-    }
-    let (mut oracle, mut all, _) = small_pit(500, 16, 10_000, None, None);
-    oracle.advance(Frame(present), &mut all);
-    (live, s, oracle, all, ts)
-}
-
-/// Each cut from `from` to `to` going final in order with the others' root: the verdicts.
-fn finalize_each(
-    live: &mut ReplicaImpl<PeWorld>,
-    s: &mut Source,
-    oracle: &mut ReplicaImpl<PeWorld>,
-    all: &mut Source,
-    from: u64,
-    to: u64,
-) -> Vec<(u64, Finalized)> {
-    let mut seen = Vec::new();
-    for f in (from..=to).step_by(K as usize) {
-        // The live line steps on between, as it does while finality catches up (the fold marks its states).
-        let present = live.frame();
-        live.advance(Frame(present.0 + 2), s);
-        let cut = cut_at(s, 1000 + f, f);
-        let theirs = oracle.root_at_cut(&cut, all).expect("the others' root");
-        seen.push((f, live.finalize(&FinalCut { cut, root: theirs, voters: vec![] }, s)));
-    }
-    seen
-}
-
-/// The v0.1.4 point release [V: found as pe-app's dark-member row with each job on its own thread, reproduced here on
-/// the live thread], and (ii) (the re-run threading item, @engine-architect's design review): back-to-back swaps whose
-/// later job starts above the earlier T. A swap leaves its own T out of the frames it passed (a cut there roots from
-/// T's held state), and the later swap replaces that state as the base. A copy-rooted cut at the earlier T going final
-/// after that finalized `Damaged` until the later swap carried the earlier T over into its passed frames; the cuts
-/// between T1 and the later job's base, in neither swap's passed frames, stayed `NotReady` (a run of them went to
-/// rung 2) until T1's held state was kept: T1's cut, rooted from the carried record, puts it at the floor. Every cut
-/// from T1 to T2 goes final `Agreed`, with the others' root.
-#[test]
-fn a_cut_at_an_earlier_swap_s_t_going_final_after_a_later_swap_agrees() {
-    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
-    let (t1, t2) = (ts[0], ts[1]);
-    // A cut below T1 goes final: the floor moves, and T1 is no longer the standing swap's base.
-    let low = cut_at(&s, 1064, 64);
-    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
-    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
-    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0, t2.0);
-    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
-}
-
-/// (ii), @engine-architect's condition: a long gap (the later push at 300, T1 about 150) whose every cut goes final in
-/// order re-steps about the gap once, not from T1 for each cut: at most the gap plus one cut interval per cut, by the
-/// replica's own scratch count (each cut's re-step resumes from the one before it, or T1's held state). Once the floor
-/// passes the later job's base, T1's held state is let go.
-#[test]
-fn the_cuts_in_a_long_gap_between_swaps_root_from_the_earlier_t_once_over() {
-    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[300]);
-    let (t1, t2) = (ts[0], ts[1]);
-    assert!(t2.0 - t1.0 >= 120, "a gap of at least 120 frames: {ts:?}");
-    let low = cut_at(&s, 1064, 64);
-    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
-    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
-    let at_t1 = cut_at(&s, 1000 + t1.0, t1.0);
-    let root_t1 = oracle.root_at_cut(&at_t1, &mut all).expect("the others' root");
-    assert!(pe_seams::Replica::tree(&live, &root_t1).is_some(), "T1's state held while its gap can go final");
-    let before = live.scratch().frames;
-    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0, t2.0 - K);
-    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
-    let (cuts, frames) = (seen.len() as u64, live.scratch().frames - before);
-    eprintln!("MEASURED gap {t1:?}..{t2:?}: {cuts} cuts, {frames} frames re-stepped");
-    assert!(frames <= (t2.0 - t1.0) + K * cuts, "about the gap once: {frames} frames for {cuts} cuts");
-    // The floor is below T2 and past the later job's base (a keyframe below the push at 300): the ordinary path moved
-    // it there, and T1's state goes with it, not only at T2's `end_swap` (@neon-reviewer's Medium).
-    assert!(pe_seams::Replica::tree(&live, &root_t1).is_none(), "T1's state let go once the floor passed its gap");
-    let last = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t2.0, t2.0);
-    assert_eq!(last, vec![(t2.0, Finalized::Agreed)]);
-}
-
-/// (ii), @neon-reviewer's High: every cut in a long gap voted in order before any goes final roots by C2' from the
-/// gap's cursor, about the gap once, each the others' root. The low cut going final then thins the votes' snapshots
-/// (`release`), and each gap cut from T1 + K going final with T1's skipped re-steps a thinned vote's root rather than
-/// going to rung 2: all `Agreed`.
-#[test]
-fn votes_across_a_long_gap_then_its_cuts_going_final_with_t1_s_skipped_agree() {
-    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[300]);
-    let (t1, t2) = (ts[0], ts[1]);
-    let before = live.reruns();
-    let mut votes = 0u64;
-    for f in (t1.0 + K..t2.0).step_by(K as usize) {
-        let cut = cut_at(&s, 1000 + f, f);
-        let theirs = oracle.root_at_cut(&cut, &mut all).expect("the others' root");
-        assert_eq!(live.root_at_cut(&cut, &mut s), Ok(theirs), "the vote at {f}, T1 {t1:?}, T2 {t2:?}");
-        votes += 1;
-    }
-    let counts = live.reruns();
-    let (roots, frames) = (counts.gap_roots - before.gap_roots, counts.gap_frames - before.gap_frames);
-    eprintln!("MEASURED {votes} votes in the gap {t1:?}..{t2:?}: {roots} by C2', {frames} frames re-stepped");
-    assert!(roots > 0, "{counts:?}");
-    assert!(frames <= (t2.0 - t1.0) + K * votes, "about the gap once: {frames} frames for {votes} votes");
-    let low = cut_at(&s, 1064, 64);
-    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
-    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
-    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0 + K, t2.0);
-    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
-}
-
-/// (ii): finality skips T1's cut (the first cut final above the low one is in the gap): every cut from T1 + K to T2
-/// still goes final `Agreed`, with the others' root.
-#[test]
-fn a_gap_cut_going_final_with_t1_s_cut_skipped_agrees() {
-    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
-    let (t1, t2) = (ts[0], ts[1]);
-    let low = cut_at(&s, 1064, 64);
-    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
-    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
-    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, t1.0 + K, t2.0);
-    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
-    let counts = live.reruns();
-    assert!(counts.gap_roots > 0, "C2' rooted the first gap cut: {counts:?}");
-}
-
-/// (ii), @engine-architect's base check: a cut in the gap whose set at T1 isn't T1's held state's vector (it leaves
-/// out one chain's entries from a frame below T1) never roots from that state: `NotReady`, the base declined, with T1's
-/// cut skipped so nothing else roots the gap. The same cut with its full set then goes final `Agreed`.
-#[test]
-fn a_gap_cut_whose_set_at_t1_differs_never_roots_from_t1_s_state() {
-    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204]);
-    let (t1, t2) = (ts[0], ts[1]);
-    let low = cut_at(&s, 1064, 64);
-    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
-    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
-    let at = t1.0 + K;
-    // The newest entry stamped in (64, T1): the short cut names its chain only up to the entry before it.
-    let (&f, e) = (s.entries.range(Frame(65)..t1).flat_map(|(f, es)| es.iter().map(move |e| (f, e))))
-        .next_back()
-        .expect("an entry between the floor and T1");
-    let (chain, seq) = (e.entry.chain, e.entry.seq);
-    let mut short = cut_at(&s, 5000 + at, at);
-    short.heads.retain(|h| h.chain != chain);
-    let before = (s.entries.values().flatten())
-        .filter(|x| x.entry.chain == chain && x.entry.seq < seq)
-        .max_by_key(|x| x.entry.seq);
-    if let Some(x) = before {
-        short.heads.push(ChainHead { chain, author: x.entry.author, seq: x.entry.seq, entry: x.id() });
-        short.heads.sort_by_key(|a| a.chain);
-    }
-    let theirs = oracle.root_at_cut(&short, &mut all).expect("the others' root at the short cut");
-    let verdict = live.finalize(&FinalCut { cut: short, root: theirs, voters: vec![] }, &mut s);
-    let counts = live.reruns();
-    assert_eq!(verdict, Finalized::NotReady, "the entry at {f:?} left out, T1 {t1:?}: {counts:?}");
-    assert!(counts.gap_declined > 0 && counts.gap_roots == 0, "the base declined: {counts:?}");
-    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, at, t2.0);
-    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "T1 {t1:?}, T2 {t2:?}: {seen:?}");
-}
-
-/// (ii): a chain of three swaps, each later job starting above the T before it: two gaps, each rooted from its own T's
-/// held state, and every cut from T1 to T3 goes final `Agreed`.
-#[test]
-fn a_chain_of_three_swaps_roots_every_cut_from_t1_to_t3() {
-    let (mut live, mut s, mut oracle, mut all, ts) = back_to_back(&[204, 300]);
-    let low = cut_at(&s, 1064, 64);
-    let theirs = oracle.root_at_cut(&low, &mut all).expect("the others' root");
-    assert_eq!(live.finalize(&FinalCut { cut: low, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
-    let seen = finalize_each(&mut live, &mut s, &mut oracle, &mut all, ts[0].0, ts[2].0);
-    assert!(seen.iter().all(|(_, v)| *v == Finalized::Agreed), "Ts {ts:?}: {seen:?}");
-}
-
-/// [`rebased_below_t`]: a cut final at T, the next cuts while the live line keeps the swap's ((ii)).
-#[test]
-fn a_cut_below_t_lacking_the_late_pushes_going_final_after_the_swap_keeps_the_swap_s_line() {
-    rebased_below_t(Rebased::default());
-}
-
-/// [`rebased_below_t`] with the re-base's own change report on the next advance, as pe-agree sends it: a roll-back to
-/// T, no lower, and no job (@fable-reviewer's needed 2 on (ii)).
-#[test]
-fn a_re_base_s_own_report_below_t_rolls_the_live_line_back_to_t_and_starts_no_job() {
-    rebased_below_t(Rebased { report: true, ..Rebased::default() });
-}
-
-/// [`rebased_below_t`] with two cuts made before the pushes going final in a row (@fable-reviewer's B.1).
-#[test]
-fn two_cuts_lacking_late_pushes_going_final_after_the_swap_each_root_their_own_set() {
-    rebased_below_t(Rebased { two_lacking: true, ..Rebased::default() });
-}
-
-/// [`rebased_below_t`] with no cut final at T: the first at or above T is above it.
-#[test]
-fn a_cut_lacking_late_pushes_re_based_below_t_with_none_final_at_t_keeps_the_next_cut_right() {
-    rebased_below_t(Rebased { skip_t: true, ..Rebased::default() });
-}
-
-/// Fix (i)'s backstop, kept tested since (ii) took its path away ([`ReplicaImpl::with_rebase_below_t`]): the re-base
-/// rolls the live line back to the floor as before, in pe-app's order (the second job swaps first), and the floor's
-/// move to T re-bases it: every cut `Agreed`, the mark counted.
-#[test]
-fn a_cut_lacking_late_pushes_re_based_below_t_then_a_second_swap_keeps_the_next_cut_right() {
-    rebased_below_t(Rebased { second_first: true, old_rebase: true, ..Rebased::default() });
-}
-
-/// Fix (i)'s backstop without the second swap first.
-#[test]
-fn with_the_old_re_base_below_t_fix_i_s_mark_keeps_the_next_cut_right() {
-    rebased_below_t(Rebased { old_rebase: true, ..Rebased::default() });
-}
-
-/// P2-1's red in pe-app (2026-12-01), the dark member stuck at 156, at the replica: a late push arrives after the
-/// source has lost frames its re-run needs (pe-agree's keep_s cap, a member dark longer than it). The re-run can't
-/// start, and the cuts that hold the push go to rung 2 (`Damaged`), rather than waiting for good. An import would end
-/// the repair.
-#[test]
-fn a_re_run_that_can_t_start_sends_the_cuts_holding_the_push_to_repair() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 160, Some(0), None);
-    s.gone = Frame(120);
-    s.add(late.expect("held back"));
-    let mut present = 160;
-    while live.reruns().no_base == 0 && present < 240 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let counts = live.reruns();
-    assert_eq!((counts.started, counts.no_base), (0, 1), "{counts:?}");
-    present += 8;
-    live.advance(Frame(present), &mut s);
-    let g = (present - 2) / K * K;
-    let cut = cut_at(&s, 1000, g);
-    assert_eq!(live.root_at_cut(&cut, &mut s), Err(RootError::Damaged), "the cut at {g} holds the push");
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(present), &mut all);
-    let root = oracle.grid_root(Frame(g)).expect("the oracle's root");
-    assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Damaged, "to rung 2");
-}
-
-/// The re-sim frame budget's R2 (replica.md 4.4; @engine-architect's rows of 2026-12-01): the floor at 40, the live line
-/// at 100, and a push stamped at 60 arrives, 40 frames deep, predicted at 5 ms + 40 x 1 ms against a 1 ms inline
-/// budget. It goes to the job: the live line doesn't roll back. A cut holding it is `Pending` with no inline re-step,
-/// and finalized it is `NotReady`, never `Diverged`. A cut below the push is the live line's, rooted at once. After the
-/// swap the cut holding it has the oracle's root and goes final as `Agreed`, and the live line is the oracle's.
-#[test]
-fn a_deep_change_above_the_floor_goes_to_the_job_and_its_cuts_wait_for_the_swap() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 40, Some(0), None);
-    assert_eq!(live.floor_frame(), Frame(40));
-    live.advance(Frame(100), &mut s);
-    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    live.set_inline_budget(Some(Duration::from_millis(1)));
-    let faults = live.faults();
-    s.add(late.expect("held back"));
-    let out = live.advance(Frame(102), &mut s);
-    assert_eq!(out.rolled_back_to, None, "no rollback: {out:?}");
-    assert_eq!(live.reruns().deferred, 1);
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(102), &mut all);
-    // Below the push: the live line's, as it stepped exactly the cut's entries.
-    let c56 = cut_at(&s, 7, 56);
-    assert_eq!(live.root_at_cut(&c56, &mut s).ok(), oracle.grid_root(Frame(56)), "below the push");
-    let c64 = cut_at(&s, 8, 64);
-    let scratch = live.scratch().frames;
-    assert_eq!(live.root_at_cut(&c64, &mut s), Err(RootError::Pending), "the job's to root");
-    assert_eq!(live.scratch().frames, scratch, "no inline re-step for it");
-    let want = oracle.grid_root(Frame(64)).expect("the oracle's root");
-    let fc = FinalCut { cut: c64.clone(), root: want, voters: vec![] };
-    assert_eq!(live.finalize(&fc, &mut s), Finalized::NotReady);
-    let mut present = 102;
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        if live.reruns().swaps == 0 {
-            assert_eq!(live.finalize(&fc, &mut s), Finalized::NotReady, "before the swap, at {present}");
-        }
-    }
-    let counts = live.reruns();
-    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
-    assert!(counts.deferred_cuts >= 1, "{counts:?}");
-    // (b), @fable-reviewer's condition 2: the copy's root, with no re-step from the push on the live thread.
-    let scratch = live.scratch().frames;
-    assert_eq!(live.root_at_cut(&c64, &mut s), Ok(want), "the copy's root, the oracle's");
-    assert_eq!(live.scratch().frames, scratch, "no inline re-step for it after the swap");
-    assert_eq!(live.finalize(&fc, &mut s), Finalized::Agreed);
-    live.advance(Frame(present + 2), &mut s);
-    oracle.advance(Frame(present + 2), &mut all);
-    assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
-    let next = (present + 2) / 8 * 8;
-    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the live root at {next}");
-    assert_eq!(live.faults(), faults);
-}
-
-/// R2 (@engine-architect's row): a deferred push at 60, and before its job's swap a final cut at 64 that leaves it out
-/// moves the floor past it. The marker is moot from there and P3's path owns the push: the live line lacks it below the
-/// floor. A later cut that holds it roots from the swap (the oracle's root), goes final as `Agreed`, and nothing counts a
-/// fault; the live line ends at the oracle's state.
-#[test]
-fn a_deferred_change_the_floor_passes_before_its_swap_roots_from_the_swap() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 40, Some(0), None);
-    live.advance(Frame(100), &mut s);
-    // Taken before the push arrives: the cut at 64 leaves it out.
-    let c64 = cut_at(&s, 8, 64);
-    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    live.set_inline_budget(Some(Duration::from_millis(1)));
-    let faults = live.faults();
-    s.add(late.expect("held back"));
-    live.advance(Frame(102), &mut s);
-    assert_eq!(live.reruns().deferred, 1);
-    let r64 = live.root_at_cut(&c64, &mut s).expect("the live line's root, without the push");
-    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
-    assert_eq!(live.floor_frame(), Frame(64), "the floor passed the deferred push");
-    let mut present = 102;
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let counts = live.reruns();
-    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(present + 2), &mut all);
-    let c72 = cut_at(&s, 9, 72);
-    let want = oracle.grid_root(Frame(72)).expect("the oracle's root");
-    assert_eq!(live.root_at_cut(&c72, &mut s), Ok(want), "the swap's root at 72");
-    assert_eq!(live.finalize(&FinalCut { cut: c72, root: want, voters: vec![] }, &mut s), Finalized::Agreed);
-    live.advance(Frame(present + 2), &mut s);
-    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
-    assert_eq!(live.faults(), faults);
-}
-
-/// R2 (@fable-reviewer's case): a cut that holds a deferred push but leaves out an entry the copy stepped (the push's
-/// chain's next entry, at 84, stepped on time) differs from the live line at the push, so the marker puts it on the
-/// job's line; but the copy passed its frame with a larger set, so no root of the copy's is its. Before the swap it
-/// waits (`Pending`). After the swap it goes back to the ordinary path, re-stepped from its first difference, and has
-/// the root a replica that never deferred gives it: never stranded, and no fault.
-#[test]
-fn a_cut_holding_part_of_what_the_copy_stepped_roots_on_the_ordinary_path() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    let (inline, mut s2, late2) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut inline = inline.with_reruns().with_swaps(15);
-    for (r, src) in [(&mut live, &mut s), (&mut inline, &mut s2)] {
-        drive(r, src, 40, Some(0), None);
-        r.advance(Frame(100), src);
-    }
-    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    live.set_inline_budget(Some(Duration::from_millis(1)));
-    let push = late.expect("held back");
-    let (chain, author, seq, id) = (push.entry.chain, push.entry.author, push.entry.seq, push.id());
-    s.add(push);
-    s2.add(late2.expect("held back"));
-    live.advance(Frame(102), &mut s);
-    inline.advance(Frame(102), &mut s2);
-    assert_eq!((live.reruns().deferred, inline.reruns().deferred), (1, 0));
-    // The cut at 88 names the push as its chain's head, leaving out the chain's next entry (at 84).
-    let mut c88 = cut_at(&s, 11, 88);
-    let i = c88.heads.iter().position(|h| h.chain == chain).expect("the push's chain");
-    assert!(c88.heads[i].seq > seq, "the chain has an entry past the push below 88: {:?}", c88.heads[i]);
-    c88.heads[i] = ChainHead { chain, author, seq, entry: id };
-    let faults = live.faults();
-    assert_eq!(live.root_at_cut(&c88, &mut s), Err(RootError::Pending), "the job's to answer before the swap");
-    let mut present = 102;
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        inline.advance(Frame(present), &mut s2);
-    }
-    assert_eq!(live.reruns().swaps, 1, "{:?}", live.reruns());
-    let want = inline.root_at_cut(&c88, &mut s2).expect("the root without a deferral");
-    assert_eq!(live.root_at_cut(&c88, &mut s), Ok(want), "re-stepped on the ordinary path");
-    assert_eq!(live.rerun_status().stranded, 0);
-    assert_eq!(live.faults(), faults);
-}
-
-/// The same push within the inline budget: an ordinary rollback, nothing deferred, and its record says inline.
-#[test]
-fn a_change_within_the_inline_budget_rolls_back_as_before() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 40, Some(0), None);
-    live.advance(Frame(100), &mut s);
-    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    live.set_inline_budget(Some(Duration::from_millis(100)));
-    let _ = live.resim_report();
-    s.add(late.expect("held back"));
-    let out = live.advance(Frame(102), &mut s);
-    assert!(out.rolled_back_to.is_some_and(|k| k <= Frame(60)), "{out:?}");
-    assert_eq!(live.reruns().deferred, 0);
-    let ended = live.resim_report().ended;
-    assert!(ended.iter().any(|r| !r.on_thread && r.finished && r.frames >= 40), "{ended:?}");
-}
-
-/// R2's fallback: the job a deferred push went to fails (its copy can't step), so the live line goes back to the push
-/// and steps it itself, as an inline rollback would have. Nothing is lost: no cut goes to rung 2, and the live line
-/// ends at the oracle's state. The failed job counts its fault, as any does.
-#[test]
-fn a_deferred_change_whose_job_fails_is_put_back_on_the_live_line() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15).with_job_wrapper(fails);
-    drive(&mut live, &mut s, 40, Some(0), None);
-    live.advance(Frame(100), &mut s);
-    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    live.set_inline_budget(Some(Duration::from_millis(1)));
-    s.add(late.expect("held back"));
-    let mut present = 100;
-    let mut back = None;
-    while live.reruns().deferred_put_back == 0 && present < 200 {
-        present += 2;
-        let out = live.advance(Frame(present), &mut s);
-        back = back.or(out.rolled_back_to);
-    }
-    let counts = live.reruns();
-    assert_eq!((counts.deferred, counts.deferred_put_back, counts.failed), (1, 1, 1), "{counts:?}");
-    assert!(back.is_some_and(|k| k <= Frame(60)), "the advance says the live line went back: {back:?}");
-    live.advance(Frame(present + 2), &mut s);
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(present + 2), &mut all);
-    assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
-    let c64 = cut_at(&s, 8, 64);
-    assert_eq!(live.root_at_cut(&c64, &mut s).ok(), oracle.grid_root(Frame(64)), "rooted on the live line, not rung 2");
-}
-
-/// R2: while the job for a deferred push at 60 runs, a change at 50 is reported and goes inline (the budget is lifted,
-/// so it fits): the live line rolls back below the push and steps it inline, and the job, which had only the push to bring,
-/// is dropped rather than swapping in what the live line now holds.
-#[test]
-fn an_inline_rollback_below_a_deferred_change_drops_its_job() {
-    let (live, mut s, held) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15).with_job_wrapper(never_swaps);
-    drive(&mut live, &mut s, 40, Some(0), None);
-    live.advance(Frame(120), &mut s);
-    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-    live.set_inline_budget(Some(Duration::from_millis(1)));
-    s.add(held.expect("held back"));
-    live.advance(Frame(122), &mut s);
-    assert_eq!(live.reruns().deferred, 1);
-    assert!(live.rerun_frame().is_some() || live.rerun_reads().is_some(), "the push's job runs");
-    live.set_inline_budget(None);
-    // A change reported at 50 (the source's report alone: the live line re-steps from there).
-    s.changed = Some(Frame(50));
-    let out = live.advance(Frame(124), &mut s);
-    assert!(out.rolled_back_to.is_some_and(|k| k <= Frame(50)), "{out:?}");
-    let counts = live.reruns();
-    assert_eq!(counts.deferred_dropped, 1, "{counts:?}");
-    assert!(live.rerun_frame().is_none(), "no job left");
-    live.advance(Frame(126), &mut s);
-    // The dropped job's record ends unfinished (@engine-architect's L1 on Part 1); the inline rollback's finished.
-    let rep = pe_seams::Replica::resim_report(&mut live);
-    let unfinished: Vec<_> = rep.ended.iter().filter(|e| !e.finished).collect();
-    assert_eq!(unfinished.len(), 1, "{:?}", rep.ended);
-    assert!(unfinished[0].from <= Frame(60), "the job's, from its base: {:?}", unfinished[0]);
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(126), &mut all);
-    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
-}
-
-/// (b)'s rows (@engine-architect, @fable-reviewer): the pushed pit twice over the same entries, the pushes stamped at
-/// `held` taken out of both sources. `routed` sends every rollback whose cost is known to a job (seeded costs, a 1 ms
-/// budget); `inline` never defers (no budget: every rollback inline, re-runs and swaps as before R2), the never-deferred
-/// replica the rows compare with. Both are driven to 40 (the floor, the cuts final) and stepped to 100.
-struct Pair {
-    routed: ReplicaImpl<PeWorld>,
-    s: Source,
-    inline: ReplicaImpl<PeWorld>,
-    s2: Source,
-    held: BTreeMap<u64, SignedEntry>,
-    present: u64,
-}
-
-impl Pair {
-    fn new(held: &[u64]) -> Pair {
-        Pair::with_ring(held, None)
-    }
-
-    /// As [`Pair::new`], both replicas keeping the keyframe ring's `policy` (`None`: the default).
-    fn with_ring(held: &[u64], policy: Option<pe_replica::ring::Policy>) -> Pair {
-        let pit = || match policy {
-            None => small_pit(600, 16, 10_000, Some(0), None),
-            Some(policy) => dense_pit(policy),
-        };
-        let (routed, mut s, _) = pit();
-        let (inline, mut s2, _) = pit();
-        let mut taken = BTreeMap::new();
-        for &f in held {
-            let e = s.entries.remove(&Frame(f)).expect("a push there").remove(0);
-            s2.entries.remove(&Frame(f));
-            taken.insert(f, e);
-        }
-        let (mut routed, mut inline) = (routed.with_reruns().with_swaps(15), inline.with_reruns().with_swaps(15));
-        drive(&mut routed, &mut s, 40, Some(0), None);
-        drive(&mut inline, &mut s2, 40, Some(0), None);
-        routed.advance(Frame(100), &mut s);
-        inline.advance(Frame(100), &mut s2);
-        routed.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
-        routed.set_inline_budget(Some(Duration::from_millis(1)));
-        Pair { routed, s, inline, s2, held: taken, present: 100 }
-    }
-
-    /// The held push at `f` arrives at both.
-    fn arrive(&mut self, f: u64) {
-        let e = self.held.remove(&f).expect("held");
-        self.s.add(e.clone());
-        self.s2.add(e);
-    }
-
-    fn advance_to(&mut self, present: u64) {
-        while self.present < present {
-            self.present += 2;
-            self.routed.advance(Frame(self.present), &mut self.s);
-            self.inline.advance(Frame(self.present), &mut self.s2);
-        }
-    }
-
-    /// Both stepped on until the routed replica has `swaps` swaps; its last swap's T.
-    fn run_to_swap(&mut self, swaps: u64) -> Frame {
-        while self.routed.reruns().swaps < swaps && self.present < 560 {
-            let p = self.present + 2;
-            self.advance_to(p);
-        }
-        assert_eq!(self.routed.reruns().swaps, swaps, "{:?}", self.routed.reruns());
-        self.routed.rerun_floor().expect("a swap stands")
-    }
-
-    /// The cut at grid frame `at` from the source, then with each entry of `out` left out (its chain's head moved
-    /// below it).
-    fn cut_leaving_out(&self, at: u64, out: &[&SignedEntry]) -> Cut {
-        let tag: u64 = out.iter().map(|e| e.entry.stamp.0 + 1).sum();
-        let mut cut = cut_at(&self.s, at / K + 1000 * tag, at);
-        for e in out {
-            let i = cut.heads.iter().position(|h| h.chain == e.entry.chain).expect("its chain");
-            let below = (self.s.entries.values().flatten())
-                .filter(|x| x.entry.chain == e.entry.chain && x.entry.seq < e.entry.seq)
-                .max_by_key(|x| x.entry.seq);
-            match below {
-                Some(b) => {
-                    cut.heads[i] =
-                        ChainHead { chain: b.entry.chain, author: b.entry.author, seq: b.entry.seq, entry: b.id() }
-                }
-                None => {
-                    cut.heads.remove(i);
-                }
-            }
-        }
-        cut
-    }
-
-    /// The routed replica's root at `cut` is the never-deferred one's, and both have one.
-    fn same_root(&mut self, cut: &Cut, what: &str) {
-        let want = self.inline.root_at_cut(cut, &mut self.s2);
-        let first = self.inline.first_difference_at(cut, &self.s2);
-        let mine = self.routed.first_difference_at(cut, &self.s);
-        println!(
-            "{what}: cut at {:?} (height {}), present {}, routed T {:?}, copy line {:?}, first difference inline {first:?}, routed {mine:?}",
-            cut.at.frame,
-            cut.at.height,
-            self.present,
-            self.routed.rerun_floor(),
-            self.routed.copy_line()
-        );
-        assert!(want.is_ok(), "{what}: the never-deferred root: {want:?}");
-        let got = self.routed.root_at_cut(cut, &mut self.s);
-        let (exact, counts, status) = (self.routed.swap_exact(), self.routed.reruns(), self.routed.rerun_status());
-        let frames = (self.routed.frame(), self.inline.frame());
-        assert_eq!(got, want, "{what}: frames {frames:?}, exact {exact}, {counts:?}, {status:?}");
-    }
-
-    fn entry_at(&self, f: u64) -> SignedEntry {
-        self.s.entries.get(&Frame(f)).and_then(|es| es.first()).cloned().expect("a push there")
-    }
-}
-
-/// The pushed pit as [`small_pit`] gives it (600 frames, a kept state every 16, horizon 0), with the keyframe ring's
-/// `policy` in place of the default.
-fn dense_pit(policy: pe_replica::ring::Policy) -> (ReplicaImpl<PeWorld>, Source, Option<SignedEntry>) {
-    let keys = keys();
-    let session = Session {
-        seed: 11,
-        origin: Pos::ORIGIN,
-        preset: Preset::BallPit { balls: 24 },
-        line: LINE,
-        rate: pe_seams::SimRate::DEFAULT,
-        gravity: pe_world::GRAVITY,
-        agree: b"pe-agree's settings".to_vec(),
-        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
-    };
-    let world = m1_session(&session, BlobStore::default()).expect("the pit");
-    let (mut s, late) = pushes_holding(&world, 616, None);
-    s.horizon = Some(Frame(0));
-    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
-    config.cut_every = K;
-    config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
-    config.policy = policy;
-    let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
-    (live, s, late)
-}
-
-/// @neon-reviewer's 1: after an exact swap (R2 only), a cut at or above T goes final on the ordinary path, not
-/// through `finalize_rerun`, and the swap's state ends there too: no swap stands, nothing is under way (so a late pose's
-/// preview can run again), no replaced span or exactness is left, and the cut's root is the never-deferring one's.
-#[test]
-fn a_cut_above_an_exact_swap_going_final_ends_the_swap_s_state() {
-    let mut p = Pair::new(&[60]);
-    let faults = p.routed.faults();
-    p.arrive(60);
-    p.advance_to(102);
-    let t = p.run_to_swap(1);
-    assert!(p.routed.swap_exact(), "an exact swap");
-    let at = (t.0 / K + 1) * K;
-    p.advance_to(at + 8);
-    let cut = cut_at(&p.s, at / K, at);
-    let want = p.inline.root_at_cut(&cut, &mut p.s2).expect("the never-deferred root");
-    let fc = FinalCut { cut, root: want, voters: vec![] };
-    assert_eq!(p.routed.finalize(&fc, &mut p.s), Finalized::Agreed);
-    assert_eq!(p.routed.rerun_floor(), None, "the swap's state ended");
-    let status = p.routed.rerun_status();
-    assert!(!status.under_way, "{status:?}");
-    assert_eq!((p.routed.copy_line(), p.routed.swap_exact()), (None, false));
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// @neon-reviewer's 3: two deferred pushes, at 84 and then at 54, the second arriving while the first's job runs past
-/// it (its copy already above 54), so it waits for the follow-up. The first job's swap brings 84 only: the marker stays on 54, so before the
-/// follow-up's swap a cut holding 54 is the job's (`Pending`, no inline re-step), and after it the cut has the
-/// never-deferring root.
-#[test]
-fn a_deferred_change_left_to_the_follow_up_keeps_its_marker_through_the_first_swap() {
-    let mut p = Pair::new(&[54, 84]);
-    let faults = p.routed.faults();
-    // Far enough behind (76 frames) that the first job, 8 frames a tick against the present's 2, still runs when the
-    // second push arrives.
-    p.advance_to(160);
-    p.arrive(84);
-    p.advance_to(162);
-    p.arrive(54);
-    p.advance_to(164);
-    let counts = p.routed.reruns();
-    assert_eq!((counts.deferred, counts.swaps), (2, 0), "both deferred before the first swap: {counts:?}");
-    let t1 = p.run_to_swap(1);
-    // Right after the first swap, before the follow-up's (`run_to_swap` stops at it): the cut at T1 holds 54, which the
-    // live line (now the first copy's) lacks. With the marker it is the follow-up's to root; without it the exact swap
-    // sends it to the ordinary path, an inline re-step from 54 (@fable-reviewer: the window must be asserted, not
-    // assumed).
-    assert_eq!(p.routed.reruns().swaps, 1, "between the two swaps");
-    let cut = cut_at(&p.s, t1.0 / K, t1.0);
-    let scratch = p.routed.scratch().frames;
-    assert_eq!(p.routed.root_at_cut(&cut, &mut p.s), Err(RootError::Pending), "the follow-up's to root");
-    assert_eq!(p.routed.scratch().frames, scratch, "no inline re-step for it");
-    let t2 = p.run_to_swap(2);
-    p.advance_to(t2.0 + 16);
-    let at = (t2.0 / K + 1) * K;
-    p.same_root(&p.cut_leaving_out(at, &[]), "holding both, after the follow-up's swap");
-    assert_eq!(p.routed.vector(), p.inline.vector(), "both pushes in");
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// (b)'s boundary (@engine-architect): the deferred push is stamped at 48, a frame that is both a ring key and a grid
-/// cut, and a ring that keeps every key until the swap. What (b) keeps at d is the state before d's entries apply, on
-/// both lines: after the swap the routed replica still holds its key and its live root at 48, its live root there is
-/// the never-deferring replica's, and a cut at 48 has the same root on both (the oracle's).
-#[test]
-fn a_swap_keeps_the_key_and_live_root_at_the_deferred_frame() {
-    let dense = pe_replica::ring::Policy { spacing: 4, dense: 1_000 };
-    let mut p = Pair::with_ring(&[48], Some(dense));
-    let faults = p.routed.faults();
-    assert!(p.routed.ring_frames().contains(&Frame(48)), "a key at 48: {:?}", p.routed.ring_frames());
-    let before = p.routed.live_root(Frame(48)).expect("a live root at 48");
-    p.arrive(48);
-    p.advance_to(102);
-    assert_eq!(p.routed.reruns().deferred, 1);
-    let t = p.run_to_swap(1);
-    assert_eq!(p.routed.copy_line(), Some((Frame(48), t)), "(b) from the push's frame");
-    assert!(p.routed.ring_frames().contains(&Frame(48)), "the key at 48 stayed: {:?}", p.routed.ring_frames());
-    let (mine, theirs) = (p.routed.live_root(Frame(48)), p.inline.live_root(Frame(48)));
-    assert_eq!(mine, Some(before), "the live root at 48 is the state before 48's entries, as before the push");
-    assert_eq!(mine, theirs, "and the never-deferring replica's");
-    let keys: Vec<Frame> = p.routed.ring_frames().into_iter().filter(|k| k.0 > 48 && k.0 < t.0).collect();
-    assert!(keys.is_empty(), "no key of the old line inside (48, T): {keys:?}");
-    let c48 = cut_at(&p.s, 6, 48);
-    p.same_root(&c48, "the cut at 48");
-    let push = p.s.entries.get(&Frame(48)).and_then(|es| es.first()).cloned().expect("the push, arrived");
-    p.same_root(&p.cut_leaving_out(56, &[&push]), "a cut at 56 leaving the push out, from the state kept at 48");
-    let (mut oracle, mut all, _) = dense_pit(dense);
-    oracle.advance(Frame(p.present), &mut all);
-    assert_eq!(p.routed.root_at_cut(&c48, &mut p.s).ok(), oracle.grid_root(Frame(48)), "the oracle's root at 48");
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// (b) is an inline roll-back done elsewhere (@engine-architect's row): a push stamped at 48, a cut frame whose key
-/// is the state before 48's entries, arrives 52 frames late and goes to the job. After the swap, the routed replica's
-/// ids from the floor to T are the never-deferred one's (so the copy recorded them), its keys at or above the floor
-/// are among the never-deferred one's, with the same live root wherever both have one, and
-/// every later cut's root is the same.
-#[test]
-fn a_swap_of_a_deferred_change_leaves_the_history_an_inline_rollback_would() {
-    let mut p = Pair::new(&[48]);
-    let faults = p.routed.faults();
-    assert!(p.routed.ring_frames().contains(&Frame(48)), "a key at the push's frame: {:?}", p.routed.ring_frames());
-    p.arrive(48);
-    p.advance_to(102);
-    assert_eq!((p.routed.reruns().deferred, p.inline.reruns().deferred), (1, 0));
-    let t = p.run_to_swap(1);
-    let counts = p.routed.reruns();
-    assert_eq!((counts.copy_lines, counts.swap_stepped_gap), (1, 0), "{counts:?}");
-    for g in 40..t.0 {
-        assert_eq!(p.routed.stepped_at(Frame(g)), p.inline.stepped_at(Frame(g)), "the ids at {g}");
-    }
-    let theirs = p.inline.ring_frames();
-    let mine: Vec<Frame> = p.routed.ring_frames().into_iter().filter(|k| k.0 >= 40).collect();
-    // The key at 48 (the push's frame) is the state before its entries, the same on both lines: where the ring kept it
-    // (its age policy may thin it), its live root is the never-deferred one's (the loop below).
-    println!("keys at or above the floor: {mine:?}; the never-deferred replica's: {theirs:?}; T {t:?}");
-    for k in &mine {
-        assert!(theirs.contains(k), "the key at {k:?} is one the inline roll-back keeps too: {mine:?} {theirs:?}");
-        if let (Some(a), Some(b)) = (p.routed.live_root(*k), p.inline.live_root(*k)) {
-            assert_eq!(a, b, "the live root at {k:?}");
-        }
-    }
-    for k in 40..t.0 {
-        if let (Some(a), Some(b)) = (p.routed.live_root(Frame(k)), p.inline.live_root(Frame(k))) {
-            assert_eq!(a, b, "the live root at {k}");
-        }
-    }
-    let end = p.present + 24;
-    p.advance_to(end);
-    for c in (t.0 / K + 1)..=(end / K) {
-        assert_eq!(p.routed.grid_root(Frame(c * K)), p.inline.grid_root(Frame(c * K)), "the live root at {}", c * K);
-    }
-    assert_eq!(p.routed.vector(), p.inline.vector());
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// @fable-reviewer's case 1 against (b): after the swap, a cut above T that leaves the deferred push out, and an
-/// on-time entry stamped at or above T too, has the never-deferred replica's root (from the old line's key at or below
-/// the push), never one from a key holding the push.
-#[test]
-fn a_cut_above_the_swap_leaving_the_deferred_push_out_roots_as_without_deferral() {
-    let mut p = Pair::new(&[60]);
-    let faults = p.routed.faults();
-    let push = p.held.get(&60).cloned().expect("held");
-    p.arrive(60);
-    p.advance_to(102);
-    let t = p.run_to_swap(1);
-    let on_time = p.entry_at(t.0.div_ceil(6) * 6);
-    let at = (t.0 / K + 2) * K;
-    p.advance_to(at + 4);
-    p.same_root(&p.cut_leaving_out(at, &[&push]), "leaving the push out");
-    p.same_root(&p.cut_leaving_out(at, &[&push, &on_time]), "leaving the push and an entry above T out");
-    p.same_root(&p.cut_leaving_out(at, &[]), "the whole cut");
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// @fable-reviewer's case 2 against (b): two deferred pushes, at 60 and at 120, each swapped in (T0, then T). A cut in
-/// [T0, T) that leaves the first push out, once identical to the live line otherwise and once leaving the second out
-/// too, has the never-deferred root.
-#[test]
-fn after_two_swaps_a_cut_leaving_the_first_push_out_roots_as_without_deferral() {
-    let mut p = Pair::new(&[60, 120]);
-    let faults = p.routed.faults();
-    let first = p.held.get(&60).cloned().expect("held");
-    let second = p.held.get(&120).cloned().expect("held");
-    p.arrive(60);
-    p.advance_to(102);
-    let t0 = p.run_to_swap(1);
-    assert!(t0.0 <= 120, "the first swap's T {t0:?} is at or below the second push");
-    p.advance_to(150);
-    p.arrive(120);
-    p.advance_to(152);
-    assert_eq!(p.routed.reruns().deferred, 2, "{:?}", p.routed.reruns());
-    let t = p.run_to_swap(2);
-    let at = (t0.0 / K + 1) * K;
-    assert!(at < t.0, "a grid frame {at} in [T0 {t0:?}, T {t:?})");
-    p.same_root(&p.cut_leaving_out(at.max(128), &[&first]), "leaving the first push out");
-    p.same_root(&p.cut_leaving_out(at.max(128), &[&first, &second]), "leaving both out");
-    p.same_root(&p.cut_leaving_out(at, &[&first]), "leaving the first push out, just above T0");
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// @fable-reviewer's third row: after a swap at T0, a change reported below T0 (the routing's known limit: the live
-/// line rolls back to T0 only, and the job brings it), then that job's swap. A cut that leaves the change out has the
-/// never-deferred root, and so does one that holds it.
-#[test]
-fn a_change_below_a_standing_swap_then_its_swap_roots_cuts_as_without_deferral() {
-    let mut p = Pair::new(&[60, 90]);
-    let faults = p.routed.faults();
-    let below = p.held.get(&90).cloned().expect("held");
-    p.arrive(60);
-    p.advance_to(102);
-    let t0 = p.run_to_swap(1);
-    assert!(t0.0 > 90, "the first swap's T {t0:?} is above the second push");
-    p.arrive(90);
-    p.advance_to(p.present + 2);
-    let t = p.run_to_swap(2);
-    // The unmarked case of (b)'s equivalence (@engine-architect): the ids from the floor to T are the never-deferred
-    // replica's, and so are the live roots wherever both have one.
-    for g in 40..t.0 {
-        assert_eq!(p.routed.stepped_at(Frame(g)), p.inline.stepped_at(Frame(g)), "the ids at {g}");
-        if let (Some(a), Some(b)) = (p.routed.live_root(Frame(g)), p.inline.live_root(Frame(g))) {
-            assert_eq!(a, b, "the live root at {g}");
-        }
-    }
-    let at = (t.0 / K) * K - K;
-    p.advance_to(t.0 + 8);
-    p.same_root(&p.cut_leaving_out(at, &[&below]), "leaving the change below T0 out");
-    p.same_root(&p.cut_leaving_out(at, &[]), "holding it");
-    p.advance_to(t.0 + 24);
-    p.same_root(&p.cut_leaving_out((t.0 / K + 1) * K, &[&below]), "above T, leaving it out");
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// (b) with P3 (@engine-architect's condition 4): a push below the floor (at 30, which the floor's cut left out) and a
-/// deferred one above it (at 60). The job brings both; P3's entry below the floor keeps its floor vectors. The routed
-/// replica ends at the never-deferred one's state, a cut holding both has its root, and so do the live roots. (A cut
-/// above a P3 swap that leaves a late entry out is stranded on both replicas, as before R2: P3's own rule.)
-#[test]
-fn a_late_push_below_the_floor_and_a_deferred_one_above_it_end_as_without_deferral() {
-    let mut p = Pair::new(&[30, 60]);
-    let faults = p.routed.faults();
-    p.arrive(30);
-    p.advance_to(102);
-    p.arrive(60);
-    p.advance_to(104);
-    let end = p.run_to_swap(p.routed.reruns().swaps.max(1)).0 + 40;
-    while !(p.routed.rerun_idle() && p.routed.reruns().swaps >= 1) && p.present < 500 {
-        let q = p.present + 2;
-        p.advance_to(q);
-    }
-    p.advance_to(end.max(p.present));
-    assert_eq!(p.routed.vector(), p.inline.vector(), "both pushes in");
-    let at = (p.present / K - 2) * K;
-    p.same_root(&p.cut_leaving_out(at, &[]), "both");
-    assert_eq!(p.routed.grid_root(Frame(at)), p.inline.grid_root(Frame(at)));
-    assert_eq!(p.routed.faults(), faults);
-}
-
-/// P4 item 0 (@engine-architect): the author's own push, stamped at 60, is stepped on time; the final
-/// cut at 64 leaves it out (its chain's head there is older), and a later cut includes it. With swaps on it is never
-/// `Dropped` (pe-api would re-send it): held over, re-run once a cut includes it, and swapped in applied; the live line
-/// is then the oracle's.
-#[test]
-fn the_author_s_push_a_final_cut_left_out_is_held_over_and_applied_never_dropped() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 56, Some(0), None);
-    let c64 = cut_at(&s, 8, 64);
-    let push = late.expect("held back");
-    let id = push.id();
-    s.add(push);
-    let mut changes = Vec::new();
-    let mut read = |live: &ReplicaImpl<PeWorld>| {
-        changes.extend(live.view().changes.iter().filter(|c| c.entry == id).map(|c| (c.outcome.clone(), c.corrected)));
-    };
-    live.advance(Frame(64), &mut s);
-    read(&live);
-    assert!(matches!(live.outcome(&id), Some((Frame(60), pe_seams::Outcome::Applied { .. }))), "stepped on time");
-    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
-    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
-    let faults = live.faults();
-    // The cuts from 72 up hold the push (its chain's next entry is at 84).
-    let mut present = 64;
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        read(&live);
-        if present % 8 == 0 && present >= 72 {
-            let _ = live.root_at_cut(&cut_at(&s, present / 8, present), &mut s);
-        }
-    }
-    let counts = live.reruns();
-    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
-    live.advance(Frame(present + 2), &mut s);
-    read(&live);
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(present + 2), &mut all);
-    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push again");
-    assert!(!changes.iter().any(|o| matches!(o.0, pe_seams::Outcome::Dropped { .. })), "never dropped: {changes:?}");
-    // S5 v1.13: its frame, 60, was below the final frame views carried (64): the swap's record is a correction.
-    assert!(matches!(changes.last(), Some((pe_seams::Outcome::Applied { .. }, true))), "applied last: {changes:?}");
-    assert!(!changes[0].1, "the first, live, record is no correction");
-    assert_eq!(live.faults(), faults);
-}
-
-/// A swap at the floor installed a state holding the author's own held-over push over the floor's key (glue item,
-/// fault 3: the returner of pe-app's loaded-machine dark row with every member reading cuts out 32 entries a tick,
-/// 2026-12-05, whose floor state held 206 of its own entries its floor's cut left out). The push at 48 is stepped on
-/// time, and the final cuts to 56 leave it out (its chain's head stays below it), so it is held over. Another
-/// author's push at 36 comes late, below the floor: a job, and with the present waiting at the floor, the swap's T was
-/// the floor, its state the copy's, which holds both. The floor's key must stay its cut's: a later cut that still
-/// leaves the push out was rooted from that key, `Diverged` where the fold's mark agreed with it (the app's row) and
-/// `Pending` for good where it didn't (this order on main). Now no swap lands on the floor; it comes once the present
-/// moves on, and a cut holding both pushes goes final at the oracle's root.
-#[test]
-fn a_swap_never_replaces_the_floor_s_key_with_a_state_its_cut_leaves_out() {
-    const OWN: u64 = 48;
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(36));
-    let late = late.expect("held back");
-    let mut live = live.with_reruns().with_swaps(15);
-    let own = s.entries[&Frame(OWN)][0].entry.clone();
-    assert_ne!(own.chain, late.entry.chain, "two authors");
-    // The sets made before the late push came, which leave the own push out: its chain stops below it.
-    let (mut before, mut ws_before, _) = small_pit(400, 16, 10_000, None, Some(36));
-    for es in ws_before.entries.values_mut() {
-        es.retain(|e| e.entry.chain != own.chain || e.entry.seq < own.seq);
-    }
-    let mut height = 0;
-    for f in (K..=56).step_by(K as usize) {
-        live.advance(Frame(f), &mut s);
-        before.advance(Frame(f), &mut ws_before);
-        height += 1;
-        let cut = cut_at(&ws_before, height, f);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(Some(root), before.grid_root(Frame(f)), "the set without the own push at {f}");
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    }
-    assert_eq!(live.floor_frame(), Frame(56));
-    let floor_set = vector_below(&ws_before, 56);
-    assert_eq!(live.key_vector(Frame(56)), Some(&floor_set), "the floor's key is its cut's");
-    s.add(late);
-    // The present waits at the floor while the job reaches it.
-    for _ in 0..200 {
-        live.advance(Frame(56), &mut s);
-    }
-    assert_eq!(live.key_vector(Frame(56)), Some(&floor_set), "the floor's key is still its cut's: {:?}", live.reruns());
-    // The present moves on: the swap lands above the floor, and a cut holding both pushes goes final.
-    let mut present = 56;
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let t = live.rerun_floor().expect("the swap");
-    assert!(t > Frame(56), "above the floor: T {t:?}");
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    let g = t.0 + K;
-    while present < g + 2 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    oracle.advance(Frame(present), &mut all);
-    let cut = cut_at(&s, height + 1, g);
-    let fc = FinalCut { cut, root: oracle.grid_root(Frame(g)).expect("the oracle's"), voters: vec![] };
-    let mut verdict = live.finalize(&fc, &mut s);
-    for _ in 0..100 {
-        if verdict != Finalized::NotReady {
-            break;
-        }
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        verdict = live.finalize(&fc, &mut s);
-    }
-    assert_eq!(verdict, Finalized::Agreed, "the cut at {g} holding both pushes, at the oracle's root");
-    assert_eq!(live.reruns().install_failed, 0, "the wait cost no failed install (@fable-reviewer's Low 3)");
-}
-
-/// Fault 3's guard (glue item): a floor state made wrong by hand, as the swap on the floor made it before the cure
-/// ([`ReplicaImpl::with_swap_at_the_floor`]), in the row's order. A later cut that leaves the held-over push out has its
-/// head below the floor's vector on that chain: it goes to rung 2, `Damaged` and counted, whichever answer the
-/// live-or-held choice would have given. With `marked`, as in the loaded-machine row, a second late push (at 30, below
-/// the floor) re-runs and swaps in above the cut, and the fold's mark at the floor agrees with the floor's key: the cut
-/// takes the live path from that key (a wrong root, `Diverged`). Without, it doesn't (`Pending` for good).
-fn floor_past_the_cut(marked: bool) {
-    const OWN: u64 = 48;
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(36));
-    let late = late.expect("held back");
-    let second = marked.then(|| {
-        let at = s.entries.get_mut(&Frame(30)).expect("a push at 30");
-        let e = at.remove(0);
-        if at.is_empty() {
-            s.entries.remove(&Frame(30));
-        }
-        e
-    });
-    let mut live = live.with_reruns().with_swaps(15).with_swap_at_the_floor();
-    let own = s.entries[&Frame(OWN)][0].entry.clone();
-    let (_, mut ws, _) = small_pit(400, 16, 10_000, None, None);
-    for es in ws.entries.values_mut() {
-        es.retain(|e| e.entry.chain != own.chain || e.entry.seq < own.seq);
-    }
-    let (mut before, mut ws_before, _) = small_pit(400, 16, 10_000, None, Some(36));
-    for es in ws_before.entries.values_mut() {
-        es.retain(|e| e.entry.chain != own.chain || e.entry.seq < own.seq);
-    }
-    let mut height = 0;
-    for f in (K..=56).step_by(K as usize) {
-        live.advance(Frame(f), &mut s);
-        before.advance(Frame(f), &mut ws_before);
-        height += 1;
-        let cut = cut_at(&ws_before, height, f);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    }
-    s.add(late);
-    for _ in 0..200 {
-        if live.reruns().swaps > 0 {
-            break;
-        }
-        live.advance(Frame(56), &mut s);
-    }
-    assert_eq!(live.rerun_floor(), Some(Frame(56)), "the swap on the floor (the hook)");
-    let mut present = 56;
-    if let Some(e) = second {
-        while present < 100 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-        }
-        s.add(e);
-        while live.reruns().swaps < 2 && present < 400 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-        }
-        let t2 = live.rerun_floor().expect("the second swap");
-        assert!(t2 > Frame(64), "the second swap above the cut: {t2:?}");
-        live.mark_the_floor_as_its_key();
-    }
-    present = present.max(66);
-    live.advance(Frame(present), &mut s);
-    let cut = cut_at(&ws, height + 1, 64);
-    let fc = FinalCut { cut, root: Hash([7; 32]), voters: vec![] };
-    let mut verdict = live.finalize(&fc, &mut s);
-    for _ in 0..20 {
-        if verdict != Finalized::NotReady {
-            break;
-        }
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        verdict = live.finalize(&fc, &mut s);
-    }
-    assert_eq!(verdict, Finalized::Damaged, "to rung 2, never a root from a wrong floor");
-    assert!(live.reruns().floor_past_cut > 0, "counted: {:?}", live.reruns());
-}
-
-#[test]
-fn a_floor_state_past_a_later_cut_s_head_sends_it_to_rung_2_not_a_wait() {
-    floor_past_the_cut(false);
-}
-
-#[test]
-fn a_floor_state_past_a_later_cut_s_head_sends_it_to_rung_2_not_a_wrong_root() {
-    floor_past_the_cut(true);
-}
-
-/// P4 item 0: a held-over push that S3 then voids reads `Dropped` with S3's reason, at the next final cut, and no
-/// job starts for it.
-#[test]
-fn a_held_over_push_s3_voids_reads_dropped_with_its_reason() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 56, Some(0), None);
-    let (c64, c72) = (cut_at(&s, 8, 64), cut_at(&s, 9, 72));
-    let push = late.expect("held back");
-    let id = push.id();
-    s.add(push);
-    live.advance(Frame(64), &mut s);
-    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
-    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
-    live.advance(Frame(72), &mut s);
-    let held: Vec<_> = live.view().changes.iter().filter(|c| c.entry == id).map(|c| c.outcome.clone()).collect();
-    assert!(held.is_empty(), "held over, no record yet: {held:?}");
-    s.voids.insert(id, pe_seams::agree::VoidReason::BackStamped);
-    let r72 = live.root_at_cut(&c72, &mut s).expect("a root without the push");
-    assert_eq!(live.finalize(&FinalCut { cut: c72, root: r72, voters: vec![] }, &mut s), Finalized::Agreed);
-    live.advance(Frame(74), &mut s);
-    let told: Vec<_> = live.view().changes.iter().filter(|c| c.entry == id).map(|c| c.outcome.clone()).collect();
-    assert_eq!(told, [pe_seams::Outcome::Dropped { reason: pe_seams::agree::VoidReason::BackStamped }]);
-    assert_eq!(live.reruns().started, 0);
-}
-
-/// P4: after the swap at T, a cut below T that holds the late push goes final with another root (a quorum this
-/// replica disagrees with). `Cv` stayed at the last agreed cut whose state is held, at 160, and its state lacks the
-/// push, stamped at 60; the copy's states below T are gone. So no replay from `Cv` gives the cut's root: rung 1
-/// refuses (`NotKept`) before restoring anything, the live state is unchanged, and the ladder goes on to rung 2.
-/// (Replaying from `Cv` anyway gave the line without the push, a wrong root, before this refusal.)
-#[test]
-fn rung_1_at_a_cut_holding_a_late_entry_below_cv_is_refused_for_rung_2() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 160, Some(0), None);
-    s.add(late.expect("held back"));
-    let mut present = 160;
-    while live.reruns().swaps == 0 && present < 400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let t = live.rerun_floor().expect("a swap frame");
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(present + 2), &mut all);
-    let below = Frame(t.0 - 8);
-    assert!(below.0 > 160, "between the floor and T");
-    let c_below = cut_at(&s, below.0 / 8 + 1000, below.0);
-    let bogus = Hash([7; 32]);
-    let verdict = live.finalize(&FinalCut { cut: c_below.clone(), root: bogus, voters: vec![] }, &mut s);
-    assert_eq!(verdict, Finalized::Diverged { mine: oracle.grid_root(below).expect("the oracle's") });
-    let (vector, frame) = (live.vector().clone(), live.view().frame);
-    assert_eq!(live.replay_to(&c_below, &mut s), Err(RootError::NotKept), "Cv's state lacks the late push");
-    assert_eq!((live.vector(), live.view().frame), (&vector, frame), "the live state is unchanged");
-    // At or above T too: Cv is the same.
-    let above = Frame(t.0 + 8);
-    live.advance(Frame(above.0 + 2), &mut s);
-    let c_above = cut_at(&s, above.0 / 8, above.0);
-    assert_eq!(live.replay_to(&c_above, &mut s), Err(RootError::NotKept));
-}
-
 /// The donor's whole state at `cut`, as rung 2 fetches it (peworld.rs's `full_import`): no object is created or
 /// removed in the pit.
 fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> CutImport {
-    let root = donor.root_at_cut(cut, s).expect("the donor's root");
+    // M2 F6 E (F5): the donor holds its newest state at or below the frame (`hold_at`); the import goes by that
+    // signed frame (`import.cut.at.frame`).
+    let (frame, root, heads) = donor.hold_at(cut.at.frame, s).expect("the donor's state");
+    let cut = &Cut { at: CutRef { frame, ..cut.at }, heads };
     let mut keys: Vec<LeafKey> =
         donor.world().world().store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
     keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
@@ -3238,9 +2406,8 @@ fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> C
 
 /// P4 C3: a swap whose installed state doesn't have the copy's root is refused. The backup goes back, so the live line
 /// is the one without the late push, unchanged; one fault is counted, and no new job starts (it would repeat it). The
-/// cuts holding the push are the live line's again (@engine-architect's M1): its root there isn't the others', so such
-/// a cut goes final as `Diverged`; rung 1 refuses, as `Cv`'s state lacks the push; and rung 2's import at the cut
-/// takes this replica's floor past it, with the others' root.
+/// frames holding the push are the live line's again (@engine-architect's M1): its root there isn't the others', and
+/// (M2 F6 E) the repair's import of their state at a signed frame takes this replica's history past it.
 #[test]
 fn a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_unchanged() {
     let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
@@ -3271,25 +2438,433 @@ fn a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_
     assert_eq!(live.vector(), without.vector(), "the live line is the one without the late push");
     let next = present / 8 * 8;
     assert_eq!(live.grid_root(Frame(next)), without.grid_root(Frame(next)), "and so is its root at {next}");
-    // M1: the ladder takes the floor past a cut holding the push.
+    // M1, M2 F6 E: the repair imports the others' state at a signed frame holding the push.
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(Frame(present), &mut all);
-    let f = 168;
-    let c = cut_at(&s, 5000, f);
-    let theirs = oracle.root_at_cut(&c, &mut all).expect("the others' root");
-    assert_ne!(live.root_at_cut(&c, &mut s).ok(), Some(theirs), "mine lacks the push");
-    let verdict = live.finalize(&FinalCut { cut: c.clone(), root: theirs, voters: vec![] }, &mut s);
-    assert!(matches!(verdict, Finalized::Diverged { .. }), "{verdict:?}");
-    assert_eq!(live.replay_to(&c, &mut s), Err(RootError::NotKept), "rung 1: Cv's state lacks the push");
+    let c = cut_at(&s, 5000, 168);
     let import = full_import(&mut oracle, &mut all, &c);
-    assert_eq!(live.import_at_cut(&GroupSel::Domain, import, &mut s), Ok(theirs), "rung 2");
-    assert_eq!(live.finalize(&FinalCut { cut: c, root: theirs, voters: vec![] }, &mut s), Finalized::Agreed);
+    let (f, theirs) = (import.cut.at.frame.0, import.target_root);
+    assert!(f > 60, "a frame holding the push: {f}");
+    assert_ne!(live.grid_root(Frame(f)), Some(theirs), "mine lacks the push");
+    assert_eq!(live.import_signed(Frame(f), theirs, import, &s), Ok(theirs), "the repair");
     assert_eq!(live.floor_frame(), Frame(f));
     present += 8;
     live.advance(Frame(present), &mut s);
     oracle.advance(Frame(present), &mut all);
     let next = present / 8 * 8;
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the others' line from there, at {next}");
+}
+
+/// (M2 A4) A history fetch: the pushed pit's push at 60 reaches this member below anything it would re-run from, so
+/// its only way in is the others' image at a signed frame g below it (here the change report is taken away, as for an
+/// entry below the member's base). The image becomes a re-run job's base; the job steps g up with the push and swaps
+/// in near the present. The live line then ends as the never-late oracle's, with nothing below T left of the old line.
+/// With `hold`, the push stamped there is kept back from the live source too, and returned. Returns the live replica
+/// (after the swap), its source, the oracle and its source, g, the present, and the push held.
+#[allow(clippy::type_complexity)]
+fn history_fetched(
+    hold: Option<u64>,
+) -> (ReplicaImpl<PeWorld>, Source, ReplicaImpl<PeWorld>, Source, Frame, u64, Option<SignedEntry>) {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    let held = hold.map(|f| {
+        let at = s.entries.get_mut(&Frame(f)).expect("a push there");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(f));
+        }
+        e
+    });
+    drive(&mut live, &mut s, 160, Some(0), None);
+    // The old line's state at 160, held to serve: the swap lets it go.
+    let (_, old, _) = live.hold_at(Frame(160), &s).expect("an old-line state");
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    assert!(g < Frame(60), "the image is below the push: {g:?}");
+    // The live line lacks the push at 60 while its chain's later entries step: frames above it with that hole go
+    // unrecorded until a swap brings it in (@vdw-physics' hole rule, 964c41387).
+    let before = live.sig_counts().unrecorded;
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs), "the job is based");
+    let status = |live: &ReplicaImpl<PeWorld>| pe_seams::Replica::rerun_status(live).history;
+    assert!(status(&live).is_some_and(|h| h.base == g), "the history job: {:?}", status(&live));
+    let mut present = 160;
+    let mut checked_seen = false;
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        checked_seen |= status(&live).is_some_and(|h| h.checked);
+        if checked_seen {
+            assert!(
+                pe_seams::Replica::history_base_snapshot(&live).is_some_and(|(f, _)| f == g) || status(&live).is_none()
+            );
+        }
+    }
+    let counts = live.reruns();
+    assert_eq!(
+        (counts.history_started, counts.history_swaps, counts.history_mismatches, counts.history_failed),
+        (1, 1, 0, 0),
+        "{counts:?}"
+    );
+    assert!(checked_seen, "the check was seen before the swap");
+    assert_eq!(status(&live), None, "no history job after its swap");
+    assert!(pe_seams::Replica::tree(&live, &old).is_none(), "no held state of the old line after the swap");
+    // The copy's signature records at the frames it passed (120 among them) build on the image's heads, the new
+    // history's base: every one recorded.
+    assert_eq!(live.sig_counts().unrecorded, before, "{:?}", live.sig_counts());
+    (live, s, oracle, all, g, present, held)
+}
+
+#[test]
+fn a_history_fetch_s_image_is_a_re_run_base_and_its_swap_ends_on_the_oracle_s_line() {
+    let (mut live, mut s, mut oracle, mut all, _, mut present, _) = history_fetched(None);
+    let faults = live.faults();
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+    // The same heads: the live vector is based on the image's root (its counts start at g), the oracle's from the start.
+    let heads = |v: &Vector| v.chains().map(|(c, m)| (*c, m.seq, m.entry)).collect::<Vec<_>>();
+    assert_eq!(heads(live.vector()), heads(oracle.vector()));
+    assert_eq!(live.faults(), faults);
+}
+
+/// (M2 A4, @api-eng's e2e run) A history job whose first frames the source doesn't hold yet (agreement still fetching
+/// below the member's old base after its re-base, the source's kept start at or below them) waits for them, with no
+/// fault and no failure, and swaps in once they come: the live line ends on the oracle's.
+#[test]
+fn a_history_job_waits_for_frames_the_source_is_still_fetching() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    // Nothing below 120 is there yet, though the source keeps from g on.
+    s.gone = Frame(120);
+    let faults = live.faults();
+    let mut present = 160;
+    for _ in 0..30 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().history_failed, 0, "{:?}", live.reruns());
+    assert!(pe_seams::Replica::rerun_status(&live).history.is_some(), "the job waits");
+    s.gone = Frame(0);
+    while live.reruns().history_swaps == 0 && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "{:?}", live.reruns());
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+/// (M2 A4, @world-chunks) A history job's gap frames at or above the source's h aren't complete yet (agreement relinking
+/// below the member's old base after its re-base): the job waits on them, no fault, and doesn't swap while h stays
+/// low; once h climbs past the gap it goes on and swaps in on the oracle's line.
+#[test]
+fn a_history_job_waits_on_h_inside_the_gap() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    // The member's old base, 160: the gap is [g, 160).
+    s.kept = Frame(160);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    // The re-base: kept from g, h low while the gap relinks.
+    s.kept = g;
+    s.horizon = Some(g);
+    let faults = live.faults();
+    let mut present = 160;
+    for _ in 0..30 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.history_swaps, counts.history_failed), (0, 0), "it waits while h is low: {counts:?}");
+    s.horizon = Some(Frame(160));
+    while live.reruns().history_swaps == 0 && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!((live.reruns().history_swaps, live.faults()), (1, faults), "{:?}", live.reruns());
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+/// (M2 A4, @engine-architect's condition 4) A change below g reported while a history job runs: the job can't take it
+/// (its base is g) and the new history holds no state below g, so after the swap it is a re-run with no base: counted as
+/// any no-base is (`no_base`, a fault, and kept as lost), never silent.
+#[test]
+fn a_change_below_a_history_job_s_base_is_counted_as_a_no_base() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    // A push at 30, below g, kept back from the start.
+    let below = {
+        let at = s.entries.get_mut(&Frame(30)).expect("a push at 30");
+        let e = at.remove(0);
+        if at.is_empty() {
+            s.entries.remove(&Frame(30));
+        }
+        e
+    };
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    // The donor's image from its young ring, at 48: between 30 and the push at 60 (its kept states further back are
+    // sparse today, @vdw-physics' `hold_at` item).
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(56), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    assert!(g > Frame(30), "{g:?}");
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    s.add(below);
+    s.changed = Some(Frame(30));
+    let (no_base, faults) = (live.reruns().no_base, live.faults());
+    let mut present = 160;
+    while live.reruns().no_base == no_base && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.history_swaps, counts.no_base), (1, no_base + 1), "{counts:?}");
+    assert!(live.faults() > faults, "counted as a fault");
+}
+
+/// (M2 A4, @engine-architect's M1) A late change taken before a history job starts (the push at 60, its change
+/// reported) goes back pending when that job ends without its swap: its image's root is wrong, or the job is cancelled
+/// once checked. Its own job then runs and swaps in, and the live line ends on the oracle's: the change is neither lost
+/// nor uncounted.
+fn a_superseded_change_comes_back(cancel: bool) {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    live.advance(Frame(162), &mut s);
+    assert!(pe_seams::Replica::rerun_status(&live).under_way, "the push's re-run is under way");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(162), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    let mut present = 162;
+    if cancel {
+        assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        pe_seams::Replica::cancel_history(&mut live);
+    } else {
+        let got = live.rerun_from_signed(g, pe_seams::Hash([1; 32]), import, &s);
+        assert!(matches!(got, Err(pe_seams::ImportError::RootMismatch { .. })), "{got:?}");
+    }
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    for _ in 0..8 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    oracle.advance(Frame(present), &mut all);
+    let counts = live.reruns();
+    assert_eq!((counts.history_swaps, counts.swaps, counts.no_base), (0, 1, 0), "{counts:?}");
+    // The job under way when the history job started was dropped, counted, never done.
+    assert_eq!(counts.started, counts.done + counts.history_superseded + counts.history_started, "{counts:?}");
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+}
+
+#[test]
+fn a_late_change_a_history_job_superseded_comes_back_when_its_image_is_wrong() {
+    a_superseded_change_comes_back(false);
+}
+
+#[test]
+fn a_late_change_a_history_job_superseded_comes_back_when_it_is_cancelled() {
+    a_superseded_change_comes_back(true);
+}
+
+/// (M2 A4, @engine-architect's L1) After a history swap, a donor's `hold_at` in [g, T) never serves the old line: while
+/// the swap's T stands it answers nothing between the swap's lowest late entry and T (the replaced line's; M2 F6 E,
+/// @engine-architect's ruling on row 2: at or below that entry, the state served is the new history's, as the oracle
+/// computes it), and at or above T it serves the new history's state, the set's as the oracle computes it. [I] Under
+/// E the swap's T doesn't end yet (`end_swap` waits on a final cut), so the new first state at g is not served below
+/// T in this row.
+#[test]
+fn after_a_history_swap_hold_at_serves_the_new_history() {
+    let (mut live, mut s, mut oracle, mut all, _, mut present, _) = history_fetched(None);
+    let t = live.rerun_floor().expect("the history swap's T");
+    let low = live.t_line_from();
+    eprintln!("MEASURED T {t:?}, late low {low:?}");
+    if let Some((f, root, heads)) = live.hold_at(Frame(100), &s) {
+        assert!(low.is_some_and(|l| f <= l), "nothing in (L {low:?}, T {t:?}) while it stands: {f:?}");
+        assert_eq!(oracle.root_of_set(f, &heads, &all), Ok(root), "the new history's state at {f:?}");
+    }
+    present += 16;
+    live.advance(Frame(present), &mut s);
+    oracle.advance(Frame(present), &mut all);
+    let (f, root, heads) = live.hold_at(Frame(present - 8), &s).expect("a state at or above T");
+    assert!(f >= t, "{f:?}, T {t:?}");
+    assert_eq!(oracle.root_of_set(f, &heads, &all), Ok(root), "the new history's state at {f:?}");
+}
+
+/// (M2 A4, @api-eng; @engine-architect's list) A history fetch's job cancelled once checked (the driver couldn't
+/// re-base), before its swap: no swap, nothing counted, no history job after, the live state, frame and vector
+/// untouched at the cancel, no held state of the image left, and the live line's root as it was. A cancel with no job
+/// running does nothing.
+#[test]
+fn a_history_fetch_s_job_cancelled_after_its_check_changes_nothing() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    // With no job running, a cancel does nothing.
+    let (vector, frame) = (live.vector().clone(), live.frame());
+    pe_seams::Replica::cancel_history(&mut live);
+    assert_eq!((live.vector(), live.frame(), live.reruns().history_failed), (&vector, frame, 0));
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    live.advance(Frame(162), &mut s);
+    let status = pe_seams::Replica::rerun_status(&live).history;
+    assert!(status.is_some_and(|h| h.checked), "checked: {status:?}");
+    let (vector, frame, faults) = (live.vector().clone(), live.frame(), live.faults());
+    pe_seams::Replica::cancel_history(&mut live);
+    assert_eq!(pe_seams::Replica::rerun_status(&live).history, None);
+    assert_eq!((live.vector(), live.frame(), live.faults()), (&vector, frame, faults), "untouched at the cancel");
+    assert!(pe_seams::Replica::tree(&live, &theirs).is_none(), "no held state of the image");
+    assert!(pe_seams::Replica::history_base_snapshot(&live).is_none());
+    let mut present = 162;
+    for _ in 0..40 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.history_swaps, counts.history_mismatches, counts.history_failed), (0, 0, 0), "{counts:?}");
+    let (mut without, mut s2, _) = small_pit(400, 16, 10_000, None, Some(60));
+    without.advance(Frame(present), &mut s2);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), without.grid_root(Frame(next)), "the live line as it was, at {next}");
+}
+
+/// (M2 A4, @engine-architect's condition 1) A history fetch's image whose root isn't the signed one: the job's check
+/// refuses it (here on this thread, jobs not threaded), `RootMismatch` with the root got, counted as a mismatch and not
+/// a fault, and the live line, its job state and its frame unchanged.
+#[test]
+fn a_history_fetch_s_image_with_a_wrong_root_changes_nothing() {
+    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let g = import.cut.at.frame;
+    let (vector, frame, faults) = (live.vector().clone(), live.frame(), live.faults());
+    let wrong = pe_seams::Hash([1; 32]);
+    let got = live.rerun_from_signed(g, wrong, import, &s);
+    assert!(matches!(got, Err(pe_seams::ImportError::RootMismatch { .. })), "{got:?}");
+    let counts = live.reruns();
+    assert_eq!((counts.history_mismatches, counts.history_failed, counts.history_swaps), (1, 0, 0), "{counts:?}");
+    assert_eq!((live.vector(), live.frame(), live.faults()), (&vector, frame, faults));
+    assert_eq!(pe_seams::Replica::rerun_status(&live).history, None);
+    assert!(pe_seams::Replica::history_base_snapshot(&live).is_none());
+}
+
+/// (M2 A4) A history fetch's job whose feed meets a frame the source no longer keeps fails: counted once as
+/// `history_failed` (and the protocol fault a lost feed is), and the live line is as it was.
+#[test]
+fn a_history_fetch_s_job_whose_feed_is_dropped_fails_and_leaves_the_live_line() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs));
+    // The source drops everything below 100 before the job's feed reaches it: below its kept start, so gone.
+    s.gone = Frame(100);
+    s.kept = Frame(100);
+    let (vector, faults) = (live.vector().clone(), live.faults());
+    let mut present = 160;
+    while live.reruns().history_failed == 0 && present < 240 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.history_failed, counts.history_swaps, counts.history_mismatches), (1, 0, 0), "{counts:?}");
+    assert_eq!(pe_seams::Replica::rerun_status(&live).history, None);
+    assert_eq!(live.faults(), faults + 1, "a lost feed is a fault");
+    let (mut without, mut s2, _) = small_pit(400, 16, 10_000, None, Some(60));
+    without.advance(Frame(present), &mut s2);
+    assert_eq!(live.vector(), without.vector(), "the live line, without the push, as it was");
+    let _ = vector;
+}
+
+/// (M2 A4, @engine-architect's condition 2) After a history swap based at g, a late push in [g, T), below the floor,
+/// re-runs from the new history's states (the image's at g, or the copy's) and swaps in: the live line ends as the
+/// oracle's, with no base lost.
+#[test]
+fn a_late_push_between_a_history_job_s_base_and_its_swap_re_runs_from_the_new_history() {
+    // The push at 54 (just above g, below the floor once the swap is in) is kept back from this member until after it.
+    let (mut live, mut s, mut oracle, mut all, g, mut present, late) = history_fetched(Some(54));
+    assert!(
+        g < Frame(54) && live.floor_frame() > Frame(54),
+        "the push is in (g, floor): {g:?}, {:?}",
+        live.floor_frame()
+    );
+    let (swaps, faults) = (live.reruns().swaps, live.faults());
+    s.add(late.expect("the push at 54"));
+    while live.reruns().swaps < swaps + 1 && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    for _ in 0..8 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    oracle.advance(Frame(present), &mut all);
+    let counts = live.reruns();
+    assert_eq!((counts.no_base, counts.failed, counts.swaps), (0, 0, swaps + 1), "{counts:?}");
+    // Its base is the new history's (the copy's state at its base, or the first state), never the old line's.
+    assert_eq!((counts.base_derived, counts.base_ring), (0, 0), "{counts:?}");
+    assert!(counts.base_swapped + counts.base_first > 0, "{counts:?}");
+    assert_eq!(live.faults(), faults);
+    let next = present / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
 }
 
 /// P4: finality close to the present (the floor at 160, the push stamped at 150, a swap window of 15): the job parks
@@ -3311,269 +2886,40 @@ fn the_job_parks_at_or_above_the_floor_when_finality_is_near_the_present() {
     assert!(live.rerun_floor().is_some_and(|t| t >= Frame(160)), "T {:?}", live.rerun_floor());
 }
 
-/// A held-over push whose re-run hasn't started holds the tail told to the source at or below its frame, however far
-/// the horizon goes, so the source keeps the frame a later cut that includes it re-runs from: the final cuts at 64,
-/// 72, 80 and 88 leave the author's push at 60 out (its chain's head stays at 64's) while the horizon rises with them.
-/// Before this the tail passed 60, the source could drop the frame, and the cut that included the push started no
-/// re-run: pe-app's dark row (2026-12-01), where a member back from 8 s dark stopped finalizing at 654.
+/// M2 F5 (@fable-reviewer's (c), @neon-reviewer's 1): a late push below the floor, waiting for its job, and again
+/// with its swap standing. While it waits, `hold_at` answers no frame above it (the live line lacks it); with the swap
+/// standing, none between it and the swap's frame (the replaced line's states lack it): asked there, a state at or
+/// below the late entry (M2 F6 E, @engine-architect's ruling on row 2; none at all before it).
 #[test]
-fn a_held_over_push_holds_the_tail_at_or_below_its_frame() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+fn hold_at_answers_below_a_waiting_late_entry_and_at_or_above_a_standing_swap() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(150));
     let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 56, Some(0), None);
-    let c64 = cut_at(&s, 8, 64);
-    let push = late.expect("held back");
-    let chain = push.entry.chain;
-    let before = c64.heads.iter().find(|h| h.chain == chain).copied();
-    s.add(push);
-    live.advance(Frame(64), &mut s);
-    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
-    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
-    for (height, f) in [(9, 72), (10, 80), (11, 88)] {
-        s.horizon = Some(Frame(f));
-        live.advance(Frame(f), &mut s);
-        let mut cut = cut_at(&s, height, f);
-        cut.heads.retain(|h| h.chain != chain);
-        cut.heads.extend(before);
-        cut.heads.sort_by_key(|h| h.chain);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root without the push");
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    }
-    live.advance(Frame(90), &mut s);
-    assert_eq!(live.floor_frame(), Frame(88));
-    assert!(!s.tails.is_empty() && s.tails.iter().all(|t| t.0 <= 60), "the tails: {:?}", s.tails);
-    assert_eq!(live.faults(), 0);
-}
-
-/// The fold's restart at a risen tail (v0.1.3's cliff, the 40 s dark row's member 2): the author's push at 60 is held
-/// over through the final cuts at 64 to 88, which leave it out, so the kept state at 88 lacks it. The cut at 136 holds
-/// it; its re-run swaps in at T while the horizon is still 0, and the swap winds the fold back below the states it
-/// hands over. A cut below T then moves the floor to 96, which the fold hasn't marked, and the horizon to 96. The tail
-/// rose to 88, above the fold, the fold started again from 88's state, and every set it marked from there lacked the
-/// push: no cut at or above T matched T's held state (C1), and each stayed `Pending` for good. The fold's own mark at
-/// 88 holds it; and since the tail rests only on a valid base, it no longer rises onto 88's state at all.
-#[test]
-fn after_the_tail_passes_a_held_over_push_the_cuts_at_or_above_t_still_root() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 56, Some(0), None);
-    let c64 = cut_at(&s, 8, 64);
-    let push = late.expect("held back");
-    let chain = push.entry.chain;
-    let before = c64.heads.iter().find(|h| h.chain == chain).copied();
-    s.add(push);
-    live.advance(Frame(64), &mut s);
-    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
-    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
-    for (height, f) in [(9, 72), (10, 80), (11, 88)] {
-        live.advance(Frame(f), &mut s);
-        let mut cut = cut_at(&s, height, f);
-        cut.heads.retain(|h| h.chain != chain);
-        cut.heads.extend(before);
-        cut.heads.sort_by_key(|h| h.chain);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root without the push");
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    }
-    // The present runs on to 136; the cut there holds the push, so its re-run starts. The horizon stays at 0 through
-    // the swap, so the tail is the first state, and the swap hands its states over from below the fold's floor mark.
-    let mut present = 136;
-    live.advance(Frame(present), &mut s);
-    let _ = live.root_at_cut(&cut_at(&s, present / 8, present), &mut s);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let late = late.expect("held back");
+    let stamp = late.entry.stamp;
+    s.add(late);
+    let mut present = 160;
+    let (mut waiting, mut standing, mut below) = (Vec::new(), Vec::new(), Vec::new());
     while live.reruns().swaps == 0 && present < 400 {
         present += 2;
         live.advance(Frame(present), &mut s);
-        if present % 8 == 0 {
-            let _ = live.root_at_cut(&cut_at(&s, present / 8, present), &mut s);
+        if live.rerun_floor().is_none() {
+            waiting.push(live.hold_at(Frame(present), &s).map(|h| h.0));
         }
     }
-    let counts = live.reruns();
-    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
-    let t = live.rerun_floor().expect("a swap frame");
-    assert!(t.0 > 96, "T above the cut below it: {t:?}");
-    // A cut below T goes final (C2): the floor moves to 96, which the fold hasn't marked.
-    let c96 = cut_at(&s, 12, 96);
-    let r96 = live.root_at_cut(&c96, &mut s).expect("the copy's root below T");
-    assert_eq!(live.finalize(&FinalCut { cut: c96, root: r96, voters: vec![] }, &mut s), Finalized::Agreed);
-    s.horizon = Some(Frame(96));
-    // A cut at or above T roots from T's held state within a few advances.
-    let above = (t.0 / 8 + 1) * 8;
-    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(above + 2), &mut all);
-    let cut = cut_at(&s, above / 8, above);
-    let mut root = Err(RootError::Pending);
-    for p in (present + 2..=present + 40).step_by(2) {
-        live.advance(Frame(p.max(above + 2)), &mut s);
-        root = live.root_at_cut(&cut, &mut s);
-        if root != Err(RootError::Pending) {
-            break;
-        }
-    }
-    // 88's state left the push out: no base for it, so the tail stays at or below the push.
-    assert!(s.tails.last().is_some_and(|t| t.0 <= 60), "the tails: {:?}", s.tails);
-    assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
-    let counts = live.reruns();
-    assert_eq!((counts.stranded, counts.fold_fallback_after_swap), (0, 0), "{counts:?}");
-    assert_eq!(live.faults(), 0);
-}
-
-/// The C1/C2 backstop's grace, in asks of one per advance of 2 frames: 10 cut intervals of [`K`] frames.
-const STRANDED_ASKS: u64 = 10 * K / 2;
-/// The backstop's forced rows ask each stranded cut for a "view" of this many advances before the next one, as
-/// pe-agree asks for one candidate at a time until its view times out.
-const VIEW_ASKS: u64 = 10;
-
-/// The backstop's forced setup: the late push at 60 re-runs from below the floor (64) and swaps in at T, well above
-/// it. Each row then has the source's `entries_for_cut` leave out a push that some cuts include, a source breaking its
-/// promise silently (not a path found in the replica), so those cuts can't root from the swap's line and nothing that
-/// runs can change that. Returns the replica, the source, the present and T.
-fn swapped_above_the_floor() -> (ReplicaImpl<PeWorld>, Source, u64, Frame) {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 64, Some(0), None);
-    s.add(late.expect("held back"));
-    let mut present = 136;
-    live.advance(Frame(present), &mut s);
-    while live.reruns().swaps == 0 && present < 400 {
+    let t = live.rerun_floor().expect("the swap stands");
+    for _ in 0..4 {
         present += 2;
         live.advance(Frame(present), &mut s);
-        if present % 8 == 0 {
-            let _ = live.root_at_cut(&cut_at(&s, present / 8, present), &mut s);
-        }
+        standing.push(live.hold_at(Frame(present), &s).map(|h| h.0));
+        // Asked below T: only the replaced line's states are between the late entry and T, so one at or below it.
+        below.push(live.hold_at(Frame(t.0 - 1), &s).map(|h| h.0));
     }
-    let counts = live.reruns();
-    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
-    let t = live.rerun_floor().expect("a swap frame");
-    assert!(t.0 > 128 && live.floor_frame() < Frame(84), "T {t:?}, floor {:?}", live.floor_frame());
-    (live, s, present, t)
-}
-
-/// The push stamped at `f`.
-fn push_at(s: &Source, f: u64) -> pe_seams::EntryRef {
-    s.entries.get(&Frame(f)).and_then(|es| es.first()).expect("a push").id()
-}
-
-/// Asks `cut` once per advance of 2 frames, `n` times or until it answers other than `Pending`: the answers.
-fn ask(
-    live: &mut ReplicaImpl<PeWorld>,
-    s: &mut Source,
-    p: &mut u64,
-    cut: &Cut,
-    n: u64,
-) -> Vec<Result<Hash, RootError>> {
-    let mut answers = Vec::new();
-    for _ in 0..n {
-        *p += 2;
-        live.advance(Frame(*p), s);
-        let root = live.root_at_cut(cut, s);
-        answers.push(root);
-        if root != Err(RootError::Pending) {
-            break;
-        }
-    }
-    answers
-}
-
-/// The cuts at or above T from `above` on, every 8 frames, which hold the push stamped at 102 the source hides from
-/// them; the push is no chain's head in them (its author's next one is at 126), so the fold's L1 check passes and C1
-/// is what fails.
-fn hidden_above_t(s: &mut Source, t: Frame, n: u64) -> (u64, Vec<Cut>) {
-    let above = ((t.0 / 8 + 1) * 8).max(128);
-    s.hidden = Some((Frame(above), push_at(s, 102)));
-    (above, (0..n).map(|i| cut_at(s, above / 8 + i, above + 8 * i)).collect())
-}
-
-/// The C1/C2 backstop (forced, [`swapped_above_the_floor`]): a run of three covered cuts stranded at C1, each asked
-/// for a view in turn with none rooting between them, goes to rung 2 once its oldest has waited ten cut intervals.
-/// Before the backstop each stayed `Pending` for good: the replica's final frame stopped with no fault and no repair
-/// (the cliff's 40 s row's shape). Every cut of the run then answers `Damaged`, and the run counts once.
-#[test]
-fn a_run_of_three_cuts_stranded_at_c1_goes_to_rung_2() {
-    let (mut live, mut s, present, t) = swapped_above_the_floor();
-    let (above, cuts) = hidden_above_t(&mut s, t, 3);
-    let mut p = present.max(above + 16);
-    for cut in &cuts[..2] {
-        let answers = ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS);
-        assert_eq!(answers, vec![Err(RootError::Pending); VIEW_ASKS as usize]);
-    }
-    let answers = ask(&mut live, &mut s, &mut p, &cuts[2], 4 * STRANDED_ASKS);
-    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
-    assert!(2 * VIEW_ASKS + answers.len() as u64 > STRANDED_ASKS, "not before the run's oldest waited: {answers:?}");
-    for cut in &cuts[..2] {
-        assert_eq!(live.root_at_cut(cut, &mut s), Err(RootError::Damaged), "the whole run");
-    }
-    assert_eq!(live.reruns().stranded, 1, "the run counts once");
-    assert_eq!(
-        (STRANDED_ASKS, 3),
-        (pe_replica::replica::STRANDED_INTERVALS * K / 2, pe_replica::replica::STRANDED_RUN)
-    );
-}
-
-/// The C1/C2 backstop (forced): one stranded cut asked alone, as for one long view, never fires. A cut built before
-/// its proposer held an entry this member holds below T names a smaller set, and agreement may ask for it alone for
-/// seconds on a slow link; a later one roots (@fable-reviewer).
-#[test]
-fn one_stranded_cut_asked_alone_for_a_long_view_stays_pending() {
-    let (mut live, mut s, present, t) = swapped_above_the_floor();
-    let (above, cuts) = hidden_above_t(&mut s, t, 1);
-    let mut p = present.max(above);
-    let answers = ask(&mut live, &mut s, &mut p, &cuts[0], 4 * STRANDED_ASKS);
-    assert_eq!(answers, vec![Err(RootError::Pending); 4 * STRANDED_ASKS as usize]);
-    assert_eq!((live.reruns().stranded, live.reruns().stranded_alone), (0, 0));
-    // Past four times the grace it is the backstop's known limit (a hang re-proposing the same cut): counted once,
-    // never repaired (@engine-architect's L2).
-    let answers = ask(&mut live, &mut s, &mut p, &cuts[0], STRANDED_ASKS);
-    assert_eq!(answers, vec![Err(RootError::Pending); STRANDED_ASKS as usize]);
-    assert_eq!((live.reruns().stranded, live.reruns().stranded_alone), (0, 1));
-}
-
-/// The C1/C2 backstop (forced): a covered cut that roots ends the run (@fable-reviewer's M1, @engine-architect's N2).
-/// Two cuts are stranded a view each; another covered cut, below the frame from which the source hides the push,
-/// roots; the next stranded cut starts a new run, so nothing fires at the old run's deadline, and the new run goes to
-/// rung 2 only once it holds three cuts and its oldest has waited ten cut intervals. A counted cut stays `Damaged`
-/// across a later root (N1).
-#[test]
-fn a_root_ends_the_run_of_stranded_cuts_and_a_counted_cut_stays_damaged() {
-    let (mut live, mut s, present, t) = swapped_above_the_floor();
-    let (above, cuts) = hidden_above_t(&mut s, t, 5);
-    let other = cut_at(&s, above / 8 + 500, above - 8);
-    let mut p = present.max(above + 32);
-    for cut in &cuts[..2] {
-        assert_eq!(ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS), vec![Err(RootError::Pending); VIEW_ASKS as usize]);
-    }
-    assert!(live.root_at_cut(&other, &mut s).is_ok(), "the other covered cut roots");
-    let mut since_root = 0;
-    for cut in &cuts[2..4] {
-        let answers = ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS);
-        assert_eq!(answers, vec![Err(RootError::Pending); VIEW_ASKS as usize]);
-        since_root += VIEW_ASKS;
-    }
-    // Without the root, the first run would have fired here (three cuts, its oldest 2 views + 20 asks old).
-    let answers = ask(&mut live, &mut s, &mut p, &cuts[4], 4 * STRANDED_ASKS);
-    since_root += answers.len() as u64;
-    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
-    assert!(since_root > STRANDED_ASKS, "not before the new run's oldest waited: {since_root}");
-    assert!(live.root_at_cut(&other, &mut s).is_ok(), "a later root");
-    assert_eq!(ask(&mut live, &mut s, &mut p, &cuts[4], 2), vec![Err(RootError::Damaged)], "stays Damaged");
-    assert_eq!(live.root_at_cut(&cuts[0], &mut s), Err(RootError::Pending), "the ended run's cuts start over");
-    assert_eq!(live.reruns().stranded, 1, "counted once");
-}
-
-/// The C1/C2 backstop (forced) below T: the source hides the push stamped at 84 from the cuts at or above 112, which
-/// include it (its author's next push is at 108, so it is no head). The copy passed 112, 120 and 128 with it, so
-/// those cuts' sets never match what it passed (C2), and the copy is gone. A run of the three goes to rung 2.
-#[test]
-fn a_run_of_three_cuts_stranded_below_t_goes_to_rung_2() {
-    let (mut live, mut s, present, t) = swapped_above_the_floor();
-    s.hidden = Some((Frame(112), push_at(&s, 84)));
-    let cuts: Vec<Cut> = [112, 120, 128].iter().map(|&f| cut_at(&s, f / 8 + 900, f)).collect();
-    assert!(cuts.iter().all(|c| c.at.frame < t), "below T {t:?}");
-    let mut p = present;
-    for cut in &cuts[..2] {
-        assert_eq!(ask(&mut live, &mut s, &mut p, cut, VIEW_ASKS), vec![Err(RootError::Pending); VIEW_ASKS as usize]);
-    }
-    let answers = ask(&mut live, &mut s, &mut p, &cuts[2], 4 * STRANDED_ASKS);
-    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
-    assert_eq!(live.reruns().stranded, 1);
+    eprintln!("MEASURED late at {stamp:?}, T {t:?}: waiting {waiting:?}, standing {standing:?}, below T {below:?}");
+    assert!(!waiting.is_empty() && waiting.iter().flatten().all(|f| *f <= stamp), "{waiting:?}");
+    assert!(standing.iter().all(|f| f.is_none_or(|f| f >= t)), "{standing:?}");
+    assert_eq!(live.t_line_from(), Some(stamp), "L, the late entry's frame");
+    assert!(below.iter().all(|f| f.is_some_and(|f| f <= stamp)), "{below:?}");
 }
 
 /// The tail rests only on a valid base (v0.1.3's cliff, the 40 s dark row's member 1, which was never dark). One
@@ -3601,8 +2947,10 @@ fn backlog_in_chunks(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, Source, u64, u
     // The others' cuts go final to 192 without the dark chain past 30.
     drive(&mut live, &mut s, 200, Some(1), None);
     assert_eq!(live.floor_frame(), Frame(192));
+    // M2 F6 E: the floor goes on trailing the present by a cut, by time, as the cuts going final moved it.
+    live.set_on_loop_cap(K);
     let mut present = 200;
-    let mut height = 1000;
+    let height = 1000;
     // One chunk arrives: the horizon reaches the chain's newest stamp in it, and the present runs on, the cuts holding
     // it rooting and going final, until its re-run has swapped in.
     let mut chunk = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, entries: Vec<SignedEntry>, swaps: u64| {
@@ -3614,13 +2962,6 @@ fn backlog_in_chunks(gone: Option<u64>) -> (ReplicaImpl<PeWorld>, Source, u64, u
         while live.reruns().swaps < swaps && present < 1200 {
             present += 2;
             live.advance(Frame(present), s);
-            if present % 8 == 0 {
-                height += 1;
-                let cut = cut_at(s, height, present - 8);
-                if let Ok(root) = live.root_at_cut(&cut, s) {
-                    let _ = live.finalize(&FinalCut { cut, root, voters: vec![] }, s);
-                }
-            }
         }
     };
     chunk(&mut live, &mut s, held, 1);
@@ -3643,16 +2984,10 @@ fn a_backlog_s_second_chunk_after_a_swap_finds_a_base() {
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     let above = (present / 8 + 1) * 8;
     oracle.advance(Frame(above + 2), &mut all);
-    let cut = cut_at(&s, height + 1, above);
-    let mut root = Err(RootError::Pending);
-    for p in (present + 2..=present + 80).step_by(2) {
-        live.advance(Frame(p.max(above + 2)), &mut s);
-        root = live.root_at_cut(&cut, &mut s);
-        if root != Err(RootError::Pending) {
-            break;
-        }
-    }
-    assert_eq!(root, Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+    // M2 F6 E: the live line's root there (no cut roots).
+    let _ = height;
+    live.advance(Frame(above + 2), &mut s);
+    assert_eq!(live.grid_root(Frame(above)), oracle.grid_root(Frame(above)), "the oracle's root at {above}");
 }
 
 /// The finality stop at 9 ms a frame (@ticket:primordial-engine/finality-stops-for-good-after-an-8-s-dark-member): a
@@ -3710,8 +3045,9 @@ fn a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy()
 
 /// The valid tail costs a quiet session nothing (@fable-reviewer): with no late entry, every kept final cut is born
 /// valid (the live line stepped exactly its entries), so the tail follows the horizon onto the newest kept state at or
-/// below it, as before. The pit's cuts go final to 192 with a kept state every 16 frames from 8; with the horizon at
-/// 150 the tail is the kept state at 136, having followed every kept state on the way.
+/// below it, as before. M2 F6 E: the floor moves by time to 192, and the kept states are the derived ones the trim
+/// leaves, one per 16-frame slot, at the ring's keys from 4; with the horizon at 150 the tail is the kept state at
+/// 148, having followed every kept state on the way. (Under the vote: kept final cuts from 8, the tail at 136.)
 #[test]
 fn in_a_quiet_session_the_tail_follows_the_horizon() {
     let (live, mut s, _) = small_pit(400, 16, 10_000, Some(150), None);
@@ -3720,358 +3056,10 @@ fn in_a_quiet_session_the_tail_follows_the_horizon() {
     assert_eq!(live.floor_frame(), Frame(192));
     let mut tails = s.tails.clone();
     tails.dedup();
-    let kept: Vec<Frame> = [0].into_iter().chain((8..=136).step_by(16)).map(Frame).collect();
+    let kept: Vec<Frame> = [0].into_iter().chain((4..=148).step_by(16)).map(Frame).collect();
     assert_eq!(tails, kept, "the tails: {:?}", s.tails);
+    assert!(kept.iter().skip(1).all(|k| live.derived_states().contains(k)), "{:?}", live.derived_states());
     assert_eq!((live.reruns().started, live.faults()), (0, 0));
-}
-
-/// The tail doesn't rest on a cut that went final while a re-run of late entries was under way (@fable-reviewer's
-/// gap, @engine-architect): such a cut can lack the late entries though the live line stepped exactly its set, and the
-/// job's feed rises past the floor before the copy catches up, so nothing else holds the tail below it until the fold
-/// marks it. One chain goes dark from 54 while the others' cuts go final to 192; a cut at 200 is built then, without
-/// it. The backlog arrives with the horizon well above the floor; once the job feeds past 200, the cut at 200 goes
-/// final (a kept slot). The tail must stay below the backlog, and must rise past 200 once the cuts holding it are
-/// final, so the rule never stalls the tail for good.
-#[test]
-fn a_cut_final_during_a_re_run_lacking_its_entries_is_not_the_tail() {
-    let (live, mut s, _) = small_pit(400, 16, 10_000, Some(30), None);
-    let mut live = live.with_reruns().with_swaps(15);
-    let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
-    let mut held: Vec<SignedEntry> = Vec::new();
-    for es in s.entries.range_mut(Frame(54)..).map(|(_, es)| es) {
-        held.extend(es.iter().filter(|e| e.entry.chain == dark).cloned());
-        es.retain(|e| e.entry.chain != dark);
-    }
-    held.retain(|e| e.entry.stamp <= Frame(100));
-    drive(&mut live, &mut s, 200, Some(1), None);
-    assert_eq!(live.floor_frame(), Frame(192));
-    let lacking = cut_at(&s, 1000, 200);
-    for e in held {
-        s.add(e);
-    }
-    s.horizon = Some(Frame(260));
-    let mut present = 200;
-    while present < 216 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let counts = live.reruns();
-    assert_eq!((counts.started, counts.swaps, counts.failed, counts.no_base), (1, 0, 0, 0), "a job runs: {counts:?}");
-    let root = live.root_at_cut(&lacking, &mut s).expect("the live line roots the cut without the backlog");
-    let _ = live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s);
-    present += 2;
-    live.advance(Frame(present), &mut s);
-    assert!(s.tails.last().is_some_and(|t| *t < Frame(54)), "the tail rests below the backlog: {:?}", s.tails);
-    // The cuts holding the backlog go final; the tail then rises past 200.
-    let mut height = 1000;
-    while s.tails.last().is_none_or(|t| *t <= Frame(200)) && present < 1200 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        if present % 8 == 0 {
-            height += 1;
-            let cut = cut_at(&s, height, present - 8);
-            if let Ok(root) = live.root_at_cut(&cut, &mut s) {
-                let _ = live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s);
-            }
-        }
-    }
-    let counts = live.reruns();
-    assert!(s.tails.last().is_some_and(|t| *t > Frame(200)), "the tail rose past 200: {:?}, {counts:?}", s.tails);
-    assert_eq!((counts.swaps, counts.no_base, counts.failed, live.faults()), (1, 0, 0, 0), "{counts:?}");
-}
-
-/// The valid tail can stand still for long (@engine-architect): while a backlog arrives, the source keeps entries
-/// from it, but only down to its time cap (`keep_s`). Past that, the second chunk's re-run can't be fed from the
-/// tail's base: it ends as the lost path did before, and the cut holding the chunk answers `Damaged` (rung 2), never
-/// `Pending` for good. Here the source drops every frame below 150 before the second chunk arrives.
-#[test]
-fn a_tail_held_past_the_time_cap_ends_in_rung_2_not_a_hang() {
-    let (mut live, mut s, present, height) = backlog_in_chunks(Some(150));
-    let above = (present / 8 + 1) * 8;
-    let cut = cut_at(&s, height + 1, above);
-    let mut answers = Vec::new();
-    for p in (present + 2..=present + 240).step_by(2) {
-        live.advance(Frame(p.max(above + 2)), &mut s);
-        let root = live.root_at_cut(&cut, &mut s);
-        answers.push(root);
-        if root != Err(RootError::Pending) {
-            break;
-        }
-    }
-    assert_eq!(answers.last(), Some(&Err(RootError::Damaged)), "{answers:?}");
-}
-
-/// The held-over item's run (pe-replica-a-held-over-re-run-job-seeded-from-a-b; @shader-lang's app trace i2r-trace3,
-/// @fable-reviewer's reading): a chain dark from 54 while the others' cuts go final to 288, then finality stalls while
-/// the present runs on to 1000. The dark chain's backlog arrives, and its job re-runs from below 54 and swaps in at T,
-/// more than eight seconds of frames above the floor, so the job's kept states (its newest eight, one a second) are
-/// all above the floor. Then a cut made before the backlog came, lacking it, goes final eight grid steps above the
-/// floor (a kept re-base, (ii)), and the cuts holding it go final after, up past T: from the next grid frame, or with
-/// `from_t` from T. Before (A) the held-over rule started a job for the backlog's part in the lacking cut's span, from
-/// below every kept state of the first job's. `gone`: the source drops its frames below it after the swap, as
-/// pe-agree's time cap does. `second`: another chain is dark from that frame to 1000 too (in the lacking cut's source
-/// as well), and its backlog arrives after the lacking cut goes final, so a second job swaps in before the cuts holding
-/// the first backlog go final, from above the kept re-base's span or from below it. `old_rebase`: the lacking cut's
-/// re-base rolls the live line back below T, as before (ii).
-fn held_over_run(o: HeldRun) -> HeldOver {
-    let HeldRun { gone, from_t, second, old_rebase } = o;
-    let (live, mut s, _) = small_pit(1200, 16, 10_000, Some(30), None);
-    let mut live = live.with_reruns().with_swaps(15);
-    if old_rebase {
-        live = live.with_rebase_below_t();
-    }
-    let dark = s.entries.get(&Frame(54)).and_then(|es| es.first()).expect("a push at 54").entry.chain;
-    let mut held: Vec<SignedEntry> = Vec::new();
-    // Its entries from 54 up to 1000 are its backlog; from 1000 on it sends on time, as in the oracle's source.
-    for es in s.entries.range_mut(Frame(54)..Frame(1000)).map(|(_, es)| es) {
-        held.extend(es.iter().filter(|e| e.entry.chain == dark).cloned());
-        es.retain(|e| e.entry.chain != dark);
-    }
-    let other = second.map(|x| {
-        let found = s.entries.range(Frame(x)..).flat_map(|(_, es)| es).find(|e| e.entry.chain != dark);
-        (x, found.expect("another chain's push").entry.chain)
-    });
-    let mut held2: Vec<SignedEntry> = Vec::new();
-    if let Some((x, b)) = other {
-        for es in s.entries.range_mut(Frame(x)..Frame(1000)).map(|(_, es)| es) {
-            held2.extend(es.iter().filter(|e| e.entry.chain == b).cloned());
-            es.retain(|e| e.entry.chain != b);
-        }
-    }
-    // The source without the backlogs, for the cut made before they came.
-    let (mut without, mut ws, _) = small_pit(1200, 16, 10_000, None, None);
-    for es in ws.entries.range_mut(Frame(54)..).map(|(_, es)| es) {
-        es.retain(|e| e.entry.chain != dark || e.entry.stamp >= Frame(1000));
-        if let Some((x, b)) = other {
-            es.retain(|e| e.entry.chain != b || e.entry.stamp < Frame(x) || e.entry.stamp >= Frame(1000));
-        }
-    }
-    let (mut oracle, mut all, _) = small_pit(1200, 16, 10_000, None, None);
-    drive(&mut live, &mut s, 300, Some(1), None);
-    let floor = live.floor_frame();
-    assert!(floor >= Frame(288) && floor < Frame(300), "the others' cuts final to about 296: {floor:?}");
-    let span = |src: &Source, to: u64| -> Vec<pe_seams::EntryRef> {
-        src.entries.range(floor..Frame(to)).flat_map(|(_, es)| es.iter().map(SignedEntry::id)).collect()
-    };
-    // Finality stalls; the present runs on.
-    let mut present = 300;
-    while present < 1000 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let faults = live.faults();
-    let newest = held.iter().map(|e| e.entry.stamp).max().expect("held");
-    for e in held {
-        s.add(e);
-    }
-    s.horizon = Some(newest);
-    while live.reruns().swaps == 0 && present < 1400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let t = live.rerun_floor().expect("the backlog's job swapped in");
-    let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());
-    assert!(t.0 > floor.0 + 8 * hz, "T {t:?} more than eight seconds above the floor {floor:?}");
-    let first = live.reruns();
-    assert_eq!((first.started, first.swaps, first.failed), (1, 1, 0), "the backlog's job: {first:?}");
-    if let Some(g) = gone {
-        s.gone = Frame(g);
-    }
-    // The cut made before the backlog came, eight grid steps above the floor: it lacks the backlog there.
-    let lacking_at = floor.0 + 8 * K;
-    without.advance(Frame(lacking_at + 2), &mut ws);
-    let lacking = cut_at(&ws, 2001, lacking_at);
-    let root = without.grid_root(Frame(lacking_at)).expect("the set without the backlog");
-    assert_eq!(live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    present += 2;
-    live.advance(Frame(present), &mut s);
-    // The second backlog: its job swaps in at a later T before the cuts holding the first go final.
-    let t = if held2.is_empty() {
-        t
-    } else {
-        for e in held2 {
-            s.add(e);
-        }
-        while (live.reruns().swaps < 2 || live.rerun_status().job.is_some()) && present < 3000 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-        }
-        assert_eq!(live.reruns().swaps, 2, "the second backlog's job swapped in: {:?}", live.reruns());
-        live.rerun_floor().expect("a swap stands")
-    };
-    // The cuts holding it, from the next one up past T, each at the oracle's root.
-    oracle.advance(Frame(t.0 + 4 * K + 2), &mut all);
-    let mut height = 2001;
-    let mut g = if from_t { t.0 } else { lacking_at + K };
-    let mut roots = Vec::new();
-    let mut outcomes_differ = None;
-    let mut corrected = None;
-    while g <= t.0 + 2 * K {
-        height += 1;
-        let cut = cut_at(&s, height, g);
-        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
-        let fc = FinalCut { cut, root: want, voters: vec![] };
-        let mut verdict = live.finalize(&fc, &mut s);
-        while verdict == Finalized::NotReady && present < 2000 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-            verdict = live.finalize(&fc, &mut s);
-        }
-        roots.push((g, verdict));
-        present += 2;
-        let out = live.advance(Frame(present), &mut s);
-        // Right after the first cut holding the backlog: the outcomes in the kept re-base's span are the history's
-        // that holds it, the reference's, not the lacking cut's.
-        if outcomes_differ.is_none() {
-            corrected = out.corrected_from;
-            let ids = span(&s, lacking_at);
-            outcomes_differ = Some(ids.into_iter().filter(|e| live.outcome(e) != oracle.outcome(e)).collect());
-        }
-        g += if g < t.0 { (t.0 - g).min(8 * K) / K * K } else { K }.max(K);
-    }
-    let r = live.reruns();
-    eprintln!(
-        "held (a) gone {gone:?} from_t {from_t} second {second:?}: floor {floor:?}, T {t:?}, verdicts {roots:?}; \
-         {r:?}; faults {faults} -> {}, tail {:?}",
-        live.faults(),
-        s.tails.last()
-    );
-    let tail = s.tails.last().copied();
-    let outcomes_differ = outcomes_differ.unwrap_or_default();
-    let span = (floor, Frame(lacking_at));
-    HeldOver { live, faults, verdicts: roots, tail, outcomes_differ, corrected, span }
-}
-
-/// [`held_over_run`]'s choices (see there).
-#[derive(Clone, Copy, Default)]
-struct HeldRun {
-    gone: Option<u64>,
-    from_t: bool,
-    second: Option<u64>,
-    old_rebase: bool,
-}
-
-/// [`held_over_run`]'s result: the replica, its faults before the lacking cut, each cut after it with its verdict, the
-/// last tail the source was told, and the entries in the kept re-base's span (floor to the lacking cut) whose outcome
-/// differed from the reference's right after the first cut holding the backlog went final.
-struct HeldOver {
-    live: ReplicaImpl<PeWorld>,
-    faults: u64,
-    verdicts: Vec<(u64, Finalized)>,
-    tail: Option<Frame>,
-    outcomes_differ: Vec<pe_seams::EntryRef>,
-    /// The `corrected_from` the advance right after the first cut holding the backlog reported.
-    corrected: Option<Frame>,
-    /// The kept re-base's span as far as it can reach: the floor before the lacking cut to the lacking cut's frame.
-    span: (Frame, Frame),
-}
-
-/// [`held_over_run`] with the source capped at 200 after the swap, by the job the held-over rule starts
-/// (@fable-reviewer's question 2, fix (B)): its base frame is below the cap, which was knowable before it started. So
-/// no job starts to fail; the change takes the no-base path (counted, with its fault), and the cuts answer `Damaged`
-/// for rung 2. The cuts holding the backlog start at T, and the lacking cut's re-base rolls the live line back below T
-/// (`old_rebase`), where (A) leaves the held-over rule as it was: the live line no longer holds the swap's line.
-#[test]
-fn a_held_over_job_whose_base_frame_the_source_dropped_is_never_started() {
-    let run = HeldRun { gone: Some(200), from_t: true, old_rebase: true, ..HeldRun::default() };
-    let HeldOver { live, faults, verdicts, .. } = held_over_run(run);
-    let r = live.reruns();
-    assert_eq!(
-        (r.started, r.failed, r.no_base, r.base_gone),
-        (1, 0, 1, 1),
-        "no second job, none failed, one no-base for a dropped base frame: {r:?}"
-    );
-    assert_eq!(live.faults(), faults + 1, "the no-base path's one fault, and nothing else faulted");
-    assert!(!verdicts.is_empty(), "the cuts holding the backlog went final");
-    assert!(
-        verdicts.iter().all(|(_, v)| *v == Finalized::Damaged),
-        "none left NotReady; the cuts holding the backlog answer Damaged, for rung 2: {verdicts:?}"
-    );
-}
-
-/// (A) on the held-over item (pe-replica-a-held-over-entry-already-in-the-swap), below T: the cuts holding the
-/// backlog go final below T, and the swap's copy passed each of their frames with exactly their set. The swap's line
-/// already holds what they include, so no second job starts; each roots from the copy (C2), and the kept re-base's
-/// span gets the swap's records back. With the source capped at 200 too, as nothing needs the dropped frames. The
-/// tail rests on the kept cut at 40, above the first state: the horizon (the backlog's newest stamp) keeps it below
-/// 1000.
-#[test]
-fn a_held_over_entry_the_swap_already_stepped_starts_no_second_job() {
-    for gone in [None, Some(200)] {
-        let HeldOver { live, faults, verdicts, tail, outcomes_differ, corrected, span } =
-            held_over_run(HeldRun { gone, ..HeldRun::default() });
-        let r = live.reruns();
-        assert_eq!(
-            (r.started, r.failed, r.no_base, r.feed_gone, r.kept_restores, r.held_in_swap),
-            (1, 0, 0, 0, 1, 1),
-            "gone {gone:?}: the backlog's job only, none failed, no no-base, the span restored once: {r:?}"
-        );
-        assert_eq!(live.faults(), faults, "gone {gone:?}: no fault");
-        assert!(
-            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
-            "gone {gone:?}: every cut holding the backlog agreed with the reference, up past T: {verdicts:?}"
-        );
-        assert!(tail.is_some_and(|t| t > Frame(6)), "gone {gone:?}: the tail left the first state: {tail:?}");
-        assert!(outcomes_differ.is_empty(), "gone {gone:?}: outcomes in the re-based span: {outcomes_differ:?}");
-        let inside = corrected.is_some_and(|c| c > span.0 && c < span.1);
-        assert!(inside, "gone {gone:?}: the driver told of the restore from the span's start: {corrected:?} {span:?}");
-    }
-}
-
-/// (A) at and above T (pe-app's join-wait row in debug, 2026-12-07: the dark member's held-over job started at a cut
-/// above T and re-ran ~4,900 frames from frame 6, though T's held state held all 4,096 due entries): the cuts holding
-/// the backlog go final from T up, rooted from T's held state (C1), with no second job; uncapped and capped at 200.
-#[test]
-fn a_held_over_entry_t_s_held_state_holds_starts_no_job_at_or_above_t() {
-    for gone in [None, Some(200)] {
-        let run = HeldRun { gone, from_t: true, ..HeldRun::default() };
-        let HeldOver { live, faults, verdicts, outcomes_differ, corrected, span, .. } = held_over_run(run);
-        let r = live.reruns();
-        assert_eq!(
-            (r.started, r.failed, r.no_base, r.feed_gone, r.kept_restores, r.held_in_swap),
-            (1, 0, 0, 0, 1, 1),
-            "gone {gone:?}: the backlog's job only, none failed, no no-base, the span restored once: {r:?}"
-        );
-        assert_eq!(live.faults(), faults, "gone {gone:?}: no fault");
-        assert!(
-            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
-            "gone {gone:?}: every cut from T agreed with the reference: {verdicts:?}"
-        );
-        assert!(outcomes_differ.is_empty(), "gone {gone:?}: outcomes in the re-based span: {outcomes_differ:?}");
-        let inside = corrected.is_some_and(|c| c > span.0 && c < span.1);
-        assert!(inside, "gone {gone:?}: the driver told of the restore from the span's start: {corrected:?} {span:?}");
-    }
-}
-
-/// (A) with a second swap between the lacking cut and the cuts holding the first backlog (@fable-reviewer's rows for
-/// the kept records' rules): another chain's backlog arrives after the lacking cut, and its job swaps in at a later T.
-/// From 600, above the kept re-base's span, the span still gets the first copy's records back (the second swap's
-/// replace them only from its own late entry up). From 324, inside the span (about 294 to 352), the span ends there:
-/// below it the first copy's records come back, above it the second swap's install re-noted it, and its signature
-/// records above 324 are the second's (@neon-reviewer). From 200, below the span, the second swap's install re-noted
-/// the span itself, so nothing is restored. Either way no job starts for the first backlog again, and every cut agrees
-/// with the reference.
-#[test]
-fn a_second_swap_between_the_lacking_cut_and_the_cuts_holding_the_backlog_keeps_the_right_records() {
-    for (x, restores) in [(600, 1), (324, 1), (200, 0)] {
-        let run = HeldRun { second: Some(x), ..HeldRun::default() };
-        let HeldOver { live, faults, verdicts, outcomes_differ, corrected, span, .. } = held_over_run(run);
-        let r = live.reruns();
-        assert_eq!(
-            (r.started, r.failed, r.no_base, r.feed_gone, r.swaps, r.kept_restores),
-            (2, 0, 0, 0, 2, restores),
-            "second from {x}: the two backlogs' jobs only: {r:?}"
-        );
-        assert_eq!(live.faults(), faults, "second from {x}: no fault");
-        assert!(
-            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
-            "second from {x}: every cut agreed with the reference, up past T: {verdicts:?}"
-        );
-        assert!(outcomes_differ.is_empty(), "second from {x}: outcomes in the re-based span: {outcomes_differ:?}");
-        // The driver is told of a restore (from the span's start), and of nothing when the second swap took the span.
-        let told = corrected.filter(|c| *c > span.0 && *c < span.1);
-        assert_eq!(told.is_some(), restores == 1, "second from {x}: corrected_from {corrected:?}, span {span:?}");
-    }
 }
 
 /// (B2) on the held-over item (pe-replica-a-held-over-re-run-job-seeded-from-a-b; pe-app's join-wait row in debug,
@@ -4121,212 +3109,6 @@ fn a_job_whose_feed_meets_a_frame_the_source_dropped_after_it_started_counts_fee
         "the job ended at the dropped frame, not as a failed job: {r:?}"
     );
     assert_eq!(live.faults(), faults + 1, "one fault for the change, as the no-base path counts");
-}
-
-/// (A)'s records gap (@fable-reviewer's reading, the coordinator's ruling of 2026-12-08): a chain's pushes from D
-/// arrive on time and the live line steps them; then a cut made without them goes final with no swap standing (an
-/// ordinary re-base, which gives [D, the cut) the lacking history's outcomes and holds the pushes over). Another
-/// chain's backlog from X, above D, then starts a job whose install notes records from X up only, and the cuts holding
-/// both go final after its swap, from T or from the next grid frame. Before (A) the held-over rule re-ran from D and
-/// noted [D, X) again; a decline must not leave the lacking history's outcomes there. Returns the replica, the
-/// verdicts, and the entries in [D, X) whose outcome differs from the reference's once every cut went final
-/// ([`GapRun`]).
-fn rebase_then_late_run(x: u64, from_t: bool) -> GapRun {
-    let (live, mut s, _) = small_pit(1200, 16, 10_000, Some(30), None);
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 300, Some(1), None);
-    let floor = live.floor_frame();
-    assert!(floor >= Frame(288) && floor < Frame(300), "the cuts final to about 296: {floor:?}");
-    let lacking_at = floor.0 + 8 * K;
-    // The first push stamped above the floor (and above the newest cut voted, 300): its chain's pushes from there are
-    // the ones the lacking cut leaves out.
-    let first = s.entries.range(Frame(floor.0 + 8)..).flat_map(|(_, es)| es).next().expect("a push above the floor");
-    let (d, dark) = (first.entry.stamp.0, first.entry.chain);
-    let later = s.entries.range(Frame(x)..).flat_map(|(_, es)| es).find(|e| e.entry.chain != dark);
-    let later = later.expect("another chain's push");
-    let (x, b) = (later.entry.stamp.0, later.entry.chain);
-    assert!(d < x && x < lacking_at, "D {d} < X {x} < the lacking cut's frame {lacking_at}");
-    let mut held: Vec<SignedEntry> = Vec::new();
-    for es in s.entries.range_mut(Frame(x)..Frame(1000)).map(|(_, es)| es) {
-        held.extend(es.iter().filter(|e| e.entry.chain == b).cloned());
-        es.retain(|e| e.entry.chain != b);
-    }
-    let (mut without, mut ws, _) = small_pit(1200, 16, 10_000, None, None);
-    for es in ws.entries.range_mut(Frame(d)..).map(|(_, es)| es) {
-        es.retain(|e| e.entry.chain != dark || e.entry.stamp >= Frame(1000));
-        es.retain(|e| e.entry.chain != b || e.entry.stamp < Frame(x) || e.entry.stamp >= Frame(1000));
-    }
-    let (mut oracle, mut all, _) = small_pit(1200, 16, 10_000, None, None);
-    // Finality stalls; the present runs on, the live line stepping the dark chain's pushes on time.
-    let mut present = 300;
-    while present < 1000 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    assert_eq!(live.reruns().started, 0, "no job yet: {:?}", live.reruns());
-    without.advance(Frame(lacking_at + 2), &mut ws);
-    let lacking = cut_at(&ws, 2001, lacking_at);
-    let root = without.grid_root(Frame(lacking_at)).expect("the set without the pushes");
-    let rebased = live.finalize(&FinalCut { cut: lacking, root, voters: vec![] }, &mut s);
-    assert_eq!(rebased, Finalized::Agreed, "the lacking cut re-bases the live line");
-    assert!(live.rerun_floor().is_none(), "no swap stands at the ordinary re-base");
-    present += 2;
-    live.advance(Frame(present), &mut s);
-    // The other chain's backlog from X: its job swaps in.
-    let newest = held.iter().map(|e| e.entry.stamp).max().expect("held");
-    for e in held {
-        s.add(e);
-    }
-    s.horizon = Some(newest);
-    while (live.reruns().swaps == 0 || live.rerun_status().job.is_some()) && present < 3000 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let t = live.rerun_floor().expect("the backlog's job swapped in");
-    oracle.advance(Frame(t.0 + 4 * K + 2), &mut all);
-    let mut height = 2001;
-    let mut g = if from_t { t.0 } else { lacking_at + K };
-    let mut verdicts = Vec::new();
-    while g <= t.0 + 2 * K {
-        height += 1;
-        let cut = cut_at(&s, height, g);
-        let want = oracle.grid_root(Frame(g)).expect("the oracle's");
-        let fc = FinalCut { cut, root: want, voters: vec![] };
-        let mut verdict = live.finalize(&fc, &mut s);
-        while verdict == Finalized::NotReady && present < 4000 {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-            verdict = live.finalize(&fc, &mut s);
-        }
-        verdicts.push((g, verdict));
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        g += if g < t.0 { (t.0 - g).min(8 * K) / K * K } else { K }.max(K);
-    }
-    // Any job the cuts started runs out.
-    while live.rerun_status().job.is_some() && present < 5000 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let ids: Vec<_> = s.entries.range(Frame(d)..Frame(x)).flat_map(|(_, es)| es.iter().map(SignedEntry::id)).collect();
-    let differ: Vec<_> = ids.into_iter().filter(|e| live.outcome(e) != oracle.outcome(e)).collect();
-    eprintln!(
-        "rebase then late (X {x}, from_t {from_t}): floor {floor:?}, D {d}, lacking {lacking_at}, T {t:?}; \
-         verdicts {verdicts:?}; {:?}; faults {}; {} of [D, X) differ",
-        live.reruns(),
-        live.faults(),
-        differ.len()
-    );
-    GapRun { live, verdicts, differ, d, x }
-}
-
-/// [`rebase_then_late_run`]'s result: the replica, each cut holding the pushes with its verdict, the entries in
-/// [D, X) whose outcome differs from the reference's, and D and X.
-struct GapRun {
-    live: ReplicaImpl<PeWorld>,
-    verdicts: Vec<(u64, Finalized)>,
-    differ: Vec<pe_seams::EntryRef>,
-    d: u64,
-    x: u64,
-}
-
-/// (A)'s records gap, red first: after an ordinary re-base held a chain's pushes over, and a later job's install
-/// noted records from X up only, the cuts holding the pushes go final; the outcomes in [D, X) must be the reference's,
-/// whether the cuts go final from T (C1's side) or below it (C2's), and every cut agrees with the reference.
-#[test]
-fn a_held_over_decline_after_an_ordinary_re_base_leaves_no_lacking_outcomes_below_the_install() {
-    for from_t in [true, false] {
-        let GapRun { live, verdicts, differ, d, x } = rebase_then_late_run(312, from_t);
-        assert!(
-            !verdicts.is_empty() && verdicts.iter().all(|(_, v)| *v == Finalized::Agreed),
-            "from_t {from_t}: every cut agreed with the reference: {verdicts:?}"
-        );
-        let r = live.reruns();
-        assert_eq!(
-            (r.started, r.failed, r.no_base, r.held_in_swap),
-            (2, 0, 0, 0),
-            "from_t {from_t}: the held-over pushes' job starts, as before (A): {r:?}"
-        );
-        assert_eq!(live.faults(), 0, "from_t {from_t}: no fault");
-        assert!(
-            differ.is_empty(),
-            "from_t {from_t}: outcomes in [D {d}, X {x}) differ from the reference's: {differ:?}; {:?}",
-            live.reruns()
-        );
-    }
-}
-
-/// P4 (@engine-architect's L1): a held-over push whose frame S3 no longer keeps reads `Unknown` at the next final cut
-/// (no cut includes it now, and no void of it will be told), counted, and is held over no more.
-#[test]
-fn a_held_over_push_below_s3_s_kept_frames_reads_unknown() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 56, Some(0), None);
-    let (c64, c72) = (cut_at(&s, 8, 64), cut_at(&s, 9, 72));
-    let push = late.expect("held back");
-    let id = push.id();
-    s.add(push);
-    live.advance(Frame(64), &mut s);
-    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without the push");
-    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
-    live.advance(Frame(72), &mut s);
-    assert!(live.view().changes.iter().all(|c| c.entry != id), "held over");
-    s.kept = Frame(64);
-    let r72 = live.root_at_cut(&c72, &mut s).expect("a root without the push");
-    let at = c72.at;
-    assert_eq!(live.finalize(&FinalCut { cut: c72, root: r72, voters: vec![] }, &mut s), Finalized::Agreed);
-    live.advance(Frame(74), &mut s);
-    let told: Vec<_> = live.view().changes.iter().filter(|c| c.entry == id).map(|c| c.outcome.clone()).collect();
-    assert_eq!(told, [pe_seams::Outcome::Unknown { repaired_at: at }]);
-    assert_eq!(live.reruns().held_over_unknown, 1);
-}
-
-/// P4 (@engine-architect's L1, L3): past the cap on held-over entries, the oldest goes as `Unknown`, counted. The
-/// pushes stamped at 54 and 60 are stepped on time and left out by the final cut at 64; with a cap of one, the push at
-/// 54 reads `Unknown` and the one at 60 stays held over.
-#[test]
-fn past_the_cap_the_oldest_held_over_push_reads_unknown() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15).with_held_over_cap(1);
-    drive(&mut live, &mut s, 48, Some(0), None);
-    let e54 = s.entries.remove(&Frame(54)).expect("a push at 54").remove(0);
-    let c64 = cut_at(&s, 7, 64);
-    let e60 = late.expect("held back");
-    let (id54, id60) = (e54.id(), e60.id());
-    s.add(e54);
-    s.add(e60);
-    live.advance(Frame(64), &mut s);
-    let r64 = live.root_at_cut(&c64, &mut s).expect("a root without them");
-    let at = c64.at;
-    assert_eq!(live.finalize(&FinalCut { cut: c64, root: r64, voters: vec![] }, &mut s), Finalized::Agreed);
-    live.advance(Frame(66), &mut s);
-    let told =
-        |id| -> Vec<_> { live.view().changes.iter().filter(|c| c.entry == id).map(|c| c.outcome.clone()).collect() };
-    assert_eq!(told(id54), [pe_seams::Outcome::Unknown { repaired_at: at }]);
-    assert_eq!(told(id60), []);
-    assert_eq!(live.reruns().held_over_unknown, 1);
-}
-
-/// L1 (P6): a covered cut whose set, folded from the fold's mark, doesn't end at its heads (here a head one past
-/// anything the source holds: a source that broke a promise) is `Pending` and counted, never rooted from a wrong set.
-#[test]
-fn a_cut_whose_folded_set_misses_its_heads_is_pending_and_counted() {
-    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let mut live = live.with_reruns().with_swaps(15);
-    drive(&mut live, &mut s, 160, Some(0), None);
-    s.add(late.expect("held back"));
-    let mut cut = cut_at(&s, 21, 168);
-    cut.heads[0].seq += 1;
-    let mut present = 160;
-    while live.reruns().set_mismatch == 0 && present < 200 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        if present >= 168 {
-            assert_eq!(live.root_at_cut(&cut, &mut s), Err(RootError::Pending));
-        }
-    }
-    assert_eq!(live.reruns().set_mismatch, 1, "{:?}", live.reruns());
 }
 
 /// A job whose first report is stale: parked at its base with nothing stepped, as a threaded job's thread publishes
@@ -4527,24 +3309,13 @@ fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() 
 #[test]
 fn a_roll_back_below_what_the_job_has_read_keeps_the_cap() {
     const C: u64 = 256;
-    // Member 3's entries from 60 on are the backlog, so a cut proposed before it came holds a prefix of its chain.
+    // Member 3's entries from 60 on are the backlog. M2 F6 E: the roll-back comes from member 1's push at 252 arriving
+    // late, above the floor, once the job has read past 256 (under the vote a final cut leaving it out re-based the
+    // live line there).
     let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
     let mut live = live.with_reruns().with_swaps(15);
+    let left_out = s.entries.remove(&Frame(252)).expect("member 1's push at 252");
     drive(&mut live, &mut s, 240, Some(0), None);
-    // The cut at 256 as proposed before the backlog came (its set below the floor is the live line's), leaving out
-    // member 1's push at 252: its chain's head goes back one entry.
-    let mut cut = cut_at(&s, 1000, C);
-    let left_out = s.entries[&Frame(252)][0].clone();
-    let i = cut.heads.iter().position(|h| h.chain == left_out.entry.chain).expect("its chain");
-    let before = s.entries.range(..Frame(252)).flat_map(|(_, es)| es).filter(|e| e.entry.chain == left_out.entry.chain);
-    match before.max_by_key(|e| e.entry.seq) {
-        Some(e) => {
-            cut.heads[i] = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() }
-        }
-        None => {
-            cut.heads.remove(i);
-        }
-    }
     for e in backlog {
         s.add(e);
     }
@@ -4554,10 +3325,15 @@ fn a_roll_back_below_what_the_job_has_read_keeps_the_cap() {
         live.advance(Frame(present), &mut s);
     }
     let (fed, _) = live.rerun_reads().expect("the job runs, its copy past 256");
-    assert!(fed.0 > C && live.frame().0 > C, "read past the cut: fed {fed:?}, live {:?}", live.frame());
-    let root = live.root_at_cut(&cut, &mut s).expect("the cut's root, re-stepped from the live line");
-    assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    assert_eq!(live.frame(), Frame(C), "re-based on the floor");
+    assert!(fed.0 > C && live.frame().0 > C, "read past 256: fed {fed:?}, live {:?}", live.frame());
+    // A slow live line from here, so the roll-back's re-step stays below what the job read.
+    live.set_budget(Duration::from_millis(1));
+    for e in left_out {
+        s.add(e);
+    }
+    let out = live.advance(Frame(present + 2), &mut s);
+    assert!(out.rolled_back_to.is_some_and(|k| k <= Frame(252)), "rolled back below 256: {out:?}");
+    assert!(live.frame() < Frame(C), "the live line is below what the job read: {:?}", live.frame());
     let (fed, followup) = live.rerun_reads().expect("the job runs on");
     assert!(
         fed <= live.frame() || followup.is_some_and(|f| f <= live.frame()),
@@ -4576,12 +3352,13 @@ fn a_roll_back_below_what_the_job_has_read_keeps_the_cap() {
 #[test]
 fn a_roll_back_above_the_copy_s_frame_drops_what_the_job_was_fed_past_it() {
     const H: u64 = 270;
+    // M2 F6 E: the roll-back at or above the copy's frame comes from member 2's push at 258 arriving late, above the
+    // floor (under the vote a final cut leaving out a push re-based the live line there).
     let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
     let mut live = live.with_reruns().with_swaps(15);
     let late = s.entries.remove(&Frame(H)).expect("member 0's push at 270");
+    let left_out = s.entries.remove(&Frame(258)).expect("member 2's push at 258");
     drive(&mut live, &mut s, 240, Some(0), None);
-    // The entries before the backlog came, for a cut proposed then.
-    let before_backlog = Source { entries: s.entries.clone(), ..Source::default() };
     for e in backlog {
         s.add(e);
     }
@@ -4591,48 +3368,45 @@ fn a_roll_back_above_the_copy_s_frame_drops_what_the_job_was_fed_past_it() {
         live.advance(Frame(present), &mut s);
     }
     let copy = live.rerun_frame().expect("the job runs");
-    let c = copy.0.div_ceil(K) * K;
     let (fed, _) = live.rerun_reads().expect("the job runs");
-    assert!(
-        c < H && fed.0 > H + 2 && live.frame().0 >= c,
-        "copy {copy:?}, c {c}, fed {fed:?}, live {:?}",
-        live.frame()
-    );
-    // The cut at c as proposed before the backlog came, leaving out the newest push below it that isn't member 3's.
-    let mut cut = cut_at(&before_backlog, 1000, c);
-    let m3 = keys().key(3);
-    let left_out = (s.entries.range(Frame(240)..Frame(c)).rev().flat_map(|(_, es)| es))
-        .find(|e| e.entry.author != m3)
-        .expect("a push above the floor")
-        .clone();
-    let i = cut.heads.iter().position(|h| h.chain == left_out.entry.chain).expect("its chain");
-    let before = (s.entries.range(..left_out.entry.stamp).flat_map(|(_, es)| es))
-        .filter(|e| e.entry.chain == left_out.entry.chain)
-        .max_by_key(|e| e.entry.seq);
-    match before {
-        Some(e) => {
-            cut.heads[i] = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() }
-        }
-        None => {
-            cut.heads.remove(i);
-        }
-    }
-    let root = live.root_at_cut(&cut, &mut s).expect("the cut's root, re-stepped from the live line");
-    assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    assert_eq!(live.frame(), Frame(c), "re-based on the floor, at or above the copy's frame");
-    // A slow live line from here; the push at 270 lands, withheld (at or past the replica's frame).
+    assert!(copy.0 <= 258 && fed.0 > H + 2, "copy {copy:?}, fed {fed:?}, live {:?}", live.frame());
+    // A slow live line from here; the push at 258 lands and rolls the live line back at or above the copy's frame.
     live.set_budget(Duration::from_millis(1));
+    for e in left_out {
+        s.add(e);
+    }
+    let out = live.advance(Frame(present + 2), &mut s);
+    assert!(out.rolled_back_to.is_some_and(|k| k >= copy && k <= Frame(258)), "rolled back above the copy: {out:?}");
+    // The push at 270 lands, withheld (at or past the replica's frame).
     for e in late {
         s.add(e);
     }
     s.withhold = Some(live.frame());
-    live.advance(Frame(present + 2), &mut s);
-    let (frame, copy) = (live.frame(), live.rerun_frame().expect("the job runs on"));
-    let followup = live.rerun_reads().and_then(|(_, f)| f);
-    assert!(
-        copy <= frame || followup.is_some_and(|f| f <= frame),
-        "the copy at {copy:?} stepped past the live line at {frame:?} on what it was fed before the roll-back, no follow-up below it ({followup:?})"
-    );
+    live.advance(Frame(present + 4), &mut s);
+    if let Some(copy) = live.rerun_frame() {
+        let frame = live.frame();
+        let followup = live.rerun_reads().and_then(|(_, f)| f);
+        assert!(
+            copy <= frame || followup.is_some_and(|f| f <= frame),
+            "the copy at {copy:?} stepped past the live line at {frame:?} on what it was fed before the roll-back, no follow-up below it ({followup:?})"
+        );
+    }
+    // Whatever the job was fed before the roll-back, none of it outlives it: once the re-runs are done, the live line
+    // is a replica's that had every entry from the start.
+    s.withhold = None;
+    live.set_budget(Duration::from_secs(1));
+    let mut present = present + 4;
+    while !live.rerun_idle() && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds every entry");
+    let g = present / K * K;
+    assert_eq!(live.grid_root(Frame(g)), oracle.grid_root(Frame(g)), "the oracle's root at {g}");
 }
 
 /// P5 at the cap (@engine-architect, @fable-reviewer; ruled by @coordinator-opus): a live line that steps 2 frames an
@@ -4727,27 +3501,6 @@ fn a_copy_that_cannot_catch_up_is_counted_as_a_stall_and_keeps_chasing() {
     }
 }
 
-/// v0.1.3's rung-1 base rule (the design note's 4): a cut that includes a push stamped at 60, which came after `Cv`
-/// (160) went final, can't be replayed from `Cv`, whose state lacks it: `replay_to` answers `NotKept` (rung 2 imports
-/// instead) and counts it, never replaying a line that would diverge again. A cut without it replays from `Cv` as
-/// before.
-#[test]
-fn rung_1_refuses_cv_when_the_cut_holds_an_entry_stamped_below_it_that_cv_lacks() {
-    let (mut live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    let (mut clean, mut cs, _) = small_pit(400, 16, 10_000, Some(0), Some(60));
-    drive(&mut live, &mut s, 160, Some(0), None);
-    drive(&mut clean, &mut cs, 160, Some(0), None);
-    live.advance(Frame(170), &mut s);
-    clean.advance(Frame(170), &mut cs);
-    s.add(late.expect("held back"));
-    let with_late = cut_at(&s, 21, 168);
-    assert_eq!(live.replay_to(&with_late, &mut s), Err(RootError::NotKept));
-    assert_eq!(live.reruns().rung1_no_base, 1);
-    let without = cut_at(&cs, 21, 168);
-    assert_ne!(clean.replay_to(&without, &mut cs), Err(RootError::NotKept), "Cv holds everything the cut has below it");
-    assert_eq!(clean.reruns().rung1_no_base, 0);
-}
-
 /// P6 (step 4): the follow-up starts from the swapped-in copy's own saved state. A push at 60 is re-run; a second one,
 /// stamped at 138, lands once that job has passed it, so it waits for the follow-up. After the swap the follow-up's
 /// base is the copy's state at 120, which holds the first push: the live line's states there lack it, so without the
@@ -4795,16 +3548,17 @@ fn a_steadily_late_member_is_re_run_in_chained_follow_ups_never_rewound() {
     const END: u64 = 560;
     let (live, mut s, _) = small_pit(END + 200, 16, 10_000, Some(0), None);
     let mut live = live.with_reruns().with_swaps(15);
+    // M2 F6 E: the floor trails the present by LAG by time, as the cuts going final LAG frames behind it moved it.
+    live.set_on_loop_cap(LAG);
     // Member 3's pushes (stamps 24, 48, ...) arrive L frames after their stamps.
     let mut withheld: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
     for f in (24..END).step_by(24) {
         withheld.insert(f, s.entries.remove(&Frame(f)).expect("member 3's push"));
     }
-    let (mut height, mut present) = (1, 0);
+    let mut present = 0;
     let (mut arrivals, mut starts, mut spans) = (Vec::new(), Vec::new(), Vec::new());
     let (mut first_swap, mut unseen, mut swaps, mut started) = (None, 0, 0, 0);
     let mut done = None;
-    let mut proposed: BTreeMap<u64, Cut> = BTreeMap::new();
     while present < END + 400 {
         present += 2;
         let due: Vec<u64> = withheld.range(..=present.saturating_sub(L)).map(|(f, _)| *f).collect();
@@ -4831,22 +3585,6 @@ fn a_steadily_late_member_is_re_run_in_chained_follow_ups_never_rewound() {
                 unseen = unseen.max(present - a);
             }
             arrivals.retain(|&a| a > start);
-        }
-        // Cuts go final LAG frames behind the present, each once my root is there (a vote waits on a running job).
-        while height * K + LAG <= present.min(END) {
-            // Each cut is proposed once, with the heads held then (pe-agree's cut is fixed once made).
-            let cut = proposed.entry(height).or_insert_with(|| cut_at(&s, height, height * K)).clone();
-            match live.root_at_cut(&cut, &mut s) {
-                // A cut the job rooted before its swap goes final only from the swap's state (P4): until then
-                // `NotReady`, and the caller asks again, as pe-agree does.
-                Ok(root) => match live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s) {
-                    Finalized::Agreed => height += 1,
-                    Finalized::NotReady => break,
-                    other => panic!("cut {height}: {other:?}"),
-                },
-                Err(RootError::Pending) => break,
-                Err(e) => panic!("cut {height}: {e:?}"),
-            }
         }
         if present >= END && withheld.is_empty() && live.rerun_idle() && done.is_none() {
             done = Some(present);
@@ -4899,6 +3637,8 @@ fn a_rollback_restores_the_vector_and_the_re_step_folds_each_frame_once() {
     let world = pit();
     let (mut s, late) = pushes_holding(&world, 80, Some(42));
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
     live.advance(Frame(60), &mut s);
@@ -4914,55 +3654,6 @@ fn a_rollback_restores_the_vector_and_the_re_step_folds_each_frame_once() {
     assert!(live.valid_base(Frame(56), &vector_below(&s, 56)), "the re-stepped keyframe at 56");
     assert!(!live.valid_base(Frame(56), &old_56), "no base for the set without the late push");
     assert_eq!(live.faults(), 0);
-}
-
-/// S7 row 4b, piece 2: a restore at an old final cut `Cb` gives the final root at `Cb`, both for a `Cb` the replica
-/// kept and for one between two kept cuts. It starts from the newest kept cut at or below `Cb` and replays the final
-/// entries from there.
-#[test]
-fn a_restore_at_an_old_final_cut_has_its_final_root() {
-    let (live, s, roots) = finalized_pit(112, 10_000);
-    assert_eq!(live.kept_cuts(), [8, 24, 40, 56, 72, 88, 104].map(Frame), "one every 16 frames as the floor moves");
-    let mut entries = |f: Frame| s.entries_at(f).map(<[SignedEntry]>::to_vec);
-    for (fb, k) in [(56, 56), (48, 40), (8, 8), (64, 56), (112, 104)] {
-        let (copy, from) = live.restore_final(Frame(fb), None).expect("kept");
-        assert_eq!(from, Frame(k), "Cb {fb} restores from the newest kept cut at or below it");
-        assert_eq!(copy.frame(), Frame(k));
-        let copy = copy.replay_to(&mut entries, Frame(fb), roots[&fb], &mut || true).expect("the final root at Cb");
-        assert_eq!((copy.frame(), copy.root()), (Frame(fb), Some((Frame(fb), roots[&fb]))));
-        assert_eq!(copy.faults(), 0);
-    }
-}
-
-/// A restore's failures are errors and never a copy short of `Cb`: a `Cb` older than the window kept, a wrong `Rb`, a
-/// cancel, and missing entries.
-#[test]
-fn a_restore_fails_with_its_reason() {
-    let (live, s, roots) = finalized_pit(112, 48);
-    assert_eq!(live.kept_cuts(), [72, 88, 104].map(Frame), "nothing older than 48 frames behind the floor at 112");
-    assert!(matches!(live.restore_final(Frame(48), None), Err(RestoreError::TooOld { oldest: Some(Frame(72)) })));
-    let mut entries = |f: Frame| s.entries_at(f).map(<[SignedEntry]>::to_vec);
-    let (copy, _) = live.restore_final(Frame(80), None).expect("kept");
-    let wrong = roots[&72];
-    match copy.replay_to(&mut entries, Frame(80), wrong, &mut || true) {
-        Err(RestoreError::RootMismatch { frame, got, want }) => {
-            assert_eq!((frame, got, want), (Frame(80), Some(roots[&80]), wrong));
-        }
-        other => panic!("a root mismatch: {:?}", other.map(|c| c.frame())),
-    }
-    let (copy, _) = live.restore_final(Frame(80), None).expect("kept");
-    let mut n = 0;
-    let cancelled = copy.replay_to(&mut entries, Frame(80), roots[&80], &mut || {
-        n += 1;
-        n < 4
-    });
-    assert!(matches!(cancelled, Err(RestoreError::Cancelled)), "cancelled at the 4th frame");
-    let (copy, _) = live.restore_final(Frame(80), None).expect("kept");
-    let mut gappy = |f: Frame| (f != Frame(75)).then(|| s.entries_at(f).map(<[SignedEntry]>::to_vec)).flatten();
-    assert!(matches!(
-        copy.replay_to(&mut gappy, Frame(80), roots[&80], &mut || true),
-        Err(RestoreError::Missing(Frame(75)))
-    ));
 }
 
 /// L1's switch (re-solve step 4 track Q, part 2; replica.md 5.1): a root's `physics_global` is the id-free
@@ -5376,6 +4067,8 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         EntryBuilder::on_line(&keys, 1, LINE).next(Class::Input, Frame(f), Bytes::from(push.encode()))
     };
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.kept = KeptPolicy { every: lane.kept_every, window: 10_000, max_bytes: usize::MAX };
     config.masked_jobs = masked;
@@ -5613,9 +4306,11 @@ fn a_body_gone_before_p0_runs_the_job_whole() {
 /// (M2 F1c; @fable-reviewer's timing ask on F1b's fixes) What frame signatures cost a replica, measured, not asserted:
 /// a 200-ball pit for 10 s with four authors pushing, where each cut the pushes stamped in the 8 frames below its last
 /// two arrive late, so the live history rolls back through the signature frame below and re-steps it, taking its root
-/// there (a re-step owes no root at a signature frame). Cuts finalize two cuts behind. The same run with no
-/// signature frame in it is the baseline; after a warm-up run, each runs twice, alternating. Prints the whole run's
-/// time and finalize's, and the time per signature point. Run in release: `cargo test -p pe-replica --release --test restore measure_frame_signature_costs --
+/// there (a re-step owes no root at a signature frame). The time floor trails the present by three cuts, where
+/// finalizing two cuts behind left it before F6 (M2 F6 E: no vote or finalize; the floor is time's), and each cut asks
+/// for the signatures due below it, as `sig_points_due` does. The same run with no signature frame in it is the
+/// baseline; after a warm-up run, each runs twice, alternating. Prints the whole run's time and the time per signature
+/// point. Run in release: `cargo test -p pe-replica --release --test restore measure_frame_signature_costs --
 /// --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement (release)"]
@@ -5636,6 +4331,9 @@ fn measure_frame_signature_costs() {
         let world = m1_session(&session, BlobStore::default()).expect("the pit");
         let (all, _) = pushes_holding(&world, TO + 16, None);
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        // M2 F6 E: the time floor three cuts back (finalizing two cuts behind put it there before F6). A frozen floor
+        // (the old `u64::MAX`) leaves nothing below the signing window, so nothing is ever due.
+        config.on_loop_cap = 3 * K;
         config.cut_every = K;
         config.sig_every = sig_every;
         let mut live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
@@ -5649,32 +4347,24 @@ fn measure_frame_signature_costs() {
                 next += 1;
             }
         };
-        let (mut fin_ns, mut sig_ns, mut points, mut rollbacks) = (0u128, 0u128, 0usize, 0usize);
-        let mut voted = std::collections::VecDeque::new();
+        let (mut sig_ns, mut points, mut rollbacks) = (0u128, 0usize, 0usize);
         let start = Instant::now();
-        for (height, f) in (K..=TO).step_by(K as usize).enumerate() {
+        for f in (K..=TO).step_by(K as usize) {
             add_below(&mut s, f.saturating_sub(10));
             live.advance(Frame(f - 2), &mut s);
             add_below(&mut s, f);
             if live.advance(Frame(f), &mut s).rolled_back_to.is_some() {
                 rollbacks += 1;
             }
-            let cut = cut_at(&s, height as u64 + 1, f);
-            let root = live.root_at_cut(&cut, &mut s).expect("a root");
-            voted.push_back(FinalCut { cut, root, voters: vec![] });
-            if voted.len() > 2 {
-                let fc = voted.pop_front().expect("one");
-                let t = Instant::now();
-                assert_eq!(live.finalize(&fc, &mut s), Finalized::Agreed);
-                fin_ns += t.elapsed().as_nanos();
-                let t = Instant::now();
-                let p = live.sig_points(live.floor_frame(), None, 1, &s);
-                sig_ns += t.elapsed().as_nanos();
-                points += p.len();
-            }
+            // What `sig_points_due` asks: the signatures due below the floor (no swap here).
+            let t = Instant::now();
+            let p = live.sig_points(live.floor_frame(), None, 1, &s);
+            sig_ns += t.elapsed().as_nanos();
+            points += p.len();
         }
         let total = start.elapsed();
-        (total, fin_ns, sig_ns, points, rollbacks, live.sig_counts())
+        assert_eq!(live.faults(), 0);
+        (total, sig_ns, points, rollbacks, live.sig_counts())
     };
     // A warm-up run first (the first run of the process is the slowest), then each variant twice, alternating.
     let _ = run(1_000_000);
@@ -5685,17 +4375,16 @@ fn measure_frame_signature_costs() {
         ("sig_every 120, b", run(120)),
     ];
     let signed = rows[1].1;
-    for (label, (total, fin, sig, points, rollbacks, counts)) in rows {
+    for (label, (total, sig, points, rollbacks, counts)) in rows {
         println!(
             "MEASURED frame_signature_costs {label}: 200 balls, {TO} frames, {rollbacks} rollbacks: whole run {:.1} ms, \
-             finalize {:.2} ms, sig_points {:.2} ms for {points} points ({:.3} ms each), counts {counts:?}",
+             sig_points {:.2} ms for {points} points ({:.3} ms each), counts {counts:?}",
             total.as_secs_f64() * 1e3,
-            fin as f64 / 1e6,
             sig as f64 / 1e6,
             if points > 0 { sig as f64 / 1e6 / points as f64 } else { 0.0 },
         );
     }
-    assert!(signed.3 > 0, "frames were signed");
+    assert!(signed.2 > 0, "frames were signed");
 }
 
 /// L4 piece 5, F2 (a) (@engine-architect): the graze with B at (-0.4, 0.16), so the coupling begins in step 116, a
@@ -5778,6 +4467,9 @@ fn job_after_a_swap(above: u64) -> (pe_replica::rerun::MaskReport, Frame) {
         let (mut oracle, mut all, on_time, _) = lane_pit(false, &lane);
         all.add(on_time);
         let mut live = live.with_reruns().with_swaps(15);
+        // M2 F6 E: the late pushes below the floor roll the live line back to it, as these rows were built on (the
+        // finality below re-roots each cut on the line that re-step left).
+        live.set_floor_rollback(true);
         drive(&mut live, &mut s, lane.late_at, Some(lane.lag), None);
         s.add(late);
         let mut present = lane.late_at;
@@ -5791,6 +4483,8 @@ fn job_after_a_swap(above: u64) -> (pe_replica::rerun::MaskReport, Frame) {
         // Finality goes on past T, two cuts behind the present as `drive`'s lag, each cut at the oracle's root (a cut
         // not ready yet is tried again after the next advance), so the second push lands below the floor and starts a
         // job rather than a rollback.
+        // M2 F6 E: the floor moves by time; two cuts behind from here, as the finality this helper drove.
+        live.set_on_loop_cap(2 * K);
         let (mut height, mut g, mut last) = (1000, live.floor_frame().0 + K, None);
         while present < at + 64 {
             present += 2;
@@ -5891,7 +4585,9 @@ fn a_moving_ghost_joins_at_the_step_that_meets_it() {
     lane.pushes.push((1, 106, [0.016, 0.0, 0.0]));
     lane.late = (0, 100, [0.0, 0.0, 0.004]);
     let r = masked_equals_whole(&lane);
-    assert_eq!(r.joins, vec![(Frame(106), Frame(96), 1)], "C joins at 106 and the job rewinds to K: {r:?}");
+    // M2 F6 E: K is the newest kept state at or below the push, 100 with the time floor's kept states (96 before).
+    assert_eq!(r.joins, vec![(Frame(106), r.base, 1)], "C joins at 106 and the job rewinds to K: {r:?}");
+    assert!(r.base <= Frame(100), "{r:?}");
 }
 
 /// @neon-reviewer's High 1 on L4 pieces 2-5: a join on the masked chase's last step (P0 - 1) must rewind before the
@@ -6023,6 +4719,9 @@ fn a_swap_parked_above_the_live_line_with(
         s.add(e);
     }
     live.set_budget(Duration::from_millis(1));
+    // M2 F6 E: a change below the floor no longer rolls back a live line that stepped exactly what the source holds
+    // above it; the hook restores that roll-back, the way these rows put the live line behind the parked copy.
+    live.set_floor_rollback(true);
     present += 2;
     live.advance(Frame(present), &mut s);
     assert!(live.frame().0 < present - 20, "rolled back to the floor: live {:?}, present {present}", live.frame());
@@ -6138,9 +4837,20 @@ fn a_swap_published_after_the_frame_check_is_not_taken_above_the_live_line() {
 }
 
 /// A scripted job for [`ThreadedJob`]'s face: it parks a swap (the number 7) at 120 on its first step, from base 100.
+/// With `freed`, it takes that long to drop (a large copy's freeing) and then sets the flag.
 struct ParksAt120 {
     frame: Frame,
     swap: Option<u32>,
+    freed: Option<(Arc<std::sync::atomic::AtomicBool>, Duration)>,
+}
+
+impl Drop for ParksAt120 {
+    fn drop(&mut self) {
+        if let Some((freed, takes)) = &self.freed {
+            std::thread::sleep(*takes);
+            freed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 impl pe_replica::rerun::Job for ParksAt120 {
@@ -6194,8 +4904,9 @@ impl pe_replica::rerun::Job for ParksAt120 {
 #[test]
 fn a_threaded_job_takes_its_swap_only_at_or_below_the_live_frame() {
     use pe_replica::rerun::Job as _;
-    let seed: pe_replica::rerun::Seed =
-        Box::new(|_| Some(Box::new(ParksAt120 { frame: Frame(100), swap: None }) as Box<dyn pe_replica::rerun::Job>));
+    let seed: pe_replica::rerun::Seed = Box::new(|_| {
+        Some(Box::new(ParksAt120 { frame: Frame(100), swap: None, freed: None }) as Box<dyn pe_replica::rerun::Job>)
+    });
     let mut job = pe_replica::rerun::ThreadedJob::spawn(seed, Frame(100), None, None).expect("spawned");
     let t0 = Instant::now();
     while job.parked_swap().is_none() {
@@ -6208,6 +4919,163 @@ fn a_threaded_job_takes_its_swap_only_at_or_below_the_live_frame() {
     let swap = job.take_swap_at_or_below(Frame(120)).expect("taken at its frame");
     assert_eq!(swap.downcast_ref::<u32>(), Some(&7));
     assert_eq!(job.parked_swap(), None);
+}
+
+/// A [`ThreadedJob`] of [`ParksAt120`] that takes `takes` to drop, with `reaper` if given, once its thread has stepped
+/// it; and the flag its drop sets.
+///
+/// [`ThreadedJob`]: pe_replica::rerun::ThreadedJob
+fn slow_to_free(
+    reaper: Option<&pe_replica::rerun::Reaper>,
+    takes: Duration,
+) -> (pe_replica::rerun::ThreadedJob, Arc<std::sync::atomic::AtomicBool>) {
+    use pe_replica::rerun::Job as _;
+    let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = freed.clone();
+    let seed: pe_replica::rerun::Seed = Box::new(move |_| {
+        Some(Box::new(ParksAt120 { frame: Frame(100), swap: None, freed: Some((flag, takes)) })
+            as Box<dyn pe_replica::rerun::Job>)
+    });
+    let mut job = pe_replica::rerun::ThreadedJob::spawn(seed, Frame(100), None, None).expect("spawned");
+    if let Some(r) = reaper {
+        job = job.with_reaper(r.clone());
+    }
+    let t0 = Instant::now();
+    while job.parked_swap().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the thread builds and steps its job");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (job, freed)
+}
+
+fn wait_for(flag: &std::sync::atomic::AtomicBool, what: &str) {
+    let t0 = Instant::now();
+    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// (M2 A4, @engine-architect's (c)) Dropping a [`ThreadedJob`] with a reaper doesn't wait for its thread: the thread
+/// frees the job itself. Here the job takes a second to drop; when `drop` returns it isn't freed yet, the reaper
+/// counts its thread, and the thread frees it after. Without a reaper the drop joins, as before (its job is freed when
+/// `drop` returns). Red with the join: freed already. Row 5's 180 s swap tick spent 9.5 ms in that join.
+///
+/// [`ThreadedJob`]: pe_replica::rerun::ThreadedJob
+#[test]
+fn dropping_a_threaded_job_leaves_freeing_its_copy_to_its_thread() {
+    use std::sync::atomic::Ordering;
+    let reaper = pe_replica::rerun::Reaper::default();
+    let (job, freed) = slow_to_free(Some(&reaper), Duration::from_secs(1));
+    drop(job);
+    assert!(!freed.load(Ordering::SeqCst), "drop returned before the job was freed: it didn't wait for the thread");
+    assert_eq!(reaper.outstanding(), 1, "the reaper holds its thread");
+    wait_for(&freed, "the thread frees the job itself");
+    reaper.join_all();
+    assert_eq!(reaper.outstanding(), 0);
+    let (job, freed) = slow_to_free(None, Duration::from_secs(1));
+    drop(job);
+    assert!(freed.load(Ordering::SeqCst), "without a reaper the drop joins: the job is freed when it returns");
+}
+
+/// (M2 A4, @engine-architect's bound on (c)) At most [`MAX_DETACHED`] (2) dropped jobs' threads are outstanding: three
+/// quick drops, the first job a second to free and the others 5 s; the first two return at once, the third joins the
+/// oldest first, so when it returns the first job is freed and the others not yet, and the count never exceeds 2. Red
+/// unbounded: three outstanding, the first not freed.
+///
+/// [`MAX_DETACHED`]: pe_replica::rerun::MAX_DETACHED
+#[test]
+fn at_most_two_dropped_jobs_free_their_copies_at_once() {
+    use std::sync::atomic::Ordering;
+    assert_eq!(pe_replica::rerun::MAX_DETACHED, 2);
+    let reaper = pe_replica::rerun::Reaper::default();
+    let jobs: Vec<_> = [1, 5, 5].into_iter().map(|s| slow_to_free(Some(&reaper), Duration::from_secs(s))).collect();
+    let freed: Vec<_> = jobs.iter().map(|(_, f)| f.clone()).collect();
+    for (i, (job, _)) in jobs.into_iter().enumerate() {
+        drop(job);
+        assert!(reaper.outstanding() <= 2, "after drop {i}: {} outstanding", reaper.outstanding());
+    }
+    assert!(freed[0].load(Ordering::SeqCst), "the third drop joined the oldest first");
+    assert!(
+        !freed[1].load(Ordering::SeqCst) && !freed[2].load(Ordering::SeqCst),
+        "the others' threads still free them"
+    );
+    reaper.join_all();
+    assert!(freed.iter().all(|f| f.load(Ordering::SeqCst)), "join_all ends them all");
+    assert_eq!(reaper.outstanding(), 0);
+}
+
+/// (M2 A4, @engine-architect's (c)) A replica's teardown leaves no job thread running: a threaded replica whose job
+/// swapped (its drop handed the thread to the reaper) drops, and its reaper then holds no thread, every one joined.
+/// Red without the teardown's join: the swapped job's thread is still held.
+#[test]
+fn a_replica_s_teardown_joins_its_job_threads() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_threaded_reruns(None).with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.add(late.expect("held back"));
+    let mut present = 160;
+    while live.reruns().swaps == 0 && present < 2_000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(live.reruns().swaps, 1, "{:?}", live.reruns());
+    let reaper = live.reaper();
+    assert!(reaper.held() >= 1, "the swapped job's thread went to the reaper");
+    drop(live);
+    assert_eq!(reaper.held(), 0, "every job thread joined with the replica");
+}
+
+/// A change above a threaded job's feed is the job's own, not a follow-up's (the history fetch's post-swap hitch: each
+/// entry the fetch brought in ahead of its job queued a follow-up from the history's base, which re-ran the whole span
+/// and noted ~99,000 records on the live thread at its swap). A late push at 60 starts a threaded job; while its feed
+/// is still below 402, the push at 402 arrives late too. The job hasn't been fed 402, so it reads the push when its
+/// feed gets there: no follow-up, one swap, and the root a replica given both pushes on time has. Red without the
+/// unfed-change return in `rerun_queue`: a threaded job can't rewind, so the push at 402 waits as a follow-up.
+#[test]
+fn a_change_above_a_threaded_job_s_feed_is_the_job_s_own_not_a_follow_up() {
+    const END: u64 = 1_000;
+    let (live, mut s, late) = small_pit(END, 16, 10_000, Some(0), Some(60));
+    let second = s.entries.remove(&Frame(402)).expect("a push at 402");
+    let mut live = live.with_threaded_reruns(None).with_swaps(15);
+    drive(&mut live, &mut s, 600, Some(0), None);
+    s.add(late.expect("the push at 60, held back"));
+    let mut present = 600;
+    while live.rerun_reads().is_none() && present < 700 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let (fed, _) = live.rerun_reads().expect("the push at 60 started a job");
+    assert!(fed <= Frame(402), "the job's feed is still at or below 402: {fed:?}");
+    for e in second {
+        s.add(e);
+    }
+    present += 2;
+    live.advance(Frame(present), &mut s);
+    let (_, followup) = live.rerun_reads().expect("the job still runs");
+    assert_eq!(followup, None, "the push at 402, above the feed, is the job's own");
+    while (live.reruns().swaps == 0 || live.rerun_reads().is_some()) && present < 3_000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.followups, counts.failed), (1, 0, 0), "one job, one swap: {counts:?}");
+    // The floor sat at the present (no window): it gets one, on both, so the roots stepped from here on are kept.
+    let (mut oracle, mut all, _) = small_pit(END, 16, 10_000, Some(0), None);
+    drive(&mut oracle, &mut all, present, Some(0), None);
+    let end = (present.max(END) + 4 * K) / K * K;
+    for r in [&mut live, &mut oracle] {
+        r.set_on_loop_cap(8 * K);
+    }
+    live.advance(Frame(end), &mut s);
+    oracle.advance(Frame(end), &mut all);
+    let at = Frame(end - 2 * K);
+    let want = oracle.live_root(at);
+    assert!(want.is_some(), "the oracle's root at {at:?}");
+    assert_eq!(live.live_root(at), want, "the root with both pushes on time, at {at:?}");
+    assert_eq!(live.faults(), 0);
 }
 
 /// B1's scene (the told row, 2026-12-03): member 3's backlog from 60 arrives oldest first, as pe-agree relays it, with
@@ -6285,195 +5153,6 @@ fn a_follow_up_behind_a_copy_that_outran_the_backlog_starts_near_its_change() {
         base.0 + 60 >= followup.0 && base <= followup,
         "the follow-up's base {base:?} for its change at {followup:?}"
     );
-}
-
-/// B1's fallback (@engine-architect): a change that lands far below the pinned state, more than the copy's 8 states
-/// behind it, has no handed-over state at or below it. Its follow-up starts from the base search's choice, counted in
-/// `followup_unpinned`, and the live line still ends at the oracle's state.
-#[test]
-fn a_change_far_below_the_pinned_state_falls_back_to_the_base_search_counted() {
-    let (live, followup, base) = a_backlog_arriving_behind_the_copy(true);
-    let counts = live.reruns();
-    println!("follow-up from {followup:?}, base {base:?}: {counts:?}");
-    assert!(counts.followup_unpinned >= 1, "the fallback is counted: {counts:?}");
-    assert_eq!((counts.failed, counts.no_base, counts.install_failed), (0, 0, 0), "{counts:?}");
-}
-
-/// What [`a_late_push_below_t_after_the_swap`] saw: the last frame that went final, each change of a cut's verdict as
-/// (height, frame, verdict), and the present.
-struct Finalizing {
-    last: u64,
-    verdicts: Vec<(u64, u64, Finalized)>,
-    present: u64,
-}
-
-/// How [`a_late_push_below_t_after_the_swap`] asks for my roots, as pe-agree would.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Asks {
-    /// Only the cut agreement waits on, again each advance (my vote is the one it needs).
-    One,
-    /// That cut, and the next two voted on while it waits (pipelining).
-    Pipelined,
-    /// That cut, re-proposed at a later frame each 120 frames it waits (a new view at the same height).
-    Views,
-}
-
-/// C's scene (the told row's member 1 at 4 ms, final 3324 for good, 2026-12-03): member 3's backlog from 60 lands with
-/// the floor at `floor` (1000 or 3000) and is re-run and swapped in at T, about a third of the floor above it. Then
-/// another member's push stamped just above the floor lands: below T, so a job re-runs it, and until that job's swap
-/// only its copy can root a cut that holds the push, below T or at or above it. Cuts are proposed `lag` frames behind
-/// the present (each holding every entry) and finalized as my root comes, as pe-agree asks again after `NotReady`;
-/// `asks` says what else is asked meanwhile. Once a cut the copy rooted went final, one more push lands just above
-/// that floor (@fable-reviewer: a change at a floor with no state).
-fn a_late_push_below_t_after_the_swap(
-    floor: u64,
-    lag: u64,
-    asks: Asks,
-    live: impl FnOnce(ReplicaImpl<PeWorld>) -> ReplicaImpl<PeWorld>,
-) -> (ReplicaImpl<PeWorld>, Source, Finalizing) {
-    let (fresh, mut s, backlog, _) = backlog_pit(floor + 1400, 3, 60);
-    let m3 = keys().key(3);
-    let other = |s: &Source, from: u64, to: u64| {
-        (s.entries.range(Frame(from)..Frame(to)).find(|(_, es)| es.iter().all(|e| e.entry.author != m3)))
-            .map(|(f, _)| *f)
-            .expect("another member's push")
-    };
-    let q = other(&s, floor + 4, floor + 40);
-    let late = s.entries.remove(&q).expect("checked");
-    let r = other(&s, floor + 60, floor + 100);
-    let mut more = Some(s.entries.remove(&r).expect("checked"));
-    let mut live = live(fresh.with_reruns().with_swaps(15));
-    drive(&mut live, &mut s, floor, Some(0), None);
-    for e in backlog {
-        s.add(e);
-    }
-    let mut present = floor;
-    while live.reruns().swaps == 0 && present < 2 * floor {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-    }
-    let t = live.rerun_floor().expect("swapped");
-    assert!(q < t && q.0 > floor, "the push at {q:?} is below T {t:?}, above the floor");
-    for e in late {
-        s.add(e);
-    }
-    let (mut last, mut height) = (floor, floor / K);
-    let mut waiting: Option<(Cut, u64)> = None;
-    let mut verdicts = Vec::new();
-    while present < 2 * floor + 1400 {
-        present += 2;
-        live.advance(Frame(present), &mut s);
-        while last + K + lag <= present {
-            let h = height + 1;
-            let (cut, since) = waiting.get_or_insert_with(|| (cut_at(&s, h, last + K), present)).clone();
-            let f = cut.at.frame.0;
-            let verdict = match live.root_at_cut(&cut, &mut s) {
-                Ok(root) => live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s),
-                Err(RootError::Pending) => {
-                    match asks {
-                        Asks::One => {}
-                        Asks::Pipelined => {
-                            for g in 1..=2 {
-                                if f + g * K + lag <= present {
-                                    let next = cut_at(&s, h + g, f + g * K);
-                                    let _ = live.root_at_cut(&next, &mut s);
-                                }
-                            }
-                        }
-                        Asks::Views => {
-                            let newer = (present - lag) / K * K;
-                            if present > since + 120 && newer > f {
-                                waiting = Some((cut_at(&s, h, newer), present));
-                            }
-                        }
-                    }
-                    break;
-                }
-                // The backstop's answer: rung 2 repairs it (no ladder here, so the run stops).
-                Err(RootError::Damaged) => Finalized::Damaged,
-                Err(e) => panic!("cut {h} at {f}: {e:?}"),
-            };
-            if verdicts.last().is_none_or(|(g, _, v)| *g != h || *v != verdict) {
-                verdicts.push((h, f, verdict));
-            }
-            match verdict {
-                Finalized::Agreed => (last, height, waiting) = (f, h, None),
-                _ => break,
-            }
-        }
-        if verdicts.iter().any(|(_, _, v)| *v == Finalized::NotReady)
-            && last > floor
-            && let Some(es) = more.take()
-        {
-            for e in es {
-                s.add(e);
-            }
-        }
-        if verdicts.last().is_some_and(|(_, _, v)| *v == Finalized::Damaged) {
-            break;
-        }
-        if live.rerun_idle() && live.rerun_floor().is_none() && last + lag + 64 >= present && present > floor + 1000 {
-            break;
-        }
-    }
-    (live, s, Finalizing { last, verdicts, present })
-}
-
-/// C(1) (the told row's member 1 at 4 ms, 2026-12-03): a cut rooted by a follow-up's copy before that follow-up's
-/// swap went final from what the last swap left: below T with the last copy's vector, which lacks the late push; at or
-/// above T with no state for its floor at all, and the clear at or above T left no re-run to give one. With agreement
-/// waiting on this member's vote for that one cut, every later covered cut stayed `Pending` for good, unseen by the
-/// backstop (red at floor 3000: final 3960 with the present at 7400, stranded 0). Such a cut now waits for that job's
-/// swap, then goes final below its T. Under each way of asking, every cut goes final to the present, none damaged or
-/// stranded, and the live line ends at the oracle's state.
-#[test]
-fn a_cut_a_follow_up_s_copy_rooted_goes_final_only_after_its_swap() {
-    for (floor, lag, asks) in [
-        (1000, 16, Asks::One),
-        (1000, 240, Asks::One),
-        (3000, 16, Asks::One),
-        (3000, 16, Asks::Pipelined),
-        (3000, 16, Asks::Views),
-    ] {
-        let (mut live, mut s, seen) = a_late_push_below_t_after_the_swap(floor, lag, asks, |r| r);
-        let counts = live.reruns();
-        let at = format!("floor {floor} lag {lag} {asks:?}");
-        println!("{at}: final to {} at present {}: {counts:?}", seen.last, seen.present);
-        for v in seen.verdicts.iter().filter(|(_, _, v)| *v != Finalized::Agreed) {
-            println!("  {v:?}");
-        }
-        assert!(seen.last + lag + 64 >= seen.present, "{at}: finality reached the present: {counts:?}");
-        let ok = |v: &Finalized| matches!(v, Finalized::Agreed | Finalized::NotReady);
-        assert!(seen.verdicts.iter().all(|(_, _, v)| ok(v)), "{at}: {:?}", seen.verdicts);
-        assert_eq!((counts.stranded, counts.stranded_alone, counts.failed), (0, 0, 0), "{at}: {counts:?}");
-        let present = seen.present + 2;
-        for _ in 0..400 {
-            if live.frame().0 >= present {
-                break;
-            }
-            live.advance(Frame(present), &mut s);
-        }
-        let (mut oracle, mut all, _) = small_pit(floor + 1400, 16, 10_000, None, None);
-        oracle.advance(Frame(present), &mut all);
-        assert_eq!(live.vector(), oracle.vector(), "{at}: the live line holds the backlog and both pushes");
-    }
-}
-
-/// C(2), the backstop on its own (@engine-architect, @fable-reviewer): with C(1) off, C(1)'s scene reaches the told
-/// row's terminal state, a covered cut over a floor with no state, while agreement re-proposes the waiting height in
-/// new views. Those cuts are counted stranded and answered `Damaged` for rung 2, never `Pending` for good with
-/// stranded 0. Nothing that runs brings back a floor's state, and a running job counts as able to change a cut only if
-/// its base is at or below the cut.
-#[test]
-fn a_cut_over_a_floor_with_no_state_is_counted_stranded_not_pending_for_good() {
-    let (live, _, seen) = a_late_push_below_t_after_the_swap(3000, 16, Asks::Views, |r| r.without_final_waits());
-    let counts = live.reruns();
-    println!("final to {} at present {}: {counts:?}", seen.last, seen.present);
-    for v in seen.verdicts.iter().filter(|(_, _, v)| *v != Finalized::Agreed) {
-        println!("  {v:?}");
-    }
-    assert!(counts.stranded >= 1, "the stranded run was counted: {counts:?}");
-    assert!(seen.verdicts.iter().any(|(_, _, v)| *v == Finalized::Damaged), "and sent to rung 2: {:?}", seen.verdicts);
 }
 
 /// The freeze fix's B1 under L4 (@engine-architect's merge review): a follow-up queued while a masked chase runs, with
@@ -6883,6 +5562,8 @@ fn plane_pit(
         h.set(hands.first().copied());
     });
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
     config.masked_jobs = masked;
@@ -7189,8 +5870,11 @@ fn a_parked_player_s_grab_of_its_own_ground_stays_refused_in_the_masked_copy() {
 /// arrives at 174, above the floor, and the live line rolls back and re-steps, leaving its cut at 168 owed (signatures
 /// rare). The job parks within 6 frames of the present, so its T is above 168. The swap at T splices the copy's
 /// records into the root log below T, and the ring keeps the replaced line's keys there. Each owed cut below T asked
-/// afterwards (`grid_root`) still gives the old line's root, and the log's record there stays the copy's. Red: the
-/// record written as any owed root's is (the old line's in the new line's log).
+/// afterwards (`grid_root`) leaves the log's record there the copy's. M2 F6 E: the swap now puts the copy's roots in
+/// the live map between the late entry and T (5df441958), so no cut there is owed any more: each answers the copy's
+/// root, and asking leaves the record as it was. Red: the record written as any owed root's is (the old line's in the
+/// new line's log). Since piece B (main), a masked copy roots only signature frames: a frame it passed without one
+/// answers none.
 #[test]
 fn an_owed_cut_below_t_asked_after_a_swap_leaves_the_copy_s_record() {
     PLANE_SIG_EVERY.with(|e| e.set(Some(1_000)));
@@ -7218,16 +5902,17 @@ fn an_owed_cut_below_t_asked_after_a_swap_leaves_the_copy_s_record() {
     assert_eq!(live.reruns().swaps, 1, "the push's job swapped in");
     let t = live.rerun_floor().expect("a standing swap");
     assert!(t > Frame(168), "the job parks above the owed cut at 168: T {t:?}");
-    let mut owed = Vec::new();
-    for c in (1..=t.0.div_ceil(K)).map(|n| Frame(n * K)).filter(|&c| c < t) {
+    let mut asked = Vec::new();
+    for c in (1..=t.0.div_ceil(K)).map(|n| Frame(n * K)).filter(|&c| c > Frame(100) && c < t) {
         let before = live.root_log_record(c);
-        if live.live_root(c).is_none() && live.grid_root(c).is_some() {
-            owed.push(c);
-            assert_eq!(live.root_log_record(c), before, "the record at {c:?}, below T {t:?}, stays the copy's");
-        }
+        // The copy's root where it passed one; since F6 piece B a masked copy roots only signature frames, and a frame
+        // without one answers none, never an owed root from the replaced line's keys.
+        let root = live.live_root(c);
+        assert_eq!(live.grid_root(c), root, "at {c:?}, below T {t:?}");
+        assert_eq!(live.root_log_record(c), before, "the record at {c:?}, below T {t:?}, stays the copy's");
+        asked.push(c);
     }
-    println!("owed below T {t:?}: {owed:?}");
-    assert!(!owed.is_empty(), "an owed cut below T was asked");
+    assert!(asked.contains(&Frame(168)), "the cut at 168 was asked: {asked:?}");
 }
 
 /// L4 (b), ruling C's first row (@fable-reviewer): members 0 and 3 walk throughout while bobbing their hands (bodiless
@@ -7844,261 +6529,1332 @@ fn ruling_e_s_cut_record_rows_in_the_busy_plane_scene() {
     );
 }
 
-/// C's fold rows with an equivocating member (@neon-reviewer's pre-landing review, H1): the backlog pit with the re-run
-/// running, a covered cut asked at `f` (its set folded from the fold's start, then kept as the last cut folded), member
-/// 3's entry A at the head of that cut, a fork B of A (same seq, stamp and prev, another payload) and the builder after
-/// B; `f` is a cut frame where member 3 adds nothing before the next cut (8 frames on).
-fn forked_fold() -> (ReplicaImpl<PeWorld>, Source, Cut, u64, SignedEntry, SignedEntry, EntryBuilder) {
-    let (live, mut s, backlog, _) = backlog_pit(400, 3, 60);
-    let mut live = live.with_reruns();
-    drive(&mut live, &mut s, 160, Some(0), None);
-    live.advance(Frame(330), &mut s);
-    for e in &backlog {
-        s.add(e.clone());
-    }
-    live.advance(Frame(332), &mut s);
-    assert_eq!(live.reruns().started, 1);
-    s.named_heads = true;
-    let three = keys().key(3);
-    let head3 = |c: &Cut| c.heads.iter().find(|h| h.author == three).map(|h| (h.seq, h.entry));
-    let f = (176..=312)
-        .step_by(K as usize)
-        .find(|&f| {
-            head3(&cut_at(&s, f / K, f))
-                .is_some_and(|(n, _)| n >= 2 && head3(&cut_at(&s, f / K + 1, f + K)).map(|h| h.0) == Some(n))
-        })
-        .expect("a cut frame where member 3 adds nothing for 8 frames");
-    let last = cut_at(&s, f / K, f);
-    assert_eq!(live.root_at_cut(&last, &mut s), Err(RootError::Pending), "the copy hasn't reached {f}");
-    let (seq, a_id) = head3(&last).expect("member 3's chain");
-    let mut mine: Vec<SignedEntry> =
-        s.entries.values().flatten().filter(|e| e.entry.author == three).cloned().collect();
-    mine.sort_by_key(|e| e.entry.seq);
-    let a = mine.iter().find(|e| e.id() == a_id).cloned().expect("A");
-    // Member 3's chain again, as it was below A, then B at A's seq: an equivocation.
-    let mut b3 = EntryBuilder::on_line(&keys(), 3, LINE);
-    for e in mine.iter().filter(|e| e.entry.seq < seq) {
-        let again = b3.next(e.entry.class, e.entry.stamp, e.entry.payload.clone());
-        assert_eq!(again.id(), e.id(), "the chain rebuilt");
-    }
-    let other = mine.iter().find(|e| e.entry.seq == seq - 1).expect("A's predecessor").entry.payload.clone();
-    let b = b3.next(a.entry.class, a.entry.stamp, other);
-    assert_ne!(b.id(), a.id());
-    s.add(b.clone());
-    (live, s, last, f, a, b, b3)
-}
-
-/// H1, the same seq: the newer cut names B where the last one named A. Folding on from the last cut's vector would keep
-/// A, so the copy, which stepped A, would vote its root on a cut whose set holds B. The newer cut's set is folded whole.
+/// (M2 F6, @engine-architect's question on row 5's C-Desynced window) A late lane released while frames above it get
+/// signed: this member (the push at 60 late, released at 160, its re-run swapped in) and a never-late one sign every cut
+/// frame with the floor moving by time. Wherever the two signed the same set at a frame (the same heads digest), their
+/// roots are the same, before the swap and after it: the pair reads `CatchingUp` where the sets differ, never
+/// `Desynced`.
 #[test]
-fn a_cut_naming_a_fork_of_the_last_cut_s_head_is_folded_whole() {
-    let (mut live, mut s, last, f, _, b, _) = forked_fold();
-    let mut newer = cut_at(&s, f / K + 1, f + K);
-    for h in &mut newer.heads {
-        if h.chain == b.entry.chain {
-            assert_eq!(h.seq, b.entry.seq);
-            h.entry = b.id();
+fn a_late_lane_signed_over_never_pairs_one_set_with_two_roots() {
+    let (live, mut s, late) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), K);
+    let mut live = live.with_reruns().with_swaps(15);
+    let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, Some(0), None, K);
+    live.set_on_loop_cap(K);
+    oracle.set_on_loop_cap(K);
+    let mut late = late;
+    let (mut mine, mut theirs): (Vec<pe_seams::SigPoint>, Vec<pe_seams::SigPoint>) = (Vec::new(), Vec::new());
+    for f in (2..=360).step_by(2) {
+        if f == 160 {
+            s.add(late.take().expect("held back"));
+        }
+        live.advance(Frame(f), &mut s);
+        oracle.advance(Frame(f), &mut all);
+        mine.extend(pe_seams::Replica::sig_points_due(&mut live, None, 64, &s));
+        theirs.extend(pe_seams::Replica::sig_points_due(&mut oracle, None, 64, &all));
+    }
+    assert!(live.reruns().swaps >= 1, "the late lane's job swapped in: {:?}", live.reruns());
+    let mut same = 0;
+    for q in &mine {
+        for o in theirs.iter().filter(|o| o.frame == q.frame && o.digest == q.digest) {
+            same += 1;
+            assert_eq!(q.root, o.root, "frame {:?}: one set, two roots", q.frame);
         }
     }
-    assert_ne!(newer.heads, last.heads, "the newer cut names the fork");
-    let before = live.reruns().folded_on;
-    let _ = live.root_at_cut(&newer, &mut s);
-    assert_eq!(live.reruns().folded_on, before, "a forked head isn't the last cut's set plus later entries");
+    let differ = mine.iter().filter(|q| theirs.iter().any(|o| o.frame == q.frame && o.digest != q.digest)).count();
+    eprintln!(
+        "MEASURED {} signed here, {same} frames with the same set (roots equal), {differ} with another set",
+        mine.len()
+    );
+    assert!(same > 0, "some frames compared: {} here, {} there", mine.len(), theirs.len());
 }
 
-/// H1, a higher seq: the newer cut's head extends B, stamped after the last cut's frame, so each entry it adds is
-/// stamped at or above that frame and the counts agree; but its chain isn't the last cut's below. Folded whole.
+/// Signs every cut frame with the floor `K` frames behind, advancing 2 frames at a time from `from` to `to`, adding
+/// `arrive` to the source at its frame: what it signed, by frame.
+fn sign_through(
+    live: &mut ReplicaImpl<PeWorld>,
+    s: &mut Source,
+    from: u64,
+    to: u64,
+    mut arrive: Option<(u64, SignedEntry)>,
+) -> BTreeMap<Frame, pe_seams::SigPoint> {
+    let mut signed = BTreeMap::new();
+    for f in (from..=to).step_by(2) {
+        if let Some((at, e)) = arrive.take_if(|(at, _)| *at <= f) {
+            let _ = at;
+            s.add(e);
+        }
+        live.advance(Frame(f), s);
+        signed.extend(pe_seams::Replica::sig_points_due(live, None, 64, &*s).into_iter().map(|q| (q.frame, q)));
+    }
+    signed
+}
+
+/// M2 F6 E (@engine-architect's condition 1 on the hole rule): an entry the source declares void and never serves
+/// (back-stamped, say) while its chain goes on is a filled place, not a hole: signing goes on above it, with the
+/// roots of the set without it. The same source without the declaration leaves the frames above it unsigned (a hole,
+/// waiting for the entry). Red without `voided_on`: nothing signed past the void.
 #[test]
-fn a_cut_extending_a_fork_of_the_last_cut_s_head_is_folded_whole() {
-    let (mut live, mut s, _, f, _, b, mut b3) = forked_fold();
-    let next = b3.next(b.entry.class, Frame(f + 2), b.entry.payload.clone());
-    assert_eq!(next.entry.prev, Some(b.id()));
-    s.add(next.clone());
-    let mut newer = cut_at(&s, f / K + 1, f + K);
-    for h in &mut newer.heads {
-        if h.chain == next.entry.chain {
-            *h = ChainHead { chain: h.chain, author: h.author, seq: next.entry.seq, entry: next.id() };
+fn a_voided_entry_below_a_chain_s_head_is_no_hole_and_signing_goes_on() {
+    let (live, mut s, held) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), K);
+    let held = held.expect("the entry at 60");
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(K);
+    let (blind, mut b, _) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), K);
+    let mut blind = blind.with_reruns().with_swaps(15);
+    blind.set_on_loop_cap(K);
+    s.voids.insert(held.id(), pe_seams::agree::VoidReason::BackStamped);
+    s.voided_seqs.insert((held.entry.chain, held.entry.seq));
+    let signed = sign_through(&mut live, &mut s, 2, 360, None);
+    let unsigned = sign_through(&mut blind, &mut b, 2, 360, None);
+    let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, None, Some(60), K);
+    oracle.advance(Frame(360), &mut all);
+    // The hole opens where its chain steps on: the same member's next push, at 84.
+    let past: Vec<&pe_seams::SigPoint> = signed.values().filter(|q| q.frame > Frame(84)).collect();
+    assert!(past.len() > 20, "signing goes on past the void: {} frames", past.len());
+    for q in past {
+        assert_eq!(oracle.grid_root(q.frame), Some(q.root), "the set without it at {:?}", q.frame);
+    }
+    assert!(unsigned.keys().all(|f| *f <= Frame(84)), "undeclared, a hole: {:?}", unsigned.keys().last());
+    assert_eq!((live.sig_counts().stale_holes, blind.sig_counts().stale_holes), (0, 0), "6 s: none stale");
+}
+
+/// M2 F6 E (@engine-architect's condition 2 on the hole rule): a hole that keeps signatures waiting 30 s (`T_join`)
+/// counts once, as a fault naming its chain; nothing is signed above it meanwhile. When the entry arrives, its re-run
+/// swaps in and signing resumes above it, with the roots of a never-late replica wherever both signed one set.
+#[test]
+fn a_hole_held_past_t_join_counts_once_and_signing_resumes_when_it_fills() {
+    let (live, mut s, held) = small_pit_signing(3200, 16, 10_000, Some(0), Some(60), K);
+    let held = held.expect("the entry at 60");
+    let chain = held.entry.chain;
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(K);
+    let before = sign_through(&mut live, &mut s, 2, 1950, None);
+    // The hole opens where its chain steps on: the same member's next push, at 84.
+    assert!(before.keys().all(|f| *f <= Frame(84)), "nothing above the hole: {:?}", before.keys().last());
+    assert_eq!(live.sig_counts().stale_holes, 1, "counted once");
+    assert_eq!(live.faults(), 1, "one fault");
+    let stale = live.stale_holes().to_vec();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].0, chain, "it names the chain");
+    assert!(stale[0].3 > Frame(84) && stale[0].3 <= Frame(100), "since the first frame it held: {:?}", stale[0].3);
+    // Its re-run steps from below 60 at a few frames per advance more than the live line: it catches up in ~330.
+    let after = sign_through(&mut live, &mut s, 1952, 2950, Some((1952, held)));
+    assert!(live.reruns().swaps >= 1, "the entry's re-run swapped in: {:?}", live.reruns());
+    assert_eq!(live.sig_counts().stale_holes, 1, "still once");
+    let (mut oracle, mut all, _) = small_pit_signing(3200, 16, 10_000, Some(0), None, K);
+    oracle.set_on_loop_cap(K);
+    let theirs = sign_through(&mut oracle, &mut all, 2, 2950, None);
+    let resumed: Vec<&pe_seams::SigPoint> = after.values().filter(|q| q.frame > Frame(84)).collect();
+    assert!(!resumed.is_empty(), "signing resumes above the filled hole");
+    let mut same = 0;
+    for q in resumed {
+        if let Some(o) = theirs.get(&q.frame).filter(|o| o.digest == q.digest) {
+            same += 1;
+            assert_eq!(q.root, o.root, "frame {:?}: one set, two roots", q.frame);
         }
     }
-    let before = live.reruns().folded_on;
-    let _ = live.root_at_cut(&newer, &mut s);
-    assert_eq!(live.reruns().folded_on, before, "a head extending a fork isn't the last cut's set plus later entries");
+    assert!(same > 0, "some frames compared");
 }
 
-/// The driver at the seam (fault 2 of the glue item): an agreement over [`Source`] whose final cut the row sets, as a
-/// read-out that steps one commit's cuts a tick apart does. It wants no roots, so the driver only advances and
-/// finalizes.
-struct Seam<'a> {
-    s: &'a mut Source,
-    fc: Option<FinalCut>,
-}
-
-impl EntrySource for Seam<'_> {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.fc.as_ref()
-    }
-    fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
-        self.s.entries_at(frame)
-    }
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
-        self.s.entries_for_cut(cut, frame)
-    }
-    fn kept_from(&self) -> Frame {
-        self.s.kept_from()
-    }
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-        self.s.keep_final_from(cv, floor)
-    }
-    fn take_changed_from(&mut self) -> Option<Frame> {
-        self.s.take_changed_from()
-    }
-    fn horizon(&self) -> Option<Frame> {
-        self.s.horizon()
-    }
-    fn keep_from(&mut self, tail: Frame) {
-        self.s.keep_from(tail)
-    }
-    fn void_reason(&self, entry: &pe_seams::EntryRef) -> Option<pe_seams::agree::VoidReason> {
-        self.s.void_reason(entry)
+/// M2 F6 E (@engine-architect's row 2 on the signature hold): a late entry whose re-run starts, then fails (the source
+/// dropped a frame above the job's base that it still has to feed), is lost: the hold lifts, and from then on this
+/// machine signs the line without it, Desynced against a replica that has it, rather than staying silent.
+#[test]
+fn a_late_entry_whose_re_run_fails_mid_run_lifts_the_hold_and_signs_its_own_line() {
+    let (live, mut s, held) = small_pit_signing(400, 16, 10_000, Some(0), Some(60), K);
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(K);
+    let _ = sign_through(&mut live, &mut s, 2, 158, None);
+    s.missing = Some(Frame(100));
+    s.add(held.expect("the entry at 60"));
+    let signed = sign_through(&mut live, &mut s, 160, 360, None);
+    let counts = live.reruns();
+    assert_eq!((counts.started, counts.swaps), (1, 0), "started, never swapped: {counts:?}");
+    assert_eq!(counts.no_base, 0, "a base: it ran: {counts:?}");
+    assert!(live.rerun_idle(), "nothing waits for it");
+    let (mut full, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, K);
+    full.advance(Frame(360), &mut all);
+    let past: Vec<&pe_seams::SigPoint> = signed.values().filter(|q| q.frame > Frame(60)).collect();
+    assert!(!past.is_empty(), "the hold lifted: it signs again");
+    for q in past {
+        assert_ne!(full.grid_root(q.frame), Some(q.root), "the line without it at {:?}: Desynced", q.frame);
     }
 }
 
-impl pe_seams::Agreement for Seam<'_> {
-    fn sign_frame(&mut self, _: pe_seams::SigPoint) {}
-    fn line(&self) -> LineId {
-        LINE
+/// (M2 A4, @engine-architect's bound on the swap tick) A history swap notes records only from where this member's views
+/// began, its import, not from the image's frame g far below it: below the import it never told anything, so its
+/// outcomes there answer `None` (the late push's included), and at or above it they are the never-late oracle's. The
+/// records noted are the entries from the import to T, not from g (row 5's 180 s case noted 103,469 from frame 4).
+#[test]
+fn a_history_swap_notes_records_only_from_where_the_member_s_views_began() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 100, Some(0), None);
+    // The member's views begin at its import, from a donor lacking the push as it does.
+    let (mut without, mut s2, _) = small_pit(400, 16, 10_000, None, Some(60));
+    without.advance(Frame(100), &mut s2);
+    let c = cut_at(&s2, 900, 96);
+    let import = full_import(&mut without, &mut s2, &c);
+    let (e, theirs) = (import.cut.at.frame, import.target_root);
+    assert!(e > Frame(60), "an import above the push: {e:?}");
+    assert_eq!(live.import_signed(e, theirs, import, &s), Ok(theirs), "the import");
+    for f in (e.0 + 2..=160).step_by(2) {
+        live.advance(Frame(f), &mut s);
     }
-    fn submit(&mut self, entry: pe_seams::Entry) -> Result<SignedEntry, pe_seams::SubmitError> {
-        Ok(SignedEntry { entry, sig: pe_seams::Signature([0; 64]) })
-    }
-    fn receive(
-        &mut self,
-        _: pe_seams::PeerId,
-        _: pe_seams::Lane,
-        _: &[u8],
-        _: HostTime,
-    ) -> Result<(), pe_seams::Fault> {
-        Ok(())
-    }
-    fn tick(&mut self, _: HostTime, _: &dyn pe_seams::FrameClock) -> Vec<pe_seams::Outgoing> {
-        Vec::new()
-    }
-    fn wants_roots(&self) -> Vec<Cut> {
-        Vec::new()
-    }
-    fn vote(&mut self, _: &CutRef, _: Hash, _: pe_seams::SelfTest) -> pe_seams::VoteResult {
-        pe_seams::VoteResult::Voted
-    }
-    fn hold_votes_from(&mut self, _: Frame) {}
-    fn release_votes_from(&mut self, _: Frame) {}
-    fn final_entries(&self, _: &CutRef, _: &CutRef) -> Option<Vec<SignedEntry>> {
-        None
-    }
-    fn members(&self) -> Vec<pe_seams::MemberKey> {
-        Vec::new()
-    }
-    fn stats(&self) -> pe_seams::AgreeStats {
-        pe_seams::AgreeStats::default()
-    }
-    fn events(&mut self) -> Vec<pe_seams::AgreeEvent> {
-        Vec::new()
-    }
-}
-
-/// Fault 2 of the glue item, at the seam: my replica imported the reference's state at h20 (frame 160), a cut not
-/// final yet, and h19, below it, then goes final alone for `alone` ticks before h20 does. Below my last import no
-/// history of mine is left to compare: the driver skips h19, as a height `final_cut()` jumps over, and passes h20, which
-/// goes final `Agreed` from the imported state. Before the skip, h19 went to `finalize`, which answered `Damaged`: a
-/// false damaged line in the cut log and a rung 2 that fails.
-fn final_below_my_import(alone: u64) {
-    let (mut live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
-    drive(&mut live, &mut s, 56, Some(0), None);
-    assert_eq!(live.floor_frame(), Frame(56));
-    live.advance(Frame(170), &mut s);
-    // The import at h20: the reference's state at a cut not final yet (a split repair, or a joiner's refresh).
+    let push = late.expect("held back");
+    let push_id = push.id();
+    s.add(push);
+    s.changed = None;
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(170), &mut all);
-    let c20 = cut_at(&s, 20, 160);
-    let import = full_import(&mut oracle, &mut all, &c20);
-    let r20 = import.target_root;
-    assert!(live.import_at_cut(&GroupSel::Domain, import, &mut s).is_ok(), "the import at h20");
-    // The seam names the import while the floor is below it: the value my root's `Damaged` there tests.
-    assert_eq!(live.rerun_status().below_import, Some(Frame(160)), "the import named at the seam");
-    let c19 = cut_at(&s, 19, 152);
-    let r19 = oracle.grid_root(Frame(152)).expect("the reference's root at h19");
-    let mut driver = pe_replica::Driver::new();
-    let mut seam = Seam { s: &mut s, fc: Some(FinalCut { cut: c19, root: r19, voters: vec![] }) };
-    let mut present = 170;
-    for tick in 0..alone {
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, root) = (import.cut.at.frame, import.target_root);
+    assert!(g < Frame(60), "the image is below the push: {g:?}");
+    assert_eq!(live.rerun_from_signed(g, root, import, &s), Ok(root));
+    let mut present = 160;
+    while live.reruns().history_swaps == 0 && present < 600 {
         present += 2;
-        let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
-        assert!(
-            r.finalized.iter().all(|(c, _)| c.height != 19),
-            "h19, below my last import, isn't passed to finalize: {:?}",
-            r.finalized
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "{:?}", live.reruns());
+    let t = live.rerun_floor().expect("the swap's T");
+    oracle.advance(Frame(present), &mut all);
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    assert_eq!(outcome(&live, &push_id), None, "the push, below the import: never told here");
+    let mut at_or_above = 0;
+    for (f, es) in s.entries.range(..t) {
+        for en in es {
+            let id = en.id();
+            if *f < e {
+                assert_eq!(outcome(&live, &id), None, "below the import, at {f:?}");
+            } else {
+                at_or_above += 1;
+                assert_eq!(outcome(&live, &id), outcome(&oracle, &id), "the oracle's outcome at {f:?}");
+            }
+        }
+    }
+    assert!(at_or_above > 0, "some entries from the import to T");
+    let (noted, unchanged) = (live.reruns().history_noted, live.reruns().history_unchanged);
+    assert_eq!(noted + unchanged, at_or_above, "the records swapped are the import's to T, not g's ({g:?} to {t:?})");
+    // (@engine-architect's (a)) The copy dropped its records below the import on its own thread: its swap got none.
+    assert_eq!(live.reruns().history_handed_below, 0, "{:?}", live.reruns());
+}
+
+/// (M2 A4, @engine-architect's (b) on the swap tick) A history swap re-steps the whole span from the import to T, and
+/// most of its records say what the views were already told. It notes only the changed ones: the swap's view carries no
+/// record from the import to T that the views already held (same entry, frame and outcome), and the views' records
+/// folded by entry (as pe-api's `ChangeLog` takes the newest) and the outcomes WorldApi reads are the never-late
+/// oracle's, as with every record re-noted. Red without the skip: every swapped record is re-sent, none counted
+/// unchanged.
+#[test]
+fn a_history_swap_notes_only_the_records_it_changes() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 100, Some(0), None);
+    let (mut without, mut s2, _) = small_pit(400, 16, 10_000, None, Some(60));
+    without.advance(Frame(100), &mut s2);
+    let c = cut_at(&s2, 900, 96);
+    let import = full_import(&mut without, &mut s2, &c);
+    let (e, theirs) = (import.cut.at.frame, import.target_root);
+    assert!(e > Frame(60), "an import above the push: {e:?}");
+    assert_eq!(live.import_signed(e, theirs, import, &s), Ok(theirs), "the import");
+    // What the views were told from the import on, folded by entry: the newest record wins.
+    let mut told: BTreeMap<pe_seams::EntryRef, (Frame, pe_seams::Outcome)> = BTreeMap::new();
+    // Each view once: an advance that steps nothing publishes none, and `view` gives the last one again.
+    let mut last: Option<Arc<pe_seams::FrameView>> = None;
+    let mut fold = |told: &mut BTreeMap<_, _>, live: &ReplicaImpl<PeWorld>| {
+        let mut sent = Vec::new();
+        let view = live.view();
+        if last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &view)) {
+            return sent;
+        }
+        last = Some(view.clone());
+        for r in &view.changes {
+            sent.push((r.entry, r.frame, r.outcome.clone(), told.get(&r.entry).cloned()));
+            told.insert(r.entry, (r.frame, r.outcome.clone()));
+        }
+        sent
+    };
+    fold(&mut told, &live);
+    for f in (e.0 + 2..=160).step_by(2) {
+        live.advance(Frame(f), &mut s);
+        fold(&mut told, &live);
+    }
+    let push = late.expect("held back");
+    s.add(push);
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, root) = (import.cut.at.frame, import.target_root);
+    assert!(g < Frame(60), "the image is below the push: {g:?}");
+    assert_eq!(live.rerun_from_signed(g, root, import, &s), Ok(root));
+    let mut present = 160;
+    // Every view from the job's start to two advances past its swap: the swap's records go out in one of them.
+    let mut since = Vec::new();
+    while live.reruns().history_swaps == 0 && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        since.extend(fold(&mut told, &live));
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "{:?}", live.reruns());
+    for _ in 0..2 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        since.extend(fold(&mut told, &live));
+    }
+    let t = live.rerun_floor().expect("the swap's T");
+    let resent: Vec<_> = since
+        .iter()
+        .filter(|(_, f, o, before)| *f >= e && *f < t && before.as_ref() == Some(&(*f, o.clone())))
+        .collect();
+    assert_eq!(resent, Vec::<&(_, _, _, _)>::new(), "the swap re-sent unchanged records");
+    let counts = live.reruns();
+    assert!(
+        counts.history_unchanged > counts.history_noted,
+        "most records unchanged, only those changed noted: {counts:?}"
+    );
+    oracle.advance(Frame(present), &mut all);
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    let mut checked = 0;
+    for (f, es) in s.entries.range(e..t) {
+        for en in es {
+            let id = en.id();
+            let theirs = outcome(&oracle, &id);
+            assert_eq!(outcome(&live, &id), theirs, "WorldApi's outcome at {f:?}");
+            assert_eq!(told.get(&id).cloned(), theirs, "the views' newest record at {f:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "some entries from the import to T");
+}
+
+/// One history swap over a span from the import to `upto` (the rows below): the push held back to 60, a member that
+/// imported at 96 from a donor lacking it and stepped to `upto`, then a history job from a signed image at 48. With
+/// `take_from`, the first entry the source holds at or above that frame is taken out before the job, so neither the
+/// job's line nor the live one has it, and handed back. The replica once the swap is in, the source, the import's
+/// frame, the frame it stepped to, and the taken entry.
+fn history_swapped(
+    upto: u64,
+    take_from: Option<u64>,
+) -> (ReplicaImpl<PeWorld>, Source, Frame, u64, Option<SignedEntry>) {
+    let (live, mut s, late) = small_pit(upto + 600, 4, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 100, Some(0), None);
+    let (mut without, mut s2, _) = small_pit(upto + 600, 4, 10_000, None, Some(60));
+    without.advance(Frame(100), &mut s2);
+    let c = cut_at(&s2, 900, 96);
+    let import = full_import(&mut without, &mut s2, &c);
+    let (e, theirs) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.import_signed(e, theirs, import, &s), Ok(theirs), "the import");
+    for f in (e.0 + 2..=upto).step_by(2) {
+        live.advance(Frame(f), &mut s);
+    }
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let taken = take_from.map(|f| {
+        let (at, es) = s.entries.range_mut(Frame(f)..).next().expect("an entry there");
+        let (at, taken) = (*at, es.remove(0));
+        if es.is_empty() {
+            s.entries.remove(&at);
+        }
+        taken
+    });
+    let (mut oracle, mut all, _) = small_pit(upto + 600, 4, 10_000, None, None);
+    oracle.advance(Frame(upto), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, root) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.rerun_from_signed(g, root, import, &s), Ok(root));
+    let mut present = upto;
+    while live.reruns().history_swaps == 0 && present < upto + 500 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "{:?}", live.reruns());
+    (live, s, e, present, taken)
+}
+
+/// [`history_swapped`]'s counts once the swap is in, and how many of the source's entries lie from the import to T.
+fn history_swap_over(upto: u64) -> (pe_replica::rerun::RerunCounts, u64) {
+    let (live, s, e, _, _) = history_swapped(upto, None);
+    let t = live.rerun_floor().expect("the swap's T");
+    let span = s.entries.range(e..t).map(|(_, es)| es.len() as u64).sum();
+    (live.reruns(), span)
+}
+
+/// The records of the views `live` publishes from here on, each view once (an advance that steps nothing publishes
+/// none, and `view` gives the last one again).
+struct Views(Option<Arc<pe_seams::FrameView>>);
+
+impl Views {
+    fn take(&mut self, live: &ReplicaImpl<PeWorld>) -> Vec<pe_seams::StepRecord> {
+        let view = live.view();
+        if self.0.as_ref().is_some_and(|l| Arc::ptr_eq(l, &view)) {
+            return Vec::new();
+        }
+        self.0 = Some(view.clone());
+        view.changes.clone()
+    }
+}
+
+/// (M2 A4, @engine-architect's row A on the install's cost, 2026-12-10) After a history fetch put this member's base
+/// below its import, an ordinary job re-runs from below the import (a change there: @vdw-physics's trace, a job from
+/// the fetch's g that noted 99,473 records). Its copy keeps no record below the import and its install notes none
+/// there: this member's views were never told anything below it. Its install walks only the frames whose records
+/// changed. Red with the bound on history swaps only: the job noted from its change up.
+#[test]
+fn an_ordinary_swap_below_the_import_notes_nothing_there() {
+    let (mut live, mut s, e, mut present, taken) = history_swapped(160, Some(64));
+    let taken = taken.expect("taken");
+    let (f, id) = (taken.entry.stamp, taken.id());
+    assert!(f < e, "a change below the import: {f:?}, {e:?}");
+    let before = live.reruns();
+    let mut views = Views(None);
+    views.take(&live);
+    s.add(taken);
+    let mut sent = Vec::new();
+    while live.reruns().swaps == before.swaps && present < 1000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    let after = live.reruns();
+    assert_eq!((after.swaps, after.history_swaps), (before.swaps + 1, 1), "one ordinary swap: {after:?}");
+    for _ in 0..2 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    assert_eq!(outcome(&live, &id), None, "the change, below the import: never told here");
+    for (f, es) in s.entries.range(..e) {
+        for en in es {
+            assert_eq!(outcome(&live, &en.id()), None, "below the import, at {f:?}");
+        }
+    }
+    let below: Vec<_> = sent.iter().filter(|r| r.frame < e).map(|r| (r.frame, r.entry)).collect();
+    assert_eq!(below, vec![], "no record below the import reached the views");
+    assert_eq!(after.swap_handed_below, before.swap_handed_below, "the copy kept none below it: {after:?}");
+    let records = (after.swap_noted + after.swap_unchanged) - (before.swap_noted + before.swap_unchanged);
+    let walked = after.swap_walked - before.swap_walked;
+    eprintln!("ordinary swap below the import: records {records}, walked {walked}, {after:?}");
+    assert!(walked * 4 < records, "most records moved unread: {walked} of {records}");
+}
+
+/// (M2 A4, @engine-architect's row B on the install's cost, 2026-12-10) The skip on the path every session takes: a
+/// late entry's ordinary swap, for a founder (its views from frame 0), re-steps every entry from the late one up, and
+/// the late entry's record is what changed. The views get only the changed records, never one they were told the
+/// same, the outcomes are the never-late oracle's, and the install walks only the changed frames. Red with the skip on
+/// history swaps only: every record from the late entry to T was re-sent.
+#[test]
+fn an_ordinary_swap_notes_only_the_records_it_changes() {
+    let (live, mut s, late) = small_pit(600, 4, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    let _ = drive(&mut live, &mut s, 160, Some(0), None);
+    let mut views = Views(None);
+    views.take(&live);
+    let late = late.expect("held back");
+    let id = late.id();
+    s.add(late);
+    let mut sent = Vec::new();
+    let mut present = 160;
+    while live.reruns().swaps == 0 && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    let c = live.reruns();
+    assert_eq!((c.swaps, c.history_swaps), (1, 0), "one ordinary swap: {c:?}");
+    for _ in 0..2 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    // The frames the live line stepped before the late entry came: only the swap notes there.
+    let below: Vec<&pe_seams::StepRecord> = sent.iter().filter(|r| r.frame < Frame(160)).collect();
+    eprintln!("ordinary swap: {} records below 160 sent, {c:?}", below.len());
+    assert!(below.iter().any(|r| r.entry == id && r.frame == Frame(60)), "the late entry, at its stamp");
+    assert_eq!(below.len() as u64, c.swap_noted, "the views got what the install noted: {c:?}");
+    assert!(c.swap_unchanged > c.swap_noted, "most records unchanged, only those changed noted: {c:?}");
+    assert!(c.swap_walked < c.swap_noted + c.swap_unchanged, "some frames moved unread: {c:?}");
+    let (mut oracle, mut all, _) = small_pit(600, 4, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    let t = live.rerun_floor().expect("the swap's T");
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    for (f, es) in s.entries.range(..t) {
+        for en in es {
+            assert_eq!(outcome(&live, &en.id()), outcome(&oracle, &en.id()), "the oracle's outcome at {f:?}");
+        }
+    }
+}
+
+/// The spread-notes rows' start (@engine-architect's ruling, 2026-12-10): row B's pit with the entries at 60 and 102
+/// deleting one ball ([`PIT_DELETES`]), the one at 60 held back, and h at 50. Driven to 160 as row B, then the late
+/// delete is added and the replica advanced until its swap is in, with the note queue held (budget 0). Gives the
+/// replica, the source, the late entry, the present, the views' reader and the records they got since the late entry.
+fn queued_swap() -> (ReplicaImpl<PeWorld>, Source, SignedEntry, u64, Views, Vec<pe_seams::StepRecord>) {
+    PIT_DELETES.with(|c| c.set(true));
+    let (live, mut s, late) = small_pit(600, 4, 10_000, Some(50), Some(60));
+    PIT_DELETES.with(|c| c.set(false));
+    let mut live = live.with_reruns().with_swaps(15);
+    let _ = drive(&mut live, &mut s, 160, Some(0), None);
+    live.set_note_budget(0);
+    let mut views = Views(None);
+    views.take(&live);
+    let late = late.expect("held back");
+    s.add(late.clone());
+    let mut sent = Vec::new();
+    let mut present = 160;
+    while live.reruns().swaps == 0 && present < 600 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    assert_eq!(live.reruns().swaps, 1, "one swap: {:?}", live.reruns());
+    (live, s, late, present, views, sent)
+}
+
+/// The never-late oracle of [`queued_swap`]'s pit at `present`: with the delete at 60 in place, or never there.
+fn deletes_oracle(present: u64, with_late: bool) -> ReplicaImpl<PeWorld> {
+    PIT_DELETES.with(|c| c.set(true));
+    let (mut oracle, mut all, _) = small_pit(600, 4, 10_000, None, (!with_late).then_some(60));
+    PIT_DELETES.with(|c| c.set(false));
+    oracle.advance(Frame(present), &mut all);
+    oracle
+}
+
+/// (Spread notes, @engine-architect's rows 1 and amendment B, 2026-12-10) A swap's install notes nothing: it queues
+/// the records it changed, and the advances after it note them under a budget, here one an advance, so the queue
+/// drains in as many advances as it holds. While they wait, h passes them, and the views' final frame waits at the
+/// lowest queued record: none is told after the final frame passed it, so none arrives marked corrected. The outcomes
+/// end as the never-late oracle's. Red without the hold: the final frame passed the queued records, and they came
+/// corrected.
+#[test]
+fn a_swap_s_install_notes_nothing_and_its_records_drain_after_it_before_the_final_frame() {
+    let (mut live, mut s, late, mut present, mut views, sent) = queued_swap();
+    let c = live.reruns();
+    let queued = live.notes_queued();
+    let t = live.rerun_floor().expect("the swap's T");
+    eprintln!("queued {queued}, T {t:?}, {c:?}");
+    assert!(queued >= 2, "the late delete and what it changed wait: {c:?}");
+    assert_eq!((c.swap_noted, c.swap_queued, c.note_ticks), (0, queued, 0), "the install noted nothing: {c:?}");
+    // The live line's own steps from 160 on, before the install, only.
+    assert!(sent.iter().all(|r| r.frame >= Frame(160)), "no swap record reached the views: {sent:?}");
+    let told = live.view().final_frame.expect("an h");
+    let low = live.queued_notes().iter().map(|r| r.frame).min().expect("queued");
+    assert!(told <= low, "nothing queued below the final frame told: {told:?}, {low:?}");
+    // h passes the queued records while they wait: the views' final frame waits at the lowest of them.
+    for _ in 0..8 {
+        present += 2;
+        s.horizon = Some(Frame(present - 20));
+        live.advance(Frame(present), &mut s);
+        let _ = views.take(&live);
+        let shown = live.view().final_frame.expect("an h");
+        assert!(shown <= low, "the final frame {shown:?} passed the queued {low:?}");
+    }
+    assert!(s.horizon > Some(low), "h passed them");
+    assert_eq!(live.notes_queued(), queued, "held");
+    // One record an advance, each told before the final frame passed it.
+    live.set_note_budget(1);
+    let mut finals = told;
+    let mut drained = Vec::new();
+    let mut ticks = 0;
+    while live.notes_queued() > 0 && ticks <= queued {
+        present += 2;
+        s.horizon = Some(Frame(present - 20));
+        live.advance(Frame(present), &mut s);
+        ticks += 1;
+        for r in views.take(&live).into_iter().filter(|r| r.frame < t) {
+            assert!(!r.corrected && r.frame >= finals, "{r:?} told after the final frame {finals:?} passed it");
+            drained.push(r);
+        }
+        finals = finals.max(live.view().final_frame.expect("an h"));
+    }
+    for _ in 0..2 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        drained.extend(views.take(&live).into_iter().filter(|r| r.frame < t));
+    }
+    let c = live.reruns();
+    eprintln!("drained {} in {ticks} advances, {c:?}", drained.len());
+    assert_eq!((live.notes_queued(), ticks), (0, queued), "one record an advance: {c:?}");
+    assert_eq!((c.note_tick_max, c.swap_walked, c.swap_superseded), (1, queued, 0), "{c:?}");
+    assert_eq!(drained.len() as u64, c.swap_noted, "the views got what the drain noted: {c:?}");
+    assert!(drained.iter().any(|r| r.entry == late.id() && r.frame == Frame(60)), "the late delete, at its stamp");
+    assert!(live.view().final_frame > Some(low), "the final frame went on once they were told");
+    let oracle = deletes_oracle(present, true);
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    for (f, es) in s.entries.range(..t) {
+        for en in es {
+            assert_eq!(outcome(&live, &en.id()), outcome(&oracle, &en.id()), "the oracle's outcome at {f:?}");
+        }
+    }
+}
+
+/// (Spread notes, @engine-architect's amendment A) A swap re-derives its span: a record an earlier swap still queues
+/// there is superseded, even where the later swap queues nothing because it says what the views were told. The late
+/// delete's swap waits queued; then the source drops the delete again, and the second swap's line is the one the
+/// views were told, so it changes nothing below the first T. The first swap's records never reach the views, and the
+/// views and outcomes end as the oracle's that never had the delete. Red with only the per-entry check: the first
+/// swap's records were noted after the second's install, and the outcomes were the delete's.
+#[test]
+fn a_second_swap_supersedes_the_records_an_earlier_one_still_queues_in_its_span() {
+    let (mut live, mut s, late, mut present, mut views, mut sent) = queued_swap();
+    let queued = live.notes_queued();
+    assert!(queued >= 2, "{:?}", live.reruns());
+    s.entries.get_mut(&Frame(60)).expect("frame 60").retain(|e| e.id() != late.id());
+    s.changed = Some(Frame(60));
+    while live.reruns().swaps == 1 && present < 1000 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    assert_eq!(live.reruns().swaps, 2, "the second swap: {:?}", live.reruns());
+    live.set_note_budget(1024);
+    for _ in 0..4 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    let c = live.reruns();
+    eprintln!("second swap: {c:?}");
+    assert_eq!(live.notes_queued(), 0, "{c:?}");
+    let t = live.rerun_floor().expect("the second swap's T");
+    let oracle = deletes_oracle(present, false);
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    assert_eq!(outcome(&live, &late.id()), None, "the dropped delete: never told");
+    assert!(sent.iter().all(|r| r.entry != late.id()), "nor sent");
+    for (f, es) in s.entries.range(..t) {
+        for en in es {
+            let want = outcome(&oracle, &en.id());
+            assert_eq!(outcome(&live, &en.id()), want, "the oracle's outcome at {f:?}");
+            if let Some(r) = sent.iter().rev().find(|r| r.entry == en.id()) {
+                assert_eq!(Some((r.frame, r.outcome.clone())), want, "the views' last record at {f:?}");
+            }
+        }
+    }
+    assert!(c.swap_superseded >= queued, "the first swap's queued records: {c:?}");
+}
+
+/// (Spread notes, @engine-architect's condition 2) A record told by a newer write while its swap record waits keeps
+/// that write: here the source drops an entry the late delete's swap changed, and h passes its frame, so settle tells
+/// it Dropped while the swap's record of it is still queued. Once the queue drains, the entry is still Dropped, in the
+/// outcomes and in the views' last record of it. Red without the per-entry check: the queued record was noted after the
+/// Dropped one.
+#[test]
+fn an_entry_settled_dropped_while_its_swap_record_waits_stays_dropped() {
+    let (mut live, mut s, late, mut present, mut views, mut sent) = queued_swap();
+    let e = live.queued_notes().into_iter().find(|r| r.entry != late.id()).expect("a record the late delete changed");
+    for es in s.entries.values_mut() {
+        es.retain(|x| x.id() != e.entry);
+    }
+    let until = present + 40;
+    while present < until {
+        present += 2;
+        s.horizon = Some(Frame(present - 20));
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    let dropped = |o: Option<(Frame, pe_seams::Outcome)>| matches!(o, Some((_, pe_seams::Outcome::Dropped { .. })));
+    assert!(live.settled() > e.frame, "h passed it");
+    assert!(dropped(outcome(&live, &e.entry)), "settled Dropped while queued: {e:?}");
+    assert!(live.notes_queued() > 0, "still queued");
+    live.set_note_budget(1024);
+    for _ in 0..4 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    let c = live.reruns();
+    assert_eq!(live.notes_queued(), 0, "{c:?}");
+    assert!(dropped(outcome(&live, &e.entry)), "still Dropped: {:?}", outcome(&live, &e.entry));
+    let last = sent.iter().rev().find(|r| r.entry == e.entry).expect("told");
+    assert!(matches!(last.outcome, pe_seams::Outcome::Dropped { .. }), "the views end with it Dropped: {last:?}");
+    assert!(c.swap_superseded >= 1, "{c:?}");
+}
+
+/// (Spread notes, @neon-reviewer's Medium) An import while a swap's records wait drops them: they are the replaced
+/// history's. The late delete's swap waits queued, and the member imports the never-late world at 120, above the queued
+/// records: none of them is noted after it, nothing below the import reaches the views, and the views' final frame
+/// waits for none of them. Red without the drop: the queued records below the import were noted after it.
+#[test]
+fn an_import_drops_the_swap_records_still_queued() {
+    let (mut live, mut s, _, mut present, mut views, _) = queued_swap();
+    let low = live.queued_notes().iter().map(|r| r.frame).min().expect("queued");
+    PIT_DELETES.with(|c| c.set(true));
+    let (mut donor, mut all, _) = small_pit(600, 4, 10_000, None, None);
+    PIT_DELETES.with(|c| c.set(false));
+    donor.advance(Frame(present), &mut all);
+    let c = cut_at(&all, 5000, 120);
+    let import = full_import(&mut donor, &mut all, &c);
+    let (e, theirs) = (import.cut.at.frame, import.target_root);
+    assert!(e > low, "an import above the queued records: {e:?}, {low:?}");
+    assert_eq!(live.import_signed(e, theirs, import, &s), Ok(theirs), "the import");
+    live.set_note_budget(1024);
+    let noted = live.reruns().swap_noted;
+    let mut sent = Vec::new();
+    for _ in 0..8 {
+        present += 2;
+        s.horizon = Some(Frame(present - 20));
+        live.advance(Frame(present), &mut s);
+        sent.extend(views.take(&live));
+    }
+    assert_eq!(live.reruns().swap_noted, noted, "none noted after the import: {:?}", live.reruns());
+    assert!(sent.iter().all(|r| r.frame >= e), "nothing below the import reached the views: {sent:?}");
+    assert!(live.view().final_frame > Some(low), "the final frame waits for none of them");
+    assert_eq!(live.notes_queued(), 0, "dropped at the import");
+}
+
+/// (M2 A4, @engine-architect's option (a) on the swap tick, 2026-12-10) A history swap's install reads only the frames
+/// whose records differ from what the views were told there, by a digest a frame; the rest move unread. So its work
+/// follows what the swap changes, not the span it re-stepped: the same push, re-stepped over a span four times as
+/// long, has about the same records walked, while the unchanged ones it moves grow with the span. Red before the
+/// digest compare: every record from the import to T was walked.
+#[test]
+fn a_history_swap_s_install_walks_only_the_frames_it_changes() {
+    let (short, short_span) = history_swap_over(160);
+    let (long, long_span) = history_swap_over(640);
+    eprintln!(
+        "short {short:?} span {short_span}
+long {long:?} span {long_span}"
+    );
+    for (c, span) in [(short, short_span), (long, long_span)] {
+        assert_eq!(c.history_noted + c.history_unchanged, span, "every record from the import to T: {c:?}");
+        assert!(c.history_walked >= c.history_noted, "a noted record was walked: {c:?}");
+    }
+    assert!(long_span >= 3 * short_span, "the span grew: {short_span} to {long_span}");
+    assert!(long.history_unchanged > 2 * short.history_unchanged, "the unchanged grow with it: {short:?} {long:?}");
+    // What the push changes, it changes near it: the walked records stay at the changed frames' whatever the span.
+    assert!(
+        long.history_walked
+            <= short.history_walked + (long.history_noted - short.history_noted.min(long.history_noted)) + 8,
+        "the install's work grew with the span: {short:?} {long:?}"
+    );
+    assert!(long.history_walked * 4 < long_span, "most records moved unread: {long:?} of {long_span}");
+}
+
+/// (M2 A4, @engine-architect's time-budget rule) The set fold stops at its budget and goes on at the next tick: with a
+/// budget of zero each call folds at most one 16-frame check step, so the fold for a late push spreads over several
+/// calls, and the job still starts, swaps, and ends on the never-late oracle's line. With the pits' own (none) the same
+/// fold takes one call.
+#[test]
+fn a_long_fold_spreads_over_ticks_within_its_budget() {
+    let mut most = Vec::new();
+    for budget in [None, Some(Duration::ZERO)] {
+        let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+        let mut live = live.with_reruns().with_swaps(15);
+        if let Some(b) = budget {
+            live = live.with_fold_budget(b);
+        }
+        drive(&mut live, &mut s, 160, Some(0), None);
+        let calls = live.reruns().fold_calls;
+        s.add(late.expect("held back"));
+        let mut present = 160;
+        while live.reruns().swaps == 0 && present < 600 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        let counts = live.reruns();
+        assert_eq!(counts.swaps, 1, "{counts:?}");
+        let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+        present += 16;
+        live.advance(Frame(present), &mut s);
+        oracle.advance(Frame(present), &mut all);
+        let next = present / 8 * 8;
+        assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the oracle's line at {next}");
+        if budget.is_some() {
+            assert!(counts.fold_frames_most <= 16, "one check step a call: {counts:?}");
+            assert!(counts.fold_calls >= calls + 4, "the fold to 61 spread over calls: {calls} then {counts:?}");
+        }
+        most.push(counts.fold_frames_most);
+    }
+    assert!(most[0] > 16, "with the default budget one call folds further: {most:?}");
+}
+
+// ---- Re-sim frame budget, part 2 (R2: a deep change above the floor deferred to the re-run job), from main ----
+
+/// (b)'s rows (@engine-architect, @fable-reviewer): the pushed pit twice over the same entries, the pushes stamped at
+/// `held` taken out of both sources. `routed` sends every rollback whose cost is known to a job (seeded costs, a 1 ms
+/// budget); `inline` never defers (no budget: every rollback inline, re-runs and swaps as before R2), the never-deferred
+/// replica the rows compare with. Both are driven to 40 (the floor, the cuts final) and stepped to 100.
+struct Pair {
+    routed: ReplicaImpl<PeWorld>,
+    s: Source,
+    inline: ReplicaImpl<PeWorld>,
+    s2: Source,
+    held: BTreeMap<u64, SignedEntry>,
+    present: u64,
+}
+
+impl Pair {
+    fn new(held: &[u64]) -> Pair {
+        Pair::with_ring(held, None)
+    }
+
+    /// As [`Pair::new`], both replicas keeping the keyframe ring's `policy` (`None`: the default).
+    fn with_ring(held: &[u64], policy: Option<pe_replica::ring::Policy>) -> Pair {
+        let pit = || match policy {
+            None => small_pit(600, 16, 10_000, Some(0), None),
+            Some(policy) => dense_pit(policy),
+        };
+        let (routed, mut s, _) = pit();
+        let (inline, mut s2, _) = pit();
+        let mut taken = BTreeMap::new();
+        for &f in held {
+            let e = s.entries.remove(&Frame(f)).expect("a push there").remove(0);
+            s2.entries.remove(&Frame(f));
+            taken.insert(f, e);
+        }
+        let (mut routed, mut inline) = (routed.with_reruns().with_swaps(15), inline.with_reruns().with_swaps(15));
+        drive(&mut routed, &mut s, 40, Some(0), None);
+        drive(&mut inline, &mut s2, 40, Some(0), None);
+        routed.advance(Frame(100), &mut s);
+        inline.advance(Frame(100), &mut s2);
+        routed.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+        routed.set_inline_budget(Some(Duration::from_millis(1)));
+        Pair { routed, s, inline, s2, held: taken, present: 100 }
+    }
+
+    /// The held push at `f` arrives at both.
+    fn arrive(&mut self, f: u64) {
+        let e = self.held.remove(&f).expect("held");
+        self.s.add(e.clone());
+        self.s2.add(e);
+    }
+
+    fn advance_to(&mut self, present: u64) {
+        while self.present < present {
+            self.present += 2;
+            self.routed.advance(Frame(self.present), &mut self.s);
+            self.inline.advance(Frame(self.present), &mut self.s2);
+        }
+    }
+
+    /// Both stepped on until the routed replica has `swaps` swaps; its last swap's T.
+    fn run_to_swap(&mut self, swaps: u64) -> Frame {
+        while self.routed.reruns().swaps < swaps && self.present < 560 {
+            let p = self.present + 2;
+            self.advance_to(p);
+        }
+        assert_eq!(self.routed.reruns().swaps, swaps, "{:?}", self.routed.reruns());
+        self.routed.rerun_floor().expect("a swap stands")
+    }
+
+    /// The cut at grid frame `at` from the source, then with each entry of `out` left out (its chain's head moved
+    /// below it).
+    fn cut_leaving_out(&self, at: u64, out: &[&SignedEntry]) -> Cut {
+        let tag: u64 = out.iter().map(|e| e.entry.stamp.0 + 1).sum();
+        let mut cut = cut_at(&self.s, at / K + 1000 * tag, at);
+        for e in out {
+            let i = cut.heads.iter().position(|h| h.chain == e.entry.chain).expect("its chain");
+            let below = (self.s.entries.values().flatten())
+                .filter(|x| x.entry.chain == e.entry.chain && x.entry.seq < e.entry.seq)
+                .max_by_key(|x| x.entry.seq);
+            match below {
+                Some(b) => {
+                    cut.heads[i] =
+                        ChainHead { chain: b.entry.chain, author: b.entry.author, seq: b.entry.seq, entry: b.id() }
+                }
+                None => {
+                    cut.heads.remove(i);
+                }
+            }
+        }
+        cut
+    }
+
+    /// The routed replica's root at `cut` is the never-deferred one's, and both have one.
+    fn same_root(&mut self, cut: &Cut, what: &str) {
+        let want = self.inline.root_at_cut(cut, &mut self.s2);
+        let first = self.inline.first_difference_at(cut, &self.s2);
+        let mine = self.routed.first_difference_at(cut, &self.s);
+        println!(
+            "{what}: cut at {:?} (height {}), present {}, routed T {:?}, copy line {:?}, first difference inline {first:?}, routed {mine:?}",
+            cut.at.frame,
+            cut.at.height,
+            self.present,
+            self.routed.rerun_floor(),
+            self.routed.copy_line()
         );
-        // Named once, on the tick it first is the final cut, as a skip (never a verdict).
-        let want = if tick == 0 { vec![CutRef { line: LINE, height: 19, frame: Frame(152) }] } else { vec![] };
-        assert_eq!(r.skipped, want, "h19 skipped once");
-        assert_eq!(r.passed, None, "nothing passed while h19 is the final cut");
+        assert!(want.is_ok(), "{what}: the never-deferred root: {want:?}");
+        let got = self.routed.root_at_cut(cut, &mut self.s);
+        let (exact, counts, status) = (self.routed.swap_exact(), self.routed.reruns(), self.routed.rerun_status());
+        let frames = (self.routed.frame(), self.inline.frame());
+        assert_eq!(got, want, "{what}: frames {frames:?}, exact {exact}, {counts:?}, {status:?}");
     }
-    seam.fc = Some(FinalCut { cut: c20.clone(), root: r20, voters: vec![] });
-    present += 2;
-    let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
-    assert_eq!(r.finalized, vec![(c20.at, Finalized::Agreed)], "h20 goes final from the imported state");
-    assert!(r.skipped.is_empty(), "h20 isn't skipped: {:?}", r.skipped);
-    assert_eq!(live.rerun_status().below_import, None, "the floor reached the import");
+
+    fn entry_at(&self, f: u64) -> SignedEntry {
+        self.s.entries.get(&Frame(f)).and_then(|es| es.first()).cloned().expect("a push there")
+    }
 }
 
-/// [`final_below_my_import`]'s waiting variant (@fable-reviewer): h19 was passed and answered `NotReady` (the live line
-/// not there yet), so the driver keeps it waiting; then my replica imports at h20 and h21 goes final. h19, below the
-/// import, is dropped from waiting in the same tick (named as skipped, never passed again), and h21 is passed and goes
-/// final `Agreed` from the imported state.
+/// The pushed pit as [`small_pit`] gives it (600 frames, a kept state every 16, horizon 0), with the keyframe ring's
+/// `policy` in place of the default.
+fn dense_pit(policy: pe_replica::ring::Policy) -> (ReplicaImpl<PeWorld>, Source, Option<SignedEntry>) {
+    let keys = keys();
+    let session = Session {
+        seed: 11,
+        origin: Pos::ORIGIN,
+        preset: Preset::BallPit { balls: 24 },
+        line: LINE,
+        rate: pe_seams::SimRate::DEFAULT,
+        gravity: pe_world::GRAVITY,
+        agree: b"pe-agree's settings".to_vec(),
+        members: (0..4).map(|i| (keys.key(i), perm::ADMIN | perm::EDIT)).collect(),
+    };
+    let world = m1_session(&session, BlobStore::default()).expect("the pit");
+    let (mut s, late) = pushes_holding(&world, 616, None);
+    s.horizon = Some(Frame(0));
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    config.kept = KeptPolicy { every: 16, window: 10_000, max_bytes: usize::MAX };
+    config.policy = policy;
+    let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    (live, s, late)
+}
+
+/// @fable-reviewer's third row: after a swap at T0, a change reported below T0 (the routing's known limit: the live
+/// line rolls back to T0 only, and the job brings it), then that job's swap. A cut that leaves the change out has the
+/// never-deferred root, and so does one that holds it.
 #[test]
-fn a_waiting_final_cut_below_a_later_import_is_dropped_and_the_newer_one_passed_in_the_same_tick() {
-    let (mut live, mut s, _) = small_pit(400, 16, 10_000, Some(0), None);
-    drive(&mut live, &mut s, 56, Some(0), None);
+fn a_change_below_a_standing_swap_then_its_swap_roots_cuts_as_without_deferral() {
+    let mut p = Pair::new(&[60, 90]);
+    let faults = p.routed.faults();
+    let below = p.held.get(&90).cloned().expect("held");
+    p.arrive(60);
+    p.advance_to(102);
+    let t0 = p.run_to_swap(1);
+    assert!(t0.0 > 90, "the first swap's T {t0:?} is above the second push");
+    p.arrive(90);
+    p.advance_to(p.present + 2);
+    let t = p.run_to_swap(2);
+    // The unmarked case of (b)'s equivalence (@engine-architect): the ids from the floor to T are the never-deferred
+    // replica's, and so are the live roots wherever both have one.
+    for g in 40..t.0 {
+        assert_eq!(p.routed.stepped_at(Frame(g)), p.inline.stepped_at(Frame(g)), "the ids at {g}");
+        if let (Some(a), Some(b)) = (p.routed.live_root(Frame(g)), p.inline.live_root(Frame(g))) {
+            assert_eq!(a, b, "the live root at {g}");
+        }
+    }
+    let at = (t.0 / K) * K - K;
+    p.advance_to(t.0 + 8);
+    p.same_root(&p.cut_leaving_out(at, &[&below]), "leaving the change below T0 out");
+    p.same_root(&p.cut_leaving_out(at, &[]), "holding it");
+    p.advance_to(t.0 + 24);
+    p.same_root(&p.cut_leaving_out((t.0 / K + 1) * K, &[&below]), "above T, leaving it out");
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// The same push within the inline budget: an ordinary rollback, nothing deferred, and its record says inline.
+#[test]
+fn a_change_within_the_inline_budget_rolls_back_as_before() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 40, Some(0), None);
+    live.advance(Frame(100), &mut s);
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(100)));
+    let _ = live.resim_report();
+    s.add(late.expect("held back"));
+    let out = live.advance(Frame(102), &mut s);
+    assert!(out.rolled_back_to.is_some_and(|k| k <= Frame(60)), "{out:?}");
+    assert_eq!(live.reruns().deferred, 0);
+    let ended = live.resim_report().ended;
+    assert!(ended.iter().any(|r| !r.on_thread && r.finished && r.frames >= 40), "{ended:?}");
+}
+
+/// @fable-reviewer's case 1 against (b): after the swap, a cut above T that leaves the deferred push out, and an
+/// on-time entry stamped at or above T too, has the never-deferred replica's root (from the old line's key at or below
+/// the push), never one from a key holding the push.
+#[test]
+fn a_cut_above_the_swap_leaving_the_deferred_push_out_roots_as_without_deferral() {
+    let mut p = Pair::new(&[60]);
+    let faults = p.routed.faults();
+    let push = p.held.get(&60).cloned().expect("held");
+    p.arrive(60);
+    p.advance_to(102);
+    let t = p.run_to_swap(1);
+    let on_time = p.entry_at(t.0.div_ceil(6) * 6);
+    let at = (t.0 / K + 2) * K;
+    p.advance_to(at + 4);
+    p.same_root(&p.cut_leaving_out(at, &[&push]), "leaving the push out");
+    p.same_root(&p.cut_leaving_out(at, &[&push, &on_time]), "leaving the push and an entry above T out");
+    p.same_root(&p.cut_leaving_out(at, &[]), "the whole cut");
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// The re-sim frame budget's R2 (replica.md 4.4; @engine-architect's rows of 2026-12-01): the floor at 40, the live line
+/// at 100, and a push stamped at 60 arrives, 40 frames deep, predicted at 5 ms + 40 x 1 ms against a 1 ms inline
+/// budget. It goes to the job: the live line doesn't roll back, and steps nothing again for it. M2 F6 E (ported from
+/// main's cut verdicts): while the job runs, a donor holds no state at or above the push (the live line lacks it);
+/// after the swap the live line is the oracle's, and so is the copy's root at 64.
+#[test]
+fn a_deep_change_above_the_floor_goes_to_the_job_and_its_cuts_wait_for_the_swap() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 40, Some(0), None);
+    assert_eq!(live.floor_frame(), Frame(40));
+    live.advance(Frame(100), &mut s);
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(1)));
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    let out = live.advance(Frame(102), &mut s);
+    assert_eq!(out.rolled_back_to, None, "no rollback: {out:?}");
+    assert_eq!(live.reruns().deferred, 1);
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
-    oracle.advance(Frame(190), &mut all);
-    let c19 = cut_at(&s, 19, 152);
-    let r19 = oracle.grid_root(Frame(152)).expect("the reference's root at h19");
-    let mut driver = pe_replica::Driver::new();
-    // The live line at 100: h19 (frame 152) is not ready, and waits.
-    let mut seam = Seam { s: &mut s, fc: Some(FinalCut { cut: c19.clone(), root: r19, voters: vec![] }) };
-    let r = driver.drive(&mut live, &mut seam, Frame(100), pe_seams::SelfTest::NotRun);
-    assert_eq!(r.finalized, vec![(c19.at, Finalized::NotReady)], "h19 not ready yet");
-    // The import at h20 (frame 160), then h21 (frame 168) final.
-    let c20 = cut_at(seam.s, 20, 160);
-    let import = full_import(&mut oracle, &mut all, &c20);
-    assert!(live.import_at_cut(&GroupSel::Domain, import, seam.s).is_ok(), "the import at h20");
-    let c21 = cut_at(seam.s, 21, 168);
-    let r21 = oracle.grid_root(Frame(168)).expect("the reference's root at h21");
-    seam.fc = Some(FinalCut { cut: c21.clone(), root: r21, voters: vec![] });
-    let mut present = 170;
-    let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
-    assert_eq!(r.skipped, vec![c19.at], "the waiting h19 dropped as skipped");
-    assert!(r.finalized.iter().all(|(c, _)| c.height != 19), "h19 never passed again: {:?}", r.finalized);
-    let mut verdict = r.finalized.iter().find(|(c, _)| c.height == 21).map(|(_, f)| *f);
-    while verdict == Some(Finalized::NotReady) && present < 400 {
+    oracle.advance(Frame(102), &mut all);
+    let scratch = live.scratch().frames;
+    let mut present = 102;
+    while live.reruns().swaps == 0 && present < 400 {
+        if let Some((f, ..)) = live.hold_at(Frame(64), &s) {
+            assert!(f < Frame(60), "no state held at or above the deferred push before its swap: {f:?}");
+        }
         present += 2;
-        let r = driver.drive(&mut live, &mut seam, Frame(present), pe_seams::SelfTest::NotRun);
-        assert!(r.skipped.is_empty() && r.finalized.iter().all(|(c, _)| c.height == 21), "{r:?}");
-        verdict = r.finalized.first().map(|(_, f)| *f);
+        live.advance(Frame(present), &mut s);
     }
-    assert_eq!(verdict, Some(Finalized::Agreed), "h21 goes final from the imported state");
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
+    assert_eq!(live.scratch().frames, scratch, "no inline re-step for it on the live thread");
+    live.advance(Frame(present + 2), &mut s);
+    oracle.advance(Frame(present + 2), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
+    // The swap put the copy's roots in the live map between the push and T (a standing T's keys below it are the
+    // replaced line's, so no hold is served there until the floor passes T).
+    assert_eq!(live.live_root(Frame(64)), oracle.grid_root(Frame(64)), "the copy's root at 64, the oracle's");
+    let next = (present + 2) / 8 * 8;
+    assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the live root at {next}");
+    assert_eq!(live.faults(), faults);
 }
 
-/// [`final_below_my_import`] in a sliced read-out's order: one commit's h19 a tick before its h20 (the split repair's
-/// case, seen in pe-app's both_cut_logs row at pace 32).
+/// M2 F6 E (@engine-architect's ruling on row 2): while a swap's T stands, a donor refuses only the states between the
+/// lowest late entry L (the push at 60) and T, the replaced line's. An ask exactly at L is served the state at L (an
+/// entry stamped L first shows at L + 1), and so is one at T; an ask in (L, T) gets a state at or below L, never the
+/// replaced line's. Red before: every state below T was refused, so an ask at L had none. The probe answers no
+/// sentinel after the swap either (@api-eng: `first_unvouched` read `Some(Frame(u64::MAX))`).
 #[test]
-fn a_final_cut_below_my_last_import_is_skipped_by_the_driver_and_the_next_goes_final() {
-    final_below_my_import(1);
+fn a_standing_swap_serves_states_at_or_below_its_late_entry_and_refuses_only_up_to_its_frame() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 40, Some(0), None);
+    live.advance(Frame(100), &mut s);
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(1)));
+    s.add(late.expect("held back"));
+    let mut present = 100;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        assert_ne!(Replica::first_unvouched(&live), Some(Frame(u64::MAX)), "no sentinel, at {present}");
+    }
+    assert_eq!(live.reruns().swaps, 1, "{:?}", live.reruns());
+    assert_ne!(Replica::first_unvouched(&live), Some(Frame(u64::MAX)), "no sentinel after the swap");
+    let t = live.rerun_floor().expect("the swap's T stands");
+    assert_eq!(live.t_line_from(), Some(Frame(60)), "L, the push's frame");
+    assert!(live.floor_frame() < Frame(60) && t > Frame(64), "the floor below L, T above 64: {t:?}");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present), &mut all);
+    let (f, root, _) = live.hold_at(Frame(60), &s).expect("an ask at L is served");
+    let want = oracle.hold_at(Frame(60), &all).expect("the oracle's state at 60");
+    assert_eq!((f, root), (want.0, want.1), "the state at L, the oracle's");
+    for ask in [61, 64, t.0 - 1] {
+        let (f, root, _) = live.hold_at(Frame(ask), &s).expect("a state at or below L");
+        assert!(f <= Frame(60), "an ask at {ask}, in (L, T), never gets the replaced line's: {f:?}");
+        assert_eq!((f, root), (want.0, want.1), "the ask at {ask}");
+    }
+    let (f, root, _) = live.hold_at(t, &s).expect("an ask at T is served");
+    let want = oracle.hold_at(t, &all).expect("the oracle's state at T");
+    assert_eq!((f, root), (want.0, want.1), "the state at T, the oracle's");
 }
 
-/// [`final_below_my_import`] in a joiner refresh's order [I, two-chain finality]: at n = 2 the cut before the stuck one
-/// goes final only once my vote certifies the stuck one, after my import there, and stays the final cut alone for a
-/// while.
+/// @neon-reviewer's 3: two deferred pushes, at 84 and then at 54, the second arriving while the first's job runs past
+/// it (its copy already above 54), so it waits for the follow-up. The first job's swap brings 84 only: the marker stays on 54, so before the
+/// follow-up's swap the live line lacks 54 with no inline re-step for it, and no state at or above it is held (M2 F6 E,
+/// ported from main's `Pending` cut); after it the live line is the never-deferring replica's.
 #[test]
-fn a_final_cut_below_a_refresh_s_import_final_alone_for_a_while_is_skipped_every_tick() {
-    final_below_my_import(5);
+fn a_deferred_change_left_to_the_follow_up_keeps_its_marker_through_the_first_swap() {
+    let mut p = Pair::new(&[54, 84]);
+    let faults = p.routed.faults();
+    // Far enough behind (76 frames) that the first job, 8 frames a tick against the present's 2, still runs when the
+    // second push arrives.
+    p.advance_to(160);
+    p.arrive(84);
+    p.advance_to(162);
+    p.arrive(54);
+    p.advance_to(164);
+    let counts = p.routed.reruns();
+    assert_eq!((counts.deferred, counts.swaps), (2, 0), "both deferred before the first swap: {counts:?}");
+    let t1 = p.run_to_swap(1);
+    // Right after the first swap, before the follow-up's (`run_to_swap` stops at it): the cut at T1 holds 54, which the
+    // live line (now the first copy's) lacks. With the marker it is the follow-up's to root; without it the exact swap
+    // sends it to the ordinary path, an inline re-step from 54 (@fable-reviewer: the window must be asserted, not
+    // assumed).
+    assert_eq!(p.routed.reruns().swaps, 1, "between the two swaps");
+    assert_ne!(p.routed.vector(), p.inline.vector(), "the live line lacks 54 until the follow-up's swap");
+    if let Some((f, ..)) = p.routed.hold_at(t1, &p.s) {
+        assert!(f < Frame(54), "no state held at or above 54 before the follow-up's swap: {f:?}");
+    }
+    let t2 = p.run_to_swap(2);
+    p.advance_to(t2.0 + 16);
+    let at = (t2.0 / K + 1) * K;
+    p.same_root(&p.cut_leaving_out(at, &[]), "holding both, after the follow-up's swap");
+    assert_eq!(p.routed.vector(), p.inline.vector(), "both pushes in");
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// M2 F6 (@engine-architect's ruling on the twin flood): a replica with no re-runs configured, given a late push at 60
+/// below its time floor and at or above its tail, can't bring it in: it is lost, knowingly. `unapplied_from` is 60,
+/// final reads are held at or below it, and no protocol fault is counted (under F6 the floor is this machine's own,
+/// and the push is legitimate). Red before: it counted a protocol fault and dropped the push silently (the harness's
+/// twin-flood split).
+#[test]
+fn a_replica_with_no_re_runs_takes_a_late_entry_below_its_floor_as_lost_never_a_fault() {
+    let (mut live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    drive(&mut live, &mut s, 40, Some(0), None);
+    live.advance(Frame(100), &mut s);
+    live.set_on_loop_cap(K);
+    live.advance(Frame(104), &mut s);
+    assert!(live.floor_frame() > Frame(60), "the floor passed 60: {:?}", live.floor_frame());
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    live.advance(Frame(106), &mut s);
+    let status = pe_seams::Replica::rerun_status(&live);
+    assert_eq!((status.lost_since, status.unapplied_from), (Some(Frame(60)), Some(Frame(60))), "lost, knowingly");
+    assert_eq!(live.faults(), faults, "never a protocol fault");
+    let unvouched = pe_seams::Replica::first_unvouched(&live);
+    assert!(unvouched.is_some_and(|f| f <= Frame(60)), "final reads held at or below it: {unvouched:?}");
+}
+
+/// R2 (@engine-architect's row): a deferred push at 60, and before its job's swap the floor passes it (M2 F6 E: by
+/// time, the on-loop window cut to one grid step; main's row moved it with a final cut at 64). The marker is moot from
+/// there and P3's path owns the push: the live line lacks it below the floor. After the swap the copy's root above it
+/// is the oracle's, nothing counts a fault, and the live line ends at the oracle's state.
+#[test]
+fn a_deferred_change_the_floor_passes_before_its_swap_roots_from_the_swap() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 40, Some(0), None);
+    live.advance(Frame(100), &mut s);
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(1)));
+    let faults = live.faults();
+    s.add(late.expect("held back"));
+    live.advance(Frame(102), &mut s);
+    assert_eq!(live.reruns().deferred, 1);
+    live.set_on_loop_cap(K);
+    live.advance(Frame(104), &mut s);
+    assert!(live.floor_frame() > Frame(60), "the floor passed the deferred push: {:?}", live.floor_frame());
+    let mut present = 104;
+    while live.reruns().swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.swaps, counts.install_failed, counts.failed), (1, 0, 0), "{counts:?}");
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present + 2), &mut all);
+    assert_eq!(live.live_root(Frame(72)), oracle.grid_root(Frame(72)), "the swap's root at 72, the oracle's");
+    live.advance(Frame(present + 2), &mut s);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
+    assert_eq!(live.faults(), faults);
+}
+
+/// R2's fallback: the job a deferred push went to fails (its copy can't step), so the live line goes back to the push
+/// and steps it itself, as an inline rollback would have. Nothing is lost: no cut goes to rung 2, and the live line
+/// ends at the oracle's state. The failed job counts its fault, as any does.
+#[test]
+fn a_deferred_change_whose_job_fails_is_put_back_on_the_live_line() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15).with_job_wrapper(fails);
+    drive(&mut live, &mut s, 40, Some(0), None);
+    live.advance(Frame(100), &mut s);
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(1)));
+    s.add(late.expect("held back"));
+    let mut present = 100;
+    let mut back = None;
+    while live.reruns().deferred_put_back == 0 && present < 200 {
+        present += 2;
+        let out = live.advance(Frame(present), &mut s);
+        back = back.or(out.rolled_back_to);
+    }
+    let counts = live.reruns();
+    assert_eq!((counts.deferred, counts.deferred_put_back, counts.failed), (1, 1, 1), "{counts:?}");
+    assert!(back.is_some_and(|k| k <= Frame(60)), "the advance says the live line went back: {back:?}");
+    live.advance(Frame(present + 2), &mut s);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(present + 2), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
+    let c64 = cut_at(&s, 8, 64);
+    assert_eq!(live.root_at_cut(&c64, &mut s).ok(), oracle.grid_root(Frame(64)), "rooted on the live line, not rung 2");
+}
+
+/// (b) with P3 (@engine-architect's condition 4): a push below the floor (at 30, which the floor's cut left out) and a
+/// deferred one above it (at 60). The job brings both; P3's entry below the floor keeps its floor vectors. The routed
+/// replica ends at the never-deferred one's state, a cut holding both has its root, and so do the live roots. (A cut
+/// above a P3 swap that leaves a late entry out is stranded on both replicas, as before R2: P3's own rule.)
+#[test]
+fn a_late_push_below_the_floor_and_a_deferred_one_above_it_end_as_without_deferral() {
+    let mut p = Pair::new(&[30, 60]);
+    let faults = p.routed.faults();
+    p.arrive(30);
+    p.advance_to(102);
+    p.arrive(60);
+    p.advance_to(104);
+    let end = p.run_to_swap(p.routed.reruns().swaps.max(1)).0 + 40;
+    while !(p.routed.rerun_idle() && p.routed.reruns().swaps >= 1) && p.present < 500 {
+        let q = p.present + 2;
+        p.advance_to(q);
+    }
+    p.advance_to(end.max(p.present));
+    assert_eq!(p.routed.vector(), p.inline.vector(), "both pushes in");
+    let at = (p.present / K - 2) * K;
+    p.same_root(&p.cut_leaving_out(at, &[]), "both");
+    assert_eq!(p.routed.grid_root(Frame(at)), p.inline.grid_root(Frame(at)));
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// (b)'s boundary (@engine-architect): the deferred push is stamped at 48, a frame that is both a ring key and a grid
+/// cut, and a ring that keeps every key until the swap. What (b) keeps at d is the state before d's entries apply, on
+/// both lines: after the swap the routed replica still holds its key and its live root at 48, its live root there is
+/// the never-deferring replica's, and a cut at 48 has the same root on both (the oracle's).
+#[test]
+fn a_swap_keeps_the_key_and_live_root_at_the_deferred_frame() {
+    let dense = pe_replica::ring::Policy { spacing: 4, dense: 1_000 };
+    let mut p = Pair::with_ring(&[48], Some(dense));
+    let faults = p.routed.faults();
+    assert!(p.routed.ring_frames().contains(&Frame(48)), "a key at 48: {:?}", p.routed.ring_frames());
+    let before = p.routed.live_root(Frame(48)).expect("a live root at 48");
+    p.arrive(48);
+    p.advance_to(102);
+    assert_eq!(p.routed.reruns().deferred, 1);
+    let t = p.run_to_swap(1);
+    assert_eq!(p.routed.copy_line(), Some((Frame(48), t)), "(b) from the push's frame");
+    assert!(p.routed.ring_frames().contains(&Frame(48)), "the key at 48 stayed: {:?}", p.routed.ring_frames());
+    let (mine, theirs) = (p.routed.live_root(Frame(48)), p.inline.live_root(Frame(48)));
+    assert_eq!(mine, Some(before), "the live root at 48 is the state before 48's entries, as before the push");
+    assert_eq!(mine, theirs, "and the never-deferring replica's");
+    let keys: Vec<Frame> = p.routed.ring_frames().into_iter().filter(|k| k.0 > 48 && k.0 < t.0).collect();
+    assert!(keys.is_empty(), "no key of the old line inside (48, T): {keys:?}");
+    let c48 = cut_at(&p.s, 6, 48);
+    p.same_root(&c48, "the cut at 48");
+    let push = p.s.entries.get(&Frame(48)).and_then(|es| es.first()).cloned().expect("the push, arrived");
+    p.same_root(&p.cut_leaving_out(56, &[&push]), "a cut at 56 leaving the push out, from the state kept at 48");
+    // The oracle is stepped to a fixed frame just past 48, never to the pair's present: its time floor trails its frame
+    // by `on_loop_cap`, and the pair's swap takes more ticks under load (its fold budget is wall time), so an oracle
+    // advanced to that present had its floor past 48 and its live root there gone (`None`; @vdw-physics, the flake).
+    let (mut oracle, mut all, _) = dense_pit(dense);
+    oracle.advance(Frame(56), &mut all);
+    let want = oracle.grid_root(Frame(48));
+    assert!(want.is_some(), "the oracle's live root at 48");
+    assert_eq!(p.routed.root_at_cut(&c48, &mut p.s).ok(), want, "the oracle's root at 48");
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// (b) is an inline roll-back done elsewhere (@engine-architect's row): a push stamped at 48, a cut frame whose key
+/// is the state before 48's entries, arrives 52 frames late and goes to the job. After the swap, the routed replica's
+/// ids from the floor to T are the never-deferred one's (so the copy recorded them), its keys at or above the floor
+/// are among the never-deferred one's, with the same live root wherever both have one, and
+/// every later cut's root is the same.
+#[test]
+fn a_swap_of_a_deferred_change_leaves_the_history_an_inline_rollback_would() {
+    let mut p = Pair::new(&[48]);
+    let faults = p.routed.faults();
+    assert!(p.routed.ring_frames().contains(&Frame(48)), "a key at the push's frame: {:?}", p.routed.ring_frames());
+    p.arrive(48);
+    p.advance_to(102);
+    assert_eq!((p.routed.reruns().deferred, p.inline.reruns().deferred), (1, 0));
+    let t = p.run_to_swap(1);
+    let counts = p.routed.reruns();
+    assert_eq!((counts.copy_lines, counts.swap_stepped_gap), (1, 0), "{counts:?}");
+    for g in 40..t.0 {
+        assert_eq!(p.routed.stepped_at(Frame(g)), p.inline.stepped_at(Frame(g)), "the ids at {g}");
+    }
+    let theirs = p.inline.ring_frames();
+    let mine: Vec<Frame> = p.routed.ring_frames().into_iter().filter(|k| k.0 >= 40).collect();
+    // The key at 48 (the push's frame) is the state before its entries, the same on both lines: where the ring kept it
+    // (its age policy may thin it), its live root is the never-deferred one's (the loop below).
+    println!("keys at or above the floor: {mine:?}; the never-deferred replica's: {theirs:?}; T {t:?}");
+    for k in &mine {
+        assert!(theirs.contains(k), "the key at {k:?} is one the inline roll-back keeps too: {mine:?} {theirs:?}");
+        if let (Some(a), Some(b)) = (p.routed.live_root(*k), p.inline.live_root(*k)) {
+            assert_eq!(a, b, "the live root at {k:?}");
+        }
+    }
+    for k in 40..t.0 {
+        if let (Some(a), Some(b)) = (p.routed.live_root(Frame(k)), p.inline.live_root(Frame(k))) {
+            assert_eq!(a, b, "the live root at {k}");
+        }
+    }
+    let end = p.present + 24;
+    p.advance_to(end);
+    for c in (t.0 / K + 1)..=(end / K) {
+        assert_eq!(p.routed.grid_root(Frame(c * K)), p.inline.grid_root(Frame(c * K)), "the live root at {}", c * K);
+    }
+    assert_eq!(p.routed.vector(), p.inline.vector());
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// @fable-reviewer's case 2 against (b): two deferred pushes, at 60 and at 120, each swapped in (T0, then T). A cut in
+/// [T0, T) that leaves the first push out, once identical to the live line otherwise and once leaving the second out
+/// too, has the never-deferred root.
+#[test]
+fn after_two_swaps_a_cut_leaving_the_first_push_out_roots_as_without_deferral() {
+    let mut p = Pair::new(&[60, 120]);
+    let faults = p.routed.faults();
+    let first = p.held.get(&60).cloned().expect("held");
+    let second = p.held.get(&120).cloned().expect("held");
+    p.arrive(60);
+    p.advance_to(102);
+    let t0 = p.run_to_swap(1);
+    assert!(t0.0 <= 120, "the first swap's T {t0:?} is at or below the second push");
+    p.advance_to(150);
+    p.arrive(120);
+    p.advance_to(152);
+    assert_eq!(p.routed.reruns().deferred, 2, "{:?}", p.routed.reruns());
+    let t = p.run_to_swap(2);
+    let at = (t0.0 / K + 1) * K;
+    assert!(at < t.0, "a grid frame {at} in [T0 {t0:?}, T {t:?})");
+    p.same_root(&p.cut_leaving_out(at.max(128), &[&first]), "leaving the first push out");
+    p.same_root(&p.cut_leaving_out(at.max(128), &[&first, &second]), "leaving both out");
+    p.same_root(&p.cut_leaving_out(at, &[&first]), "leaving the first push out, just above T0");
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// R2: while the job for a deferred push at 60 runs, a change at 50 is reported and goes inline (the budget is lifted,
+/// so it fits): the live line rolls back below the push and steps it inline, and the job, which had only the push to bring,
+/// is dropped rather than swapping in what the live line now holds.
+#[test]
+fn an_inline_rollback_below_a_deferred_change_drops_its_job() {
+    let (live, mut s, held) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15).with_job_wrapper(never_swaps);
+    drive(&mut live, &mut s, 40, Some(0), None);
+    live.advance(Frame(120), &mut s);
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(Some(Duration::from_millis(1)));
+    s.add(held.expect("held back"));
+    live.advance(Frame(122), &mut s);
+    assert_eq!(live.reruns().deferred, 1);
+    assert!(live.rerun_frame().is_some() || live.rerun_reads().is_some(), "the push's job runs");
+    live.set_inline_budget(None);
+    // A change reported at 50 (the source's report alone: the live line re-steps from there).
+    s.changed = Some(Frame(50));
+    let out = live.advance(Frame(124), &mut s);
+    assert!(out.rolled_back_to.is_some_and(|k| k <= Frame(50)), "{out:?}");
+    let counts = live.reruns();
+    assert_eq!(counts.deferred_dropped, 1, "{counts:?}");
+    assert!(live.rerun_frame().is_none(), "no job left");
+    live.advance(Frame(126), &mut s);
+    // The dropped job's record ends unfinished (@engine-architect's L1 on Part 1); the inline rollback's finished.
+    let rep = pe_seams::Replica::resim_report(&mut live);
+    let unfinished: Vec<_> = rep.ended.iter().filter(|e| !e.finished).collect();
+    assert_eq!(unfinished.len(), 1, "{:?}", rep.ended);
+    assert!(unfinished[0].from <= Frame(60), "the job's, from its base: {:?}", unfinished[0]);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(126), &mut all);
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
 }

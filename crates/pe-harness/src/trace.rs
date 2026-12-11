@@ -21,8 +21,45 @@ pub struct EntryRef {
     pub seq: u64,
 }
 
+/// A pair's state as the trace keeps it (pe-seams' `PairState`, with frames as numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairTrace {
+    Unknown,
+    InStep { at: Frame },
+    CatchingUp { last_in_step: Option<Frame> },
+    Desynced { since: Frame, roots: [Hash; 2] },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ev {
+    /// (M2 F6 H) The node's settled frame (the source's horizon h) rose to `frame`. `served`: the set digest of the
+    /// entries the source serves below it (pe-seams' `set_digest`, from each chain's last served entry).
+    Settled { frame: Frame, served: Hash },
+    /// (M2 F6 H) Recorder: the source's rows below the settled frame changed. A frame `frame` below it, re-read on a
+    /// rotating probe, now serves another set (`was`, `now`: hashes of its entry ids). `added` and `removed`: the
+    /// authors of the entries it serves now and didn't then, and the other way; `reordered`: the entries it still
+    /// serves are no longer in their order. P3s forbids it, unless a recorded broken promise or equivocation covers
+    /// it.
+    Unsettled { frame: Frame, was: Hash, now: Hash, added: Vec<Node>, removed: Vec<Node>, reordered: bool },
+    /// (M2 F6, the coordinator's ruling) S3 recorded that `author` broke its stamping promise: it signed
+    /// an entry stamped `stamp`, below a next-stamp frame it had announced. Shown to admins as misbehaviour; the
+    /// remedy is a kick. A settled row at or above `stamp` may change through that author's entries (P3s).
+    BrokenPromise { author: Node, stamp: Frame },
+    /// (M2 F6, the coordinator's ruling on a hostile fork) S3 recorded that `author` equivocated: two entries at seq
+    /// `seq` of one chain, the forked seq's entries stamped `stamp` (the lowest). The fork rule's choice may then
+    /// replace
+    /// the losing branch in a settled row, at or above `stamp` (P3s).
+    Equivocation { author: Node, seq: u64, stamp: Frame },
+    /// (M2 F6, @engine-architect's oracle after a broken promise) Recorder: after a `BrokenPromise`, the node's served
+    /// set below signature frame `frame` changed, and `served` is its digest now (it was `Settled`'s, or an earlier
+    /// `Reserved`'s). P4s compares the members' latest digests at such a frame.
+    Reserved { frame: Frame, served: Hash },
+    /// (M2 F6 H) The node signed its state at `frame`: the set digest of the entries it applied below it, and its root.
+    /// `floor`: its rollback floor when it signed (no rollback reaches below it): note 2.3's rule 1 signs a frame only
+    /// once it is at or below the floor (pe-replica: present - min(D_on, D_cap); the kv stand-in: the source's h).
+    SigRoot { frame: Frame, digest: Hash, root: Hash, floor: Frame },
+    /// (M2 F6 H) The node's frame signatures report pair (`a` < `b`, node ids) in `state`.
+    Pair { a: Node, b: Node, state: PairTrace },
     /// pe-agree: a cut became final at this node. `cut` is the cut's hash; `root` its state hash.
     Final { line: Line, height: Height, frame: Frame, cut: Hash, root: Hash },
     /// pe-agree: an entry is void, decided by the named final cut. `None` means it was decided some other way, which

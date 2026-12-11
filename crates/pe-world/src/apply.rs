@@ -1094,7 +1094,10 @@ impl World {
             WorldError::TooDeep { object, limit } => too_deep(object, limit),
             WorldError::Duplicate(id) => Reason::Exists(id),
             WorldError::UnknownObject(id) => Reason::Unknown(id),
-            WorldError::Store(_) | WorldError::NotAMember(_) | WorldError::LandingSet { .. } => invalid(),
+            WorldError::Store(_)
+            | WorldError::NotAMember(_)
+            | WorldError::NoRole(_)
+            | WorldError::LandingSet { .. } => invalid(),
         })?;
         cx.new.insert(new, id);
         for r in rows {

@@ -2,29 +2,25 @@
 //! agreement the harness has: the lockstep mock, with and without its relay, and pe-agree (`pe_agree::Node`, over
 //! `SeamNode::agree_over`), with and without its relay, its entries framed as its codec's `Entries` message.
 //!
-//! The contract (S3 v1.1, `EntrySource` and `Agreement`), as P15 checks it on every honest member:
-//! - `wants_roots` and `final_cut` never hand over a cut unless the member holds every entry it names, void ones
-//!   included;
-//! - a final cut's height never goes back;
-//! - below the final frame, `entries_at` holds only entries the final cut covers and has not voided (an uncovered
-//!   entry is held but never applied).
+//! The contract (S3, `EntrySource` and `Agreement`, M2 F6), as the recorder checks it on every honest member:
+//! - the settled frame h never goes back, and below it `entries_at` serves no entry S3 voided;
+//! - a void names an entry the member holds, and `void_reason` answers the reason while its frame is kept;
+//! - retention (S3 v1.2): `kept_from` never goes back and is truthful.
 //!
-//! - retention (S3 v1.2): `kept_from` never goes back and is truthful, and the replica's `keep_final_from(cv, floor)`
-//!   is all a source that trims below `Cv` needs.
-//!
-//! Plus P1-P6 on every scenario. The controls plant the d1 defect (`vote_without_holding`) and a lying `kept_from`,
-//! and P15 must fire. A time cap past the floor ends in `Finalized::Damaged`, recorded as `Ev::Damaged`.
+//! Every target, the lockstep mock and pe-agree, is judged by the vote-free properties (P1s-P4s, P6, P15s, P16s;
+//! `sim::judge_settled`), with a signature every [`SIG_EVERY`] frames. The mock's controls plant settling without the
+//! entries (the d1 defect's shape, P3s/P4s fire) and a lying `kept_from` (P15 fires).
 
 use std::collections::BTreeMap;
 
 use pe_harness::clock::{MS, Nanos, SEC};
 use pe_harness::kv::{KvReplica, Op, Template};
 use pe_harness::kvrep::{KvSeamReplica, payload};
-use pe_harness::lockstep::LockstepAgreement;
+use pe_harness::lockstep::{LockstepAgreement, SIG_EVERY};
 use pe_harness::net::{LinkCfg, Loss, NodeId};
 use pe_harness::props::{self, Prop, Violation};
 use pe_harness::seamnode::{SeamNode, agree_config, trace_seq};
-use pe_harness::sim::{NodeFault, Run, Scenario, reference_log, replay, run};
+use pe_harness::sim::{NodeFault, Run, Scenario, judge_settled, run};
 use pe_harness::trace::Ev;
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Agreement, Class, Frame, SignedEntry, SimRate};
@@ -65,6 +61,8 @@ fn agree_nodes(keys: &TestKeys, n: u32, relay: bool) -> BTreeMap<NodeId, SeamNod
         .map(|id| {
             let mut cfg = agree_config(keys, CADENCE_NS);
             cfg.relay = relay;
+            // The mock's signature interval, so a 3 s run signs often enough to compare (pe-agree's default is 2 s).
+            cfg.sig_every = SIG_EVERY;
             let replica = KvSeamReplica::new(keys.sorted_keys(), &Template::AllAdmin, &[OBJ]);
             (id, SeamNode::agree_over(keys, id, cfg, replica, rate))
         })
@@ -85,7 +83,7 @@ fn agree_targets() -> Vec<Target<pe_agree::Node>> {
 
 fn lockstep_nodes(keys: &TestKeys, n: u32, relay: bool, defect: bool) -> BTreeMap<NodeId, SeamNode<LockstepAgreement>> {
     if defect {
-        lockstep_with(keys, n, |a| (a.relay, a.vote_without_holding) = (false, true))
+        lockstep_with(keys, n, |a| (a.relay, a.settle_without_holding) = (false, true))
     } else if relay {
         lockstep_with(keys, n, |_| {})
     } else {
@@ -106,8 +104,8 @@ fn targets() -> Vec<Target<LockstepAgreement>> {
             frame_entry: LockstepAgreement::entry_message,
         },
         Target {
-            name: "lockstep, trims below Cv",
-            nodes: |k, n| lockstep_with(k, n, |a| a.trim_below_cv = true),
+            name: "lockstep, trims below the signed frame",
+            nodes: |k, n| lockstep_with(k, n, |a| a.trim_below_signed = true),
             frame_entry: LockstepAgreement::entry_message,
         },
     ]
@@ -115,8 +113,8 @@ fn targets() -> Vec<Target<LockstepAgreement>> {
 
 fn judge(r: &Run, n: u32) -> Vec<Violation> {
     let ids: Vec<NodeId> = (1..=n).collect();
-    let rep = replay(KvReplica::new(&ids, &Template::AllAdmin, &[OBJ]), &reference_log(r));
-    props::defaults(&r.trace, &rep)
+    let genesis = KvReplica::new(&ids, &Template::AllAdmin, &[OBJ]);
+    judge_settled(r, genesis, SIG_EVERY)
 }
 
 /// Honest traffic over a jittery, lossy link.
@@ -129,10 +127,14 @@ fn clean<A: Agreement>(t: &Target<A>) -> Vec<Violation> {
     sc.link =
         LinkCfg { delay_ns: 20 * MS, jitter_ns: 10 * MS, loss: Loss::Bernoulli { ppm: 10_000 }, ..Default::default() };
     let r = run(&sc, (t.nodes)(&keys, 3));
-    // A session that made progress: about a cut every 100 ms for 3 s, less pe-agree's cut lag and those in flight.
+    // A session that made progress: settled to frame 90 or more of 180 in 3 s, and signed at least 5 frames. The
+    // settled frame can rise several steps at once, so it counts frames.
     for n in 1..=3 {
-        let finals = r.trace.of(n).filter(|x| matches!(x.ev, Ev::Final { .. })).count();
-        assert!(finals >= 15, "{}: member {n} saw {finals} final cuts", t.name);
+        let settled =
+            r.trace.of(n).filter_map(|x| if let Ev::Settled { frame, .. } = x.ev { Some(frame) } else { None }).max();
+        assert!(settled.is_some_and(|f| f >= 15 * 6), "{}: member {n} settled to {settled:?}", t.name);
+        let signed = r.trace.of(n).filter(|x| matches!(x.ev, Ev::SigRoot { .. })).count();
+        assert!(signed >= 5, "{}: member {n} signed {signed} frames", t.name);
     }
     judge(&r, 3)
 }
@@ -166,7 +168,8 @@ fn hole<A: Agreement>(t: &Target<A>, nodes: BTreeMap<NodeId, SeamNode<A>>, keys:
     run(&sc, nodes)
 }
 
-/// A valid entry back-dated below a final cut: held, never applied, then voided by the cut that covers it.
+/// A valid entry back-dated below the settled frame: held and never served (the mock: covered by no settled mark;
+/// pe-agree: voided as back-stamped).
 fn back_dated<A: Agreement>(t: &Target<A>) -> Vec<Violation> {
     let keys = TestKeys::new(43, 4);
     let sorted = keys.sorted_keys();
@@ -217,54 +220,42 @@ fn pe_agree_keeps_the_entry_source_contract() {
 }
 
 #[test]
-fn p15_bites_on_a_vote_without_the_entries() {
-    // The control: the mock's d1 defect hands over the cut that names e3 before e2 has arrived.
-    let keys = TestKeys::new(42, 3);
-    let t = Target {
-        name: "defect",
-        nodes: |k, n| lockstep_nodes(k, n, false, true),
-        frame_entry: LockstepAgreement::entry_message,
-    };
-    let r = hole(&t, (t.nodes)(&keys, 3), &keys);
-    let vs = props::p15_source_contract(&r.trace);
-    assert!(vs.iter().any(|v| v.prop == Prop::P15 && v.detail.starts_with("wants_roots")), "{vs:#?}");
-}
-
-#[test]
-fn p15_bites_on_an_answer_for_a_cut_that_the_final_log_contradicts() {
-    // The entries_for_cut control (S3 v1.4): the source answers a cut out for roots with one entry fewer than the
-    // final log then holds at that frame.
-    let keys = TestKeys::new(41, 3);
-    let t = Target {
-        name: "lying entries_for_cut",
-        nodes: |k, n| lockstep_with(k, n, |a| a.cut_answer_lies = true),
-        frame_entry: LockstepAgreement::entry_message,
-    };
-    let sc = Scenario::new(41, 2 * SEC).at(frame_at(10), 1, Op::Set { obj: OBJ, field: 0, value: 4 });
-    let r = run(&sc, (t.nodes)(&keys, 3));
-    let vs = props::p15_source_contract(&r.trace);
-    assert!(vs.iter().any(|v| v.detail.starts_with("entries_for_cut: cut")), "{vs:#?}");
-}
-
-#[test]
-fn p15_bites_on_voids_queued_after_their_cut_was_reported_final() {
-    // The void-order control (S3 v1.6): the mock holds a cut's Voided events back two ticks. The back-dated run voids.
-    let t = Target {
-        name: "late voids",
-        nodes: |k, n| lockstep_with(k, n, |a| a.voids_late = true),
-        frame_entry: LockstepAgreement::entry_message,
-    };
-    let vs = back_dated(&t);
-    assert!(vs.iter().any(|v| v.detail.starts_with("void_order:")), "{vs:#?}");
+fn p4s_bites_on_settling_without_the_entries() {
+    // The control (M2 F6 H): member 3's author signs an entry stamped ahead of the settled frame (frame 60) and sends
+    // it at frame 50 to members 2 and 3 only. With no relay and no fetch, member 1 never holds it; once member 3's
+    // mark names it, an honest member 1 can't settle past it (the mock stalls, P8), but the d1 defect settles anyway.
+    // Member 1 then serves a set the others don't below the signature frames they all pass (P4s).
+    let keys = TestKeys::new(44, 3);
+    let sorted = keys.sorted_keys();
+    let m = (0..3).find(|&j| keys.key(j) == sorted[2]).unwrap_or(0);
+    let e =
+        EntryBuilder::new(&keys, m).next(Class::Edit, Frame(60), payload(&[Op::Set { obj: OBJ, field: 0, value: 7 }]));
+    // 5 s, not less: member 1 stalls at frame 66 (about 1.1 s) and the mock reports a pause only once it lags by its
+    // 2 s window, at about 3.1 s. A 3 s run ends before that, and the honest twin's P8 check then fails.
+    let mut sc = Scenario::new(44, 5 * SEC);
+    sc.link = LinkCfg { delay_ns: 10 * MS, ..Default::default() };
+    for to in [2, 3] {
+        sc = sc.fault(NodeFault::Send { from: 3, to, at: frame_at(50), bytes: LockstepAgreement::entry_message(&e) });
+    }
+    sc.faulty.insert(3);
+    let defect = |a: &mut LockstepAgreement| (a.relay, a.fetch, a.settle_without_holding) = (false, false, true);
+    let r = run(&sc, lockstep_with(&keys, 3, defect));
+    let vs = props::p4s_served_equal(&r.trace);
+    assert!(vs.iter().any(|v| v.prop == Prop::P4 && v.node.is_some()), "{vs:#?}");
+    // Without the defect, the same run stalls member 1 at the entry instead (P8), and serves no other set (P4s).
+    let honest = |a: &mut LockstepAgreement| (a.relay, a.fetch) = (false, false);
+    let r = run(&sc, lockstep_with(&keys, 3, honest));
+    assert!(props::p4s_served_equal(&r.trace).is_empty());
+    assert!(!props::p8_no_pause(&r.trace).is_empty(), "member 1 stalls");
 }
 
 #[test]
 fn p15_bites_on_a_kept_from_that_lies() {
-    // The retention control: the source trims below Cv but says it keeps everything.
+    // The retention control: the source trims below the signed frame but says it keeps everything.
     let keys = TestKeys::new(41, 3);
     let t = Target {
         name: "lying kept_from",
-        nodes: |k, n| lockstep_with(k, n, |a| (a.trim_below_cv, a.kept_from_lies) = (true, true)),
+        nodes: |k, n| lockstep_with(k, n, |a| (a.trim_below_signed, a.kept_from_lies) = (true, true)),
         frame_entry: LockstepAgreement::entry_message,
     };
     let sc = Scenario::new(41, 2 * SEC).at(frame_at(10), 1, Op::Set { obj: OBJ, field: 0, value: 4 });
@@ -274,20 +265,14 @@ fn p15_bites_on_a_kept_from_that_lies() {
 }
 
 #[test]
-fn a_time_cap_past_the_floor_is_damaged_never_a_wait_and_keeps_the_contract() {
-    // A cap of two frames trims what the first cut's root needs before its marks arrive: every member's replica
-    // answers Damaged for it, recorded as such, and the source still keeps its contract (no P15).
+fn a_time_cap_keeps_the_source_contract() {
+    // A cap of two frames trims history long before it settles (M2 F6 H: there is no floor to be damaged below; the
+    // replica signs nothing it can't read). The source still keeps its contract.
     let keys = TestKeys::new(41, 3);
     let nodes = lockstep_with(&keys, 3, |a| a.trim_cap = Some(2));
     let sc = Scenario::new(41, 2 * SEC).at(frame_at(10), 1, Op::Set { obj: OBJ, field: 0, value: 4 });
     let r = run(&sc, nodes);
-    for n in 1..=3 {
-        assert!(
-            r.trace.records.iter().any(|x| x.node == n && matches!(x.ev, pe_harness::trace::Ev::Damaged { .. })),
-            "member {n} records no Damaged"
-        );
-    }
-    let vs = props::p15_source_contract(&r.trace);
+    let vs = props::p15s_source_contract(&r.trace);
     assert!(vs.is_empty(), "{vs:#?}");
 }
 
@@ -309,8 +294,8 @@ fn pe_agree_reports_the_reason_for_a_kept_void() {
     let author = keys.sorted_keys()[3];
     let member = (0..4).find(|&i| keys.key(i) == author).expect("member 4's key");
     let mut chain = EntryBuilder::new(&keys, member);
-    // Send both entries before the first cut. The second is below the first's stamp,
-    // but its own frame is still retained when the cut voids it.
+    // Send both entries at once. The second is stamped below the first on the same chain, so it is voided as
+    // back-stamped while its own frame is still kept.
     let edit = |value| payload(&[Op::Set { obj: OBJ, field: 0, value }]);
     let first = chain.next(Class::Edit, Frame(2), edit(1));
     let back_stamped = chain.next(Class::Edit, Frame(1), edit(2));

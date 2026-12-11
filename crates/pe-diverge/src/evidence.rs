@@ -1,44 +1,44 @@
-//! What a fault bundle needs to replay offline (divergence.md 6): `Cv`'s cut and state, so the bundle imports into an
-//! empty replica, and the entries from `Cv` up to the cut that diverged.
+//! What a fault bundle needs to replay offline (divergence.md 6): my state at a kept base, at or below the last frame
+//! in step, so the bundle imports into an empty replica, and the entries from the base up to the desync's frame.
 //!
-//! The ladder captures it when rung 2 first runs after `Cv` moved. `Cv`'s state and the entries from it are still
-//! kept then: the replica holds `Cv` until a later `finalize` agrees (S2), and S3 keeps the entries from `Cv` up
-//! (S3 v1.2). The import that cures moves `Cv` past them, so the embedding could not fetch them afterwards.
+//! The ladder captures it when a desync outlives step 1 (the recheck): the replica still keeps that state then
+//! ([`pe_seams::Replica::hold_at`]), and the source the entries from it.
 
 use bytes::Bytes;
 use pe_seams::{
-    ChainHead, ChainId, Cut, DomainId, EntryRef, Frame, Hash, LeafKey, MemberKey, Nibbles, Node, PhysicsImage, Record,
-    Tree, TreePath,
+    ChainHead, ChainId, DomainId, EntryRef, Frame, Hash, LeafKey, MemberKey, Nibbles, Node, PhysicsImage, Record, Tree,
+    TreePath,
 };
 
-use crate::msg::{DecodeError, EncodeError, MAX_IMAGE, Reader, put_bytes, put_cut, put_record};
+use crate::msg::{DecodeError, EncodeError, MAX_IMAGE, Reader, put_bytes, put_record};
 
-/// The format of [`CvState`]'s bytes.
-/// 2: `domain` (@design-reviewer on 59c742c7).
-pub const STATE_VERSION: u8 = 2;
+/// The format of [`BaseState`]'s bytes.
+/// 2: `domain` (@design-reviewer on 59c742c7). 3 (M2 F6): the base's frame and heads, not `Cv`'s cut.
+pub const STATE_VERSION: u8 = 3;
 
-/// `Cv`, and the whole state there: what `import_at_cut` takes on an empty replica.
+/// A kept base, and the whole state there: what `import_signed` takes on an empty replica.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CvState {
-    /// `Cv`'s cut, with its heads.
-    pub cv: Cut,
-    /// `Cv`'s root: every record checks against it.
+pub struct BaseState {
+    /// The base's frame, and the heads of the set its state applied.
+    pub frame: Frame,
+    pub heads: Vec<ChainHead>,
+    /// My root at the base: every record checks against it.
     pub root: Hash,
     /// The replica's domain: a replay builds its replica on it (the domain is hashed into the root).
     pub domain: DomainId,
     /// The world's rate: a replica is built at it before the import (S2 v1.4, `RateMismatch`).
     pub rate_hz: u32,
-    /// Every record at `Cv`, each with its proof: the config, the tables, the objects.
+    /// Every record at the base, each with its proof: the config, the tables, the objects.
     pub records: Vec<Record>,
-    /// The physics image at `Cv`, for bound bodies.
+    /// The physics image at the base, for bound bodies.
     pub physics: Option<PhysicsImage>,
 }
 
-impl CvState {
+impl BaseState {
     pub fn encode(&self) -> Result<Bytes, EncodeError> {
         let mut w = vec![STATE_VERSION];
-        put_cut(&mut w, &self.cv.at);
-        put_heads(&mut w, &self.cv.heads)?;
+        w.extend_from_slice(&self.frame.0.to_le_bytes());
+        put_heads(&mut w, &self.heads)?;
         w.extend_from_slice(&self.root.0);
         w.extend_from_slice(&self.domain.0.to_le_bytes());
         w.extend_from_slice(&self.rate_hz.to_le_bytes());
@@ -63,12 +63,12 @@ impl CvState {
     }
 
     /// Never panics, and never allocates more than the input could hold.
-    pub fn decode(b: &[u8]) -> Result<CvState, DecodeError> {
+    pub fn decode(b: &[u8]) -> Result<BaseState, DecodeError> {
         let mut r = Reader { b };
         if r.u8()? != STATE_VERSION {
             return Err(DecodeError::Version);
         }
-        let at = r.cut()?;
+        let frame = Frame(r.u64()?);
         let heads = get_heads(&mut r)?;
         let root = r.hash()?;
         let domain = DomainId(r.u64()?);
@@ -91,11 +91,11 @@ impl CvState {
         if !r.b.is_empty() {
             return Err(DecodeError::Trailing);
         }
-        Ok(CvState { cv: Cut { at, heads }, root, domain, rate_hz, records, physics })
+        Ok(BaseState { frame, heads, root, domain, rate_hz, records, physics })
     }
 }
 
-/// A cut's heads: a u32 count, then each head's chain, author, seq and entry.
+/// A set's heads: a u32 count, then each head's chain, author, seq and entry.
 pub(crate) fn put_heads(w: &mut Vec<u8>, heads: &[ChainHead]) -> Result<(), EncodeError> {
     put_u32(w, heads.len())?;
     for h in heads {
@@ -174,20 +174,18 @@ fn objects(tree: &dyn Tree, domain: DomainId, prefix: Nibbles, keys: &mut Vec<Le
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pe_seams::{CutRef, LineId, ObjectId};
+    use pe_seams::ObjectId;
 
     #[test]
     fn a_state_round_trips_and_no_prefix_of_it_panics() {
-        let s = CvState {
-            cv: Cut {
-                at: CutRef { line: LineId(Hash([1; 32])), height: 3, frame: Frame(24) },
-                heads: vec![ChainHead {
-                    chain: ChainId(Hash([2; 32])),
-                    author: MemberKey([3; 32]),
-                    seq: 7,
-                    entry: EntryRef(Hash([4; 32])),
-                }],
-            },
+        let s = BaseState {
+            frame: Frame(24),
+            heads: vec![ChainHead {
+                chain: ChainId(Hash([2; 32])),
+                author: MemberKey([3; 32]),
+                seq: 7,
+                entry: EntryRef(Hash([4; 32])),
+            }],
             root: Hash([5; 32]),
             domain: DomainId(3),
             rate_hz: 60,
@@ -207,14 +205,14 @@ mod tests {
             }),
         };
         let e = s.encode().unwrap();
-        assert_eq!(CvState::decode(&e), Ok(s.clone()));
+        assert_eq!(BaseState::decode(&e), Ok(s.clone()));
         for n in 0..e.len() {
-            assert!(CvState::decode(&e[..n]).is_err());
+            assert!(BaseState::decode(&e[..n]).is_err());
         }
         let mut long = e.to_vec();
         long.push(0);
-        assert_eq!(CvState::decode(&long), Err(DecodeError::Trailing));
-        let none = CvState { physics: None, records: Vec::new(), ..s };
-        assert_eq!(CvState::decode(&none.encode().unwrap()), Ok(none));
+        assert_eq!(BaseState::decode(&long), Err(DecodeError::Trailing));
+        let none = BaseState { physics: None, records: Vec::new(), ..s };
+        assert_eq!(BaseState::decode(&none.encode().unwrap()), Ok(none));
     }
 }

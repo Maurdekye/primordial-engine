@@ -1279,6 +1279,7 @@ mod tests {
             replies: Arc::new(Mutex::new(None)),
             link_notes: Default::default(),
             dash_poses: Default::default(),
+            desync_choice: Default::default(),
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),

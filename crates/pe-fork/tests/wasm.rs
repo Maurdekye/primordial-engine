@@ -15,10 +15,7 @@ use pe_replica::logic::LogicRunner;
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner};
 use pe_seams::test_util::TestKeys;
-use pe_seams::{
-    ChainHead, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId, MemberKey,
-    Replica, SignedEntry,
-};
+use pe_seams::{DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, Replica, SignedEntry};
 use pe_sim::{ComponentDesc, ComponentId};
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::script::tag_desc;
@@ -101,6 +98,10 @@ impl EntrySource for Source {
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
     }
+    /// M2 F6 E: h at 16, so the settled state a fork starts from is the state at 16.
+    fn horizon(&self) -> Option<Frame> {
+        Some(Frame(16))
+    }
 }
 
 fn config() -> ReplicaConfig {
@@ -109,18 +110,13 @@ fn config() -> ReplicaConfig {
     config
 }
 
-/// An empty world with an editor (key 0), stepped to 24 and finalized at 16.
+/// An empty world with an editor (key 0), stepped to 24, h at 16.
 fn live() -> ReplicaImpl<PeWorld> {
     let mut w = World::new(1, BlobStore::default());
     w.set_member(me(), perm::EDIT);
     let mut s = Source::default();
     let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config()).expect("a replica");
     r.advance(Frame(24), &mut s);
-    let cut =
-        Cut { at: CutRef { line: LineId::origin(), height: 2, frame: Frame(16) }, heads: Vec::<ChainHead>::new() };
-    let root = r.live_root(Frame(16)).expect("live");
-    assert_eq!(r.root_at_cut(&cut, &mut s), Ok(root));
-    assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
     r
 }
 
@@ -168,7 +164,8 @@ fn run(rows: Vec<(&'static str, Vec<u8>)>) -> Report {
         .spawn(move || {
             let scenario =
                 Scenario { steps: vec![(1, Step::Edit(objects(&rows)))], frames: 40, rollbacks: 4, seed: 11 };
-            code_test(&live(), config, LineId::origin(), me(), &runner, &candidate, &scenario).expect("a report")
+            code_test(&live(), &Source::default(), config, LineId::origin(), me(), &runner, &candidate, &scenario)
+                .expect("a report")
         })
         .unwrap()
         .join()

@@ -1334,7 +1334,8 @@ impl Core {
                     }
                     if !self.clock.is_running() && self.pending_start.is_none() {
                         self.pending_start = Some((w.epoch_ns, rate));
-                        self.clock.begin_joining(now, w.members.iter().map(|m| m.0).collect());
+                        // (A5) Ready on the welcoming member alone; the rest count as their links come up.
+                        self.clock.begin_joining(now, w.members.iter().map(|m| m.0).collect(), Some(peer));
                         self.next_ping = now;
                         self.dirty = true;
                     }

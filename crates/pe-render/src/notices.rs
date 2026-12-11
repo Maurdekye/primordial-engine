@@ -135,6 +135,10 @@ enum Told {
 /// Entries remembered as told, so a re-stepped refusal or a repeated void is never told twice.
 const TOLD_KEPT: usize = 4096;
 
+/// A void of one of this player's actions for any reason but `BackStamped` (M2 F6: the vote's reasons are only in old
+/// records).
+const UNDONE: &str = "An action of yours was undone.";
+
 /// The local player's notices.
 pub struct Notices {
     settings: NoticeSettings,
@@ -328,14 +332,13 @@ impl Notices {
             self.retract(&entry);
         }
         self.remember(entry, Told::Void);
+        // (M2 F6) No action is late on the switch (the coordinator's ruling), and agreement produces only
+        // `BackStamped` and `Fork`: the vote's reasons (`Late`, `AfterLeave`, `LastMember`, `NotAuthorized`, `NoChange`,
+        // `BeforeAdmission`) are kept in the enum for old records only, and none of their texts is told. A fork's
+        // losing entry (`Fork`) and one never served (`Unserved`) say the same: the action was undone.
         let text = match reason {
-            VoidReason::Late => "An action of yours arrived too late and was undone.",
             VoidReason::BackStamped => "An action of yours was undone: it arrived out of order.",
-            VoidReason::AfterLeave => "An action of yours came after you left and was dropped.",
-            VoidReason::LastMember => "You are the session's last member, so your leave wasn't applied.",
-            VoidReason::NotAuthorized => "Your invite wasn't applied: you may not admit players.",
-            VoidReason::NoChange => "That player is already in the session.",
-            VoidReason::BeforeAdmission => "An action of yours from before you joined was dropped.",
+            _ => UNDONE,
         };
         self.tell(text.to_string(), None, now);
     }
@@ -954,11 +957,35 @@ mod tests {
         n.agreement(&void(1, ME, VoidReason::Late), t(0));
         n.agreement(&void(1, ME, VoidReason::Late), t(10)); // the same entry again: told once
         n.agreement(&void(2, ME, VoidReason::Late), t(1000));
-        assert_eq!(texts(&mut n, t(1000)), ["An action of yours arrived too late and was undone. (×2)"]);
+        assert_eq!(texts(&mut n, t(1000)), ["An action of yours was undone. (×2)"]);
         assert_eq!(n.told_total(), 2);
         // The void decided the first entry: its pending refusal is never told.
         n.observe(&view(12, Some(12), vec![]), t(1100));
         assert_eq!(n.told_total(), 2);
+    }
+
+    /// M2 F6 (the coordinator's ruling): no action is late on the switch. A void with a reason the vote gave, in an
+    /// old record, says only that the action was undone: never "too late", nor the vote's other texts.
+    #[test]
+    fn no_void_says_late_or_gives_the_vote_s_reasons() {
+        let retired = [
+            VoidReason::Late,
+            VoidReason::AfterLeave,
+            VoidReason::LastMember,
+            VoidReason::NotAuthorized,
+            VoidReason::NoChange,
+            VoidReason::BeforeAdmission,
+            // Not the vote's, but said the same way (the switch's own reasons, @world-chunks' 9ca3ff308).
+            VoidReason::Fork,
+            VoidReason::Unserved,
+        ];
+        for (i, reason) in retired.into_iter().enumerate() {
+            let mut n = notices();
+            let e = i as u8 + 1;
+            n.observe(&view(10, None, vec![rec(e, ME, Class::Input, 5, applied())]), t(0));
+            n.agreement(&void(e, ME, reason), t(0));
+            assert_eq!(texts(&mut n, t(0)), ["An action of yours was undone."], "{reason:?}");
+        }
     }
 
     /// Review L1: a refusal told once final, then voided (the void arrived after the final view): one line, the
@@ -1131,7 +1158,7 @@ mod tests {
         let mut n = notices();
         n.observe(&view(12, Some(5), vec![input(1, 10, Reason::OutOfReach)]), t(0));
         n.observe(&view(13, Some(5), vec![dropped(1, 10, VoidReason::Late)]), t(10));
-        assert_eq!(texts(&mut n, t(10)), ["An action of yours arrived too late and was undone."]);
+        assert_eq!(texts(&mut n, t(10)), ["An action of yours was undone."]);
         let void = AgreeEvent::Voided { entry: entry(1), author: ME, reason: VoidReason::Late, cut: cut(2) };
         n.agreement(&void, t(20));
         n.observe(&view(30, Some(30), vec![]), t(30));
@@ -1184,7 +1211,7 @@ mod tests {
         n.observe(&view(21, Some(15), vec![dropped(1, 10, VoidReason::Late)]), t(20));
         let l = texts(&mut n, t(20));
         assert!(!l.iter().any(|x| x == "Out of reach."), "the void retracts the refusal: {l:?}");
-        assert_eq!(l.last().unwrap(), "An action of yours arrived too late and was undone.");
+        assert_eq!(l.last().unwrap(), "An action of yours was undone.");
         let told = n.told_total();
         let void = AgreeEvent::Voided { entry: entry(1), author: ME, reason: VoidReason::Late, cut: cut(4) };
         n.agreement(&void, t(30));

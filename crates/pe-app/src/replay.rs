@@ -26,7 +26,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use pe_replica::logic::LogicRunner;
 use pe_seams::SignedEntry;
-use pe_seams::{CutRef, EntrySource, FinalCut, Frame, FrameClock, Hash, HostTime, Replica};
+use pe_seams::{CutRef, EntrySource, FinalCut, Frame, FrameClock, Hash, HostTime, Replica, SigPoint};
 use pe_world::edit::{Op, Transaction};
 
 use crate::clock::LocalClock;
@@ -73,6 +73,23 @@ pub(crate) struct FinalEntries {
 
 #[cfg(test)]
 impl FinalEntries {
+    /// (M2 F6) As [`ReplayLog::record_signed`] takes it: the entries below a signature frame the driver signs.
+    pub(crate) fn record_signed(&mut self, point: &SigPoint, source: &dyn EntrySource) {
+        if self.gap.is_some() || point.frame <= self.last {
+            return;
+        }
+        for f in self.last.0..point.frame.0 {
+            match source.entries_at(Frame(f)) {
+                Some(v) => self.entries.extend(v.iter().cloned()),
+                None => {
+                    self.gap = Some(Frame(f));
+                    return;
+                }
+            }
+        }
+        self.last = point.frame;
+    }
+
     pub(crate) fn record(&mut self, fc: &FinalCut, source: &dyn EntrySource) {
         if self.gap.is_some() || fc.cut.at.frame <= self.last {
             return;
@@ -97,6 +114,9 @@ pub struct ReplayLog {
     last: CutRef,
     /// Each final cut recorded, with the root agreement made final, in order.
     cuts: Vec<FinalCut>,
+    /// (M2 F6) Each frame signature this machine signed, in order: the root at a signature frame, over the settled
+    /// entries below it. With no vote, these are what the replay compares.
+    points: Vec<SigPoint>,
     /// The final log since frame 0, in agreed order.
     entries: Vec<SignedEntry>,
     /// Why the log has a hole: a range agreement trimmed before it was taken. A replay then says so.
@@ -107,7 +127,7 @@ impl ReplayLog {
     /// The log of the session `genesis` opened.
     pub fn new(genesis: Genesis) -> ReplayLog {
         let last = genesis.genesis_cut().at;
-        ReplayLog { genesis, last, cuts: Vec::new(), entries: Vec::new(), gap: None }
+        ReplayLog { genesis, last, cuts: Vec::new(), points: Vec::new(), entries: Vec::new(), gap: None }
     }
 
     /// Takes the final cut `fc`'s part of the log: its entries at each frame from the previous final cut's up to its
@@ -135,9 +155,31 @@ impl ReplayLog {
         self.last = fc.cut.at;
     }
 
-    /// The final cuts recorded so far.
+    /// (M2 F6) Takes a frame signature this machine signs (the driver's `sig_points_due`): the settled entries at each
+    /// frame from the last one taken up to the signature frame (every one is below the settled frame h, which the
+    /// driver signs below), and the point. A frame agreement no longer keeps leaves a hole, which the replay reports.
+    pub fn record_signed(&mut self, point: &SigPoint, source: &dyn EntrySource) {
+        if self.gap.is_some() || point.frame <= self.last.frame {
+            return;
+        }
+        let mut entries = Vec::new();
+        for f in self.last.frame.0..point.frame.0 {
+            match source.entries_at(Frame(f)) {
+                Some(v) => entries.extend(v.iter().cloned()),
+                None => {
+                    self.gap = Some(format!("agreement no longer kept frame {f} of the settled log when it was taken"));
+                    return;
+                }
+            }
+        }
+        self.entries.extend(entries);
+        self.points.push(*point);
+        self.last = CutRef { frame: point.frame, ..self.last };
+    }
+
+    /// The final cuts and signature frames recorded so far.
     pub fn cuts(&self) -> usize {
-        self.cuts.len()
+        self.cuts.len() + self.points.len()
     }
 
     /// A replay of the log so far, taken on the simulation thread: the log, and the bytes of every module it commits
@@ -148,6 +190,7 @@ impl ReplayLog {
         ReplayJob {
             genesis: self.genesis.clone(),
             cuts: self.cuts.clone(),
+            points: self.points.clone(),
             entries: self.entries.clone(),
             absent: committed.len() - modules.len(),
             modules,
@@ -194,6 +237,7 @@ fn committed_modules(entries: &[SignedEntry]) -> BTreeSet<Hash> {
 pub struct ReplayJob {
     genesis: Genesis,
     cuts: Vec<FinalCut>,
+    points: Vec<SigPoint>,
     entries: Vec<SignedEntry>,
     modules: Vec<(Hash, Bytes)>,
     /// Committed modules the live replica doesn't hold: a commit that never activated here.
@@ -309,8 +353,26 @@ pub fn replay(job: &ReplayJob) -> Verdict {
         src.final_cut = Some(fc.clone());
         let _ = replica.finalize(fc, &mut src);
     }
-    let last = job.cuts.last().map_or(Frame(0), |c| c.cut.at.frame);
-    Verdict::Equal { cuts: job.cuts.len(), last, modules: job.modules.len() }
+    // (M2 F6) Each signature frame this machine signed: the replay's root there (the state at its start) is the one
+    // signed.
+    let line = job.genesis.genesis_cut().at.line;
+    for (i, p) in job.points.iter().enumerate() {
+        let mut calls = 0;
+        while !replica.advance(p.frame, &mut src).caught_up {
+            calls += 1;
+            if calls >= MAX_CALLS {
+                return Verdict::Failed(format!("the replay didn't reach frame {}", p.frame.0));
+            }
+        }
+        let cut = CutRef { line, height: p.frame.0, frame: p.frame };
+        match replica.root_at(p.frame, &mut src) {
+            Ok(root) if root == p.root => {}
+            Ok(root) => return Verdict::Differs { cut, live: p.root, replay: root, equal: job.cuts.len() + i },
+            Err(e) => return Verdict::Failed(format!("no root at the signature frame {}: {e:?}", p.frame.0)),
+        }
+    }
+    let last = job.points.last().map(|p| p.frame).or(job.cuts.last().map(|c| c.cut.at.frame)).unwrap_or(Frame(0));
+    Verdict::Equal { cuts: job.cuts.len() + job.points.len(), last, modules: job.modules.len() }
 }
 
 /// Runs [`replay`] on a thread of its own with `stack` bytes of stack, and prints its line when it ends.

@@ -79,6 +79,9 @@ pub struct ListSpec {
     pub keypad: bool,
     /// Lines of text at the bottom (a press's result).
     pub lines: Vec<String>,
+    /// A row button being held to confirm, and how far its hold has gone in percent: drawn as a gold fill from its
+    /// left edge (the People page's "Take their world", @gnosarium-ux's desync-choice design 2).
+    pub fill: Option<(u32, u8)>,
 }
 
 /// A rectangle in pixels (left, top, right, bottom).
@@ -215,6 +218,11 @@ fn render(spec: &ListSpec, l: &Layout, hover: Option<u32>, pressed: Option<u32>)
             c.text_left([r[0], half, text_right, r[3]], &row.detail, SMALL_PX * 0.85, if row.dim { DIM } else { GOLD });
             for (b, (id, br)) in row.buttons.iter().zip(bs) {
                 button(&mut c, *br, &b.label, b.enabled, glow(*id), SMALL_PX);
+                if let Some((_, pct)) = spec.fill.filter(|(f, _)| f == id && b.enabled) {
+                    let w = (br[2] - br[0]) * u32::from(pct.min(100)) / 100;
+                    c.fill([br[0], br[1], br[0] + w, br[3]], GOLD, 0.45);
+                    c.text_centred(*br, &b.label, SMALL_PX, CHALK);
+                }
             }
         }
     }
@@ -461,6 +469,7 @@ mod tests {
             }),
             keypad: true,
             lines: vec!["Joining…".into()],
+            fill: None,
         }
     }
 
@@ -560,6 +569,24 @@ mod tests {
             let _ = render(&s, &l, None, None);
         }
         println!("page_list: a full page {}x{} px renders in {:?} each", l.size[0], l.size[1], t.elapsed() / 5);
+    }
+
+    /// A held button fills with gold from its left edge as far as its hold has gone; the rest of it stays dark.
+    #[test]
+    fn a_held_button_fills_from_its_left_edge() {
+        let mut held = spec();
+        held.fill = Some((1, 50));
+        let p = ListPage::new(held, 1.0);
+        let q = ListPage::new(spec(), 1.0);
+        let r = p.layout.sections[0].1[0].1[0].1;
+        let px = |page: &ListPage, x: u32| {
+            let img = render(&page.spec, &page.layout, None, None);
+            let y = r[1] + 3;
+            img.rgba[((y * img.width + x) * 4) as usize]
+        };
+        let (left, right) = (r[0] + 3, r[2] - 3);
+        assert!(px(&p, left) > px(&q, left) + 40, "the held half is gold");
+        assert!(px(&p, right).abs_diff(px(&q, right)) < 8, "the rest is as before");
     }
 
     #[test]

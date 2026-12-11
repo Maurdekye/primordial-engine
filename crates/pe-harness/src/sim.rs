@@ -42,6 +42,30 @@ pub trait NodeUnderTest {
     fn drain(&mut self) -> Vec<Ev>;
     /// The final log, in agreed order, frame by frame (S3's `final_entries`). P2's replay reads only this.
     fn final_entries(&self) -> Vec<(Frame, Vec<KvEntry>)>;
+    /// (M2 F6 H2) Called once when the run ends, before the logs are read: a node may record what it holds then.
+    fn at_end(&mut self) {}
+    /// (M2 F6 H) The pair states this node answers at the end (its frame signatures), as node ids: P1s's end check.
+    fn end_pairs(&self) -> Vec<(NodeId, NodeId, crate::trace::PairTrace)> {
+        Vec::new()
+    }
+    /// (@engine-architect's L1) Whether the served log holds every settled frame's entries: `false` when h passed a
+    /// frame the source had trimmed before the node recorded it. P2s then leaves this node's log out.
+    fn log_complete(&self) -> bool {
+        true
+    }
+    /// (M2 F6) Every version of this node's served log, oldest first and the current one last, when a broken stamping
+    /// promise changed its settled rows; empty otherwise (P2s then replays the longest log, as before).
+    fn log_versions(&self) -> Vec<LogVersion> {
+        Vec::new()
+    }
+}
+
+/// (M2 F6) One version of a node's served log ([`NodeUnderTest::log_versions`]): the log, and the served set's digest
+/// at each frame the node recorded it while this version stood.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogVersion {
+    pub log: Vec<(Frame, Vec<KvEntry>)>,
+    pub digests: BTreeMap<Frame, Hash>,
 }
 
 /// A scenario fault against a node or the network.
@@ -105,6 +129,12 @@ impl Scenario {
 pub struct Run {
     pub trace: Trace,
     pub final_logs: BTreeMap<NodeId, Vec<(Frame, Vec<KvEntry>)>>,
+    /// (M2 F6 H) Each node's pair states at the end ([`NodeUnderTest::end_pairs`]).
+    pub end_pairs: BTreeMap<NodeId, Vec<(NodeId, NodeId, crate::trace::PairTrace)>>,
+    /// (M2 F6) Each node's served-log versions, where a broken promise made more than one ([`NodeUnderTest::log_versions`]).
+    pub versions: BTreeMap<NodeId, Vec<LogVersion>>,
+    /// (@engine-architect's L1) Nodes whose served log lacks a settled frame's entries ([`NodeUnderTest::log_complete`]).
+    pub incomplete: BTreeSet<NodeId>,
 }
 
 fn guarded<T>(trace: &mut Trace, at: Nanos, node: NodeId, call: &str, f: impl FnOnce() -> T) -> Option<T> {
@@ -234,8 +264,16 @@ pub fn run<N: NodeUnderTest>(sc: &Scenario, mut nodes: BTreeMap<NodeId, N>) -> R
         }
         t += sc.step;
     }
+    for (n, node) in nodes.iter_mut() {
+        if !dead.contains(n) {
+            node.at_end();
+        }
+    }
     let final_logs = nodes.iter().map(|(&n, node)| (n, node.final_entries())).collect();
-    Run { trace, final_logs }
+    let end_pairs = nodes.iter().map(|(&n, node)| (n, node.end_pairs())).collect();
+    let versions = nodes.iter().map(|(&n, node)| (n, node.log_versions())).filter(|(_, v)| !v.is_empty()).collect();
+    let incomplete = nodes.iter().filter(|(_, node)| !node.log_complete()).map(|(&n, _)| n).collect();
+    Run { trace, final_logs, end_pairs, versions, incomplete }
 }
 
 /// P2's offline replay: a fresh replica stepped through a final log, frame by frame, with nothing from the
@@ -246,6 +284,10 @@ pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap
     let Some(&last) = by_frame.keys().next_back() else {
         return out;
     };
+    // (M2 F6 H) A row at frame 0 asks for the genesis root (frame 0 is a signature frame).
+    if by_frame.contains_key(&0) {
+        out.insert((0, 0), genesis.root_hash());
+    }
     while genesis.frame() < last {
         let f = genesis.frame() + 1;
         let entries = by_frame.get(&f).map(|e| e.as_slice()).unwrap_or(&[]);
@@ -257,11 +299,45 @@ pub fn replay(mut genesis: KvReplica, log: &[(Frame, Vec<KvEntry>)]) -> BTreeMap
     out
 }
 
+/// (M2 F6 H) Every vote-free default property of a run ([`crate::props::defaults_settled`]): P2s replays the longest
+/// served log from `genesis`, and P16s checks signatures against `interval`.
+///
+/// (M2 F6, @engine-architect) In a run where a broken stamping promise changed an honest node's settled rows, P2s goes
+/// by [`crate::props::p2s_versions`]: every honest node's log versions, each replayed once.
+pub fn judge_settled(run: &Run, genesis: KvReplica, interval: u64) -> Vec<crate::props::Violation> {
+    let honest: Vec<&LogVersion> = (run.versions.iter())
+        .filter(|(n, _)| run.trace.honest.contains(n) && !run.incomplete.contains(n))
+        .flat_map(|(_, v)| v)
+        .collect();
+    if honest.is_empty() {
+        let replay: BTreeMap<Frame, Hash> =
+            replay(genesis, &reference_log(run)).into_iter().map(|((_, f), h)| (f, h)).collect();
+        return crate::props::defaults_settled(&run.trace, &replay, &run.end_pairs, interval);
+    }
+    let mut replayed: Vec<(&LogVersion, BTreeMap<Frame, Hash>)> = Vec::new();
+    let mut versions = Vec::new();
+    for v in honest {
+        let roots = match replayed.iter().find(|(x, _)| x.log == v.log) {
+            Some((_, roots)) => roots.clone(),
+            None => {
+                let roots: BTreeMap<Frame, Hash> =
+                    replay(genesis.clone(), &v.log).into_iter().map(|((_, f), h)| (f, h)).collect();
+                replayed.push((v, roots.clone()));
+                roots
+            }
+        };
+        versions.push(crate::props::ReplayVersion { digests: v.digests.clone(), roots });
+    }
+    let mut out = crate::props::p2s_versions(&run.trace, &versions);
+    out.extend(crate::props::defaults_settled_but_p2s(&run.trace, &run.end_pairs, interval));
+    out
+}
+
 /// The longest final log among the honest nodes: the replay's input. P1 checks that the others agree with it.
 pub fn reference_log(run: &Run) -> Vec<(Frame, Vec<KvEntry>)> {
     run.final_logs
         .iter()
-        .filter(|(n, _)| run.trace.honest.contains(n))
+        .filter(|(n, _)| run.trace.honest.contains(n) && !run.incomplete.contains(n))
         .map(|(_, l)| l)
         .max_by_key(|l| l.len())
         .cloned()

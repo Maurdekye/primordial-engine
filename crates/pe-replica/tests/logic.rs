@@ -11,10 +11,9 @@ use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner, event_kind};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    Activation, ActivationKey, ActivationOutcome, ChainHead, Class, Cut, CutImport, CutRef, DomainId, EffectCause,
-    EffectKey, EffectKind, EntrySource, FinalCut, Finalized, Frame, FrameView, GroupSel, Hash, HostTime, LeafKey,
-    LineId, MemberKey, ObjectId, Offset, Outcome, Pos, Replica, RootError, RunnerIdentity, SignedEntry, Stage, Version,
-    VoidedWhy,
+    Activation, ActivationKey, ActivationOutcome, ChainHead, Class, Cut, CutRef, DomainId, EffectCause, EffectKey,
+    EffectKind, EntrySource, FinalCut, Finalized, Frame, FrameView, Hash, HostTime, LineId, MemberKey, ObjectId,
+    Offset, Outcome, Pos, Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
 };
 use pe_sim::{Component, ComponentId, SimStore, Transform};
 use pe_world::components::{Body, BodyState, Shape, body_kind, shape_kind};
@@ -245,6 +244,8 @@ const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: Ho
 
 fn replica_of(world: World) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")
 }
@@ -600,47 +601,6 @@ fn cut_at(entries: &[SignedEntry], height: u64, frame: u64) -> Cut {
     Cut { at: CutRef { line: LineId::origin(), height, frame: Frame(frame) }, heads: heads.into_values().collect() }
 }
 
-/// Without a runner, a cut's root that needs a code commit's frames re-stepped is not computed: the re-step stops the
-/// frame after the commit, where it activated (6.2a), and answers `NotYetSimulated`, and the live state and counts stay
-/// as they were (the scratch counts the fault).
-#[test]
-fn without_a_runner_a_cut_root_across_a_code_commit_is_not_computed() {
-    let keys = keys();
-    let mut b = EntryBuilder::new(&keys, 0);
-    let late = commit(&mut b, 5);
-    let mut s = Source::default();
-    let mut r = replica_of(floor_and_ball());
-    r.advance(Frame(20), &mut s);
-    assert_eq!((r.frame(), r.faults()), (Frame(20), 0));
-    s.add(late.clone());
-    let cut = cut_at(&[late], 1, 16);
-    assert_eq!(r.root_at_cut(&cut, &mut s), Err(RootError::NotYetSimulated));
-    assert_eq!((r.frame(), r.faults(), r.scratch().faults), (Frame(20), 0, 1));
-}
-
-/// The scratch's stops and the live history's are counted apart (@engine-architect's Low 2 on 4ac9019f): after a cut's
-/// root stopped at a late code commit off the live history, the live loop rolls back to the commit and stops after it
-/// too, with its own fault. A cut above that stop then answers `NotYetSimulated`, since its root won't come, not
-/// `Pending` (the review's nit).
-#[test]
-fn without_a_runner_the_scratch_and_the_live_history_count_their_stops_apart() {
-    let keys = keys();
-    let mut b = EntryBuilder::new(&keys, 0);
-    let late = commit(&mut b, 5);
-    let mut s = Source::default();
-    let mut r = replica_of(floor_and_ball());
-    r.advance(Frame(20), &mut s);
-    s.add(late.clone());
-    let cut = cut_at(&[late], 1, 16);
-    assert_eq!(r.root_at_cut(&cut, &mut s), Err(RootError::NotYetSimulated));
-    assert_eq!((r.frame(), r.faults(), r.scratch().faults), (Frame(20), 0, 1));
-    r.advance(Frame(30), &mut s);
-    assert_eq!((r.frame(), r.faults(), r.scratch().faults), (Frame(6), 1, 1));
-    r.advance(Frame(30), &mut s);
-    assert_eq!(r.faults(), 1, "one fault per stop");
-    assert_eq!(r.root_at_cut(&cut, &mut s), Err(RootError::NotYetSimulated));
-}
-
 /// A stop is over once the live history passes it, so a later stop at the same frame counts again (Low 2): the code
 /// commit at frame 5 is withdrawn, the replica steps on past it, and a second commit there stops it again, each time
 /// at 6, where the commit activated.
@@ -660,86 +620,6 @@ fn without_a_runner_a_stop_passed_and_met_again_counts_again() {
     s.add(commit(&mut b, 5));
     r.advance(Frame(20), &mut s);
     assert_eq!((r.frame(), r.faults()), (Frame(6), 2));
-}
-
-/// The mover, but the first time it runs frame 20 it also emits `glitch` from the ball after the physics and moves it
-/// 1 cm further: a transient fault of this machine, which rung 1 repairs. (It remembers that it glitched, which no
-/// real runner may: [`conformance`].)
-struct Glitching {
-    inner: Mover,
-    glitched: bool,
-}
-
-impl ScriptRunner for Glitching {
-    fn identity(&self) -> Bytes {
-        self.inner.identity()
-    }
-
-    fn holds(&self, module: &Hash) -> bool {
-        self.inner.holds(module)
-    }
-
-    fn module(&self, module: &Hash) -> Option<Bytes> {
-        self.inner.module(module)
-    }
-
-    fn run_stage(
-        &mut self,
-        stage: Stage,
-        scripts: &[ScriptRow],
-        store: &mut SimStore,
-        w: &StageWorld<'_>,
-    ) -> StageOutcome {
-        let mut out = self.inner.run_stage(stage, scripts, store, w);
-        if w.frame == Frame(20) && stage == Stage::LogicPostPhysics && !self.glitched {
-            self.glitched = true;
-            let glitch = ScriptEvent {
-                asset: asset(),
-                system: "pinger".into(),
-                name: "glitch".into(),
-                object: oid(BALL),
-                bytes: vec![],
-            };
-            out.events.push(glitch);
-            let mut t = store.get::<Transform>(oid(BALL)).copied().expect("the ball");
-            t.pos[0] += 0.01;
-            store.insert(oid(BALL), t).expect("moved");
-            out.report.written.push((ComponentId::TRANSFORM, oid(BALL)));
-        }
-        out
-    }
-}
-
-/// Rung 1 replays from Cv, below the floor its divergence moved, and the views compare what it steps with what they
-/// carried (@engine-architect's Low 3 on 4ac9019f): no ping is carried twice, and the glitch's event is retracted.
-#[test]
-fn rung_one_carries_each_effect_once_and_retracts_what_a_glitch_emitted() {
-    let mut s = Source::default();
-    let mut good = replica_of(scripted()).with_runner(mover());
-    good.advance(Frame(50), &mut s);
-    let mut bad = replica_of(scripted())
-        .with_runner(Box::new(Glitching { inner: Mover { holds: MODULE, reads_state: false }, glitched: false }));
-    bad.advance(Frame(48), &mut s);
-    let kind = EffectKind::Script(event_kind(&asset(), "glitch"));
-    let glitch = EffectKey { frame: Frame(20), cause: EffectCause::Logic, object: oid(BALL), kind, ordinal: 0 };
-    let first = keys_of(&bad.view());
-    assert!(first.contains(&glitch) && first.len() == 48, "47 pings, from frame 1, and the glitch: {first:?}");
-    let (c16, c32) = (cut_at(&[], 1, 16), cut_at(&[], 2, 32));
-    let (r16, r32) = (good.live_root(Frame(16)).expect("at 16"), good.live_root(Frame(32)).expect("at 32"));
-    let agreed = bad.finalize(&FinalCut { cut: c16, root: r16, voters: vec![] }, &mut s);
-    assert_eq!(agreed, pe_seams::Finalized::Agreed);
-    let fc32 = FinalCut { cut: c32.clone(), root: r32, voters: vec![] };
-    assert!(matches!(bad.finalize(&fc32, &mut s), pe_seams::Finalized::Diverged { .. }), "the glitch shows at 32");
-    // A view published with the floor at 32 and Cv at 16, before the replay.
-    bad.advance(Frame(49), &mut s);
-    assert_eq!(keys_of(&bad.view()), [ping(48)]);
-    assert_eq!(bad.replay_to(&c32, &mut s), Ok(r32));
-    bad.advance(Frame(50), &mut s);
-    let after = bad.view();
-    assert_eq!(keys_of(&after), [ping(49)], "every replayed ping was carried already");
-    assert_eq!(after.retracted, [glitch]);
-    let from_32 = |r: &mut ReplicaImpl<PeWorld>| roots(r, 48).into_iter().filter(|x| x.0 >= 32).collect::<Vec<_>>();
-    assert_eq!(from_32(&mut bad), from_32(&mut good));
 }
 
 /// A late entry the final cut leaves out was stepped live: as the cut goes final, `finalize` re-bases the live state on
@@ -772,52 +652,6 @@ fn a_floor_re_based_over_a_late_entry_carries_the_effects_of_the_frames_it_re_ba
     let from_24 = |r: &mut ReplicaImpl<PeWorld>| roots(r, 48).into_iter().filter(|x| x.0 >= 24).collect::<Vec<_>>();
     assert_eq!(from_24(&mut a), from_24(&mut clean));
     assert_eq!(a.faults(), 0, "S3's report inside [20, 24) is excused");
-}
-
-/// The donor's whole state at `cut`, as a full-state fetch asks for it: every object, every table and the config
-/// record, with their proofs, and the physics image (as tests/peworld.rs builds it).
-fn full_import(donor: &mut ReplicaImpl<PeWorld>, s: &mut Source, cut: &Cut) -> CutImport {
-    let root = donor.root_at_cut(cut, s).expect("the donor's root");
-    let mut keys: Vec<LeafKey> =
-        donor.world().world().store().objects().iter().map(|&id| LeafKey::Object(id)).collect();
-    keys.extend((0..pe_world::tree::table::COUNT as u8).map(LeafKey::Table));
-    keys.push(LeafKey::Config);
-    let records = donor.tree(&root).expect("held").export(&keys);
-    CutImport {
-        blobs: vec![],
-        cut: cut.clone(),
-        target_root: root,
-        records,
-        absent: Vec::new(),
-        physics: donor.physics_image(&root),
-    }
-}
-
-/// A rung-2 import replaces my history below its cut: the next view retracts what the views carried there, the
-/// glitch's event with the rest, and the replay from the cut to my present carries nothing twice (@engine-architect's
-/// Low 3 on 4ac9019f).
-#[test]
-fn a_rung_two_import_retracts_what_the_views_carried_below_its_cut() {
-    let mut s = Source::default();
-    let mut good = replica_of(scripted()).with_runner(mover());
-    good.advance(Frame(32), &mut s);
-    let import = full_import(&mut good, &mut s, &cut_at(&[], 4, 32));
-    good.advance(Frame(49), &mut s);
-    let mut bad = replica_of(scripted())
-        .with_runner(Box::new(Glitching { inner: Mover { holds: MODULE, reads_state: false }, glitched: false }));
-    bad.advance(Frame(48), &mut s);
-    assert_eq!(keys_of(&bad.view()).len(), 48, "47 pings, from frame 1, and the glitch");
-    assert_eq!(bad.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
-    bad.advance(Frame(49), &mut s);
-    let after = bad.view();
-    assert_eq!(keys_of(&after), [ping(48)], "the replay from the cut carried nothing twice");
-    let kind = EffectKind::Script(event_kind(&asset(), "glitch"));
-    let glitch = EffectKey { frame: Frame(20), cause: EffectCause::Logic, object: oid(BALL), kind, ordinal: 0 };
-    let below: BTreeSet<EffectKey> = (1..32).map(ping).chain([glitch]).collect();
-    assert_eq!(after.retracted.iter().copied().collect::<BTreeSet<_>>(), below);
-    assert_eq!(after.retracted.len(), below.len(), "each once");
-    let from_32 = |r: &mut ReplicaImpl<PeWorld>| roots(r, 48).into_iter().filter(|x| x.0 >= 32).collect::<Vec<_>>();
-    assert_eq!(from_32(&mut bad), from_32(&mut good));
 }
 
 fn rows_of(w: &World) -> Vec<ScriptRow> {
@@ -901,6 +735,8 @@ fn replica_for(world: World, local: Option<MemberKey>) -> ReplicaImpl<PeWorld> {
 /// the ring keeps for votes (E3's bound, 32) and is then compared at every frame, with no vote in between.
 fn replica_keeping(world: World, local: Option<MemberKey>, skip_replay_roots: bool) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.local = local;
     config.skip_replay_roots = skip_replay_roots;
@@ -971,6 +807,8 @@ fn no_derived_state_holds_the_author_s_preview() {
     let (world, mut s) = predicted_entries(attest);
     s.horizon = Some(Frame(0));
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.local = Some(keys().key(0));
     config.kept = pe_replica::KeptPolicy { every: 2, window: 10_000, max_bytes: usize::MAX };
@@ -994,7 +832,7 @@ fn no_derived_state_holds_the_author_s_preview() {
     assert_eq!(author.faults(), 0);
 }
 
-/// P2 (@fable-reviewer): finality and the horizon pass the preview's first frame while A still predicts. The tail is
+/// P2 (@fable-reviewer): the floor and the horizon pass the preview's first frame while A still predicts. The tail is
 /// then a certified state at or above 6, and the ring's own keyframe at its frame is the preview's. When the
 /// prediction ends, every ring keyframe from 6 up to the floor goes, that one included, so nothing the preview made is
 /// left below the floor to pass the base rule once `predicted_from` is `None`.
@@ -1004,22 +842,23 @@ fn the_end_of_a_prediction_takes_the_preview_s_keyframes_below_the_floor() {
         |b: &mut EntryBuilder| edit(b, 60, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
     let (world, mut s) = predicted_entries(attest);
     let (_, mut ps) = predicted_entries(attest);
-    let entries: Vec<SignedEntry> = s.entries.values().flatten().cloned().collect();
     s.horizon = Some(Frame(40));
     let mut plain = replica_for(world.clone(), None);
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.local = Some(keys().key(0));
     config.kept = pe_replica::KeptPolicy { every: 2, window: 10_000, max_bytes: usize::MAX };
     let mut author =
         ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica").with_runner(mover());
-    for (height, f) in (K..=48).step_by(K as usize).enumerate() {
+    // M2 F6 E: the floor follows the present to 48 by time (D2), as finalizing each cut moved it, then stays.
+    author.set_on_loop_cap(0);
+    for f in (K..=48).step_by(K as usize) {
         plain.advance(Frame(f), &mut ps);
         author.advance(Frame(f), &mut s);
-        let cut = cut_at(&entries, height as u64 + 1, f);
-        let root = plain.root_at_cut(&cut, &mut ps).expect("the rule's root");
-        assert_eq!(author.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed, "at {f}");
     }
+    author.set_on_loop_cap(u64::MAX);
     author.advance(Frame(56), &mut s);
     assert_eq!(author.predicted_from(), Some(Frame(6)));
     let floor = author.floor_frame();
@@ -1136,6 +975,95 @@ fn the_author_predicts_its_commit_and_steps_again_from_c_when_it_is_decided() {
     assert!((ball_x(&author) - ball_x(&plain)).abs() < 1e-9);
 }
 
+/// M2 F6 E (@engine-architect's clamp row): while A predicts its own commit (c = 5), records settle below c, whatever h
+/// says: with h at 10 the view's final frame is 5, so neither the preview's activation record (frame 5, light_blink's
+/// leak: a final frame of 6, the preview's first frame, told it final) nor the tag at 6, which the preview applied, is
+/// settled. B's attestation at 12 ends the prediction (the final frame moves up to h, 10, never back),
+/// A steps again under the rule, and with h at 20
+/// A's settled frame and every entry's outcome are a non-author replica's (the tag at 6 now refused). Red: records
+/// settling at h under the prediction (final frame 10, the preview's tag settled as applied).
+#[test]
+fn under_my_own_prediction_records_settle_below_it_then_as_a_non_author_s() {
+    let attest =
+        |b: &mut EntryBuilder| edit(b, 12, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
+    let (world, mut s) = predicted_entries(attest);
+    s.horizon = Some(Frame(10));
+    let mut author = replica_for(world.clone(), Some(keys().key(0)));
+    // Two advances: the first's change at 5 holds h there, the next raises it to 10.
+    author.advance(Frame(10), &mut s);
+    author.advance(Frame(11), &mut s);
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
+    assert_eq!(author.view().final_frame, Some(Frame(5)), "h at 10 passes c at 5: nothing from 5 settles");
+    let tag6 = s.entries[&Frame(6)][0].id();
+    assert!(matches!(author.outcome(&tag6), Some((Frame(6), Outcome::Applied { .. }))), "the preview applied the tag");
+    // (@engine-architect's final-frame row) B's attestation at 12 ends the prediction with h still at 10: the view's
+    // final frame is the records' settled frame again, h, and never went back on the way.
+    author.advance(Frame(16), &mut s);
+    assert_eq!(author.predicted_from(), None);
+    assert_eq!(author.view().final_frame, Some(Frame(10)), "h, once nothing of mine is previewed below it");
+    s.horizon = Some(Frame(20));
+    author.advance(Frame(24), &mut s);
+    let (_, mut all) = predicted_entries(attest);
+    all.horizon = Some(Frame(10));
+    let mut plain = replica_for(world, None);
+    plain.advance(Frame(10), &mut all);
+    plain.advance(Frame(11), &mut all);
+    all.horizon = Some(Frame(20));
+    plain.advance(Frame(24), &mut all);
+    assert_eq!(author.predicted_from(), None);
+    assert_eq!(author.view().final_frame, Some(Frame(20)));
+    assert_eq!(author.view().final_frame, plain.view().final_frame);
+    for e in s.entries.values().flatten() {
+        assert_eq!(author.outcome(&e.id()), plain.outcome(&e.id()), "the outcome of the entry at {:?}", e.entry.stamp);
+    }
+    assert!(
+        !matches!(author.outcome(&tag6), Some((_, Outcome::Applied { .. }))),
+        "the tag at 6 is refused under the rule"
+    );
+    assert_eq!((author.faults(), plain.faults()), (0, 0));
+}
+
+/// M2 F6 E (@engine-architect's check on `settle_at`): an entry voided at a frame at or above my own prediction's
+/// first frame p (6) gets no `Dropped` verdict while the prediction stands, though h (10) passes its frame (8): records
+/// settle at min(h, p). Once B's attestation ends the prediction and h reaches 20, it reads `Dropped`, as on a
+/// non-author replica. Red: `settle_at` at h alone gives the verdict under the preview.
+#[test]
+fn an_entry_voided_under_my_own_prediction_reads_dropped_only_once_it_ends() {
+    let attest =
+        |b: &mut EntryBuilder| edit(b, 12, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
+    let stranger = TestKeys::new(11, 1);
+    let x = edit(&mut EntryBuilder::new(&stranger, 0), 8, vec![]);
+    let run = |local: Option<MemberKey>| {
+        let (world, mut s) = predicted_entries(attest);
+        s.add(x.clone());
+        // h below x's frame until it goes: a void below a settled h would break the horizon's promise.
+        s.horizon = Some(Frame(7));
+        let mut r = replica_for(world, local);
+        r.advance(Frame(10), &mut s);
+        r.advance(Frame(11), &mut s);
+        assert!(r.outcome(&x.id()).is_some(), "stepped");
+        s.entries.get_mut(&Frame(8)).expect("x's frame").retain(|e| e.id() != x.id());
+        s.changed = Some(Frame(8));
+        s.horizon = Some(Frame(10));
+        r.advance(Frame(11), &mut s);
+        r.advance(Frame(11), &mut s);
+        let under = r.outcome(&x.id());
+        s.horizon = Some(Frame(20));
+        r.advance(Frame(24), &mut s);
+        r.advance(Frame(24), &mut s);
+        (under, r.outcome(&x.id()), r.predicted_from())
+    };
+    let (under, after, predicted) = run(Some(keys().key(0)));
+    assert!(!matches!(under, Some((_, Outcome::Dropped { .. }))), "no verdict under the preview: {under:?}");
+    assert_eq!(predicted, None, "the prediction ended");
+    // The source names no reason: `Unserved` (no action is late since M2 F6).
+    let dropped = Some((Frame(8), Outcome::Dropped { reason: pe_seams::agree::VoidReason::Unserved }));
+    assert_eq!(after, dropped);
+    let (plain_under, plain_after, _) = run(None);
+    assert_eq!(plain_under, dropped, "a non-author settles it at h");
+    assert_eq!(plain_after, dropped);
+}
+
 /// B leaves at 12 instead, so its attestation can never come and the shared void rule voids the commit at 12's end
 /// (`QuorumUnreachable`). The leave ends A's prediction: A steps again from 5 under the rule, the old code runs
 /// throughout, and the script effects the prediction carried are retracted. The roots are a plain replica's.
@@ -1209,53 +1137,6 @@ fn a_re_step_for_a_cut_s_root_never_predicts() {
     assert_eq!(author.root_at_cut(&cut, &mut s).expect("the author's root"), want);
     assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]), "the re-step started no prediction");
     assert_eq!(author.world().world().pending()[&asset()].author, keys.key(1), "the live state is as it was");
-}
-
-/// Under A's prediction a vote never takes the preview (C4; replica.md 5.4). A predicts its own commit at 5, so its
-/// live history runs the new code from 6, which no cut's root does. A votes with no hold: its vote at 8, while the
-/// keyframe there (the preview's) is young, re-steps from the keyframe at 4, saved before the activation, and is the
-/// plain replica's root. At 48 the ring has thinned the keyframes at 4 and 8, and the cut at 8 goes final with that
-/// root: A re-steps from 0 and agrees, and never took its live root. The plain replica takes its live root both times.
-#[test]
-fn a_vote_under_a_prediction_starts_before_it_and_never_takes_the_preview() {
-    let keys = keys();
-    let mut a = EntryBuilder::new(&keys, 0);
-    let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
-    let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball())];
-    let mut s = Source::default();
-    for e in &mine {
-        s.add(e.clone());
-    }
-    let cut = cut_at(&mine, 1, 8);
-    let mut plain = replica_for(world.clone(), None);
-    let mut author = replica_for(world, Some(keys.key(0)));
-    plain.advance(Frame(12), &mut s);
-    author.advance(Frame(12), &mut s);
-    assert_eq!((plain.predicted_from(), author.predicted_from(), author.vote_holds()), (None, Some(Frame(6)), vec![]));
-    let want = plain.root_at_cut(&cut, &mut s).expect("the plain replica's root");
-    assert_eq!((plain.live_root(Frame(8)), plain.scratch().reused), (Some(want), 1), "no hold: the live root");
-    let predicted = author.live_root(Frame(8)).expect("the author's live root at 8");
-    assert_ne!(predicted, want, "the author's live history runs the predicted code from 6");
-    let frames = author.scratch().frames;
-    assert_eq!(author.root_at_cut(&cut, &mut s).expect("the author's vote"), want, "the old code's state at 8");
-    assert_eq!(author.scratch().frames - frames, 4, "from the keyframe at 4, before the preview");
-
-    plain.advance(Frame(48), &mut s);
-    author.advance(Frame(48), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]), "still predicting");
-    let fin = FinalCut { cut, root: want, voters: vec![] };
-    let frames = author.scratch().frames;
-    assert!(matches!(author.finalize(&fin, &mut s), Finalized::Agreed), "re-stepped without the prediction");
-    assert_eq!(author.scratch().frames - frames, 8, "from the keyframe at 0");
-    assert_eq!(
-        author.scratch().reused,
-        0,
-        "under the prediction, neither the vote nor the finalize took the live root"
-    );
-    assert!(matches!(plain.finalize(&fin, &mut s), Finalized::Agreed));
-    assert_eq!(plain.scratch().reused, 2, "the vote's snapshot, with the live root");
-    assert_eq!((author.faults(), plain.faults()), (0, 0));
 }
 
 /// Rollbacks while A's prediction stands, from B's late entries (as on a real link): one to c or below predicts again
@@ -1541,7 +1422,6 @@ mod lamp {
     use pe_logic::run::{self, RunSettings};
     use pe_logic::runtime::{self, Script, Settings};
     use pe_replica::logic::LogicRunner;
-    use pe_replica::offloop::RestoreError;
     use pe_sim::ComponentDesc;
     use pe_world::script::script_component_id;
 
@@ -1843,71 +1723,6 @@ mod lamp {
         });
     }
 
-    /// S7 row 4b, piece 2 (@design-reviewer's T1 on 8c709c6d): a restore across a code commit. The lamp is committed
-    /// at 20, after the replica's only kept cut (8, one every 10 s by default), and three lamps are made at 22. A
-    /// restore at the final cut at 48 starts at 8, before the commit, with a runner holding the lamp's module, as a
-    /// fork of the live runner does (the runner never drops a module it holds). Its replay activates the lamp at 20's
-    /// end, runs it from 21, and has the final root at 48.
-    #[test]
-    fn a_restore_across_a_code_commit_activates_it_in_the_replay_and_has_the_final_root() {
-        big_stack(|| {
-            let (module, descs) = parts();
-            let keys = keys();
-            let mut b = EntryBuilder::new(&keys, 0);
-            let mut components = vec![tag_desc(&v())];
-            components.extend(descs.iter().cloned());
-            let commit = tx(vec![
-                Op::Register { components, modes: vec![] },
-                Op::commit_script(AssetTarget::New(0), None, source(), Hash([1; 32]), Hash([2; 32]), *module, 20),
-            ]);
-            let mut s = Source::default();
-            let mut entries = vec![b.next(Class::Edit, Frame(20), Bytes::from(commit.encode()))];
-            for (k, &phase) in PHASES.iter().enumerate() {
-                let blink: Vec<u8> = [1.0f32, phase, 2.0].iter().flat_map(|x| x.to_le_bytes()).collect();
-                let row = |component, bytes| Row { component, instance: 0, bytes };
-                let rows = vec![
-                    row(Transform::ID, bytemuck::bytes_of(&Transform::at(pos(k as f64, 2.0, 0.0))).to_vec()),
-                    row(descs[0].id(), blink),
-                    row(descs[1].id(), vec![0; 16]),
-                    row(tag_desc(&v()).id(), vec![]),
-                ];
-                entries.push(edit(&mut b, 22, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]));
-            }
-            entries.iter().for_each(|e| s.add(e.clone()));
-            let mut live = replica_of(floor_and_ball()).with_runner(Box::new(runner(true)));
-            let mut finals = BTreeMap::new();
-            for (height, f) in (K..=48).step_by(K as usize).enumerate() {
-                live.advance(Frame(f), &mut s);
-                let cut = cut_at(&entries, height as u64 + 1, f);
-                let root = live.root_at_cut(&cut, &mut s).expect("a root");
-                assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-                finals.insert(f, root);
-            }
-            assert_eq!(live.faults(), 0);
-            assert_eq!(live.world().world().modules().len(), 1, "the lamp is active on the live line");
-            assert_eq!(live.kept_cuts(), [Frame(8)], "the only kept cut is before the commit");
-            let (copy, k) = live.restore_final(Frame(48), Some(Box::new(runner(true)))).expect("kept");
-            assert_eq!(k, Frame(8));
-            assert!(copy.replica().world().world().modules().is_empty(), "no script at the kept cut");
-            let mut get = |f: Frame| s.entries_at(f).map(<[SignedEntry]>::to_vec);
-            let copy = copy.replay_to(&mut get, Frame(48), finals[&48], &mut || true).expect("the final root at 48");
-            assert_eq!(copy.root(), Some((Frame(48), finals[&48])));
-            assert_eq!(copy.replica().world().world().modules().len(), 1, "activated in the replay");
-            assert_eq!(copy.replica().script_counts().missing, 0);
-            assert_eq!(copy.faults(), 0);
-            // The control: a runner without the lamp's module pauses the script in the replay, so the replay misses
-            // the final root (the merge then refuses; it never forks a wrong base).
-            let (copy, _) = live.restore_final(Frame(48), Some(Box::new(runner(false)))).expect("kept");
-            match copy.replay_to(&mut get, Frame(48), finals[&48], &mut || true) {
-                Err(RestoreError::RootMismatch { frame, got, .. }) => {
-                    assert_eq!(frame, Frame(48));
-                    assert!(got.is_some_and(|g| g != finals[&48]), "a root, not the final one: {got:?}");
-                }
-                other => panic!("a root mismatch without the module: {:?}", other.map(|c| c.frame())),
-            }
-        });
-    }
-
     /// A late entry rolls the replica back across frames where the lamps switched: the replay reaches the roots the
     /// in-order run reached.
     #[test]
@@ -1999,6 +1814,8 @@ mod lamp {
             let make = |workers| {
                 let mut config =
                     ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+                // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+                config.on_loop_cap = u64::MAX;
                 config.cut_every = K;
                 config.physics = config.physics.with_workers(workers);
                 let mut runner = runner(false);
@@ -2202,6 +2019,10 @@ mod lamp {
             let (mut o, mut w) = (live.fork(), inbox.runner());
             let module = parts().0;
             let never = AtomicBool::new(false);
+            // (M2 F6 E, part 2) The build service started it: every runner of the set says it is building, until it
+            // loads.
+            inbox.build_started(module);
+            assert!(o.building(&module) && w.building(&module) && live.building(&module), "under way");
             // Loaded on another thread while O waits: O wakes with it, W takes it at once, the live runner holds it
             // from its next frame start.
             let loader = {
@@ -2217,6 +2038,7 @@ mod lamp {
             assert_eq!(o.wait_loaded(&module, &never), Ok(()));
             assert!(o.holds(&module) && o.waited() >= Duration::from_millis(100), "waited {:?}", o.waited());
             assert_eq!(loader.join().unwrap().expect("the lamp loads"), module);
+            assert!(!o.building(&module) && !w.building(&module), "loaded: no longer building");
             assert_eq!(w.wait_loaded(&module, &never), Ok(()));
             assert!(w.waited() < Duration::from_millis(100), "W found it on the shelf");
             assert!(!live.holds(&module), "the live runner takes it at its next frame start");
@@ -2224,7 +2046,16 @@ mod lamp {
             // A module the build service can't give, and a cancelled wait: each ends at once, and says which.
             let mut other = module;
             other.0[0] ^= 1;
+            inbox.build_started(other);
+            assert!(w.building(&other) && !w.build_failed(&other), "under way");
             inbox.fail(other, "its build failed here".into());
+            assert!(!w.building(&other) && w.build_failed(&other), "failed: no longer building");
+            let mut fourth = module;
+            fourth.0[2] ^= 1;
+            inbox.build_started(fourth);
+            assert!(w.building(&fourth), "under way");
+            inbox.build_stopped(fourth);
+            assert!(!w.building(&fourth) && !w.build_failed(&fourth), "stopped: neither building nor failed");
             assert_eq!(o.wait_loaded(&other, &never), Err(Waited::Failed("its build failed here".into())));
             assert_eq!(w.wait_loaded(&other, &never), Err(Waited::Failed("its build failed here".into())));
             let mut third = module;
@@ -2457,142 +2288,6 @@ mod lamp {
 
 // ---- C4: the author votes on the old code's state, never on its preview (@coordinator-opus) ---------
 
-/// B's push on the ball, stamped `at`: an input, so it doesn't touch the mover's x.
-fn push_at(b: &mut EntryBuilder, at: u64) -> SignedEntry {
-    let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.2, 0.0], at: None };
-    b.next(Class::Input, Frame(at), Bytes::from(input.encode()))
-}
-
-/// A long build: B attests A's commit at 100, long after A made it at 5. A votes at every cut on time, with no hold,
-/// and each vote is a plain replica's root, the old code's state, never A's preview: the first from the keyframe at 4,
-/// saved before the activation, and each later one from the floor's held root, one cut interval. Each cut goes final
-/// as it is voted, so the floor passes c, and A's preview keeps its accumulated movement, a rollback onto the floor
-/// included (C4's (c)): the ball is where 0.01 a frame from 6 puts it. B's attestation then decides the commit, with
-/// the one jump back to the old code's state, and A's roots are the plain replica's.
-#[test]
-fn under_a_long_build_the_author_votes_the_old_code_on_time_and_keeps_its_preview() {
-    let keys = keys();
-    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
-    let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
-    let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball())];
-    let late = push_at(&mut b, 49);
-    let attest = edit(&mut b, 100, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
-    let (mut s, mut ps) = (Source::default(), Source::default());
-    for e in &mine {
-        s.add(e.clone());
-        ps.add(e.clone());
-    }
-    let mut plain = replica_for(world.clone(), None);
-    let mut author = replica_for(world, Some(keys.key(0)));
-    let mut heads = mine.to_vec();
-    for f in (8..=96).step_by(K as usize) {
-        if f == 56 {
-            // B's push, stamped just past the floor at 48, reaches both late: A rolls back onto the floor's keyframe.
-            s.add(late.clone());
-            ps.add(late.clone());
-            heads.push(late.clone());
-        }
-        let adv = author.advance(Frame(f + 4), &mut s);
-        plain.advance(Frame(f + 4), &mut ps);
-        if f == 56 {
-            assert_eq!(adv.rolled_back_to, Some(Frame(48)), "onto the floor's keyframe");
-        }
-        let x = ball_x(&author);
-        assert!((x - 0.01 * (f + 4 - 6) as f64).abs() < 1e-4, "A's preview at {}: {x}", f + 4);
-        if f == 16 {
-            // The cut at 8 went final: below it A's records are the old code's, never the preview's, so pe-api tells
-            // the tag at 6 refused and never tells the predicted activation at 5.
-            let tag = author.outcome(&mine[1].id()).map(|o| o.1);
-            assert!(matches!(tag, Some(Outcome::Refused { .. })), "the tag at 6 under the old code: {tag:?}");
-            let key = ActivationKey { asset: asset(), version: Version { entry: mine[0].id(), op: 1 } };
-            assert!(author.view().activations_retracted.contains(&key), "the predicted activation at 5 retracted");
-        }
-        let cut = cut_at(&heads, f / K, f);
-        let want = plain.root_at_cut(&cut, &mut ps).expect("the plain replica's root");
-        let frames = author.scratch().frames;
-        assert_eq!(author.root_at_cut(&cut, &mut s), Ok(want), "A's vote at {f}: the old code's state");
-        let cost = if f == 8 { 4 } else { K };
-        assert_eq!(author.scratch().frames - frames, cost, "A's vote at {f}: frames re-stepped");
-        assert_ne!(author.live_root(Frame(f)), Some(want), "A's live history at {f} runs the preview");
-        let fin = FinalCut { cut, root: want, voters: vec![] };
-        assert_eq!(author.finalize(&fin, &mut s), Finalized::Agreed, "the cut at {f}");
-        assert_eq!(plain.finalize(&fin, &mut ps), Finalized::Agreed);
-    }
-    assert_eq!((author.floor_frame(), author.predicted_from()), (Frame(96), Some(Frame(6))), "the floor passed c");
-    assert_eq!((author.vote_holds(), author.scratch().reused), (vec![], 0), "no hold, and no live root taken");
-    s.add(attest.clone());
-    ps.add(attest);
-    let preview = ball_x(&author);
-    author.advance(Frame(120), &mut s);
-    plain.advance(Frame(120), &mut ps);
-    assert_eq!(author.predicted_from(), None, "decided");
-    println!("MEASURED the jump at the prediction's end: the ball's x {preview:.4} -> {:.4}", ball_x(&author));
-    assert!((ball_x(&author) - ball_x(&plain)).abs() < 1e-9);
-    assert_eq!(roots(&mut author, 120), roots(&mut plain, 120));
-    assert_eq!((author.faults(), plain.faults()), (0, 0));
-}
-
-/// A real rebase onto the floor under A's prediction (C4's fallback): B's edit at 50, which A stepped live, is voided
-/// as the cut at 56 goes final without it, so A's live history goes back to the floor's cut-exact snapshot, which never
-/// ran the preview. The commit is still pending and eligible there, so A activates the same version again at the end of
-/// the floor's frame, once, with no second record. The preview runs on from 57: A's tag at 60 now applies in A's live
-/// history, and the mover moves the ball from 60. Its accumulated movement before the rebase is lost (the jump). A's
-/// votes stay the plain replica's.
-#[test]
-fn a_rebase_under_a_prediction_activates_it_again_once() {
-    let keys = keys();
-    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
-    let mut world = floor_and_ball();
-    world.set_member(keys.key(1), perm::EDIT);
-    let mine = [commit(&mut a, 5), edit(&mut a, 6, tag_ball()), edit(&mut a, 60, tag_ball())];
-    let late = edit(&mut b, 50, vec![]);
-    let (mut s, mut ps) = (Source::default(), Source::default());
-    for e in &mine {
-        s.add(e.clone());
-        ps.add(e.clone());
-    }
-    let mut plain = replica_for(world.clone(), None);
-    let mut author = replica_for(world, Some(keys.key(0)));
-    for f in [8, 16, 24, 32, 40, 48] {
-        author.advance(Frame(f + 4), &mut s);
-        plain.advance(Frame(f + 4), &mut ps);
-        let cut = cut_at(&mine, f / K, f);
-        let want = plain.root_at_cut(&cut, &mut ps).expect("the plain replica's root");
-        assert_eq!(author.root_at_cut(&cut, &mut s), Ok(want), "A's vote at {f}");
-        let fin = FinalCut { cut, root: want, voters: vec![] };
-        assert_eq!(author.finalize(&fin, &mut s), Finalized::Agreed);
-        assert_eq!(plain.finalize(&fin, &mut ps), Finalized::Agreed);
-    }
-    s.add(late.clone());
-    author.advance(Frame(58), &mut s);
-    assert!((ball_x(&author) - 0.52).abs() < 1e-4, "the preview from 6 to 57: {}", ball_x(&author));
-    let records = author.view().activations.len();
-    // S3 voids B's edit as the cut at 56 goes final without it, and reports the change.
-    s.entries.retain(|_, es| {
-        es.retain(|e| e.id() != late.id());
-        !es.is_empty()
-    });
-    s.changed = Some(Frame(50));
-    plain.advance(Frame(58), &mut ps);
-    let cut = cut_at(&mine, 7, 56);
-    let want = plain.root_at_cut(&cut, &mut ps).expect("the plain replica's root");
-    let fin = FinalCut { cut, root: want, voters: vec![] };
-    assert_eq!(author.finalize(&fin, &mut s), Finalized::Agreed, "my root is the old code's state");
-    assert_eq!(plain.finalize(&fin, &mut ps), Finalized::Agreed);
-    author.advance(Frame(70), &mut s);
-    plain.advance(Frame(70), &mut ps);
-    assert_eq!(author.predicted_from(), Some(Frame(57)), "activated again at the end of 56");
-    println!("MEASURED the rebase's jump: the ball's x 0.5200 -> {:.4} at 70", ball_x(&author));
-    assert!((ball_x(&author) - 0.10).abs() < 1e-4, "the mover from 60, on the tag at 60: {}", ball_x(&author));
-    assert!(ball_x(&plain).abs() < 1e-9, "the old code moves nothing");
-    assert_eq!(author.view().activations.len(), records, "no second record of the activation");
-    let cut = cut_at(&mine, 8, 64);
-    let want = plain.root_at_cut(&cut, &mut ps).expect("the plain replica's root");
-    assert_eq!(author.root_at_cut(&cut, &mut s), Ok(want), "A's vote at 64 is still the old code's state");
-    assert_eq!((author.faults(), plain.faults()), (0, 0));
-}
-
 /// At n = 1 there is nothing to preview (@astra-deliberator, via @fable-reviewer): A's commit is its
 /// own attestation (logic.md 6.2a), so it activates at its frame's end by the rule, on A as on a plain replica, and
 /// nothing predicts, holds or jumps.
@@ -2672,36 +2367,44 @@ fn measure_the_author_s_cost_while_it_predicts() {
 }
 
 /// G2's check under A's prediction (C4 with replica.md 3.4): A pushes the ball at 20 while its preview moves it, so
-/// A's first step of 20 left the ball where the preview put it. Once the cut at 24 is final, the check compares that
-/// with the old code's history, which finalize's own re-step took, and counts a correction: A saw a state the final
-/// history doesn't have (@world-model). A plain replica checks nothing of A's.
+/// A's first step of 20 left the ball where the preview put it. M2 F6 E: checks are judged as records settle, at
+/// min(h, p), so while A predicts the push isn't judged, whatever h says. B's attestation at 36 ends the prediction,
+/// A steps again under the rule, and once h passes 20 the check compares A's first step with that history, the old
+/// code's below the activation, and counts a correction: A saw a state the agreed history doesn't have
+/// (@world-model). A plain replica checks nothing of A's. (Under the vote, finalize's own re-step judged it while A
+/// still predicted.)
 #[test]
 fn under_a_prediction_the_author_s_check_compares_with_the_old_code_s_history() {
     let keys = keys();
-    let mut a = EntryBuilder::new(&keys, 0);
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
     world.set_member(keys.key(1), perm::EDIT);
     let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.2, 0.0], at: None };
     let mine =
         [commit(&mut a, 5), edit(&mut a, 6, tag_ball()), a.next(Class::Input, Frame(20), Bytes::from(push.encode()))];
+    let attest = edit(&mut b, 36, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]);
     let (mut s, mut ps) = (Source::default(), Source::default());
-    for e in &mine {
+    for e in mine.iter().chain([&attest]) {
         s.add(e.clone());
         ps.add(e.clone());
     }
     let mut plain = replica_for(world.clone(), None);
     let mut author = replica_for(world, Some(keys.key(0)));
     for f in [8, 16, 24, 32] {
+        (s.horizon, ps.horizon) = (Some(Frame(f)), Some(Frame(f)));
         author.advance(Frame(f + 4), &mut s);
         plain.advance(Frame(f + 4), &mut ps);
-        let cut = cut_at(&mine, f / K, f);
-        let want = plain.root_at_cut(&cut, &mut ps).expect("the plain replica's root");
-        assert_eq!(author.root_at_cut(&cut, &mut s), Ok(want), "A's vote at {f}");
-        let fin = FinalCut { cut, root: want, voters: vec![] };
-        assert_eq!(author.finalize(&fin, &mut s), Finalized::Agreed);
-        assert_eq!(plain.finalize(&fin, &mut ps), Finalized::Agreed);
     }
     assert_eq!(author.predicted_from(), Some(Frame(6)), "still predicting");
+    assert_eq!(author.interaction_checks().judged, 0, "nothing judged under the preview, h at 32");
+    for f in [40, 48] {
+        (s.horizon, ps.horizon) = (Some(Frame(f)), Some(Frame(f)));
+        author.advance(Frame(f + 4), &mut s);
+        plain.advance(Frame(f + 4), &mut ps);
+        author.advance(Frame(f + 4), &mut s);
+        plain.advance(Frame(f + 4), &mut ps);
+    }
+    assert_eq!(author.predicted_from(), None, "the attestation ended the prediction");
     let checks = author.interaction_checks();
     assert_eq!((checks.judged, checks.corrected), (1, 1), "the push at 20, judged against the old code: {checks:?}");
     assert_eq!(checks.recent.iter().map(|c| c.frame).collect::<Vec<_>>(), [Frame(20)]);
@@ -2803,6 +2506,12 @@ impl ScriptRunner for LateMover {
         StageOutcome { missing: scripts.iter().map(|s| s.asset).collect(), ..StageOutcome::default() }
     }
 
+    /// A copy's runner shares `have`: the module arrives for both at once (M2 F6 E's late-module re-run).
+    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+        let inner = Mover { holds: self.inner.holds, reads_state: self.inner.reads_state };
+        Some(Box::new(LateMover { have: self.have.clone(), inner }))
+    }
+
     /// Waits until `have` is set, as pe-logic's runner waits for its build service (P4b's copies).
     fn wait_loaded(&mut self, module: &Hash, cancel: &std::sync::atomic::AtomicBool) -> Result<(), Waited> {
         use std::sync::atomic::Ordering;
@@ -2862,12 +2571,13 @@ fn scripted_to_48(r: &mut ReplicaImpl<PeWorld>, s: &mut Source) -> SignedEntry {
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 1);
     let late = edit(&mut b, 30, vec![]);
+    // M2 F6 E: the floor follows the present to 48 by time (D2), as finalizing each cut moved it, and stays there.
+    r.set_on_loop_cap(0);
     for f in (K..=48).step_by(K as usize) {
         r.advance(Frame(f), s);
-        let cut = cut_at(&[], f / K, f);
-        let root = r.root_at_cut(&cut, s).expect("a root");
-        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, s), Finalized::Agreed);
     }
+    assert_eq!(r.floor_frame(), Frame(48));
+    r.set_on_loop_cap(u64::MAX);
     late
 }
 
@@ -2977,12 +2687,12 @@ fn a_threaded_copy_waits_at_an_activation_inside_its_span() {
     let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have.clone()) };
     let mut r = replica_of(floor_and_ball()).with_runner(Box::new(runner)).with_threaded_reruns(None).with_swaps(15);
+    // M2 F6 E: the floor follows the present by time (D2), as finalizing each cut moved it.
+    r.set_on_loop_cap(0);
     for f in (K..=48).step_by(K as usize) {
         r.advance(Frame(f), &mut s);
-        let cut = cut_at(&entries, f / K, f);
-        let root = r.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
     }
+    r.set_on_loop_cap(u64::MAX);
     assert!(ball_x(&r) > 0.0, "the mover runs live from 37");
     s.add(late.clone());
     let mut present = 48;
@@ -3025,12 +2735,12 @@ fn a_late_code_commit_re_run_in_brings_its_activation_record() {
     let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let runner = Forking { inner: Mover { holds: MODULE, reads_state: false }, fork: Some(have) };
     let mut r = replica_of(floor_and_ball()).with_runner(Box::new(runner)).with_reruns().with_swaps(15);
+    // M2 F6 E: the floor follows the present by time (D2), as finalizing each cut moved it.
+    r.set_on_loop_cap(0);
     for f in (K..=48).step_by(K as usize) {
         r.advance(Frame(f), &mut s);
-        let cut = cut_at(&[], f / K, f);
-        let root = r.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
     }
+    r.set_on_loop_cap(u64::MAX);
     assert!(r.world().world().modules().is_empty());
     s.add(late.clone());
     let mut acts = Vec::new();
@@ -3082,14 +2792,13 @@ fn a_swap_retracts_an_activation_the_late_entry_superseded() {
         acts.extend(v.activations.iter().map(|a| (a.key, a.frame)));
         retracted.extend(v.activations_retracted.iter().copied());
     };
-    let entries = [on_time.clone()];
+    // M2 F6 E: the floor follows the present by time (D2), as finalizing each cut moved it.
+    r.set_on_loop_cap(0);
     for f in (K..=48).step_by(K as usize) {
         r.advance(Frame(f), &mut s);
         read(&r, &mut acts);
-        let cut = cut_at(&entries, f / K, f);
-        let root = r.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
     }
+    r.set_on_loop_cap(u64::MAX);
     assert!(acts.contains(&(on_time_key, Frame(36))), "the line without the late commit activated 36's: {acts:?}");
     acts.clear();
     s.add(late.clone());
@@ -3158,50 +2867,452 @@ fn activation(r: &ReplicaImpl<PeWorld>) -> Frame {
     r.world().world().modules().values().next().expect("the mover's row").activate_at
 }
 
-/// The held start's hold (S2 v1.7 `vote_holds`, agreed with @diverge-eng): a machine whose runner lacks an active
-/// row's module holds its votes from the row's activation, and steps on without it. When the module arrives it steps
-/// again from the activation, so its roots are the ones a machine that held it all along computes, and only once
-/// that replay has passed its present does the hold clear. The replay is this machine's own lateness: no fault.
+/// M2 F6 E (vote_holds' successor, @world-chunks): a machine whose runner lacks an active row's module signs no frame
+/// at or above the row's activation and steps on without it. The module arrives after the floor passed the activation:
+/// the floor's state was stepped without it too, so a re-run from the activation brings the module's history in and
+/// swaps, and only then are those frames signed, with the roots a machine that held it all along computes: never a
+/// root that is about to be replaced. Signatures every grid frame, the floor one cut behind the present. Its lateness
+/// is no fault. (Replaces the S2 v1.7 vote hold's rows, the one from the floor included.)
 #[test]
-fn a_module_that_arrives_late_holds_votes_then_replays_from_its_activation() {
+fn a_module_that_arrives_late_holds_signatures_then_signs_the_replayed_roots() {
+    let signing = |world: World, runner: Box<dyn ScriptRunner>| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        config.sig_every = K;
+        config.on_loop_cap = K;
+        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica").with_runner(runner)
+    };
     let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let late_runner = LateMover { have: have.clone(), inner: Mover { holds: MODULE, reads_state: false } };
     let (mut s_late, mut s_full) = (Source::default(), Source::default());
-    let mut late = replica_of(scripted()).with_runner(Box::new(late_runner));
-    let mut full = replica_of(scripted()).with_runner(mover());
-    late.advance(Frame(20), &mut s_late);
-    full.advance(Frame(20), &mut s_full);
+    s_late.horizon = Some(Frame(0));
+    let mut late = signing(scripted(), Box::new(late_runner)).with_reruns().with_swaps(15);
+    let mut full = signing(scripted(), mover());
+    let (mut signed_late, mut signed_full) = (BTreeMap::new(), BTreeMap::new());
+    for p in 1..=40 {
+        late.advance(Frame(p), &mut s_late);
+        full.advance(Frame(p), &mut s_full);
+        signed_late.extend(late.sig_points_due(None, 64, &s_late).into_iter().map(|q| (q.frame, q.root)));
+        signed_full.extend(full.sig_points_due(None, 64, &s_full).into_iter().map(|q| (q.frame, q.root)));
+    }
     let h = activation(&late);
-    assert_eq!(late.vote_holds(), vec![h], "it lacks the module: no vote from the activation");
-    assert!(full.vote_holds().is_empty());
-    assert_ne!(roots(&mut late, 16), roots(&mut full, 16), "stepped without the script");
-    // The module arrives: the next advance steps again from the activation.
+    assert!(signed_late.keys().all(|f| *f < h), "it lacks the module: nothing signed from {h:?}: {signed_late:?}");
+    assert!(signed_full.keys().any(|f| *f >= h), "the full replica signs past the activation: {signed_full:?}");
+    assert!(late.vote_holds().is_empty(), "the shim: no vote holds");
+    // The module arrives: the next advance steps again from the activation, and the frames from it are signed then.
     have.store(true, std::sync::atomic::Ordering::Relaxed);
-    late.advance(Frame(40), &mut s_late);
-    full.advance(Frame(40), &mut s_full);
-    assert_eq!(roots(&mut late, 40), roots(&mut full, 40), "the replay from the activation matches");
-    assert!((ball_x(&late) - ball_x(&full)).abs() < 1e-12);
-    assert!(late.vote_holds().is_empty(), "replayed past its present: the hold clears");
+    for p in 41..=80 {
+        late.advance(Frame(p), &mut s_late);
+        full.advance(Frame(p), &mut s_full);
+        signed_late.extend(late.sig_points_due(None, 64, &s_late).into_iter().map(|q| (q.frame, q.root)));
+        signed_full.extend(full.sig_points_due(None, 64, &s_full).into_iter().map(|q| (q.frame, q.root)));
+    }
+    let from_h: Vec<_> = signed_late.iter().filter(|(f, _)| **f >= h).collect();
+    assert!(!from_h.is_empty(), "signed past the activation once the module is in: {signed_late:?}");
+    for (f, root) in from_h {
+        assert_eq!(signed_full.get(f), Some(root), "the replayed root at {f:?}");
+    }
     assert_eq!(late.faults(), 0, "its own lateness, never a fault");
 }
 
-/// An import resets the holds to what the imported state requires (divergence.md 4.2, @diverge-eng's 3): a machine
-/// that lacks the module and imports a cut past the activation holds from the cut's frame, never from the activation
-/// below it, which no vote of its could ever pass again.
+/// M2 F6 E (@engine-architect's ruling on F5 row 1): a machine whose runner lacks an active row's module never shows
+/// a final read past the module's activation, whatever h says: h passes the activation on the others' word, but this
+/// machine's state from there was stepped without the script, a state it signs nothing of. The agreed state and the
+/// view's final frame stay at or below the activation until the module is held and the re-step from it has landed
+/// (here inline, the floor kept at 0), and then they are the full replica's. Red before: the records' settled frame
+/// followed h alone, and the agreed state was the live key past the activation, stepped without the script.
 #[test]
-fn an_import_past_an_activation_holds_from_the_cut_not_below_it() {
+fn a_final_read_never_passes_a_module_activation_this_machine_lacks() {
+    let signing = |world: World, runner: Box<dyn ScriptRunner>| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        config.sig_every = K;
+        // The floor stays at 0: the module, once it arrives, is replayed inline from its activation (the re-run path,
+        // with its base below the tail h moved, is the late-module row's).
+        config.on_loop_cap = u64::MAX;
+        ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica").with_runner(runner)
+    };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let late_runner = LateMover { have: have.clone(), inner: Mover { holds: MODULE, reads_state: false } };
+    let (mut s_late, mut s_full) = (Source::default(), Source::default());
+    let mut late = signing(scripted(), Box::new(late_runner)).with_reruns().with_swaps(15);
+    let mut full = signing(scripted(), mover());
+    let act = activation(&late);
+    for p in 1..=40 {
+        // h at the present: every entry below it is held, on the others' word.
+        (s_late.horizon, s_full.horizon) = (Some(Frame(p)), Some(Frame(p)));
+        late.advance(Frame(p), &mut s_late);
+        full.advance(Frame(p), &mut s_full);
+        let agreed = late.agreed_state().map(|a| a.0);
+        assert!(agreed.is_none_or(|f| f <= act), "no agreed state past the activation {act:?} at {p}: {agreed:?}");
+        let fin = late.view().final_frame;
+        assert!(fin.is_none_or(|f| f <= act), "no final frame past the activation {act:?} at {p}: {fin:?}");
+    }
+    assert!(Frame(40) > act, "h passed the activation");
+    // The module arrives: the live line steps again from the activation, and the final reads follow h from there.
+    have.store(true, std::sync::atomic::Ordering::Relaxed);
+    for p in 41..=80 {
+        (s_late.horizon, s_full.horizon) = (Some(Frame(p)), Some(Frame(p)));
+        late.advance(Frame(p), &mut s_late);
+        full.advance(Frame(p), &mut s_full);
+    }
+    let f = late.agreed_state().map(|a| a.0).expect("an agreed state");
+    assert!(f > act, "past the activation once the module is in: {f:?}");
+    assert!(late.grid_root(f).is_some(), "a root at the agreed frame {f:?}");
+    assert_eq!(late.grid_root(f), full.grid_root(f), "the full replica's state at {f:?}");
+    assert_eq!(pe_seams::Replica::first_unvouched(&late), None, "nothing unvouched once the module's re-step landed");
+    assert!(late.view().final_frame.is_some_and(|ff| ff > act), "the final frame follows h again");
+    assert_eq!(late.faults(), 0, "its own lateness, never a fault");
+}
+
+/// A runner that lacks the mover's module until `have` is set ([`LateMover`]), and says whether this machine's build of
+/// it is under way (`building`, as pe-app's build service reports through `ModuleInbox::build_started`).
+struct SlowBuild {
+    late: LateMover,
+    building: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ScriptRunner for SlowBuild {
+    fn identity(&self) -> Bytes {
+        self.late.identity()
+    }
+    fn holds(&self, module: &Hash) -> bool {
+        self.late.holds(module)
+    }
+    fn module(&self, module: &Hash) -> Option<Bytes> {
+        self.late.module(module)
+    }
+    fn run_stage(
+        &mut self,
+        stage: Stage,
+        scripts: &[ScriptRow],
+        store: &mut SimStore,
+        w: &StageWorld<'_>,
+    ) -> StageOutcome {
+        self.late.run_stage(stage, scripts, store, w)
+    }
+    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+        self.late.fork_runner()
+    }
+    fn wait_loaded(&mut self, module: &Hash, cancel: &std::sync::atomic::AtomicBool) -> Result<(), Waited> {
+        self.late.wait_loaded(module, cancel)
+    }
+    fn building(&self, _: &Hash) -> bool {
+        self.building.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The lamp's `T_module` in frames (`pe_seams::module_wait`, `W_fg` 2 s), as the replica computes it.
+fn lamp_t_module() -> u64 {
+    let probe = ReplicaImpl::new(
+        PeWorld::new(scripted(), DomainId(0)),
+        ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK)),
+    )
+    .expect("a replica");
+    let len = pe_seams::Replica::module_sources(&probe).first().map_or(0, |(_, l)| *l);
+    pe_seams::SimRate::DEFAULT.frames(pe_seams::module_wait(&[len], Duration::from_secs(2)))
+}
+
+/// What a late module did: the late machine's signatures and the full replica's, the advance at which the late one
+/// first offered one past the activation, both replicas, and the activation.
+struct LateModule {
+    signed: BTreeMap<Frame, Hash>,
+    signed_full: BTreeMap<Frame, Hash>,
+    first_offer: Option<u64>,
+    late: ReplicaImpl<PeWorld>,
+    act: Frame,
+}
+
+/// Steps a machine whose runner gets the mover's module at advance `arrive` (`runner` makes it from its `have` flag)
+/// beside a full replica, to `to`, with h at the present and the floor at its default, one second behind (a realistic
+/// floor). Its final reads never pass the activation before the module arrives.
+fn late_module(
+    runner: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> Box<dyn ScriptRunner>,
+    arrive: u64,
+    to: u64,
+) -> LateModule {
+    let config = || {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        config.sig_every = K;
+        config
+    };
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut late = ReplicaImpl::new(PeWorld::new(scripted(), DomainId(0)), config())
+        .expect("a replica")
+        .with_runner(runner(have.clone()))
+        .with_reruns()
+        .with_swaps(15);
+    let mut full =
+        ReplicaImpl::new(PeWorld::new(scripted(), DomainId(0)), config()).expect("a replica").with_runner(mover());
+    let (mut s_late, mut s_full) = (Source::default(), Source::default());
+    let act = activation(&late);
+    let (mut signed, mut signed_full, mut first_offer) = (BTreeMap::new(), BTreeMap::new(), None);
+    for p in 1..=to {
+        if p == arrive {
+            have.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        (s_late.horizon, s_full.horizon) = (Some(Frame(p)), Some(Frame(p)));
+        late.advance(Frame(p), &mut s_late);
+        full.advance(Frame(p), &mut s_full);
+        for q in late.sig_points_due(None, 64, &s_late) {
+            if q.frame >= act {
+                first_offer.get_or_insert(p);
+            }
+            signed.insert(q.frame, q.root);
+        }
+        signed_full.extend(full.sig_points_due(None, 64, &s_full).into_iter().map(|q| (q.frame, q.root)));
+        if p < arrive {
+            let fin = late.view().final_frame;
+            assert!(fin.is_none_or(|f| f <= act), "no final frame past the activation {act:?} at {p}: {fin:?}");
+        }
+    }
+    LateModule { signed, signed_full, first_offer, late, act }
+}
+
+/// Checks a late module that came in: re-stepped from a base, nothing lost, and from the activation on this machine's
+/// signatures, final reads and state are the full replica's.
+fn came_in(m: &LateModule, arrive: u64) {
+    let counts = m.late.reruns();
+    assert_eq!((counts.no_base, counts.failed), (0, 0), "its re-step found a base: {counts:?}");
+    assert!(counts.swaps >= 1, "the re-run from the activation swapped in: {counts:?}");
+    let status = pe_seams::Replica::rerun_status(&m.late);
+    assert_eq!((status.lost_since, status.unapplied_from, status.late_module), (None, None, None), "nothing lost");
+    assert!(m.first_offer.is_some_and(|p| p >= arrive), "nothing signed past the activation before it came");
+    let past: Vec<_> = m.signed.range(m.act..).collect();
+    assert!(!past.is_empty(), "signed past the activation once it came in");
+    for (f, root) in past {
+        assert_eq!(m.signed_full.get(f), Some(root), "InStep at {f:?}: the full replica's root");
+    }
+    assert_eq!(pe_seams::Replica::first_unvouched(&m.late), None, "nothing unvouched once it came in");
+    assert!(m.late.view().final_frame.is_some_and(|f| f > m.act), "the final frame follows h again");
+    assert_eq!(m.late.faults(), 0, "its own lateness, never a fault");
+}
+
+/// M2 F6 E (@engine-architect's ruling on F5 row 1, part 1; this row was the stuck case): the floor at its default,
+/// one second behind, h at the present, and the module arrives about 21 s after its activation, inside `T_module`.
+/// While it may still come it holds the tail at or below the first frame stepped without it, as a waiting re-run does,
+/// so its re-step from there finds a base and the entries it reads: no `no_base`, nothing lost, and the pair ends
+/// InStep. Red before: the tail rose past the activation, the re-step had no base, and the re-run was lost for good
+/// ("a late action reached further back than this machine keeps").
+#[test]
+fn a_module_that_arrives_within_t_module_is_re_stepped_from_a_base_the_tail_kept() {
+    let arrive = lamp_t_module() - 120;
+    let m = late_module(
+        |have| Box::new(LateMover { have, inner: Mover { holds: MODULE, reads_state: false } }),
+        arrive,
+        arrive + 600,
+    );
+    assert!(arrive > m.act.0 + 1200, "about 20 s lacking: {arrive} after {:?}", m.act);
+    came_in(&m, arrive);
+}
+
+/// M2 F6 E (the same ruling, part 2): a module whose build here is under way is never counted gone, however long it
+/// takes (a slow build lags, never splits): this one lands 10 s past `T_module`, still holding signatures past the
+/// activation and the tail, and is re-stepped in as in part 1. Red without the building signal: it counted gone at
+/// `T_module`, signed on with its own roots, and stayed Desynced.
+#[test]
+fn a_build_running_past_t_module_stays_pending_and_is_re_stepped_in_when_it_lands() {
+    let arrive = lamp_t_module() + 600;
+    let m = late_module(
+        |have| {
+            let late = LateMover { have, inner: Mover { holds: MODULE, reads_state: false } };
+            Box::new(SlowBuild { late, building: Arc::new(std::sync::atomic::AtomicBool::new(true)) })
+        },
+        arrive,
+        arrive + 600,
+    );
+    came_in(&m, arrive);
+}
+
+/// M2 F6 E (the same ruling, part 3): a module counted gone (`T_module` passed, no build of it under way here) that
+/// arrives later is never replayed into the history, whose base was let go: it runs from its arrival on, nothing is
+/// lost (no `no_base`, no `lost_since`: never "can't confirm the game"), and this machine stays knowingly Desynced from
+/// the activation, its final reads held there. The status names the module and the frame (`late_module`) and sets
+/// `unapplied_from` there, for the notice and the rekey's self-check. Red before: the arrival started a re-step from
+/// the activation, which had no base and was lost.
+#[test]
+fn a_module_that_arrives_after_it_was_counted_gone_runs_from_its_arrival_and_stays_desynced() {
+    let arrive = lamp_t_module() + 120;
+    let m = late_module(
+        |have| Box::new(LateMover { have, inner: Mover { holds: MODULE, reads_state: false } }),
+        arrive,
+        arrive + 600,
+    );
+    let counts = m.late.reruns();
+    assert_eq!((counts.no_base, counts.failed, counts.swaps), (0, 0, 0), "never replayed: {counts:?}");
+    let status = pe_seams::Replica::rerun_status(&m.late);
+    assert_eq!(status.lost_since, None, "nothing lost: never \"can't confirm the game\"");
+    assert_eq!(status.late_module, Some((MODULE, m.act)), "the module and the frame it came too late for");
+    assert_eq!(status.unapplied_from, Some(m.act), "knowingly lacking from the activation");
+    assert!(m.first_offer.is_some_and(|p| p < arrive), "signed on past the activation once counted gone");
+    let wrong = (m.signed.range(m.act..)).filter(|(f, root)| m.signed_full.get(f).is_some_and(|r| r != *root)).count();
+    assert!(wrong > 0, "its own roots past the activation: Desynced against the full replica");
+    assert!(pe_seams::Replica::first_unvouched(&m.late).is_some_and(|f| f <= m.act), "final reads held there");
+    assert_eq!(m.late.faults(), 0);
+}
+
+/// A runner that never holds the mover's module, and says whether its build failed here.
+struct Unbuilt {
+    failed: bool,
+}
+
+impl ScriptRunner for Unbuilt {
+    fn identity(&self) -> Bytes {
+        Bytes::from_static(b"unbuilt")
+    }
+    fn holds(&self, _: &Hash) -> bool {
+        false
+    }
+    fn module(&self, _: &Hash) -> Option<Bytes> {
+        None
+    }
+    fn run_stage(&mut self, _: Stage, _: &[ScriptRow], _: &mut SimStore, _: &StageWorld<'_>) -> StageOutcome {
+        StageOutcome::default()
+    }
+    fn build_failed(&self, _: &Hash) -> bool {
+        self.failed
+    }
+}
+
+/// Steps a machine whose runner never gets the mover's module, beside a full replica, to `to` with h at the present
+/// and the floor one cut behind, checking at each frame its final frame and agreed state; its signatures, the advance
+/// at which it first offered one past the activation, and the activation.
+fn without_the_module(runner: Unbuilt, to: u64) -> (BTreeMap<Frame, Hash>, Option<u64>, ReplicaImpl<PeWorld>, Frame) {
+    let config = || {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.cut_every = K;
+        config.sig_every = K;
+        config.on_loop_cap = K;
+        config
+    };
+    let mut late = ReplicaImpl::new(PeWorld::new(scripted(), DomainId(0)), config())
+        .expect("a replica")
+        .with_runner(Box::new(runner))
+        .with_reruns()
+        .with_swaps(15);
+    let mut full =
+        ReplicaImpl::new(PeWorld::new(scripted(), DomainId(0)), config()).expect("a replica").with_runner(mover());
+    let (mut s_late, mut s_full) = (Source::default(), Source::default());
+    let act = activation(&late);
+    let (mut signed, mut first_offer) = (BTreeMap::new(), None);
+    for p in 1..=to {
+        (s_late.horizon, s_full.horizon) = (Some(Frame(p)), Some(Frame(p)));
+        late.advance(Frame(p), &mut s_late);
+        full.advance(Frame(p), &mut s_full);
+        for q in late.sig_points_due(None, 64, &s_late) {
+            assert_ne!(
+                full.grid_root(q.frame).filter(|_| q.frame >= act),
+                Some(q.root),
+                "a root past the activation is its own"
+            );
+            if q.frame >= act {
+                first_offer.get_or_insert(p);
+            }
+            signed.insert(q.frame, q.root);
+        }
+        let fin = late.view().final_frame;
+        assert!(fin.is_none_or(|f| f <= act), "no final frame past the activation {act:?} at {p}: {fin:?}");
+        let agreed = late.agreed_state().map(|a| a.0);
+        assert!(agreed.is_none_or(|f| f <= act), "no agreed state past the activation at {p}: {agreed:?}");
+    }
+    (signed, first_offer, late, act)
+}
+
+/// M2 F6 E (@engine-architect's condition on the FaultWorld forward): a module whose build failed here won't come, so
+/// it counts as a lost change does. Final reads and the agreed state stay at or below its activation for good, and
+/// signatures go on past it at once with this machine's own roots, stepped without the module: its pairs read
+/// Desynced, never "catching up" for good. Red before: the module held signatures from its activation for good.
+#[test]
+fn a_module_whose_build_failed_here_holds_final_reads_and_signs_on() {
+    let (signed, first_offer, late, act) = without_the_module(Unbuilt { failed: true }, 120);
+    assert!(signed.keys().any(|f| *f >= act), "signed past the activation: {:?}", signed.keys());
+    assert!(first_offer.is_some_and(|p| p <= 4 * K), "at once, not after a wait: advance {first_offer:?}");
+    assert!(pe_seams::Replica::first_unvouched(&late).is_some_and(|f| f <= act), "final reads held");
+    assert_eq!(late.faults(), 0);
+}
+
+/// M2 F6 E (the same condition): a module that never arrives holds signatures from its activation for `T_module`
+/// (`pe_seams::module_wait`, from when this machine first saw it lacking), as one that may still come; then it counts
+/// as one that won't, and signatures go on past the activation with this machine's own roots while final reads stay
+/// held. Red before: signatures held for good.
+#[test]
+fn a_module_that_never_arrives_signs_on_after_t_module_and_holds_final_reads() {
+    let wait = |len: u64| pe_seams::SimRate::DEFAULT.frames(pe_seams::module_wait(&[len], Duration::from_secs(2)));
+    let probe = ReplicaImpl::new(
+        PeWorld::new(scripted(), DomainId(0)),
+        ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK)),
+    )
+    .expect("a replica");
+    let len = pe_seams::Replica::module_sources(&probe).first().map_or(0, |(_, l)| *l);
+    let t_module = wait(len);
+    let (signed, first_offer, late, act) = without_the_module(Unbuilt { failed: false }, t_module + 80);
+    assert!(signed.keys().any(|f| *f >= act), "signed past the activation once T_module passed");
+    let p = first_offer.expect("a signature past the activation was offered");
+    assert!(p >= t_module, "not before T_module ({t_module} frames from the first advance): advance {p}");
+    assert!(p <= t_module + 4 * K, "soon after it: advance {p}");
+    assert!(pe_seams::Replica::first_unvouched(&late).is_some_and(|f| f <= act), "final reads held");
+}
+
+/// The scripted world with a second script committed beside the mover at frame 0 (its own archive and module; one
+/// pending commit at a time, so after the mover's activates), both active from frame 1.
+fn two_scripted() -> World {
+    let mut w = floor_and_ball();
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    applied(&w.apply_edit(Frame(0), &commit(&mut b, 0)).0);
+    assert_eq!(w.end_frame(Frame(0)).activated.len(), 1, "the one member is its quorum");
+    let second: Bytes = pe_world::script::pack_source(&[(
+        "src/lib.rs",
+        b"// a second script
+"
+        .as_slice(),
+    )])
+    .expect("an archive")
+    .into();
+    let v = Hash(BlobRef::of(&second).hash);
+    let register = Op::Register { components: vec![tag_desc(&v)], modes: vec![] };
+    let op = Op::commit_script(AssetTarget::New(0), None, second, Hash([1; 32]), Hash([2; 32]), Hash([4; 32]), 0);
+    applied(&w.apply_edit(Frame(0), &edit(&mut b, 0, vec![register, op])).0);
+    assert_eq!(w.end_frame(Frame(0)).activated.len(), 1, "the one member is its quorum");
+    assert_eq!(w.modules().len(), 2);
+    w
+}
+
+/// M2 F6 E (@engine-architect on cb9864c7f): with two modules lacking, `T_module` is the seam's over both (`W_fg`, both
+/// sources at 1 KB/s, and two builds of 20 s, as a build service takes them one after another), so a module queued
+/// behind the other's build still counts as one that may come until the sum has passed: no signature past the
+/// activation before it, and one soon after. Red before cb9864c7f: each module's wait was its own, one build, and it
+/// signed on about 20 s early.
+#[test]
+fn two_modules_lacking_wait_the_sum_of_their_t_module_before_signing_on() {
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.cut_every = K;
+    config.sig_every = K;
+    config.on_loop_cap = K;
+    let mut late = ReplicaImpl::new(PeWorld::new(two_scripted(), DomainId(0)), config)
+        .expect("a replica")
+        .with_runner(Box::new(Unbuilt { failed: false }))
+        .with_reruns()
+        .with_swaps(15);
+    let lens: Vec<u64> = pe_seams::Replica::module_sources(&late).into_iter().map(|(_, l)| l).collect();
+    assert_eq!(lens.len(), 2, "both modules' sources: {lens:?}");
+    let frames = |lens: &[u64]| pe_seams::SimRate::DEFAULT.frames(pe_seams::module_wait(lens, Duration::from_secs(2)));
+    let (sum, alone) = (frames(&lens), frames(&lens[..1]).max(frames(&lens[1..])));
+    assert!(sum >= alone + 1200, "two builds, not one: {sum} against {alone}");
+    let act = activation(&late);
     let mut s = Source::default();
-    let mut good = replica_of(scripted()).with_runner(mover());
-    good.advance(Frame(32), &mut s);
-    let import = full_import(&mut good, &mut s, &cut_at(&[], 4, 32));
-    let lacking = Mover { holds: Hash([4; 32]), reads_state: false };
-    let mut bad = replica_of(scripted()).with_runner(Box::new(lacking));
-    bad.advance(Frame(20), &mut s);
-    assert_eq!(bad.vote_holds(), vec![activation(&bad)]);
-    assert_eq!(bad.import_at_cut(&GroupSel::Domain, import.clone(), &mut s), Ok(import.target_root));
-    assert_eq!(bad.vote_holds(), vec![Frame(32)], "from the import's cut");
-    bad.advance(Frame(40), &mut s);
-    assert_eq!(bad.vote_holds(), vec![Frame(32)], "still lacking it");
+    let mut first_offer = None;
+    for p in 1..=sum + 80 {
+        s.horizon = Some(Frame(p));
+        late.advance(Frame(p), &mut s);
+        if late.sig_points_due(None, 64, &s).iter().any(|q| q.frame >= act) {
+            first_offer.get_or_insert(p);
+        }
+    }
+    let p = first_offer.expect("signed on once the sum passed");
+    assert!(p >= sum, "not before the sum ({sum} frames; one module's alone is {alone}): advance {p}");
+    assert!(p <= sum + 4 * K, "soon after it: advance {p}");
 }
 
 /// `T_module` (divergence.md 4.2): `W_fg` plus each module's source at 1 KB/s plus 20 s of build per module.
@@ -3215,59 +3326,6 @@ fn module_wait_is_w_fg_plus_transfer_plus_a_build_per_module() {
     assert!(module_wait(&[u64::MAX, 1], w_fg) > Duration::from_secs(1 << 40), "saturates, never wraps");
 }
 
-/// A script that does nothing observable, whose module arrives when `have` is set.
-struct LateIdle {
-    have: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl ScriptRunner for LateIdle {
-    fn identity(&self) -> Bytes {
-        Bytes::from_static(b"the test idler, version 1")
-    }
-
-    fn holds(&self, module: &Hash) -> bool {
-        self.have.load(std::sync::atomic::Ordering::Relaxed) && *module == MODULE
-    }
-
-    fn module(&self, module: &Hash) -> Option<Bytes> {
-        self.holds(module).then(|| Bytes::from_static(b"idler"))
-    }
-
-    fn run_stage(&mut self, _: Stage, scripts: &[ScriptRow], _: &mut SimStore, _: &StageWorld<'_>) -> StageOutcome {
-        if self.have.load(std::sync::atomic::Ordering::Relaxed) {
-            return StageOutcome::default();
-        }
-        StageOutcome { missing: scripts.iter().map(|s| s.asset).collect(), ..StageOutcome::default() }
-    }
-}
-
-/// @diverge-eng's F1: a module that arrives only after the floor passed the frames stepped without it, for a script
-/// that did nothing observable there, so every final cut agreed and nothing repairs. The floor is a final cut this
-/// machine agreed with, so its state there is right: the replay starts at the floor, and the hold clears.
-#[test]
-fn a_module_that_arrives_after_the_floor_passed_its_frames_replays_from_the_floor() {
-    let have = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut s = Source::default();
-    let mut good = replica_of(scripted()).with_runner(Box::new(LateIdle { have: Arc::new(true.into()) }));
-    let mut late = replica_of(scripted()).with_runner(Box::new(LateIdle { have: have.clone() }));
-    good.advance(Frame(40), &mut s);
-    late.advance(Frame(40), &mut s);
-    for (h, f) in [(1, 16), (2, 32)] {
-        let root = good.live_root(Frame(f)).expect("good's root");
-        let fc = FinalCut { cut: cut_at(&[], h, f), root, voters: vec![] };
-        assert_eq!(late.finalize(&fc, &mut s), pe_seams::Finalized::Agreed, "nothing observable ran at {f}");
-    }
-    assert_eq!(late.vote_holds(), vec![Frame(32)], "lacking it, from the floor");
-    have.store(true, std::sync::atomic::Ordering::Relaxed);
-    late.advance(Frame(48), &mut s);
-    good.advance(Frame(48), &mut s);
-    assert!(late.vote_holds().is_empty(), "replayed from the floor: the hold clears");
-    let from_32 = |r: &mut ReplicaImpl<PeWorld>| roots(r, 48).into_iter().filter(|x| x.0 >= 32).collect::<Vec<_>>();
-    assert_eq!(from_32(&mut late), from_32(&mut good), "the floor's history on, as the good machine's");
-    assert_eq!(late.script_counts().module_replays, 1);
-    assert_eq!(late.faults(), 0);
-}
-
 /// v0.1.3 P4b: a re-run's copy runs scripts with a fork of the live runner; a runner that can't fork (this mover)
 /// gives no copy, so the job fails cleanly before it starts: a fault, no swap, no `T`, and the live line unchanged and
 /// still stepping, its scripts running.
@@ -3278,12 +3336,12 @@ fn a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_runner_can_t_fork() 
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 1);
     let late = edit(&mut b, 30, vec![]);
+    // M2 F6 E: the floor follows the present by time (D2), as finalizing each cut moved it.
+    r.set_on_loop_cap(0);
     for f in (K..=48).step_by(K as usize) {
         r.advance(Frame(f), &mut s);
-        let cut = cut_at(&[], f / K, f);
-        let root = r.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
     }
+    r.set_on_loop_cap(u64::MAX);
     let faults = r.faults();
     s.add(late);
     let x = ball_x(&r);
@@ -3296,4 +3354,81 @@ fn a_re_run_in_a_world_with_scripts_fails_cleanly_while_the_runner_can_t_fork() 
     assert_eq!(r.rerun_floor(), None);
     assert_eq!(r.frame(), Frame(90), "the live line steps on");
     assert!(ball_x(&r) > x, "its scripts still run");
+}
+
+/// M2 F6 E, step 2 (replica.md 14.2): a re-run below the time floor from a base stale at its own grid frame, in a world
+/// a commit among the job's entries makes scripted. B's push at 30 arrives at 41, above the floor, and the live line
+/// rolls back and re-steps the unscripted world, leaving the root (and the `BodyState` rows) at 32 to a vote (E3). The
+/// floor passes 32, and the key there, stale at its own frame, stays a base. A's commit at 33, B's attestation and A's
+/// tag on the ball then arrive below the floor: the re-run starts from that key and swaps in, and the mover, active
+/// before the root at 40, adds the ball's `BodyState` vertical speed to each move. The copy wrote the rows at 32 from
+/// the key's own physics at its build, so it reads what a replica given every entry on time reads, and ends equal to
+/// it. Red: the copy writes no rows at its build; the mover then reads an older grid frame's rows (the ball still
+/// falling), and the ball ends at about 1.06 against 1.08 (@physics-2's trace).
+#[test]
+fn a_re_run_from_a_stale_grid_frame_base_writes_its_rows_before_a_script_reads_them() {
+    let keys = keys();
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let mut world = floor_and_ball();
+    world.set_member(keys.key(1), perm::EDIT);
+    let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
+    let push = b.next(Class::Input, Frame(30), Bytes::from(input.encode()));
+    let late = [
+        commit(&mut a, 33),
+        edit(&mut b, 34, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]),
+        edit(&mut a, 35, tag_ball()),
+    ];
+    let reader = || Box::new(Mover { holds: MODULE, reads_state: true }) as Box<dyn ScriptRunner>;
+    let mut on_time = Source::default();
+    on_time.add(push.clone());
+    late.iter().for_each(|e| on_time.add(e.clone()));
+    let mut plain = replica_keeping(world.clone(), None, false).with_runner(reader());
+    plain.advance(Frame(96), &mut on_time);
+    let active = plain.world().world().modules()[&asset()].activate_at;
+    assert!((Frame(33)..Frame(40)).contains(&active), "the mover runs before the root at 40: {active:?}");
+    // The time floor 16 frames behind the present, the history kept (h at 0), a derived state per grid frame.
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
+    config.cut_every = K;
+    config.on_loop_cap = 16;
+    config.kept = pe_replica::KeptPolicy { every: K, window: 10_000, max_bytes: usize::MAX };
+    let r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    let have = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let forking = Forking { inner: Mover { holds: MODULE, reads_state: true }, fork: Some(have) };
+    let mut r = r.with_runner(Box::new(forking)).with_reruns().with_swaps(15);
+    let mut s = Source { horizon: Some(Frame(0)), ..Source::default() };
+    r.advance(Frame(40), &mut s);
+    s.add(push);
+    let adv = r.advance(Frame(41), &mut s);
+    let floor = r.floor_frame();
+    assert!(adv.rolled_back_to.is_some_and(|f| f <= Frame(30) && f >= floor), "inline, above {floor:?}: {adv:?}");
+    assert!(r.ring_without_rows().contains(&Frame(32)), "the re-step left 32's rows: {:?}", r.ring_without_rows());
+    for f in 42..=96 {
+        r.advance(Frame(f), &mut s);
+    }
+    assert!(r.floor_frame() > Frame(40), "{:?}", r.floor_frame());
+    // The key at 32, still stale at its own frame, is the newest state at or below the late entries: the ring keeps it
+    // (its log spacing), or the trim made it a derived state.
+    let at32 = r.ring_without_rows().contains(&Frame(32)) || r.derived_states().contains(&Frame(32));
+    assert!(at32, "the stale key at 32 is a base: ring {:?}, derived {:?}", r.ring_frames(), r.derived_states());
+    late.iter().for_each(|e| s.add(e.clone()));
+    let faults = r.faults();
+    let mut present = 96;
+    while r.reruns().swaps == 0 && present < 300 {
+        present += 1;
+        r.advance(Frame(present), &mut s);
+    }
+    let counts = r.reruns();
+    assert_eq!((counts.started, counts.failed, counts.swaps), (1, 0, 1), "{counts:?}");
+    assert_eq!(counts.base_ring + counts.base_derived, 1, "from the stale key: {counts:?}");
+    let end = present + 40;
+    for f in present + 1..=end {
+        r.advance(Frame(f), &mut s);
+    }
+    plain.advance(Frame(end), &mut on_time);
+    let at = Frame(end / K * K);
+    assert_eq!(r.grid_root(at), plain.grid_root(at), "the root at {at:?}");
+    assert_eq!(ball_x(&r).to_bits(), ball_x(&plain).to_bits(), "the mover read the rows an on-time history wrote");
+    assert_eq!(r.faults(), faults, "no fault in the copy");
 }

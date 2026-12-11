@@ -85,6 +85,9 @@ pub enum WorldError {
     /// A two-merge landing's sets don't fit ([`World::settle_landing`]): `object` is in both, a root whose parent
     /// survives, or a destroyed object's child in neither. merge.rs guarantees they fit, so this is an engine error.
     LandingSet { object: ObjectId },
+    /// An admission of a key that isn't a member with no permission bits (`Admit { role: 0 }`): it would make no
+    /// member, so it spawns nothing either (@neon-reviewer's F4a finding).
+    NoRole(MemberKey),
 }
 
 impl From<pe_core::Error> for WorldError {
@@ -274,6 +277,15 @@ impl World {
         } else {
             m.insert(key, perms);
         }
+    }
+
+    /// (M2, join alignment C1) How many members the governance table holds: the player cap's count. Notes every row as
+    /// read. A key added between two reads comes by an `Admit`, a membership entry, which re-runs from its stamp.
+    pub fn member_count(&self) -> usize {
+        for k in self.members.keys() {
+            self.note_table(crate::putback::Read::Member(*k));
+        }
+        self.members.len()
     }
 
     /// Whether `who` holds every bit of `perms` (plan S2's `permits`; 5.4). Notes `who`'s role as read.

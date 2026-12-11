@@ -1,13 +1,16 @@
 //! src/s2replay.rs, P2's straight replay through S2, checked against the key-value oracle P2 already trusts: on runs
 //! over `KvSeamReplica`, a fresh replica stepping the final log through S2 gives the same root at every final frame
 //! as `sim::replay` over `KvReplica`, with a voided (back-dated) entry absent from both.
+//!
+//! (M2 F6 H) Over the vote-free mock the log is the served entries below the settled frame, and the roots are
+//! compared at every signature frame a member signed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use pe_harness::clock::{MS, Nanos, SEC};
 use pe_harness::kv::{KvReplica, Op, Template};
 use pe_harness::kvrep::{KvSeamReplica, payload};
-use pe_harness::lockstep::LockstepAgreement;
+use pe_harness::lockstep::{LockstepAgreement, SIG_EVERY};
 use pe_harness::net::{LinkCfg, NodeId};
 use pe_harness::s2replay;
 use pe_harness::seamnode::{FinalLog, FinalSink, SeamNode};
@@ -49,16 +52,17 @@ fn both_replays(sc: &Scenario, n: u32, t: &Template, objects: &[u128]) -> (usize
         .iter()
         .filter(|x| honest.contains(&x.node))
         .filter_map(|x| match x.ev {
-            Ev::Final { frame, .. } => Some(frame),
+            Ev::SigRoot { frame, .. } => Some(frame),
             _ => None,
         })
         .collect();
     let reference = s2replay::reference(&logs);
-    let s2 = s2replay::replay(KvSeamReplica::new(keys.sorted_keys(), t, objects), &reference, &frames);
+    let fresh = KvSeamReplica::new(keys.sorted_keys(), t, objects).with_sig_interval(SIG_EVERY);
+    let s2 = s2replay::replay_frames(fresh, &reference, &frames, |r, f, s| r.root_at(f, s));
     let ids: Vec<NodeId> = (1..=n).collect();
     let kv = replay(KvReplica::new(&ids, t, objects), &reference_log(&r));
     let s2_frames: BTreeSet<u64> = s2.keys().map(|k| k.1).collect();
-    assert_eq!(s2_frames, frames, "the S2 replay has a root at every final frame");
+    assert_eq!(s2_frames, frames, "the S2 replay has a root at every signed frame");
     for (k, root) in &s2 {
         assert_eq!(kv.get(k), Some(root), "frame {}: S2 replay and the key-value oracle differ", k.1);
     }
@@ -75,14 +79,14 @@ fn the_s2_replay_matches_the_key_value_oracle_on_a_clean_run() {
         .at(frame_at(31), 3, Op::Set { obj: 11, field: 1, value: 8 });
     sc.link = LinkCfg { delay_ns: 25 * MS, jitter_ns: 10 * MS, ..Default::default() };
     let (roots, entries) = both_replays(&sc, 3, &t, &[10]);
-    assert!(roots >= 25, "compared {roots} roots");
-    assert_eq!(entries, 4, "every input is in the final log");
+    assert!(roots >= 5, "compared {roots} roots");
+    assert_eq!(entries, 4, "every input is served below h");
 }
 
 #[test]
 fn the_s2_replay_matches_the_key_value_oracle_with_a_voided_entry() {
-    // tests/seamnode.rs's back-dated entry: member 4 signs one stamped at frame 2 and sends it at 1 s, and a later
-    // cut voids it as late. It is absent from the final log, so neither replay applies it.
+    // tests/seamnode.rs's back-dated entry: member 4 signs one stamped at frame 2 and sends it at 1 s, below the
+    // settled frame. It is never served, so neither replay applies it.
     let t = Template::AllAdmin;
     let keys = TestKeys::new(9, 4);
     let sorted = keys.sorted_keys();
@@ -97,6 +101,6 @@ fn the_s2_replay_matches_the_key_value_oracle_with_a_voided_entry() {
     }
     sc.faulty.insert(4);
     let (roots, entries) = both_replays(&sc, 4, &t, &[10]);
-    assert!(roots >= 15, "compared {roots} roots");
-    assert_eq!(entries, 1, "only the honest input is final");
+    assert!(roots >= 3, "compared {roots} roots");
+    assert_eq!(entries, 1, "only the honest input is served");
 }

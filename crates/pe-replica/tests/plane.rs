@@ -52,6 +52,8 @@ fn replica_of(world: World) -> ReplicaImpl<PeWorld> {
 /// the ring keeps for votes (E3's bound, 32) and is then compared at every frame, with no vote in between.
 fn replica_with(world: World, skip_replay_roots: bool) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.skip_replay_roots = skip_replay_roots;
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")

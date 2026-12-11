@@ -1,0 +1,359 @@
+//! M2 F5: a joiner's image at a signed frame, fetched from a member that holds one (divergence.md 4.5c; the joiner's
+//! plan, @api-eng's f5-live-plan.md section 3).
+//!
+//! The joiner side: pe-app asks a donor ([`Diverge::ask_image`]); the donor's answer surfaces as an
+//! [`ImageEvent::Offered`] (or [`ImageEvent::Refused`]); pe-app checks the offer (the signature, the digest of the
+//! heads, each head's chain nonce) and either accepts it ([`Diverge::accept_offer`]: the image's parts are pulled and
+//! imported at the signed frame with [`pe_seams::Replica::import_signed`]) or refuses it ([`Diverge::refuse_offer`]:
+//! the next donor is asked). The pull is a whole state's, keyed by the line and the signed frame ([`Key`]), with the
+//! donor its only source; it is planned, so it is no divergence: no event, bundle, cure or stop-rule count, and only
+//! the image counters count it. It ends as [`ImageEvent::Imported`], [`ImageEvent::ImportFailed`] (the root didn't
+//! match, the donor's fault; or a local error) or [`ImageEvent::Lost`] (the donor stopped serving it partway).
+//!
+//! The donor side: pe-diverge is sans-IO and holds no key, so an ask surfaces as an [`ImageEvent::Asked`] (an asker
+//! outside the present set, or one over the serving budget, is refused here first). pe-app finds the frame with
+//! [`pe_seams::Replica::hold_at`], adds each head's chain nonce from its agreement log, signs the frame (pe-agree's
+//! `sign_on_demand`) and answers with [`Diverge::serve_image`], or with [`Diverge::refuse_image`] when nothing is held.
+//! The served root is then servable to the asker under the signed key, as an open serve (4.5a).
+
+use std::collections::BTreeMap;
+
+use pe_seams::{ChainHead, Frame, Hash, HostTime, LineId, MemberKey, Replica};
+
+use crate::ladder::Diverge;
+use crate::msg::{Key, Msg};
+
+/// A chain's nonce, from its first entry (`ChainId::new(line, author, nonce)`): the joiner checks each head's chain
+/// against it.
+pub type Nonce = [u8; 32];
+
+/// The longest signature an offer carries (pe-agree's encoded frame signature, opaque here; @api-eng).
+pub const MAX_SIG: usize = 512;
+
+/// A donor's offer: its image at `frame` on `line`, whose root is `root`, signed (`sig`, opaque bytes: pe-agree's frame
+/// signature over the frame, the digest of the heads and the root), with the heads of the set at that frame, each
+/// with its chain's nonce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageAt {
+    pub line: LineId,
+    pub frame: Frame,
+    pub root: Hash,
+    pub sig: Vec<u8>,
+    pub heads: Vec<(ChainHead, Nonce)>,
+}
+
+/// Why an ask was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRefusal {
+    /// The donor keeps no state at or below the frame asked for.
+    NotHeld,
+    /// Over the donor's serving budget for this asker: ask again after `retry_after_us`, or ask another donor.
+    Busy { retry_after_us: u64 },
+    /// The asker isn't in the donor's present set (F6 piece C).
+    NotPresent,
+    /// (M2 F5, @engine-architect's fix (a)) The donor holds no frame at or above the ask's `at_least` within its bound
+    /// yet: its present hasn't passed the joiner's `Admit` by the settled lag. Ask the same donor again after
+    /// `retry_after_us`, the donor's estimate of when its bound passes `at_least`. Progress, not a refusal: the joiner
+    /// counts it against no per-donor limit until `T_join` of it.
+    NotYet { retry_after_us: u64 },
+}
+
+/// What the image fetch reports to its driver ([`Diverge::image_events`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageEvent {
+    /// Donor side: `asker` wants my image at the newest frame I keep at or below `at_or_below` on `line`.
+    /// `at_least`: no image below it is any use to the asker (its `Admit`'s stamp); `None` for a history fetch.
+    Asked { asker: MemberKey, line: LineId, at_or_below: Frame, at_least: Option<Frame> },
+    /// Joiner side: `donor` offers its image; check it, then accept or refuse it.
+    Offered { donor: MemberKey, at: ImageAt },
+    /// Joiner side: `donor` refused the ask.
+    Refused { donor: MemberKey, why: ImageRefusal },
+    /// Joiner side: the accepted offer was imported; my root at its frame is `root` (the signed one).
+    Imported { donor: MemberKey, frame: Frame, root: Hash },
+    /// Joiner side: the accepted offer's import failed: the donor's fault when the root didn't match
+    /// (`ImportError::RootMismatch`), a local one otherwise.
+    ImportFailed { donor: MemberKey, error: pe_seams::ImportError },
+    /// Joiner side: the accepted offer's parts stopped coming partway: the donor went silent past `t_join_peer`, no
+    /// longer held the root, stayed busy, or sent parts that failed their proofs. The donor's fault, as a root
+    /// mismatch is: ask the next one.
+    Lost { donor: MemberKey, why: String },
+}
+
+/// The joiner's fetch: the donor asked, the line and the frame bound, its offer once it came, and whether its parts
+/// are being pulled (the ladder's `repair` is then this fetch's).
+#[derive(Clone, Debug)]
+pub(crate) struct Fetch {
+    pub(crate) donor: MemberKey,
+    pub(crate) line: LineId,
+    pub(crate) at_or_below: Frame,
+    pub(crate) at_least: Option<Frame>,
+    pub(crate) offer: Option<ImageAt>,
+    pub(crate) importing: bool,
+    /// (M2 A4) Accepted as a history fetch ([`Diverge::accept_history`]): the pull ends in a re-run job's base.
+    pub(crate) history: bool,
+}
+
+/// The image fetch's state ([`Diverge`]'s `images`).
+#[derive(Default)]
+pub(crate) struct Images {
+    pub(crate) joiner: Option<Fetch>,
+    /// Donor side: the asks surfaced and not answered yet, by asker: the line, the frame bounds (at or below, at
+    /// least), and when it asked (the serve opens then).
+    pub(crate) asks: BTreeMap<MemberKey, (LineId, Frame, Option<Frame>, HostTime)>,
+    /// Donor side: when each asker's last answered ask was made. Its next one counts only `t_peer` later: each answer
+    /// costs the donor a re-step on its live thread (@fable-reviewer).
+    pub(crate) answered: BTreeMap<MemberKey, HostTime>,
+    pub(crate) events: Vec<ImageEvent>,
+}
+
+impl Diverge {
+    /// Joiner: ask `from` for its image at the newest frame it keeps at or below `at_or_below` on `line`, and at or
+    /// above `at_least` when given (a join's own `Admit` stamp: an image below it would lack this member's membership
+    /// and hands, @engine-architect's fix (a); `None` for a history fetch). An offer outside the bounds is stale. A
+    /// fetch under way (an ask, an offer, or an import's pull) is dropped first: the newest ask is the one answered.
+    pub fn ask_image(
+        &mut self,
+        from: MemberKey,
+        line: LineId,
+        at_or_below: Frame,
+        at_least: Option<Frame>,
+        now: HostTime,
+    ) {
+        let _ = now;
+        self.drop_image_fetch();
+        let fetch = Fetch { donor: from, line, at_or_below, at_least, offer: None, importing: false, history: false };
+        self.images.joiner = Some(fetch);
+        self.send(from, Msg::ImageAsk { at: Key::new(line, at_or_below), root: Hash::ZERO, at_least });
+    }
+
+    /// Joiner: accept `donor`'s offer after pe-app's checks; its parts are pulled and imported at the signed frame
+    /// (`Replica::import_signed`), reported as [`ImageEvent::Imported`], [`ImageEvent::ImportFailed`] or
+    /// [`ImageEvent::Lost`]. Only the offer in hand from `donor`; anything else is ignored. A joiner holds nothing the
+    /// ladder could be working on, so whatever it had under way is dropped.
+    pub fn accept_offer(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime) {
+        self.accept(donor, replica, now, false);
+    }
+
+    /// [`Diverge::accept_offer`] and [`Diverge::accept_history`]: the pull of `donor`'s offer, ending in an import or
+    /// (`history`) a re-run job's base.
+    fn accept(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime, history: bool) {
+        let Some(f) = self.images.joiner.as_mut().filter(|f| f.donor == donor && !f.importing) else { return };
+        let Some(at) = f.offer.clone() else { return };
+        f.importing = true;
+        f.history = history;
+        self.drop_ladder_work();
+        let heads = at.heads.iter().map(|(h, _)| *h).collect();
+        self.start_pull(Key::new(at.line, at.frame), heads, at.root, vec![donor], replica, now);
+    }
+
+    /// (M2 F6) An ask for my world at `frame` refused while I take one myself, from a member I'm desynced with: it was
+    /// taking mine (`refused_while_taking`).
+    fn note_refused_taker(&mut self, asker: MemberKey, frame: Frame) {
+        if self.taking_at_or_below(frame)
+            && let Some(ep) = self.episode.as_mut()
+            && ep.pairs.contains_key(&asker)
+        {
+            ep.refused_takers.insert(asker);
+        }
+    }
+
+    /// (M2 F6) A world is being taken by this machine, for a desync at or below `frame`.
+    pub(crate) fn taking_at_or_below(&self, frame: Frame) -> bool {
+        self.episode.as_ref().is_some_and(|ep| ep.since <= frame) && self.taking()
+    }
+
+    /// Donor: the frame bounds (at or below, at least) of `asker`'s ask that stands unanswered, or `None` once it was
+    /// answered or dropped (the asker gone from the members). A newer ask replaces an older one without surfacing
+    /// again, so a driver holding an answer for a while reads the bounds here before it serves (@api-eng's donor hold
+    /// off the simulation thread): a held frame outside them no longer fits.
+    pub fn image_ask(&self, asker: MemberKey) -> Option<(Frame, Option<Frame>)> {
+        let ask = self.images.asks.get(&asker).filter(|_| self.members.contains(&asker));
+        ask.map(|(_, bound, least, _)| (*bound, *least))
+    }
+
+    /// (M2 A4) A member's history fetch: accept `donor`'s offer as [`Diverge::accept_offer`] does, pulling its parts
+    /// the same way, but hand the image to the replica as a re-run job's base (`Replica::rerun_from_signed`) instead
+    /// of importing it into the live world. [`ImageEvent::Imported`] then means the job is based (pe-app re-bases
+    /// agreement there, in the same tick), [`ImageEvent::ImportFailed`] that the image wasn't the signed one, and
+    /// [`ImageEvent::Lost`] that the pull failed. The live world stays the replica's while the parts are pulled, so
+    /// pe-app keeps stepping it (no import freeze). Only the offer in hand from `donor`.
+    pub fn accept_history(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime) {
+        self.accept(donor, replica, now, true);
+    }
+
+    /// Joiner: refuse `donor`'s offer (a check failed); the fetch forgets it, and pe-app asks the next donor.
+    pub fn refuse_offer(&mut self, donor: MemberKey) {
+        if self.images.joiner.as_ref().is_some_and(|f| f.donor == donor && f.offer.is_some() && !f.importing) {
+            self.images.joiner = None;
+        }
+    }
+
+    /// Donor: answer `asker` with my image at `frame` (from `Replica::hold_at`), signed by pe-app, with the heads and
+    /// their chains' nonces; the image's parts are then served from `replica` as the asker pulls them, under the
+    /// signed key, as an open serve from the ask (4.5a). Only an ask surfaced as [`ImageEvent::Asked`] and not
+    /// answered yet is answered. A frame outside the ask's bounds (above `at_or_below`, below `at_least`), a root whose
+    /// state I don't hold, or a signature longer than [`MAX_SIG`] is refused `NotHeld` instead: the asker couldn't use
+    /// it.
+    pub fn serve_image(
+        &mut self,
+        asker: MemberKey,
+        frame: Frame,
+        root: Hash,
+        sig: Vec<u8>,
+        heads: Vec<(ChainHead, Nonce)>,
+        replica: &mut dyn Replica,
+    ) {
+        let Some((line, bound, least, asked)) = self.images.asks.remove(&asker) else {
+            self.counters.stale_replies += 1;
+            return;
+        };
+        self.images.answered.insert(asker, asked);
+        let below = least.is_some_and(|l| frame < l);
+        // What `on_image_ask` refused, checked again at the answer: the ask may have waited for a donor's hold
+        // meanwhile (@neon-reviewer's Low).
+        let mine = self.taking_at_or_below(frame) || self.unapplied.is_some_and(|u| frame >= u);
+        if frame > bound || below || mine || sig.len() > MAX_SIG || replica.tree(&root).is_none() {
+            self.note_refused_taker(asker, frame);
+            self.counters.image_refused += 1;
+            let why = ImageRefusal::NotHeld;
+            self.send(asker, Msg::ImageRefused { at: Key::new(line, bound), root: Hash::ZERO, why });
+            return;
+        }
+        let key = Key::new(line, frame);
+        // A root served again at a later frame (a world at rest) takes the later key, so `open_serve`'s eviction by
+        // frame keeps the fresh serve (@neon-reviewer's L5).
+        let c = self.servable.entry(root).or_insert(key);
+        if c.frame < frame {
+            *c = key;
+        }
+        self.open_serve(asker, root, asked);
+        self.name_served(replica, asked);
+        self.counters.images_offered += 1;
+        self.send(asker, Msg::ImageAt { at: key, root, sig, heads });
+    }
+
+    /// Donor: refuse `asker` (nothing held at or below the frame asked, as `Replica::hold_at` answered). Only an ask
+    /// surfaced and not answered yet. `NotYet` costs this machine no re-step, so the asker's next ask isn't held to
+    /// the `t_peer` spacing an answer is.
+    pub fn refuse_image(&mut self, asker: MemberKey, why: ImageRefusal) {
+        let Some((line, bound, _, asked)) = self.images.asks.remove(&asker) else { return };
+        if !matches!(why, ImageRefusal::NotYet { .. }) {
+            self.images.answered.insert(asker, asked);
+        }
+        self.counters.image_refused += 1;
+        self.send(asker, Msg::ImageRefused { at: Key::new(line, bound), root: Hash::ZERO, why });
+    }
+
+    /// The image fetch's events since the last call, oldest first.
+    pub fn image_events(&mut self) -> Vec<ImageEvent> {
+        std::mem::take(&mut self.images.events)
+    }
+
+    /// The pull under way is an accepted image's ([`Diverge::accept_offer`]).
+    pub(crate) fn imaging(&self) -> bool {
+        self.images.joiner.as_ref().is_some_and(|f| f.importing)
+    }
+
+    /// (M2 A4) The pull under way is a history fetch's ([`Diverge::accept_history`]).
+    pub(crate) fn imaging_history(&self) -> bool {
+        self.images.joiner.as_ref().is_some_and(|f| f.importing && f.history)
+    }
+
+    /// Donor: an ask on the repair lane. Refused here when the asker isn't present, is over its serving budget, or
+    /// had an ask answered less than `t_peer` ago (`Busy`, with the rest of that wait: each answer costs this machine a
+    /// re-step on its live thread, so a present member can't stall its frames with asks; @fable-reviewer). Otherwise
+    /// surfaced for pe-app, which answers it ([`Diverge::serve_image`], [`Diverge::refuse_image`]). One ask per asker
+    /// stands: a newer one before the answer replaces it without surfacing again.
+    pub(crate) fn on_image_ask(&mut self, asker: MemberKey, at: Key, at_least: Option<Frame>, now: HostTime) {
+        let t_peer = self.cfg.t_peer;
+        self.images.answered.retain(|_, t| now < t.plus(t_peer));
+        // Asks of members gone are never answered (@neon-reviewer's L6).
+        let members = &self.members;
+        self.images.asks.retain(|k, _| members.contains(k));
+        let cooling = self.images.answered.get(&asker).map(|t| t.plus(t_peer).0.saturating_sub(now.0));
+        let why = if !self.members.contains(&asker) {
+            Some(ImageRefusal::NotPresent)
+        } else if self.line.is_some_and(|l| l != at.line)
+            || at_least.is_some_and(|l| l > at.frame)
+            || self.unapplied.is_some_and(|u| at_least.is_some_and(|l| l >= u))
+            || self.taking_at_or_below(at.frame)
+        {
+            // (M2 F6, @coordinator-opus's condition 3) A world I know lacks something I couldn't apply is no world to
+            // give: an ask that needs a state at or above that frame is refused (one with a lower bound below it is
+            // served a state below it: `hold_at` passes over those). And while I take a world myself, mine at or above
+            // the desync's frame is the one I'm replacing: two members taking from each other at once both fail and
+            // stand, rather than swap worlds (@fable-reviewer's item 5).
+            Some(ImageRefusal::NotHeld)
+        } else if let Some(ns) = cooling {
+            let retry_after_us = u64::try_from(ns).unwrap_or(0).div_ceil(1000).max(1);
+            Some(ImageRefusal::Busy { retry_after_us })
+        } else {
+            self.serve_wait_us(asker, now).map(|retry_after_us| ImageRefusal::Busy { retry_after_us })
+        };
+        if let Some(why) = why {
+            if why == ImageRefusal::NotHeld {
+                self.note_refused_taker(asker, at.frame);
+            }
+            self.counters.image_refused += 1;
+            self.send(asker, Msg::ImageRefused { at, root: Hash::ZERO, why });
+            return;
+        }
+        if self.images.asks.insert(asker, (at.line, at.frame, at_least, now)).is_none() {
+            self.images.events.push(ImageEvent::Asked { asker, line: at.line, at_or_below: at.frame, at_least });
+        }
+    }
+
+    /// Joiner: an offer on the repair lane. Only the asked donor's, for the line asked, at or below the frame asked,
+    /// and only while no offer is in hand: anything else is stale.
+    pub(crate) fn on_image_at(&mut self, donor: MemberKey, msg: Msg) {
+        let Msg::ImageAt { at: cut, root, sig, heads } = msg else { return };
+        let Some(f) = self.images.joiner.as_mut().filter(|f| {
+            f.donor == donor
+                && f.line == cut.line
+                && cut.frame <= f.at_or_below
+                && f.at_least.is_none_or(|l| cut.frame >= l)
+                && f.offer.is_none()
+                && !f.importing
+        }) else {
+            self.counters.stale_replies += 1;
+            return;
+        };
+        let at = ImageAt { line: cut.line, frame: cut.frame, root, sig, heads };
+        f.offer = Some(at.clone());
+        self.images.events.push(ImageEvent::Offered { donor, at });
+    }
+
+    /// Joiner: a refusal on the repair lane, for the ask out to that donor (no offer in hand yet).
+    pub(crate) fn on_image_refused(&mut self, donor: MemberKey, line: LineId, why: ImageRefusal) {
+        let asked = self
+            .images
+            .joiner
+            .as_ref()
+            .is_some_and(|f| f.donor == donor && f.line == line && f.offer.is_none() && !f.importing);
+        if !asked {
+            self.counters.stale_replies += 1;
+            return;
+        }
+        self.images.joiner = None;
+        self.images.events.push(ImageEvent::Refused { donor, why });
+    }
+
+    /// The accepted image's pull ended: `Imported`, `ImportFailed` or `Lost`. Its repair is dropped by the caller.
+    pub(crate) fn image_ended(&mut self, ev: impl FnOnce(MemberKey) -> ImageEvent) {
+        let Some(f) = self.images.joiner.take() else { return };
+        let ev = ev(f.donor);
+        match &ev {
+            ImageEvent::Imported { .. } => self.counters.images_imported += 1,
+            _ => self.counters.image_failures += 1,
+        }
+        self.images.events.push(ev);
+    }
+
+    /// A newer ask replaces the fetch under way, and the pull of an accepted image with it.
+    fn drop_image_fetch(&mut self) {
+        if self.imaging() {
+            self.drop_ladder_work();
+        }
+        self.images.joiner = None;
+    }
+}

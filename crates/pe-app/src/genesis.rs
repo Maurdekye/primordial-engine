@@ -821,10 +821,30 @@ fn interval_ms(node: &NodeConfig) -> Result<u32, GenesisError> {
 /// that a silent machine is never dropped (11-29, Q2 b), after accepting the 30 s removal on 11-27; the later ruling
 /// stands (@coordinator-opus). Players are told instead ([`crate::responding`]). `silence_s` is in the consensus hash,
 /// so a build with the tally on and one with it off refuse each other.
+///
+/// Its pe-world settings come from [`world_node`].
 fn node_config(line: LineId, members: Vec<MemberKey>, genesis: Cut) -> NodeConfig {
-    let mut c = NodeConfig::new(line, members, genesis);
+    let mut c = world_node(line, members, genesis);
     c.silence_s = f64::INFINITY;
     c
+}
+
+/// pe-agree's defaults for a node over pe-world: every pe-app construction starts here, never at `NodeConfig::new`.
+/// pe-agree's member filter (M2 F4b) judges an entry at its place in the world's apply order, so it takes pe-world's
+/// phase rule: hand, move, body-hand and finger inputs apply in their frame's first phase, grabs and pushes after.
+/// `NodeConfig::new`'s default ("every Input is first") is pe-replica's mock world's rule, and would judge a grab or
+/// push in a kick's frame differently from pe-world (@engine-architect, F4b review Low 1).
+pub(crate) fn world_node(line: LineId, members: Vec<MemberKey>, genesis: Cut) -> NodeConfig {
+    let mut c = NodeConfig::new(line, members, genesis);
+    // (Row 5's tick budget) Received entries are taken in at most about 4 ms a tick; a burst waits for later ticks.
+    c.ingest_budget_ns = pe_agree::INGEST_BUDGET_NS;
+    c.first_phase = world_first_phase;
+    c
+}
+
+/// pe-world's apply phase for pe-agree's member filter: a hand input (phase 0) applies first in its frame.
+fn world_first_phase(e: &pe_seams::SignedEntry) -> bool {
+    pe_world::input_phase(e) == 0
 }
 
 /// A fresh session nonce from the operating system's randomness (getrandom, the source pe-net-crypto uses).
@@ -877,6 +897,36 @@ mod tests {
     const A: MemberKey = MemberKey([0xa1; 32]);
     const B: MemberKey = MemberKey([0x0b; 32]);
     const BUILD: &[u8] = b"pe test build";
+
+    /// Every pe-agree node pe-app builds runs over pe-world, so it starts at [`world_node`] and takes pe-world's
+    /// phase rule for the member filter. The guard: the only `NodeConfig::new` in pe-app's sources, tests and examples
+    /// is `world_node`'s own. Red: a construction at `NodeConfig::new` (the mock world's rule; F4b review Low 1).
+    #[test]
+    fn every_pe_app_node_starts_at_world_node() {
+        fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).expect("a source folder") {
+                let p = e.expect("an entry").path();
+                if p.is_dir() {
+                    scan(&p, found);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).expect("a source file");
+                    let pattern = ["NodeConfig", "::new("].concat();
+                    for (i, line) in text.lines().enumerate() {
+                        if line.contains(&pattern) {
+                            found.push(format!("{}:{}", p.display(), i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        for dir in ["src", "tests", "examples"] {
+            scan(&root.join(dir), &mut found);
+        }
+        assert_eq!(found.len(), 1, "build pe-app's nodes with genesis::world_node: {found:?}");
+        assert!(found[0].replace('\\', "/").contains("src/genesis.rs:"), "{found:?}");
+    }
 
     fn clock() -> Arc<dyn FrameClock> {
         Arc::new(LocalClock::new(HostTime(0), SimRate::DEFAULT))

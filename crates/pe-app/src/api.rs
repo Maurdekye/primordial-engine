@@ -134,6 +134,8 @@ struct Inner {
     /// How many snapshots [`ApiShared::keep`] has had.
     published: u64,
     agreed: Arc<WorldSnapshot>,
+    /// Agreed snapshots handed in below the one kept, and so not taken ([`ApiShared::agreed`]).
+    agreed_older: u64,
     kept: BTreeMap<u64, Arc<WorldSnapshot>>,
     /// The member's chain and the seq its next entry gets.
     draft: Option<(ChainId, u64)>,
@@ -168,6 +170,7 @@ impl ApiShared {
             latest: genesis.clone(),
             published: 0,
             agreed: genesis,
+            agreed_older: 0,
             kept,
             draft: None,
             edits: EditIndex::default(),
@@ -228,9 +231,23 @@ impl ApiShared {
         self.lock().kept.clear();
     }
 
-    /// The replica's world at `Cv` (`final_()`).
+    /// The replica's world at `Cv` (`final_()`). pe-api's final reads never go back (@engine-architect, F5 row 1): a
+    /// snapshot older than the one kept is counted ([`ApiShared::agreed_older`]) and not taken, so a reader that saw
+    /// frame f final never then sees a frame below f. The replica's agreed snapshot can step back (a re-run's swap
+    /// makes the newest ring key at or below the settled frame non-current, or the ring thins); the one kept is still
+    /// this machine's quorum state at its frame.
     pub fn agreed(&self, snap: Arc<WorldSnapshot>) {
-        self.lock().agreed = snap;
+        let mut g = self.lock();
+        if snap.frame() < g.agreed.frame() {
+            g.agreed_older += 1;
+            return;
+        }
+        g.agreed = snap;
+    }
+
+    /// How many agreed snapshots came in below the one kept ([`ApiShared::agreed`]).
+    pub fn agreed_older(&self) -> u64 {
+        self.lock().agreed_older
     }
 
     /// The member's chain and the seq its next entry gets, as step 2 left them.
@@ -556,6 +573,12 @@ mod tests {
         assert_eq!(w.final_().frame(), Frame(0), "a published view is not final");
         w.0.agreed(snap(64));
         assert_eq!(w.final_().frame(), Frame(64));
+        // (F5 row 1) An older agreed snapshot doesn't take final back: it is counted and not taken.
+        w.0.agreed(snap(60));
+        assert_eq!((w.final_().frame(), w.0.agreed_older()), (Frame(64), 1));
+        w.0.agreed(snap(64));
+        w.0.agreed(snap(72));
+        assert_eq!((w.final_().frame(), w.0.agreed_older()), (Frame(72), 1));
     }
 
     #[test]

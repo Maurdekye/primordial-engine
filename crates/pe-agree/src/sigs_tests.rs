@@ -182,19 +182,37 @@ fn the_budget_refills_at_its_rate() {
     assert_eq!(got, 10);
 }
 
-// A departed member's pairs go, and its held signatures with them, so another member's signature for one of its
-// frames doesn't pair it again (@fable-reviewer's follow-up 2 on F1a).
+// (M2 F6, plan row "signatures at exactly s") Membership by the fold: b is kicked at s = 2N, so it is a member
+// through 2N. Its signature for 2N counts and pairs; the one for 3N goes, and the pair compared at 3N before the kick
+// was held is compared again from what is left. Another member's signature for 3N doesn't pair b; one for 2N does.
+// The pair goes with b's last signature in the window; the kick undone, b's signatures count and the pair is back.
 #[test]
-fn a_departed_member_is_not_paired_again() {
+fn a_kicked_key_signs_through_its_kick_frame_and_an_undone_kick_brings_its_pairs_back() {
     let (a, b, c) = (k(1), k(2), k(3));
+    let s_kick = 2 * N;
     let mut s = Sigs::new(N);
-    take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "r", 1)]);
-    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(N) });
-    s.retain_members(&[a, c]);
-    assert!(s.pair_states().is_empty());
-    take_all(&mut s, &[sig(c, N, "d", "r", 1)]);
-    let pairs: Vec<_> = s.pair_states().into_iter().map(|p| (p.a, p.b)).collect();
-    assert_eq!(pairs, vec![(a, c)], "the departed member is not paired again");
+    take_all(&mut s, &[sig(a, N, "d1", "r", 1), sig(b, N, "d1", "r", 1)]);
+    take_all(&mut s, &[sig(a, 2 * N, "d2", "r", 1), sig(b, 2 * N, "d2", "r", 1)]);
+    take_all(&mut s, &[sig(a, 3 * N, "d3", "r", 1), sig(b, 3 * N, "d3", "r", 1)]);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(3 * N) });
+    let kicked = |k: &MemberKey, f: Frame| *k != b || f.0 <= s_kick;
+    s.retain_by(&[a, c], kicked);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(s_kick) }, "no pair state above s");
+    take_all(&mut s, &[sig(c, 3 * N, "d3", "r", 1)]);
+    s.retain_by(&[a, c], kicked);
+    let pairs = |s: &Sigs| s.pair_states().into_iter().map(|p| (p.a, p.b)).collect::<Vec<_>>();
+    assert_eq!(pairs(&s), vec![(a, b), (a, c)], "b is not paired at 3N");
+    take_all(&mut s, &[sig(c, 2 * N, "d2", "r", 1)]);
+    assert_eq!(state(&s, b, c), PairState::InStep { at: Frame(s_kick) }, "b's signature for s counts");
+    // Out of the window: b holds no signature, and its pairs go.
+    s.prune(Frame(s_kick + (WINDOW_SIGS + 1) * N));
+    s.retain_by(&[a, c], kicked);
+    assert!(pairs(&s).iter().all(|(x, y)| *x != b && *y != b), "{:?}", pairs(&s));
+    // The kick undone: b is present again, and its next signature pairs.
+    let f = s_kick + (WINDOW_SIGS + 2) * N;
+    s.retain_by(&[a, b, c], |_, _| true);
+    take_all(&mut s, &[sig(a, f, "d", "r", 1), sig(b, f, "d", "r", 1)]);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(f) }, "the pair is back");
 }
 
 // A3: a match below the pair's newest compared frame is recorded and leaves the state alone.
@@ -239,4 +257,67 @@ fn an_own_signature_off_the_grid_is_refused_and_counted() {
     assert_eq!(s.own_off_grid(), 1);
     assert!(s.own(me, point(2 * 117)).is_some(), "the new interval's");
     assert_eq!(s.own_off_grid(), 1);
+}
+
+// (M2 F6, `Node::rebase`; @neon-reviewer's finding 2 on F5's live join) After a re-base, this member's pairs start
+// again: `Unknown` at once, and a later mismatch is desynced from a frame at or above the base, not from the replaced
+// world's. Another member's pair is untouched.
+#[test]
+fn a_rebase_restarts_this_members_pairs_from_the_base() {
+    let (me, b, c) = (k(1), k(2), k(3));
+    let mut s = Sigs::new(N);
+    take_all(&mut s, &[sig(me, N, "d", "x", 1), sig(b, N, "d", "y", 1), sig(c, N, "d", "y", 1)]);
+    assert!(matches!(state(&s, me, b), PairState::Desynced { since: Frame(N), .. }));
+    let others = state(&s, b, c);
+    let base = Frame(3 * N);
+    s.restart_pairs_of(me, base);
+    assert_eq!(state(&s, me, b), PairState::Unknown, "this member's pair starts again");
+    assert_eq!(state(&s, b, c), others, "another member's pair is untouched");
+    take_all(&mut s, &[sig(me, 4 * N, "e", "x2", 2), sig(b, 4 * N, "e", "y2", 2)]);
+    match state(&s, me, b) {
+        PairState::Desynced { since, .. } => assert!(since >= base, "desynced since {since:?}, below the base"),
+        other => panic!("expected a fresh desync, got {other:?}"),
+    }
+}
+
+// (M2 F6, @engine-architect's ruling on F5's owed row 3: "no keeper = any desync") A member that gives up on its
+// history from `low` for good desyncs its pairs with every other member from `low`, with no roots compared, each a
+// Pair event; a pair already desynced keeps its own. A third party's pair is untouched. A later frame in step clears
+// it only from the hole up (no frame below it), the give-up survives a pair rebuilt from the held signatures, and a
+// re-base clears it (a keeper appeared and the member re-based).
+#[test]
+fn giving_up_a_hole_desyncs_this_member_s_pairs_until_a_frame_is_in_step_again() {
+    let (a, b, c, d) = (k(1), k(2), k(3), k(4));
+    let mut s = Sigs::new(N);
+    take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "r", 1), sig(c, N, "d", "r", 1)]);
+    take_all(&mut s, &[sig(d, N, "d", "x", 1)]);
+    let _ = s.take_events();
+    let low = Frame(2 * N + 7);
+    s.give_up_pairs_of(b, &[a, b, c, d], low);
+    let given_up = |last| PairState::Desynced { since: low, roots: [Hash([0; 32]); 2], last_in_step: last };
+    assert_eq!(state(&s, a, b), given_up(Some(Frame(N))), "b with a");
+    assert_eq!(state(&s, b, c), given_up(Some(Frame(N))), "b with c");
+    assert_eq!(
+        state(&s, b, d),
+        PairState::Desynced { since: Frame(N), roots: [h("r"), h("x")], last_in_step: None },
+        "already desynced: its own kept"
+    );
+    assert_eq!(state(&s, a, c), PairState::InStep { at: Frame(N) }, "a third party's pair untouched");
+    let events = s.take_events();
+    let pair_events = events.iter().filter(|e| matches!(e, SigEvent::Pair(_))).count();
+    assert_eq!(pair_events, 2, "one event a changed pair: {events:?}");
+    // (@engine-architect's M1 on fe479d130) A frame in step below the hole (a late signature of b's) leaves it.
+    take_all(&mut s, &[sig(a, 2 * N, "d2", "z", 2), sig(b, 2 * N, "d2", "z", 2)]);
+    assert_eq!(state(&s, a, b), given_up(Some(Frame(2 * N))), "in step at 2N, below the hole at 2N+7: still given up");
+    // A pair rebuilt from the held signatures (retain_by's redo: c's signature at N goes) gets the give-up back.
+    s.retain_by(&[a, b, c, d], |key, f| !(*key == c && f.0 == N));
+    assert!(
+        matches!(state(&s, b, c), PairState::Desynced { since, roots, .. } if since == low && roots == [Hash([0; 32]); 2]),
+        "rebuilt: {:?}",
+        state(&s, b, c)
+    );
+    // A re-base is the way out: b's pairs start again, and a frame in step below the old hole counts.
+    s.restart_pairs_of(b, Frame(2 * N));
+    take_all(&mut s, &[sig(a, 3 * N, "d3", "z", 3), sig(b, 3 * N, "d3", "z", 3)]);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(3 * N) }, "after the re-base: in step");
 }

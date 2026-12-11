@@ -621,10 +621,15 @@ pub struct FrameView {
     pub domain: DomainId,
     /// The host time of this frame on the shared time base.
     pub sim_time: HostTime,
-    /// The frame of my last agreed cut (`Cv`): the newest final cut at which my root matched the quorum's. The verdict of
-    /// an entry stamped below it is final and agrees with every honest replica's; an entry at this frame is not covered
-    /// yet. It never goes backwards, and while `health` is `Repairing` it waits (S5 v1.5). `None` until my root first
-    /// matches at a final cut.
+    /// The settled frame: every entry stamped below it is held from every present member, so this machine's view below
+    /// it changes only by a repair. Agreement with the others shows in the pair states, not here. Never moves back,
+    /// except across a re-base. Named `final_frame` from before F6, when it was the last final cut's frame.
+    ///
+    /// (M2 F6 E, @engine-architect) It is the frame this machine's change records settle below: the source's settled
+    /// frame h, or the first frame of this machine's own previewed code below it while the preview stands. `None` while
+    /// the source has given no settled frame. When h jumps further than the replica settles in one advance, it climbs
+    /// toward that frame as the settling catches up, waiting at the first recorded frame not yet settled, so no record
+    /// below it is untold; it never moves back, and a consumer never confirms past what it was told.
     pub final_frame: Option<Frame>,
     /// Whether my root agrees with the quorum's, or a repair is under way (S5 v1.5).
     pub health: Health,

@@ -722,6 +722,10 @@ impl World {
     /// is created, with this admission's id; one with both hands changes nothing, and the hands it had are returned.
     /// A branch removes no member, so B's admission on the new line finds B's rows from the old one. pe-agree's
     /// epoch, not the world, decides whether a key votes.
+    ///
+    /// All or nothing: an `Err` (an id already taken, a spawn out of range, a refused write, or [`crate::WorldError::NoRole`])
+    /// changes nothing, not even the member table. For setting a world up (genesis, demos, tests). An admission the
+    /// agreed log carries goes through [`World::admission`], which records the member whatever the spawn does.
     pub fn admit(
         &mut self,
         line: LineId,
@@ -730,7 +734,61 @@ impl World {
         frame: Frame,
         spawn: Pos,
     ) -> Result<[ObjectId; 2], crate::WorldError> {
+        let (w, ids) = self.spawn_member(line, member, perms, frame, spawn)?;
+        if let Some(w) = w {
+            *self = w;
+        }
+        Ok(ids)
+    }
+
+    /// An admission the agreed log carries (M2 F4b, @ticket:primordial-engine/m2-f4-membership-by-stamp-admit-leave-kick-take-e):
+    /// [`World::admit`], except that the member is recorded whatever its spawn does, so the member table is a function
+    /// of the governance entries alone, as pe-seams' membership fold reads it (@world-chunks' proposal). The body and
+    /// hands stay all or nothing: when they can't be made (an id already taken, a spawn out of range, a refused write),
+    /// the world gets none of them, the member row is written (a returning key keeps its own), and the report says
+    /// why. Such a member is a member like any other, without hands until a later admission makes the sides it lacks
+    /// (as for any returning key), or until it leaves. `Err` only for [`crate::WorldError::NoRole`], which changes nothing.
+    pub fn admission(
+        &mut self,
+        line: LineId,
+        member: MemberKey,
+        perms: u32,
+        frame: Frame,
+        spawn: Pos,
+    ) -> Result<Admitted, crate::WorldError> {
+        match self.spawn_member(line, member, perms, frame, spawn) {
+            Ok((w, ids)) => {
+                if let Some(w) = w {
+                    *self = w;
+                }
+                Ok(Admitted { hands: Some(ids), spawn_failed: None })
+            }
+            Err(e @ crate::WorldError::NoRole(_)) => Err(e),
+            Err(e) => {
+                // A returning key keeps its own row (and the map isn't copied for it).
+                if !self.members.contains_key(&member) {
+                    self.set_member(member, perms);
+                }
+                Ok(Admitted { hands: None, spawn_failed: Some(e) })
+            }
+        }
+    }
+
+    /// [`World::admit`]'s work on a copy: the world with the member recorded and its missing body and hands made,
+    /// or `None` when a returning key already has them all, and the hands, left then right. `Err` leaves `self` as
+    /// it was.
+    fn spawn_member(
+        &self,
+        line: LineId,
+        member: MemberKey,
+        perms: u32,
+        frame: Frame,
+        spawn: Pos,
+    ) -> Result<(Option<World>, [ObjectId; 2]), crate::WorldError> {
         let returning = self.members.get(&member).copied();
+        if returning.is_none() && perms == 0 {
+            return Err(crate::WorldError::NoRole(member));
+        }
         let bodies = self.store.registry().get(crate::components::ids::PLAYER).is_some();
         let had_body = if bodies && returning.is_some() {
             self.store.iter::<Player>().filter(|(_, p)| p.owner == member).map(|(b, _)| b).min()
@@ -765,12 +823,14 @@ impl World {
                 .checked_add(Offset(HAND_OFFSETS[side]))
                 .map_err(|_| crate::WorldError::Store(pe_core::Error::OutOfRange { object: ids[side] }))
         };
+        // A returning key with its body and both hands needs no spawn, so no spawn point is checked for it
+        // (@neon-reviewer's Low 2).
+        if had.iter().all(Option::is_some) && body.is_none_or(|_| had_body.is_some()) {
+            return Ok((None, ids));
+        }
         let places = [place(0)?, place(1)?];
         // Everything that can refuse was checked above, so the writes below cannot fail; they go to a copy anyway,
         // swapped in only when all succeed, so an `Err` never leaves a member with one hand (@chunks-reviewer's Low 1).
-        if had.iter().all(Option::is_some) && body.is_none_or(|_| had_body.is_some()) {
-            return Ok(ids);
-        }
         let mut w = self.clone();
         if let Some(b) = body
             && had_body.is_none()
@@ -804,9 +864,16 @@ impl World {
             w.insert(id, SimSize { metres: 1.0 })?;
         }
         w.set_member(member, returning.unwrap_or(perms));
-        *self = w;
-        Ok(ids)
+        Ok((Some(w), ids))
     }
+}
+
+/// What [`World::admission`] did: the member's hands, left then right, or `None` with why its body and hands
+/// couldn't be made (the member is recorded either way).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub hands: Option<[ObjectId; 2]>,
+    pub spawn_failed: Option<crate::WorldError>,
 }
 
 /// The first object named `name` in a depth-first walk of the world's roots and their subtrees, children in their

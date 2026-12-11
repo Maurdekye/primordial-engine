@@ -8,6 +8,11 @@
 //! - **Cuts:** a cut at frame `f` covers the entries stamped below `f`. `root_at_cut` replays from the floor with
 //!   exactly the cut's entries and leaves the live state alone. `finalize` is the only call that moves the floor and
 //!   `Cv`. `replay_to` is rung 1: from `Cv`, to the cut with its entries, then on to the present.
+//! - **Frame signatures** (M2 F6 H): with a signature interval set ([`KvSeamReplica::with_sig_interval`]), the
+//!   replica signs its state at each signature frame below the source's horizon h (settled there) that it has
+//!   stepped: [`Replica::sig_points_due`] gives the frame, the set digest of the entries it applied below it and its
+//!   root. [`KvSeamReplica::root_at`] answers the root of a kept signature frame (piece E's proposed method,
+//!   @vdw-physics).
 //! - **Not in this stand-in yet:** the state tree, physics images and imports (rung 2). `tree` and `physics_image`
 //!   hold nothing, and `import_at_cut` answers `NotKept`. They come when pe-diverge's tests need them (DESIGN.md 12).
 //! - **Faults:** test_util's [`pe_seams::test_util::Corrupt`] changes a field outside any entry.
@@ -16,9 +21,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pe_seams::{
-    Advance, Cut, CutImport, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameView, GroupSel, Hash,
-    HostTime, ImportError, MemberKey, ObjectId, Outcome, PhysicsImage, Pos, Reason, Replica, RigTransform, RootError,
-    SignedEntry, Tree, ViewCounters,
+    Advance, ChainId, Cut, CutImport, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameView, GroupSel,
+    Hash, HostTime, ImportError, MemberKey, ObjectId, Outcome, PhysicsImage, Pos, Reason, Replica, RigTransform,
+    RootError, SigPoint, SignedEntry, Tree, ViewCounters, is_sig_frame, set_digest,
 };
 
 use pe_replica::{Phase, apply_order};
@@ -72,6 +77,13 @@ pub struct KvSeamReplica {
     /// The in-frame apply order (coordinator): every frame's entries go through pe-replica's
     /// `apply_order` with this phase. Every entry is `First` by default, which keeps the agreed order.
     phase: fn(&SignedEntry) -> Phase,
+    /// The signature interval (M2 F6 H): 0 signs nothing.
+    sig_interval: u64,
+    /// The newest frame signed, if any.
+    signed: Option<u64>,
+    /// The set digest's heads (chain, last applied seq and id) of the entries below `heads_to`, for signing.
+    heads: BTreeMap<ChainId, (u64, EntryRef)>,
+    heads_to: u64,
 }
 
 impl KvSeamReplica {
@@ -93,7 +105,37 @@ impl KvSeamReplica {
             view: Arc::new(Self::empty_view(0)),
             budget: std::time::Duration::MAX,
             phase: |_| Phase::First,
+            sig_interval: 0,
+            signed: None,
+            heads: BTreeMap::new(),
+            heads_to: 0,
         }
+    }
+
+    /// The same replica, signing its state every `interval` frames (M2 F6 H; `pe_seams::is_sig_frame`).
+    #[must_use]
+    pub fn with_sig_interval(mut self, interval: u64) -> Self {
+        self.sig_interval = interval;
+        self
+    }
+
+    /// Sign every `interval` frames from here on (0: never).
+    pub fn set_sig_interval(&mut self, interval: u64) {
+        self.sig_interval = interval;
+    }
+
+    /// The root of my kept history at signature frame `frame`: the state at its start, which stepped every frame
+    /// below it with the entries I applied (piece E's proposed `Replica::root_at`, @vdw-physics; the
+    /// trait gains it in E's first commit). `NotYetSimulated` above my present; `NotKept` when the frame isn't a
+    /// signature frame or its state is no longer held.
+    pub fn root_at(&mut self, frame: Frame, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
+        if !is_sig_frame(frame, self.sig_interval) {
+            return Err(RootError::NotKept);
+        }
+        if frame.0 > self.live.frame() {
+            return Err(RootError::NotYetSimulated);
+        }
+        self.starts.get(&frame.0).map(|s| Hash(s.root_hash())).ok_or(RootError::NotKept)
     }
 
     /// The same replica with a two-phase world, or any other phase function (the order tests use it).
@@ -283,6 +325,10 @@ impl Replica for KvSeamReplica {
         self.outcomes.get(entry).cloned()
     }
 
+    fn root_at(&mut self, frame: Frame, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
+        KvSeamReplica::root_at(self, frame, source)
+    }
+
     fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
         let f = cut.at.frame.0;
         if f < self.floor {
@@ -351,6 +397,35 @@ impl Replica for KvSeamReplica {
         }
         self.outcomes = outcomes;
         Ok(root)
+    }
+
+    /// (M2 F6 H.) Each signature frame above the last signed one, below the source's horizon (settled there, so no
+    /// rollback can change it) and stepped here, oldest first, at most `max`: its frame, the set digest of the
+    /// entries served below it (what this replica applied) and its root.
+    fn sig_points_due(&mut self, horizon: Option<Frame>, max: usize, source: &dyn EntrySource) -> Vec<SigPoint> {
+        let (Some(h), true) = (horizon, self.sig_interval > 0) else { return Vec::new() };
+        let mut out = Vec::new();
+        let top = h.0.min(self.live.frame());
+        let mut f = self.signed.map_or(0, |s| s + self.sig_interval);
+        while f <= top && out.len() < max {
+            let Some(state) = self.starts.get(&f) else { break };
+            let root = Hash(state.root_hash());
+            while self.heads_to < f {
+                let Some(es) = source.entries_at(Frame(self.heads_to)) else { return out };
+                for e in es {
+                    let c = e.entry.chain;
+                    if self.heads.get(&c).is_none_or(|&(s, _)| s < e.entry.seq) {
+                        self.heads.insert(c, (e.entry.seq, e.id()));
+                    }
+                }
+                self.heads_to += 1;
+            }
+            let digest = set_digest(self.heads.iter().map(|(c, &(s, id))| (*c, s, id)));
+            out.push(SigPoint { frame: Frame(f), digest, root });
+            self.signed = Some(f);
+            f += self.sig_interval;
+        }
+        out
     }
 
     fn tree(&self, _root: &Hash) -> Option<Box<dyn Tree + '_>> {

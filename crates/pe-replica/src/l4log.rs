@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use pe_core::ids::ObjectId;
-use pe_physics::{Bounds, Couplings, GroupDigest, Keyframe};
+use pe_physics::{Bounds, Couplings, GroupDigest};
 use pe_seams::Frame;
 
 /// What to keep and time.
@@ -118,21 +118,12 @@ pub(crate) struct L4Recorder {
     report: Arc<Mutex<L4LogReport>>,
     frames: BTreeMap<Frame, FrameLog>,
     rows: BTreeMap<Frame, Row>,
-    kept_images: BTreeMap<Frame, Arc<Keyframe>>,
-    kept_ring: BTreeMap<Frame, Arc<Keyframe>>,
 }
 
 impl L4Recorder {
     pub(crate) fn new(logs: L4Logs, report: Arc<Mutex<L4LogReport>>) -> L4Recorder {
         report.lock().unwrap_or_else(|e| e.into_inner()).logs = logs;
-        L4Recorder {
-            logs,
-            report,
-            frames: BTreeMap::new(),
-            rows: BTreeMap::new(),
-            kept_images: BTreeMap::new(),
-            kept_ring: BTreeMap::new(),
-        }
+        L4Recorder { logs, report, frames: BTreeMap::new(), rows: BTreeMap::new() }
     }
 
     pub(crate) fn logs(&self) -> L4Logs {
@@ -200,34 +191,6 @@ impl L4Recorder {
         r.row_ns.push(ns.min(u64::from(u32::MAX)) as u32);
         drop(r);
         self.rows.insert(f, row);
-    }
-
-    /// A kept final cut at `f`: its transfer's bytes, and the keyframe it would keep.
-    pub(crate) fn kept(
-        &mut self,
-        f: Frame,
-        transfer: usize,
-        image: Arc<Keyframe>,
-        ring: Option<Arc<Keyframe>>,
-        kept: impl Iterator<Item = Frame>,
-    ) {
-        let keep: std::collections::BTreeSet<Frame> = kept.chain([f]).collect();
-        self.kept_images.insert(f, image);
-        self.kept_images.retain(|k, _| keep.contains(k));
-        let grouped = ring.as_ref().map(|k| matches!(**k, Keyframe::Grouped(_)));
-        if let Some(r) = ring {
-            self.kept_ring.insert(f, r);
-        }
-        self.kept_ring.retain(|k, _| keep.contains(k));
-        let ring_unique = crate::replica::unique_bytes(self.kept_ring.values().map(|k| &**k));
-        let unique = crate::replica::unique_bytes(self.kept_images.values().map(|k| &**k));
-        let capped = crate::replica::capped_bytes(self.kept_images.values().map(|k| &**k));
-        let mut r = self.sink();
-        r.kept_transfer_bytes.push(transfer);
-        r.kept_images_unique_bytes.push(unique);
-        r.kept_images_capped_bytes.push(capped);
-        r.kept_ring_unique_bytes.push(ring_unique);
-        r.kept_ring_grouped.push(grouped);
     }
 
     /// The advance ended with the tail at `tail` and the present at `present`: drop what is below the tail, and note

@@ -15,22 +15,17 @@
 
 pub mod codec;
 pub mod core;
-pub mod cuts;
 pub mod defer_store;
 pub mod donor;
-pub mod epoch;
 pub mod journal;
+pub mod mutants;
 pub mod node;
-pub mod packages;
-pub mod ready;
 pub mod sigs;
 pub mod spill;
 pub mod store;
 
-pub use node::{LEAVE, Node, NodeConfig, RateBudget, VoterRule, is_leave};
+pub use node::{INGEST_BUDGET_NS, JoinBase, LEAVE, Node, NodeConfig, RateBudget, VoterRule, is_leave};
 
-#[cfg(test)]
-mod core_tests;
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]

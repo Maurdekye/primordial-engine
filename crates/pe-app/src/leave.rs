@@ -41,6 +41,9 @@ pub enum Leaving {
     Asked,
     /// The `Leave` went out stamped `stamp`: the chain's last entry, so nothing local follows it.
     Left { stamp: Frame },
+    /// (@engine-architect's ruling 2026-12-10) Asked before this joiner's import: no `Leave` can be signed yet, so
+    /// `JoinCancelled` went to `inviter`, the member it dialled, which ends the join (and kicks it, once admitted).
+    JoinCancelled { inviter: MemberKey },
 }
 
 /// What the quit's wait sees.
@@ -54,6 +57,11 @@ pub enum LeaveStatus {
     Settled,
     /// No other member is connected, and none confirmed the leave, so there is no one to wait for.
     Alone,
+    /// The join was cancelled before the import (`Leaving::JoinCancelled`), and the inviter's refusal closed the
+    /// link: it took the cancel.
+    Cancelled,
+    /// The cancel is out, and the inviter's link is still up.
+    Cancelling,
 }
 
 impl LeaveStatus {
@@ -89,6 +97,8 @@ impl LeaveStatus {
             LeaveStatus::Waiting => 1,
             LeaveStatus::Settled => 2,
             LeaveStatus::Alone => 3,
+            LeaveStatus::Cancelled => 4,
+            LeaveStatus::Cancelling => 5,
         }
     }
 
@@ -97,6 +107,8 @@ impl LeaveStatus {
             1 => LeaveStatus::Waiting,
             2 => LeaveStatus::Settled,
             3 => LeaveStatus::Alone,
+            4 => LeaveStatus::Cancelled,
+            5 => LeaveStatus::Cancelling,
             _ => LeaveStatus::Pending,
         }
     }

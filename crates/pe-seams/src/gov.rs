@@ -23,10 +23,11 @@
 //!   another member (never its own: that is a `Leave`). [`RemoveReason::Silent`] (S3 v1.14) is one member's vote that
 //!   another has been silent for 30 s (the user's ruling): S3 counts the votes, and the one that brings the
 //!   tally to a quorum takes the member out (agreement.md 8, "Silent members"). The world ignores a vote.
-//!   [`RemoveReason::Departed`] (S3 v1.14) follows such a removal into the world: once S3's epoch drops a member by
-//!   the tally, its members sign a `Remove{k, Departed}`, which S3 makes effective only while k awaits departure
-//!   (removed by the tally, no `Departed{k}` effective since; never for a current member), and pe-replica applies as
-//!   k's leave; duplicates are harmless.
+//!   [`RemoveReason::Departed`] is k's departure: k's own, or another key's by an admin (the coordinator's ruling
+//!   (a) of 2026-12-10); a plain member's of another key is a forged admin claim, its author out (membership.rs,
+//!   pe-replica's world). The
+//!   silence tally that had every member sign one (S3 v1.14) went with the vote in M2 F6: nothing signs one by
+//!   itself on that line.
 //! - **A `Voter`** (S3 v1.16; agreement.md 8, "Non-voters") changes whether a member votes at the next epoch: a
 //!   Protocol entry whose payload is [`Voter::encode`], the key and whether it votes. A non-voter stays a member: its
 //!   entries are cut and judged as any member's, and it receives every cut, but q, the proposer rotation and timeouts
@@ -48,6 +49,11 @@ pub const ADMIT: &[u8] = b"pe.agree.admit/";
 pub const ADMIT_VERSION: u8 = 1;
 /// The admin permission bit: pe-world's `perm::ADMIN`, the one role bit the governance fold reads.
 pub const ROLE_ADMIN: u32 = 1 << 31;
+/// (M2, join alignment C1, the user's choice (a) of 2026-12-09) The most members a session holds: pe-app's player cap.
+/// An `Admit` of a new key into a table already this full has no effect, on every machine, at its place in the agreed
+/// order: of two admins' `Admit`s that each passed their own count, the later one is void, and its joiner is told the
+/// session is full.
+pub const MAX_MEMBERS: usize = 8;
 
 /// The tag a `Remove` payload starts with, then its version ([`REMOVE_VERSION`]); ends in `/` as [`ADMIT`] does.
 pub const REMOVE: &[u8] = b"pe.agree.remove/";

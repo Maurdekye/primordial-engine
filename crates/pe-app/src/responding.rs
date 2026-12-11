@@ -15,10 +15,10 @@
 //!   simulation is stuck. Its frame loop says so instead ([`this_game_stuck`], in [`crate::fps`]), and the simulation
 //!   says how long it was stuck when it resumes ([`was_stuck`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use pe_seams::{MemberKey, NotHeard};
+use pe_seams::{AgreeEvent, MemberKey, NotHeard, PairState, PairView};
 
 use crate::leave::{capitalized, player};
 
@@ -40,6 +40,8 @@ pub struct Reading<'a> {
     /// since a joiner signs nothing until it has started, fetched the cut's state and simulated to the present
     /// (@fable-reviewer's M1).
     pub join_grace_frames: u64,
+    /// Admitted joiners not yet in step with this machine ([`Joining`]): shown as joining, never as not responding.
+    pub catching_up: &'a BTreeSet<MemberKey>,
 }
 
 /// What [`Responding::observe`] says.
@@ -75,7 +77,7 @@ impl Responding {
             self.shown.get(k).map_or(b, |(_, at)| b.min(*at))
         };
         let quiet: Vec<(MemberKey, f64, u64)> = (r.not_heard.members.iter())
-            .filter(|(k, f)| *f >= bound(k) && (r.linked)(*k))
+            .filter(|(k, f)| *f >= bound(k) && (r.linked)(*k) && !r.catching_up.contains(k))
             .map(|(k, f)| (*k, *f as f64 / rate, bound(k)))
             .collect();
         let mut said = Said::default();
@@ -100,9 +102,69 @@ impl Responding {
                 said.notices.push(responding_again(k, s));
             }
         }
-        said.status = status(&quiet, r.members, r.started);
+        let joining: Vec<MemberKey> = r.catching_up.iter().copied().collect();
+        said.status = compose(joining_status(&joining), status(&quiet, r.members, r.started).as_deref());
         said.quiet = quiet.iter().map(|(k, s)| (*k, *s as u32)).collect();
         said
+    }
+}
+
+/// Admitted joiners still catching up, as this machine sees them (M2 F5's public "joined" signal, coordinator ruling
+/// of 2026-12-09): from the joiner's `Admit` (`AgreeEvent::Joined`) until a frame signature from the joiner has been
+/// compared with this machine's (in step, or out of step: either way it has signed, and the desync display takes over;
+/// @fable-reviewer). Meanwhile other players see "Joining: catching up" (the user's 11-20 wording), not "isn't
+/// responding", for at most [`JOINING_SHOWN_FOR`]: past it a joiner nobody kicked is judged like any member again.
+#[derive(Clone, Debug, Default)]
+pub struct Joining {
+    /// Each joiner, and when its `Joined` was first seen here.
+    keys: BTreeMap<MemberKey, Instant>,
+}
+
+/// How long a joiner is shown as joining at most: the join's own bound, `T_join`, plus the backup admins' margin
+/// before they kick a joiner with no signature (one signature interval plus a link's delay, ruled at least about 2 s;
+/// 5 s here [I]). TODO(F6 D): use F5's backup-kick deadline (T_join plus its margin) once @api-eng adds that
+/// constant, so the display stops exempting a joiner when the admins would remove it (@engine-architect).
+pub const JOINING_SHOWN_FOR: Duration = Duration::from_secs(crate::join::T_JOIN.as_secs() + 5);
+
+impl Joining {
+    /// Admissions and removals among agreement's `events`, first seen at `now`. This machine's own admission isn't a
+    /// joiner here (@fable-reviewer's change 1).
+    pub fn events(&mut self, events: &[AgreeEvent], me: Option<MemberKey>, now: Instant) {
+        for e in events {
+            match *e {
+                AgreeEvent::Joined { member, undone: false, .. } if Some(member) != me => {
+                    self.keys.entry(member).or_insert(now);
+                }
+                AgreeEvent::Joined { member, undone: true, .. }
+                | AgreeEvent::Left { member, undone: false, .. }
+                | AgreeEvent::Kicked { member, undone: false, .. } => {
+                    self.keys.remove(&member);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Pair states as this machine (`me`) sees them: a joiner whose signature was compared with `me`'s has joined.
+    pub fn pairs(&mut self, me: Option<MemberKey>, pairs: &[PairView]) {
+        let Some(me) = me else { return };
+        for p in pairs {
+            if matches!(p.state, PairState::InStep { .. } | PairState::Desynced { .. }) {
+                let other = if p.a == me {
+                    p.b
+                } else if p.b == me {
+                    p.a
+                } else {
+                    continue;
+                };
+                self.keys.remove(&other);
+            }
+        }
+    }
+
+    /// The joiners still shown as joining at `now`.
+    pub fn keys(&self, now: Instant) -> BTreeSet<MemberKey> {
+        self.keys.iter().filter(|(_, since)| now.duration_since(**since) < JOINING_SHOWN_FOR).map(|(k, _)| *k).collect()
     }
 }
 
@@ -127,6 +189,15 @@ pub fn status(quiet: &[(MemberKey, f64)], members: usize, started: bool) -> Opti
         let are = if keys.len() == 1 { "is" } else { "are" };
         format!("{line} — nobody can join until {them} {are} back; start a new session to carry on without them")
     })
+}
+
+/// The status line's part about joiners still catching up ([`Joining`]), or `None` when there are none.
+pub fn joining_status(keys: &[MemberKey]) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    // The user's label kept whole after the names (@engine-architect).
+    Some(format!("{} \u{2014} Joining: catching up", capitalized(names(keys))))
 }
 
 /// Whole seconds, floored, as every line here and pe-api say them (@fable-reviewer's L2).
@@ -191,7 +262,95 @@ mod tests {
     }
 
     fn read(r: &mut Responding, nh: &NotHeard, linked: &dyn Fn(MemberKey) -> bool, members: usize) -> Said {
-        r.observe(&Reading { not_heard: nh, rate_hz: 60, linked, members, started: true, join_grace_frames: 1_800 })
+        read_joining(r, nh, linked, members, &BTreeSet::new())
+    }
+
+    fn read_joining(
+        r: &mut Responding,
+        nh: &NotHeard,
+        linked: &dyn Fn(MemberKey) -> bool,
+        members: usize,
+        catching_up: &BTreeSet<MemberKey>,
+    ) -> Said {
+        let reading = Reading {
+            not_heard: nh,
+            rate_hz: 60,
+            linked,
+            members,
+            started: true,
+            join_grace_frames: 1_800,
+            catching_up,
+        };
+        r.observe(&reading)
+    }
+
+    #[test]
+    fn a_joiner_catching_up_is_shown_as_joining_never_as_not_responding() {
+        // M2 F5's joined signal: from its Admit until it is in step here, whatever its silence.
+        let mut r = Responding::default();
+        let up = |_: MemberKey| true;
+        let joining = BTreeSet::from([A]);
+        let nh = NotHeard { members: vec![(A, 9_000), (B, 400)], bound_frames: 300, joining: vec![A] };
+        let s = read_joining(&mut r, &nh, &up, 3, &joining);
+        assert_eq!(
+            s.status.as_deref(),
+            Some("Player 1a1a1a1a \u{2014} Joining: catching up · Player 3c3c3c3c isn't responding (6 s)")
+        );
+        assert_eq!(s.notices, vec!["Player 3c3c3c3c isn't responding.".to_string()], "nothing about A");
+        assert_eq!(s.quiet, vec![(B, 6)], "pe-api's quiet list leaves the joiner out");
+        // In step: from now on A is a member like any other, judged by the usual bound.
+        let s = read(&mut r, &NotHeard { members: vec![(A, 10)], bound_frames: 300, joining: vec![] }, &up, 3);
+        assert_eq!(s.status, None);
+    }
+
+    #[test]
+    fn a_joiner_catches_up_once_a_signature_from_it_is_compared_with_this_machine_s() {
+        const C: MemberKey = MemberKey([0x5e; 32]);
+        const D: MemberKey = MemberKey([0x7f; 32]);
+        let t = Instant::now();
+        let joined = |m, undone| AgreeEvent::Joined { member: m, at: pe_seams::Frame(30), undone, by: B, full: false };
+        let pair = |a, b, state| PairView { a, b, state };
+        let in_step = PairState::InStep { at: pe_seams::Frame(60) };
+        let mut j = Joining::default();
+        // This machine's own admission isn't a joiner here (@fable-reviewer's change 1).
+        j.events(&[joined(A, false), joined(B, false), joined(C, false), joined(D, false)], Some(A), t);
+        assert_eq!(j.keys(t), BTreeSet::from([B, C, D]));
+        // B in step with C, a third party: B is still catching up here. C unknown with this machine: still joining.
+        j.pairs(Some(A), &[pair(B, C, in_step), pair(A, C, PairState::Unknown)]);
+        assert_eq!(j.keys(t), BTreeSet::from([B, C, D]));
+        j.pairs(Some(A), &[pair(A, B, in_step)]);
+        assert_eq!(j.keys(t), BTreeSet::from([C, D]), "B is in step with this machine: joined");
+        // D's first compared signature is out of step: it has signed, so it has joined; the desync display takes over.
+        let roots = [pe_seams::Hash([1; 32]), pe_seams::Hash([2; 32])];
+        let desynced = PairState::Desynced { since: pe_seams::Frame(60), roots, last_in_step: None };
+        j.pairs(Some(A), &[pair(A, D, desynced)]);
+        assert_eq!(j.keys(t), BTreeSet::from([C]));
+        // An admission that lost its effect, or a kick, ends C's join too.
+        let mut k = j.clone();
+        k.events(&[joined(C, true)], Some(A), t);
+        assert!(k.keys(t).is_empty());
+        j.events(&[AgreeEvent::Kicked { member: C, at: pe_seams::Frame(40), undone: false }], Some(A), t);
+        assert!(j.keys(t).is_empty());
+    }
+
+    #[test]
+    fn a_joiner_nobody_kicked_is_shown_as_joining_for_its_join_s_bound_and_then_judged_as_usual() {
+        // @fable-reviewer's change 3: with no admin to kick a stuck join, the exemption ends at T_join plus the margin.
+        let t = Instant::now();
+        let mut j = Joining::default();
+        j.events(
+            &[AgreeEvent::Joined { member: B, at: pe_seams::Frame(30), undone: false, by: A, full: false }],
+            Some(A),
+            t,
+        );
+        assert_eq!(j.keys(t + JOINING_SHOWN_FOR - Duration::from_millis(1)), BTreeSet::from([B]));
+        let past = j.keys(t + JOINING_SHOWN_FOR);
+        assert!(past.is_empty());
+        let mut r = Responding::default();
+        let up = |_: MemberKey| true;
+        let nh = NotHeard { members: vec![(B, 2_100)], bound_frames: 300, joining: vec![B] };
+        let line = read_joining(&mut r, &nh, &up, 3, &past).status.expect("judged as usual: past T_join");
+        assert!(line.starts_with("Player 3c3c3c3c isn't responding (35 s)"), "{line}");
     }
 
     #[test]

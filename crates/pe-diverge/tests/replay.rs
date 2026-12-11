@@ -1,6 +1,6 @@
 //! The `replay-bundle` example (divergence.md 6) on the real world: a bundle built from a recording replica's state at
-//! `Cv` and its entries replays to the recorder's roots, and a bundle missing one entry first differs where that entry
-//! applies.
+//! a base and its entries replays to the recorder's roots, and a bundle missing one entry first differs where that
+//! entry applies.
 
 #[allow(dead_code)]
 #[path = "../examples/replay-bundle.rs"]
@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pe_diverge::evidence::all_keys;
-use pe_diverge::{CvState, FaultBundle};
+use pe_diverge::{BaseState, FaultBundle};
 use pe_replica::logic::LogicRunner;
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Offset,
-    Pos, Replica, SignedEntry, SimRate,
+    Class, DomainId, EntrySource, Frame, Hash, HoldAt, HostTime, LineId, MemberKey, ObjectId, Offset, Pos, Replica,
+    SignedEntry, SimRate,
 };
 use pe_sim::Transform;
 use pe_world::components::{Body, Shape, body_kind, shape_kind};
@@ -77,7 +77,7 @@ fn drop(x: f64, y: f64) -> Bytes {
     }
 }
 
-/// Balls dropped by editor 0 at frames 2 and 5 (before `Cv` = 8) and 12 and 20 (in the window).
+/// Balls dropped by editor 0 at frames 2 and 5 (before the base, 8) and 12 and 20 (in the window).
 fn scene() -> Vec<SignedEntry> {
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 0);
@@ -95,29 +95,23 @@ struct Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
     }
 }
 
-const CV: u64 = 8;
-const C: u64 = 32;
+/// The bundle's base (a grid frame at or below the last frame in step), and `at` (the signature frame the desync was
+/// found at).
+const BASE: u64 = 8;
+const AT: u64 = 32;
 
-fn c_ref() -> CutRef {
-    CutRef { line: LineId::origin(), height: 4, frame: Frame(C) }
-}
-
-/// The recorder: all entries from the start, run past `C`.
+/// The recorder: all entries from the start, run past `AT`.
 fn recorder(entries: &[SignedEntry]) -> (ReplicaImpl<PeWorld>, Source) {
     recorder_of(genesis(), entries)
 }
@@ -137,59 +131,140 @@ fn recorder_with(world: World, entries: &[SignedEntry], runner: LogicRunner) -> 
         at.push(e.clone());
         at.sort_by_key(|e| (e.entry.chain, e.entry.seq));
     }
-    r.advance(Frame(C + 8), &mut s);
+    r.advance(Frame(AT + 8), &mut s);
     (r, s)
 }
 
-/// The bundle a member holding the recorder's state at `Cv` writes: its whole state there, as pe-diverge's capture
-/// takes it, the entries stamped in [Cv, C) in the source's order, and `C`'s heads. The cuts take `in_cut`'s entries.
-fn bundle(recorder: &mut ReplicaImpl<PeWorld>, s: &mut Source, in_cut: &[SignedEntry]) -> (FaultBundle, Hash) {
-    let entries = in_cut;
-    let empty = Cut { at: CutRef { line: LineId::origin(), height: 1, frame: Frame(0) }, heads: vec![] };
-    let cv = tool::cut_at(&empty, entries, &CutRef { line: LineId::origin(), height: 1, frame: Frame(CV) }, CV);
-    let root = recorder.root_at_cut(&cv, s).expect("the recorder's root at Cv");
+/// The state the recorder holds at `frame` (`hold_at`, as a donor holds one): its root and heads.
+fn held(recorder: &mut ReplicaImpl<PeWorld>, s: &Source, frame: u64) -> (Hash, Vec<pe_seams::ChainHead>) {
+    match Replica::hold_at(recorder, Frame(frame), None, s) {
+        HoldAt::Held(f, root, heads) => {
+            assert_eq!(f, Frame(frame), "the recorder keeps a state at {frame}");
+            (root, heads)
+        }
+        other => panic!("the recorder holds no state at {frame}: {other:?}"),
+    }
+}
+
+/// The bundle a member holding the recorder's state writes: its whole state at the base, the entries stamped in
+/// [base, at) in the source's order with `extra` (carried, but not applied by the recorder), and its root and heads at
+/// `at`. Returns the bundle and that root.
+fn bundle(recorder: &mut ReplicaImpl<PeWorld>, s: &mut Source, extra: &[SignedEntry]) -> (FaultBundle, Hash) {
+    let (root, heads) = held(recorder, s, BASE);
     let records = {
         let tree = recorder.tree(&root).expect("held");
         tree.export(&all_keys(&*tree).expect("a whole tree"))
     };
-    let state = CvState {
-        cv: cv.clone(),
+    let state = BaseState {
+        frame: Frame(BASE),
+        heads,
         root,
         domain: DomainId(0),
         rate_hz: SimRate::DEFAULT.hz(),
         records,
         physics: recorder.physics_image(&root),
     };
-    let c = tool::cut_at(&cv, entries, &c_ref(), C);
-    let at_c = recorder.root_at_cut(&c, s).expect("the recorder's root at C");
-    let carried = (CV..C).flat_map(|f| s.entries_at(Frame(f)).unwrap_or(&[]).to_vec());
+    let (at_root, at_heads) = held(recorder, s, AT);
+    let mut carried: Vec<SignedEntry> =
+        (BASE..AT).flat_map(|f| s.entries_at(Frame(f)).unwrap_or(&[]).to_vec()).chain(extra.iter().cloned()).collect();
+    carried.sort_by_key(|e| (e.entry.stamp, e.entry.chain, e.entry.seq));
     let b = FaultBundle {
-        cv: Some((cv.at, root)),
-        cut: c_ref(),
-        agreed_root: at_c,
-        state_at_cv: state.encode().expect("encodes"),
-        entries: carried.map(|e| Bytes::from(e.encode())).collect(),
-        cut_heads: c.heads.clone(),
+        line: LineId::origin(),
+        at: Frame(AT),
+        my_root: at_root,
+        base: Some((Frame(BASE), root)),
+        state_at_base: state.encode().expect("encodes"),
+        entries: carried.iter().map(|e| Bytes::from(e.encode())).collect(),
+        heads: at_heads,
         ..FaultBundle::default()
     };
-    (b, at_c)
+    (b, at_root)
 }
 
 #[test]
-fn a_bundle_replays_to_the_recorder_s_root_at_the_cut() {
+fn a_bundle_replays_to_the_recorder_s_root_at_the_signature_frame() {
     let entries = scene();
     let (mut recorder, mut s) = recorder(&entries);
-    let (b, at_c) = bundle(&mut recorder, &mut s, &entries);
+    let (b, at_root) = bundle(&mut recorder, &mut s, &[]);
     assert_eq!(b.entries.len(), 2, "the entries at 12 and 20");
     let b = FaultBundle::decode(&b.encode().unwrap()).expect("the bundle round-trips");
     let r = tool::replay(&b, tool::MAX_FRAMES, false).expect("it replays");
-    assert_eq!((r.cv, r.c, r.roots.len()), (CV, C, (C - CV + 1) as usize));
-    assert_eq!(r.at_c, Some(at_c), "this build reproduces the agreed root at C");
-    // Every frame's root is the recorder's at the same cut.
+    assert_eq!((r.base, r.at, r.roots.len()), (BASE, AT, 4), "the grid frames 8, 16, 24 and 32");
+    assert_eq!(r.at_root, Some(at_root), "this build reproduces this machine's root at `at`");
+    // Every grid frame's root is the recorder's there.
     for (f, root) in &r.roots {
         assert!(root.is_ok(), "frame {f} has a root: {root:?}");
-        let cut = tool::cut_at(&CvState::decode(&b.state_at_cv).unwrap().cv, &entries, &c_ref(), *f);
-        assert_eq!(root.as_ref().ok(), recorder.root_at_cut(&cut, &mut s).ok().as_ref(), "frame {f}");
+        assert_eq!(root.as_ref().ok(), recorder.grid_root(Frame(*f)).as_ref(), "frame {f}");
+    }
+}
+
+/// D7: pe-diverge's own capture (`Diverge::capture_evidence`, as pe-app calls it on an episode's first bundle) makes a
+/// bundle that replays to the recorder's root at `at`, from the newest state it holds at or below the last frame in
+/// step.
+#[test]
+fn pe_diverge_s_capture_replays_to_the_recorder_s_root() {
+    let entries = scene();
+    let (mut recorder, s) = recorder(&entries);
+    let (at_root, _) = held(&mut recorder, &s, AT);
+    let mut d = pe_diverge::Diverge::new(MemberKey([1; 32]), pe_diverge::Config::default());
+    let mut b = FaultBundle {
+        line: LineId::origin(),
+        at: Frame(AT),
+        last_in_step: Some(Frame(12)),
+        my_root: at_root,
+        ..FaultBundle::default()
+    };
+    assert!(d.capture_evidence(&mut b, &mut recorder, &s, SimRate::DEFAULT.hz()));
+    let (base, _) = b.base.expect("a base");
+    assert!(base <= Frame(12), "at or below the last frame in step: {base:?}");
+    assert!(!b.heads.is_empty() && b.runner.is_some());
+    let r = tool::replay(&b, tool::MAX_FRAMES, false).expect("it replays");
+    assert_eq!(r.at_root, Some(at_root), "this build reproduces this machine's root at `at`");
+    assert_eq!(d.counters().evidence_skipped, 0);
+    // Over the bound, it is left out and counted.
+    let small = pe_diverge::Config { evidence_max_bytes: 64, ..pe_diverge::Config::default() };
+    let mut d = pe_diverge::Diverge::new(MemberKey([1; 32]), small);
+    let mut b = FaultBundle { line: LineId::origin(), at: Frame(AT), ..FaultBundle::default() };
+    assert!(!d.capture_evidence(&mut b, &mut recorder, &s, SimRate::DEFAULT.hz()));
+    assert!(b.state_at_base.is_empty());
+    assert_eq!(d.counters().evidence_skipped, 1);
+}
+
+/// The capture's cost (divergence.md 6's open [I], and @coordinator-opus's ask before any damping): pe-diverge's
+/// `capture_evidence` on the M1 pit at 200 and 500 balls, on the simulation thread, timed three times each. A
+/// measurement, printed; it asserts only that each capture succeeds. Release only.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing: release only")]
+fn the_capture_s_cost_on_the_m1_pit() {
+    for balls in [200usize, 500] {
+        let session = pe_world::preset::Session {
+            seed: 11,
+            origin: Pos::ORIGIN,
+            preset: pe_world::preset::Preset::BallPit { balls },
+            line: LineId(Hash([5; 32])),
+            rate: SimRate::DEFAULT,
+            gravity: pe_world::GRAVITY,
+            agree: b"pe-agree's settings".to_vec(),
+            members: (0..2).map(|i| (keys().key(i), perm::ADMIN | perm::EDIT)).collect(),
+        };
+        let world = pe_world::preset::m1_session(&session, BlobStore::default()).expect("the pit");
+        let (mut recorder, s) = recorder_of(world, &[]);
+        let mut times = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..3 {
+            let mut d = pe_diverge::Diverge::new(MemberKey([1; 32]), pe_diverge::Config::default());
+            let mut b = FaultBundle {
+                line: LineId::origin(),
+                at: Frame(AT),
+                last_in_step: Some(Frame(16)),
+                ..FaultBundle::default()
+            };
+            let t = std::time::Instant::now();
+            assert!(d.capture_evidence(&mut b, &mut recorder, &s, SimRate::DEFAULT.hz()), "{balls} balls");
+            times.push(t.elapsed());
+            bytes = b.state_at_base.len() + b.entries.iter().map(Bytes::len).sum::<usize>();
+        }
+        println!("capture at {balls} balls: {times:?}, {bytes} bytes of evidence");
     }
 }
 
@@ -197,33 +272,32 @@ fn a_bundle_replays_to_the_recorder_s_root_at_the_cut() {
 fn a_bundle_missing_an_entry_first_differs_where_it_applies() {
     let entries = scene();
     let (mut recorder, mut s) = recorder(&entries);
-    let (b, at_c) = bundle(&mut recorder, &mut s, &entries);
+    let (b, at_root) = bundle(&mut recorder, &mut s, &[]);
     let full = tool::replay(&b, tool::MAX_FRAMES, false).expect("it replays");
     let mut short = b.clone();
     short.entries.pop(); // the entry stamped 20
     let r = tool::replay(&short, tool::MAX_FRAMES, false).expect("it replays");
-    assert_eq!(full.first_difference(&r), Some(21), "the frame-20 entry is in effect from the cut at 21 up");
-    assert_ne!(r.at_c, Some(at_c));
+    assert_eq!(full.first_difference(&r), Some(24), "the frame-20 entry is in effect from the grid frame at 24 up");
+    assert_ne!(r.at_root, Some(at_root));
 }
 
 #[test]
-fn a_carried_entry_the_cut_does_not_include_is_left_out() {
-    // Editor 1's drop at 24 is stamped below C but included only by a later cut. The recorder's S3 serves it, so the
-    // bundle carries it; with C's heads the replay leaves it out and reproduces the agreed root at C.
+fn a_carried_entry_the_heads_do_not_include_is_left_out() {
+    // Editor 1's drop at 24 is stamped below `at` but arrived late: the source held it when the bundle was written, so
+    // the bundle carries it, but this machine hadn't applied it. With the heads at `at` the replay leaves it out and
+    // reproduces this machine's root there.
     let scene = scene();
     let keys = keys();
     let late = EntryBuilder::new(&keys, 1).next(Class::Edit, Frame(24), drop(-0.7, 1.4));
-    let mut all = scene.clone();
-    all.push(late);
-    let (mut recorder, mut s) = recorder(&all);
-    let (b, at_c) = bundle(&mut recorder, &mut s, &scene);
+    let (mut recorder, mut s) = recorder(&scene);
+    let (b, at_root) = bundle(&mut recorder, &mut s, &[late]);
     assert_eq!(b.entries.len(), 3, "the late entry is carried");
     let r = tool::replay(&b, tool::MAX_FRAMES, false).expect("it replays");
-    assert_eq!((r.at_c, r.not_in_c), (Some(at_c), 1));
-    // Without C's heads, the rebuilt cut takes the late entry too, and misses the agreed root.
+    assert_eq!((r.at_root, r.not_in_heads), (Some(at_root), 1));
+    // Without the heads, the replay steps the late entry too, and misses the root.
     let mut old = b.clone();
-    old.cut_heads.clear();
-    assert_ne!(tool::replay(&old, tool::MAX_FRAMES, false).expect("it replays").at_c, Some(at_c));
+    old.heads.clear();
+    assert_ne!(tool::replay(&old, tool::MAX_FRAMES, false).expect("it replays").at_root, Some(at_root));
 }
 
 #[test]
@@ -231,27 +305,27 @@ fn a_mesh_missing_from_the_local_store_is_named() {
     let blobs = BlobStore::default();
     let entries = scene();
     let (mut recorder, mut s) = recorder_of(genesis_in(blobs.clone(), true), &entries);
-    let (b, at_c) = bundle(&mut recorder, &mut s, &entries);
+    let (b, at_root) = bundle(&mut recorder, &mut s, &[]);
     let e = tool::replay(&b, tool::MAX_FRAMES, false).expect_err("the mesh is not here");
     assert!(e.starts_with("blob ") && e.contains("is not in the local store"), "{e}");
     let r = tool::replay_with(&b, tool::MAX_FRAMES, blobs, false).expect("with the store, it replays");
-    assert_eq!(r.at_c, Some(at_c));
+    assert_eq!(r.at_root, Some(at_root));
 }
 
 #[test]
 fn a_state_that_does_not_check_is_refused() {
     let entries = scene();
     let (mut recorder, mut s) = recorder(&entries);
-    let (mut b, _) = bundle(&mut recorder, &mut s, &entries);
-    let mut st = CvState::decode(&b.state_at_cv).unwrap();
+    let (mut b, _) = bundle(&mut recorder, &mut s, &[]);
+    let mut st = BaseState::decode(&b.state_at_base).unwrap();
     let i = st.records.iter().position(|r| matches!(r.key, pe_seams::LeafKey::Object(_))).expect("an object");
     let mut bytes = st.records[i].bytes.to_vec();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     st.records[i].bytes = Bytes::from(bytes);
-    b.state_at_cv = st.encode().unwrap();
+    b.state_at_base = st.encode().unwrap();
     let e = tool::replay(&b, tool::MAX_FRAMES, false).expect_err("refused");
-    assert!(e.starts_with("the state at Cv does not import"), "{e}");
+    assert!(e.starts_with("the state at the base does not import"), "{e}");
     assert!(tool::replay(&FaultBundle::default(), 10, false).unwrap_err().starts_with("the bundle carries no state"));
 }
 
@@ -261,13 +335,13 @@ fn a_state_that_does_not_check_is_refused() {
 fn a_bundle_from_another_script_runner_is_refused_unless_allowed() {
     let entries = scene();
     let (mut recorder, mut s) = recorder(&entries);
-    let (mut b, at_c) = bundle(&mut recorder, &mut s, &entries);
+    let (mut b, at_root) = bundle(&mut recorder, &mut s, &[]);
     b.runner = Some(Bytes::from_static(b"another runner"));
     let e = tool::replay(&b, tool::MAX_FRAMES, false).expect_err("refused");
     assert!(e.starts_with("the bundle's script runner differs from this build's"), "{e}");
     let r = tool::replay(&b, tool::MAX_FRAMES, true).expect("allowed");
     assert!(r.other_runner);
-    assert_eq!(r.at_c, Some(at_c));
+    assert_eq!(r.at_root, Some(at_root));
     // This build's own identity replays unmarked.
     b.runner =
         Some(pe_replica::ScriptRunner::identity(&pe_replica::logic::LogicRunner::with_defaults().expect("a runner")));
@@ -280,7 +354,7 @@ fn a_bundle_from_another_script_runner_is_refused_unless_allowed() {
 fn a_carried_module_whose_bytes_are_not_its_hash_is_refused() {
     let entries = scene();
     let (mut recorder, mut s) = recorder(&entries);
-    let (mut b, _) = bundle(&mut recorder, &mut s, &entries);
+    let (mut b, _) = bundle(&mut recorder, &mut s, &[]);
     b.modules = vec![(Hash([0x3c; 32]), Some(Bytes::from_static(b"\0asm\x01\0\0\0")))];
     let e = tool::replay(&b, tool::MAX_FRAMES, false).expect_err("refused");
     assert!(e.starts_with(&format!("module {} does not load", "3c".repeat(32))), "{e}");
@@ -389,7 +463,7 @@ mod lamp {
 
     /// The feature's purpose (divergence.md 6, @engine-architect's M2 on the item): a bundle from a scripted run
     /// carries the runner's identity and the lamp's metered bytes; a replay on this build loads them, the world's row
-    /// activates the lamp, and it reaches the recorder's root at `C`, frame by frame equal to the recorder's. Red
+    /// activates the lamp, and it reaches the recorder's root at `at`, frame by frame equal to the recorder's. Red
     /// control: the same bundle without the module's bytes is refused, naming the module.
     #[test]
     fn a_scripted_bundle_replays_with_its_module_to_the_recorder_s_root() {
@@ -398,11 +472,11 @@ mod lamp {
             let module = runner.insert(wasm()).expect("the lamp loads");
             assert_eq!(module, parts().0);
             let (mut recorder, mut s) = recorder_with(lit(), &[], runner);
-            let (mut b, at_c) = bundle(&mut recorder, &mut s, &[]);
+            let (mut b, at_root) = bundle(&mut recorder, &mut s, &[]);
             b.runner = recorder.runner_identity().map(|r| r.0);
             b.modules = vec![(module, recorder.module(&module))];
             assert!(b.modules[0].1.is_some(), "the recorder holds the lamp's metered bytes");
-            let b = FaultBundle::decode(&b.encode().unwrap()).expect("v6 round-trips");
+            let b = FaultBundle::decode(&b.encode().unwrap()).expect("it round-trips");
             // The script's source archive is a blob the world names: blobs aren't in a bundle, so the replaying
             // machine's store holds it (as for a mesh).
             let store = || {
@@ -412,12 +486,9 @@ mod lamp {
             };
             let r = tool::replay_with(&b, tool::MAX_FRAMES, store(), false).expect("it replays");
             assert!(!r.other_runner);
-            assert_eq!(r.at_c, Some(at_c), "the recorder's root at C");
+            assert_eq!(r.at_root, Some(at_root), "the recorder's root at `at`");
             for (f, root) in &r.roots {
-                let cut = tool::cut_at(&b_cv(&b), &[], &c_ref(), *f);
-                let want =
-                    if *f == C { Ok(at_c) } else { recorder.root_at_cut(&cut, &mut s).map_err(|e| format!("{e:?}")) };
-                assert_eq!(*root, want, "frame {f}");
+                assert_eq!(root.as_ref().ok(), recorder.grid_root(Frame(*f)).as_ref(), "frame {f}");
             }
             // Red control: the module named by the state but not carried.
             let mut lacking = b.clone();
@@ -426,10 +497,5 @@ mod lamp {
             let hex: String = module.0.iter().map(|x| format!("{x:02x}")).collect();
             assert_eq!(e, format!("module {hex} is named by the state but not carried by the bundle"));
         });
-    }
-
-    /// `Cv`'s cut, from the bundle's state.
-    fn b_cv(b: &FaultBundle) -> Cut {
-        pe_diverge::CvState::decode(&b.state_at_cv).expect("a state").cv
     }
 }

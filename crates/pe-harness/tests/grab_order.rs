@@ -27,6 +27,8 @@ fn grab_run(hand_lag: u64) -> BallPitRun {
         end: 3 * SEC,
         pushes: Vec::new(),
         hand_pushes: Vec::new(),
+        faults: Vec::new(),
+        faulty: Vec::new(),
     };
     let key = ballpit::keys(cfg.members).sorted_keys()[MEMBER as usize - 1];
     let script = move |id: u32, world: &pe_world::World, balls: &[pe_seams::ObjectId], node: ballpit::Member| {

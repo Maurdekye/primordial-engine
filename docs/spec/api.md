@@ -38,12 +38,12 @@ every other call for up to 10 s; there was no transaction, change feed, undo or 
 1. **It never blocks the simulation.** Handlers read a published snapshot and hand transactions to the simulation
    thread through a bounded queue. Nothing in pe-api takes a lock the simulation thread waits on (file 06, A1).
 2. **It never makes its caller wait for agreement** (the governing principle). A transaction applies
-   at once on the local machine, as a prediction, like a player's own action. Its finality, or a later refusal,
+   at once on the local machine, as a prediction, like a player's own action. Its settling, or a later refusal,
    arrives through `watch` (or through `apply` when the caller asks it to wait).
 3. **One set of rules.** A dry run, the local prediction and every machine's ordered step validate a transaction
    with the same pure function of pe-world. The API adds no rule of its own beyond its rate and size limits.
-4. **Nothing the API returns is a promise until it is final.** Every result names the frame it read and the newest
-   final frame.
+4. **Nothing the API returns is a promise.** Every result names the frame it read and the newest settled frame, the
+   most this machine can say: it expects no rollback below it (5.1, "Settled").
 5. **Rights come from the token, never from arguments** (kept from the old pe-mcp [V `src/auth.rs`]). The world's own
    permissions are checked again by every machine at the ordered frame.
 6. **Peer-authored text is data.** Object names and string fields written by other players reach an agent only
@@ -304,7 +304,7 @@ agent can tell in advance what will be refused). In M1 roles follow world-model.
 world's creator is its only admin; friends join as Guest, a role with `EDIT`; the confidants of the world's admins
 join as admins. Every admin is a co-owner; there is no world-owner field (10.5). Also: the world's line id and name; every
 member of the world with its role, each marked whether it is here, then anyone here whose admission hasn't stepped
-yet, as a watcher; the local frame, the newest final frame and the tick rate; the link state in the
+yet, as a watcher; the local frame, the newest settled frame and the tick rate; the link state in the
 player's words (`fine`, `thin`, `some actions dropped`, `catching up`, `watching only`; file 08, A6); the player's
 scale; the API's limits (9.3); and `kept`, whether an admin of the world is present (file 18, 2.2; gnosarium-ux
 draft 6). The user ruled (file 18, 6-7): a session with no admin keeps nothing unless an admin joins before it ends,
@@ -315,9 +315,17 @@ While this machine is catching up (a joiner watches first and acts once caught u
 with `not_ready`.
 
 **Verdicts on a diverged replica** (coordinator; S5 v1.5):
-- `final_frame` is the frame of the replica's agreed cut: the verdict of a change stamped below it is final and
-  agrees with every honest replica, and it never goes backwards. A cut at frame `f` covers the changes stamped
-  below `f` (S3), so a change stamped at `final_frame` itself is not yet final.
+- `settled_frame` (S6 v1.19; U4 a, the user's: the surface says "settled", never "final"). **Settled:** on this
+  machine, every present member has said it will stamp nothing earlier, and this machine can vouch for every frame
+  below it. So no rollback here is expected to change a frame below it, and it never goes backwards (pe-api reports
+  the highest it has told, per API instance; a new session starts its own, since frames restart). A change's
+  `status` and `settled` flag follow the same rule; the floor only keeps the number from falling. It is this
+  machine's own view, so it can differ between machines. It stands still while a member is silent, and while this
+  machine waits on something of its own: a script it lacks or hasn't stepped in yet, its own code's preview, or an
+  action it couldn't apply. It does not mean the other machines have the same actions, or have reached the same
+  state. **An action can still arrive below it** (a fault, or a dishonest member's broken promise) **and is applied
+  then**: the change log reports what it changed with `corrected` (5.4). A change stamped at `settled_frame` itself
+  is not yet settled.
 - `session` carries `health`, read from the view, never inferred from two frame numbers: `agreed`, or
   `{"repairing": {"since": frame}}`. `watch`'s `session` items report each change of it as `health_changed`:
   `repairing` before the rest of its view's news, `agreed` after the repair's verdicts.
@@ -356,8 +364,8 @@ with `not_ready`.
 ### 5.2 `query`
 
 Reads one snapshot. `Query`:
-- `at`: `"latest"` (default: the newest published frame, which is predicted), `"final"` (the newest final cut), or a
-  frame still retained (9.1).
+- `at`: `"latest"` (default: the newest published frame, which is predicted), `"settled"` (the state at the newest
+  settled frame, 5.1), or a frame still retained (9.1).
 - `where`, a selector, one of:
   - `{"id": "o:…"}` or `{"ids": [...]}`; `{"path": "/Table/*"}` (`*` one level, `**` any depth);
   - `{"name": "Lamp"}` (exact) or `{"name_like": "lamp"}` (case-insensitive substring);
@@ -385,7 +393,7 @@ Reads one snapshot. `Query`:
   byte cap, with `more`).
 - `count_only: true` returns the count and no objects.
 
-The result: `frame`, `final_frame`, `objects` (each with `id`, `name`, `parent`, `version`, `creator`, `held_by` if
+The result: `frame`, `settled_frame`, `objects` (each with `id`, `name`, `parent`, `version`, `creator`, `held_by` if
 held, `protected_by` if protected, and the `components` asked for), and `more`. Every version returned enters the
 connection's table (4.2).
 
@@ -510,9 +518,9 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
 
 `ApplyOpts`:
 - `mode`: `live` (default) or `dry_run`; in M2, `in_fork`.
-- `wait`: `"local"` (default), which returns once this machine has applied it or refused it; `"final"`, which returns
-  once it is final, refused or dropped; `"none"`, which returns at once with `queued`. `timeout_ms` bounds the wait
-  (default 2,000, at most 10,000); past it the result is the state reached so far.
+- `wait`: `"local"` (default), which returns once this machine has applied it or refused it; `"settled"`, which
+  returns once it is settled, refused or dropped; `"none"`, which returns at once with `queued`. `timeout_ms` bounds
+  the wait (default 2,000, at most 10,000); past it the result is the state reached so far.
 
 #### 5.3.1 Templates
 
@@ -556,7 +564,7 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
 
 #### 5.3.2 The outcome, and the life of a change
 
-An `Outcome`: `status`, `change` (the transaction id), `frame` (its stamp, once it has one), `final_frame`, `dry_run`
+An `Outcome`: `status`, `change` (the transaction id), `frame` (its stamp, once it has one), `settled_frame`, `dry_run`
 (first, when true), `created` (each `$ref` with its id and version), `changed` (ids with their new versions), `count`
 (objects written or created; a copy or a template counts every object it makes), `orphaned` (creates and
 reparents whose parent was gone, 4.2), `resent_as` (the entry that carried it, when the re-send backstop re-sent it,
@@ -565,11 +573,11 @@ reparents whose parent was gone, 4.2), `resent_as` (the entry that carried it, w
 | `status` | Meaning |
 |---|---|
 | `queued` | Accepted by the API, not yet stepped (`wait: "none"`, or the wait ran out) |
-| `accepted` | Applied on this machine at frame F, its stamp. Others see it within about one network delay. Not final |
-| `final` | Applied by the ordered step at F, a final cut covering F includes it without voiding it (never the frame alone), and `final_frame` (5.1) is past F, so this machine's verdict is the quorum's. It can no longer be undone except by a new change |
-| `refused` | Refused, with a reason. `final: false` while this machine's check refused it before ordering or the refusal is still predicted; `final: true` once a final cut includes it and `final_frame` is past F |
-| `dropped` | Voided by a final cut (late, or back-stamped; S3 v1.1), or recorded by the replica as left out of the final order, so no replica applies it: its local effect is undone everywhere. Whichever says it first is told; the other adds nothing. A change stamped below a final cut's frame that the cut does not include is still pending, not dropped, until a later cut includes or voids it. A change of this machine's API voided as late is not dropped but re-sent (9.4): it is `dropped` only if no re-send of it applied within the one-minute bound, and is then held for its author to apply or discard (`held`) |
-| `unknown` | In the final order, but stepped here on a state a repair replaced (5.1): whether it happened is not known here. `repaired_at` names the cut's frame; re-read the state by query. Final: it never changes again |
+| `accepted` | Applied on this machine at frame F, its stamp. Others see it within about one network delay. Not settled |
+| `settled` | Applied at F, and `settled_frame` (5.1) is past F: no rollback here is expected to change it. This machine's own view, not the others'. A late action below F can still change it, and is then reported again with `corrected` (5.4) |
+| `refused` | Refused, with a reason. `settled: false` while the refusal can still change (this machine's check refused it before it was stamped, or the refusal is predicted); `settled: true` once `settled_frame` is past F |
+| `dropped` | Voided (late, back-stamped, on a fork's losing branch, or unserved; S3 v1.1, M2 F6), or recorded by the replica as left out of the order, so no replica applies it: its local effect is undone everywhere. Whichever says it first is told; the other adds nothing. A change of this machine's API voided as late is not dropped but re-sent (9.4): it is `dropped` only if no re-send of it applied within the one-minute bound, and is then held for its author to apply or discard (`held`) |
+| `unknown` | In the order, but stepped here on a state a repair replaced (5.1): whether it happened is not known here. `repaired_at` names the repair's frame; re-read the state by query. It never changes again |
 
 - An `accepted` change can still become `refused` when an earlier conflicting change from another machine arrives
   and the replica re-steps (file 14, P4). That is the stale edit seen from the loser.
@@ -577,7 +585,7 @@ reparents whose parent was gone, 4.2), `resent_as` (the entry that carried it, w
 - **A re-sent change keeps its id.** The caller's `change` stays the one `apply` returned; `resent_as` names the
   entry now carrying it, and `frame`, `created` and `changed` are that entry's. Its created objects have new ids
   (ids derive from the entry, 4.3), which `created` gives under the caller's `$names` (9.4).
-- **A `code` change reports twice** (7): once when its entry is final, as any change, and once more when its
+- **A `code` change reports twice** (7): once when its entry is settled, as any change, and once more when its
   version activates or is voided (`activated`/`voided` in `mine`, 7). 9.4's "one notice" covers only the re-send
   backstop, which never takes code.
 
@@ -586,7 +594,7 @@ reparents whose parent was gone, 4.2), `resent_as` (the entry that carried it, w
 One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry run:
 
 ```json
-{ "status": "refused", "final": false, "change": "x:…",
+{ "status": "refused", "settled": false, "change": "x:…",
   "code": "stale_version",
   "message": "Bob moved \"Lamp (left)\" after you read it.",
   "op": 4,
@@ -613,7 +621,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 | `rate_limited` | Past the principal's rate (9.3) | `retry_after_ms` |
 | `not_ready` | This machine is still catching up; or its frame clock is catching up with its own last stamp (agreement's `BelowOwnStamp`: retry in a moment) | — |
 | `compile` | A `code` op whose source does not compile on the author's machine. Only at submission: no entry is made (section 7) | `diagnostics` |
-| `dropped` | The change arrived too late and was undone (status `dropped`); for this machine's own changes, only once re-sending it for a minute failed, and then held (9.4) | `resent_as`, when it was re-sent; `held`, the batch to apply or discard |
+| `dropped` | The change was undone and no machine applies it (status `dropped`); for this machine's own changes, only once re-sending it for a minute failed, and then held (9.4) | `resent_as`, when it was re-sent; `held`, the batch to apply or discard |
 
 - `message` is one sentence, engine-written, safe to show a player; peer text in it is quoted (rule 6). Its wording
   is @gnosarium-ux's (api-surface.md 3.5). `next` is for agents; a person's interface shows buttons instead
@@ -639,23 +647,24 @@ A change feed with a cursor. `Filter`:
 - `where`: a selector, as in a query, narrowing everything below to those objects. It is matched once per call
   against the newest snapshot, so an object deleted before the call is named by its id [I]. With ids, a filter costs a lookup
   per change, so an inspector may keep one open per selected object (inspector.md 7, ask 2).
-- `changes`: edits by anyone: `{change, by, producer, label, frame, final, created: [...], deleted: [...],
+- `changes`: edits by anyone: `{change, by, producer, label, frame, settled, created: [...], deleted: [...],
   reparented: [...], set: [{id, field, value?}]}`. Values are included only for fields `fields` names, or 500
   recoloured balls would flood the agent.
 - `mine`: status changes of this caller's own transactions, with the refusal envelope (always on). A change the
-  re-send backstop takes up (9.4) reports nothing more until its final outcome, which comes as one item, with
+  re-send backstop takes up (9.4) reports nothing more until its last outcome, which comes as one item, with
   `resent_as`. After a repair
   (5.1), each affected change of the caller's resolves once, explicitly, as `unknown` with `repaired_at` (the cut
   it was repaired to), never left pending: whether it happened is not known, so the agent re-reads the state by
   query. A client matching on status must handle `unknown`.
-- `session`: members joining and leaving, this machine catching up, the newest final frame when it moves, and the
+- `session`: members joining and leaving, this machine catching up, the newest settled frame when it moves (the
+  `settled` event), and the
   replica's health when it changes (`health_changed`, 5.1).
 - `motion`: off by default. **Simulation is not a change**: bodies moving and logic-written fields do not appear in
   `changes`. An agent that wants motion queries poses. `motion: {"every_ms": 250}` with a `where` of at most 16 ids
   adds sampled poses of those objects [I].
-- `final_only: true` holds changes back until final, at the cost of about one cut's delay.
-- **In M1** finality is decided only for this machine's own changes (`mine`), from the final cuts (5.3.2), so a
-  `changes` item's `final` is always false, and `final_only` and `motion` are refused as `invalid_argument` (not yet
+- `settled_only: true` holds changes back until settled.
+- **For now** settling is decided only for this machine's own changes (`mine`, 5.3.2), so a `changes` item's
+  `settled` is always false, and `settled_only` and `motion` are refused as `invalid_argument` (not yet
   available). A per-entry decision for everyone's changes needs each stepped entry's chain and seq (later).
 
 Behaviour:
@@ -666,18 +675,19 @@ Behaviour:
   fresh cursor; the caller re-reads by query.
 - **Rollback**: when a re-step changes what a frame did, the feed reports it as a new item for the same change (its
   status moves in `mine`; an edit that no longer happened is `retracted`). It never rewrites items already delivered.
-- **Corrections** (v0.1.3, S5 v1.13, S6 v1.15): a final status can change. A late change applied where its stamp
-  falls, below the final frame, is re-run off the live loop and swapped in, so a change reported final may now have
-  applied differently, been refused, or applied after all. That record comes as a new item with `"corrected": true`,
-  in `mine` (the new status, still `final`) and in `changes` (an edit that no longer happened is `retracted` and
+- **Corrections** (v0.1.3, S5 v1.13, S6 v1.15): a settled status can change. A late change applied where its stamp
+  falls, below the settled frame (5.1: settled is this machine's own view, and an action can still arrive below
+  it), is re-run off the live loop and swapped in, so a change reported settled may now have applied differently,
+  been refused, or applied after all. That record comes as a new item with `"corrected": true`, in `mine` (the new
+  status, still `settled`) and in `changes` (an edit that no longer happened is `retracted` and
   `corrected`). A correction that restates the status already told is not reported. pe-render shows no notice for it
-  (the coordinator's ruling for v0.1.3). A client that acts on `final` must accept a later `corrected` item for the
-  same change.
+  (the coordinator's ruling for v0.1.3). A client that acts on `settled` must accept a later `corrected` item for
+  the same change.
 - Every version a watch result carries enters the connection's table (4.2).
 
 ### 5.5 `history` and `revert`
 
-- `history` lists changes, newest first: `{change, by, producer, label, frame, final, status, summary}`. The `summary`
+- `history` lists changes, newest first: `{change, by, producer, label, frame, settled, status, summary}`. The `summary`
   is engine-written ("Created Red cube under Table"; capped). Filters: objects (and optionally their subtrees), member,
   producer kind, a frame range, the caller's own. Paged by cursor.
 - **Revert** builds the inverse of one change and applies it as a new change, labelled "Revert: <label>", with its own
@@ -799,6 +809,8 @@ Tool names use underscores: the Anthropic API accepts only `[a-zA-Z0-9_-]` in to
 
 ## 7. The logic edit in M1 (U1)
 
+*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
+
 The user added a small logic edit to M1; the coordinator brought Cranelift into M1 for it (19:52Z).
 WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`docs/spec/logic.md`, branch
 `ws/logic`, 75ac956, sections 4 and 6). This section gives the API's slots, as agreed with @iter-bench.
@@ -853,7 +865,7 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
 - **Compiling is checked once, at submission.** The author's machine compiles and validates before it submits; a
   failure refuses the `code` op as `compile`, with the diagnostics (a margin, 7.1, is named as such), and no entry
   is made. Once the entry exists, its
-  outcome is the same everywhere: `accepted`, then `final` at the cut, or `stale_version` by its precondition. An
+  outcome is the same everywhere: `accepted`, then `settled` at the cut, or `stale_version` by its precondition. An
   outcome is world state, so it cannot depend on one machine's compiler.
 - **Activation is by attestation** (logic.md 6.2a): every voting machine builds the same source itself, no machine
   runs another's build (Q3c), and the version activates at the frame its quorum of attestations reaches, or the
@@ -866,12 +878,12 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   records a re-simulation no longer produces. It is world state, the same on every machine, and the source of
   `history`'s entry and of Q1 (c)'s "who couldn't build it and why" (`failed`, by `BuildFailure::name()`).
 - **The author is told, in M1** (rulings; @design-reviewer): from
-  `FrameView.activations` at final frames only, one more `mine` item to the commit's principal under the commit's
+  `FrameView.activations` at settled frames only, one more `mine` item to the commit's principal under the commit's
   `change` id: `activated` (`frame`, the objects re-keyed) or `voided` (`kind`: `unattested`,
   `quorum_unreachable` or the world's other kinds; `frame`; `failed`: each member who couldn't build it, with the
   reason's name, never compiler output). `history` shows it as the change's status. Without it an agent would see
-  `final` for a version that never ran.
-  - **Corrections** (v0.1.3, S5 v1.13, S6 v1.15): a late change re-run in below the final frame restates the
+  `settled` for a version that never ran.
+  - **Corrections** (v0.1.3, S5 v1.13, S6 v1.15): a late change re-run in below the settled frame restates the
     activations of the frames it covers. A record equal to the one told is not told again; a different one is told
     once more, marked `corrected`. A retraction of a told key forgets it: `history` and `get` no longer name that fate,
     and the commit's own step, corrected too, says what became of it.
@@ -945,8 +957,8 @@ pub enum BuildRefused {
 - **The machine lane**: `EditQueue::submit_machine(tx)` for the build worker's `AttestBuild` and `BuildFailed`
   (pe-app's build worker calls it; pe-replica never submits). No principal, no bucket, no `mine`, never re-sent
   (a voided attestation is the build worker's to post again while D allows); `history` shows it as the machine's.
-  The re-post is state-based, so it needs no void plumbing and covers a void from any cause: once the final frame
-  passes its attestation's stamp, if the pending commit's `attested` in the final snapshot lacks this member and D
+  The re-post is state-based, so it needs no void plumbing and covers a void from any cause: once the settled frame
+  passes its attestation's stamp, if the pending commit's `attested` in the settled snapshot lacks this member and D
   is still ahead, the worker posts again (@design-reviewer; at n = 2 one late-voided attestation would
   otherwise leave a good commit `unattested` at D).
   Step 2 drains it ahead of the backstop's re-sends and fresh changes: an attestation has a deadline, and nothing an
@@ -1016,19 +1028,21 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
 
 ### 9.1 Snapshots and retention
 
+*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
+
 - After each frame, the simulation thread publishes one value through the snapshot port: the world snapshot
-  (pe-world's, cheap by structural sharing, plan 2.1), the frame, the newest final frame, and the frame's change
+  (pe-world's, cheap by structural sharing, plan 2.1), the frame, the newest settled frame, and the frame's change
   record: the edit entries stepped, with their outcomes (including re-stepped frames, whose newest verdict wins) and
   their inverses (5.5).
 - pe-api keeps the newest published value and those of the last 2 s (a parameter) for `latest`, `at`, `base` and
-  dry runs; `final` is not kept but asked for (below). A handler holds its snapshot only for the call.
+  dry runs; `settled` is not kept but asked for (below). A handler holds its snapshot only for the call.
 - The snapshot is S2's `Replica::world_snapshot`, pe-world's `WorldSnapshot` at the replica's frame, which pe-app
   downcasts once per published view (S2 v1.7; @coordinator-opus). pe-app takes it only when it
   publishes a new view (`Arc::ptr_eq` on `view()` says it is new), and S2 publishes a view only at the newest frame
   the replica has completed, never during a re-simulation or a replay, so every kept snapshot is of the tip. While the
   replica trails the present, the tip is behind it (S2 v1.10; F3's S5). The frame view stays render-only.
-- `final` is S2's `Replica::agreed_snapshot()`: pe-world's snapshot of the state at the replica's last agreed cut,
-  exactly at the final frame, never lagging it, and never a state a repair replaced (S2 v1.7; @coordinator-opus, replacing the 2026-11-13 decision D2 (a)). Before the first agreed cut it is the frame-0 snapshot.
+- `settled` is S2's `Replica::agreed_snapshot()`: pe-world's snapshot of the state at the replica's last agreed cut,
+  exactly at the settled frame, never lagging it, and never a state a repair replaced (S2 v1.7; @coordinator-opus, replacing the 2026-11-13 decision D2 (a)). Before the first agreed cut it is the frame-0 snapshot.
   Its frame is in the result, as for every read.
 - A kept snapshot belongs to the timeline it was taken on (a snapshot at frame f is the state before f is stepped).
   pe-app drops the kept snapshots above each advance's `rolled_back_to` (S2's `Advance`: the frame of the state the
@@ -1036,8 +1050,8 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   a `Diverged` or `Damaged` finalize or a repair (rung 1's replay or rung 2's import) (app.md 3.1). Otherwise `at`
   could answer a state the replica replaced. Until a fresh snapshot is kept, `at` for the dropped frames answers
   `snapshot_gone`.
-- `final` and the statuses agree: a change reads `final` only once a cut includes it *and* the final frame (Cv's,
-  the same cut `final` answers from) is past it (5.3.2), so a change told final is always in `final`'s state.
+- `settled` and the statuses agree: a change reads `settled` only once a cut includes it *and* the settled frame (Cv's,
+  the same cut `settled` answers from) is past it (5.3.2), so a change told settled is always in `settled`'s state.
 - The change stream behind `watch` and the history index are built from the change records. The stream keeps the
   last 60 s or 100,000 items, whichever is less; history keeps the session's changes within a memory cap (parameters)
   [I]: `ChangeLog` holds up to 10,000 entries, and pe-app keeps each edit's decoded contents (`WorldSource::edit`)
@@ -1057,9 +1071,9 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
    submits the entry to agreement (S3 `submit`, which signs it with the member key) and steps it as a local
    prediction. It never waits on pe-api.
 6. The outcome appears in that frame's change record; an `apply` waiting on the transaction returns it.
-7. Agreement orders the entry; every machine's replica steps it; the status becomes `final`, `refused` or `dropped`
-   when its frame is final, or `unknown` if a repair replaced the state it was stepped on (5.1). A change voided as
-   late is re-sent before it is called `dropped` (9.4).
+7. Agreement orders the entry; every machine's replica steps it; the status becomes `settled`, `refused` or `dropped`
+   when its frame is settled, or `unknown` if a repair replaced the state it was stepped on (5.1). A change voided as
+   late is re-sent before it is called `dropped` (9.4); since F6 no action is late, so on M2 none is.
 
 Step 3 checks against the base and step 5 against the present: the present wins. The replica's ordered check is the
 one that counts (2, rule 3).
@@ -1102,6 +1116,8 @@ thin link's entry lane for seconds (world-model.md 3.4).
 
 ### 9.4 The re-send backstop
 
+*(Vote-era wording: where this section speaks of cuts, 5.1's definition of "settled" governs until the F6 pass.)*
+
 "Delayed, never lost" holds for edits whatever the cause (coordinator, rule 3; agreement.md 3, "An
 outage's entries are delayed, never void as late"). Agreement's outage rule keeps an outage's entries from being void
 as late, but a few can still be: a member at n >= 4 cut off while the others finalize past its stamps, or entries
@@ -1115,9 +1131,14 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   says it first. Never a world refusal: pe-world's verdict stands and the author is told why. Never `BackStamped`:
   once pe-agree refuses an own entry stamped below its chain's last stamp before signing it (@world-chunks,
   `BelowOwnStamp`), an honest member never makes one, so that void means a misbehaving or forked author, and
-  re-sending would launder it. Never a change of another machine, and never a `code` change in M1 [I]: a script
-  commit's `activate_at` must be its own stamp, and an attestation belongs to its build, so the author commits
-  again.
+  re-sending would launder it. Never `Fork` (M2 F6): only a chain's own key signs on it, so a change of this
+  machine's on a fork's losing branch means its own chain forked, the same misbehaving or forked author. Never
+  `Unserved`: a source's void that names no reason, a fault to fix in that source, not to paper over by re-sending.
+  Never a change of another machine, and never a `code` change in M1 [I]: a script commit's `activate_at` must be
+  its own stamp, and an attestation belongs to its build, so the author commits again.
+- **On M2 it never starts** (M2 F6, the coordinator's ruling on void reasons): pe-agree voids nothing as late, as an
+  action stamped below the settled frame is applied at its stamp. The backstop stays for records made before and for
+  sources that still void late entries (the lockstep harness); taking it out is a follow-up (@logic-eng, agreed).
 - **What it re-sends, in order**: the voided change, then this machine's later API changes that depend on it, in
   their original order (by seq on the member's chain). A later change depends on it by content, not by its refusal
   (@design-reviewer's M2): it names an object the voided change created, or a version `{entry, op}` it wrote, in a
@@ -1182,7 +1203,7 @@ pe-api, so they are never re-sent (placed with @engine-architect).
   dependents into a **held batch**, in original order, kept as 9.4 would re-send them.
   - **One batch per outage**: a batch stays open while the backstop has re-sends waiting; changes that reach the
     bound meanwhile join it. Its handle is `"h:"` and 16 hex digits.
-  - **The notice**: each change in it reports its one final outcome, `dropped`, with `held` (the batch's handle)
+  - **The notice**: each change in it reports its one last outcome, `dropped`, with `held` (the batch's handle)
     and the message "Arrived too late and wasn't applied; it is held, so you can apply it now or discard it." A
     person's interface shows one notice per batch ("N edits from the outage weren't applied", Apply now and
     Discard; @gnosarium-ux's to word); `session` lists the open batches (`held`: handle, count, labels).
@@ -1203,17 +1224,17 @@ pe-api, so they are never re-sent (placed with @engine-architect).
     `held`, and the changes' `dropped` standing. Acting on a handle that is unknown,
     already applied, discarded or let go, or that holds none of the caller's changes, answers `invalid_argument`
     on `handle`.
-- **One notice, with only the final outcome.** From the void on, `watch`'s `mine` reports nothing for the change,
-  for its dependents (once they join) or for the re-sent entries. When a re-send is final, refused, `unknown` or
+- **One notice, with only the last outcome.** From the void on, `watch`'s `mine` reports nothing for the change,
+  for its dependents (once they join) or for the re-sent entries. When a re-send is settled, refused, `unknown` or
   given up, the change reports once, under its original `change` id, with `resent_as` and the re-sent entry's
-  `frame`, `created` and `changed` (its versions enter the connection's table). `apply` with `wait: "final"` waits
+  `frame`, `created` and `changed` (its versions enter the connection's table). `apply` with `wait: "settled"` waits
   through the re-sends, within its own timeout; `history` lists the change once, under its original id, with
   the status of its newest re-send. `changes` is the world's record and reports every entry as it is: the void retracts the
   original's item, and the re-sent entry appears as its own change.
   - **Voids first** (@design-reviewer's L3): pe-api takes a publication's voids (and the cut's, which come before
     it) before the same publication's refusals and steps, so a dependent refused in the record that reports the
     void joins before `mine` could report it.
-- **Its created objects get new ids.** A re-sent entry derives new ids for the objects it creates; the final notice
+- **Its created objects get new ids.** A re-sent entry derives new ids for the objects it creates; the last notice
   maps the caller's `$names` to them. Until a re-send applies, the objects the voided change made are absent, so a
   new `apply` naming one is refused as `not_found` at once (step 3), before anything is queued.
 - **Kept, and bounded.** pe-api keeps each of its own submissions' transactions (shared, not copied) until a final
@@ -1363,8 +1384,8 @@ advice):
   - **S6 v1.14** (physics on by default, the coordinator's rulings): `ComponentValues` is
     `BTreeMap<String, Option<BTreeMap<String, Json>>>`, so a `create`'s `components` may give `"Body": null` (5.3).
   - **S6 v1.15** (v0.1.3's corrections, @engine-architect while @api-eng is halted; reviewer @diverge-eng):
-    `Outcome.corrected` and `ChangeItem.corrected`, left out when false: the item replaces a final one, after a late
-    change was re-run in below the final frame (5.4, 7).
+    `Outcome.corrected` and `ChangeItem.corrected`, left out when false: the item replaces a settled one, after a late
+    change was re-run in below the settled frame (5.4, 7).
   - **S6 v1.16** (a member that isn't responding, @api-eng): `MemberInfo.not_responding_s: Option<u32>`, left out
     while the member is heard; from `SessionFacts.not_responding` (5.1).
   - **S6 v1.17** (the commit's order preview, @logic-eng; reviewer @api-eng): `DiagnosticKind::Order`,
@@ -1374,6 +1395,14 @@ advice):
     `MemberInfo.sync: Option<SyncInfo>`, `SessionInfo.pairs: Vec<PairInfo>` (admins only), both left out when
     empty; `SyncInfo { state: SyncState, since_frame, last_in_step_frame }`; `SessionFacts.pairs` from pe-agree's
     `pair_states` (5.1).
+  - **S6 v1.19** (U4 a, the user's: "settled" replaces "final"; @coordinator-opus's hard rename; reviewers
+    @gnosarium-ux for the words, @engine-architect for the API): `SessionInfo`, `QueryResult` and `Outcome` carry
+    `settled_frame`; `Status::Settled` (`"settled"`); `AtName::Settled` (`at: "settled"`); `Wait::Settled`
+    (`wait: "settled"`); `Outcome`, `ChangeItem` and `HistoryEntry` carry `settled` (was `final`);
+    `Filter.settled_only`; the `settled` session event. The old names are refused as `invalid_argument` with the
+    new one named (pe-mcp reads the call's top-level keys), never ignored. What "settled" promises, and that an
+    action can still arrive below it and be applied, is 5.1's. Sections 7, 9.1 and 9.4 still describe the
+    vote-era final cuts behind some statuses; their F6 pass is a follow-up.
 
 ## 12. Open points, and whose they are
 
@@ -1399,7 +1428,7 @@ label set at the connection; captures of another player's view allowed; mass sho
 `mass_kg`, set through density.
 
 Settled here, and taken into the draft from 519f04f on:
-- **Statuses**: `queued`, `accepted`, `final`, `refused` (with `final`), `dropped`.
+- **Statuses**: `queued`, `accepted`, `settled`, `refused` (with `settled`), `dropped`.
 - **Versions are per object** in M1, opaque, so per row can follow.
 - **`invalid` covers** type, range, unknown fields, read-only fields and cycles; added `ambiguous`, `held`,
   `too_large`, `not_ready` and `compile` (at submission only).
@@ -1424,7 +1453,7 @@ process over pe-app's in-process network (`crates/pe-app/src/agent_demo.rs`), an
   root hash is unchanged, nothing is sent) and its diff equals the live change's; a stale precondition is refused with
   the winner's change, member, producer and value; every refusal, at once or after ordering, reaches the agent over
   MCP.
-- **Concurrency:** two agents on two machines set one field from one read: exactly one `final`, one `stale_version`
+- **Concurrency:** two agents on two machines set one field from one read: exactly one `settled`, one `stale_version`
   naming the other, on both machines; a rolling ball is recoloured without a refusal; a selector resolves to the same
   ids on every machine; a late earlier entry the reader never saw still makes its edit stale.
 - **Never blocking:** a simulation stepping at 90 Hz misses no frame while 8 clients run queries, long polls, applies
@@ -1452,7 +1481,7 @@ process over pe-app's in-process network (`crates/pe-app/src/agent_demo.rs`), an
 - **Logic edit:** a source that fails `code_check` is refused as `compile` at submission and makes no entry; a
   committed script's components appear in `world_schema` with a new version.
 - **Measured and reported:** apply to `accepted` (target: one frame plus the queue, p99 under 50 ms [I]); apply to the
-  other machine's first frame showing it; apply to `final`; query time at 500 and 10,000 objects; capture time.
+  other machine's first frame showing it; apply to `settled`; query time at 500 and 10,000 objects; capture time.
 
 ## 15. Later
 

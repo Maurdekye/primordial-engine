@@ -8,7 +8,7 @@ use pe_seams::{Class, Cut, CutImport, CutRef, DomainId, LeafKey, Outcome, Physic
 use pe_world::components::{Hand, Player};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::tree::table;
-use pe_world::{BlobStore, BodyHandPose, Footprint, HandPose, Input, MoveSample, World, perm};
+use pe_world::{BlobStore, BodyHandPose, Footprint, HandPose, Input, MoveSample, World, WorldError, perm};
 
 const LINE: LineId = LineId(pe_core::Hash([7; 32]));
 const D: DomainId = DomainId(1);
@@ -796,4 +796,72 @@ fn a_previewed_late_first_move_takes_no_room_scale_step_from_the_rig_origin() {
         let delta = |p: &Player| [p.head_pos[0] - p.prev_head[0], p.head_pos[2] - p.prev_head[2]];
         assert_eq!(delta(&got), [0.35f32 - 0.3, 0.0], "next {next}: the head's move since the first sample, once");
     }
+}
+
+/// An admission whose body id is already taken (`World::admission`, M2 F4b) records the member with no body and no
+/// hands; its next admission makes both, the hands under the body.
+#[test]
+fn an_admission_whose_body_id_is_taken_records_the_member_without_a_body() {
+    let key = TestKeys::new(9, 1).key(0);
+    let mut w = plane();
+    assert!(!w.permits(key, 0) && w.body_of(key).is_none(), "a key that isn't a member");
+    let taken = ObjectId::body(LINE, key, 0, Frame(4));
+    w.create(taken, None, MemberKey::LOGIC, pe_world::GENESIS).unwrap();
+    let a = w.admission(LINE, key, perm::EDIT, Frame(4), Pos::ORIGIN).unwrap();
+    assert_eq!((a.hands, a.spawn_failed), (None, Some(WorldError::Duplicate(taken))));
+    assert_eq!(w.body_of(key), None);
+    assert!(w.store().iter::<Hand>().all(|(_, h)| h.owner != key));
+    assert!(w.permits(key, perm::EDIT), "the member recorded");
+    let a = w.admission(LINE, key, perm::EDIT, Frame(5), Pos::ORIGIN).unwrap();
+    let body = w.body_of(key).expect("a body at its next admission");
+    assert_eq!(body, ObjectId::body(LINE, key, 0, Frame(5)));
+    for h in a.hands.expect("its hands") {
+        assert_eq!(w.store().parent(h), Some(body));
+    }
+}
+
+#[test]
+fn a_member_with_no_body_or_hands_has_its_inputs_refused_and_keeps_its_role() {
+    let nine = TestKeys::new(9, 1);
+    let key = nine.key(0);
+    let mut w = plane();
+    let taken = ObjectId::body(LINE, key, 0, Frame(4));
+    w.create(taken, None, MemberKey::LOGIC, pe_world::GENESIS).unwrap();
+    let a = w.admission(LINE, key, perm::ADMIN | perm::EDIT, Frame(4), Pos::ORIGIN).unwrap();
+    assert_eq!(a.hands, None);
+    let objects = w.store().objects().to_vec();
+    let mut b = EntryBuilder::new(&nine, 0);
+    // The ids its spawn would have made: none exists, or (the body's) isn't a body.
+    let [left, right] = [0, 1].map(|side| ObjectId::hand(LINE, key, side, Frame(4)));
+    let hp = HandPose { pos: Pos::ORIGIN, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: false, fingers: None };
+    let bp = BodyHandPose {
+        offset: Offset([0.3, 1.0, -0.4]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 0.0,
+        engaged: false,
+        fingers: None,
+    };
+    for (f, i) in [
+        Input::Move { body: taken, samples: vec![sample([10, 0], 0, [0.0; 3])], hold: 0 },
+        Input::Hand { hand: left, poses: vec![hp], hold: 0 },
+        Input::BodyHand { hand: right, poses: vec![bp], hold: 0 },
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (o, _) = input(&mut w, 5 + f as u64, &mut b, i);
+        assert!(matches!(o, Outcome::Refused { .. }), "{i:?}: {o:?}");
+    }
+    assert_eq!(w.store().objects(), &objects[..], "nothing made or removed");
+    assert_eq!(w.body_of(key), None);
+    // It keeps its role: it is an admin like any other.
+    assert!(w.permits(key, perm::ADMIN | perm::EDIT));
+    // A returning member with its body and hands needs no spawn: a spawn point out of range doesn't matter.
+    let edge = Pos::at_chunk([i64::MAX, 0, 0]).unwrap().checked_add(Offset([1023.9, 0.0, 0.0])).unwrap();
+    let whole = keys().key(1);
+    let before = w.store().objects().to_vec();
+    let a = w.admission(LINE, whole, perm::EDIT, Frame(9), edge).unwrap();
+    assert_eq!(a.spawn_failed, None);
+    assert!(a.hands.is_some());
+    assert_eq!(w.store().objects(), &before[..]);
 }

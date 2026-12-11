@@ -138,7 +138,8 @@ fn two_members_disagreeing_where_the_first_knows_no_verdict_fires() {
     }
     let (views, log) = member(&r, 2);
     let (e, _, _) = a_final_entry(&views, &log);
-    let cut = r.finals[&1].cuts.values().next().expect("a cut").at;
+    // Any repair point will do: P16 exempts Unknown whatever it names.
+    let cut = pe_seams::CutRef { line: pe_seams::LineId::origin(), height: 1, frame: pe_seams::Frame(6) };
     verdicts.get_mut(&1).expect("member 1").newest.get_mut(&e).expect("its record").1 =
         Outcome::Unknown { repaired_at: cut };
     verdicts.get_mut(&3).expect("member 3").newest.get_mut(&e).expect("its record").1 =

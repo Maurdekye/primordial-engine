@@ -28,6 +28,7 @@ pub mod l4mask;
 pub mod logic;
 pub mod mock;
 pub mod offloop;
+mod outcomes;
 pub mod peworld;
 pub mod physics_shadow;
 mod physlog;

@@ -33,6 +33,9 @@ pub struct SoloAgreement {
     pub(crate) script: Arc<std::sync::Mutex<Script>>,
     #[cfg(test)]
     final_now: Option<FinalCut>,
+    /// Tests only: what [`EntrySource::horizon`] answers (none by default, as a member alone has no settled frame).
+    #[cfg(test)]
+    pub(crate) horizon: Arc<std::sync::Mutex<Option<Frame>>>,
 }
 
 /// Tests only: what a [`SoloAgreement`] reports next.
@@ -41,6 +44,9 @@ pub struct SoloAgreement {
 pub(crate) struct Script {
     pub(crate) events: Vec<AgreeEvent>,
     pub(crate) final_cut: Option<FinalCut>,
+    /// (M2 F6) What [`Agreement::present`] and [`Agreement::pair_states`] answer: the present set and the pairs.
+    pub(crate) present: Vec<MemberKey>,
+    pub(crate) pairs: Vec<pe_seams::PairView>,
 }
 
 impl SoloAgreement {
@@ -59,6 +65,8 @@ impl SoloAgreement {
             script: Arc::default(),
             #[cfg(test)]
             final_now: None,
+            #[cfg(test)]
+            horizon: Arc::default(),
         }
     }
 }
@@ -87,6 +95,11 @@ impl EntrySource for SoloAgreement {
 
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed_from.take()
+    }
+
+    #[cfg(test)]
+    fn horizon(&self) -> Option<Frame> {
+        *self.horizon.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -146,8 +159,22 @@ impl Agreement for SoloAgreement {
         None
     }
 
-    fn members(&self) -> Vec<MemberKey> {
+    #[cfg(not(test))]
+    fn present(&self) -> Vec<MemberKey> {
         Vec::new()
+    }
+    #[cfg(test)]
+    fn present(&self) -> Vec<MemberKey> {
+        self.script.lock().expect("the script").present.clone()
+    }
+    fn present_rev(&self) -> u64 {
+        0
+    }
+
+    /// Tests only: the scripted pairs.
+    #[cfg(test)]
+    fn pair_states(&self) -> Vec<pe_seams::PairView> {
+        self.script.lock().expect("the script").pairs.clone()
     }
 
     fn stats(&self) -> AgreeStats {

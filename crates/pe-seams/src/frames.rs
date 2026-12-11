@@ -38,6 +38,13 @@ pub fn sig_interval(sig_every: u64, cut_every: u64) -> u64 {
     ((sig_every.saturating_mul(2) + c) / (2 * c)).max(1) * c
 }
 
+/// (M2 F6, the signature-frame predicate.) Whether `f` is a signature frame at `interval` (a [`sig_interval`]): its
+/// multiples, never counted from a rate change. Frame 0 is one, so a joiner's first frame can be. The replica takes a
+/// root, and records it, at exactly these frames (F6 piece B). `false` for every frame at interval 0.
+pub fn is_sig_frame(f: Frame, interval: u64) -> bool {
+    interval > 0 && f.0.is_multiple_of(interval)
+}
+
 /// What a member signs at a frame: the frame, the set digest of the state there, and the state's root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SigPoint {
@@ -96,6 +103,10 @@ pub struct SigCounts {
     pub dropped: u64,
     /// Set roots refused because the state re-stepped didn't hold the set asked for.
     pub wrong_set: u64,
+    /// (M2 F6 E, @engine-architect) Holes held past `T_join`: a chain's entry missing below its head, neither stepped
+    /// nor declared void by the source, for 30 s or more. Each counts once (and as a fault); the frames above it stay
+    /// unsigned until it fills.
+    pub stale_holes: u64,
 }
 
 #[cfg(test)]
@@ -117,6 +128,15 @@ mod tests {
         }
         assert_eq!(sig_interval(1, 9), 9, "at least one grid step");
         assert_eq!(sig_interval(120, 0), 120);
+    }
+
+    #[test]
+    fn signature_frames_are_the_intervals_multiples_frame_0_included() {
+        let i = sig_interval(120, 6);
+        assert!(is_sig_frame(Frame(0), i), "frame 0 is a signature frame");
+        assert!(is_sig_frame(Frame(120), i) && is_sig_frame(Frame(240), i));
+        assert!(!is_sig_frame(Frame(6), i) && !is_sig_frame(Frame(119), i) && !is_sig_frame(Frame(121), i));
+        assert!(!is_sig_frame(Frame(0), 0), "no signature frame at interval 0");
     }
 
     #[test]

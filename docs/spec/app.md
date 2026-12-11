@@ -371,8 +371,11 @@ set per world; @coordinator-opus's option 3, 2026-11-30):
   abstention rule holds the cuts for them. The cut lag covers spikes up to about 0.3 s. A longer gap counts as an
   outage, whose backlog the outage rule covers instead.
 - **Links slower than the cut lag's 1 s cap:** with no lead, a member's entries can arrive later than any cut waits,
-  so they void or finality stalls (the control `without_stamp_ahead_a_slow_member_s_entries_void_or_finality_stalls`
-  shows it). The user tolerates this for v0.1.2. v0.1.3's re-run at the stamp removes it.
+  so they void or finality stalls. The user tolerates this for v0.1.2. v0.1.3's re-run at the stamp removes it. On M2
+  (F6) nothing is voided as late, and with no lead the others' late entries go to the background re-run rather than
+  roll their live line back (measured [V] on the fixed 1.2 s link: no late voids, the deepest live rollback 0 against
+  11 with the lead, the view at the present on 0.933 of ticks against 1.000), so the control that showed it was
+  retired.
 - **Measured** [V, release build, two members in-process on the desktop, the pit awake, 2026-11-30; diverge-eng's
   trial]. At delay 0 there were 0 late voids on a 120 ms link, on a 120 to 300 ms step and on a 50 to 200 ms step.
   The others re-step 0.47-0.50 s a second at 120 ms (0.36 under the old 0.1 s target) and 0.79-0.89 s at 300 ms. A
@@ -814,6 +817,12 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
 - **A quit during a join** (@design-reviewer's Low 1): A never writes its `Leave` while a join it admitted is in
   flight. A quit then waits, within the leave's bound (shutdown, step 2), for the new epoch's first final cut, and
   then leaves as usual. If B quits or fails before it starts, A is stranded as above.
+- **The joiner's quit before its import** (@engine-architect's ruling 2026-12-10): B can't sign a `Leave` until its
+  imported world is in (agreement refuses it), so B sends `JoinCancelled` to the member it dialled instead, and the
+  player is told the join was cancelled. That member ends the join at once and, if its `Admit` is in, writes B's
+  removal as a departure (`Remove { B, Departed }`): the fold and the world apply it as B's leave, so the others see B
+  leave, not an admin's kick. A lost cancel leaves the link's loss or `T_join` to end it with a kick, as before. A
+  `Leave` agreement refuses logs its reason on the first refusal and each change.
 - **Faults during a join.** At n >= 3, a member that hasn't switched yet faults B's first messages (`NotMember`,
   agreement.md 8's limits); at n = 2 it can't happen. pe-app only counts and logs faults: nothing drops a link over
   them.
@@ -1356,6 +1365,57 @@ is in their dash and where it stands, and nothing of what the player does in it.
 - **Another Pose source:** the lane keeps one unsent message per peer, so a second source sending on its own would
   replace the dash's. If one appears (a head or body stream), the dash pose rides inside its message as a tagged
   section (transport.md 3.4), which the tag and version allow (@xr-eng).
+
+### 4.1d A standing desync: the notice and the choice (M2 F6)
+
+When pe-diverge's episode stands (divergence.md 4.3), the player is told why and, where it's open, given the choice
+(`crate::desync_choice`; @gnosarium-ux's desync-choice design 2, ruled by @coordinator-opus with @fable-reviewer's
+changes). A take moves only this machine's world (`Sim::take_world`), so no machine or player decides for another, and
+no rule picks a winner between two machines.
+
+- **The notice:** once per standing kind per episode, after 4's "Out of sync with player 1a2b: your worlds differ.":
+  - `Choice` (one against one, both self-checks passed): "Your world and player 1a2b's have split, and neither
+    machine found a fault in itself. Agree with them which world to keep; whoever gives theirs up takes the other's,
+    from the dash (People)."
+  - `Tied` (in step with someone, my group not the single largest): "There's no clear majority to follow. Agree which
+    world to keep; you can take another player's from the dash (People)."
+  - `Majority` (my group the single largest, the others each alone): "Player 1a2b's machine is out of step with
+    everyone and taking the shared world."
+  - `Larger` (my group the single largest, against a group): "More players share your world than any other. Player
+    1a2b and player 3c4d share another; they can take yours from their dash." (Each further group: ", and player 5e6f
+    and player 7a8b another".)
+  - `Module`: "This machine can't run the script 9f3a07c1 (its build failed here). You can keep playing, but your
+    world stays apart from theirs.", or "The script 9f3a07c1 hasn't arrived here yet. You can keep playing; your
+    world stays apart from theirs until it does."
+  - A failed take, every time for a press, and once per episode however often the automatic retry fails: "Couldn't
+    get player 1a2b's world. Your worlds still differ." or "Took player 1a2b's world, but the two still differ."
+  - Both players taking at once (each machine refuses asks for its own world while it takes, so both fail; pe-diverge's
+    `refused_while_taking`), each time: "You both tried to take the other's world at once, so neither went through.
+    Agree on one; only that player takes." A refused asker is not a taker: its row keeps Take their world.
+  - The end of a take, once those taken from are back in step (others may still be split): "You took player 1a2b's
+    world." (a press names only the member pressed), "This machine took player 1a2b's world." (nobody pressed; it
+    names those pe-diverge asked, its `took_from`), and on the other side
+    "Player 1a2b took your world.", before 4's "Back in sync…".
+  - A held press pe-diverge turns down (the episode moved on within the last reading): "Nothing to take now: the
+    worlds' state changed."
+- **The dash:** while an episode stands, the dial's People node is ringed in the notice red with a broken ring
+  outside it. People gets a "Worlds split" section above the voice rows: one row per member this machine is desynced
+  with, saying "Worlds split" (and how many others share that world), "Taking their world…" (with "(out of step with
+  everyone)" or "(this machine found a fault in itself)" when nobody pressed), or "Player 1a2b is taking your world"
+  (`takers`, an observed fact that grants nothing). **Take their world** shows only where pe-diverge lets a player
+  choose: `Choice`, `Tied` and after a failed take; never for a script this machine can't run, nor in the single
+  largest group, nor while that member is taking this world.
+- **The hold:** Take their world fires only after it is held for 1.5 s (ruled O3), filling from its left edge; let go
+  early and nothing is taken ("Hold Take their world until it fills; nothing was taken."). The page says under the
+  rows: "Hold Take their world until it fills. Your world becomes theirs: everything you both did is in it, but things
+  may have ended up differently where the worlds differed."
+- **Admins** see nothing more (ruled O2): a take moves only the taker's world; an admin's remedy for a member that
+  stays split is the kick.
+- **How:** the simulation reads the episode once a second with 4's pairs (`Sim::desync_seen`), and between those
+  whenever a take here starts or ends or someone new takes this world (`Tracker::due`, every tick), so a take within a
+  second is told. It writes the view and starts the presses (every tick) through a slot the menu holds
+  (`DesyncChoice`), as 4.1c's dash poses do. A new session starts
+  with none. Player text names no roots, frames, host or "right" world.
 
 ### 4.2 The spawn panel (friend test, S4)
 

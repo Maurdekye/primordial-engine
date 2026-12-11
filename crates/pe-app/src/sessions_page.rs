@@ -348,7 +348,7 @@ impl SessionsPage {
         if let Some(m) = &self.message {
             lines.push(m.clone());
         }
-        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines }
+        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None }
     }
 
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.

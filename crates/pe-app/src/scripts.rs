@@ -7,8 +7,9 @@
 //!
 //! - **Runs:** `scripts: script <id> runs on this machine (active from frame F)`, an info line on stdout.
 //! - **Doesn't run:** `pe-app: script <id> doesn't run on this machine (active since frame F): <why>` on stderr, why
-//!   being the runner's: it won't bind and why. A module that isn't built here yet is the attester's to log
-//!   (builds.rs), so it isn't logged twice.
+//!   being the runner's: it won't bind and why. A module that isn't built here yet is the attester's to log as a
+//!   build (builds.rs); here it is an info line, `scripts: script <id> waits for its module here (active from frame
+//!   F)`, so a joiner's console shows when its runner lacked a module its world runs (@engine-architect, F5 row 1).
 //! - **Faulted:** `pe-app: script <id> faulted at frame F and stopped: <system and fault>` on stderr. The fault is
 //!   world state (logic.md 3.6): it stops the script on every machine.
 //!
@@ -94,7 +95,10 @@ impl ScriptWatch {
                         since.0
                     )));
                 }
-                State::NotRun { held: false, .. } => {}
+                State::NotRun { held: false, .. } => lines.push(Line::Out(format!(
+                    "scripts: script {id} waits for its module here (active from frame {})",
+                    since.0
+                ))),
                 State::NotRun { why, held: true } => lines.push(Line::Err(format!(
                     "pe-app: script {id} doesn't run on this machine (active since frame {}): {why}",
                     since.0
@@ -108,12 +112,14 @@ impl ScriptWatch {
     }
 
     /// The scripts not running here as pe-api lists them (S6's `scripts_not_running`): (asset, since, why). A module
-    /// not held here is left out: the attester's list has it, with the build's reason.
+    /// not held here is listed too, with the runner's reason: the attester's list names it only once its build failed,
+    /// and while it builds the script must still read as not running here (@engine-architect, F5 row 1). pe-app's
+    /// `ApiShared` lists the attester's entry first when both have one.
     pub fn not_running(&self) -> Vec<(AssetId, Frame, String)> {
         (self.seen.iter())
             .filter_map(|(asset, (since, state))| match state {
-                State::Runs | State::NotRun { held: false, .. } => None,
-                State::NotRun { why, held: true } => Some((*asset, *since, why.clone())),
+                State::Runs => None,
+                State::NotRun { why, .. } => Some((*asset, *since, why.clone())),
                 State::Faulted { frame, what } => Some((*asset, *frame, format!("it faulted and stopped: {what}"))),
             })
             .collect()
@@ -121,7 +127,7 @@ impl ScriptWatch {
 }
 
 /// The first four bytes in hex, as builds.rs's lines name a script.
-fn short(asset: &AssetId) -> String {
+pub(crate) fn short(asset: &AssetId) -> String {
     asset.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -168,9 +174,12 @@ mod tests {
         assert!(watch.update(&before.snapshot(Frame(0)), &notes(&[], &[])).is_empty());
         assert!(watch.update(&snap, &notes(&[], &[])).is_empty(), "the same version, running, isn't said again");
 
-        // A module not held here is the attester's to say: no line, not in this list.
-        assert!(watch.update(&snap, &notes(&[(ASSET, NOT_HELD)], &[])).is_empty());
-        assert!(watch.not_running().is_empty());
+        // A module not held here: an info line, and listed (the attester names it only once its build failed).
+        let lines = watch.update(&snap, &notes(&[(ASSET, NOT_HELD)], &[]));
+        let waits = format!("scripts: script {id} waits for its module here (active from frame 1)");
+        assert_eq!(lines, [Line::Out(waits)]);
+        assert_eq!(watch.not_running(), [(ASSET, Frame(1), NOT_HELD.to_string())]);
+        assert!(watch.update(&snap, &notes(&[(ASSET, NOT_HELD)], &[])).is_empty(), "said once");
 
         // It faults: world state, with the runner's detail.
         w.logic_stage(|_, _, _, _, _| ());

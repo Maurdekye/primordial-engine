@@ -90,10 +90,10 @@ fn outcome(status: Status, refusal: Option<Refusal>) -> Outcome {
         dry_run: false,
         status,
         repaired_at: None,
-        is_final: false,
+        is_settled: false,
         change: None,
         frame: None,
-        final_frame: 7,
+        settled_frame: 7,
         created: Default::default(),
         changed: vec![],
         count: 0,
@@ -135,7 +135,7 @@ fn every_refusal_code_reaches_the_client_as_an_error_with_its_envelope() {
         let d = &v["details"];
         assert_eq!((d["op"].as_u64(), d["field"].as_str()), (Some(2), Some("Transform.position")), "{v}");
         assert_eq!((d["next"].as_str(), d["details"]["limit"].as_u64()), (Some("Do this next."), Some(3)), "{v}");
-        assert_eq!(d["final_frame"], 7, "{v}");
+        assert_eq!(d["settled_frame"], 7, "{v}");
         assert!(d.get("code").is_none() && d.get("message").is_none(), "only at the top: {v}");
         assert!(SPEC.contains(&format!("`{n}`")), "api.md names the refusal code `{n}`");
     }

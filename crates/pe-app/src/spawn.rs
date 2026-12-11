@@ -654,7 +654,7 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
         }
         let said = match &job {
             Job::Tx(what, tx) => match api.apply(c, tx.clone(), &ApplyOpts::default()) {
-                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => format!("{what}: done"),
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => format!("{what}: done"),
                 r => said(what, r),
             },
             Job::AddHome(what, tx) => home.add(api, c, what, tx),
@@ -665,7 +665,7 @@ fn work(api: &dyn WorldApi, c: &Caller, rx: &Receiver<Job>, state: &Mutex<State>
             Job::Spawn(k, at) => said(k.name(), paced(api, c, &spawn_tx(*k, *at), &ApplyOpts::default())),
             Job::Clear => clear(api, c),
             Job::Limit(n) => match api.apply(c, limit_tx(*n), &ApplyOpts::default()) {
-                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => {
                     format!("Shape limit {n}: set (every member switches at this change's frame)")
                 }
                 r => said(&format!("Shape limit {n}"), r),
@@ -698,7 +698,7 @@ impl HomeAdditions {
         of: Vec::new(),
         session: Some(false),
         motion: None,
-        final_only: false,
+        settled_only: false,
         limit: None,
     };
 
@@ -716,7 +716,7 @@ impl HomeAdditions {
             }
         }
         match paced(api, c, tx, &ApplyOpts::default()) {
-            Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => {
+            Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => {
                 self.note(&o);
                 format!("{what}: done")
             }
@@ -740,7 +740,7 @@ impl HomeAdditions {
             for receipt in page.mine {
                 if let Some(change) = receipt.change
                     && self.pending.contains(&change)
-                    && (receipt.is_final
+                    && (receipt.is_settled
                         || matches!(receipt.status, Status::Dropped | Status::Unknown)
                         || receipt.created.contains_key(crate::mydomain::TAKEN_OUT_REF))
                 {
@@ -781,7 +781,7 @@ impl HomeAdditions {
                 Err(e) => return format!("Clear: couldn't read your additions ({e:?})"),
             };
             match paced(api, c, &clear_home_tx(&roots), &ApplyOpts::default()) {
-                Ok(o) if matches!(o.status, Status::Accepted | Status::Final) => removed += roots.len(),
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => removed += roots.len(),
                 Ok(o) if o.status == Status::Queued => queued += roots.len(),
                 r => return said("Clear", r),
             }
@@ -873,7 +873,7 @@ fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -
             while !batch.is_empty() {
                 let r = paced(api, c, &clear_tx(&batch), opts);
                 match (status(&r), held_at(&r)) {
-                    (Some(Status::Accepted | Status::Final), _) => removed += batch.len(),
+                    (Some(Status::Accepted | Status::Settled), _) => removed += batch.len(),
                     (Some(Status::Queued), _) => queued += batch.len(),
                     // The held one stays; the rest go again.
                     (_, Some(Some(k))) if k < batch.len() => {
@@ -885,7 +885,7 @@ fn clear_with(api: &dyn WorldApi, c: &Caller, opts: &ApplyOpts, rounds: usize) -
                         for id in std::mem::take(&mut batch) {
                             let one = paced(api, c, &clear_tx(std::slice::from_ref(&id)), opts);
                             match (status(&one), held_at(&one)) {
-                                (Some(Status::Accepted | Status::Final), _) => removed += 1,
+                                (Some(Status::Accepted | Status::Settled), _) => removed += 1,
                                 (Some(Status::Queued), _) => queued += 1,
                                 (_, Some(_)) => {
                                     held.insert(id);
@@ -939,7 +939,7 @@ fn paced(
 fn said(what: &str, r: Result<Outcome, pe_seams::world_api::ApiError>) -> String {
     match r {
         Ok(o) => match o.status {
-            Status::Accepted | Status::Final => format!("{what}: spawned"),
+            Status::Accepted | Status::Settled => format!("{what}: spawned"),
             Status::Queued => format!("{what}: queued"),
             _ => match o.refusal {
                 Some(f) => format!("{what}: refused ({:?}: {})", f.code, f.message),
@@ -1192,7 +1192,7 @@ mod tests {
         let id = ObjectId::from;
         for root in [added, reparented, gone] {
             let receipt: Outcome = serde_json::from_value(json!({
-                "status": "accepted", "final_frame": 0, "count": 1,
+                "status": "accepted", "settled_frame": 0, "count": 1,
                 "created": {
                     (crate::mydomain::TAKEN_OUT_REF): {"id": id(root), "version": "v:test"},
                     "$untracked": {"id": id(other), "version": "v:test"}

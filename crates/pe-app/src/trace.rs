@@ -357,6 +357,10 @@ fn delta(before: &PhaseTimes, after: &PhaseTimes) -> PhaseTimes {
     let d = |a: u64, b: u64| a.saturating_sub(b);
     PhaseTimes {
         ingest_ns: d(after.ingest_ns, before.ingest_ns),
+        ingest_agree_ns: d(after.ingest_agree_ns, before.ingest_agree_ns),
+        ingest_repair_ns: d(after.ingest_repair_ns, before.ingest_repair_ns),
+        ingest_bulk_ns: d(after.ingest_bulk_ns, before.ingest_bulk_ns),
+        ingest_hook_ns: d(after.ingest_hook_ns, before.ingest_hook_ns),
         inputs_ns: d(after.inputs_ns, before.inputs_ns),
         agree_ns: d(after.agree_ns, before.agree_ns),
         drive_ns: d(after.drive_ns, before.drive_ns),
@@ -365,7 +369,14 @@ fn delta(before: &PhaseTimes, after: &PhaseTimes) -> PhaseTimes {
         roots: d(after.roots, before.roots),
         finalize_ns: d(after.finalize_ns, before.finalize_ns),
         events_ns: d(after.events_ns, before.events_ns),
+        events_drain_ns: d(after.events_drain_ns, before.events_drain_ns),
+        events_hook_ns: d(after.events_hook_ns, before.events_hook_ns),
+        events_counts_ns: d(after.events_counts_ns, before.events_counts_ns),
+        events_rollback_ns: d(after.events_rollback_ns, before.events_rollback_ns),
+        events_history_ns: d(after.events_history_ns, before.events_history_ns),
+        events_log_ns: d(after.events_log_ns, before.events_log_ns),
         diverge_ns: d(after.diverge_ns, before.diverge_ns),
+        images_ns: d(after.images_ns, before.images_ns),
         publish_ns: d(after.publish_ns, before.publish_ns),
         tick_ns: d(after.tick_ns, before.tick_ns),
         longest_tick_ns: 0,
@@ -378,6 +389,10 @@ fn delta(before: &PhaseTimes, after: &PhaseTimes) -> PhaseTimes {
 
 fn add(to: &mut PhaseTimes, d: &PhaseTimes) {
     to.ingest_ns += d.ingest_ns;
+    to.ingest_agree_ns += d.ingest_agree_ns;
+    to.ingest_repair_ns += d.ingest_repair_ns;
+    to.ingest_bulk_ns += d.ingest_bulk_ns;
+    to.ingest_hook_ns += d.ingest_hook_ns;
     to.inputs_ns += d.inputs_ns;
     to.agree_ns += d.agree_ns;
     to.drive_ns += d.drive_ns;
@@ -386,7 +401,14 @@ fn add(to: &mut PhaseTimes, d: &PhaseTimes) {
     to.roots += d.roots;
     to.finalize_ns += d.finalize_ns;
     to.events_ns += d.events_ns;
+    to.events_drain_ns += d.events_drain_ns;
+    to.events_hook_ns += d.events_hook_ns;
+    to.events_counts_ns += d.events_counts_ns;
+    to.events_rollback_ns += d.events_rollback_ns;
+    to.events_history_ns += d.events_history_ns;
+    to.events_log_ns += d.events_log_ns;
     to.diverge_ns += d.diverge_ns;
+    to.images_ns += d.images_ns;
     to.publish_ns += d.publish_ns;
     to.tick_ns += d.tick_ns;
     to.stepped += d.stepped;

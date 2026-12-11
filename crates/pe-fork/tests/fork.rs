@@ -11,8 +11,8 @@ use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId,
-    MemberKey, ObjectId, Offset, Outcome, Pos, Replica, SignedEntry,
+    Class, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Outcome, Pos,
+    Replica, SignedEntry,
 };
 use pe_sim::Transform;
 use pe_world::components::{Body, Shape, body_kind, shape_kind};
@@ -94,6 +94,10 @@ impl EntrySource for Source {
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
+    /// M2 F6 E: h at 16, so the settled state a fork starts from is the state at 16.
+    fn horizon(&self) -> Option<Frame> {
+        Some(Frame(16))
+    }
 }
 
 fn config() -> ReplicaConfig {
@@ -102,7 +106,7 @@ fn config() -> ReplicaConfig {
     config
 }
 
-/// A live replica with one ball dropped at frame 2, stepped to 32 and finalized at 16: its `Cv`.
+/// A live replica with one ball dropped at frame 2, stepped to 32, h at 16: its settled state there.
 fn live() -> (ReplicaImpl<PeWorld>, Source) {
     let keys = keys();
     let mut b = EntryBuilder::new(&keys, 0);
@@ -110,29 +114,26 @@ fn live() -> (ReplicaImpl<PeWorld>, Source) {
     let mut s = Source::default();
     s.add(first.clone());
     let mut r = ReplicaImpl::new(PeWorld::new(genesis(), DomainId(0)), config()).expect("a replica");
+    // Two advances: the first's change at 2 holds h there, the next raises it to 16.
+    r.advance(Frame(30), &mut s);
     r.advance(Frame(32), &mut s);
-    let head = ChainHead { chain: first.entry.chain, author: first.entry.author, seq: 1, entry: first.id() };
-    let cut = Cut { at: CutRef { line: LineId::origin(), height: 2, frame: Frame(16) }, heads: vec![head] };
-    let root = r.live_root(Frame(16)).expect("live");
-    assert_eq!(r.root_at_cut(&cut, &mut s), Ok(root));
-    assert_eq!(r.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
     (r, s)
 }
 
-fn fork(live: &ReplicaImpl<PeWorld>) -> Fork {
-    Fork::at_agreed(live, config(), LineId::origin(), me(), None).expect("a fork at Cv")
+fn fork(live: &ReplicaImpl<PeWorld>, s: &Source) -> Fork {
+    Fork::at_agreed(live, s, config(), LineId::origin(), me(), None).expect("a fork at the settled state")
 }
 
 fn roots(f: &mut Fork, from: u64, to: u64) -> Vec<(u64, Hash)> {
     (from..=to).step_by(K as usize).filter_map(|n| f.root_at(Frame(n)).map(|h| (n, h))).collect()
 }
 
-/// A fork starts at `Cv` and applies through pe-world's own `apply`: an edit the world takes is applied, one it
+/// A fork starts at the settled state and applies through pe-world's own `apply`: an edit the world takes is applied, one it
 /// refuses (a delete of an object that doesn't exist) is refused, each with the world's outcome.
 #[test]
 fn a_fork_refuses_what_the_world_refuses() {
-    let (live, _) = live();
-    let mut f = fork(&live);
+    let (live, s) = live();
+    let mut f = fork(&live, &s);
     assert_eq!((f.start(), f.frame()), (Frame(16), Frame(16)));
     let good = f.apply(&drop_ball(1.0, 2.0));
     let bad = f.apply(&tx(vec![Op::Delete { id: Target::Existing(oid(999)) }]));
@@ -147,8 +148,8 @@ fn a_fork_refuses_what_the_world_refuses() {
 /// to the present, below the start, or past what it keeps are refused.
 #[test]
 fn a_fork_s_rollback_replays_to_the_same_roots() {
-    let (live, _) = live();
-    let mut f = fork(&live);
+    let (live, s) = live();
+    let mut f = fork(&live, &s);
     f.apply(&drop_ball(0.5, 3.0));
     f.step(40).expect("40 frames");
     let before = roots(&mut f, 16, 56);
@@ -163,13 +164,13 @@ fn a_fork_s_rollback_replays_to_the_same_roots() {
     assert_eq!(f.step(MAX_STEP + 1), Err(ForkError::TooManyFrames { asked: MAX_STEP + 1, max: MAX_STEP }));
 }
 
-/// The fork finalizes its own cuts (@vdw-physics's L3): past its first keep window its floor follows the present
+/// The fork's floor trails its present by `KEEP` (@vdw-physics's L3; M2 F6 E, its time floor): past its first keep window
 /// within `KEEP` frames, what it holds stays bounded however long it runs, a rollback below the floor is refused, and
 /// one within it still replays to the same roots.
 #[test]
 fn a_fork_s_history_stays_bounded() {
-    let (live, _) = live();
-    let mut f = fork(&live);
+    let (live, s) = live();
+    let mut f = fork(&live, &s);
     f.apply(&drop_ball(0.0, 2.0));
     let mut held = Vec::new();
     for _ in 0..4 {
@@ -186,7 +187,7 @@ fn a_fork_s_history_stays_bounded() {
     let before = roots(&mut f, now - 64, now);
     f.rollback(Frame(now - 40)).expect("within the keep");
     assert_eq!(roots(&mut f, now - 64, now), before);
-    assert_eq!((f.replica().faults(), f.stuck_finalizes()), (0, 0));
+    assert_eq!(f.replica().faults(), 0);
 }
 
 /// Isolation by construction (logic.md 10.4.1): pe-fork depends on neither pe-agree nor pe-net, so nothing it holds

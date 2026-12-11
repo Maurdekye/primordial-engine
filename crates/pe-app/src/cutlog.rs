@@ -9,7 +9,12 @@
 //! cut t=<s> line=<16 hex> height=<n> frame=<n> root=<64 hex> result=agreed
 //! cut t=<s> line=<16 hex> height=<n> frame=<n> root=<64 hex> result=diverged mine=<64 hex>
 //! cut t=<s> line=<16 hex> height=<n> frame=<n> root=<64 hex> result=damaged
+//! cut t=<s> line=<16 hex> height=<frame> frame=<n> root=<64 hex> result=signed
 //! ```
+//!
+//! (M2 F6) No vote, no final cut: each frame signature this machine passes to agreement writes a `signed` line, with
+//! the root it signed at that signature frame (height is the frame). Two machines' lines at one frame carry equal
+//! roots when they are in step; agreement's pair states say whether they are.
 //!
 //! - `t` is host seconds since the log opened, as `--log`'s lines count. The `#` line gives the Unix time of the
 //!   opening, so a line's Unix time is that plus `t`, and two machines' logs line up to within their clocks' offset.
@@ -117,6 +122,27 @@ impl CutLog {
     /// writes nothing.
     pub fn record(&mut self, now: HostTime, cut: &CutRef, root: &Hash, result: &Finalized) {
         let _ = self.try_record(now, cut, root, result);
+    }
+
+    /// (M2 F6) A frame signature this machine passed to agreement: its frame and the root it signed there.
+    pub fn record_signed(&mut self, now: HostTime, line: pe_seams::LineId, frame: pe_seams::Frame, root: &Hash) {
+        let _ = self.try_signed(now, line, frame, root);
+    }
+
+    fn try_signed(
+        &mut self,
+        now: HostTime,
+        line: pe_seams::LineId,
+        frame: pe_seams::Frame,
+        root: &Hash,
+    ) -> std::io::Result<()> {
+        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
+        let line: String = line.0.0[..8].iter().map(|b| format!("{b:02x}")).collect();
+        writeln!(self.out, "cut t={t:.3} line={line} height={} frame={} root={root} result=signed", frame.0, frame.0)?;
+        self.lines += 1;
+        self.unflushed = true;
+        self.poll(now);
+        Ok(())
     }
 
     fn try_record(&mut self, now: HostTime, cut: &CutRef, root: &Hash, result: &Finalized) -> std::io::Result<()> {

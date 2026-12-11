@@ -97,6 +97,8 @@ struct MenuSeed {
     link_notes: pe_app::leave::LinkNotes,
     /// The dashes' poses for others: the menu sets this player's and draws the others' outlines.
     dash_poses: pe_app::dash_pose::DashPoses,
+    /// A standing desync: the dash's People page shows it and takes the player's choice.
+    desync_choice: pe_app::desync_choice::DesyncChoice,
     /// The server browser (M2 F1): favourites.toml in the data folder; this machine's key, whose own domain isn't
     /// listed on the LAN.
     data_dir: std::path::PathBuf,
@@ -110,7 +112,8 @@ impl MenuSeed {
         let host = pe_app::menu::AppHost::new(self.files, console.clone())
             .with_sessions(self.asker)
             .with_link_notes(self.link_notes)
-            .with_dash_poses(self.dash_poses);
+            .with_dash_poses(self.dash_poses)
+            .with_desync_choice(self.desync_choice);
         let host = match self.settings {
             Some(s) => host.with_settings(s),
             None => host,
@@ -859,6 +862,8 @@ fn main() {
     let link_notes = pe_app::leave::LinkNotes::default();
     // The dash's pose for others (pe_app::dash_pose): the blank outline other players see of an open dash.
     let dash_poses = pe_app::dash_pose::DashPoses::default();
+    // A standing desync's notice and choice (pe_app::desync_choice), read by the dash's People page.
+    let desync_choice = pe_app::desync_choice::DesyncChoice::default();
     let kept = session::Kept {
         host: host.clone(),
         slot: slot.clone(),
@@ -871,6 +876,7 @@ fn main() {
         replies: replies.clone(),
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
+        desync_choice: desync_choice.clone(),
         voice: voice_attach,
         invite: Default::default(),
         meshes: meshes().clone(),
@@ -889,16 +895,22 @@ fn main() {
     if matches!(options.shared, Some(Shared::Join(_))) && options.preset.is_some() {
         pe_app::out!("--preset is ignored when joining: the world is the one the opener's record names");
     }
-    let on_join_failed = matches!(first_start, Start::Join(_)).then(|| {
-        let quit = console.clone();
-        Box::new(move |why: String| {
-            pe_app::err!("pe-app: the join failed: {why}");
-            quit.request_from_app("the join failed")
-        }) as Box<dyn FnOnce(String) + Send>
+    // A first join that fails, or (join alignment A7) whose own fold ends its membership, quits the binary.
+    let ends = matches!(first_start, Start::Join(_)).then(|| {
+        let (quit, quit2) = (console.clone(), console.clone());
+        session::Ends {
+            join_failed: Box::new(move |why: String| {
+                pe_app::err!("pe-app: the join failed: {why}");
+                quit.request_from_app("the join failed")
+            }),
+            removed: Box::new(move |_, why: String| {
+                pe_app::err!("pe-app: {why}");
+                quit2.request_from_app("removed from the session")
+            }),
+        }
     });
     // On a thread with a stated stack: a debug build's start is deeper than Windows' 1 MB main thread.
-    let first =
-        session::start_first(&spec, &kept, &first_start, on_join_failed).unwrap_or_else(|e| fail(&e.to_string()));
+    let first = session::start_first(&spec, &kept, &first_start, ends).unwrap_or_else(|e| fail(&e.to_string()));
     let display_delay = first.display_delay;
     let first_role = first.role.clone();
     let manager = session::Manager::spawn(spec, kept, first)
@@ -918,6 +930,7 @@ fn main() {
         asker: asker.clone(),
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
+        desync_choice: desync_choice.clone(),
         data_dir: identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
         settings: voice_settings.clone(),

@@ -15,8 +15,8 @@ use pe_replica::rerun::{MaskReport, RerunDone};
 use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl, WorldModel};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId,
-    MemberKey, ObjectId, Offset, Pos, Replica, SignedEntry,
+    Class, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Pos, Replica,
+    SignedEntry,
 };
 use pe_sim::Transform;
 use pe_world::components::{Body, body_kind};
@@ -102,11 +102,11 @@ fn fns_in(src: &str, open: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The methods `FaultWorld` leaves to the trait's defaults: the script rows (`script_activations`, S2 v1.7's vote
-/// holds and replay from an activation; `module_sources`, S2 v1.18). Their defaults (no modules) keep the app's script
-/// vote holds off, as they have always been there; switching them on is its own change, with the joins that hold a
-/// script tested holding it.
-const LEFT_TO_DEFAULTS: [&str; 2] = ["module_sources", "script_activations"];
+/// The methods `FaultWorld` leaves to the trait's defaults: none. (M2 F6 E: the script rows, `script_activations` and
+/// `module_sources`, were left to their defaults, no modules, which kept the script vote holds off; on the F6 line they
+/// drive the module hold of signatures and final reads, the late-module replay and `Replica::module_sources`, so
+/// `FaultWorld` forwards them, @coordinator-opus's go on F5 owed row 1.)
+const LEFT_TO_DEFAULTS: [&str; 0] = [];
 
 /// The guard: the trait declares exactly `METHODS`, and `FaultWorld` names every one of them but `LEFT_TO_DEFAULTS`,
 /// so no other runs the trait's default in place of `PeWorld`'s. Red: `FaultWorld` without a forward.
@@ -225,11 +225,13 @@ fn through_pe_app_s_world_a_body_that_falls_into_the_void_is_put_back_at_the_spa
     assert_eq!((r.faults(), p.faults()), (0, 0));
 }
 
-/// The pit's source: entries by frame, the changes it reports, and the history horizon it gives (P2).
+/// The pit's source: entries by frame, the changes it reports, and the history horizon it gives (P2): frame 0 unless a
+/// row settles frames (M2 F6: h, below which every entry is held).
 #[derive(Default)]
 struct PitSource {
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     changed: Option<Frame>,
+    horizon: Option<Frame>,
 }
 
 impl PitSource {
@@ -257,8 +259,29 @@ impl EntrySource for PitSource {
         self.changed.take()
     }
     fn horizon(&self) -> Option<Frame> {
-        Some(Frame(0))
+        Some(self.horizon.unwrap_or(Frame(0)))
     }
+}
+
+/// (M2 F6) Steps `live` to `to` a grid step at a time with the floor at the present's grid frame (`on_loop_cap` 0),
+/// as every cut going final at once did before F6, and every frame below the present settled up to the held push's
+/// (h at most 60: the source doesn't hold it, so it can't say every entry below a later frame is in), taking its frame
+/// signatures on each step. Its root at each grid frame, and the signatures.
+fn settle_to<W: WorldModel>(
+    live: &mut ReplicaImpl<W>,
+    s: &mut PitSource,
+    to: u64,
+) -> (Vec<Hash>, BTreeMap<Frame, pe_seams::SigPoint>) {
+    live.set_on_loop_cap(0);
+    let (mut roots, mut signed) = (Vec::new(), BTreeMap::new());
+    for f in (K..=to).step_by(K as usize) {
+        s.horizon = Some(Frame(f.min(60)));
+        live.advance(Frame(f), s);
+        roots.push(live.grid_root(Frame(f)).expect("the live root"));
+        let h = s.horizon;
+        signed.extend(pe_seams::Replica::sig_points_due(live, h, 64, &*s).into_iter().map(|q| (q.frame, q)));
+    }
+    (roots, signed)
 }
 
 /// A 24-ball pit with four members. Every 6 frames one member, in turn, pushes a ball a fixed LCG picks, to frame
@@ -296,20 +319,9 @@ fn pushed_pit() -> (World, PitSource, SignedEntry) {
     (world, s, late.expect("the push at 60"))
 }
 
-/// The cut at `frame`, at `height`: every chain's last entry stamped below it.
-fn cut_at(s: &PitSource, height: u64, frame: u64) -> Cut {
-    let mut heads: BTreeMap<_, ChainHead> = BTreeMap::new();
-    for e in s.entries.range(..Frame(frame)).flat_map(|(_, es)| es) {
-        let h = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() };
-        if heads.get(&h.chain).is_none_or(|old| old.seq < h.seq) {
-            heads.insert(h.chain, h);
-        }
-    }
-    Cut { at: CutRef { line: LINE, height, frame: Frame(frame) }, heads: heads.into_values().collect() }
-}
-
-/// What a masked re-run job did on the pushed pit over `world`: every cut to 160 final at once, then the push stamped
-/// at 60 arrives, below the floor, and its job runs (masked, with the whole copy beside it as the check) until it
+/// What a masked re-run job did on the pushed pit over `world`: every frame to 160 settled at once (M2 F6: by h, the
+/// floor at the present, as every cut final at once had it), then the push stamped at 60 arrives, below the floor, and
+/// its job runs (masked, with the whole copy beside it as the check) until it
 /// reaches the present. Its end, the masked chases' reports, every final root, the root log's rows per cut and the
 /// faults.
 type MaskedRun = (RerunDone, Vec<MaskReport>, Vec<Hash>, Vec<u32>, u64);
@@ -329,14 +341,7 @@ where
         .expect("a replica")
         .with_reruns()
         .with_l4_logs(logs, sink.clone());
-    let mut roots = Vec::new();
-    for (height, f) in (K..=160).step_by(K as usize).enumerate() {
-        live.advance(Frame(f), &mut s);
-        let cut = cut_at(&s, height as u64 + 1, f);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root");
-        roots.push(root);
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    }
+    let (roots, _) = settle_to(&mut live, &mut s, 160);
     s.add(late);
     let mut present = 160;
     while live.last_rerun().is_none() && present < 400 {
@@ -390,28 +395,35 @@ fn through_pe_app_s_world_a_late_push_re_runs_masked_as_over_pe_world() {
 
 /// The re-run threading fix (@neon-reviewer's Medium): a build's replica runs each re-run job on a thread of its own.
 /// Here pe-app is built as a build has it (no `cfg(test)`), so `pe_app::world::with_reruns` takes its threaded branch.
-/// The pushed pit's late push arrives below the floor after every cut to 160 went final; its job ends, is reported on
-/// a thread of its own, and swaps in with no fault. Red: `with_reruns` stepping each job on the simulation thread
-/// (v0.1.3 and v0.1.4): the job's report says it ran on the driver's thread.
+/// M2 F6 (ported from cuts going final, @engine-architect): stepped to 160 with signatures taken, then the pushed pit's
+/// late push arrives below the time floor; its job ends, is reported on a thread of its own, and swaps in with no fault.
+/// Before it, nothing above the hole the push leaves in its chain (its member's next push, at 84) is signed; after the
+/// swap the frames above it are, with a never-late replica's roots, and the live line is that replica's. Red: `with_reruns` stepping each job on the simulation
+/// thread (v0.1.3 and v0.1.4, `on_sim_thread`): the job's report says it ran on the driver's thread.
 #[test]
 fn a_build_s_replica_runs_its_re_run_jobs_on_a_thread_of_their_own() {
     let (world, mut s, late) = pushed_pit();
     let replica =
         ReplicaImpl::new(FaultWorld::new(PeWorld::new(world, DomainId(0)), None), config()).expect("a replica");
     let mut live = pe_app::world::with_reruns(replica);
-    for (height, f) in (K..=160).step_by(K as usize).enumerate() {
-        live.advance(Frame(f), &mut s);
-        let cut = cut_at(&s, height as u64 + 1, f);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
-    }
+    let (_, signed) = settle_to(&mut live, &mut s, 160);
+    assert!(signed.keys().all(|f| *f <= Frame(84)), "nothing signed over the hole: {:?}", signed.keys());
+    assert!(live.floor_frame() > Frame(60), "the push lands below the time floor: {:?}", live.floor_frame());
+    // The on-loop window back to a session's (1 s): a swap needs room above the floor.
+    live.set_on_loop_cap(60);
+    let mut all = PitSource { entries: s.entries.clone(), ..PitSource::default() };
+    all.add(late.clone());
     s.add(late);
     let mut ended = Vec::new();
     let (mut present, start) = (160, std::time::Instant::now());
     // The job steps on its own thread in wall time: the present moves on two frames each 5 ms to 400, then waits there.
+    let mut after = BTreeMap::new();
     while live.last_rerun().is_none() && start.elapsed() < Duration::from_secs(60) {
         present = (present + 2).min(400);
+        s.horizon = Some(Frame(present));
         live.advance(Frame(present), &mut s);
+        let h = s.horizon;
+        after.extend(pe_seams::Replica::sig_points_due(&mut live, h, 64, &s).into_iter().map(|q| (q.frame, q)));
         ended.extend(live.resim_report().ended.into_iter().filter(|r| r.frames > 0 && r.from <= Frame(60)));
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -422,4 +434,20 @@ fn a_build_s_replica_runs_its_re_run_jobs_on_a_thread_of_their_own() {
     assert!(!jobs.is_empty(), "the job was reported");
     assert!(jobs.iter().all(|&(_, on_thread, finished)| on_thread && finished), "on a thread of its own: {jobs:?}");
     assert_eq!(live.faults(), 0);
+    // The swap brought the push in: the live line is a never-late replica's.
+    let (world, _, _) = pushed_pit();
+    let mut oracle =
+        ReplicaImpl::new(FaultWorld::new(PeWorld::new(world, DomainId(0)), None), config()).expect("a replica");
+    oracle.set_on_loop_cap(u64::MAX);
+    oracle.advance(Frame(present), &mut all);
+    for _ in 0..4 {
+        live.advance(Frame(present), &mut s);
+        after.extend(pe_seams::Replica::sig_points_due(&mut live, s.horizon, 64, &s).into_iter().map(|q| (q.frame, q)));
+    }
+    assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
+    let past: Vec<_> = after.values().filter(|q| q.frame > Frame(84)).collect();
+    assert!(!past.is_empty(), "the frames above the hole are signed after the swap: {:?}", after.keys());
+    for q in past {
+        assert_eq!(oracle.grid_root(q.frame), Some(q.root), "a never-late replica's root at {:?}", q.frame);
+    }
 }

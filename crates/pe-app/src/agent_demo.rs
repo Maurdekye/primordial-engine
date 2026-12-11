@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pe_agree::{Node, NodeConfig};
+use pe_agree::Node;
 use pe_mcp::auth::{ALL_SCOPES, Grant, Principal};
 use pe_mcp::server::{Auth, WorldServer};
 use pe_seams::agree::{Cut, CutRef};
@@ -140,7 +140,7 @@ fn machines() -> Machines {
         let me = keys.key(i);
         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
         let node = Node::new(
-            NodeConfig::new(line, members.clone(), genesis),
+            crate::genesis::world_node(line, members.clone(), genesis),
             Box::new(keys.signer(i)),
             Box::new(keys.clone()),
             HostTime(0),
@@ -231,7 +231,7 @@ fn the_agent_demo_script_runs_against_two_machines() {
             let o = tool(
                 &agent,
                 "world_apply",
-                json!({"label": "Put a red cube in the pit", "wait": "final", "ops": [
+                json!({"label": "Put a red cube in the pit", "wait": "settled", "ops": [
                     {"op": "create", "as": "$cube", "parent": pit, "name": "Red cube", "components": {
                         "Transform": {"position": {"relative_to": "parent", "offset": [0, 0.5, 0]}},
                         "Shape": {"kind": 1, "density": 500, "size": [0.1, 0.1, 0.1]},
@@ -239,7 +239,7 @@ fn the_agent_demo_script_runs_against_two_machines() {
                 ]}),
             )
             .await;
-            assert_eq!(o["status"], "final", "{o}");
+            assert_eq!(o["status"], "settled", "{o}");
             let cube = o["created"]["$cube"]["id"].as_str().expect("the cube's id").to_string();
             seen("the red cube", &|api, c| is(field(api, c, &cube, "Appearance", "base"), json!("#d22b2b")));
 
@@ -249,12 +249,12 @@ fn the_agent_demo_script_runs_against_two_machines() {
             let o = tool(
                 &agent,
                 "world_apply",
-                json!({"label": "Make the balls blue", "wait": "final", "ops": [
+                json!({"label": "Make the balls blue", "wait": "settled", "ops": [
                     {"op": "set", "where": balls, "max": 100, "field": "Appearance.base", "value": "#2b5bd2"}
                 ]}),
             )
             .await;
-            assert_eq!((o["status"].clone(), o["count"].clone()), (json!("final"), json!(8)), "{o}");
+            assert_eq!((o["status"].clone(), o["count"].clone()), (json!("settled"), json!(8)), "{o}");
             seen("eight blue balls", &|api, c| {
                 let r = query(api, c, json!({"where": balls, "fields": ["Appearance.base"]}));
                 let objs = r["objects"].as_array().expect("objects");
@@ -267,14 +267,14 @@ fn the_agent_demo_script_runs_against_two_machines() {
             let o = tool(
                 &agent,
                 "world_apply",
-                json!({"label": "Double the cube", "wait": "final", "ops": [
+                json!({"label": "Double the cube", "wait": "settled", "ops": [
                     {"op": "duplicate", "id": cube, "as": "$copy"},
                     {"op": "set", "id": "$copy", "field": "Transform.position",
                      "value": {"relative_to": cube, "offset": [0.3, 0, 0]}}
                 ]}),
             )
             .await;
-            assert_eq!(o["status"], "final", "{o}");
+            assert_eq!(o["status"], "settled", "{o}");
             let copy = o["created"]["$copy"]["id"].as_str().expect("the copy's id").to_string();
             seen("the copy, red", &|api, c| is(field(api, c, &copy, "Appearance", "base"), json!("#d22b2b")));
             // By name on both machines: a created object's name rides inside its entry (world-model.md 3.4).
@@ -294,13 +294,13 @@ fn the_agent_demo_script_runs_against_two_machines() {
                 {"op": "set", "id": lamp_id, "field": "Light.intensity", "value": 0.25}
             ]}))
             .expect("a transaction");
-            let o = a.apply(&pa, dim, &ApplyOpts { wait: Wait::Final, ..Default::default() }).expect("A's apply");
-            assert!(o.status == pe_seams::world_api::Status::Final && o.is_final, "{o:?}");
+            let o = a.apply(&pa, dim, &ApplyOpts { wait: Wait::Settled, ..Default::default() }).expect("A's apply");
+            assert!(o.status == pe_seams::world_api::Status::Settled && o.is_settled, "{o:?}");
             seen("the dimmed lamp", &|api, c| is(field(api, c, &lamp_id, "Light", "intensity"), json!(0.25)));
             let o = tool(
                 &agent,
                 "world_apply",
-                json!({"label": "Remove the lamp", "wait": "final", "ops": [
+                json!({"label": "Remove the lamp", "wait": "settled", "ops": [
                     {"op": "delete", "id": lamp_id, "if_version": read}
                 ]}),
             )
@@ -326,12 +326,12 @@ fn the_agent_demo_script_runs_against_two_machines() {
             let o = tool(
                 &agent,
                 "world_apply",
-                json!({"label": "Remove the lamp", "wait": "final", "ops": [
+                json!({"label": "Remove the lamp", "wait": "settled", "ops": [
                     {"op": "delete", "id": lamp_id, "if_version": now}
                 ]}),
             )
             .await;
-            assert_eq!(o["status"], "final", "{o}");
+            assert_eq!(o["status"], "settled", "{o}");
             seen("no lamp", &|api, c| is(json!(names(api, c, json!({"name": "Lamp"}))), json!([])));
 
             // The agent's changes are in its history, labelled as an agent's.

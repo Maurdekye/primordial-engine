@@ -224,6 +224,8 @@ the live history and once for a re-step off it); it never steps such a world as 
      - (S3 v1.14, agreement.md 8 "Silent members") a silence vote, `Remove{k, Silent}`, is `Applied` with no effect;
        `Remove{k, Departed}` goes through `World::leave` for k at its stamp when the world holds k's row, and is a
        true no-op otherwise (`Applied`, nothing written, so duplicates from several members can't move the root).
+       Its author must be a member, and for another key than its own an admin (the coordinator's ruling (a) of
+       2026-12-10, the same rule as pe-seams' membership fold): otherwise it is refused `NoPermission`.
        Only `Departed` treats a missing row so: anywhere else `World::leave` on a non-member stays a refusal;
      - other Governance and Protocol entries are `Applied` with no effects, as pe-world applies none yet.
    - **Each entry has one outcome,** pe-world's: applied, or refused with a reason. A refused entry changes nothing,
@@ -620,8 +622,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   with no horizon, a change below the floor stays the protocol fault it was.
   - **Start:** a change at f below the floor and at or above the tail starts a job. The base is the newest state at or
     below f (a ring tail key, a derived state, a kept final cut, the first state) whose vector is the set's there,
-    found by a fold of the frames' entries from the tail (`entries_kept`, below), at most 600 frames an advance and
-    kept between jobs. The copy is
+    found by a fold of the frames' entries from the tail (`entries_kept`, below), at most 600 frames and 2 ms an
+    advance (`RERUN_FOLD_BUDGET`, checked every 16 frames: row 5's 180 s history spent 5-12 ms a tick folding frames
+    read back from the spill), carrying on at the next advance, and kept between jobs. Only a job's start waits. The
+    copy is
     built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance, never more than 240 ahead of its own
@@ -696,7 +700,13 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     the copy holds goes final from the swap's state (P4, below). An import or a rung-1 replay cancels the job.
   - **Threaded:** the live thread only queues (feeds, wanted cuts, the present, the hold) and reads (frame, roots,
     `Missed`); it never waits on a step. The thread runs the app's `on_start` hook first (the app lowers its
-    priority there; pe-replica has no OS code), and is joined on drop.
+    priority there; pe-replica has no OS code). A replica's dropped job isn't joined (M2 A4, @engine-architect's
+    (c)): its thread ends its step, frees the copy and exits by itself, so neither lands on the live thread (row 5's
+    180 s swap tick spent 9.5 ms in that join, 8 ms of it freeing the copy). Each still holds a whole copy until it
+    exits, so at most `MAX_DETACHED` (2) are outstanding: a drop that would make a third joins the oldest first. The
+    replica's teardown joins them all, so no job thread outlives the session. A `ThreadedJob` without a `Reaper`
+    joins on drop, as before. Tests [V], `restore.rs`: a drop returns before its slow job is freed (red: joined);
+    three quick drops keep at most 2 outstanding (red: 3); a teardown holds no job thread (red: one held).
   - Not yet: the catch-up fallback (P5), scripts in the copy (P4b; it has no runner, so a scripted world's job fails
     and the change counts the fault), and the job's frames a second in a report (test 8).
   - Tests [V]: `tests/rerun.rs` (the job against an oracle, roots by vector, restarts, `Missed`, the hold), and
@@ -1002,14 +1012,24 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Reported** (S2 v1.16, `Replica::rerun_status`): the running job's age and gap in live frames, whether it
     stalled, and the stalls so far. pe-app's status line says "Late actions: this machine is N s behind applying them
     and isn't catching up" while the reading is a stall (a "Behind by" line, about the shown world, wins), and counts `SimStats::rerun_stalls` and `rerun_age_max_ms`.
-  - **Not built (a v0.1.3 limit):** the stalled copy keeps chasing, slow but never wrong, and nothing is dropped. The
-    import from a faster member (3.3's "take the result") is built only if trials or the laptop run show stalls. 3.3's
-    spread re-step goes with the re-sim frame-budget item. The harm case: a member steadily late while this machine's
-    copy runs near 1x, where the job never ends and its player never sees that member's actions.
+  - **The catch-up (M2 S1, 3.3's "take the result"; the user's slow-player rulings):** the replica still only
+    reports the stall; pe-app acts on it (`Sim::catch_up`). While a job is stalled and no history fetch or world take
+    runs, it takes a signed image above the copy's frame (the present less the job's gap), at or below the settled
+    frame h (and the live frame), from any present member, as a world taken: no agreement re-base, as below h this
+    machine holds every entry the signers applied, so none stamped below the image's frame arrives after it; an image
+    whose heads leave out an entry held here below its frame is refused. With h not above the copy it fails and backs
+    off. A desync's own world take goes first. The image's job
+    (`rerun_from_signed`, 14.6) supersedes the stalled one and swaps in. One at a time; a failed one is tried again
+    after 10 s if the job is still stalled; counted in `SimStats::catchups` and `catchups_failed`, never told to
+    pe-diverge. Before it (v0.1.3 to the F6 switch) the stalled copy kept chasing, and a member steadily late while
+    this machine's copy ran near 1x left the job never ending. 3.3's spread re-step goes with the re-sim
+    frame-budget item.
   - Tests [V]: `restore.rs`'s `a_copy_that_cannot_catch_up_is_counted_as_a_stall_and_keeps_chasing` (a copy throttled
     to ~1.06x counts one stall and is readable while it runs; unthrottled, none); the trigger's unit test
     `a_stall_is_an_absolute_speed_not_the_gap_s_share` (a 120 s gap at 2.3x and 5.5x is no stall); pe-app's
-    `a_stalled_re_run_shows_on_the_status_line_until_it_ends`.
+    `a_stalled_re_run_shows_on_the_status_line_until_it_ends`, and the catch-up's
+    `a_re_run_slower_than_real_time_catches_up_through_a_newer_signed_image` (a copy held to 1x stalls, the image's
+    job swaps in, and the pair ends in step; red without the trigger: the job is still open at the end).
 - **Not built:** compacting pe-physics's geometry registry after a trim, which the old loop did (review P22-12)
   [V: pe-replica never calls `compact_images`].
 
@@ -2409,3 +2429,214 @@ d old. So every tick re-steps d × rate frames, plus the new one: rate × (1 + d
   landed after the record generator (9).
 - The committed physics records and goldens are at 60 Hz with 4 sub-steps, which the rule keeps, so none moved.
 - Every limit in this file is a duration (3.5), so none depends on the rate.
+
+## 14. M2 F6: finality goes (piece E)
+
+Status: being built on agree/m2-f6-core (@vdw-physics). The design is the frame-signatures note's (fable-reviewer,
+m2-frame-signatures-design.md, sections 2.3 and 3) and the F6 plan's (world-chunks/f6-plan.md, piece E). The rulings
+below are @engine-architect's (with @world-chunks for the seam) of 2026-12-09. Everything in this section is
+**Not built** until its commit says otherwise; the sections above still describe the vote-driven replica. Marks:
+[V] read at f0e78f691.
+
+### 14.1 What goes, and what replaces it
+
+Nothing is final after F6 (the note's section 3). The replica's three finality records go: `Cv` (my last agreed
+cut and root), the floor (the newest final cut and my root there) and the held states (roots held for votes,
+finals and repairs). Each use, by role [V]:
+
+| Use today | Where | After F6 |
+|---|---|---|
+| `Cv` as the frame views and change records call final (S5's `final_frame`, corrections below it) | `note`, the view, the swap's and a kept re-base's records, an import's `Unknown` records, `world_snapshot` | The settled frame: the source's h (`EntrySource::horizon`), never moving back (F8 renames the field) |
+| `Cv` as how far back rung 1 replays, so effects, activations and the reach observer keep records from it | `frame_effects`, `frame_activations`, the reach observer's trim | The **rung-1 low**: the oldest frame rung 1 may start from, the lowest of the oldest kept state (the first state included, which `KeptPolicy` never drops) and the base frame |
+| `Cv` and the floor pinned in the ring, and held so the trim keeps them | `pin_floor`, the swap's pin, `release`'s keep-set | Go: no state is held for a vote |
+| `keep_final_from(Cv, floor)`: the source's history trim | `finalize`, the swap's finalize | Goes: pe-agree trims by h |
+| `Cv`'s held state: pe-api's `WorldSource::final_` and pe-fork's fork | `agreed_state`, `agreed_snapshot`, `fork_at_agreed` | The **settled state**: the newest kept state at or below h that passes the base rule (its vector is the source's set at its frame, 4.2) and has fresh rows (a stale one's rows are rewritten from its own physics first, off the live thread). None qualifies: `None` (pe-api's final view keeps its last answer), never an older state that fails the rule |
+| Rung 1 replays from `Cv` (`Replay`, `replay_to`) | `replay_to`, the run loop, `abandon_replay` | A re-run from the newest kept state at or below the change whose vector matches (the base rule, 4.2); `replay_to` goes |
+| The floor as the lowest frame a rollback, root or import reaches | `base_frame`, `my_root`, `rerun_root_at`, `import_at_cut`, `saved_at_cut`, the late previews, the ring trim, `drop_history_above`, `sig_points_due`, `tail` | The time floor (14.2) |
+| The floor's held state as a base | `start_for` (`Start::Held` under my own predicted code), `unpreview_base`, `abandon_replay` | Under my own predicted code, the newest kept state below the preview's first frame p. `unpreview_base` goes: a prediction that ends with p below the floor sends p up through rung 1 |
+| Kept states taken from the floor's held, certified state as the floor passes | `move_floor`, `keep_final` | Taken from the ring's key at each due grid frame the floor passes; a key a preview wrote (`set`) is skipped (that slot keeps its last state). A stale key keeps its stale mark; its rows are rewritten from its own physics when a job starts from it, on the job's thread |
+| The re-run's swap floor and the fold at the floor | `rerun_tick`, `rerun_fold`, `start_rerun_at`, `install`, `trim_swap_kept`, `cancel_rerun` | The time floor; the fold's candidates are the frames that have states |
+| The floor moved by a final verdict, a re-base when a final cut differs | `finalize`, `finalize_rerun`, `rebase_on_floor` | Go |
+
+The S2 calls:
+- `root_at_cut` becomes `root_at(frame, source)`, at signature frames at or below the present. It gives `Err` when
+  that frame's state isn't held (the name pe-harness's kvrep already uses).
+- `finalize`, `replay_to` and `vote_holds` go. In the change that removes `vote_holds`, `sig_points` stops yielding
+  a frame signature at or above a module activation the runner doesn't hold yet, until the module is built: a root
+  there changes when the module is replayed in (@world-chunks).
+- `replay_to` (rung 1 from `Cv`) stays while pe-diverge's ladder calls it, and goes in pe-diverge's rekey by frame or
+  right after it: the ladder's rung 1 is keyed to a final cut, so it can't outlive the switch. If the step that
+  removes `Cv` comes first, `replay_to` answers `Err(RootError::NotKept)` with nothing restored (the live state
+  unchanged, the ladder goes on to rung 2), pinned by a row. No new base is built for it. Rung 1 after a signature
+  mismatch needs no replay call: the comparison is `root_of_set`'s scratch re-step, and putting the line right is the
+  re-run path (@diverge-eng).
+- `import_at_cut` and `saved_at_cut` stay on F5's path until its signed import (`hold_at`) replaces them.
+  `refresh_wanted` stays until pe-diverge's piece rekeys rung 2 by frame.
+- Why the settled state needs the base rule and fresh rows: a kept state is taken from a ring key as the floor passes,
+  so it can lack a late entry below its frame that went to rung 1 afterwards, or carry stale rows. `Cv`'s held state
+  was certified, so neither reached pe-api's final view or a fork. Row (with the step where the held states go): a
+  late entry below a kept state, then `fork_at_agreed` gives a state equal to the full replay's, not the kept state
+  from before the entry.
+- `sig_points_due` keeps all of the note's 2.3 rules. Its low bound moves from the final cut to the time floor, and
+  its records (the heads and digests at signature frames, and what was signed) are kept through the change.
+
+L4's masked path is kept, frozen until after M2 (the user's ruling). It keeps building and its rows keep
+passing, with `masked_jobs` off by default. The in-order live line keeps its root at every grid frame, as today
+(only who asks for it changes), because a masked job's P0 is the newest key whose cut was rooted. That per-cut hash
+exists only for the frozen masked path; the post-M2 revisit can drop it if masking goes. Re-runs and rollbacks root
+only signature frames (E3's skip, F1c).
+
+### 14.2 The time floor
+
+- **The window** W = min(D_on, D_cap), in frames, local to each machine (no agreed floor).
+  - D_on is `EntrySource::on_loop_lag`: pe-agree's lateness lag (the 95th percentile of arrival against stamp, or
+    the largest lately, plus a margin, clamped to 0.05-1 s). `None` without samples.
+  - D_cap is `ReplicaConfig::on_loop_cap`: how deep an inline rollback may go, so the longest pause a late entry can
+    cause on the live line. 1 s of frames until measured [I].
+  - With no D_on, W = D_cap.
+- **The floor** is max(the previous floor, the grid frame at or below present - W). It only moves up, and an import
+  resets it to the import's frame. It has no state or root of its own.
+- **Above the floor,** a late entry rolls the live line back inline, from the newest ring key at or below its frame,
+  stale or not (the key's stale rows are written as today, E3).
+- **Below the floor,** a late entry goes to rung 1: a re-run from the newest kept state at or below its frame whose
+  vector matches. If that state's rows are stale, the job rewrites them from its physics before it steps.
+  - Only the physics rows (`BodyState`, `physics_global`) can be stale this way, from E3's skipped root; table rows the
+    world model or scripts write are written as they step.
+  - A stale key is a base only when its stale frame is its own grid frame. An in-order history writes the physics rows
+    only at grid frames, so at grid frame k they are k's physics, which the key holds. Between grid frames they are
+    the last grid frame's, which a key there can't recompute.
+  - The rewrite runs when the copy is built, always, on the job's thread (about 7 ms, only for such a base). Waiting
+    until the world is scripted isn't enough: a code commit among the job's own entries can make the copy scripted
+    mid-run, when its physics is past the base, and a script would then read an older grid frame's rows.
+
+Rows:
+1. An entry arriving below the floor runs through rung 1, from the newest kept state whose vector matches, and the
+   live line then equals a full replay.
+2. With many replays having left stale keys near the floor, the floor still sits at present - W, and an entry just
+   above it rolls back inline from a stale key and equals a full replay.
+3. My own code commit is predicted and then voided, with p below the floor when it ends. The live line equals a
+   replay that never ran the prediction, with no inline re-step below the floor.
+4. A replay through a signature frame records it (piece B's row covers it from a masked job's side).
+
+Follow-up: measure D_cap on the laptop.
+
+### 14.3 A donor's hold, off the simulation tick
+
+A donor serves a joiner or a history fetch from `Replica::hold_at(at_or_below, at_least, source)`. The donor's tick
+stays under a frame period (@engine-architect's ruling on row 5's donor hitch): what steps, hashes or folds far goes
+elsewhere.
+
+- **The near-ask re-step below the floor runs on a thread of its own** (`with_hold_thread`). The driver copies its
+  makings in: the newest base, a runner fork and the set's entries. So nothing the live line does while it runs
+  changes its answer. The answer is `HoldAt::Pending` until `hold_done` gives it.
+  - A held root, or a state kept at its own frame, answers at once.
+  - Should every base fail, the cheaper candidates below it are checked then (`poll_hold`, run each advance), never
+    on the ask's tick.
+- **The set vector comes from standing fold marks.** `set_at(k)` was a fold from the tail. A member far behind
+  holds the tail far back (2456 frames, 9.6 ms, in row 5's 30 s case [V]).
+  - The set cursor folds forward with the live line, at most 150 frames an advance, and marks every 64 frames
+    from the tail up. A change at f drops the marks above f, and the cursor refolds from the newest mark left.
+  - `set_at(k)` folds at most 63 frames from the newest mark at or below k. It is the same vector, by a shorter path.
+  - **Strict:** until the cursor has passed an ask's bound, the ask answers `Pending`, and `poll_hold` takes it again
+    once the cursor has passed it. A deep change just before an ask (row 5's case) never puts a long fold on the
+    donor's tick.
+  - **Memory:** one `Vector` (one mark per chain) every 64 frames over the tail window.
+- **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
+  at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
+
+Rows: `a_far_re_step_runs_off_thread_and_holds_what_the_inline_path_holds`,
+`set_at_from_the_cursor_s_marks_is_the_full_fold_s_before_and_after_a_deep_change`,
+`after_a_deep_change_a_donor_s_ask_waits_for_the_set_cursor_and_no_tick_folds_past_the_cap`,
+`when_every_base_fails_the_fallback_answers_else_some_none`,
+`a_hold_with_at_least_serves_nothing_below_it_and_answers_not_yet_until_its_bound_passes`.
+
+### 14.6 A history fetch's image as a re-run job's base (M2 A4)
+
+The user's C5 (b): a member fetching history below its base never freezes. The image the fetch pulls (divergence.md
+4.5c) becomes a re-run job's base instead of the live world (`rerun_from_signed`, design reviewed by @engine-architect).
+
+- **The start:** the call only starts the job, replacing any job running, pending or queued (its base is below their
+  changes). The job's own thread patches the image onto an empty world, builds its physics and checks its root
+  against the signed one; nothing of it runs on the driver's thread. A wrong root (or a record failing its proof
+  against it) ends the job as `history_mismatches`, with nothing changed. Once the root holds, `RerunStatus::history`
+  reports it `checked` and `history_base_snapshot` gives the image's world snapshot; the driver re-bases agreement
+  there, and the job is fed from the next advance on. Below the member's old base (the source's kept start when the
+  job began) agreement is still relinking: a frame there at or above the source's h waits, with no fault, up to 30 s
+  of present (`T_join`), then is fed as it stands, later links coming as changes; a frame the source answers `None`
+  for at or above its kept start waits too, and one below it is a dropped feed (@world-chunks; @api-eng's e2e run,
+  where the first feed came before the relink and failed).
+- **The swap, a new history based at the signed frame g:** as any swap at T near the present, plus what an import at
+  g would set: the image's heads become the absolute base (`import_chain_heads`, so the copy's signature records and
+  every later one build on them), `imported`/`import_at`/`import_root` name it, and nothing of the replaced line's
+  modules or signature records stays. Below T only the job's line is kept: the old line's ring keys (T's key is made
+  again, whole), derived states, earlier copies' states, fold and marks, live roots and held states (but those a serve
+  names) go, and the tail the source was told resets. The first state is the image's at g, made a key of this physics
+  world by restoring the image's transfer in place before the swap's own (one extra transfer restore per history
+  swap). The time floor stays where it was (at or above g); a later change in [g, T) re-runs from the new history's
+  states. The epoch stays: the physics world is the swap's transfer, not a new one.
+- **The swap's records follow what it changes, not the history it re-stepped** (@engine-architect, 2026-12-09): the
+  copy's change and activation records are noted for the views, and kept for a kept re-base, only from where this
+  replica's views began (`notes_from`: 0, or its last import's frame; a history swap leaves it), and every outcome
+  below that frame is dropped, the old line's too: nothing there was ever told here. Row 5's 180 s case had noted
+  103,469 records from frame 4 (an 82 ms swap tick). Of those, a record the views already hold (the same entry, frame
+  and outcome) isn't re-sent, as re-sending it changes nothing for pe-api's `ChangeLog` or the display, and would
+  mark a verdict corrected that wasn't (@engine-architect's (b)): `history_unchanged` counts it, `history_noted` only
+  the changed ones. Both rules hold for every swap, an ordinary job's too, which can be based below the import once a
+  history fetch put the line's base there (@engine-architect, 2026-12-10, after @vdw-physics's trace of a job from
+  the fetch's g that noted 99,473 records): `notes_from` bounds the copy's records (`with_records_from`) and the
+  install, and `swap_noted`, `swap_unchanged`, `swap_walked` and `swap_handed_below` count every swap.
+- **The install reads only the frames that changed** (@engine-architect's option (a), 2026-12-10): comparing every
+  record cost about 3 µs a frame of span on the live thread (20 ms of a 25.8 ms swap tick after a 180 s fetch). The
+  told outcomes keep a digest per frame (the wrapping sum of a process-keyed hash of each (entry, outcome) told there,
+  and their count; never saved or sent), and the job sorts its swap's records by frame and digests them on its own
+  thread. The install compares one digest a frame from `notes_from` (or the late entry) to T, walks only the frames
+  that differ, and moves the records whole; a debug build checks every frame it skipped. `history_walked` and
+  `swap_walked` count the records walked.
+- **The install notes nothing; advances from its own on do** (@engine-architect's ruling, 2026-12-10): after a 180 s
+  fetch about 95% of a history swap's records really change (the slow member's old entries change later writes'
+  `overwrote`), so skipping can't help, and noting them in the install grew with the span (about 3 µs a frame). The
+  install queues the differing frames' records as one batch (`swap_queued`), and each advance (the install's own
+  included, after it) notes up to
+  `NOTE_RECORDS` (1,024) of them, oldest batch first, in frame order (`drain_notes`). The told outcomes lag with the
+  views, so WorldApi's `outcome` and the views say the same at every tick, and the next swap's digest compare is
+  against what was told.
+  - A queued record is dropped (`swap_superseded`) if its entry was written under a newer sequence than its batch's
+    (a live step, a settle's `Dropped`, a later batch), or if its frame was re-derived since: a later swap's install
+    over its span, a live roll-back, a re-base or a removal each log their sequence and frames. The frame rule covers
+    a later swap that says again what was first told, and so queues nothing there (amendment A).
+  - Otherwise it is compared with the told outcome, skipped if the same, and else told under its batch's sequence (so
+    a later batch's record of the entry stays newer) and noted.
+  - While records are queued, the views' final frame waits at the lowest of them, or at the final frame already told
+    if that is higher (amendment B). A drained record is marked corrected only if it lies below a final frame the views
+    were told, which the hold makes the one told before its install.
+  - `note_peak`, `note_ticks` and `note_tick_max` count the most records queued at once, the advances that drained
+    any, and the most one advance read. A batch's records go to the kept records once it has drained.
+  - An import (rung 2, a take) drops every queued record: they are the replaced history's, and below the import
+    nothing is this member's to tell (@neon-reviewer's Medium).
+- **Ends:** `history_swaps` at the swap; `history_mismatches` for a wrong root (the donor's); `history_failed` for a
+  failure, a dropped feed, a stale or refused swap or a cancel by an import; `cancel_history` ends it uncounted. On
+  every end without the swap, the late changes the job superseded at its start go back pending and its lost change
+  lost again, so the ordinary path re-runs or counts them (@engine-architect's M1). A change reported below g while it
+  runs has no base after the swap: a counted no-base, as any.
+- Tests [V], `restore.rs`: the swap ends on the never-late oracle's line, with no held state of the old line left
+  (red: the old line's held states kept) and every signature record made (red: the import base not moved, one
+  unrecorded); a wrong root changes nothing; a dropped feed fails and leaves the live line; a later push just above g
+  re-runs from the new history's states, never the old line's; a change below g is a counted no-base; a cancel after
+  the check changes nothing; a superseded change comes back after a wrong root or a cancel (red: not put back); the
+  job waits on h inside its gap (red: it swaps while h is low) and on frames the source doesn't hold yet (red: a
+  dropped feed); after a history swap `hold_at` serves nothing below T while it stands; a history swap notes records
+  only from the member's import, outcomes below it `None` and at or above it the oracle's, `history_noted` the
+  entries from the import to T with `history_unchanged` (red: noted from g, the push's outcome told); a history swap
+  re-sends no record the views hold, most are unchanged, and the views' newest records and WorldApi's outcomes are
+  the oracle's (red: every record re-sent); a history swap's install walks no record over spans to 160 and 640 (red,
+  every frame walked: all of them); an ordinary swap below the import notes and hands nothing there (red with the
+  bound on history swaps only: the change told at its frame); an ordinary swap notes only the changed record, its
+  views the same (red: every record re-sent); with the queue held, a swap's install notes nothing, and one record an
+  advance drains it in as many advances, each told before the final frame passes it, ending at the oracle's outcomes
+  (red without the final frame's hold: the final frame passed the queued records); a second swap that says again what
+  was told supersedes the first one's queued records in its span, and the views and outcomes end as the oracle's that
+  never had the late entry (red with only the per-entry check: the dropped entry was told); an entry settled
+  `Dropped` while its swap record waits stays `Dropped` in the outcomes and the views (red without the per-entry
+  check: the queued record was noted after it); an import while a swap's records wait drops them, and none is noted
+  below it after (red without the drop: they were). `outcomes.rs`: a frame's digest is that of the outcomes told there
+  now.

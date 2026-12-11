@@ -12,8 +12,8 @@ use pe_replica::world::WorldModel;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, MemberKey, ObjectId,
-    Offset, Outcome, Pos, Replica, SignedEntry,
+    Class, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Outcome, Pos, Replica,
+    SignedEntry,
 };
 use pe_sim::Transform;
 use pe_world::components::{Body, Hand, Shape, body_kind, shape_kind};
@@ -106,6 +106,8 @@ fn world() -> World {
 
 fn replica(active: bool) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.active_passes = active;
     config.check_active_passes = active;
@@ -126,18 +128,6 @@ fn edit(b: &mut EntryBuilder, at: u64, ops: Vec<Op>) -> SignedEntry {
     let tx =
         Transaction { inline: vec![], actor: Actor::Person, label: None, preconditions: vec![], ops, blobs: vec![] };
     b.next(Class::Edit, Frame(at), Bytes::from(tx.encode()))
-}
-
-/// The cut at `frame` over `entries`: per author, the last entry stamped below it.
-fn cut_at(entries: &[SignedEntry], height: u64, frame: u64) -> Cut {
-    let mut heads: BTreeMap<_, ChainHead> = BTreeMap::new();
-    for e in entries.iter().filter(|e| e.entry.stamp.0 < frame) {
-        let h = ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() };
-        if heads.get(&h.chain).is_none_or(|old| old.seq < h.seq) {
-            heads.insert(h.chain, h);
-        }
-    }
-    Cut { at: CutRef { line: LineId::origin(), height, frame: Frame(frame) }, heads: heads.into_values().collect() }
 }
 
 /// The full passes and the active ones, side by side, each with its own copy of the entries.
@@ -166,11 +156,13 @@ impl Pair {
         }
     }
 
-    /// Both replicas' root at the cut over `entries` at `frame`, with the same physics image.
+    /// Both replicas' state at `frame`, held (M2 F6 E: `hold_at`, where the cut's root was asked), with the same root
+    /// and physics image.
     fn root(&mut self, entries: &[SignedEntry], frame: u64) -> Hash {
-        let cut = cut_at(entries, frame / K, frame);
-        let full = self.full.root_at_cut(&cut, &mut self.s_full).expect("the full root");
-        let active = self.active.root_at_cut(&cut, &mut self.s_active).expect("the active root");
+        let _ = entries;
+        let (f, full, _) = self.full.hold_at(Frame(frame), &self.s_full).expect("the full state");
+        let (g, active, _) = self.active.hold_at(Frame(frame), &self.s_active).expect("the active state");
+        assert_eq!((f, g), (Frame(frame), Frame(frame)), "held at {frame}");
         assert_eq!(full, active, "the root at {frame}");
         let (a, b) =
             (self.full.physics_image(&full).expect("full image"), self.active.physics_image(&full).expect("image"));

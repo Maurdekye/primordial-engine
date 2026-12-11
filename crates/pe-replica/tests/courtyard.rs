@@ -90,6 +90,8 @@ impl Walker {
         let me: MemberKey = keys().key(0);
         let body = world.body_of(me).expect("a home gives its member a body");
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+        config.on_loop_cap = u64::MAX;
         config.cut_every = 8;
         config.local = Some(me);
         let r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
@@ -201,6 +203,8 @@ fn every_piece_builds_an_absent_blob_is_local_and_the_join_transfer_is_small() {
     let me: MemberKey = keys().key(0);
     let replica = |w: World| {
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+        config.on_loop_cap = u64::MAX;
         config.local = Some(me);
         ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica")
     };
@@ -259,6 +263,8 @@ fn an_older_home_s_objects_rest_on_the_court_and_none_falls_into_the_void() {
     let names = [n::BOX, n::SPHERE, n::SLAB, n::CAPSULE, n::BIG_CRATE, n::PLATFORM];
     let before: Vec<[f64; 3]> = names.iter().map(|m| at(&world, m)).collect();
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.local = Some(keys().key(0));
     let mut r = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
     r.advance(Frame(240), &mut Source::default());

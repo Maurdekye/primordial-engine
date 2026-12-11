@@ -49,9 +49,7 @@ use std::time::{Duration, Instant};
 
 use pe_replica::{PeWorld, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{
-    Class, Cut, CutRef, EntrySource, FinalCut, Frame, Hash, LineId, ObjectId, Pos, Replica, SignedEntry, tie_rank,
-};
+use pe_seams::{Class, EntrySource, Frame, Hash, HoldAt, ObjectId, Pos, Replica, SignedEntry, tie_rank};
 use pe_world::{World, preset};
 
 use crate::ballpit::{self, HZ};
@@ -273,19 +271,12 @@ impl Static {
 }
 
 impl EntrySource for Static {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.at.get(&frame.0).map_or(&[], Vec::as_slice))
-    }
-    fn entries_for_cut(&self, _cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
-        self.entries_at(frame).map(<[SignedEntry]>::to_vec)
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
@@ -366,16 +357,22 @@ struct Seen {
 }
 
 /// `r`'s balls at frame `at`, which it has just stepped to.
-fn seen_at(r: &mut Rep, at: u64, src: &mut Static, ids: &[ObjectId]) -> Option<Seen> {
-    let cut = Cut { at: CutRef { line: LineId::origin(), height: at, frame: Frame(at) }, heads: Vec::new() };
-    let root = r.root_at_cut(&cut, src).ok()?;
-    let hashes = r.tree(&root)?.object_hashes(ids);
+/// Why the state at `at` can't be read, if it can't (@engine-architect's L2: a refused gate run says why).
+fn seen_at(r: &mut Rep, at: u64, src: &mut Static, ids: &[ObjectId]) -> Result<Seen, String> {
+    // (M2 F6) The state at `at`, held (as a donor holds one to serve), so its tree can be read. It serves grid frames
+    // only, and none at or above a frame the replica knows it lacks (`first_unvouched`).
+    let held = r.hold_within(Frame(at), Some(Frame(at)), &*src);
+    let HoldAt::Held(f, root, _) = held else { return Err(format!("no state held at F_M {at}: {held:?}")) };
+    if f != Frame(at) {
+        return Err(format!("held frame {} instead of F_M {at}", f.0));
+    }
+    let hashes = r.tree(&root).ok_or_else(|| format!("no tree for the state held at F_M {at}"))?.object_hashes(ids);
     let view = r.view();
     if view.frame != Frame(at) {
-        return None;
+        return Err(format!("the view is at frame {} instead of F_M {at}", view.frame.0));
     }
     let pos = view.objects.iter().filter(|o| ids.contains(&o.id)).map(|o| (o.id, o.pos)).collect();
-    Some(Seen { hashes, pos })
+    Ok(Seen { hashes, pos })
 }
 
 fn changed(a: &Seen, b: &Seen) -> Changed {
@@ -402,6 +399,9 @@ fn stack() -> usize {
 }
 
 /// Runs one gate run. `None` if the world, a replica or a root can't be made.
+///
+/// Its replicas are built without late-entry re-runs ([`ballpit::bare_replica`]), unlike pe-app's: the gate is a cost
+/// probe that times the merge's inline re-step of the span, which a background re-run would take off the clock.
 pub fn run(g: &Gate) -> Option<GateReport> {
     let keys = ballpit::keys(2);
     let world = ballpit::genesis(g.seed, g.balls, &keys)?;
@@ -431,10 +431,15 @@ pub fn run(g: &Gate) -> Option<GateReport> {
         // reference at F_M, for the comparisons.
         let setup = |key, mut src: Static, seen: bool| {
             move || {
-                let mut r = ballpit::replica(world.clone(), key)?;
+                let mut r = ballpit::bare_replica(world.clone(), key)?;
                 r.set_budget(STEP_BUDGET);
                 let (_, _, most) = step_to(&mut r, f_m, &mut src);
-                let seen = if seen { Some(seen_at(&mut r, f_m, &mut src, balls)?) } else { None };
+                let seen = if seen {
+                    let s = seen_at(&mut r, f_m, &mut src, balls);
+                    Some(s.map_err(|why| eprintln!("gate run refused (seed {}): {why}", g.seed)).ok()?)
+                } else {
+                    None
+                };
                 Some((r, src, seen, most))
             }
         };
@@ -638,7 +643,7 @@ pub fn lagging_voter(seed: u64, balls: usize, base: u64, frames: u64) -> Option<
             let mut src = source();
             let mut reps = Vec::new();
             for _ in 0..3 {
-                let mut r = ballpit::replica(world.clone(), sorted[1])?;
+                let mut r = ballpit::bare_replica(world.clone(), sorted[1])?;
                 r.set_budget(STEP_BUDGET);
                 step_to(&mut r, base, &mut src);
                 reps.push(r);

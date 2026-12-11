@@ -20,7 +20,7 @@ use std::sync::Arc;
 use glam::{DQuat, DVec3};
 use pe_seams::Pos;
 
-use crate::menu::{CHALK, Canvas, GOLD, INK, MenuPanel, PanelSpec, RayHit, VEIL, hit_quad};
+use crate::menu::{CHALK, Canvas, GOLD, INK, MenuPanel, PanelSpec, RayHit, Tone, VEIL, hit_quad};
 use crate::pose::{WorldPose, offset_vec};
 use crate::scene::{Overlay, OverlayImage};
 
@@ -218,6 +218,9 @@ pub struct Node {
 pub struct DialSpec {
     pub nodes: Vec<Node>,
     pub selected: Option<u32>,
+    /// A node drawn in the notice red with a broken ring round it: something there needs the player (People while a
+    /// desync stands, @gnosarium-ux's desync-choice design 2).
+    pub alert: Option<u32>,
 }
 
 /// The dial's image in pixels, the diameter's centre in it, the dial's radius and a node's.
@@ -388,7 +391,15 @@ fn draw_nodes(c: &mut Canvas, spec: &DialSpec, hover: Option<u32>, pressed: Opti
         if glow > 0.0 {
             c.fill_disc(at, NODE_R - 4.0, GOLD, glow);
         }
-        c.stroke(&ring, true, 1.8, GOLD, 0.9);
+        let alert = spec.alert == Some(n.id);
+        c.stroke(&ring, true, 1.8, if alert { Tone::Bad.rgb() } else { GOLD }, 0.9);
+        if alert {
+            // A broken ring: two arcs, open to the left and right, constructed like the plate's own arcs.
+            let r = NODE_R + 12.0;
+            for (from, to) in [(20.0, 160.0), (200.0, 340.0)] {
+                c.stroke(&arc(at, [r, r], from, to, 32), false, 2.0, Tone::Bad.rgb(), 0.95);
+            }
+        }
         if sel || hover == Some(n.id) {
             c.stroke(
                 &arc(at, [NODE_R + 7.0, NODE_R + 7.0], 0.0, 360.0, 56),
@@ -830,6 +841,7 @@ mod tests {
                 n(7, "Close", Glyph::Close, Place::Right),
             ],
             selected: Some(3),
+            alert: None,
         }
     }
 
@@ -937,6 +949,33 @@ mod tests {
         g.dial.selected = Some(4);
         let c = g.overlays((None, None), (None, false), Grip::Plain);
         assert!(!Arc::ptr_eq(&a[0].image, &c[0].image), "a new selection: a new image");
+    }
+
+    /// An alerted node gets a red ring and a broken red ring outside it; the others stay gold, and the alert is part of
+    /// the dial's state, so the cache draws it.
+    #[test]
+    fn an_alerted_node_is_ringed_in_red() {
+        let mut d = dial();
+        let red_at = |img: &OverlayImage, id: u32, r: f32| {
+            let p = node_px(d.nodes.iter().find(|n| n.id == id).unwrap().place);
+            // Below the node on the broken ring (90 degrees is down on the image, inside the lower arc).
+            let (x, y) = (p[0] as u32, (p[1] + r) as u32);
+            let i = ((y * img.width + x) * 4) as usize;
+            let (r, g) = (img.rgba[i] as i32, img.rgba[i + 1] as i32);
+            r > 120 && r - g > 60
+        };
+        let plain = dial_image(&d, None, None);
+        assert!(!red_at(&plain, 5, NODE_R + 12.0), "no alert: no red ring");
+        d.alert = Some(5);
+        let alerted = dial_image(&d, None, None);
+        assert!(red_at(&alerted, 5, NODE_R + 12.0), "the broken ring is red");
+        assert!(red_at(&alerted, 5, NODE_R), "the node's own ring is red");
+        assert!(!red_at(&alerted, 4, NODE_R + 12.0), "another node stays gold");
+        let mut g = gnomon();
+        let a = g.overlays((None, None), (None, false), Grip::Plain);
+        g.dial.alert = Some(5);
+        let b = g.overlays((None, None), (None, false), Grip::Plain);
+        assert!(!Arc::ptr_eq(&a[0].image, &b[0].image), "an alert is a new dial state");
     }
 
     #[test]

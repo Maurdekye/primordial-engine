@@ -86,7 +86,11 @@ pub enum VoidReason {
 
 #[derive(Default)]
 struct Chain {
-    by_id: HashMap<EntryRef, SignedEntry>,
+    /// A B-tree, not a hash map (M2, the 180 s history-fetch row's ingest spikes): a hash map holding the entries by
+    /// value moves every entry of the chain each time it grows, on the live thread, in one insert: 15-18 ms at a
+    /// chain's 57,345th entry, doubling with each doubling of its length. A B-tree never rehashes, so no single
+    /// insert costs more than a few node hops at any length. Nothing iterates it.
+    by_id: BTreeMap<EntryRef, SignedEntry>,
     by_seq: BTreeMap<u64, Vec<EntryRef>>,
 }
 
@@ -152,6 +156,24 @@ impl ChainLog {
             out.extend(es);
         }
         out
+    }
+
+    /// [`ChainLog::after`], lazily and a seq at a time: each seq above `seq` with its held entries sorted by id. A caller
+    /// that stops early pays only for the seqs it reads.
+    pub fn after_by_seq<'a>(
+        &'a self,
+        key: &ChainKey,
+        seq: u64,
+    ) -> impl Iterator<Item = (u64, Vec<&'a SignedEntry>)> + 'a {
+        let chain = self.chains.get(key);
+        let from = seq.checked_add(1);
+        chain.zip(from).into_iter().flat_map(|(chain, from)| {
+            chain.by_seq.range(from..).map(move |(s, ids)| {
+                let mut es: Vec<&SignedEntry> = ids.iter().map(|id| &chain.by_id[id]).collect();
+                es.sort_by_key(|e| e.id());
+                (*s, es)
+            })
+        })
     }
 
     /// The held entries that directly follow `after` in chain `key` (the chain's first entries when `after` is

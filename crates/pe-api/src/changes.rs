@@ -284,7 +284,7 @@ fn status(outcome: Option<&WorldOutcome>, settled: Option<bool>, passed: bool) -
         (_, Some(false)) | (Some(WorldOutcome::Dropped { .. }), _) => (Status::Dropped, true),
         (Some(WorldOutcome::Unknown { .. }), _) => (Status::Unknown, true),
         (Some(WorldOutcome::Refused { .. }), s) => (Status::Refused, s == Some(true) && passed),
-        (Some(WorldOutcome::Applied { .. }), Some(true)) if passed => (Status::Final, false),
+        (Some(WorldOutcome::Applied { .. }), Some(true)) if passed => (Status::Settled, false),
         (Some(WorldOutcome::Applied { .. }), _) => (Status::Accepted, false),
         // Included, but not stepped here (yet): its verdict is not known here.
         (None, _) => (Status::Queued, false),
@@ -783,10 +783,10 @@ impl ChangeLog {
             let done = match (&f, until) {
                 (None, _) => false,
                 (Some(f), Wait::None) | (Some(f), Wait::Local) => {
-                    f.frame.is_some() || f.is_final || f.status == Status::Final
+                    f.frame.is_some() || f.is_final || f.status == Status::Settled
                 }
-                (Some(f), Wait::Final) => {
-                    matches!(f.status, Status::Final | Status::Dropped | Status::Unknown)
+                (Some(f), Wait::Settled) => {
+                    matches!(f.status, Status::Settled | Status::Dropped | Status::Unknown)
                         || (f.status == Status::Refused && f.is_final)
                 }
             };
@@ -1107,7 +1107,7 @@ impl Inner {
                         m.name(w.kept.line, w.kept.author, &w.kept.tx, c);
                     }
                 }
-                Some((Some(WorldOutcome::Applied { .. }), Status::Accepted | Status::Final)) if !strong => {
+                Some((Some(WorldOutcome::Applied { .. }), Status::Accepted | Status::Settled)) if !strong => {
                     let w = self.own.get_mut(&t).expect("kept");
                     if !w.repointed {
                         w.repointed = true;
@@ -1133,7 +1133,7 @@ impl Inner {
                 self.own.get_mut(&o).expect("kept").phase = Phase::Due(now);
                 continue;
             }
-            let end = matches!(f.status, Status::Final | Status::Unknown | Status::Dropped)
+            let end = matches!(f.status, Status::Settled | Status::Unknown | Status::Dropped)
                 || f.status == Status::Refused && f.is_final;
             if !end {
                 continue;
@@ -1257,7 +1257,7 @@ impl Inner {
                 continue;
             }
             let last = d.last();
-            if !self.fates.get(&last).is_some_and(|f| matches!(f.status, Status::Accepted | Status::Final)) {
+            if !self.fates.get(&last).is_some_and(|f| matches!(f.status, Status::Accepted | Status::Settled)) {
                 continue;
             }
             later.add(&resend::rewrite(&d.kept.tx, &d.kept.slots, m), &d.kept.slots);
@@ -1457,7 +1457,7 @@ mod tests {
         let change = TxId::from(pe_seams::EntryRef(Hash([7; 32])));
         let l = log.clone();
         let waiter = std::thread::spawn(move || {
-            l.wait(change, pe_seams::world_api::Wait::Final, Instant::now() + Duration::from_secs(30))
+            l.wait(change, pe_seams::world_api::Wait::Settled, Instant::now() + Duration::from_secs(30))
         });
         std::thread::sleep(Duration::from_millis(50));
         let asked = Instant::now();
@@ -1509,14 +1509,14 @@ mod tests {
         // A cut above their stamp that includes seq 1 and 3, and voids 2.
         log.confirm_cut(&cut(12, Some(3)), &[(entry(2), VoidReason::Late)]);
         // The final frame (20) is past their step (10), so the cut's inclusion is final.
-        assert_eq!(log.get(tx(1)).unwrap().status, Status::Final);
+        assert_eq!(log.get(tx(1)).unwrap().status, Status::Settled);
         let d = log.get(tx(2)).unwrap();
         assert_eq!((d.status, d.is_final), (Status::Dropped, true));
         let r = log.get(tx(3)).unwrap();
         assert_eq!((r.status, r.is_final), (Status::Refused, true));
         // Settled stays settled across a later record.
         log.record(&[step(1, 10, true)], None);
-        assert_eq!(log.get(tx(1)).unwrap().status, Status::Final);
+        assert_eq!(log.get(tx(1)).unwrap().status, Status::Settled);
     }
 
     #[test]
@@ -1540,7 +1540,7 @@ mod tests {
     fn a_waiter_learns_a_settlement_of_a_change_never_stepped_here() {
         let log = ChangeLog::new();
         log.confirm_cut(&cut(12, None), &[(entry(8), VoidReason::Late)]);
-        let f = log.wait(tx(8), Wait::Final, Instant::now() + Duration::from_secs(5)).unwrap();
+        let f = log.wait(tx(8), Wait::Settled, Instant::now() + Duration::from_secs(5)).unwrap();
         assert_eq!((f.status, f.frame, f.outcome), (Status::Dropped, None, None));
     }
 
@@ -1558,9 +1558,9 @@ mod tests {
         });
         let local = log.wait(tx(7), Wait::Local, Instant::now() + Duration::from_secs(5)).unwrap();
         // Final already, if this thread was slower than the other's 20 ms (a loaded machine): local is then answered too.
-        assert!(matches!(local.status, Status::Accepted | Status::Final), "{:?}", local.status);
-        let fin = log.wait(tx(7), Wait::Final, Instant::now() + Duration::from_secs(5)).unwrap();
-        assert_eq!(fin.status, Status::Final);
+        assert!(matches!(local.status, Status::Accepted | Status::Settled), "{:?}", local.status);
+        let fin = log.wait(tx(7), Wait::Settled, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(fin.status, Status::Settled);
         t.join().unwrap();
         assert_eq!(log.wait(tx(9), Wait::Local, Instant::now() + Duration::from_millis(10)), None);
     }
@@ -1588,7 +1588,7 @@ mod tests {
         log.record(&[], Some(10));
         assert_eq!((st(&log, 1), st(&log, 2)), ((Status::Accepted, false), (Status::Refused, false)));
         log.record(&[], Some(11));
-        assert_eq!((st(&log, 1), st(&log, 2)), ((Status::Final, false), (Status::Refused, true)));
+        assert_eq!((st(&log, 1), st(&log, 2)), ((Status::Settled, false), (Status::Refused, true)));
         let g = log.lock();
         assert!(g.awaiting.is_empty());
     }
@@ -1605,7 +1605,7 @@ mod tests {
         log.confirm_cut(&cut(11, Some(1)), &[]);
         assert_eq!(st(&log, 3), (Status::Accepted, false));
         log.publish(&[repaired(3, 10, 12)], Some(12), Health::Agreed);
-        let f = log.wait(tx(3), Wait::Final, Instant::now() + Duration::from_secs(5)).unwrap();
+        let f = log.wait(tx(3), Wait::Settled, Instant::now() + Duration::from_secs(5)).unwrap();
         assert_eq!((f.status, f.is_final), (Status::Unknown, true));
         assert_eq!(log.health(), Health::Agreed);
         log.record(&[], Some(20));
@@ -1727,7 +1727,7 @@ mod tests {
         log.confirm_cut(&cut(7, Some(2)), &[]);
         log.record(&[], Some(7));
         let f = log.get(tx(1)).unwrap();
-        assert_eq!((f.status, f.resent_as, f.frame), (Status::Final, Some(tx(2)), Some(6)));
+        assert_eq!((f.status, f.resent_as, f.frame), (Status::Settled, Some(tx(2)), Some(6)));
         // `mine`: queued, accepted, then the one final notice; nothing for the void or the re-sent entry.
         let m = mine_items(&log, &c0);
         assert_eq!(
@@ -1735,12 +1735,12 @@ mod tests {
             vec![
                 (tx(1), Status::Queued, None, None),
                 (tx(1), Status::Accepted, None, None),
-                (tx(1), Status::Final, Some(tx(2)), None)
+                (tx(1), Status::Settled, Some(tx(2)), None)
             ]
         );
         // History lists it once, under its own id.
         let h: Vec<_> = log.stepped().into_iter().map(|f| (f.change, f.status)).collect();
-        assert_eq!(h, vec![(tx(1), Status::Final)]);
+        assert_eq!(h, vec![(tx(1), Status::Settled)]);
     }
 
     #[test]

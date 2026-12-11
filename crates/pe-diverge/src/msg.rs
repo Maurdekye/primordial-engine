@@ -1,22 +1,24 @@
 //! The repair lane's messages (divergence.md 11.3), on S4's `Lane::Repair`.
 //!
-//! Unsigned: every record a reply carries is checked against the quorum-agreed root by the receiving replica's
-//! `import_at_cut`, with its proof, before anything is applied. Decoding never panics and never allocates more than
-//! the input could hold: any byte string is either a message or a [`DecodeError`] (plan 4.1).
+//! Unsigned: every record a reply carries is checked against the signed root by the receiving replica's `import_signed`
+//! (or a history job's check, `rerun_from_signed`), with its proof, before anything is applied. Decoding never panics
+//! and never allocates more than the input could hold: any byte string is either a message or a [`DecodeError`] (plan
+//! 4.1).
 
 use bytes::Bytes;
 use pe_seams::{
-    ChainHead, ChainId, CutRef, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node, ObjectId,
+    ChainHead, ChainId, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Nibbles, Node, ObjectId,
     PhysicsImage, Record, TreePath,
 };
 
-/// Tags 12-14 (v0.1.3's joiner refresh at `n = 2`) were added within version 3: an older decoder refuses them as an
-/// unknown tag, as it would any newer message, and the rest of the lane still talks between the two (a bump would not).
-///
+use crate::image::{ImageRefusal, MAX_SIG, Nonce};
+
 /// 2: a record reply carries the inline blobs its records' rows reference (inline blobs phase 3b). 3: blobs up to
 /// [`MAX_BLOB`]; what does not fit a reply is named in it and pulled: blobs by hash, records over the reply budget in
-/// numbered pieces (divergence.md 4.2, step 3; @coordinator-opus).
-const VERSION: u8 = 3;
+/// numbered pieces (divergence.md 4.2, step 3; @coordinator-opus). Tags 15-17 (M2 F5's image at a signed frame,
+/// [`crate::image`]) were added within 3. 4 (M2 F6): every message is keyed by a [`Key`], the line and a frame, not a
+/// cut; v0.1.3's refresh tags 12-14 are gone (the frame signatures replace the refresh).
+const VERSION: u8 = 4;
 /// Most items in one message.
 pub const MAX_ITEMS: usize = 4096;
 /// Most children of one trie node: one per nibble.
@@ -40,25 +42,39 @@ pub const MAX_NAMED: usize = R_MAX;
 /// Largest physics image (about 2.5 kB per body before compression [V file 02]: room for 25,000 bodies).
 pub const MAX_IMAGE: usize = 64 << 20;
 
+/// (M2 F6) What every repair-lane message names, with a root: the session's line and a frame (an image's signed frame).
+/// There are no cuts to key by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Key {
+    pub line: LineId,
+    pub frame: Frame,
+}
+
+impl Key {
+    pub fn new(line: LineId, frame: Frame) -> Key {
+        Key { line, frame }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
     NodeRequest {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         paths: Vec<TreePath>,
     },
     NodeReply {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         nodes: Vec<(TreePath, Node)>,
     },
     RecordRequest {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         keys: Vec<LeafKey>,
     },
     RecordReply {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         records: Vec<Record>,
         /// Records too long to carry: each named with its length and proof, pulled with [`Msg::PieceRequest`].
@@ -71,18 +87,18 @@ pub enum Msg {
     },
     /// Blobs a record reply named: each with the record that references it, which the source checks.
     BlobRequest {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         wants: Vec<(LeafKey, Hash)>,
     },
     BlobReply {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         blobs: Vec<Bytes>,
     },
     /// Pieces `first..first + count` of a record a reply named as [`Large`].
     PieceRequest {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         key: LeafKey,
         first: u32,
@@ -90,50 +106,56 @@ pub enum Msg {
     },
     /// Pieces `first..` of a record, in order: each [`PIECE`] long but the record's last.
     PieceReply {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         key: LeafKey,
         first: u32,
         pieces: Vec<Bytes>,
     },
     PhysicsRequest {
-        cut: CutRef,
+        at: Key,
         root: Hash,
     },
     PhysicsReply {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         image: PhysicsImage,
     },
     /// The sender does not hold this root (released, or never held).
     NotHeld {
-        cut: CutRef,
+        at: Key,
         root: Hash,
     },
     /// The sender holds the root but is over its serving budget for this peer: ask the same source again after
     /// `retry_after_us` microseconds. Never a fault, but a source that keeps answering it is rotated (divergence.md
     /// 4.2, step 2).
     Busy {
-        cut: CutRef,
+        at: Key,
         root: Hash,
         retry_after_us: u64,
     },
-    /// v0.1.3's joiner refresh at `n = 2` (divergence.md 4.5b): the sender asks for the receiver's own root at a cut
-    /// not final yet, with the cut's heads, so the receiver roots exactly that set. `root` is zero.
-    RootAsk {
-        cut: CutRef,
+    /// M2 F5 (a joiner, [`crate::image`]): the sender asks for the receiver's image at the newest frame it keeps at or
+    /// below `at.frame` on `at.line`; `root` is zero.
+    /// `at_least`: no image below this frame (a join's own `Admit` stamp, @engine-architect's fix (a)); `None` for any.
+    ImageAsk {
+        at: Key,
         root: Hash,
-        heads: Vec<ChainHead>,
+        at_least: Option<Frame>,
     },
-    /// The receiver's answer: its root at the cut, servable to the asker for a refresh.
-    RootAt {
-        cut: CutRef,
+    /// M2 F5 (a donor): its image at `at.frame`, whose root is `root`, signed (`sig`, opaque, at
+    /// most [`MAX_SIG`] bytes), with the heads of the set at that frame and each head's chain nonce. The image's parts
+    /// are then pulled under the same key, as a repair's are.
+    ImageAt {
+        at: Key,
         root: Hash,
+        sig: Vec<u8>,
+        heads: Vec<(ChainHead, Nonce)>,
     },
-    /// The receiver has no root there yet (its own copy hasn't reached the cut): ask again later. `root` is zero.
-    NotYet {
-        cut: CutRef,
+    /// M2 F5 (a donor): the ask at or below `at.frame` is refused; `root` is zero.
+    ImageRefused {
+        at: Key,
         root: Hash,
+        why: ImageRefusal,
     },
 }
 
@@ -186,30 +208,30 @@ pub enum DecodeError {
 }
 
 impl Msg {
-    /// The cut and root every message names.
-    pub fn head(&self) -> (CutRef, Hash) {
+    /// The key and root every message names.
+    pub fn head(&self) -> (Key, Hash) {
         match self {
-            Msg::NodeRequest { cut, root, .. }
-            | Msg::NodeReply { cut, root, .. }
-            | Msg::RecordRequest { cut, root, .. }
-            | Msg::RecordReply { cut, root, .. }
-            | Msg::BlobRequest { cut, root, .. }
-            | Msg::BlobReply { cut, root, .. }
-            | Msg::PieceRequest { cut, root, .. }
-            | Msg::PieceReply { cut, root, .. }
-            | Msg::PhysicsRequest { cut, root }
-            | Msg::PhysicsReply { cut, root, .. }
-            | Msg::NotHeld { cut, root }
-            | Msg::Busy { cut, root, .. }
-            | Msg::RootAsk { cut, root, .. }
-            | Msg::RootAt { cut, root }
-            | Msg::NotYet { cut, root } => (*cut, *root),
+            Msg::NodeRequest { at, root, .. }
+            | Msg::NodeReply { at, root, .. }
+            | Msg::RecordRequest { at, root, .. }
+            | Msg::RecordReply { at, root, .. }
+            | Msg::BlobRequest { at, root, .. }
+            | Msg::BlobReply { at, root, .. }
+            | Msg::PieceRequest { at, root, .. }
+            | Msg::PieceReply { at, root, .. }
+            | Msg::PhysicsRequest { at, root }
+            | Msg::PhysicsReply { at, root, .. }
+            | Msg::NotHeld { at, root }
+            | Msg::Busy { at, root, .. }
+            | Msg::ImageAsk { at, root, .. }
+            | Msg::ImageAt { at, root, .. }
+            | Msg::ImageRefused { at, root, .. } => (*at, *root),
         }
     }
 
     pub fn encode(&self) -> Result<Bytes, EncodeError> {
         let mut w = vec![VERSION];
-        let (cut, root) = self.head();
+        let (at, root) = self.head();
         w.push(match self {
             Msg::NodeRequest { .. } => 0,
             Msg::NodeReply { .. } => 1,
@@ -223,11 +245,11 @@ impl Msg {
             Msg::BlobReply { .. } => 9,
             Msg::PieceRequest { .. } => 10,
             Msg::PieceReply { .. } => 11,
-            Msg::RootAsk { .. } => 12,
-            Msg::RootAt { .. } => 13,
-            Msg::NotYet { .. } => 14,
+            Msg::ImageAsk { .. } => 15,
+            Msg::ImageAt { .. } => 16,
+            Msg::ImageRefused { .. } => 17,
         });
-        put_cut(&mut w, &cut);
+        put_at(&mut w, &at);
         w.extend_from_slice(&root.0);
         match self {
             Msg::NodeRequest { paths, .. } => {
@@ -311,16 +333,37 @@ impl Msg {
                 put_bytes(&mut w, &image.bytes);
             }
             Msg::Busy { retry_after_us, .. } => w.extend_from_slice(&retry_after_us.to_le_bytes()),
-            Msg::RootAsk { heads, .. } => {
+            Msg::ImageAt { sig, heads, .. } => {
+                if sig.len() > MAX_SIG {
+                    return Err(EncodeError::TooLong);
+                }
+                put_bytes(&mut w, sig);
                 put_count(&mut w, heads.len())?;
-                for h in heads {
-                    w.extend_from_slice(&h.chain.0.0);
-                    w.extend_from_slice(&h.author.0);
-                    w.extend_from_slice(&h.seq.to_le_bytes());
-                    w.extend_from_slice(&h.entry.0.0);
+                for (h, nonce) in heads {
+                    put_head(&mut w, h);
+                    w.extend_from_slice(nonce);
                 }
             }
-            Msg::PhysicsRequest { .. } | Msg::NotHeld { .. } | Msg::RootAt { .. } | Msg::NotYet { .. } => {}
+            Msg::ImageRefused { why, .. } => match why {
+                ImageRefusal::NotHeld => w.push(0),
+                ImageRefusal::Busy { retry_after_us } => {
+                    w.push(1);
+                    w.extend_from_slice(&retry_after_us.to_le_bytes());
+                }
+                ImageRefusal::NotPresent => w.push(2),
+                ImageRefusal::NotYet { retry_after_us } => {
+                    w.push(3);
+                    w.extend_from_slice(&retry_after_us.to_le_bytes());
+                }
+            },
+            Msg::ImageAsk { at_least, .. } => match at_least {
+                None => w.push(0),
+                Some(f) => {
+                    w.push(1);
+                    w.extend_from_slice(&f.0.to_le_bytes());
+                }
+            },
+            Msg::PhysicsRequest { .. } | Msg::NotHeld { .. } => {}
         }
         Ok(Bytes::from(w))
     }
@@ -331,7 +374,7 @@ impl Msg {
             return Err(DecodeError::Version);
         }
         let tag = r.u8()?;
-        let cut = r.cut()?;
+        let at = r.at()?;
         let root = r.hash()?;
         let msg = match tag {
             0 => {
@@ -340,7 +383,7 @@ impl Msg {
                 for _ in 0..n {
                     paths.push(r.path()?);
                 }
-                Msg::NodeRequest { cut, root, paths }
+                Msg::NodeRequest { at, root, paths }
             }
             1 => {
                 let n = r.count(2)?;
@@ -348,7 +391,7 @@ impl Msg {
                 for _ in 0..n {
                     nodes.push((r.path()?, r.node()?));
                 }
-                Msg::NodeReply { cut, root, nodes }
+                Msg::NodeReply { at, root, nodes }
             }
             2 => {
                 let n = r.count(1)?; // the smallest key, `Config`, is one byte
@@ -356,7 +399,7 @@ impl Msg {
                 for _ in 0..n {
                     keys.push(r.key()?);
                 }
-                Msg::RecordRequest { cut, root, keys }
+                Msg::RecordRequest { at, root, keys }
             }
             3 => {
                 let n = r.count(1 + 4 + 2)?; // key, bytes length, proof count
@@ -391,7 +434,7 @@ impl Msg {
                     }
                     named.push(Named { key, hash, len });
                 }
-                Msg::RecordReply { cut, root, records, large, blobs, named }
+                Msg::RecordReply { at, root, records, large, blobs, named }
             }
             8 => {
                 let n = r.count(1 + 32)?; // key, hash
@@ -399,41 +442,55 @@ impl Msg {
                 for _ in 0..n {
                     wants.push((r.key()?, r.hash()?));
                 }
-                Msg::BlobRequest { cut, root, wants }
+                Msg::BlobRequest { at, root, wants }
             }
-            9 => Msg::BlobReply { cut, root, blobs: r.blobs(MAX_BLOB)? },
+            9 => Msg::BlobReply { at, root, blobs: r.blobs(MAX_BLOB)? },
             10 => {
                 let (key, first, count) = (r.key()?, r.u32()? as u32, r.u32()? as u32);
                 if count as usize > MAX_ITEMS {
                     return Err(DecodeError::TooMany);
                 }
-                Msg::PieceRequest { cut, root, key, first, count }
+                Msg::PieceRequest { at, root, key, first, count }
             }
-            11 => Msg::PieceReply { cut, root, key: r.key()?, first: r.u32()? as u32, pieces: r.blobs(PIECE)? },
-            4 => Msg::PhysicsRequest { cut, root },
+            11 => Msg::PieceReply { at, root, key: r.key()?, first: r.u32()? as u32, pieces: r.blobs(PIECE)? },
+            4 => Msg::PhysicsRequest { at, root },
             5 => {
                 let domain = DomainId(r.u64()?);
                 let frame = Frame(r.u64()?);
                 let global = r.hash()?;
                 let bytes = r.bytes(MAX_IMAGE)?;
-                Msg::PhysicsReply { cut, root, image: PhysicsImage { domain, frame, global, bytes } }
+                Msg::PhysicsReply { at, root, image: PhysicsImage { domain, frame, global, bytes } }
             }
-            6 => Msg::NotHeld { cut, root },
-            7 => Msg::Busy { cut, root, retry_after_us: r.u64()? },
-            12 => {
-                let n = r.count(32 + 32 + 8 + 32)?;
+            6 => Msg::NotHeld { at, root },
+            7 => Msg::Busy { at, root, retry_after_us: r.u64()? },
+            15 => {
+                let at_least = match r.u8()? {
+                    0 => None,
+                    1 => Some(Frame(r.u64()?)),
+                    _ => return Err(DecodeError::Tag),
+                };
+                Msg::ImageAsk { at, root, at_least }
+            }
+            16 => {
+                let sig = r.bytes(MAX_SIG)?.to_vec();
+                let n = r.count(32 + 32 + 8 + 32 + 32)?;
                 let mut heads = Vec::with_capacity(n);
                 for _ in 0..n {
-                    let chain = ChainId(r.hash()?);
-                    let author = MemberKey(r.hash()?.0);
-                    let seq = r.u64()?;
-                    let entry = EntryRef(r.hash()?);
-                    heads.push(ChainHead { chain, author, seq, entry });
+                    let head = r.head()?;
+                    heads.push((head, r.hash()?.0));
                 }
-                Msg::RootAsk { cut, root, heads }
+                Msg::ImageAt { at, root, sig, heads }
             }
-            13 => Msg::RootAt { cut, root },
-            14 => Msg::NotYet { cut, root },
+            17 => {
+                let why = match r.u8()? {
+                    0 => ImageRefusal::NotHeld,
+                    1 => ImageRefusal::Busy { retry_after_us: r.u64()? },
+                    2 => ImageRefusal::NotPresent,
+                    3 => ImageRefusal::NotYet { retry_after_us: r.u64()? },
+                    _ => return Err(DecodeError::Tag),
+                };
+                Msg::ImageRefused { at, root, why }
+            }
             _ => return Err(DecodeError::Tag),
         };
         if !r.b.is_empty() {
@@ -457,6 +514,14 @@ fn put_blobs(w: &mut Vec<u8>, blobs: &[Bytes], max: usize) -> Result<(), EncodeE
     Ok(())
 }
 
+/// A chain head: its chain, author, sequence number and entry.
+fn put_head(w: &mut Vec<u8>, h: &ChainHead) {
+    w.extend_from_slice(&h.chain.0.0);
+    w.extend_from_slice(&h.author.0);
+    w.extend_from_slice(&h.seq.to_le_bytes());
+    w.extend_from_slice(&h.entry.0.0);
+}
+
 fn put_count(w: &mut Vec<u8>, n: usize) -> Result<(), EncodeError> {
     if n > MAX_ITEMS {
         return Err(EncodeError::TooMany);
@@ -465,9 +530,8 @@ fn put_count(w: &mut Vec<u8>, n: usize) -> Result<(), EncodeError> {
     Ok(())
 }
 
-pub(crate) fn put_cut(w: &mut Vec<u8>, c: &CutRef) {
+pub(crate) fn put_at(w: &mut Vec<u8>, c: &Key) {
     w.extend_from_slice(&c.line.0.0);
-    w.extend_from_slice(&c.height.to_le_bytes());
     w.extend_from_slice(&c.frame.0.to_le_bytes());
 }
 
@@ -661,10 +725,18 @@ impl<'a> Reader<'a> {
         a.copy_from_slice(self.take(32)?);
         Ok(Hash(a))
     }
-    pub(crate) fn cut(&mut self) -> Result<CutRef, DecodeError> {
-        Ok(CutRef { line: LineId(self.hash()?), height: self.u64()?, frame: Frame(self.u64()?) })
+    pub(crate) fn at(&mut self) -> Result<Key, DecodeError> {
+        Ok(Key { line: LineId(self.hash()?), frame: Frame(self.u64()?) })
     }
     /// A count of items each at least `min` bytes long, refused if the input cannot hold them.
+    fn head(&mut self) -> Result<ChainHead, DecodeError> {
+        let chain = ChainId(self.hash()?);
+        let author = MemberKey(self.hash()?.0);
+        let seq = self.u64()?;
+        let entry = EntryRef(self.hash()?);
+        Ok(ChainHead { chain, author, seq, entry })
+    }
+
     pub(crate) fn count(&mut self, min: usize) -> Result<usize, DecodeError> {
         let n = self.u16()?;
         if n > MAX_ITEMS {
@@ -771,8 +843,8 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
-    fn cut() -> CutRef {
-        CutRef { line: LineId(Hash([9; 32])), height: 3, frame: Frame(99) }
+    fn at() -> Key {
+        Key { line: LineId(Hash([9; 32])), frame: Frame(99) }
     }
 
     fn nib(v: &[u8]) -> Nibbles {
@@ -783,7 +855,7 @@ mod tests {
         let d = DomainId(0);
         vec![
             Msg::NodeRequest {
-                cut: cut(),
+                at: at(),
                 root: Hash([1; 32]),
                 paths: vec![
                     TreePath::World,
@@ -793,7 +865,7 @@ mod tests {
                 ],
             },
             Msg::NodeReply {
-                cut: cut(),
+                at: at(),
                 root: Hash([2; 32]),
                 nodes: vec![
                     (
@@ -819,7 +891,7 @@ mod tests {
                 ],
             },
             Msg::RecordRequest {
-                cut: cut(),
+                at: at(),
                 root: Hash([3; 32]),
                 keys: vec![
                     LeafKey::Object(ObjectId::from_u128(5)),
@@ -829,7 +901,7 @@ mod tests {
                 ],
             },
             Msg::RecordReply {
-                cut: cut(),
+                at: at(),
                 root: Hash([4; 32]),
                 records: vec![Record {
                     key: LeafKey::Object(ObjectId::from_u128(5)),
@@ -848,25 +920,25 @@ mod tests {
                 ],
             },
             Msg::BlobRequest {
-                cut: cut(),
+                at: at(),
                 root: Hash([11; 32]),
                 wants: vec![
                     (LeafKey::Object(ObjectId::from_u128(5)), Hash([5; 32])),
                     (LeafKey::Table(4), Hash([6; 32])),
                 ],
             },
-            Msg::BlobReply { cut: cut(), root: Hash([12; 32]), blobs: vec![Bytes::from(vec![1; 257])] },
-            Msg::PieceRequest { cut: cut(), root: Hash([13; 32]), key: LeafKey::Table(4), first: 3, count: 16 },
+            Msg::BlobReply { at: at(), root: Hash([12; 32]), blobs: vec![Bytes::from(vec![1; 257])] },
+            Msg::PieceRequest { at: at(), root: Hash([13; 32]), key: LeafKey::Table(4), first: 3, count: 16 },
             Msg::PieceReply {
-                cut: cut(),
+                at: at(),
                 root: Hash([14; 32]),
                 key: LeafKey::Table(4),
                 first: 3,
                 pieces: vec![Bytes::from(vec![2; 40]), Bytes::from_static(b"end")],
             },
-            Msg::PhysicsRequest { cut: cut(), root: Hash([5; 32]) },
+            Msg::PhysicsRequest { at: at(), root: Hash([5; 32]) },
             Msg::PhysicsReply {
-                cut: cut(),
+                at: at(),
                 root: Hash([6; 32]),
                 image: PhysicsImage {
                     domain: DomainId(0),
@@ -875,23 +947,47 @@ mod tests {
                     bytes: Bytes::from_static(b"img"),
                 },
             },
-            Msg::NotHeld { cut: cut(), root: Hash([8; 32]) },
-            Msg::Busy { cut: cut(), root: Hash([9; 32]), retry_after_us: 12_345 },
+            Msg::NotHeld { at: at(), root: Hash([8; 32]) },
+            Msg::Busy { at: at(), root: Hash([9; 32]), retry_after_us: 12_345 },
             // One key of one byte: the decoder's size check must allow it (found by the pacing test).
-            Msg::RecordRequest { cut: cut(), root: Hash([10; 32]), keys: vec![LeafKey::Config] },
+            Msg::RecordRequest { at: at(), root: Hash([10; 32]), keys: vec![LeafKey::Config] },
             // v0.1.3's joiner refresh at n = 2.
-            Msg::RootAsk {
-                cut: cut(),
+            // M2 F5's image at a signed frame.
+            Msg::ImageAsk { at: Key::new(LineId(Hash([9; 32])), Frame(1_200)), root: Hash::ZERO, at_least: None },
+            Msg::ImageAsk {
+                at: Key::new(LineId(Hash([9; 32])), Frame(1_200)),
                 root: Hash::ZERO,
-                heads: vec![ChainHead {
-                    chain: ChainId(Hash([11; 32])),
-                    author: MemberKey([12; 32]),
-                    seq: 7,
-                    entry: EntryRef(Hash([13; 32])),
-                }],
+                at_least: Some(Frame(1_100)),
             },
-            Msg::RootAt { cut: cut(), root: Hash([14; 32]) },
-            Msg::NotYet { cut: cut(), root: Hash::ZERO },
+            Msg::ImageAt {
+                at: Key::new(LineId(Hash([9; 32])), Frame(1_190)),
+                root: Hash([15; 32]),
+                sig: vec![3; MAX_SIG],
+                heads: vec![
+                    (
+                        ChainHead {
+                            chain: ChainId(Hash([11; 32])),
+                            author: MemberKey([12; 32]),
+                            seq: 7,
+                            entry: EntryRef(Hash([13; 32])),
+                        },
+                        [16; 32],
+                    ),
+                    (
+                        ChainHead {
+                            chain: ChainId(Hash([17; 32])),
+                            author: MemberKey([18; 32]),
+                            seq: 0,
+                            entry: EntryRef(Hash([19; 32])),
+                        },
+                        [20; 32],
+                    ),
+                ],
+            },
+            Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotHeld },
+            Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::Busy { retry_after_us: 77 } },
+            Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotPresent },
+            Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotYet { retry_after_us: 100_000 } },
         ]
     }
 
@@ -902,16 +998,16 @@ mod tests {
         }
         // At the limits: a blob at the carried class's cap, a piece at its length, and a record named at `R_MAX`.
         let at_cap = [
-            Msg::BlobReply { cut: cut(), root: Hash::ZERO, blobs: vec![Bytes::from(vec![8; MAX_BLOB])] },
+            Msg::BlobReply { at: at(), root: Hash::ZERO, blobs: vec![Bytes::from(vec![8; MAX_BLOB])] },
             Msg::PieceReply {
-                cut: cut(),
+                at: at(),
                 root: Hash::ZERO,
                 key: LeafKey::Config,
                 first: 0,
                 pieces: vec![Bytes::from(vec![3; PIECE])],
             },
             Msg::RecordReply {
-                cut: cut(),
+                at: at(),
                 root: Hash::ZERO,
                 records: vec![],
                 large: vec![Large { key: LeafKey::Config, len: R_MAX, proof: vec![] }],
@@ -966,7 +1062,7 @@ mod tests {
     #[test]
     fn over_limit_messages_are_refused_not_truncated() {
         let wide = Msg::NodeReply {
-            cut: cut(),
+            at: at(),
             root: Hash::ZERO,
             nodes: vec![(
                 TreePath::World,
@@ -974,10 +1070,10 @@ mod tests {
             )],
         };
         assert_eq!(wide.encode(), Err(EncodeError::TooMany));
-        let many = Msg::RecordRequest { cut: cut(), root: Hash::ZERO, keys: vec![LeafKey::Table(1); MAX_ITEMS + 1] };
+        let many = Msg::RecordRequest { at: at(), root: Hash::ZERO, keys: vec![LeafKey::Table(1); MAX_ITEMS + 1] };
         assert_eq!(many.encode(), Err(EncodeError::TooMany));
         let reply = |large: Vec<Large>, blobs: Vec<Bytes>, named: Vec<Named>| Msg::RecordReply {
-            cut: cut(),
+            at: at(),
             root: Hash::ZERO,
             records: vec![],
             large,
@@ -995,7 +1091,7 @@ mod tests {
             .collect();
         assert_eq!(reply(vec![], vec![], over).encode(), Err(EncodeError::TooLong));
         let piece = Msg::PieceReply {
-            cut: cut(),
+            at: at(),
             root: Hash::ZERO,
             key: LeafKey::Config,
             first: 0,
@@ -1003,7 +1099,7 @@ mod tests {
         };
         assert_eq!(piece.encode(), Err(EncodeError::TooLong));
         let count = MAX_ITEMS as u32 + 1;
-        let wide = Msg::PieceRequest { cut: cut(), root: Hash::ZERO, key: LeafKey::Config, first: 0, count };
+        let wide = Msg::PieceRequest { at: at(), root: Hash::ZERO, key: LeafKey::Config, first: 0, count };
         assert_eq!(wide.encode(), Err(EncodeError::TooMany));
     }
 
@@ -1012,39 +1108,39 @@ mod tests {
     #[test]
     fn a_claim_past_the_limits_is_refused_by_the_decoder() {
         let reply = |large: Vec<Large>, named: Vec<Named>| {
-            Msg::RecordReply { cut: cut(), root: Hash::ZERO, records: vec![], large, blobs: vec![], named }
+            Msg::RecordReply { at: at(), root: Hash::ZERO, records: vec![], large, blobs: vec![], named }
                 .encode()
                 .unwrap()
                 .to_vec()
         };
         // A large record of length 1, its length field patched to `R_MAX + 1`: the bytes after the header are
-        // version, tag, cut (48), root (32), records count (2), large count (2), key (Config: 1).
+        // version, tag, key (40), root (32), records count (2), large count (2), key (Config: 1).
         let mut b = reply(vec![Large { key: LeafKey::Config, len: 1, proof: vec![] }], vec![]);
-        let at = 2 + 48 + 32 + 2 + 2 + 1;
-        b[at..at + 4].copy_from_slice(&(R_MAX as u32 + 1).to_le_bytes());
+        let off = 2 + 40 + 32 + 2 + 2 + 1;
+        b[off..off + 4].copy_from_slice(&(R_MAX as u32 + 1).to_le_bytes());
         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
         // A named blob of length 1, its length (the last four bytes) patched to `MAX_BLOB + 1`.
         let mut b = reply(vec![], vec![Named { key: LeafKey::Config, hash: Hash::ZERO, len: 1 }]);
-        let at = b.len() - 4;
-        b[at..].copy_from_slice(&(MAX_BLOB as u32 + 1).to_le_bytes());
+        let off = b.len() - 4;
+        b[off..].copy_from_slice(&(MAX_BLOB as u32 + 1).to_le_bytes());
         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
         // A name of length 0 claims nothing to pull.
         let mut b = reply(vec![], vec![Named { key: LeafKey::Config, hash: Hash::ZERO, len: 1 }]);
-        let at = b.len() - 4;
-        b[at..].copy_from_slice(&0u32.to_le_bytes());
+        let off = b.len() - 4;
+        b[off..].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
         // A piece longer than `PIECE`.
         let ok = Msg::PieceReply {
-            cut: cut(),
+            at: at(),
             root: Hash::ZERO,
             key: LeafKey::Config,
             first: 0,
             pieces: vec![Bytes::from_static(b"x")],
         };
         let mut b = ok.encode().unwrap().to_vec();
-        let at = b.len() - 5;
-        b[at..at + 4].copy_from_slice(&((PIECE as u32) + 1).to_le_bytes());
-        b.truncate(at + 4);
+        let off = b.len() - 5;
+        b[off..off + 4].copy_from_slice(&((PIECE as u32) + 1).to_le_bytes());
+        b.truncate(off + 4);
         b.extend(std::iter::repeat_n(0u8, PIECE + 1));
         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
     }
@@ -1052,7 +1148,7 @@ mod tests {
     #[test]
     fn a_blob_longer_than_the_carried_class_is_refused_by_the_decoder() {
         let ok = Msg::RecordReply {
-            cut: cut(),
+            at: at(),
             root: Hash::ZERO,
             records: vec![],
             large: vec![],
@@ -1062,9 +1158,9 @@ mod tests {
         let mut b = ok.encode().unwrap().to_vec();
         // The one blob's length field is the 7 bytes before the end (then its byte and the names' count): make it
         // 960 KiB + 1 and append the bytes.
-        let at = b.len() - 7;
-        b[at..at + 4].copy_from_slice(&((MAX_BLOB as u32) + 1).to_le_bytes());
-        b.truncate(at + 4);
+        let off = b.len() - 7;
+        b[off..off + 4].copy_from_slice(&((MAX_BLOB as u32) + 1).to_le_bytes());
+        b.truncate(off + 4);
         b.extend(std::iter::repeat_n(0u8, MAX_BLOB + 1));
         b.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
@@ -1082,10 +1178,30 @@ mod tests {
         assert_eq!(R_MAX, pe_world::tree::MAX_RECORD_BYTES);
     }
 
+    /// M2 F5: a signature past [`MAX_SIG`] is refused by both ends, and an unknown refusal is no message.
+    #[test]
+    fn an_image_offer_s_signature_is_capped_and_a_refusal_s_reason_known() {
+        let long = Msg::ImageAt { at: at(), root: Hash::ZERO, sig: vec![1; MAX_SIG + 1], heads: vec![] };
+        assert_eq!(long.encode(), Err(EncodeError::TooLong));
+        let mut b = Msg::ImageAt { at: at(), root: Hash::ZERO, sig: vec![1; MAX_SIG], heads: vec![] }
+            .encode()
+            .unwrap()
+            .to_vec();
+        // The signature's length field, just after the head: one more than the cap, and the bytes to match.
+        let off = 2 + 32 + 8 + 32;
+        b[off..off + 4].copy_from_slice(&(MAX_SIG as u32 + 1).to_le_bytes());
+        b.insert(off + 4, 1);
+        assert_eq!(Msg::decode(&b), Err(DecodeError::TooLong));
+        let mut r =
+            Msg::ImageRefused { at: at(), root: Hash::ZERO, why: ImageRefusal::NotPresent }.encode().unwrap().to_vec();
+        *r.last_mut().unwrap() = 4;
+        assert_eq!(Msg::decode(&r), Err(DecodeError::Tag));
+    }
+
     #[test]
     fn a_huge_count_is_refused_without_allocating() {
         let mut b = vec![VERSION, 2];
-        b.extend_from_slice(&[0; 32 + 16 + 32]);
+        b.extend_from_slice(&[0; 32 + 8 + 32]);
         b.extend_from_slice(&u16::MAX.to_le_bytes());
         assert!(Msg::decode(&b).is_err());
     }

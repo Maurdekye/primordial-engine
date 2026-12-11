@@ -342,6 +342,15 @@ impl WorldModel for FaultWorld {
     fn scripted(&self) -> bool {
         self.inner.scripted()
     }
+    // (M2 F6 E) The script rows, forwarded: the replica's module hold (signatures and final reads stop at an activation
+    // this machine's runner lacks), its late-module replay and `Replica::module_sources` all read them. Left to the
+    // defaults (no modules), every one of those was off in every build (F5 owed row 1).
+    fn script_activations(&self) -> Vec<(pe_world::script::AssetId, Hash, Frame)> {
+        self.inner.script_activations()
+    }
+    fn module_sources(&self) -> Vec<(Hash, u64)> {
+        self.inner.module_sources()
+    }
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         self.inner.logic_stage(frame, stage, runner)
     }

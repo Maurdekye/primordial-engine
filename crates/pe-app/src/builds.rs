@@ -1059,6 +1059,23 @@ impl Attester {
         inbox: &ModuleInbox,
     ) -> Pass {
         let mut pass = Pass::default();
+        // (@engine-architect's ruling on row 1, part 2) Each module this pass will build is under way here from its
+        // start: the replica never counts it gone while it builds (a slow build lags, never splits; the user's rule).
+        // Builds run inside the pass, so every one this pass takes is started now, and ends loaded or failed below.
+        let mut modules: BTreeMap<(AssetId, Hash), Hash> = BTreeMap::new();
+        for (&asset, p) in pending {
+            if p.void.is_none() && !self.done.contains(&(asset, p.version)) && blob(&p.source).is_some() {
+                modules.insert((asset, p.v()), p.author_module);
+            }
+        }
+        for (&asset, row) in active {
+            if !self.done.contains(&(asset, row.version)) && blob(&row.source).is_some() {
+                modules.insert((asset, row.v()), row.author_module);
+            }
+        }
+        for module in modules.values() {
+            inbox.build_started(*module);
+        }
         for (&asset, p) in pending {
             let key = (asset, p.version);
             if p.void.is_some() || self.done.contains(&key) {
@@ -1139,6 +1156,18 @@ impl Attester {
         }
         for (asset, v, why) in &pass.failed {
             self.failed.insert((*asset, *v), why.clone());
+            // This machine won't give the module this session (the build service doesn't retry): the runner stops
+            // waiting for it, and the replica counts it gone here (`ScriptRunner::build_failed`).
+            if let Some(module) = modules.get(&(*asset, *v)) {
+                inbox.fail(*module, why.clone());
+            }
+        }
+        // (@engine-architect's L1 on e555d125e) No building flag outlives its pass: every module it marked is stopped
+        // here. One it loaded or failed is already cleared (a load or `fail` clears it), and this also covers one
+        // marked and not built, or a build whose module isn't the row's `author_module`. The next pass that takes a
+        // module marks it again.
+        for module in modules.values() {
+            inbox.build_stopped(*module);
         }
         pass
     }

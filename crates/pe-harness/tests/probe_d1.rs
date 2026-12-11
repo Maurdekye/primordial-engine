@@ -15,6 +15,10 @@
 //! - every honest member holds the same verdict on k+2, from the same cut (P4). Where a cut covers it (main, early),
 //!   that verdict is `BackStamped` on every honest member; while nothing covers it (never), no member voids it.
 //!
+//! (M2 F6 H) The lockstep mock has no vote: "final-effective" reads served below the settled frame, a cut is a
+//! settled mark set, and the properties are the vote-free ones. The verdicts are unchanged: only a covered entry is
+//! reported void, by the settling that first covers it.
+//!
 //! Each variant runs twice: with relay and fetch, and with the relay dropped, so the fetch path alone must bring k+2
 //! to H (coordinator). A control with both off must fail: H can never vote for the cut that covers
 //! k+2, and the session stalls (P8).
@@ -27,11 +31,11 @@ use std::collections::BTreeMap;
 use pe_harness::clock::{Nanos, SEC};
 use pe_harness::kv::{KvEntry, KvReplica, Op, Template};
 use pe_harness::kvrep::payload;
-use pe_harness::lockstep::LockstepAgreement;
+use pe_harness::lockstep::{LockstepAgreement, SIG_EVERY};
 use pe_harness::net::{LinkCfg, NodeId};
 use pe_harness::props::{self, Prop, Violation};
 use pe_harness::seamnode::{SeamNode, trace_seq};
-use pe_harness::sim::{NodeFault, Run, Scenario, reference_log, replay, run};
+use pe_harness::sim::{NodeFault, Run, Scenario, judge_settled, run};
 use pe_harness::trace::Ev;
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Frame, SignedEntry, SimRate, VoidReason};
@@ -130,8 +134,9 @@ fn expect(vs: &mut Vec<Violation>, node: NodeId, what: String) {
 /// Every property and expectation of the probe, for one variant.
 fn check(variant: Variant, dissem: Dissem) -> Vec<Violation> {
     let D1 { run: r, k2 } = d1(variant, dissem);
-    let rep = replay(KvReplica::new(&[1, 2, 3], &Template::AllAdmin, &[OBJ]), &reference_log(&r));
-    let mut vs = props::defaults(&r.trace, &rep);
+    // (M2 F6 H) The vote-free mock: "final-effective" is served below the settled frame, judged by the settled
+    // properties.
+    let mut vs = judge_settled(&r, KvReplica::new(&[1, 2, 3], &Template::AllAdmin, &[OBJ]), SIG_EVERY);
     vs.extend(props::p8_no_pause(&r.trace));
     let seq = trace_seq(&k2.id());
     let mut verdicts = BTreeMap::new();

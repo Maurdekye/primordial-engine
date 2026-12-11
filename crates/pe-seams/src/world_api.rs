@@ -12,6 +12,11 @@
 //! Changes from s6.rs (v0): the JSON Schema pattern of each id now asks for twice as many hex digits as the id has
 //! bytes (it asked for as many, so a schema-validating client would have refused every real id); `From`
 //! conversions to and from S1's types; `MemberId` is no longer a stand-in.
+//!
+//! **S6 v1.19 (U4 a, the user's; @coordinator-opus's hard rename):** the surface says "settled" where it said "final":
+//! `settled_frame`, `Status::Settled`, `"settled"` (the query point, the wait, an item's flag), `settled_only` and the
+//! `settled` session event. A settled frame is this machine's own, and an action can still arrive below it and be
+//! applied (api.md 5.1). pe-mcp refuses the old names with an error naming the new one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -271,11 +276,11 @@ pub struct ObjectBrief {
 pub enum AtName {
     /// The newest published frame (predicted).
     Latest,
-    /// The newest final cut.
-    Final,
+    /// Newest settled frame.
+    Settled,
 }
 
-/// Which snapshot to read: `"latest"`, `"final"`, or a frame still retained.
+/// Which snapshot to read: `"latest"`, `"settled"`, or a frame still retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum At {
@@ -407,7 +412,11 @@ pub struct SessionInfo {
     pub me: Me,
     pub members: Vec<MemberInfo>,
     pub frame: Frame,
-    pub final_frame: Frame,
+    // Settled on this machine (api.md 5.1): its own view; an action can still arrive below it and be applied. It never
+    // falls within one WorldApi (pe-api's floor; a new session builds a new one, frames restart). A change's status
+    // and `settled` flag follow the same rule: the floor only keeps this number from falling. A plain comment, since
+    // the tool list is at its budget.
+    pub settled_frame: Frame,
     pub tick_hz: u32,
     pub link: Link,
     /// False while this machine is catching up; `apply` then refuses with `not_ready`.
@@ -594,7 +603,7 @@ pub struct ObjectView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QueryResult {
     pub frame: Frame,
-    pub final_frame: Frame,
+    pub settled_frame: Frame,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
     pub objects: Vec<ObjectView>,
@@ -797,8 +806,8 @@ pub enum Wait {
     /// Until this machine has applied or refused it.
     #[default]
     Local,
-    /// Until it is final, refused or dropped.
-    Final,
+    /// Until it is settled, refused or dropped.
+    Settled,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -817,7 +826,7 @@ pub struct ApplyOpts {
 
 /// The replica's standing with the quorum, from S5's `Health` (api.md 5.1; S6 v1.5): `"agreed"`, or
 /// `{"repairing": {"since": frame}}` while a repair is under way, or while a root split is open: S3 reported
-/// `RootSplit` and no cut at or past it is final yet (divergence.md 7).
+/// `RootSplit` and no cut at or past it is settled yet (divergence.md 7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionHealth {
@@ -833,10 +842,10 @@ pub enum SessionHealth {
 pub enum Status {
     Queued,
     Accepted,
-    Final,
+    Settled,
     Refused,
     Dropped,
-    /// In the final order, but this machine cannot know how it came out: a repair replaced the state it was stepped
+    /// In the settled order, but this machine cannot know how it came out: a repair replaced the state it was stepped
     /// on, at the cut whose frame `repaired_at` gives (api.md 5.4; S6 v1.5). Re-read the state.
     Unknown,
 }
@@ -929,14 +938,14 @@ pub struct Outcome {
     /// For `unknown`: the frame of the cut whose repair replaced the state (S6 v1.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repaired_at: Option<Frame>,
-    /// For `refused`: whether the refusal is final.
-    #[serde(rename = "final", default, skip_serializing_if = "is_false")]
-    pub is_final: bool,
+    /// For `refused`: whether the refusal is settled.
+    #[serde(rename = "settled", default, skip_serializing_if = "is_false")]
+    pub is_settled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<TxId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<Frame>,
-    pub final_frame: Frame,
+    pub settled_frame: Frame,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub created: BTreeMap<String, IdVersion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -959,17 +968,17 @@ pub struct Outcome {
     // On a dropped change: its held batch, for world_held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
-    // S6 v1.7 (api.md 7): for a `code` change, its version's activation or void, once a final frame passed it; a
-    // code change reports twice, final and then this (5.3.2).
+    // S6 v1.7 (api.md 7): for a `code` change, its version's activation or void, once a settled frame passed it; a
+    // code change reports twice, settled and then this (5.3.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<ActivationNote>,
     // S6 v1.7 (api.md 7): the scripts this change commits, by `$name` for a new one or by id: the asset id and the
     // version a next commit names as its precondition. Objects stay in `created`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scripts: BTreeMap<String, ScriptVersion>,
-    // S6 v1.15 (api.md 5.4): this status replaces one already reported final; a late change, applied where its stamp
+    // S6 v1.15 (api.md 5.4): this status replaces one already reported settled; a late change, applied where its stamp
     // falls, changed what happened.
-    /// Replaces a final status reported earlier (a late change re-run in below the final frame).
+    /// Replaces a settled status reported earlier (a late change re-run in below the settled frame).
     #[serde(default, skip_serializing_if = "is_false")]
     pub corrected: bool,
 }
@@ -982,7 +991,7 @@ pub struct ScriptVersion {
     pub version: Version,
 }
 
-// S6 v1.7 (api.md 7): what became of a code change's version, from S5's `FrameView.activations` at final frames
+// S6 v1.7 (api.md 7): what became of a code change's version, from S5's `FrameView.activations` at settled frames
 // only, so every machine says the same. Plain comments: the MCP tool list's byte budget is tight.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -1069,14 +1078,14 @@ pub struct Filter {
     /// Status changes of these transactions as well as the caller's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub of: Vec<TxId>,
-    /// Joins, leaves, catching up, finality, schema changes (default true).
+    /// Joins, leaves, catch-up, settling, schema changes (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<bool>,
     /// Sampled poses; needs a `where` of at most 16 ids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<Motion>,
     #[serde(default, skip_serializing_if = "is_false")]
-    pub final_only: bool,
+    pub settled_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
@@ -1097,12 +1106,12 @@ pub struct ChangeItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub frame: Frame,
-    #[serde(rename = "final")]
-    pub is_final: bool,
+    #[serde(rename = "settled")]
+    pub is_settled: bool,
     /// A re-step undid this change; the items delivered earlier stand as they were.
     #[serde(default, skip_serializing_if = "is_false")]
     pub retracted: bool,
-    /// Replaces what a final item reported (S6 v1.15): a late change re-run in below the final frame.
+    /// Replaces what a settled item reported (S6 v1.15): a late change re-run in below the settled frame.
     #[serde(default, skip_serializing_if = "is_false")]
     pub corrected: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1126,7 +1135,7 @@ pub enum SessionEvent {
     },
     CatchingUp,
     CaughtUp,
-    Final {
+    Settled {
         frame: Frame,
     },
     SchemaChanged {
@@ -1196,8 +1205,8 @@ pub struct HistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub frame: Frame,
-    #[serde(rename = "final")]
-    pub is_final: bool,
+    #[serde(rename = "settled")]
+    pub is_settled: bool,
     pub status: Status,
     /// For `unknown`: the frame of the cut whose repair replaced the state (S6 v1.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1478,7 +1487,7 @@ mod tests {
         .unwrap();
         assert_eq!(q.at, At::Frame(1234));
         assert!(matches!(q.select, Some(Selector::All(ref v)) if v.len() == 2));
-        assert_eq!(serde_json::to_value(At::Named(AtName::Final)).unwrap(), json!("final"));
+        assert_eq!(serde_json::to_value(At::Named(AtName::Settled)).unwrap(), json!("settled"));
     }
 
     #[test]
@@ -1509,10 +1518,10 @@ mod tests {
             dry_run: false,
             status: Status::Refused,
             repaired_at: None,
-            is_final: false,
+            is_settled: false,
             change: None,
             frame: Some(18350),
-            final_frame: 18340,
+            settled_frame: 18340,
             created: BTreeMap::new(),
             changed: vec![],
             count: 0,

@@ -4,8 +4,9 @@
 //! views on any machine. @ballpit-viz's adapter feeds each member's views to its own `DisplayLayer`.
 //!
 //! - **Members** are [`SeamNode`]s over `ReplicaImpl<PeWorld>` (S2), all admitted at frame 0 with edit permission,
-//!   each with its hands at its own spawn point. Their agreement (S3) is the lockstep mock ([`run`], [`run_with`]) or
-//!   pe-agree ([`run_agree`]), with a cut every [`CADENCE_NS`] either way.
+//!   each with its hands at its own spawn point. Their agreement (S3) is the vote-free lockstep mock ([`run`],
+//!   [`run_with`]) or pe-agree ([`run_agree`]), on a [`CADENCE_NS`] grid either way, signing every 24 frames
+//!   ([`SIG_EVERY`]), as often as the signing rate allows, so P2s has a root to compare every 0.4 s.
 //! - **Two kinds of push:** a lift is an edit that puts one ball above the pile, from which it drops and scatters
 //!   others. A hand push is two inputs (PeWorld's, @vdw-physics): the member moves its first hand above the ball's
 //!   place in the genesis world and holds it there, then pushes the ball with an impulse at its centre. The two are
@@ -15,8 +16,9 @@
 //!   pushes would be refused for it, and the run's rise checks fail.
 //! - **Views:** pe-replica's view publish, with `ReplicaConfig::local` set to each member's key, so a member's views
 //!   mark its own hands `OWN_HAND` (and what they hold `HELD_LOCAL`), and objects a re-simulation moved `CORRECTED`.
-//! - **Checked:** P1, P3, P4, P6, P8 and P15 from the trace, and P2 against a straight replay of the final log
-//!   through a fresh member's replica ([`crate::s2replay`]).
+//! - **Checked:** (M2 F6) the vote-free set ([`props::defaults_settled`]: P1s, P3s, P4s, P6, P15s and P16s) and P8
+//!   from the trace, P2s against a straight replay of the served log through a fresh member's replica
+//!   ([`crate::s2replay::replay_frames`]), and P16 from the views.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -25,7 +27,7 @@ use std::time::Duration;
 use pe_replica::logic::LogicRunner;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::TestKeys;
-use pe_seams::{Agreement, Class, DomainId, Frame, FrameView, HostTime, MemberKey, ObjectId, Pos, SimRate};
+use pe_seams::{Agreement, Class, DomainId, Frame, FrameView, HostTime, MemberKey, ObjectId, Pos, Replica, SimRate};
 use pe_sim::{Component, Transform};
 use pe_world::components::Hand;
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
@@ -37,7 +39,7 @@ use crate::props::{self, Violation};
 use crate::rng::{self, Purpose};
 use crate::s2replay;
 use crate::seamnode::{FinalLog, FinalSink, SeamNode, ViewSink, agree_config};
-use crate::sim::{Run, Scenario, run as run_scenario};
+use crate::sim::{NodeFault, Run, Scenario, run as run_scenario};
 use crate::trace::Ev;
 
 /// The run's simulation rate.
@@ -97,6 +99,10 @@ pub struct BallPit {
     pub end: Nanos,
     pub pushes: Vec<Push>,
     pub hand_pushes: Vec<HandPush>,
+    /// (M2 F6 H2) Scenario faults on the run (none by default): a silent member, say, holds every member's h.
+    pub faults: Vec<NodeFault>,
+    /// (M2 F6 H2) Members the run treats as faulty (the properties judge the others), none by default.
+    pub faulty: Vec<NodeId>,
 }
 
 impl BallPit {
@@ -107,7 +113,18 @@ impl BallPit {
         let to = end.saturating_sub(SEC);
         let pushes = seeded_pushes(seed, members, balls, 500 * MS, to, every);
         let hand_pushes = seeded_hand_pushes(seed, members, balls, 500 * MS + every / 2, to, every);
-        BallPit { seed, delay_ns, jitter_ns: delay_ns / 4, members, balls, end, pushes, hand_pushes }
+        BallPit {
+            seed,
+            delay_ns,
+            jitter_ns: delay_ns / 4,
+            members,
+            balls,
+            end,
+            pushes,
+            hand_pushes,
+            faults: Vec::new(),
+            faulty: Vec::new(),
+        }
     }
 }
 
@@ -206,11 +223,41 @@ pub fn genesis(seed: u64, balls: usize, keys: &TestKeys) -> Option<World> {
 /// Member `local`'s replica over `world`, at [`HZ`], cutting every [`CADENCE_NS`], on the session's time base, with
 /// pe-logic's runner for the world's scripts, as pe-app builds it. A thread that steps it through a script needs the
 /// runner's `thread_stack()`.
+/// (M2 F6) The members' `sig_every`: 24 frames, on the [`CADENCE_NS`] grid ([`pe_seams::sig_interval`]). A member
+/// signs at most 3 times a second (pe-replica's `SIGNS_PER_SECOND`, a gap of 20 frames at 60 Hz), so every member
+/// signs every signature frame, and P2s and P1s compare a root every 0.4 s.
+pub const SIG_EVERY: u64 = 24;
+
+/// The members' signature interval: [`SIG_EVERY`] on the [`CADENCE_NS`] grid at [`HZ`], as pe-replica rounds it.
+pub fn sig_interval() -> u64 {
+    let cut_every = (CADENCE_NS as u64 * u64::from(HZ)).div_ceil(1_000_000_000).max(1);
+    pe_seams::sig_interval(SIG_EVERY, cut_every)
+}
+
+/// (M2 F6 H2, vdw-physics' finding) How many frames past a swap's T a re-run may swap in: pe-app's
+/// `world::SWAP_WITHIN`.
+pub const SWAP_WITHIN: u64 = 15;
+
+/// (@neon-reviewer) The re-run fold's wall-clock budget in the harness: an hour, so a fold never stops on the clock and
+/// a run stays a pure function of its seed (pe-replica's own deterministic rows do the same). The fold's frame budget
+/// still bounds it.
+pub const RERUN_FOLD_BUDGET: Duration = Duration::from_secs(3_600);
+
+/// A member's replica, as pe-app builds one: [`bare_replica`] with late-entry re-runs on the simulation thread
+/// (pe-app's `world::on_sim_thread`, what its lockstep rows run). Without them a change below the replica's time floor
+/// is never stepped, and the member keeps a live line without it for good: until vdw-physics found it, every harness
+/// row ran that configuration, which the app never does.
 pub fn replica(world: World, local: MemberKey) -> Option<ReplicaImpl<PeWorld>> {
+    Some(bare_replica(world, local)?.with_reruns().with_swaps(SWAP_WITHIN).with_fold_budget(RERUN_FOLD_BUDGET))
+}
+
+/// A replica with no late-entry re-runs: the merge gate's (it times an inline re-step of the span, [`crate::gate`]).
+pub fn bare_replica(world: World, local: MemberKey) -> Option<ReplicaImpl<PeWorld>> {
     let rate = SimRate::new(HZ)?;
     let clock = Arc::new(SessionClock { rate, start: HostTime(0) });
     let mut config = ReplicaConfig::new(rate, Duration::from_nanos(CADENCE_NS as u64), clock);
     config.local = Some(local);
+    config.sig_every = SIG_EVERY;
     let runner = LogicRunner::with_defaults().ok()?;
     let replica = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).ok()?;
     Some(replica.with_runner(Box::new(runner)))
@@ -234,7 +281,7 @@ pub struct BallPitRun {
     pub views: BTreeMap<NodeId, Vec<(Nanos, Arc<FrameView>)>>,
     /// The balls, by index (`Ball <i>`).
     pub balls: Vec<ObjectId>,
-    /// What each member saw become final: P2's replay input.
+    /// What each member served below its settled frame: P2s's replay input and P16's logs.
     pub finals: BTreeMap<NodeId, FinalLog>,
     /// The world every member opened, and a member's key: P2's replay opens a fresh replica from them.
     pub genesis: World,
@@ -242,55 +289,62 @@ pub struct BallPitRun {
 }
 
 impl BallPitRun {
-    /// The properties a ball-pit run must keep: P1, P2, P3, P4, P6, P8, P15 and P16.
+    /// The properties a ball-pit run must keep: the vote-free set (P1s, P2s, P3s, P4s, P6, P15s, P16s), P8 and P16.
     pub fn violations(&self) -> Vec<Violation> {
         let t = &self.run.trace;
-        let mut out = props::p1_agreement(t);
-        out.extend(props::p2_live_equals_replay(t, &self.replay()));
-        out.extend(props::p3_no_final_undone(t));
-        out.extend(props::p4_voids(t));
-        out.extend(props::p6_no_abort(t));
+        let mut out = props::defaults_settled(t, &self.replay(), &self.run.end_pairs, sig_interval());
         out.extend(props::p8_no_pause(t));
-        out.extend(props::p15_source_contract(t));
         out.extend(self.p16());
         out
     }
 
-    /// P16 (`changes`): each member's change records against its own final log, then final verdicts across members,
-    /// over the longest final log.
+    /// P16 (`changes`): each member's change records against its own served log below its settled frame (a view's
+    /// `final_frame` never passes it), then final verdicts across members, over the longest served log.
     pub fn p16(&self) -> Vec<Violation> {
         let mut out = Vec::new();
         let mut verdicts = BTreeMap::new();
         for (&n, vs) in &self.views {
+            // (@engine-architect's L1) A member whose served log lacks a settled frame's entries isn't judged by it.
+            if self.finals.get(&n).is_some_and(|l| l.incomplete) {
+                continue;
+            }
             let log = self.finals.get(&n).map_or(&[][..], |l| l.entries.as_slice());
             let (ver, vio) = crate::changes::p16_member(n, vs, log);
             out.extend(vio);
             verdicts.insert(n, ver);
         }
-        let longest = self.finals.values().map(|l| l.entries.as_slice()).max_by_key(|e| e.len()).unwrap_or(&[]);
+        let longest = (self.finals.values().filter(|l| !l.incomplete))
+            .map(|l| l.entries.as_slice())
+            .max_by_key(|e| e.len())
+            .unwrap_or(&[]);
         let end = self.views.values().filter_map(|vs| vs.last().map(|x| x.0)).max().unwrap_or(0);
         out.extend(crate::changes::p16_agree(end, &verdicts, longest));
         out
     }
 
-    /// P2's replay: the honest members' longest final log, stepped straight through by a fresh replica over the
-    /// genesis world, with its root at every frame an honest member saw final. Empty if the replica can't be built.
-    pub fn replay(&self) -> BTreeMap<(crate::trace::Line, crate::trace::Frame), crate::trace::Hash> {
+    /// P2s's replay: the honest members' longest served log, stepped straight through by a fresh replica over the
+    /// genesis world, with its root at every frame an honest member signed. Empty if the replica can't be built.
+    pub fn replay(&self) -> BTreeMap<crate::trace::Frame, crate::trace::Hash> {
         let t = &self.run.trace;
         let frames: BTreeSet<u64> = t
             .records
             .iter()
             .filter(|r| t.honest.contains(&r.node))
             .filter_map(|r| match r.ev {
-                Ev::Final { frame, .. } => Some(frame),
+                Ev::SigRoot { frame, .. } => Some(frame),
                 _ => None,
             })
             .collect();
-        let logs: Vec<FinalLog> =
-            self.finals.iter().filter(|(n, _)| t.honest.contains(n)).map(|(_, l)| l.clone()).collect();
+        let logs: Vec<FinalLog> = (self.finals.iter())
+            .filter(|(n, l)| t.honest.contains(n) && !l.incomplete)
+            .map(|(_, l)| l.clone())
+            .collect();
         replica(self.genesis.clone(), self.replay_as)
-            .map(|r| s2replay::replay(r, &s2replay::reference(&logs), &frames))
+            .map(|r| s2replay::replay_frames(r, &s2replay::reference(&logs), &frames, |r, f, s| r.root_at(f, s)))
             .unwrap_or_default()
+            .into_iter()
+            .map(|((_, f), h)| (f, h))
+            .collect()
     }
 
     /// The newest frame every member published a view of, with each member's newest view of it.
@@ -325,7 +379,9 @@ pub fn run(cfg: &BallPit) -> Option<BallPitRun> {
 /// Runs `cfg` with `script`'s inputs added to each member's.
 pub fn run_with(cfg: &BallPit, script: Script<'_>) -> Option<BallPitRun> {
     let keys = keys(cfg.members);
-    let make = |id, replica, rate| SeamNode::lockstep_over(&keys, id, replica, rate, CADENCE_NS);
+    let make = |id, replica, rate| {
+        SeamNode::lockstep_over(&keys, id, replica, rate, CADENCE_NS).with_sig_interval(sig_interval())
+    };
     run_on(cfg, &keys, &make, script)
 }
 
@@ -336,8 +392,26 @@ pub type AgreeMember = SeamNode<pe_agree::Node, ReplicaImpl<PeWorld>>;
 /// 300 ms to 5 s) in place of the lockstep mock (G7, the pull-ahead plan).
 pub fn run_agree(cfg: &BallPit) -> Option<BallPitRun> {
     let keys = keys(cfg.members);
-    let make = |id, replica, rate| SeamNode::agree_over(&keys, id, agree_config(&keys, CADENCE_NS), replica, rate);
+    let make = |id, replica, rate| {
+        let mut cfg = agree_config(&keys, CADENCE_NS);
+        cfg.sig_every = SIG_EVERY;
+        SeamNode::agree_over(&keys, id, cfg, replica, rate)
+    };
     run_on(cfg, &keys, &make, &|_, _, _, node| node)
+}
+
+/// A scenario's own inputs for one member over pe-agree ([`run_agree_with`]).
+pub type AgreeScript<'a> = &'a dyn Fn(NodeId, &World, &[ObjectId], AgreeMember) -> AgreeMember;
+
+/// [`run_agree`] with `script`'s inputs added to each member's.
+pub fn run_agree_with(cfg: &BallPit, script: AgreeScript<'_>) -> Option<BallPitRun> {
+    let keys = keys(cfg.members);
+    let make = |id, replica, rate| {
+        let mut cfg = agree_config(&keys, CADENCE_NS);
+        cfg.sig_every = SIG_EVERY;
+        SeamNode::agree_over(&keys, id, cfg, replica, rate)
+    };
+    run_on(cfg, &keys, &make, script)
 }
 
 /// A member's node of agreement `A`: node `id` over its replica at the run's rate.
@@ -387,6 +461,10 @@ fn run_on<A: Agreement>(
     }
     let mut sc = Scenario::new(cfg.seed, cfg.end);
     sc.link = LinkCfg { delay_ns: cfg.delay_ns, jitter_ns: cfg.jitter_ns, ..LinkCfg::default() };
+    for f in &cfg.faults {
+        sc = sc.fault(f.clone());
+    }
+    sc.faulty.extend(cfg.faulty.iter().copied());
     let run = run_scenario(&sc, nodes);
     let views = sinks
         .into_iter()

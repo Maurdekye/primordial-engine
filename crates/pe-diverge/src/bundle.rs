@@ -1,55 +1,55 @@
-//! The fault bundle (divergence.md 6): written on every repair past rung 1 and on every root split.
+//! The fault bundle (divergence.md 6): written once per desync episode that outlives step 1 (the recheck), and on
+//! every world taken.
 //!
-//! pe-diverge fills what it knows, the state at `Cv` and the entries from `Cv` to `C` among it (captured before rung
-//! 2's import moves `Cv` past them; [`crate::evidence`]); the embedding (pe-app) adds the build before writing the
-//! file. The format is versioned and decodes without panicking. On a non-admin's machine the
-//! file is discarded with the world when they leave (9.6).
+//! pe-diverge fills what it knows: the desync's frame, both roots, the peers, and the replay evidence, my state at a
+//! kept base at or below the last frame in step with the entries from there up to the desync's frame
+//! ([`crate::evidence`]); the embedding (pe-app) adds the build before writing the file. The format is versioned and
+//! decodes without panicking. On a non-admin's machine the file is discarded with the world when they leave (9.6).
 
 use bytes::Bytes;
-use pe_seams::{ChainHead, CutRef, Frame, Hash, LeafKey, LineId, MemberKey, Record};
+use pe_seams::{ChainHead, Frame, Hash, LeafKey, LineId, MemberKey, Record};
 
 use crate::evidence::{get_heads, put_heads};
-use crate::msg::{DecodeError, EncodeError, Reader, put_bytes, put_cut, put_key, put_record};
+use crate::msg::{DecodeError, EncodeError, Reader, put_bytes, put_key, put_record};
 
-/// 2: `stuck` (4.3). 3: `state_at_cv` holds a [`crate::CvState`], and `entries` are filled (6); the layout is v2's.
-/// 4: `cut_heads` (@shader-reviewer on 59c742c7). 5: `trusted_imports` (v0.1.3's joiner refresh). 6: `runner` and
-/// `modules` (script modules, divergence.md 6).
-pub const BUNDLE_VERSION: u8 = 6;
+/// 2: `stuck` (4.3). 3: the state at `Cv` and the entries (6). 4: `cut_heads`. 5: `trusted_imports` (v0.1.3's joiner
+/// refresh). 6: `runner` and `modules` (script modules, divergence.md 6). 7 (M2 F6): keyed by the line and the desync's
+/// signature frame, with both roots, the peers and the last frame in step; the base's frame replaces `Cv`, and
+/// `stuck` and `trusted_imports` are gone with the stop rule and the refresh.
+pub const BUNDLE_VERSION: u8 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultBundle {
     /// Engine build id, platform and CPU features, self-test result: filled by the embedding.
     pub build: String,
-    pub cv: Option<(CutRef, Hash)>,
-    /// The cut that diverged; its line names the world version.
-    pub cut: CutRef,
-    pub agreed_root: Hash,
+    /// The session's line: names the world version.
+    pub line: LineId,
+    /// The signature frame the desync was found at (note 4.1's `since`, k).
+    pub at: Frame,
+    /// The members this machine was desynced with there.
+    pub peers: Vec<MemberKey>,
+    /// My root at `at`, and the first peer's.
     pub my_root: Hash,
-    pub voters: Vec<MemberKey>,
-    /// The differing leaves.
+    pub their_root: Hash,
+    /// The last frame this machine was in step with the first peer (j), if any.
+    pub last_in_step: Option<Frame>,
+    /// The differing leaves, when known (the tree-walk diff; empty with a whole image).
     pub differing: Vec<LeafKey>,
-    /// Their records under my root, before the import, when my tree was trusted.
+    /// Their records under my root and under the peer's, when known.
     pub mine: Vec<Record>,
-    /// Their records under the agreed root.
     pub theirs: Vec<Record>,
-    /// The rung that cured it (2 to 5), or 0 for a root split.
+    /// The rung that cured it (1 or 2), or 0 for a desync step 1 didn't cure.
     pub rung: u8,
+    /// The members a world was taken from, in the order asked.
     pub sources: Vec<MemberKey>,
     pub nanos_taken: u64,
-    /// The state at `Cv` for the cells holding the differing objects, and the entries from `Cv` to `C`, opaque here:
-    /// added by the embedding.
-    pub state_at_cv: Bytes,
+    /// The replay evidence (6): the base's frame and my root there, my whole state there ([`crate::BaseState`],
+    /// encoded), and the entries from the base up to `at`, each encoded.
+    pub base: Option<(Frame, Hash)>,
+    pub state_at_base: Bytes,
     pub entries: Vec<Bytes>,
-    /// Empty, unless the ladder stopped (4.3): then each repeated failure, named (the rung, the reason and the
-    /// differing leaves), one per key seen.
-    pub stuck: Vec<String>,
-    /// `C`'s heads, with the evidence (6): a replay takes its root at `C` with exactly the entries `C` includes. The
-    /// carried entries can hold more, stamped below `C` but included only by a later cut.
-    pub cut_heads: Vec<ChainHead>,
-    /// The cuts at which this machine voted a root it imported on trust from a donor, not one it computed (v0.1.3's
-    /// joiner refresh at `n = 2`, divergence.md 4.5b), with the donor: a divergence through one of them points at the
-    /// trust step, not at stepping (@engine-architect's guard 2). Empty in the usual case.
-    pub trusted_imports: Vec<(CutRef, MemberKey)>,
+    /// My heads at `at`, with the evidence: a replay takes its root at `at` with exactly these entries applied.
+    pub heads: Vec<ChainHead>,
     /// With the replay evidence (6): the script runner's identity (`Replica::runner_identity`, canonical bytes), and
     /// each module the world names, by hash, with its metered bytes (`Replica::module`) while the evidence stays within
     /// `B_evidence`, past it the hash alone. A world without modules carries none.
@@ -61,22 +61,22 @@ impl Default for FaultBundle {
     fn default() -> Self {
         FaultBundle {
             build: String::new(),
-            cv: None,
-            cut: CutRef { line: LineId::default(), height: 0, frame: Frame(0) },
-            agreed_root: Hash::ZERO,
+            line: LineId::default(),
+            at: Frame(0),
+            peers: Vec::new(),
             my_root: Hash::ZERO,
-            voters: Vec::new(),
+            their_root: Hash::ZERO,
+            last_in_step: None,
             differing: Vec::new(),
             mine: Vec::new(),
             theirs: Vec::new(),
             rung: 0,
             sources: Vec::new(),
             nanos_taken: 0,
-            state_at_cv: Bytes::new(),
+            base: None,
+            state_at_base: Bytes::new(),
             entries: Vec::new(),
-            stuck: Vec::new(),
-            cut_heads: Vec::new(),
-            trusted_imports: Vec::new(),
+            heads: Vec::new(),
             runner: None,
             modules: Vec::new(),
         }
@@ -84,33 +84,22 @@ impl Default for FaultBundle {
 }
 
 impl FaultBundle {
-    /// A file name for the bundle: the line, the cut's height and frame, and the rung (0 for a root split), so a
-    /// split's bundle and a repair's at one cut never share a name (@shader-reviewer, L5); a stopped ladder's ends in
-    /// `-stuck`.
+    /// A file name for the bundle: the line, the desync's frame and the rung (0 for a desync step 1 didn't cure), so a
+    /// desync's bundle and a cure's at one frame never share a name (@shader-reviewer, L5).
     pub fn name(&self) -> String {
-        let l = &self.cut.line.0.0;
-        let stuck = if self.stuck.is_empty() { "" } else { "-stuck" };
-        format!(
-            "fault-{:02x}{:02x}{:02x}{:02x}-{}-{}-r{}{}.pefault",
-            l[0], l[1], l[2], l[3], self.cut.height, self.cut.frame.0, self.rung, stuck
-        )
+        let l = &self.line.0.0;
+        format!("fault-{:02x}{:02x}{:02x}{:02x}-{}-r{}.pefault", l[0], l[1], l[2], l[3], self.at.0, self.rung)
     }
 
     pub fn encode(&self) -> Result<Bytes, EncodeError> {
         let mut w = vec![BUNDLE_VERSION];
         put_bytes(&mut w, self.build.as_bytes());
-        match &self.cv {
-            Some((c, h)) => {
-                w.push(1);
-                put_cut(&mut w, c);
-                w.extend_from_slice(&h.0);
-            }
-            None => w.push(0),
-        }
-        put_cut(&mut w, &self.cut);
-        w.extend_from_slice(&self.agreed_root.0);
+        w.extend_from_slice(&self.line.0.0);
+        w.extend_from_slice(&self.at.0.to_le_bytes());
+        put_keys(&mut w, &self.peers);
         w.extend_from_slice(&self.my_root.0);
-        put_keys(&mut w, &self.voters);
+        w.extend_from_slice(&self.their_root.0);
+        put_frame(&mut w, self.last_in_step);
         w.extend_from_slice(&(self.differing.len() as u32).to_le_bytes());
         for k in &self.differing {
             put_key(&mut w, k);
@@ -124,21 +113,20 @@ impl FaultBundle {
         w.push(self.rung);
         put_keys(&mut w, &self.sources);
         w.extend_from_slice(&self.nanos_taken.to_le_bytes());
-        put_bytes(&mut w, &self.state_at_cv);
+        match &self.base {
+            Some((f, h)) => {
+                w.push(1);
+                w.extend_from_slice(&f.0.to_le_bytes());
+                w.extend_from_slice(&h.0);
+            }
+            None => w.push(0),
+        }
+        put_bytes(&mut w, &self.state_at_base);
         w.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
             put_bytes(&mut w, e);
         }
-        w.extend_from_slice(&(self.stuck.len() as u32).to_le_bytes());
-        for s in &self.stuck {
-            put_bytes(&mut w, s.as_bytes());
-        }
-        put_heads(&mut w, &self.cut_heads)?;
-        w.extend_from_slice(&(self.trusted_imports.len() as u32).to_le_bytes());
-        for (c, k) in &self.trusted_imports {
-            put_cut(&mut w, c);
-            w.extend_from_slice(&k.0);
-        }
+        put_heads(&mut w, &self.heads)?;
         match &self.runner {
             Some(r) => {
                 w.push(1);
@@ -166,15 +154,12 @@ impl FaultBundle {
             return Err(DecodeError::Version);
         }
         let build = String::from_utf8(r.bytes(usize::MAX)?.to_vec()).map_err(|_| DecodeError::Tag)?;
-        let cv = match r.u8()? {
-            0 => None,
-            1 => Some((r.cut()?, r.hash()?)),
-            _ => return Err(DecodeError::Tag),
-        };
-        let cut = r.cut()?;
-        let agreed_root = r.hash()?;
+        let line = LineId(r.hash()?);
+        let at = Frame(r.u64()?);
+        let peers = get_keys(&mut r)?;
         let my_root = r.hash()?;
-        let voters = get_keys(&mut r)?;
+        let their_root = r.hash()?;
+        let last_in_step = get_frame(&mut r)?;
         let n = bounded(&mut r, 1)?; // the smallest key, `Config`, is one byte
         let mut differing = Vec::with_capacity(n);
         for _ in 0..n {
@@ -191,23 +176,18 @@ impl FaultBundle {
         let rung = r.u8()?;
         let sources = get_keys(&mut r)?;
         let nanos_taken = r.u64()?;
-        let state_at_cv = r.bytes(usize::MAX)?;
+        let base = match r.u8()? {
+            0 => None,
+            1 => Some((Frame(r.u64()?), r.hash()?)),
+            _ => return Err(DecodeError::Tag),
+        };
+        let state_at_base = r.bytes(usize::MAX)?;
         let n = bounded(&mut r, 4)?;
         let mut entries = Vec::with_capacity(n);
         for _ in 0..n {
             entries.push(r.bytes(usize::MAX)?);
         }
-        let n = bounded(&mut r, 4)?;
-        let mut stuck = Vec::with_capacity(n);
-        for _ in 0..n {
-            stuck.push(String::from_utf8(r.bytes(usize::MAX)?.to_vec()).map_err(|_| DecodeError::Tag)?);
-        }
-        let cut_heads = get_heads(&mut r)?;
-        let n = bounded(&mut r, 32 + 8 + 8 + 32)?;
-        let mut trusted_imports = Vec::with_capacity(n);
-        for _ in 0..n {
-            trusted_imports.push((r.cut()?, MemberKey(r.hash()?.0)));
-        }
+        let heads = get_heads(&mut r)?;
         let runner = match r.u8()? {
             0 => None,
             1 => Some(r.bytes(usize::MAX)?),
@@ -229,25 +209,43 @@ impl FaultBundle {
         }
         Ok(FaultBundle {
             build,
-            cv,
-            cut,
-            agreed_root,
+            line,
+            at,
+            peers,
             my_root,
-            voters,
+            their_root,
+            last_in_step,
             differing,
             mine,
             theirs,
             rung,
             sources,
             nanos_taken,
-            state_at_cv,
+            base,
+            state_at_base,
             entries,
-            stuck,
-            cut_heads,
-            trusted_imports,
+            heads,
             runner,
             modules,
         })
+    }
+}
+
+fn put_frame(w: &mut Vec<u8>, f: Option<Frame>) {
+    match f {
+        Some(f) => {
+            w.push(1);
+            w.extend_from_slice(&f.0.to_le_bytes());
+        }
+        None => w.push(0),
+    }
+}
+
+fn get_frame(r: &mut Reader) -> Result<Option<Frame>, DecodeError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(Frame(r.u64()?))),
+        _ => Err(DecodeError::Tag),
     }
 }
 
@@ -291,27 +289,27 @@ mod tests {
         };
         let b = FaultBundle {
             build: "pe 0.0.0 x86_64".into(),
-            cv: Some((CutRef { line, height: 1, frame: Frame(8) }, Hash([2; 32]))),
-            cut: CutRef { line, height: 2, frame: Frame(16) },
-            agreed_root: Hash([3; 32]),
+            line,
+            at: Frame(240),
+            peers: vec![MemberKey([5; 32])],
             my_root: Hash([4; 32]),
-            voters: vec![MemberKey([5; 32])],
+            their_root: Hash([3; 32]),
+            last_in_step: Some(Frame(120)),
             differing: vec![LeafKey::Object(ObjectId::from_u128(5)), LeafKey::Table(1)],
             mine: vec![rec(&[1, 2])],
             theirs: vec![rec(&[3, 4])],
             rung: 2,
             sources: vec![MemberKey([5; 32])],
             nanos_taken: 3,
-            state_at_cv: Bytes::from_static(&[7; 10]),
+            base: Some((Frame(120), Hash([2; 32]))),
+            state_at_base: Bytes::from_static(&[7; 10]),
             entries: vec![Bytes::from_static(&[8; 3])],
-            stuck: Vec::new(),
-            cut_heads: vec![pe_seams::ChainHead {
+            heads: vec![pe_seams::ChainHead {
                 chain: pe_seams::ChainId(Hash([9; 32])),
                 author: MemberKey([10; 32]),
                 seq: 4,
                 entry: pe_seams::EntryRef(Hash([11; 32])),
             }],
-            trusted_imports: vec![(CutRef { line, height: 3, frame: Frame(24) }, MemberKey([12; 32]))],
             runner: Some(Bytes::from_static(b"wasmtime 99; fuel on")),
             modules: vec![(Hash([13; 32]), Some(Bytes::from_static(&[0, 97, 115, 109]))), (Hash([14; 32]), None)],
         };
@@ -320,18 +318,14 @@ mod tests {
         for n in 0..e.len() {
             let _ = FaultBundle::decode(&e[..n]);
         }
-        assert_eq!(b.name(), "fault-01010101-2-16-r2.pefault");
-        // A stopped ladder's bundle (4.3): only `Config` differs, a one-byte key.
-        let s = FaultBundle {
-            differing: vec![LeafKey::Config],
-            stuck: vec!["rung 2: the patch stayed incomplete; differing: Config".into()],
-            ..b
-        };
+        assert_eq!(b.name(), "fault-01010101-240-r2.pefault");
+        // A desync step 1 didn't cure, with no evidence and no last frame in step.
+        let s = FaultBundle { last_in_step: None, base: None, rung: 0, ..b };
         let e = s.encode().unwrap();
         assert_eq!(FaultBundle::decode(&e), Ok(s.clone()));
         for n in 0..e.len() {
             let _ = FaultBundle::decode(&e[..n]);
         }
-        assert_eq!(s.name(), "fault-01010101-2-16-r2-stuck.pefault");
+        assert_eq!(s.name(), "fault-01010101-240-r0.pefault");
     }
 }

@@ -359,7 +359,7 @@ pub fn pick(src: &dyn SnapshotSource, at: At, cursor: Option<&Cursor>) -> Result
     }
     let snap = match at {
         At::Named(AtName::Latest) => src.latest(),
-        At::Named(AtName::Final) => src.final_(),
+        At::Named(AtName::Settled) => src.final_(),
         At::Frame(f) => src.at(f).ok_or_else(|| gone(f))?,
     };
     Ok((snap, 0))
@@ -490,7 +490,7 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
         return Ok((
             QueryResult {
                 frame: snap.frame(),
-                final_frame: snap.final_frame(),
+                settled_frame: snap.final_frame(),
                 count: Some(ids.len() as u64),
                 objects: vec![],
                 more: None,
@@ -544,7 +544,7 @@ pub fn run(snap: &dyn Snapshot, q: &Query, offset: usize) -> Result<(QueryResult
     let more = (end < ids.len()).then(|| page_cursor(snap.frame(), end));
     let r = QueryResult {
         frame: snap.frame(),
-        final_frame: snap.final_frame(),
+        settled_frame: snap.final_frame(),
         count: None,
         objects,
         more,
@@ -594,7 +594,7 @@ fn summary(snap: &dyn Snapshot, q: &Query, ids: &[ObjectId], offset: usize, limi
     let more = (end < ids.len()).then(|| page_cursor(snap.frame(), end));
     QueryResult {
         frame: snap.frame(),
-        final_frame: snap.final_frame(),
+        settled_frame: snap.final_frame(),
         count: Some(ids.len() as u64),
         objects: vec![],
         more,

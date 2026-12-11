@@ -150,13 +150,6 @@ pub fn resyncing_status(behind_s: f64, attempt: u32) -> String {
     format!("Resyncing — {behind_s:.0} s behind (attempt {attempt})")
 }
 
-/// The status line at `n = 2` once slow for the freeze delay, where this machine doesn't freeze (F3 S5, the user's
-/// ruling "2"): every cut needs its vote, so the session confirms only as far as it has stepped (fable's point 1: the
-/// text says what is true).
-pub fn cant_resync_status(behind_s: f64) -> String {
-    format!("Behind by {behind_s:.0} s — the session is confirming {behind_s:.0} s late, at this machine's pace")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,7 +17,7 @@
 //! - **Parked:** having stepped every fed frame up to the present the live thread last gave, it waits there for the
 //!   swap (P4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -167,17 +167,68 @@ struct Shared {
 /// what the live thread sent between frames and publishing where it is after each. The live thread never waits on a
 /// step: it only queues and reads, under locks held for a copy at most. `on_start` runs first on the new thread (the
 /// app lowers its priority there, so the live frame wins when cores are short; pe-replica itself has no OS code).
-/// Dropping it stops the thread and joins it.
+/// Dropping it stops the thread; with a [`Reaper`] it doesn't wait for it (the thread ends its step, frees the copy and
+/// exits by itself, 8 ms for a 180 s history's copy), else it joins it.
 pub struct ThreadedJob {
     shared: Arc<Shared>,
     handle: Option<std::thread::JoinHandle<()>>,
     /// When it was spawned (its [`JobCost::wall_ns`]).
     spawned: std::time::Instant,
+    reaper: Option<Reaper>,
 }
 
 /// A duration in whole nanoseconds, saturating.
 fn nanos(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The most dropped jobs whose threads may still be freeing their copies at once ([`Reaper`]).
+pub const MAX_DETACHED: usize = 2;
+
+/// (M2 A4, @engine-architect's (c)) The threads of dropped [`ThreadedJob`]s, still ending their step and freeing their
+/// copies. A drop hands its thread here instead of joining it, so neither lands on the live thread; but each holds a
+/// full copy until it exits, so at most [`MAX_DETACHED`] are outstanding: a drop that would make one more joins the
+/// oldest first, as a drop did before. [`Reaper::join_all`] ends them all (the replica's teardown), so no job thread
+/// outlives its session. Without a reaper a drop joins, as before.
+#[derive(Clone, Default)]
+pub struct Reaper(Arc<std::sync::Mutex<VecDeque<std::thread::JoinHandle<()>>>>);
+
+impl Reaper {
+    fn threads(&self) -> std::sync::MutexGuard<'_, VecDeque<std::thread::JoinHandle<()>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes a dropped job's thread: those that have exited go, and the oldest are joined until there is room.
+    fn adopt(&self, handle: std::thread::JoinHandle<()>) {
+        let mut threads = self.threads();
+        threads.retain(|h| !h.is_finished());
+        while threads.len() >= MAX_DETACHED {
+            if let Some(oldest) = threads.pop_front() {
+                let _ = oldest.join();
+            }
+        }
+        threads.push_back(handle);
+    }
+
+    /// The dropped jobs' threads still running.
+    pub fn outstanding(&self) -> usize {
+        let mut threads = self.threads();
+        threads.retain(|h| !h.is_finished());
+        threads.len()
+    }
+
+    /// The threads handed over and not joined yet, ended or not.
+    pub fn held(&self) -> usize {
+        self.threads().len()
+    }
+
+    /// Joins every dropped job's thread.
+    pub fn join_all(&self) {
+        let threads = std::mem::take(&mut *self.threads());
+        for h in threads {
+            let _ = h.join();
+        }
+    }
 }
 
 impl ThreadedJob {
@@ -205,7 +256,13 @@ impl ThreadedJob {
                 None => worker.outbox.lock().unwrap_or_else(|e| e.into_inner()).failed = true,
             }
         })?;
-        Ok(ThreadedJob { shared, handle: Some(handle), spawned })
+        Ok(ThreadedJob { shared, handle: Some(handle), spawned, reaper: None })
+    }
+
+    /// Its drop hands its thread to `reaper` instead of joining it.
+    pub fn with_reaper(mut self, reaper: Reaper) -> Self {
+        self.reaper = Some(reaper);
+        self
     }
 
     fn inbox(&self) -> std::sync::MutexGuard<'_, Inbox> {
@@ -287,10 +344,17 @@ fn run(mut job: Box<dyn Job>, shared: &Shared) {
 }
 
 impl Drop for ThreadedJob {
+    /// Stops the thread. With a [`Reaper`] the thread goes to it, within its bound, instead of being joined here:
+    /// nothing reads the job after the stop (row 5's 180 s swap tick spent 9.5 ms joining it). Without one, joins it.
     fn drop(&mut self) {
         self.shared.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            match &self.reaper {
+                Some(reaper) => reaper.adopt(h),
+                None => {
+                    let _ = h.join();
+                }
+            }
         }
     }
 }
@@ -652,11 +716,6 @@ pub struct RerunCounts {
     /// (b): swaps that replaced the live history from the first frame their copy stepped differently, and swaps refused
     /// because the copy's ids had a gap there (each also counts in `install_failed`).
     pub copy_lines: u64,
-    /// (ii), C2': cuts rooted in a gap back-to-back swaps left, the frames re-stepped for them, and bases declined
-    /// because the cut's set there wasn't the state's vector.
-    pub gap_roots: u64,
-    pub gap_frames: u64,
-    pub gap_declined: u64,
     pub swap_stepped_gap: u64,
     /// Changes reported below my last import that the source couldn't show me (neither `entries_at`,
     /// `entries_spilled` nor `entries_held`, S2 v1.28): a refresh missed, counted as a protocol fault too. Nonzero is
@@ -681,6 +740,53 @@ pub struct RerunCounts {
     /// Cuts that went final from the swap's line (below T or at or above it) holding held-over entries no job had
     /// started for ((A)): each one a second job no longer re-ran. Counted once per final cut.
     pub held_in_swap: u64,
+    /// (M2 A4) History fetches' jobs ([`crate::ReplicaImpl::rerun_from_signed`]): started, swapped in, ended because
+    /// the image's root wasn't the signed one (the donor's), and ended otherwise (a failure, a dropped feed, a stale or
+    /// refused swap, an import's cancel). `cancel_history` counts none of them.
+    pub history_started: u64,
+    pub history_swaps: u64,
+    pub history_mismatches: u64,
+    pub history_failed: u64,
+    /// Running jobs a history job dropped at its start (a re-run job or an earlier history job), never done.
+    pub history_superseded: u64,
+    /// (M2 A4) Change records history swaps noted for the views: only from where this member's views began (its
+    /// import), never the whole history the copy re-stepped (@engine-architect's bound).
+    pub history_noted: u64,
+    /// (M2 A4) Records a history swap didn't note because they were unchanged: the same entry, frame and outcome the
+    /// views were already told (@engine-architect's (b)). `history_noted` counts only the changed ones.
+    pub history_unchanged: u64,
+    /// (M2 A4) Records a history job's copy handed its swap below `notes_from`: none, as the copy drops them on its
+    /// thread (@engine-architect's (a)).
+    pub history_handed_below: u64,
+    /// (M2 A4, @engine-architect's option (a)) Records of a history swap compared one by one (as they drain, since the
+    /// spread notes): only those at frames whose digest differed from what the views were told there. The rest move
+    /// unread, so the install's work follows what the swap changes, not the span it re-stepped.
+    pub history_walked: u64,
+    /// (M2 A4) The same four for every swap, a history job's or not: records noted for the views, unchanged ones not
+    /// noted, records walked one by one, and records the copy handed below `notes_from` (@engine-architect's rows on
+    /// the install's cost count these rather than time it).
+    pub swap_noted: u64,
+    pub swap_unchanged: u64,
+    pub swap_walked: u64,
+    pub swap_handed_below: u64,
+    /// (Spread notes, @engine-architect's ruling 2026-12-10) A swap's install notes nothing: it queues the records at
+    /// frames whose digest differs (`swap_queued`), and advances from its own on note them under a budget
+    /// (`crate::replica::NOTE_RECORDS`), read one by one (`swap_walked`). Queued records a newer write of their entry
+    /// or a newer re-derivation over their frame superseded before they drained are dropped (`swap_superseded`). Then
+    /// the most records queued at once, the advances that drained any, and the most one advance read.
+    pub swap_queued: u64,
+    pub swap_superseded: u64,
+    pub note_peak: u64,
+    pub note_ticks: u64,
+    pub note_tick_max: u64,
+    /// (M2 F6) Rechecks asked ([`crate::ReplicaImpl::recheck`]), and those whose swap changed a root this machine had
+    /// recorded: its state had been wrong (a passing fault, design note 4.3 step 1).
+    pub rechecks: u64,
+    pub rechecks_changed: u64,
+    /// The set fold's calls ([`crate::ReplicaImpl`]'s `rerun_fold`), and the most frames one of them folded: at most
+    /// 600, and the frames a 2 ms budget allows, so a long history's fold spreads over ticks.
+    pub fold_calls: u64,
+    pub fold_frames_most: u64,
     /// With masked jobs on, how each job's masked chase went, by reason (L4's default-on piece 1).
     pub mask: MaskCounts,
 }
@@ -807,7 +913,11 @@ pub struct Swap<S> {
     pub(crate) vector: Vector,
     pub(crate) root: Hash,
     pub(crate) passed: Vec<(Frame, Vector, Hash)>,
+    /// The change records its steps made, one per entry, in frame order.
     pub(crate) records: Vec<(pe_seams::StepRecord, crate::replica::Seen)>,
+    /// (M2 A4) Each frame's digest of `records` there (crate::outcomes): what the install compares with the outcomes
+    /// the live line told there.
+    pub(crate) digests: BTreeMap<Frame, crate::outcomes::FrameDigest>,
     /// The activation records its steps made, by frame (P4b: installed as its change records are).
     pub(crate) acts: BTreeMap<Frame, Vec<pe_seams::Activation>>,
     /// P6: the copy's own saved states below the swap frame (world save, physics image, vector), and the copy's
@@ -1358,7 +1468,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let world = self.copy.replica().world().save();
         let vector = self.copy.replica().vector().clone();
         let passed = self.passed.iter().map(|(f, (v, h))| (*f, v.clone(), *h)).collect();
-        let (records, acts) = (self.copy.take_records(), self.copy.take_acts());
+        let (mut records, acts) = (self.copy.take_records(), self.copy.take_acts());
+        // (M2 A4, @engine-architect's option (a) on the install's cost) By frame, with each frame's digest, made here
+        // on the job's thread: the install compares a digest a frame and walks only the frames that differ.
+        records.sort_by_key(|(r, _)| r.frame);
+        let digests = crate::outcomes::digests(records.iter().map(|(r, _)| (r.frame, &r.entry, &r.outcome)));
         let states =
             (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
         let registry = self.copy.replica().physics().registry_snapshot();
@@ -1376,6 +1490,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             root,
             passed,
             records,
+            digests,
             acts,
             states,
             registry,

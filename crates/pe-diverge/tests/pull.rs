@@ -1,0 +1,511 @@
+//! (M2 F6) The pull of a signed image and its serving side (divergence.md 4.2's steps 2-3 and 4.5c), over the mock
+//! replica of tests/common: a world taken, a join and a history fetch all pull this way. Each row pulls a donor's
+//! image whole into a member whose own state differs, and checks the property the vote-era ladder's rung-2 rows
+//! checked of the same machinery: pacing to the source's budget, `Busy` rotation, a lying or silent source left for
+//! the next, replies split to the budget, blobs and records past it named and pulled, the physics image's re-serve
+//! window, and the serving bounds. (What a whole image can't show, the walk fetching only what differs, comes back with
+//! the tree-walk diff, a follow-up within M2.)
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use common::{Lie, Net, key, obj, spread};
+use pe_diverge::msg::{self, Key, Msg};
+use pe_diverge::{Config, ImageEvent};
+use pe_seams::{Frame, Hash, LeafKey, LineId};
+
+const VICTIM: usize = 2;
+
+/// 20 frames of a net of `n`; the victim's objects `ids` damaged from the frame it pulls at (the donors' state is
+/// honest); then the victim pulls donor 0's image, then donor 1's, at the present. Returns the frame pulled at.
+fn damaged_then_pull(net: &mut Net, ids: &[u128]) -> u64 {
+    net.run(20);
+    let at = net.peers[VICTIM].r.now;
+    for id in ids {
+        net.peers[VICTIM].r.corrupt(*id, at, true);
+    }
+    assert!(!net.converged(), "the damage moved the victim's state");
+    net.pull(VICTIM, &[0, 1], at);
+    at
+}
+
+fn imported(net: &Net, i: usize) -> bool {
+    net.peers[i].images.iter().any(|e| matches!(e, ImageEvent::Imported { .. }))
+}
+
+#[test]
+fn a_pulled_image_replaces_the_member_s_state_whole() {
+    let mut net = Net::new(3, 40, &[]);
+    damaged_then_pull(&mut net, &[5]);
+    net.run(10);
+    assert!(imported(&net, VICTIM), "{:?}", net.peers[VICTIM].images);
+    assert!(net.imported_only_truth(VICTIM, 0));
+    assert!(net.converged());
+    let c = net.peers[VICTIM].d.counters();
+    assert_eq!((c.images_imported, c.image_failures, c.source_faults), (1, 0, 0), "{c:?}");
+}
+
+#[test]
+fn a_pull_waits_for_an_import_that_takes_several_ticks() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[VICTIM].r.pending_frames = 5;
+    damaged_then_pull(&mut net, &[5]);
+    assert!(!imported(&net, VICTIM), "pending");
+    net.run(10);
+    assert!(imported(&net, VICTIM));
+    assert!(net.converged());
+}
+
+/// Object 20 is a bound body: its record alone cannot be imported (`NeedsPhysicsImage`), so the image comes too.
+#[test]
+fn a_bound_body_comes_with_the_physics_image() {
+    let mut net = Net::new(3, 40, &[]);
+    damaged_then_pull(&mut net, &[20]);
+    net.run(10);
+    assert!(imported(&net, VICTIM));
+    assert!(net.peers[VICTIM].sent.iter().any(|m| matches!(m, Msg::PhysicsRequest { .. })));
+    assert!(net.converged());
+}
+
+/// @shader-reviewer, re-review Medium A: past 16 x 64 objects a whole-state pull needs more than 16 requests of a
+/// kind, which a request-counting bucket refused. The default byte budget serves it whole; and @design-reviewer's
+/// re-review Medium: no cap sized from the member's own tree stops it (5,000 objects, over 5,000 nodes).
+#[test]
+fn a_whole_state_pull_past_sixteen_requests_and_any_node_cap_completes() {
+    let mut net = Net::new(3, 1200, &[]);
+    damaged_then_pull(&mut net, &[5]);
+    net.run(60);
+    assert!(imported(&net, VICTIM));
+    assert_eq!(net.peers[VICTIM].d.counters().source_faults, 0);
+    for i in 0..2 {
+        assert_eq!(net.peers[i].d.counters().serve_refused, 0, "source {i} refused an honest request");
+    }
+    assert!(net.converged());
+    let cfg =
+        Config { node_request_paths: 1024, record_request_keys: 1024, serve_burst_bytes: 1 << 30, ..Config::default() };
+    let mut net = Net::with_config(3, 5000, &[], cfg);
+    damaged_then_pull(&mut net, &[5]);
+    net.run(60);
+    assert!(imported(&net, VICTIM));
+    assert_eq!(net.peers[VICTIM].r.imports.last().unwrap().records.len(), 5000 + 2 + 1);
+    assert!(net.converged());
+}
+
+/// Requests sent as fast as replies came drained the source's serving bucket, and its refusals read as faults. Here a
+/// whole-state pull, one key or path per request, is many times the source's byte budget; the requester paces itself
+/// to its copy of the bucket, so nobody refuses and nobody is faulted.
+#[test]
+fn a_pull_paces_its_requests_and_no_honest_source_refuses_it() {
+    let cfg = Config {
+        node_request_paths: 1,
+        record_request_keys: 1,
+        serve_burst_bytes: 2_000,
+        serve_rate: 20_000,
+        t_join: Duration::from_secs(60),
+        ..Config::default()
+    };
+    let mut net = Net::with_config(3, 40, &[], cfg);
+    damaged_then_pull(&mut net, &[5]);
+    let start = net.peers[VICTIM].r.now;
+    let mut done = None;
+    for _ in 0..600 {
+        net.step();
+        if imported(&net, VICTIM) {
+            done = Some(net.peers[VICTIM].r.now);
+            break;
+        }
+    }
+    let done = done.expect("the pull completed");
+    assert!(done - start > 6, "paced: it took longer than the burst alone allows ({} frames)", done - start);
+    assert_eq!(net.peers[VICTIM].d.counters().source_faults, 0);
+    assert_eq!(net.peers[0].d.counters().serve_refused, 0, "the source refused a paced request");
+    assert!(net.converged());
+}
+
+/// A source answering `Busy` forever is rotated after `n_busy_max` of them, not faulted; its pull is lost and the next
+/// donor serves.
+#[test]
+fn a_source_answering_busy_forever_is_rotated_and_the_next_one_serves() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[0].lie = Lie::Busy(50_000);
+    damaged_then_pull(&mut net, &[5]);
+    net.run(400);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert!(c.busy_rotations >= 1, "{c:?}");
+    assert_eq!(c.source_faults, 0, "a busy source is not a faulty one: {c:?}");
+    assert_eq!(net.pulled(VICTIM), (1, 1), "lost on the first donor, imported from the second");
+    assert!(net.converged());
+}
+
+#[test]
+fn a_lying_source_is_left_and_the_next_one_serves() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[0].lie = Lie::Records;
+    damaged_then_pull(&mut net, &[5]);
+    net.run(40);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert!(c.source_faults >= 1, "{c:?}");
+    assert_eq!(net.pulled(VICTIM).0, 1);
+    assert!(net.imported_only_truth(VICTIM, 1), "a record that failed its proof was imported");
+    assert!(net.converged());
+}
+
+/// Every node must hash to what its parent named, from the signed root down: a source lying in its nodes is caught at
+/// its first node.
+#[test]
+fn a_source_lying_in_its_nodes_is_caught_at_its_first_node() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[0].lie = Lie::Nodes;
+    damaged_then_pull(&mut net, &[5]);
+    net.run(40);
+    let c = net.peers[VICTIM].d.counters().clone();
+    assert_eq!(c.source_faults, 1, "{c:?}");
+    let from_liar = net.peers[0].sent.iter().filter(|m| matches!(m, Msg::NodeReply { .. })).count();
+    assert_eq!(from_liar, 1, "left after its first reply");
+    assert_eq!(net.pulled(VICTIM).0, 1);
+    assert!(net.converged());
+}
+
+#[test]
+fn many_leaves_are_fetched_in_chunks() {
+    // 140 objects: more than two requests' worth of record keys (64 by default).
+    let mut net = Net::new(3, 140, &[]);
+    damaged_then_pull(&mut net, &[5]);
+    net.run(40);
+    let requests: Vec<usize> = (net.peers[VICTIM].sent.iter())
+        .filter_map(|m| match m {
+            Msg::RecordRequest { keys, .. } => Some(keys.len()),
+            _ => None,
+        })
+        .collect();
+    assert!(requests.iter().all(|n| *n <= 64) && requests.len() >= 3, "{requests:?}");
+    assert!(net.converged());
+}
+
+#[test]
+fn a_large_answer_is_split_into_several_replies() {
+    let cfg = Config { reply_budget: 200, ..Config::default() };
+    let mut net = Net::with_config(3, 40, &[], cfg);
+    damaged_then_pull(&mut net, &[1]);
+    net.run(40);
+    let replies = net.peers[0]
+        .sent
+        .iter()
+        .filter(|m| matches!(m, Msg::RecordReply { records, .. } if !records.is_empty()))
+        .count();
+    assert!(replies >= 2, "the records within 200 bytes per reply came in {replies} replies");
+    assert!(net.converged());
+}
+
+/// A reply's carried blobs count toward its bytes: a blob that would take a reply past the budget is named in it
+/// instead, and pulled, so every reply of more than one record fits (4.2, step 3).
+#[test]
+fn a_pull_s_replies_fit_the_budget_with_their_blobs() {
+    let budget = 1800;
+    let mut net = Net::with_config(3, 40, &[], Config { reply_budget: budget, ..Config::default() });
+    net.peers[VICTIM].r.blobs.clear();
+    damaged_then_pull(&mut net, &[5]);
+    net.run(30);
+    let v = &net.peers[VICTIM];
+    assert_eq!(v.r.blobs.len(), 10, "the member holds the names");
+    for m in net.peers.iter().flat_map(|p| p.sent.iter()) {
+        if let Msg::RecordReply { records, blobs, .. } = m {
+            let bytes = records.iter().map(msg::record_size).sum::<usize>()
+                + blobs.iter().map(|b| msg::blob_size(b)).sum::<usize>();
+            assert!(
+                records.len() <= 1 || bytes <= budget,
+                "{} records and {} blobs in {bytes} bytes",
+                records.len(),
+                blobs.len()
+            );
+        }
+    }
+    let pulled: usize = net
+        .peers
+        .iter()
+        .flat_map(|p| p.sent.iter())
+        .map(|m| if let Msg::BlobReply { blobs, .. } = m { blobs.len() } else { 0 })
+        .sum();
+    assert!(pulled >= 1, "some that did not fit were pulled: {pulled}");
+    assert_eq!(v.d.counters().blobs_pulled, pulled as u64);
+}
+
+/// The serving side: a second physics image of one root to one peer is `Busy` for the rest of its re-serve window;
+/// records from a peer past its byte budget are `Busy` with the wait, never `NotHeld`; a root not served, a key of
+/// another line, or an asker outside the present set is `NotHeld`.
+#[test]
+fn a_flood_of_requests_is_refused_past_the_budget() {
+    let cfg = Config { serve_burst_bytes: 1_000, serve_rate: 1_000, ..Config::default() };
+    let mut net = Net::with_config(3, 40, &[], cfg);
+    net.run(20);
+    let at = net.peers[0].r.now;
+    // Donor 0 serves its image to member 1 (an open serve), so its root is servable to it.
+    net.pull(1, &[0], at);
+    let root = net.peers[0].r.root_of(at);
+    let k = Key::new(LineId::origin(), Frame(at));
+    let now = net.now();
+    let p = &mut net.peers[0];
+    let ask = |m: Msg| m.encode().unwrap().to_vec();
+    let asker = key(1);
+    for _ in 0..3 {
+        let _ =
+            p.d.receive(asker, &ask(Msg::PhysicsRequest { at: k, root }), &mut p.r, &mut p.src, now, &common::Clock);
+    }
+    let out: Vec<Msg> =
+        p.d.tick(now, &common::Clock, &mut p.r, &mut p.src).iter().map(|o| Msg::decode(&o.bytes).unwrap()).collect();
+    assert!(out.iter().all(|m| !matches!(m, Msg::NotHeld { .. })), "{out:?}");
+    assert!(out.iter().filter(|m| matches!(m, Msg::PhysicsReply { .. })).count() <= 1);
+    let refused = p.d.counters().serve_refused;
+    for _ in 0..40 {
+        let m = Msg::RecordRequest { at: k, root, keys: vec![obj(1)] };
+        let _ = p.d.receive(asker, &ask(m), &mut p.r, &mut p.src, now, &common::Clock);
+    }
+    let out: Vec<Msg> =
+        p.d.tick(now, &common::Clock, &mut p.r, &mut p.src).iter().map(|o| Msg::decode(&o.bytes).unwrap()).collect();
+    let served = out.iter().filter(|m| matches!(m, Msg::RecordReply { .. })).count();
+    let busy = out.iter().filter(|m| matches!(m, Msg::Busy { retry_after_us, .. } if *retry_after_us > 0)).count();
+    assert!(served < 40, "{served}");
+    assert_eq!(served + busy, 40);
+    assert_eq!(p.d.counters().serve_refused - refused, busy as u64);
+    // Never served: an unknown root, another line's key, an asker outside the present set.
+    let other = Key::new(LineId(Hash([7; 32])), Frame(at));
+    for (from, m) in [
+        (asker, Msg::NodeRequest { at: k, root: Hash([9; 32]), paths: vec![pe_seams::TreePath::World] }),
+        (asker, Msg::NodeRequest { at: other, root, paths: vec![pe_seams::TreePath::World] }),
+        (key(9), Msg::NodeRequest { at: k, root, paths: vec![pe_seams::TreePath::World] }),
+    ] {
+        let _ = p.d.receive(from, &ask(m), &mut p.r, &mut p.src, now, &common::Clock);
+        let out = p.d.tick(now, &common::Clock, &mut p.r, &mut p.src);
+        assert!(matches!(Msg::decode(&out[0].bytes), Ok(Msg::NotHeld { .. })), "{from:?}");
+    }
+}
+
+/// F1 of the M1 redo: the donor's physics image reaches the puller later than `t_peer`. The puller waits for it as
+/// long as the source's re-serve window (`t_join_peer`), so the pull from its only donor completes.
+#[test]
+fn a_physics_image_slower_than_t_peer_still_completes() {
+    // 0.5 s and 2 s late at 60 Hz: past `t_peer` (1 s for the first), within `t_join_peer` (5 s).
+    for delay in [30, 120] {
+        let mut net = Net::new(3, 40, &[]);
+        net.peers[0].physics_delay = delay;
+        net.run(20);
+        let at = net.peers[VICTIM].r.now;
+        net.peers[VICTIM].r.corrupt(20, at, true);
+        net.pull(VICTIM, &[0], at);
+        net.run(60 + 2 * delay);
+        assert!(imported(&net, VICTIM), "delay {delay}: {:?}", net.peers[VICTIM].images);
+        let c = net.peers[VICTIM].d.counters();
+        assert_eq!((c.source_faults, c.image_failures), (0, 0), "delay {delay}: {c:?}");
+        assert_eq!(net.peers[0].d.counters().serve_refused, 0, "delay {delay}");
+        assert!(net.converged(), "delay {delay}");
+    }
+}
+
+/// A late `NotHeld` or `Busy` from the source, crossing the parts already in hand while the import is pending, is
+/// stale, not a fault, and the import completes.
+#[test]
+fn a_late_not_held_during_the_import_is_stale_not_a_fault() {
+    let mut net = Net::new(3, 40, &[]);
+    net.peers[VICTIM].r.pending_frames = 6;
+    let at = damaged_then_pull(&mut net, &[20]);
+    assert!(!net.peers[VICTIM].r.imports.is_empty(), "the import began");
+    let root = net.peers[0].r.root_of(at);
+    let k = Key::new(LineId::origin(), Frame(at));
+    let (source, now) = (net.peers[0].key, net.now());
+    let late = |m: Msg| m.encode().unwrap().to_vec();
+    let p = &mut net.peers[VICTIM];
+    let stale = p.d.counters().stale_replies;
+    for m in [Msg::NotHeld { at: k, root }, Msg::Busy { at: k, root, retry_after_us: 1_000 }] {
+        let _ = p.d.receive(source, &late(m), &mut p.r, &mut p.src, now, &common::Clock);
+    }
+    assert_eq!(p.d.counters().stale_replies, stale + 2);
+    net.run(20);
+    assert!(imported(&net, VICTIM));
+    assert_eq!(net.peers[VICTIM].d.counters().source_faults, 0);
+}
+
+#[test]
+fn arbitrary_bytes_on_the_repair_lane_never_panic() {
+    let mut net = Net::new(2, 10, &[]);
+    net.run(5);
+    let now = net.now();
+    let p = &mut net.peers[0];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for len in 0..300 {
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed & 0xff) as u8
+            })
+            .collect();
+        let _ = p.d.receive(key(1), &bytes, &mut p.r, &mut p.src, now, &common::Clock);
+        let mut tagged = vec![4u8];
+        tagged.extend_from_slice(&bytes);
+        let _ = p.d.receive(key(1), &tagged, &mut p.r, &mut p.src, now, &common::Clock);
+    }
+    let _ = p.d.tick(now, &common::Clock, &mut p.r, &mut p.src);
+}
+
+/// A source that withholds a record's blobs, or sends a blob no row references, leaves the pull to the next donor.
+#[test]
+fn a_source_that_lies_about_blobs_is_left_for_the_next() {
+    for how in [Lie::NoBlobs, Lie::JunkBlob] {
+        let mut net = Net::new(3, 40, &[]);
+        net.peers[VICTIM].r.blobs.clear();
+        net.peers[0].lie = how;
+        damaged_then_pull(&mut net, &[5]);
+        net.run(30);
+        assert_eq!(net.pulled(VICTIM).0, 1, "{how:?}: {:?}", net.peers[VICTIM].images);
+        assert!(net.converged(), "{how:?}");
+    }
+}
+
+/// The pad that makes object 3's record five pieces long.
+const FIVE_PIECES: usize = 4 * msg::PIECE + 100;
+
+/// A blob past the reply budget is named and pulled with the record that references it.
+#[test]
+fn a_blob_past_the_reply_budget_is_named_and_pulled() {
+    let mut net = Net::new(3, 40, &[]);
+    for p in &mut net.peers {
+        p.r.set_blob_len(1, 700 << 10);
+        p.r.set_blob_len(5, 700 << 10);
+    }
+    net.peers[VICTIM].r.blobs.clear();
+    damaged_then_pull(&mut net, &[5]);
+    net.run(30);
+    let v = &net.peers[VICTIM];
+    assert_eq!(v.r.blobs.len(), 10, "the member holds every blob");
+    let big: Vec<(LeafKey, Hash)> =
+        [1, 5].iter().map(|n| (obj(*n), Hash::plain(&common::blob_for(&v.r.sizes, spread(*n))))).collect();
+    let wants: Vec<(LeafKey, Hash)> = v
+        .sent
+        .iter()
+        .flat_map(|m| if let Msg::BlobRequest { wants, .. } = m { wants.clone() } else { Vec::new() })
+        .collect();
+    assert_eq!(wants.len(), 1, "one of the two was pulled");
+    assert!(big.contains(&wants[0]), "asked with the record that references it");
+    assert_eq!(v.d.counters().blobs_pulled, 1);
+}
+
+/// A record longer than the reply budget is named with its length and proof, pulled in numbered pieces sized by the
+/// requester to its budget, and checked once whole (@coordinator-opus).
+#[test]
+fn a_record_past_the_reply_budget_is_pulled_in_pieces() {
+    let cfg = Config { reply_budget: 128 << 10, ..Config::default() };
+    let mut net = Net::with_config(3, 40, &[], cfg);
+    for p in &mut net.peers {
+        p.r.pad(3, FIVE_PIECES);
+    }
+    damaged_then_pull(&mut net, &[3]);
+    net.run(40);
+    let v = &net.peers[VICTIM];
+    assert_eq!(v.d.counters().pieces_pulled, 5, "{:?}", v.d.counters());
+    let asks: Vec<(LeafKey, u32, u32)> = (v.sent.iter())
+        .filter_map(|m| {
+            if let Msg::PieceRequest { key, first, count, .. } = m { Some((*key, *first, *count)) } else { None }
+        })
+        .collect();
+    assert_eq!(asks, vec![(obj(3), 0, 2), (obj(3), 2, 2), (obj(3), 4, 1)], "two pieces per 128 KiB request");
+    assert!(net.converged());
+    assert!(net.imported_only_truth(VICTIM, 0));
+}
+
+/// A piece of the wrong length is its source's fault at once; one of the right length but wrong bytes is caught by
+/// the import, by its proof, once the record is whole. Either way the next donor serves, and nothing false is
+/// imported.
+#[test]
+fn a_bad_piece_is_its_source_s_fault() {
+    for how in [Lie::ShortPiece, Lie::BadPiece] {
+        let cfg = Config { reply_budget: 128 << 10, ..Config::default() };
+        let mut net = Net::with_config(3, 40, &[], cfg);
+        for p in &mut net.peers {
+            p.r.pad(3, FIVE_PIECES);
+        }
+        net.peers[0].lie = how;
+        damaged_then_pull(&mut net, &[3]);
+        net.run(40);
+        let c = net.peers[VICTIM].d.counters().clone();
+        assert_eq!(c.source_faults, 1, "{how:?}: {c:?}");
+        assert_eq!(net.pulled(VICTIM).0, 1, "{how:?}");
+        assert!(net.imported_only_truth(VICTIM, 1), "{how:?}");
+        assert!(net.converged(), "{how:?}");
+    }
+}
+
+/// A source that no longer holds a blob it named answers its pull `NotHeld`: the source is left, and the next one
+/// serves (@fable-reviewer, 6).
+#[test]
+fn a_source_that_no_longer_holds_a_named_blob_is_left_and_the_next_one_serves() {
+    let cfg = Config { reply_budget: 64 << 10, ..Config::default() };
+    let mut net = Net::with_config(3, 40, &[], cfg);
+    for p in &mut net.peers {
+        p.r.set_blob_len(1, 100_000);
+    }
+    let h = Hash::plain(&common::blob_for(&net.peers[0].r.sizes, spread(1)));
+    net.peers[VICTIM].r.blobs.remove(&h);
+    net.peers[0].lie = Lie::NoPulledBlobs;
+    damaged_then_pull(&mut net, &[1]);
+    net.run(40);
+    let v = &net.peers[VICTIM];
+    let c = v.d.counters().clone();
+    assert_eq!(c.source_faults, 1, "{c:?}");
+    assert_eq!(c.blobs_pulled, 1, "pulled from the second source: {c:?}");
+    assert!(v.r.blobs.contains_key(&h));
+    assert!(net.converged());
+}
+
+/// The blobs one pull holds or has been named claim at most `R_MAX` in all (@design-reviewer's L2 on 8e3d7086): a
+/// source naming about 249 MiB of blobs is left before any pull, and the next one serves.
+#[test]
+fn a_source_naming_more_than_r_max_of_blobs_is_left_before_any_pull() {
+    let cfg = Config { reply_budget: 200, ..Config::default() };
+    let mut net = Net::with_config(3, 40, &[], cfg);
+    net.peers[0].lie = Lie::HugeNames;
+    damaged_then_pull(&mut net, &[1]);
+    net.run(60);
+    let v = &net.peers[VICTIM];
+    assert_eq!(v.d.counters().source_faults, 1, "{:?}", v.d.counters());
+    let real: BTreeSet<Hash> = v.r.named.iter().map(|id| Hash::plain(&common::blob_for(&v.r.sizes, *id))).collect();
+    for m in &v.sent {
+        if let Msg::BlobRequest { wants, .. } = m {
+            assert!(wants.iter().all(|w| real.contains(&w.1)), "a fake name was pulled");
+        }
+    }
+    assert!(net.converged());
+}
+
+/// A source serves a pulled blob only to a request naming a record whose rows reference it at that root, and answers
+/// any other `NotHeld` (@fable-reviewer, 5): it is no fetch-by-hash server.
+#[test]
+fn a_source_serves_a_blob_only_with_a_record_that_references_it() {
+    let mut net = Net::new(3, 40, &[]);
+    for p in &mut net.peers {
+        p.r.set_blob_len(1, 300_000);
+    }
+    net.run(20);
+    let at = net.peers[0].r.now;
+    net.pull(1, &[0], at);
+    let root = net.peers[0].r.root_of(at);
+    let k = Key::new(LineId::origin(), Frame(at));
+    let now = net.now();
+    let p = &mut net.peers[0];
+    let h = Hash::plain(&common::blob_for(&p.r.sizes, spread(1)));
+    // Object 1 references it; object 2 names no blob; object 5 names another.
+    for (o, served) in [(obj(1), true), (obj(2), false), (obj(5), false)] {
+        let m = Msg::BlobRequest { at: k, root, wants: vec![(o, h)] }.encode().unwrap().to_vec();
+        let _ = p.d.receive(key(1), &m, &mut p.r, &mut p.src, now, &common::Clock);
+        let out: Vec<Msg> =
+            p.d.tick(now, &common::Clock, &mut p.r, &mut p.src)
+                .iter()
+                .map(|o| Msg::decode(&o.bytes).unwrap())
+                .collect();
+        let got = matches!(&out[..], [Msg::BlobReply { blobs, .. }] if blobs.len() == 1 && Hash::plain(&blobs[0]) == h);
+        let refused = matches!(&out[..], [Msg::NotHeld { .. }]);
+        assert!(if served { got } else { refused }, "{o:?}: {} messages", out.len());
+    }
+}

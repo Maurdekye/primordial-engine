@@ -176,6 +176,24 @@ async fn bad_arguments_get_the_envelope() {
     assert_eq!(e["field"], "type");
 }
 
+/// S6 v1.19 (U4 a, the hard rename): each old "final" name is refused with the new one named, never ignored, and the
+/// new names are taken.
+#[tokio::test]
+async fn the_old_final_names_are_refused_naming_settled() {
+    let (_w, c) = client().await;
+    let e = err(&c, "world_watch", json!({"final_only": true}), "invalid_argument").await;
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("`settled_only`")), "{e}");
+    let e = err(&c, "world_query", json!({"at": "final"}), "invalid_argument").await;
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("\"settled\"")), "{e}");
+    let e = err(&c, "world_apply", json!({"label": "x", "ops": [], "wait": "final"}), "invalid_argument").await;
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("\"settled\"")), "{e}");
+    // `base` takes an `At` too (@neon-reviewer), and the refusal names the argument.
+    let e = err(&c, "world_apply", json!({"label": "x", "base": "final", "ops": []}), "invalid_argument").await;
+    assert_eq!(e["field"], "base", "{e}");
+    let q = ok(&c, "world_query", json!({"at": "settled", "limit": 1})).await;
+    assert!(q.get("settled_frame").is_some() && q.get("final_frame").is_none(), "{q}");
+}
+
 #[tokio::test]
 async fn watch_gives_a_cursor_and_reports_expiry() {
     let (_w, c) = client().await;

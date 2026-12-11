@@ -76,13 +76,14 @@ fn only_a_members_own_signed_signature_counts() {
     let bytes = encode(&Wire::FrameSig(frame_sig(&s, 2, "x")));
     let r = s.nodes[0].receive(k1, Lane::Protocol, &bytes, at);
     assert!(matches!(r, Err(ref f) if f.kind == FaultKind::Protocol), "{r:?}");
-    // A stranger's, correctly signed by itself: refused before it is read, as anything from a non-member is.
+    // A stranger's, correctly signed by itself: dropped before it is read, as anything from a key no held Admit names
+    // is (M2 F6, the keep rule: quietly, no fault; pe-net refuses its links).
     let outsider = TestKeys::new(99, 1);
     let mut stray = frame_sig(&s, 1, "x");
     stray.signer = outsider.key(0);
     stray.sig = outsider.signer(0).sign(&frame_sig_signing_bytes(Agreement::line(&s.nodes[0]), &stray));
     let r = s.nodes[0].receive(outsider.key(0), Lane::Protocol, &encode(&Wire::FrameSig(stray)), at);
-    assert!(matches!(r, Err(ref f) if f.kind == FaultKind::NotMember), "{r:?}");
+    assert!(r.is_ok(), "{r:?}");
     assert!(Agreement::pair_states(&s.nodes[0]).is_empty(), "a refused or stray signature was compared");
     // The member's own, correctly signed: kept, and compared once member 0 signs too.
     let bytes = encode(&Wire::FrameSig(frame_sig(&s, 1, "x")));

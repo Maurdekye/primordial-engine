@@ -161,7 +161,7 @@ mod tests {
     impl Pair {
         /// Two members over the in-process network, each with its own blob store; A has pe-api's ports.
         fn new(seed: u64) -> Pair {
-            use pe_agree::{Node, NodeConfig};
+            use pe_agree::Node;
             use pe_seams::Pos;
             use pe_seams::agree::{Cut, CutRef};
             use pe_seams::test_util::TestKeys;
@@ -175,7 +175,7 @@ mod tests {
             for i in 0..2 {
                 let me = keys.key(i);
                 let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
-                let config = NodeConfig::new(line, members.clone(), genesis);
+                let config = crate::genesis::world_node(line, members.clone(), genesis);
                 let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
                 let store = pe_world::BlobStore::default();
                 let world = pe_world::preset::ball_pit_with(5, store.clone(), Pos::ORIGIN, 8);

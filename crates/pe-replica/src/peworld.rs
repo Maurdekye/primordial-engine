@@ -193,9 +193,10 @@ impl PeWorld {
     /// A `Remove` (S3 v1.13) is the same for the key it removes, at the `Remove`'s stamp: [`Self::leave_of`]. Who may
     /// remove is decided here too, at the entry's place in the replay (M2 F4a, pe-seams membership.rs): only an admin
     /// of the table there, never of itself, else refused (`NoPermission`), so a late kick re-runs from its stamp like
-    /// any late entry. While S3 still voids, a `Remove` it voids is dropped like any voided entry. (S3 v1.14) A silence vote
-    /// (`Remove{k, Silent}`) is nothing in the world; S3's removal by the tally reaches the world by the remaining
-    /// members' `Remove{k, Departed}`, k's leave at the first of them, and nothing at the others.
+    /// any late entry. A silence vote (`Remove{k, Silent}`) is nothing in the world. A `Remove{k, Departed}` is k's
+    /// leave when its author is k or an admin (ruling (a) of 2026-12-10; a plain member's of another key is a forged
+    /// claim), and nothing on a key with no row. (The silence tally whose members signed departures went with the vote
+    /// in M2 F6.)
     fn leave(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
         self.leave_of(entry.entry.author, entry)
     }
@@ -253,23 +254,36 @@ impl PeWorld {
             Class::Protocol if pe_seams::Remove::of(entry).is_some() => match pe_seams::Remove::of(entry).flatten() {
                 // M2 F4a (membership by stamp, pe-seams membership.rs): only an admin kicks, and never itself; a kick
                 // by anyone else is refused and does nothing.
+                // M2 F4b, option A: a kick by a member without ADMIN (its own included) is a forged claim.
                 Some(pe_seams::Remove { key, reason: RemoveReason::Admin }) => {
                     let author = entry.entry.author;
-                    if key == author || !self.world.permits(author, perm::ADMIN) {
+                    if !self.world.permits(author, perm::ADMIN) {
+                        if self.world.permits(author, 0) {
+                            return self.forged_claim(entry);
+                        }
+                        return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
+                    }
+                    if key == author {
                         return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
                     }
                     self.leave_of(key, entry)
                 }
                 // A silence vote is S3's alone (agreement.md 8, "Silent members"): nothing in the world.
                 Some(pe_seams::Remove { reason: RemoveReason::Silent, .. }) => (applied(), Effects::default()),
-                // The world follows S3's removal of a silent member (S3 v1.14): k's leave, as for an admin's `Remove`.
-                // Every remaining member signs one, so after the first a key with no row is a true no-op: no refusal,
-                // nothing written, whatever the number of duplicates (@world-model). Only here: any
-                // other path to `World::leave` with no row keeps its refusal.
-                // M2 F4a: a departure needs a member as its author, as every action does.
+                // k's leave, as for an admin's `Remove`. Its author must be a member (M2 F4a), else it is refused
+                // `NoPermission`; for another key an admin too (ruling (a) of 2026-12-10, @design-reviewer's M2;
+                // pe-seams membership.rs has the same rule), else it is a forged admin claim and its author goes, as
+                // for a plain member's kick. An admin's or the key's own departure on a key with no row is a true
+                // no-op: no refusal, nothing written, so duplicates can't move the root (@world-model). Only here: any
+                // other path to `World::leave` with no row keeps its refusal. (Nothing signs one by itself on the F6
+                // line: the silence tally that did went with the vote.)
                 Some(pe_seams::Remove { key, reason: RemoveReason::Departed }) => {
-                    if !self.world.permits(entry.entry.author, 0) {
+                    let author = entry.entry.author;
+                    if !self.world.permits(author, 0) {
                         (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default())
+                    } else if key != author && !self.world.permits(author, perm::ADMIN) {
+                        // A plain member's departure of another key: a forged admin claim, as its kick is.
+                        self.forged_claim(entry)
                     } else if self.world.permits(key, 0) {
                         self.leave_of(key, entry)
                     } else {
@@ -304,17 +318,49 @@ impl PeWorld {
     fn admit(&mut self, frame: Frame, entry: &SignedEntry, admit: Option<pe_seams::Admit>) -> (Outcome, Effects) {
         let refused = |reason| (Outcome::Refused { op: None, reason }, Effects::default());
         let Some(admit) = admit else { return refused(Reason::Malformed) };
-        // M2 F4a (membership by stamp): only an admin's `Admit` has an effect, judged at its place in the replay.
-        if !self.world.permits(entry.entry.author, perm::ADMIN) {
+        // M2 F4a (membership by stamp): only an admin's `Admit` has an effect, judged at its place in the replay. M2
+        // F4b, option A: one by a member without ADMIN is a forged claim; one by a key with no row is refused.
+        let author = entry.entry.author;
+        if !self.world.permits(author, perm::ADMIN) {
+            if self.world.permits(author, 0) {
+                return self.forged_claim(entry);
+            }
             return refused(Reason::NoPermission);
         }
+        // (M2, join alignment C1) Never past the cap, as the membership fold has it: a new key into a full session.
+        let members = self.world.member_count();
+        if members >= pe_seams::MAX_MEMBERS && !self.world.permits(admit.key, 0) {
+            return refused(Reason::Full { limit: pe_seams::MAX_MEMBERS as u32 });
+        }
         // Where it stands: the lowest slot of the genesis row no hand takes, read from the world as it stands when this
-        // `Admit` applies (pe-world's `World::join_spawn`, world-model.md 2.4).
+        // `Admit` applies (pe-world's `World::join_spawn`, world-model.md 2.4). From the agreed log, the member is
+        // recorded whatever its spawn does (`World::admission`, M2 F4b), as pe-seams' membership fold counts it.
         let spawn = self.world.join_spawn();
-        match self.world.admit(entry.entry.line, admit.key, admit.role, frame, spawn) {
+        match self.world.admission(entry.entry.line, admit.key, admit.role, frame, spawn) {
+            Ok(a) if a.spawn_failed.is_some() => (
+                Outcome::Applied {
+                    created: Vec::new(),
+                    overwrote: Vec::new(),
+                    notes: vec![pe_seams::Note::SpawnFailed { key: admit.key }],
+                    inverse: None,
+                },
+                Effects::default(),
+            ),
             Ok(_) => (applied(), Effects::default()),
             Err(_) => refused(Reason::Invalid { field: None }),
         }
+    }
+
+    /// A forged admin claim (M2 F4b, option A; the user's rulings of 2026-12-08): an `Admit` or a kick by a member
+    /// without ADMIN at its place. It applies as its author's leave at that place, with `Note::ForgedAdmin`, and the
+    /// claimed action does nothing, as pe-seams' membership fold has it.
+    fn forged_claim(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
+        let author = entry.entry.author;
+        let (mut outcome, effects) = self.leave_of(author, entry);
+        if let Outcome::Applied { notes, .. } = &mut outcome {
+            notes.push(pe_seams::Note::ForgedAdmin { author });
+        }
+        (outcome, effects)
     }
 
     /// The author's prediction ([`Predict`]) around one applied entry. A commit of the local member's starts one. Once

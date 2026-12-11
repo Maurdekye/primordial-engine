@@ -52,6 +52,8 @@ fn plane() -> World {
 
 fn replica_of(world: World, local: Option<MemberKey>) -> ReplicaImpl<PeWorld> {
     let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    // M2 F6 E: a floor frozen at 0, as before (the scene drives no finalize).
+    config.on_loop_cap = u64::MAX;
     config.cut_every = K;
     config.local = local;
     ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica")

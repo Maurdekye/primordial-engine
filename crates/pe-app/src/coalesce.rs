@@ -71,6 +71,8 @@ pub struct CoalesceStats {
     pub released: u64,
     /// Changes that rolled back at once, with whatever was held.
     pub urgent: u64,
+    /// Of `urgent`, changes older than `MARK_KEEP_S` (a late lane or a backlog): let go unread.
+    pub deep: u64,
     /// Held frames raised to the final cut's.
     pub clamped: u64,
     /// (S2 v1.15) Held frames below the final cut's let go where they are: an entry there that the final cut doesn't
@@ -187,13 +189,27 @@ impl Coalesce {
         let now = self.now.unwrap_or(HostTime(0));
         // At or past the stepped frame, a change is no rollback: the replica will step those frames with it anyway.
         let mut urgent = None;
-        if let Some(f) = changed.filter(|f| *f < stepped) {
+        // (Row 5's tick budget, @engine-architect [V, @vdw-physics' split: this filter's scans averaged 2.7 ms a tick,
+        // 10.5 ms at most, on a member during a late lane's drain]) A change older than MARK_KEEP_S is no pose
+        // rollback this window could gather: a late lane or a backlog, the re-run's work. It goes at once, with
+        // whatever is held, unread; the scans below read every frame from the change to the stepped frame.
+        let deep = Frame(stepped.0.saturating_sub(u64::from(self.hz) * MARK_KEEP_S));
+        if let Some(f) = changed.filter(|f| *f < deep) {
+            self.stats.urgent += 1;
+            self.stats.deep += 1;
+            urgent = Some(f);
+        } else if let Some(f) = changed.filter(|f| *f < stepped) {
             // Pruned by frame, so the set doesn't depend on there being final cuts (@engine-architect): kept for
             // MARK_KEEP_S, well past where a late link's spans still reach a sample (a 100 ms link's entry stays inside
-            // the next spans for about 16 frames; @fable-reviewer), and never below the final cut.
-            let mut keep = Frame(stepped.0.saturating_sub(u64::from(self.hz) * MARK_KEEP_S));
+            // the next spans for about 16 frames; @fable-reviewer), and never below the final cut, nor (M2 F6 D item 6)
+            // below the settled frame `h`: no entry stamped below it arrives, so no span reaches back there. The switch
+            // reports no final cut, so `h` is the bound there.
+            let mut keep = deep;
             if let Some(c) = source.final_cut() {
                 keep = keep.max(c.cut.at.frame);
+            }
+            if let Some(h) = source.horizon() {
+                keep = keep.max(h);
             }
             self.mark_counted.retain(|_, f| *f >= keep);
             let poses = poses_only(source, f, stepped);
@@ -454,6 +470,9 @@ impl EntrySource for Coalesced<'_> {
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
         self.inner.void_reason(entry)
     }
+    fn voided_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        self.inner.voided_on(chain, after, through)
+    }
     // The history below the floor (S2 v1.15): forwarded, or the replica would see the provided defaults. Never above
     // a change held back: the horizon says every entry below it is known, and the replica keeps history from its tail
     // only, so a horizon that passed a held change would let the tail pass it before the replica hears of it, and the
@@ -597,6 +616,22 @@ mod tests {
         assert!(mark_limit(30) < mark_limit(60));
     }
 
+    /// (M2 F6 D item 6) Mark (b)'s counted samples are pruned at the settled frame `h` too, as at the final cut: the
+    /// switch has no final cut, and no span reaches below `h`.
+    #[test]
+    fn mark_b_forgets_what_it_counted_below_the_settled_frame() {
+        let keys = TestKeys::new(5, 2);
+        let mut src = walk(&keys, 0..200, u64::MAX);
+        let mut c = Coalesce::default();
+        at(&mut c, 0, Some(150), 160, &src);
+        assert!(c.mark_counted.values().any(|f| f.0 < 158), "counted from 150: {:?}", c.mark_counted.values());
+        src.horizon = Some(Frame(158));
+        at(&mut c, 10, Some(159), 165, &src);
+        let low = c.mark_counted.values().filter(|f| f.0 < 158).count();
+        assert_eq!(low, 0, "below h: {:?}", c.mark_counted.values());
+        assert!(!c.mark_counted.is_empty(), "what is at or past h stays counted");
+    }
+
     #[test]
     fn poses_are_held_and_let_go_together_at_the_last_tick_inside_the_window() {
         let keys = TestKeys::new(5, 2);
@@ -620,12 +655,62 @@ mod tests {
         assert_eq!(at(&mut c, 210, Some(60), 70, &src), Some(Frame(53)));
         assert_eq!(
             c.stats,
-            CoalesceStats { held: 13, released: 2, urgent: 0, clamped: 0, unclamped: 0, flushed: 0, marked: 0 }
+            CoalesceStats {
+                held: 13,
+                released: 2,
+                urgent: 0,
+                deep: 0,
+                clamped: 0,
+                unclamped: 0,
+                flushed: 0,
+                marked: 0
+            }
         );
         // A change at or past the stepped frame is no rollback: dropped, and it lets nothing held go.
         assert_eq!(at(&mut c, 220, Some(68), 71, &src), None);
         assert_eq!(at(&mut c, 230, Some(71), 71, &src), None);
         assert_eq!(c.held(), Some(Frame(68)));
+    }
+
+    /// (Row 5's tick budget, @engine-architect) A change older than MARK_KEEP_S (2 s at 60 Hz) goes at once, with what
+    /// is held, and the filter reads no frame for it: a late lane's change reached 15 s back in row 5, and the scans
+    /// read every frame from it to the stepped frame each tick. A pose change inside the 2 s is still held.
+    /// Red before: the deep pose change was held, after reading every frame up to the stepped one.
+    #[test]
+    fn a_change_older_than_the_mark_window_goes_at_once_unread() {
+        struct Counting {
+            inner: Src,
+            reads: std::cell::Cell<u64>,
+        }
+        impl EntrySource for Counting {
+            fn final_cut(&self) -> Option<&FinalCut> {
+                self.inner.final_cut()
+            }
+            fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+                self.reads.set(self.reads.get() + 1);
+                self.inner.entries_at(frame)
+            }
+            fn kept_from(&self) -> Frame {
+                Frame(0)
+            }
+            fn keep_final_from(&mut self, _: Frame, _: Frame) {}
+            fn take_changed_from(&mut self) -> Option<Frame> {
+                None
+            }
+            fn horizon(&self) -> Option<Frame> {
+                None
+            }
+        }
+        let keys = TestKeys::new(5, 2);
+        let src = Counting { inner: poses(&keys, 0..1000, u64::MAX), reads: std::cell::Cell::new(0) };
+        let mut c = Coalesce::default();
+        c.set_now(HostTime::from_millis(0));
+        assert_eq!(c.filter(Some(Frame(100)), Frame(900), &src), Some(Frame(100)), "15 s back: at once");
+        assert_eq!(src.reads.get(), 0, "and unread");
+        assert_eq!((c.stats.urgent, c.stats.deep), (1, 1));
+        c.set_now(HostTime::from_millis(10));
+        assert_eq!(c.filter(Some(Frame(850)), Frame(900), &src), None, "a pose change 50 frames back is held");
+        assert!(src.reads.get() > 0);
     }
 
     /// Recorded fingers (tag 9) are hand poses to the coalescer (@fable-reviewer's F3): the same stream with a new

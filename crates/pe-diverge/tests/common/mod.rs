@@ -7,11 +7,13 @@
 //! record with a stale cache stays invisible to roots until something rehashes it. Bound bodies need the physics
 //! image to be imported. Every frame is kept, so an imported record can be checked against an honest peer afterwards.
 //!
-//! Like pe-replica: only `finalize` moves `Cv` and the floor; `replay_to` verifies `Cv`, replays and re-simulates to
-//! the present without moving either; `import_at_cut` checks every record's proof against the target root before
-//! changing anything, imports from empty when it holds no root of its own at the cut, and never rehashes anything else.
-//! Replays and imports can be made to answer `Pending` for some frames, and a trim at or above the floor makes roots
-//! from a frame on `Damaged`.
+//! Like pe-replica: `import_signed` checks every record's proof against the signed root before changing anything,
+//! imports the whole state from empty, and never rehashes anything else; imports can be made to answer `Pending` for
+//! some frames.
+//!
+//! (M2 F6) The network moves no cuts: a test pulls a donor's signed image into a member ([`Net::pull`]), and the
+//! network plays pe-app's image driver (the donor answers each ask with its root at the frame asked, the joiner
+//! accepts each offer, and asks the next donor when one fails).
 
 #![allow(dead_code)]
 
@@ -21,12 +23,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use pe_diverge::msg::Msg;
-use pe_diverge::{Action, Config, Diverge};
+use pe_diverge::{Action, Config, Diverge, ImageEvent, ImageRefusal};
 use pe_seams::{
     Advance, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame,
     FrameClock, FrameView, GroupSel, Hash, HostTime, ImportError, LeafKey, LineId, MemberKey, Mismatch, Nibbles, Node,
-    ObjectId, Outcome, PhysicsImage, Pos, Record, Replica, RigTransform, RootError, SelfTest, Signature, SignedEntry,
-    Tree, TreePath, ViewCounters,
+    ObjectId, Outcome, PhysicsImage, Pos, Record, Replica, RigTransform, RootError, Signature, SignedEntry, Tree,
+    TreePath, ViewCounters,
 };
 
 pub const NS_PER_FRAME: i64 = 16_666_667;
@@ -602,9 +604,6 @@ impl Replica for Mock {
     fn domain(&self) -> DomainId {
         DOMAIN
     }
-    fn vote_holds(&self) -> Vec<Frame> {
-        self.holds.iter().copied().map(Frame).collect()
-    }
     fn module_sources(&self) -> Vec<(Hash, u64)> {
         self.module_srcs.clone()
     }
@@ -725,6 +724,28 @@ impl Replica for Mock {
         import: CutImport,
         _source: &mut dyn EntrySource,
     ) -> Result<Hash, ImportError> {
+        self.import(import, false)
+    }
+    /// M2 F5: a signed image, the whole state from empty, checked against the signed root.
+    fn import_signed(
+        &mut self,
+        frame: Frame,
+        root: Hash,
+        mut import: CutImport,
+        _source: &mut dyn EntrySource,
+    ) -> Result<Hash, ImportError> {
+        import.cut.at.frame = frame;
+        import.target_root = root;
+        self.import(import, true)
+    }
+    fn view(&self) -> Arc<FrameView> {
+        self.view_now()
+    }
+}
+
+impl Mock {
+    /// An import at `import.cut`'s frame: onto my own state there, or (`whole`, a signed image) onto an empty one.
+    fn import(&mut self, import: CutImport, whole: bool) -> Result<Hash, ImportError> {
         let at = import.cut.at;
         if let Some((c, target, ready)) = self.importing.filter(|i| i.0 == at && i.1 == import.target_root) {
             if self.now < ready {
@@ -742,8 +763,8 @@ impl Replica for Mock {
         if f > self.now {
             return Err(ImportError::NotKept);
         }
-        // No root of mine at the cut: the import is the whole state, from empty.
-        let mut st = if self.damaged_at(f) { St::empty(f) } else { self.states[&f].clone() };
+        // No root of mine at the cut, or a signed image: the import is the whole state, from empty.
+        let mut st = if whole || self.damaged_at(f) { St::empty(f) } else { self.states[&f].clone() };
         for (i, r) in import.records.iter().enumerate() {
             if !proves(r, &import.target_root) {
                 return Err(ImportError::BadProof(i));
@@ -827,7 +848,8 @@ impl Replica for Mock {
         }
         Ok(got)
     }
-    fn view(&self) -> Arc<FrameView> {
+
+    fn view_now(&self) -> Arc<FrameView> {
         Arc::new(FrameView {
             frame: Frame(self.now),
             domain: DOMAIN,
@@ -879,9 +901,6 @@ pub fn entry(stamp: u64, n: u8) -> SignedEntry {
 }
 
 impl EntrySource for NoEntries {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.final_cut.as_ref()
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         if frame.0 < self.kept_from {
             return None;
@@ -891,7 +910,6 @@ impl EntrySource for NoEntries {
     fn kept_from(&self) -> Frame {
         Frame(self.kept_from)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
     }
@@ -948,14 +966,10 @@ pub struct Peer {
     pub actions: Vec<Action>,
     /// Repair-lane messages this peer sent.
     pub sent: Vec<Msg>,
-    /// Its self-test fails (a lasting fault the guard catches).
-    pub self_test_fails: bool,
-    /// Its verdict for a split, once run: the split, whether it passed, and the frame it ran.
-    pub verdict: Option<(CutRef, bool, u64)>,
-    /// Frames before the other peers see its verdict (it sits in a slow revote).
-    pub verdict_delay: u64,
-    /// `RootSplit` emissions this peer misses before it sees one (it was in another view).
-    pub skip_splits: u32,
+    /// Its image events (`Diverge::image_events`), in order.
+    pub images: Vec<ImageEvent>,
+    /// A pull under way ([`Net::pull`]): the donors still to ask, and the frame asked at or below.
+    pub pulling: Option<(Vec<MemberKey>, u64)>,
     /// This peer's `PhysicsReply` messages reach their requester this many frames late (a large image, a slow link
     /// or a saturated requester: the M1 redo's F1).
     pub physics_delay: u64,
@@ -966,18 +980,7 @@ pub struct Peer {
 
 pub struct Net {
     pub peers: Vec<Peer>,
-    pub cut_every: u64,
-    /// As pe-agree (agreement.md L4'): a split ends its view at once, and the next view proposes the same height
-    /// again at a newer frame. Off, the split cut is decided again as it is.
-    pub repropose: bool,
-    /// As S3 v1.3: the pending split is emitted again each frame as verdicts arrive. Off, verdicts show only at the
-    /// next decision, which asks every member's root at the cut again.
-    pub reemit: bool,
-    pub height: u64,
     pub line: LineId,
-    pub pending_split: Option<Cut>,
-    /// The voters' roots at the pending split's cut, for its re-emissions.
-    pub pending_groups: BTreeMap<Hash, Vec<MemberKey>>,
     /// Messages held back by a sender's `physics_delay`: (frame due, from, to, bytes).
     delayed: Vec<(u64, MemberKey, MemberKey, Vec<u8>)>,
     /// When each delayed `PhysicsReply` was sent and delivered, in frames, with its image's bytes.
@@ -994,42 +997,30 @@ impl Net {
     }
 
     pub fn with_config(n: usize, objects: u128, sleepers: &[(u128, u64)], cfg: Config) -> Net {
+        let members: Vec<MemberKey> = (0..n).map(key).collect();
         let peers = (0..n)
-            .map(|i| Peer {
-                key: key(i),
-                d: Diverge::new(key(i), cfg.clone()),
-                r: Mock::new(objects, sleepers),
-                src: NoEntries::default(),
-                lie: Lie::None,
-                silent: false,
-                events: Vec::new(),
-                actions: Vec::new(),
-                sent: Vec::new(),
-                self_test_fails: false,
-                verdict: None,
-                verdict_delay: 0,
-                skip_splits: 0,
-                physics_delay: 0,
-                link_delay: 0,
+            .map(|i| {
+                let mut d = Diverge::new(key(i), cfg.clone());
+                d.set_members(&members);
+                d.set_line(LineId::origin());
+                Peer {
+                    key: key(i),
+                    d,
+                    r: Mock::new(objects, sleepers),
+                    src: NoEntries::default(),
+                    lie: Lie::None,
+                    silent: false,
+                    events: Vec::new(),
+                    actions: Vec::new(),
+                    sent: Vec::new(),
+                    images: Vec::new(),
+                    pulling: None,
+                    physics_delay: 0,
+                    link_delay: 0,
+                }
             })
             .collect();
-        Net {
-            peers,
-            cut_every: 8,
-            repropose: false,
-            reemit: false,
-            height: 0,
-            line: LineId::origin(),
-            pending_split: None,
-            delayed: Vec::new(),
-            physics_log: Vec::new(),
-            pending_groups: BTreeMap::new(),
-        }
-    }
-
-    /// The cut of the root split under way, if any.
-    pub fn split_cut(&self) -> Option<&Cut> {
-        self.pending_split.as_ref()
+        Net { peers, line: LineId::origin(), delayed: Vec::new(), physics_log: Vec::new() }
     }
 
     pub fn now(&self) -> HostTime {
@@ -1040,111 +1031,11 @@ impl Net {
         self.peers.iter().position(|p| p.key == *k).unwrap()
     }
 
-    /// The agreement stand-in: the quorum root is a root at least `quorum(n)` peers hold; with none, a root split.
-    fn decide(&mut self, cut: Cut) {
-        let now = self.now();
-        let mut groups: BTreeMap<Hash, Vec<MemberKey>> = BTreeMap::new();
-        for p in &mut self.peers {
-            if let Ok(r) = p.r.root_at_cut(&cut, &mut p.src) {
-                groups.entry(r).or_default().push(p.key);
-            }
-        }
-        let q = pe_seams::quorum(self.peers.len());
-        match groups.iter().find(|(_, v)| v.len() >= q) {
-            Some((root, voters)) => {
-                self.pending_split = None;
-                let fc =
-                    FinalCut { cut, root: *root, voters: voters.iter().map(|k| (*k, Signature([0; 64]))).collect() };
-                for p in &mut self.peers {
-                    p.src.final_cut = Some(fc.clone());
-                    let f = p.r.finalize(&fc, &mut p.src);
-                    p.d.on_final(&fc, f, &mut p.r, &mut p.src, now, &Clock);
-                }
-            }
-            None => {
-                self.emit_split(&cut, &groups);
-                self.pending_split = Some(cut);
-                self.pending_groups = groups;
-            }
-        }
-    }
-
-    /// `RootSplit` for `cut`, with each voter's verdict as each observer sees it now.
-    fn emit_split(&mut self, cut: &Cut, groups: &BTreeMap<Hash, Vec<MemberKey>>) {
-        let now = self.now();
-        let frame = self.peers[0].r.now;
-        // Each observer sees each voter's verdict for this split once it has arrived (S3 v1.3): its own at
-        // once, another's `verdict_delay` frames after it ran.
-        let shown: Vec<(MemberKey, CutRef, bool, u64, u64)> = self
-            .peers
-            .iter()
-            .filter_map(|p| p.verdict.map(|(c, ok, at)| (p.key, c, ok, at, p.verdict_delay)))
-            .collect();
-        for p in &mut self.peers {
-            if p.skip_splits > 0 {
-                p.skip_splits -= 1;
-                continue;
-            }
-            let me = p.key;
-            let test = |m: &MemberKey| match shown.iter().find(|v| v.0 == *m) {
-                Some((v, c, ok, at, delay)) if *c == cut.at && (*v == me || frame >= at + delay) => {
-                    if *ok {
-                        SelfTest::Passed { split: *c }
-                    } else {
-                        SelfTest::Failed { split: *c }
-                    }
-                }
-                _ => SelfTest::NotRun,
-            };
-            let roots: Vec<(Hash, Vec<(MemberKey, SelfTest)>)> =
-                groups.iter().map(|(h, v)| (*h, v.iter().map(|m| (*m, test(m))).collect())).collect();
-            p.d.on_root_split(cut, &roots, &mut p.r, &mut p.src, now, &Clock);
-        }
-    }
-
     pub fn step(&mut self) {
         for p in &mut self.peers {
             p.r.advance_one();
         }
-        let f = self.peers[0].r.now;
-        if f.is_multiple_of(self.cut_every) {
-            match self.pending_split.take() {
-                Some(cut) if self.repropose => {
-                    let at = CutRef { frame: Frame(f - 2), ..cut.at };
-                    self.decide(Cut { at, heads: Vec::new() })
-                }
-                Some(cut) => self.decide(cut),
-                None => {
-                    self.height += 1;
-                    let cut = Cut {
-                        at: CutRef { line: self.line, height: self.height, frame: Frame(f - 2) },
-                        heads: Vec::new(),
-                    };
-                    self.decide(cut);
-                }
-            }
-        }
         self.deliver();
-        // The driver runs a self-test pe-diverge asks for, once per split.
-        let frame = self.peers[0].r.now;
-        for p in &mut self.peers {
-            let asked = p.actions.iter().rev().find_map(|a| match a {
-                Action::RunSelfTest { cut } => Some(*cut),
-                _ => None,
-            });
-            if let Some(c) = asked
-                && p.verdict.is_none_or(|v| v.0 != c)
-            {
-                p.verdict = Some((c, !p.self_test_fails, frame));
-            }
-        }
-        if self.reemit
-            && let Some(cut) = self.pending_split.clone()
-        {
-            let groups = self.pending_groups.clone();
-            self.emit_split(&cut, &groups);
-            self.deliver();
-        }
     }
 
     pub fn run(&mut self, frames: u64) {
@@ -1153,7 +1044,55 @@ impl Net {
         }
     }
 
-    fn deliver(&mut self) {
+    /// `joiner` pulls a signed image at or below `at` from the first of `donors` that serves one, as pe-app's joiner
+    /// does: the donor's driver answers with its root at `at`, and the joiner accepts the offer, its parts then pulled
+    /// and imported (`import_signed`); a failed pull asks the next donor.
+    pub fn pull(&mut self, joiner: usize, donors: &[usize], at: u64) {
+        let keys: Vec<MemberKey> = donors.iter().map(|i| self.peers[*i].key).collect();
+        let now = self.now();
+        let p = &mut self.peers[joiner];
+        p.pulling = Some((keys, at));
+        Self::ask_next(p, now);
+        self.deliver();
+    }
+
+    /// The pull under way asks its next donor, or ends.
+    fn ask_next(p: &mut Peer, now: HostTime) {
+        let Some((donors, at)) = p.pulling.as_mut() else { return };
+        if donors.is_empty() {
+            p.pulling = None;
+            return;
+        }
+        let donor = donors.remove(0);
+        let at = Frame(*at);
+        p.d.ask_image(donor, LineId::origin(), at, None, now);
+    }
+
+    /// pe-app's image driver for one peer: a donor answers each ask with its root at the frame asked (no heads: the
+    /// mock steps no entries); a joiner accepts each offer, and asks the next donor when one fails.
+    fn drive_images(p: &mut Peer, now: HostTime) {
+        for ev in p.d.image_events() {
+            match &ev {
+                ImageEvent::Asked { asker, at_or_below, .. } => {
+                    let f = at_or_below.0.min(p.r.now);
+                    let root = p.r.root_of(f);
+                    if p.r.tree(&root).is_some() {
+                        p.d.serve_image(*asker, Frame(f), root, vec![9; 64], Vec::new(), &mut p.r);
+                    } else {
+                        p.d.refuse_image(*asker, ImageRefusal::NotHeld);
+                    }
+                }
+                ImageEvent::Offered { donor, .. } => p.d.accept_offer(*donor, &mut p.r, now),
+                ImageEvent::Refused { .. } | ImageEvent::ImportFailed { .. } | ImageEvent::Lost { .. } => {
+                    Self::ask_next(p, now);
+                }
+                ImageEvent::Imported { .. } => p.pulling = None,
+            }
+            p.images.push(ev);
+        }
+    }
+
+    pub fn deliver(&mut self) {
         let now = self.now();
         let frame = self.peers[0].r.now;
         // Held-back messages due now go first, in the order they were sent.
@@ -1180,6 +1119,7 @@ impl Net {
                 }
                 p.events.extend(p.d.events());
                 p.actions.extend(p.d.actions());
+                Self::drive_images(p, now);
             }
             if batch.is_empty() {
                 break;
@@ -1193,6 +1133,7 @@ impl Net {
                 let ti = self.index(&to);
                 let p = &mut self.peers[ti];
                 let _ = p.d.receive(from, &bytes, &mut p.r, &mut p.src, now, &Clock);
+                Self::drive_images(p, now);
             }
         }
         for p in &mut self.peers {
@@ -1202,9 +1143,6 @@ impl Net {
     }
 
     pub fn converged(&self) -> bool {
-        for p in &self.peers {
-            assert_eq!(p.r.below_floor, 0, "finalize was called below the replica's floor");
-        }
         let f = self.peers[0].r.now;
         self.peers.iter().all(|p| p.r.states[&f] == self.peers[0].r.states[&f])
     }
@@ -1221,20 +1159,29 @@ impl Net {
             }
         })
     }
+
+    /// `i`'s pulls that imported, and those that ended otherwise.
+    pub fn pulled(&self, i: usize) -> (usize, usize) {
+        let ev = &self.peers[i].images;
+        let ok = ev.iter().filter(|e| matches!(e, ImageEvent::Imported { .. })).count();
+        let failed =
+            ev.iter().filter(|e| matches!(e, ImageEvent::ImportFailed { .. } | ImageEvent::Lost { .. })).count();
+        (ok, failed)
+    }
 }
 
 /// What a lying source sends instead.
 fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
     match (how, Msg::decode(bytes)) {
         // Neither carried nor named: the requester can't know of them.
-        (Lie::NoBlobs, Ok(Msg::RecordReply { cut, root, records, large, .. })) => {
-            Msg::RecordReply { cut, root, records, large, blobs: vec![], named: vec![] }.encode().unwrap().to_vec()
+        (Lie::NoBlobs, Ok(Msg::RecordReply { at: cut, root, records, large, .. })) => {
+            Msg::RecordReply { at: cut, root, records, large, blobs: vec![], named: vec![] }.encode().unwrap().to_vec()
         }
-        (Lie::JunkBlob, Ok(Msg::RecordReply { cut, root, records, large, mut blobs, named })) => {
+        (Lie::JunkBlob, Ok(Msg::RecordReply { at: cut, root, records, large, mut blobs, named })) => {
             blobs.insert(0, Bytes::from_static(b"junk"));
-            Msg::RecordReply { cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
+            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
         }
-        (Lie::Records, Ok(Msg::RecordReply { cut, root, mut records, large, blobs, named })) => {
+        (Lie::Records, Ok(Msg::RecordReply { at: cut, root, mut records, large, blobs, named })) => {
             for r in &mut records {
                 let mut b = r.bytes.to_vec();
                 if let Some(x) = b.first_mut() {
@@ -1242,9 +1189,9 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
                 }
                 r.bytes = Bytes::from(b);
             }
-            Msg::RecordReply { cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
+            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
         }
-        (Lie::HugeNames, Ok(Msg::RecordReply { cut, root, records, large, blobs, mut named }))
+        (Lie::HugeNames, Ok(Msg::RecordReply { at: cut, root, records, large, blobs, mut named }))
             if !records.is_empty() =>
         {
             let key = records[0].key;
@@ -1253,12 +1200,12 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
                 seed.extend_from_slice(&i.to_le_bytes());
                 named.push(pe_diverge::msg::Named { key, hash: Hash::plain(&seed), len: pe_diverge::msg::MAX_BLOB });
             }
-            Msg::RecordReply { cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
+            Msg::RecordReply { at: cut, root, records, large, blobs, named }.encode().unwrap().to_vec()
         }
-        (Lie::NoPulledBlobs, Ok(Msg::BlobReply { cut, root, .. })) => {
-            Msg::NotHeld { cut, root }.encode().unwrap().to_vec()
+        (Lie::NoPulledBlobs, Ok(Msg::BlobReply { at: cut, root, .. })) => {
+            Msg::NotHeld { at: cut, root }.encode().unwrap().to_vec()
         }
-        (Lie::ShortPiece | Lie::BadPiece, Ok(Msg::PieceReply { cut, root, key, first, mut pieces })) => {
+        (Lie::ShortPiece | Lie::BadPiece, Ok(Msg::PieceReply { at: cut, root, key, first, mut pieces })) => {
             for p in &mut pieces {
                 let mut b = p.to_vec();
                 if how == Lie::ShortPiece {
@@ -1268,9 +1215,9 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
                 }
                 *p = Bytes::from(b);
             }
-            Msg::PieceReply { cut, root, key, first, pieces }.encode().unwrap().to_vec()
+            Msg::PieceReply { at: cut, root, key, first, pieces }.encode().unwrap().to_vec()
         }
-        (Lie::Nodes, Ok(Msg::NodeReply { cut, root, mut nodes })) => {
+        (Lie::Nodes, Ok(Msg::NodeReply { at: cut, root, mut nodes })) => {
             for (_, n) in &mut nodes {
                 match n {
                     Node::Inner { children, .. } => children[0].1.0[0] ^= 1,
@@ -1280,11 +1227,11 @@ fn lie(how: Lie, bytes: &[u8]) -> Vec<u8> {
                     _ => {}
                 }
             }
-            Msg::NodeReply { cut, root, nodes }.encode().unwrap().to_vec()
+            Msg::NodeReply { at: cut, root, nodes }.encode().unwrap().to_vec()
         }
         (Lie::Busy(wait_us), Ok(m @ (Msg::NodeReply { .. } | Msg::RecordReply { .. } | Msg::PhysicsReply { .. }))) => {
             let (cut, root) = m.head();
-            Msg::Busy { cut, root, retry_after_us: wait_us }.encode().unwrap().to_vec()
+            Msg::Busy { at: cut, root, retry_after_us: wait_us }.encode().unwrap().to_vec()
         }
         _ => bytes.to_vec(),
     }

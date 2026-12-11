@@ -260,28 +260,6 @@ fn a_shed_hole_is_asked_for_only_once_the_queue_has_room() {
     }
 }
 
-/// P2-2 (@engine-architect's M2 and @fable-reviewer's F2 on a0cd073f7): member 1's own vote claims a head far past what
-/// it sent; its flood is still shed past its allowance, since an author's claim on its own chain makes nothing needed.
-/// Red before: any one verified claim, the author's own included, made everything up to it needed and never shed.
-#[test]
-fn a_flooders_claim_on_its_own_chain_does_not_lift_its_allowance() {
-    use crate::codec::{Wire, encode};
-    let (keys, mut node, _) = lone_node_with(2215, sized);
-    let clock = Clock(60);
-    let _ = node.tick(HostTime(3 * SEC), &clock);
-    let mut flood = EntryBuilder::new(&keys, 1);
-    let first = flood.next(Class::Input, Frame(0), Bytes::from_static(b"x"));
-    let key = pe_log::ChainKey { author: keys.key(1), chain: first.entry.chain };
-    let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![first])), HostTime(3 * SEC));
-    node.claim_for_test(keys.key(1), key, 100_000);
-    for i in 1..3_000u64 {
-        let e = flood.next(Class::Input, Frame(i / 20), Bytes::from_static(b"x"));
-        let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), HostTime(3 * SEC));
-    }
-    eprintln!("self-claimed flood: {} waiting, {} shed", node.deferred_entries(), node.shed_entries());
-    assert!(node.shed_entries() > 0, "a flooder's claim on its own chain lifted its allowance");
-}
-
 /// P2-2 (P2-4 found it: an honest flush of about 35,000 entries stalled for good at one seq): the range index dropped each
 /// chain's rows for entries stamped below `kept_from`, final or not, on the old rule that nobody asks that far back
 /// (an entry there was late everywhere before P2-1). Since P2-1 an honest member back from a long dark spell is asked
@@ -300,12 +278,10 @@ fn an_entry_not_final_yet_is_served_by_range_however_old_its_stamp() {
     s.run(40_000);
     let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
     let last = s.submitted[2].len() as u64;
-    let heads: Vec<Option<u64>> = (0..3)
-        .map(|i| s.nodes[i].final_cut().and_then(|c| c.cut.heads.iter().find(|h| h.chain == key.chain).map(|h| h.seq)))
-        .collect();
+    // (M2 F6) Nothing is final: every member links member 2's whole chain.
     let linked: Vec<u64> = (0..2).map(|i| s.nodes[i].linked_seq(&key)).collect();
-    eprintln!("member 2 signed {last}; its chain's final head at each member {heads:?}; linked at 0 and 1 {linked:?}");
-    assert!(heads.iter().all(|h| *h == Some(last)), "member 2's entries aren't all final: {heads:?} of {last}");
+    eprintln!("member 2 signed {last}; linked at 0 and 1 {linked:?}");
+    assert!(linked.iter().all(|h| *h == last), "member 2's entries aren't all linked: {linked:?} of {last}");
 }
 
 /// The longest time (ms) member `i`'s final frame stood still from `from_ms` to `until_ms`, sampled every 100 ms.
@@ -418,5 +394,690 @@ fn far_below_on_a_slow_link_at_three_against_main() {
                 "1 -> 0 +{delay} ms seed {seed}: (stand-still ms, mean lag s, abstentions, passed) main {main:?},                  far-below rule {now:?}"
             );
         }
+    }
+}
+
+/// (Join alignment A1, C4 (b); @engine-architect) A joiner hands a donor its `Admit`. n = 3: member 0 admits key D
+/// while node 1 is deaf, so node 1 doesn't hold the `Admit` and doesn't keep D: D's own messages are dropped there. D
+/// sends node 1 the message `admit_message(D)` gives at node 0: node 1 takes it, links the `Admit`, and D is present
+/// there, `Joined { by: member 0 }`. Anything else from D before that is dropped quietly. `last_heard` reads the members' latest messages, and nothing for D.
+#[test]
+fn a_joiner_hands_a_donor_its_admit() {
+    for seed in [631u64, 632] {
+        let mut s = Sim::new(3, seed);
+        s.run(1_000);
+        let d = MemberKey([0xD1; 32]);
+        let t = s.now / MS;
+        s.deaf = Some((1, t, t + 200));
+        let a = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let payload = crate::node::Admit::new(d, pe_seams::ROLE_ADMIN).encode();
+        let e = s.builders[0].next_unsigned(Class::Protocol, a, payload);
+        let admit = s.nodes[0].submit(e).expect("own Admit refused");
+        s.submitted[0].push(admit.id());
+        s.submitted_at[0].push(a);
+        s.run(t + 50);
+        assert!(!Agreement::present(&s.nodes[1]).contains(&d), "seed {seed}: node 1 holds the Admit already");
+        let (lane, bytes) = Agreement::admit_message(&s.nodes[0], d).expect("node 0 holds the Admit");
+        let now = HostTime(s.now);
+        assert!(Agreement::last_heard(&s.nodes[1], d).is_none());
+        assert!(Agreement::last_heard(&s.nodes[1], s.keys.key(2)).is_some(), "seed {seed}: member 2 heard");
+        s.nodes[1].receive(d, Lane::Protocol, b"garbage", now).expect("dropped quietly");
+        assert!(!Agreement::present(&s.nodes[1]).contains(&d));
+        s.nodes[1].receive(d, lane, &bytes, now).expect("the Admit taken");
+        assert!(Agreement::present(&s.nodes[1]).contains(&d), "seed {seed}: D isn't present at node 1 after its Admit");
+        let t = s.now / MS;
+        s.run(t + 20);
+        let by = s.keys.key(0);
+        let joined = s.events[1].iter().any(
+            |e| matches!(e, AgreeEvent::Joined { member, undone: false, by: b, full: false, .. } if *member == d && *b == by),
+        );
+        assert!(joined, "seed {seed}: node 1 reported no Joined by member 0");
+    }
+}
+
+/// (Join alignment A1, C4 (b); @neon-reviewer's finding, @fable-reviewer's read) A joiner sends its own `Admit`, so it
+/// must give it out: while it awaits its world (its fold is empty then) and after it starts from a base above the
+/// `Admit` (its fold holds only what is above). n = 5 with keys 3 and 4 joining: member 0 admits key 4 as a plain
+/// member and key 3. Node 3, awaiting its base, is handed the `Admit` and gives it out as node 0 does; handed a
+/// later-stamped `Admit` of key 3 by member 1 as well, it gives out both (@fable-reviewer); and one by key 4, which its
+/// welcome names but its genesis table doesn't, all three: before its base it judges no author (@neon-reviewer). Then
+/// it starts from a base J above them, is handed a later-stamped `Admit` of key 3 forged by key 4, which has no right
+/// to admit, and gives out member 0's, never the forgery (@neon-reviewer). Members 1 and 2 then each write a bloated
+/// `Admit` of key 3 (600 KB): the message stays within an entries message's 1 MiB and still carries member 0's.
+#[test]
+fn a_joiner_gives_out_its_own_admit_before_and_after_its_base() {
+    for seed in [671u64, 672] {
+        let mut s = Sim::with_joiners(5, 3, seed);
+        s.run(2_000);
+        let (k3, k4) = (s.keys.key(3), s.keys.key(4));
+        let _ = admit(&mut s, 0, 4, 2);
+        let admit_id = admit(&mut s, 0, 3, 1);
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        let (lane, bytes) = Agreement::admit_message(&s.nodes[0], k3).expect("node 0 holds the Admit");
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let j = Frame(present.0 - 30);
+        let table = Agreement::present_roles(&s.nodes[0]);
+        assert!(table.iter().any(|(k, _)| *k == k4), "seed {seed}: key 4 is a member");
+        let mut cfg = s.base.clone();
+        // The welcome's members: the genesis three and key 4.
+        cfg.members = [0, 1, 2, 4].iter().map(|&i| s.keys.key(i)).collect();
+        cfg.members.sort();
+        s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now));
+        s.builders[3] = EntryBuilder::new(&s.keys, 3);
+        s.absent[3] = false;
+        s.cut_off = Some(3);
+        let now = HostTime(s.now);
+        s.nodes[3].receive(s.keys.key(0), lane, &bytes, now).expect("the Admit taken");
+        let chain = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+        assert!(s.nodes[3].holds_entry(&chain, &admit_id), "seed {seed}: node 3 holds its Admit");
+        let given = |s: &Sim| Agreement::admit_message(&s.nodes[3], k3);
+        assert_eq!(
+            given(&s),
+            Some((lane, bytes.clone())),
+            "seed {seed}: awaiting its base, node 3 gives out its Admit"
+        );
+        let ids = |m: Option<(Lane, Vec<u8>)>| match m.map(|(_, b)| crate::codec::decode(&b)) {
+            Some(Ok(crate::codec::Wire::Entries(es))) => es.iter().map(|e| e.id()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let entries = |e: &pe_seams::SignedEntry| crate::codec::encode(&crate::codec::Wire::Entries(vec![e.clone()]));
+        // A later-stamped `Admit` of key 3 by member 1 doesn't hide member 0's: node 3 gives out both.
+        let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let payload = crate::node::Admit::new(k3, 1).encode();
+        let later = s.nodes[1].submit(s.builders[1].next_unsigned(Class::Protocol, at, payload)).expect("member 1's");
+        s.submitted[1].push(later.id());
+        s.submitted_at[1].push(at);
+        s.nodes[3].receive(s.keys.key(1), Lane::Action, &entries(&later), HostTime(s.now)).expect("taken");
+        let both = ids(given(&s));
+        assert!(both.contains(&admit_id) && both.contains(&later.id()), "seed {seed}: node 3 gives out {both:?}");
+        // Key 4's, which node 3's genesis table names no admin: before its base node 3 judges no author.
+        let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let unsigned = s.builders[4].next_unsigned(Class::Protocol, at, crate::node::Admit::new(k3, 1).encode());
+        let early = s.builders[4].sign(unsigned);
+        s.nodes[3].receive(k4, Lane::Action, &entries(&early), HostTime(s.now)).expect("taken");
+        let all = ids(given(&s));
+        let three = [admit_id, later.id(), early.id()];
+        assert!(
+            three.iter().all(|i| all.contains(i)),
+            "seed {seed}: awaiting, node 3 gives out {all:?}, not {three:?}"
+        );
+        let t = s.now / MS;
+        s.run(t + 200);
+        s.cut_off = None;
+        let heads = heads_below(&s, &[0, 1, 2], j);
+        s.nodes[3].rebase(crate::JoinBase { frame: j, table, heads });
+        s.builders[3] = EntryBuilder::new(&s.keys, 3);
+        s.every_ms[3] = s.every_ms[0];
+        let t = s.now / MS;
+        s.run(t + 500);
+        // Key 4, a plain member, forges a later-stamped `Admit` of key 3, handed to node 3.
+        let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let payload = crate::node::Admit::new(k3, 1).encode();
+        let unsigned = s.builders[4].next_unsigned(Class::Protocol, at, payload);
+        let forged = s.builders[4].sign(unsigned);
+        s.nodes[3].receive(k4, Lane::Action, &entries(&forged), HostTime(s.now)).expect("taken");
+        let k4_chain = pe_log::ChainKey { author: k4, chain: s.builders[4].chain() };
+        assert!(s.nodes[3].holds_entry(&k4_chain, &forged.id()), "seed {seed}: node 3 holds the forgery");
+        let after = ids(given(&s));
+        assert!(
+            after.contains(&admit_id),
+            "seed {seed}: from a base above it, node 3 gives out {after:?}, not member 0's {admit_id:?}",
+        );
+        assert!(!after.contains(&forged.id()), "seed {seed}: node 3 gives out key 4's forgery: {after:?}");
+        // Bloated `Admit`s of key 3 by members 1 and 2, newer than member 0's, together past an entries message's
+        // 1 MiB.
+        for i in [1, 2] {
+            let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+            let big = crate::node::Admit { request: vec![7u8; 600_000].into(), ..crate::node::Admit::new(k3, 1) };
+            let e = s.nodes[i].submit(s.builders[i].next_unsigned(Class::Protocol, at, big.encode())).expect("taken");
+            s.submitted[i].push(e.id());
+            s.submitted_at[i].push(at);
+        }
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        let (_, packed) = given(&s).expect("node 3 gives out its Admits");
+        let carried = ids(given(&s));
+        assert!(packed.len() <= 1 << 20, "seed {seed}: node 3's Admit message is {} bytes", packed.len());
+        assert!(carried.contains(&admit_id), "seed {seed}: the bloated Admits pushed member 0's out: {carried:?}");
+    }
+}
+
+/// Each genesis member's chain head stamped below `f`, from what it submitted (one chain each, seqs from 1).
+fn heads_below(s: &Sim, who: &[usize], f: Frame) -> Vec<pe_seams::ChainHead> {
+    let mut heads = Vec::new();
+    for &i in who {
+        if let Some(idx) = s.submitted_at[i].iter().rposition(|at| *at < f) {
+            heads.push(pe_seams::ChainHead {
+                chain: s.builders[i].chain(),
+                author: s.keys.key(i),
+                seq: idx as u64 + 1,
+                entry: s.submitted[i][idx],
+            });
+        }
+    }
+    heads
+}
+
+/// (Row 5 after the history fetch, @api-eng 9cba4600c; @engine-architect's ruling) A joiner re-bases
+/// below its own base, to g under its `Admit`, with the entries between g and its old base missing from its log: n = 4
+/// with key 3 a joiner. Member 0 admits key 3; node 3 starts from a base J above the `Admit` and runs. Then it re-bases
+/// to g below the `Admit`. Its present set stays as before (its `Admit`, on member 0's chain above the gap, isn't lost:
+/// no `Joined { undone }` for itself) while the chains re-link, the gap is fetched, and within 2 s every chain links
+/// through to what it held, its present set holds itself and its settled frame (h) is current again.
+#[test]
+fn a_rebase_below_its_own_base_relinks_and_keeps_its_present_set() {
+    // The third case is cut off past the stall limit (@engine-architect's M1 on 33f98dd8e): the stall is reported once
+    // as a fault, and the present set still stays as before.
+    for (seed, cut_ms) in [(651u64, 400i64), (652, 400), (653, 35_000)] {
+        let mut s = Sim::with_joiners(4, 3, seed);
+        s.run(2_000);
+        let k3 = s.keys.key(3);
+        let a = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let _ = admit(&mut s, 0, 3, 1);
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let j = Frame(present.0 - 30);
+        let table = Agreement::present_roles(&s.nodes[0]);
+        assert!(table.iter().any(|(k, _)| *k == k3), "seed {seed}: member 0 holds the Admit");
+        let mut cfg = s.base.clone();
+        cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
+        cfg.members.sort();
+        s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now));
+        s.builders[3] = EntryBuilder::new(&s.keys, 3);
+        s.absent[3] = false;
+        // Cut off while it awaits its base, so it holds nothing below its base (as pe-app's joiner, unlinked until its
+        // import), and it fetches only from the base's heads up.
+        s.cut_off = Some(3);
+        let t = s.now / MS;
+        s.run(t + 200);
+        s.cut_off = None;
+        let heads = heads_below(&s, &[0, 1, 2], j);
+        s.nodes[3].rebase(crate::JoinBase { frame: j, table: table.clone(), heads });
+        // Its input starts with its base (awaiting, its submits were refused `NoBase`, which stops the Sim's input).
+        s.builders[3] = EntryBuilder::new(&s.keys, 3);
+        s.every_ms[3] = s.every_ms[0];
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        let p3 = |s: &Sim| Agreement::present(&s.nodes[3]);
+        assert!(p3(&s).contains(&k3) && p3(&s).len() == 4, "seed {seed}: node 3 after its join: {:?}", p3(&s));
+        let h_join = s.final_frame(3);
+        assert!(h_join > j, "seed {seed}: node 3's h {h_join:?} never passed its base {j:?}");
+        // The re-base below: g under the Admit; the table there is the genesis members'.
+        let g = Frame(a.0 - 20);
+        let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+        let heads = heads_below(&s, &[0, 1, 2], g);
+        let events = s.events[3].len();
+        let admit_chain = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+        let first_above_g = s.submitted_at[0].iter().position(|at| *at >= g).unwrap();
+        assert!(
+            !s.nodes[3].holds_entry(&admit_chain, &s.submitted[0][first_above_g]),
+            "seed {seed}: the row needs node 3 to lack member 0's entries above g"
+        );
+        s.nodes[3].rebase(crate::JoinBase { frame: g, table: low, heads });
+        let own_before = s.submitted[3].len();
+        // Cut off for a while: the gap can't be fetched, and the present set stays as before meanwhile.
+        s.cut_off = Some(3);
+        let t = s.now / MS;
+        s.run(t + cut_ms);
+        assert!(p3(&s).contains(&k3), "seed {seed}: node 3 dropped itself while its gap was missing");
+        // (@engine-architect) Nothing about the relink holds this member's own entries: it signs on.
+        let own_during = s.submitted[3].len() - own_before;
+        assert!(
+            own_during * 2 >= (cut_ms as usize * 60 / 1000) / 2,
+            "seed {seed}: node 3 signed {own_during} entries in {cut_ms} ms of relink"
+        );
+        // h doesn't claim the gap: it is no higher than where member 0's chain has relinked to (row 5's history feed).
+        assert!(
+            s.final_frame(3) < a,
+            "seed {seed}: node 3's h {:?} claims the gap below the Admit at {a:?}",
+            s.final_frame(3)
+        );
+        let stalled = s.events[3][events..]
+            .iter()
+            .filter(|e| matches!(e, AgreeEvent::Fault(f) if f.detail.starts_with("relink stalled")))
+            .count();
+        assert_eq!(stalled, usize::from(cut_ms > 30_000), "seed {seed}: relink stall faults after {cut_ms} ms cut off");
+        s.cut_off = None;
+        for i in 0..3 {
+            let chain = pe_log::ChainKey { author: s.keys.key(i), chain: s.builders[i].chain() };
+            let first = s.submitted_at[i].iter().position(|at| *at >= g).unwrap();
+            eprintln!(
+                "seed {seed}: right after: chain of {i}: linked {} holds first above g {}",
+                s.nodes[3].linked_seq(&chain),
+                s.nodes[3].holds_entry(&chain, &s.submitted[i][first])
+            );
+        }
+        assert!(p3(&s).contains(&k3), "seed {seed}: the re-base dropped node 3's own key before re-linking");
+        let back = s.now / MS;
+        let mut t = back;
+        loop {
+            t += 500;
+            s.run(t);
+            let now = s.clock.frame_at(HostTime(s.now)).unwrap();
+            if (s.final_frame(3).0 + 120 >= now.0 && t >= back + 2_000) || t >= back + 30_000 {
+                break;
+            }
+        }
+        eprintln!("seed {seed}: node 3 current {} ms after it came back", t - back);
+        let undone = s.events[3][events..]
+            .iter()
+            .any(|e| matches!(e, AgreeEvent::Joined { member, undone: true, .. } if *member == k3));
+        let now = s.clock.frame_at(HostTime(s.now)).unwrap();
+        for i in 0..3 {
+            let chain = pe_log::ChainKey { author: s.keys.key(i), chain: s.builders[i].chain() };
+            eprintln!(
+                "seed {seed}: node 3 chain of {i}: linked seq {} of {}",
+                s.nodes[3].linked_seq(&chain),
+                s.submitted[i].len()
+            );
+        }
+        eprintln!("seed {seed}: node 3: present {} h {:?} at {now:?}; undone {undone}", p3(&s).len(), s.final_frame(3));
+        assert!(!undone, "seed {seed}: node 3 told itself its admission was withdrawn");
+        // The others took what node 3 signed during the relink.
+        let own_chain = pe_log::ChainKey { author: k3, chain: s.builders[3].chain() };
+        let during = s.submitted[3][own_before + own_during - 1];
+        for i in 0..3 {
+            assert!(
+                s.nodes[i].holds_entry(&own_chain, &during),
+                "seed {seed}: member {i} lacks node 3's relink entries"
+            );
+        }
+        assert!(p3(&s).contains(&k3), "seed {seed}: node 3 lost its own key");
+        assert!(s.final_frame(3).0 + 120 >= now.0, "seed {seed}: node 3's h {:?} is behind {now:?}", s.final_frame(3));
+    }
+}
+
+/// (Row 5's ruling, coordinator, after @design-reviewer) The range serving budget: per requester 2 x the
+/// sum of the present members' rate budgets with one author's burst, and a donor-wide bucket of the same size; the
+/// smaller is served. n = 4: members 1, 2 and 3 each ask member 0 for a full answer every tick for 10 s. Member 0's
+/// total stays within 2 x sum x t plus the bursts (the donor-wide bucket binds, not three requesters' worth), and one
+/// requester alone gets that much too: a member re-fetching every author's history catches up.
+#[test]
+fn the_range_serving_budget_is_twice_the_rate_budgets_per_requester_and_per_donor() {
+    let mut s = Sim::new(4, 661);
+    s.run(500);
+    let rate = s.base.rate_budget(60);
+    let sum = rate.per_s * 4.0;
+    let t0 = s.now;
+    let ticks = 600i64;
+    let mut total = 0usize;
+    let mut alone = 0usize;
+    for k in 0..ticks {
+        let at = HostTime(t0 + k * SEC / 60);
+        for r in 1..4 {
+            total += s.nodes[0].may_serve(s.keys.key(r), crate::codec::MAX_FETCH, at);
+        }
+        // A fourth peer on member 1's node, asking alone: its own bucket and member 1's donor-wide one.
+        alone += s.nodes[1].may_serve(s.keys.key(2), crate::codec::MAX_FETCH, at);
+    }
+    let secs = ticks as f64 / 60.0;
+    let bound = 2.0 * sum * secs + 4.0 * rate.burst as f64;
+    eprintln!(
+        "sum of rate budgets {sum}/s; over {secs} s: donor served {total} (bound {bound}); one requester {alone}"
+    );
+    assert!((total as f64) <= bound, "the donor served {total} > {bound}");
+    assert!((total as f64) >= 2.0 * sum * secs * 0.9, "the donor-wide bucket should be the binding one: {total}");
+    assert!((alone as f64) >= 2.0 * sum * secs * 0.9, "one requester gets 2 x the sum: {alone}");
+}
+
+/// (Row 5's 180 s case, @engine-architect) A gap relinked below `kept_from` after a re-base reads back from the spill.
+/// n = 4, key 3 a joiner with a spill and keep_s 1 s: it starts from a base J, runs long enough that its spill starts
+/// at its first trim, then re-bases to g under its `Admit` with member 0's entries above g missing. Once relinked, with
+/// `kept_from` well past the gap and no memory hold, every frame of the gap reads back from the spill with member 0's
+/// entries in it. (The spill covers from the first trim, which runs while the node awaits its base, at genesis: a
+/// re-base below the base stays inside it [V: green with no change to the spill].)
+#[test]
+fn a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill() {
+    let seed = 671u64;
+    let mut s = Sim::with_joiners(4, 3, seed);
+    s.run(2_000);
+    let k3 = s.keys.key(3);
+    let a = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let _ = admit(&mut s, 0, 3, 1);
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let j = Frame(present.0 - 30);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    let mut cfg = s.base.clone();
+    cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
+    cfg.members.sort();
+    cfg.keep_s = 1.0;
+    let spill = crate::spill::Spill::create(
+        crate::store::SimFs::new(),
+        std::path::Path::new("spill"),
+        crate::spill::DEFAULT_CAP_BYTES,
+    )
+    .unwrap();
+    s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now))
+        .with_spill(Box::new(spill));
+    // No memory hold below `kept_from`: only the spill can serve the gap (the hold's cap is what 180 s of history
+    // overflows).
+    s.nodes[3].held_cap = 0;
+    s.builders[3] = EntryBuilder::new(&s.keys, 3);
+    s.absent[3] = false;
+    s.cut_off = Some(3);
+    let t = s.now / MS;
+    s.run(t + 200);
+    s.cut_off = None;
+    let heads = heads_below(&s, &[0, 1, 2], j);
+    s.nodes[3].rebase(crate::JoinBase { frame: j, table: table.clone(), heads });
+    s.every_ms[3] = s.every_ms[0];
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    assert!(s.nodes[3].kept_from() > j, "node 3's spill started: kept from {:?}", s.nodes[3].kept_from());
+    let g = Frame(a.0 - 20);
+    let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+    let heads = heads_below(&s, &[0, 1, 2], g);
+    s.nodes[3].rebase(crate::JoinBase { frame: g, table: low, heads });
+    let t = s.now / MS;
+    s.run(t + 4_000);
+    let kept = s.nodes[3].kept_from();
+    assert!(kept > j, "kept_from {kept:?} must be past the gap (below {j:?})");
+    let k0 = s.keys.key(0);
+    let mut frames_with_0 = 0;
+    for f in g.0..j.0 {
+        let v = pe_seams::EntrySource::entries_spilled(&s.nodes[3], Frame(f));
+        assert!(v.is_some(), "frame {f} of the gap doesn't read back (kept from {kept:?})");
+        frames_with_0 += usize::from(v.unwrap().iter().any(|e| e.entry.author == k0));
+    }
+    eprintln!("gap {g:?}..{j:?}: {frames_with_0} frames carry member 0's entries; kept from {kept:?}");
+    assert!(frames_with_0 > 0, "the gap read back with none of member 0's entries");
+}
+
+/// (Row 5's tick budget, @engine-architect) A burst of received entries is taken in over ticks, at most the ingest
+/// budget a tick, in arrival order, and none is lost: member 2 is dark for 3 s, then its backlog reaches member 0 as one
+/// message. With a 1 ns budget (one entry a tick) the message's receive returns with entries queued, each later tick takes in some, and
+/// member 0 ends holding member 2's chain through its last entry.
+#[test]
+fn a_burst_of_received_entries_is_taken_in_over_ticks_under_the_ingest_budget() {
+    let mut s = Sim::new(3, 681);
+    s.run(1_000);
+    let chain = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let from = s.submitted[2].len();
+    s.mute = Some((2, s.now / MS, s.now / MS + 3_000));
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    let backlog: Vec<pe_seams::SignedEntry> =
+        (from..s.submitted[2].len()).filter_map(|j| s.nodes[2].entry_by_id(&chain, &s.submitted[2][j])).collect();
+    assert!(backlog.len() > 30, "a backlog of {}", backlog.len());
+    s.nodes[0].set_ingest_budget_for_test(1);
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(backlog.clone())));
+    let at = HostTime(s.now);
+    s.nodes[0].receive(s.keys.key(2), Lane::Action, &bytes, at).expect("taken");
+    let queued = s.nodes[0].ingest_queued();
+    assert!(queued > 0, "a 1 ns budget takes in a {}-entry burst at once", backlog.len());
+    let mut ticks = 0;
+    while s.nodes[0].ingest_queued() > 0 && ticks < 2_000 {
+        let next = s.now / MS + 1;
+        s.run(next);
+        ticks += 1;
+    }
+    eprintln!("{} entries: {queued} queued after the receive, taken in over {ticks} ms of ticks", backlog.len());
+    assert_eq!(s.nodes[0].ingest_queued(), 0, "the queue drains");
+    let st = Agreement::stats(&s.nodes[0]);
+    assert!(
+        st.receive_decode_ns > 0 && st.receive_entries_ns > 0 && st.longest_entry_ns > 0,
+        "receive's diagnostics count: {st:?}"
+    );
+    let last = backlog.last().unwrap().id();
+    assert!(s.nodes[0].holds_entry(&chain, &last), "member 0 holds member 2's backlog through its last entry");
+}
+
+/// (Row 5's 180 s false withdrawal, @engine-architect's row) A joiner re-based below its own `Admit` folds the `Admit`
+/// from its log, and keeps it folded when late entries link at the `Admit`'s frame after that frame left memory. n = 4,
+/// 3 founders (seed 692): member 2 is cut off and writes an entry at the `Admit`'s frame a; joiner 3 (`keep_s` 1 s, a
+/// spill) starts from an image above a, then re-bases at g below a (the history fetch) with a table that doesn't name
+/// it. Once it keeps nothing at a, member 2 comes back and its entries from a link at member 3. No `Joined { me,
+/// undone }`, and member 3 stays in its own present set. Red before the fix (the rebuild below `kept_from` dropped the
+/// `Admit`, which nothing marks final since F6).
+#[test]
+fn a_joiner_re_based_below_its_admit_keeps_it_when_late_entries_link_at_its_frame() {
+    let seed = 692u64;
+    let mut s = Sim::with_joiners(4, 3, seed);
+    s.run(2_000);
+    let k3 = s.keys.key(3);
+    let g = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
+    let low_heads = heads_below(&s, &[0, 1, 2], g);
+    let before_cut = s.submitted[2].len();
+    s.cut_off = Some(2);
+    let _ = admit(&mut s, 0, 3, 1);
+    let a = *s.submitted_at[0].last().unwrap();
+    let late = s.builders[2].next_unsigned(Class::Input, a, Bytes::from_static(b"late at the Admit's frame"));
+    let late = s.nodes[2].submit(late).expect("member 2's entry refused");
+    s.submitted[2].push(late.id());
+    s.submitted_at[2].push(a);
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let j = Frame(present.0 - 30);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    assert!(table.iter().any(|(k, _)| *k == k3), "member 0 admitted member 3");
+    let mut cfg = s.base.clone();
+    cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
+    cfg.members.sort();
+    cfg.keep_s = 1.0;
+    let spill = crate::spill::Spill::create(
+        crate::store::SimFs::new(),
+        std::path::Path::new("spill"),
+        crate::spill::DEFAULT_CAP_BYTES,
+    )
+    .unwrap();
+    s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now))
+        .with_spill(Box::new(spill));
+    s.builders[3] = EntryBuilder::new(&s.keys, 3);
+    s.absent[3] = false;
+    // The image above a: member 2's chain at what the others hold of it (its head before the cut).
+    let mut heads = heads_below(&s, &[0, 1], j);
+    heads.push(pe_seams::ChainHead {
+        chain: s.builders[2].chain(),
+        author: s.keys.key(2),
+        seq: before_cut as u64,
+        entry: s.submitted[2][before_cut - 1],
+    });
+    s.nodes[3].rebase(crate::JoinBase { frame: j, table: table.clone(), heads });
+    s.every_ms[3] = s.every_ms[0];
+    let t = s.now / MS;
+    s.run(t + 500);
+    // The history fetch: a re-base at g, below the Admit, with the table there (no member 3).
+    let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+    s.nodes[3].rebase(crate::JoinBase { frame: g, table: low, heads: low_heads });
+    let end = s.now / MS + 10_000;
+    while s.nodes[3].kept_from().0 <= a.0 + 30 && s.now / MS < end {
+        let next = s.now / MS + 100;
+        s.run(next);
+    }
+    assert!(s.nodes[3].kept_from().0 > a.0 + 30, "member 3 still keeps the Admit's frame {a:?}");
+    assert!(Agreement::present(&s.nodes[3]).contains(&k3), "member 3 isn't in its own present set after the re-base");
+    s.cut_off = None;
+    let chain = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let end = s.now / MS + 5_000;
+    while s.nodes[3].linked_seq(&chain) < late.entry.seq && s.now / MS < end {
+        let next = s.now / MS + 10;
+        s.run(next);
+    }
+    assert!(s.nodes[3].linked_seq(&chain) >= late.entry.seq, "member 3 never linked member 2's entry at a");
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let undone =
+        s.events[3].iter().any(|e| matches!(e, AgreeEvent::Joined { member, undone: true, .. } if *member == k3));
+    assert!(!undone, "member 3 reported its own admission undone after late entries linked at its frame");
+    assert!(Agreement::present(&s.nodes[3]).contains(&k3), "member 3 dropped out of its own present set");
+}
+
+/// (Row 5's tick budget [V: in the 180 s case one entry that filled a hole linked a 3-minute held tail in one call, 29
+/// ms of a joiner's tick]) A held tail is linked over ticks, a chunk at a time under the tick's budget, and all of it
+/// links. Member 2 is dark for 15 s; member 0 gets its backlog but the first entry, held behind that hole, then, with a 1
+/// ns budget, the first entry: the tail links over several ticks, through its last entry.
+/// Red before: the whole tail linked in the tick the hole filled.
+#[test]
+fn a_held_tail_behind_a_filled_hole_links_over_ticks_under_the_budget() {
+    let mut s = Sim::new(3, 682);
+    s.run(1_000);
+    let chain = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let from = s.submitted[2].len();
+    s.mute = Some((2, s.now / MS, s.now / MS + 15_000));
+    let t = s.now / MS;
+    s.run(t + 15_000);
+    let backlog: Vec<pe_seams::SignedEntry> =
+        (from..s.submitted[2].len()).filter_map(|j| s.nodes[2].entry_by_id(&chain, &s.submitted[2][j])).collect();
+    assert!(backlog.len() > 4 * 32, "a backlog of {}", backlog.len());
+    let at = HostTime(s.now);
+    for piece in backlog[1..].chunks(40) {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(piece.to_vec())));
+        s.nodes[0].receive(s.keys.key(2), Lane::Action, &bytes, at).expect("taken");
+    }
+    let before = s.nodes[0].linked_seq(&chain);
+    assert!(before < backlog[0].entry.seq, "the tail waits behind the hole: linked {before}");
+    s.nodes[0].set_ingest_budget_for_test(1);
+    let first = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![backlog[0].clone()])));
+    s.nodes[0].receive(s.keys.key(2), Lane::Action, &first, at).expect("taken");
+    let last = backlog.last().unwrap().entry.seq;
+    let mut ticks = 0;
+    let mut steps = Vec::new();
+    while s.nodes[0].linked_seq(&chain) < last && ticks < 1_000 {
+        let next = s.now / MS + 1;
+        s.run(next);
+        ticks += 1;
+        steps.push(s.nodes[0].linked_seq(&chain));
+    }
+    steps.dedup();
+    eprintln!("{} entries behind the hole linked over {ticks} ticks: {steps:?}", backlog.len() - 1);
+    assert_eq!(s.nodes[0].linked_seq(&chain), last, "the whole tail links");
+    assert!(steps.len() >= 3, "linked in chunks over ticks, not at once: {steps:?}");
+}
+
+/// (Row 5's tick budget, @engine-architect: one budget for the tick) The messages in and the tick share one budget for
+/// verifying and linking. Member 2 is dark for 30 s; member 0 holds its backlog behind the first entry, then takes that
+/// entry with a 1 ms budget: linking spends the budget in the receive and parks the rest. The tick that follows has no
+/// budget left, so it links only its one chunk (at least one, for progress), and the budget is fresh after it.
+/// Red with the budget fresh at the tick's start (two budgets, receive's and the tick's): the tick linked many chunks.
+#[test]
+fn the_messages_in_and_the_tick_share_one_budget_for_verifying_and_linking() {
+    let mut s = Sim::new(3, 683);
+    s.run(1_000);
+    let chain = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let from = s.submitted[2].len();
+    s.mute = Some((2, s.now / MS, s.now / MS + 30_000));
+    let t = s.now / MS;
+    s.run(t + 30_000);
+    let backlog: Vec<pe_seams::SignedEntry> =
+        (from..s.submitted[2].len()).filter_map(|j| s.nodes[2].entry_by_id(&chain, &s.submitted[2][j])).collect();
+    let at = HostTime(s.now);
+    for piece in backlog[1..].chunks(40) {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(piece.to_vec())));
+        s.nodes[0].receive(s.keys.key(2), Lane::Action, &bytes, at).expect("taken");
+    }
+    // A tick ends the tail's own intake budget.
+    let next = s.now / MS + 1;
+    s.run(next);
+    let at = HostTime(s.now);
+    let budget = 1_000_000;
+    s.nodes[0].set_ingest_budget_for_test(budget);
+    let first = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![backlog[0].clone()])));
+    s.nodes[0].receive(s.keys.key(2), Lane::Action, &first, at).expect("taken");
+    let after_receive = s.nodes[0].linked_seq(&chain);
+    let spent = s.nodes[0].work_spent_for_test();
+    assert!(s.nodes[0].relink_parked() > 0, "the tail ({} entries) linked within 1 ms: nothing tested", backlog.len());
+    assert!(spent > budget, "the receive spent {spent} ns of the {budget} ns budget");
+    // One tick of member 0's (the Sim's step ticks a member twice).
+    let clock = s.clock;
+    let _ = s.nodes[0].tick(HostTime(s.now), &clock);
+    let after_tick = s.nodes[0].linked_seq(&chain);
+    eprintln!(
+        "{} entries: {after_receive} linked in the receive ({spent} ns), {after_tick} after the tick",
+        backlog.len()
+    );
+    assert!(
+        after_tick - after_receive <= 32,
+        "the tick linked {} with the budget spent in the receive",
+        after_tick - after_receive
+    );
+    assert!(after_tick > after_receive, "the tick links at least one chunk");
+    assert_eq!(s.nodes[0].work_spent_for_test(), 0, "the next messages in start a fresh budget");
+}
+
+/// (M2 F6, the present-set rows: a no-row key leaves the served set, so the set digest, alone) A key with no row and
+/// no `Admit` naming it (a stranger) signs entries at the present; member 0 gets them straight from it and relayed by
+/// member 1. Member 0 links none and serves exactly what member 2 serves, which never saw them, at every frame they
+/// are stamped: the served set, which the frame signatures' set digest is built from, is unchanged.
+#[test]
+fn a_no_row_key_s_entries_leave_the_served_set_unchanged() {
+    let mut s = Sim::with_joiners(4, 3, 694);
+    s.run(1_000);
+    let stranger = s.keys.key(3);
+    let mut b = EntryBuilder::new(&s.keys, 3);
+    let chain = pe_log::ChainKey { author: stranger, chain: b.chain() };
+    let mut stamps = Vec::new();
+    for _ in 0..5 {
+        let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let e = b.next(Class::Input, at, Bytes::from_static(b"no row"));
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e])));
+        s.nodes[0].receive(stranger, Lane::Action, &bytes, HostTime(s.now)).expect("dropped quietly, no fault");
+        s.nodes[0].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now)).expect("a relay isn't faulted");
+        stamps.push(at);
+        let t = s.now / MS;
+        s.run(t + 50);
+    }
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    assert_eq!(s.nodes[0].linked_seq(&chain), 0, "nothing of the stranger's chain linked");
+    for f in &stamps {
+        let (a, c) = (s.nodes[0].entries_at(*f), s.nodes[2].entries_at(*f));
+        assert_eq!(a, c, "frame {f:?}: member 0 serves what member 2 serves");
+        assert!(a.unwrap_or(&[]).iter().all(|e| e.entry.author != stranger), "frame {f:?}: a stranger's entry served");
+    }
+}
+
+/// (M2 F6, seed 48 of `hostile_progress_over_160_seeds`) A member stamps an entry at `u64::MAX` (a member may stamp
+/// anything), and a membership change below it then judges the frames above it again. The cursor walks up to that
+/// frame and stops there: it neither overflows (a debug build would panic) nor wraps to frame 0 and judges forever (a
+/// release build would hang in `receive`).
+#[test]
+fn an_entry_stamped_at_the_last_frame_ends_a_rejudge() {
+    let mut s = Sim::new(3, 48);
+    s.run(1_000);
+    let wild = s.builders[1].next_unsigned(Class::Input, Frame(u64::MAX), vec![0u8; 8].into());
+    let wild = s.nodes[1].submit(wild).expect("an entry stamped at the last frame");
+    s.submitted[1].push(wild.id());
+    s.submitted_at[1].push(Frame(u64::MAX));
+    let t = s.now / MS;
+    s.run(t + 100);
+    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = crate::node::Admit::new(MemberKey([0xD1; 32]), 1).encode();
+    let e = s.builders[0].next_unsigned(Class::Protocol, at, payload);
+    let admit = s.nodes[0].submit(e).expect("own Admit refused");
+    s.submitted[0].push(admit.id());
+    s.submitted_at[0].push(at);
+    let t = s.now / MS;
+    s.run(t + 200);
+    for i in 0..3 {
+        assert!(
+            s.nodes[i].entries_at(Frame(u64::MAX)).is_some_and(|v| v.iter().any(|e| e.id() == wild.id())),
+            "member {i}"
+        );
+        assert!(Agreement::present(&s.nodes[i]).contains(&MemberKey([0xD1; 32])), "member {i}: the Admit isn't folded");
+    }
+}
+
+/// (M2 F6, @engine-architect's condition on 4af89dcf3) An admin stamps an `Admit` at the last frame (`u64::MAX`). It
+/// opens nothing, since no frame follows it, and reading when the key's membership opened overflows nothing (a debug
+/// build would panic in `opening_admit`).
+#[test]
+fn an_admit_stamped_at_the_last_frame_opens_nothing() {
+    let mut s = Sim::new(3, 49);
+    s.run(1_000);
+    let d = MemberKey([0xD2; 32]);
+    let e = s.builders[0].next_unsigned(Class::Protocol, Frame(u64::MAX), crate::node::Admit::new(d, 1).encode());
+    let admit = s.nodes[0].submit(e).expect("an Admit stamped at the last frame");
+    s.submitted[0].push(admit.id());
+    s.submitted_at[0].push(Frame(u64::MAX));
+    let t = s.now / MS;
+    s.run(t + 300);
+    for i in 0..3 {
+        assert!(!Agreement::present(&s.nodes[i]).contains(&d), "member {i}: an Admit at the last frame opened D");
+        assert_eq!(s.nodes[i].opening_admit_for_test(&d), None, "member {i}");
     }
 }

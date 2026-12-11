@@ -134,6 +134,28 @@ fn clean_object(o: &JsonObject) -> Arc<JsonObject> {
     Arc::new(m)
 }
 
+/// (S6 v1.19) An argument by its pre-v1.19 name: the key, and why it is refused, naming the new one. Every tool's
+/// parameters are flattened to the top level, so only top-level keys are read; nothing inside a change's values is.
+/// `at` (query, capture), `base` (apply) and `wait` (apply) are the keys that take "final" (@neon-reviewer).
+pub fn old_name(args: &serde_json::Map<String, Value>) -> Option<(String, String)> {
+    const WHY: &str = "this API now says \"settled\" where it said \"final\" (S6 v1.19): settled is this \
+                       machine's own view, and an action can still arrive below it and be applied";
+    for (key, value) in args {
+        let renamed = match key.as_str() {
+            "final_only" => Some("settled_only"),
+            "final_frame" => Some("settled_frame"),
+            _ => None,
+        };
+        if let Some(new) = renamed {
+            return Some((key.clone(), format!("`{key}` is now `{new}`; {WHY}")));
+        }
+        if matches!(key.as_str(), "at" | "base" | "wait") && value == "final" {
+            return Some((key.clone(), format!("`{key}: \"final\"` is now `{key}: \"settled\"`; {WHY}")));
+        }
+    }
+    None
+}
+
 /// A failed call: the envelope `{code, message, field?, details?}` as structured content and as text.
 pub fn api_err(e: ApiError) -> CallToolResult {
     CallToolResult::structured_error(serde_json::to_value(&e).expect("serializable"))
@@ -378,7 +400,7 @@ impl WorldServer {
 
     #[tool(
         name = "world_watch",
-        description = "What changed since your cursor, by whom, and what became of your own changes (final, refused, dropped; corrected if a late change altered a final one). Filter by object; waits up to wait_ms."
+        description = "What changed since your cursor, by whom, and what became of your own changes (settled, refused, dropped; corrected if a late change altered it). Filter by object; waits up to wait_ms."
     )]
     async fn world_watch(
         &self,
@@ -491,6 +513,11 @@ impl ServerHandler for WorldServer {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // (S6 v1.19, U4 a; @coordinator-opus's hard rename) An old "final" name is refused with the new one named,
+        // never ignored: a dropped `final_only` would widen a watch without a word.
+        if let Some((key, why)) = request.arguments.as_ref().and_then(old_name) {
+            return Ok(CallToolResponse::Complete(api_err(ApiError::arg(&key, why))));
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, ctx);
         let mut r = self.tool_router.call(tcc).await?;
         // rmcp reports arguments that fail to deserialize as a plain-text tool error; give them the envelope.
