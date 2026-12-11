@@ -476,8 +476,8 @@ impl Sigs {
     /// (M2 F6, [`pe_seams::Agreement::give_up_hole`]) `me` gave up on its history from `since` for good, at this
     /// member's present `at`: its pair with each of `others` goes `Desynced` from `since`, with no roots compared (all
     /// zero), unless already desynced. Each change is a [`SigEvent::Pair`]. A later frame in step clears it as any
-    /// desync clears, and "later" is past `at`: the pair's newest compared frame is raised to `at`, so a signature of a
-    /// frame below it that is compared only after the give-up (a slow member's own, or one sent late) is a
+    /// desync clears, and "later" is past `at`: the pair's newest compared frame is raised past `at`, so a signature of
+    /// a frame at or below it that is compared only after the give-up (a slow member's own, or one sent late) is a
     /// [`SigEvent::Late`] and leaves it alone. Without that, whether the give-up stood depended on whether such a frame
     /// was compared before or after it.
     pub fn give_up_pairs_of(&mut self, me: MemberKey, others: &[MemberKey], since: Frame, at: Frame) {
@@ -492,8 +492,8 @@ impl Sigs {
         }
     }
 
-    /// Pair `key` desynced from `since` with no roots compared, unless already desynced, and compared up to `at` (a
-    /// frame in step below it is late); a Pair event if it changed.
+    /// Pair `key` desynced from `since` with no roots compared, unless already desynced, and compared through `at` (a
+    /// frame in step at or below it is late); a Pair event if it changed.
     fn mark_given_up(&mut self, key: (MemberKey, MemberKey), since: Frame, at: Frame) {
         let pair = self.pairs.entry(key).or_insert(Pair {
             state: PairState::Unknown,
@@ -501,7 +501,9 @@ impl Sigs {
             first: since,
             last_in_step: None,
         });
-        pair.newest = Some(pair.newest.map_or(at, |n| n.max(at)));
+        // Past `at`, so a frame at it is late too (`evaluate` takes only frames at or past `newest`).
+        let past = Frame(at.0.saturating_add(1));
+        pair.newest = Some(pair.newest.map_or(past, |n| n.max(past)));
         if matches!(pair.state, PairState::Desynced { .. }) {
             return;
         }

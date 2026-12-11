@@ -346,8 +346,11 @@ fn a_frame_below_the_give_up_s_present_compared_after_it_leaves_the_give_up() {
         events.iter().any(|e| matches!(e, SigEvent::Late { frame, in_step: true, .. } if *frame == Frame(3 * N))),
         "the frame at 3N is late: {events:?}"
     );
+    // 4N, the present it gave up at, in step: late too (@neon-reviewer).
+    take_all(&mut s, &[sig(a, 4 * N, "d4", "w", 3), sig(b, 4 * N, "d4", "w", 3)]);
+    assert_eq!(state(&s, a, b), given_up, "the frame at the give-up's present cleared it");
     // 5N: past it, in step: the give-up clears the normal way.
-    take_all(&mut s, &[sig(a, 5 * N, "d5", "y", 3), sig(b, 5 * N, "d5", "y", 3)]);
+    take_all(&mut s, &[sig(a, 5 * N, "d5", "y", 4), sig(b, 5 * N, "d5", "y", 4)]);
     assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "a frame in step past it clears it");
 }
 
