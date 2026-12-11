@@ -340,3 +340,92 @@ fn diag_outage_seeds_at_four() {
         eprintln!("relay {relay}: seeds with Late voids (seed, summed over members) {bad:?}");
     }
 }
+
+/// Signs `author`'s head announcement naming no chain, with next-stamp frame `next`.
+fn signed_heads(s: &Sim, author: usize, next: Frame) -> crate::codec::Heads {
+    let line = Agreement::line(&s.nodes[0]);
+    let mut h =
+        crate::codec::Heads { author: s.keys.key(author), next, chains: Vec::new(), sig: pe_seams::Signature([0; 64]) };
+    h.sig = pe_seams::Signer::sign(&s.keys.signer(author), &crate::codec::heads_signing_bytes(line, &h));
+    h
+}
+
+/// Hands node 0 `h` from member `from`'s link at `at_ms`.
+fn hand_heads(s: &mut Sim, from: usize, h: crate::codec::Heads, at_ms: i64) -> Result<(), pe_seams::Fault> {
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Heads(h)));
+    let k = s.keys.key(from);
+    s.nodes[0].receive(k, Lane::Protocol, &bytes, HostTime(at_ms * MS)).map(|_| ())
+}
+
+/// Signs member `author`'s announcement with next-stamp frame `next` and hands it to node 0 by member `from`'s link.
+fn forward(s: &mut Sim, from: usize, author: usize, next: Frame, at_ms: i64) -> Result<(), pe_seams::Fault> {
+    let h = signed_heads(s, author, next);
+    hand_heads(s, from, h, at_ms)
+}
+
+/// (Dead-pair item, @neon-reviewer) The receiver's rules for a forwarded head announcement. n = 4 (seed 561): member 3
+/// is idle; node 0 is handed member 3's announcements by member 1's link, 300 ms apart (past `HEADS_MIN_NS`):
+/// - a bad signature faults the forwarder (member 1), not the author;
+/// - a strictly advancing one is taken and is a life sign of member 3's (`last_heard`);
+/// - the same frame again (a replay) and a lower one (a rewind) are dropped, and aren't life signs.
+#[test]
+fn a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward() {
+    let mut s = Sim::new(4, 561);
+    s.every_ms[3] = 0;
+    s.run(1_000);
+    let (k1, k3) = (s.keys.key(1), s.keys.key(3));
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let t = s.now / MS;
+    let heard = |s: &Sim| Agreement::last_heard(&s.nodes[0], k3);
+    // A bad signature: the forwarder's fault.
+    let mut bad = signed_heads(&s, 3, Frame(present.0 + 50));
+    bad.sig = pe_seams::Signature([7; 64]);
+    let f = hand_heads(&mut s, 1, bad, t + 300).expect_err("a bad signature is a fault");
+    assert_eq!((f.from, f.author, f.kind), (k1, Some(k3), pe_seams::FaultKind::BadSignature), "{f:?}");
+    let before = heard(&s);
+    // Strictly forward: taken, a life sign.
+    forward(&mut s, 1, 3, Frame(present.0 + 50), t + 600).expect("taken");
+    assert_eq!(heard(&s), Some(HostTime((t + 600) * MS)), "a forwarded announcement moving forward is a life sign");
+    // The same frame again (a replay), then a lower one (a rewind): dropped, no life sign.
+    forward(&mut s, 1, 3, Frame(present.0 + 50), t + 900).expect("dropped quietly");
+    forward(&mut s, 1, 3, Frame(present.0 + 40), t + 1_200).expect("dropped quietly");
+    assert_eq!(heard(&s), Some(HostTime((t + 600) * MS)), "a replay or a rewind was taken as a life sign");
+    // Forward again: taken.
+    forward(&mut s, 1, 3, Frame(present.0 + 60), t + 1_500).expect("taken");
+    assert_eq!(heard(&s), Some(HostTime((t + 1_500) * MS)));
+    assert_ne!(before, heard(&s));
+}
+
+/// (Dead-pair item, @neon-reviewer) A forwarder can't replay a re-admitted author's announcements from before its
+/// current admission: the signature doesn't bind the admission, so they are dropped by their frame. n = 4 (seed 562):
+/// member 2 is idle; node 0 is handed (by member 1's link) a signed announcement of member 2's from before member 1
+/// kicks it and admits it again, after the new `Admit` is held: dropped, no life sign.
+#[test]
+fn an_announcement_from_before_the_current_admission_is_not_taken_forwarded() {
+    use pe_seams::{Remove, RemoveReason};
+    let mut s = Sim::new(4, 562);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let k2 = s.keys.key(2);
+    let old_present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let old = signed_heads(&s, 2, Frame(old_present.0 + 10));
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = Remove { key: k2, reason: RemoveReason::Admin }.encode();
+    let e = s.builders[1].next_unsigned(Class::Protocol, present, payload);
+    let e = s.nodes[1].submit(e).expect("own Remove refused");
+    s.submitted[1].push(e.id());
+    s.submitted_at[1].push(present);
+    let t = s.now / MS;
+    s.run(t + 300);
+    let _ = admit(&mut s, 1, 2, 1);
+    let at = *s.submitted_at[1].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 500);
+    assert!(old.next < at, "the old announcement {:?} is below the new admission {at:?}", old.next);
+    // Member 2 is idle and its link quiet from here, so only the forwarded copy could be a life sign.
+    s.deaf = Some((0, s.now / MS, i64::MAX));
+    let t = s.now / MS;
+    let before = Agreement::last_heard(&s.nodes[0], k2);
+    hand_heads(&mut s, 1, old, t + 300).expect("dropped quietly");
+    assert_eq!(Agreement::last_heard(&s.nodes[0], k2), before, "an announcement from before the admission was taken");
+}

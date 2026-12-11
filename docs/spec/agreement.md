@@ -1017,7 +1017,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     connect. **A dead pair is bridged by a RelayFor peer for entries and core messages alike.** When a member C has
     heard nothing directly from A for 120 ms (since it started, if never; `RELAY_QUIET_NS`), while other members'
     votes name a head of A's that C hasn't linked, C sends `RelayFor{A, on}` to the best-linked member whose votes show
-    A's newest head, and repeats it every second. That member forwards to C what it gets first-hand from A: A's
+    A's newest head, and repeats it every second. (Dead-pair item) C also asks when nothing of A's moves but A's link
+    to C is silent past `outage_silence_s`: an idle A's head announcements are then all C lacks, and without them C's
+    horizon holds at A's last one. That ask goes to the best-linked member (`link_rank`); one that doesn't hear A
+    either refuses and is avoided for 10 s, and a forwarder C hasn't heard for 1 s is left for the next best
+    (`RELAY_PEER_SILENT_NS`). A forwarder keeps its subscriptions, and passes on A's head announcements it takes
+    first-hand (below), in either relay mode [V, `an_idle_member_across_a_dead_link_doesnt_hold_the_settled_frame`:
+    10.25 s of settled-frame lag in a 10 s dark window before, 0.5 s after]. That member forwards to C what it gets
+    first-hand from A: A's
     entries as `Entries`, and A's proposals, votes, timeouts and self-test reports as `Relayed{A, message}`, which C
     takes as A's (once: a forwarded message is never forwarded again, and a block fetch isn't forwarded). A, which
     hears nothing from C either, does the same for C, so votes cross the pair both ways: C's votes count in views A
@@ -1297,8 +1304,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its
     next-stamp frame: the highest of its current chain's last stamp, the highest frame its driver passed to `stepped`
     (S3 v1.22: the driver stamps nothing below it; pe-app clamps its stamps there) and its admission frame. Signed by
-    the author (domain `pe.agree.heads.v1`, with the line), taken only from the author itself, at most one checked per
-    100 ms per author, and never one whose next-stamp frame is below the last taken. The announced heads count as
+    the author (domain `pe.agree.heads.v1`, with the line), taken from the author itself or forwarded on the relay path
+    (dead-pair item: a dead pair's forwarder passes on the announcements it takes first-hand, once), at most one
+    checked per 100 ms per author, never one whose next-stamp frame is below the last taken, and never one below the
+    author's current admission frame (the signature doesn't bind the admission). A forwarded copy is taken only if
+    its next-stamp frame is strictly above the last taken, so a forwarder can delay an announcement but not forge
+    (a bad signature faults the forwarder), rewind or replay one; a forwarded copy taken is a life sign of its
+    author's (`last_heard`) [V, `a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward`,
+    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. The announced heads count as
     known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
     one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
     announcements go on. The signed next-stamp frame is kept as sent (the never-back check compares signed values)
@@ -1312,8 +1325,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     import) counts as held through. A false signed head is asked for for good, within the refetch's bounds (the
     back-off caps at 16 times the retry, to the author and a few peers); in the row where an author signs its chain at
     seq `u64::MAX`, the members lied to finalize as before and the liar's own finality stalls [V]. An announcement of a
-    member that left is dropped. Known limits: announcements aren't forwarded, so a member reached only through a
-    forwarder (scale fix 5.1) still has an idle author hold its horizon, as before; and after a restart an author
+    member that left is dropped. Known limit: after a restart an author
     knows its old chain only as far as its save, so a peer holding less than its true head can let the horizon pass
     the rest (speed only, and rare). Tests (node_tests/stamps.rs): an idle author's announcements let the horizon pass its last stamp
     (red: the horizon stays at its last stamp, frame 60 against a present of 240); a lost tail in a stall fills

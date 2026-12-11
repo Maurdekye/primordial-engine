@@ -1089,6 +1089,9 @@ const RELAY_GRACE_NS: i64 = 1_000_000_000;
 const RELAY_TRAIL_MIN_NS: i64 = 500_000_000;
 /// (B): a peer that refused, or was left for trailing, isn't asked again for that author for this long.
 const RELAY_AVOID_NS: i64 = 10_000_000_000;
+/// (Dead-pair item) A forwarder silent here this long is left for the next best: four of its head announcements'
+/// periods ([`HEADS_EVERY_NS`]).
+const RELAY_PEER_SILENT_NS: i64 = 1_000_000_000;
 
 /// (Row 5's tick budget) Entries [`Node::repredict`] links between two checks of the tick's link budget.
 const LINK_CHUNK: usize = 32;
@@ -2301,12 +2304,11 @@ impl Node {
     fn manage_relays(&mut self) {
         let now = self.now.0;
         self.started.get_or_insert(now);
-        if self.cfg.relay {
-            return;
-        }
         let members = self.cfg.members.clone();
         self.relay_avoid.retain(|_, t| *t > now);
-        // Forwarder: stop for an author this member no longer hears itself, or one that left, and say so.
+        // Forwarder, in either relay mode (a requester may ask one with the old relay on, and it forwards head
+        // announcements to its subscribers then too, @neon-reviewer): stop for an author this member no longer hears
+        // itself, or one that left, and say so.
         let stale: Vec<MemberKey> =
             self.relay_subs.keys().filter(|a| !members.contains(a) || self.link_silent(a)).copied().collect();
         for a in stale {
@@ -2321,6 +2323,9 @@ impl Node {
             s.retain(|c| members.contains(c));
         }
         self.relay_subs.retain(|_, s| !s.is_empty());
+        if self.cfg.relay {
+            return;
+        }
         // Requester.
         self.relay_asks.retain(|a, r| members.contains(a) && members.contains(&r.peer));
         let lag_ns = (self.cut_lag_frames() as i64).saturating_mul(1_000_000_000) / i64::from(self.rate_hz.max(1));
@@ -2335,6 +2340,14 @@ impl Node {
             let ahead = self.claimed_ahead(a);
             let lossy = self.lossy_until.get(&a).is_some_and(|t| *t > now);
             if let Some(mut r) = self.relay_asks.remove(&a) {
+                // A forwarder this member no longer hears can't forward, and can't say it won't: leave it for the next
+                // best (@neon-reviewer's Low; an idle author's ask has no trailing check to do it). Well above
+                // `HEADS_EVERY_NS`, so an idle forwarder's jitter doesn't flap it.
+                if self.silent_ns(&r.peer) > RELAY_PEER_SILENT_NS {
+                    self.relay_avoid.insert((a, r.peer), now.saturating_add(RELAY_AVOID_NS));
+                    self.send_relay_for(r.peer, a, false);
+                    continue;
+                }
                 // Off only once the direct link has delivered cleanly for a while.
                 if silent || lossy {
                     r.clean_since = None;
@@ -3774,6 +3787,12 @@ impl Node {
         if self.announced_opened.get(&h.author).is_some_and(|f| *f != opened) {
             self.forget_announcement(&h.author);
         }
+        // An announcement from before the author's current admission says nothing of it: its Node stamps nothing
+        // below its admission frame (`own_next`). The signature doesn't bind the admission, so without this a forwarder
+        // holding a re-admitted author's old announcements could replay them as new (@neon-reviewer).
+        if h.next < opened {
+            return Ok(());
+        }
         if let Some((next, _, when)) = self.announced.get(&h.author)
             && (h.next < *next || (forwarded && h.next == *next) || at.0.saturating_sub(when.0) < HEADS_MIN_NS)
         {
@@ -3792,8 +3811,9 @@ impl Node {
             self.last_heard.insert(author, at);
         } else if let Some(subs) = self.relay_subs.get(&author).filter(|s| !s.is_empty()) {
             // Taken first-hand: on to the members this one relays the author for, as its entries go
-            // ([`Node::relay_entry`]). Only first-hand copies go on, so a copy is forwarded at most once. In either relay
-            // mode: the setting is local, and only a requester's ask puts it in `relay_subs` (@engine-architect's Low).
+            // ([`Node::relay_entry`]). Only first-hand copies go on, so a copy is forwarded at most once. In either
+            // relay mode: the setting is local, and only a requester's ask puts it in `relay_subs` (@engine-architect's
+            // Low).
             let b = Bytes::from(codec::encode(&Wire::Heads(h.clone())));
             for c in subs.iter().filter(|c| **c != from) {
                 self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
