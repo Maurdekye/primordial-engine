@@ -169,10 +169,11 @@ pub struct Sigs {
     own_off_grid: u64,
     /// On-demand signatures by (frame, digest): the root and revision signed, for reuse.
     on_demand: BTreeMap<(Frame, Hash), (Hash, u64)>,
-    /// (M2 F6, [`Sigs::give_up_pairs_of`]) The member that gave up its history for good, and the hole's low frame:
-    /// every pair with it stays desynced from there, whatever compares in step below it, until a re-base
-    /// ([`Sigs::restart_pairs_of`]) clears it (@engine-architect's M1 on fe479d130).
-    gave_up: Option<(MemberKey, Frame)>,
+    /// (M2 F6, [`Sigs::give_up_pairs_of`]) The member that gave up its history for good, the hole's low frame, and
+    /// this member's present when it gave up: every pair with it stays desynced from the hole, whatever compares in
+    /// step below the present it gave up at, until a re-base ([`Sigs::restart_pairs_of`]) clears it
+    /// (@engine-architect's M1 on fe479d130).
+    gave_up: Option<(MemberKey, Frame, Frame)>,
 }
 
 impl Sigs {
@@ -381,7 +382,7 @@ impl Sigs {
         }
         // A frame in step below the hole says nothing of the frames from it: a given-up pair stays desynced
         // (a late signature of the giver's below the hole, or a pair rebuilt from the held signatures).
-        if let Some((me, since)) = self.gave_up
+        if let Some((me, since, _)) = self.gave_up
             && (a == me || b == me)
             && frame < since
             && !matches!(pair.state, PairState::Desynced { .. })
@@ -442,11 +443,13 @@ impl Sigs {
             for f in frames {
                 self.evaluate(a, b, f);
             }
-            // (@engine-architect's M1 on fe479d130) The give-up isn't in the held signatures: it is put back.
-            if let Some((me, since)) = self.gave_up
+            // (@engine-architect's M1 on fe479d130) The give-up isn't in the held signatures: it is put back, unless
+            // the pair has since cleared the normal way, in step at a frame past the present it gave up at.
+            if let Some((me, since, at)) = self.gave_up
                 && (a == me || b == me)
+                && self.pairs.get(&(a, b)).is_none_or(|p| p.last_in_step.is_none_or(|f| f <= at))
             {
-                self.mark_given_up((a, b), since);
+                self.mark_given_up((a, b), since, at);
             }
         }
         let signing: BTreeSet<MemberKey> = self.held.keys().map(|(_, k)| *k).collect();
@@ -458,7 +461,7 @@ impl Sigs {
     /// `base`: every pair with `me` in it starts again (`Unknown`, compared afresh from `base`), and its own held
     /// signatures and on-demand ones, which were of the replaced world, go. Other members' pairs are untouched.
     pub fn restart_pairs_of(&mut self, me: MemberKey, base: Frame) {
-        if self.gave_up.is_some_and(|(m, _)| m == me) {
+        if self.gave_up.is_some_and(|(m, _, _)| m == me) {
             self.gave_up = None;
         }
         for ((a, b), p) in self.pairs.iter_mut() {
@@ -470,29 +473,37 @@ impl Sigs {
         self.on_demand.clear();
     }
 
-    /// (M2 F6, [`pe_seams::Agreement::give_up_hole`]) `me` gave up on its history from `since` for good: its pair
-    /// with each of `others` goes `Desynced` from `since`, with no roots compared (all zero), unless already desynced.
-    /// Each change is a [`SigEvent::Pair`]. A later frame in step clears it as any desync clears.
-    pub fn give_up_pairs_of(&mut self, me: MemberKey, others: &[MemberKey], since: Frame) {
-        let since = match self.gave_up {
-            Some((m, s)) if m == me => s.min(since),
-            _ => since,
+    /// (M2 F6, [`pe_seams::Agreement::give_up_hole`]) `me` gave up on its history from `since` for good, at this
+    /// member's present `at`: its pair with each of `others` goes `Desynced` from `since`, with no roots compared (all
+    /// zero), unless already desynced. Each change is a [`SigEvent::Pair`]. A later frame in step clears it as any
+    /// desync clears, and "later" is past `at`: the pair's newest compared frame is raised past `at`, so a signature of
+    /// a frame at or below it that is compared only after the give-up (a slow member's own, or one sent late) is a
+    /// [`SigEvent::Late`] and leaves it alone. Without that, whether the give-up stood depended on whether such a frame
+    /// was compared before or after it.
+    pub fn give_up_pairs_of(&mut self, me: MemberKey, others: &[MemberKey], since: Frame, at: Frame) {
+        let (since, at) = match self.gave_up {
+            Some((m, s, a)) if m == me => (s.min(since), a.max(at)),
+            _ => (since, at),
         };
-        self.gave_up = Some((me, since));
+        self.gave_up = Some((me, since, at));
         for &k in others.iter().filter(|k| **k != me) {
             let key = if me < k { (me, k) } else { (k, me) };
-            self.mark_given_up(key, since);
+            self.mark_given_up(key, since, at);
         }
     }
 
-    /// Pair `key` desynced from `since` with no roots compared, unless already desynced; a Pair event if it changed.
-    fn mark_given_up(&mut self, key: (MemberKey, MemberKey), since: Frame) {
+    /// Pair `key` desynced from `since` with no roots compared, unless already desynced, and compared through `at` (a
+    /// frame in step at or below it is late); a Pair event if it changed.
+    fn mark_given_up(&mut self, key: (MemberKey, MemberKey), since: Frame, at: Frame) {
         let pair = self.pairs.entry(key).or_insert(Pair {
             state: PairState::Unknown,
             newest: None,
             first: since,
             last_in_step: None,
         });
+        // Past `at`, so a frame at it is late too (`evaluate` takes only frames at or past `newest`).
+        let past = Frame(at.0.saturating_add(1));
+        pair.newest = Some(pair.newest.map_or(past, |n| n.max(past)));
         if matches!(pair.state, PairState::Desynced { .. }) {
             return;
         }

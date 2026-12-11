@@ -293,7 +293,8 @@ fn giving_up_a_hole_desyncs_this_member_s_pairs_until_a_frame_is_in_step_again()
     take_all(&mut s, &[sig(d, N, "d", "x", 1)]);
     let _ = s.take_events();
     let low = Frame(2 * N + 7);
-    s.give_up_pairs_of(b, &[a, b, c, d], low);
+    // Given up with the present at N, the newest frame compared: 2N below is still compared, not late.
+    s.give_up_pairs_of(b, &[a, b, c, d], low, Frame(N));
     let given_up = |last| PairState::Desynced { since: low, roots: [Hash([0; 32]); 2], last_in_step: last };
     assert_eq!(state(&s, a, b), given_up(Some(Frame(N))), "b with a");
     assert_eq!(state(&s, b, c), given_up(Some(Frame(N))), "b with c");
@@ -320,4 +321,51 @@ fn giving_up_a_hole_desyncs_this_member_s_pairs_until_a_frame_is_in_step_again()
     s.restart_pairs_of(b, Frame(2 * N));
     take_all(&mut s, &[sig(a, 3 * N, "d3", "z", 3), sig(b, 3 * N, "d3", "z", 3)]);
     assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(3 * N) }, "after the re-base: in step");
+}
+
+// (No-keeper pairs on a slow member) A frame below the present the give-up happened at, compared only after it (a
+// slow member's own signature of a frame it stepped before giving up), is late: it doesn't clear the give-up, even
+// above the hole. Only a frame in step past that present does. Before the fix, the frame at 3N cleared it, so the
+// outcome depended on whether that frame was compared before or after the give-up.
+#[test]
+fn a_frame_below_the_give_up_s_present_compared_after_it_leaves_the_give_up() {
+    let (a, b) = (k(1), k(2));
+    let mut s = Sigs::new(N);
+    take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "r", 1)]);
+    let low = Frame(N / 2);
+    let at = Frame(4 * N);
+    s.give_up_pairs_of(b, &[a, b], low, at);
+    let given_up = PairState::Desynced { since: low, roots: [Hash([0; 32]); 2], last_in_step: Some(Frame(N)) };
+    assert_eq!(state(&s, a, b), given_up);
+    let _ = s.take_events();
+    // 3N: above the hole, below the present it gave up at, and in step: late.
+    take_all(&mut s, &[sig(a, 3 * N, "d3", "z", 2), sig(b, 3 * N, "d3", "z", 2)]);
+    assert_eq!(state(&s, a, b), given_up, "a frame below the give-up's present cleared it");
+    let events = s.take_events();
+    assert!(
+        events.iter().any(|e| matches!(e, SigEvent::Late { frame, in_step: true, .. } if *frame == Frame(3 * N))),
+        "the frame at 3N is late: {events:?}"
+    );
+    // 4N, the present it gave up at, in step: late too (@neon-reviewer).
+    take_all(&mut s, &[sig(a, 4 * N, "d4", "w", 3), sig(b, 4 * N, "d4", "w", 3)]);
+    assert_eq!(state(&s, a, b), given_up, "the frame at the give-up's present cleared it");
+    // 5N: past it, in step: the give-up clears the normal way.
+    take_all(&mut s, &[sig(a, 5 * N, "d5", "y", 4), sig(b, 5 * N, "d5", "y", 4)]);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "a frame in step past it clears it");
+}
+
+// (@engine-architect's Low on the no-keeper fix) A pair that cleared the give-up the normal way, in step past the
+// present it gave up at, stays in step when a kick drops signatures and the pair is rebuilt from the held ones:
+// the rebuild puts the give-up back only if no frame past that present was in step.
+#[test]
+fn a_give_up_cleared_past_its_present_isn_t_put_back_by_a_rebuild() {
+    let (a, b) = (k(1), k(2));
+    let mut s = Sigs::new(N);
+    take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "r", 1)]);
+    s.give_up_pairs_of(b, &[a, b], Frame(N / 2), Frame(4 * N));
+    take_all(&mut s, &[sig(a, 5 * N, "d5", "y", 2), sig(b, 5 * N, "d5", "y", 2)]);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "cleared past the give-up's present");
+    // a's signature at N goes (a kick held at it, then undone): the pair is rebuilt from what is left.
+    s.retain_by(&[a, b], |key, f| !(*key == a && f.0 == N));
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "the rebuild put the give-up back");
 }

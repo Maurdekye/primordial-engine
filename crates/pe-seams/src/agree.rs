@@ -901,9 +901,11 @@ pub trait Agreement: EntrySource + Send {
     /// history it lacks from `low` for good: no member could serve it (the history fetch failed with every holder
     /// refusing). Its frame signatures stay held above the hole, so it can't compare with any other member any more:
     /// each of its pairs with a present member goes [`crate::PairState::Desynced`] from `low`, with no roots compared
-    /// (both all zero). The pairs are the one truth every reader takes it from. A pair that compares again later (a
-    /// keeper appears, a fetch succeeds and the member re-bases) leaves it the normal way. A no-op in a source without
-    /// frame signatures.
+    /// (both all zero). The pairs are the one truth every reader takes it from. A pair that compares in step at a frame
+    /// past this member's present when it gave up (or after a re-base, once a keeper appears and a fetch succeeds)
+    /// leaves it the normal way; a frame below that present, compared only after the give-up, is late and changes
+    /// nothing, so the outcome doesn't depend on when a slow member's signatures are compared. A no-op in a source
+    /// without frame signatures.
     fn give_up_hole(&mut self, low: Frame) {
         let _ = low;
     }
