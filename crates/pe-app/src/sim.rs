@@ -9194,6 +9194,9 @@ pub(crate) mod tests {
         /// (A4; C5 (b)) B's longest single tick while a fetch ran, and the frames it signed hand entries in then: the
         /// world keeps reacting, so ticks stay short and the hands keep going.
         history_tick_max: Duration,
+        /// Every such tick's time, in order: [`assert_ticks`] bounds their median, so one tick a busy machine preempted
+        /// doesn't decide the row.
+        history_ticks: Vec<Duration>,
         history_hand_frames: (u64, u64),
         /// (M2 A4 S2) B's ticks with a history job open, and those whose status said how far behind it is (the
         /// user's indicator during a background catch-up).
@@ -9306,6 +9309,20 @@ pub(crate) mod tests {
                 most
             })
         }
+
+        /// The time at quantile `q` (0 to 1) of B's ticks while a fetch ran, its swap's apart; zero if none ran.
+        fn history_tick_at(&self, q: f64) -> Duration {
+            let mut t = self.history_ticks.clone();
+            t.sort_unstable();
+            let i = ((t.len().saturating_sub(1)) as f64 * q).round() as usize;
+            t.get(i).copied().unwrap_or_default()
+        }
+
+        /// How many of B's ticks while a fetch ran took over `frames` frame periods, its swap's apart.
+        fn history_ticks_over(&self, frames: u32) -> usize {
+            let frame = Duration::from_nanos(1_000_000_000 / u64::from(RATE.hz()));
+            self.history_ticks.iter().filter(|t| **t > frame * frames).count()
+        }
     }
 
     impl std::fmt::Display for JoinSeen {
@@ -9355,13 +9372,18 @@ pub(crate) mod tests {
             writeln!(
                 f,
                 "B's history fetches: {} started, {} done; the longest {:.3} s on scripted host time, {:.3} s of B's \
-                 real tick time; while one ran, B's longest tick {:.1} ms ({}), its swap's tick {:.1} ms at frame {}, \
-                 and its chain grew in {} of {} ticks; \
+                 real tick time; while one ran, B's ticks took a median {:.2} ms and a 99th percentile {:.2} ms, {} of {} over a frame and {} over three, its \
+                 longest {:.1} ms ({}), its swap's tick {:.1} ms at frame {}, and its chain grew in {} of {} ticks; \
                  ticks B didn't count itself present from its first fetch on: {}",
                 self.history.0,
                 self.history.1,
                 self.history.2 as f64 / 1e9,
                 self.history_real.as_secs_f64(),
+                self.history_tick_at(0.5).as_secs_f64() * 1e3,
+                self.history_tick_at(0.99).as_secs_f64() * 1e3,
+                self.history_ticks_over(1),
+                self.history_ticks.len(),
+                self.history_ticks_over(3),
                 self.history_tick_max.as_secs_f64() * 1e3,
                 self.history_tick_phases,
                 self.history_swap.1.as_secs_f64() * 1e3,
@@ -9719,6 +9741,7 @@ pub(crate) mod tests {
                         seen.history_tick_phases = phase_ms(&st.phases, &phases);
                     }
                     seen.history_tick_max = seen.history_tick_max.max(took);
+                    seen.history_ticks.push(took);
                     let head = bs.local.as_ref().map_or(0, |l| l.chain.head().1);
                     seen.history_hand_frames.0 += 1;
                     seen.history_hand_frames.1 += u64::from(head > last_head);
@@ -9990,18 +10013,33 @@ pub(crate) mod tests {
     /// The row's tick budgets, asserted after [`assert_clean`] (so a slow tick doesn't hide another finding):
     /// - every founder's tick that took or answered an image ask is under one frame period: the donor's re-step runs
     ///   off the simulation thread (@engine-architect's acceptance for the donor's hold);
-    /// - every tick of B's while its history fetch runs is under one frame period, but the tick of the history job's
-    ///   swap, which may take up to 1.5: an R2 swap takes about a frame by design (@engine-architect's swap allowance).
+    /// - B's ticks while its history fetch runs stay short: their median is under half a frame period, at most 1 in 100
+    ///   goes over one, and none reaches 15 (250 ms: a stall). These bound the ticks as a whole, not each tick under a
+    ///   frame: that is a wall-clock bound one preempted tick breaks (the 180 s row's longest was 20.8 ms on hosted
+    ///   linux-x64 twice, runs 48784822826 and 48794454233; Windows passed), and with other builds running here single
+    ///   ticks took 64 and 134 ms while at most 0.28 % went over a frame (diverge-eng's rk/ftm3, ftm4). Each bound
+    ///   fails when a stall is put on B's tick while its history job runs (reds at the job's step site: 20 ms on every
+    ///   25th tick, 9 ms on every tick, 300 ms once). Moving the history job itself onto B's tick doesn't stall B in
+    ///   these rows, whether it steps 8 frames a tick or all it can: its feed paces it, and the in-fetch ticks then
+    ///   look like the threaded job's (0.24-0.74 % over a frame, longest 60-172 ms);
+    /// - the tick of the history job's swap takes under 1.5 frame periods: an R2 swap takes about a frame by design
+    ///   (@engine-architect's swap allowance).
+    ///
+    /// B's bounds come first, so a stall on B's tick fails on them rather than on a donor's.
     fn assert_ticks(seen: &JoinSeen) {
         let frame = Duration::from_nanos(1_000_000_000 / u64::from(RATE.hz()));
+        let median = seen.history_tick_at(0.5);
+        assert!(median < frame / 2, "B's ticks during its fetch took a median {median:?}, over half a frame: {seen}");
+        let (over, of) = (seen.history_ticks_over(1), seen.history_ticks.len());
+        assert!(over * 100 <= of, "{over} of B's {of} ticks during its fetch took over a frame, past 1 in 100: {seen}");
+        assert!(seen.history_tick_max < frame * 15, "a tick of B's during its fetch took over 250 ms: {seen}");
+        assert!(seen.history_swap.1 < frame * 3 / 2, "B's history swap tick took over 1.5 frames: {seen}");
         for (i, (took, answered)) in seen.donor_ask_tick_max.iter().zip(&seen.donor_answer_tick_max).enumerate() {
             assert!(
                 *took < frame && *answered < frame,
                 "founder {i}'s tick with an image ask took over a frame: {seen}"
             );
         }
-        assert!(seen.history_tick_max < frame, "a tick of B's during its fetch took over a frame: {seen}");
-        assert!(seen.history_swap.1 < frame * 3 / 2, "B's history swap tick took over 1.5 frames: {seen}");
     }
 
     /// (F5 owed row 5, @fable-reviewer: the backup kick against a slow joiner the inviter counted as joined) The 180 s
@@ -10377,7 +10415,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The rows that bound B's and the donors' ticks in wall time ([`assert_ticks`]): a frame period, a swap tick 1.5.
+    /// The rows that bound B's and the donors' ticks in wall time ([`assert_ticks`]): a donor's tick a frame period, B's
+    /// in-fetch ticks a median of half a frame, 1 in 100 over a frame and none over 250 ms, a swap tick 1.5.
     /// Wall time grows with machine load, so they run alone (@coordinator-opus's ruling, 2026-12-10): the parallel
     /// pe-app pass skips `sim::tests::timed::`, and a step of their own runs it with `--test-threads=1`
     /// (scripts/candidate_checks.sh).
