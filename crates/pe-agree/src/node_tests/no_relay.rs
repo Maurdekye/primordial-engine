@@ -162,9 +162,10 @@ fn one_dead_link_at_three_members_delays_entries_but_voids_none() {
         show(&format!("n = 3, {} s dark, seed {seed}", dark / 1000), &off, &on);
         assert_eq!(off.late, 0, "seed {seed}: entries over the dead link voided as late");
         assert!(off.delay.3 > 0 && off.delay_after.3 > 0, "seed {seed}: no entries seen: {off:?}");
-        // (M2 F6, note 3) Without the relay the member across the dead link is unheard by one of the others, so their
-        // settled frame may stand still for the dark window; entries still arrive (above) and none is void.
-        let _ = off.lag;
+        // (Dead-pair item) Without the relay, the member across the dead link still reaches member 0: its entries and
+        // signed head announcements come through the others, so member 0's settled frame keeps moving in the window.
+        assert!(off.lag.0 < 1_000, "seed {seed}: the settled frame stood still in the window: {off:?}");
+        assert!(off.lag.2 < 1_000, "seed {seed}: the settled frame stopped: {off:?}");
     }
 }
 
@@ -175,6 +176,7 @@ fn one_dead_link_at_four_members_delays_entries_but_voids_none() {
         let on = on_too().then(|| dead_pair(4, 10_000, seed, true));
         show(&format!("n = 4, 10 s dark, seed {seed}"), &off, &on);
         assert_eq!(off.late, 0, "seed {seed}: entries over the dead link voided as late");
+        assert!(off.lag.0 < 1_000, "seed {seed}: the settled frame stood still in the window: {off:?}");
         assert!(off.lag.2 < 1_000, "seed {seed}: the final cut stopped: {off:?}");
     }
 }
@@ -205,6 +207,7 @@ fn one_dead_link_at_eight_members_delays_entries_but_voids_none() {
         let on = on_too().then(|| dead_pair(8, 10_000, seed, true));
         show(&format!("n = 8, 10 s dark, seed {seed}"), &off, &on);
         assert_eq!(off.late, 0, "seed {seed}: entries over the dead link voided as late");
+        assert!(off.lag.0 < 1_000, "seed {seed}: the settled frame stood still in the window: {off:?}");
         assert!(off.lag.2 < 1_000, "seed {seed}: the final cut stopped: {off:?}");
     }
 }

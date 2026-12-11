@@ -2369,15 +2369,22 @@ impl Node {
             }
             // A new relay: the author is quiet here while its chain moves in others' votes. Quiet is a shorter silence
             // than the outage mark's, since others' votes show it is sending (`RELAY_QUIET_NS`).
-            let Some((chain, seq)) = ahead else { continue };
+            // (Dead-pair item) Or, with nothing of it moving, its link here is silent: an idle author's head
+            // announcements then reach this member only forwarded, and without them its horizon holds at the last one.
+            // Asked of the best-linked member; one that doesn't hear the author either refuses, and is avoided a while.
             let quiet = silent || self.silent_ns(&a) > RELAY_QUIET_NS;
-            if !quiet || self.relay_asks.len() >= members.len().saturating_sub(1) {
+            if !quiet || (ahead.is_none() && !silent) || self.relay_asks.len() >= members.len().saturating_sub(1) {
                 continue;
             }
-            let peer = self
-                .holders_by_link(a, chain, seq)
-                .into_iter()
-                .find(|p| !self.relay_avoid.contains_key(&(a, *p)) && !self.link_silent(p));
+            let usable = |p: &MemberKey| !self.relay_avoid.contains_key(&(a, *p)) && !self.link_silent(p);
+            let peer = match ahead {
+                Some((chain, seq)) => self.holders_by_link(a, chain, seq).into_iter().find(usable),
+                None => {
+                    let mut ps: Vec<MemberKey> = members.iter().copied().filter(|p| *p != me && *p != a).collect();
+                    ps.sort_by_key(|p| self.link_rank(p));
+                    ps.into_iter().find(usable)
+                }
+            };
             let Some(peer) = peer else { continue };
             self.relay_asks.insert(a, RelayAsk { peer, began: now, sent: now, clean_since: None, waiting: None });
             self.send_relay_for(peer, a, true);
@@ -3748,10 +3755,16 @@ impl Node {
     }
 
     fn take_heads(&mut self, from: PeerId, h: codec::Heads, at: HostTime) -> Result<(), Fault> {
-        if h.author != from || self.relaying.is_some() {
-            let detail = "a head announcement not from its author".to_string();
+        if self.relaying.is_some() {
+            let detail = "a head announcement inside a relayed batch".to_string();
             return Err(self.fault(from, Some(h.author), FaultKind::Protocol, detail));
         }
+        // (Dead-pair item, @engine-architect's ruling) A copy another member forwards (the author's link to this one is
+        // dead, and this one asked it for a relay) is taken like the author's own, but only if it moves the author's
+        // next-stamp frame forward. The signature stops a forged one and the never-back check a rewound one; requiring
+        // a step forward stops a forwarder replaying the last one to keep a gone author looking current. A forwarder
+        // can only delay an announcement, as a slow link can.
+        let forwarded = h.author != from;
         if h.author == self.me || !self.cfg.members.contains(&h.author) {
             return Ok(());
         }
@@ -3762,7 +3775,7 @@ impl Node {
             self.forget_announcement(&h.author);
         }
         if let Some((next, _, when)) = self.announced.get(&h.author)
-            && (h.next < *next || at.0.saturating_sub(when.0) < HEADS_MIN_NS)
+            && (h.next < *next || (forwarded && h.next == *next) || at.0.saturating_sub(when.0) < HEADS_MIN_NS)
         {
             return Ok(());
         }
@@ -3773,8 +3786,20 @@ impl Node {
         // be a stamp lead (up to 3 s) past this member's present, so it is no fault: the horizon clamps it where it
         // counts it, at the present plus the frame tolerance, as `Progress` is clamped, so one lie moves the horizon no
         // further than that (@fable-reviewer and @engine-architect on e69000341).
-        self.announced_sigs.insert(h.author, h.sig);
         let author = h.author;
+        if forwarded {
+            // A life sign of its author's (join alignment A2/A3): it signed a frame newer than any taken here.
+            self.last_heard.insert(author, at);
+        } else if let Some(subs) = self.relay_subs.get(&author).filter(|s| !s.is_empty()) {
+            // Taken first-hand: on to the members this one relays the author for, as its entries go
+            // ([`Node::relay_entry`]). Only first-hand copies go on, so a copy is forwarded at most once. In either relay
+            // mode: the setting is local, and only a requester's ask puts it in `relay_subs` (@engine-architect's Low).
+            let b = Bytes::from(codec::encode(&Wire::Heads(h.clone())));
+            for c in subs.iter().filter(|c| **c != from) {
+                self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
+            }
+        }
+        self.announced_sigs.insert(h.author, h.sig);
         self.announced.insert(h.author, (h.next, h.chains, at));
         self.announced_opened.insert(author, opened);
         self.check_promise(author, None);
@@ -4968,15 +4993,7 @@ impl Agreement for Node {
                 }
                 Ok(())
             }
-            Wire::Heads(h) => {
-                let author = h.author;
-                let r = self.take_heads(from, h, at);
-                // A relayed announcement its origin signed is a life sign of the origin's (join alignment A2/A3).
-                if r.is_ok() && self.relaying.is_some() && author == from {
-                    self.last_heard.insert(from, at);
-                }
-                r
-            }
+            Wire::Heads(h) => self.take_heads(from, h, at),
             Wire::FrameSig(f) => self.take_frame_sig(from, f, at),
             Wire::Progress { stepped, heads, lateness } => {
                 let mine = self.my_head.map(|(k, _, _)| k);
