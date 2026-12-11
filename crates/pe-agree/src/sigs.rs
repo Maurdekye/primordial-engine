@@ -499,7 +499,7 @@ impl Sigs {
             first: since,
             last_in_step: None,
         });
-        let _ = at;
+        pair.newest = Some(pair.newest.map_or(at, |n| n.max(at)));
         if matches!(pair.state, PairState::Desynced { .. }) {
             return;
         }
