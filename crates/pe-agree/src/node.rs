@@ -573,8 +573,7 @@ pub struct Node {
     /// the coordinator's ruling (c)). Arrivals at or above it are dropped while it is set; the range refetch asks for it
     /// again only once the author's queue has room ([`Node::ask_ranges`]).
     shed_from: BTreeMap<ChainKey, u64>,
-    /// Per author: the highest stamp of its linked heads (the start of its honest allowance), at most this member's
-    /// reach for a stamp ([`Node::stamp_cap`]).
+    /// Per author: the highest stamp of its linked heads (the start of its honest allowance).
     held_high: BTreeMap<MemberKey, Frame>,
     /// (Stamp-ahead item) Linked entries held back: stamped past this member's reach ([`Node::reach`]), so not yet in
     /// effect (not in `predicted`, the fold or the frames' sets). By stamp; [`Node::release_ahead`] puts each in
@@ -1937,8 +1936,7 @@ impl Node {
     fn defer_allowance(&self, author: MemberKey, stamp: Frame) -> usize {
         let b = self.cfg.rate_budget(self.rate_hz);
         let from = self.held_high.get(&author).copied().or_else(|| Some(self.opened_at(&author)));
-        // (Stamp-ahead item) Up to the later of the present and the stamp, the stamp at most this member's reach.
-        let stamp = stamp.min(self.reach());
+        // (Stamp-ahead item) Raw stamps at both ends, in saturating arithmetic: a far-ahead one enters no overflow.
         let to = self.present.map_or(stamp, |p| p.max(stamp));
         let frames = from.map_or(to.0, |f| to.0.saturating_sub(f.0));
         let per_frame = b.per_s / f64::from(self.rate_hz.max(1));
@@ -2841,9 +2839,10 @@ impl Node {
                 if let Some(st) =
                     self.pred_head.get(&key).and_then(|(_, h)| self.log.get(&key, h)).map(|e| e.entry.stamp)
                 {
-                    // (Stamp-ahead item, @design-reviewer's L1) Capped: a held-back head would otherwise shrink the
-                    // allowance to a burst until the present passed its stamp.
-                    let st = st.min(self.stamp_cap());
+                    // (Stamp-ahead item) Raw, as the stamp `defer_allowance` measures to: both ends of that span
+                    // are raw stamps in saturating arithmetic, so a held-back head enters no overflow or walk, and an
+                    // honest author whose clock runs far ahead keeps its allowance (a cap on one end alone would
+                    // shrink it to a burst).
                     let h = self.held_high.entry(author).or_insert(st);
                     *h = (*h).max(st);
                 }
@@ -3527,6 +3526,12 @@ impl Node {
             linked += 1;
             let e = (*e).clone();
             let id = e.id();
+            // (Mutation, the stamp-ahead item's red control, @engine-architect) Park a far-ahead entry beside its chain
+            // instead of linking it: its successors stay unlinked here, so their verdicts are never decided here.
+            if self.mutated(Mutation::StampAheadOutOfChain) && e.entry.stamp > self.reach() {
+                self.held_ahead.insert((e.entry.stamp, key, id));
+                break;
+            }
             head = Some((e.entry.seq, id));
             // (M2 F6) BackStamped, judged in chain order as it links (pe-log's rule): stamped below the chain's highest
             // stamp so far. Never served; the chain goes on past it.
@@ -4954,6 +4959,11 @@ impl Agreement for Node {
             && self.log.get(&k, &id).is_some_and(|h| entry.stamp < h.entry.stamp)
         {
             return Err(SubmitError::BelowOwnStamp);
+        }
+        // (Stamp-ahead item, @design-reviewer's L4) Never sign an entry the others would hold back: stamped past this
+        // member's reach. Retryable at a lower stamp.
+        if entry.stamp > self.reach() {
+            return Err(SubmitError::StampAhead);
         }
         // Never sign more than the rate allows for the stamps (@fable-reviewer's trap 3): an honest chain then always
         // fits the implausible-pair rule, which allows twice the burst. Retryable at a later stamp.

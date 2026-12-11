@@ -1034,10 +1034,12 @@ fn a_no_row_key_s_entries_leave_the_served_set_unchanged() {
 /// (M2 F6, seed 48 of `hostile_progress_over_160_seeds`) A member stamps an entry at `u64::MAX` (a member may stamp
 /// anything), and a membership change below it then judges the frames above it again. The cursor walks up to that
 /// frame and stops there: it neither overflows (a debug build would panic) nor wraps to frame 0 and judges forever (a
-/// release build would hang in `receive`).
+/// release build would hang in `receive`). (Stamp-ahead item) With `stamp_ahead_s` unbounded, so the entry takes
+/// effect at once: with the default it is held back and never comes into the fold's frames (stamp_ahead.rs), and this
+/// row keeps guarding the cursor's arithmetic for a member that sets no bound.
 #[test]
 fn an_entry_stamped_at_the_last_frame_ends_a_rejudge() {
-    let mut s = Sim::new(3, 48);
+    let mut s = Sim::with(3, 48, |c| c.stamp_ahead_s = f64::INFINITY);
     s.run(1_000);
     let wild = s.builders[1].next_unsigned(Class::Input, Frame(u64::MAX), vec![0u8; 8].into());
     let wild = s.nodes[1].submit(wild).expect("an entry stamped at the last frame");

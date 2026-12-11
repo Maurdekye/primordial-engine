@@ -11,4 +11,6 @@ pub enum Mutation {
     RateLimitRemoved,
     /// Accept an entry's stamp however far beyond this member's present.
     HorizonRuleOff,
+    /// (Stamp-ahead item) Park an entry stamped past this member's reach beside its chain instead of linking it.
+    StampAheadOutOfChain,
 }
