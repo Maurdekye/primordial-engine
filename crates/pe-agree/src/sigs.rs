@@ -443,9 +443,11 @@ impl Sigs {
             for f in frames {
                 self.evaluate(a, b, f);
             }
-            // (@engine-architect's M1 on fe479d130) The give-up isn't in the held signatures: it is put back.
+            // (@engine-architect's M1 on fe479d130) The give-up isn't in the held signatures: it is put back, unless
+            // the pair has since cleared the normal way, in step at a frame past the present it gave up at.
             if let Some((me, since, at)) = self.gave_up
                 && (a == me || b == me)
+                && self.pairs.get(&(a, b)).is_none_or(|p| p.last_in_step.is_none_or(|f| f <= at))
             {
                 self.mark_given_up((a, b), since, at);
             }

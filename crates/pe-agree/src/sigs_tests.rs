@@ -350,3 +350,19 @@ fn a_frame_below_the_give_up_s_present_compared_after_it_leaves_the_give_up() {
     take_all(&mut s, &[sig(a, 5 * N, "d5", "y", 3), sig(b, 5 * N, "d5", "y", 3)]);
     assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "a frame in step past it clears it");
 }
+
+// (@engine-architect's Low on the no-keeper fix) A pair that cleared the give-up the normal way, in step past the
+// present it gave up at, stays in step when a kick drops signatures and the pair is rebuilt from the held ones:
+// the rebuild puts the give-up back only if no frame past that present was in step.
+#[test]
+fn a_give_up_cleared_past_its_present_isn_t_put_back_by_a_rebuild() {
+    let (a, b) = (k(1), k(2));
+    let mut s = Sigs::new(N);
+    take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "r", 1)]);
+    s.give_up_pairs_of(b, &[a, b], Frame(N / 2), Frame(4 * N));
+    take_all(&mut s, &[sig(a, 5 * N, "d5", "y", 2), sig(b, 5 * N, "d5", "y", 2)]);
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "cleared past the give-up's present");
+    // a's signature at N goes (a kick held at it, then undone): the pair is rebuilt from what is left.
+    s.retain_by(&[a, b], |key, f| !(*key == a && f.0 == N));
+    assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(5 * N) }, "the rebuild put the give-up back");
+}
