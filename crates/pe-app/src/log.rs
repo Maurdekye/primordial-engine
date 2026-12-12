@@ -74,10 +74,14 @@ impl LogFile {
     }
 }
 
-/// The process's log, once `--log` opened it.
-static LOG: Mutex<Option<LogFile>> = Mutex::new(None);
+struct Logger {
+    file: Option<LogFile>,
+    sealed: bool,
+}
 
-fn lock() -> std::sync::MutexGuard<'static, Option<LogFile>> {
+static LOG: Mutex<Logger> = Mutex::new(Logger { file: None, sealed: false });
+
+fn lock() -> std::sync::MutexGuard<'static, Logger> {
     // A panic while it was held can't leave it half-written in a way that matters more than losing the log.
     LOG.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -86,27 +90,41 @@ fn lock() -> std::sync::MutexGuard<'static, Option<LogFile>> {
 /// exists. Once per process: a second call is refused.
 pub fn open(path: &Path) -> std::io::Result<()> {
     let mut g = lock();
-    if g.is_some() {
+    if g.file.is_some() {
         return Err(std::io::Error::other("the log is already open"));
     }
-    *g = Some(LogFile::create(path)?);
+    g.file = Some(LogFile::create(path)?);
     Ok(())
 }
 
 /// Whether `--log` opened a log.
 pub fn is_open() -> bool {
-    lock().is_some()
+    lock().file.is_some()
 }
 
 /// Prints `text` on `stream` as `println!` or `eprintln!` would, and writes it to the log if one is open: the file
 /// first, then the console, under one lock, so both hold the same lines in the same order and the file is never
 /// behind (module docs). A failed console write is ignored; a failed file write closes the log, and the console says
-/// so once ([`write_log`]).
+/// so once ([`write_log`]). After an immediate quit message, further writes are ignored.
 pub fn write_str(stream: Stream, text: &str) {
+    write_locked(&mut lock(), stream, text);
+}
+
+/// Make the immediate quit the last line on both outputs. Otherwise a delayed writer could
+/// write to the file during spill cleanup and lose its console write to process exit.
+pub(crate) fn end_at_once() {
+    let mut g = lock();
+    write_locked(&mut g, Stream::Err, "pe-app: ended at once");
+    g.sealed = true;
+}
+
+fn write_locked(g: &mut Logger, stream: Stream, text: &str) {
     // Nothing in this locked section may panic: `LOG` isn't re-entrant, so the panic hook's own `write_str` would wait
     // for this lock forever, on this same thread (@design-reviewer).
-    let mut g = lock();
-    if let Some(stopped) = write_log(&mut g, text) {
+    if g.sealed {
+        return;
+    }
+    if let Some(stopped) = write_log(&mut g.file, text) {
         let _ = writeln!(std::io::stderr().lock(), "{stopped}");
     }
     #[cfg(test)]

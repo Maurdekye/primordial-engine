@@ -216,7 +216,7 @@ impl Quit {
     fn handle_from(self: &Arc<Self>, closing: bool, why: &str) {
         match self.request() {
             Action::ExitNow => {
-                crate::err!("pe-app: ended at once");
+                crate::log::end_at_once();
                 #[cfg(test)]
                 if let Some((_, gate)) = EXIT_RACE.get() {
                     gate.wait(); // Let the first request try to print now.
