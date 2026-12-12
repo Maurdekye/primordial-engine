@@ -15562,6 +15562,37 @@ pub(crate) mod tests {
         assert!(!said.contains(&crate::leave::dropped(c)), "A said C dropped while C was heard: {said:?}");
     }
 
+    /// The same ticket (@neon-reviewer's Low 1 on db48b58d8): C is said to have dropped, then comes back only to
+    /// leave. Its leave is told; it isn't also said to be back, since it is no longer a member when it is heard.
+    #[test]
+    fn a_member_said_to_have_dropped_that_comes_back_to_leave_is_told_left_not_back() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let c = trio[2].2;
+        let _ = trio[0].0.take_notices();
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: c });
+        for _ in 0..GRACE_FRAMES {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+        }
+        assert!(trio[0].0.take_notices().contains(&crate::leave::dropped(c)), "C said to have dropped");
+        trio[2].0.leave();
+        let mut said = Vec::new();
+        for _ in 0..240 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert!(said.contains(&crate::leave::left(c)), "C's leave is told: {said:?}");
+        assert!(!said.contains(&crate::leave::back(c)), "C, out, isn't said to be back: {said:?}");
+    }
+
     /// The same ticket, for the rest of the session (@engine-architect's review of b91bce3ad): at 3 players C's link is
     /// lost, and B's link goes quiet while B is still heard. B isn't said to have dropped, so what A says of the rest
     /// doesn't wait for B either: they play on.
