@@ -1512,10 +1512,29 @@ mod tests {
     }
 
     /// A liveness bound for the multi-join rows' waits: a step that must happen (a link comes up, a card counts a
-    /// player, a world holds a hand), not a claim on how fast. About 3x such a row's run alone (14-15 s), so test
-    /// threads at idle priority, starved by other builds' (heavy.sh), don't fail it, while a hang, a link that never
-    /// starts, still does (@engine-architect, 2026-12-10; the three failures seen were all under other agents' load).
-    const LIVENESS: Duration = Duration::from_secs(45);
+    /// player, a world holds a hand), not a claim on how fast; a hang, a link that never starts, still fails it.
+    /// Derived from what a join may wait for (the session-row flake, measured on the whole lib pinned to 3 cores, as
+    /// the macOS runner): an admitted joiner's world waits for a donor that has caught up past its `Admit`, for up to
+    /// `T_JOIN` from each donor's first `NotYet` (`crate::image`), and then for its own re-run from the image to the
+    /// present; [`CATCH_UP`] covers that re-run and the stagger between the donors' first asks. The old 45 s still
+    /// failed there with the join fixes in (rows printing each join's time-to-world, [`world_holds`]).
+    const LIVENESS: Duration = Duration::from_secs(crate::join::T_JOIN.as_secs() + CATCH_UP.as_secs());
+
+    /// [`LIVENESS`]'s catch-up allowance: on the 3-core run the members fell up to 38 s behind real time ("Behind by",
+    /// "isn't responding"), so a joiner's re-run and the donors' stagger get 60 s. There, with the join fixes in and
+    /// the old 45 s, the rows failed 3 runs in 3, and a world held its last hand up to 71 s after the last join's ask.
+    const CATCH_UP: Duration = Duration::from_secs(60);
+
+    /// Waits up to [`LIVENESS`] for `who`'s world to hold `n` players' hands, and prints how long that took from
+    /// `since` (the ask of the join that brings the last hand), so a slowdown shows in the log even when the row
+    /// passes (@engine-architect).
+    fn world_holds(slot: &FrameSlot, n: usize, who: &str, since: Instant) -> bool {
+        let held = until(LIVENESS, || hands_in(slot) == n);
+        let within = if held { "" } else { ", not within the liveness bound" };
+        let secs = since.elapsed().as_secs_f64();
+        println!("{who}'s world: {n} players' hands {secs:.1} s after the last join was asked{within}");
+        held
+    }
 
     /// Waits up to `within` for `ok`.
     fn until(within: Duration, mut ok: impl FnMut() -> bool) -> bool {
@@ -1840,6 +1859,7 @@ mod tests {
             }
         }
         let _on_time = OnTime(late.0);
+        let asked = Instant::now();
         assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         joined(&md.asker(), "D");
         assert!(
@@ -1879,7 +1899,7 @@ mod tests {
         };
         for (who, k) in [("B", &kept_b), ("C", &kept_c), ("D", &kept_d)] {
             assert_eq!(k.slot.world(), 2, "A's world is {who}'s world 2");
-            assert!(until(LIVENESS, || hands(&k.slot) == 4), "{who}'s world: {} players' hands", hands(&k.slot));
+            assert!(world_holds(&k.slot, 4, who, asked), "{who}'s world: {} players' hands", hands(&k.slot));
         }
         md.quit();
         mc.quit();
@@ -1898,8 +1918,9 @@ mod tests {
 
     /// Waits for `ask`'s join through `through` to end, and checks it got in.
     fn joined_through(ask: &Asker, through: MemberKey, who: &str) {
+        let asked = Instant::now();
         assert!(
-            until(Duration::from_secs(90), || {
+            until(LIVENESS, || {
                 let v = ask.view();
                 v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
             }),
@@ -1908,6 +1929,7 @@ mod tests {
         );
         let v = ask.view();
         assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: through }), None), "{who} got in");
+        println!("{who} got in {:.1} s after its join was asked", asked.elapsed().as_secs_f64());
     }
 
     /// The card at `port` on loopback, if it shows `players` players and joinable.
@@ -1992,10 +2014,16 @@ mod tests {
         assert!(until(LIVENESS, || card_shows(port_c, 2).is_some()), "C's card after A left");
         // D, through C, after A left; its world holds the three players' hands, B's, C's and its own.
         let (md, kept_d, _) = member(114);
+        let asked = Instant::now();
         assert!(md.asker().ask(Want::JoinAddress(loopback(port_c), Some(c_key))));
         joined_through(&md.asker(), c_key, "D");
         assert!(until(LIVENESS, || card_shows(port_b, 3).is_some()), "B counts D");
-        assert!(until(LIVENESS, || hands_in(&kept_d.slot) == 3), "D's world: {}", hands_in(&kept_d.slot));
+        assert!(
+            world_holds(&kept_d.slot, 3, "D", asked),
+            "D's world: {} ({:?})",
+            hands_in(&kept_d.slot),
+            md.asker().view()
+        );
         md.quit();
         mc.quit();
         mb.quit();
@@ -2017,6 +2045,7 @@ mod tests {
         assert!(until(LIVENESS, || card_shows(port_b, 2).is_some()), "B's card");
         let (mc, _kept_c, _) = member(123);
         let (md, _kept_d, _) = member(124);
+        let asked = Instant::now();
         assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
         assert!(md.asker().ask(Want::JoinAddress(loopback(port_b), Some(b_key))));
         joined_through(&mc.asker(), a_key, "C");
@@ -2024,7 +2053,7 @@ mod tests {
         for (who, port) in [("A", port_a), ("B", port_b)] {
             assert!(until(LIVENESS, || card_shows(port, 4).is_some()), "{who}'s card counts four");
         }
-        assert!(until(LIVENESS, || hands_in(&kept_a.slot) == 4), "A's world: {}", hands_in(&kept_a.slot));
+        assert!(world_holds(&kept_a.slot, 4, "A", asked), "A's world: {}", hands_in(&kept_a.slot));
         md.quit();
         mc.quit();
         mb.quit();
@@ -2057,11 +2086,12 @@ mod tests {
         assert!(md.asker().ask(Want::JoinAddress(loopback(port_b), Some(b_key))));
         at_rx.recv_timeout(Duration::from_secs(90)).expect("D welcomed by B and at its ready");
         let (mc, _kept_c, _) = member(133);
+        let asked = Instant::now();
         assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
         joined_through(&mc.asker(), a_key, "C");
         let _ = go_tx.send(());
         joined_through(&md.asker(), b_key, "D");
-        assert!(until(LIVENESS, || hands_in(&kept_a.slot) == 4), "A's world: {}", hands_in(&kept_a.slot));
+        assert!(world_holds(&kept_a.slot, 4, "A", asked), "A's world: {}", hands_in(&kept_a.slot));
         md.quit();
         mc.quit();
         mb.quit();
@@ -2431,6 +2461,7 @@ mod tests {
             "a fresh invite once B is in"
         );
         let (mc, c_slot) = player(83, Some(QUIT_WAIT));
+        let c_asked = Instant::now();
         assert!(mc.asker().ask(Want::Join(a.current_invite().unwrap())));
         joined(&mc, "C");
         // A liveness precondition, not a timing claim (`LIVENESS`): C's world holds all three players' hands, so its
@@ -2438,7 +2469,7 @@ mod tests {
         // before then, and its quit found nobody to tell (`NotSent { others: [] }` after the whole `QUIT_WAIT`,
         // @world-chunks, 2026-12-10). The leave's own bound below is unchanged.
         assert!(
-            until(LIVENESS, || hands_in(&c_slot) == 3),
+            world_holds(&c_slot, 3, "C", c_asked),
             "C's world before its quit: {} players' hands",
             hands_in(&c_slot)
         );

@@ -2083,8 +2083,11 @@ impl NetHook for MemberHook {
                     && self.inviter.as_mut().is_some_and(|i| {
                         // Join by address is judged on the agreed visibility now, not the card's last tick (M2;
                         // @design-reviewer's M1 and L2 on f4ac4171). Read only when the hello carries a live ticket.
-                        if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now())) {
-                            i.note_visibility(world.access().0);
+                        // No agreed world (unknown): the last agreed visibility stands (the session-row flake).
+                        if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
+                            && let Some((visibility, _)) = world.access()
+                        {
+                            i.note_visibility(visibility);
                         }
                         i.on_join_request(peer, token, *from, &members, agree.epoch(), now)
                     })
@@ -2169,9 +2172,9 @@ impl NetHook for MemberHook {
         }
         // Join by address (M2, crate::address): once a second, the world's visibility and admins, and pe-net's card.
         if let Some(i) = self.inviter.as_mut().filter(|i| i.address_due(now)) {
-            let (visibility, admins) = world.access();
-            if let Some(card) = i.address_tick(now, visibility, admins, agree.present(), agree.epoch()) {
-                let lan = crate::address::card_visibility(visibility);
+            let access = world.access();
+            if let Some(card) = i.address_tick(now, access, agree.present(), agree.epoch()) {
+                let lan = i.address().and_then(|a| crate::address::card_visibility(a.visibility()));
                 self.command(Command::SetStatus(card.zip(lan)));
             }
         }

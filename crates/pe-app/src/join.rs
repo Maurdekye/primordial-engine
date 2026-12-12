@@ -658,17 +658,21 @@ impl Inviter {
     }
 
     /// Once a second, the status card pe-net is to answer with, if it changed (`crate::address::Opener::tick`).
+    /// `access` is the agreed world's visibility and admins ([`crate::sim::WorldFacts::access`]); `None` (no agreed
+    /// world) is unknown: the card keeps the last agreed ones ([`crate::address::Opener::known`]), so it neither clears
+    /// its tickets nor voids a card already handed out, and changes only on an agreed value that differs (the
+    /// session-row flake, @engine-architect).
     pub(crate) fn address_tick(
         &mut self,
         now: HostTime,
-        visibility: pe_world::components::Visibility,
-        admins: Vec<MemberKey>,
+        access: Option<(pe_world::components::Visibility, Vec<MemberKey>)>,
         members: Vec<MemberKey>,
         epoch: u64,
     ) -> Option<Option<Vec<u8>>> {
         // The card says "joining, try again" only once no joiner by address could be taken: the builders are full.
         let joining = self.builders.values().filter(|j| j.by_address).count() >= MAX_ADDRESS_BUILDERS;
         let a = self.address.as_mut()?;
+        let (visibility, admins) = access.unwrap_or_else(|| a.known());
         a.tick(now, crate::net::unix_now(), crate::address::Facts { visibility, members, admins, epoch, joining })
     }
 
@@ -1024,7 +1028,9 @@ impl Inviter {
             && peer != DEV_MEMBER
             && peer != self.me
             && !members.contains(&peer)
-            && self.address.as_ref().is_some_and(|a| a.takes(token, crate::net::unix_now()))
+            // A live ticket, whatever the visibility: `on_address_join` refuses it NOT_OPEN while Closed, never as
+            // another session's invite (the session-row flake).
+            && self.address.as_ref().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
         {
             return self.on_address_join(peer, from, members, epoch, now);
         }
@@ -1956,7 +1962,7 @@ mod tests {
         let with_card = |v: Visibility, members: &[MemberKey]| {
             let (inv, _) = inviter();
             let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
-            let card = inv.address_tick(T0, v, vec![me], members.to_vec(), 0).flatten();
+            let card = inv.address_tick(T0, Some((v, vec![me])), members.to_vec(), 0).flatten();
             let ticket = card.map(|c| pe_net_crypto::status::StatusCard::verify(&c).unwrap().ticket);
             (inv, ticket)
         };
@@ -1991,11 +1997,12 @@ mod tests {
         let (mut inv, ticket) = with_card(Visibility::Internet, &[me]);
         assert!(inv.on_join_request(B, &ticket.unwrap(), None, &[me], 0, T0));
         assert_eq!(inv.take_acts(), vec![Act::Welcome(B)]);
-        // The admin closed it since the last card: judged on the visibility read at the request (L2).
+        // The admin closed it since the last card: judged on the visibility read at the request (L2), and refused as
+        // not open, never as another session's invite (the session-row flake; main said "an earlier session").
         let (mut inv, ticket) = with_card(Visibility::Lan, &[me]);
         inv.note_visibility(Visibility::Closed);
         assert!(inv.on_join_request(B, &ticket.unwrap(), lan, &[me], 0, T0));
-        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(&stale_invite(me)))], "no ticket is taken then");
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::NOT_OPEN))], "no ticket is taken");
         // Two players already: a third is welcomed (n >= 3). MAX_PLAYERS already: full (B5).
         let c = MemberKey([0x0c; 32]);
         let (mut inv, ticket) = with_card(Visibility::Internet, &[me, c]);
@@ -2437,9 +2444,40 @@ mod tests {
         let (inv, _) = inviter();
         let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
         inv.set_admins(Some(&[me]), &[me], T0);
-        let card = inv.address_tick(T0, pe_world::components::Visibility::Lan, vec![me], vec![me], 0).flatten();
+        let card = inv.address_tick(T0, Some((pe_world::components::Visibility::Lan, vec![me])), vec![me], 0).flatten();
         let ticket = pe_net_crypto::status::StatusCard::verify(&card.expect("a LAN card")).unwrap().ticket;
         (inv, ticket.to_vec(), me)
+    }
+
+    /// (The session-row flake) While there is no agreed world (a member that has just joined: its settled frame not
+    /// yet past its image's, or held below it by a late entry), visibility is unknown: the card keeps its tickets and
+    /// the last agreed visibility, so a joiner holding the card is still taken; an agreed Closed still clears it. A
+    /// session that never read its agreed world is Closed and makes no card. Main read unknown as Closed: the tick
+    /// cleared the tickets and the joiner was refused as holding "an invite from an earlier session".
+    #[test]
+    fn with_no_agreed_world_the_card_keeps_its_tickets_and_a_ticket_holder_is_taken() {
+        let (mut inv, ticket, me) = by_address();
+        // Unknown on later ticks: no card change, nothing cleared, and the ticket is still taken.
+        for s in 1..=3 {
+            let card = inv.address_tick(T0.plus(Duration::from_secs(s)), None, vec![me], 0);
+            assert_eq!(card, None, "tick {s}: the card stands");
+        }
+        assert!(inv.address().unwrap().takes(&ticket, crate::net::unix_now()), "the ticket is still live");
+        assert_eq!(inv.address().unwrap().visibility(), pe_world::components::Visibility::Lan, "the last agreed");
+        assert!(inv.on_join_request(B, &ticket, lan(20), &[me], 0, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Welcome(B)], "taken by address");
+        // An agreed Closed still closes it: the card is cleared.
+        let (mut inv, ticket, me) = by_address();
+        let closed = Some((pe_world::components::Visibility::Closed, vec![me]));
+        assert_eq!(inv.address_tick(T0.plus(Duration::from_secs(1)), closed, vec![me], 0), Some(None), "cleared");
+        assert!(!inv.address().unwrap().takes_token(&ticket, crate::net::unix_now()));
+        // Never read: Closed, so no card is made.
+        let (inv, _) = inviter();
+        let seed = [7; 32];
+        let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
+        let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
+        assert_eq!(inv.address_tick(T0, None, vec![me], 0), None, "no card while never read");
+        assert_eq!(inv.address().unwrap().known(), (pe_world::components::Visibility::Closed, Vec::new()));
     }
 
     fn lan(n: u8) -> Option<std::net::SocketAddr> {

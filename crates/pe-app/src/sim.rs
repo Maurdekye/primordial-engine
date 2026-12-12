@@ -1009,15 +1009,17 @@ pub trait WorldFacts {
     }
     /// Who may join by address (M2), and the world's admins (permission bit ADMIN), from the AGREED world (the
     /// replica's `agreed_snapshot`, its settled state), never the predicted one: a predicted edit that agreement later
-    /// voids must not open the session even for a moment (@design-reviewer's M1 on f4ac4171). Closed and none when
-    /// there is no agreed world yet.
-    fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
-        (pe_world::components::Visibility::Closed, Vec::new())
+    /// voids must not open the session even for a moment (@design-reviewer's M1 on f4ac4171). `None` while there is
+    /// no agreed world: unknown, never Closed. A member that has just joined has none until its settled frame passes
+    /// its image's, and loses it again while a late entry holds that frame below the image's; the caller keeps the
+    /// last agreed value then (the session-row flake, @engine-architect).
+    fn access(&self) -> Option<(pe_world::components::Visibility, Vec<MemberKey>)> {
+        None
     }
     /// The agreed world's admins as [`WorldFacts::access`] reads them, or `None` while there is no agreed world yet,
     /// so who is an admin can't be told: a member that has just joined has none until its first verified cut.
     fn admins(&self) -> Option<Vec<MemberKey>> {
-        Some(self.access().1)
+        self.access().map(|(_, admins)| admins)
     }
 
     /// The stamp an entry the hook hands over this tick would carry ([`NetHook::take_entry`]); `None` when not asked
@@ -1090,17 +1092,13 @@ impl WorldFacts for ReplicaFacts<'_> {
         out.into_values().collect()
     }
 
-    fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
-        match crate::api::agreed_of(self.0) {
-            Some(s) => {
-                (s.visibility(), s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect())
-            }
-            None => (pe_world::components::Visibility::Closed, Vec::new()),
-        }
+    fn access(&self) -> Option<(pe_world::components::Visibility, Vec<MemberKey>)> {
+        let s = crate::api::agreed_of(self.0)?;
+        Some((s.visibility(), s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect()))
     }
 
     fn admins(&self) -> Option<Vec<MemberKey>> {
-        crate::api::agreed_of(self.0).map(|_| self.access().1)
+        self.access().map(|(_, admins)| admins)
     }
 }
 
@@ -1124,7 +1122,7 @@ impl WorldFacts for AdmitFacts<'_> {
     }
 
     // The agreed world's, as the tick reads them (piece A): the trait's defaults would answer "no admins".
-    fn access(&self) -> (pe_world::components::Visibility, Vec<MemberKey>) {
+    fn access(&self) -> Option<(pe_world::components::Visibility, Vec<MemberKey>)> {
         self.0.access()
     }
 
@@ -2296,7 +2294,16 @@ impl Sim {
                     self.notices.push(crate::join::imported_here());
                 }
             }
-            JoinerAct::Failed(why) => self.fail_join(why, now),
+            JoinerAct::Failed(why) => {
+                // Every donor's reason, for the log: the menu's line names only the last (the session-row flake, where
+                // a NotHeld from one donor and T_join on the other read as T_join alone).
+                if let Some(j) = self.image_join.as_ref().and_then(|r| r.joiner.as_ref()) {
+                    let each: Vec<String> =
+                        j.refused.iter().map(|(k, w)| format!("{}: {w}", crate::leave::player(*k))).collect();
+                    crate::out!("image: no member gave the world; each one's reason: {}", each.join("; "));
+                }
+                self.fail_join(why, now)
+            }
         }
     }
 

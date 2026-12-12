@@ -3,11 +3,18 @@
 //! offer ([`check_offer`]), lets pe-diverge import it at b, reads the member table from the imported world, and starts
 //! agreement there (`Agreement::rebase`). A refused ask, a refused offer or a wrong image moves on to the next donor.
 //!
-//! - **Not yet is not no** (@fable-reviewer, owed before main): an ask unanswered for [`ASK_LIMIT`] moves on; a
+//! - **Not yet is not no** (@fable-reviewer, owed before main): an ask unanswered for [`ASK_LIMIT`] moves on (and
+//!   comes back: next point); a
 //!   donor's `Busy` is waited out and the same donor asked again, up to [`BUSY_TRIES`] times (a wait past
 //!   [`ASK_LIMIT`] moves on at once); its `NotPresent` (the
 //!   `Admit` not yet in its fold, admit-first's window) is asked again every [`NOT_PRESENT_EVERY`] for up to
 //!   [`NOT_PRESENT_FOR`]. Only then is the donor passed over. Times are counted in the joiner's frames.
+//! - **A donor far behind or silent is deferred, not waited on** (the session-row flake, @engine-architect): a
+//!   `NotYet` whose estimate is past [`ASK_LIMIT`], or a join's ask unanswered for it, while another donor is left to ask,
+//!   defers this one and asks the next at once. A deferred donor isn't given up: once the order is used up, the one
+//!   due first is asked again, until `T_join` from its first `NotYet` or silence. A `Busy` past [`ASK_LIMIT`] or
+//!   past [`BUSY_TRIES`] still gives the donor up, deliberately: it answered, and its `t_peer` spacing stands behind
+//!   it, so asking it again soon would only be told busy again (@engine-architect's Low 1).
 //!
 //! - **The fetch** is pe-diverge's (`Diverge::ask_image` / `accept_offer` / `refuse_offer`, `ImageEvent`,
 //!   @diverge-eng).
@@ -161,8 +168,12 @@ pub struct Joiner {
     /// (Fix (a)) A join's `Admit` stamp, which the image must be at or above, and the cut grid's step in frames
     /// ([`Joiner::start_above`]).
     floor: Option<(Frame, u64)>,
-    /// Each donor's first `NotYet`, for [`crate::join::T_JOIN`].
+    /// Each donor's first `NotYet`, or the ask its first silence went unanswered, for [`crate::join::T_JOIN`]. Kept
+    /// across a deferral, so a donor's `T_join` never restarts when it is asked again.
     not_yet: BTreeMap<MemberKey, Frame>,
+    /// Donors deferred by a long `NotYet` ([`Joiner::not_yet`]), each with the frame it is due to be asked again (its
+    /// estimate clamped to [`NOT_YET_WAIT`]): still askable, never given up on.
+    deferred: Vec<(MemberKey, Frame)>,
     asked: Option<MemberKey>,
     /// When the ask out now went (the joiner's present then), for [`ASK_LIMIT`].
     asked_at: Frame,
@@ -226,6 +237,7 @@ impl Joiner {
             fixed,
             floor,
             not_yet: BTreeMap::new(),
+            deferred: Vec::new(),
             asked: None,
             asked_at: present,
             busy: BTreeMap::new(),
@@ -304,6 +316,20 @@ impl Joiner {
         self.asked = None;
         self.taken = None;
         let Some(&from) = self.order.get(self.tried) else {
+            // The order used up: the deferred donor due first (ties in the order's order) is asked again when due.
+            // With every donor deferred, two lagging donors are asked in turn, each about every 4 s: deliberate, since
+            // a `NotYet` costs a donor no re-step and neither donor's estimate is trusted (@engine-architect).
+            let at = |k: &MemberKey| self.order.iter().position(|o| o == k).unwrap_or(usize::MAX);
+            let first = (self.deferred.iter().enumerate()).min_by_key(|(_, (k, due))| (*due, at(k))).map(|(i, _)| i);
+            if let Some(i) = first {
+                let (k, due) = self.deferred.remove(i);
+                if due > present {
+                    self.asked = Some(k);
+                    self.state = JoinerState::Waiting { until: due };
+                    return Vec::new();
+                }
+                return self.ask(k, present);
+            }
             self.state = JoinerState::Failed;
             let why = match self.refused.last() {
                 Some((_, why)) => format!("no member could give this machine the world (the last: {why})"),
@@ -328,13 +354,34 @@ impl Joiner {
         u64::try_from(d.as_micros().saturating_mul(u128::from(self.rate_hz)).div_ceil(1_000_000)).unwrap_or(u64::MAX)
     }
 
-    /// Each tick: an ask unanswered for [`ASK_LIMIT`] moves on to the next donor, and a wait that is over asks the
-    /// same donor again.
+    /// Each tick: an ask unanswered for [`ASK_LIMIT`] defers a join's donor and asks the next (or the same again,
+    /// alone), and passes a history fetch's or a world taken's holder over; a wait that is over asks its donor again.
     pub fn tick(&mut self, present: Frame) -> Vec<JoinerAct> {
         let Some(donor) = self.asked else { return Vec::new() };
         match self.state {
-            JoinerState::Asking if present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) => {
+            // Silent for ASK_LIMIT: deferred like a far-behind donor, never given up (a donor whose hold job runs long
+            // on a loaded machine sends nothing until it ends; the session-row flake). Its next ask is ASK_LIMIT after
+            // the last at the soonest: due now, in the same queue. pe-diverge keeps one standing ask per asker, so a
+            // re-ask while its hold is pending starts no second job; an answer that comes while another donor is asked
+            // is dropped as stale, and a later re-ask costs that donor a fresh hold. `T_join` from its first silence
+            // or `NotYet` gives it up. A join's only: a history fetch or a world taken (`fixed`) still passes a silent
+            // holder over, since its caller has its own fallbacks (a desync's ladder, the history verdict).
+            JoinerState::Asking
+                if self.fixed.is_some() && present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) =>
+            {
                 self.give_up_on(donor, format!("no answer in {} s", ASK_LIMIT.as_secs()), present)
+            }
+            JoinerState::Asking if present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) => {
+                let first = *self.not_yet.entry(donor).or_insert(self.asked_at);
+                if present.0 >= first.0.saturating_add(self.frames(crate::join::T_JOIN)) {
+                    let why = format!("no answer for {} s", crate::join::T_JOIN.as_secs());
+                    return self.give_up_on(donor, why, present);
+                }
+                if self.tried < self.order.len() || !self.deferred.is_empty() {
+                    self.deferred.push((donor, present));
+                    return self.ask_next(present);
+                }
+                self.ask(donor, present)
             }
             JoinerState::Waiting { until } if present >= until => self.ask(donor, present),
             _ => Vec::new(),
@@ -370,6 +417,10 @@ impl Joiner {
             ImageRefusal::NotHeld => return self.give_up_on(donor, format!("it refused: {why:?}"), present),
             // (Fix (a), @engine-architect) Nothing at or above the `Admit` within the donor's bound yet: progress, not
             // a refusal. Waited out as told (clamped), counted against nothing, until `T_join` from the donor's first.
+            // A donor that says it is more than ASK_LIMIT from there, while another is left to ask, is deferred and
+            // the next asked now (the session-row flake: a member that had just joined, 30 s behind, was waited on
+            // while a current one went unasked). Each donor's `T_join` runs from its own first `NotYet` and never
+            // restarts, so a join waits at most `T_join` plus the stagger between the donors' first asks.
             ImageRefusal::NotYet { retry_after_us } => {
                 let first = *self.not_yet.entry(donor).or_insert(present);
                 if present.0 >= first.0.saturating_add(self.frames(crate::join::T_JOIN)) {
@@ -379,8 +430,13 @@ impl Joiner {
                     );
                     return self.give_up_on(donor, why, present);
                 }
-                let after = Duration::from_micros(retry_after_us).clamp(NOT_YET_WAIT.0, NOT_YET_WAIT.1);
-                self.frames(after).max(1)
+                let estimate = Duration::from_micros(retry_after_us);
+                let wait = self.frames(estimate.clamp(NOT_YET_WAIT.0, NOT_YET_WAIT.1)).max(1);
+                if estimate > ASK_LIMIT && (self.tried < self.order.len() || !self.deferred.is_empty()) {
+                    self.deferred.push((donor, Frame(present.0.saturating_add(wait))));
+                    return self.ask_next(present);
+                }
+                wait
             }
         };
         self.state = JoinerState::Waiting { until: Frame(present.0.saturating_add(wait)) };
@@ -463,6 +519,7 @@ impl Joiner {
         if let Some(i) = self.order[self.tried..].iter().position(|k| *k == key) {
             self.order.remove(self.tried + i);
         }
+        self.deferred.retain(|(k, _)| *k != key);
         match self.state {
             JoinerState::Asking | JoinerState::Waiting { .. } | JoinerState::Importing if self.asked == Some(key) => {
                 self.give_up_on(key, "its link dropped".into(), present)
@@ -770,15 +827,16 @@ mod tests {
         // A donor well past the Admit: its own bound stands.
         let (_, acts) = Joiner::start_above(line(), 60, vec![(a.key(), Some(Frame(9_000)))], admit, 6, p);
         assert!(matches!(acts[..], [JoinerAct::Ask { at_or_below: Frame(8_400), .. }]), "{acts:?}");
-        // NotYet: waited out as told, clamped to [100 ms, 2 s] (6 to 120 frames), far more often than BUSY_TRIES.
+        // NotYet: waited out as told, clamped to [100 ms, 2 s] (6 to 120 frames), far more often than BUSY_TRIES. An
+        // estimate up to ASK_LIMIT waits on A; one past it defers A (the next row).
         let not_yet =
             |us: u64| ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotYet { retry_after_us: us } };
         let mut at = 2_500;
-        for (n, us) in [1u64, 500_000, u64::MAX, 1_000, 300_000, 1, 1, 1].into_iter().enumerate() {
+        for (n, us) in [1u64, 500_000, 5_000_000, 1_000, 300_000, 1, 1, 1].into_iter().enumerate() {
             assert_eq!(j.on_event(&not_yet(us), &v, Frame(at)), vec![], "NotYet {n} waits");
             let wait = match us {
                 1 | 1_000 => 6,
-                u64::MAX => 120,
+                5_000_000 => 120,
                 us => us * 60 / 1_000_000,
             };
             assert_eq!(j.state(), JoinerState::Waiting { until: Frame(at + wait) }, "NotYet {n}");
@@ -797,6 +855,99 @@ mod tests {
         // A history fetch asks with no at_least.
         let (_, acts) = Joiner::history(line(), 60, vec![a.key()], Frame(700), Frame(9_000));
         assert_eq!(acts, vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(700), at_least: None }]);
+    }
+
+    /// (The session-row flake) A donor that says it is more than ASK_LIMIT from the `Admit` is deferred and the next
+    /// asked at once; at ASK_LIMIT it is waited on, as before. Once the order is used up, the deferred donor due first
+    /// is waited for and asked again, the two far-behind donors in turn, and a re-asked donor's image is taken.
+    #[test]
+    fn a_donor_far_behind_is_deferred_the_next_asked_at_once_and_the_deferred_asked_again() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let (admit, p) = (Frame(2_400), Frame(2_500));
+        let ask = |k: MemberKey| vec![JoinerAct::Ask { from: k, at_or_below: Frame(2_460), at_least: Some(admit) }];
+        let not_yet =
+            |k: MemberKey, us: u64| ImageEvent::Refused { donor: k, why: ImageRefusal::NotYet { retry_after_us: us } };
+        let order = vec![(a.key(), None), (b.key(), None)];
+        // At ASK_LIMIT exactly: waited out on A, clamped to 2 s.
+        let (mut j, acts) = Joiner::start_above(line(), 60, order.clone(), admit, 6, p);
+        assert_eq!(acts, ask(a.key()));
+        assert_eq!(j.on_event(&not_yet(a.key(), 5_000_000), &v, p), vec![]);
+        assert_eq!((j.asked(), j.state()), (Some(a.key()), JoinerState::Waiting { until: Frame(2_620) }));
+        // Past it, with B left to ask: B now, A deferred (due at 2_620).
+        let (mut j, _) = Joiner::start_above(line(), 60, order, admit, 6, p);
+        assert_eq!(j.on_event(&not_yet(a.key(), 30_000_000), &v, p), ask(b.key()), "B asked at once");
+        // B far behind too (due at 2_630): the order is used up, so A, due first, is waited for and asked again.
+        assert_eq!(j.on_event(&not_yet(b.key(), 20_000_000), &v, Frame(2_510)), vec![]);
+        assert_eq!((j.asked(), j.state()), (Some(a.key()), JoinerState::Waiting { until: Frame(2_620) }));
+        assert_eq!(j.tick(Frame(2_619)), vec![]);
+        assert_eq!(j.tick(Frame(2_620)), ask(a.key()));
+        // A still far behind: B, due at 2_630, next, so the two are asked in turn, never on a spin.
+        assert_eq!(j.on_event(&not_yet(a.key(), 25_000_000), &v, Frame(2_620)), vec![]);
+        assert_eq!((j.asked(), j.state()), (Some(b.key()), JoinerState::Waiting { until: Frame(2_630) }));
+        assert_eq!(j.tick(Frame(2_630)), ask(b.key()));
+        // B, asked again, offers its image: taken.
+        let at = offer(&b, vec![head(b.key(), 2, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: b.key(), at }, &v, Frame(2_640));
+        assert_eq!(acts, vec![JoinerAct::Accept { donor: b.key() }]);
+        assert!(j.refused.is_empty(), "a deferral isn't a refusal: {:?}", j.refused);
+    }
+
+    /// (The session-row flake) A donor silent for ASK_LIMIT (its hold job still running on a loaded machine) is
+    /// deferred, not given up, and the next asked at once; once the order is used up it is asked again, no sooner than
+    /// ASK_LIMIT after its last ask, and its image is taken.
+    #[test]
+    fn a_silent_donor_is_deferred_asked_again_later_and_its_image_taken() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let p = Frame(5_000);
+        let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
+        let ask =
+            |k: MemberKey, at: u64| vec![JoinerAct::Ask { from: k, at_or_below: Frame(at - 600), at_least: None }];
+        // A silent for 5 s: B now, A deferred.
+        assert_eq!(j.tick(Frame(5_299)), vec![]);
+        assert_eq!(j.tick(Frame(5_300)), ask(b.key(), 5_300), "B asked at once");
+        assert!(j.refused.is_empty(), "a silent donor isn't given up: {:?}", j.refused);
+        // B silent too: A, due since 5_300 (5 s after its ask), is asked again now.
+        assert_eq!(j.tick(Frame(5_600)), ask(a.key(), 5_600));
+        // A's pending hold answers now: its image is taken.
+        let at = offer(&a, vec![head(a.key(), 1, 4)]);
+        let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at }, &v, Frame(5_610));
+        assert_eq!(acts, vec![JoinerAct::Accept { donor: a.key() }]);
+        assert!(j.refused.is_empty(), "{:?}", j.refused);
+    }
+
+    /// (The session-row flake) A deferred donor keeps its first `NotYet` frame, so its `T_join` doesn't restart when
+    /// it is asked again; alone, it is waited on as before; a deferred donor whose link drops isn't asked again.
+    #[test]
+    fn a_deferred_donor_keeps_its_t_join_and_one_whose_link_drops_is_not_asked_again() {
+        let (a, b, c) = (id(1), id(2), id(3));
+        let v = StrictVerifier;
+        let (admit, p) = (Frame(2_400), Frame(2_500));
+        let ask = |k: MemberKey| vec![JoinerAct::Ask { from: k, at_or_below: Frame(2_460), at_least: Some(admit) }];
+        let not_yet =
+            |k: MemberKey, us: u64| ImageEvent::Refused { donor: k, why: ImageRefusal::NotYet { retry_after_us: us } };
+        let order = vec![(a.key(), None), (b.key(), None), (c.key(), None)];
+        let (mut j, _) = Joiner::start_above(line(), 60, order, admit, 6, p);
+        assert_eq!(j.on_event(&not_yet(a.key(), 30_000_000), &v, p), ask(b.key()));
+        assert_eq!(j.on_event(&not_yet(b.key(), 30_000_000), &v, p), ask(c.key()));
+        // B's link drops while it is deferred: no act now, and it isn't asked again.
+        assert_eq!(j.on_link_down(b.key(), p), vec![]);
+        // C refuses: A, the one deferred donor left, is waited for (due at 2_620) and asked again.
+        let not_held = ImageEvent::Refused { donor: c.key(), why: ImageRefusal::NotHeld };
+        assert_eq!(j.on_event(&not_held, &v, Frame(2_510)), vec![]);
+        assert_eq!((j.asked(), j.state()), (Some(a.key()), JoinerState::Waiting { until: Frame(2_620) }));
+        assert_eq!(j.tick(Frame(2_620)), ask(a.key()));
+        // Alone, still far behind, inside T_join (1_800 frames) from its first NotYet at 2_500: waited on (2 s).
+        assert_eq!(j.on_event(&not_yet(a.key(), 30_000_000), &v, Frame(4_299)), vec![]);
+        assert_eq!(j.state(), JoinerState::Waiting { until: Frame(4_419) });
+        // A announced no next stamp: asked at this machine's present less 10 s now, above the Admit's grid frame.
+        let at = vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(4_419 - 600), at_least: Some(admit) }];
+        assert_eq!(j.tick(Frame(4_419)), at);
+        // Past T_join from that first NotYet, not from its revisit: the join fails, with no donor left.
+        assert!(matches!(&j.on_event(&not_yet(a.key(), 1), &v, Frame(4_419))[..], [JoinerAct::Failed(_)]));
+        let why: Vec<&str> = j.refused.iter().map(|(_, w)| w.as_str()).collect();
+        assert!(why.len() == 2 && why[0].contains("NotHeld") && why[1].contains("admission"), "{why:?}");
     }
 
     /// Not yet is not no (@fable-reviewer): `Busy` is waited out and the same donor asked again, [`BUSY_TRIES`]
@@ -829,11 +980,22 @@ mod tests {
         assert_eq!(j.on_event(&not_present, &v, Frame(5_499)), vec![], "inside the window");
         assert_eq!(j.tick(Frame(5_529)), ask(b.key(), 5_529));
         assert_eq!(j.on_event(&not_present, &v, Frame(5_529)), ask(c.key(), 5_529), "past it: C");
-        // C never answers: after 5 s the join has no donor left.
+        // C never answers: alone, it is asked again every 5 s, and the join fails 30 s (1_800 frames) after its first
+        // unanswered ask went, at 5_529.
         assert_eq!(j.tick(Frame(5_828)), vec![]);
-        assert!(matches!(&j.tick(Frame(5_829))[..], [JoinerAct::Failed(_)]));
+        assert_eq!(j.tick(Frame(5_829)), ask(c.key(), 5_829), "alone and silent: asked again");
+        assert_eq!(j.tick(Frame(6_129)), ask(c.key(), 6_129));
+        let mut at = 6_129;
+        while at + 300 < 5_529 + 1_800 {
+            at += 300;
+            assert_eq!(j.tick(Frame(at)), ask(c.key(), at), "{at}");
+        }
+        assert!(matches!(&j.tick(Frame(at + 300))[..], [JoinerAct::Failed(_)]), "{at}");
         let why: Vec<&str> = j.refused.iter().map(|(_, w)| w.as_str()).collect();
-        assert!(why[0].contains("busy") && why[1].contains("present") && why[2].contains("no answer"), "{why:?}");
+        assert!(
+            why[0].contains("busy") && why[1].contains("present") && why[2].contains("no answer for 30 s"),
+            "{why:?}"
+        );
         // A link that drops while its donor is waited on moves on.
         let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
         assert_eq!(j.on_event(&busy, &v, p), vec![]);

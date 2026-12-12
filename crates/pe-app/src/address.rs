@@ -141,6 +141,12 @@ impl Opener {
         self.visibility
     }
 
+    /// The last agreed visibility and admins (the last card's), for a tick while there is no agreed world: unknown
+    /// keeps them. Never read: Closed and none, so a session that never saw its agreed world takes no join by address.
+    pub fn known(&self) -> (Visibility, Vec<MemberKey>) {
+        (self.visibility, self.last.as_ref().map(|(f, _)| f.admins.clone()).unwrap_or_default())
+    }
+
     /// The visibility the hook read from the agreed world at a join request: the join is judged on it.
     pub fn note_visibility(&mut self, v: Visibility) {
         self.visibility = v;
