@@ -9,7 +9,8 @@
 //! - **What players see:** the status line's part about others, after this machine's own state (`Behind by`, P5's
 //!   line), joined by " · ". After [`LONG_S`] it says what's true: at n = 2 play goes on and changes reach them when
 //!   they're back; at n >= 3 a new session carries on without them (since M2 F6 a member that isn't responding holds
-//!   no join, so the line no longer says so; @coordinator-opus on the closed-news ticket). The console and the in-world notices say when it starts and when it ends.
+//!   no join, so the line no longer says so; @coordinator-opus on the closed-news ticket). The console and the
+//!   in-world notices say when it starts and when it ends.
 //! - **Nobody is removed.** The silence tally is off ([`crate::genesis`]), as the user ruled (Q2 b).
 //! - **The silent side** can't send anything, and its status line, which its simulation sets, can't change while that
 //!   simulation is stuck. Its frame loop says so instead ([`this_game_stuck`], in [`crate::fps`]), and the simulation
@@ -449,7 +450,8 @@ mod tests {
         assert_eq!(
             status(&[(A, 12.0), (B, 31.0)], 4, true).as_deref(),
             Some(
-                "Player 1a1a1a1a and player 3c3c3c3c aren't responding (31 s) — start a new session to carry on without them"
+                "Player 1a1a1a1a and player 3c3c3c3c aren't responding (31 s) — start a new session to carry on \
+                 without them"
             )
         );
         assert_eq!(status(&[], 3, true), None);
