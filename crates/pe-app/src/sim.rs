@@ -1929,6 +1929,11 @@ impl Sim {
         }
         let grace = i64::try_from(DROP_GRACE.as_nanos()).unwrap_or(i64::MAX);
         let present = self.agree.present();
+        // Empty means "not known" (pe-agree while it awaits a base, as after an import's re-base): nothing is told
+        // then, and nobody is taken out as a former member (@engine-architect's check on 323c8412b).
+        if present.is_empty() {
+            return;
+        }
         // A member no longer present (its leave or a kick folded) is told by crate::news, never dropped or back
         // (@neon-reviewer's Low 1 on db48b58d8).
         let former: Vec<MemberKey> = self.quiet.iter().filter(|m| !present.contains(m)).copied().collect();
