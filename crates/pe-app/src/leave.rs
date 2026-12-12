@@ -241,8 +241,10 @@ pub fn back(m: MemberKey) -> String {
 
 /// The remaining member, when pe-net lost `m`'s link for good (`Lost`: a close, or a redial that ran out) with no
 /// `Leave` from it in hand. `m` stays a member (nobody is removed for silence). It is back if its redial still reaches
-/// this machine (`Sim::link_up`), but a member whose process restarted can't rechain yet (agreement.md 8), and while it
-/// is away it holds every `Admit` (join.rs's join guard, which waits only while it is silent), so nobody new can join.
+/// this machine (`Sim::link_up`), but a member whose process restarted can't rechain yet (agreement.md 8). Said only
+/// once `m` is unheard on every path too (`Sim::tell_drops`). It doesn't hold a join: since M2 F6 the present set is
+/// the fold's table with every held membership entry applied (pe-agree's `refresh_present`), with no settled frame
+/// awaited, and a join ends once the joiner is in it (crate::join, step 6); v0.1.3's join guard went with the switch.
 /// `rest` ([`rest`]): where the rest still make the
 /// quorum they play on (3 to 5 players with one out, 6 or 7 with up to two), once enough dropped members are back if
 /// some are. Otherwise, as always at n = 2, nothing more becomes final: either member starts a session of its own and
@@ -261,7 +263,7 @@ pub fn gone(m: MemberKey, started: bool, rest: &Rest) -> String {
             );
         }
     };
-    format!("{who}'s connection closed. {play_on}, but nobody new can join while {} is away.", player(m))
+    format!("{who}'s connection closed. {play_on}.")
 }
 
 /// What the menu shows about a member's link (app.md 4.1): the last of [`dropped`] or [`gone`], until the link is back.
@@ -295,16 +297,15 @@ impl LinkNote {
     /// [`gone`]'s note.
     pub fn gone(m: MemberKey, started: bool, rest: &Rest) -> LinkNote {
         let closed = format!("{}'s link closed", capitalized(player(m)));
-        let no_joins = "Nobody new can join now".to_string();
         let lines = match rest {
-            Rest::On => Some(vec![closed.clone(), "The rest of you play on".to_string(), no_joins]),
+            Rest::On => Some(vec![closed.clone(), "The rest of you play on".to_string()]),
             Rest::Waiting { need, dropped } => {
                 let wait = match (dropped.as_slice(), need) {
                     ([one], _) => format!("Waiting for {}", player(*one)),
                     (_, 1) => "Waiting for 1 dropped player".to_string(),
                     (_, n) => format!("Waiting for {n} dropped players"),
                 };
-                Some(vec![closed.clone(), wait, "Then the rest of you play on".to_string(), no_joins])
+                Some(vec![closed.clone(), wait, "Then the rest of you play on".to_string()])
             }
             Rest::Ends => None,
         };
@@ -469,14 +470,10 @@ mod tests {
             gone(m, false, &Rest::Ends)
                 .ends_with("can't go on: press Leave this domain, and they can join you by address.")
         );
-        assert_eq!(
-            gone(m, true, &Rest::On),
-            "Player abababab's connection closed. The rest of you play on, but nobody new can join while player \
-             abababab is away."
-        );
+        assert_eq!(gone(m, true, &Rest::On), "Player abababab's connection closed. The rest of you play on.");
         assert_eq!(gone(m, true, &Rest::On), gone(m, false, &Rest::On), "no button to press: the rest play on");
-        assert!(gone(m, true, &waiting).contains("The rest of you play on once player 0b0b0b0b is back, but nobody"));
-        assert!(gone(m, true, &waiting2).contains("play on once 1 of player 0a0a0a0a and player 0b0b0b0b is back,"));
+        assert!(gone(m, true, &waiting).ends_with("The rest of you play on once player 0b0b0b0b is back."));
+        assert!(gone(m, true, &waiting2).ends_with("play on once 1 of player 0a0a0a0a and player 0b0b0b0b is back."));
         // No member is the session's host, and invites are gone (the user, 11-30; join by address only).
         for rest in [Rest::Ends, Rest::On, waiting.clone()] {
             for line in [gone(m, true, &rest), gone(m, false, &rest)] {
