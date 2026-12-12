@@ -15509,7 +15509,9 @@ pub(crate) mod tests {
     /// @ticket:primordial-engine/pe-app-don-t-tell-a-player-another-player-s-conn (@coordinator-opus's ruling,
     /// 2026-12-12): at 3 players, A's link to C goes down while C is still heard (here directly; in a session, by
     /// relayed head announcements through B, which `Agreement::last_heard` counts). C never left, so A's console says
-    /// nothing about C's connection.
+    /// nothing about C's connection. This row shows pe-app's half with direct delivery standing in for the relay;
+    /// pe-agree's half, relayed head announcements setting `last_heard`, is no_relay.rs's
+    /// `an_idle_member_across_a_dead_link_doesnt_hold_the_settled_frame` (@engine-architect).
     #[test]
     fn a_member_whose_link_drops_but_is_still_heard_is_not_said_to_have_dropped() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -15530,6 +15532,37 @@ pub(crate) mod tests {
             said.extend(trio[0].0.take_notices());
         }
         assert!(!said.contains(&crate::leave::dropped(c)), "A said C dropped while C was heard: {said:?}");
+    }
+
+    /// The same ticket, for the rest of the session (@engine-architect's review of b91bce3ad): at 3 players C's link is
+    /// lost, and B's link goes quiet while B is still heard. B isn't said to have dropped, so what A says of the rest
+    /// doesn't wait for B either: they play on.
+    #[test]
+    fn the_rest_doesn_t_wait_for_a_member_still_heard() {
+        use crate::leave::Rest;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let (b, c) = (trio[1].2, trio[2].2);
+        let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
+        trio[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
+        lost.lock().expect("the lost links").push(c);
+        f += 1;
+        tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+        assert_eq!(trio[0].0.rest(), Rest::On, "C lost: play on");
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDegraded { peer: b });
+        for _ in 0..GRACE_FRAMES {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+        }
+        let said = trio[0].0.take_notices();
+        assert!(!said.contains(&crate::leave::dropped(b)), "B is heard: {said:?}");
+        assert_eq!(trio[0].0.rest(), Rest::On, "the rest don't wait for B, who is heard");
     }
 
     /// The same ticket's other half: A's link to C goes down and C goes unheard on every path (it stops). A says C
