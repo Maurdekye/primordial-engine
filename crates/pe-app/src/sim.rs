@@ -15421,6 +15421,76 @@ pub(crate) mod tests {
         assert_eq!(told(&mut trio[0].0), 0, "the link going down later says nothing more");
     }
 
+    /// @ticket:primordial-engine/pe-app-don-t-tell-a-player-another-player-s-conn (@coordinator-opus's ruling,
+    /// 2026-12-12): at 3 players, A's link to C goes down while C is still heard (here directly; in a session, by
+    /// relayed head announcements through B, which `Agreement::last_heard` counts). C never left, so A's console says
+    /// nothing about C's connection.
+    #[test]
+    fn a_member_whose_link_drops_but_is_still_heard_is_not_said_to_have_dropped() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let c = trio[2].2;
+        let _ = trio[0].0.take_notices();
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: c });
+        let mut said = Vec::new();
+        for _ in 0..300 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert!(!said.contains(&crate::leave::dropped(c)), "A said C dropped while C was heard: {said:?}");
+    }
+
+    /// The same ticket's other half: A's link to C goes down and C goes unheard on every path (it stops). A says C
+    /// dropped only after the grace period ([`DROP_GRACE`]), once, and that C is back once C is heard again.
+    #[test]
+    fn a_member_unheard_on_every_path_is_said_to_have_dropped_after_the_grace_period_and_back_when_heard() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let c = trio[2].2;
+        let _ = trio[0].0.take_notices();
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: c });
+        let dropped = |said: &[String]| said.iter().filter(|n| **n == crate::leave::dropped(c)).count();
+        let mut said = Vec::new();
+        // Half the grace period: nothing yet.
+        for _ in 0..30 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert_eq!(dropped(&said), 0, "said before the grace period ran out: {said:?}");
+        for _ in 0..90 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert_eq!(dropped(&said), 1, "A says C dropped, once, within 2 s: {said:?}");
+        said.clear();
+        for _ in 0..60 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert_eq!(
+            said.iter().filter(|n| **n == crate::leave::back(c)).count(),
+            1,
+            "A says C is back, once, when C is heard again: {said:?}"
+        );
+        assert_eq!(dropped(&said), 0, "nothing more about a drop: {said:?}");
+    }
+
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi (@coordinator-opus), with
     /// the redial (@ticket:primordial-engine/pe-net-pe-app-redial-a-member-s-link-after-an-ou): at n = 2 a member that
     /// drops without a `Leave` comes back if its link does, on the same connection or a redialled one, and can't once
