@@ -15576,12 +15576,16 @@ pub(crate) mod tests {
     }
 
     /// The same ticket (@neon-reviewer's Low 1 on db48b58d8): C is said to have dropped, then comes back only to
-    /// leave. Its leave is told; it isn't also said to be back, since it is no longer a member when it is heard.
+    /// leave. Its leave is told; it isn't also said to be back, since it is no longer a member when it is heard, and
+    /// its dropped note comes down from the menu.
     #[test]
     fn a_member_said_to_have_dropped_that_comes_back_to_leave_is_told_left_not_back() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let hub = Hub::default();
         let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let notes: crate::leave::LinkNotes = Default::default();
+        let (sim, slot, key, events) = trio.remove(0);
+        trio.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
         let mut f = 0;
         for _ in 0..120 {
             f += 1;
@@ -15604,6 +15608,7 @@ pub(crate) mod tests {
         }
         assert!(said.contains(&crate::leave::left(c)), "C's leave is told: {said:?}");
         assert!(!said.contains(&crate::leave::back(c)), "C, out, isn't said to be back: {said:?}");
+        assert_eq!(*notes.lock().unwrap(), None, "C's dropped note comes down (@neon-reviewer's Low on 323c8412b)");
     }
 
     /// The same ticket, for the rest of the session (@engine-architect's review of b91bce3ad): at 3 players C's link is
