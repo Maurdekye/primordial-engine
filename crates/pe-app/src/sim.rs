@@ -1851,9 +1851,11 @@ impl Sim {
     }
 
     /// What the rest of the session can do, as this machine sees it (sim-rules 1.10, @engine-architect): members out
-    /// for good (links lost, or down with their `Leave` in hand) decide whether it ends; members whose link dropped or
-    /// went quiet, or that this machine shows as not responding with their link up (crate::responding), may still come
-    /// back, and decide whether the rest wait for them first (@engine-architect's Low). `leaving`: this member is
+    /// for good (links lost, or down with their `Leave` in hand) decide whether it ends; members said to have dropped
+    /// (link quiet or down and unheard on every path, [`Sim::tell_drops`]), or that this machine shows as not
+    /// responding with their link up (crate::responding), may still come back, and decide whether the rest wait for
+    /// them first (@engine-architect's Low). A member whose link is quiet or down but that is still heard, so not said
+    /// to have dropped, isn't waited for (@engine-architect's review of the relay-news ticket). `leaving`: this member is
     /// leaving itself, so it is out too.
     fn rest_with(&self, leaving: bool) -> crate::leave::Rest {
         let (mut members, me) = (self.agree.present(), self.local_member());
@@ -1869,8 +1871,8 @@ impl Sim {
         for m in members.iter().copied().filter(|m| Some(*m) != me) {
             if self.closed.contains(&m) || self.stranded.contains(&m) {
                 out += 1;
-            } else if self.down.contains(&m)
-                || self.quiet.contains(&m)
+            } else if (self.down.contains(&m) && !self.drop_pending.contains_key(&m))
+                || self.drop_told.contains_key(&m)
                 || self.quiet_published.iter().any(|(k, _)| *k == m)
             {
                 dropped.push(m);
