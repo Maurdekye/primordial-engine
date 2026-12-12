@@ -2228,7 +2228,8 @@ mod tests {
     /// Leaving A's session and at once joining A again on the same invite (design d3, test 3, M2): B is refused within
     /// seconds, never at the join's timeout, with M2's message while A still counts B, or, once B's leave is final
     /// there, as an invite already used (joins at n >= 3: an invite is single-use, and A has a fresh one), and B is back
-    /// in a session of its own.
+    /// in a session of its own; or, if A's app admits that fresh join, B is in. Never as "removed": a player who left
+    /// isn't kicked (tier 2 run 48927258977, windows-x64).
     #[test]
     fn rejoining_a_session_just_left_is_answered_at_once() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -2266,7 +2267,11 @@ mod tests {
         let v = ask.view();
         crate::out!("rejoin answered in {} ms: {:?}", took.as_millis(), v.failure);
         match &v.failure {
+            // Which of the three it is depends on when B's `Leave` folds in at A: before it, A still counts B; after
+            // it, B's join is a fresh one, admitted or refused for a join's own reasons (the used invite). A player who
+            // left is never told "removed" (@coordinator-opus' ruling; pe-net spares a join under way, `drop_link`).
             Some(f) => {
+                assert!(!f.contains(pe_net::lifecycle::REMOVED), "a player who left is never told removed: {f}");
                 assert!(
                     f.contains("still counts you as a player") || f.contains(crate::join::INVITE_USED),
                     "M2's message, or the used invite's: {f}"

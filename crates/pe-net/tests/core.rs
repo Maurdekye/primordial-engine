@@ -57,6 +57,34 @@ struct Node {
 /// Extra delay, in milliseconds, for a packet: (now, from, to, bytes).
 type Extra = Box<dyn Fn(HostTime, SocketAddr, SocketAddr, &[u8]) -> i64>;
 
+/// Where a datagram's 1-RTT (short-header) packet starts, after any coalesced long-header packets (RFC 9000 12.2,
+/// 17.2): 0 if it is one, `None` if it has none or doesn't parse.
+fn short_tail(b: &[u8]) -> Option<usize> {
+    fn varint(b: &[u8]) -> Option<(usize, usize)> {
+        let f = *b.first()?;
+        let n = 1usize << (f >> 6);
+        let v = b.get(1..n)?.iter().fold(u64::from(f & 0x3f), |v, x| (v << 8) | u64::from(*x));
+        Some((usize::try_from(v).ok()?, n))
+    }
+    let mut i = 0;
+    while *b.get(i)? & 0x80 != 0 {
+        let ty = (b[i] >> 4) & 0x3;
+        if ty == 3 {
+            return None;
+        }
+        let mut j = i + 5;
+        j += 1 + usize::from(*b.get(j)?);
+        j += 1 + usize::from(*b.get(j)?);
+        if ty == 0 {
+            let (tl, n) = varint(b.get(j..)?)?;
+            j += n + tl;
+        }
+        let (len, n) = varint(b.get(j..)?)?;
+        i = j + n + len;
+    }
+    Some(i)
+}
+
 struct Net {
     nodes: Vec<Node>,
     now: HostTime,
@@ -70,6 +98,9 @@ struct Net {
     hold: Vec<(SocketAddr, HostTime)>,
     /// Extra delay, in milliseconds, for a packet: (now, from, to, bytes).
     extra: Option<Extra>,
+    /// (from, to, ms): QUIC's 1-RTT packets from one address to another come `ms` late, split off a datagram that
+    /// coalesces them behind long-header packets (a handshake's Finished), so the handshake lands first.
+    late_1rtt: Option<(SocketAddr, SocketAddr, i64)>,
     /// Packets sent to an address no node has: (from, to).
     stray: Vec<(SocketAddr, SocketAddr)>,
     /// A bottleneck on every direction, or none (unthrottled).
@@ -127,6 +158,7 @@ impl Net {
             flight: Vec::new(),
             hold: Vec::new(),
             extra: None,
+            late_1rtt: None,
             stray: Vec::new(),
             shaper: None,
         }
@@ -203,6 +235,18 @@ impl Net {
                                 Some(done) => at = HostTime::max(at, done.plus_nanos(self.delay_ms * 1_000_000)),
                                 None => continue,
                             }
+                        }
+                        if let Some((_, _, ms)) = self.late_1rtt.filter(|l| l.0 == from && l.1 == tx.to) {
+                            let late = at.plus_nanos(ms * 1_000_000);
+                            match short_tail(&tx.bytes) {
+                                Some(0) => self.flight.push((late, from, tx.to, tx.bytes)),
+                                Some(i) => {
+                                    self.flight.push((at, from, tx.to, tx.bytes[..i].to_vec()));
+                                    self.flight.push((late, from, tx.to, tx.bytes[i..].to_vec()));
+                                }
+                                None => self.flight.push((at, from, tx.to, tx.bytes)),
+                            }
+                            continue;
                         }
                         self.flight.push((at, from, tx.to, tx.bytes));
                     }
@@ -2183,4 +2227,116 @@ fn a_key_that_left_can_rejoin_by_invite() {
     net.run(200);
     assert!(!refused_as_removed(&net.nodes[a], kb, true), "no link was left to close");
     rejoin_after_removal(&mut net, a, b, "after a Leave");
+}
+
+/// A player who left is never told "removed" (@coordinator-opus' ruling): B leaves and at once dials A again with an
+/// invite, and B's `Leave` takes it off A's list while that join is still waiting for A's app. The join's connection
+/// stays open, no side records a removal, and A's app admits B as a newcomer. Once a welcome has passed, the
+/// connection is B's session link: a later removal (a kick after the rejoin) closes it with code 9 (@engine-architect's
+/// condition).
+#[test]
+fn a_join_under_way_when_its_key_leaves_the_list_is_left_to_the_join_rule_and_a_welcomed_one_is_not() {
+    let (mut net, a, b) = members_with(redialling(60_000));
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    run_admitting(&mut net, a, b, 300);
+    let now = net.now;
+    net.nodes[b].core.close_all(now);
+    net.run(200);
+    assert!(lost(&net.nodes[a], kb), "{:?}", net.nodes[a].life);
+    clear(&mut net);
+    // B dials again at once; A's list still holds B, and A's app hasn't answered the join yet.
+    let (now, inv) = (net.now, net.invite(a));
+    net.nodes[b].core.dial(now, &inv);
+    net.run(300);
+    assert_eq!(join_requests(&net.nodes[a], kb), 1, "the join reaches A's app: {:?}", net.nodes[a].life);
+    // B's Leave folds in at A: B leaves A's list while its join waits.
+    net.nodes[a].core.set_clock_members(vec![]);
+    assert!(net.nodes[a].core.removed().any(|k| *k == kb), "B is removed");
+    net.run(100);
+    assert!(
+        !refused_as_removed(&net.nodes[a], kb, true),
+        "A didn't close the join as removed: {:?}",
+        net.nodes[a].life
+    );
+    assert!(!refused_as_removed(&net.nodes[b], ka, false), "B is never told removed: {:?}", net.nodes[b].life);
+    // A's app admits B as a newcomer, and B's new Admit puts it back on A's list.
+    run_admitting(&mut net, a, b, 300);
+    assert!(net.up(a, kb) && net.up(b, ka), "{:?} / {:?}", net.nodes[a].life, net.nodes[b].life);
+    net.nodes[a].core.set_clock_members(vec![kb]);
+    run_admitting(&mut net, a, b, 300);
+    for i in [a, b] {
+        assert_eq!(net.nodes[i].core.peers().len(), 1, "one connection per pair");
+    }
+    assert!(!refused_as_removed(&net.nodes[b], ka, false), "{:?}", net.nodes[b].life);
+    // The welcomed connection is B's session link now: a kick closes it, with the reason B can show.
+    clear(&mut net);
+    net.nodes[a].core.set_clock_members(vec![]);
+    run_admitting(&mut net, a, b, 300);
+    assert!(refused_as_removed(&net.nodes[a], kb, true), "{:?}", net.nodes[a].life);
+    assert!(refused_as_removed(&net.nodes[b], ka, false), "B can show why: {:?}", net.nodes[b].life);
+    assert!(net.nodes[b].events.contains(&NetEvent::LinkDown { peer: ka }), "{:?}", net.nodes[b].events);
+}
+
+/// @neon-reviewer's Medium: the same race one packet earlier. A accepted B's new connection and knows B's key from
+/// TLS, but B's hello (with its token) hasn't arrived when B's `Leave` takes it off A's list. The connection is spared
+/// until the hello says what it asks: a join goes to the join rule and is admitted, and a session handshake (no token,
+/// as a removed key's stale redial) is refused as removed at the hello.
+#[test]
+fn a_connection_whose_hello_has_not_come_is_spared_until_it_says_what_it_asks() {
+    for join in [true, false] {
+        let how = if join { "a join" } else { "a session dial" };
+        let (mut net, a, b) = members_with(redialling(60_000));
+        let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+        run_admitting(&mut net, a, b, 300);
+        let now = net.now;
+        net.nodes[b].core.close_all(now);
+        net.run(200);
+        assert!(lost(&net.nodes[a], kb), "{how}: {:?}", net.nodes[a].life);
+        assert!(!net.nodes[a].core.peers().contains(&kb), "{how}: the old link is gone");
+        clear(&mut net);
+        let (now, addr, baddr) = (net.now, net.nodes[a].addr, net.nodes[b].addr);
+        // B's 1-RTT packets to A, its hello among them, come 50 ms late, so A confirms the connection from the
+        // handshake before the hello is in.
+        net.late_1rtt = Some((baddr, addr, 50));
+        if join {
+            let inv = net.invite(a);
+            net.nodes[b].core.dial(now, &inv);
+        } else {
+            net.nodes[b].core.dial_member(now, ka, &[addr]);
+        }
+        // Step until A has confirmed the connection (B's key known) and before B's hello has reached A's app.
+        let mut caught = false;
+        for _ in 0..500 {
+            net.run(1);
+            if net.nodes[a].core.peers().contains(&kb) {
+                caught = join_requests(&net.nodes[a], kb) == 0 && net.nodes[a].life.is_empty();
+                break;
+            }
+        }
+        assert!(caught, "{how}: A confirmed B's connection before its hello: {:?}", net.nodes[a].life);
+        net.nodes[a].core.set_clock_members(vec![]);
+        net.late_1rtt = None;
+        if join {
+            net.run(100);
+            assert!(!refused_as_removed(&net.nodes[a], kb, true), "{how}: spared: {:?}", net.nodes[a].life);
+            assert!(
+                !refused_as_removed(&net.nodes[b], ka, false),
+                "{how}: B never told removed: {:?}",
+                net.nodes[b].life
+            );
+            assert_eq!(join_requests(&net.nodes[a], kb), 1, "{how}: the join reaches A's app: {:?}", net.nodes[a].life);
+            run_admitting(&mut net, a, b, 300);
+            assert!(
+                net.up(a, kb) && net.up(b, ka),
+                "{how}: admitted: {:?} / {:?}",
+                net.nodes[a].life,
+                net.nodes[b].life
+            );
+        } else {
+            net.run(300);
+            assert!(refused_as_removed(&net.nodes[a], kb, true), "{how}: {:?}", net.nodes[a].life);
+            assert!(refused_as_removed(&net.nodes[b], ka, false), "{how}: {:?}", net.nodes[b].life);
+            assert_eq!(join_requests(&net.nodes[a], kb), 0, "{how}: {:?}", net.nodes[a].events);
+        }
+    }
 }
