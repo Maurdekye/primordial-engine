@@ -15580,6 +15580,110 @@ pub(crate) mod tests {
         assert!(!said.contains(&crate::leave::dropped(c)), "A said C dropped while C was heard: {said:?}");
     }
 
+    /// @ticket:primordial-engine/pe-app-after-a-dead-link-outlasts-t-redial-90-s-a (@engine-architect's design read,
+    /// 2026-12-12): at 3 players pe-net loses A's link to C for good (`Lost`, as after T_redial) while C is still
+    /// heard (here directly; in a session, by relay). A closed link is the transport's state, not news about C: A says
+    /// nothing about C's connection, and the rest don't count C out.
+    #[test]
+    fn a_member_whose_link_is_lost_but_is_still_heard_is_not_said_closed_or_counted_out() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let c = trio[2].2;
+        let _ = trio[0].0.take_notices();
+        let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
+        trio[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
+        lost.lock().expect("the lost links").push(c);
+        let mut said = Vec::new();
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")));
+        }
+        assert!(said.iter().all(|n| !n.contains("connection")), "A said something of C's connection: {said:?}");
+        assert_eq!(trio[0].0.rest(), crate::leave::Rest::On, "C, heard, isn't counted out");
+    }
+
+    /// The same ticket's other half: A's link to C is lost and C goes unheard on every path (it stops). A says C's
+    /// connection closed only after [`DROP_GRACE`], once, and that C is back once C is heard again.
+    #[test]
+    fn a_member_whose_link_is_lost_and_is_unheard_is_said_closed_after_the_grace_period_and_back_when_heard() {
+        use crate::leave::Rest;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let c = trio[2].2;
+        let _ = trio[0].0.take_notices();
+        let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
+        trio[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
+        lost.lock().expect("the lost links").push(c);
+        let closed = |said: &[String]| said.iter().filter(|n| n.contains("connection closed")).count();
+        let mut said = Vec::new();
+        for _ in 0..30 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert_eq!(closed(&said), 0, "said before the grace period ran out: {said:?}");
+        for _ in 0..90 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert_eq!(said.iter().filter(|n| **n == crate::leave::gone(c, false, &Rest::On)).count(), 1, "{said:?}");
+        said.clear();
+        for _ in 0..60 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert_eq!(said.iter().filter(|n| **n == crate::leave::back(c)).count(), 1, "back, once: {said:?}");
+        assert_eq!(closed(&said), 0, "{said:?}");
+    }
+
+    /// The same ticket, @engine-architect's Q2: "not responding" is judged for every present member not said to have
+    /// dropped or closed, linked or relayed. At 3 players A's direct link to C is dark and down, so A hears C only
+    /// through B, which pe-agree has forward C's head announcements; C's entries (its game's acting content) are held
+    /// everywhere. A says C isn't responding, once, and never that C dropped.
+    #[test]
+    fn a_relayed_member_whose_game_stalls_is_shown_as_not_responding_not_dropped() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let (a, b, c) = (trio[0].2, trio[1].2, trio[2].2);
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let _ = trio[0].0.take_notices();
+        let now = clock.host_time_of(Frame(f)).0;
+        hub.dark.lock().expect("the dark windows").extend([((a, c), (now, i64::MAX)), ((c, a), (now, i64::MAX))]);
+        *hub.hold_lane.lock().expect("the hold lane") = Some(Lane::Action);
+        hub.hold.lock().expect("the holds").extend([((c, a), (now, i64::MAX)), ((c, b), (now, i64::MAX))]);
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: c });
+        let mut said = Vec::new();
+        for _ in 0..(12 * 60) {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")));
+        }
+        let player = crate::leave::capitalized(crate::leave::player(c));
+        let not_responding = format!("{player} isn't responding.");
+        assert_eq!(said.iter().filter(|n| **n == not_responding).count(), 1, "once: {said:?}");
+        assert!(!said.contains(&crate::leave::dropped(c)), "C is heard by relay: {said:?}");
+    }
+
     /// The same ticket (@neon-reviewer's Low 1 on db48b58d8): C is said to have dropped, then comes back only to
     /// leave. Its leave is told; it isn't also said to be back, since it is no longer a member when it is heard, and
     /// its dropped note comes down from the menu.
