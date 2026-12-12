@@ -396,7 +396,11 @@ const SETTLE_FRAMES: usize = 64;
 /// about 30 ticks at about 1.5 ms each instead of one 25-40 ms install.
 pub const NOTE_RECORDS: usize = 1024;
 /// And the most time it spends per advance (@engine-architect: a cap by time, about 2 ms). Only when a hold answers
-/// depends on it, never what: the marks are the same vectors whichever advance folds them.
+/// depends on it, never what: the marks are the same vectors whichever advance folds them. As the tail moves, a mark
+/// is kept at it whatever this budget ([`ReplicaImpl::catch_up_set_cursor`], before the source may drop what lies
+/// below the tail): a cursor the tail passed is folded up to it, at the cost of its lag behind the new tail (at most
+/// the span the tail moved in one advance plus what the budget left unfolded before it), else the newest mark below
+/// it is, less than [`SET_MARK_EVERY`] frames.
 const SET_FOLD_TIME: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// (M2 F6 E) A hold job's makings, made on the live thread ([`ReplicaImpl::hold_seed`]): its bases, newest first, the
@@ -1767,6 +1771,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Frames folded by [`Self::set_at`] and by the cursor (their rows).
     set_folded: std::cell::Cell<u64>,
     cursor_folded: u64,
+    /// The set cursor's time per advance ([`SET_FOLD_TIME`]; [`Self::set_cursor_fold_budget`] in rows).
+    set_fold_time: std::time::Duration,
     /// Test hook ([`Self::with_job_wrapper`]): wraps each job as it starts.
     rerun_wrap: Option<WrapJob>,
     /// The swap installed since the last advance's report: the late entry's frame and T ([`Advance::corrected_from`]).
@@ -2242,6 +2248,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             set_stuck: false,
             set_folded: std::cell::Cell::new(0),
             cursor_folded: 0,
+            set_fold_time: SET_FOLD_TIME,
             rerun_wrap: None,
             swapped: None,
             rerun: None,
@@ -6338,7 +6345,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let end = Frame(top.0.min(at.0 + SET_FOLD_FRAMES)).max(at);
         let started = std::time::Instant::now();
         while at < end {
-            if at.0.is_multiple_of(8) && started.elapsed() > SET_FOLD_TIME {
+            if at.0.is_multiple_of(8) && started.elapsed() >= self.set_fold_time {
                 break;
             }
             let Some(es) = entries_kept(source, at, &self.spill_reads) else {
@@ -6355,6 +6362,43 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.set_cursor = Some((at, v));
     }
 
+    /// (@engine-architect's ruling on the set cursor lost under load) Keeps a mark at `tail`: folds up to it, whatever
+    /// the budget, from the cursor if the tail has passed it, else from the newest mark below it, and moves a passed
+    /// cursor there. Called as the tail moves, before the trims and the source's `keep_from`, while the frames below
+    /// the new tail are still kept. Before this, a cursor the budget left behind was re-seeded from the state at the
+    /// new tail, which needn't be kept (with no horizon the tail is the floor): the cursor was lost, and `set_at` and
+    /// every hold at or above the tail answered nothing, so a loaded machine's holds differed from an idle one's
+    /// (pe-harness's merge gate; a donor answering a joiner `Nothing`). And with the cursor ahead, the marks below the
+    /// tail went and `set_at` between the tail and the first mark above it had no start either (the hold fell back to
+    /// an older state, idle or loaded). With neither a cursor nor a mark at or below `tail`, or a frame on the way not
+    /// kept, it changes nothing, and [`Self::advance_set_cursor`] re-seeds the cursor from the tail's state as before.
+    /// Its cost: the cursor's lag behind `tail`, or less than [`SET_MARK_EVERY`] frames from a mark.
+    fn catch_up_set_cursor(&mut self, tail: Frame, source: &dyn EntrySource) {
+        if self.set_marks.contains_key(&tail) && self.set_cursor.as_ref().is_some_and(|(at, _)| *at >= tail) {
+            return;
+        }
+        let cursor = self.set_cursor.as_ref().filter(|(at, _)| *at <= tail).map(|(f, v)| (f, v));
+        let start = [self.set_marks.range(..=tail).next_back(), cursor].into_iter().flatten().max_by_key(|(f, _)| **f);
+        let Some((mut at, mut v)) = start.map(|(f, v)| (*f, v.clone())) else { return };
+        while at < tail {
+            let Some(es) = entries_kept(source, at, &self.spill_reads) else { return };
+            v.fold_entries(at, es.iter());
+            at = Frame(at.0 + 1);
+            self.cursor_folded += 1;
+        }
+        if self.set_cursor.as_ref().is_some_and(|(at, _)| *at < tail) {
+            (self.set_cursor, self.set_stuck) = (Some((tail, v.clone())), false);
+        }
+        self.set_marks.insert(tail, v);
+    }
+
+    /// (Test hook) The set cursor's fold budget per advance ([`SET_FOLD_TIME`] by default): rows set it to zero, as
+    /// a loaded machine's advances may leave it, to check that holds answer the same whatever it is.
+    #[doc(hidden)]
+    pub fn set_cursor_fold_budget(&mut self, budget: std::time::Duration) {
+        self.set_fold_time = budget;
+    }
+
     /// (M2 F6 E) A change at `f`: the set above `f` may differ, so the marks above it go and the cursor goes back to
     /// the newest mark left.
     fn drop_set_marks_above(&mut self, f: Frame) {
@@ -6366,9 +6410,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// (M2 F6 E) Whether [`Self::set_at`] at `k` is a short fold: below the tail (the first state's), the cursor at or
-    /// past `k`, or no cursor to wait for (none could start, or it is stuck: `set_at` fails fast there).
+    /// past `k`, or a stuck cursor (`set_at` fails fast there). Not with no cursor at or above the tail: since the
+    /// catch-up ([`Self::catch_up_set_cursor`]) none means none could start from the tail's state yet, and it starts
+    /// again at each new tail, so an ask waits for it rather than answer from a set that isn't there.
     fn set_ready(&self, k: Frame) -> bool {
-        k < self.tail() || self.set_stuck || self.set_cursor.as_ref().is_none_or(|(at, _)| *at >= k)
+        k < self.tail() || self.set_stuck || self.set_cursor.as_ref().is_some_and(|(at, _)| *at >= k)
     }
 
     /// (Test hook, test-only: no session sets it) A change below the floor rolls the live line back to it whatever it
@@ -9164,6 +9210,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             r.advanced(tail, self.frame);
             r.reseeds(self.physics.coupling_reseeds(), self.physics.coupling_costs());
         }
+        // The set cursor follows the tail before anything below it may go (@engine-architect's ruling).
+        self.catch_up_set_cursor(tail, &*source);
         self.trim_entry_log(tail);
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
         self.derive(dropped);
@@ -9175,6 +9223,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 self.reported_tail
             );
             self.reported_tail = Some(tail);
+            // The ring's trim may have raised the tail (a derived state above it).
+            self.catch_up_set_cursor(tail, &*source);
             source.keep_from(tail);
             // L2: a swapped copy's states below the tail serve no history any more.
             self.rerun_states.retain(|f, _| *f >= tail);
@@ -10134,6 +10184,97 @@ mod f6e_tests {
             live.advance(Frame(p), &mut s);
         }
         check(&live, &s);
+    }
+
+    /// (@engine-architect's ruling on the set cursor lost under load, row 1) pe-harness's merge gate's shape: with the
+    /// cursor's budget at zero (all a loaded machine's advances may leave it), the set-up steps to 60, then to 90; the
+    /// floor jumps from 0 to 24, past the cursor still at 0, and a hold at grid frame 88 (`F_M`) is held there, with
+    /// and without a horizon. Red before the catch-up, with no horizon: the cursor was re-seeded from a state the
+    /// floor's frame doesn't keep, so it was lost and the hold answered `Nothing` (tier 2's "no state held at F_M 90").
+    #[test]
+    fn a_cursor_the_floor_jumps_past_is_caught_up_and_the_gate_s_hold_is_held() {
+        for horizon in [None, Some(Frame(60))] {
+            let mut s = long_source(400);
+            s.horizon = horizon;
+            let mut live = replica();
+            live.config.on_loop_cap = 60;
+            live.set_cursor_fold_budget(Duration::ZERO);
+            live.advance(Frame(60), &mut s);
+            let cursor = |live: &ReplicaImpl<MockWorld>| live.set_cursor.as_ref().map(|(at, _)| *at);
+            assert_eq!(cursor(&live), Some(Frame(0)), "horizon {horizon:?}: a zero budget folds nothing");
+            live.advance(Frame(90), &mut s);
+            let tail = live.tail();
+            assert!(tail > Frame(0), "horizon {horizon:?}: the tail moved past the cursor ({tail:?})");
+            let at = cursor(&live);
+            assert!(
+                at.is_some_and(|at| at >= tail),
+                "horizon {horizon:?}: the cursor kept up with the tail {tail:?}: {at:?}"
+            );
+            let mut v = live.state_vector(Frame(0)).expect("the first state");
+            (0..tail.0).map(Frame).for_each(|f| v.fold_entries(f, s.entries_at(f).unwrap_or_default().iter()));
+            assert_eq!(live.set_at(tail, &s), Some(v), "horizon {horizon:?}: the set at the tail");
+            let held = live.hold_within(Frame(88), Some(Frame(88)), &s);
+            assert!(matches!(held, HoldAt::Held(Frame(88), _, _)), "horizon {horizon:?}: {held:?}");
+        }
+    }
+
+    /// (Row 2) The budget changes when a hold answers, never what: over a stepped span (30 frames an advance, the floor
+    /// moving with it), `hold_within` at three grid frames per advance answers the same with the cursor's budget at
+    /// zero as at the default, with and without a horizon, and most asks are held. Red before the catch-up.
+    #[test]
+    fn holds_answer_the_same_at_a_zero_cursor_budget_as_at_the_default() {
+        for horizon in [None, Some(Frame(0))] {
+            let mut s = long_source(1_200);
+            s.horizon = horizon;
+            let (mut idle, mut loaded) = (replica(), replica());
+            idle.config.on_loop_cap = 60;
+            loaded.config.on_loop_cap = 60;
+            loaded.set_cursor_fold_budget(Duration::ZERO);
+            let (mut asked, mut held) = (0, 0);
+            for p in (30..=1_080).step_by(30) {
+                idle.advance(Frame(p), &mut s);
+                loaded.advance(Frame(p), &mut s);
+                for back in [2, 30, 58] {
+                    let Some(k) = p.checked_sub(back).map(|k| Frame(k / 8 * 8)) else { continue };
+                    let (a, b) = (idle.hold_within(k, None, &s), loaded.hold_within(k, None, &s));
+                    assert_eq!(b, a, "horizon {horizon:?}: the hold at {k:?} with the present at {p}");
+                    asked += 1;
+                    held += usize::from(matches!(a, HoldAt::Held(..)));
+                }
+            }
+            assert!(held * 10 >= asked * 9, "horizon {horizon:?}: {held} of {asked} asks held");
+        }
+    }
+
+    /// (Row 3) With no set cursor, a strict ask at or above the tail waits (`Pending`) instead of answering from a set
+    /// that isn't there; below the tail it is ready. Once an advance starts the cursor again at the tail's state, the
+    /// ask is taken again and held. Red before: a missing cursor read as ready.
+    #[test]
+    fn with_no_set_cursor_a_strict_ask_at_or_above_the_tail_waits_for_one() {
+        let mut s = long_source(400);
+        let mut live = replica().with_hold_thread(None);
+        live.config.on_loop_cap = 60;
+        for p in (30..=300u64).step_by(30) {
+            s.horizon = Some(Frame(p.saturating_sub(90)));
+            live.advance(Frame(p), &mut s);
+        }
+        let tail = live.tail();
+        assert!(tail > Frame(0), "a tail above 0: {tail:?}");
+        (live.set_cursor, live.set_marks) = (None, BTreeMap::new());
+        assert!(!live.set_ready(tail), "no cursor at the tail is not ready");
+        assert!(live.set_ready(Frame(tail.0 - 1)), "below the tail is ready");
+        assert_eq!(live.hold_at_async(Frame(288), None, &s), HoldAt::Pending);
+        live.advance(Frame(302), &mut s);
+        assert!(live.set_cursor.is_some(), "the cursor started again at the tail");
+        let mut p = 302;
+        while !live.set_ready(Frame(288)) && p < 340 {
+            p += 2;
+            live.advance(Frame(p), &mut s);
+        }
+        let cursor = live.set_cursor.as_ref().map(|(at, _)| *at);
+        assert!(live.set_ready(Frame(288)), "the cursor passed the ask: {cursor:?}, tail {:?}", live.tail());
+        let (f, _, _) = wait_hold(&mut live, &s).expect("the ask held once the cursor passed it");
+        assert_eq!(f, Frame(288));
     }
 
     /// Ball spawns every 100 frames to `to`.
