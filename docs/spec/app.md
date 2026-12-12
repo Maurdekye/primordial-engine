@@ -1072,7 +1072,7 @@ with @fable-reviewer's refinements, and):
    (pe-net doesn't redial after `T_redial`; @ticket:primordial-engine/pe-net-redial-a-lost-link-on-a-long-backoff-whil).
    The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
    membership entry applied, with no settled frame awaited (pe-agree's `refresh_present`), and a join ends once the
-   joiner is in it, so an unheard member holds no join (v0.1.3's join guard, below, went with the switch). "Not
+   joiner is in it, so an unheard member holds no join (v0.1.3's join guard, "A join waits for a silent member" above, went with the switch). "Not
    responding" is judged for every present member not said to have dropped or closed, linked or relayed, so a member
    heard only by relay whose game stalls is shown as not responding (one line per member state).
 

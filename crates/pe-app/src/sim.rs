@@ -790,12 +790,14 @@ pub struct Sim {
     /// The members whose link is down (S4's `LinkDown`, until a `LinkUp`).
     down: std::collections::BTreeSet<MemberKey>,
     /// The members whose link went quiet (S4's `LinkDegraded`) or closed with no `Leave`, until a `LinkUp` or pe-net's
-    /// `Lost`. Each is in exactly one of `drop_pending` and `drop_told`.
+    /// `Lost`. Each, and each `closed` member, is in exactly one of `drop_pending` and `drop_told`.
     quiet: std::collections::BTreeSet<MemberKey>,
-    /// The `quiet` members not said to have dropped (yet), with when their link went quiet or down, or when they were
-    /// last said to be back: told once unheard on every path for [`DROP_GRACE`] ([`Sim::tell_drops`]).
+    /// The `quiet` and `closed` members not said to have dropped or closed (yet), with when their link went quiet,
+    /// down or lost, or when they were last said to be back: told once unheard on every path for [`DROP_GRACE`]
+    /// ([`Sim::tell_drops`]).
     drop_pending: std::collections::BTreeMap<MemberKey, HostTime>,
-    /// The `quiet` members said to have dropped, with when: back once heard again by any path, or on a `LinkUp`.
+    /// The `quiet` members said to have dropped and the `closed` ones said closed, with when: back once heard again by
+    /// any path, or on a `LinkUp`.
     drop_told: std::collections::BTreeMap<MemberKey, HostTime>,
     /// The members whose link pe-net lost for good with no `Leave` (`Lost`): nobody comes back into this session
     /// unless the other side's redial still reaches this one, so the console says nothing more about their link
@@ -1825,9 +1827,9 @@ impl Sim {
     }
 
     /// The transport lost a member's link for good (pe-net's `Lost`: it closed with a close, or its redial ran out
-    /// of `T_redial`). With no `Leave` from it in hand, it stays a member and holds every `Admit` while it is away
-    /// (the join guard); it is back only if its redial still reaches this one ([`Sim::link_up`]), since a restarted
-    /// process can't rechain yet (agreement.md 8). At n = 2
+    /// of `T_redial`). With no `Leave` from it in hand, it stays a member; since M2 F6 it holds no join (crate::leave's
+    /// `gone`). It is said closed only once unheard on every path too, and back when heard again or when its redial
+    /// still reaches this one ([`Sim::link_up`]); a restarted process can't rechain yet (agreement.md 8). At n = 2
     /// every cut needs its vote, so the session can't go on: either player starts a new one (app.md 4, step 3). At 3
     /// or more the rest play on while they still make the quorum ([`Sim::rest`]; sim-rules 1.10).
     fn link_lost(&mut self, peer: MemberKey, present: Frame, now: HostTime) {
@@ -15453,8 +15455,7 @@ pub(crate) mod tests {
         // A link going quiet or down is said once the member is unheard for the grace period too (the relay-news
         // ticket): B and C don't tick here, so they are unheard on every path.
         let push = |p: &mut Trio, e: Option<NetEvent>, f: &mut u64| {
-            // A lost link (no event: the test's hook reports it) waits the grace period too (the closed-news ticket).
-            let n = if matches!(e, None | Some(NetEvent::LinkDown { .. } | NetEvent::LinkDegraded { .. })) {
+            let n = if matches!(e, Some(NetEvent::LinkDown { .. } | NetEvent::LinkDegraded { .. })) {
                 GRACE_FRAMES
             } else {
                 1
@@ -15484,9 +15485,12 @@ pub(crate) mod tests {
         assert_eq!(note(), Some(LinkNote::gone(c, true, &waiting)));
         assert_eq!(push(&mut trio, Some(NetEvent::LinkUp { peer: b }), &mut f), vec![crate::leave::back(b)]);
         assert_eq!(note(), Some(LinkNote::gone(c, true, &Rest::On)), "B back: play on");
-        // B lost as well: only 1 of 3 is left, short of the quorum, so this session can't go on.
+        // B lost as well: only 1 of 3 is left, short of the quorum, so this session can't go on. B, back and never
+        // said to have dropped since, is said closed once unheard for the grace period (the closed-news ticket); C
+        // above was said to have dropped already, so its lost link was said closed at once.
         lost.lock().expect("the lost links").push(b);
-        assert_eq!(push(&mut trio, None, &mut f), vec![crate::leave::gone(b, true, &Rest::Ends)]);
+        let said: Vec<String> = (0..GRACE_FRAMES).flat_map(|_| push(&mut trio, None, &mut f)).collect();
+        assert_eq!(said, vec![crate::leave::gone(b, true, &Rest::Ends)]);
         assert_eq!(note(), Some(LinkNote::gone(b, true, &Rest::Ends)));
         assert!(note().unwrap().ends, "now New session comes first");
         // C's redial still reaches A: B's note stays, now that 2 of 3 play on.
@@ -15633,7 +15637,9 @@ pub(crate) mod tests {
             said.extend(trio[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")));
         }
         assert!(said.iter().all(|n| !n.contains("connection")), "A said something of C's connection: {said:?}");
-        assert_eq!(trio[0].0.rest(), crate::leave::Rest::On, "C, heard, isn't counted out");
+        // As A leaving sees the rest (A out): with C counted out too, 1 of 3 would be left, short of the quorum. At
+        // n = 3, `rest()` alone reads `On` either way (@neon-reviewer's Medium on 2dbdfb5d7).
+        assert_eq!(trio[0].0.rest_with(true), crate::leave::Rest::On, "C, heard, isn't counted out");
     }
 
     /// The same ticket's other half: A's link to C is lost and C goes unheard on every path (it stops). A says C's
@@ -15644,6 +15650,10 @@ pub(crate) mod tests {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let hub = Hub::default();
         let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let notes: crate::leave::LinkNotes = Default::default();
+        let (sim, slot, key, events) = trio.remove(0);
+        trio.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
+        let note = || notes.lock().unwrap().clone();
         let mut f = 0;
         for _ in 0..120 {
             f += 1;
@@ -15667,7 +15677,8 @@ pub(crate) mod tests {
             tick_at(&mut trio, &clock, &hub, &[0, 1], f);
             said.extend(trio[0].0.take_notices());
         }
-        assert_eq!(said.iter().filter(|n| **n == crate::leave::gone(c, false, &Rest::On)).count(), 1, "{said:?}");
+        assert_eq!(said.iter().filter(|n| **n == crate::leave::gone(c, true, &Rest::On)).count(), 1, "{said:?}");
+        assert_eq!(note(), Some(crate::leave::LinkNote::gone(c, true, &Rest::On)), "the lost note is up");
         said.clear();
         for _ in 0..60 {
             f += 1;
@@ -15675,6 +15686,7 @@ pub(crate) mod tests {
             said.extend(trio[0].0.take_notices());
         }
         assert_eq!(said.iter().filter(|n| **n == crate::leave::back(c)).count(), 1, "back, once: {said:?}");
+        assert_eq!(note(), None, "C heard again, its link still lost: the lost note comes down (@neon-reviewer's Low)");
         assert_eq!(closed(&said), 0, "{said:?}");
     }
 
