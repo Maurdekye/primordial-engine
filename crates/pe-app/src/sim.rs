@@ -1929,6 +1929,12 @@ impl Sim {
         }
         let grace = i64::try_from(DROP_GRACE.as_nanos()).unwrap_or(i64::MAX);
         let present = self.agree.present();
+        // A member no longer present (its leave or a kick folded) is told by crate::news, never dropped or back
+        // (@neon-reviewer's Low 1 on db48b58d8).
+        let former: Vec<MemberKey> = self.quiet.iter().filter(|m| !present.contains(m)).copied().collect();
+        for m in former {
+            self.unquiet(m);
+        }
         let agree = &*self.agree;
         let heard = |m: MemberKey| agree.last_heard(m).map(|t| t.0);
         let due: Vec<MemberKey> = (self.drop_pending.iter())
@@ -1939,7 +1945,7 @@ impl Sim {
             .map(|(m, _)| *m)
             .collect();
         let back: Vec<MemberKey> = (self.drop_told.iter())
-            .filter(|(m, told)| heard(**m).is_some_and(|t| t > told.0))
+            .filter(|(m, told)| present.contains(*m) && heard(**m).is_some_and(|t| t > told.0))
             .map(|(m, _)| *m)
             .collect();
         for m in due {
@@ -15539,7 +15545,9 @@ pub(crate) mod tests {
     /// relayed head announcements through B, which `Agreement::last_heard` counts). C never left, so A's console says
     /// nothing about C's connection. This row shows pe-app's half with direct delivery standing in for the relay;
     /// pe-agree's half, relayed head announcements setting `last_heard`, is no_relay.rs's
-    /// `an_idle_member_across_a_dead_link_doesnt_hold_the_settled_frame` (@engine-architect).
+    /// `a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward` and
+    /// `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`, end to end
+    /// `an_idle_member_across_a_dead_link_doesnt_hold_the_settled_frame` (@engine-architect, @neon-reviewer's Low 3).
     #[test]
     fn a_member_whose_link_drops_but_is_still_heard_is_not_said_to_have_dropped() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
