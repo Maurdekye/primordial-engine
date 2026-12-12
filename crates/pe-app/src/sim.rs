@@ -13267,7 +13267,24 @@ pub(crate) mod tests {
                 sims[1].0.tick(now);
                 resimulated += report.advance.resimulated;
             }
-            let (va, vb) = (sims[0].1.newest().expect("A's view"), sims[1].1.newest().expect("B's view"));
+            // A replica publishes a view only from an advance that ends back at `reached`: a tick whose roll-back the
+            // frame budget leaves unfinished publishes none, and A's newest view stays a frame behind B's until the
+            // next. Which roll-backs stay inline moves with when A's jobs start, which the base fold's wall-clock
+            // budget paces, so on a slow runner the run's last tick can be such a tick (A at 240, B at 241, the same
+            // world, linux-x64 debug, run 48916705995). The world is still from frame 150: tick on until both show
+            // the same frame.
+            let mut f = FRAMES;
+            let views = |sims: &[(Sim, Arc<FrameSlot>)]| {
+                (sims[0].1.newest().expect("A's view"), sims[1].1.newest().expect("B's view"))
+            };
+            while views(&sims).0.frame != views(&sims).1.frame && f < FRAMES + 60 {
+                f += 1;
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                sims[0].0.tick(now).expect("ticked");
+                sims[1].0.tick(now);
+            }
+            let (va, vb) = views(&sims);
             let routing = sims[0].0.replica.resim_report().routing;
             // The swaps' times reach the stats (R3's trigger), one per swap the replica counted.
             assert_eq!(sims[0].0.stats().swaps, routing.swaps, "{routing:?}");
@@ -13296,7 +13313,9 @@ pub(crate) mod tests {
             assert!(v.final_frame.is_some_and(|f| f.0 >= 150), "{name}: final frame {:?}", v.final_frame);
         }
         assert_eq!((ra.frame, state(&ra)), (rb.frame, state(&rb)), "routed: both show the same world");
-        assert_eq!((ra.frame, state(&ra)), (ia.frame, state(&ia)), "routed and inline end at the same world");
+        // The runs may end a tick apart (above); the world is still, so they show the same objects.
+        assert!(ra.frame.0 > FRAMES && ia.frame.0 > FRAMES, "routed at {:?}, inline at {:?}", ra.frame, ia.frame);
+        assert_eq!(state(&ra), state(&ia), "routed and inline end at the same world");
     }
 
     /// (A), the re-run threading fix: the routing row's two members paced at 60 Hz of wall time, A with every rollback
