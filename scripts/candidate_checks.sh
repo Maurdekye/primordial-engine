@@ -96,8 +96,6 @@ if [ "$pass" = ignored ]; then
   step agree cargo test -p pe-agree --release --locked --features mutants --no-fail-fast
   step agree-ignored cargo test -p pe-agree --release --locked --features mutants --no-fail-fast -- --ignored \
     a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame \
-    no_honest_row_empties_a_hold_bucket \
-    without_the_lockout_a_refilled_bucket_stalls_finality \
     one_dead_link_at_eight_members_delays_entries_but_voids_none \
     a_slow_lossy_member_at_eight_voids_nothing_without_the_relay \
     the_last_entries_before_a_pause_reach_a_member_that_lost_them \

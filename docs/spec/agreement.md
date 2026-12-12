@@ -1453,9 +1453,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 
 ## 6. Mutations (feature `mutants`, never in production state)
 
-Named as the model's controls: `VoteWithoutChainValidation` (d1), `AcceptProposalUnchecked`, `QuorumOneTooSmall`,
-`NoLockRule`, `NoSignatureCheck`, `NoTimeouts`, `VoteWithoutRoot`; plus `RateLimitRemoved`, `HorizonRuleOff`,
-`NoAbstention`, `NoBacklogCap` and `NoProgressCap` (section 3), which the model does not cover. Each is inert unless the node's configuration names it.
+`NoSignatureCheck` (one of the model's controls), plus `RateLimitRemoved` and `HorizonRuleOff`, which the model does
+not cover (`crate::mutants`). Each is inert unless the node's configuration names it, and each has a control row
+that fails under it. (M2 F6) The vote's defects went with the vote: `VoteWithoutChainValidation`,
+`AcceptProposalUnchecked`, `QuorumOneTooSmall`, `NoLockRule`, `NoTimeouts`, `VoteWithoutRoot`, `NoAbstention`,
+`NoBacklogCap`, `NoProgressCap` and the rest, with their controls.
 
 ## 7. Where pe-agree differs from the model
 

@@ -906,7 +906,7 @@ fn garbage_bytes_are_a_fault_never_a_panic() {
 #[test]
 fn no_signature_check_holds_a_forged_entry() {
     use crate::codec::{Wire, encode};
-    use crate::core::Mutation;
+    use crate::mutants::Mutation;
     for mutated in [false, true] {
         let keys = TestKeys::new(8, 3);
         let line = LineId::origin();
@@ -932,60 +932,10 @@ fn a_leader_naming_its_present_passes_honest_entries_in_flight() {
     // flight, so they are final only below an earlier final frame (void as late before S3 v1.20; now a deep change
     // for the replica). With the default (adaptive) lag, the same run passes none. The no-lag half also needs F3 S2's
     // progress cap off: the q-th member's stepped frame reaches the leader a link delay late, which is itself a lag.
-    #[cfg(feature = "mutants")]
-    {
-        let mut s = Sim::with(4, 1, no_lag_no_progress_cap);
-        s.run(4_000);
-        s.assert_same_final_log();
-        assert!(!s.passed(0).is_empty(), "with no lag, cuts should pass in-flight honest entries");
-        assert_eq!(s.voids(0), Vec::new(), "nothing is void as late");
-    }
     let mut s = Sim::new(4, 1);
     s.run(4_000);
     assert!(s.voids(0).is_empty(), "{:?}", s.voids(0));
     assert!(s.passed(0).is_empty(), "{:?}", s.passed(0));
-}
-
-/// No cut lag and no progress cap (F3 S2): the leader names its present, so entries in flight when a cut passes their
-/// stamp are late.
-#[cfg(feature = "mutants")]
-fn no_lag_no_progress_cap(c: &mut NodeConfig) {
-    c.cut_lag_s = 0.0;
-    c.cut_lag_floor_s = 0.0;
-    c.cut_lag_cap_s = 0.0;
-    c.cut_lag_margin_s = 0.0;
-    // A grid of one frame: rounding down to a coarser grid is itself a lag of up to the interval.
-    c.cut_interval_s = 0.0;
-    c.mutation = Some(crate::core::Mutation::NoProgressCap);
-}
-
-#[cfg(feature = "mutants")]
-#[test]
-fn void_reason_answers_each_final_void() {
-    // S2's `void_reason` (S2 v1.6; P15 in the harness reads it): every entry a final cut voided answers with the
-    // reason the Voided event gave, on every member, and an effective entry answers None. It runs with no lag and no
-    // progress cap (F3 S2), so cuts pass entries in flight: each of those answers None too (S2 v1.15: never `Late`).
-    // The voids with a reason are the governance fold's (`void_reason` is checked there too).
-    let mut s = Sim::with(4, 1, no_lag_no_progress_cap);
-    s.run(4_000);
-    for i in 0..4 {
-        let passed = s.passed(i);
-        assert!(!passed.is_empty(), "member {i}: with no lag, cuts should pass in-flight honest entries");
-        for (entry, _) in &passed {
-            assert_eq!(EntrySource::void_reason(&s.nodes[i], entry), None, "member {i}: a passed entry");
-        }
-        for (entry, reason, _) in &s.voids(i) {
-            assert_eq!(EntrySource::void_reason(&s.nodes[i], entry), Some(*reason), "member {i}");
-        }
-        let f = s.final_frame(i);
-        let effective: Vec<EntryRef> = (1..f.0)
-            .flat_map(|k| EntrySource::entries_at(&s.nodes[i], Frame(k)).unwrap_or(&[]).iter().map(|e| e.id()))
-            .collect();
-        assert!(!effective.is_empty());
-        for e in &effective {
-            assert_eq!(EntrySource::void_reason(&s.nodes[i], e), None, "member {i}: an effective entry");
-        }
-    }
 }
 
 #[test]
@@ -1355,8 +1305,45 @@ fn two_hands_and_an_edit_per_frame_pass_at_30_60_and_120_hz() {
 #[test]
 fn a_flooder_at_twice_the_budget_is_held_to_it() {
     // One author sends 960 entries a second at 120 Hz, twice its budget, evenly: the burst and then the rate pass.
+    let f = flood_at_twice_the_budget(|_| {});
+    // Held: the burst and then the rate, never more; the rest waits up to the author's honest allowance and is shed
+    // past it (v0.1.3 P2-2), none refused. With no peer here, nothing asks the shed hole again.
+    assert_eq!(f.held + f.waiting + f.shed, f.sent, "every entry held, waiting or shed");
+    assert!(!f.refused, "refused");
+    let (burst, rate) = (f.burst, f.rate);
+    assert!((f.first_s - (burst + rate)).abs() <= 2, "first second: {} passed, want {}", f.first_s, burst + rate);
+    assert!(f.held <= burst + 3 * rate + 2, "three seconds: {} passed, more than {}", f.held, burst + 3 * rate);
+    assert!(f.shed > 0, "a flood at twice the budget was never shed");
+}
+
+/// The control (`RateLimitRemoved`): with no per-author budget the same flood is held whole, past the burst and the
+/// rate, and nothing is shed.
+#[cfg(feature = "mutants")]
+#[test]
+fn without_the_rate_limit_a_flooder_at_twice_the_budget_is_held_whole() {
+    let f = flood_at_twice_the_budget(|c| c.mutation = Some(crate::mutants::Mutation::RateLimitRemoved));
+    eprintln!("RateLimitRemoved: {} of {} held, {} waiting, {} shed", f.held, f.sent, f.waiting, f.shed);
+    assert!(f.held > f.burst + 3 * f.rate + 2, "the control didn't bite: {} held", f.held);
+    assert_eq!(f.shed, 0, "the control didn't bite: {} shed", f.shed);
+}
+
+/// What [`flood_at_twice_the_budget`] saw: entries sent, held at the end and after the first second, waiting and shed,
+/// whether any was refused, and the author's burst and rate per second.
+struct Flood {
+    sent: i64,
+    held: i64,
+    first_s: i64,
+    waiting: i64,
+    shed: i64,
+    refused: bool,
+    burst: i64,
+    rate: i64,
+}
+
+/// One author floods a lone node at twice its budget for 3 s at 120 Hz, evenly; `f` adjusts the node's config.
+fn flood_at_twice_the_budget(f: impl Fn(&mut NodeConfig)) -> Flood {
     use crate::codec::{Wire, encode};
-    let (keys, mut node, _) = lone_node(8);
+    let (keys, mut node, _) = lone_node_with(8, f);
     let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(120);
     let clock = Clock(120);
     let _ = node.tick(HostTime(0), &clock);
@@ -1371,16 +1358,16 @@ fn a_flooder_at_twice_the_budget_is_held_to_it() {
             first_s = node.held_entries() as i64;
         }
     }
-    // Held: the burst and then the rate, never more; the rest waits up to the author's honest allowance and is shed
-    // past it (v0.1.3 P2-2), none refused. With no peer here, nothing asks the shed hole again.
-    let total = node.held_entries() as i64;
-    let (waiting, shed) = (node.deferred_entries() as i64, node.shed_entries() as i64);
-    assert_eq!(total + waiting + shed, 3 * sent_per_s, "every entry held, waiting or shed");
-    assert!(node.events().iter().all(|e| !matches!(e, AgreeEvent::Refused { .. })), "refused");
-    let (burst, rate) = (budget.burst as i64, budget.per_s as i64);
-    assert!((first_s - (burst + rate)).abs() <= 2, "first second: {first_s} passed, want {}", burst + rate);
-    assert!(total <= burst + 3 * rate + 2, "three seconds: {total} passed, more than {}", burst + 3 * rate);
-    assert!(shed > 0, "a flood at twice the budget was never shed");
+    Flood {
+        sent: 3 * sent_per_s,
+        held: node.held_entries() as i64,
+        first_s,
+        waiting: node.deferred_entries() as i64,
+        shed: node.shed_entries() as i64,
+        refused: node.events().iter().any(|e| matches!(e, AgreeEvent::Refused { .. })),
+        burst: budget.burst as i64,
+        rate: budget.per_s as i64,
+    }
 }
 
 #[test]
@@ -2158,21 +2145,6 @@ fn no_entry_made_during_a_ten_second_outage_is_voided_as_late() {
     }
 }
 
-#[cfg(feature = "mutants")]
-#[test]
-fn each_side_of_the_outage_rule_alone() {
-    // Which side does the work at n = 2 (a measurement; the red steps are the code-level ones).
-    use crate::core::Mutation;
-    for m in [Mutation::NoAbstention, Mutation::NoBacklogCap] {
-        for seed in [61, 62, 63, 64] {
-            let (s, from, until) = outage_run_with(2, 10_000, 30_000, seed, |c| c.mutation = Some(m));
-            s.assert_same_final_log();
-            let v: Vec<(usize, usize)> = (0..2).map(|i| outage_voids(&s, i, from, until)).collect();
-            eprintln!("{m:?} seed {seed}: Late voids (hands, edits) {v:?}");
-        }
-    }
-}
-
 /// Four members at 120 Hz, two hands a frame and an edit every 10 frames each; what member 3 sends member 0 is lost
 /// for 10 s from 3 s, so member 0 learns of member 3's entries only from the others' heads. Returns the sim and
 /// member 3's entries passed (void as Late before S3 v1.20) at member 0, (hands, edits), among those stamped while the
@@ -2213,16 +2185,6 @@ fn a_leader_missing_one_members_entries_caps_its_cut_below_them() {
     }
 }
 
-#[cfg(feature = "mutants")]
-#[test]
-fn without_the_backlog_cap_a_leader_missing_one_members_entries_voids_them() {
-    use crate::core::Mutation;
-    for seed in [71, 72, 73] {
-        let (_, v) = one_link_run(seed, |c| c.mutation = Some(Mutation::NoBacklogCap));
-        eprintln!("NoBacklogCap seed {seed}: member 3's Late voids (hands, edits) {v:?}");
-    }
-}
-
 #[test]
 fn no_entry_made_during_a_ten_second_outage_of_four_members_is_voided_as_late() {
     for seed in [81, 82, 83] {
@@ -2234,53 +2196,6 @@ fn no_entry_made_during_a_ten_second_outage_of_four_members_is_voided_as_late() 
             (0..4).map(|i| s.final_frame(i)).collect::<Vec<_>>()
         );
         assert_eq!(v, vec![(0, 0); 4], "seed {seed}: entries made during the outage were voided as late");
-    }
-}
-
-/// Late voids of entries stamped during a 10 s outage, summed over the members, at n = 4 with `m`, per seed.
-#[cfg(feature = "mutants")]
-fn outage_control(m: crate::core::Mutation, seeds: impl IntoIterator<Item = u64>) -> Vec<(u64, usize)> {
-    seeds
-        .into_iter()
-        .map(|seed| {
-            let (s, from, until) = outage_run_with(4, 10_000, 30_000, seed, |c| c.mutation = Some(m));
-            s.assert_same_final_log();
-            (seed, (0..4).map(|i| outage_voids(&s, i, from, until)).map(|(h, e)| h + e).sum())
-        })
-        .collect()
-}
-
-#[cfg(feature = "mutants")]
-#[test]
-fn at_four_members_the_cap_alone_holds_an_outages_backlog() {
-    // At n = 4 three votes make a quorum, so an abstaining owner can't stop a cut that omits its backlog: the leader's
-    // cap must, and with the cap and no abstention nothing stamped in the outage is voided.
-    let v = outage_control(crate::core::Mutation::NoAbstention, 81..=84);
-    eprintln!("n = 4 NoAbstention: Late voids per seed {v:?}");
-    assert!(v.iter().all(|(_, n)| *n == 0), "the cap alone should hold at n = 4: {v:?}");
-}
-
-#[cfg(feature = "mutants")]
-#[test]
-fn at_four_members_the_outage_rule_without_its_cap_voids_the_backlog() {
-    // The control: without the leader's cap, an omitted backlog can be voided. Which seeds bite depends on races
-    // after the return; the sim is deterministic per seed (BTreeMaps throughout, @design-reviewer; it
-    // used to bite on HashMap order). Measured [V, main dd765d0a + the BTreeMaps]: 4 voids on seed 86, 8 on 94, 8 on
-    // 99, none on the other 17 of 81-100. F3 S2's `Progress` (acks and the progress cap) and K8's outage allowance
-    // moved the races: re-picked [V, sweep on S2 merged with main e4df3b28]: 28 voids on seed 84, 48 on 86, 232 on 87;
-    // 6 of 81-100 bite (82, 84, 86, 87, 91, 98), 4-232 each. If a timing change stops these three biting, pick again
-    // with `outage_control_seed_sweep` rather than guessing.
-    let v = outage_control(crate::core::Mutation::NoBacklogCap, [84, 86, 87]);
-    eprintln!("n = 4 NoBacklogCap: Late voids per seed {v:?}");
-    assert!(v.iter().map(|(_, n)| n).sum::<usize>() > 0, "the control didn't bite: without the cap nothing was voided");
-}
-
-#[cfg(feature = "mutants")]
-#[test]
-#[ignore = "seed picker for the control above: cargo test -p pe-agree --release --all-features --lib -- --ignored outage_control_seed_sweep --nocapture"]
-fn outage_control_seed_sweep() {
-    for m in [crate::core::Mutation::NoAbstention, crate::core::Mutation::NoBacklogCap] {
-        eprintln!("n = 4 {m:?}: Late voids per seed {:?}", outage_control(m, 81..=100));
     }
 }
 
@@ -2876,19 +2791,6 @@ fn a_no_lead_stand_still_stays_bounded_and_never_paces_a_flowing_link() {
     }
 }
 
-#[cfg(feature = "mutants")]
-#[test]
-fn without_the_progress_cap_a_no_lead_stand_still_stays_bounded() {
-    // The run above with F3 S2's progress cap off and the leader rule from before v0.1.3: with no pending cap since
-    // P2-2, A's entries beyond the final cut are never deferred for their number, so the stand-still can't feed itself.
-    for seed in 301..=312u64 {
-        let (worst, paced) =
-            no_lead_stand_still(seed, |c| c.mutation = Some(crate::core::Mutation::NoProgressCapOldLeaders));
-        eprintln!("NoProgressCap seed {seed}: final stood still at most {worst} ms; A paced on {paced} frames");
-        assert!(worst <= 8_500, "seed {seed}: the final frame stood still {worst} ms");
-    }
-}
-
 // Membership change by epochs, Admit (agreement.md 8; pe-seams gov; coordinator).
 
 /// Member `i` signs an `Admit` of member `j`'s key with `role`.
@@ -3240,22 +3142,6 @@ fn finality_trails_a_member_through_a_slow_stretch_and_catches_up_after() {
     }
 }
 
-#[cfg(feature = "mutants")]
-#[test]
-fn without_the_progress_cap_a_slow_stretch_stalls_finality() {
-    // The control: the same stretch with the progress cap off, as before S2.
-    let mut bit = 0;
-    for seed in [53, 54] {
-        let (trail, worst, _) = slow_stretch_run(seed, |c| c.mutation = Some(crate::core::Mutation::NoProgressCap));
-        let max = trail.iter().copied().max().unwrap();
-        eprintln!(
-            "NoProgressCap seed {seed}: final behind the slow member's stepped frame at most {max}; stood still at most {worst} ms"
-        );
-        bit += (max > 120 || worst > 2_000) as usize;
-    }
-    assert!(bit > 0, "the control didn't bite: finality kept up without the progress cap");
-}
-
 #[test]
 fn hitches_cost_finality_about_their_length_and_no_more() {
     // F3 S2 follow-up: a member that hitches (a 1 s stall every 3 s, then catches up in half a second) pulls the
@@ -3341,39 +3227,6 @@ fn a_false_high_report_is_clamped_and_costs_only_what_the_cap_saved() {
         assert!(s.voids(i).is_empty(), "member {i}: voids {:?}", s.voids(i));
     }
     s.assert_same_final_log();
-}
-
-#[cfg(feature = "mutants")]
-#[test]
-#[ignore = "measurement (@chunks-reviewer's ask on 53d11e39): cargo test -p pe-agree --release --all-features --lib -- --ignored progress_cap_healthy_cost --nocapture"]
-fn progress_cap_healthy_cost() {
-    // The cap's cost with nobody slow: the mean and largest final lag (present less the lowest member's final frame),
-    // sampled every 100 ms from 5 s to 30 s, with the cap and with NoProgressCap (as before S2; Progress still flows).
-    for (n, slow) in [(2u32, None), (4, None), (2, Some((1usize, 0usize, 1_200i64, 0i64)))] {
-        for m in [None, Some(crate::core::Mutation::NoProgressCap)] {
-            let (mut sum, mut cnt, mut max) = (0u64, 0u64, 0u64);
-            for seed in [61, 62] {
-                let mut s = Sim::with(n, seed, |c| c.mutation = m);
-                s.per_frame = vec![Some((2, 0)); n as usize];
-                s.slow_link = slow;
-                for t in (100..=30_000).step_by(100) {
-                    s.run(t);
-                    if t > 5_000 {
-                        let lag = present_frame(&s) - (0..n as usize).map(|i| s.final_frame(i).0).min().unwrap();
-                        sum += lag;
-                        cnt += 1;
-                        max = max.max(lag);
-                    }
-                }
-            }
-            eprintln!(
-                "n = {n}, {}, {}: final lag mean {:.1} frames, max {max} (60 Hz)",
-                if slow.is_some() { "B -> A +1.2 s" } else { "default link" },
-                if m.is_some() { "NoProgressCap" } else { "with the cap" },
-                sum as f64 / cnt as f64
-            );
-        }
-    }
 }
 
 /// F3 S2: at n = 4 one member stepping 8 s behind doesn't slow the others' finality. The q-th stepped frame (q = 3) is

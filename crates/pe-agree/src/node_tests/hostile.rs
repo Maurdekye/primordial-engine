@@ -775,22 +775,6 @@ fn after_an_empty_a_refilled_bucket_holds_nothing_at_the_parent() {
     }
 }
 
-/// The control: without the lockout (`NoLockout`), the refilled bucket's hold stands the honest members still again.
-#[cfg(feature = "mutants")]
-#[test]
-#[ignore = "a 30 s run of four members: release (--include-ignored)"]
-fn without_the_lockout_a_refilled_bucket_stalls_finality() {
-    let (n, h) = (4u32, 2usize);
-    let mut s = hostile_sim_with(n, 1, h, 0, |c| c.mutation = Some(crate::core::Mutation::NoLockout));
-    let hs = s.hostile.as_mut().unwrap();
-    hs.kinds = 0;
-    hs.late_to = Some((vec![0, 1], 20, 250));
-    let p = progress_released(&mut s, &honest(n, h), 30_000, &[0, 1], &[h]);
-    print_cell("NoLockout", 20, false, 1, &p);
-    let t0 = p.released_at.map_or(6_000, |t| t + 1_000);
-    assert!(p.still_after(t0) > 1_000, "the control didn't bite: {} ms after {t0} ms", p.still_after(t0));
-}
-
 /// The end of a lockout (@fable-reviewer), as it was under the vote: after `halving_keep_s` the author's claims held at
 /// or below the parent again, with a full bucket, so an attacker that persisted got one episode per `halving_keep_s`.
 /// (M2 F6) No cut has a leader's cap or a parent now, so nothing drains the hold bucket and none empties; h passes the
@@ -907,23 +891,6 @@ fn stamps_advancing_slower_than_real_time_regain_no_hold() {
     }
 }
 
-/// The control: without the hold bucket (`NoHoldBucket`), the attack at 75 frames back stalls the honest members past
-/// the bound again.
-#[cfg(feature = "mutants")]
-#[test]
-fn without_the_hold_bucket_stale_stamps_stall_finality() {
-    let p = {
-        let (n, h) = (4u32, 2usize);
-        let mut s = hostile_sim_with(n, 1, h, 0, |c| c.mutation = Some(crate::core::Mutation::NoHoldBucket));
-        let hs = s.hostile.as_mut().unwrap();
-        hs.kinds = 0;
-        hs.late_to = Some((vec![0, 1], 75, 250));
-        progress(&mut s, &honest(n, h), 30_000)
-    };
-    print_cell("NoHoldBucket", 75, false, 1, &p);
-    assert!(p.longest_after_6s > BUCKET_STILL_MS, "the control didn't bite: {} ms", p.longest_after_6s);
-}
-
 /// Two hostile members at n = 7 (5 and 6, neither an admin), each running the targeted stale-stamp attack at the same
 /// targets. With `period` set they take turns: 5 sends for `period` ms and goes quiet for `period` ms, and 6 does the
 /// opposite, so each could hold while the other's bucket refills (@fable-reviewer: at a refill of half, two authors
@@ -1029,55 +996,11 @@ fn two_hostile_authors_at_n_7_from_the_start_stand_members_still_one_burst_at_mo
     println!("TWO worst from 6 s: {worst} ms");
 }
 
-/// The control: with the cut floor off, the same attack stalls the honest members again.
-#[cfg(feature = "mutants")]
-#[test]
-fn with_the_cut_floor_off_stale_stamps_stall_finality() {
-    let (n, h) = (4u32, 2usize);
-    let mut worst = Vec::new();
-    for seed in [1u64, 3, 4, 90] {
-        let mut s = hostile_sim_with(n, seed, h, 0, |c| c.mutation = Some(crate::core::Mutation::NoCutFloor));
-        let hs = s.hostile.as_mut().unwrap();
-        hs.kinds = 0;
-        hs.late_to = Some((vec![0, 1], 90, 250));
-        let p = progress(&mut s, &honest(n, h), 30_000);
-        worst.push((seed, p.longest_ms));
-    }
-    println!("floor off, (seed, longest stand-still ms): {worst:?}");
-    // Row 5's before: one member slow to everyone, printed only.
-    for seed in [1u64, 2, 3] {
-        let mut s = Sim::with(n, seed, |c| c.mutation = Some(crate::core::Mutation::NoCutFloor));
-        s.slow_links = (0..3).flat_map(|i| [(3, i, 250, 50), (i, 3, 250, 50)]).collect();
-        let who: Vec<usize> = (0..n as usize).collect();
-        let p = progress(&mut s, &who, 60_000);
-        let late: Vec<u64> = (0..n as usize).map(|a| s.nodes[0].late_finals(&s.keys.key(a))).collect();
-        let lags: Vec<u64> = (0..n as usize).map(|i| s.nodes[i].cut_lag_frames()).collect();
-        println!(
-            "floor off, slow member seed {seed}: longest stand-still {} ms, behind p50 {} p95 {}, lags {lags:?}, \
-             late by author {late:?}",
-            p.longest_ms, p.p50, p.p95
-        );
-    }
-    // The honest slow-link row's before (@fable-reviewer's red 4), printed only.
-    for seed in [1u64, 2, 3] {
-        let mut s = Sim::with(n, seed, |c| c.mutation = Some(crate::core::Mutation::NoCutFloor));
-        s.slow_links = vec![(2, 0, 900, 100), (2, 1, 900, 100)];
-        let who: Vec<usize> = (0..n as usize).collect();
-        let p = progress(&mut s, &who, 30_000);
-        let late: Vec<u64> = (0..n as usize).map(|a| s.nodes[3].late_finals(&s.keys.key(a))).collect();
-        println!(
-            "floor off, slow links seed {seed}: longest stand-still {} ms, behind p50 {} p95 {}, late by author {late:?}",
-            p.longest_ms, p.p50, p.p95
-        );
-    }
-    assert!(worst.iter().any(|&(_, ms)| ms >= 5_000), "the stall didn't come back: {worst:?}");
-}
-
 /// One member slow to everyone, both ways (@fable-reviewer's row 5; the user's mixed connections): member 3's links to
 /// and from the other three are 250-300 ms slower. Its lag is genuinely high; when it leads after a low-lag leader the
 /// floor has it name a frame just above the parent with heads its whole delay old, so the others' entries in that
 /// stretch become final late. Bounded: the stand-still; printed: floored proposals, floor-spared views, entries final
-/// late by author, how far finality trails. The floor-off figures are in the mutants control.
+/// late by author, how far finality trails.
 #[test]
 fn a_member_slow_to_everyone_keeps_finality_moving() {
     let n = 4u32;

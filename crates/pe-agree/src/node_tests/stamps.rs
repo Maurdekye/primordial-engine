@@ -357,14 +357,42 @@ fn a_lost_tail_in_a_stall_is_fetched_once_its_author_announces_its_head() {
 
 /// P2-3 (@fable-reviewer and @engine-architect on e69000341): an honest author stamps a lead ahead of its present
 /// (pe-app's stamp-ahead, up to 3 s), so its next-stamp frame sits that far past a receiver's present. Member 2 of 3
-/// stamps 1.5 s ahead: no receiver faults it, and nobody's horizon passes its present plus the frame tolerance.
+/// stamps 1.5 s ahead: no receiver faults it, and nobody's horizon passes its present plus the frame tolerance. Then
+/// every member stamps 1.5 s ahead, so each one's own next-stamp frame no longer bounds its horizon and the tolerance
+/// does: the horizon reaches the present plus the tolerance and no further.
 #[test]
 fn a_next_stamp_frame_a_lead_ahead_is_no_fault_and_counts_only_to_the_present() {
-    let mut s = Sim::with(3, 1903, |_| {});
+    for leads in [[0, 0, 90], [90, 90, 90]] {
+        let (worst, faults, last) = lead_ahead_run(leads, |_| {});
+        eprintln!("leads {leads:?}: horizon at most {worst} frames past the present; faults {faults:?}");
+        assert!(faults.is_empty(), "leads {leads:?}: {faults:?}");
+        assert!(worst <= LEAD_TOLERANCE, "leads {leads:?}: a horizon {worst} frames past the present");
+        // Its entries still reach the others and are final at their stamps.
+        assert!(last.0 > 60, "leads {leads:?}: final {last:?}");
+    }
+}
+
+/// The control (`HorizonRuleOff`): with no frame tolerance, a member's horizon follows the others' leads past its
+/// present when every member stamps 1.5 s ahead [V: 89 frames, against 6 with the rule].
+#[cfg(feature = "mutants")]
+#[test]
+fn without_the_horizon_rule_a_horizon_follows_the_leads_past_the_present() {
+    let (worst, _, _) = lead_ahead_run([90, 90, 90], |c| c.mutation = Some(crate::mutants::Mutation::HorizonRuleOff));
+    eprintln!("HorizonRuleOff: horizon at most {worst} frames past the present");
+    assert!(worst > LEAD_TOLERANCE, "the control didn't bite: a horizon at most {worst} frames past the present");
+}
+
+/// `frame_tolerance_s` (0.1 s) at 60 Hz, in frames.
+const LEAD_TOLERANCE: i64 = 6;
+
+/// n = 3 at 60 Hz (seed 1903), a hand a frame each, member `i` stamping `leads[i]` frames ahead of its present, for
+/// 3 s; `f` adjusts every member's config. Returns the most any member's horizon passed the present (frames), the
+/// faults raised, and member 0's final frame.
+fn lead_ahead_run(leads: [u64; 3], f: impl Fn(&mut NodeConfig)) -> (i64, Vec<pe_seams::agree::Fault>, Frame) {
+    let mut s = Sim::with(3, 1903, f);
     s.clock = Clock(60);
     s.per_frame = vec![Some((1, 0)); 3];
-    s.stamp_lead[2] = 90;
-    let tolerance = 6; // frame_tolerance_s 0.1 s at 60 Hz
+    s.stamp_lead = leads.to_vec();
     let mut worst = 0i64;
     for t in (200..=3_000).step_by(100) {
         s.run(t);
@@ -374,16 +402,12 @@ fn a_next_stamp_frame_a_lead_ahead_is_no_fault_and_counts_only_to_the_present() 
             worst = worst.max(h - p);
         }
     }
-    let faults: Vec<_> = (0..3)
+    let faults = (0..3)
         .flat_map(|i| {
             s.events[i].iter().filter_map(|e| if let AgreeEvent::Fault(f) = e { Some(f.clone()) } else { None })
         })
         .collect();
-    eprintln!("horizon at most {worst} frames past the present; faults {faults:?}");
-    assert!(faults.is_empty(), "{faults:?}");
-    assert!(worst <= tolerance, "a horizon {worst} frames past the present");
-    // Its entries still reach the others and are final at their stamps.
-    assert!(s.final_frame(0).0 > 60, "final {:?}", s.final_frame(0));
+    (worst, faults, s.final_frame(0))
 }
 
 /// P2-3 (@fable-reviewer's M1 on 0abe2c891): an author that signs a wild announcement, its real chain at seq
