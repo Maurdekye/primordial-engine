@@ -217,6 +217,11 @@ impl Quit {
         match self.request() {
             Action::ExitNow => {
                 crate::err!("pe-app: ended at once");
+                #[cfg(test)]
+                if let Some((_, gate)) = EXIT_RACE.get() {
+                    gate.wait(); // Let the first request try to print now.
+                    gate.wait(); // Exit between its writes, or once the logger has turned it away.
+                }
                 crate::net::end_spills();
                 std::process::exit(EXIT_INTERRUPTED)
             }
@@ -355,10 +360,67 @@ mod os {
     }
 }
 
+// Set only by the isolated double-quit test process, for the delayed writer's thread.
+#[cfg(test)]
+static EXIT_RACE: OnceLock<(std::thread::ThreadId, std::sync::Barrier)> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn pause_before_console() {
+    if let Some((writer, gate)) = EXIT_RACE.get()
+        && std::thread::current().id() == *writer
+    {
+        gate.wait();
+        // The other thread exits the process. Never let this line reach stderr first.
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    /// The first request wins the graceful quit, but its thread reaches the logger only after
+    /// the second request has printed. Use a child for the real process exit and global logger.
+    #[test]
+    fn an_immediate_quit_seals_both_outputs_before_a_delayed_writer() {
+        const CHILD: &str = "PE_TEST_DOUBLE_QUIT_LOG";
+        if let Some(path) = std::env::var_os(CHILD) {
+            crate::log::open(std::path::Path::new(&path)).expect("open log");
+            let quit = Quit::new();
+            quit.poll();
+            assert!(matches!(quit.request(), Action::MainQuits));
+            let (_, gate) = EXIT_RACE.get_or_init(|| (std::thread::current().id(), std::sync::Barrier::new(2)));
+            let second = std::thread::spawn(move || quit.handle_from(false, "second request"));
+            gate.wait();
+            crate::err!("pe-app: quitting (first request)");
+            gate.wait();
+            second.join().expect("second request");
+            panic!("the second request should have exited");
+        }
+        let exe = std::env::current_exe().expect("test executable");
+        let log = exe.with_file_name(format!("pe-double-quit-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "console::tests::an_immediate_quit_seals_both_outputs_before_a_delayed_writer",
+                "--nocapture",
+            ])
+            .env(CHILD, &log)
+            .output()
+            .expect("run child");
+        let text = std::fs::read_to_string(&log);
+        let _ = std::fs::remove_file(log);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(EXIT_INTERRUPTED), "{stderr}");
+        let text = text.expect("log");
+        let lines: Vec<_> = text.lines().skip(1).map(|line| line[10..].to_string()).collect();
+        assert_eq!(stderr.lines().collect::<Vec<_>>(), ["pe-app: ended at once"]);
+        assert_eq!(lines, stderr.lines().collect::<Vec<_>>(), "a delayed line split across exit");
+    }
 
     fn counting(n: &Arc<AtomicU32>) -> Shutdown {
         let n = n.clone();

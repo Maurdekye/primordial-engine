@@ -109,6 +109,8 @@ pub fn write_str(stream: Stream, text: &str) {
     if let Some(stopped) = write_log(&mut g, text) {
         let _ = writeln!(std::io::stderr().lock(), "{stopped}");
     }
+    #[cfg(test)]
+    crate::console::pause_before_console();
     match stream {
         Stream::Out => {
             let mut out = std::io::stdout().lock();
