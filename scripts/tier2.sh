@@ -151,7 +151,13 @@ if [ $free = 1 ]; then
   if [ -n "$tdir" ] && [ -d "$tdir/release" ]; then rm -rf "$tdir/release" && echo "tier2: freed $tdir/release"; fi
 fi
 step kept-debug cargo test --locked --no-fail-fast "${kept[@]}" -- --show-output
-step others-debug cargo test --locked --no-fail-fast "${others[@]}" -- --show-output
+# Git bash disables WER again for its children. Clear the flag between bash and cargo for the
+# workspace tests that include pe-app, as in candidate_checks.sh.
+app_cargo=(cargo)
+if [ "$where" = windows-x64 ]; then
+  app_cargo=(pwsh -NoProfile -NonInteractive -File "$(cygpath -w "$PWD/scripts/ci_crash_run.ps1")" cargo)
+fi
+step others-debug "${app_cargo[@]}" test --locked --no-fail-fast "${others[@]}" -- --show-output
 step clippy cargo clippy --locked --keep-going --workspace --exclude box3d-rust --all-targets --no-deps -- -D warnings
 
 # The digests: every RESULT line the tests printed (with --show-output, a passing test's own output prints too),

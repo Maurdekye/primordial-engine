@@ -1,4 +1,4 @@
-# A Windows candidate run's crash evidence (.github/workflows/candidate.yml, windows-x64 only): a crash dump of any
+# Windows candidate and tier 2 crash evidence (windows-x64 only): a crash dump of any
 # process that dies on an unhandled exception, the crashing thread's stack read from it, and the machine's commit
 # charge sampled while the checks run. For @ticket:primordial-engine/windows-pe-app-release-lib-occasionally-dies-wit:
 # pe-app's release lib once died with "thread 'pe-net' has overflowed its stack" and 0xc0000005, and once with
@@ -13,7 +13,7 @@
 #   ci_crash_watch.ps1 errmode                                          this process's error mode (as inherited)
 #
 # analyze writes `missing=true` to $GITHUB_OUTPUT when there's no cdb, and scan writes `clean=true` when no dump holds
-# a token-shaped string: the workflow uploads dumps (1 day) only then. The job maps no secret, so a hit is a bug.
+# a token-shaped string: only candidate minidumps can be uploaded (1 day), and only then. Full dumps stay on the runner.
 #
 # A process whose error mode has SEM_NOGPFAULTERRORBOX (0x2) gets no WER handling when it crashes, so no LocalDumps
 # dump, and a child inherits its parent's error mode. scripts/ci_crash_run.ps1 clears that bit and runs a program,
@@ -73,20 +73,35 @@ function Get-StackShape([string[]]$Lines) {
     '{0} frames, {1:N0} bytes deep' -f $frames, ([uint64]$hi - [uint64]$lo)
 }
 
-# When the unwinder itself faults (run 47136341870: a pe-net thread jumped to 0x7ff7`00000000, and every attempt to
-# unwind from there faulted again until the stack was gone), the crashing thread's frames are all
-# KiUserExceptionDispatcher -> RtlVirtualUnwind2, and the deepest dispatcher frame sits on the first fault's CONTEXT
-# (its EXCEPTION_RECORD follows at +0x4f0). Its Child-SP, as 0x..., or '' when the stack has no dispatcher frame.
-function Get-FirstFaultSp([string[]]$Lines) {
-    $start = -1
-    for ($i = 0; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -match '^\s*#\s+Child-SP') { $start = $i; break } }
-    if ($start -lt 0) { return '' }
-    $sp = ''
-    for ($i = $start + 1; $i -lt $Lines.Count -and $Lines[$i].Trim() -ne ''; $i++) {
-        $m = [regex]::Match($Lines[$i], '^[0-9a-f]+ (\S+)\s+\S+\s+ntdll!KiUserExceptionDispatcher')
-        if ($m.Success) { $sp = '0x' + ($m.Groups[1].Value -replace '`', '') }
+# Keep both ends of the first kn walk. A truncated walk can end in another unwind fault (48934001755).
+# On Windows x64 a dispatcher's Child-SP points to its CONTEXT, followed at +0x4f0 by its EXCEPTION_RECORD.
+function Get-DispatcherSps([string[]]$Lines) {
+    $walking = $false
+    $first = $last = ''
+    foreach ($line in $Lines) {
+        if (-not $walking) { $walking = $line -match '^\s*#\s+Child-SP'; continue }
+        if (-not $line.Trim()) { break }
+        if ($line -match '^\s*[0-9a-f]+\s+([0-9a-f]{8}`?[0-9a-f]{8})\s+\S+\s+ntdll!KiUserExceptionDispatcher\b') {
+            $last = '0x' + ($Matches[1] -replace '`', '')
+            if (-not $first) { $first = $last }
+        }
     }
-    $sp
+    if ($last) { $last }
+    if ($first -and $first -ne $last) { $first }
+}
+
+function Get-FaultCommands([string[]]$Lines) {
+    $frames = @(Get-DispatcherSps $Lines)
+    if (!$frames.Count -and !($Lines -match '\b(?:0x)?c0000005\b')) { return }
+    # The dump exception is the original on a plain AV. Always include it, even if the stack walk failed.
+    $stack = '.fnent @rip; !address @rip; .kframes 0x100; kn; dps @rsp-0x40 L0x1000'
+    $cmd = ".echo Dump exception; .exr -1; .ecxr; $stack"
+    foreach ($sp in $frames) {
+        $exr = '0x{0:x}' -f ([Convert]::ToUInt64($sp.Substring(2), 16) + 0x4f0)
+        # .exr prints ExceptionAddress. The outermost visible dispatcher need not be the original fault.
+        $cmd += "; .echo Dispatcher CONTEXT $sp; .exr $exr; .cxr $sp; $stack"
+    }
+    "$cmd; ~*kn 0x30; lm; q"
 }
 
 function Write-Key([string]$Path) {
@@ -115,13 +130,18 @@ switch ($Action) {
     'start' {
         New-Item -ItemType Directory -Force -Path $Out, $Dumps | Out-Null
         $dumpDir = (Resolve-Path $Dumps).Path
+        # Full dumps stay separate from the candidate's uploadable minidumps, even when cdb is absent.
+        if ($env:GITHUB_ENV) {
+            $full = New-Item -ItemType Directory -Force -Path "$dumpDir-full"
+            Add-Content -Path $env:GITHUB_ENV -Value "PE_APP_FULL_DUMPS=$($full.FullName)"
+        }
         # The sampler gets absolute paths: it doesn't depend on the folder it starts in.
         $Out = (Resolve-Path $Out).Path
         $Run = Join-Path $Out 'commit-sampler.run'
         $Samples = Join-Path $Out 'commit-samples.log'
         $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
         $key = Join-Path $wer 'LocalDumps'
-        # The global key: a per-program key needs the exact image name, and a test binary's name carries a hash.
+        # The global default. ci_crash_run.ps1 adds exact test image names once cargo knows their hashes.
         New-Item -Path $key -Force | Out-Null
         New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $dumpDir -Force | Out-Null
         New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null   # a minidump
@@ -146,7 +166,7 @@ switch ($Action) {
     'shape' {
         # A saved cdb text's frames and depth, as analyze prints them (for checking the parsing).
         $lines = Get-Content $Dumps
-        Write-Host "crash-watch: $Dumps : $(Get-StackShape $lines); first fault's CONTEXT at '$(Get-FirstFaultSp $lines)'"
+        Write-Host "crash-watch: $Dumps : $(Get-StackShape $lines); dispatcher contexts: $(Get-DispatcherSps $lines)"
     }
     'errmode' {
         Write-Host "crash-watch: error mode $(Format-ErrorMode ((Get-ErrorModeType)::GetErrorMode()))"
@@ -174,6 +194,7 @@ switch ($Action) {
     }
     'analyze' {
         $found = @(Get-ChildItem -Path $Dumps -Filter *.dmp -ErrorAction SilentlyContinue)
+        $found += @(Get-ChildItem -Path "$Dumps-full" -Filter *.dmp -ErrorAction SilentlyContinue)
         $cdb = @(
             "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe",
             "$env:ProgramFiles\Windows Kits\10\Debuggers\x64\cdb.exe"
@@ -201,23 +222,18 @@ switch ($Action) {
             $text = Join-Path $Out ("cdb-" + $d.BaseName + '.txt')
             # The crashing thread: its context and all its frames (cdb's numbers are hex: 0x10000 frames), then the
             # analysis. A minidump has no TEB type without ntdll's symbols, so the depth comes from the frames.
-            & $cdb -z $d.FullName -y $syms -c '.ecxr; r rsp; .kframes 0x10000; kn; !analyze -v; q' *> $text
+            & $cdb -z $d.FullName -y $syms -c '.ecxr; r rsp; .kframes 0x10000; kn; .exr -1; !analyze -v; q' *> $text
             $all = Get-Content $text
             $shape = Get-StackShape $all
             Write-Host "crash-watch: $($d.Name): the crashing thread's stack is $shape"
             # The whole text: !analyze's FAULTING_THREAD part comes after a deep stack's frames.
             $all | ForEach-Object { Write-Host $_ }
-            Write-Host "::error title=candidate windows-x64 crash dump::$($d.Name): $shape; the stack is in $text (the log artifact)"
-            $first = Get-FirstFaultSp $all
-            if ($first) {
-                # The first fault, before the dispatcher's own faults: its exception record and registers, the walk
-                # from its context, then its stack memory from just below rsp (a `ret` to a bad address leaves it at
-                # [rsp-8]) up 32 KB: the pe_app!... return addresses there are the real callers. Then every thread's
-                # top frames and the module list (a bad code address is in no module).
-                $exr = '0x{0:x}' -f ([Convert]::ToUInt64($first.Substring(2), 16) + 0x4f0)
+            Write-Host "::error title=windows-x64 crash dump::$($d.Name): $shape; the stack is in $text (the log artifact)"
+            $commands = Get-FaultCommands $all
+            if ($commands) {
                 $ftext = Join-Path $Out ("cdb-" + $d.BaseName + '-first-fault.txt')
-                & $cdb -z $d.FullName -y $syms -c ".cxr $first; .exr $exr; .fnent @rip; .kframes 0x100; kn; dps @rsp-0x40 L0x1000; ~*kn 0x30; lm; q" *> $ftext
-                Write-Host "crash-watch: $($d.Name): the stack is the dispatcher faulting on itself; the first fault (CONTEXT at $first) is in $ftext"
+                & $cdb -z $d.FullName -y $syms -c $commands *> $ftext
+                Write-Host "crash-watch: $($d.Name): exception records and stacks in $ftext"
                 # The log leaves out stack words that name no symbol or lie past the stack's end (????); the artifact has all.
                 Get-Content $ftext | Where-Object { $_ -notmatch '^[0-9a-f]{8}`[0-9a-f]{8}\s+[0-9a-f?]{8}`[0-9a-f?]{8}\s*$' } |
                     ForEach-Object { Write-Host $_ }

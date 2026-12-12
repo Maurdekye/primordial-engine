@@ -378,17 +378,16 @@ publishing rules.
   the touched paths call for (pe-physics and box3d-rust; pe-replica with logic; pe-app with its ignored tests, and
   the worker trial). Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
   and the landing itself (the gate, the fast-forward and main's hook), stay local.
-* **A crash on windows-x64:** `scripts/ci_crash_watch.ps1` turns on WER's crash dumps (a minidump of any process
-  that dies on an unhandled exception) and samples the machine's commit charge every 5 s into
-  `commit-samples.log` in the log artifact. On a failure, cdb (when the image has it) prints each dump's crashing
-  stack, its frame count and its depth; without cdb, the dumps are kept 1 day, after a scan for token-shaped
-  strings. A shallow stack with commit near its limit is memory; a deep one is a runaway path. A stack made only of
-  `KiUserExceptionDispatcher` -> `RtlVirtualUnwind2` frames is the unwinder faulting on itself after a jump to a bad
-  address (it then ends as "has overflowed its stack"): cdb then also reads the first fault, from the deepest
-  dispatcher frame's CONTEXT, and prints its exception record, its stack words that name a symbol (the real callers),
-  every thread's top frames and the module list, into `cdb-<dump>-first-fault.txt`. The runner's error
-  mode turns WER off for a crash (SEM_NOGPFAULTERRORBOX, which children inherit, and Git bash sets it again for its
-  own), so on Windows `candidate_checks.sh` runs every cargo call under `scripts/ci_crash_run.ps1`, which clears it.
+* **Windows crash evidence** comes from `scripts/ci_crash_watch.ps1` in candidate and tier 2 jobs.
+  It enables WER minidumps and samples commit charge every 5 seconds in `commit-samples.log`.
+  Git bash disables WER for its children, so `scripts/ci_crash_run.ps1` clears that flag for candidate cargo
+  calls and tier 2's `others-debug`. For pe-app tests it runs the same build with `--no-run` first to configure
+  full dumps for the exact `pe_app-<hash>.exe` names. Full dumps stay on the runner in a separate folder.
+  Only candidates without cdb can upload minidumps, after a token scan and with one day of retention.
+  On failure cdb records stack depth and frames. For access violations and dispatcher stacks,
+  `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,
+  including exception addresses, registers, function entries, stack memory, thread stacks and modules.
+  The console omits unsymbolized stack words. A truncated walk may show only nested unwinder faults.
 * **What stays public:** deleting `ci/batch-<n>` after landing or bouncing is cleanup, not a retraction: the commit
   stays fetchable by its id, and its run and logs stay public. A candidate's tests must not print environment or
   host details.
