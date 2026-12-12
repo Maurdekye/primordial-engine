@@ -382,7 +382,7 @@ publishing rules.
   It enables WER minidumps and samples commit charge every 5 seconds in `commit-samples.log`.
   Git bash disables WER for its children, so `scripts/ci_crash_run.ps1` clears that flag for candidate cargo
   calls and tier 2's `others-debug`. For pe-app tests it runs the same build with `--no-run` first to configure
-  full dumps for the exact `pe_app-<hash>.exe` names. Full dumps stay on the runner in a separate folder.
+  up to two full dumps per `pe_app-<hash>.exe` and child `pe-app.exe`. These stay on the runner in a separate folder.
   Only candidates without cdb can upload minidumps, after a token scan and with one day of retention.
   On failure cdb records stack depth and frames. For access violations and dispatcher stacks,
   `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,

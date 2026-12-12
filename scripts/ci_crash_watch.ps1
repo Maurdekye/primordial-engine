@@ -101,7 +101,7 @@ function Get-FaultCommands([string[]]$Lines) {
         # .exr prints ExceptionAddress. The outermost visible dispatcher need not be the original fault.
         $cmd += "; .echo Dispatcher CONTEXT $sp; .exr $exr; .cxr $sp; $stack"
     }
-    "$cmd; ~*kn 0x30; lm; q"
+    "$cmd; ~*kn 0x30; lm; q" -split ';\s*'
 }
 
 function Write-Key([string]$Path) {
@@ -194,6 +194,7 @@ switch ($Action) {
     }
     'analyze' {
         $found = @(Get-ChildItem -Path $Dumps -Filter *.dmp -ErrorAction SilentlyContinue)
+        $hasMini = $found.Count -gt 0
         $found += @(Get-ChildItem -Path "$Dumps-full" -Filter *.dmp -ErrorAction SilentlyContinue)
         $cdb = @(
             "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe",
@@ -213,7 +214,7 @@ switch ($Action) {
         }
         if (-not $cdb) {
             Write-Host "crash-watch: $($found.Count) dump(s) but no cdb on this image: $($found.Name -join ', ')"
-            Write-Output-Var 'missing=true'
+            if ($hasMini) { Write-Output-Var 'missing=true' }
             return
         }
         # Release test binaries, and tier 1's debug ones (they stay until candidate_checks.sh frees the debug build).
@@ -232,7 +233,13 @@ switch ($Action) {
             $commands = Get-FaultCommands $all
             if ($commands) {
                 $ftext = Join-Path $Out ("cdb-" + $d.BaseName + '-first-fault.txt')
-                & $cdb -z $d.FullName -y $syms -c $commands *> $ftext
+                $cmdFile = [IO.Path]::GetTempFileName()
+                try {
+                    Set-Content -LiteralPath $cmdFile -Value $commands -Encoding ascii
+                    & $cdb -z $d.FullName -y $syms -cf $cmdFile *> $ftext
+                } finally {
+                    Remove-Item -LiteralPath $cmdFile -Force
+                }
                 Write-Host "crash-watch: $($d.Name): exception records and stacks in $ftext"
                 # The log leaves out stack words that name no symbol or lie past the stack's end (????); the artifact has all.
                 Get-Content $ftext | Where-Object { $_ -notmatch '^[0-9a-f]{8}`[0-9a-f]{8}\s+[0-9a-f?]{8}`[0-9a-f?]{8}\s*$' } |

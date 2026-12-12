@@ -22,20 +22,23 @@ $rest = @($args | Select-Object -Skip 1)
 # WER takes an exact image name. Build the same test targets without running them first, so even
 # the first launch of a new pe_app-<hash>.exe gets a full dump. Never change WER on local runs.
 if ($env:GITHUB_ACTIONS -eq 'true' -and $env:PE_APP_FULL_DUMPS -and $program -eq 'cargo' -and
-    $rest[0] -eq 'test' -and ($rest -contains 'pe-app' -or $rest -contains '--workspace')) {
+    $rest[0] -eq 'test' -and $rest -notcontains '--doc' -and ($rest -contains 'pe-app' -or $rest -contains '--workspace')) {
     $build = foreach ($arg in $rest) { if ($arg -eq '--') { break }; $arg }
     & $program @build --no-run
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $profile = if ($build -contains '--release') { 'release' } else { 'debug' }
     $root = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
-    foreach ($exe in Get-ChildItem -Path "$root\$profile\deps" -Filter 'pe_app-*.exe' -File -ErrorAction Stop) {
-        if ($exe.Name -notmatch '^pe_app-[0-9a-f]+\.exe$') { continue }
-        $key = Join-Path $wer $exe.Name
+    $names = @('pe-app.exe')
+    $names += Get-ChildItem -Path "$root\$profile\deps" -Filter 'pe_app-*.exe' -File -ErrorAction Stop |
+        Where-Object { $_.Name -match '^pe_app-[0-9a-f]+\.exe$' } | ForEach-Object { $_.Name }
+    foreach ($name in $names) {
+        $key = Join-Path $wer $name
         New-Item -Path $key -Force -ErrorAction Stop | Out-Null
         New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $env:PE_APP_FULL_DUMPS -Force -ErrorAction Stop | Out-Null
         New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 2 -Force -ErrorAction Stop | Out-Null
-        Write-Host "crash-run: full dumps for $($exe.Name)"
+        New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 2 -Force -ErrorAction Stop | Out-Null
+        Write-Host "crash-run: full dumps for $name (at most two)"
     }
 }
 & $program @rest
