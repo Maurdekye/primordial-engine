@@ -1057,8 +1057,9 @@ with @fable-reviewer's refinements, and):
    2026-12-12): with the direct link down, a member may still play through the others (its entries and head
    announcements relayed, agreement.md). So the dropped line above, after a `LinkDegraded` or a `LinkDown` with no
    `Leave` in hand, waits until the member has also gone unheard for `DROP_GRACE` (1 s, four head-announcement
-   periods) since the link event and since anything signed by it was last taken, directly or relayed
-   (`Agreement::last_heard`). While it is still heard, the console and the menu say nothing. Once said to have
+   periods) since the link event and since it was last heard: any message of its taken directly, or its head
+   announcement relayed by another member (`Agreement::last_heard`; relayed entries don't count, but every member
+   announces its heads every 250 ms). While it is still heard, the console and the menu say nothing. Once said to have
    dropped, it is "back" when it is heard again by any path, even if its own link is still down, and its link coming
    up says nothing for a member never said to have dropped. The link's own clocks (pe-net's redial, `T_redial`,
    `Lost`) and the lost line are unchanged.

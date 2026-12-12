@@ -1929,6 +1929,22 @@ impl Sim {
         }
         let grace = i64::try_from(DROP_GRACE.as_nanos()).unwrap_or(i64::MAX);
         let present = self.agree.present();
+        // Empty means "not known" (pe-agree while it awaits a base, as after an import's re-base): nothing is told
+        // then, and nobody is taken out as a former member (@engine-architect's check on 323c8412b).
+        if present.is_empty() {
+            return;
+        }
+        // A member no longer present (its leave or a kick folded) is told by crate::news, never dropped or back
+        // (@neon-reviewer's Low 1 on db48b58d8).
+        let former: Vec<MemberKey> = self.quiet.iter().filter(|m| !present.contains(m)).copied().collect();
+        let mut told_out = false;
+        for m in former {
+            told_out |= self.unquiet(m);
+        }
+        if told_out {
+            // Its dropped note mustn't stay on the menu (@neon-reviewer's Low on 323c8412b).
+            self.notes_after_back();
+        }
         let agree = &*self.agree;
         let heard = |m: MemberKey| agree.last_heard(m).map(|t| t.0);
         let due: Vec<MemberKey> = (self.drop_pending.iter())
@@ -1939,7 +1955,7 @@ impl Sim {
             .map(|(m, _)| *m)
             .collect();
         let back: Vec<MemberKey> = (self.drop_told.iter())
-            .filter(|(m, told)| heard(**m).is_some_and(|t| t > told.0))
+            .filter(|(m, told)| present.contains(*m) && heard(**m).is_some_and(|t| t > told.0))
             .map(|(m, _)| *m)
             .collect();
         for m in due {
@@ -15539,7 +15555,9 @@ pub(crate) mod tests {
     /// relayed head announcements through B, which `Agreement::last_heard` counts). C never left, so A's console says
     /// nothing about C's connection. This row shows pe-app's half with direct delivery standing in for the relay;
     /// pe-agree's half, relayed head announcements setting `last_heard`, is no_relay.rs's
-    /// `an_idle_member_across_a_dead_link_doesnt_hold_the_settled_frame` (@engine-architect).
+    /// `a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward` and
+    /// `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`, end to end
+    /// `an_idle_member_across_a_dead_link_doesnt_hold_the_settled_frame` (@engine-architect, @neon-reviewer's Low 3).
     #[test]
     fn a_member_whose_link_drops_but_is_still_heard_is_not_said_to_have_dropped() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -15560,6 +15578,42 @@ pub(crate) mod tests {
             said.extend(trio[0].0.take_notices());
         }
         assert!(!said.contains(&crate::leave::dropped(c)), "A said C dropped while C was heard: {said:?}");
+    }
+
+    /// The same ticket (@neon-reviewer's Low 1 on db48b58d8): C is said to have dropped, then comes back only to
+    /// leave. Its leave is told; it isn't also said to be back, since it is no longer a member when it is heard, and
+    /// its dropped note comes down from the menu.
+    #[test]
+    fn a_member_said_to_have_dropped_that_comes_back_to_leave_is_told_left_not_back() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let notes: crate::leave::LinkNotes = Default::default();
+        let (sim, slot, key, events) = trio.remove(0);
+        trio.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
+        let mut f = 0;
+        for _ in 0..120 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+        }
+        let c = trio[2].2;
+        let _ = trio[0].0.take_notices();
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: c });
+        for _ in 0..GRACE_FRAMES {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
+        }
+        assert!(trio[0].0.take_notices().contains(&crate::leave::dropped(c)), "C said to have dropped");
+        trio[2].0.leave();
+        let mut said = Vec::new();
+        for _ in 0..240 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices());
+        }
+        assert!(said.contains(&crate::leave::left(c)), "C's leave is told: {said:?}");
+        assert!(!said.contains(&crate::leave::back(c)), "C, out, isn't said to be back: {said:?}");
+        assert_eq!(*notes.lock().unwrap(), None, "C's dropped note comes down (@neon-reviewer's Low on 323c8412b)");
     }
 
     /// The same ticket, for the rest of the session (@engine-architect's review of b91bce3ad): at 3 players C's link is
