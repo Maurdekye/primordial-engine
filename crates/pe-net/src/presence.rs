@@ -14,7 +14,9 @@
 //!   - **removal is not a ban.** A removed key's handshake that asks to join (its hello carries an invite's token,
 //!     [`Handshake::Join`]) goes to the join rule exactly as a never-listed key's does, so a player who left, or was
 //!     kicked and is invited back, can rejoin with the same key. Bans are the world's optional access list, applied by
-//!     the join rule (user ruling 2026-11-01: a kick doesn't ban);
+//!     the join rule (user ruling 2026-11-01: a kick doesn't ban). A join already under way when its key is removed
+//!     (a player who left and dialled again at once) is spared by the `Close` too, until a welcome makes it a session
+//!     link (`Core`'s `drop_link`): a player who left is never told "removed" (@coordinator-opus' ruling);
 //!   - a removed key that comes back on the list is **dialled at once** from those addresses, with no redial state
 //!     or backoff left over. If it removed me too, it dials as well; the lower-client-key rule keeps one connection;
 //!   - a key that was **never on the list** (a joiner before its `Admit`) is neither refused nor dialled: today's
