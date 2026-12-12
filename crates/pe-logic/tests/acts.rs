@@ -244,6 +244,25 @@ fn each_command_reports_what_it_touched_and_read() {
     });
 }
 
+/// The tag check faults during parsing, before apply can visit the target. Step 4 still needs
+/// both ancestors of the untagged ball, even though no velocity was applied.
+#[test]
+fn a_faulting_set_velocity_reads_the_targets_ancestors_during_parsing() {
+    big_stack(|| {
+        let mut w = World::new();
+        let root = oid(60);
+        w.store.create(root).unwrap();
+        w.store.set_parent(oid(FOLDER), Some(root), None).unwrap();
+        w.order("Order", order(2, oid(BALL), Pos::ORIGIN, [1.0, 0.0, 0.0], STILL));
+        let r = w.frame(1, &[], true);
+        assert!(faulted(&r, "set_velocity: the object does not carry the script's tag"), "{r:?}");
+        assert!(r.launched.is_empty());
+        let [touch] = r.touches.as_slice() else { panic!("expected one script: {:?}", r.touches) };
+        assert!(touch.touched.contains(&oid(BALL)));
+        assert!(touch.reads.contains(&oid(FOLDER)) && touch.reads.contains(&root), "{touch:?}");
+    });
+}
+
 #[test]
 fn an_untagged_or_wrong_kind_target_faults() {
     big_stack(|| {
