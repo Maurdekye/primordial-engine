@@ -1052,6 +1052,17 @@ with @fable-reviewer's refinements, and):
    more about that member's link, unless the other side's redial still reaches this one: then it is back, and the note
    comes down.
 
+   **Only a member unheard on every path is said to have dropped**
+   (@ticket:primordial-engine/pe-app-don-t-tell-a-player-another-player-s-conn, @coordinator-opus's ruling
+   2026-12-12): with the direct link down, a member may still play through the others (its entries and head
+   announcements relayed, agreement.md). So the dropped line above, after a `LinkDegraded` or a `LinkDown` with no
+   `Leave` in hand, waits until the member has also gone unheard for `DROP_GRACE` (1 s, four head-announcement
+   periods) since the link event and since anything signed by it was last taken, directly or relayed
+   (`Agreement::last_heard`). While it is still heard, the console and the menu say nothing. Once said to have
+   dropped, it is "back" when it is heard again by any path, even if its own link is still down, and its link coming
+   up says nothing for a member never said to have dropped. The link's own clocks (pe-net's redial, `T_redial`,
+   `Lost`) and the lost line are unchanged.
+
    **A member that isn't responding** (v0.1.3; after the 11-28 live test, where a member's game stopped sending for
    156 s while its link stayed up and nobody was told): a member whose link is up but that this machine hasn't heard
    acting past pe-agree's bound (5 s, or twice the current view's timeout if longer, until head announcements; S3
