@@ -1937,8 +1937,13 @@ impl Sim {
         // A member no longer present (its leave or a kick folded) is told by crate::news, never dropped or back
         // (@neon-reviewer's Low 1 on db48b58d8).
         let former: Vec<MemberKey> = self.quiet.iter().filter(|m| !present.contains(m)).copied().collect();
+        let mut told_out = false;
         for m in former {
-            self.unquiet(m);
+            told_out |= self.unquiet(m);
+        }
+        if told_out {
+            // Its dropped note mustn't stay on the menu (@neon-reviewer's Low on 323c8412b).
+            self.notes_after_back();
         }
         let agree = &*self.agree;
         let heard = |m: MemberKey| agree.last_heard(m).map(|t| t.0);
