@@ -6372,7 +6372,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// tail went and `set_at` between the tail and the first mark above it had no start either (the hold fell back to
     /// an older state, idle or loaded). With neither a cursor nor a mark at or below `tail`, or a frame on the way not
     /// kept, it changes nothing, and [`Self::advance_set_cursor`] re-seeds the cursor from the tail's state as before.
-    /// Its cost: the cursor's lag behind `tail`, or less than [`SET_MARK_EVERY`] frames from a mark.
+    /// Its cost: the cursor's lag behind `tail`, or less than [`SET_MARK_EVERY`] frames from a mark. Unlike the
+    /// cursor's own advance it folds past a late entry the live line lacks: that stop is a cost guard (marks above it
+    /// are refolded at its swap), not a rule of the set's, and the tail stays at or below a pending re-run's frame, so
+    /// in practice it doesn't cross one.
     fn catch_up_set_cursor(&mut self, tail: Frame, source: &dyn EntrySource) {
         if self.set_marks.contains_key(&tail) && self.set_cursor.as_ref().is_some_and(|(at, _)| *at >= tail) {
             return;
@@ -6410,11 +6413,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// (M2 F6 E) Whether [`Self::set_at`] at `k` is a short fold: below the tail (the first state's), the cursor at or
-    /// past `k`, or a stuck cursor (`set_at` fails fast there). Not with no cursor at or above the tail: since the
-    /// catch-up ([`Self::catch_up_set_cursor`]) none means none could start from the tail's state yet, and it starts
-    /// again at each new tail, so an ask waits for it rather than answer from a set that isn't there.
+    /// past `k`, or a stuck cursor (`set_at` fails fast there). With no cursor at or above the tail (since the
+    /// catch-up, [`Self::catch_up_set_cursor`], none could start from the tail's state yet), not ready while a state is
+    /// kept at the tail: the next advance re-seeds the cursor from it, so an ask waits for that rather than answer
+    /// from a set that isn't there. With none kept there (no horizon: the tail is the floor), ready, so the ask fails
+    /// fast as before instead of waiting on a cursor that may never start (@engine-architect's condition).
     fn set_ready(&self, k: Frame) -> bool {
-        k < self.tail() || self.set_stuck || self.set_cursor.as_ref().is_some_and(|(at, _)| *at >= k)
+        let tail = self.tail();
+        k < tail
+            || self.set_stuck
+            || self.set_cursor.as_ref().map_or_else(|| !self.state_kept(tail), |(at, _)| *at >= k)
+    }
+
+    /// Whether a state is kept at `k`, as [`Self::state_vector`] finds one, without cloning its vector.
+    fn state_kept(&self, k: Frame) -> bool {
+        self.kept.contains_key(&k)
+            || self.rerun_states.contains_key(&k)
+            || self.derived.contains_key(&k)
+            || self.first.as_ref().is_some_and(|(f, _)| *f == k)
+            || self.ring.get(k).is_some()
     }
 
     /// (Test hook, test-only: no session sets it) A change below the floor rolls the live line back to it whatever it
@@ -10275,6 +10292,25 @@ mod f6e_tests {
         assert!(live.set_ready(Frame(288)), "the cursor passed the ask: {cursor:?}, tail {:?}", live.tail());
         let (f, _, _) = wait_hold(&mut live, &s).expect("the ask held once the cursor passed it");
         assert_eq!(f, Frame(288));
+    }
+
+    /// (Row 4, @engine-architect's condition on row 3) With no cursor and no state kept at the tail (no horizon: the
+    /// tail is the floor, 24, where the ring keeps no key), the cursor can't restart there, so a strict ask doesn't
+    /// wait on it: `set_ready` at the tail is true and the ask answers at once (fail fast, as before the fix), never
+    /// `Pending`. Red with a missing cursor read as never ready.
+    #[test]
+    fn with_no_set_cursor_and_no_state_at_the_tail_a_strict_ask_answers_at_once() {
+        let mut s = long_source(400);
+        s.horizon = None;
+        let mut live = replica().with_hold_thread(None);
+        live.config.on_loop_cap = 60;
+        live.advance(Frame(60), &mut s);
+        live.advance(Frame(90), &mut s);
+        let tail = live.tail();
+        assert!(tail > Frame(0) && !live.state_kept(tail), "no state kept at the tail {tail:?}");
+        (live.set_cursor, live.set_marks) = (None, BTreeMap::new());
+        assert!(live.set_ready(tail), "no cursor can restart at the tail: ready (fail fast)");
+        assert_ne!(live.hold_at_async(Frame(88), None, &s), HoldAt::Pending, "the ask answers at once");
     }
 
     /// Ball spawns every 100 frames to `to`.
