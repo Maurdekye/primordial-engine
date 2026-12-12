@@ -1830,7 +1830,7 @@ impl Sim {
     /// process can't rechain yet (agreement.md 8). At n = 2
     /// every cut needs its vote, so the session can't go on: either player starts a new one (app.md 4, step 3). At 3
     /// or more the rest play on while they still make the quorum ([`Sim::rest`]; sim-rules 1.10).
-    fn link_lost(&mut self, peer: MemberKey, present: Frame) {
+    fn link_lost(&mut self, peer: MemberKey, present: Frame, now: HostTime) {
         self.stats.links_lost += 1;
         if self.closed.contains(&peer)
             || self.local_member() == Some(peer)
@@ -1840,8 +1840,22 @@ impl Sim {
         {
             return;
         }
-        self.unquiet(peer);
+        // (@ticket:primordial-engine/pe-app-after-a-dead-link-outlasts-t-redial-90-s-a, @engine-architect's design
+        // read) A closed link is the transport's state, "no direct path to this member", not news about it: one
+        // already said to have dropped is said closed at once; one still heard (by relay) only once it is unheard on
+        // every path too ([`Sim::tell_drops`]).
+        let told = self.unquiet(peer);
         self.closed.insert(peer);
+        if told {
+            self.tell_closed(peer, now);
+        } else {
+            self.drop_pending.insert(peer, now);
+        }
+    }
+
+    /// Says `peer`'s link closed (crate::leave::gone), and puts up its lost note: it counts as out ([`Sim::rest`]).
+    fn tell_closed(&mut self, peer: MemberKey, now: HostTime) {
+        self.drop_told.insert(peer, now);
         let (opener, rest) = (self.link_notes.as_ref().is_some_and(|(_, o)| *o), self.rest());
         self.notices.push(crate::leave::gone(peer, opener, &rest));
         self.lost_note = Some(peer);
@@ -1867,7 +1881,7 @@ impl Sim {
         }
         let (mut out, mut dropped) = (usize::from(leaving), Vec::new());
         for m in members.iter().copied().filter(|m| Some(*m) != me) {
-            if self.closed.contains(&m) || self.stranded.contains(&m) {
+            if (self.closed.contains(&m) && self.drop_told.contains_key(&m)) || self.stranded.contains(&m) {
                 out += 1;
             } else if (self.down.contains(&m) && !self.drop_pending.contains_key(&m))
                 || self.drop_told.contains_key(&m)
@@ -1887,7 +1901,8 @@ impl Sim {
     /// The menu's lost-link note again, after another member's link dropped or came back: whether the rest play on,
     /// wait for a dropped member, or can't go on may have changed. Nothing if no link is lost.
     fn refresh_lost_note(&mut self) {
-        let Some(peer) = self.lost_note.filter(|m| self.closed.contains(m)).or_else(|| self.closed.last().copied())
+        let said = |m: &MemberKey| self.closed.contains(m) && self.drop_told.contains_key(m);
+        let Some(peer) = self.lost_note.filter(said).or_else(|| self.closed.iter().rev().find(|m| said(m)).copied())
         else {
             return;
         };
@@ -1936,7 +1951,10 @@ impl Sim {
         }
         // A member no longer present (its leave or a kick folded) is told by crate::news, never dropped or back
         // (@neon-reviewer's Low 1 on db48b58d8).
-        let former: Vec<MemberKey> = self.quiet.iter().filter(|m| !present.contains(m)).copied().collect();
+        let former: Vec<MemberKey> = (self.quiet.iter().chain(self.drop_pending.keys()).chain(self.drop_told.keys()))
+            .filter(|m| !present.contains(m))
+            .copied()
+            .collect();
         let mut told_out = false;
         for m in former {
             told_out |= self.unquiet(m);
@@ -1960,6 +1978,10 @@ impl Sim {
             .collect();
         for m in due {
             self.drop_pending.remove(&m);
+            if self.closed.contains(&m) {
+                self.tell_closed(m, now);
+                continue;
+            }
             self.drop_told.insert(m, now);
             self.notices.push(crate::leave::dropped(m));
             self.set_link_note(Some(crate::leave::LinkNote::dropped(m)));
@@ -1980,9 +2002,9 @@ impl Sim {
         self.came_up.insert(peer);
         self.down.remove(&peer);
         self.stranded.remove(&peer);
-        let was_lost = self.closed.remove(&peer);
-        // A member never said to have dropped (still heard on another path) isn't said to be back either.
-        if self.unquiet(peer) || was_lost {
+        self.closed.remove(&peer);
+        // A member never said to have dropped or closed (still heard on another path) isn't said to be back either.
+        if self.unquiet(peer) {
             self.notices.push(crate::leave::back(peer));
             self.notes_after_back();
         }
@@ -1991,11 +2013,12 @@ impl Sim {
     /// The menu's note after a member is back: a dropped one's, if any is still said to have dropped, while no link
     /// is lost; the lost one's otherwise.
     fn notes_after_back(&mut self) {
-        if self.closed.is_empty() {
-            // No link is lost any more: the note is a dropped one's, if any is still dropped.
+        if !self.drop_told.keys().any(|m| self.closed.contains(m)) {
+            // No member is said closed any more: the note is a dropped one's, if any is still said dropped.
             self.lost_note = None;
             self.clear_link_note();
-            if let Some(&m) = self.drop_told.keys().next_back() {
+            let dropped = self.drop_told.keys().rev().find(|m| !self.closed.contains(m)).copied();
+            if let Some(m) = dropped {
                 self.set_link_note(Some(crate::leave::LinkNote::dropped(m)));
             }
         } else {
@@ -3254,12 +3277,15 @@ impl Sim {
     /// behind by half a second or more; slow for a minute, it freezes and resyncs at the newest final cut, which at
     /// `n` >= 3 the others certified without it. At `n = 2` every cut needs this member's own vote, so no newer
     /// final cut exists: it says so and keeps trying to catch up.
-    /// Who isn't responding here (crate::responding): pe-agree's `not_heard`, for members whose link is up. A member
-    /// whose link dropped or closed has the link's own lines (`link_quiet`, `link_down`, `link_lost`).
+    /// Who isn't responding here (crate::responding): pe-agree's `not_heard`, for every member not said to have
+    /// dropped or closed, linked or heard by relay. One said to have dropped or closed has those lines instead
+    /// ([`Sim::tell_drops`]).
     fn watch_responding(&mut self) {
         let not_heard = if self.leaving == Leaving::Staying { self.agree.not_heard() } else { Default::default() };
-        let (down, quiet, closed) = (&self.down, &self.quiet, &self.closed);
-        let linked = |k: MemberKey| !down.contains(&k) && !quiet.contains(&k) && !closed.contains(&k);
+        // (@engine-architect's Q2 on the closed-news ticket) Every present member not said to have dropped or
+        // closed, whether its link is up or it is heard by relay: one line per member state.
+        let told = &self.drop_told;
+        let linked = |k: MemberKey| !told.contains_key(&k);
         let catching_up = self.joiners.keys(Instant::now());
         let reading = crate::responding::Reading {
             not_heard: &not_heard,
@@ -3937,7 +3963,7 @@ impl Sim {
             }
         }
         for peer in lost {
-            self.link_lost(peer, p);
+            self.link_lost(peer, p, now);
         }
         self.tell_drops(now);
         self.stats.phases.ingest_ns += lap(&mut mark);
@@ -15401,7 +15427,7 @@ pub(crate) mod tests {
 
     /// @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess (@engine-architect's sim-rules
     /// 1.9-1.10): at 3 players a lost link leaves the rest playing on, since 2 of 3 still make the quorum, and the
-    /// console and menu say so; nobody new can join while it is away. Another member whose link merely dropped
+    /// console and menu say so (since M2 F6 a closed link holds no join). Another member whose link merely dropped
     /// makes the rest wait for it, and once it is back they play on again. A second lost link ends the session, and
     /// only then New session comes first.
     #[test]
@@ -15427,7 +15453,8 @@ pub(crate) mod tests {
         // A link going quiet or down is said once the member is unheard for the grace period too (the relay-news
         // ticket): B and C don't tick here, so they are unheard on every path.
         let push = |p: &mut Trio, e: Option<NetEvent>, f: &mut u64| {
-            let n = if matches!(e, Some(NetEvent::LinkDown { .. } | NetEvent::LinkDegraded { .. })) {
+            // A lost link (no event: the test's hook reports it) waits the grace period too (the closed-news ticket).
+            let n = if matches!(e, None | Some(NetEvent::LinkDown { .. } | NetEvent::LinkDegraded { .. })) {
                 GRACE_FRAMES
             } else {
                 1

@@ -1027,13 +1027,12 @@ with @fable-reviewer's refinements, and):
      back into the session then: the member is still in it, every cut needs its vote, so no `Admit` can be final, and a
      restarted process can't rechain yet (agreement.md 8).
      **At 3 players or more** (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess, from
-     @engine-architect's sim-rules 1.9-1.10), the lost member holds every `Admit` while it is away, so nobody new can
-     join (it is back only if its redial still reaches this machine), but the rest go on confirming while they still
-     make the quorum
+     @engine-architect's sim-rules 1.9-1.10), the lost member is back only if its redial still reaches this machine
+     or it is heard again by relay (since M2 F6 it holds no join; see "A lost link is the transport's state" below),
+     and the rest go on confirming while they still make the quorum
      (`quorum(n)`: 2 of 3, 3 of 4, 4 of 5 or 6, 5 of 7). Each machine judges it from its own links: the members out
      for good are those whose link was lost and those whose link dropped with their `Leave` in hand. Up to 1 may be
-     out at 3 to 5 players and up to 2 at 6 or 7: "<player>'s connection closed. The rest of you play on, but nobody
-     new can join while <player> is away." Where the members whose link merely dropped, or that this machine shows as
+     out at 3 to 5 players and up to 2 at 6 or 7: "<player>'s connection closed. The rest of you play on." Where the members whose link merely dropped, or that this machine shows as
      not responding, would also take the rest below the quorum, it says "play on once <player> is back" instead
      (@engine-architect).
      One more lost link and the 2-player message above applies. A member that comes back anyway is refused, told "this
@@ -1062,7 +1061,20 @@ with @fable-reviewer's refinements, and):
    announces its heads every 250 ms). While it is still heard, the console and the menu say nothing. Once said to have
    dropped, it is "back" when it is heard again by any path, even if its own link is still down, and its link coming
    up says nothing for a member never said to have dropped. The link's own clocks (pe-net's redial, `T_redial`,
-   `Lost`) and the lost line are unchanged.
+   `Lost`) are unchanged.
+
+   **A lost link is the transport's state, not news**
+   (@ticket:primordial-engine/pe-app-after-a-dead-link-outlasts-t-redial-90-s-a, @engine-architect's design read
+   2026-12-12): after `Lost` the member has no direct path to this one, so it isn't asked for a join's image or a
+   history, but whether it is still with us is `last_heard`'s, as above. A member already said to have dropped is
+   said closed at once; one still heard (by relay) only once it is also unheard for `DROP_GRACE`, and it counts as
+   out for the rest's line only once said closed. Heard again after that, it is "back", though its link stays lost
+   (pe-net doesn't redial after `T_redial`; @ticket:primordial-engine/pe-net-redial-a-lost-link-on-a-long-backoff-whil).
+   The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
+   membership entry applied, with no settled frame awaited (pe-agree's `refresh_present`), and a join ends once the
+   joiner is in it, so an unheard member holds no join (v0.1.3's join guard, below, went with the switch). "Not
+   responding" is judged for every present member not said to have dropped or closed, linked or relayed, so a member
+   heard only by relay whose game stalls is shown as not responding (one line per member state).
 
    **A member that isn't responding** (v0.1.3; after the 11-28 live test, where a member's game stopped sending for
    156 s while its link stayed up and nobody was told): a member whose link is up but that this machine hasn't heard
