@@ -8,8 +8,8 @@
 //!   machines may disagree when only one of their links is bad.
 //! - **What players see:** the status line's part about others, after this machine's own state (`Behind by`, P5's
 //!   line), joined by " · ". After [`LONG_S`] it says what's true: at n = 2 play goes on and changes reach them when
-//!   they're back; at n >= 3 nobody can join until they are back (v0.1.3's join guard), and a new session carries on
-//!   without them. The console and the in-world notices say when it starts and when it ends.
+//!   they're back; at n >= 3 a new session carries on without them (since M2 F6 a member that isn't responding holds
+//!   no join, so the line no longer says so; @coordinator-opus on the closed-news ticket). The console and the in-world notices say when it starts and when it ends.
 //! - **Nobody is removed.** The silence tally is off ([`crate::genesis`]), as the user ruled (Q2 b).
 //! - **The silent side** can't send anything, and its status line, which its simulation sets, can't change while that
 //!   simulation is stuck. Its frame loop says so instead ([`this_game_stuck`], in [`crate::fps`]), and the simulation
@@ -174,11 +174,10 @@ pub fn status(quiet: &[(MemberKey, f64)], members: usize, started: bool) -> Opti
     let keys: Vec<MemberKey> = quiet.iter().map(|(k, _)| *k).collect();
     let who = names(&keys);
     let verb = if keys.len() == 1 { "isn't" } else { "aren't" };
-    let line = format!("{} {verb} responding ({} s)", capitalized(who.clone()), whole(longest));
+    let line = format!("{} {verb} responding ({} s)", capitalized(who), whole(longest));
     if longest < LONG_S {
         return Some(line);
     }
-    let them = if keys.len() == 1 { who } else { "they".to_string() };
     Some(if members <= 2 {
         let press = if started { "New session" } else { crate::menu::LEAVE_DOMAIN };
         format!(
@@ -186,8 +185,7 @@ pub fn status(quiet: &[(MemberKey, f64)], members: usize, started: bool) -> Opti
              join you by address"
         )
     } else {
-        let are = if keys.len() == 1 { "is" } else { "are" };
-        format!("{line} — nobody can join until {them} {are} back; start a new session to carry on without them")
+        format!("{line} — start a new session to carry on without them")
     })
 }
 
@@ -362,7 +360,7 @@ mod tests {
         assert_eq!(read(&mut r, &joining(1_200), &up, 3), Said::default(), "20 s into its join");
         let s = read(&mut r, &joining(1_800), &up, 3);
         let line = s.status.expect("shown past T_join");
-        assert!(line.starts_with("Player 1a1a1a1a isn't responding (30 s) — nobody can join"), "{line}");
+        assert!(line.starts_with("Player 1a1a1a1a isn't responding (30 s) — start a new session"), "{line}");
     }
 
     #[test]
@@ -446,16 +444,12 @@ mod tests {
         assert!(status(&[(A, 45.0)], 2, false).unwrap().contains(crate::menu::LEAVE_DOMAIN));
         assert_eq!(
             status(&[(A, 45.0)], 3, true).as_deref(),
-            Some(
-                "Player 1a1a1a1a isn't responding (45 s) — nobody can join until player 1a1a1a1a is back; start a new \
-                 session to carry on without them"
-            )
+            Some("Player 1a1a1a1a isn't responding (45 s) — start a new session to carry on without them")
         );
         assert_eq!(
             status(&[(A, 12.0), (B, 31.0)], 4, true).as_deref(),
             Some(
-                "Player 1a1a1a1a and player 3c3c3c3c aren't responding (31 s) — nobody can join until they are back; \
-                 start a new session to carry on without them"
+                "Player 1a1a1a1a and player 3c3c3c3c aren't responding (31 s) — start a new session to carry on without them"
             )
         );
         assert_eq!(status(&[], 3, true), None);

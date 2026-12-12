@@ -1088,8 +1088,9 @@ with @fable-reviewer's refinements, and):
      giving the longest), after this machine's own state ("Behind by …", "Resyncing …", the re-run's "Late actions …")
      and " · ". From 30 s it says what's true. At n = 2: "— you can keep playing; your changes reach them when
      they're back, or press New session and they can join you by address" (Leave this domain on a member that
-     joined). At n >= 3: "— nobody can join until player 1a2b is back; start a new session to carry on without them"
-     (v0.1.3's join guard).
+     joined). At n >= 3: "— start a new session to carry on without them" (until the closed-news ticket it also said
+     nobody could join until they were back, v0.1.3's join guard; since M2 F6 a member not responding holds no join,
+     @coordinator-opus's ruling 2026-12-12).
    - The console and the in-world notices say "Player 1a2b isn't responding." when it starts and "Player 1a2b is
      responding again, after 12 s." when it ends. A member whose link drops or closes gets the link's lines above
      instead.
