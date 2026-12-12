@@ -100,6 +100,12 @@ pub struct NodeConfig {
     /// nothing from the peer on any lane (coordinator; agreement.md 3 has the measurements). Clamped
     /// to 0.05-10 s where it's used; NaN reads as 0.3 s.
     pub outage_silence_s: f64,
+    /// (Stamp-ahead item) How far past this member's present an entry's stamp may be and still take effect at once,
+    /// seconds. Beyond it the entry links in chain order as any entry does, but is held back: it takes no effect at
+    /// its frame until the present comes within this of its stamp ([`Node::release_ahead`]). Local: it only times
+    /// when a far-ahead entry takes effect here; every member links it and voids its back-stamped successors alike.
+    /// At least [`MIN_STAMP_AHEAD_S`] plus `frame_tolerance_s` ([`NodeConfig::validate`]).
+    pub stamp_ahead_s: f64,
     /// How long one unanswered wait halves an author's later waits, seconds (the halving memory, agreement.md 3).
     /// Local: it only chooses how long this member, as leader, waits. Past it the halving lapses, so an honest member
     /// that restarted on new chains, whose old gaps can never fill, is waited for in full again (@fable-reviewer).
@@ -198,7 +204,13 @@ pub enum ConfigError {
     ReadyAge { span_s: f64, keep_s: f64 },
     /// (M2 F1) `sig_every` is 0.
     SigEvery,
+    /// (Stamp-ahead item) `stamp_ahead_s` is below [`MIN_STAMP_AHEAD_S`] plus `frame_tolerance_s`, or NaN.
+    StampAhead { stamp_ahead_s: f64 },
 }
+
+/// (Stamp-ahead item) The largest stamp lead an honest driver uses, seconds: pe-app's `LeadConfig::MAX_LEAD`, which
+/// pe-app asserts is no larger. `stamp_ahead_s` is at least this plus the frame tolerance.
+pub const MIN_STAMP_AHEAD_S: f64 = 3.0;
 
 /// Who may sign a `Voter` entry (S3 v1.16; agreement.md 8, "Non-voters"). A promotion (`Voter{k, true}`) is any
 /// current voter's under every rule; the rules differ on demotions (`Voter{k, false}`).
@@ -236,6 +248,7 @@ impl NodeConfig {
             cut_lag_cap_s: 1.0,
             cut_lag_margin_s: 0.05,
             outage_silence_s: 0.3,
+            stamp_ahead_s: 10.0,
             halving_keep_s: 300.0,
             cap_hold_s: 3.0,
             cap_hold_refill: 0.5,
@@ -339,6 +352,7 @@ impl NodeConfig {
             cut_lag_cap_s: _,
             cut_lag_margin_s: _,
             outage_silence_s: _,
+            stamp_ahead_s: _,
             halving_keep_s: _,
             cap_hold_s: _,
             cap_hold_refill: _,
@@ -415,6 +429,11 @@ impl NodeConfig {
         // (M2 F1) No signature frame at an interval of 0 (@fable-reviewer's Low).
         if self.sig_every == 0 {
             return Err(ConfigError::SigEvery);
+        }
+        // (Stamp-ahead item) An honest stamp lead must take effect at once. One positive test, so NaN refuses.
+        let ok = self.stamp_ahead_s >= MIN_STAMP_AHEAD_S + self.frame_tolerance_s.max(0.0);
+        if !ok {
+            return Err(ConfigError::StampAhead { stamp_ahead_s: self.stamp_ahead_s });
         }
         Ok(())
     }
@@ -557,6 +576,13 @@ pub struct Node {
     shed_from: BTreeMap<ChainKey, u64>,
     /// Per author: the highest stamp of its linked heads (the start of its honest allowance).
     held_high: BTreeMap<MemberKey, Frame>,
+    /// (Stamp-ahead item) Linked entries held back: stamped past this member's reach ([`Node::reach`]), so not yet in
+    /// effect (not in `predicted`, the fold or the frames' sets). By stamp; [`Node::release_ahead`] puts each in
+    /// effect once the present comes within reach, if it is still on its chain's linked path.
+    held_ahead: std::collections::BTreeSet<(Frame, ChainKey, EntryRef)>,
+    /// (Stamp-ahead item) Per author, the admission its held-back event was raised under: once per author and
+    /// admission.
+    ahead_raised: BTreeMap<MemberKey, Frame>,
     /// Entries shed (their bytes, not their place: the chain keeps a hole that is asked for again). A diagnostic.
     shed_entries: u64,
     /// Entries admitted on an outage allowance rather than a token (F3 K8). A diagnostic.
@@ -919,6 +945,11 @@ pub struct Node {
     /// (Tests only) `submit` signs past the own budget: the sim's flooder.
     #[cfg(test)]
     pub(crate) own_unbudgeted: bool,
+    /// (Tests only; the stamp-ahead item's red control, @engine-architect) Park an entry stamped past this member's
+    /// reach beside its chain instead of linking it: its successors stay unlinked here, so their verdicts are never
+    /// decided here. A test switch rather than a `Mutation`, so the control runs in every test build.
+    #[cfg(test)]
+    pub(crate) park_beside_chain: bool,
     /// The current epoch's governance state (agreement.md 8): who may admit.
     gov: GovState,
     /// The start record of the epoch this member is in, if it began at a reconfiguring cut: what a joiner admitted at
@@ -1177,7 +1208,9 @@ impl Node {
         for &key in keys.iter().filter(|k| k.author == *m) {
             let fin = self.final_high.get(&key).copied();
             let linked = self.pred_head.get(&key).and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp);
-            let Some(h) = fin.max(linked) else { continue };
+            // (Stamp-ahead item) A head stamped far ahead (held back, or imported) counts at most up to this member's
+            // present plus the frame tolerance, as an announcement does: its stamp enters no arithmetic here.
+            let Some(h) = fin.max(linked).map(|h| h.min(self.stamp_cap())) else { continue };
             any = true;
             // Nothing of its author stamped below its admission frame has effect, on any chain (S3 v1.20), so an
             // old chain of a key admitted again holds the horizon no lower than that (@fable-reviewer's Low).
@@ -1304,6 +1337,9 @@ impl Node {
         self.final_by_frame.clear();
         self.final_bytes = 0;
         self.predicted.clear();
+        // (Stamp-ahead item, @neon-reviewer's High) With the prediction: the re-link below holds back again what is
+        // still out of reach, so an entry is never both held back and in effect.
+        self.held_ahead.clear();
         // Each chain's seq linked before the re-base: it relinks through these before the present set may change.
         let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
         self.pred_head.clear();
@@ -1418,6 +1454,8 @@ impl Node {
             defer_store: None,
             shed_from: BTreeMap::new(),
             held_high: BTreeMap::new(),
+            held_ahead: std::collections::BTreeSet::new(),
+            ahead_raised: BTreeMap::new(),
             shed_entries: 0,
             outage_admitted: 0,
             verify_budget: BTreeMap::new(),
@@ -1548,6 +1586,8 @@ impl Node {
             own_tokens: None,
             #[cfg(test)]
             own_unbudgeted: false,
+            #[cfg(test)]
+            park_beside_chain: false,
             start: None,
             spill: None,
             spill_misses: std::cell::Cell::new(0),
@@ -1730,12 +1770,15 @@ impl Node {
             return Err(self.fault(from, None, kind, format!("{r:?} (claims author {author:?})")));
         }
         let horizon = Frame(self.claim_horizon());
+        // (Stamp-ahead item, @design-reviewer's L1) The stamp the silence clock reads: at most this member's reach.
+        let st = e.entry.stamp.min(self.stamp_cap());
         let seen = self.seen_high.entry(key).or_default();
         if e.entry.seq > *seen {
             // New content signed by the author: its silence clock moves to the entry's stamp ("Silent members").
-            let h = self.heard_new.entry(author).or_insert(e.entry.stamp);
-            *h = (*h).max(e.entry.stamp);
-            let stamp = self.present.map_or(e.entry.stamp, |p| e.entry.stamp.min(p));
+            let h = self.heard_new.entry(author).or_insert(st);
+            *h = (*h).max(st);
+            // At most the present (the start frame before the first tick, @neon-reviewer's Medium 3).
+            let stamp = e.entry.stamp.min(self.present.unwrap_or(self.started_at));
             let a = self.acting.entry(author).or_insert(stamp);
             *a = (*a).max(stamp);
             self.joined.remove(&author);
@@ -1905,7 +1948,11 @@ impl Node {
     fn defer_allowance(&self, author: MemberKey, stamp: Frame) -> usize {
         let b = self.cfg.rate_budget(self.rate_hz);
         let from = self.held_high.get(&author).copied().or_else(|| Some(self.opened_at(&author)));
-        let to = self.present.map_or(stamp, |p| p.max(stamp));
+        // (Stamp-ahead item, @design-reviewer's M1, @engine-architect) The stamp counts at most to this member's reach:
+        // a far stamp buys no queue room. Within reach nothing changes (an honest lead is below it); past it, a raw
+        // `held_high` above reach makes the span 0, so the author gets its burst. Saturating either way.
+        // Before the first tick, from the start frame (@neon-reviewer's Medium 3).
+        let to = self.present.unwrap_or(self.started_at).max(stamp.min(self.reach()));
         let frames = from.map_or(to.0, |f| to.0.saturating_sub(f.0));
         let per_frame = b.per_s / f64::from(self.rate_hz.max(1));
         (b.burst as f64 + per_frame * frames as f64).min((usize::MAX / 2) as f64) as usize
@@ -2807,6 +2854,9 @@ impl Node {
                 if let Some(st) =
                     self.pred_head.get(&key).and_then(|(_, h)| self.log.get(&key, h)).map(|e| e.entry.stamp)
                 {
+                    // (Stamp-ahead item) Raw: `defer_allowance` counts the span from it to the new entry's stamp,
+                    // that stamp at most this member's reach, in saturating arithmetic. Past reach a raw head makes the
+                    // span 0 (the burst); an honest author whose clock runs far ahead keeps its allowance.
                     let h = self.held_high.entry(author).or_insert(st);
                     *h = (*h).max(st);
                 }
@@ -3220,6 +3270,82 @@ impl Node {
         self.rejudging = false;
     }
 
+    /// (Stamp-ahead item) This member's reach for a stamp to take effect at once: its present (its start frame before it
+    /// has one) plus `stamp_ahead_s` at the current rate.
+    fn reach(&self) -> Frame {
+        let from = self.present.unwrap_or(self.started_at);
+        Frame(from.0.saturating_add(self.frames(self.cfg.stamp_ahead_s)))
+    }
+
+    /// (Stamp-ahead item) The most a linked stamp counts for where it is read as a frame (the horizon, the allowances):
+    /// this member's present plus the frame tolerance, as an announcement is capped; its start frame before it has a
+    /// present.
+    fn stamp_cap(&self) -> Frame {
+        self.present.map_or(self.started_at, |p| Frame(p.0.saturating_add(self.tolerance_frames())))
+    }
+
+    /// (Stamp-ahead item) Holds back a linked entry stamped past [`Node::reach`], and raises `Refused{StampAhead}` once
+    /// per author and admission (for admins: it may be a fast clock, not a fault).
+    fn hold_ahead(&mut self, key: ChainKey, e: &SignedEntry) {
+        self.held_ahead.insert((e.entry.stamp, key, e.id()));
+        // Once per author and admission: a refork that re-links a held entry (or another of the author's) raises
+        // nothing again under the same admission.
+        let opened = self.opened_at(&key.author);
+        if self.ahead_raised.get(&key.author) != Some(&opened) {
+            self.ahead_raised.insert(key.author, opened);
+            self.events.push(AgreeEvent::Refused { entry: e.id(), author: key.author, kind: FaultKind::StampAhead });
+        }
+    }
+
+    /// (Stamp-ahead item) Each tick: puts in effect the held-back entries now within reach, each at its stamp, if it is
+    /// still on its chain's linked path and not void (a refork voids a losing branch's held-back entries as `Fork`; a
+    /// re-base clears the set and re-links).
+    fn release_ahead(&mut self) {
+        // A departed author's held-back entries stay until they come within reach, then go into `predicted` like any
+        // entry, and the member filter decides them at their place, as at a member whose bound already had them in
+        // effect: a bound only ever changes timing (@engine-architect, @design-reviewer, @neon-reviewer; a kicked
+        // player re-admitted below the stamp is an ordinary rejoin). The set can't grow for a departed author: its
+        // entries are refused at intake.
+        let reach = self.reach();
+        let mut touched = BTreeSet::new();
+        while let Some(&(stamp, key, id)) = self.held_ahead.first() {
+            if stamp > reach {
+                break;
+            }
+            self.held_ahead.pop_first();
+            let Some(e) = self.log.get(&key, &id).cloned() else { continue };
+            if !self.kept.contains(&key.author) || self.void_reasons.contains_key(&id) || !self.on_linked_path(&e) {
+                continue;
+            }
+            // Never twice in effect (@neon-reviewer's defence in depth).
+            if self.predicted.get(&stamp).is_some_and(|v| v.iter().any(|(x, _)| *x == id)) {
+                continue;
+            }
+            if let Some(b) = self.base
+                && stamp < b
+                && self.below_base.get(&key.author).is_none_or(|low| stamp < *low)
+            {
+                self.below_base.insert(key.author, stamp);
+                self.events.push(AgreeEvent::BelowBase { at: stamp, author: key.author });
+            }
+            self.predicted.entry(stamp).or_default().push((id, e));
+            touched.insert(stamp);
+        }
+        // Each frame rebuilt once (@neon-reviewer's Low 4).
+        for f in touched {
+            self.rebuild(f);
+        }
+    }
+
+    /// (Stamp-ahead item) How many linked entries are held back here, and their bytes.
+    pub fn held_ahead(&self) -> (usize, usize) {
+        let bytes = (self.held_ahead.iter())
+            .filter_map(|(_, k, id)| self.log.get(k, id))
+            .map(|e| e.entry.payload.len() + 200)
+            .sum();
+        (self.held_ahead.len(), bytes)
+    }
+
     /// (M2 F6) Whether `e` is on its chain's linked path, through [`Node::pred_head`]: below `kept_from` a folded
     /// membership entry stays in its frame's set while it is, and leaves it when a refork or a re-base takes its chain
     /// off it. The only entry held at its seq is on the path when the head is at or past it; at a fork the path is
@@ -3342,6 +3468,17 @@ impl Node {
                 touched.insert(*f);
             }
         }
+        // (Stamp-ahead item, @neon-reviewer's High and Medium 2) Held-back entries at or above `seq` go the same way:
+        // void as `Fork` like the predicted ones, so members with different bounds void alike; what the winning branch
+        // links back is held back again (or put in effect) and its reason cleared, as below.
+        let held: Vec<(Frame, ChainKey, EntryRef)> = (self.held_ahead.iter())
+            .filter(|(_, k, id)| *k == key && self.log.get(k, id).is_some_and(|e| e.entry.seq >= seq))
+            .copied()
+            .collect();
+        for t in held {
+            self.held_ahead.remove(&t);
+            lost.push((t.2, t.0));
+        }
         // (M2 F6, the coordinator's ruling on void reasons) What the fork rule took off the prediction is void as
         // `Fork`, not unexplained: a replica that applied it says so (it once fell back to `Late`). What the winning
         // branch serves again at or above `seq` is linked back below, and its reason cleared.
@@ -3430,6 +3567,12 @@ impl Node {
             linked += 1;
             let e = (*e).clone();
             let id = e.id();
+            // (Tests only, the stamp-ahead item's red control) Parked beside the chain instead of linked.
+            #[cfg(test)]
+            if self.park_beside_chain && e.entry.stamp > self.reach() {
+                self.held_ahead.insert((e.entry.stamp, key, id));
+                break;
+            }
             head = Some((e.entry.seq, id));
             // (M2 F6) BackStamped, judged in chain order as it links (pe-log's rule): stamped below the chain's highest
             // stamp so far. Never served; the chain goes on past it.
@@ -3448,6 +3591,16 @@ impl Node {
             // A chain's served stamps never go down along its seqs: `past_by_chain`'s early stop rests on it.
             debug_assert!(high.is_none_or(|h| e.entry.stamp >= h), "a served stamp below its chain's high");
             self.pred_high.insert(key, high.map_or(e.entry.stamp, |h| h.max(e.entry.stamp)));
+            // Served again after a fork's choice moved back to its branch: no longer void.
+            if matches!(self.void_reasons.get(&id), Some((_, pe_seams::agree::VoidReason::Fork))) {
+                self.void_reasons.remove(&id);
+            }
+            // (Stamp-ahead item) Stamped past this member's reach: linked (its back-stamped successors void as above,
+            // alike at every member), but held back from effect until the present comes within reach.
+            if e.entry.stamp > self.reach() {
+                self.hold_ahead(key, &e);
+                continue;
+            }
             // (M2 F5 D) Below the base: this replica can't apply it; pe-app fetches history. Once per author and lower
             // stamp; the entry stays predicted, so after a re-base below it it is served at its stamp.
             if let Some(b) = self.base
@@ -3459,10 +3612,6 @@ impl Node {
             }
             // At any stamp: one below the final frame is pending, and applied at its stamp (S2 v1.15).
             touched.push(e.entry.stamp);
-            // Served again after a fork's choice moved back to its branch: no longer void.
-            if matches!(self.void_reasons.get(&id), Some((_, pe_seams::agree::VoidReason::Fork))) {
-                self.void_reasons.remove(&id);
-            }
             self.predicted.entry(e.entry.stamp).or_default().push((id, e));
         }
         if let Some(h) = head {
@@ -4852,6 +5001,11 @@ impl Agreement for Node {
         {
             return Err(SubmitError::BelowOwnStamp);
         }
+        // (Stamp-ahead item, @design-reviewer's L4) Never sign an entry the others would hold back: stamped past this
+        // member's reach. Retryable at a lower stamp.
+        if entry.stamp > self.reach() {
+            return Err(SubmitError::StampAhead);
+        }
         // Never sign more than the rate allows for the stamps (@fable-reviewer's trap 3): an honest chain then always
         // fits the implausible-pair rule, which allows twice the burst. Retryable at a later stamp.
         #[cfg(test)]
@@ -5095,6 +5249,7 @@ impl Agreement for Node {
         self.apply_budget = self.apply_per_tick;
         self.applied_this_tick = 0;
         self.present = clock.frame_at(now);
+        self.release_ahead();
         self.drain_ingest();
         // (M2 F6) No vote: memory follows the present, so the trim runs every tick.
         self.trim();
@@ -5300,6 +5455,8 @@ impl Agreement for Node {
             receive_deferred_ns: self.receive_times.deferred,
             receive_other_ns: self.receive_times.other,
             longest_entry_ns: self.receive_times.longest_entry,
+            held_ahead: self.held_ahead.len(),
+            held_ahead_bytes: self.held_ahead().1,
         }
     }
 

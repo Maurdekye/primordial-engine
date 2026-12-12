@@ -250,6 +250,9 @@ pub enum FaultKind {
     RateExceeded,
     /// Breaks a rule of the cut protocol (a vote for an unchecked cut, a stale view, ...).
     Protocol,
+    /// (Stamp-ahead item) Stamped further past this member's present than `stamp_ahead_s`: held back from effect until
+    /// the present comes within reach. Only in [`AgreeEvent::Refused`], never a [`Fault`]: a fast clock raises it too.
+    StampAhead,
 }
 
 /// A peer's bad input. Never a panic; also raised as [`AgreeEvent::Fault`].
@@ -286,6 +289,9 @@ pub enum SubmitError {
     /// [`VoidReason::BackStamped`] (its frame clock stepped back). Retryable once this member's present has passed its
     /// chain's last stamp, a frame or so after a clock step back.
     BelowOwnStamp,
+    /// (Stamp-ahead item) Stamped further past this member's present than its `stamp_ahead_s`: the others would hold it
+    /// back. Retryable at a lower stamp.
+    StampAhead,
     /// (S3 v1.7; agreement.md 8.) After this member's own `Leave`: `submit` refuses anything after it, which would be
     /// void as [`VoidReason::AfterLeave`]. Not retryable in this epoch.
     AfterLeave,
@@ -542,6 +548,10 @@ pub struct AgreeStats {
     pub receive_deferred_ns: u64,
     pub receive_other_ns: u64,
     pub longest_entry_ns: u64,
+    /// (Stamp-ahead item) Linked entries held back here, stamped past this member's present plus `stamp_ahead_s`, and
+    /// their bytes (an estimate: payload plus 200 a record). 0 from a source without them.
+    pub held_ahead: usize,
+    pub held_ahead_bytes: usize,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].

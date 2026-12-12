@@ -1034,10 +1034,12 @@ fn a_no_row_key_s_entries_leave_the_served_set_unchanged() {
 /// (M2 F6, seed 48 of `hostile_progress_over_160_seeds`) A member stamps an entry at `u64::MAX` (a member may stamp
 /// anything), and a membership change below it then judges the frames above it again. The cursor walks up to that
 /// frame and stops there: it neither overflows (a debug build would panic) nor wraps to frame 0 and judges forever (a
-/// release build would hang in `receive`).
+/// release build would hang in `receive`). (Stamp-ahead item) With `stamp_ahead_s` unbounded, so the entry takes
+/// effect at once: with the default it is held back and never comes into the fold's frames (stamp_ahead.rs), and this
+/// row keeps guarding the cursor's arithmetic for a member that sets no bound.
 #[test]
 fn an_entry_stamped_at_the_last_frame_ends_a_rejudge() {
-    let mut s = Sim::new(3, 48);
+    let mut s = Sim::with(3, 48, |c| c.stamp_ahead_s = f64::INFINITY);
     s.run(1_000);
     let wild = s.builders[1].next_unsigned(Class::Input, Frame(u64::MAX), vec![0u8; 8].into());
     let wild = s.nodes[1].submit(wild).expect("an entry stamped at the last frame");
@@ -1064,10 +1066,12 @@ fn an_entry_stamped_at_the_last_frame_ends_a_rejudge() {
 
 /// (M2 F6, @engine-architect's condition on 4af89dcf3) An admin stamps an `Admit` at the last frame (`u64::MAX`). It
 /// opens nothing, since no frame follows it, and reading when the key's membership opened overflows nothing (a debug
-/// build would panic in `opening_admit`).
+/// build would panic in `opening_admit`). (Stamp-ahead item) With `stamp_ahead_s` unbounded, so the `Admit` is signed
+/// and in effect at once: with the default, `submit` refuses it and the others hold it back (stamp_ahead.rs), and this
+/// row keeps guarding the fold's arithmetic for a member that sets no bound.
 #[test]
 fn an_admit_stamped_at_the_last_frame_opens_nothing() {
-    let mut s = Sim::new(3, 49);
+    let mut s = Sim::with(3, 49, |c| c.stamp_ahead_s = f64::INFINITY);
     s.run(1_000);
     let d = MemberKey([0xD2; 32]);
     let e = s.builders[0].next_unsigned(Class::Protocol, Frame(u64::MAX), crate::node::Admit::new(d, 1).encode());

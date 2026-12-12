@@ -3434,6 +3434,7 @@ mod scale;
 /// What agreement costs each member as n grows (design-reviewer's scale evaluation; measurements run by hand), and
 /// silent authors' lateness reports (scale fix 5.3).
 mod scale_eval;
+mod stamp_ahead;
 
 /// Frame signatures through the node (M2 F1, S3 v1.26).
 mod frame_sigs;
@@ -3562,4 +3563,39 @@ fn the_early_stopping_past_read_costs_its_answer_not_the_chain_s_tail() {
     let (past, read) = crate::node::past_by_chain_counted(&log, &[], Frame(50), |_| true);
     assert_eq!(past.len(), 49, "seqs 1..=49 are stamped below 50");
     assert!(read <= past.len() + 1, "read {read} entries for an answer of {}", past.len());
+}
+
+/// (@design-reviewer's M1 row, @engine-architect) A far stamp buys no queue room. A lone node at 120 Hz; an author
+/// spends its tokens at the present, then sends, in one go, three times 10 s of its rate stamped 60 s ahead. What waits
+/// is at most its burst plus 10 s of its rate (the allowance's span counted to the present plus `stamp_ahead_s`); the
+/// rest is shed. Red before: the span ran to the raw stamp, so all of it waited.
+#[test]
+fn a_far_stamped_batch_buys_no_more_queue_room_than_the_bound() {
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node(9);
+    let clock = Clock(120);
+    let at = HostTime(SEC);
+    let _ = node.tick(at, &clock);
+    let present = clock.frame_at(at).unwrap();
+    let budget = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut()).rate_budget(120);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let send = |node: &mut Node, es: Vec<pe_seams::SignedEntry>| {
+        for c in es.chunks(64) {
+            let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(c.to_vec())), at);
+        }
+    };
+    let spent: Vec<pe_seams::SignedEntry> =
+        (0..budget.burst).map(|_| b.next(Class::Input, present, Bytes::from_static(b"x"))).collect();
+    send(&mut node, spent);
+    let far = present.0 + 60 * 120;
+    let room = budget.per_s as usize * 10;
+    let n = 3 * room;
+    let es: Vec<pe_seams::SignedEntry> =
+        (0..n).map(|i| b.next(Class::Input, Frame(far + (i / 4) as u64), Bytes::from_static(b"x"))).collect();
+    send(&mut node, es);
+    let (waiting, shed) = (node.deferred_entries(), node.shed_entries());
+    let bound = 2 * budget.burst as usize + room;
+    eprintln!("sent {n} stamped 60 s ahead: {waiting} waiting, {shed} shed (bound {bound})");
+    assert!(waiting <= bound, "{waiting} waiting, more than the bound {bound}: a far stamp bought queue room");
+    assert!(shed > 0, "nothing shed");
 }
