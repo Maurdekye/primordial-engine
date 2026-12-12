@@ -524,7 +524,10 @@ impl Core {
     /// go through [`Presence::update`] (presence.rs):
     /// - a key that leaves the list is removed: its links, live or connecting, are closed with [`Refusal::removed`]
     ///   (code 9), which its machine can show; its redial ends, nothing dials it, and its session handshakes are
-    ///   refused until it is back. A join with an invite's token still goes to the join rule: removal is not a ban;
+    ///   refused until it is back. A join with an invite's token still goes to the join rule: removal is not a ban.
+    ///   That holds for a join already under way too: a connection still asking to join ([`Conn::asks_to_join`]) is
+    ///   left open for the join rule to answer, so a player who left and dialled again at once is admitted or refused
+    ///   for a join's own reasons, never told "removed" (@coordinator-opus' ruling, @engine-architect);
     /// - a removed key back on the list is dialled at once from its last known addresses, with no redial state or
     ///   backoff left over, unless something links it already. If it removed me too, it dials as well; the
     ///   lower-client-key rule keeps one connection;
@@ -577,19 +580,22 @@ impl Core {
         LinkView { linked, addrs }
     }
 
-    /// Close every connection to `k`, live or still connecting, with `r`, drop the dials to it, and say so (M2 F6's
-    /// removal).
+    /// M2 F6's removal: closes `k`'s session links, live or connecting, with `r`, and drops its queued dials. A
+    /// connection still asking to join ([`Conn::asks_to_join`]) is left open: the join rule answers it (removal is not
+    /// a ban).
     fn drop_link(&mut self, now: HostTime, k: PeerId, r: &Refusal) {
         let t = self.inst(now);
         let mut closed = false;
         for c in self.conns.values_mut() {
             let to_k = c.peer == Some(k) || matches!(&c.role, Role::Dialler { pin } if *pin == k);
-            if to_k && !c.closed {
+            if to_k && !c.closed && !c.asks_to_join() {
                 close(c, t, r);
                 closed = true;
             }
         }
-        self.dials.retain(|d| d.2 != k);
+        // A queued dial with an invite's token is a join of mine, spared like a join's connection (none waits here
+        // today: `take_reply` drives them at once).
+        self.dials.retain(|d| d.2 != k || !d.3.is_empty());
         if closed {
             self.lifecycle.push_back(Lifecycle::Refused { peer: k, refusal: r.clone(), by_me: true });
         }
@@ -1608,6 +1614,19 @@ impl Core {
 }
 
 impl Conn {
+    /// Whether this connection may still be a join under way, so a removal leaves it to the join rule: no welcome has
+    /// passed either way yet, and either a hello, mine or the peer's, carries an invite's token ([`Handshake::Join`]),
+    /// or I accepted it and the peer's hello hasn't come yet (its key known from TLS, its ask not). The hello's
+    /// presence check then refuses a session handshake from a removed key as removed, and `T_welcome` ends one whose
+    /// hello never comes (@neon-reviewer's Medium). Once a welcome has passed, it is the joiner's session link and
+    /// counts as one, so a later removal (a kick after the rejoin, or a second leave) closes it (@engine-architect's
+    /// condition).
+    fn asks_to_join(&self) -> bool {
+        let token = !self.hello.token.is_empty() || self.theirs.as_ref().is_some_and(|h| !h.token.is_empty());
+        let unheard = matches!(self.role, Role::Acceptor) && self.theirs.is_none();
+        (token || unheard) && !self.admitted && !self.welcomed
+    }
+
     fn new(q: Connection, role: Role, hello: Hello, lanes: LaneParams, budget: BudgetParams) -> Self {
         let mut link = Link::new(lanes.clone());
         link.set_open(false, false);
