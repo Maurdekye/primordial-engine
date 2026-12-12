@@ -45,6 +45,14 @@ fn need_span(window: Duration, rate_hz: u32) -> u64 {
 /// A swap's time on the simulation thread that counts as long ([`SimStats::swaps_long`]): two thirds of a 60 Hz frame.
 pub const SWAP_LONG: Duration = Duration::from_micros(11_100);
 
+/// (@ticket:primordial-engine/pe-app-don-t-tell-a-player-another-player-s-conn, @coordinator-opus's ruling 2026-12-12)
+/// How long a member whose link dropped or went quiet must also go unheard on every path before the console says it
+/// dropped: nothing signed by it taken directly, and none of its head announcements relayed by another member
+/// (`Agreement::last_heard`; an author announces every 250 ms, so a member whose direct link is down but that still
+/// plays through the others is heard at that pace). Four announcement periods, so one lost or late relayed
+/// announcement says nothing; a real drop is told about 1 s later than the link event.
+pub(crate) const DROP_GRACE: Duration = Duration::from_secs(1);
+
 /// The replica's per-call budget (app.md 3; S2 v1.1), in simulated time. It is a local setting: it changes how fast the
 /// replica catches up, never what it computes. It is the largest of:
 /// - two frames at the world's rate (S2's floor): real time adds a frame per tick, and a budget of one frame never
@@ -781,9 +789,14 @@ pub struct Sim {
     leave_refused_why: Option<String>,
     /// The members whose link is down (S4's `LinkDown`, until a `LinkUp`).
     down: std::collections::BTreeSet<MemberKey>,
-    /// The members whose link went quiet (S4's `LinkDegraded`) or closed with no `Leave`, and was said to have dropped,
-    /// until a `LinkUp` or pe-net's `Lost`.
+    /// The members whose link went quiet (S4's `LinkDegraded`) or closed with no `Leave`, until a `LinkUp` or pe-net's
+    /// `Lost`. Each is in exactly one of `drop_pending` and `drop_told`.
     quiet: std::collections::BTreeSet<MemberKey>,
+    /// The `quiet` members not said to have dropped (yet), with when their link went quiet or down, or when they were
+    /// last said to be back: told once unheard on every path for [`DROP_GRACE`] ([`Sim::tell_drops`]).
+    drop_pending: std::collections::BTreeMap<MemberKey, HostTime>,
+    /// The `quiet` members said to have dropped, with when: back once heard again by any path, or on a `LinkUp`.
+    drop_told: std::collections::BTreeMap<MemberKey, HostTime>,
     /// The members whose link pe-net lost for good with no `Leave` (`Lost`): nobody comes back into this session
     /// unless the other side's redial still reaches this one, so the console says nothing more about their link
     /// until then (@chunks-reviewer's Low).
@@ -1512,6 +1525,8 @@ impl Sim {
             leave_refused_why: None,
             down: std::collections::BTreeSet::new(),
             quiet: std::collections::BTreeSet::new(),
+            drop_pending: std::collections::BTreeMap::new(),
+            drop_told: std::collections::BTreeMap::new(),
             closed: std::collections::BTreeSet::new(),
             stranded: std::collections::BTreeSet::new(),
             lost_note: None,
@@ -1763,24 +1778,24 @@ impl Sim {
     /// `Leave` dropped: pe-net dials it again (transport.md 6.5), so it may still come back, and the console and the
     /// menu say it dropped (as [`Sim::link_quiet`] does, if it hadn't already) until it is back or
     /// [`Sim::link_lost`].
-    fn link_down(&mut self, peer: MemberKey, present: Frame) {
+    fn link_down(&mut self, peer: MemberKey, present: Frame, now: HostTime) {
         self.stats.links_down += 1;
         // A member that is leaving itself says only how its own quit ended (`SimThread::leave_and_stop`).
         if !self.down.insert(peer) || self.local_member() == Some(peer) || self.leaving != Leaving::Staying {
-            self.quiet.remove(&peer);
+            self.unquiet(peer);
             return;
         }
         let notice = if !self.agree.present().contains(&peer) {
             if !self.was_member.0.contains(&peer) {
                 // A joiner's link this member took before agreement named it (J), whose join then failed: it never
                 // got in, so it didn't leave (the S1 harness's two joins by address at once).
-                self.quiet.remove(&peer);
+                self.unquiet(peer);
                 return;
             }
             // (M2 F6) The fold had it out first: crate::news told its leave from agreement's `Left` already, or tells it
             // here at once if that line still waits for its frame to settle (once either way).
             if self.news.left_was_told(peer) {
-                self.quiet.remove(&peer);
+                self.unquiet(peer);
                 self.set_link_note(None);
                 self.refresh_lost_note();
                 return;
@@ -1798,14 +1813,14 @@ impl Sim {
                 crate::leave::left(peer)
             }
         } else {
+            // Said only once it is unheard on every path too ([`Sim::tell_drops`]): with the direct link down it may
+            // still play through the others (@coordinator-opus's ruling, 2026-12-12).
             if !self.closed.contains(&peer) && self.quiet.insert(peer) {
-                self.notices.push(crate::leave::dropped(peer));
-                self.set_link_note(Some(crate::leave::LinkNote::dropped(peer)));
-                self.refresh_lost_note();
+                self.drop_pending.insert(peer, now);
             }
             return;
         };
-        self.quiet.remove(&peer);
+        self.unquiet(peer);
         self.notices.push(notice);
         self.set_link_note(None);
         self.refresh_lost_note();
@@ -1827,7 +1842,7 @@ impl Sim {
         {
             return;
         }
-        self.quiet.remove(&peer);
+        self.unquiet(peer);
         self.closed.insert(peer);
         let (opener, rest) = (self.link_notes.as_ref().is_some_and(|(_, o)| *o), self.rest());
         self.notices.push(crate::leave::gone(peer, opener, &rest));
@@ -1881,9 +1896,9 @@ impl Sim {
         self.set_link_note(Some(crate::leave::LinkNote::gone(peer, opener, &rest)));
     }
 
-    /// A member's link went quiet (S4's `LinkDegraded`): the console and the menu say it dropped, and for how long it
-    /// may come back (app.md 4, step 3).
-    fn link_quiet(&mut self, peer: MemberKey) {
+    /// A member's link went quiet (S4's `LinkDegraded`): once it is unheard on every path too ([`Sim::tell_drops`]),
+    /// the console and the menu say it dropped, and for how long it may come back (app.md 4, step 3).
+    fn link_quiet(&mut self, peer: MemberKey, now: HostTime) {
         if self.down.contains(&peer)
             || self.closed.contains(&peer)
             || self.local_member() == Some(peer)
@@ -1893,9 +1908,53 @@ impl Sim {
         {
             return;
         }
-        self.notices.push(crate::leave::dropped(peer));
-        self.set_link_note(Some(crate::leave::LinkNote::dropped(peer)));
-        self.refresh_lost_note();
+        self.drop_pending.insert(peer, now);
+    }
+
+    /// Takes `peer` out of `quiet`, and out of its dropped line's state; whether it was said to have dropped.
+    fn unquiet(&mut self, peer: MemberKey) -> bool {
+        self.quiet.remove(&peer);
+        self.drop_pending.remove(&peer);
+        self.drop_told.remove(&peer).is_some()
+    }
+
+    /// (@ticket:primordial-engine/pe-app-don-t-tell-a-player-another-player-s-conn) The dropped and back lines of the
+    /// `quiet` members, by whether they are heard on any path (`Agreement::last_heard`): one unheard for [`DROP_GRACE`]
+    /// since its link went quiet or down and since it was last heard is said to have dropped; one said to have dropped
+    /// and heard again since is said to be back, though its own link may still be down (it plays through the others).
+    /// The link's own clocks (pe-net's redial, `Lost`) are unchanged: this is only what the player is told.
+    fn tell_drops(&mut self, now: HostTime) {
+        if self.leaving != Leaving::Staying {
+            return;
+        }
+        let grace = i64::try_from(DROP_GRACE.as_nanos()).unwrap_or(i64::MAX);
+        let present = self.agree.present();
+        let agree = &*self.agree;
+        let heard = |m: MemberKey| agree.last_heard(m).map(|t| t.0);
+        let due: Vec<MemberKey> = (self.drop_pending.iter())
+            .filter(|(m, since)| {
+                let last = heard(**m).map_or(since.0, |t| t.max(since.0));
+                present.contains(*m) && now.0.saturating_sub(last) >= grace
+            })
+            .map(|(m, _)| *m)
+            .collect();
+        let back: Vec<MemberKey> = (self.drop_told.iter())
+            .filter(|(m, told)| heard(**m).is_some_and(|t| t > told.0))
+            .map(|(m, _)| *m)
+            .collect();
+        for m in due {
+            self.drop_pending.remove(&m);
+            self.drop_told.insert(m, now);
+            self.notices.push(crate::leave::dropped(m));
+            self.set_link_note(Some(crate::leave::LinkNote::dropped(m)));
+            self.refresh_lost_note();
+        }
+        for m in back {
+            self.drop_told.remove(&m);
+            self.drop_pending.insert(m, now);
+            self.notices.push(crate::leave::back(m));
+            self.notes_after_back();
+        }
     }
 
     /// A member's link came up (S4's `LinkUp`): after [`Sim::link_quiet`] or [`Sim::link_down`], on the same
@@ -1906,18 +1965,25 @@ impl Sim {
         self.down.remove(&peer);
         self.stranded.remove(&peer);
         let was_lost = self.closed.remove(&peer);
-        if self.quiet.remove(&peer) || was_lost {
+        // A member never said to have dropped (still heard on another path) isn't said to be back either.
+        if self.unquiet(peer) || was_lost {
             self.notices.push(crate::leave::back(peer));
-            if self.closed.is_empty() {
-                // No link is lost any more: the note is a dropped one's, if any is still dropped.
-                self.lost_note = None;
-                self.clear_link_note();
-                if let Some(&m) = self.quiet.last() {
-                    self.set_link_note(Some(crate::leave::LinkNote::dropped(m)));
-                }
-            } else {
-                self.refresh_lost_note();
+            self.notes_after_back();
+        }
+    }
+
+    /// The menu's note after a member is back: a dropped one's, if any is still said to have dropped, while no link
+    /// is lost; the lost one's otherwise.
+    fn notes_after_back(&mut self) {
+        if self.closed.is_empty() {
+            // No link is lost any more: the note is a dropped one's, if any is still dropped.
+            self.lost_note = None;
+            self.clear_link_note();
+            if let Some(&m) = self.drop_told.keys().next_back() {
+                self.set_link_note(Some(crate::leave::LinkNote::dropped(m)));
             }
+        } else {
+            self.refresh_lost_note();
         }
     }
 
@@ -3841,13 +3907,14 @@ impl Sim {
         for (peer, up) in links {
             match up {
                 Some(true) => self.link_up(peer),
-                None => self.link_quiet(peer),
-                Some(false) => self.link_down(peer, p),
+                None => self.link_quiet(peer, now),
+                Some(false) => self.link_down(peer, p, now),
             }
         }
         for peer in lost {
             self.link_lost(peer, p);
         }
+        self.tell_drops(now);
         self.stats.phases.ingest_ns += lap(&mut mark);
         stall::SIM.enter(stall::sim_phase::INPUTS);
         // 2. Local input: both hands at frame `p`'s host time, through the newest view's rig, one input entry each.
@@ -5149,6 +5216,9 @@ pub(crate) mod tests {
     use pe_seams::{DomainId, LineId, LinkStats, Received};
 
     pub(crate) const RATE: SimRate = SimRate::DEFAULT;
+    /// [`DROP_GRACE`] in frames at [`RATE`] (60 Hz), plus one: long enough for a dropped member unheard on every path to
+    /// be said to have dropped.
+    const GRACE_FRAMES: u64 = 61;
 
     type MakeSim = fn(Arc<dyn FrameClock>, Budget) -> (Sim, Arc<FrameSlot>);
 
@@ -15239,7 +15309,7 @@ pub(crate) mod tests {
     /// The remaining member is told at once why the other went (app.md 4, @coordinator-opus). B signs its
     /// `Leave` and vanishes: (M2 F6) A holds it, so its fold has B out at once (no epoch waits on a confirmation), and
     /// when B's link drops A says B left, and pe-net's `Lost` adds nothing. Without a `Leave` in hand, a closed link
-    /// says B dropped and may be back (pe-net redials it, transport.md 6.5), and only `Lost` says nobody can come back
+    /// says B dropped, once B is unheard on every path for [`DROP_GRACE`] too, and may be back (pe-net redials it, transport.md 6.5), and only `Lost` says nobody can come back
     /// into this session (@coordinator-opus).
     #[test]
     fn the_remaining_member_hears_at_once_why_the_other_went() {
@@ -15267,11 +15337,15 @@ pub(crate) mod tests {
             let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
             pair[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
             pair[0].3.lock().expect("the events").push(NetEvent::LinkDown { peer: b });
-            f += 1;
-            tick_at(&mut pair, &clock, &hub, &[0], f);
+            // Without a `Leave` in hand, once B is unheard on every path for the grace period too (the relay-news
+            // ticket).
+            let mut notices = Vec::new();
+            for _ in 0..if leaves { 1 } else { GRACE_FRAMES } {
+                f += 1;
+                tick_at(&mut pair, &clock, &hub, &[0], f);
+                notices.extend(pair[0].0.take_notices().into_iter().filter(|n| !n.starts_with("rollback:")));
+            }
             let want = if leaves { crate::leave::left(b) } else { crate::leave::dropped(b) };
-            let notices: Vec<String> =
-                pair[0].0.take_notices().into_iter().filter(|n| !n.starts_with("rollback:")).collect();
             assert_eq!(notices, vec![want], "with a Leave in hand: {leaves}");
             lost.lock().expect("the lost links").push(b);
             f += 1;
@@ -15306,13 +15380,24 @@ pub(crate) mod tests {
         let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
         trio[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
         type Trio = Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)>;
+        // A link going quiet or down is said once the member is unheard for the grace period too (the relay-news
+        // ticket): B and C don't tick here, so they are unheard on every path.
         let push = |p: &mut Trio, e: Option<NetEvent>, f: &mut u64| {
+            let n = if matches!(e, Some(NetEvent::LinkDown { .. } | NetEvent::LinkDegraded { .. })) {
+                GRACE_FRAMES
+            } else {
+                1
+            };
             if let Some(e) = e {
                 p[0].3.lock().expect("the events").push(e);
             }
-            *f += 1;
-            tick_at(p, &clock, &hub, &[0], *f);
-            p[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")).collect::<Vec<_>>()
+            let mut said = Vec::new();
+            for _ in 0..n {
+                *f += 1;
+                tick_at(p, &clock, &hub, &[0], *f);
+                said.extend(p[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")));
+            }
+            said
         };
         assert_eq!(push(&mut trio, Some(NetEvent::LinkDown { peer: c }), &mut f), vec![crate::leave::dropped(c)]);
         lost.lock().expect("the lost links").push(c);
@@ -15517,11 +15602,21 @@ pub(crate) mod tests {
         let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
         pair[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
         type Pair = Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)>;
+        // A link going quiet or down is said once B is unheard for the grace period too (the relay-news ticket): B
+        // doesn't tick here, so it is unheard on every path. The waits take this row past 5 s of B's silence, so once
+        // B's link is up again crate::responding also says B isn't responding, which this row doesn't check.
         let push = |p: &mut Pair, e: NetEvent, f: &mut u64| {
+            let n =
+                if matches!(e, NetEvent::LinkDown { .. } | NetEvent::LinkDegraded { .. }) { GRACE_FRAMES } else { 1 };
             p[0].3.lock().expect("the events").push(e);
-            *f += 1;
-            tick_at(p, &clock, &hub, &[0], *f);
-            p[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")).collect::<Vec<_>>()
+            let mut said = Vec::new();
+            for _ in 0..n {
+                *f += 1;
+                tick_at(p, &clock, &hub, &[0], *f);
+                let shown = p[0].0.take_notices().into_iter();
+                said.extend(shown.filter(|n| !n.starts_with("status:") && !n.ends_with("isn't responding.")));
+            }
+            said
         };
         let dropped = crate::leave::dropped(b);
         assert_eq!(push(&mut pair, NetEvent::LinkDegraded { peer: b }, &mut f), vec![dropped.clone()]);
