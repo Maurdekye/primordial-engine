@@ -1750,6 +1750,50 @@ fn an_outage_allowance_is_the_silence_at_the_authors_rate_and_no_more() {
 }
 
 #[test]
+fn a_short_gap_right_after_a_return_keeps_what_is_left_of_the_allowance() {
+    // S1 finding 1 [V: @shader-lang's one-way-out run on a7b6ca6ba, C's dbg lines]: after 30 s of silence C's link
+    // came back and set an allowance of 7,521; a second message came 310 ms later, past `outage_silence_s`, and that
+    // new silence's allowance (0) replaced what was left, so the whole backlog went at the token rate (about 200
+    // frames a second, 14 s on B in the timed run). Here: member 1 is heard at 0 s, then nothing until 2 s, when one
+    // message comes; its backlog (stamped before 2 s) follows 310 ms later. It is admitted on the 2 s silence's
+    // allowance in full.
+    use crate::codec::{Wire, encode};
+    let (keys, mut node, _) = lone_node_with(8, sized);
+    let clock = Clock(60);
+    let budget = sized_budget(60);
+    let allowance = (2.0 * budget.per_s - budget.burst as f64).ceil() as usize;
+    let _ = node.tick(HostTime(0), &clock);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let first = b.next(Class::Input, Frame(0), Bytes::from_static(b"x"));
+    assert!(node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![first])), HostTime(0)).is_ok());
+    let back = HostTime(2 * SEC);
+    let _ = node.tick(back, &clock);
+    // A gap just past the silence threshold, then the backlog, packed at the author's rate into the outage's frames.
+    let later = HostTime(2 * SEC + 310 * MS);
+    let _ = node.tick(later, &clock);
+    let backlog = allowance + budget.burst as usize;
+    let mut stamped = Vec::new();
+    for i in 0..backlog as u64 {
+        stamped.push(b.next(Class::Input, Frame(1 + i * 119 / backlog as u64), Bytes::from_static(b"x")));
+    }
+    // The return: any message from member 1 on its own link (a fetch here; in the run, its heads) sets the mark and
+    // the 2 s silence's allowance.
+    let _ = node.receive(keys.key(1), Lane::Protocol, &encode(&Wire::FetchEntries(Vec::new())), back);
+    for e in stamped {
+        let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), later);
+    }
+    eprintln!(
+        "allowance {allowance}, burst {}; admitted on the allowance {}, held {}, waiting {}",
+        budget.burst,
+        node.outage_admitted(),
+        node.held_entries(),
+        node.deferred_entries()
+    );
+    assert_eq!(node.deferred_entries(), 0, "the backlog waited for tokens: the 310 ms gap cancelled its allowance");
+    assert_eq!(node.held_entries(), 1 + backlog);
+}
+
+#[test]
 fn going_quiet_again_and_again_buys_no_more_than_the_rate() {
     // F3 K8's abuse bound (@coordinator-opus, for @design-reviewer): member 1 goes quiet for 0.5 s, then
     // floods 300 entries stamped before then, six times over. The tokens refill by the burst over each silence, and
