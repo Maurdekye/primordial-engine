@@ -928,14 +928,21 @@ fn no_signature_check_holds_a_forged_entry() {
 
 #[test]
 fn a_leader_naming_its_present_passes_honest_entries_in_flight() {
-    // The regression case behind cut_lag_s (coordinator): with no lag, cuts pass the stamps of entries still in
-    // flight, so they are final only below an earlier final frame (void as late before S3 v1.20; now a deep change
-    // for the replica). With the default (adaptive) lag, the same run passes none. The no-lag half also needs F3 S2's
-    // progress cap off: the q-th member's stepped frame reaches the leader a link delay late, which is itself a lag.
-    let mut s = Sim::new(4, 1);
-    s.run(4_000);
-    assert!(s.voids(0).is_empty(), "{:?}", s.voids(0));
-    assert!(s.passed(0).is_empty(), "{:?}", s.passed(0));
+    // The regression case behind cut_lag_s (coordinator), now on h (the F6 cleanup): a settled frame given out at the
+    // present passes the stamps of entries still in flight, each a deep change for the replica. h waits on every
+    // member's chains, so the same run passes none. The control plants h at the present (`Node::h_at_present`) and
+    // shows `Sim::passed` sees it, so the rows that read it empty aren't vacuous.
+    for planted in [false, true] {
+        let mut s = Sim::new(4, 1);
+        for n in &mut s.nodes {
+            n.h_at_present = planted;
+        }
+        s.run(4_000);
+        assert!(s.voids(0).is_empty(), "planted {planted}: {:?}", s.voids(0));
+        let passed = s.passed(0).len();
+        eprintln!("planted {planted}: member 0 linked {passed} submitted entries below its h");
+        assert_eq!(passed > 0, planted, "planted {planted}: {passed} entries passed in flight");
+    }
 }
 
 #[test]

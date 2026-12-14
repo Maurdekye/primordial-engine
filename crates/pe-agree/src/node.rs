@@ -950,6 +950,15 @@ pub struct Node {
     /// decided here. A test switch rather than a `Mutation`, so the control runs in every test build.
     #[cfg(test)]
     pub(crate) park_beside_chain: bool,
+    /// (Tests only, the F6 cleanup) Each entry this member linked with a stamp below the h it had already given out,
+    /// with that h: a settled frame passed it while it was in flight (`Sim::passed` reads it). Honest runs link none:
+    /// h waits on every member's chains.
+    #[cfg(test)]
+    pub(crate) linked_below_h: Vec<(EntryRef, Frame)>,
+    /// (Tests only, the F6 cleanup's red control) h given out at the present, whatever the chains hold: the regression
+    /// `Sim::passed` measures. A test switch rather than a `Mutation`, so the control runs in every test build.
+    #[cfg(test)]
+    pub(crate) h_at_present: bool,
     /// The current epoch's governance state (agreement.md 8): who may admit.
     gov: GovState,
     /// The start record of the epoch this member is in, if it began at a reconfiguring cut: what a joiner admitted at
@@ -1588,6 +1597,10 @@ impl Node {
             own_unbudgeted: false,
             #[cfg(test)]
             park_beside_chain: false,
+            #[cfg(test)]
+            linked_below_h: Vec::new(),
+            #[cfg(test)]
+            h_at_present: false,
             start: None,
             spill: None,
             spill_misses: std::cell::Cell::new(0),
@@ -3591,6 +3604,10 @@ impl Node {
             // A chain's served stamps never go down along its seqs: `past_by_chain`'s early stop rests on it.
             debug_assert!(high.is_none_or(|h| e.entry.stamp >= h), "a served stamp below its chain's high");
             self.pred_high.insert(key, high.map_or(e.entry.stamp, |h| h.max(e.entry.stamp)));
+            #[cfg(test)]
+            if let Some(h) = self.horizon_high.get().filter(|h| e.entry.stamp < *h) {
+                self.linked_below_h.push((id, h));
+            }
             // Served again after a fork's choice moved back to its branch: no longer void.
             if matches!(self.void_reasons.get(&id), Some((_, pe_seams::agree::VoidReason::Fork))) {
                 self.void_reasons.remove(&id);
@@ -4856,6 +4873,8 @@ impl EntrySource for Node {
             None => low,
         };
         let h = low.max(self.horizon_high.get());
+        #[cfg(test)]
+        let h = if self.h_at_present { h.max(self.present) } else { h };
         self.horizon_high.set(h);
         h
     }
