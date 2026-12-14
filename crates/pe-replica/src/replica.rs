@@ -5650,9 +5650,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let cell = Arc::new(HistoryCell::default());
         let stack = self.runner.as_deref().and_then(|r| r.stack_size());
         let job = start(self, g, root, import, cell.clone()).and_then(|seed| match self.rerun_thread {
-            Some(on_start) => crate::rerun::ThreadedJob::spawn(seed, g, on_start, stack)
-                .ok()
-                .map(|j| Box::new(j.with_reaper(self.reaper.clone())) as Box<dyn Job>),
+            Some(on_start) => crate::rerun::ThreadedJob::spawn(seed, g, on_start, stack).ok().map(|j| {
+                self.reruns.history_threaded += 1;
+                Box::new(j.with_reaper(self.reaper.clone())) as Box<dyn Job>
+            }),
             None => seed(None),
         });
         let job = job.map(|j| match self.rerun_wrap {

@@ -744,6 +744,8 @@ pub struct RerunCounts {
     /// the image's root wasn't the signed one (the donor's), and ended otherwise (a failure, a dropped feed, a stale or
     /// refused swap, an import's cancel). `cancel_history` counts none of them.
     pub history_started: u64,
+    /// History jobs successfully wrapped in a threaded job, excluding ordinary re-runs and inline fetches.
+    pub history_threaded: u64,
     pub history_swaps: u64,
     pub history_mismatches: u64,
     pub history_failed: u64,

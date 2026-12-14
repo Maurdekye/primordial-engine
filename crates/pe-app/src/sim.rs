@@ -10594,6 +10594,10 @@ pub(crate) mod tests {
             // About 3 min of C's chain relinks at a net catch-up of about 90 frames in 120: about 250 s
             // (@engine-architect, f5a1's trace); the run goes on until it drains.
             let seen = join_refresh_run(180.0, true, 330, None);
+            // Feed pacing can hide an inline job from the tick budgets. Check B's history workers directly.
+            let r = &seen.b.reruns;
+            assert!(r.history_started > 0, "B started no history job");
+            assert_eq!(r.history_threaded, r.history_started, "B ran a history job on its tick");
             println!("history fetch row, 180 s: {seen}");
             assert_clean(&seen);
             assert!(seen.history.1 > 0, "B fetched no history: the row doesn't test D: {seen}");
