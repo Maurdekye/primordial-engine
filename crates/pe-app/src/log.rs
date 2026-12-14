@@ -10,10 +10,11 @@
 //! **Every exit path keeps the last line.** Each line is written through: [`write_str`] writes the file, then the
 //! console, under one lock, with nothing buffered in the process. So whatever ends the process, `std::process::exit`
 //! (console.rs, `fail`), a panic, or Windows ending it after a close event, the file already holds every line the
-//! console showed, in the same order. A panic prints through here too ([`install_panic_hook`]), in place of the
-//! standard hook's message, so it lands in both. pe-xr's and pe-mcp's own lines and Box3D's warning come through
-//! their sinks (`pe_xr::diag::set_sink`, `pe_mcp::host::set_line_sink`, `pe_physics::set_warning_sink`), which
-//! pe-app points at [`err_line`].
+//! console showed, in the same order. An immediate quit (a second request) writes its line and seals the log, so no
+//! line follows it in either output (`end_at_once`). A panic prints through here too ([`install_panic_hook`]), in place
+//! of the standard hook's message, so it lands in both. pe-xr's and pe-mcp's own lines and Box3D's warning come through
+//! their sinks (`pe_xr::diag::set_sink`, `pe_mcp::host::set_line_sink`, `pe_physics::set_warning_sink`), which pe-app
+//! points at [`err_line`].
 //!
 //! **A file that can't be written stops, and says so.** If a write to the file fails (a full disk, or a drive that
 //! went away), the console says once that the log stops there, with the error, and the log closes: the lines after
