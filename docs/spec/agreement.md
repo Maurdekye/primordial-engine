@@ -240,9 +240,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       and @neon-reviewer's must-fix). (S1 finding 1) A new silence of A's link doesn't cancel it either: a gap just
       past `outage_silence_s` right after a return once replaced what was left with its own small allowance, so the
       backlog went at the token rate [V: 7,521 replaced with 0 at a 310 ms gap in @shader-lang's one-way-out run, the
-      backlog then drained at about 200 frames a second; I: the 14 s drain on one member of the earlier timed run]. So the allowance is never more than one
-      silence at A's rate, less the burst, and what is admitted on it in all is at most the silences at that rate. An author that only pauses on a live link (an idle
-      hand, an agent, a sparse clicker) gets neither: its link carries its votes and progress, so it isn't silent,
+      backlog then drained at about 200 frames a second; I: the 14 s drain on one member of the earlier timed run].
+      So the allowance is never more than one silence at A's rate, less the burst, and what is admitted on it in all
+      is at most the silences at that rate. An unspent allowance stays until it is spent, on entries stamped below
+      the mark only: that buys A a choice of when, never more than going quiet that long would (@engine-architect).
+      An author that only pauses on a live link (an idle hand, an agent, a sparse clicker) gets neither: its link
+      carries its votes and progress, so it isn't silent,
       and its entries are sampled for lateness as ever. An author still sending through a relay keeps its budget's
       clock fresh, so it gets nothing either (@design-reviewer's Medium holds).
       *Known limit (@fable-reviewer):* "A's own link" is what this member hears directly from A; a relayed message

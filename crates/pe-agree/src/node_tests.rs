@@ -1776,8 +1776,8 @@ fn a_short_gap_right_after_a_return_keeps_what_is_left_of_the_allowance() {
     for i in 0..backlog as u64 {
         stamped.push(b.next(Class::Input, Frame(1 + i * 119 / backlog as u64), Bytes::from_static(b"x")));
     }
-    // The return: any message from member 1 on its own link (a fetch here; in the run, its heads) sets the mark and
-    // the 2 s silence's allowance.
+    // The return: any message from member 1 on its own link sets the mark and the 2 s silence's allowance (a fetch
+    // here; in the run, a frame signature, and its heads 310 ms later).
     let _ = node.receive(keys.key(1), Lane::Protocol, &encode(&Wire::FetchEntries(Vec::new())), back);
     for e in stamped {
         let _ = node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e])), later);
