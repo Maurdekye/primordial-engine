@@ -3,10 +3,9 @@
 //! - **Root:** at the body's feet (the body root's pose, world-model.md 8.2), turned to the body's yaw. The yaw follows
 //!   the head's facing past a dead zone that closes while walking, so the body turns with a turning head but not with
 //!   every glance.
-//! - **Legs and body:** @avatar-modeler's clips (anim/CLIPS.md). Idle runs on the clip clock (this machine's display
-//!   clock: the frame's drawn time); walk advances with the feet's speed over the ground, so a foot doesn't slide (up to a
-//!   cap); jump
-//!   plays takeoff, air and landing from the body's vertical velocity.
+//! - **Legs and body:** @world-fable's clips for Fox 02 (fox-fresh/02/anim/CLIPS02.md). Idle runs on the clip clock
+//!   (this machine's display clock: the frame's drawn time); walk advances with the feet's speed over the ground, so a
+//!   foot doesn't slide (up to a cap); jump plays takeoff, air and landing from the body's vertical velocity.
 //! - **Head, spine, arms:** pe-anim's aim and two-bone IK. The spine leans so the head joint lands under the drawn head;
 //!   the neck and head turn to its orientation; each arm reaches the drawn hand, the elbow toward a fixed pole (down,
 //!   back and out), and the hand turns its fingers along the hand's forward and its palm to the drawn hand's palm
@@ -52,8 +51,9 @@ pub const MAX_GROUND_SPEED: f32 = 2.0 * RUN_SPEED;
 /// Where the wrist sits behind the drawn hand's centre, along its forward, m [I, tuning with @xr-eng].
 pub const WRIST_BACK: f32 = 0.08;
 /// The eyes' midpoint from the head joint in the rest pose, in the drawn head's frame (x right, y up, -z forward), m
-/// [V, the rig: eyes at (±0.034, 1.599, 0.04), head joint at (0, 1.53, -0.005)].
-pub const EYES_FROM_HEAD: Vec3 = [0.0, 0.069, -0.045];
+/// [V, Fox 02's bind pose: the eyes' vertices centred at (±0.0438, 1.5996, 0.0512), the head joint at (0, 1.5596, 0),
+/// the asset facing +z].
+pub const EYES_FROM_HEAD: Vec3 = [0.0, 0.040, -0.0512];
 
 /// One hand's finger bends: per digit (thumb, index, middle, ring, little), the bend at each of the fox's three
 /// joints of that digit (thumb: metacarpal, proximal, distal; fingers: proximal, intermediate, distal), radians,
@@ -567,7 +567,9 @@ mod tests {
         let i = FoxInput { head: Some(head), hands, ..input(1.0) };
         d.pose(fox, &rig, &i, &mut p);
         // The nose ahead: the eyes are in front of the head joint along -Z.
-        let eye = world(&p, fox.skeleton.find("leftEye").unwrap());
+        // The eyes: EYES_FROM_HEAD ahead of the head joint in its own frame (the asset faces +z, the fox's own -z).
+        let hm = &p.model[rig.head];
+        let eye = p.root.point(add(hm.t, rotate(hm.r, [0.0, EYES_FROM_HEAD[1], -EYES_FROM_HEAD[2]])));
         let head_j = world(&p, rig.head);
         assert!(eye[2] < head_j[2], "facing -Z: eye {eye:?}, head {head_j:?}");
         // The fox's left hand is the player's left (-X here, facing -Z).

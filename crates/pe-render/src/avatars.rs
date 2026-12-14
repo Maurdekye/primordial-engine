@@ -43,7 +43,7 @@ pub fn hand_marker(member: &MemberKey) -> (pe_seams::Shape, pe_seams::Appearance
     let fox = AvatarAsset::fox();
     let mantle = fox.slots.iter().position(|s| s == "Mantle");
     let palette = palette_of(member, fox.palettes.len() as u32) as usize;
-    let colour = mantle.and_then(|i| fox.palettes.get(palette)?.1.get(i).copied());
+    let colour = mantle.and_then(|i| fox.palettes.get(palette)?.1.get(i).map(|m| m.base));
     let head = crate::scene::HEAD_APPEARANCE;
     let look = pe_seams::Appearance { base_color: colour.unwrap_or(head.base_color), ..head };
     (pe_seams::Shape::Sphere { radius: HAND_MARKER_RADIUS }, look)
@@ -697,7 +697,7 @@ mod tests {
             let m = MemberKey([i; 32]);
             let (shape, look) = hand_marker(&m);
             assert_eq!(shape, Shape::Sphere { radius: HAND_MARKER_RADIUS });
-            assert_eq!(look.base_color, fox.palettes[palette_of(&m, 7) as usize].1[mantle]);
+            assert_eq!(look.base_color, fox.palettes[palette_of(&m, 7) as usize].1[mantle].base);
             assert_ne!(look.base_color, crate::scene::DEFAULT_APPEARANCE.base_color);
             colours.insert(look.base_color.map(f32::to_bits));
         }

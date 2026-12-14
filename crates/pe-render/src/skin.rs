@@ -157,7 +157,16 @@ impl SkinGpu {
             multiview_mask: None,
             cache: None,
         });
-        let flat: Vec<[f32; 4]> = asset.palettes.iter().flat_map(|(_, c)| c.iter().copied()).collect();
+        // Two vec4s per slot per palette: base RGB and metalness, then emissive RGB and roughness (skin.wgsl).
+        let flat: Vec<[f32; 4]> = asset
+            .palettes
+            .iter()
+            .flat_map(|(_, c)| c.iter())
+            .flat_map(|m| {
+                let ([r, g, b, _], [er, eg, eb]) = (m.base, m.emissive);
+                [[r, g, b, m.metalness], [er, eg, eb, m.roughness]]
+            })
+            .collect();
         let colors = init_buffer(device, "skin colours", bytemuck::cast_slice(&flat), wgpu::BufferUsages::STORAGE);
         let vb =
             init_buffer(device, "skin vertices", bytemuck::cast_slice(&asset.vertices), wgpu::BufferUsages::VERTEX);
