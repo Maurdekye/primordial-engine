@@ -5736,9 +5736,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (M2 F6 E, fix (a): @engine-architect's rulings on a joiner's image below its `Admit`) [`Self::hold_at`] within
     /// `at_least..=at_or_below`: no state below `at_least` is served, the near-ask re-step's and a fallback's
-    /// included. `HoldAt::NotYet` while the newest grid frame at or below the bound is under `at_least` (the donor's
-    /// line hasn't passed it yet), with the frames until it can; `HoldAt::Nothing` when no state in the range can be
-    /// had. Inline, as [`Self::hold_at`].
+    /// included. With a lower bound, `HoldAt::NotYet` estimates the wait for the first grid frame in range or
+    /// for a swap blocking all candidates to clear. Inline, as [`Self::hold_at`].
     pub fn hold_within(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
         self.cancel_hold();
         self.release_images();
@@ -5756,7 +5755,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// [`Self::hold_at`]'s candidates, newest first (a held root first where both are at one frame: no re-step), with
     /// the near-ask frame when one was added: the newest grid frame at or below the bound, where no kept state is. None
     /// below `at_least`. `Err` with the answer when there can be none: `Nothing` with no bound, `NotYet` while the
-    /// newest grid frame at or below the bound is under `at_least`.
+    /// newest grid frame is under `at_least` or a swap excludes all otherwise available frames.
     #[allow(clippy::type_complexity)]
     fn hold_candidates(
         &mut self,
@@ -5777,6 +5776,21 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // `u64::MAX` overflowed here).
             let first = least.0.div_ceil(every).checked_mul(every).ok_or(HoldAt::Nothing)?;
             return Err(HoldAt::NotYet { retry_after_frames: first.saturating_sub(bound.0).max(1) });
+        }
+        // Only a join can have its whole window blocked by a swap. A bound before the donor's
+        // import stays unavailable even if the swap clears. The time floor must pass T strictly.
+        let swap_wait = self.rerun_floor().filter(|_| {
+            at_least.is_some() && self.replaced_at(bound) && self.imported.is_none_or(|i| bound >= i.0.frame)
+        });
+        let retry = |t: Frame| {
+            let Some(next) = (t.0 / every * every).checked_add(every) else { return HoldAt::Nothing };
+            let release = next.saturating_add(self.on_loop_window(source));
+            HoldAt::NotYet { retry_after_frames: release.saturating_sub(self.frame.0).max(1) }
+        };
+        if let Some(t) = swap_wait
+            && self.replaced_at(least)
+        {
+            return Err(retry(t));
         }
         // (@engine-architect: strict) No long fold on the donor's tick: until the set cursor has passed the bound,
         // `Pending`, and the ask is taken again once it has.
@@ -5821,6 +5835,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
             near = Some(g);
         }
         candidates.retain(|(f, ..)| *f >= least);
+        // Admission can precede the late entry but miss the last safe grid frame. Give any
+        // surviving off-grid key in that narrow interval its chance before asking for a retry.
+        if let Some(t) = swap_wait
+            && candidates.is_empty()
+            && g.is_some_and(|grid| grid < least)
+        {
+            return Err(retry(t));
+        }
         candidates.sort_by_key(|(f, held, _)| std::cmp::Reverse((*f, held.is_some())));
         Ok((candidates, near))
     }
@@ -10131,6 +10153,22 @@ mod f6e_tests {
         assert_eq!(wait_hold(&mut threaded, &s), None, "nothing below at_least");
         assert_eq!(threaded.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
         assert!(wait_hold(&mut threaded, &s).is_some_and(|(f, ..)| f < Frame(90)), "without it, the fallback below 90");
+    }
+
+    #[test]
+    fn a_hold_before_import_still_answers_nothing_with_or_without_a_swap() {
+        let mut s = source();
+        let mut live = replica();
+        live.advance(Frame(256), &mut s);
+        let cut = CutRef { line: pe_seams::LineId::origin(), height: 29, frame: Frame(232) };
+        live.imported = Some((cut, Hash([0; 32])));
+        for swap in [None, Some((Frame(256), Hash([1; 32])))] {
+            live.rerun_floor = swap;
+            live.t_line_from = swap.map(|_| Frame(150));
+            for least in [Frame(149), Frame(160)] {
+                assert_eq!(live.hold_within(Frame(224), Some(least), &s), HoldAt::Nothing, "{swap:?} {least:?}");
+            }
+        }
     }
 
     /// The source's set at `k` folded the long way, from the tail's state: what `set_at` gave before the marks.

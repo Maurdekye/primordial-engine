@@ -2922,6 +2922,61 @@ fn hold_at_answers_below_a_waiting_late_entry_and_at_or_above_a_standing_swap() 
     assert!(below.iter().all(|f| f.is_some_and(|f| f <= stamp)), "{below:?}");
 }
 
+/// An image join cannot use the old line between a late entry and the swap that applied it.
+/// Its entire ask window may be in that gap. The joiner must not lose this donor permanently.
+#[test]
+fn a_join_window_inside_a_standing_swap_does_not_permanently_lose_the_donor() {
+    use pe_seams::HoldAt;
+    let (live, mut source, late) = small_pit(600, 16, 10_000, Some(0), Some(150));
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(60);
+    for f in (2..=240).step_by(2) {
+        live.advance(Frame(f), &mut source);
+    }
+    let late = late.expect("held back");
+    let stamp = late.entry.stamp;
+    source.add(late);
+    let mut present = 240;
+    while live.reruns().swaps == 0 && present < 480 {
+        present += 2;
+        live.advance(Frame(present), &mut source);
+    }
+    let t = live.rerun_floor().expect("swap stands");
+    let (admit, bound) = (Frame(160), Frame(224));
+    assert_eq!(live.t_line_from(), Some(stamp));
+    assert!(stamp < admit && admit < bound && bound < t);
+    let (safe, ..) = live.hold_at(bound, &source).expect("an earlier state");
+    assert!(safe <= stamp);
+    assert!(matches!(live.hold_within(bound, Some(safe), &source), HoldAt::Held(f, ..) if f == safe));
+    source.horizon = Some(admit);
+    let first = live.hold_within(bound, Some(admit), &source);
+    let mut live = live.with_hold_thread(None);
+    let expected = HoldAt::NotYet { retry_after_frames: t.0 + K + 60 - live.frame().0 };
+    assert_eq!(first, expected);
+    assert_eq!(live.hold_at_async(bound, Some(admit), &source), expected);
+    // The last safe grid frame is 144. Admission can precede the late push but still miss that grid.
+    assert_eq!(live.hold_within(bound, Some(Frame(149)), &source), expected);
+    assert_eq!(live.hold_at_async(bound, Some(stamp), &source), expected);
+    // An in-range safe grid frame does not guarantee a usable base. Keep the usual hold result.
+    assert!(!matches!(live.hold_within(bound, Some(Frame(144)), &source), HoldAt::NotYet { .. }));
+    assert!(matches!(live.hold_within(t, Some(admit), &source), HoldAt::Held(f, ..) if f == t));
+    // Keep the horizon fixed at admission while the time floor advances.
+    for _ in 0..48 {
+        present += 2;
+        live.advance(Frame(present), &mut source);
+    }
+    assert!(live.floor_frame() > t && live.rerun_floor().is_none());
+    assert_eq!(source.horizon, Some(admit));
+    let HoldAt::Held(f, root, heads) = live.hold_within(bound, Some(admit), &source) else {
+        panic!("the same window can be served once the swap clears");
+    };
+    let (mut oracle, mut all, _) = small_pit(600, 16, 10_000, None, None);
+    oracle.advance(bound, &mut all);
+    let want = oracle.hold_at(bound, &all).expect("a replica that received the push on time");
+    assert_eq!(f, bound);
+    assert_eq!((f, root, heads), want);
+}
+
 /// The tail rests only on a valid base (v0.1.3's cliff, the 40 s dark row's member 1, which was never dark). One
 /// member's chain goes dark from 54 while the others' cuts go final without it, then its backlog arrives in two
 /// chunks: 54 to 100, then 102 on, the horizon rising to the chain's contiguous prefix with each, as pe-agree's does.

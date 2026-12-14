@@ -2543,6 +2543,12 @@ elsewhere.
   - **Memory:** one `Vector` (one mark per chain) every 64 frames over the tail window.
 - **With `at_least`** (fix (a): a joiner's `Admit` stamp), no state below it is served. While the newest grid frame
   at or below the bound is under it, the answer is `HoldAt::NotYet { retry_after_frames }`.
+  The same answer applies if both endpoints of the interval from `at_least` through the effective bound
+  lie on a standing swap's replaced line. If only the upper bound is replaced, retry when the last
+  safe grid frame falls below `at_least` and no candidate survives in the interval. Neither swap rule
+  applies below the donor's import cut. The donor estimates the frames until the time floor reaches
+  the first grid frame strictly above T, using the current on-loop window and a minimum wait of one frame.
+  Outstanding jobs can delay release. A request without a lower bound still searches for an earlier state.
 
 Rows: `a_far_re_step_runs_off_thread_and_holds_what_the_inline_path_holds`,
 `set_at_from_the_cursor_s_marks_is_the_full_fold_s_before_and_after_a_deep_change`,

@@ -764,9 +764,8 @@ pub enum HoldAt {
     Pending,
     /// I keep no such state (the donor answers `NotHeld`).
     Nothing,
-    /// (Fix (a), @engine-architect) The ask's `at_least` is above every frame I can serve yet: the newest grid frame at
-    /// or below my bound is under it. My bound reaches it about `retry_after_frames` frames on (the donor answers
-    /// `NotYet`, the joiner asks again).
+    /// The joiner's requested interval has no grid frame yet or a standing swap temporarily
+    /// excludes every candidate. The donor estimates when to ask again, in frames.
     NotYet { retry_after_frames: u64 },
 }
 

@@ -857,6 +857,29 @@ mod tests {
         assert_eq!(acts, vec![JoinerAct::Ask { from: a.key(), at_or_below: Frame(700), at_least: None }]);
     }
 
+    /// Successive swaps can keep a donor's join window unavailable. Short retry estimates must
+    /// share one budget so the backup can still serve the join.
+    #[test]
+    fn repeated_swap_waits_reach_the_backup_at_the_join_budget() {
+        let (a, b) = (id(1), id(2));
+        let (admit, start) = (Frame(1_140), Frame(1_300));
+        let order = vec![(a.key(), Some(start)), (b.key(), Some(start))];
+        let (mut j, mut acts) = Joiner::start_above(line(), 60, order, admit, 6, start);
+        let ask = |from| vec![JoinerAct::Ask { from, at_or_below: Frame(1_200), at_least: Some(admit) }];
+        let wait = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotYet { retry_after_us: 1_000_000 } };
+        let mut at = start;
+        for _ in 0..crate::join::T_JOIN.as_secs() {
+            assert_eq!(acts, ask(a.key()));
+            assert!(j.on_event(&wait, &StrictVerifier, at).is_empty());
+            at.0 += 60;
+            acts = j.tick(at);
+        }
+        assert_eq!(acts, ask(a.key()));
+        assert_eq!(j.on_event(&wait, &StrictVerifier, at), ask(b.key()));
+        let backup = ImageEvent::Offered { donor: b.key(), at: offer(&b, vec![head(b.key(), 2, 4)]) };
+        assert_eq!(j.on_event(&backup, &StrictVerifier, at), vec![JoinerAct::Accept { donor: b.key() }]);
+    }
+
     /// (The session-row flake) A donor that says it is more than ASK_LIMIT from the `Admit` is deferred and the next
     /// asked at once; at ASK_LIMIT it is waited on, as before. Once the order is used up, the deferred donor due first
     /// is waited for and asked again, the two far-behind donors in turn, and a re-asked donor's image is taken.
