@@ -195,7 +195,8 @@ switch ($Action) {
     'analyze' {
         $found = @(Get-ChildItem -Path $Dumps -Filter *.dmp -ErrorAction SilentlyContinue)
         $hasMini = $found.Count -gt 0
-        $found += @(Get-ChildItem -Path "$Dumps-full" -Filter *.dmp -ErrorAction SilentlyContinue)
+        # Full dumps: one folder per image (ci_crash_run.ps1).
+        $found += @(Get-ChildItem -Path "$Dumps-full" -Filter *.dmp -Recurse -ErrorAction SilentlyContinue)
         $cdb = @(
             "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe",
             "$env:ProgramFiles\Windows Kits\10\Debuggers\x64\cdb.exe"

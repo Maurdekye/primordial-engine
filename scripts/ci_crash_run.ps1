@@ -34,8 +34,10 @@ if ($env:GITHUB_ACTIONS -eq 'true' -and $env:PE_APP_FULL_DUMPS -and $program -eq
         Where-Object { $_.Name -match '^pe_app-[0-9a-f]+\.exe$' } | ForEach-Object { $_.Name }
     foreach ($name in $names) {
         $key = Join-Path $wer $name
+        # WER's DumpCount counts the files in the dump folder, whatever program wrote them: one folder per image.
+        $folder = New-Item -ItemType Directory -Force -Path (Join-Path $env:PE_APP_FULL_DUMPS $name) -ErrorAction Stop
         New-Item -Path $key -Force -ErrorAction Stop | Out-Null
-        New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $env:PE_APP_FULL_DUMPS -Force -ErrorAction Stop | Out-Null
+        New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $folder.FullName -Force -ErrorAction Stop | Out-Null
         New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 2 -Force -ErrorAction Stop | Out-Null
         New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 2 -Force -ErrorAction Stop | Out-Null
         Write-Host "crash-run: full dumps for $name (at most two)"
