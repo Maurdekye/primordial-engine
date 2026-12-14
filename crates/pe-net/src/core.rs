@@ -676,6 +676,22 @@ impl Core {
         self.drive(now);
     }
 
+    /// While taking an image, the app can reciprocate a checked donor's hello only on our own
+    /// tokenless dial. Check the live connection here: an incoming dial may have replaced it since
+    /// the event was queued. Never act on an unrelated join or a link already admitted.
+    pub(crate) fn welcome_dial(&mut self, now: HostTime, peer: PeerId, welcome: &Welcome, refusal: Refusal) {
+        let Some(c) = self.peers.get(&peer).and_then(|h| self.conns.get(h)) else { return };
+        if c.closed || c.admitted || !c.hello.token.is_empty() || c.theirs.as_ref().is_none_or(|h| !h.token.is_empty())
+        {
+            return;
+        }
+        if matches!(c.role, Role::Dialler { pin } if pin == peer) {
+            self.admit(now, peer, welcome);
+        } else {
+            self.refuse(now, peer, refusal);
+        }
+    }
+
     /// Admit a peer whose `JoinRequest` I raised: send the welcome (6.4).
     pub fn admit(&mut self, now: HostTime, peer: PeerId, welcome: &Welcome) {
         let Some(h) = self.peers.get(&peer).copied() else { return };

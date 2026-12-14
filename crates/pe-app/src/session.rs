@@ -1772,10 +1772,20 @@ mod tests {
     /// B's refusal of its early dial.
     #[test]
     fn a_third_and_fourth_player_join_and_every_member_takes_their_links() {
+        four_players(71, false);
+    }
+
+    /// Both early dials expire, and A has no image for D. D must get its world from B or C.
+    #[test]
+    fn a_fourth_player_imports_from_a_backup_after_both_early_dials_expire() {
+        four_players(75, true);
+    }
+
+    fn four_players(seed: u8, backup: bool) {
         use pe_world::components::Visibility;
         let _slot = crate::spawn::test_slot::opens_sessions();
         let port_a = free_port();
-        let (mut spec_a, kept_a) = (spec(71, port_a), kept());
+        let (mut spec_a, kept_a) = (spec(seed, port_a), kept());
         spec_a.preset = pe_world::preset::Preset::Plane;
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let a_key = a.me.expect("A's member");
@@ -1801,7 +1811,7 @@ mod tests {
         // B, by A's invite.
         let first = Invite::decode(a.invite().expect("A's invite")).unwrap();
         assert_eq!(a.current_invite().map(|i| i.id), Some(first.id), "the first invite is the current one");
-        let (mb, kept_b) = player(72);
+        let (mb, kept_b) = player(seed + 1);
         assert!(mb.asker().ask(Want::Join(first.clone())));
         joined(&mb.asker(), "B");
         // B is in, so that invite is used and a fresh one replaced it: at the end of A's side of B's join, a final cut
@@ -1812,7 +1822,7 @@ mod tests {
         );
         let fresh = a.current_invite().unwrap();
         // C, by the fresh invite, made in the epoch after B's join.
-        let (mc, kept_c) = player(73);
+        let (mc, kept_c) = player(seed + 2);
         assert!(mc.asker().ask(Want::Join(fresh)));
         joined(&mc.asker(), "C");
         let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a running session");
@@ -1820,8 +1830,8 @@ mod tests {
         // C has just joined, so under load it may have no verified cut yet when A introduces D, and then it can't
         // tell whether A is an admin (tier 2's unix runs, @world-chunks' WSL runs). Made certain here: C can't tell
         // for 2 s after its first introduction, and B never can, so B takes D's link only once D is a member there,
-        // or when D dials it again. Only this test's B and C (seeds 72 and 73) get introductions at n >= 3.
-        let blind = [(key(&kept_c), Some(Duration::from_secs(2))), (key(&kept_b), None)];
+        // or when D dials it again. In the backup case both stay blind.
+        let blind = [(key(&kept_c), (!backup).then_some(Duration::from_secs(2))), (key(&kept_b), None)];
         crate::net::BLIND.lock().unwrap_or_else(|e| e.into_inner()).extend(blind);
         // Taken off again however the test ends, a panic included (@world-chunks' L1).
         struct Unblind(Vec<MemberKey>);
@@ -1845,7 +1855,7 @@ mod tests {
             "A's card answers with three players, joinable: {:?}",
             access.status()
         );
-        let (md, kept_d) = player(74);
+        let (md, kept_d) = player(seed + 3);
         // D reads its welcome late, as a join thread starved under load does: by then B, which can't tell A is an
         // admin, has held D's early dial for HOLD and refused it, and that refusal sits behind the welcome. Only a
         // refusal from A ends D's wait for its welcome; B's is dialled past (its failure on a loaded machine, with the
@@ -1859,6 +1869,16 @@ mod tests {
             }
         }
         let _on_time = OnTime(late.0);
+        struct RestoreImage;
+        impl Drop for RestoreImage {
+            fn drop(&mut self) {
+                *crate::sim::REFUSE_IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _restore = backup.then(|| {
+            *crate::sim::REFUSE_IMAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some((a_key, late.0));
+            RestoreImage
+        });
         let asked = Instant::now();
         assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         joined(&md.asker(), "D");

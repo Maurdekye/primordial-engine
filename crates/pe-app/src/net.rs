@@ -1781,6 +1781,8 @@ pub const MESH_GAP: Duration = Duration::from_secs(2);
 /// A new member's dials to the members it has no link to: until when (set at its first tick), and the next round.
 #[derive(Debug, Default)]
 struct Mesh {
+    /// Outbound transport links only, from the checked welcome. Discarded as soon as the fold names members.
+    before_import: Vec<MemberKey>,
     until: Option<HostTime>,
     next: HostTime,
 }
@@ -1877,7 +1879,10 @@ impl MemberHook {
                 if members.contains(&peer) || peer == DEV_MEMBER || now >= at.plus(PENDING) {
                     continue;
                 }
-                if !members.contains(&by) {
+                // While awaiting the first fold, keep an introduction from a checked peer for
+                // later judgment. Only the fold can establish membership and admin rights.
+                let awaiting = members.is_empty() && self.mesh.as_ref().is_some_and(|m| m.before_import.contains(&by));
+                if !members.contains(&by) && !awaiting {
                     crate::err!("net: {} introduced {}, but isn't a member: ignored", short(&by), short(&peer));
                     continue;
                 }
@@ -1941,7 +1946,8 @@ impl MemberHook {
 
     /// A machine that has just joined: dial the members it has no link to, for [`MESH_FOR`] (transport.md 6.7).
     fn start_mesh(&mut self) {
-        self.mesh = Some(Mesh::default());
+        let before_import = self.welcome.members.iter().map(|(k, _)| *k).collect();
+        self.mesh = Some(Mesh { before_import, ..Mesh::default() });
     }
 
     /// The new member's dials, a round each [`MESH_GAP`], to each member whose link hasn't come up here.
@@ -1952,10 +1958,17 @@ impl MemberHook {
             self.mesh = None;
             return;
         }
+        // While agreement awaits its base, present() is empty. An early dial can already have been refused
+        // by then. Waiting for import to retry it would strand the joiner if the inviter has no image.
+        // Observe the switch even between rounds, so a later empty fold never revives the welcome list.
+        if !members.is_empty() {
+            m.before_import.clear();
+        }
         if now < m.next {
             return;
         }
         m.next = now.plus(MESH_GAP);
+        let members = if members.is_empty() { &m.before_import[..] } else { members };
         let missing: Vec<(MemberKey, Vec<SocketAddr>)> = members
             .iter()
             .filter(|k| **k != self.me && **k != DEV_MEMBER && !self.linked.contains(k))
@@ -2060,6 +2073,12 @@ impl NetHook for MemberHook {
         self.act(&members);
     }
 
+    fn end_image_join(&mut self) {
+        if let Some(mesh) = &mut self.mesh {
+            mesh.before_import.clear();
+        }
+    }
+
     fn on_event(&mut self, event: &NetEvent, agree: &mut dyn Agreement, world: &dyn WorldFacts) {
         match event {
             NetEvent::JoinRequest { peer, hello, from } => {
@@ -2070,7 +2089,21 @@ impl NetHook for MemberHook {
                 // did, the hello would count as an older build's, held for a reply.
                 let hello = Hello::decode(hello).ok();
                 let token = hello.as_ref().map_or(&[][..], |h| &h.token[..]);
-                if members.contains(&peer) && peer != DEV_MEMBER {
+                if !members.is_empty() {
+                    self.end_image_join();
+                }
+                // Once SetMember has run, both sides must welcome. While we still need our
+                // first image, reciprocate only on our own dial to a checked welcome key.
+                // pe-net checks the direction and both tokens on the current connection.
+                if members.is_empty()
+                    && peer != self.me
+                    && peer != DEV_MEMBER
+                    && hello.as_ref().is_some_and(|h| h.token.is_empty())
+                    && let Some(mesh) = self.mesh.as_ref().filter(|m| m.before_import.contains(&peer))
+                {
+                    let welcome = self.welcome_for(&mesh.before_import);
+                    self.command(Command::WelcomeDial { peer, welcome, refusal: not_admitted(peer) });
+                } else if members.contains(&peer) && peer != DEV_MEMBER {
                     // A member reconnecting after a drop isn't a join: pe-net admits a known member's new connection
                     // the same way, so a member gets the session's welcome again.
                     let welcome = self.welcome_for(&members);
@@ -2744,6 +2777,100 @@ mod tests {
             agree: g.encode(),
         };
         (w, invite, me, g)
+    }
+
+    // A checked welcome and an empty present set, as on the joiner's first tick.
+    fn awaiting_donor(listed: bool) -> (Endpoint, Endpoint, MemberHook, Node) {
+        let host = crate::clock::shared();
+        let seed = [74; 32];
+        let mut d = Endpoint::bind(seed, loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        let b = Endpoint::bind([72; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        let (mut welcome, invite, _, _) = a_running_welcome();
+        if listed {
+            welcome.members.push((b.me, b.addrs.clone()));
+        }
+        let (record, members) = check_join_welcome(&welcome, d.me, &invite, RATE).unwrap();
+        let mut cfg = record.node_config();
+        cfg.members = members;
+        let node = Node::awaiting_base(cfg, Box::new(Identity::from_seed(&seed)), Box::new(StrictVerifier), host());
+        let control = d.handle.control().unwrap().unwrap();
+        let mut hook = MemberHook::new(control, d.me, d.addrs.clone(), welcome);
+        hook.start_mesh();
+        hook.now = host();
+        (d, b, hook, node)
+    }
+
+    #[test]
+    fn an_introduction_from_a_welcome_peer_waits_for_the_first_fold() {
+        let (_d, b, mut hook, node) = awaiting_donor(true);
+        let other = MemberKey([42; 32]);
+        hook.tick_joiners(vec![(b.me, other), (other, b.me)], &node);
+        assert_eq!(hook.unjudged, vec![(b.me, other, hook.now)]);
+        assert!(hook.introduced.is_empty());
+    }
+
+    /// D's early dial was refused. B now welcomes D, but both sides need to welcome to open the link.
+    #[test]
+    fn the_mesh_redials_a_welcome_donor_before_the_joiner_has_an_image() {
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        let connects = |listed: bool, outbound: bool, folded: bool, ended: bool| {
+            let (mut d, mut b, mut hook, mut node) = awaiting_donor(listed);
+            assert!(node.present().is_empty());
+            if folded {
+                hook.tick_mesh(&[d.me]);
+            }
+            if ended {
+                hook.end_image_join();
+            }
+            if !outbound {
+                b.command(Command::Connect { peer: d.me, addrs: d.addrs.clone() }).unwrap();
+            } else if !listed || folded || ended {
+                d.command(Command::Connect { peer: b.me, addrs: b.addrs.clone() }).unwrap();
+            } else {
+                hook.tick_mesh(&node.present());
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                for e in b.handle.events() {
+                    if let NetEvent::JoinRequest { peer, .. } = e {
+                        b.command(Command::Admit { peer, welcome: hook.welcome.clone() }).unwrap();
+                    }
+                }
+                for e in d.handle.events() {
+                    if matches!(e, NetEvent::LinkUp { peer } if peer == b.me) {
+                        return true;
+                    }
+                    hook.on_event(&e, &mut node, &Empty);
+                    if matches!(e, NetEvent::JoinRequest { .. }) {
+                        // Advance through D's hold deadline without sleeping through it.
+                        hook.now = hook.now.plus(HOLD);
+                        hook.tick_joiners(Vec::new(), &node);
+                    }
+                }
+                while let Some(event) = hook.control.poll_lifecycle() {
+                    if let Lifecycle::Refused { peer, by_me: true, refusal } = event {
+                        assert_eq!(peer, b.me);
+                        assert_eq!(refusal.code, CloseCode::NotAdmitted);
+                        return false;
+                    }
+                }
+                assert!(Instant::now() < until, "no answer for listed={listed} outbound={outbound} folded={folded}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert!(!connects(false, true, false, false), "outside the welcome");
+        assert!(!connects(true, false, false, false), "unsolicited incoming dial");
+        assert!(!connects(true, true, true, false), "a later empty fold cannot restore the exception");
+        assert!(!connects(true, true, false, true), "the join failed or was cancelled");
+        assert!(connects(true, true, false, false), "both ends up before image import");
     }
 
     /// B's checks on a welcome into a running session (app.md 4): each altered part is refused, naming it, before B

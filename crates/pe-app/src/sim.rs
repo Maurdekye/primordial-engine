@@ -1007,6 +1007,10 @@ struct ApiLoop {
     settled_read: Frame,
 }
 
+/// One session test's (donor, asker) whose image request must be answered NotHeld.
+#[cfg(test)]
+pub(crate) static REFUSE_IMAGE: std::sync::Mutex<Option<(MemberKey, MemberKey)>> = std::sync::Mutex::new(None);
+
 /// What net.rs does on the simulation thread (@shader-lang). Admission is decided from the agreed
 /// governance, which lives here with agreement, and carried out through pe-net's control end, which the hook owns.
 /// What the network hook may ask of the world (app.md 4: a join's M1 limit, and what this machine can serve).
@@ -1151,6 +1155,8 @@ impl WorldFacts for AdmitFacts<'_> {
 }
 
 pub trait NetHook: Send {
+    /// The initial image join has ended (including cancellation or failure). Forget its temporary dial targets.
+    fn end_image_join(&mut self) {}
     /// Each of the transport's events, after step 1 counts it. `world` answers the join's M1 limit.
     fn on_event(&mut self, event: &NetEvent, agree: &mut dyn Agreement, world: &dyn WorldFacts);
     /// Once a tick, after step 1's messages and events: for what reaches the hook other than as an event, such as
@@ -2243,6 +2249,14 @@ impl Sim {
         for ev in &events {
             if let pe_diverge::ImageEvent::Asked { asker, line: asked, at_or_below, at_least } = ev {
                 self.stats.image_asks += 1;
+                #[cfg(test)]
+                if let Some(me) = self.local_member()
+                    && *REFUSE_IMAGE.lock().unwrap_or_else(|e| e.into_inner()) == Some((me, *asker))
+                {
+                    crate::out!("image: forcing the inviter to answer NotHeld");
+                    self.answer_ask(*asker, None);
+                    continue;
+                }
                 if *asked != line {
                     self.answer_ask(*asker, None);
                 } else if let Some(w) = &mut self.hold_waiters {
@@ -3924,6 +3938,12 @@ impl Sim {
                     Lane::Pose if self.dash_poses.as_ref().is_some_and(|d| d.receive(r.from, &r.bytes, now)) => {}
                     _ => self.stats.unrouted += 1,
                 }
+            }
+            // Before any hello is judged, including the tick a leave cancels a join.
+            if (self.leaving != Leaving::Staying || self.image_join.as_ref().is_none_or(|r| r.inviter.is_none()))
+                && let Some(hook) = &mut self.net_hook
+            {
+                hook.end_image_join();
             }
             for e in net.events() {
                 self.stats.net_events += 1;

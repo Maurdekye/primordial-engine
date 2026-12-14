@@ -1015,6 +1015,12 @@ as "not yet". (pe-net `presence.rs`, `Core::set_clock_members`.)
     hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`). pe-net skips a member
     whose connection is live, held or being dialled. This covers a first dial refused before that member knew of
     the join: its hold ran out first. The member then takes it as a member's dial, or holds it until it is one.
+  - **Before the first image**, the joiner retries missing links to the keys in its checked welcome.
+    An early dial can expire before the other member sees the admission. Once both ends must welcome (6.4),
+    the joiner reciprocates only on a live outgoing dial pinned to such a key, excluding itself and the
+    development key, with both hello tokens empty. This opens transport only. An introduction from such a peer
+    waits in the same bounded queue for the fold to establish membership and admin rights. The exception ends
+    permanently with the first nonempty present set, import, failure or cancellation.
   - **It is a link, not a membership.** The joiner stays off the member's clock list (5.3), so the member's
     midpoint never counts it, and it takes no rendezvous from it. Both come from the member list, which changes at
     the epoch switch: from 1.16 every member gives pe-net the new epoch's members then (`set_clock_members`), not only

@@ -59,6 +59,12 @@ pub enum Command {
     },
     Dial(Invite),
     TakeReply(Reply),
+    /// Answer only a reciprocal tokenless hello on a dial we made. Refuse an incoming link instead.
+    WelcomeDial {
+        peer: PeerId,
+        welcome: Welcome,
+        refusal: Refusal,
+    },
     Admit {
         peer: PeerId,
         welcome: Welcome,
@@ -477,6 +483,7 @@ fn run(
                 Command::Send { to, lane, bytes } => core.send(to, lane, bytes),
                 Command::Dial(i) => core.dial(now, &i),
                 Command::TakeReply(r) => core.take_reply(now, &r),
+                Command::WelcomeDial { peer, welcome, refusal } => core.welcome_dial(now, peer, &welcome, refusal),
                 Command::Admit { peer, welcome } => core.admit(now, peer, &welcome),
                 Command::Refuse { peer, refusal } => core.refuse(now, peer, refusal),
                 Command::SetMember(m) => core.set_member(m),
