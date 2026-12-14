@@ -874,10 +874,6 @@ pub struct Node {
     /// the tokens refill over it), at most the pending cap. So a member that goes quiet and then floods gets no more
     /// than it could have sent at its rate meanwhile, however often it does it.
     outage_allow: BTreeMap<MemberKey, u64>,
-    /// Per author, when its outage allowance was last set (host ns). Within one silence of the author's own link (an
-    /// allowance set after that link was last heard) the allowance only rises: see [`Node::set_outage_allow`]
-    /// (v0.1.3 B2).
-    outage_allow_at: BTreeMap<MemberKey, i64>,
     /// The other members' latest reports on this member's own chains: per reporter, the (epoch, view) of the vote or
     /// timeout that carried it (views restart in each epoch), the chain, frames and seq.
     reported: BTreeMap<MemberKey, ((u64, u64), ChainKey, i64, u64)>,
@@ -1545,7 +1541,6 @@ impl Node {
             relaying: None,
             outage_mark: BTreeMap::new(),
             outage_allow: BTreeMap::new(),
-            outage_allow_at: BTreeMap::new(),
             wait_halvings: BTreeMap::new(),
             implausible: BTreeMap::new(),
             implausible_at: BTreeMap::new(),
@@ -2848,18 +2843,16 @@ impl Node {
         Some(Frame((i128::from(p.0) + df).max(0) as u64))
     }
 
-    /// Sets `author`'s outage allowance to `allow`, measured at `at` (host ns). Within one silence of its own link (an
-    /// allowance already set after `link_since`, when that link was last heard) it only rises: a later, shorter gap in
-    /// the same silence (a relay's stall, a fetch retry, the link's own return) never cancels what is left, and a
-    /// longer one raises it (@fable-reviewer's and @neon-reviewer's must-fix on 26744ded6). A new silence replaces it,
-    /// as before. Either way the allowance is at most one silence's length at the author's rate, less the burst.
-    fn set_outage_allow(&mut self, author: MemberKey, allow: u64, at: i64, link_since: i64) {
-        let same_silence = self.outage_allow_at.get(&author).is_some_and(|t| *t > link_since);
-        if same_silence && self.outage_allow.get(&author).is_some_and(|cur| *cur >= allow) {
-            return;
-        }
-        self.outage_allow.insert(author, allow);
-        self.outage_allow_at.insert(author, at);
+    /// Raises `author`'s outage allowance to `allow`; it only rises. A later, shorter gap (a relay's stall, a fetch
+    /// retry, the link's own return) never cancels what is left, and a longer one raises it (@fable-reviewer's and
+    /// @neon-reviewer's must-fix on 26744ded6). (S1 finding 1) That holds for a new silence of the link too: a gap just
+    /// past `outage_silence_s` right after a return once replaced what was left with its own small allowance, and the
+    /// backlog went at the token rate [V: 7,521 replaced with 0 at a 310 ms gap, @shader-lang's one-way-out run]. The
+    /// allowance is still at most one silence's length at the author's rate, less the burst, and what is admitted on
+    /// it in all at most the sum of the silences at that rate.
+    fn set_outage_allow(&mut self, author: MemberKey, allow: u64) {
+        let cur = self.outage_allow.entry(author).or_insert(0);
+        *cur = (*cur).max(allow);
     }
 
     /// Whether the author's budget admits one more entry; takes it if so.
@@ -2877,7 +2870,7 @@ impl Node {
         // An outage's backlog that comes first by another path (v0.1.3 B2): an entry of the author's, relayed or
         // fetched, while its direct link is silent past `outage_silence_s`, and the first of its entries checked here
         // for that long. Its mark and allowance are set as the link rule sets them when that link comes back, and
-        // within that silence the allowance only rises (`set_outage_allow`). An author that only pauses on a live
+        // the allowance only rises (`set_outage_allow`). An author that only pauses on a live
         // link gets neither: its link carries its votes and progress, so it isn't silent, and its entries are sampled
         // as ever (@fable-reviewer).
         let quiet = outage_silence_ns(self.cfg.outage_silence_s);
@@ -2892,7 +2885,7 @@ impl Node {
             *m = (*m).max(p);
             let gap = at.0.saturating_sub(last.0);
             let allow = (gap as f64 / 1e9 * budget.per_s - budget.burst as f64).max(0.0).ceil() as u64;
-            self.set_outage_allow(author, allow, at.0, link_since);
+            self.set_outage_allow(author, allow);
         }
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
         let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
@@ -5103,9 +5096,8 @@ impl Agreement for Node {
             // more than the silence at the author's rate, however often it goes quiet.
             let allow = (ns as f64 / 1e9 * b.per_s - b.burst as f64).max(0.0).ceil() as u64;
             // If this silence's backlog already came by another path and set the allowance (v0.1.3 B2), the budget's
-            // gap reads only the time since those entries: the allowance then only rises, never cancels what is left.
-            let since = at.0.saturating_sub(silence.unwrap_or(0));
-            self.set_outage_allow(from, allow, at.0, since);
+            // gap reads only the time since those entries: the allowance only rises, so it never cancels what is left.
+            self.set_outage_allow(from, allow);
         }
         if self.former.contains(&from) && !matches!(w, Wire::FetchEntries(_) | Wire::FetchRange { .. }) {
             return Ok(());

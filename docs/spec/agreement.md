@@ -234,12 +234,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       answer). An entry of author A that arrives so, while A's own link to this member has been silent longer than
       `outage_silence_s`, and is the first of A's entries checked against its budget for longer than that, also sets
       A's mark (raised to the arrival's frame) and its allowance, from the gap since A's budget was last used: the
-      same bound as above. Within one silence of A's own link (an allowance already set since that link was last
-      heard) the allowance only rises: a later, shorter gap in the same silence (a stall on the relay, a fetch retry
+      same bound as above. The allowance only rises: a later, shorter gap (a stall on the relay, a fetch retry
       0.5 s on, or A's own link coming back, which reads only the time since the relayed entries) never cancels what
-      is left, and a longer one (A going dark on every path later in the same silence) raises it to its own measure
-      (@fable-reviewer's and @neon-reviewer's must-fix). A new silence replaces it, as before; so the allowance is
-      never more than one silence at A's rate, less the burst. An author that only pauses on a live link (an idle
+      is left, and a longer one (A going dark on every path later) raises it to its own measure (@fable-reviewer's
+      and @neon-reviewer's must-fix). (S1 finding 1) A new silence of A's link doesn't cancel it either: a gap just
+      past `outage_silence_s` right after a return once replaced what was left with its own small allowance, so the
+      backlog went at the token rate [V: 7,521 replaced with 0 at a 310 ms gap in @shader-lang's one-way-out run, the
+      backlog then drained at about 200 frames a second; I: the 14 s drain on one member of the earlier timed run]. So the allowance is never more than one
+      silence at A's rate, less the burst, and what is admitted on it in all is at most the silences at that rate. An author that only pauses on a live link (an idle
       hand, an agent, a sparse clicker) gets neither: its link carries its votes and progress, so it isn't silent,
       and its entries are sampled for lateness as ever. An author still sending through a relay keeps its budget's
       clock fresh, so it gets nothing either (@design-reviewer's Medium holds).
