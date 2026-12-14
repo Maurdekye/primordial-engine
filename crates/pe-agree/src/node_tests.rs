@@ -647,6 +647,9 @@ impl Sim {
         self.deliver_out(i, out);
         let ev = self.nodes[i].events();
         self.events[i].extend(ev);
+        // h as pe-app's driver reads it at every tick (@neon-reviewer's Low 1 on 2c0d018c0): `horizon_high`, and so
+        // `Sim::passed`, never rests on an incidental read of h elsewhere.
+        let _ = EntrySource::horizon(&self.nodes[i]);
     }
 
     fn run(&mut self, until_ms: i64) {

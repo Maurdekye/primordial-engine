@@ -652,10 +652,6 @@ pub struct Node {
     horizon_high: std::cell::Cell<Option<Frame>>,
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
-    /// Per final cut that made an entry final below its parent's frame: the cut's frame and the lowest such stamp, by
-    /// height. `final_entries` reads it to know how far below `from` its range reaches. Kept for cuts at or above
-    /// `kept_from`.
-    late_low: BTreeMap<u64, (Frame, Frame)>,
     changed_from: Option<Frame>,
     kept_from: Frame,
     /// The frame this node started from (genesis, or a joiner's join cut E), for good: below it no spill serves.
@@ -1460,7 +1456,6 @@ impl Node {
             held_at: BTreeMap::new(),
             horizon_high: std::cell::Cell::new(None),
             keep_tail: None,
-            late_low: BTreeMap::new(),
             changed_from: None,
             kept_from: start,
             started_at: start,
@@ -3697,7 +3692,6 @@ impl Node {
         self.trim_pending = stopped.is_some();
         if to > self.kept_from {
             self.kept_from = to;
-            self.late_low.retain(|_, (f, _)| *f >= to);
             let stale: Vec<Frame> = self.view_by_frame.range(..to).map(|(f, _)| *f).collect();
             for f in stale {
                 self.view_by_frame.remove(&f);
