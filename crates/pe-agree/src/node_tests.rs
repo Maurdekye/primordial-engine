@@ -776,28 +776,14 @@ impl Sim {
             .collect()
     }
 
-    /// The submitted entries member `i` made final below the frame of its previous final cut, with the final cut that
-    /// made each final, in submission order per author. A cut had passed each one's stamp before any final cut
-    /// included it: before S3 v1.20 each was void as `Late`; now each is final at its stamp (a deep change for the
-    /// replica). The waits and caps that kept cuts from passing a backlog are measured by this.
-    fn passed(&self, i: usize) -> Vec<(EntryRef, CutRef)> {
-        let finals: BTreeMap<u64, CutRef> = self.events[i]
-            .iter()
-            .filter_map(|e| if let AgreeEvent::CutFinal { cut, .. } = e { Some((cut.height, *cut)) } else { None })
-            .collect();
-        let heights = self.nodes[i].final_heights();
-        let mut out = Vec::new();
-        for a in 0..self.nodes.len() {
-            for (id, f) in self.submitted[a].iter().zip(&self.submitted_at[a]) {
-                let Some(&h) = heights.get(id) else { continue };
-                let Some(at) = finals.get(&h) else { continue };
-                let prev = finals.range(..h).next_back().map_or(Frame(0), |(_, c)| c.frame);
-                if *f < prev {
-                    out.push((*id, *at));
-                }
-            }
-        }
-        out
+    /// The submitted entries member `i` linked with a stamp below the settled frame h it had already given out, with
+    /// that h, in link order: h passed each one while it was in flight, so each changed a settled frame, a deep change
+    /// for the replica (under the vote, a final cut passing it: void as `Late` before S3 v1.20, then final at its
+    /// stamp). h waits on every member's chains, so honest runs pass none. (The F6 cleanup) Read from the node's
+    /// link-time record, not from `CutFinal`, which F6 never raises: the old reading was always empty.
+    fn passed(&self, i: usize) -> Vec<(EntryRef, Frame)> {
+        let mine: std::collections::HashSet<EntryRef> = self.submitted.iter().flatten().copied().collect();
+        self.nodes[i].linked_below_h.iter().filter(|(id, _)| mine.contains(id)).copied().collect()
     }
 }
 

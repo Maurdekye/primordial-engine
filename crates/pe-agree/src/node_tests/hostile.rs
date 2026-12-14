@@ -545,8 +545,6 @@ struct Progress {
     still_total_after_6s: i64,
     /// The 100 ms steps at which the lowest final frame had stood still for more than a second (ms).
     still_steps: Vec<i64>,
-    /// v0.1.4: when the last of the attack's (target, attacker) hold buckets that emptied first did (ms).
-    released_at: Option<i64>,
 }
 
 impl Progress {
@@ -605,7 +603,6 @@ fn progress_watched(s: &mut Sim, who: &[usize], ms: i64, mut watch: impl FnMut(&
         longest_after_6s: after_6s,
         still_total_after_6s: still_total,
         still_steps,
-        released_at: None,
     }
 }
 
@@ -672,29 +669,10 @@ fn stale_stamps_to_some_members_cannot_stall_finality() {
     }
 }
 
-/// The longest the honest members may stand still under the targeted stale-stamp attack (v0.1.4, agreement.md 3, the
-/// hold bucket): the measured worst, 8.5 s at back 60 on ~100 ms links, seed 4 [V], plus a margin. A bucket empties
-/// after size / (f - refill) of holding, where f is the share of ticks the author holds at the parent: 6 s only at
-/// f = 1 (@fable-reviewer).
-const BUCKET_STILL_MS: i64 = 10_000;
-
-/// [`progress`] under an attack by `attackers` on `targets`, noting when the last of their (target, attacker) hold buckets
-/// that emptied first did ([`Progress::released_at`]; `None` if none did: a pair that never empties never held long).
-fn progress_released(s: &mut Sim, who: &[usize], ms: i64, targets: &[usize], attackers: &[usize]) -> Progress {
-    let keys: Vec<MemberKey> = attackers.iter().map(|&a| s.keys.key(a)).collect();
-    let mut first: BTreeMap<(usize, usize), i64> = BTreeMap::new();
-    let mut p = progress_watched(s, who, ms, |s, t| {
-        for &i in targets {
-            for (j, k) in keys.iter().enumerate() {
-                if s.nodes[i].cap_empties(k) > 0 {
-                    first.entry((i, j)).or_insert(t);
-                }
-            }
-        }
-    });
-    p.released_at = first.values().max().copied();
-    p
-}
+/// The longest the honest members may stand still under the targeted stale-stamp attack, start-up included: the bound
+/// the vote's hold bucket kept (agreement.md 3, v0.1.4; the measured worst then, 8.5 s at back 60 on ~100 ms links,
+/// seed 4 [V], plus a margin). (M2 F6) The bucket went with the vote; the bound stays.
+const STALE_STILL_MS: i64 = 10_000;
 
 /// One cell of the targeted stale-stamp attack (n = 4, member 2 sends one entry stamped `back` frames behind the
 /// present to members 0 and 1 only, every 250 ms): `slow` puts every link at about 100 ms, `edit` sets the attacker's
@@ -714,28 +692,27 @@ fn stale_cell(back: u64, slow: bool, seed: u64, ms: i64, edit: impl FnOnce(&mut 
     if slow {
         s.delay = vec![(95, 105); n as usize];
     }
-    progress_released(&mut s, &honest(n, h), ms, &[0, 1], &[h])
+    progress_watched(&mut s, &honest(n, h), ms, |_, _| {})
 }
 
-/// One bucket's burst and no more: the longest stand-still from the start (the start-up and the one burst) within
-/// [`BUCKET_STILL_MS`], and after the attack's buckets have all emptied once (from 6 s if they never do), plus a
-/// second, at most a second stood still in all, so a hold regained later shows (@fable-reviewer).
+/// One burst and no more: the longest stand-still from the start (the start-up and one burst) within
+/// [`STALE_STILL_MS`], and from 6 s on at most a second stood still in all, so a hold regained later shows
+/// (@fable-reviewer). (The F6 cleanup) Under the vote the second bound started a second after the attack's hold buckets
+/// had all emptied; no bucket empties on M2, so it starts at 6 s, as it did then for a bucket that never emptied.
 fn assert_one_burst(p: &Progress, what: &str) {
-    assert!(p.longest_ms <= BUCKET_STILL_MS, "{what}: stood still {} ms", p.longest_ms);
-    let t0 = p.released_at.map_or(6_000, |t| t + 1_000);
-    let after = p.still_after(t0);
-    assert!(after <= 1_000, "{what}: stood still {after} ms (past 1 s) after {t0} ms (released {:?})", p.released_at);
+    assert!(p.longest_ms <= STALE_STILL_MS, "{what}: stood still {} ms", p.longest_ms);
+    let after = p.still_after(6_000);
+    assert!(after <= 1_000, "{what}: stood still {after} ms (past 1 s) from 6 s");
 }
 
 fn print_cell(what: &str, back: u64, slow: bool, seed: u64, p: &Progress) {
     println!(
         "{what} back {back} links {} seed {seed}: longest stand-still {} ms, {} ms from 6 s, {} ms stood still (past \
-         1 s) from 6 s, released {:?} ms, final {}",
+         1 s) from 6 s, final {}",
         if slow { "~100 ms" } else { "default" },
         p.longest_ms,
         p.longest_after_6s,
         p.still_total_after_6s,
-        p.released_at,
         p.last
     );
 }
@@ -760,14 +737,14 @@ fn stale_stamps_at_any_back_stamp_hold_a_target_no_longer_than_its_bucket() {
     }
 }
 
-/// The cells the hold bucket alone made worse (the lockout's red): at 20 and 30 frames back the attacker's chain
-/// holds at the parent only now and then, so cuts trail without a stall, but those holds drain its bucket. Without the
-/// lockout, once a target's bucket refilled after its empty (about 13 s), its claim held the cut below a parent that
-/// had passed the stale stamp meanwhile, and the honest members stood still 1.6-6 s at a time (13-28 s), where with no
-/// bucket at all nothing stood still [V]. With the lockout, the refilled author holds nothing at the parent.
+/// The cells the vote's hold bucket alone made worse (its lockout's red, v0.1.4): at 20 and 30 frames back the
+/// attacker's chain held the cut at the parent only now and then, and without the lockout the honest members stood
+/// still 1.6-6 s at a time once a refilled bucket held again [V]. (M2 F6; renamed in the F6 cleanup, from
+/// `after_an_empty_a_refilled_bucket_holds_nothing_at_the_parent`) No cut has a parent now and the bucket is gone; the
+/// cells stay a guard: one burst at most.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "three 30 s runs of four members: release (--include-ignored)")]
-fn after_an_empty_a_refilled_bucket_holds_nothing_at_the_parent() {
+fn the_back_20_and_30_attackers_stand_the_honest_members_still_once_at_most() {
     for (back, seed) in [(20u64, 1u64), (20, 3), (30, 1)] {
         let p = stale_cell(back, false, seed, 30_000, |_| {});
         print_cell("LOCKOUT", back, false, seed, &p);
@@ -777,29 +754,25 @@ fn after_an_empty_a_refilled_bucket_holds_nothing_at_the_parent() {
 
 /// The end of a lockout (@fable-reviewer), as it was under the vote: after `halving_keep_s` the author's claims held at
 /// or below the parent again, with a full bucket, so an attacker that persisted got one episode per `halving_keep_s`.
-/// (M2 F6) No cut has a leader's cap or a parent now, so nothing drains the hold bucket and none empties; h passes the
-/// attacker's stale entries as the fault rule judges them. What stays is the bound: the back-20 attacker for 60 s, with
-/// `halving_keep_s` at 10 s, stands the honest members still past a second nowhere, and no bucket empties [V: longest
-/// 200 ms, no stand-still past 1 s].
+/// (M2 F6; renamed in the F6 cleanup, from `a_persistent_attacker_gets_one_episode_per_lockout`) No cut has a leader's
+/// cap or a parent now, and the bucket and its lockout are gone; h passes the attacker's stale entries as the fault
+/// rule judges them. What stays is the bound: the back-20 attacker for 60 s, with `halving_keep_s` at 10 s, stands the
+/// honest members still past a second nowhere [V: longest 200 ms, no stand-still past 1 s].
 #[test]
 #[cfg_attr(debug_assertions, ignore = "a 60 s run of four members: release (--include-ignored)")]
-fn a_persistent_attacker_gets_one_episode_per_lockout() {
+fn a_persistent_back_20_attacker_never_stands_the_honest_members_still() {
     let (n, h) = (4u32, 2usize);
     let mut s = hostile_sim_with(n, 1, h, 0, |c| c.halving_keep_s = 10.0);
     let hs = s.hostile.as_mut().unwrap();
     hs.kinds = 0;
     hs.late_to = Some((vec![0, 1], 20, 250));
-    let a = s.keys.key(h);
     let p = progress_watched(&mut s, &honest(n, h), 60_000, |_, _| {});
-    let empties: Vec<u64> = (0..2).map(|i| s.nodes[i].cap_empties(&a)).collect();
     println!(
-        "LOCKOUT END back 20 seed 1, halving_keep_s 10 s, 60 s: longest {} ms; steps stood still past 1 s {:?}; \
-         empties at targets 0 and 1 {empties:?}",
+        "LOCKOUT END back 20 seed 1, halving_keep_s 10 s, 60 s: longest {} ms; steps stood still past 1 s {:?}",
         p.longest_ms, p.still_steps
     );
     assert!(p.longest_ms <= 1_000, "a stand-still of {} ms", p.longest_ms);
     assert!(p.still_steps.is_empty(), "stood still past a second at {:?} ms", p.still_steps);
-    assert_eq!(empties, [0, 0], "a hold bucket emptied: no cut holds at a parent on M2");
 }
 
 /// The whole sweep (@shader-lang's back.log): back-stamps 20-120 frames, default and ~100 ms links, four seeds. The
@@ -905,7 +878,7 @@ fn two_hostile_cell(
     slow: bool,
     period: Option<i64>,
     ms: i64,
-) -> (Progress, Vec<(u64, u64)>, bool, Vec<i64>) {
+) -> (Progress, bool, Vec<i64>) {
     let (n, a, b) = (7u32, 5usize, 6usize);
     let keys = TestKeys::new(seed, n);
     let (ka, kb) = (keys.key(a), keys.key(b));
@@ -938,7 +911,6 @@ fn two_hostile_cell(
         use pe_seams::EntrySource;
         holders.insert(t, who.iter().map(|&i| s.nodes[i].horizon_holder().map(|(k, _)| k)).collect());
     });
-    let empties = who.iter().map(|&i| (s.nodes[i].cap_empties(&ka), s.nodes[i].cap_empties(&kb))).collect();
     let broke = |i: usize, k: MemberKey| {
         s.events[i].iter().any(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == k))
     };
@@ -946,7 +918,7 @@ fn two_hostile_cell(
     let attacker_held = |k: &Option<MemberKey>| *k == Some(ka) || *k == Some(kb);
     let unnamed =
         (p.still_steps.iter().copied()).filter(|&t| t > 6_000 && !holders[&t].iter().all(attacker_held)).collect();
-    (p, empties, all_broke, unnamed)
+    (p, all_broke, unnamed)
 }
 
 /// Two hostile authors at n = 7, at once or taking turns (6.5 s and 8 s). Under the vote most shapes were guards
@@ -972,10 +944,10 @@ fn two_hostile_authors_at_n_7_from_the_start_stand_members_still_one_burst_at_mo
     shapes.push((&[0, 1, 2, 3], 120, true, 4));
     for (targets, back, slow, seed) in shapes {
         for period in [None, Some(6_500i64), Some(8_000)] {
-            let (p, empties, all_broke, unnamed) = two_hostile_cell(seed, targets, back, slow, period, 60_000);
+            let (p, all_broke, unnamed) = two_hostile_cell(seed, targets, back, slow, period, 60_000);
             println!(
                 "TWO targets {targets:?} back {back} links {} period {period:?} seed {seed}: longest {} ms, {} ms from \
-                 6 s, final {}; empties (5, 6) per honest member {empties:?}",
+                 6 s, final {}",
                 if slow { "~100 ms" } else { "default" },
                 p.longest_ms,
                 p.longest_after_6s,
