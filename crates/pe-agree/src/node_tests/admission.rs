@@ -1024,3 +1024,64 @@ fn an_admit_stamped_at_the_last_frame_opens_nothing() {
         assert_eq!(s.nodes[i].opening_admit_for_test(&d), None, "member {i}");
     }
 }
+
+/// (The split-on-proof item, @neon-reviewer's High on 169a46e78) A re-base to an earlier frame lowers the admission
+/// floor this member's next-stamp frame reads, but never below a next-stamp frame it already announced: the others
+/// keep that announcement, and an entry below it would be a `BrokenPromise` against an honest member. n = 4 (seed 672):
+/// member 3 is admitted at `a`, starts from an image at `j`, a while after `a`, with its driver reporting nothing
+/// stepped (its next-stamp frame is then its admission floor, `j`), announces it, and is re-based to `g`, below `a`,
+/// where its `Admit` is in the fold (floor `a`). An entry it stamps between `a` and the announced frame is refused as
+/// `BelowOwnStamp`, and nobody raises `BrokenPromise` for it. Red without the ratchet: the entry is signed, and the
+/// others raise `BrokenPromise` for member 3.
+#[test]
+fn a_rebase_to_an_earlier_frame_never_takes_the_next_stamp_frame_below_an_announced_one() {
+    let mut s = Sim::with_joiners(4, 3, 672);
+    s.run(2_000);
+    let k3 = s.keys.key(3);
+    let _ = admit(&mut s, 0, 3, 1);
+    let a = *s.submitted_at[0].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let j = Frame(present.0 - 30);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    let mut cfg = s.base.clone();
+    cfg.members = (0..3).map(|i| s.keys.key(i)).collect();
+    cfg.members.sort();
+    s.nodes[3] = Node::awaiting_base(cfg, Box::new(s.keys.signer(3)), Box::new(s.keys.clone()), HostTime(s.now));
+    s.builders[3] = EntryBuilder::new(&s.keys, 3);
+    s.absent[3] = false;
+    s.every_ms[3] = 0;
+    // Its driver reports nothing stepped yet (the frame saturates at 0), as a joiner importing.
+    s.reported[3] = Some(i64::MIN / 2);
+    let heads = heads_below(&s, &[0, 1, 2], j);
+    s.nodes[3].rebase(crate::JoinBase { frame: j, table: table.clone(), heads });
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let ann = (s.nodes[0].announcements().into_iter().find(|h| h.author == k3)).expect("member 3 announced").next;
+    assert!(ann >= j, "member 3 announced {ann:?}, below its base {j:?}");
+    let g = Frame(a.0 - 20);
+    let low: Vec<(MemberKey, u32)> = table.iter().filter(|(k, _)| *k != k3).copied().collect();
+    let heads = heads_below(&s, &[0, 1, 2], g);
+    s.nodes[3].rebase(crate::JoinBase { frame: g, table: low, heads });
+    // At `g` member 3's `Admit` is in the fold: its admission floor is `a` now, below the announced frame.
+    let stamp = Frame(ann.0 - 10);
+    eprintln!("Admit at {a:?}, bases {j:?} then {g:?}; announced {ann:?}; stamp {stamp:?}");
+    assert!(a < stamp && stamp < ann, "the stamp {stamp:?} must lie between the Admit {a:?} and the announced {ann:?}");
+    let e = s.builders[3].next_unsigned(Class::Input, stamp, Bytes::from(vec![3u8; 8]));
+    let r = s.nodes[3].submit(e);
+    if let Ok(e) = &r {
+        s.submitted[3].push(e.id());
+        s.submitted_at[3].push(stamp);
+    }
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    for i in 0..3 {
+        let broken: Vec<_> = s.events[i]
+            .iter()
+            .filter(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == k3))
+            .collect();
+        assert!(broken.is_empty(), "member {i} raised BrokenPromise for honest member 3: {broken:?}");
+    }
+    assert_eq!(r.err(), Some(pe_seams::agree::SubmitError::BelowOwnStamp));
+}

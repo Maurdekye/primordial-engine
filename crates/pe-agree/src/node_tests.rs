@@ -2687,6 +2687,73 @@ fn submit_refuses_an_own_entry_stamped_below_the_chains_last_stamp() {
     assert_eq!(s.nodes[0].submit(b).err(), Some(pe_seams::agree::SubmitError::BelowOwnStamp));
 }
 
+#[test]
+fn submit_refuses_an_own_entry_stamped_below_the_frame_its_driver_reported_as_stepped() {
+    // (The split-on-proof item, @engine-architect's precondition) The next-stamp frame this member announces counts the
+    // driver's stepped frame, so `submit` refuses below it, even on a chain's first entry; at it, it signs.
+    let mut s = Sim::new(2, 141);
+    s.every_ms = vec![0, 0];
+    Agreement::stepped(&mut s.nodes[0], Frame(10));
+    let saved = s.builders[0].clone();
+    let a = s.builders[0].next_unsigned(Class::Edit, Frame(9), Bytes::from_static(b"a"));
+    assert_eq!(s.nodes[0].submit(a).err(), Some(pe_seams::agree::SubmitError::BelowOwnStamp));
+    s.builders[0] = saved;
+    let a = s.builders[0].next_unsigned(Class::Edit, Frame(10), Bytes::from_static(b"a"));
+    s.nodes[0].submit(a).expect("at the stepped frame");
+}
+
+/// (The split-on-proof item, @engine-architect's precondition) An honest member whose driver stamps below the frame it
+/// reported as stepped never breaks its announced promise: n = 3, member 0's driver reports a stepped frame 30 frames
+/// ahead of its present (as when the shown present steps back, the pull-ahead plan's 1.11) and tries to stamp each
+/// entry at its present. `submit` refuses each of those, the entries stamped again at the reported frame are signed,
+/// and no member raises `BrokenPromise` for member 0. Red without the guard: the entries below the announced
+/// next-stamp frame are signed, and members 1 and 2 raise `BrokenPromise` for an honest member, which a proof's
+/// automatic removal would end the session of.
+#[test]
+fn a_driver_stamping_below_its_reported_stepped_frame_breaks_no_promise() {
+    let mut s = Sim::new(3, 523);
+    s.every_ms[0] = 0;
+    s.reported[0] = Some(30);
+    s.run(1_000);
+    let (mut refused, mut signed) = (0, 0);
+    for _ in 0..20 {
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let saved = s.builders[0].clone();
+        let e = s.builders[0].next_unsigned(Class::Input, present, Bytes::from(vec![0u8; 8]));
+        match s.nodes[0].submit(e) {
+            Ok(e) => {
+                s.submitted[0].push(e.id());
+                s.submitted_at[0].push(present);
+            }
+            Err(why) => {
+                assert_eq!(why, pe_seams::agree::SubmitError::BelowOwnStamp);
+                refused += 1;
+                s.builders[0] = saved;
+                // The caller stamps again, at the frame it reported.
+                let at = Frame(present.0 + 30);
+                let e = s.builders[0].next_unsigned(Class::Input, at, Bytes::from(vec![0u8; 8]));
+                let e = s.nodes[0].submit(e).expect("at the reported stepped frame");
+                s.submitted[0].push(e.id());
+                s.submitted_at[0].push(at);
+                signed += 1;
+            }
+        }
+        let t = s.now / MS;
+        s.run(t + 100);
+    }
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let k0 = s.keys.key(0);
+    for i in 1..3 {
+        let broken: Vec<_> = s.events[i]
+            .iter()
+            .filter(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == k0))
+            .collect();
+        assert!(broken.is_empty(), "member {i} raised BrokenPromise for honest member 0: {broken:?}");
+    }
+    assert_eq!((refused, signed), (20, 20), "every entry at the present refused and signed at the reported frame");
+}
+
 /// n = 2, B -> A +`delay` ms, A -> B fast, two hands a frame at 60 Hz for 30 s; B stamps `lead_ms` ahead.
 fn slow_return_run(seed: u64, delay: i64, lead_ms: u64, stall: Option<(usize, i64, i64)>) -> Sim {
     let mut s = Sim::new(2, seed);
@@ -2944,6 +3011,8 @@ fn a_member_without_a_spill_holds_every_frame_its_trim_removes_until_the_report_
     s.per_frame = vec![Some((2, 0)), None];
     s.every_ms = vec![0, 20];
     s.stamp_lag = vec![0, 60];
+    // B's replica is as far behind as its stamps: `submit` refuses an entry below the stepped frame it reports.
+    s.behind = vec![0, 60];
     s.run(3_000);
     let _ = s.nodes[0].take_changed_from();
     let from = s.submitted[1].len();
@@ -3202,11 +3271,17 @@ fn a_false_high_report_is_clamped_and_costs_only_what_the_cap_saved() {
     // can't stay for good; and the cost is only liveness, as before S2: no fault, no void, one final log. [V, seed 58]
     // Nothing becomes final in 15 s: the leaders name cuts the lying member can't root yet, as before S2. A member
     // that lies can stall a quorum it belongs to, which it could also do by not voting.
+    // (The split-on-proof item) Since `submit` refuses an entry below the reported stepped frame, the lying member signs
+    // nothing: its driver's every stamp is below its own report.
     let mut s = Sim::new(2, 58);
-    s.per_frame = vec![Some((2, 0)); 2];
+    s.per_frame = vec![Some((2, 0)), None];
+    s.every_ms[1] = 0;
     s.behind[1] = 480;
     s.reported[1] = Some(i64::MAX / 2);
     s.run(15_000);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let e = s.builders[1].next_unsigned(Class::Input, present, Bytes::from(vec![1u8; 8]));
+    assert_eq!(s.nodes[1].submit(e).err(), Some(pe_seams::agree::SubmitError::BelowOwnStamp));
     let p = present_frame(&s);
     let r = s.nodes[0].reported_stepped(&s.keys.key(1)).expect("member 1 reported");
     eprintln!(

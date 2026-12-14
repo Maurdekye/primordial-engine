@@ -287,7 +287,9 @@ pub enum SubmitError {
     /// (S3 v1.7; agreement.md 3, outage item, @api-eng.) Stamped below this member's own chain's last
     /// stamp: `submit` refuses it, so an honest member never signs an entry that would be void as
     /// [`VoidReason::BackStamped`] (its frame clock stepped back). Retryable once this member's present has passed its
-    /// chain's last stamp, a frame or so after a clock step back.
+    /// chain's last stamp, a frame or so after a clock step back. Since the split-on-proof item, also stamped below the
+    /// highest frame the driver reported as stepped, or below this member's admission: the next-stamp frame its
+    /// announcements promise (S3 v1.22), so an honest member never signs an entry that breaks that promise.
     BelowOwnStamp,
     /// (Stamp-ahead item) Stamped further past this member's present than its `stamp_ahead_s`: the others would hold it
     /// back. Retryable at a lower stamp.
@@ -768,11 +770,13 @@ pub trait Agreement: EntrySource + Send {
     ///
     /// (S3 v1.22; v0.1.3 P2-3.) It is also a promise: the driver stamps no entry of its own below the highest `frame`
     /// it has passed here. pe-agree announces that frame to its peers as the lowest it will stamp at next, which lets
-    /// their history horizon pass this member while it makes no entries. A driver that breaks it breaks the horizon's
-    /// promise at its peers: such an entry may reach them below their replica's tail, where a re-run has no base until
-    /// the entry log on disk serves those frames (P2-8), and the replica repairs at rung 2 meanwhile. pe-agree counts an
-    /// announced next-stamp frame at most up to its own present plus the frame tolerance, which bounds how far one lie
-    /// moves it (an honest one may be a stamp lead ahead, and is no fault).
+    /// their history horizon pass this member while it makes no entries. Since the split-on-proof item pe-agree keeps
+    /// the promise itself: `submit` refuses an entry stamped below it (`SubmitError::BelowOwnStamp`, retryable), as a
+    /// broken promise is proof that removes its author. Such an entry, signed past `submit`, could reach the others
+    /// below their replica's tail, where a re-run has no base until the entry log on disk serves those frames (P2-8),
+    /// and the replica repairs at rung 2 meanwhile. pe-agree counts an announced next-stamp frame at most up to its own
+    /// present plus the frame tolerance, which bounds how far one lie moves it (an honest one may be a stamp lead
+    /// ahead, and is no fault).
     fn stepped(&mut self, frame: Frame) {
         let _ = frame;
     }

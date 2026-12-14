@@ -62,26 +62,33 @@ fn a_late_author_is_applied_at_its_stamps_everywhere() {
     assert!(held + 60 >= theirs.len(), "only {held} of member 3's {} entries are final", theirs.len());
 }
 
+/// (The split-on-proof item) This member's settled frame (what "final" became) never passes its own next-stamp frame,
+/// which its announcements count it from, so `submit` refuses an own entry stamped below the settled frame as
+/// `BelowOwnStamp` (it would break the promise those announcements make), and signs one at the next-stamp frame. Before
+/// the item this row signed an own entry 20 frames below the settled frame (P2-1, "accepted at submit"); an entry
+/// below the settled frame now comes only from a promise-breaker, and is still applied at its stamp
+/// (node_tests/hostile.rs, `a_contradicted_announcement_does_not_carry_h_past_the_hole`).
 #[test]
-fn an_entry_stamped_below_the_final_frame_is_accepted_at_submit() {
-    // Member 2 of 3 has signed nothing yet (q = 2 finalizes without it); its first entry is stamped 20 frames below
-    // member 2's final frame.
+fn an_own_entry_below_the_settled_frame_is_refused_as_below_own_stamp() {
+    // Member 2 of 3 has signed nothing yet.
     let mut s = Sim::new(3, 7);
     s.every_ms[2] = 0;
     s.run(2_000);
     let ff = s.final_frame(2);
-    assert!(ff.0 > 30, "final frame {ff:?}");
-    let stamp = Frame(ff.0 - 20);
-    let _ = s.nodes[2].take_changed_from();
-    let e = s.builders[2].next_unsigned(Class::Input, stamp, Bytes::from_static(b"late"));
-    let signed = s.nodes[2].submit(e).expect("an entry stamped below the final frame is never refused");
-    // Applied at its stamp at once, below the final frame, and reported as a change there.
-    assert!(s.nodes[2].entries_at(stamp).unwrap().iter().any(|x| x.id() == signed.id()));
-    assert_eq!(s.nodes[2].take_changed_from(), Some(stamp));
+    let next = s.nodes[2].own_next();
+    eprintln!("settled frame {ff:?}, own next-stamp frame {next:?}");
+    assert!(ff.0 > 30, "settled frame {ff:?}");
+    assert!(ff <= next, "the settled frame {ff:?} passed the own next-stamp frame {next:?}");
+    let saved = s.builders[2].clone();
+    let e = s.builders[2].next_unsigned(Class::Input, Frame(ff.0 - 20), Bytes::from_static(b"late"));
+    assert_eq!(s.nodes[2].submit(e).err(), Some(pe_seams::agree::SubmitError::BelowOwnStamp));
+    s.builders[2] = saved;
+    let e = s.builders[2].next_unsigned(Class::Input, next, Bytes::from_static(b"next"));
+    let signed = s.nodes[2].submit(e).expect("at the own next-stamp frame");
     s.run(4_000);
     s.assert_same_final_log();
     for i in 0..3 {
-        assert!(final_ids(&s, i, stamp).contains(&signed.id()), "member {i}: not final at its stamp");
+        assert!(final_ids(&s, i, next).contains(&signed.id()), "member {i}: not final at its stamp");
         assert_eq!(s.voids(i), Vec::new());
     }
 }

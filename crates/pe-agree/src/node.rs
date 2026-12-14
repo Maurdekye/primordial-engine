@@ -689,6 +689,12 @@ pub struct Node {
     /// The frame the driver's replica has stepped to (S3's `stepped`); none if the driver never says, which counts as
     /// keeping up with the present (F3 S2).
     stepped: Option<Frame>,
+    /// The highest next-stamp frame this node has signed in a head announcement ([`Node::own_heads`]), folded into
+    /// [`Node::own_next`] so it never goes back below a promise already made. Never cleared, not by a re-base: a re-base
+    /// to an earlier frame, or an earlier `Admit` of this member arriving late, lowers the admission floor
+    /// [`Node::opened_at`] reads, while the others keep the announcement (the split-on-proof item, @neon-reviewer's
+    /// High).
+    announced_next: std::cell::Cell<Frame>,
     /// A joiner's import (agreement.md 3, the lateness samples): set by [`Node::join`], cleared at the first tick its
     /// replica has stepped to E ([`Node::end_import`]). Meanwhile this member samples no lateness, and at the clear
     /// every peer's outage mark rises to the present, so their entries stamped before it go unsampled too. Entries
@@ -1471,6 +1477,7 @@ impl Node {
             arrived: BTreeMap::new(),
             void_reasons: BTreeMap::new(),
             stepped: None,
+            announced_next: std::cell::Cell::new(Frame(0)),
             importing: false,
             awaiting: false,
             base: None,
@@ -3767,10 +3774,11 @@ impl Node {
 
     /// (v0.1.3 P2-3) The lowest frame this member will stamp an entry at from now on: its current chain's last stamp, or
     /// the highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
-    /// frame (the line's first frame if it has none). Never back.
+    /// frame (the line's first frame if it has none), or the highest it has announced (`announced_next`: the admission
+    /// floor can go back at a re-base). Never back.
     pub(crate) fn own_next(&self) -> Frame {
         let last = self.my_head.and_then(|(k, _, id)| self.log.get(&k, &id)).map(|e| e.entry.stamp);
-        let floor = self.opened_at(&self.me);
+        let floor = self.opened_at(&self.me).max(self.announced_next.get());
         [last, self.stepped].into_iter().flatten().fold(floor, Frame::max)
     }
 
@@ -3796,7 +3804,9 @@ impl Node {
         chains.sort_by_key(|c| (Some(c.chain) != cur, std::cmp::Reverse(c.seq)));
         chains.truncate(codec::MAX_ANN_CHAINS);
         chains.sort();
-        let mut h = codec::Heads { author: self.me, next: self.own_next(), chains, sig: pe_seams::Signature([0; 64]) };
+        let next = self.own_next();
+        self.announced_next.set(next);
+        let mut h = codec::Heads { author: self.me, next, chains, sig: pe_seams::Signature([0; 64]) };
         h.sig = self.signer.sign(&codec::heads_signing_bytes(self.cfg.line, &h));
         h
     }
@@ -4935,14 +4945,18 @@ impl Agreement for Node {
             Some((k, seq, id)) if k == key && entry.seq == seq + 1 && entry.prev == Some(id) => {}
             _ => return Err(SubmitError::NotNext),
         }
-        // Stamped below the final frame is no refusal (S3 v1.20): it is applied at its stamp.
+        // Another's entry below the settled frame is applied at its stamp (S3 v1.20); an own entry can't be stamped
+        // there, as the settled frame never passes `own_next` (below).
         if self.left {
             return Err(SubmitError::AfterLeave);
         }
-        // Never sign an entry that would be void as back-stamped (S3 v1.7): the caller re-stamps at its present.
-        if let Some((k, _, id)) = self.my_head
-            && self.log.get(&k, &id).is_some_and(|h| entry.stamp < h.entry.stamp)
-        {
+        // Never sign an entry below this member's next-stamp frame ([`Node::own_next`]): below its chain's last stamp it
+        // would be void as back-stamped (S3 v1.7), and below the frame its driver reported as stepped, or its
+        // admission, it would break the promise its announcements make (S3 v1.22), which the others raise as
+        // `BrokenPromise`. S3 v1.22 left that to the driver; refused here, an honest member can't break its promise
+        // whatever its driver stamps (the split-on-proof item, @engine-architect's precondition: a proof removes its
+        // author). Retryable: the caller stamps again at its present.
+        if entry.stamp < self.own_next() {
             return Err(SubmitError::BelowOwnStamp);
         }
         // (Stamp-ahead item, @design-reviewer's L4) Never sign an entry the others would hold back: stamped past this

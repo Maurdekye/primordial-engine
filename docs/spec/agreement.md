@@ -1333,7 +1333,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
     L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its
     next-stamp frame: the highest of its current chain's last stamp, the highest frame its driver passed to `stepped`
-    (S3 v1.22: the driver stamps nothing below it; pe-app clamps its stamps there) and its admission frame. Signed by
+    (S3 v1.22: the driver stamps nothing below it; pe-app clamps its stamps there) and its admission frame. `submit`
+    refuses an entry stamped below this next-stamp frame as `BelowOwnStamp`, so an honest member can't break the
+    promise whatever its driver stamps (the split-on-proof item: a broken promise is proof that removes its author).
+    Signed by
     the author (domain `pe.agree.heads.v1`, with the line), taken from the author itself or forwarded on the relay path
     (dead-pair item: a dead pair's forwarder passes on the announcements it takes first-hand, once), at most one
     checked per 100 ms per author, never one whose next-stamp frame is below the last taken, and never one below the
