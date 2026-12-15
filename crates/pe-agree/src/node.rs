@@ -1717,6 +1717,14 @@ impl Node {
             return Ok(false);
         }
         let key = ChainKey::of(&e);
+        // (S1 finding 3) An exact copy of an entry the log holds: the same id, which commits to every field of the
+        // entry, and the same signature bytes. Nothing in it is new, and those bytes were verified when first taken,
+        // so it is a duplicate with no verify. After a one-way outage ~93 % of what a slow machine took in were such
+        // copies, and verifying each filled its ingest budget. A copy with other signature bytes is no exact copy: it
+        // is verified below, and refused as its sender's fault if bad.
+        if self.log.get(&key, &id).is_some_and(|held| held.sig == e.sig) {
+            return Ok(false);
+        }
         let solicited = self.wanted.contains_key(&id);
         // Behind the sender's waiting unverified entries, first in first out (@fable-reviewer's F4), or past its check
         // budget: it waits unverified in the sender's queue, checked as that budget refills (v0.1.3 P2-2; never dropped
@@ -1771,7 +1779,7 @@ impl Node {
             // queue, and is admitted (and relayed) in chain order as the budget refills; only an overflow is refused.
             return self.defer(e, from, at);
         }
-        self.insert_checked(e, from, at)
+        self.insert_checked(e, from, at, true)
     }
 
     /// Queue an entry past `from`'s check budget, unverified, in `from`'s own queue (condition 1). Past the sender's bound
@@ -2016,6 +2024,8 @@ impl Node {
                         q.bytes = q.bytes.saturating_sub(entry_bytes(e));
                     }
                 }
+                // An entry waiting in memory was checked before it waited; one read back from disk is checked again.
+                let verified = matches!(w, Waiting::Mem(_));
                 let e = match w {
                     Waiting::Mem(e) => Some(*e),
                     Waiting::Disk { slot, .. } if held => {
@@ -2036,7 +2046,7 @@ impl Node {
                 };
                 // Inserted as of its arrival, not now: this member's own deferral is no lateness of the author's
                 // (coordinator; a slow member pays its own excess).
-                if let Ok(true) = self.insert_checked(e.clone(), from, arrived)
+                if let Ok(true) = self.insert_checked(e.clone(), from, arrived, verified)
                     && from == a
                 {
                     self.relay_entry(e, from);
@@ -2692,7 +2702,9 @@ impl Node {
 
     /// Insert an entry that passed every check and the budget. `at` is when it arrived from the network, which the
     /// lateness sample and `arrived_at` record, even when it waited in its author's queue since.
-    fn insert_checked(&mut self, e: SignedEntry, from: PeerId, at: HostTime) -> Result<bool, Fault> {
+    /// Takes in an entry that passed `hold_with`'s checks. `verified`: its signature was verified there (or before it
+    /// waited in memory), so the log doesn't verify it again (S1 finding 3: one verify an entry).
+    fn insert_checked(&mut self, e: SignedEntry, from: PeerId, at: HostTime, verified: bool) -> Result<bool, Fault> {
         let id = e.id();
         let author = e.entry.author;
         let key = ChainKey::of(&e);
@@ -2707,7 +2719,9 @@ impl Node {
         let hinted = hinted_by.is_some();
         let unchecked = AcceptAll;
         let skip_sig = self.mutated(Mutation::NoSignatureCheck);
-        let inserted = {
+        let inserted = if verified {
+            Ok(self.log.insert_checked(e))
+        } else {
             let verifier: &dyn Verifier = if skip_sig { &unchecked } else { self.verifier.as_ref() };
             self.log.insert(e, verifier)
         };

@@ -128,14 +128,25 @@ impl ChainLog {
 
     pub fn insert(&mut self, e: SignedEntry, verifier: &dyn Verifier) -> Result<Inserted, Rejected> {
         self.check(&e, verifier)?;
+        Ok(self.insert_unverified(e))
+    }
+
+    /// (S1 finding 3) [`ChainLog::insert`] for an entry the caller has just passed through [`ChainLog::check`]: its
+    /// signature isn't verified again (the costly part of taking an entry in). Never for an entry the caller hasn't
+    /// checked itself.
+    pub fn insert_checked(&mut self, e: SignedEntry) -> Inserted {
+        self.insert_unverified(e)
+    }
+
+    fn insert_unverified(&mut self, e: SignedEntry) -> Inserted {
         let id = e.id();
         let chain = self.chains.entry(ChainKey::of(&e)).or_default();
         if chain.by_id.contains_key(&id) {
-            return Ok(Inserted::Duplicate);
+            return Inserted::Duplicate;
         }
         chain.by_seq.entry(e.entry.seq).or_default().push(id);
         chain.by_id.insert(id, e);
-        Ok(Inserted::New)
+        Inserted::New
     }
 
     /// Every chain held, sorted.
