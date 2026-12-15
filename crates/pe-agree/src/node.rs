@@ -737,6 +737,8 @@ pub struct Node {
     ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
     /// (S1 finding 3) Per chain, the seqs of entries waiting in `ingest_queue`, with how many copies of each wait: held
     /// for range asks (`ask_ranges`, `holes_above`), so an entry already here is never asked for again while it waits.
+    /// A seq is held only as long as an entry claiming it waits; a forged one is refused, and faults its sender, when
+    /// its turn comes (@engine-architect's note).
     queued_seqs: BTreeMap<ChainKey, BTreeMap<u64, u32>>,
     /// (Row 5's tick budget; diagnostics) Where `receive` spends its time ([`AgreeStats`]'s `receive_*_ns`).
     receive_times: ReceiveTimes,
@@ -2558,8 +2560,8 @@ impl Node {
     }
 
     /// The holes of `key`'s chain from seq `from` up to its highest known seq (`range_high`): each run of seqs neither
-    /// held nor waiting in the author's queue, as (first seq, count), lowest first, at most [`MAX_HOLES`] of them and
-    /// `budget` entries in all.
+    /// held, nor waiting in the author's queue or this member's ingest queue, as (first seq, count), lowest first, at
+    /// most [`MAX_HOLES`] of them and `budget` entries in all.
     fn holes_above(&self, key: &ChainKey, from: u64, budget: u64) -> Vec<(u64, u32)> {
         let high = self.range_high(key);
         if from > high || budget == 0 {
