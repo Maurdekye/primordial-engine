@@ -2939,6 +2939,12 @@ impl Sim {
                     return;
                 }
                 Some(false) => {
+                    // The status line comes down here, so `check_lost` never reads this end as caught up
+                    // (@neon-reviewer's Medium 2b).
+                    if self.lost_shown {
+                        self.lost_shown = false;
+                        self.show_status();
+                    }
                     crate::out!(
                         "re-run: the copy of the world from {} put this machine out of step; pe-diverge repairs it",
                         crate::leave::player(donor)
@@ -15153,7 +15159,8 @@ pub(crate) mod tests {
     /// At two players (@engine-architect's and @neon-reviewer's Highs on 6dae99a23): the only other member is the
     /// donor, so no third member compares the world taken. The swap is the check there, and a second loss later
     /// catches up too. Member 1 (no entry log on disk) can't receive for 34 s from 3 s and again from 80 s, its
-    /// incoming links 1.7 s. It ends in step with nothing lost, nobody read out of sync, and the catch-up's status line is down.
+    /// incoming links 1.7 s. It ends in step with nothing lost, nobody read out of sync, and the catch-up's status
+    /// line is down.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "seconds of two members in the ball pit: release (--include-ignored)")]
     fn at_two_players_each_lost_re_run_catches_up_and_the_status_line_clears() {
@@ -15199,9 +15206,10 @@ pub(crate) mod tests {
     }
 
     /// The give-up (@engine-architect's bound, ruled by @coordinator-opus): when no member serves a lost re-run's
-    /// catch-up (the row fails each one), after 3 tries (`LOST_TAKES`) member 2 gives the frame up, its pairs read out of
-    /// sync with the reason said, and pe-diverge repairs it by a world taken. No catch-up starts after the give-up, so
-    /// there is only ever one taker (@diverge-eng). Before the fix nothing was ever tried and member 2 parted silently.
+    /// catch-up (the row fails each one), after 3 tries (`LOST_TAKES`) member 2 gives the frame up, its pairs read out
+    /// of sync with the reason said, and pe-diverge repairs it by a world taken. No catch-up starts after the give-up,
+    /// so there is only ever one taker (@diverge-eng). Before the fix nothing was ever tried and member 2 parted
+    /// silently.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
     fn a_lost_re_run_no_member_serves_gives_up_to_a_repair_after_three_tries() {
