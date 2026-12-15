@@ -12381,6 +12381,9 @@ pub(crate) mod tests {
         tick_max_after: Duration,
         /// How many times agreement told it it can't catch up (`CannotCatchUp`).
         told: usize,
+        /// (S1, @engine-architect's truth check) Its root at the signature frame 10 s before the run's end: equal to a
+        /// reference run's, every entry made is in its world. `None` if it couldn't be had.
+        check_root: Option<pe_seams::Hash>,
     }
 
     /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
@@ -12632,6 +12635,26 @@ pub(crate) mod tests {
                 "member {i}: every drop has its reason"
             );
         }
+        // (S1, @engine-architect's truth check) Each member's root at the signature frame 10 s before the end: equal to
+        // a reference run's, every entry made is in the final world.
+        let n_sig = 120u64;
+        let check_frame = frames.saturating_sub(10 * 60) / n_sig * n_sig;
+        let mut check_roots: Vec<Option<pe_seams::Hash>> = Vec::new();
+        for (sim, _, _) in sims.iter_mut() {
+            let mut root = None;
+            for _ in 0..200 {
+                match sim.replica.root_at(Frame(check_frame), &mut *sim.agree) {
+                    Ok(h) => {
+                        root = Some(h);
+                        break;
+                    }
+                    Err(pe_seams::RootError::Pending) => continue,
+                    Err(_) => break,
+                }
+            }
+            check_roots.push(root);
+        }
+        let mut check_roots = check_roots.into_iter();
         let mut members: Vec<CliffSeen> = sims
             .iter()
             .zip(pending)
@@ -12663,6 +12686,7 @@ pub(crate) mod tests {
                     lost_told,
                     tick_max_after,
                     told,
+                    check_root: check_roots.next().flatten(),
                     rollbacks_above_reached: 0,
                     in_step,
                 }
@@ -13179,6 +13203,28 @@ pub(crate) mod tests {
             }
         }
         assert!(run.back.is_some(), "member 0's settling never came back: {run:?}");
+    }
+
+    /// S1 (@engine-architect's truth check, ruled by @coordinator-opus): in the no-entry-log 120 s row,
+    /// every member's world must hold member 2's dark-period actions. Each member's root 10 s before the end must equal
+    /// the root of a reference run where every member keeps its entry log (nothing lost). Prints who took a world.
+    #[test]
+    #[ignore = "release only: 5 min of three ball-pit members, twice"]
+    fn with_no_entry_log_120_s_away_every_world_holds_the_returner_s_actions() {
+        let lossy = Absence { spill: vec![false, false, true], ..spilled_absence(120.0, 3.0, 60.0) };
+        let reference = Absence { spill: vec![true, true, true], ..lossy.clone() };
+        let want = absence_reported(&reference).members.iter().map(|m| m.check_root).collect::<Vec<_>>();
+        assert!(want.iter().all(|r| r.is_some() && *r == want[0]), "the reference run's roots: {want:?}");
+        let run = absence_reported(&lossy);
+        for (i, m) in run.members.iter().enumerate() {
+            println!(
+                "TRUTH member {i}: root {:?} (reference {:?}), damaged {}, cured_by_take {}, diverged {}, in step {}",
+                m.check_root, want[0], m.damaged, m.cured_by_take, m.diverged, m.in_step
+            );
+        }
+        for (i, m) in run.members.iter().enumerate() {
+            assert_eq!(m.check_root, want[0], "member {i}'s world lacks entries the reference holds: {m:?}");
+        }
     }
 
     /// The v0.1.3 told row on M2 (F6, @engine-architect's rule (a)). Every member keeps only 16 KiB of committed blocks

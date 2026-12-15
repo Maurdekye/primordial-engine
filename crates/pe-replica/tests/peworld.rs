@@ -4676,6 +4676,28 @@ mod frame_sigs {
         assert_eq!(a, b, "two members sign the same frames alike");
     }
 
+    // S1 (@coordinator-opus's ruling, step 3 of @engine-architect's and @fable-reviewer's shape): when more than ten
+    // first-time signatures are owed at once (a member back from an outage), only the newest and the multiples of
+    // 10 x N are signed, and the rest count as covered, as re-signs past ten already are. They still go oldest first
+    // (newest first is deferred). Forty-one owed (N to 41N): 10N, 20N, 30N, 40N and the newest, 41N, five in all.
+    // Red before: all 41.
+    #[test]
+    fn past_ten_owed_signatures_only_the_newest_and_the_multiples_of_ten_n_are_signed() {
+        let entries = drops_at(&[3, 5 * N + 2, 17 * N + 4, 33 * N + 6]);
+        let (mut r, s) = run(genesis(), &entries, 41 * N + 8, true);
+        let mut points = Vec::new();
+        loop {
+            let p = r.sig_points(Frame(41 * N + 8), None, 1, &s);
+            if p.is_empty() {
+                break;
+            }
+            points.extend(p);
+        }
+        let frames: Vec<u64> = points.iter().map(|p| p.frame.0).collect();
+        assert_eq!(frames, vec![10 * N, 20 * N, 30 * N, 40 * N, 41 * N], "the multiples of 10 x N and the newest");
+        assert_eq!(r.sig_counts().dropped, 0);
+    }
+
     // R3 (design note 2.2, "it must be absolute"): a joiner that imported the world at a cut has the same digest at
     // a later signature frame as a member that stepped every entry from genesis.
     #[test]

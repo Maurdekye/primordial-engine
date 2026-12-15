@@ -455,6 +455,24 @@ mod tests {
         SigEvent::Misbehaviour { signer, frame: Frame(2520), digest: h(1), revision: 0, roots: [h(2), h(3)] }
     }
 
+    /// S1 (@fable-reviewer's condition 1, ruled by @coordinator-opus): two members signing a frame differently below a
+    /// newer frame they agree on (`SigEvent::Late { in_step: false }`) is a desync that converged, or nondeterminism.
+    /// Nothing acts on it, but it leaves a trace: one console line (and a count), no notice and no status. One in step
+    /// says nothing.
+    #[test]
+    fn a_late_mismatch_leaves_one_console_line_and_no_notice() {
+        let mut d = Desync::default();
+        d.note_events(&[
+            SigEvent::Late { a: A, b: B, frame: Frame(2400), in_step: false },
+            SigEvent::Late { a: A, b: B, frame: Frame(2280), in_step: true },
+        ]);
+        let s = read(&mut d, &[in_step(A, B, 2520)], A, false, 2520);
+        let lines: Vec<&String> = s.console.iter().filter(|l| l.contains("signed frame 2400 differently")).collect();
+        assert_eq!(lines.len(), 1, "one line for the late mismatch: {:?}", s.console);
+        assert!(!s.console.iter().any(|l| l.contains("frame 2280")), "a late match says nothing: {:?}", s.console);
+        assert!(s.notices.is_empty() && s.status.is_none(), "no notice, no status: {s:?}");
+    }
+
     #[test]
     fn a_pair_of_mine_out_of_sync_is_told_once_shown_while_it_lasts_and_ends_after_the_hold() {
         let mut d = Desync::default();
