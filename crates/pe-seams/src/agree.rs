@@ -384,8 +384,10 @@ pub enum AgreeEvent {
     /// with `undone`, a closing reported before lost its effect.
     Left { member: MemberKey, at: Frame, undone: bool },
     /// (M2 F6.) An admin's kick closed `member`'s membership at `at`, or, with `undone`, a kick reported before lost
-    /// its effect: the display says the member is back.
-    Kicked { member: MemberKey, at: Frame, undone: bool },
+    /// its effect: the display says the member is back. `reason` is the `Remove`'s: [`crate::RemoveReason::Admin`],
+    /// or [`crate::RemoveReason::Split`] for an admin's game's automatic removal on a proof, told as a split (the
+    /// split-on-proof item).
+    Kicked { member: MemberKey, at: Frame, undone: bool, reason: crate::RemoveReason },
     /// No quorum is reachable. Play continues unconfirmed (Q5): this must never stop the simulation.
     QuorumLost { at: Frame },
     /// Play is unconfirmed since this frame (provisional: v1).

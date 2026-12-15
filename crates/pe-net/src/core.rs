@@ -670,6 +670,10 @@ impl Core {
     /// lower-client-key rule keeps one connection if both dials succeed.
     pub fn take_reply(&mut self, now: HostTime, reply: &Reply) {
         let pin = MemberKey(reply.key);
+        // (The split-on-proof item, @neon-reviewer's Low) Nothing dials a key the session split from.
+        if self.presence.is_split(&pin) {
+            return;
+        }
         for a in &reply.addrs {
             self.dials.push((now, *a, pin, reply.invite_id.to_vec()));
         }
@@ -722,6 +726,32 @@ impl Core {
                 close(c, t, &refusal);
             }
             self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: true });
+        }
+        self.drive(now);
+    }
+
+    /// (The split-on-proof item) The session split from `peer`: every connection to it, live or connecting, a join's
+    /// included, closes with [`Refusal::split`] (code 10), its redial and queued dials end, and from now on every
+    /// handshake of it is refused with that code and nothing dials it ([`Presence::split`]). pe-app calls it before it
+    /// signs `Remove{peer, Split}`, so with two players that entry never reaches `peer`.
+    pub fn split(&mut self, now: HostTime, peer: PeerId) {
+        if peer == self.me() || !self.presence.split(peer) {
+            return;
+        }
+        self.end_redial(now, peer);
+        let r = Refusal::split();
+        let t = self.inst(now);
+        let mut closed = false;
+        for c in self.conns.values_mut() {
+            let to_k = c.peer == Some(peer) || matches!(&c.role, Role::Dialler { pin } if *pin == peer);
+            if to_k && !c.closed {
+                close(c, t, &r);
+                closed = true;
+            }
+        }
+        self.dials.retain(|d| d.2 != peer);
+        if closed {
+            self.lifecycle.push_back(Lifecycle::Refused { peer, refusal: r, by_me: true });
         }
         self.drive(now);
     }
@@ -1596,10 +1626,11 @@ impl Core {
         if was_up
             && primary
             && let ConnectionError::ApplicationClosed(a) = &reason
-            && let Some(code @ (CloseCode::NotAdmitted | CloseCode::Removed)) =
+            && let Some(code @ (CloseCode::NotAdmitted | CloseCode::Removed | CloseCode::Split)) =
                 CloseCode::from_u64(a.error_code.into_inner())
         {
-            // A removal (M2 F6) is said the same way: the removed machine shows it.
+            // A removal (M2 F6) is said the same way: the removed machine shows it. So is a split (the split-on-proof
+            // item): the other side's app reads it to split in turn.
             let refusal = Refusal { code, detail: String::from_utf8_lossy(&a.reason).into_owned() };
             self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: false });
         }

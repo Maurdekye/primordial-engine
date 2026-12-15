@@ -982,6 +982,10 @@ pub struct Sim {
     /// frame (a test of S3 v1.22's promise, @fable-reviewer's M2 on P2-3).
     #[cfg(test)]
     stamp_trace: Vec<(u64, Frame, Frame)>,
+    /// (The split-on-proof item, @engine-architect's condition on row (b)) Events a test plants in the next tick's batch
+    /// from agreement, handed on exactly as agreement's own are.
+    #[cfg(test)]
+    planted: Vec<AgreeEvent>,
     /// The cut log, when `PE_CUT_LOG` names a file ([`Sim::with_cut_log`], [`crate::cutlog`]).
     cut_log: Option<crate::cutlog::CutLog>,
     /// (M2 F6, tests) Every frame signature the driver passed, in order.
@@ -1610,6 +1614,8 @@ impl Sim {
             stamp_floor: Frame(0),
             #[cfg(test)]
             stamp_trace: Vec::new(),
+            #[cfg(test)]
+            planted: Vec::new(),
             cut_log: None,
             #[cfg(test)]
             signed_points: Vec::new(),
@@ -1748,6 +1754,14 @@ impl Sim {
     pub fn other_members(&self) -> Vec<MemberKey> {
         let me = self.local_member();
         self.agree.present().into_iter().filter(|m| Some(*m) != me).collect()
+    }
+
+    /// (The split-on-proof item) Plants `e` in the next tick's batch of agreement's events, which every consumer then
+    /// reads as agreement's own (the network hook, news, settling): a test's way to hand this machine a proof an honest
+    /// game can't produce.
+    #[cfg(test)]
+    pub(crate) fn plant_event(&mut self, e: AgreeEvent) {
+        self.planted.push(e);
     }
 
     /// What the console should say since the last call (app.md 4: the leave's messages, and the network hook's, the
@@ -3196,7 +3210,10 @@ impl Sim {
         }
         // The event that decides it is the one the diagnostic below names (@neon-reviewer's Low 4).
         let found = events.iter().find_map(|e| match *e {
-            AgreeEvent::Kicked { member, undone: false, .. } if member == me => Some((crate::join::OwnEnd::Kicked, e)),
+            AgreeEvent::Kicked { member, undone: false, reason, .. } if member == me => {
+                let split = reason == pe_seams::RemoveReason::Split;
+                Some((if split { crate::join::OwnEnd::Split } else { crate::join::OwnEnd::Kicked }, e))
+            }
             AgreeEvent::Joined { member, undone: true, full, .. } if member == me => {
                 Some((if full { crate::join::OwnEnd::Full } else { crate::join::OwnEnd::AdmissionVoid }, e))
             }
@@ -4413,7 +4430,10 @@ impl Sim {
         // order), with each finalize result placed after its cut's `CutFinal` ([`crate::diverge`]). Its actions are
         // routed in this tick, and its Repair-lane messages go to the outbox.
         let part = Instant::now();
-        let events = self.agree.events();
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut events = self.agree.events();
+        #[cfg(test)]
+        events.append(&mut self.planted);
         self.stats.phases.events_drain_ns += phases::since(part);
         let part = Instant::now();
         if let Some(hook) = &mut self.net_hook {
@@ -4433,6 +4453,7 @@ impl Sim {
         self.count_voids(&events);
         let me = self.local_member();
         let shown_at = Instant::now();
+        self.news.present(self.agree.present().len());
         self.news.events(&events, me, shown_at);
         let lines = self.news.take_due(self.agree.horizon(), shown_at);
         self.notices.extend(lines);
@@ -5236,12 +5257,20 @@ pub(crate) mod tests {
         let (mut s, me, got) = fresh();
         s.leaving = Leaving::Left { stamp: Frame(90) };
         s.check_own_removal(&[
-            AgreeEvent::Kicked { member: other, at, undone: false },
+            AgreeEvent::Kicked { member: other, at, undone: false, reason: pe_seams::RemoveReason::Admin },
             AgreeEvent::Left { member: me, at, undone: false },
         ]);
         assert_eq!((s.removed(), got.lock().unwrap().len()), (None, 0), "another's kick, my own leave");
         for (event, why) in [
-            (AgreeEvent::Kicked { member: me, at, undone: false }, OwnEnd::Kicked),
+            (
+                AgreeEvent::Kicked { member: me, at, undone: false, reason: pe_seams::RemoveReason::Admin },
+                OwnEnd::Kicked,
+            ),
+            // (The split-on-proof item) A split is told as one: "Your session split: ...".
+            (
+                AgreeEvent::Kicked { member: me, at, undone: false, reason: pe_seams::RemoveReason::Split },
+                OwnEnd::Split,
+            ),
             (AgreeEvent::Joined { member: me, at, undone: true, by: other, full: false }, OwnEnd::AdmissionVoid),
             (AgreeEvent::Joined { member: me, at, undone: true, by: other, full: true }, OwnEnd::Full),
             (AgreeEvent::Left { member: me, at, undone: false }, OwnEnd::Closed),

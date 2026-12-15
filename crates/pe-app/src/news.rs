@@ -84,6 +84,9 @@ pub struct News {
     lefts_told: BTreeSet<MemberKey>,
     /// Members this machine knew as members ([`News::know`]): only their leaves are told.
     known: BTreeSet<MemberKey>,
+    /// (The split-on-proof item) How many members this machine's present set holds now ([`News::present`]): a split
+    /// that leaves it alone is told as the 2-player split.
+    present: usize,
 }
 
 impl News {
@@ -150,6 +153,11 @@ impl News {
         }
     }
 
+    /// (The split-on-proof item) This machine's present set holds `n` members now, read before [`News::events`].
+    pub fn present(&mut self, n: usize) {
+        self.present = n;
+    }
+
     /// Agreement's membership events among `events`, as `me` sees them, first seen at `now`.
     pub fn events(&mut self, events: &[AgreeEvent], me: Option<MemberKey>, now: Instant) {
         let own = |m: MemberKey| Some(m) == me;
@@ -161,10 +169,26 @@ impl News {
                     self.cancel(What::NoHands(member));
                     self.told.retain(|_, (w, _)| *w != What::NoHands(member));
                 }
-                AgreeEvent::Kicked { member, at, undone: false } => {
+                // (The split-on-proof item) A split is told as one, never as an admin's act: alone after it, the
+                // 2-player text, the same on both sides; else the stayers' (crate::split).
+                AgreeEvent::Kicked { member, at, undone: false, reason: pe_seams::RemoveReason::Split } => {
+                    let line = if self.present <= 1 {
+                        crate::split::split_two(member)
+                    } else {
+                        crate::split::split_stayers(member)
+                    };
+                    self.wait(What::Kicked(member), None, at, now, line, None);
+                }
+                AgreeEvent::Kicked { member, at, undone: false, .. } => {
                     self.wait(What::Kicked(member), None, at, now, kicked_seen(member), None);
                 }
-                AgreeEvent::Kicked { member, at, undone: true } => {
+                // (The split-on-proof item) A split that lost its effect is told as one.
+                AgreeEvent::Kicked { member, at, undone: true, reason: pe_seams::RemoveReason::Split } => {
+                    if !self.cancel(What::Kicked(member)) && self.kicks_told.remove(&member) {
+                        self.wait(What::Undone, None, at, now, crate::split::split_undone(member), None);
+                    }
+                }
+                AgreeEvent::Kicked { member, at, undone: true, .. } => {
                     if !self.cancel(What::Kicked(member)) && self.kicks_told.remove(&member) {
                         self.wait(What::Undone, None, at, now, kick_undone(member), None);
                     }
@@ -468,10 +492,33 @@ mod tests {
         }
     }
 
+    /// (The split-on-proof item, @fable-reviewer) A split is told as one, never as an admin's act: with others still
+    /// present the stayers' line, alone afterwards the 2-player line, and a split that loses its effect says the member
+    /// is back from a split.
+    #[test]
+    fn a_split_is_told_as_a_split_by_who_is_left_and_its_undoing_as_one() {
+        let t = Instant::now();
+        let split =
+            |undone| AgreeEvent::Kicked { member: C, at: Frame(7), undone, reason: pe_seams::RemoveReason::Split };
+        for (present, want) in [(2, crate::split::split_stayers(C)), (1, crate::split::split_two(C))] {
+            let mut news = News::default();
+            news.present(present);
+            news.events(&[split(false)], Some(ME), t);
+            assert_eq!(later(&mut news, t), vec![want], "{present} present");
+        }
+        let mut news = News::default();
+        news.present(2);
+        news.events(&[split(false)], Some(ME), t);
+        let _ = later(&mut news, t);
+        news.events(&[split(true)], Some(ME), secs(t, 3));
+        assert_eq!(news.take_due(None, secs(t, 5)), vec![crate::split::split_undone(C)]);
+    }
+
     #[test]
     fn a_kick_is_told_and_a_kick_that_loses_its_effect_says_the_member_is_back() {
         let t = Instant::now();
-        let kicked = |undone| AgreeEvent::Kicked { member: C, at: Frame(7), undone };
+        let kicked =
+            |undone| AgreeEvent::Kicked { member: C, at: Frame(7), undone, reason: pe_seams::RemoveReason::Admin };
         let mut news = News::default();
         news.events(&[kicked(false)], Some(ME), t);
         assert_eq!(later(&mut news, t), vec![kicked_seen(C)]);
@@ -492,7 +539,7 @@ mod tests {
         let t = Instant::now();
         let own = |undone| {
             [
-                AgreeEvent::Kicked { member: ME, at: Frame(7), undone },
+                AgreeEvent::Kicked { member: ME, at: Frame(7), undone, reason: pe_seams::RemoveReason::Admin },
                 AgreeEvent::Joined { member: ME, at: Frame(7), undone, by: C, full: false },
                 AgreeEvent::Left { member: ME, at: Frame(7), undone },
             ]

@@ -718,7 +718,7 @@ pub struct Node {
     /// only (memory only: the member filter decides what is served). Others' messages are dropped quietly.
     kept: BTreeSet<MemberKey>,
     /// Keys reported kicked (`AgreeEvent::Kicked`): one coming back is reported as the kick undone.
-    kicked_reported: BTreeSet<MemberKey>,
+    kicked_reported: BTreeMap<MemberKey, pe_seams::RemoveReason>,
     /// (M2 F6) The keys reported `Left`, so a closing that loses its effect is reported `Left { undone }`.
     left_reported: BTreeSet<MemberKey>,
     /// (M2 F6) While `rebase` folds again: the present set follows the fold without events; `rebase` reports the
@@ -1485,7 +1485,7 @@ impl Node {
             rebases: 0,
             present_changes: 0,
             kept: cfg.members.iter().copied().collect(),
-            kicked_reported: BTreeSet::new(),
+            kicked_reported: BTreeMap::new(),
             left_reported: BTreeSet::new(),
             quiet_present: false,
             relinking: None,
@@ -3074,7 +3074,7 @@ impl Node {
             fold.ops()
                 .filter(|(p, op)| match op {
                     pe_seams::GovOp::Admit { key, .. }
-                    | pe_seams::GovOp::Kick { key }
+                    | pe_seams::GovOp::Kick { key, .. }
                     | pe_seams::GovOp::Departed { key } => key == k,
                     pe_seams::GovOp::Leave => p.2 == *k,
                 })
@@ -3091,8 +3091,8 @@ impl Node {
         for k in now.iter().filter(|k| !old.contains(k)) {
             self.folded_out.remove(k);
             let at = last_of(&self.fold, k).map_or(Frame(0), |(p, _)| p.0);
-            if self.kicked_reported.remove(k) {
-                self.events.push(AgreeEvent::Kicked { member: *k, at, undone: true });
+            if let Some(reason) = self.kicked_reported.remove(k) {
+                self.events.push(AgreeEvent::Kicked { member: *k, at, undone: true, reason });
             } else if self.left_reported.remove(k) {
                 self.events.push(AgreeEvent::Left { member: *k, at, undone: true });
             } else {
@@ -3107,9 +3107,9 @@ impl Node {
             self.folded_out.insert(*k, (at, self.now));
             closing.push((*k, self.closing_places(k, last.map(|(p, _)| p))));
             match last {
-                Some((_, pe_seams::GovOp::Kick { .. })) => {
-                    self.kicked_reported.insert(*k);
-                    self.events.push(AgreeEvent::Kicked { member: *k, at, undone: false });
+                Some((_, pe_seams::GovOp::Kick { reason, .. })) => {
+                    self.kicked_reported.insert(*k, reason);
+                    self.events.push(AgreeEvent::Kicked { member: *k, at, undone: false, reason });
                 }
                 Some((_, pe_seams::GovOp::Leave | pe_seams::GovOp::Departed { .. })) => {
                     self.left_reported.insert(*k);
@@ -3155,7 +3155,7 @@ impl Node {
         if is_admit {
             let admitter = last.2;
             let closes_admitter = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| match op {
-                pe_seams::GovOp::Kick { key } | pe_seams::GovOp::Departed { key } => *key == admitter,
+                pe_seams::GovOp::Kick { key, .. } | pe_seams::GovOp::Departed { key } => *key == admitter,
                 pe_seams::GovOp::Leave | pe_seams::GovOp::Admit { .. } => p.2 == admitter,
             };
             let window = Frame(last.0.0.saturating_sub(10 * u64::from(self.rate_hz.max(1))));

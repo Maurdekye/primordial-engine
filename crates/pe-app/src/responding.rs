@@ -328,7 +328,16 @@ mod tests {
         let mut k = j.clone();
         k.events(&[joined(C, true)], Some(A), t);
         assert!(k.keys(t).is_empty());
-        j.events(&[AgreeEvent::Kicked { member: C, at: pe_seams::Frame(40), undone: false }], Some(A), t);
+        j.events(
+            &[AgreeEvent::Kicked {
+                member: C,
+                at: pe_seams::Frame(40),
+                undone: false,
+                reason: pe_seams::RemoveReason::Admin,
+            }],
+            Some(A),
+            t,
+        );
         assert!(j.keys(t).is_empty());
     }
 

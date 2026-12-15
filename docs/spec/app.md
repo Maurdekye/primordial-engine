@@ -1442,6 +1442,47 @@ no rule picks a winner between two machines.
   (`DesyncChoice`), as 4.1c's dash poses do. A new session starts
   with none. Player text names no roots, frames, host or "right" world.
 
+### 4.1e The split on proof (M2, the split-on-proof item)
+
+The user's rulings (2026-12-13 and 12-14): a player proven to cheat is split off automatically, at every session size;
+at 3 players or more their game goes to a session of its own, as after a kick; with 2 players "its just a split", each
+carrying on in their own copy; the only way back in M2 is a new session together. Design: @fable-reviewer's file 34
+with its 2-player delta; version A, an admin's game signs. (crates/pe-app/src/split.rs, net.rs `MemberHook`.)
+
+- **Proof** is pe-agree's `Equivocation` (two signed entries at one place of a chain) or `BrokenPromise` (an entry
+  stamped below its author's signed next-stamp frame, which `submit` makes impossible for an honest member;
+  agreement.md 3). A forged admin claim already removes its author in every fold. A bad signature is not proof (it is
+  the sending machine's fault), and nothing unprovable moves anyone: a world mismatch stays the repair ladder's, and
+  back-dating inside the window, the rate and silence stay as they are.
+- **The removal** is `Remove{X, Split}` (reason 3), a kick in every rule (pe-seams gov.rs, membership.rs; the world
+  applies it as one), signed once by the game of any admin holding a proof against a present member X. A non-admin's
+  game does nothing. Every machine's `Kicked` carries the reason, so each tells it as a split.
+- **3 members or more:** the removal reaches everyone. The players who stay read "The session split: Player 2b2b is no
+  longer in it."; the player who is out, "Your session split: you're no longer in it. You're in a session of your own."
+- **Exactly 2** (the acting game's own present set): H, holding the proof, has pe-net close X's links with code 10
+  (transport.md 6.6) before it signs, so the removal never reaches X, whose own fold would otherwise send it away. X's
+  game, its link closed with code 10 by a present member H, refuses H and signs `Remove{H, Split}` in turn, at any size
+  (design 34, 14.1). Each side's fold then takes the other out, and both read
+  the same line: "The session split. You and Player 2b2b each carry on in your own copy of this world." H takes this
+  path only with no join under way at H; otherwise it signs and closes nothing (the 3+ path). Accepted for M2: if a
+  joiner already links to one side when the other decides (14.4), it can carry one side's removal to the other, and
+  with no agreed now either side may be the one sent away.
+- **The way back:** the session refuses every key it holds a proof against, acted on or saw split off, once that key
+  is out of its present set (a present member's reconnect is taken as today, 14.3), before any other branch of a join
+  request, and pe-net
+  refuses every handshake of a key split at 2 players. A refused dial reads "That session and yours split, so it can't
+  take you back: one of you presses New session, and the other joins them by address." Accepted limits: a member
+  admitted after the split holds no proof and, as an admin, could let the key in; a game without the admin grant can't
+  sign (moot while every member is an admin by default).
+- **A split that loses its effect** (a late entry undoes the removal) reads "Player 2b2b is back: the split didn't
+  take effect.", and a game still holding the proof acts on it again.
+- **Fallbacks and limits:** if pe-net's command queue is full, the close is dropped and the removal is still signed, so
+  at 2 players X's own fold takes the 3+ outcome. A game without the admin grant neither signs nor mirrors: at 2 players
+  the other side stays a silent member of its copy. A modified game that gets code 10 and doesn't sign leaves an
+  honest third member with a silent member until a person kicks it (14.1). None of these arises while every member is
+  an admin, the default.
+- **The evidence** (which proof, the chain, the place) goes to the log only. Nobody is named as having done anything.
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second

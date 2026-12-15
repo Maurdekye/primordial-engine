@@ -35,6 +35,8 @@ use std::net::SocketAddr;
 
 use pe_seams::PeerId;
 
+#[cfg(test)]
+use crate::lifecycle::CloseCode;
 use crate::lifecycle::{Hello, Refusal};
 
 /// What a handshake asks for, read from its hello's token (6.3): an invite's token asks to join the session; no
@@ -77,6 +79,9 @@ pub struct LinkView {
 pub struct Presence {
     members: BTreeSet<PeerId>,
     removed: BTreeSet<PeerId>,
+    /// (The split-on-proof item) Keys the session split from ([`Presence::split`]): every handshake refused, never
+    /// dialled, for as long as this endpoint runs.
+    split: BTreeSet<PeerId>,
     /// A removed key's last known addresses, kept for its re-entry dial.
     addrs: BTreeMap<PeerId, Vec<SocketAddr>>,
 }
@@ -94,6 +99,11 @@ impl Presence {
         let next: BTreeSet<PeerId> = next.iter().copied().filter(|k| *k != me).collect();
         let mut out = Vec::new();
         for k in self.members.difference(&next) {
+            // A split key's links are closed already, with its own code.
+            if self.split.contains(k) {
+                self.removed.insert(*k);
+                continue;
+            }
             let v = view(k);
             if !v.addrs.is_empty() {
                 self.addrs.insert(*k, v.addrs);
@@ -102,6 +112,9 @@ impl Presence {
             out.push(LinkAction::Close { peer: *k, refusal: Refusal::removed() });
         }
         for k in &next {
+            if self.split.contains(k) {
+                continue;
+            }
             let back = self.removed.remove(k);
             let kept = self.addrs.remove(k);
             // A key new to the list, never removed, is the join rule's: neither refused nor dialled here.
@@ -125,14 +138,30 @@ impl Presence {
     /// The refusal of a handshake from `peer` that asks for `ask`: [`Refusal::removed`] for a session handshake while
     /// it is removed, else `None`. A join handshake is never refused here, removed or not: the join rule answers it,
     /// as for a key never on the list (removal is not a ban).
+    /// A key the session split from is refused [`Refusal::split`] for any handshake, a join's included.
     pub fn refusal(&self, peer: &PeerId, ask: Handshake) -> Option<Refusal> {
+        if self.split.contains(peer) {
+            return Some(Refusal::split());
+        }
         (ask == Handshake::Session && self.removed.contains(peer)).then(Refusal::removed)
     }
 
-    /// Whether `peer` is removed: its session handshakes refused, and never dialled (a mesh dial or a rendezvous skips
-    /// it).
+    /// Whether `peer` is removed, or the session split from it: its session handshakes refused, and never dialled (a
+    /// mesh dial or a rendezvous skips it).
     pub fn is_removed(&self, peer: &PeerId) -> bool {
-        self.removed.contains(peer)
+        self.removed.contains(peer) || self.split.contains(peer)
+    }
+
+    /// (The split-on-proof item) The session split from `peer`: from now on every handshake of it is refused
+    /// ([`Refusal::split`]), a join's included, and nothing dials it. Returns whether it is new. Never undone: the way
+    /// back is a new session.
+    pub fn split(&mut self, peer: PeerId) -> bool {
+        self.split.insert(peer)
+    }
+
+    /// Whether the session split from `peer`.
+    pub fn is_split(&self, peer: &PeerId) -> bool {
+        self.split.contains(peer)
     }
 
     /// The removed keys, in key order.

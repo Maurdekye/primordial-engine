@@ -210,3 +210,23 @@ fn the_links_follow_the_fold_s_present_set_over_shuffled_streams() {
     }
     assert!(moved > 0, "the streams close and dial links");
 }
+
+/// (The split-on-proof item) A key the session split from is refused for every handshake, a join's included, is
+/// never dialled, and stays so when it leaves the list or is named on it again: unlike a removal, the way back is a
+/// new session.
+#[test]
+fn a_split_key_is_refused_for_every_handshake_and_never_dialled() {
+    let mut p = Presence::default();
+    let linked = set(&[key(2)]);
+    assert_eq!(p.update(key(ME), &set(&[key(ME), key(2)]), view(&linked)), vec![]);
+    assert!(p.split(key(2)) && !p.split(key(2)), "new once");
+    for ask in [Handshake::Session, Handshake::Join] {
+        assert_eq!(p.refusal(&key(2), ask), Some(Refusal::split()), "{ask:?}");
+    }
+    assert!(p.is_split(&key(2)) && p.is_removed(&key(2)), "nothing dials it");
+    let none = set(&[]);
+    assert_eq!(p.update(key(ME), &set(&[key(ME)]), view(&none)), vec![], "its links are closed already");
+    assert_eq!(p.update(key(ME), &set(&[key(ME), key(2)]), view(&none)), vec![], "named again: no dial");
+    assert_eq!(p.refusal(&key(2), Handshake::Join), Some(Refusal::split()));
+    assert_eq!(CloseCode::from_u64(10), Some(CloseCode::Split));
+}

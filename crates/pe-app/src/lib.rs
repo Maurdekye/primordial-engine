@@ -78,6 +78,7 @@ pub mod slowframe;
 #[cfg(test)]
 mod sources;
 pub mod spawn;
+pub mod split;
 pub mod stall;
 pub mod stamp;
 pub mod standin;

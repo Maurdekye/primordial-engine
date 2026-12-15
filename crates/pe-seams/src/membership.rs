@@ -1,6 +1,7 @@
 //! Membership by stamp (M2 F4a; the M2 design note "frame signatures replace the vote", 5.1 and 5.5).
 //!
-//! - **The rule.** `Admit`, `Leave` and an admin's kick (`Remove{k, Admin}`) are stamped actions. Each takes effect
+//! - **The rule.** `Admit`, `Leave` and an admin's kick (`Remove{k, Admin}`, or `Remove{k, Split}` on a proof) are
+//!   stamped actions. Each takes effect
 //!   at its own place in the replica's apply order, and only if its author is a member there:
 //!   - a `Leave` takes its author out;
 //!   - an `Admit` by an admin adds its key with the payload's role. An `Admit` of a key that is a member already does
@@ -64,8 +65,9 @@ pub enum GovOp {
     Leave,
     /// An `Admit` of `key` with `role`.
     Admit { key: MemberKey, role: u32 },
-    /// An admin's kick, `Remove{key, Admin}`.
-    Kick { key: MemberKey },
+    /// An admin's kick, `Remove{key, Admin}`, or its game's automatic one on a proof, `Remove{key, Split}`: the same
+    /// rule; `reason` is only told (the split-on-proof item).
+    Kick { key: MemberKey, reason: RemoveReason },
     /// `Remove{key, Departed}`: the author's own departure, or an admin's of another key (ruling (a)).
     Departed { key: MemberKey },
 }
@@ -77,7 +79,9 @@ impl GovOp {
         }
         if let Some(r) = Remove::of(e) {
             return match r? {
-                Remove { key, reason: RemoveReason::Admin } => Some(GovOp::Kick { key }),
+                Remove { key, reason: reason @ (RemoveReason::Admin | RemoveReason::Split) } => {
+                    Some(GovOp::Kick { key, reason })
+                }
                 Remove { key, reason: RemoveReason::Departed } => Some(GovOp::Departed { key }),
                 Remove { reason: RemoveReason::Silent, .. } => None,
             };
@@ -109,7 +113,7 @@ impl GovOp {
                 t.set(key, Some(role));
                 true
             }
-            GovOp::Kick { key } if admin && key != author => take(t, key),
+            GovOp::Kick { key, .. } if admin && key != author => take(t, key),
             // Ruling (a): another key's departure is an admin's to write; a member's own is as its `Leave`.
             GovOp::Departed { key } if t.role(&author).is_some() && (key == author || admin) => take(t, key),
             // Option A (the user's rulings of 2026-12-08): a forged admin claim, an `Admit` or a kick by a member

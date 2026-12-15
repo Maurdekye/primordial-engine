@@ -1335,8 +1335,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     next-stamp frame: the highest of its current chain's last stamp, the highest frame its driver passed to `stepped`
     (S3 v1.22: the driver stamps nothing below it; pe-app clamps its stamps there) and its admission frame. `submit`
     refuses an entry stamped below this next-stamp frame as `BelowOwnStamp`, so an honest member can't break the
-    promise whatever its driver stamps (the split-on-proof item: a broken promise is proof that removes its author).
-    Signed by
+    promise whatever its driver stamps (the split-on-proof item: a broken promise is proof that removes its author;
+    app.md 4.1e). The next-stamp frame never goes below the highest one this node has announced, which it remembers:
+    a re-base to an earlier frame, or an earlier `Admit` of it arriving late, lowers its admission frame while the
+    others keep the announcement. That memory lives in the running node only: if restarting in place (`Rechain`) is
+    ever built, it must be saved and restored, or a restarted honest member could stamp below a promise made before
+    the restart and be split off. Today a restarted game comes back only behind a new `Admit`. Signed by
     the author (domain `pe.agree.heads.v1`, with the line), taken from the author itself or forwarded on the relay path
     (dead-pair item: a dead pair's forwarder passes on the announcements it takes first-hand, once), at most one
     checked per 100 ms per author, never one whose next-stamp frame is below the last taken, and never one below the

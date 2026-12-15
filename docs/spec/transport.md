@@ -954,6 +954,7 @@ These are the application error codes on a QUIC close. The joiner's app shows th
 | 7 | clock fault (5.6) |
 | 8 | overloaded |
 | 9 | removed from this session (M2 F6; below) |
+| 10 | this session split from yours (the split-on-proof item; below) |
 
 **Code 9, removed** (M2 F6). The app's member list is the present set, the keys whose membership is open in this
 member's fold. A key that leaves it is removed: every connection to it, live or connecting, closes with code 9 and
@@ -967,6 +968,14 @@ connection or dial already covers it. A rejoiner's mesh dial can reach a member 
 `Admit` yet and be refused with code 9; as with a mesh refusal before a member knows of a join (6.7), that member
 dials it once the `Admit` reaches its list, and the rejoiner's app reads such a refusal from anyone but its inviter
 as "not yet". (pe-net `presence.rs`, `Core::set_clock_members`.)
+
+**Code 10, split** (the split-on-proof item; app.md, "The split on proof"). The app tells pe-net that the session split
+from a key (`Command::Split`, `Core::split`): every connection to it, live or connecting, a join's included, closes
+with code 10 and the detail "this session split from yours"; its redial and queued dials end; and for as long as the
+endpoint runs every handshake of that key is refused with code 10, a hello with an invite's token included, and
+nothing dials it, even if it is named on the member list again. Unlike a removal it is sticky: the way back is a new
+session. A peer's close with code 10 of a link that was up reaches the app as a refusal (`Refused`, not by me), which
+the other side of a 2-player split reads to split in turn. (pe-net `presence.rs` `Presence::split`.)
 
 ### 6.7 Connecting to the other members
 

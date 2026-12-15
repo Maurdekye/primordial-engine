@@ -896,8 +896,8 @@ impl Running {
 }
 
 /// (Join alignment A7; C3 (b)) What the manager offers after this machine's own fold ended its membership: to ask
-/// again where it last joined, only after a void `Admit`, never after a kick, a closing or a full session
-/// (@coordinator-opus, 2026-12-09).
+/// again where it last joined, only after a void `Admit`, never after a kick, a closing, a full session or a split
+/// (@coordinator-opus, 2026-12-09; the split-on-proof item: the way back is a new session together).
 fn rejoin_offer(
     end: crate::join::OwnEnd,
     last_join: &Option<(crate::address::Target, Option<MemberKey>)>,
@@ -1448,7 +1448,7 @@ mod tests {
         let at: crate::address::Target = crate::address::Target::At("10.0.0.1:4433".parse().unwrap());
         let last = Some((at.clone(), Some(MemberKey([7; 32]))));
         assert_eq!(rejoin_offer(OwnEnd::AdmissionVoid, &last), last, "withdrawn: offered");
-        for end in [OwnEnd::Kicked, OwnEnd::Closed, OwnEnd::Full] {
+        for end in [OwnEnd::Kicked, OwnEnd::Closed, OwnEnd::Full, OwnEnd::Split] {
             assert_eq!(rejoin_offer(end, &last), None, "{end:?}: no offer");
         }
         assert_eq!(rejoin_offer(OwnEnd::AdmissionVoid, &None), None, "nowhere joined: nothing to offer");

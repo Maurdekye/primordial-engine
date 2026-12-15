@@ -1808,3 +1808,68 @@ fn a_served_entry_that_loses_a_fork_is_void_as_fork() {
     assert_eq!(reason, Some(pe_seams::agree::VoidReason::Fork));
     assert_eq!(voided.len(), 1, "reported once");
 }
+
+/// (The split-on-proof item, design 34 3.3 and @engine-architect's fifth row) A proof now removes its author, so no
+/// honest member may ever be proven to break its promise. n = 3 (seed 731) for 24 s, each member stamping its inputs
+/// as pe-app does: at its present plus a lead that rises to 30 frames and falls back (a stamp-ahead lead shedding, as
+/// when the shown present steps back), never below its chain's last stamp; member 1's replica falls 60 frames behind
+/// and catches up twice; member 2 is kicked at 8 s and admitted again at 10 s (a rejoin), then stamps on. Every entry is
+/// signed (nothing pe-app stamps is refused) and no member raises `BrokenPromise` or `Equivocation` against anyone.
+///
+/// No row for a restart (@fable-reviewer): a new process starts with no chain head and a chain nonce of its own, each
+/// session has a fresh line its announcements are signed over, and a restarted game whose old membership is still
+/// open is refused at the join (pe-app's `BACK_AFTER_DROP`), so it only comes back behind a new `Admit`: the rejoin
+/// here. The highest next-stamp frame a node announced (`announced_next`) lives in memory only: if restarting in place
+/// (`Rechain`) is ever built, it must be saved and restored, or a restarted honest game can stamp below a promise it
+/// made before the restart and be split off. No row for a rate change or a deep re-run either: the remembered frame
+/// holds whatever the rate, and a re-run signs nothing.
+#[test]
+fn no_honest_member_is_ever_proven_to_break_its_promise() {
+    let mut s = Sim::new(3, 731);
+    s.every_ms = vec![0, 0, 0];
+    let mut last: [Option<Frame>; 3] = [None; 3];
+    let mut kicked_at = None;
+    for step in 0..480i64 {
+        let ms = step * 50;
+        s.behind[1] = if (ms / 4_000) % 2 == 1 { 60 } else { 0 };
+        if ms == 8_000 {
+            let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+            let payload = Remove { key: s.keys.key(2), reason: RemoveReason::Admin }.encode();
+            let e =
+                s.builders[0].next_unsigned(Class::Protocol, Frame(present.0.max(last[0].map_or(0, |f| f.0))), payload);
+            last[0] = Some(e.stamp);
+            s.nodes[0].submit(e).expect("own kick refused");
+            kicked_at = Some(present);
+        }
+        if ms == 10_000 {
+            // As pe-app writes it: at the frame's stamp, never below the chain's last.
+            let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+            let stamp = Frame(present.0.max(last[0].map_or(0, |f| f.0)));
+            let payload = crate::node::Admit::new(s.keys.key(2), ROLE_ADMIN | 1).encode();
+            let e = s.builders[0].next_unsigned(Class::Protocol, stamp, payload);
+            s.nodes[0].submit(e).expect("own Admit refused");
+            last[0] = Some(stamp);
+        }
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        for (i, last) in last.iter_mut().enumerate() {
+            if i == 2 && (8_000..10_500).contains(&ms) {
+                continue;
+            }
+            let lead = (ms / 50 % 60).min(60 - ms / 50 % 60) as u64;
+            let stamp = Frame((present.0 + lead).max(last.map_or(0, |f| f.0)));
+            let e = s.builders[i].next_unsigned(Class::Input, stamp, Bytes::from(vec![i as u8; 8]));
+            let r = s.nodes[i].submit(e);
+            assert!(r.is_ok(), "member {i} at {ms} ms: {stamp:?} refused {:?}", r.err());
+            *last = Some(stamp);
+        }
+        s.run(ms + 50);
+    }
+    assert!(kicked_at.is_some());
+    for i in 0..3 {
+        let proofs: Vec<_> = s.events[i]
+            .iter()
+            .filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. } | AgreeEvent::Equivocation { .. }))
+            .collect();
+        assert!(proofs.is_empty(), "member {i} holds a proof against an honest member: {proofs:?}");
+    }
+}
