@@ -157,7 +157,8 @@ impl Desync {
         let secs = |from: Frame, to: Frame| to.0.saturating_sub(from.0) as f64 / rate;
         for (a, b, frame) in std::mem::take(&mut self.late_unsaid) {
             said.console.push(format!(
-                "desync: {} and {} signed frame {} differently, below a later frame they agree on (counted; nothing                  to repair)",
+                "desync: {} and {} signed frame {} differently, below a later frame they agree on (counted; nothing \
+                 to repair)",
                 player(a),
                 player(b),
                 frame.0
@@ -493,6 +494,7 @@ mod tests {
         let s = read(&mut d, &[in_step(A, B, 2520)], A, false, 2520);
         let lines: Vec<&String> = s.console.iter().filter(|l| l.contains("signed frame 2400 differently")).collect();
         assert_eq!(lines.len(), 1, "one line for the late mismatch: {:?}", s.console);
+        assert!(lines[0].ends_with("(counted; nothing to repair)"), "the line reads whole: {:?}", lines[0]);
         assert!(!s.console.iter().any(|l| l.contains("frame 2280")), "a late match says nothing: {:?}", s.console);
         assert!(s.notices.is_empty() && s.status.is_none(), "no notice, no status: {s:?}");
     }
