@@ -726,6 +726,53 @@ fn a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill() {
     assert!(frames_with_0 > 0, "the gap read back with none of member 0's entries");
 }
 
+/// (S1 finding 3, @shader-lang's runs: C on the laptop after a one-way outage) Entries waiting in this member's own
+/// ingest queue are held for range asks: none is asked for again. Member 2 is cut off for 30 s, then its whole backlog
+/// reaches member 0 at one instant, taken in one entry a tick (a 1 ns budget), while member 2's later entries and head
+/// announcements queue behind it. Before the fix member 0 asked again for the queued seqs (92 % of C's range asks on
+/// the laptop were for entries already in its queue), each answer adding copies behind them.
+#[test]
+fn entries_waiting_in_the_ingest_queue_are_not_asked_for_again() {
+    let mut s = Sim::new(3, 683);
+    s.run(1_000);
+    let chain = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    let from = s.submitted[2].len();
+    s.mute = Some((2, s.now / MS, s.now / MS + 30_000));
+    let t = s.now / MS;
+    s.run(t + 30_000);
+    let backlog: Vec<pe_seams::SignedEntry> =
+        (from..s.submitted[2].len()).filter_map(|j| s.nodes[2].entry_by_id(&chain, &s.submitted[2][j])).collect();
+    assert!(backlog.len() > 500, "a backlog of {}", backlog.len());
+    s.nodes[0].set_ingest_budget_for_test(1);
+    // In messages of 100, as a burst of answers arrives, all at one instant.
+    for part in backlog.chunks(100) {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(part.to_vec())));
+        s.nodes[0].receive(s.keys.key(2), Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    }
+    assert!(s.nodes[0].ingest_queued() > 500, "the backlog waits in the queue: {}", s.nodes[0].ingest_queued());
+    let asked = |s: &Sim| s.tally[0].get("fetch-entries").map_or(0, |t| t.0);
+    let before = asked(&s);
+    let mut ticks = 0;
+    while s.nodes[0].ingest_queued() > 0 && ticks < 5_000 {
+        let next = s.now / MS + 1;
+        s.run(next);
+        ticks += 1;
+    }
+    let during = asked(&s) - before;
+    eprintln!(
+        "{} entries queued, taken in over {ticks} ms of ticks; member 0's range asks meanwhile: {during}",
+        backlog.len()
+    );
+    assert_eq!(s.nodes[0].ingest_queued(), 0, "the queue drains");
+    assert!(
+        ticks > 200,
+        "the queue lasted {ticks} ticks: too short for a range ask to come due, so the row tests nothing"
+    );
+    assert_eq!(during, 0, "member 0 asked again for entries waiting in its own ingest queue");
+    let last = backlog.last().unwrap().id();
+    assert!(s.nodes[0].holds_entry(&chain, &last), "member 0 holds member 2's backlog through its last entry");
+}
+
 /// (Row 5's tick budget, @engine-architect) A burst of received entries is taken in over ticks, at most the ingest
 /// budget a tick, in arrival order, and none is lost: member 2 is dark for 3 s, then its backlog reaches member 0 as one
 /// message. With a 1 ns budget (one entry a tick) the message's receive returns with entries queued, each later tick takes in some, and
