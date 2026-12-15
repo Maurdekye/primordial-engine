@@ -9448,9 +9448,9 @@ pub(crate) mod tests {
         b_notices: Vec<String>,
         /// Whether B's status still said it was catching up at the end (row 3: never, once its fetch gave up).
         b_catching_up_at_end: bool,
-        /// (S1, the no-keeper serve guard) With `probe_b`: from 2 s after B's pairs first read out of sync, or after its
-        /// history fetch's swap, A asks B for an image of the last 5 s every 5 s to the run's end; B's donor counters' change since the first ask: (images
-        /// offered, asks refused).
+        /// (S1, the no-keeper serve guard) With `probe_b`: from 2 s after B's pairs first read out of sync, or
+        /// after its history fetch's swap, A asks B for an image of the last 5 s every 5 s to the run's end; B's
+        /// donor counters' change since the first ask: (images offered, asks refused).
         b_probe: Option<(u64, u64)>,
         /// (S1, @engine-architect's lifetime check) With `probe_b`: the lowest stamp B's world lacked
         /// (`RerunStatus::lacked_from`) seen before its history fetch's swap, and what it read 2 s after the swap.

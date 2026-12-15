@@ -682,6 +682,42 @@ fn a_late_action_this_machine_couldn_t_apply_takes_a_world_and_serves_none() {
     assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
 }
 
+/// (S1, @fable-reviewer's no-keeper case, ruled by @coordinator-opus; @engine-architect's shape) Entries a machine
+/// holds that its world lacks (`lacked_from`: it gave up a history fetch no member could serve) bar only its serving:
+/// no self-check fails and no world is taken for them, but its images at or above that frame are refused. So two
+/// members lacking the same history, in step with each other, never make the one complete member, the odd one out at
+/// n = 3, import their world (the overwrite). Red before: b surfaced the ask for pe-app to serve.
+#[test]
+fn entries_a_world_lacks_refuse_its_images_and_take_nothing() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    // b and c lack the history from 200; a holds it. From b's side: in step with c, desynced with a.
+    let mut rep = Rep::keeping();
+    rep.status.lacked_from = Some(Frame(200));
+    let mut m = Me::new(b, &[a, b, c], rep);
+    let pairs = [desynced(a, b), desynced(a, c), in_step(b, c, 240)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert!(Me::takes(&acts).is_empty(), "b is in the larger group: it takes no world: {acts:?}");
+    assert_eq!(m.d.counters().self_checks_failed, 0, "lacked entries fail no self-check");
+    // a, the odd one out, asks b for its world at or below 300: refused, nothing servable there.
+    let ask = pe_diverge::msg::Msg::ImageAsk {
+        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
+        root: Hash::ZERO,
+        at_least: Some(Frame(240)),
+    };
+    let now = m.now();
+    m.d.receive(a, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
+    let out = m.d.tick(now, &Clock, &mut m.rep, &mut m.src);
+    let refused = out
+        .iter()
+        .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
+        .any(|msg| matches!(msg, pe_diverge::msg::Msg::ImageRefused { why: pe_diverge::ImageRefusal::NotHeld, .. }));
+    assert!(refused, "b serves no world lacking entries it holds");
+    assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
+}
+
 /// A pair leaves the episode only once it compares in step again, or its peer leaves the present set (no cure then).
 #[test]
 fn a_peer_leaving_ends_its_pair_with_no_cure() {
