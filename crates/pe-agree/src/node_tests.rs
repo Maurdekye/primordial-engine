@@ -975,6 +975,61 @@ fn the_cut_lag_holds_a_spike_s_lateness_for_its_window() {
     assert!(after_warmup.is_empty(), "{after_warmup:?}");
 }
 
+/// (S1 finding 3) A verifier that counts its calls: an entry's signature check is the costly part of taking it in.
+#[derive(Clone)]
+struct CountingVerifier {
+    keys: TestKeys,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl pe_seams::Verifier for CountingVerifier {
+    fn verify(&self, key: &MemberKey, msg: &[u8], sig: &pe_seams::Signature) -> bool {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        pe_seams::Verifier::verify(&self.keys, key, msg, sig)
+    }
+}
+
+#[test]
+fn an_entry_is_verified_once_and_an_exact_copy_of_a_held_one_not_at_all() {
+    // S1 finding 3 (@shader-lang's runs, C on the laptop after a one-way outage): ~93 % of what C took in were exact
+    // copies of entries it held, and every entry, copies included, had its signature verified twice (`hold_with`'s
+    // check, then the log's insert checked again). The two verifies filled the ingest budget, so its queue grew without
+    // bound. Now an entry is verified once, an exact copy (the same id, which commits to every field, and the same
+    // signature bytes) not at all, and a copy whose signature differs is still verified and refused if bad.
+    use crate::codec::{Wire, encode};
+    let keys = TestKeys::new(8, 3);
+    let line = LineId::origin();
+    let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+    let mut cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
+    sized(&mut cfg);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let verifier = CountingVerifier { keys: keys.clone(), calls: calls.clone() };
+    let mut node = Node::new(cfg, Box::new(keys.signer(0)), Box::new(verifier), HostTime(0));
+    let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let e = b.next(Class::Input, Frame(1), Bytes::from_static(b"x"));
+    let before = count();
+    node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e.clone()])), HostTime(0)).expect("taken");
+    assert_eq!(node.held_entries(), 1, "the entry is held");
+    assert_eq!(count() - before, 1, "a new entry: one verify");
+    // Its exact copy, from its author and relayed by another member: no verify, nothing new.
+    let before = count();
+    node.receive(keys.key(1), Lane::Action, &encode(&Wire::Entries(vec![e.clone()])), HostTime(0)).expect("taken");
+    node.receive(keys.key(2), Lane::Action, &encode(&Wire::Entries(vec![e.clone()])), HostTime(0)).expect("taken");
+    assert_eq!(count() - before, 0, "an exact copy of a held entry: no verify");
+    assert_eq!(node.held_entries(), 1, "still one entry");
+    // A copy whose signature bytes differ is no exact copy: verified, and refused as a bad signature.
+    let mut forged = e.clone();
+    forged.sig.0[0] ^= 1;
+    let before = count();
+    let r = node.receive(keys.key(2), Lane::Action, &encode(&Wire::Entries(vec![forged])), HostTime(0));
+    assert_eq!(count() - before, 1, "a copy with other signature bytes is verified");
+    assert!(
+        r.is_err() || node.events().iter().any(|ev| matches!(ev, AgreeEvent::Refused { .. })),
+        "a bad signature is refused: {r:?}"
+    );
+}
+
 #[test]
 fn a_flooding_author_is_delayed_and_shed_past_its_allowance_never_refused() {
     // v0.1.3 P2-2 (hard condition 1a; the coordinator's ruling (c)): 2,000 entries packed eight a frame arrive in one
