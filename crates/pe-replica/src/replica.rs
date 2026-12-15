@@ -5184,7 +5184,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (M2 F1) The frame signatures due, at most `max` of them, oldest first (design note 2.3). `window_low`: the
     /// lowest frame of the on-loop rollback window, below which a rollback no longer changes a state; `horizon`: the
     /// source's h, below which a frame is settled. A recorded frame below the window is due:
-    /// 1. if this member never signed it;
+    /// 1. if this member never signed it, or only the newest and the multiples of 10 x N when more than 10 such frames
+    ///    are due at once (a member back from an outage; the rest count as covered where their root is recorded);
     /// 2. if its digest changed since (a re-run passed it), at a multiple of 10 x N;
     /// 3. if its digest changed since and it is settled, at every multiple of N, or only at multiples of 10 x N when
     ///    more than 10 such frames are due at once (a silent member's return).
@@ -5245,7 +5246,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .flat_map(|(f, s)| s.holes.iter().filter(|h| !h.filled(source)).map(|h| (*f, *h)))
             .collect();
         self.note_stale_holes(&waiting);
-        let due: Vec<Frame> = (self.sig_heads.range(..window_low))
+        let mut due: Vec<Frame> = (self.sig_heads.range(..window_low))
             .filter(|(_, s)| !open(s))
             .map(|(f, _)| *f)
             .filter(|f| {
@@ -5257,6 +5258,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
             })
             .collect();
+        // (S1, step 3 of @coordinator-opus's ruling on @engine-architect's and @fable-reviewer's shape) More than ten
+        // first-time records owed at once (a member back from an outage): only the newest and the multiples of 10 x N
+        // are signed, and the rest count as covered, as re-signs are above (only with the record's own root: none is
+        // signed with a root it never had). The newest keeps the frame its pairs compare near the present. They still
+        // go oldest first.
+        let first_time: Vec<Frame> = due.iter().copied().filter(|f| !self.sig_signed.contains_key(f)).collect();
+        if let Some(&newest) = first_time.last()
+            && first_time.len() > 10
+        {
+            for f in first_time.iter().filter(|f| **f != newest && !f.0.is_multiple_of(10 * n)) {
+                if let Some((digest, Some(root))) = self.sig_heads.get(f).map(|st| (st.digest, st.root)) {
+                    self.sig_signed.insert(*f, (digest, root));
+                }
+            }
+            let signed = &self.sig_signed;
+            due.retain(|f| *f == newest || !first_time.contains(f) || !signed.contains_key(f));
+        }
         let mut out = Vec::new();
         let mut restepped = false;
         for f in due {

@@ -3766,13 +3766,17 @@ fn re_signed_after_a_re_run(sign_below: u64, settled: bool) -> Vec<u64> {
     held.push(late);
     let mut live = live.with_reruns().with_swaps(15);
     drive(&mut live, &mut s, 160, Some(0), None);
+    // Signed as a live member signs them, one signature frame at a time (S1: more than ten first-time records owed
+    // at once would be thinned to the multiples of 10 x N).
     let mut signed = BTreeMap::new();
-    loop {
-        let points = live.sig_points(Frame(sign_below), None, 100, &s);
-        if points.is_empty() {
-            break;
+    for below in (K + 1..=sign_below).step_by(K as usize) {
+        loop {
+            let points = live.sig_points(Frame(below), None, 100, &s);
+            if points.is_empty() {
+                break;
+            }
+            signed.extend(points.iter().map(|p| (p.frame.0, p.digest)));
         }
-        signed.extend(points.iter().map(|p| (p.frame.0, p.digest)));
     }
     let expected: Vec<u64> = (1..sign_below.div_ceil(K)).map(|i| i * K).collect();
     assert_eq!(signed.keys().copied().collect::<Vec<_>>(), expected, "every frame below {sign_below}, once");
