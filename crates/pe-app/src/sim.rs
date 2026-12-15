@@ -2533,6 +2533,15 @@ impl Sim {
             // (Fix (a)) Nothing at or above the joiner's `Admit` within this donor's bound yet: not yet, with the
             // donor's estimate of when its bound passes it (at least 100 ms; @engine-architect).
             pe_seams::HoldAt::NotYet { retry_after_frames } => self.not_yet(askers, retry_after_frames),
+            // (S1) Held below what this world lacks: not yet while what brings it in is in flight, else NotHeld.
+            pe_seams::HoldAt::Lacking { why, .. } => match self.lacking_wait(why) {
+                Some(retry_after_frames) => self.not_yet(askers, retry_after_frames),
+                None => {
+                    for a in askers {
+                        self.answer_ask(a, None);
+                    }
+                }
+            },
             pe_seams::HoldAt::Held(f, root, heads) => {
                 for a in askers {
                     self.answer_ask(a, Some((f, root, heads.clone())));
@@ -2570,6 +2579,10 @@ impl Sim {
             pe_seams::HoldAt::NotYet { retry_after_frames } => {
                 crate::image::HoldDone::NotYet { retry_after_frames: *retry_after_frames }
             }
+            pe_seams::HoldAt::Lacking { why, .. } => match self.lacking_wait(*why) {
+                Some(retry_after_frames) => crate::image::HoldDone::NotYet { retry_after_frames },
+                None => crate::image::HoldDone::Nothing,
+            },
             pe_seams::HoldAt::Nothing | pe_seams::HoldAt::Pending => crate::image::HoldDone::Nothing,
         });
         match crate::image::hold_step(step, self.hold_bounds, open) {
@@ -2595,6 +2608,21 @@ impl Sim {
                 }
             }
         }
+    }
+
+    /// (S1, tier 2 run 49638189118; the settled shape) A donor held below what its world lacks (`HoldAt::Lacking`):
+    /// the frames until it is asked again ([`crate::image::FETCH_WAIT`]) while what brings that in is in flight, `None`
+    /// (`NotHeld`) otherwise ([`crate::image::lacking_answer`]). Read at the answer, after this tick's agreement
+    /// events: a history fetch, or a world taken, that hasn't swapped yet, or a fetch queued behind one (`below`); a
+    /// lost re-run's catch-up still trying.
+    fn lacking_wait(&self, why: pe_seams::Lacking) -> Option<u64> {
+        let flight = crate::image::InFlight {
+            fetch: self.history_check.as_ref().is_some_and(|c| c.swaps.is_some()) || self.below.is_some(),
+            catchup: self.lost_catchup.as_ref().is_some_and(|l| !l.gave_up),
+        };
+        let wait = crate::image::lacking_answer(why, flight)?;
+        let rate = u64::from(self.clock.rate_hz()).max(1);
+        Some(u64::try_from(wait.as_micros()).unwrap_or(u64::MAX).saturating_mul(rate).div_ceil(1_000_000))
     }
 
     /// (Fix (a)) Refuse `askers` `NotYet`: nothing at or above their `Admit` within this donor's bound yet, with the

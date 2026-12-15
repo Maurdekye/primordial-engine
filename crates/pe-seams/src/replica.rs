@@ -767,6 +767,20 @@ pub enum HoldAt {
     /// The joiner's requested interval has no grid frame yet or a standing swap temporarily
     /// excludes every candidate. The donor estimates when to ask again, in frames.
     NotYet { retry_after_frames: u64 },
+    /// (S1, tier 2 run 49638189118; @engine-architect, @fable-reviewer) The joiner's requested interval lies above
+    /// `from`, and the bound can't pass `from` until a swap or a taken world brings the entries in, however far the
+    /// present moves: no estimate in frames exists. The embedding answers by what it knows will bring them in.
+    Lacking { from: Frame, why: Lacking },
+}
+
+/// [`HoldAt::Lacking`]'s term: what holds the bound below `from`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lacking {
+    /// An entry this member holds and its world lacks, stamped at `from` ([`RerunStatus::lacked_from`]): a history
+    /// fetch's swap, or a world taken, brings it in.
+    Entries,
+    /// A lost re-run's low ([`RerunStatus::lost`]): only a world taken brings its entries in.
+    LostRerun,
 }
 
 /// S2. Object-safe, so the harness can wrap it (`Recorder<dyn Replica>`); a constructor from a world config and a

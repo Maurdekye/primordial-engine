@@ -66,6 +66,38 @@ pub const ABOVE_ADMIT: Duration = Duration::from_secs(1);
 /// long, its own word clamped to these bounds, uncounted against the other limits (it is progress, not a refusal).
 pub const NOT_YET_WAIT: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(2));
 
+/// (S1, tier 2 run 49638189118; @engine-architect, @fable-reviewer) What a donor held below an entry its world lacks,
+/// or below a lost re-run (`HoldAt::Lacking`), answers while something of its own in flight will bring those entries
+/// in: `NotYet` after this long. Not an estimate (a fetch's or a take's end can't be timed): a value deliberately past
+/// [`ASK_LIMIT`], so the joiner defers this donor while another is left to ask, and asks it again once the order is
+/// used up, until `T_join` from its first `NotYet` ([`Joiner`]). A fetch that then fails answers `NotHeld` next time.
+pub const FETCH_WAIT: Duration = Duration::from_secs(6);
+
+/// (S1) What a donor has in flight that brings entries its world lacks in, read at the answer, after the tick's
+/// agreement events ([`lacking_answer`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InFlight {
+    /// A history fetch, or a world taken, runs and hasn't swapped yet, or a fetch is queued behind one.
+    pub fetch: bool,
+    /// A lost re-run's catch-up is still trying: a take of it runs, or the next waits out its back-off.
+    pub catchup: bool,
+}
+
+/// (S1, the settled shape) A donor whose bound can't pass `from` until a swap or a taken world brings the entries in
+/// (`HoldAt::Lacking`): `Some(FETCH_WAIT)`, answered `NotYet`, while what brings them in is in flight; `None`,
+/// answered `NotHeld`, otherwise. Nothing this machine knows of brings them in then: a fetch given up or failed, an
+/// entry stamped below a world taken that agreement never reports (a take re-bases nothing), an author's later entry
+/// above a fetch of theirs that failed (`BelowBase` is raised again only lower). Never an open-ended `NotYet`.
+pub fn lacking_answer(why: pe_seams::Lacking, flight: InFlight) -> Option<Duration> {
+    let brings = match why {
+        // A history fetch's swap, or a world taken, imports what the world lacks.
+        pe_seams::Lacking::Entries => flight.fetch,
+        // Only a world taken brings a lost re-run's entries in: the catch-up's.
+        pe_seams::Lacking::LostRerun => flight.catchup,
+    };
+    brings.then_some(FETCH_WAIT)
+}
+
 /// Why an offer isn't taken ([`check_offer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferCheck {
@@ -971,6 +1003,31 @@ mod tests {
         assert!(matches!(&j.on_event(&not_yet(a.key(), 1), &v, Frame(4_419))[..], [JoinerAct::Failed(_)]));
         let why: Vec<&str> = j.refused.iter().map(|(_, w)| w.as_str()).collect();
         assert!(why.len() == 2 && why[0].contains("NotHeld") && why[1].contains("admission"), "{why:?}");
+    }
+
+    /// (S1, @fable-reviewer's table) A donor held below what its world lacks answers `NotYet` after [`FETCH_WAIT`] only
+    /// while what brings it in is in flight, and `NotHeld` otherwise: never an open-ended `NotYet`. A take running is a
+    /// fetch in flight for lacked entries (@engine-architect); nothing running and no give-up marked (a failed history
+    /// job, a world taken's later entry) is `NotHeld`.
+    #[test]
+    fn a_donor_held_below_what_it_lacks_waits_only_on_what_is_in_flight() {
+        use pe_seams::Lacking::{Entries, LostRerun};
+        let none = InFlight::default();
+        let fetch = InFlight { fetch: true, ..none };
+        let catchup = InFlight { catchup: true, ..none };
+        let rows = [
+            (Entries, fetch, Some(FETCH_WAIT)),
+            (Entries, catchup, None),
+            (Entries, none, None),
+            (LostRerun, catchup, Some(FETCH_WAIT)),
+            (LostRerun, fetch, None),
+            (LostRerun, none, None),
+        ];
+        for (why, flight, answer) in rows {
+            assert_eq!(lacking_answer(why, flight), answer, "{why:?} with {flight:?}");
+        }
+        // Past the ask limit, so the joiner defers this donor while another is left (`Joiner::not_yet`).
+        assert!(FETCH_WAIT > ASK_LIMIT);
     }
 
     /// Not yet is not no (@fable-reviewer): `Busy` is waited out and the same donor asked again, [`BUSY_TRIES`]

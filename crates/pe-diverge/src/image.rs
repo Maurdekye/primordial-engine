@@ -54,7 +54,9 @@ pub enum ImageRefusal {
     /// (M2 F5, @engine-architect's fix (a)) The donor holds no frame at or above the ask's `at_least` within its bound
     /// yet: its present hasn't passed the joiner's `Admit` by the settled lag. Ask the same donor again after
     /// `retry_after_us`, the donor's estimate of when its bound passes `at_least`. Progress, not a refusal: the joiner
-    /// counts it against no per-donor limit until `T_join` of it.
+    /// counts it against no per-donor limit until `T_join` of it. A donor waiting on its own history fetch, take or
+    /// catch-up to bring in what its world lacks answers it with a fixed wait instead (pe-app's `FETCH_WAIT`), since
+    /// that end can't be timed; `T_join` still bounds it.
     NotYet { retry_after_us: u64 },
 }
 

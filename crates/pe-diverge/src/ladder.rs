@@ -1450,7 +1450,7 @@ impl Diverge {
                 replica.cancel_hold();
                 return None;
             }
-            HoldAt::Nothing | HoldAt::NotYet { .. } => return None,
+            HoldAt::Nothing | HoldAt::NotYet { .. } | HoldAt::Lacking { .. } => return None,
         };
         let records = {
             let tree = replica.tree(&root)?;

@@ -89,9 +89,9 @@ use pe_physics::{
 use pe_seams::{
     Activation, ActivationKey, Advance, ChainHead, ChainId, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
     EffectKey, EffectKind, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash,
-    Health, Hit, HoldAt, HostTime, ImportError, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica,
-    RigTransform, RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree, ViewCounters,
-    ViewFlags, frames_ceil, set_digest,
+    Health, Hit, HoldAt, HostTime, ImportError, Lacking, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos,
+    Replica, RigTransform, RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree,
+    ViewCounters, ViewFlags, frames_ceil, set_digest,
 };
 
 use crate::bodies;
@@ -5807,6 +5807,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // `u64::MAX`, no state can ever be served, so `Nothing` (@neon-reviewer's High 1: a crafted stamp near
             // `u64::MAX` overflowed here).
             let first = least.0.div_ceil(every).checked_mul(every).ok_or(HoldAt::Nothing)?;
+            // (S1, tier 2 run 49638189118) Unless an entry my world lacks, or a lost re-run, holds the bound below
+            // that frame: then it doesn't move with the present, and no estimate exists (`Lacking`).
+            if let Some((from, why)) = self.lacking().filter(|(from, _)| from.0 <= first) {
+                return Err(HoldAt::Lacking { from, why });
+            }
             return Err(HoldAt::NotYet { retry_after_frames: first.saturating_sub(bound.0).max(1) });
         }
         // Only a join can have its whole window blocked by a swap. A bound before the donor's
@@ -6175,6 +6180,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Some(f) if f <= bound => f.0.checked_sub(1).map(Frame),
             _ => Some(bound),
         }
+    }
+
+    /// (S1, @engine-architect's seam) The lowest of the [`Self::image_bound`] terms only a swap or a taken world clears,
+    /// with which: an entry I hold that my world lacks (`lacked`), or a lost re-run's low. Not the transient terms (a
+    /// pending late re-run, a late module, my own preview), which clear on their own. An entry ties first.
+    fn lacking(&self) -> Option<(Frame, Lacking)> {
+        let entries = self.lacked.iter().map(|(_, _, stamp)| *stamp).min().map(|f| (f, Lacking::Entries));
+        let lost = self.rerun_lost.map(|f| (f, Lacking::LostRerun));
+        [entries, lost].into_iter().flatten().min_by_key(|(f, _)| *f)
     }
 
     /// The lowest late entry the live line lacks: one a re-run will bring in ([`Self::pending_late_low`]), or one a
@@ -10640,7 +10654,8 @@ mod f6e_tests {
     /// bound then fell below its `at_least` (a late entry the live line lacks arrived, below the ask), answers
     /// `NotYet` through `hold_done`, never `Nothing`: the joiner asks again rather than dropping the donor. Red before:
     /// `poll_hold` stored `NotYet` as "held nothing". An ask already below its `at_least` answers `NotYet` at once,
-    /// before any wait for the cursor.
+    /// before any wait for the cursor. (S1, @engine-architect) A pending late re-run is a transient term, so it stays
+    /// `NotYet`, never `HoldAt::Lacking`.
     #[test]
     fn a_waiting_ask_whose_bound_falls_below_at_least_answers_not_yet() {
         let mut s = long_source(11_300);
@@ -10685,7 +10700,7 @@ mod f6e_tests {
     /// S1 (the no-keeper serve guard's open-ended `NotYet`, tier 2 run 49638189118): a donor whose world lacks an entry
     /// it holds (`lacked`) serves nothing at or above that entry's stamp until a swap or an import brings it in, however
     /// far its present moves. An ask whose `at_least` is above that stamp is never told `NotYet`, whose estimate assumes
-    /// the bound moves with the present. Red on main c2b17898b: `NotYet { retry_after_frames: 1201 }`.
+    /// the bound moves with the present. Red on main c2b17898b: `NotYet { retry_after_frames: 1205 }`.
     #[test]
     fn a_donor_held_below_its_lacked_stamp_never_answers_not_yet() {
         let mut s = long_source(2_000);
@@ -10698,7 +10713,17 @@ mod f6e_tests {
         let chain = s.entries.values().next().expect("an entry")[0].entry.chain;
         live.lacked.insert((chain, 99, Frame(500)));
         let answer = ask(&mut live, &s);
-        assert!(!matches!(answer, HoldAt::NotYet { .. }), "held below its lacked stamp, never NotYet: {answer:?}");
+        assert_eq!(answer, HoldAt::Lacking { from: Frame(500), why: Lacking::Entries }, "never NotYet");
+        // A lost re-run's low below it reads as that; an entry lacked at the same frame ties first.
+        live.rerun_lost = Some(Frame(400));
+        assert_eq!(ask(&mut live, &s), HoldAt::Lacking { from: Frame(400), why: Lacking::LostRerun });
+        live.rerun_lost = Some(Frame(500));
+        assert_eq!(ask(&mut live, &s), HoldAt::Lacking { from: Frame(500), why: Lacking::Entries });
+        // Neither term binds when it stands above the asked grid frame: the ask is served below it.
+        live.rerun_lost = None;
+        live.lacked.clear();
+        live.lacked.insert((chain, 99, Frame(1_790)));
+        assert!(matches!(ask(&mut live, &s), HoldAt::Held(..)), "below a lacked stamp above the ask: served");
     }
 
     /// M2 F6 E (@api-eng's rejoin row): a donor whose source gives no horizon (the tail is the floor then) serves a
