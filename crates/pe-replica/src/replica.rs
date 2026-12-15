@@ -3508,6 +3508,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.first = history_first;
             self.fold = None;
             self.fold_marks.clear();
+            // And the set cursor and its marks, as an import's reset does: they count from the old line's base, so
+            // `set_at` would name it while every state from here on counts from the image's root, and no kept state
+            // would pass the hold's set check again (@world-chunks' keeper row: 25 of 25 asks refused). The cursor
+            // re-seeds from the tail's state (the first state, at g) at the next advance.
+            (self.set_cursor, self.set_marks, self.set_stuck) = (None, BTreeMap::new(), false);
             self.reported_tail = None;
             self.time_floor = self.time_floor.max(h.base);
             let served = &self.served;
