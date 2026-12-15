@@ -665,17 +665,30 @@ fn lap(mark: &mut Instant) -> u64 {
     d
 }
 
-/// What the player is told when a late action's re-run reached history this machine no longer keeps (P2-8; text
-/// @fable-reviewer's, ruled by @coordinator-opus).
-/// What the player is told, and what the status line keeps up, while this machine's replica refuses the cuts that hold
-/// a late action it can't re-run (`RerunStatus::lost_since`: the action reached further back than this machine keeps,
-/// in memory or on disk, or its re-run failed). If the members in that state block the quorum, nothing is confirmed
-/// again this session (@fable-reviewer's (C) on the 5-minute absence; wording as @coordinator-opus ruled, 2026-12-03).
-pub const LOST_NOTICE: &str = "A late action reached further back than this machine keeps, so it can't confirm the game. If the other players' machines can't either, saving, joining and kicking won't work for the rest of this session.";
-pub const LOST_STATUS: &str = "Can't confirm the game: a late action is older than this machine keeps";
-/// How long the replica's lost state lasts before the player is told: a lone member in it is outvoted and repairs at
-/// rung 2 within a few seconds.
+/// (S1 finding 3; texts @coordinator-opus's, 2026-12-15) What the player is told, and what the status line keeps up,
+/// while this machine catches up from another player's copy of the world because its replica lost a late action's
+/// re-run (`RerunStatus::lost_since`: the action reached further back than this machine keeps, in memory or on disk,
+/// or its re-run failed). Its world lacks that action, so it takes a signed image that holds it
+/// ([`Sim::catch_up_lost`]).
+pub const LOST_NOTICE: &str =
+    "A late action from another player couldn't be replayed here. Catching up from another player's copy of the world.";
+pub const LOST_STATUS: &str = "Catching up from another player's copy of the world";
+/// (S1 finding 3) Why this machine's pairs go out of sync once [`LOST_TAKES`] catch-ups failed: said with the desync's
+/// notice ([`crate::desync::Desync::set_reason`]), and pe-diverge repairs it from there.
+pub const LOST_GAVE_UP: &str = "couldn't catch up from another player's copy of the world. Repairing it as out of sync";
+/// (S1 finding 3) Told once when a re-run is lost with no other member present: nobody holds a world to catch up
+/// from, so this machine's world goes on without that action.
+pub const LOST_ALONE: &str = concat!(
+    "A late action from another player couldn't be replayed here, and no one else is here to catch up from, ",
+    "so it's lost."
+);
+/// How long a lost re-run's catch-up may take before the player is told ([`LOST_NOTICE`]): a quick one says nothing
+/// (@engine-architect).
 const LOST_SHOWN_AFTER_NS: i64 = 3_000_000_000;
+/// (S1 finding 3; @engine-architect's bound, ruled by @coordinator-opus) Failed catch-ups for a lost re-run before this
+/// machine gives that frame up (`Agreement::give_up_hole`): its pairs then read out of sync, and pe-diverge repairs it.
+/// One take already asks every present holder in turn, so this is three rounds, about 20-30 s with the back-off.
+pub const LOST_TAKES: u32 = 3;
 
 pub const SPILL_NOTICE: &str = "A late action reached further back than this machine still keeps, so this game may need to re-sync with the other players.";
 
@@ -723,6 +736,8 @@ pub struct Sim {
     take_waiting: Option<crate::diverge::Take>,
     /// (M2 S1) No catch-up starts before this: a failed one's back-off ([`CATCHUP_RETRY`]).
     catchup_retry: Option<HostTime>,
+    /// (S1 finding 3) A lost re-run's catch-up ([`Sim::catch_up_lost`]).
+    lost_catchup: Option<LostCatchup>,
     published: Option<Arc<FrameView>>,
     /// The time and local rig of the view published before `published` (locomotion L3): a throw adds the rig's motion
     /// at the hand between the two.
@@ -965,9 +980,8 @@ pub struct Sim {
     cant_resync: bool,
     /// Agreement's `spill_misses` last seen, and when the player was last told of one (P2-8).
     spill_told: (u64, Option<HostTime>),
-    /// Since when the replica has been in its lost state (`RerunStatus::lost_since`), and whether the player was told
-    /// ([`LOST_NOTICE`]); while told, [`LOST_STATUS`] stays on the status line.
-    lost_seen: Option<HostTime>,
+    /// Whether the player was told this machine catches up from another player's copy of the world ([`LOST_NOTICE`]);
+    /// while told, [`LOST_STATUS`] stays on the status line.
     lost_shown: bool,
     /// Whether the log has said that agreement's store for waiting entries failed (P2-2).
     defer_broken_told: bool,
@@ -1057,6 +1071,30 @@ pub trait WorldFacts {
 
 /// (M2 S1) How long a failed catch-up ([`Sim::catch_up`]) waits before a still-stalled re-run tries another.
 const CATCHUP_RETRY: Duration = Duration::from_secs(10);
+
+/// (S1 finding 3) A late action's re-run the replica lost (`RerunStatus::lost_since`), and its catch-up from another
+/// player's copy of the world ([`Sim::catch_up_lost`]). It lasts until a taken world is in and found in step with a
+/// member other than its donor, or until pe-diverge's repair after the give-up clears the replica's lost state.
+#[derive(Debug)]
+struct LostCatchup {
+    /// The lowest frame lost.
+    since: Frame,
+    /// When this machine first saw it lost: the notice's clock ([`LOST_SHOWN_AFTER_NS`]).
+    seen: HostTime,
+    /// A catch-up take for it runs.
+    taking: bool,
+    /// Its failed catch-ups: a take nobody served, or a world taken that the next comparison found out of step.
+    failed: u32,
+    /// Donors whose world put this machine out of step: not asked again for this loss.
+    skip: Vec<MemberKey>,
+    /// A world taken is in, from this donor at about this frame: waiting for the first comparison with another member
+    /// (the history fetch's verdict, [`history_verdict`]).
+    verify: Option<(MemberKey, Frame)>,
+    /// [`LOST_TAKES`] failed: given up to pe-diverge.
+    gave_up: bool,
+    /// Alone when it was lost: [`LOST_ALONE`] said.
+    alone_told: bool,
+}
 
 /// (M2 F6) The frame a world taken is asked at or below: my live frame, so the image's re-run starts from a state the
 /// live line has passed (`rerun_from_signed`'s own bound). Never agreement's settled frame: a take re-bases nothing
@@ -1504,6 +1542,7 @@ impl Sim {
             diverge: None,
             take_waiting: None,
             catchup_retry: None,
+            lost_catchup: None,
             published: None,
             rig_before: None,
             scripts: Default::default(),
@@ -1608,7 +1647,6 @@ impl Sim {
             resyncing: false,
             cant_resync: false,
             spill_told: (0, None),
-            lost_seen: None,
             lost_shown: false,
             defer_broken_told: false,
             defer_leaked_told: 0,
@@ -2649,10 +2687,14 @@ impl Sim {
                 }
             } else if status.history_swaps > at_base {
                 c.swaps = None;
-                let catchup = c.catchup;
+                let (catchup, donor) = (c.catchup, c.donor);
                 if c.take.take().is_some() {
-                    // A world taken is in once its re-run swapped in: the pairs say the rest (pe-diverge).
+                    // A world taken is in once its re-run swapped in: the pairs say the rest (pe-diverge). A lost
+                    // re-run's catch-up waits for its first comparison with another member ([`Sim::catch_up_lost`]).
                     self.history_check = None;
+                    if let Some(l) = self.lost_catchup.as_mut().filter(|l| catchup && l.taking) {
+                        l.verify = Some((donor, p));
+                    }
                     self.take_ended(catchup, true, now);
                 }
             }
@@ -2781,8 +2823,10 @@ impl Sim {
     /// at the settled frame h. Below h every present member's entries are held here, so no entry stamped below the
     /// image's frame can arrive after it (a signer's heads naming one not yet here, or one no signer included, either
     /// of which would step this machine back below the image onto the old line's keyframes, which lack the stalled
-    /// job's entry): "this machine holds every entry the signers applied" holds by construction. `None` with no
-    /// settled frame, or one not above `at_least` (the copy's frame).
+    /// job's entry). A take needs two things of what this machine holds (S1 finding 3, @engine-architect): every entry
+    /// below the image's frame named in the chain log, which nothing prunes (the heads check, `image::lacks_held`),
+    /// and the entries from that frame up in memory for its job's feed, so a lost re-run's catch-up asks at or above
+    /// `kept_from` too. `None` with no settled frame, or one not above `at_least` (the copy's frame).
     fn catchup_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
         let h = self.settled_frame()?;
         take_bound(self.replica.frame().min(h), at_least)
@@ -2799,6 +2843,144 @@ impl Sim {
             self.stats.catchups_failed += 1;
             self.catchup_retry = Some(now.plus(CATCHUP_RETRY));
         }
+        if let Some(l) = self.lost_catchup.as_mut().filter(|l| l.taking) {
+            l.taking = false;
+            if !ok {
+                l.failed += 1;
+                self.lost_failed();
+            }
+        }
+    }
+
+    /// (S1 finding 3) A lost re-run's catch-up failed: past [`LOST_TAKES`], this machine gives the lost frame up
+    /// (`Agreement::give_up_hole`), so its pairs read out of sync with the reason said ([`LOST_GAVE_UP`]), and
+    /// pe-diverge repairs it. No catch-up of its own follows for this loss: one taker at a time (@diverge-eng).
+    fn lost_failed(&mut self) {
+        let Some(l) = self.lost_catchup.as_mut().filter(|l| !l.gave_up && l.failed >= LOST_TAKES) else { return };
+        l.gave_up = true;
+        let since = l.since;
+        crate::out!(
+            "re-run: no other player's copy of the world could be caught up from after {LOST_TAKES} tries: repairing \
+             it as out of sync from frame {}",
+            since.0
+        );
+        self.desync.set_reason(Some(LOST_GAVE_UP.to_string()));
+        self.agree.give_up_hole(since);
+        if self.lost_shown {
+            self.lost_shown = false;
+            self.show_status();
+        }
+    }
+
+    /// (S1 finding 3; @coordinator-opus's rulings on the shape @engine-architect, @diverge-eng and @fable-reviewer
+    /// agreed) The replica lost a late action's re-run (`RerunStatus::lost_since`): its world lacks that action, and
+    /// with it every frame from there, so no other member signs a world like it. This machine takes a signed image that
+    /// holds the action, as a stalled re-run's catch-up does ([`Self::catch_up`]): any present member may serve it, at
+    /// or below the settled frame h ([`Self::catchup_bound`]) and above the frame lost. Its pairs read "catching up"
+    /// meanwhile, which is what this machine is.
+    /// - The take needs two things of what this machine holds: every entry below the image's frame named in the chain
+    ///   log, which nothing prunes, and the entries from that frame up in memory for its job's feed. So the image is
+    ///   asked at or above `kept_from` too (@engine-architect).
+    /// - A world taken is checked as a history fetch's is ([`history_verdict`]): its first comparison with a member
+    ///   other than its donor must be in step, or the donor is skipped and the next member asked.
+    /// - [`LOST_TAKES`] failed catch-ups give the frame up to pe-diverge ([`Self::lost_failed`]). Never while a pair of
+    ///   this machine's reads out of sync, or pe-diverge takes: then pe-diverge's repair is the one taker.
+    /// - Alone, nobody holds a world to take: the player is told once ([`LOST_ALONE`]), and a member who comes later is
+    ///   asked then.
+    fn catch_up_lost(&mut self, p: Frame, now: HostTime) {
+        let s = self.replica.rerun_status();
+        match (s.lost_since, self.lost_catchup.as_mut()) {
+            (Some(f), Some(l)) => l.since = l.since.min(f),
+            (Some(f), None) => {
+                self.lost_catchup = Some(LostCatchup {
+                    since: f,
+                    seen: now,
+                    taking: false,
+                    failed: 0,
+                    skip: Vec::new(),
+                    verify: None,
+                    gave_up: false,
+                    alone_told: false,
+                });
+            }
+            (None, _) => {}
+        }
+        let me = self.local_member();
+        let pairs = self.agree.pair_states();
+        let Some(l) = self.lost_catchup.as_mut() else { return };
+        if let Some((donor, base)) = l.verify
+            && let Some(me) = me
+        {
+            match history_verdict(&pairs, me, donor, base) {
+                None => return,
+                Some(true) => l.verify = None,
+                Some(false) => {
+                    l.verify = None;
+                    l.skip.push(donor);
+                    l.failed += 1;
+                    crate::out!(
+                        "re-run: the copy of the world from {} put this machine out of step; asking another player",
+                        crate::leave::player(donor)
+                    );
+                    self.lost_failed();
+                    return;
+                }
+            }
+        }
+        if l.taking {
+            return;
+        }
+        // Nothing lost now (a world taken is in, or pe-diverge's repair cleared it): the catch-up is over.
+        let Some(lost) = s.lost_since else {
+            self.lost_catchup = None;
+            return;
+        };
+        if l.gave_up {
+            return;
+        }
+        let desynced = me.is_some_and(|me| {
+            pairs.iter().any(|v| (v.a == me || v.b == me) && matches!(v.state, pe_seams::PairState::Desynced { .. }))
+        });
+        if s.history.is_some()
+            || s.job.is_some()
+            || desynced
+            || self.image_join.is_some()
+            || self.history_check.is_some()
+            || self.take_waiting.is_some()
+            || self.diverge.as_ref().is_none_or(|d| d.d.taking())
+            || self.catchup_retry.is_some_and(|t| now < t)
+        {
+            return;
+        }
+        let others: Vec<MemberKey> = self.agree.present().into_iter().filter(|k| Some(*k) != me).collect();
+        let at_least = Frame(lost.0.saturating_add(1)).max(self.agree.kept_from());
+        // Until the settled frame passes the image's lowest frame (just after a return, h still climbs through the
+        // backlog), no image can be asked: it waits, as pe-diverge's take waits for its bound, and costs no try.
+        let unbounded = self.catchup_bound(Some(at_least)).is_none();
+        let Some(l) = self.lost_catchup.as_mut() else { return };
+        if others.is_empty() {
+            if !l.alone_told {
+                l.alone_told = true;
+                self.notices.push(LOST_ALONE.to_string());
+            }
+            return;
+        }
+        // Every member skipped: each is asked again, as the next round.
+        let mut from: Vec<MemberKey> = others.iter().copied().filter(|k| !l.skip.contains(k)).collect();
+        if from.is_empty() {
+            l.skip.clear();
+            from = others;
+        }
+        if unbounded {
+            return;
+        }
+        l.taking = true;
+        self.stats.catchups += 1;
+        crate::out!(
+            "re-run: a late action from frame {} couldn't be replayed here; taking another player's copy of the world",
+            lost.0
+        );
+        self.start_take(from, Some(at_least), p, now, true);
     }
 
     /// (M2 S1; the user's slow-player rulings: the world never freezes, catch-up is always automatic) A late entry's
@@ -3605,27 +3787,19 @@ impl Sim {
         ));
     }
 
-    /// (@fable-reviewer's (C) on the 5-minute absence) The replica refuses the cuts holding a late action it can't
-    /// re-run (`RerunStatus::lost_since`): once that has lasted [`LOST_SHOWN_AFTER_NS`], the player is told
-    /// ([`LOST_NOTICE`]) and [`LOST_STATUS`] stays on the status line until it ends (an import at rung 2).
+    /// (S1 finding 3) While a lost re-run's catch-up ([`Self::catch_up_lost`]) has gone on [`LOST_SHOWN_AFTER_NS`]
+    /// without its world in, the player is told ([`LOST_NOTICE`]), and [`LOST_STATUS`] stays on the status line until
+    /// it ends or gives up to pe-diverge (whose desync notice says why).
     fn check_lost(&mut self, now: HostTime) {
-        let lost = self.replica.rerun_status().lost_since.is_some();
-        match (lost, self.lost_seen) {
-            (true, None) => self.lost_seen = Some(now),
-            (false, Some(_)) => {
-                self.lost_seen = None;
-                if self.lost_shown {
-                    self.lost_shown = false;
-                    crate::out!("this machine can confirm the game again");
-                    self.show_status();
-                }
+        let catching = self.lost_catchup.as_ref().filter(|l| !l.gave_up && !l.alone_told);
+        let due = catching.is_some_and(|l| l.verify.is_none() && now.0.saturating_sub(l.seen.0) >= LOST_SHOWN_AFTER_NS);
+        if catching.is_none() && self.lost_shown {
+            self.lost_shown = false;
+            if self.lost_catchup.is_none() {
+                crate::out!("caught up from another player's copy of the world");
             }
-            _ => {}
-        }
-        if let Some(since) = self.lost_seen
-            && !self.lost_shown
-            && now.0.saturating_sub(since.0) >= LOST_SHOWN_AFTER_NS
-        {
+            self.show_status();
+        } else if due && !self.lost_shown {
             self.lost_shown = true;
             self.notices.push(LOST_NOTICE.to_string());
             self.show_status();
@@ -4509,6 +4683,7 @@ impl Sim {
             self.start_take(from, at_least, p, now, false);
         }
         self.catch_up(p, now);
+        self.catch_up_lost(p, now);
         let images = Instant::now();
         self.drive_images(p, &downs, now);
         self.stats.phases.images_ns += u64::try_from(images.elapsed().as_nanos()).unwrap_or(u64::MAX);

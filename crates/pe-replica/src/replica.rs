@@ -5074,9 +5074,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// (M2 F6 E, @engine-architect's row 5 window) The holes a signature record at `at` with vector `v` waits on: none
-    /// above a lost change (nothing will fill its hole, and the line's root there is the truth, whose Desynced starts
-    /// a repair), else `v`'s. A head's seq names every seq below it, so heads over a hole would name a set the state
-    /// doesn't hold, and a member that holds it would sign the same digest with another root (a false Desynced).
+    /// above a lost change (nothing will fill its hole, and the line's root there is the truth), else `v`'s. Its
+    /// signatures there read Desynced only while its heads name the others' set; after a long outage they lag the
+    /// others' (late entries above the lost one wait too), so its pairs read only catching up, and pe-app's catch-up
+    /// for a lost re-run repairs it (S1 finding 3, `Sim::catch_up_lost`). A head's seq names every seq below it, so
+    /// heads over a hole would name a set the state doesn't hold, and a member that holds it would sign the same
+    /// digest with another root (a false Desynced).
     fn sig_holes(&self, at: Frame, v: &Vector) -> Vec<Hole> {
         if self.rerun_lost.is_some_and(|l| l < at) {
             return Vec::new();
@@ -5234,8 +5237,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // applies the same chain's later entries, so its heads there name the late ones (a head's seq implies every
         // seq below it) while its root lacks them, and a member that has them signs the same digest with another root
         // (Desynced). The swap's passed records, or the live line's steps after it, record those frames again. Not above a
-        // lost change (@engine-architect): nothing will bring it in, so the live line's root there is the truth, and
-        // its Desynced is what starts a repair. A job that ends without a swap lifts the hold.
+        // lost change (@engine-architect): nothing will bring it in, so the live line's root there is the truth, and a
+        // Desynced from it, or pe-app's catch-up for a lost re-run when its set lags the others' (S1 finding 3), starts
+        // the repair. A job that ends without a swap lifts the hold.
         let held_from = self.first_unvouched(false, false);
         let window_low = held_from.map_or(window_low, |h| window_low.min(h));
         // A record over a hole the source hasn't declared void waits: the swap of the re-run that brings the entry in
