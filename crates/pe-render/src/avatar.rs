@@ -1,7 +1,7 @@
 //! The player avatar's asset (render.md 8.5): the fox, as scripts/avatar_pea.py converts it from the default avatar's
-//! seven palette GLBs into one PEA1 blob (data/avatar/fox.pea, compiled in). One skinned mesh, one skeleton
-//! (pe-anim), and a colour per slot per palette; a slot is a set of faces with one material in each palette (Chalk
-//! puts its collar's inside in the lining, the others in the mantle).
+//! GLB (@fox-astra's Fox 02, its palettes as material variants) into one PEA1 blob (data/avatar/fox.pea, compiled
+//! in). One skinned mesh, one skeleton (pe-anim), and a material per slot per palette; a slot is the faces of one of
+//! the GLB's primitives (fur, mantle, eyes...).
 //!
 //! Display only: nothing here changes what the simulation computes.
 
@@ -29,12 +29,23 @@ pub struct AvatarAsset {
     pub skeleton: Skeleton,
     pub vertices: Vec<SkinVertex>,
     pub indices: Vec<u16>,
-    /// Each slot's name: its material, then any palette that differs ("Mantle/chalk:Lining").
+    /// Each slot's name: its material ("Mantle").
     pub slots: Vec<String>,
-    /// Each palette's name and its colour per slot, linear RGBA.
-    pub palettes: Vec<(String, Vec<[f32; 4]>)>,
-    /// The clips (@avatar-modeler's: idle, walk, jump_start, jump_air, jump_land, run), each with whether it loops.
+    /// Each palette's name and its material per slot.
+    pub palettes: Vec<(String, Vec<SlotMaterial>)>,
+    /// The clips (@world-fable's: idle, walk, jump_start, jump_air, jump_land, run), each with whether it loops.
     pub clips: Vec<(Clip, bool)>,
+}
+
+/// One slot's material in one palette (glTF's metallic-roughness factors; the fox has no textures).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotMaterial {
+    /// Base colour, linear RGBA.
+    pub base: [f32; 4],
+    /// Emitted light, linear RGB (the eyes).
+    pub emissive: [f32; 3],
+    pub roughness: f32,
+    pub metalness: f32,
 }
 
 /// Footfall events in a clip (scripts/avatar_pea.py, from the clip's contacts).
@@ -46,7 +57,7 @@ pub const RIGHT_UP: u32 = 4;
 /// Why a PEA1 blob was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AvatarError {
-    /// Not a PEA1 blob of version 2.
+    /// Not a PEA1 blob of version 3.
     Header,
     /// The blob ends early or has bytes left over.
     Length,
@@ -96,7 +107,7 @@ impl AvatarAsset {
     /// Parse a PEA1 blob (the format is scripts/avatar_pea.py's docstring).
     pub fn parse(bytes: &[u8]) -> Result<AvatarAsset, AvatarError> {
         let mut r = Reader(bytes);
-        if r.take(4)? != b"PEA1" || r.u32()? != 2 {
+        if r.take(4)? != b"PEA1" || r.u32()? != 3 {
             return Err(AvatarError::Header);
         }
         let joints = r.u32()?;
@@ -122,8 +133,12 @@ impl AvatarAsset {
         let mut palettes = Vec::with_capacity(np);
         for _ in 0..np {
             let name = r.name()?;
-            let colours = (0..nslots).map(|_| r.f32s::<4>()).collect::<Result<Vec<_>, _>>()?;
-            palettes.push((name, colours));
+            let mut materials = Vec::with_capacity(nslots);
+            for _ in 0..nslots {
+                let (base, emissive, [roughness, metalness]) = (r.f32s::<4>()?, r.f32s::<3>()?, r.f32s::<2>()?);
+                materials.push(SlotMaterial { base, emissive, roughness, metalness });
+            }
+            palettes.push((name, materials));
         }
         let nclips = r.u32()?;
         let mut clips = Vec::with_capacity(nclips);
@@ -222,10 +237,19 @@ mod tests {
     #[test]
     fn the_fox_parses_with_its_counts_and_its_rest_pose_skins_to_the_identity() {
         let fox = AvatarAsset::parse(FOX_PEA).unwrap();
-        assert_eq!(fox.skeleton.len(), 120);
-        assert_eq!(fox.indices.len(), 3 * 4094);
-        assert_eq!(fox.palettes.len(), 7);
-        assert!(fox.slots.iter().any(|s| s == "Mantle/chalk:Lining"), "{:?}", fox.slots);
+        assert_eq!(fox.skeleton.len(), 68);
+        assert_eq!(fox.indices.len(), 3 * 6034);
+        let palettes: Vec<_> = fox.palettes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(palettes, ["lapis", "chalk", "ember", "cypress", "lagoon", "amethyst", "sunstone"]);
+        assert_eq!(fox.slots, ["Fur", "Mantle", "Lining", "Fold", "Hollow", "Ink", "Pad", "Ivory", "Clasp", "Eye"]);
+        // Only the eyes emit, in every palette; the clasp is metal (Fox 02's notes).
+        let (eye, clasp) = (9, 8);
+        for (name, m) in &fox.palettes {
+            for (k, s) in m.iter().enumerate() {
+                assert_eq!(s.emissive != [0.0; 3], k == eye, "{name} slot {k}: {s:?}");
+            }
+            assert!(m[clasp].metalness > 0.0, "{name}: {:?}", m[clasp]);
+        }
         assert!(fox.skeleton.find("hips").is_some() && fox.skeleton.find("head").is_some());
         // At rest, each joint's model transform undoes its inverse bind: the skin matrices are the identity, so the
         // skeleton's rest transforms and the inverse binds came through the conversion consistently.

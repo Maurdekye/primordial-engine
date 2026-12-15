@@ -811,14 +811,19 @@ The user asked (2026-12-01) for "the current version of the character model we h
 basic ik and some walking / jumping animations". Each player is drawn as the default avatar, the fox, in one of its
 seven palettes. Display only: nothing here changes what the simulation computes.
 
-- **The asset:** scripts/avatar_pea.py converts the seven palette GLBs into one PEA1 blob
-  (`crates/pe-render/data/avatar/fox.pea`, compiled in; `--check` reconverts and compares). The conversion only
-  copies bytes, so the blob is the same on every machine. It holds:
-  - one skinned mesh: 4,094 triangles, 120 joints, at most 4 weights per vertex;
+- **The asset:** @fox-astra's Fox 02 [the user, 2026-12-12: "make that the new model"], with @world-fable's clips.
+  scripts/avatar_pea.py converts its GLB into one PEA1 blob, version 3 (`crates/pe-render/data/avatar/fox.pea`,
+  compiled in; `--check` reconverts and compares). The conversion only copies bytes, so the blob is the same on every
+  machine. It holds:
+  - one skinned mesh: 6,034 triangles, 68 joints, at most 4 weights per vertex. The joints carry the engine's VRM
+    1.0 names, mapped from the asset's by rule (`UpperArm.L` is `leftUpperArm`; the asset's thumb Proximal,
+    Intermediate and Distal are VRM's Metacarpal, Proximal and Distal);
   - the clips: idle, walk (1.1 m/s), run (5.0 m/s), jump_start, jump_air and jump_land, all in place, with the walk's
     and run's footfalls as events;
-  - a colour per slot per palette. A slot is a set of faces with one material in each palette: Chalk puts the
-    inside of its collar in the lining, where the other six use the mantle.
+  - a material per slot per palette: base colour, emissive, roughness and metalness, from the GLB's
+    KHR_materials_variants (one variant per palette, one primitive per slot: fur, mantle, lining, fold, hollow, ink,
+    pad, ivory, clasp, eye). Only the eyes emit, and the clasp is half metal. The GLB's KHR_materials_specular is not
+    read: the scene's shading has one dielectric reflectance.
 - **pe-anim** samples and blends the clips and holds the IK: analytic two-bone and aim. It is pure Rust on pe-core's
   deterministic maths, with no ozz code or port as a dependency (ozz-animation was read as a reference only). Every
   solver is total: degenerate inputs have stated tie rules and never give NaN.
@@ -858,7 +863,7 @@ seven palettes. Display only: nothing here changes what the simulation computes.
 - **Drawing** (skin.rs, skin.wgsl): the mesh and palettes are uploaded once. Each frame, each fox's joint matrices go
   into a storage buffer, its origin minus the frame's anchor taken in f64 before the cast (5). All foxes are one
   instanced draw in the scene pass, before anything blended, and one in the shadow pass. skin.wgsl follows lit.wgsl,
-  so light, shadow and fog match the scene's. The fox replaces its player's capsule, head sphere and hand markers (6)
+  so light, shadow and fog match the scene's; each vertex's slot picks its palette's material. The fox replaces its player's capsule, head sphere and hand markers (6)
   [the user, v0.1.3: "drop the spheres on the hands please"]: the fox's own hands show where the hands are. The hand
   bodies stay in the simulation unchanged (they still grab and hold), and what a hand holds is its own object and
   stays drawn. A tracked hand's joints, which stand in for its hand marker (5), go with it: `draw_tracked_joints`
