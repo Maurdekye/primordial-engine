@@ -2733,6 +2733,34 @@ fn after_a_history_swap_hold_at_serves_the_new_history() {
     assert_eq!(oracle.root_of_set(f, &heads, &all), Ok(root), "the new history's state at {f:?}");
 }
 
+/// (@world-chunks' keeper row, pe-app) Well after a history swap, a hold the swap's own held root can't answer (its
+/// lower bound above T) is served from the new history's kept states. Before the fix the set cursor and its marks
+/// still counted from the old line's base, so every kept state's vector (based on the image's root) failed the set
+/// check, and the member served no image again.
+#[test]
+fn well_after_a_history_swap_a_kept_state_of_the_new_history_is_served() {
+    let (mut live, mut s, mut oracle, mut all, g, mut present, _) = history_fetched(None);
+    let t = live.rerun_floor().expect("the history swap's T");
+    let end = present + 400;
+    let mut answer = pe_seams::HoldAt::Pending;
+    while present < end {
+        present += 8;
+        live.advance(Frame(present), &mut s);
+        oracle.advance(Frame(present), &mut all);
+        if present >= t.0 + 240 {
+            answer = live.hold_within(Frame(present - 8), Some(Frame(present - 64)), &s);
+            if !matches!(answer, pe_seams::HoldAt::Pending) {
+                break;
+            }
+        }
+    }
+    let pe_seams::HoldAt::Held(f, root, heads) = answer else {
+        panic!("no state served {present} frames on (T {t:?}, g {g:?}): {answer:?}");
+    };
+    assert!(f >= Frame(present - 64) && f <= Frame(present - 8), "{f:?} at present {present}");
+    assert_eq!(oracle.root_of_set(f, &heads, &all), Ok(root), "the new history's state at {f:?}");
+}
+
 /// (M2 A4, @api-eng; @engine-architect's list) A history fetch's job cancelled once checked (the driver couldn't
 /// re-base), before its swap: no swap, nothing counted, no history job after, the live state, frame and vector
 /// untouched at the cancel, no held state of the image left, and the live line's root as it was. A cancel with no job
