@@ -1109,6 +1109,17 @@ impl Core {
   `pe-net/tests/thread.rs`, real UDP on loopback].
   - **Waking it:** the simulation thread's handle queues a command, then sends an empty datagram to the thread's
     socket from a loopback socket of its own. The Core never sees empty datagrams.
+  - **No receive timeout on the socket:** a reader thread of its own (`pe-net-rx`, `pe_net::udp::UdpReader`)
+    blocks in `recv_from` with no deadline and hands each datagram over a bounded channel (128). The network thread
+    waits on that channel until `poll_timeout`, takes what is queued first in each pass, and gives the Core each
+    datagram at its receive time (never before the last time the Core was given). On Windows, a receive under
+    `SO_RCVTIMEO` that expired as a datagram arrived later wrote its I/O status block into the network thread's
+    stack and zeroed a return address's low 32 bits (hosted runs 47136341870, 49478698858, 49487877179) [V dumps,
+    standalone repro]. Nothing in the workspace sets a UDP receive timeout (`pe-net/tests/no_socket_timeouts.rs`).
+    The reader shares the socket (`Arc`), never a duplicate (`try_clone`). With duplicates, on Windows a stopped
+    session's port stayed bound 5-16 ms after the last close and refused an immediate rebind (pe-app's session
+    tests, 9 runs in 19; shared, 0 in 8) [V local Windows runs]; that duplication is the cause is [I] (a standalone
+    loop didn't reproduce it).
   - **After a send,** the Core's `poll_timeout` is now, so a new message never waits for an unrelated timer.
   - **Link statistics** come back as messages every 100 ms rather than through a shared lock, and the handle's
     `link` returns the latest it has taken in.

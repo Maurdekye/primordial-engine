@@ -3912,26 +3912,28 @@ B's console {notices_b:?}",
     impl Relay {
         fn start_on(bind: SocketAddr, machine: SocketAddr, dark: Arc<std::sync::atomic::AtomicBool>) -> Relay {
             use std::sync::atomic::Ordering;
-            let socket = UdpSocket::bind(bind).unwrap();
-            socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            let socket = Arc::new(UdpSocket::bind(bind).unwrap());
+            // No receive timeout on the socket (pe_net::udp).
+            let reader = pe_net::udp::UdpReader::spawn(&socket, "relay-rx", 1024).unwrap();
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let halt = stop.clone();
             let join = std::thread::spawn(move || {
-                let mut buf = vec![0u8; 65_536];
                 let mut peer: Option<SocketAddr> = None;
                 while !halt.load(Ordering::Relaxed) {
-                    let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
-                    if dark.load(Ordering::Relaxed) {
-                        continue;
+                    let Ok(d) = reader.recv_timeout(Duration::from_millis(20)) else { continue };
+                    let from = d.from;
+                    if !dark.load(Ordering::Relaxed) {
+                        let to = if from == machine {
+                            peer
+                        } else {
+                            peer = Some(from);
+                            Some(machine)
+                        };
+                        if let Some(to) = to {
+                            let _ = socket.send_to(&d.data, to);
+                        }
                     }
-                    let to = if from == machine {
-                        let Some(p) = peer else { continue };
-                        p
-                    } else {
-                        peer = Some(from);
-                        machine
-                    };
-                    let _ = socket.send_to(&buf[..n], to);
+                    reader.recycle(d.data);
                 }
             });
             Relay { stop, join: Some(join) }

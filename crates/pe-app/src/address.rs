@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pe_net::status::Asker;
+use pe_net::udp::UdpReader;
 use pe_net_crypto::identity::{Identity, Invite, Pin};
 use pe_net_crypto::status::{StatusCard, Visibility as CardVisibility};
 use pe_seams::world_api::{ApplyOpts, Caller, Query, RefusalCode, Status, Transaction, WorldApi};
@@ -364,11 +365,12 @@ pub fn parse_address(s: &str) -> Result<SocketAddr, String> {
 pub fn query(addr: SocketAddr, wait: Duration) -> Result<Found, String> {
     let bind: SocketAddr =
         if addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let socket = UdpSocket::bind(bind).map_err(|e| format!("couldn't open a socket to ask {addr}: {e}"))?;
+    let socket = Arc::new(UdpSocket::bind(bind).map_err(|e| format!("couldn't open a socket to ask {addr}: {e}"))?);
+    // No receive timeout on the socket (pe_net::udp: on Windows one could write into this thread's stack).
+    let reader = UdpReader::spawn(&socket, "query-rx", 16).map_err(|e| format!("couldn't listen for {addr}: {e}"))?;
     let start = Instant::now();
     let host = || HostTime(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX));
     let mut asker = Asker::new(wait, 4);
-    let mut buf = [0u8; 2048];
     let mut next_send = Duration::ZERO;
     while start.elapsed() < wait {
         if start.elapsed() >= next_send {
@@ -377,10 +379,10 @@ pub fn query(addr: SocketAddr, wait: Duration) -> Result<Found, String> {
             next_send = start.elapsed() + RETRY;
         }
         let left = wait.saturating_sub(start.elapsed()).min(next_send.saturating_sub(start.elapsed()));
-        socket.set_read_timeout(Some(left.max(Duration::from_millis(1)))).map_err(|e| e.to_string())?;
-        if let Ok((n, from)) = socket.recv_from(&mut buf)
-            && let Some(a) = asker.answer(host(), from, &buf[..n])
-        {
+        let Ok(d) = reader.recv_timeout(left.max(Duration::from_millis(1))) else { continue };
+        let answer = asker.answer(host(), d.from, &d.data);
+        reader.recycle(d.data);
+        if let Some(a) = answer {
             let card = StatusCard::verify(&a.card).map_err(|e| format!("{addr} answered with a bad card: {e}"))?;
             return Ok(Found { card, from: a.from, rtt: a.rtt });
         }

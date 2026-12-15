@@ -180,17 +180,14 @@ fn over_loopback_the_session_s_socket_answers_and_still_takes_a_join() {
     let mut b = NetHandle::spawn(Core::new(Config::new(hello(), false), ib, [2; 32]).unwrap(), sb, clock.clone(), 4096)
         .unwrap();
 
-    let asker_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    asker_socket.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let asker_socket = std::sync::Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    // No receive timeout on the socket (pe_net::udp).
+    let reader = pe_net::udp::UdpReader::spawn(&asker_socket, "asker-rx", 16).unwrap();
     let mut asker = Asker::new(Duration::from_secs(2), 8);
-    let mut buf = [0u8; 2048];
-    let mut ask = |asker: &mut Asker, nonce: u8| {
+    let ask = |asker: &mut Asker, nonce: u8| {
         let q = asker.ask(clock(), addr_a, [nonce; 8], false);
         asker_socket.send_to(&q, addr_a).unwrap();
-        match asker_socket.recv_from(&mut buf) {
-            Ok((n, from)) => Some((from, buf[..n].to_vec())),
-            Err(_) => None,
-        }
+        reader.recv_timeout(Duration::from_millis(300)).ok().map(|d| (d.from, d.data))
     };
 
     assert_eq!(ask(&mut asker, 1), None, "a Closed session answers nothing at all");

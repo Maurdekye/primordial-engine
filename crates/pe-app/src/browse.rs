@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pe_net::status::Asker;
+use pe_net::udp::UdpReader;
 use pe_net_crypto::status::StatusCard;
 use pe_seams::{HostTime, MemberKey};
 
@@ -368,17 +369,25 @@ fn poll(
     me: Option<MemberKey>,
     dir: &Path,
 ) {
-    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| s.set_broadcast(true).map(|()| s)) {
-        Ok(s) => s,
+    let socket =
+        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| s.set_broadcast(true).map(|()| Arc::new(s))) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::err!("browse: the Sessions page's socket didn't open ({e}); the page lists nothing");
+                return;
+            }
+        };
+    // No receive timeout on the socket (pe_net::udp: on Windows one could write into this thread's stack).
+    let reader = match UdpReader::spawn(&socket, "browse-rx", 256) {
+        Ok(r) => r,
         Err(e) => {
-            crate::err!("browse: the Sessions page's socket didn't open ({e}); the page lists nothing");
+            crate::err!("browse: the Sessions page's reader didn't start ({e}); the page lists nothing");
             return;
         }
     };
     let start = Instant::now();
     let host = || HostTime(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX));
     let mut asker = Asker::new(ROUND, 256);
-    let mut buf = [0u8; 2048];
     // LAN domains by the address that answered, with when they last did.
     let mut lan: BTreeMap<SocketAddr, (Row, Instant)> = BTreeMap::new();
     // Favourites' latest answers by their address text, with the round they came in.
@@ -417,9 +426,11 @@ fn poll(
         let until = Instant::now() + ROUND;
         while Instant::now() < until && !stop.load(Ordering::Acquire) {
             let left = until.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
-            let _ = socket.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-            let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
-            let Some(answer) = asker.answer(host(), from, &buf[..n]) else { continue };
+            let Ok(d) = reader.recv_timeout(left.max(Duration::from_millis(1))) else { continue };
+            let from = d.from;
+            let answer = asker.answer(host(), from, &d.data);
+            reader.recycle(d.data);
+            let Some(answer) = answer else { continue };
             let Ok(card) = StatusCard::verify(&answer.card) else { continue };
             let now_unix = crate::net::unix_now();
             if let Some(asks) = asked_for.get(&answer.asked) {

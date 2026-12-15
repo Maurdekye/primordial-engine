@@ -1,6 +1,9 @@
 //! The network thread (transport.md 7): it owns the UDP socket and a [`Core`], waits on the socket until the
 //! Core's next timeout, feeds it what arrives, and sends what it returns.
 //!
+//! - **Receiving:** a [`UdpReader`] thread (`pe-net-rx`) blocks on the socket with no timeout and hands datagrams
+//!   over; the deadline is its channel's. The socket never has a receive timeout: on Windows one that expired as a
+//!   datagram arrived wrote into this thread's stack (udp.rs).
 //! - **To and from the simulation thread:** bounded queues. [`NetHandle`] is the simulation thread's end and
 //!   implements seam S4's `Transport`; nothing on it blocks. A command the full queue can't take waits in the
 //!   handle's own overflow, in order, and goes on the next `send`, `poll` or `events`: a burst (a catch-up) or a
@@ -27,7 +30,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+use crate::udp::{Datagram, UdpReader};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -43,6 +48,10 @@ use crate::lifecycle::{Refusal, Welcome};
 
 /// How often link statistics come back.
 const STATS_EVERY: Duration = Duration::from_millis(100);
+/// Datagrams the reader thread holds for this one (udp.rs): about the OS receive buffer's depth before the reader
+/// (64 KB, some 50 full-size packets), with room for a burst; past it the socket's own buffer fills as before.
+const READ_QUEUE: usize = 128;
+
 /// The longest wait on the socket, so statistics stay fresh.
 const MAX_WAIT: Duration = Duration::from_millis(100);
 /// Voice packets each way between the voice end and the thread: 24 out (360 ms of one speaker, both tiers), 256 in.
@@ -267,12 +276,7 @@ impl NetHandle {
         arrival: Option<Arrival>,
     ) -> io::Result<Self> {
         let frame_clock = core.frame_clock();
-        let local = socket.local_addr()?;
-        let wake_to = match local.ip() {
-            IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::new(Ipv4Addr::LOCALHOST.into(), local.port()),
-            IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::new(Ipv6Addr::LOCALHOST.into(), local.port()),
-            _ => local,
-        };
+        let wake_to = crate::udp::loopback_to(socket.local_addr()?);
         let waker = UdpSocket::bind(SocketAddr::new(
             if wake_to.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() },
             0,
@@ -468,21 +472,50 @@ struct Voice {
 }
 
 fn run(
-    mut core: Core,
+    core: Core,
     socket: UdpSocket,
+    clock: HostClock,
+    cmds: Receiver<Command>,
+    out: (SyncSender<Output>, Option<Arrival>),
+    life: (SyncSender<Lifecycle>, usize, Arc<AtomicU64>, Arc<AtomicU64>),
+    voice: Voice,
+) -> io::Result<()> {
+    // No timeout on the socket (udp.rs: on Windows a timed-out receive could write into this thread's stack).
+    let socket = Arc::new(socket);
+    let reader = UdpReader::spawn(&socket, "pe-net-rx", READ_QUEUE)?;
+    let ran = run_on(core, &socket, &reader, clock, cmds, out, life, voice);
+    // A stopped handle leaves no reader thread behind (a session restarted in-game starts a new one).
+    let stopped = reader.stop();
+    ran?;
+    if stopped { Ok(()) } else { Err(io::Error::other("the socket's reader thread didn't stop")) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_on(
+    mut core: Core,
+    socket: &UdpSocket,
+    reader: &UdpReader,
     clock: HostClock,
     cmds: Receiver<Command>,
     (out, arrival): (SyncSender<Output>, Option<Arrival>),
     (life, life_cap, life_dropped, no_link): (SyncSender<Lifecycle>, usize, Arc<AtomicU64>, Arc<AtomicU64>),
     voice: Voice,
 ) -> io::Result<()> {
-    let mut buf = vec![0u8; 65_536];
     let mut backlog: VecDeque<Output> = VecDeque::new();
     let mut life_backlog: VecDeque<Lifecycle> = VecDeque::new();
     let mut life_open = true;
     let mut next_stats = clock();
+    // The last time the Core was given: a datagram's time is its receive time but never earlier than this, so the
+    // Core's time never goes back.
+    let mut given = clock();
     loop {
-        let now = clock();
+        // What waited in the reader's queue first, each at its own receive time, so a busy pass doesn't age it
+        // (@engine-architect: the wait would inflate quinn's RTT samples and delay its acks). At most a queue's
+        // worth: under a flood the reader refills it as fast as this drains, and the commands (Stop among them) and
+        // the timers still get their turn every pass.
+        reader.take_waiting(READ_QUEUE, |d| feed(&mut core, reader, &clock, &mut given, d))?;
+        let now = clock().max(given);
+        given = now;
         while let Ok(c) = cmds.try_recv() {
             match c {
                 Command::Send { to, lane, bytes } => core.send(to, lane, bytes),
@@ -499,7 +532,7 @@ fn run(
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);
                 }
-                Command::Stop => return shut(&mut core, &socket, now),
+                Command::Stop => return shut(&mut core, socket, now),
             }
         }
         no_link.store(core.no_link_drops(), Ordering::Relaxed);
@@ -561,7 +594,7 @@ fn run(
                     break;
                 }
                 // The handle is gone without a stop (its `Drop` stops first, so this is a backstop).
-                Err(TrySendError::Disconnected(_)) => return shut(&mut core, &socket, now),
+                Err(TrySendError::Disconnected(_)) => return shut(&mut core, socket, now),
             }
         }
         if arrived && let Some(a) = &arrival {
@@ -571,12 +604,23 @@ fn run(
             .poll_timeout()
             .map_or(MAX_WAIT, |t| Duration::from_nanos(u64::try_from(t.0 - now.0).unwrap_or(0)))
             .clamp(Duration::from_micros(500), MAX_WAIT);
-        socket.set_read_timeout(Some(wait))?;
-        match socket.recv_from(&mut buf) {
-            Ok((0, _)) => {} // a wake-up
-            Ok((n, from)) => core.handle_datagram(clock(), from, &buf[..n]),
-            // Timeouts, and on Windows an ICMP port-unreachable surfacing as a reset: nothing to read.
-            Err(_) => {}
+        match reader.recv_timeout(wait) {
+            Ok(d) => feed(&mut core, reader, &clock, &mut given, d),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            // The reader thread is gone: nothing more can arrive.
+            Err(e) => return Err(e),
         }
     }
+}
+
+/// Hand `d` to the Core at its receive time on the host clock, never before `given`, the last time the Core was
+/// given, which it then becomes. An empty datagram is a wake-up: nothing for the Core.
+fn feed(core: &mut Core, reader: &UdpReader, clock: &HostClock, given: &mut HostTime, d: Datagram) {
+    if !d.data.is_empty() {
+        let waited = i64::try_from(d.at.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        let t = HostTime(clock().0.saturating_sub(waited).max(given.0));
+        *given = t;
+        core.handle_datagram(t, d.from, &d.data);
+    }
+    reader.recycle(d.data);
 }

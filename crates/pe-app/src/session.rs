@@ -2199,6 +2199,9 @@ mod tests {
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
         let _ = a.stop(&AtomicBool::new(false));
+        // A's port stays held by a socket that never answers, so a parallel test's session can't take the freed port
+        // and answer B's join with another key (a local run, 2026-12-15: "peer key is not the pinned key").
+        let _nobody = std::net::UdpSocket::bind(spec_a.listen).ok();
         let port = free_port();
         let (spec_b, (kept_b, voice)) = (spec(52, port), kept_with_voice());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
