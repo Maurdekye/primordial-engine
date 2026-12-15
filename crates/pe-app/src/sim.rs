@@ -890,6 +890,9 @@ pub struct Sim {
     /// The running hold job's own bounds (`at_or_below`, `at_least`): its "nothing" or "not yet" answers only the
     /// waiters they cover ([`crate::image::hold_step`]).
     hold_bounds: (Frame, Option<Frame>),
+    /// Per asker told `NotYet`, the term last logged as its cause ([`not_yet_term`]): said again only when it changes,
+    /// and forgotten once the asker is answered otherwise.
+    not_yet_said: BTreeMap<MemberKey, String>,
     /// The cut grid's step in frames (`NodeConfig::cut_every`): a join's image bound rounds up to it (fix (a),
     /// [`Sim::with_cut_every`]). 0.1 s at the clock's rate until the session sets its own.
     cut_every: u64,
@@ -1207,6 +1210,32 @@ impl WorldFacts for AdmitFacts<'_> {
     fn stamp(&self) -> Option<Frame> {
         Some(self.2)
     }
+}
+
+/// Why a donor answered an image ask `NotYet`, for the log: every term at or below the ask's `bound` that holds its
+/// image bound there (pe-replica's `image_bound` takes their minimum, so each must clear before the ask is served): an
+/// entry it holds that its world lacks (`lacked_from`, the no-keeper serve guard: until its history fetch's swap, or
+/// for good once it gave that up), a change it couldn't apply (`unapplied`: a lost re-run or a late module), and a
+/// re-run under way (`RerunStatus::under_way`: its late entries, or a swap not yet final). With none, the bound's grid
+/// frame is under the joiner's `Admit`, or a hold RerunStatus doesn't show (a preview or a module's) stands.
+fn not_yet_term(bound: Frame, lacked_from: Option<Frame>, unapplied: Option<Frame>, rerun: bool) -> String {
+    let mut terms = Vec::new();
+    if let Some(f) = lacked_from.filter(|f| *f <= bound) {
+        terms.push(format!("it lacks entries from frame {} (until its history fetch brings them in)", f.0));
+    }
+    if let Some(f) = unapplied.filter(|f| *f <= bound) {
+        terms.push(format!("its world lacks a change from frame {} (a lost re-run or a late module)", f.0));
+    }
+    if rerun {
+        terms.push("a re-run is under way (its late entries, or a swap not yet final)".to_string());
+    }
+    if terms.is_empty() {
+        terms.push(
+            "its newest grid frame in the ask is under the joiner's admission (or a preview or module hold, not shown)"
+                .to_string(),
+        );
+    }
+    terms.join("; ")
 }
 
 pub trait NetHook: Send {
@@ -1612,6 +1641,7 @@ impl Sim {
             history_check: None,
             hold_waiters: None,
             hold_bounds: (Frame(0), None),
+            not_yet_said: BTreeMap::new(),
             cut_every,
             image_verifier: Arc::new(pe_net_crypto::identity::StrictVerifier),
             removed: None,
@@ -2569,11 +2599,28 @@ impl Sim {
 
     /// (Fix (a)) Refuse `askers` `NotYet`: nothing at or above their `Admit` within this donor's bound yet, with the
     /// donor's estimate of when its bound passes it (at least 100 ms; @engine-architect).
+    /// Each asker's first `NotYet`, and each change of its cause, is logged with the term behind it
+    /// ([`not_yet_term`]).
     fn not_yet(&mut self, askers: Vec<MemberKey>, retry_after_frames: u64) {
         let rate = u64::from(self.clock.rate_hz()).max(1);
         let retry_after_us = (retry_after_frames.saturating_mul(1_000_000) / rate).max(100_000);
+        let status = self.replica.rerun_status();
+        let unapplied = [status.unapplied_from, status.lost].into_iter().flatten().min();
         if let Some(d) = self.diverge.as_mut() {
             for a in askers {
+                if let Some((bound, least)) = d.d.image_ask(a) {
+                    let term = not_yet_term(bound, status.lacked_from, unapplied, status.under_way);
+                    if self.not_yet_said.get(&a) != Some(&term) {
+                        let least = least.map_or_else(|| "-".to_string(), |l| l.0.to_string());
+                        crate::out!(
+                            "image: {} told not yet (ask {least}..={}, again in {} ms): {term}",
+                            crate::leave::player(a),
+                            bound.0,
+                            retry_after_us / 1000
+                        );
+                        self.not_yet_said.insert(a, term);
+                    }
+                }
                 self.stats.image_answers += 1;
                 d.d.refuse_image(a, pe_diverge::ImageRefusal::NotYet { retry_after_us });
             }
@@ -2584,6 +2631,7 @@ impl Sim {
     /// from agreement or the images this member re-based on, the frame signed (crate::image::serve).
     fn answer_ask(&mut self, asker: MemberKey, held: Option<(Frame, pe_seams::Hash, Vec<pe_seams::ChainHead>)>) {
         self.stats.image_answers += 1;
+        self.not_yet_said.remove(&asker);
         let nonces: BTreeMap<pe_seams::ChainId, pe_diverge::Nonce> = (held.iter())
             .flat_map(|(_, _, heads)| heads.iter())
             .filter_map(|h| {
@@ -17436,5 +17484,20 @@ pub(crate) mod tests {
         assert!(run.shortest_shed().is_some_and(|g| g >= 11), "{:?}", run.shortest_shed());
         assert!(run.gone().is_some_and(|f| f <= 35 * 60), "gone at frame {:?}", run.gone());
         assert!(behind <= 2, "A's view {behind} frames behind");
+    }
+
+    /// The causes a donor logs for a `NotYet`: every term at or below the ask's bound (the image bound is their
+    /// minimum, so each must clear), and the grid only when none stands.
+    #[test]
+    fn a_not_yet_names_the_terms_that_hold_the_image_bound() {
+        let t = |lacked: Option<u64>, unapplied: Option<u64>, rerun: bool| {
+            not_yet_term(Frame(900), lacked.map(Frame), unapplied.map(Frame), rerun)
+        };
+        let all = t(Some(700), Some(600), true);
+        assert!(all.contains("lacks entries from frame 700") && all.contains("lacks a change from frame 600"), "{all}");
+        assert!(all.contains("re-run is under way") && !all.contains("grid frame"), "{all}");
+        let above = t(Some(950), Some(901), false);
+        assert!(above.contains("grid frame") && !above.contains("lacks"), "{above}");
+        assert!(t(None, Some(901), true).starts_with("a re-run is under way"));
     }
 }
