@@ -12570,6 +12570,8 @@ pub(crate) mod tests {
         ever_lost: bool,
         /// (S1 finding 3) Every notice it was told, in order.
         notices: Vec<String>,
+        /// (S1 finding 3) Whether the catch-up's status line ([`LOST_STATUS`]) is still up at the end.
+        lost_shown: bool,
     }
 
     /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
@@ -12634,6 +12636,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            again: None,
         };
         absence_run(&a)
     }
@@ -12664,6 +12667,8 @@ pub(crate) mod tests {
         /// (S1 finding 3) Every catch-up the dark member starts fails as if no member served it (`Sim::fail_join`);
         /// pe-diverge's takes are left alone.
         refuse_catchups: bool,
+        /// (S1 finding 3) Given, the dark member goes dark a second time over this window, the same way.
+        again: Option<(f64, f64)>,
     }
 
     /// [`cliff_dark_run`]'s run for any [`Absence`]: `n` members of the ball pit on scripted time, 25 ms apart each
@@ -12686,6 +12691,7 @@ pub(crate) mod tests {
             in_only,
             refuse_catchups,
             into_dark_ms,
+            again,
             ..
         } = a.clone();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -12776,6 +12782,19 @@ pub(crate) mod tests {
         for f in 1..=frames {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
+            // The second dark window replaces the first once that one is over.
+            if let Some(w) = again
+                && f == (dark.1 * 60.0).ceil() as u64 + 1
+            {
+                let w = (ns(w.0), ns(w.1));
+                let mut windows = hub.dark.lock().expect("the dark windows");
+                for a in 0..n - 1 {
+                    windows.insert((k[a], k[n - 1]), w);
+                    if !in_only {
+                        windows.insert((k[n - 1], k[a]), w);
+                    }
+                }
+            }
             for (i, (sim, _, _)) in sims.iter_mut().enumerate() {
                 let t = std::time::Instant::now();
                 if let Some((_, r)) = sim.tick(now) {
@@ -12933,6 +12952,7 @@ pub(crate) mod tests {
                     catchups_failed: sim.stats.catchups_failed,
                     ever_lost: ever_lost[i],
                     notices: std::mem::take(&mut notices[i]),
+                    lost_shown: sim.lost_shown,
                 }
             })
             .collect();
@@ -13014,6 +13034,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            again: None,
         };
         (frames, absence_reported(&a))
     }
@@ -13325,6 +13346,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            again: None,
         };
         // Long enough after the return to see the returner's own confirmations back within the bound.
         let after_s = after_s.max(returner_wait_bound(&a) as f64 / 60.0 + 20.0);
@@ -15017,6 +15039,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            again: None,
         };
         let run = absence_reported(&a);
         for (i, m) in run.members.iter().enumerate() {
@@ -15042,12 +15065,14 @@ pub(crate) mod tests {
             in_only: true,
             refuse_catchups,
             into_dark_ms: Some(into_dark_ms),
+            again: None,
         };
         let run = absence_reported(&a);
         for (i, m) in run.members.iter().enumerate() {
             println!(
-                "LOST into member 2 {into_dark_ms} ms, member {i}: in step {}, ever lost {}, lost since {:?}, catch-ups {} (failed {}), \
-                 desyncs {}, worlds taken {} (cured {}), standing {}, rung failures {}, final {}, settled {}, notices {:?}",
+                "LOST into member 2 {into_dark_ms} ms, member {i}: in step {}, ever lost {}, lost since {:?}, \
+                 catch-ups {} (failed {}), desyncs {}, worlds taken {} (cured {}), standing {}, rung failures {}, \
+                 final {}, settled {}, notices {:?}",
                 m.in_step,
                 m.ever_lost,
                 m.rerun.lost_since,
@@ -15096,6 +15121,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// At two players (@engine-architect's and @neon-reviewer's Highs on 6dae99a23): the only other member is the
+    /// donor, so no third member compares the world taken. The swap is the check there, and a second loss later
+    /// catches up too. Member 1 (no entry log on disk) can't receive for 34 s from 3 s and again from 50 s, its
+    /// incoming links 1.7 s. It ends in step with nothing lost, nobody read out of sync, and the catch-up's status line is down.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "seconds of two members in the ball pit: release (--include-ignored)")]
+    fn at_two_players_each_lost_re_run_catches_up_and_the_status_line_clears() {
+        let a = Absence {
+            n: 2,
+            keep_s: 30.0,
+            dark: (3.0, 37.0),
+            stagger_s: 0.0,
+            frames: 140 * 60,
+            cost: None,
+            spill: vec![true, false],
+            body_bytes: None,
+            link_ms: 25,
+            in_only: true,
+            refuse_catchups: false,
+            into_dark_ms: Some(1_700),
+            again: Some((50.0, 84.0)),
+        };
+        let run = absence_reported(&a);
+        for (i, m) in run.members.iter().enumerate() {
+            println!(
+                "TWO member {i}: in step {}, ever lost {}, lost since {:?}, catch-ups {} (failed {}), desyncs {}, \
+                 final {}, status up {}, notices {:?}",
+                m.in_step,
+                m.ever_lost,
+                m.rerun.lost_since,
+                m.catchups,
+                m.catchups_failed,
+                m.diverged,
+                m.final_frame,
+                m.lost_shown,
+                m.notices
+            );
+        }
+        let m1 = &run.members[1];
+        assert!(m1.ever_lost, "member 1's re-run was never lost, so the row tests nothing: {m1:?}");
+        assert!(m1.catchups - m1.catchups_failed >= 2, "member 1 caught up after each loss: {m1:?}");
+        assert!(!m1.lost_shown, "member 1's catch-up status line is still up: {m1:?}");
+        assert_all_caught_up(&a, &run);
+        for (i, m) in run.members.iter().enumerate() {
+            assert_eq!(m.diverged, 0, "member {i}: a catch-up is no desync: {m:?}");
+        }
+    }
+
     /// The give-up (@engine-architect's bound, ruled by @coordinator-opus): when no member serves a lost re-run's
     /// catch-up (the row fails each one), after 3 tries (`LOST_TAKES`) member 2 gives the frame up, its pairs read out of
     /// sync with the reason said, and pe-diverge repairs it by a world taken. No catch-up starts after the give-up, so
@@ -15116,6 +15189,7 @@ pub(crate) mod tests {
         );
         let said = "Couldn't catch up from another player's copy of the world. Repairing it as out of sync.";
         assert!(m2.notices.iter().any(|n| n.contains(said)), "member 2 was told why ({said:?}): {:?}", m2.notices);
+        assert!(m2.lost_told <= 1 && !m2.lost_shown, "member 2: one catch-up notice, its status line down: {m2:?}");
         assert_all_caught_up(&a, &run);
     }
 
