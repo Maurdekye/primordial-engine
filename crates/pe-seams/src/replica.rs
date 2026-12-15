@@ -779,8 +779,12 @@ pub enum Lacking {
     /// An entry this member holds and its world lacks, stamped at `from` ([`RerunStatus::lacked_from`]): a history
     /// fetch's swap, or a world taken, brings it in.
     Entries,
-    /// A lost re-run's low ([`RerunStatus::lost`]): only a world taken brings its entries in.
+    /// A lost re-run's low ([`RerunStatus::lost`]): a world taken, or a history fetch's job (whose start clears it),
+    /// brings its entries in.
     LostRerun,
+    /// A module counted gone here, from its activation: gone stays gone until an import (a world taken, or a history
+    /// fetch's swap); `replay_late_modules` never re-runs its frames (@engine-architect, replica.rs 8096-8099).
+    ModuleGone,
 }
 
 /// S2. Object-safe, so the harness can wrap it (`Recorder<dyn Replica>`); a constructor from a world config and a

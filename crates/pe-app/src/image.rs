@@ -92,8 +92,11 @@ pub fn lacking_answer(why: pe_seams::Lacking, flight: InFlight) -> Option<Durati
     let brings = match why {
         // A history fetch's swap, or a world taken, imports what the world lacks.
         pe_seams::Lacking::Entries => flight.fetch,
-        // Only a world taken brings a lost re-run's entries in: the catch-up's.
-        pe_seams::Lacking::LostRerun => flight.catchup,
+        // A world taken (the catch-up's), or a history fetch: its job's start clears the lost re-run, and the job
+        // re-runs from the image's base (@engine-architect's Low on e1fa90c80).
+        pe_seams::Lacking::LostRerun => flight.fetch || flight.catchup,
+        // A module counted gone stays gone until an import: a world taken, or a history fetch's swap.
+        pe_seams::Lacking::ModuleGone => flight.fetch,
     };
     brings.then_some(FETCH_WAIT)
 }
@@ -1011,7 +1014,7 @@ mod tests {
     /// job, a world taken's later entry) is `NotHeld`.
     #[test]
     fn a_donor_held_below_what_it_lacks_waits_only_on_what_is_in_flight() {
-        use pe_seams::Lacking::{Entries, LostRerun};
+        use pe_seams::Lacking::{Entries, LostRerun, ModuleGone};
         let none = InFlight::default();
         let fetch = InFlight { fetch: true, ..none };
         let catchup = InFlight { catchup: true, ..none };
@@ -1020,8 +1023,11 @@ mod tests {
             (Entries, catchup, None),
             (Entries, none, None),
             (LostRerun, catchup, Some(FETCH_WAIT)),
-            (LostRerun, fetch, None),
+            (LostRerun, fetch, Some(FETCH_WAIT)),
             (LostRerun, none, None),
+            (ModuleGone, fetch, Some(FETCH_WAIT)),
+            (ModuleGone, catchup, None),
+            (ModuleGone, none, None),
         ];
         for (why, flight, answer) in rows {
             assert_eq!(lacking_answer(why, flight), answer, "{why:?} with {flight:?}");

@@ -6183,12 +6183,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// (S1, @engine-architect's seam) The lowest of the [`Self::image_bound`] terms only a swap or a taken world clears,
-    /// with which: an entry I hold that my world lacks (`lacked`), or a lost re-run's low. Not the transient terms (a
-    /// pending late re-run, a late module, my own preview), which clear on their own. An entry ties first.
+    /// with which: an entry I hold that my world lacks (`lacked`), a lost re-run's low, or the activation of a module
+    /// counted gone here. Not the transient terms (a pending late re-run, a module still to come, my own preview),
+    /// which clear on their own. Ties go in that order.
     fn lacking(&self) -> Option<(Frame, Lacking)> {
         let entries = self.lacked.iter().map(|(_, _, stamp)| *stamp).min().map(|f| (f, Lacking::Entries));
         let lost = self.rerun_lost.map(|f| (f, Lacking::LostRerun));
-        [entries, lost].into_iter().flatten().min_by_key(|(f, _)| *f)
+        let gone = self.module_holds().1.map(|f| (f, Lacking::ModuleGone));
+        [entries, lost, gone].into_iter().flatten().min_by_key(|(f, _)| *f)
     }
 
     /// The lowest late entry the live line lacks: one a re-run will bring in ([`Self::pending_late_low`]), or one a
