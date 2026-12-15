@@ -416,6 +416,11 @@ the replay evidence, section 6), then decides, in this order:
    desynced peers' world at any `n`, with no prompt. Such a machine also refuses an image ask whose lower bound is at
    or above that frame (`NotHeld`), so nobody takes a world lacking it [C, condition 3]; an ask with a
    lower bound below it is served a state below it (`hold_at` passes over the rest).
+   The same serving guard (not the self-check) covers entries a machine holds that its world lacks
+   (`RerunStatus::lacked_from`: a joiner's late entries below its import, until its history fetch's swap brings them
+   in; for good once it gave that fetch up with no member keeping the history). Its images are refused from the
+   lower of the two frames (`desync::unservable`) [S1, @fable-reviewer's no-keeper case, @engine-architect's shape]:
+   once agreement no longer shows it those entries, its hold's own check (`entries_past`) stops catching them.
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
@@ -1922,7 +1927,7 @@ The proposal as sent (names after the plan's Appendix A sketch):
 
 **As of the rekey (M2 F6)**, pe-diverge calls on the replica:
 - `recheck(from, source)` and `rerun_status().recheck` (step 1, 4.1); `rerun_status().unapplied_from` for a late action it couldn't
-  apply (4.3);
+  apply (4.3), and `rerun_status().lacked_from` for an entry it holds that its world lacks (serving only, 4.3);
 - `rerun_from_signed` and `import_signed` for an image's pull (4.2, 4.5c), `tree`, `physics_image` and `set_served`
   to serve one, and `hold_at` / `cancel_hold` to capture a bundle's evidence (6);
 - `module_sources`, `module`, `runner_identity` for modules and bundles.

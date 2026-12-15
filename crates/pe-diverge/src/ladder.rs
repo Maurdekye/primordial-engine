@@ -329,6 +329,10 @@ pub struct Diverge {
     /// action), as the replica said at the last tick: its images there are refused, and its self-check fails
     /// (@coordinator-opus's rulings, 2026-12-10).
     pub(crate) unapplied: Option<Frame>,
+    /// (S1, the no-keeper serve guard) The lowest frame from which this machine's images are refused
+    /// (`crate::desync::unservable`): `unapplied`, or the lowest stamp of an entry its world lacks, as the replica said
+    /// at the last tick.
+    pub(crate) unservable: Option<Frame>,
     #[cfg(feature = "mutants")]
     pub mutant: Option<Mutant>,
 }
@@ -359,6 +363,7 @@ impl Diverge {
             episode: None,
             build_failed: BTreeSet::new(),
             unapplied: None,
+            unservable: None,
             #[cfg(feature = "mutants")]
             mutant: None,
         }
@@ -434,6 +439,7 @@ impl Diverge {
     ) -> Vec<Outgoing> {
         self.name_served(replica, now);
         self.unapplied = crate::desync::unapplied(replica);
+        self.unservable = crate::desync::unservable(replica);
         if matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Importing { .. })) {
             self.try_import(replica, source, now, clock);
         }

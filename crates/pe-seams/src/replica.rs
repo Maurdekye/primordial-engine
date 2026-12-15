@@ -1429,6 +1429,13 @@ pub struct RerunStatus {
     /// frame: for the notice that names its script ("arrived too late to apply to past frames"), never "can't
     /// confirm the game".
     pub late_module: Option<(Hash, Frame)>,
+    /// (S1; @engine-architect's choice on the no-keeper serve guard) The lowest stamp of an entry this machine holds
+    /// that its world lacks, and no re-run under way brings in: one that reached it after the import or history base
+    /// its world rests on, stamped below it (a joiner's late entries, until a history fetch's swap or a world taken
+    /// brings them in; for good once it gave up that fetch). Serving only: a donor's images at or above it are refused,
+    /// as at `unapplied_from`, but nothing else reads it (no repair, no self-check: a history fetch under way is no
+    /// fault). `None` when the world lacks none, and in every implementation without imports.
+    pub lacked_from: Option<Frame>,
     /// (S2 v1.25) Roots at cuts worked on across calls (C, the 5-minute absence): the slices of re-step paused or
     /// resumed and the frames they stepped, the longest such slice (wall time, including its restores and saves, and
     /// frames), the works dropped (a lineage or epoch change, a replay, a cut no longer asked for), and the cut's frame

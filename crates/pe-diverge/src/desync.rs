@@ -729,6 +729,14 @@ pub(crate) fn unapplied(replica: &dyn Replica) -> Option<Frame> {
     replica.rerun_status().unapplied_from
 }
 
+/// (S1; @engine-architect's choice on the no-keeper serve guard) The lowest frame from which `replica`'s images are
+/// refused: [`unapplied`], or the lowest stamp of an entry it holds that its world lacks (`lacked_from`: a joiner's
+/// late entries until its history fetch brings them in, for good once it gave that up). Serving only.
+pub(crate) fn unservable(replica: &dyn Replica) -> Option<Frame> {
+    let status = replica.rerun_status();
+    [status.unapplied_from, status.lacked_from].into_iter().flatten().min()
+}
+
 /// A member key, short, for a note: its first four bytes in hex.
 fn short_key(k: &MemberKey) -> String {
     k.0[..4].iter().map(|b| format!("{b:02x}")).collect()

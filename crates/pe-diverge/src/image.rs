@@ -211,7 +211,7 @@ impl Diverge {
         let below = least.is_some_and(|l| frame < l);
         // What `on_image_ask` refused, checked again at the answer: the ask may have waited for a donor's hold
         // meanwhile (@neon-reviewer's Low).
-        let mine = self.taking_at_or_below(frame) || self.unapplied.is_some_and(|u| frame >= u);
+        let mine = self.taking_at_or_below(frame) || self.unservable.is_some_and(|u| frame >= u);
         if frame > bound || below || mine || sig.len() > MAX_SIG || replica.tree(&root).is_none() {
             self.note_refused_taker(asker, frame);
             self.counters.image_refused += 1;
@@ -275,12 +275,13 @@ impl Diverge {
             Some(ImageRefusal::NotPresent)
         } else if self.line.is_some_and(|l| l != at.line)
             || at_least.is_some_and(|l| l > at.frame)
-            || self.unapplied.is_some_and(|u| at_least.is_some_and(|l| l >= u))
+            || self.unservable.is_some_and(|u| at_least.is_some_and(|l| l >= u))
             || self.taking_at_or_below(at.frame)
         {
-            // (M2 F6, @coordinator-opus's condition 3) A world I know lacks something I couldn't apply is no world to
-            // give: an ask that needs a state at or above that frame is refused (one with a lower bound below it is
-            // served a state below it: `hold_at` passes over those). And while I take a world myself, mine at or above
+            // (M2 F6, @coordinator-opus's condition 3) A world I know lacks something I couldn't apply, or (S1, the
+            // no-keeper serve guard) an entry I hold, is no world to give: an ask that needs a state at or above that
+            // frame is refused (one with a lower bound below it is served a state below it: `hold_at` passes over
+            // those). And while I take a world myself, mine at or above
             // the desync's frame is the one I'm replacing: two members taking from each other at once both fail and
             // stand, rather than swap worlds (@fable-reviewer's item 5).
             Some(ImageRefusal::NotHeld)

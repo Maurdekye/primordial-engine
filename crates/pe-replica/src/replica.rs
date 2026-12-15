@@ -3378,6 +3378,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.missing_from.clear();
             self.module_gone.clear();
             self.late_module_from = None;
+            // (S1, the no-keeper serve guard) As an import at its base does: the job fed every entry stamped from the
+            // base on, so the new history lacks only what is stamped below it past the image's heads.
+            let (base, heads) = (h.base, &self.import_heads);
+            self.lacked.retain(|(ch, seq, stamp)| *stamp < base && heads.get(ch).is_none_or(|x| *seq > *x));
         }
         // The swap ends a late pose's preview, and what the previewed stretch left below T goes with it: its live
         // roots and transfers, which `reuse_live_root` would otherwise hand a cut there once unmarked, and its flagged
@@ -6136,11 +6140,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (M2 F5) The newest frame [`Self::hold_at`] may answer at or below `at_or_below`: below the first frame whose
     /// state lacks something of mine, since a joiner would take that state as the set's: the activation of a module I
-    /// lack (or haven't stepped with since it came), my own preview (`not_canonical_from`), and the lowest late entry
-    /// the live line lacks until a re-run's swap brings it in. Never above my present. `None` when that leaves no frame.
+    /// lack (or haven't stepped with since it came), my own preview (`not_canonical_from`), the lowest late entry
+    /// the live line lacks until a re-run's swap brings it in, and the lowest entry I hold that my world lacks
+    /// (`lacked`, [`RerunStatus::lacked_from`]). Never above my present. `None` when that leaves no frame.
     fn image_bound(&self, at_or_below: Frame) -> Option<Frame> {
-        // (M2 F6 E) The same frame final reads stop below, a late module's re-run (`late_module_from`) included.
-        let first_lacking = self.first_unvouched(true, true);
+        // (M2 F6 E) The same frame final reads stop below, a late module's re-run (`late_module_from`) included; and
+        // (S1, the no-keeper serve guard) the lowest stamp of an entry I hold that my world lacks (`lacked`).
+        let lacked = self.lacked.iter().map(|(_, _, stamp)| *stamp).min();
+        let first_lacking = [self.first_unvouched(true, true), lacked].into_iter().flatten().min();
         let bound = at_or_below.min(self.frame);
         match first_lacking {
             Some(f) if f <= bound => f.0.checked_sub(1).map(Frame),
@@ -9573,6 +9580,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 .flatten()
                 .min(),
             late_module: self.late_gone_modules().into_iter().min_by_key(|(_, f)| *f),
+            lacked_from: self.lacked.iter().map(|(_, _, stamp)| *stamp).min(),
             root_slices: self.root_stats.slices,
             root_slice_frames: self.root_stats.frames,
             root_longest_slice_ns: self.root_stats.longest_ns,

@@ -9448,10 +9448,13 @@ pub(crate) mod tests {
         b_notices: Vec<String>,
         /// Whether B's status still said it was catching up at the end (row 3: never, once its fetch gave up).
         b_catching_up_at_end: bool,
-        /// (S1, the no-keeper serve guard) With `probe_b`: from 2 s after B's pairs first read out of sync, A asks B for
-        /// an image of the last 5 s every 5 s to the run's end; B's donor counters' change since the first ask: (images
+        /// (S1, the no-keeper serve guard) With `probe_b`: from 2 s after B's pairs first read out of sync, or after its
+        /// history fetch's swap, A asks B for an image of the last 5 s every 5 s to the run's end; B's donor counters' change since the first ask: (images
         /// offered, asks refused).
         b_probe: Option<(u64, u64)>,
+        /// (S1, @engine-architect's lifetime check) With `probe_b`: the lowest stamp B's world lacked
+        /// (`RerunStatus::lacked_from`) seen before its history fetch's swap, and what it read 2 s after the swap.
+        b_lacked: (Option<Frame>, Option<Option<Frame>>),
         /// B's own pairs not in step at the end, as B's agreement reads them.
         b_out_pairs: Vec<String>,
         /// B's tick time while it held entries below E, and otherwise: (ticks, mean, longest), wall time.
@@ -9771,23 +9774,33 @@ pub(crate) mod tests {
         let mut last_head = 0u64;
         let mut last_asked: Option<MemberKey> = None;
         let mut history_swaps = 0u64;
-        // (S1) The probe: from 2 s after B's pairs first read out of sync, A asks B for an image every 5 s to the run's
-        // end; B's donor counters at the first ask.
+        // (S1) The probe: from 2 s after B's pairs first read out of sync, or after its history fetch's swap, A asks B
+        // for an image every 5 s to the run's end; B's donor counters at the first ask.
         let mut probe_from: Option<(u64, u64)> = None;
         let mut probe_due: Option<u64> = None;
         for f in 1.. {
             let now = clock.host_time_of(Frame(f));
-            if probe_b && sims.len() > nf
+            if probe_b
+                && sims.len() > nf
                 && let Some(bk) = sims[nf].0.local_member()
             {
                 let out = (sims[nf].0.agree.pair_states().iter())
                     .any(|v| (v.a == bk || v.b == bk) && matches!(v.state, pe_seams::PairState::Desynced { .. }));
-                if out && probe_due.is_none() {
+                // Or once its history came: a fetch's swap is the cure (@engine-architect's lifetime check).
+                let cured = sims[nf].0.stats().history_done > 0;
+                let lacked = sims[nf].0.replica.rerun_status().lacked_from;
+                if !cured && let Some(l) = lacked {
+                    seen.b_lacked.0 = Some(seen.b_lacked.0.map_or(l, |m| m.min(l)));
+                }
+                if (out || cured) && probe_due.is_none() {
                     probe_due = Some(f + 2 * hz);
                 }
                 let d = sims[nf].0.diverge_counters().cloned().unwrap_or_default();
                 if probe_due.is_some_and(|due| f >= due) {
                     probe_from.get_or_insert((d.images_offered, d.image_refused));
+                    if cured && seen.b_lacked.1.is_none() {
+                        seen.b_lacked.1 = Some(lacked);
+                    }
                     let line = sims[0].0.agree.line();
                     let ask = sims[0].0.diverge.as_mut().expect("pe-diverge");
                     // A lower bound 5 s back: the no-keeper wrapper refuses every ask without one (a history fetch's),
@@ -10463,6 +10476,21 @@ pub(crate) mod tests {
         let (offered, refused) = seen.b_probe.expect("B's pairs never read out of sync, so A never asked it");
         assert_eq!(offered, 0, "B offered an image of the world it knows lacks history: {seen}");
         assert!(refused >= 1, "B didn't refuse A's ask: {seen}");
+    }
+
+    /// (S1; @engine-architect's lifetime check on the no-keeper serve guard) What a joiner's world lacked comes in with
+    /// its history fetch's swap, so the guard ends there: in the join-refresh row with a keeper, B's world lacks the
+    /// late entries below its import until the swap (`RerunStatus::lacked_from` set), and 2 s after the swap it lacks
+    /// none. Red with a guard that outlives the cure: the swap left the entries noted lacked as they were, and a cured
+    /// member refused images for good.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_member_whose_history_came_lacks_nothing_after_the_swap() {
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true);
+        println!("history came, B lacked {:?}; asked for an image: {:?}", seen.b_lacked, seen.b_probe);
+        assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
+        assert!(seen.b_lacked.0.is_some(), "B's world lacked nothing before its history came: the row tests nothing");
+        assert_eq!(seen.b_lacked.1, Some(None), "B's world still lacked entries after its history came: {seen}");
     }
 
     /// The inviter's hook in [`a_kicked_joiner_joins_again_and_plays`]: writes each planned membership entry once its
