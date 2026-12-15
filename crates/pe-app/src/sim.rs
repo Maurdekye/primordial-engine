@@ -9448,6 +9448,10 @@ pub(crate) mod tests {
         b_notices: Vec<String>,
         /// Whether B's status still said it was catching up at the end (row 3: never, once its fetch gave up).
         b_catching_up_at_end: bool,
+        /// (S1, the no-keeper serve guard) With `probe_b`: from 2 s after B's pairs first read out of sync, A asks B for
+        /// an image of the last 5 s every 5 s to the run's end; B's donor counters' change since the first ask: (images
+        /// offered, asks refused).
+        b_probe: Option<(u64, u64)>,
         /// B's own pairs not in step at the end, as B's agreement reads them.
         b_out_pairs: Vec<String>,
         /// B's tick time while it held entries below E, and otherwise: (ticks, mean, longest), wall time.
@@ -9651,13 +9655,13 @@ pub(crate) mod tests {
     /// as a build runs them (`crate::world::threaded`; @engine-architect: the row's tick budgets are judged on that
     /// wiring, which `cfg!(test)` would otherwise keep on the simulation thread).
     fn join_refresh_run(age_s: f64, with_d: bool, after_s: u64, held_lane: Option<Lane>) -> JoinSeen {
-        join_refresh_run_with(age_s, with_d, after_s, held_lane, false, None, false)
+        join_refresh_run_with(age_s, with_d, after_s, held_lane, false, None, false, false)
     }
 
     /// [`join_refresh_run`] with D running the backup kick (row 5): what D's backup saw, with the run's.
     fn join_refresh_run_backup(age_s: f64, after_s: u64) -> (JoinSeen, BackupSeen) {
         let backup = Arc::new(std::sync::Mutex::new(None));
-        let seen = join_refresh_run_with(age_s, true, after_s, None, false, Some(backup.clone()), false);
+        let seen = join_refresh_run_with(age_s, true, after_s, None, false, Some(backup.clone()), false, false);
         let b = backup
             .lock()
             .expect("the backup")
@@ -9676,6 +9680,7 @@ pub(crate) mod tests {
         no_keeper: bool,
         backup: Option<BackupOut>,
         bad_first_history: bool,
+        probe_b: bool,
     ) -> JoinSeen {
         use pe_agree::Node;
         use pe_seams::test_util::TestKeys;
@@ -9766,8 +9771,34 @@ pub(crate) mod tests {
         let mut last_head = 0u64;
         let mut last_asked: Option<MemberKey> = None;
         let mut history_swaps = 0u64;
+        // (S1) The probe: from 2 s after B's pairs first read out of sync, A asks B for an image every 5 s to the run's
+        // end; B's donor counters at the first ask.
+        let mut probe_from: Option<(u64, u64)> = None;
+        let mut probe_due: Option<u64> = None;
         for f in 1.. {
             let now = clock.host_time_of(Frame(f));
+            if probe_b && sims.len() > nf
+                && let Some(bk) = sims[nf].0.local_member()
+            {
+                let out = (sims[nf].0.agree.pair_states().iter())
+                    .any(|v| (v.a == bk || v.b == bk) && matches!(v.state, pe_seams::PairState::Desynced { .. }));
+                if out && probe_due.is_none() {
+                    probe_due = Some(f + 2 * hz);
+                }
+                let d = sims[nf].0.diverge_counters().cloned().unwrap_or_default();
+                if probe_due.is_some_and(|due| f >= due) {
+                    probe_from.get_or_insert((d.images_offered, d.image_refused));
+                    let line = sims[0].0.agree.line();
+                    let ask = sims[0].0.diverge.as_mut().expect("pe-diverge");
+                    // A lower bound 5 s back: the no-keeper wrapper refuses every ask without one (a history fetch's),
+                    // and B's lacking world is the one above its given-up hole.
+                    ask.d.ask_image(bk, line, Frame(f), Some(Frame(f - 5 * hz)), now);
+                    probe_due = Some(f + 5 * hz);
+                }
+                if let Some((offered, refused)) = probe_from {
+                    seen.b_probe = Some((d.images_offered - offered, d.image_refused - refused));
+                }
+            }
             hub.now.store(now.0, Ordering::SeqCst);
             for (i, (sim, _, _)) in sims.iter_mut().take(nf).enumerate() {
                 let (asks, answers) = (sim.stats().image_asks, sim.stats().image_answers);
@@ -9998,7 +10029,8 @@ pub(crate) mod tests {
                     b.image_join.as_ref().is_some_and(|r| r.inviter.is_none())
                         || b.replica.rerun_status().history.is_some()
                 });
-            if end.is_some_and(|e| f >= e && (f >= e + 30 * hz || !open_now)) {
+            let probed = !probe_b || end.is_some_and(|e| f >= e + 90 * hz);
+            if probed && end.is_some_and(|e| f >= e && (f >= e + 30 * hz || !open_now)) {
                 seen.last_frame = f;
                 break;
             }
@@ -10367,7 +10399,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_wrong_first_history_image_is_fetched_again_from_the_next_holder() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, true);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, true, false);
         println!("wrong first history image, 30 s: {seen}");
         // Each holder asked, and every founder's swap window (L, T) then: a donor refuses only asks in (L, T)
         // (@engine-architect's ruling, vdw-physics' fffbdbefd).
@@ -10394,7 +10426,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_history_no_member_keeps_ends_as_a_desync_the_player_is_told_of() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, false);
         println!("no keeper row, 30 s: {seen}");
         assert!(seen.history.0 > 0, "B started no history fetch: the row doesn't test the case: {seen}");
         assert_eq!(seen.history.1, 0, "a fetch was done though no member keeps the history: {seen}");
@@ -10411,6 +10443,26 @@ pub(crate) mod tests {
         let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains("no member holds it"));
         assert!(told, "B's player wasn't told why its world parts: {:?}", seen.b_notices);
         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
+    }
+
+    /// (S1; @fable-reviewer's row (a) on @ticket:primordial-engine/pe-diverge-pe-app-a-member-that-gave-up-a-hole-n,
+    /// ruled by @coordinator-opus) A member that gave up history no member keeps knows its world lacks it (the
+    /// replica's `lacked` entries), so it serves no image of that world. In the no-keeper row, from 2 s after B's pairs
+    /// first read out of sync, A asks B for an image of the last 5 s every 5 s to the run's end. Red before: B's hold
+    /// refused its states only while it still held entries past their heads; once agreement no longer showed it those
+    /// (about 30 s on), B offered its lacking world to every ask (23 of 29). Now B refuses every one.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_member_that_gave_up_history_serves_no_image_of_its_lacking_world() {
+        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, true);
+        println!("no keeper, B asked for an image: {:?}", seen.b_probe);
+        assert!(
+            seen.history.0 > 0 && seen.history.1 == 0,
+            "B never gave up its history: the row tests nothing: {seen}"
+        );
+        let (offered, refused) = seen.b_probe.expect("B's pairs never read out of sync, so A never asked it");
+        assert_eq!(offered, 0, "B offered an image of the world it knows lacks history: {seen}");
+        assert!(refused >= 1, "B didn't refuse A's ask: {seen}");
     }
 
     /// The inviter's hook in [`a_kicked_joiner_joins_again_and_plays`]: writes each planned membership entry once its
