@@ -9675,6 +9675,7 @@ pub(crate) mod tests {
 
     /// [`join_refresh_run`]; with `no_keeper`, no founder holds a history image (each answers a history ask `NotHeld`,
     /// as a member keeps none that old), while the join's own image is served as usual.
+    #[allow(clippy::too_many_arguments)]
     fn join_refresh_run_with(
         age_s: f64,
         with_d: bool,
