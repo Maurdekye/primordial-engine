@@ -780,7 +780,14 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     regression there but doesn't measure this cost]. The rule is leader-local: no wire format, hashed setting or consensus number changes, so builds
     with and without it mix. The returning member's own catch-up is the replica's (the cliff fix), not this rule's.
   - **The hold bucket and its lockout** (v0.1.4; @fable-reviewer's direction, the coordinator's calls, seconded by
-    @engine-architect). Every bound above judges how a chain looks, and its author steers that: a wait that fills
+    @engine-architect). (**M2 F6: removed.** No cut has a leader's cap or a parent any more, so nothing drains a bucket.
+    The F6 cleanup removed the bucket, the lockout, `cap_hold_s`, `cap_hold_refill`, `AgreeStats::cap_empties` and
+    `AgreeStats::cap_locked`. Two rows named below now carry what they still check:
+    `after_an_empty_a_refilled_bucket_holds_nothing_at_the_parent` is
+    `the_back_20_and_30_attackers_stand_the_honest_members_still_once_at_most`, and
+    `a_persistent_attacker_gets_one_episode_per_lockout` is
+    `a_persistent_back_20_attacker_never_stands_the_honest_members_still`. The rest of this item is the v0.1.4 record.)
+    Every bound above judges how a chain looks, and its author steers that: a wait that fills
     starts afresh, a drip every 250 ms counts as draining, and a chain that the next delivery lifts back within the lag
     cap of the parent forgets its time far below. So an author stamping entries back and sending them only to some
     members held those members' caps at the parent for as long as it kept sending, and with two targets at n = 4 the

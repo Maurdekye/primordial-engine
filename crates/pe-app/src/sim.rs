@@ -12322,18 +12322,7 @@ pub(crate) mod tests {
         frames: u64,
         cost: Option<Duration>,
     ) -> CliffRun {
-        let a = Absence {
-            n: 3,
-            keep_s,
-            dark,
-            stagger_s,
-            frames,
-            cost,
-            spill: vec![true; 3],
-            body_bytes,
-            no_cap_empties: true,
-            link_ms: 25,
-        };
+        let a = Absence { n: 3, keep_s, dark, stagger_s, frames, cost, spill: vec![true; 3], body_bytes, link_ms: 25 };
         absence_run(&a)
     }
 
@@ -12353,8 +12342,6 @@ pub(crate) mod tests {
         spill: Vec<bool>,
         /// Given, every member keeps only that many bytes of committed blocks for others' catch-ups.
         body_bytes: Option<usize>,
-        /// Assert that no member emptied a hold bucket of the backlog cap (the cliff rows' 40 s absence).
-        no_cap_empties: bool,
         /// Every link's one-way delay, in ms (25 in the absence rows).
         link_ms: u64,
     }
@@ -12535,11 +12522,6 @@ pub(crate) mod tests {
                 "member {i}: every drop has its reason"
             );
         }
-        // v0.1.4: no honest link empties a hold bucket of the backlog cap, here the 40 s dark row's. A returner minutes
-        // behind is the link seconds behind that can (agreement.md 3), so the longer absences don't assert it.
-        if a.no_cap_empties {
-            assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "the 40 s dark row");
-        }
         let mut members: Vec<CliffSeen> = sims
             .iter()
             .zip(pending)
@@ -12650,7 +12632,6 @@ pub(crate) mod tests {
             cost,
             spill: vec![true; 3],
             body_bytes: None,
-            no_cap_empties: true,
             link_ms: 25,
         };
         (frames, absence_reported(&a))
@@ -12959,7 +12940,6 @@ pub(crate) mod tests {
             cost: Some(Duration::from_millis(4)),
             spill: vec![true; 3],
             body_bytes: None,
-            no_cap_empties: false,
             link_ms: 25,
         };
         // Long enough after the return to see the returner's own confirmations back within the bound.
@@ -13710,7 +13690,6 @@ pub(crate) mod tests {
                 current += u64::from(sims[0].1.newest().is_some_and(|v| v.frame == Frame(f + 1)));
             }
         }
-        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "a slow member");
         let late = sims
             .iter()
             .map(|(_, _, log)| {
@@ -13961,7 +13940,6 @@ pub(crate) mod tests {
         let voids = |log: &Arc<std::sync::Mutex<Vec<AgreeEvent>>>| {
             log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count()
         };
-        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "an outage");
         let stat = |g: fn(&SimStats) -> u64| [g(sims[0].0.stats()), g(sims[1].0.stats())];
         let behind =
             |i: usize| (frames + 1).saturating_sub(sims[i].1.newest().and_then(|v| v.final_frame).map_or(0, |x| x.0));
@@ -14107,7 +14085,6 @@ pub(crate) mod tests {
                 sim.tick(now);
             }
         }
-        assert_no_cap_empties(sims.iter().map(|(sim, _, _)| sim), "a member dark for a while");
         sims.iter()
             .map(|(sim, slot, log)| {
                 let d = sim.diverge_counters().expect("pe-diverge");
@@ -14133,15 +14110,6 @@ pub(crate) mod tests {
                 }
             })
             .collect()
-    }
-
-    /// v0.1.4 (agreement.md 3): no honest row empties a hold bucket of the backlog cap. A link seconds behind can;
-    /// none of these rows' links is.
-    fn assert_no_cap_empties<'a>(sims: impl IntoIterator<Item = &'a Sim>, what: &str) {
-        for (i, sim) in sims.into_iter().enumerate() {
-            let e = sim.agree_stats().cap_empties;
-            assert_eq!(e, 0, "{what}: member {i} emptied a hold bucket {e} times");
-        }
     }
 
     /// What's wrong with a [`dark_member_run_at`]'s outcome, if anything. Every member's finality should reach the
@@ -14322,7 +14290,6 @@ pub(crate) mod tests {
             let p95 = t.get(t.len() * 95 / 100).copied().unwrap_or(0);
             (t.last().copied().unwrap_or(0) as f64 / hz, p95 as f64 / hz)
         };
-        assert_no_cap_empties(sims.iter().map(|(sim, _)| sim), "the lossy links");
         // Each member's settled log below the lower settled frame of the two (M2 F6: h, no final cut any more), frame
         // by frame, from memory or the spill.
         let low = sims.iter().map(|(sim, _)| sim.agree.horizon().map_or(0, |h| h.0)).min().unwrap_or(0);
@@ -14640,7 +14607,6 @@ pub(crate) mod tests {
             cost: None,
             spill: vec![true; 3],
             body_bytes: None,
-            no_cap_empties: false,
             link_ms: 25,
         };
         let run = absence_reported(&a);

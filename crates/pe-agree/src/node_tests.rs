@@ -647,6 +647,9 @@ impl Sim {
         self.deliver_out(i, out);
         let ev = self.nodes[i].events();
         self.events[i].extend(ev);
+        // h as pe-app's driver reads it at every tick (@neon-reviewer's Low 1 on 2c0d018c0): `horizon_high`, and so
+        // `Sim::passed`, never rests on an incidental read of h elsewhere.
+        let _ = EntrySource::horizon(&self.nodes[i]);
     }
 
     fn run(&mut self, until_ms: i64) {
@@ -776,28 +779,14 @@ impl Sim {
             .collect()
     }
 
-    /// The submitted entries member `i` made final below the frame of its previous final cut, with the final cut that
-    /// made each final, in submission order per author. A cut had passed each one's stamp before any final cut
-    /// included it: before S3 v1.20 each was void as `Late`; now each is final at its stamp (a deep change for the
-    /// replica). The waits and caps that kept cuts from passing a backlog are measured by this.
-    fn passed(&self, i: usize) -> Vec<(EntryRef, CutRef)> {
-        let finals: BTreeMap<u64, CutRef> = self.events[i]
-            .iter()
-            .filter_map(|e| if let AgreeEvent::CutFinal { cut, .. } = e { Some((cut.height, *cut)) } else { None })
-            .collect();
-        let heights = self.nodes[i].final_heights();
-        let mut out = Vec::new();
-        for a in 0..self.nodes.len() {
-            for (id, f) in self.submitted[a].iter().zip(&self.submitted_at[a]) {
-                let Some(&h) = heights.get(id) else { continue };
-                let Some(at) = finals.get(&h) else { continue };
-                let prev = finals.range(..h).next_back().map_or(Frame(0), |(_, c)| c.frame);
-                if *f < prev {
-                    out.push((*id, *at));
-                }
-            }
-        }
-        out
+    /// The submitted entries member `i` linked with a stamp below the settled frame h it had already given out, with
+    /// that h, in link order: h passed each one while it was in flight, so each changed a settled frame, a deep change
+    /// for the replica (under the vote, a final cut passing it: void as `Late` before S3 v1.20, then final at its
+    /// stamp). h waits on every member's chains, so honest runs pass none. (The F6 cleanup) Read from the node's
+    /// link-time record, not from `CutFinal`, which F6 never raises: the old reading was always empty.
+    fn passed(&self, i: usize) -> Vec<(EntryRef, Frame)> {
+        let mine: std::collections::HashSet<EntryRef> = self.submitted.iter().flatten().copied().collect();
+        self.nodes[i].linked_below_h.iter().filter(|(id, _)| mine.contains(id)).copied().collect()
     }
 }
 
@@ -928,14 +917,21 @@ fn no_signature_check_holds_a_forged_entry() {
 
 #[test]
 fn a_leader_naming_its_present_passes_honest_entries_in_flight() {
-    // The regression case behind cut_lag_s (coordinator): with no lag, cuts pass the stamps of entries still in
-    // flight, so they are final only below an earlier final frame (void as late before S3 v1.20; now a deep change
-    // for the replica). With the default (adaptive) lag, the same run passes none. The no-lag half also needs F3 S2's
-    // progress cap off: the q-th member's stepped frame reaches the leader a link delay late, which is itself a lag.
-    let mut s = Sim::new(4, 1);
-    s.run(4_000);
-    assert!(s.voids(0).is_empty(), "{:?}", s.voids(0));
-    assert!(s.passed(0).is_empty(), "{:?}", s.passed(0));
+    // The regression case behind cut_lag_s (coordinator), now on h (the F6 cleanup): a settled frame given out at the
+    // present passes the stamps of entries still in flight, each a deep change for the replica. h waits on every
+    // member's chains, so the same run passes none. The control plants h at the present (`Node::h_at_present`) and
+    // shows `Sim::passed` sees it, so the rows that read it empty aren't vacuous.
+    for planted in [false, true] {
+        let mut s = Sim::new(4, 1);
+        for n in &mut s.nodes {
+            n.h_at_present = planted;
+        }
+        s.run(4_000);
+        assert!(s.voids(0).is_empty(), "planted {planted}: {:?}", s.voids(0));
+        let passed = s.passed(0).len();
+        eprintln!("planted {planted}: member 0 linked {passed} submitted entries below its h");
+        assert_eq!(passed > 0, planted, "planted {planted}: {passed} entries passed in flight");
+    }
 }
 
 #[test]

@@ -110,13 +110,6 @@ pub struct NodeConfig {
     /// Local: it only chooses how long this member, as leader, waits. Past it the halving lapses, so an honest member
     /// that restarted on new chains, whose old gaps can never fill, is waited for in full again (@fable-reviewer).
     pub halving_keep_s: f64,
-    /// The backlog cap's hold bucket (v0.1.4, agreement.md 3): how long one author's chains may hold this member's cut
-    /// at its parent from a full bucket, seconds, and how fast the bucket refills, seconds of hold per second. Local:
-    /// it only chooses how long this member, as leader, waits. 3 s and 0.5: no honest row measured empties it, and a
-    /// sustained hold lasts at most 3 / (1 - 0.5) = 6 s. A `cap_hold_s` of 0 means no author's claims hold the cap at
-    /// all, above the parent too, and nothing is counted.
-    pub cap_hold_s: f64,
-    pub cap_hold_refill: f64,
     /// Ask again for missing entries after this long, ns.
     pub fetch_retry_ns: i64,
     /// (Row 5's tick budget, @engine-architect) The host time a tick may spend taking in received entries (their
@@ -250,8 +243,6 @@ impl NodeConfig {
             outage_silence_s: 0.3,
             stamp_ahead_s: 10.0,
             halving_keep_s: 300.0,
-            cap_hold_s: 3.0,
-            cap_hold_refill: 0.5,
             fetch_retry_ns: 500_000_000,
             ingest_budget_ns: i64::MAX,
             keep_s: 60.0 + 10.0,
@@ -354,8 +345,6 @@ impl NodeConfig {
             outage_silence_s: _,
             stamp_ahead_s: _,
             halving_keep_s: _,
-            cap_hold_s: _,
-            cap_hold_refill: _,
             fetch_retry_ns: _,
             ingest_budget_ns: _,
             keep_s: _,
@@ -663,14 +652,6 @@ pub struct Node {
     horizon_high: std::cell::Cell<Option<Frame>>,
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
-    /// Per final entry kept: the height of the cut that made it final (`final_entries` between two cuts, S3 v1.20). Keyed
-    /// by the entry's place on its chain (author, chain, seq): only one entry is final there (a fork of it is void), so
-    /// no entry is hashed to find it.
-    final_at: HashMap<ChainPlace, u64>,
-    /// Per final cut that made an entry final below its parent's frame: the cut's frame and the lowest such stamp, by
-    /// height. `final_entries` reads it to know how far below `from` its range reaches. Kept for cuts at or above
-    /// `kept_from`.
-    late_low: BTreeMap<u64, (Frame, Frame)>,
     changed_from: Option<Frame>,
     kept_from: Frame,
     /// The frame this node started from (genesis, or a joiner's join cut E), for good: below it no spill serves.
@@ -896,13 +877,6 @@ pub struct Node {
     reported: BTreeMap<MemberKey, ((u64, u64), ChainKey, i64, u64)>,
     /// (M2 F6) This member's lateness reports, sent in its `Progress`.
     lateness_out: Vec<crate::codec::Lateness>,
-    /// Per author, the backlog cap's hold bucket (v0.1.4, agreement.md 3; @fable-reviewer's direction): the time its
-    /// chains may still hold this member's cut at the parent. Every other rule of the cap judges how the chain looks,
-    /// which its author steers; this one budgets the harm. Kept across epochs, joins and leaves: a member that leaves
-    /// keeps its bucket here until it has refilled and its lockout has run out.
-    hold_bucket: BTreeMap<MemberKey, HoldBucket>,
-    /// Every bucket's empties, a running total (`AgreeStats::cap_empties`): it keeps counting past a pruned bucket.
-    cap_empties_total: u64,
     /// Per author, the halving memory (coordinator, after @fable-reviewer): its chains whose last wait ended with the
     /// gap unfilled and that haven't reached that claim since. Each halves the author's next wait, down to none at
     /// [`MAX_HALVINGS`]; such a chain reaching its claim undoes its halving. A fill on another chain undoes nothing: an
@@ -950,6 +924,15 @@ pub struct Node {
     /// decided here. A test switch rather than a `Mutation`, so the control runs in every test build.
     #[cfg(test)]
     pub(crate) park_beside_chain: bool,
+    /// (Tests only, the F6 cleanup) Each entry this member linked with a stamp below the h it had already given out,
+    /// with that h: a settled frame passed it while it was in flight (`Sim::passed` reads it). Honest runs link none:
+    /// h waits on every member's chains.
+    #[cfg(test)]
+    pub(crate) linked_below_h: Vec<(EntryRef, Frame)>,
+    /// (Tests only, the F6 cleanup's red control) h given out at the present, whatever the chains hold: the regression
+    /// `Sim::passed` measures. A test switch rather than a `Mutation`, so the control runs in every test build.
+    #[cfg(test)]
+    pub(crate) h_at_present: bool,
     /// The current epoch's governance state (agreement.md 8): who may admit.
     gov: GovState,
     /// The start record of the epoch this member is in, if it began at a reconfiguring cut: what a joiner admitted at
@@ -1142,15 +1125,6 @@ fn nanos_since(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// One author's hold bucket (v0.1.4, [`Node::backlog_cap`]): its level (ns), whether it emptied and waits to refill to
-/// full, how often it emptied, and when it last did (host ns): for `halving_keep_s` after an empty, the author's
-/// claims hold nothing at or below the parent (the lockout).
-#[derive(Clone, Copy, Debug)]
-struct HoldBucket {
-    empties: u64,
-    last_empty: i64,
-}
-
 /// (B), scale fix 5.1: a relay this member holds for an author it hears nothing directly from.
 #[derive(Clone, Debug)]
 struct RelayAsk {
@@ -1164,13 +1138,6 @@ struct RelayAsk {
     clean_since: Option<i64>,
     /// A head of the author's that others' votes claim and this member hasn't linked yet, and since when.
     waiting: Option<(ChainId, u64, i64)>,
-}
-
-/// An entry's place on its chain: (author, chain, seq). Only one entry is final at a place; forks share it.
-type ChainPlace = (MemberKey, pe_seams::ChainId, u64);
-
-fn place_of(e: &SignedEntry) -> ChainPlace {
-    (e.entry.author, e.entry.chain, e.entry.seq)
 }
 
 fn rejected_kind(r: &Rejected) -> FaultKind {
@@ -1489,8 +1456,6 @@ impl Node {
             held_at: BTreeMap::new(),
             horizon_high: std::cell::Cell::new(None),
             keep_tail: None,
-            final_at: HashMap::new(),
-            late_low: BTreeMap::new(),
             changed_from: None,
             kept_from: start,
             started_at: start,
@@ -1574,8 +1539,6 @@ impl Node {
             outage_mark: BTreeMap::new(),
             outage_allow: BTreeMap::new(),
             outage_allow_at: BTreeMap::new(),
-            hold_bucket: BTreeMap::new(),
-            cap_empties_total: 0,
             wait_halvings: BTreeMap::new(),
             implausible: BTreeMap::new(),
             implausible_at: BTreeMap::new(),
@@ -1588,6 +1551,10 @@ impl Node {
             own_unbudgeted: false,
             #[cfg(test)]
             park_beside_chain: false,
+            #[cfg(test)]
+            linked_below_h: Vec::new(),
+            #[cfg(test)]
+            h_at_present: false,
             start: None,
             spill: None,
             spill_misses: std::cell::Cell::new(0),
@@ -2132,12 +2099,6 @@ impl Node {
     pub fn implausible_now(&self, author: &MemberKey) -> bool {
         let keep = (self.cfg.halving_keep_s.max(0.0) * 1e9) as i64;
         self.implausible_at.get(author).is_some_and(|at| self.now.0.saturating_sub(*at) <= keep)
-    }
-
-    /// How often `author`'s hold bucket emptied (see `backlog_cap`), while its bucket is kept: a non-member's goes once
-    /// it has refilled and its lockout has run out, and the running total (`stats().cap_empties`) keeps it.
-    pub fn cap_empties(&self, author: &MemberKey) -> u64 {
-        self.hold_bucket.get(author).map_or(0, |b| b.empties)
     }
 
     /// [`Node::opening_admit`]: the stamp of the `Admit` that last made `k` a member.
@@ -2995,14 +2956,6 @@ impl Node {
 
     // ---- the log the replica reads ----
 
-    /// Tests: per final entry kept here, the height of the final cut that made it final (one pass, each entry hashed
-    /// once: `final_at` is keyed by place).
-    #[cfg(test)]
-    pub(crate) fn final_heights(&self) -> HashMap<EntryRef, u64> {
-        let kept = self.final_by_frame.values().flatten();
-        kept.filter_map(|e| Some((e.id(), *self.final_at.get(&place_of(e))?))).collect()
-    }
-
     fn order(&self, v: &mut [SignedEntry]) {
         if v.len() < 2 {
             return;
@@ -3591,6 +3544,10 @@ impl Node {
             // A chain's served stamps never go down along its seqs: `past_by_chain`'s early stop rests on it.
             debug_assert!(high.is_none_or(|h| e.entry.stamp >= h), "a served stamp below its chain's high");
             self.pred_high.insert(key, high.map_or(e.entry.stamp, |h| h.max(e.entry.stamp)));
+            #[cfg(test)]
+            if let Some(h) = self.horizon_high.get().filter(|h| e.entry.stamp < *h) {
+                self.linked_below_h.push((id, h));
+            }
             // Served again after a fork's choice moved back to its branch: no longer void.
             if matches!(self.void_reasons.get(&id), Some((_, pe_seams::agree::VoidReason::Fork))) {
                 self.void_reasons.remove(&id);
@@ -3720,9 +3677,6 @@ impl Node {
             }
             let covered = f >= self.started_at && self.spill.as_ref().is_some_and(|s| s.borrow().covers(f));
             self.final_bytes = self.final_bytes.saturating_sub(v.iter().map(entry_bytes).sum());
-            for e in &v {
-                self.final_at.remove(&place_of(e));
-            }
             self.trim_budget = self.trim_budget.saturating_sub(v.len().max(1));
             self.held_at.remove(&f);
             if !covered && !v.is_empty() {
@@ -3738,7 +3692,6 @@ impl Node {
         self.trim_pending = stopped.is_some();
         if to > self.kept_from {
             self.kept_from = to;
-            self.late_low.retain(|_, (f, _)| *f >= to);
             let stale: Vec<Frame> = self.view_by_frame.range(..to).map(|(f, _)| *f).collect();
             for f in stale {
                 self.view_by_frame.remove(&f);
@@ -4433,17 +4386,6 @@ impl Node {
         self.progress.get(member).copied()
     }
 
-    /// How long an empty locks its author's claims out of holding at or below the parent: `halving_keep_s`, ns.
-    fn lockout_ns(&self) -> i64 {
-        let s = if self.cfg.halving_keep_s.is_finite() { self.cfg.halving_keep_s.max(0.0) } else { 300.0 };
-        (s * 1e9) as i64
-    }
-
-    /// Whether `b`'s author is locked out at `now`: it emptied within `keep` ns.
-    fn locked(b: &HoldBucket, now: i64, keep: i64) -> bool {
-        b.empties > 0 && now.saturating_sub(b.last_empty) <= keep
-    }
-
     /// The epoch this member is in (agreement.md 8; 0 from genesis).
     /// (M2 F6) No epochs: always 0. Kept until pe-app's last reader goes with F5's live join.
     pub fn epoch(&self) -> u64 {
@@ -4856,6 +4798,8 @@ impl EntrySource for Node {
             None => low,
         };
         let h = low.max(self.horizon_high.get());
+        #[cfg(test)]
+        let h = if self.h_at_present { h.max(self.present) } else { h };
         self.horizon_high.set(h);
         h
     }
@@ -5440,11 +5384,6 @@ impl Agreement for Node {
             view: 0,
             recasts: self.recasts,
             implausible: self.implausible.values().sum(),
-            cap_empties: self.cap_empties_total,
-            cap_locked: {
-                let (now, keep) = (self.now.0, self.lockout_ns());
-                self.hold_bucket.values().filter(|b| Self::locked(b, now, keep)).count() as u64
-            },
             spill_misses: self.spill_misses.get(),
             defer_store_broken: self.defer_store.as_ref().is_some_and(|st| st.broken()),
             defer_files_leaked: self.defer_store.as_ref().map_or(0, |st| st.leaked()),
