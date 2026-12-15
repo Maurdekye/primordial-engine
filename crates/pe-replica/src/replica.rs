@@ -10682,6 +10682,25 @@ mod f6e_tests {
         assert!(matches!(live.hold_at_async(Frame(11_000), Some(Frame(11_200)), &s), HoldAt::NotYet { .. }));
     }
 
+    /// S1 (the no-keeper serve guard's open-ended `NotYet`, tier 2 run 49638189118): a donor whose world lacks an entry
+    /// it holds (`lacked`) serves nothing at or above that entry's stamp until a swap or an import brings it in, however
+    /// far its present moves. An ask whose `at_least` is above that stamp is never told `NotYet`, whose estimate assumes
+    /// the bound moves with the present. Red on main c2b17898b: `NotYet { retry_after_frames: 1201 }`.
+    #[test]
+    fn a_donor_held_below_its_lacked_stamp_never_answers_not_yet() {
+        let mut s = long_source(2_000);
+        let mut live = replica();
+        for p in (50..=1_900).step_by(50) {
+            live.advance(Frame(p), &mut s);
+        }
+        let ask = |live: &mut ReplicaImpl<MockWorld>, s: &Source| live.hold_within(Frame(1_800), Some(Frame(1_700)), s);
+        assert!(matches!(ask(&mut live, &s), HoldAt::Held(..)), "served with nothing lacked: {:?}", ask(&mut live, &s));
+        let chain = s.entries.values().next().expect("an entry")[0].entry.chain;
+        live.lacked.insert((chain, 99, Frame(500)));
+        let answer = ask(&mut live, &s);
+        assert!(!matches!(answer, HoldAt::NotYet { .. }), "held below its lacked stamp, never NotYet: {answer:?}");
+    }
+
     /// M2 F6 E (@api-eng's rejoin row): a donor whose source gives no horizon (the tail is the floor then) serves a
     /// joiner that asks at or below frame 0: the first state, whose set is its own by construction. Red: `set_at`
     /// refused below the tail, so the only candidate was passed over and the donor answered `NotHeld`.
