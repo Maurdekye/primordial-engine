@@ -685,16 +685,16 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     [V, main c1f16fe54 before this, 4 ms a frame, 3 members, member 2 dark 3-303 s] every fold below `kept_from`
     found no base (`no_base` and faults rising with each backlog chunk, the lost change at 179), the covered cuts
     answered `Damaged` at vote time on both on-time members, and finality stopped for good at 18162 on all three.
-  - **A re-run that can't be rooted** (S2 v1.24's `RerunStatus::lost_refused` and `lost_since`). A lost re-run (no
-    base, or a failed job) with nothing running refuses the covered cuts at vote time (`Damaged`), so that rung 2
-    imports a state. Rung 2 starts only from a final cut: when the members in this state block the quorum (a frame
-    neither in memory nor on disk at both on-time members of three: no entry log, a failed disk, or an absence past
-    the log's cap, about 3 hours at hand-entry rates [I]), no cut holding the late entries goes final and nothing
-    repairs; saves, joins and kicks never complete again that session, so a kick can't remove the member who caused
-    it. Each refused cut is counted once, and `lost_since` names the lowest lost change while the state holds; pe-app
-    tells the player once it has lasted 3 s and keeps a status line up until it ends. Honest rows assert the count is
-    0. Its real fix is @ticket:primordial-engine/stranded-cuts-that-block-the-quorum-never-reach-r; no rung 2 without a
-    donor is built.
+  - **A re-run that can't be rooted** (S2 v1.24's `RerunStatus::lost_refused` and `lost_since`; S1 finding 3's
+    `lost`). A lost re-run (no base, or a failed job) leaves the live line without that change, and every frame from
+    it. `lost_since` names the lowest lost change while nothing runs; `lost` names it whether or not a job runs, until
+    the change comes in. [v0.1.4 record: with the vote, such a member refused the covered cuts (`Damaged`) so that
+    rung 2 imported a state, and nothing repaired it when the members in that state blocked the quorum.] Since F6
+    pe-app repairs it (S1 finding 3, `Sim::catch_up_lost`): it takes a signed image that holds the change, from any
+    present member, as a stalled re-run's catch-up does; after three takes nobody served it gives the frame up
+    (`Agreement::give_up_hole`), so its pairs read out of sync and pe-diverge repairs it. A loss whose set still
+    matches the others' reads out of sync from its signatures alone, and pe-diverge repairs that first. The player
+    is told only when the catch-up takes over 3 s; alone, once, that the action is lost.
   - **Roots:** while a late entry waits below the floor, the line whose vector is a covered cut's set roots it: the
     live line first (a cut proposed before the entry came), then the copy at that frame, else `Pending`. A cut only
     the copy holds goes final from the swap's state (P4, below). An import or a rung-1 replay cancels the job.

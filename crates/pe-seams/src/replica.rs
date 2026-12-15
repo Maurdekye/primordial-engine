@@ -1419,6 +1419,10 @@ pub struct RerunStatus {
     /// "A re-run that can't be rooted"). Nonzero is to report; honest runs keep it 0.
     pub lost_refused: u64,
     pub lost_since: Option<Frame>,
+    /// (S1 finding 3) The lowest change a re-run lost, whether or not another job runs meanwhile: `lost_since` without
+    /// its idle filter. It goes only when the change comes in (a swap from a signed image, an import, or a roll-back at
+    /// or below it), so a driver tracking a loss reads it, never `lost_since`, which reads `None` while any job runs.
+    pub lost: Option<Frame>,
     /// (M2 F6 E; @engine-architect's ruling on F5 row 1, part 3; @diverge-eng's rekey) The lowest frame from which this
     /// machine knows its state lacks something it couldn't apply: a lost late action (`lost_since`), or the first
     /// activation frame of a module counted gone here that has since arrived (`late_module`): such a module runs

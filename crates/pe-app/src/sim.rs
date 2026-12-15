@@ -689,6 +689,9 @@ const LOST_SHOWN_AFTER_NS: i64 = 3_000_000_000;
 /// machine gives that frame up (`Agreement::give_up_hole`): its pairs then read out of sync, and pe-diverge repairs it.
 /// One take already asks every present holder in turn, so this is three rounds, about 20-30 s with the back-off.
 pub const LOST_TAKES: u32 = 3;
+/// (S1 finding 3) A lost re-run's catch-up asks for an image only once the settled frame h is within this of the
+/// present: below that, h is still climbing through a backlog, and its frame is past what the donors keep.
+const LOST_ASK_TRAIL: Duration = Duration::from_secs(5);
 
 pub const SPILL_NOTICE: &str = "A late action reached further back than this machine still keeps, so this game may need to re-sync with the other players.";
 
@@ -1072,9 +1075,9 @@ pub trait WorldFacts {
 /// (M2 S1) How long a failed catch-up ([`Sim::catch_up`]) waits before a still-stalled re-run tries another.
 const CATCHUP_RETRY: Duration = Duration::from_secs(10);
 
-/// (S1 finding 3) A late action's re-run the replica lost (`RerunStatus::lost_since`), and its catch-up from another
-/// player's copy of the world ([`Sim::catch_up_lost`]). It lasts until a taken world is in and found in step with a
-/// member other than its donor, or until pe-diverge's repair after the give-up clears the replica's lost state.
+/// (S1 finding 3) A late action's re-run the replica lost (`RerunStatus::lost`), and its catch-up from another
+/// player's copy of the world ([`Sim::catch_up_lost`]). It lasts while the replica's loss stands (a running job,
+/// pe-diverge's recheck included, leaves it standing) and, after a world taken is in, until that world's check ends.
 #[derive(Debug)]
 struct LostCatchup {
     /// The lowest frame lost.
@@ -1083,13 +1086,11 @@ struct LostCatchup {
     seen: HostTime,
     /// A catch-up take for it runs.
     taking: bool,
-    /// Its failed catch-ups: a take nobody served, or a world taken that the next comparison found out of step.
+    /// Its failed catch-ups: takes nobody served.
     failed: u32,
-    /// Donors whose world put this machine out of step: not asked again for this loss.
-    skip: Vec<MemberKey>,
-    /// A world taken is in, from this donor at about this frame: waiting for the first comparison with another member
-    /// (the history fetch's verdict, [`history_verdict`]).
-    verify: Option<(MemberKey, Frame)>,
+    /// A world taken is in, from this donor at about this frame, at this time: waiting for the first comparison with
+    /// another member (the history fetch's verdict, [`history_verdict`]), at most [`crate::join::T_JOIN`].
+    verify: Option<(MemberKey, Frame, HostTime)>,
     /// [`LOST_TAKES`] failed: given up to pe-diverge.
     gave_up: bool,
     /// Alone when it was lost: [`LOST_ALONE`] said.
@@ -2693,7 +2694,7 @@ impl Sim {
                     // re-run's catch-up waits for its first comparison with another member ([`Sim::catch_up_lost`]).
                     self.history_check = None;
                     if let Some(l) = self.lost_catchup.as_mut().filter(|l| catchup && l.taking) {
-                        l.verify = Some((donor, p));
+                        l.verify = Some((donor, p, now));
                     }
                     self.take_ended(catchup, true, now);
                 }
@@ -2873,23 +2874,26 @@ impl Sim {
     }
 
     /// (S1 finding 3; @coordinator-opus's rulings on the shape @engine-architect, @diverge-eng and @fable-reviewer
-    /// agreed) The replica lost a late action's re-run (`RerunStatus::lost_since`): its world lacks that action, and
-    /// with it every frame from there, so no other member signs a world like it. This machine takes a signed image that
-    /// holds the action, as a stalled re-run's catch-up does ([`Self::catch_up`]): any present member may serve it, at
-    /// or below the settled frame h ([`Self::catchup_bound`]) and above the frame lost. Its pairs read "catching up"
+    /// agreed) The replica lost a late action's re-run (`RerunStatus::lost`): its world lacks that action, and with it
+    /// every frame from there, so no other member signs a world like it. This machine takes a signed image that holds
+    /// the action, as a stalled re-run's catch-up does ([`Self::catch_up`]): any present member may serve it, at or
+    /// below the settled frame h ([`Self::catchup_bound`]) and above the frame lost. Its pairs read "catching up"
     /// meanwhile, which is what this machine is.
     /// - The take needs two things of what this machine holds: every entry below the image's frame named in the chain
     ///   log, which nothing prunes, and the entries from that frame up in memory for its job's feed. So the image is
     ///   asked at or above `kept_from` too (@engine-architect).
     /// - A world taken is checked as a history fetch's is ([`history_verdict`]): its first comparison with a member
-    ///   other than its donor must be in step, or the donor is skipped and the next member asked.
-    /// - [`LOST_TAKES`] failed catch-ups give the frame up to pe-diverge ([`Self::lost_failed`]). Never while a pair of
-    ///   this machine's reads out of sync, or pe-diverge takes: then pe-diverge's repair is the one taker.
+    ///   other than its donor. In step, or no such member present (at two players the swap is the check: the image
+    ///   matched the donor's signature and this machine's heads), or none compared within [`crate::join::T_JOIN`]:
+    ///   done.
+    ///   Out of step: that pair reads out of sync, so pe-diverge's repair takes over (one taker), and this ends.
+    /// - [`LOST_TAKES`] takes nobody served give the frame up to pe-diverge ([`Self::lost_failed`]). Never while a pair
+    ///   of this machine's reads out of sync, or pe-diverge takes: then pe-diverge's repair is the one taker.
     /// - Alone, nobody holds a world to take: the player is told once ([`LOST_ALONE`]), and a member who comes later is
     ///   asked then.
     fn catch_up_lost(&mut self, p: Frame, now: HostTime) {
         let s = self.replica.rerun_status();
-        match (s.lost_since, self.lost_catchup.as_mut()) {
+        match (s.lost, self.lost_catchup.as_mut()) {
             (Some(f), Some(l)) => l.since = l.since.min(f),
             (Some(f), None) => {
                 self.lost_catchup = Some(LostCatchup {
@@ -2897,7 +2901,6 @@ impl Sim {
                     seen: now,
                     taking: false,
                     failed: 0,
-                    skip: Vec::new(),
                     verify: None,
                     gave_up: false,
                     alone_told: false,
@@ -2907,22 +2910,26 @@ impl Sim {
         }
         let me = self.local_member();
         let pairs = self.agree.pair_states();
+        let present = self.agree.present();
         let Some(l) = self.lost_catchup.as_mut() else { return };
-        if let Some((donor, base)) = l.verify
+        if let Some((donor, base, at)) = l.verify
             && let Some(me) = me
         {
-            match history_verdict(&pairs, me, donor, base) {
-                None => return,
-                Some(true) => l.verify = None,
+            let third = present.iter().any(|k| *k != me && *k != donor);
+            let verdict = if third { history_verdict(&pairs, me, donor, base) } else { Some(true) };
+            match verdict {
+                None if now.0.saturating_sub(at.0)
+                    < i64::try_from(crate::join::T_JOIN.as_nanos()).unwrap_or(i64::MAX) =>
+                {
+                    return;
+                }
+                None | Some(true) => l.verify = None,
                 Some(false) => {
-                    l.verify = None;
-                    l.skip.push(donor);
-                    l.failed += 1;
                     crate::out!(
-                        "re-run: the copy of the world from {} put this machine out of step; asking another player",
+                        "re-run: the copy of the world from {} put this machine out of step; pe-diverge repairs it",
                         crate::leave::player(donor)
                     );
-                    self.lost_failed();
+                    self.lost_catchup = None;
                     return;
                 }
             }
@@ -2930,11 +2937,13 @@ impl Sim {
         if l.taking {
             return;
         }
-        // Nothing lost now (a world taken is in, or pe-diverge's repair cleared it): the catch-up is over.
-        let Some(lost) = s.lost_since else {
+        // The loss is gone (a world taken is in, or pe-diverge's repair brought it in): the catch-up is over.
+        if s.lost.is_none() {
             self.lost_catchup = None;
             return;
-        };
+        }
+        // While a job runs (pe-diverge's recheck included) nothing is taken; the loss stands meanwhile.
+        let Some(lost) = s.lost_since else { return };
         if l.gave_up {
             return;
         }
@@ -2952,24 +2961,21 @@ impl Sim {
         {
             return;
         }
-        let others: Vec<MemberKey> = self.agree.present().into_iter().filter(|k| Some(*k) != me).collect();
+        let from: Vec<MemberKey> = present.into_iter().filter(|k| Some(*k) != me).collect();
         let at_least = Frame(lost.0.saturating_add(1)).max(self.agree.kept_from());
-        // Until the settled frame passes the image's lowest frame (just after a return, h still climbs through the
-        // backlog), no image can be asked: it waits, as pe-diverge's take waits for its bound, and costs no try.
-        let unbounded = self.catchup_bound(Some(at_least)).is_none();
+        // Until the settled frame is within LOST_ASK_TRAIL of the present, no image is asked: just after a return h
+        // still climbs through the backlog, and an image that far back is past what the donors keep (each refused
+        // `NotHeld`, @neon-reviewer's trace). It waits, as pe-diverge's take waits for its bound, and costs no try.
+        let trail = u64::try_from(LOST_ASK_TRAIL.as_nanos()).unwrap_or(u64::MAX) * u64::from(self.clock.rate_hz())
+            / 1_000_000_000;
+        let unbounded = self.catchup_bound(Some(at_least)).is_none_or(|b| b.0.saturating_add(trail) < p.0);
         let Some(l) = self.lost_catchup.as_mut() else { return };
-        if others.is_empty() {
+        if from.is_empty() {
             if !l.alone_told {
                 l.alone_told = true;
                 self.notices.push(LOST_ALONE.to_string());
             }
             return;
-        }
-        // Every member skipped: each is asked again, as the next round.
-        let mut from: Vec<MemberKey> = others.iter().copied().filter(|k| !l.skip.contains(k)).collect();
-        if from.is_empty() {
-            l.skip.clear();
-            from = others;
         }
         if unbounded {
             return;
@@ -15123,7 +15129,7 @@ pub(crate) mod tests {
 
     /// At two players (@engine-architect's and @neon-reviewer's Highs on 6dae99a23): the only other member is the
     /// donor, so no third member compares the world taken. The swap is the check there, and a second loss later
-    /// catches up too. Member 1 (no entry log on disk) can't receive for 34 s from 3 s and again from 50 s, its
+    /// catches up too. Member 1 (no entry log on disk) can't receive for 34 s from 3 s and again from 80 s, its
     /// incoming links 1.7 s. It ends in step with nothing lost, nobody read out of sync, and the catch-up's status line is down.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "seconds of two members in the ball pit: release (--include-ignored)")]
@@ -15133,7 +15139,7 @@ pub(crate) mod tests {
             keep_s: 30.0,
             dark: (3.0, 37.0),
             stagger_s: 0.0,
-            frames: 140 * 60,
+            frames: 170 * 60,
             cost: None,
             spill: vec![true, false],
             body_bytes: None,
@@ -15141,7 +15147,7 @@ pub(crate) mod tests {
             in_only: true,
             refuse_catchups: false,
             into_dark_ms: Some(1_700),
-            again: Some((50.0, 84.0)),
+            again: Some((80.0, 114.0)),
         };
         let run = absence_reported(&a);
         for (i, m) in run.members.iter().enumerate() {

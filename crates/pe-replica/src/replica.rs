@@ -9596,6 +9596,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             lost_refused: self.lost_refused,
             // While it holds: a lost re-run with nothing running (the state that refuses covered cuts).
             lost_since: self.rerun_lost.filter(|_| self.rerun_idle()),
+            lost: self.rerun_lost,
             unapplied_from: [self.rerun_lost.filter(|_| self.rerun_idle())]
                 .into_iter()
                 .chain(self.late_gone_modules().into_iter().map(|(_, f)| Some(f)))
