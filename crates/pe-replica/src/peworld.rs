@@ -255,7 +255,8 @@ impl PeWorld {
                 // M2 F4a (membership by stamp, pe-seams membership.rs): only an admin kicks, and never itself; a kick
                 // by anyone else is refused and does nothing.
                 // M2 F4b, option A: a kick by a member without ADMIN (its own included) is a forged claim.
-                Some(pe_seams::Remove { key, reason: RemoveReason::Admin }) => {
+                // (The split-on-proof item) `Split`, an admin's game's automatic removal on a proof, is a kick here.
+                Some(pe_seams::Remove { key, reason: RemoveReason::Admin | RemoveReason::Split }) => {
                     let author = entry.entry.author;
                     if !self.world.permits(author, perm::ADMIN) {
                         if self.world.permits(author, 0) {
@@ -373,9 +374,9 @@ impl PeWorld {
         if let Some(p) = self.predict.now {
             // Only from c on: a rollback past an earlier entry, a third member's `Leave` say, applies it again.
             let departs = pe_seams::is_leave(entry)
-                || pe_seams::Remove::of(entry)
-                    .flatten()
-                    .is_some_and(|r| matches!(r.reason, RemoveReason::Admin | RemoveReason::Departed));
+                || pe_seams::Remove::of(entry).flatten().is_some_and(|r| {
+                    matches!(r.reason, RemoveReason::Admin | RemoveReason::Split | RemoveReason::Departed)
+                });
             if frame >= p.c && (departs || decides(entry, &p, self.predict.local)) {
                 self.end_prediction();
             }

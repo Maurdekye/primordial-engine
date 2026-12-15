@@ -55,6 +55,10 @@ pub enum CloseCode {
     /// Removed from the session's member list, the present set (M2 F6): its session links are refused until it is
     /// back on the list. A join with an invite's token still goes to the join rule: removal is not a ban.
     Removed = 9,
+    /// (The split-on-proof item) The session split from this key: an admin's game held proof that one side cheated, or
+    /// the other side's link closed with this code. Every handshake of the key is refused for the rest of the session,
+    /// a join's included: unlike a removal, this is no ordinary leave.
+    Split = 10,
 }
 
 impl CloseCode {
@@ -70,6 +74,7 @@ impl CloseCode {
             7 => Self::Clock,
             8 => Self::Overloaded,
             9 => Self::Removed,
+            10 => Self::Split,
             _ => return None,
         })
     }
@@ -85,11 +90,20 @@ pub struct Refusal {
 /// The detail of [`Refusal::removed`], for the removed machine to show.
 pub const REMOVED: &str = "removed from this session";
 
+/// The detail of [`Refusal::split`], for the other machine to show.
+pub const SPLIT: &str = "this session split from yours";
+
 impl Refusal {
     /// M2 F6: the refusal of a key removed from the session's member list, the present set (its links closed, its
     /// session handshakes refused): code 9, [`CloseCode::Removed`], with the detail [`REMOVED`] to show.
     pub fn removed() -> Refusal {
         Refusal { code: CloseCode::Removed, detail: REMOVED.into() }
+    }
+
+    /// (The split-on-proof item) The refusal of every handshake of a key the session split from: code 10,
+    /// [`CloseCode::Split`], with the detail [`SPLIT`].
+    pub fn split() -> Refusal {
+        Refusal { code: CloseCode::Split, detail: SPLIT.into() }
     }
 
     /// Whether this is a removal ([`CloseCode::Removed`]), whatever its detail says.

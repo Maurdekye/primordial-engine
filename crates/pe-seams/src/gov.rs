@@ -25,7 +25,8 @@
 //!   tally to a quorum takes the member out (agreement.md 8, "Silent members"). The world ignores a vote.
 //!   [`RemoveReason::Departed`] is k's departure: k's own, or another key's by an admin (the coordinator's ruling
 //!   (a) of 2026-12-10); a plain member's of another key is a forged admin claim, its author out (membership.rs,
-//!   pe-replica's world). The
+//!   pe-replica's world). [`RemoveReason::Split`] (the split-on-proof item) is an admin's game's automatic removal
+//!   of another member on a proof that it cheated: a kick in every rule, carried so the notice says "split". The
 //!   silence tally that had every member sign one (S3 v1.14) went with the vote in M2 F6: nothing signs one by
 //!   itself on that line.
 //! - **A `Voter`** (S3 v1.16; agreement.md 8, "Non-voters") changes whether a member votes at the next epoch: a
@@ -113,6 +114,10 @@ pub enum RemoveReason {
     Silent = 1,
     /// A member S3's silence tally removed, for the world to follow (module doc).
     Departed = 2,
+    /// (The split-on-proof item) An admin's game's automatic removal of another member on a proof that it cheated (a
+    /// fork, a broken stamping promise): the same effect as [`RemoveReason::Admin`], carried so that every machine,
+    /// the removed one included, tells it as a split, never as an admin's act (module doc).
+    Split = 3,
 }
 
 /// A `Remove` entry's payload (module doc).
@@ -144,6 +149,7 @@ impl Remove {
                     0 => RemoveReason::Admin,
                     1 => RemoveReason::Silent,
                     2 => RemoveReason::Departed,
+                    3 => RemoveReason::Split,
                     _ => return Some(None),
                 };
                 Some(Remove { key: MemberKey(key.try_into().expect("32 bytes")), reason })
@@ -290,7 +296,8 @@ impl GovState {
     /// admin (the signer's own signature is its vouch), admits with the payload's role. S3 checks separately that the
     /// signer is a member and that the key isn't one.
     ///
-    /// A `Remove`: an admin's removal of another member is allowed ([`RemoveReason::Admin`]), and any signer's
+    /// A `Remove`: an admin's removal of another member is allowed ([`RemoveReason::Admin`], or
+    /// [`RemoveReason::Split`] on a proof), and any signer's
     /// silence vote ([`RemoveReason::Silent`]) or departure ([`RemoveReason::Departed`]) about another key; S3 checks
     /// that the signer is a member, and for a departure that the key is a former one. One about the signer's own key,
     /// an admin removal by a non-admin, or a malformed one is denied.
@@ -306,7 +313,9 @@ impl GovState {
         if let Some(remove) = Remove::of(e) {
             return Some(match remove {
                 Some(Remove { key, .. }) if key == e.entry.author => GovVerdict::Deny,
-                Some(Remove { key, reason: RemoveReason::Admin }) if self.is_admin(&e.entry.author) => {
+                Some(Remove { key, reason: RemoveReason::Admin | RemoveReason::Split })
+                    if self.is_admin(&e.entry.author) =>
+                {
                     GovVerdict::Remove { key }
                 }
                 Some(Remove { key, reason: RemoveReason::Silent }) => GovVerdict::Silent { key },
@@ -405,8 +414,10 @@ mod tests {
         assert_eq!(Remove::decode(&extra), Some(None));
         let d = Remove { reason: RemoveReason::Departed, ..r };
         assert_eq!(Remove::decode(&d.encode()), Some(Some(d)));
+        let sp = Remove { reason: RemoveReason::Split, ..r };
+        assert_eq!(Remove::decode(&sp.encode()), Some(Some(sp)));
         let mut bad = p.to_vec();
-        *bad.last_mut().unwrap() = 3;
+        *bad.last_mut().unwrap() = 4;
         assert_eq!(Remove::decode(&bad), Some(None));
         let mut v2 = p.to_vec();
         v2[REMOVE.len()] = 2;

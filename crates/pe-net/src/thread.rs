@@ -79,6 +79,11 @@ pub enum Command {
         rate: pe_seams::SimRate,
     },
     SetClockMembers(Vec<PeerId>),
+    /// (The split-on-proof item) The session split from this key: close its links with code 10 and refuse its every
+    /// handshake from now on (`Core::split`).
+    Split {
+        peer: PeerId,
+    },
     /// Dial a member with no link to it, without a token, as the welcome's mesh dials do (transport.md 6.7: a new
     /// member connects to any member it was missing). Nothing happens if a connection to it is live or being dialled.
     Connect {
@@ -489,6 +494,7 @@ fn run(
                 Command::SetMember(m) => core.set_member(m),
                 Command::StartFirstMember { epoch_ns, rate } => core.start_first_member(now, epoch_ns, rate),
                 Command::SetClockMembers(m) => core.set_clock_members(m),
+                Command::Split { peer } => core.split(now, peer),
                 Command::Connect { peer, addrs } => core.dial_member(now, peer, &addrs),
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);

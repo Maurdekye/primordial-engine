@@ -1624,6 +1624,10 @@ fn closed_refusing(refusal: &Refusal) -> NetError {
 ///   which of the two refusals arrives first is a race. This side's other closes, `T_welcome`'s, aren't final.
 fn welcome_refusal(refusal: &Refusal, by_me: bool) -> Option<NetError> {
     if !by_me {
+        // (The split-on-proof item) A session that split from this machine says what the players can do.
+        if refusal.code == CloseCode::Split {
+            return Some(NetError::Refused(crate::split::SPLIT_REFUSED.into()));
+        }
         return (refusal.code != CloseCode::Overloaded)
             .then(|| NetError::Refused(format!("{:?}: {}", refusal.code, refusal.detail)));
     }
@@ -1760,6 +1764,14 @@ pub struct MemberHook {
     left: bool,
     /// The members that closed with code 9 since then ([`NetHook::left_confirmed`]).
     left_confirmed: Vec<MemberKey>,
+    /// (The split-on-proof item) The proofs held here and the keys this session split from (crate::split).
+    splits: crate::split::Splits,
+    /// The keys whose `Remove{key, Split}` waits for [`NetHook::take_entry`], in order.
+    split_queue: VecDeque<MemberKey>,
+    /// The key whose `Remove{key, Split}` was handed over and awaits [`NetHook::entry_written`].
+    split_out: Option<MemberKey>,
+    /// Keys whose split's retry was logged: once each.
+    split_retried: BTreeSet<MemberKey>,
 }
 
 /// How long a member holds a non-member's dial for its introduction: a joiner dials the welcome's members as the
@@ -1839,7 +1851,46 @@ impl MemberHook {
             clock_rev: None,
             left: false,
             left_confirmed: Vec::new(),
+            splits: crate::split::Splits::default(),
+            split_queue: VecDeque::new(),
+            split_out: None,
+            split_retried: BTreeSet::new(),
         }
+    }
+
+    /// (The split-on-proof item) Carries out the split's steps in order: pe-net closes a key's links with the split
+    /// code before this hook's own `take_entry` hands over its `Remove{key, Split}` at the next frame's stamp
+    /// (crate::split).
+    fn split_steps(&mut self, steps: Vec<crate::split::Step>) {
+        for s in steps {
+            match s {
+                crate::split::Step::Close(peer) => self.command(Command::Split { peer }),
+                // Signed by this hook's own `take_entry` at the next frame's stamp, after the close went out.
+                crate::split::Step::Sign(key) => {
+                    if self.split_out != Some(key) && !self.split_queue.contains(&key) {
+                        self.split_queue.push_back(key);
+                    }
+                }
+            }
+        }
+        for line in self.splits.take_log() {
+            crate::err!("{line}");
+        }
+    }
+
+    /// (The split-on-proof item, @engine-architect's edge) Whether a join is under way here: the inviter holds a join
+    /// or builders, or a joiner another member let in is held, introduced or pending. A split then never takes the
+    /// 2-player path (crate::split).
+    fn joining(&self) -> bool {
+        self.inviter.as_ref().is_some_and(|i| i.join().is_some() || !i.builders().is_empty())
+            || !self.pending.is_empty()
+            || !self.introduced.is_empty()
+            || !self.held.is_empty()
+    }
+
+    /// Whether this member holds the admin grant in its own fold at its present (as the inviter reads it).
+    fn own_admin(&self, agree: &dyn Agreement) -> bool {
+        agree.present_roles().iter().any(|(k, r)| *k == self.me && r & pe_seams::ROLE_ADMIN != 0)
     }
 
     /// Admit a joiner another member let in: this member's welcome, its addresses in the book.
@@ -2060,6 +2111,11 @@ impl NetHook for MemberHook {
         rate_hz: u64,
         now: HostTime,
     ) {
+        // (The split-on-proof item) A proof against a present member: an admin's game splits from it.
+        self.splits.events(events, Some(self.me));
+        let (admin, members) = (self.own_admin(agree), agree.present());
+        let steps = self.splits.decide(self.me, admin, &members, self.joining());
+        self.split_steps(steps);
         let Some(i) = &mut self.inviter else { return };
         for e in events {
             if let pe_seams::AgreeEvent::Joined { member, at, undone, by, .. } = e {
@@ -2097,10 +2153,16 @@ impl NetHook for MemberHook {
                 if !members.is_empty() {
                     self.end_image_join();
                 }
+                // (The split-on-proof item) This session refuses every key it split from, before any other branch: a
+                // join with code 10, a tokenless redial or mesh dial with code 9, and never a present member's
+                // reconnect (design 34, 6 and 14.3; crate::split `join_refusal`).
+                if let Some(refusal) = self.splits.join_refusal(&peer, &members, token) {
+                    self.refused += 1;
+                    self.command(Command::Refuse { peer, refusal });
                 // Once SetMember has run, both sides must welcome. While we still need our
                 // first image, reciprocate only on our own dial to a checked welcome key.
                 // pe-net checks the direction and both tokens on the current connection.
-                if members.is_empty()
+                } else if members.is_empty()
                     && peer != self.me
                     && peer != DEV_MEMBER
                     && hello.as_ref().is_some_and(|h| h.token.is_empty())
@@ -2189,6 +2251,19 @@ impl NetHook for MemberHook {
                     self.left_confirmed.push(peer);
                 }
                 Lifecycle::Introduced { by, peer } => introduced.push((by, peer)),
+                // (The split-on-proof item) A present member closed with the split code: split in turn, at any size
+                // (crate::split, the mirror).
+                Lifecycle::Refused { peer, ref refusal, by_me: false } if refusal.code == CloseCode::Split => {
+                    let (admin, members) = (self.own_admin(&*agree), agree.present());
+                    let steps = self.splits.link_split(peer, self.me, admin, &members);
+                    // (@neon-reviewer's Medium) The link isn't lost but split: once a link already said dropped is
+                    // refused with code 10 (its `Lost` comes just before), no "connection closed" line precedes the
+                    // split's. A game that can't split in turn keeps the closed-link line (design 34, 13.3).
+                    if !steps.is_empty() {
+                        self.lost.retain(|k| *k != peer);
+                    }
+                    self.split_steps(steps);
+                }
                 _ => {}
             }
             log_lifecycle_after(&l, self.left);
@@ -2230,6 +2305,13 @@ impl NetHook for MemberHook {
     }
 
     fn take_entry(&mut self, world: &dyn WorldFacts, agree: &dyn Agreement, now: HostTime) -> Option<Vec<u8>> {
+        // (The split-on-proof item) A split waiting goes first, one at a time, and only on this member's own admin
+        // grant: without it the removal would be a forged admin claim. It waits for the grant meanwhile.
+        if self.split_out.is_none() && !self.split_queue.is_empty() && self.own_admin(agree) {
+            let key = self.split_queue.pop_front()?;
+            self.split_out = Some(key);
+            return Some(pe_seams::Remove { key, reason: pe_seams::RemoveReason::Split }.encode().to_vec());
+        }
         let inviter = self.inviter.as_mut()?;
         // Only a kick or an `Admit` waiting is worth the world's snapshot. v0.1.3's join guard is gone with the
         // epochs (F6 site 8): an `Admit` takes effect at its own stamp in every fold.
@@ -2269,6 +2351,19 @@ impl NetHook for MemberHook {
     }
 
     fn entry_written(&mut self, written: Result<(), SubmitError>, now: HostTime, agree: &dyn Agreement) {
+        if let Some(key) = self.split_out.take() {
+            // A refusal such as `BelowOwnStamp` is retryable: the split goes again at the next frame. After this
+            // member's `Leave` nothing more is written.
+            if let Err(e) = written
+                && e != SubmitError::AfterLeave
+            {
+                if self.split_retried.insert(key) {
+                    crate::out!("split: the split from {} wasn't written yet ({e:?}); trying again", short(&key));
+                }
+                self.split_queue.push_front(key);
+            }
+            return;
+        }
         let members = agree.present();
         if let Some(i) = &mut self.inviter {
             i.entry_written(written, &members, now);
@@ -2474,6 +2569,9 @@ mod tests {
         assert!(welcome_refusal(&r(CloseCode::Overloaded), false).is_none(), "A dials again once it takes the reply");
         let theirs = welcome_refusal(&r(CloseCode::SelfTest), false).map(|e| e.to_string());
         assert_eq!(theirs.as_deref(), Some("refused: SelfTest: ours 1, theirs 2"), "the other side's, as before");
+        // (The split-on-proof item) A session that split from this machine says what the players can do.
+        let split = welcome_refusal(&r(CloseCode::Split), false).map(|e| e.to_string());
+        assert_eq!(split, Some(format!("refused: {}", crate::split::SPLIT_REFUSED)));
     }
 
     /// M2 F6 A: after this member's own `Leave`, the others take it off their lists and pe-net closes its links with
@@ -2680,6 +2778,72 @@ mod tests {
             assert!(st.settled.is_some_and(|h| h.0 > 0), "machine {i}: nothing settled: {st:?}");
             assert_eq!((st.refused, st.unsent), (0, 0), "machine {i}: {st:?}");
         }
+    }
+
+    /// (The split-on-proof item, @engine-architect's condition 3, row (b)) A proof against B at two players, planted in
+    /// A's batch of agreement's events: A has pe-net close B's link with code 10 and then signs `Remove{B, Split}`; B,
+    /// its link closed with that code, signs `Remove{A, Split}` in turn. Each ends alone in its own copy, neither is
+    /// sent to a session of its own (so B never applied A's removal of B: no entry of A's past the split reached it),
+    /// both read the same split line and neither an admin's or a closed place's, and both play on: each settles past
+    /// where it stood, which the removed member no longer holds.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only, as a two-machine run (@coordinator-opus): run with --release")]
+    fn a_proof_at_two_players_splits_the_session_and_each_carries_on_in_its_own_copy() {
+        let host = crate::clock::shared();
+        let (mut sims, _) = joined_pair(&host);
+        let mut told: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        type Told = [Vec<String>; 2];
+        let run_until =
+            |sims: &mut Vec<Machine>, told: &mut Told, d: Duration, done: &dyn Fn(&[Machine], &Told) -> bool| {
+                let end = Instant::now() + d;
+                while Instant::now() < end {
+                    for (i, (sim, ..)) in sims.iter_mut().enumerate() {
+                        let _ = sim.tick(host());
+                        told[i].extend(sim.take_notices());
+                    }
+                    if done(sims, told) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                false
+            };
+        let together = |s: &[Machine], _: &[Vec<String>; 2]| {
+            (0..2).all(|i| s[i].0.stats().settled.is_some_and(|h| h.0 > 0) && s[i].0.other_members().len() == 1)
+        };
+        assert!(run_until(&mut sims, &mut told, Duration::from_secs(30), &together), "the pair never settled together");
+        let (a, b) = (sims[0].2, sims[1].2);
+        sims[0].0.plant_event(pe_seams::AgreeEvent::BrokenPromise {
+            author: b,
+            chain: pe_seams::ChainId(pe_seams::Hash([0; 32])),
+            seq: 1,
+            stamp: pe_seams::Frame(1),
+            next: pe_seams::Frame(2),
+        });
+        let want = [crate::split::split_two(b), crate::split::split_two(a)];
+        let split = move |s: &[Machine], t: &[Vec<String>; 2]| {
+            (0..2).all(|i| s[i].0.other_members().is_empty() && t[i].contains(&want[i]))
+        };
+        let ok = run_until(&mut sims, &mut told, Duration::from_secs(20), &split);
+        for (i, (sim, ..)) in sims.iter().enumerate() {
+            println!("machine {i}: others {:?}, removed {:?}, told {:?}", sim.other_members(), sim.removed(), told[i]);
+        }
+        assert!(ok, "both alone, each told the split line");
+        for i in 0..2 {
+            assert_eq!(sims[i].0.removed(), None, "machine {i} was sent to a session of its own");
+            for line in &told[i] {
+                let l = line.to_lowercase();
+                assert!(
+                    !l.contains("admin") && !l.contains("removed") && !l.contains("closed"),
+                    "machine {i}: {line:?}"
+                );
+            }
+        }
+        let before: Vec<u64> = (0..2).map(|i| sims[i].0.stats().settled.map_or(0, |h| h.0)).collect();
+        let on = |s: &[Machine], _: &[Vec<String>; 2]| {
+            (0..2).all(|i| s[i].0.stats().settled.is_some_and(|h| h.0 >= before[i] + 60))
+        };
+        assert!(run_until(&mut sims, &mut told, Duration::from_secs(10), &on), "both settle on alone: from {before:?}");
     }
 
     fn a_welcome() -> (Welcome, MemberKey, MemberKey) {

@@ -528,3 +528,23 @@ fn an_admit_past_the_cap_is_void_in_either_arrival_order() {
     }
     assert_eq!(tables[0], tables[1], "both arrival orders fold alike");
 }
+
+/// (The split-on-proof item) `Remove{k, Split}` is an admin's kick in every rule: an admin's takes k out, and its
+/// `GovOp` carries the reason so it is told as a split; a plain member's is a forged admin claim that takes its author
+/// out, k staying.
+#[test]
+fn a_split_is_a_kick_from_an_admin_and_a_forged_claim_from_anyone_else() {
+    let keys = TestKeys::new(3, 5);
+    let k = |i: usize| keys.key(i);
+    let split = |key: MemberKey| Remove { key, reason: RemoveReason::Split }.encode();
+    let e = EntryBuilder::new(&keys, 0).next(Class::Protocol, Frame(10), split(k(2)));
+    assert_eq!(GovOp::of(&e), Some(GovOp::Kick { key: k(2), reason: RemoveReason::Split }));
+    let mut m = genesis(&keys);
+    m.insert(&e);
+    assert_eq!(m.takes_effect(&e), Some(true));
+    assert!(m.is_member_at(&k(2), Frame(10)) && !m.is_member_at(&k(2), Frame(11)), "out from its stamp on");
+    let e = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(10), split(k(0)));
+    let mut m = genesis(&keys);
+    m.insert(&e);
+    assert!(m.is_member_at(&k(0), Frame(11)) && !m.is_member_at(&k(2), Frame(11)), "A stays, B out by its claim");
+}

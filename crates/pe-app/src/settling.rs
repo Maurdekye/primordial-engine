@@ -251,7 +251,12 @@ mod tests {
         assert!(
             s.observe(&read(500, 300, C, true, &quiet, &none)).status.unwrap().contains("break this world's rules")
         );
-        s.events(&[AgreeEvent::Kicked { member: C, at: Frame(450), undone: false }]);
+        s.events(&[AgreeEvent::Kicked {
+            member: C,
+            at: Frame(450),
+            undone: false,
+            reason: pe_seams::RemoveReason::Admin,
+        }]);
         assert!(
             !s.observe(&read(501, 300, C, true, &quiet, &none)).status.unwrap().contains("break this world's rules")
         );

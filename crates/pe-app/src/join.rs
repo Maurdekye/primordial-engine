@@ -1557,6 +1557,9 @@ pub enum OwnEnd {
     Closed,
     /// Its `Admit` was past the player cap, voided in the agreed order (the user's C1 (a)).
     Full,
+    /// (The split-on-proof item) An admin's game split the session from it on a proof (`Remove{me, Split}`): told as
+    /// a split, never as an accusation.
+    Split,
 }
 
 /// The player's message when this machine's own membership ends ([`OwnEnd`]).
@@ -1568,6 +1571,7 @@ pub fn removed_here(why: OwnEnd) -> String {
         }
         OwnEnd::Closed => "Your place in the session was closed.".into(),
         OwnEnd::Full => "The session is full: another player was let in just before you.".into(),
+        OwnEnd::Split => crate::split::SPLIT_OUT.into(),
     }
 }
 

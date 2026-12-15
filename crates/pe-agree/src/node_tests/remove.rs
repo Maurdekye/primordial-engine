@@ -469,3 +469,24 @@ fn a_late_admit_serves_the_entries_a_kick_held_from_its_own_place() {
         assert!(!view.contains(id), "an entry between the kick and the Admit is in node 3's view");
     }
 }
+
+/// (The split-on-proof item) A `Remove{k, Split}` from an admin takes k out as a kick does, and every member's
+/// `Kicked` carries its reason, so each tells it as a split; the removed member's own fold says so too.
+#[test]
+fn a_split_closes_the_member_as_a_kick_and_every_kicked_event_carries_the_reason() {
+    let mut s = Sim::new(3, 611);
+    s.run(1_000);
+    let k2 = s.keys.key(2);
+    let _ = remove(&mut s, 0, 2, RemoveReason::Split);
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    for i in 0..3 {
+        let kicked: Vec<_> =
+            s.events[i].iter().filter(|e| matches!(e, AgreeEvent::Kicked { member, .. } if *member == k2)).collect();
+        assert!(
+            matches!(kicked[..], [AgreeEvent::Kicked { undone: false, reason: RemoveReason::Split, .. }]),
+            "member {i}: {kicked:?}"
+        );
+    }
+    assert!(!Agreement::present(&s.nodes[0]).contains(&k2) && !Agreement::present(&s.nodes[1]).contains(&k2));
+}
