@@ -839,6 +839,10 @@ fn main() {
     let identity =
         options.identity.clone().map_or_else(net::default_identity_path, Ok).unwrap_or_else(|e| fail(&e.to_string()));
     net::set_sig_boot_file(&identity);
+    // Each session's entry log on disk (pe-agree's spill), under the per-user data folder beside the identity. Named
+    // before the first session starts, which builds its agreement node (S1 finding 3: named after it, the first
+    // session had no spill, and a re-run below what memory keeps lost its change for good).
+    pe_app::net::set_spill_root(identity.parent().unwrap_or_else(|| std::path::Path::new(".")));
     let seed = if networked {
         net::identity_seed(&identity)
             .unwrap_or_else(|e| fail(&format!("the identity file {}: {e}", identity.display())))
@@ -938,8 +942,6 @@ fn main() {
         pe_app::out!("joining the domain at {addr} in-game: this machine's own session runs meanwhile");
         asker.ask(Want::JoinAddress((*addr).into(), None));
     }
-    // Each session's entry log on disk (pe-agree's spill), under the per-user data folder beside the identity.
-    pe_app::net::set_spill_root(identity.parent().unwrap_or_else(|| std::path::Path::new(".")));
     // The menu (S3), for a session shared with others: its role follows the manager's (app.md 4.1).
     let mut menu_seed = networked.then(|| MenuSeed {
         role: menu_role(&first_role),
