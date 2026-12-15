@@ -2575,8 +2575,9 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   g would set: the image's heads become the absolute base (`import_chain_heads`, so the copy's signature records and
   every later one build on them), `imported`/`import_at`/`import_root` name it, and nothing of the replaced line's
   modules or signature records stays. Below T only the job's line is kept: the old line's ring keys (T's key is made
-  again, whole), derived states, earlier copies' states, fold and marks, live roots and held states (but those a serve
-  names) go, and the tail the source was told resets. The first state is the image's at g, made a key of this physics
+  again, whole), derived states, earlier copies' states, fold and marks, the set cursor and its marks (as at an import;
+  they re-seed from the first state), live roots and held states (but those a serve names) go, and the tail the source
+  was told resets. The first state is the image's at g, made a key of this physics
   world by restoring the image's transfer in place before the swap's own (one extra transfer restore per history
   swap). The time floor stays where it was (at or above g); a later change in [g, T) re-runs from the new history's
   states. The epoch stays: the physics world is the swap's transfer, not a new one.
