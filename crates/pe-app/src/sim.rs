@@ -690,8 +690,15 @@ const LOST_SHOWN_AFTER_NS: i64 = 3_000_000_000;
 /// One take already asks every present holder in turn, so this is three rounds, about 20-30 s with the back-off.
 pub const LOST_TAKES: u32 = 3;
 /// (S1 finding 3) A lost re-run's catch-up asks for an image only once the settled frame h is within this of the
-/// present: below that, h is still climbing through a backlog, and its frame is past what the donors keep.
+/// present: below that, h is still climbing through a backlog, and its frame is past what a donor serves. A donor
+/// serves images only from its replica's tail, a few seconds back (its keyframe ring and `T_keep`), never from as far
+/// back as agreement's `keep_s`; just after a return both donors refused such an ask `NotHeld` (@neon-reviewer's
+/// trace).
 const LOST_ASK_TRAIL: Duration = Duration::from_secs(5);
+/// (S1 finding 3, @engine-architect's Medium) The longest a lost re-run's catch-up waits for h to come within
+/// [`LOST_ASK_TRAIL`]: past it, it asks at the plain bound anyway, so a settled frame a thin link holds back can't keep
+/// it from trying (refusals then count as tries, and [`LOST_TAKES`] gives up to pe-diverge).
+const LOST_ASK_WAIT: Duration = Duration::from_secs(30);
 
 pub const SPILL_NOTICE: &str = "A late action reached further back than this machine still keeps, so this game may need to re-sync with the other players.";
 
@@ -1091,6 +1098,8 @@ struct LostCatchup {
     /// A world taken is in, from this donor at about this frame, at this time: waiting for the first comparison with
     /// another member (the history fetch's verdict, [`history_verdict`]), at most [`crate::join::T_JOIN`].
     verify: Option<(MemberKey, Frame, HostTime)>,
+    /// Since when a take has waited for h to come within [`LOST_ASK_TRAIL`] ([`LOST_ASK_WAIT`]).
+    waiting: Option<HostTime>,
     /// [`LOST_TAKES`] failed: given up to pe-diverge.
     gave_up: bool,
     /// Alone when it was lost: [`LOST_ALONE`] said.
@@ -2902,6 +2911,7 @@ impl Sim {
                     taking: false,
                     failed: 0,
                     verify: None,
+                    waiting: None,
                     gave_up: false,
                     alone_told: false,
                 });
@@ -2923,7 +2933,11 @@ impl Sim {
                 {
                     return;
                 }
-                None | Some(true) => l.verify = None,
+                // Done: a loss standing now is a new one, and starts afresh next tick (@engine-architect's Low 1).
+                None | Some(true) => {
+                    self.lost_catchup = None;
+                    return;
+                }
                 Some(false) => {
                     crate::out!(
                         "re-run: the copy of the world from {} put this machine out of step; pe-diverge repairs it",
@@ -2963,12 +2977,13 @@ impl Sim {
         }
         let from: Vec<MemberKey> = present.into_iter().filter(|k| Some(*k) != me).collect();
         let at_least = Frame(lost.0.saturating_add(1)).max(self.agree.kept_from());
-        // Until the settled frame is within LOST_ASK_TRAIL of the present, no image is asked: just after a return h
-        // still climbs through the backlog, and an image that far back is past what the donors keep (each refused
-        // `NotHeld`, @neon-reviewer's trace). It waits, as pe-diverge's take waits for its bound, and costs no try.
+        // Until the settled frame passes the image's lowest frame (just after a return, h still climbs through the
+        // backlog), no image can be asked; and for up to LOST_ASK_WAIT none is asked until h is within LOST_ASK_TRAIL
+        // of the present, below which no donor serves one. Waiting costs no try.
         let trail = u64::try_from(LOST_ASK_TRAIL.as_nanos()).unwrap_or(u64::MAX) * u64::from(self.clock.rate_hz())
             / 1_000_000_000;
-        let unbounded = self.catchup_bound(Some(at_least)).is_none_or(|b| b.0.saturating_add(trail) < p.0);
+        let bound = self.catchup_bound(Some(at_least));
+        let near = bound.is_some_and(|b| b.0.saturating_add(trail) >= p.0);
         let Some(l) = self.lost_catchup.as_mut() else { return };
         if from.is_empty() {
             if !l.alone_told {
@@ -2977,9 +2992,17 @@ impl Sim {
             }
             return;
         }
-        if unbounded {
+        // A member came after the alone notice: the catch-up is told as usual (@engine-architect's Low 2).
+        l.alone_told = false;
+        if bound.is_none() {
             return;
         }
+        let waited = l.waiting.get_or_insert(now);
+        let wait = i64::try_from(LOST_ASK_WAIT.as_nanos()).unwrap_or(i64::MAX);
+        if !near && now.0.saturating_sub(waited.0) < wait {
+            return;
+        }
+        l.waiting = None;
         l.taking = true;
         self.stats.catchups += 1;
         crate::out!(
