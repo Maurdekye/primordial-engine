@@ -5184,7 +5184,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (M2 F1) The frame signatures due, at most `max` of them, oldest first (design note 2.3). `window_low`: the
     /// lowest frame of the on-loop rollback window, below which a rollback no longer changes a state; `horizon`: the
     /// source's h, below which a frame is settled. A recorded frame below the window is due:
-    /// 1. if this member never signed it;
+    /// 1. if this member never signed it, or only the newest and the multiples of 10 x N when more than 10 such frames
+    ///    are due at once (a member back from an outage; the rest count as covered where their root is recorded);
     /// 2. if its digest changed since (a re-run passed it), at a multiple of 10 x N;
     /// 3. if its digest changed since and it is settled, at every multiple of N, or only at multiples of 10 x N when
     ///    more than 10 such frames are due at once (a silent member's return).

@@ -118,7 +118,8 @@ enum Who {
 impl Desync {
     /// Every tick: the signature events since the last tick (`Agreement::sig_events`), drained so that pe-agree's
     /// bound is never reached between readings. Pair changes are read again from the pair states; only misbehaviour
-    /// is kept, folded per signer, so this holds at most one entry per member.
+    /// is kept, folded per signer, so this holds at most one entry per member, and late mismatches, counted and kept
+    /// until the next reading says them.
     pub fn note_events(&mut self, events: &[SigEvent]) {
         for e in events {
             if let SigEvent::Misbehaviour { signer, .. } = *e {
@@ -497,6 +498,9 @@ mod tests {
         assert!(lines[0].ends_with("(counted; nothing to repair)"), "the line reads whole: {:?}", lines[0]);
         assert!(!s.console.iter().any(|l| l.contains("frame 2280")), "a late match says nothing: {:?}", s.console);
         assert!(s.notices.is_empty() && s.status.is_none(), "no notice, no status: {s:?}");
+        assert_eq!(d.late_mismatches(), 1, "only the mismatch is counted");
+        let again = read(&mut d, &[in_step(A, B, 2640)], A, false, 2640);
+        assert!(!again.console.iter().any(|l| l.contains("differently")), "said once: {:?}", again.console);
     }
 
     #[test]
