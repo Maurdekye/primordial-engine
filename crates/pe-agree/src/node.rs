@@ -735,6 +735,9 @@ pub struct Node {
     /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
     /// and arrival time: taken in first at the next tick, under its budget.
     ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
+    /// (S1 finding 3) Per chain, the seqs of entries waiting in `ingest_queue`, with how many copies of each wait: held
+    /// for range asks (`ask_ranges`, `holes_above`), so an entry already here is never asked for again while it waits.
+    queued_seqs: BTreeMap<ChainKey, BTreeMap<u64, u32>>,
     /// (Row 5's tick budget; diagnostics) Where `receive` spends its time ([`AgreeStats`]'s `receive_*_ns`).
     receive_times: ReceiveTimes,
     /// (Row 5's tick budget) Chains whose linking stopped at this tick's link budget with entries still to link: the
@@ -1487,6 +1490,7 @@ impl Node {
             relinking: None,
             void_seqs: BTreeMap::new(),
             ingest_queue: std::collections::VecDeque::new(),
+            queued_seqs: BTreeMap::new(),
             receive_times: ReceiveTimes::default(),
             relink_more: BTreeSet::new(),
             rejudge_from: None,
@@ -2448,7 +2452,11 @@ impl Node {
             let first_waiting =
                 waiting.and_then(|q| q.entries.range(lo..).next().filter(|(k, _)| k.0 == key.chain).map(|(k, _)| k.1));
             let first_held = held.and_then(|m| m.range(next..).next().map(|(s, _)| *s));
-            let mut end = [first_waiting, first_held].into_iter().flatten().min().unwrap_or(high.saturating_add(1));
+            // (S1 finding 3) An entry waiting in this member's own ingest queue counts as held: asking for it again
+            // only adds copies behind it (92 % of a slow machine's range asks after an outage were for such entries).
+            let first_queued = self.queued_seqs.get(key).and_then(|m| m.range(next..).next().map(|(s, _)| *s));
+            let mut end =
+                [first_waiting, first_held, first_queued].into_iter().flatten().min().unwrap_or(high.saturating_add(1));
             // A shed hole (v0.1.3 P2-2) is the chain's head for this ask: the holes below it are asked as ever, and the
             // shed part only once its author's queue has room, at most that much (never on the timer alone, which
             // would fetch bytes there is no room for and shed them again; @fable-reviewer's conditions).
@@ -2562,6 +2570,9 @@ impl Node {
         if let Some(q) = self.deferred.get(&key.author) {
             let lo = (key.chain, from, EntryRef(Hash([0; 32])));
             have.extend(q.entries.range(lo..).take_while(|(k, _)| k.0 == key.chain && k.1 <= high).map(|(k, _)| k.1));
+        }
+        if let Some(m) = self.queued_seqs.get(key) {
+            have.extend(m.range(from..=high).map(|(s, _)| *s));
         }
         let mut out = Vec::new();
         let mut left = budget;
@@ -4132,6 +4143,7 @@ impl Node {
                 break;
             }
             let Some((from, relaying, e, at)) = self.ingest_queue.pop_front() else { break };
+            self.unqueue(&e);
             took = true;
             let author = e.entry.author;
             // As it arrived: a relayed entry's faults are its forwarder's, and it is never forwarded again.
@@ -4148,6 +4160,22 @@ impl Node {
             self.receive_times.longest_entry = self.receive_times.longest_entry.max(nanos_since(one));
         }
         self.work_end(work);
+    }
+
+    /// (S1 finding 3) `e` left the ingest queue: one fewer copy of its seq waits ([`Node::queued_seqs`]).
+    fn unqueue(&mut self, e: &SignedEntry) {
+        let key = ChainKey::of(e);
+        if let Some(m) = self.queued_seqs.get_mut(&key) {
+            if let Some(n) = m.get_mut(&e.entry.seq) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    m.remove(&e.entry.seq);
+                }
+            }
+            if m.is_empty() {
+                self.queued_seqs.remove(&key);
+            }
+        }
     }
 
     /// (Row 5's tick budget, tests) Entries waiting for a later tick's ingest.
@@ -5168,7 +5196,10 @@ impl Agreement for Node {
                 let intake = std::time::Instant::now();
                 let first_err = if queued { None } else { self.ingest(from, &mut es, at) };
                 let relaying = self.relaying;
-                self.ingest_queue.extend(es.map(|e| (from, relaying, e, at)));
+                for e in es {
+                    *self.queued_seqs.entry(ChainKey::of(&e)).or_default().entry(e.entry.seq).or_insert(0) += 1;
+                    self.ingest_queue.push_back((from, relaying, e, at));
+                }
                 self.receive_times.entries += nanos_since(intake);
                 let deferring = std::time::Instant::now();
                 self.check_unchecked(at, false);
