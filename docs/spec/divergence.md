@@ -97,6 +97,12 @@ what it holds.
 - **Re-signing** [@engine-architect's conditions on Q1]: after a swap, a member re-signs a frame whose root changed
   under a higher revision (pe-replica's `sig_signed` keeps each signed digest with its root, and the thinning past 10
   frames stays). An episode never relies on re-signing to end: only a newer frame in step ends a pair.
+- **First-time signatures owed in bulk** [S1, @coordinator-opus's ruling, step 3]: when more than 10 frames are owed
+  a first signature at once (a member back from an outage), only the newest and the multiples of 10 x N are signed,
+  and the rest count as covered, as re-signs past 10 are. They still go oldest first (newest first is deferred).
+- **A late mismatch** (`SigEvent::Late { in_step: false }`: two members signed a frame differently below a newer frame
+  they agree on) changes no pair. pe-app counts it (`SimStats::sig_late_mismatches`, which should stay 0) and says each
+  once on the console, with no notice.
 
 ### 3.2 Kinds of desync
 

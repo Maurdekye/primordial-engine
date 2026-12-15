@@ -91,6 +91,12 @@ pub struct Desync {
     /// history fetch failed with no member able to serve it (no keeper is any desync). Said with the notice that its
     /// pairs went out of sync, and dropped once they are back in step.
     reason: Option<String>,
+    /// (S1, @fable-reviewer's condition 1) Late mismatches since the start (`SigEvent::Late { in_step: false }`): two
+    /// members signed a frame differently below a newer frame they agree on. Nothing acts on one; each is said once on
+    /// the console and counted ([`Desync::late_mismatches`]).
+    late_mismatches: u64,
+    /// Late mismatches not said yet: (a, b, frame).
+    late_unsaid: Vec<(MemberKey, MemberKey, Frame)>,
 }
 
 /// Two members, the lower key first.
@@ -118,7 +124,17 @@ impl Desync {
             if let SigEvent::Misbehaviour { signer, .. } = *e {
                 self.misbehaved.entry(signer).or_insert((0, *e)).0 += 1;
             }
+            if let SigEvent::Late { a, b, frame, in_step: false } = *e {
+                self.late_mismatches += 1;
+                self.late_unsaid.push((a, b, frame));
+            }
         }
+    }
+
+    /// (S1) Late mismatches since the start ([`SigEvent::Late`] with `in_step: false`): a desync that converged, a
+    /// wrong root recorded for a re-run frame, or nondeterminism. Should be 0.
+    pub fn late_mismatches(&self) -> u64 {
+        self.late_mismatches
     }
 
     /// Why this machine's own pairs are, or are about to be, out of sync, as [`Self::set_reason`] set it (tests).
@@ -139,6 +155,14 @@ impl Desync {
         let sees = |a: MemberKey, b: MemberKey| r.admin || r.me.is_some_and(|m| m == a || m == b);
         let rate = f64::from(r.rate_hz.max(1));
         let secs = |from: Frame, to: Frame| to.0.saturating_sub(from.0) as f64 / rate;
+        for (a, b, frame) in std::mem::take(&mut self.late_unsaid) {
+            said.console.push(format!(
+                "desync: {} and {} signed frame {} differently, below a later frame they agree on (counted; nothing                  to repair)",
+                player(a),
+                player(b),
+                frame.0
+            ));
+        }
         for (signer, (n, e)) in std::mem::take(&mut self.misbehaved) {
             if let SigEvent::Misbehaviour { frame, digest, revision, roots, .. } = e {
                 let again = if n > 1 { format!(" ({n} times since the last reading)") } else { String::new() };

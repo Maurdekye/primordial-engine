@@ -327,6 +327,9 @@ pub struct SimStats {
     /// signed image above its copy was taken as its base: started, and those whose fetch or re-run failed.
     pub catchups: u64,
     pub catchups_failed: u64,
+    /// (S1) Frame signatures two members signed differently below a newer frame they agree on
+    /// (`crate::desync::Desync::late_mismatches`). Should be 0: S1's checker fails a run where it isn't.
+    pub sig_late_mismatches: u64,
     /// pe-diverge's own counters (divergence.md 7), copied in when the simulation thread ends, so its exit line
     /// carries them ([`Sim::diverge_counters`] reads them live); default while none runs.
     pub diverge: pe_diverge::Counters,
@@ -3356,6 +3359,7 @@ impl Sim {
     fn watch_desync(&mut self, p: Frame, host_now: HostTime) {
         let events = self.agree.sig_events();
         self.desync.note_events(&events);
+        self.stats.sig_late_mismatches = self.desync.late_mismatches();
         let now = Instant::now();
         if self.desync_due.is_some_and(|due| now < due) {
             // Between readings, only the player's presses and a take's start or end (crate::desync_choice).

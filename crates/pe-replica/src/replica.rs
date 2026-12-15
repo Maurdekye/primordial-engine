@@ -5245,7 +5245,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .flat_map(|(f, s)| s.holes.iter().filter(|h| !h.filled(source)).map(|h| (*f, *h)))
             .collect();
         self.note_stale_holes(&waiting);
-        let due: Vec<Frame> = (self.sig_heads.range(..window_low))
+        let mut due: Vec<Frame> = (self.sig_heads.range(..window_low))
             .filter(|(_, s)| !open(s))
             .map(|(f, _)| *f)
             .filter(|f| {
@@ -5257,6 +5257,23 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
             })
             .collect();
+        // (S1, step 3 of @coordinator-opus's ruling on @engine-architect's and @fable-reviewer's shape) More than ten
+        // first-time records owed at once (a member back from an outage): only the newest and the multiples of 10 x N
+        // are signed, and the rest count as covered, as re-signs are above (only with the record's own root: none is
+        // signed with a root it never had). The newest keeps the frame its pairs compare near the present. They still
+        // go oldest first.
+        let first_time: Vec<Frame> = due.iter().copied().filter(|f| !self.sig_signed.contains_key(f)).collect();
+        if let Some(&newest) = first_time.last()
+            && first_time.len() > 10
+        {
+            for f in first_time.iter().filter(|f| **f != newest && !f.0.is_multiple_of(10 * n)) {
+                if let Some((digest, Some(root))) = self.sig_heads.get(f).map(|st| (st.digest, st.root)) {
+                    self.sig_signed.insert(*f, (digest, root));
+                }
+            }
+            let signed = &self.sig_signed;
+            due.retain(|f| *f == newest || !first_time.contains(f) || !signed.contains_key(f));
+        }
         let mut out = Vec::new();
         let mut restepped = false;
         for f in due {
