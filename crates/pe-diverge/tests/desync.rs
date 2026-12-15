@@ -718,6 +718,34 @@ fn entries_a_world_lacks_refuse_its_images_and_take_nothing() {
     assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
 }
 
+/// S1 finding 3 (@coordinator-opus's ruling (d)): a member whose replica lost a late action's re-run, with no desync of
+/// its own (its pairs only "catching up"), serves no world at or above the lost frame: a catch-up asking it for one is
+/// refused, so the asker finds a member whose world holds the action, if there is one.
+#[test]
+fn a_member_with_a_lost_re_run_and_no_episode_serves_no_world_above_it() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    let mut rep = Rep::keeping();
+    rep.status.unapplied_from = Some(Frame(200));
+    let mut m = Me::new(b, &[a, b, c], rep);
+    let pairs = [in_step(a, c, 240)];
+    m.tick(&pairs);
+    assert_eq!(m.d.counters().episodes, 0, "no desync, so no episode: {:?}", m.d.counters());
+    let ask = pe_diverge::msg::Msg::ImageAsk {
+        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
+        root: Hash::ZERO,
+        at_least: Some(Frame(201)),
+    };
+    let now = m.now();
+    m.d.receive(a, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
+    let out = m.d.tick(now, &Clock, &mut m.rep, &mut m.src);
+    let refused = out
+        .iter()
+        .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
+        .any(|msg| matches!(msg, pe_diverge::msg::Msg::ImageRefused { why: pe_diverge::ImageRefusal::NotHeld, .. }));
+    assert!(refused, "b serves no world lacking the action it lost");
+    assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
+}
+
 /// A pair leaves the episode only once it compares in step again, or its peer leaves the present set (no cure then).
 #[test]
 fn a_peer_leaving_ends_its_pair_with_no_cure() {

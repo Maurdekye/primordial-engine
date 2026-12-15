@@ -12388,6 +12388,13 @@ pub(crate) mod tests {
         /// (S1, @engine-architect's truth check) Its root at the signature frame 10 s before the run's end: equal to a
         /// reference run's, every entry made is in its world. `None` if it couldn't be had.
         check_root: Option<pe_seams::Hash>,
+        /// (S1 finding 3) Its own catch-ups: images taken because a re-run stalled or was lost, and those that failed.
+        catchups: u64,
+        catchups_failed: u64,
+        /// (S1 finding 3) Whether its replica's re-run was ever lost during the run (`RerunStatus::lost_since`).
+        ever_lost: bool,
+        /// (S1 finding 3) Every notice it was told, in order.
+        notices: Vec<String>,
     }
 
     /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
@@ -12439,7 +12446,20 @@ pub(crate) mod tests {
         frames: u64,
         cost: Option<Duration>,
     ) -> CliffRun {
-        let a = Absence { n: 3, keep_s, dark, stagger_s, frames, cost, spill: vec![true; 3], body_bytes, link_ms: 25 };
+        let a = Absence {
+            n: 3,
+            keep_s,
+            dark,
+            stagger_s,
+            frames,
+            cost,
+            spill: vec![true; 3],
+            body_bytes,
+            link_ms: 25,
+            in_only: false,
+            refuse_catchups: false,
+            into_dark_ms: None,
+        };
         absence_run(&a)
     }
 
@@ -12461,6 +12481,14 @@ pub(crate) mod tests {
         body_bytes: Option<usize>,
         /// Every link's one-way delay, in ms (25 in the absence rows).
         link_ms: u64,
+        /// (S1) Only the dark member's receives go dark: it can't hear the others, and they still hear it.
+        in_only: bool,
+        /// (S1 finding 3) Given, the links into the dark member take this many ms one way instead of `link_ms`: its
+        /// entries from the others come late, as a laptop's did after a long outage.
+        into_dark_ms: Option<u64>,
+        /// (S1 finding 3) Every catch-up the dark member starts fails as if no member served it (`Sim::fail_join`);
+        /// pe-diverge's takes are left alone.
+        refuse_catchups: bool,
     }
 
     /// [`cliff_dark_run`]'s run for any [`Absence`]: `n` members of the ball pit on scripted time, 25 ms apart each
@@ -12471,7 +12499,20 @@ pub(crate) mod tests {
         use pe_seams::test_util::TestKeys;
         let link_ns = a.link_ms as i64 * 1_000_000;
         let ns = |s: f64| (s * 1e9) as i64;
-        let Absence { n, keep_s, dark, stagger_s, frames, cost, spill, body_bytes, .. } = a.clone();
+        let Absence {
+            n,
+            keep_s,
+            dark,
+            stagger_s,
+            frames,
+            cost,
+            spill,
+            body_bytes,
+            in_only,
+            refuse_catchups,
+            into_dark_ms,
+            ..
+        } = a.clone();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let keys = TestKeys::new(13, n as u32);
         let members = keys.sorted_keys();
@@ -12480,7 +12521,11 @@ pub(crate) mod tests {
         let k: Vec<MemberKey> = (0..n).map(|i| keys.key(i)).collect();
         for a in 0..n {
             for b in (0..n).filter(|&b| b != a) {
-                hub.delay.lock().expect("the delays").insert((k[a], k[b]), link_ns);
+                let ns = match into_dark_ms {
+                    Some(ms) if b == n - 1 => ms as i64 * 1_000_000,
+                    _ => link_ns,
+                };
+                hub.delay.lock().expect("the delays").insert((k[a], k[b]), ns);
                 hub.in_order.lock().expect("the in-order links").insert((k[a], k[b]), 0);
             }
         }
@@ -12489,7 +12534,11 @@ pub(crate) mod tests {
         let d = n - 1;
         for a in 0..d {
             let w = (ns(dark.0), ns(dark.1 + if a == 1 { stagger_s } else { 0.0 }));
-            hub.dark.lock().expect("the dark windows").extend([((k[a], k[d]), w), ((k[d], k[a]), w)]);
+            let mut dark = hub.dark.lock().expect("the dark windows");
+            dark.insert((k[a], k[d]), w);
+            if !in_only {
+                dark.insert((k[d], k[a]), w);
+            }
         }
         let mut sims = Vec::new();
         let mut counts: Vec<Seen> = Vec::new();
@@ -12539,6 +12588,8 @@ pub(crate) mod tests {
         let (mut last_over, mut trailing, mut calm_trail) = (None, 0, 0);
         let mut pending: Vec<Vec<usize>> = vec![Vec::new(); n];
         let (mut spill_told, mut lost_told, mut tick_max_after) = (vec![0; n], vec![0; n], vec![Duration::ZERO; n]);
+        let mut ever_lost = vec![false; n];
+        let mut notices: Vec<Vec<String>> = vec![Vec::new(); n];
         // Each member's own published final frame: the last frame after the return at which it trailed more than
         // NORMAL_TRAIL (C's root wait: a returner's confirmations wait for its root at a cut far above its floor).
         let mut own_over: Vec<Option<u64>> = vec![None; n];
@@ -12558,7 +12609,16 @@ pub(crate) mod tests {
                 if f >= returned {
                     tick_max_after[i] = tick_max_after[i].max(t.elapsed());
                 }
+                if refuse_catchups
+                    && i == d
+                    && sim.image_join.is_some()
+                    && sim.history_check.as_ref().is_some_and(|c| c.catchup && c.take.is_some())
+                {
+                    sim.fail_join("no member served it (the row's stand-in)".to_string(), now);
+                }
                 let said = sim.take_notices();
+                ever_lost[i] |= sim.replica.rerun_status().lost_since.is_some();
+                notices[i].extend(said.iter().cloned());
                 spill_told[i] += said.iter().filter(|l| *l == SPILL_NOTICE).count();
                 lost_told[i] += said.iter().filter(|l| *l == LOST_NOTICE).count();
                 let own = sim.replica.view().final_frame.map_or(0, |x| x.0);
@@ -12663,7 +12723,8 @@ pub(crate) mod tests {
             .iter()
             .zip(pending)
             .zip(spill_told.into_iter().zip(lost_told).zip(tick_max_after))
-            .map(|(((sim, slot, log), pending), ((spill_told, lost_told), tick_max_after))| {
+            .enumerate()
+            .map(|(i, (((sim, slot, log), pending), ((spill_told, lost_told), tick_max_after)))| {
                 let d = sim.diverge_counters().expect("pe-diverge");
                 let voids =
                     log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::Voided { .. })).count();
@@ -12693,6 +12754,10 @@ pub(crate) mod tests {
                     check_root: check_roots.next().flatten(),
                     rollbacks_above_reached: 0,
                     in_step,
+                    catchups: sim.stats.catchups,
+                    catchups_failed: sim.stats.catchups_failed,
+                    ever_lost: ever_lost[i],
+                    notices: std::mem::take(&mut notices[i]),
                 }
             })
             .collect();
@@ -12771,6 +12836,9 @@ pub(crate) mod tests {
             spill: vec![true; 3],
             body_bytes: None,
             link_ms: 25,
+            in_only: false,
+            refuse_catchups: false,
+            into_dark_ms: None,
         };
         (frames, absence_reported(&a))
     }
@@ -13079,6 +13147,9 @@ pub(crate) mod tests {
             spill: vec![true; 3],
             body_bytes: None,
             link_ms: 25,
+            in_only: false,
+            refuse_catchups: false,
+            into_dark_ms: None,
         };
         // Long enough after the return to see the returner's own confirmations back within the bound.
         let after_s = after_s.max(returner_wait_bound(&a) as f64 / 60.0 + 20.0);
@@ -14768,12 +14839,109 @@ pub(crate) mod tests {
             spill: vec![true; 3],
             body_bytes: None,
             link_ms: 25,
+            in_only: false,
+            refuse_catchups: false,
+            into_dark_ms: None,
         };
         let run = absence_reported(&a);
         for (i, m) in run.members.iter().enumerate() {
             assert_eq!((m.diverged, m.voids), (0, 0), "member {i}: {m:?}");
             assert!(m.final_frame + 60 >= a.frames, "member {i}: finality didn't reach the present: {m:?}");
         }
+    }
+
+    /// S1 finding 3's run: three members, `keep_s` 30 s, member 2 (no entry log on disk) can't receive for 34 s from
+    /// 3 s, 90 s in all. Links take 25 ms one way, and those into member 2 `into_dark_ms`. The first of the backlog
+    /// lies below what member 2 keeps when it arrives, so its replica loses that re-run (`RerunStatus::lost_since`).
+    fn lost_re_run(into_dark_ms: u64, refuse_catchups: bool) -> (Absence, CliffRun) {
+        let a = Absence {
+            n: 3,
+            keep_s: 30.0,
+            dark: (3.0, 37.0),
+            stagger_s: 0.0,
+            frames: 90 * 60,
+            cost: None,
+            spill: vec![true, true, false],
+            body_bytes: None,
+            link_ms: 25,
+            in_only: true,
+            refuse_catchups,
+            into_dark_ms: Some(into_dark_ms),
+        };
+        let run = absence_reported(&a);
+        for (i, m) in run.members.iter().enumerate() {
+            println!(
+                "LOST into member 2 {into_dark_ms} ms, member {i}: in step {}, ever lost {}, lost since {:?}, catch-ups {} (failed {}), \
+                 desyncs {}, worlds taken {} (cured {}), standing {}, rung failures {}, final {}, settled {}, notices {:?}",
+                m.in_step,
+                m.ever_lost,
+                m.rerun.lost_since,
+                m.catchups,
+                m.catchups_failed,
+                m.diverged,
+                m.damaged,
+                m.cured_by_take,
+                m.stuck,
+                m.rung_failures,
+                m.final_frame,
+                m.agreed_frame,
+                m.notices
+            );
+        }
+        assert!(run.members[2].ever_lost, "member 2's re-run was never lost, so the row tests nothing: {run:?}");
+        (a, run)
+    }
+
+    /// What every lost-re-run row asks at the end: every member in step with every other, no re-run lost, nothing
+    /// voided, no desync left standing, and its published frame within 2 s of the present (and the slow links' delay).
+    fn assert_all_caught_up(a: &Absence, run: &CliffRun) {
+        let slack = 120 + a.into_dark_ms.unwrap_or(0) * u64::from(RATE.hz()) / 1_000;
+        for (i, m) in run.members.iter().enumerate() {
+            assert!(m.in_step, "member {i}: not in step with every other member at the end: {m:?}");
+            assert!(m.rerun.lost_since.is_none(), "member {i}: a re-run still lost at the end: {m:?}");
+            assert_eq!((m.voids, m.stuck), (0, 0), "member {i}: a void or a desync left standing: {m:?}");
+            assert!(m.final_frame + slack >= a.frames, "member {i}: its published frame is behind the present: {m:?}");
+        }
+    }
+
+    /// S1 finding 3 (@shader-lang's PC + laptop run, 2026-12-15, a 60 s one-way outage): a member whose re-run is lost
+    /// while late entries keep coming (links 1.7 s one way, as the laptop's entries arrived then) lacks the action for
+    /// good, and every frame after: no member signs a world with its set, so its pairs read only "catching up", never
+    /// out of sync, and nothing repairs it. Now it catches up from another player's copy of the world, quietly: no
+    /// member reads it out of sync, and the action it lost is in its world again.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
+    fn a_member_whose_re_run_is_lost_catches_up_from_another_player_s_copy_and_never_parts_silently() {
+        let (a, run) = lost_re_run(1_700, false);
+        assert_all_caught_up(&a, &run);
+        let m2 = &run.members[2];
+        assert!(m2.catchups >= 1, "member 2 caught up from another player's copy of the world: {m2:?}");
+        for (i, m) in run.members.iter().enumerate() {
+            assert_eq!(m.diverged, 0, "member {i}: a catch-up is no desync: {m:?}");
+        }
+    }
+
+    /// The give-up (@engine-architect's bound, ruled by @coordinator-opus): when no member serves a lost re-run's
+    /// catch-up (the row fails each one), after 3 tries (`LOST_TAKES`) member 2 gives the frame up, its pairs read out of
+    /// sync with the reason said, and pe-diverge repairs it by a world taken. No catch-up starts after the give-up, so
+    /// there is only ever one taker (@diverge-eng). Before the fix nothing was ever tried and member 2 parted silently.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "seconds of three members in the ball pit: release (--include-ignored)")]
+    fn a_lost_re_run_no_member_serves_gives_up_to_a_repair_after_three_tries() {
+        let (a, run) = lost_re_run(1_700, true);
+        let m2 = &run.members[2];
+        assert_eq!(
+            (m2.catchups, m2.catchups_failed),
+            (3, 3),
+            "member 2: 3 catch-ups, all failed, none after the give-up: {m2:?}"
+        );
+        assert!(
+            m2.diverged >= 1 && m2.cured_by_take >= 1,
+            "member 2: out of sync, then cured by a world taken: {m2:?}"
+        );
+        let said = "Couldn't catch up from another player's copy of the world. Repairing it as out of sync.";
+        assert!(m2.notices.iter().any(|n| n.contains(said)), "member 2 was told why ({said:?}): {:?}", m2.notices);
+        assert_all_caught_up(&a, &run);
     }
 
     /// A machine that sends late for a while, as one re-stepping a backlog does: B's messages reach A 1.2 s late for
