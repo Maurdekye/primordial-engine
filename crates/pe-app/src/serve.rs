@@ -18,8 +18,12 @@
 //! - **The list shows what the My Domain page's tab shows and no more** (condition 6): content roots without the
 //!   home's scenery, hands or bodies, each with its name, glyph, place, and whether it is protected and whether its
 //!   copy can be placed. Nothing about the players there.
-//! - **Sizes before the download** (condition 5): a copy over pe-net's `MAX_COPY`, or with a blob over
-//!   [`INSERT_BLOB_MAX`], is listed as not placeable and refused `TooLarge` unsent.
+//! - **Sizes before the download** (condition 5): a copy the take-out's insert wouldn't take
+//!   (`pe_api::edit::insert_fits`, judged from the blob references alone) is listed as not placeable and refused
+//!   `TooLarge` unsent.
+//! - **The cost** (@engine-architect's and @design-reviewer's Medium): a list reads each root's shape (its blob
+//!   references and protection) without copying a blob, and is reused for [`LIST_FRESH`]; only an `Object` copies, and
+//!   only once its shape fits. The worker runs below normal priority.
 //! - **A local trace** (condition 4): each copy served is noted in [`Log`] on this machine only, never in the world.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -34,9 +38,12 @@ use pe_world::WorldSnapshot;
 
 use crate::mydomain::{Glyph, Key, copy_blocked_by, live_items};
 
-/// The longest blob a take-out's insert carries (pe-world's carried-blob cap, world-model.md 3.4) [I: pe-api's own
-/// 768 KiB carried-byte limit may refuse a copy under it; slice 4's rows measure it].
-pub const INSERT_BLOB_MAX: usize = 960 * 1024;
+/// How long a list is reused, whatever the world did since: it is for display, and a copy is judged afresh.
+pub const LIST_FRESH: Duration = Duration::from_secs(1);
+
+/// Lists built (tests: a list reused builds nothing).
+#[cfg(test)]
+static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Requests waiting for the worker; past it, a request is answered `Busy` at once.
 pub const QUEUE: usize = 16;
@@ -112,13 +119,10 @@ pub fn glyph_of(code: u8) -> Glyph {
     }
 }
 
-/// Whether `piece`'s copy can be placed by a take-out: within `MAX_COPY` encoded, and every blob within
-/// [`INSERT_BLOB_MAX`]. Its bytes, if so.
-fn placeable(piece: &pe_world::content::Content) -> Option<Vec<u8>> {
-    if piece.blobs.values().any(|b| b.len() > INSERT_BLOB_MAX) {
-        return None;
-    }
-    Some(piece.encode()).filter(|b| b.len() <= MAX_COPY)
+/// Whether a copy of this shape can be placed by a take-out: the insert's own rule (`pe_api::edit::insert_fits`) on
+/// its blob references, which bounds it well under pe-net's `MAX_COPY`.
+fn placeable(shape: &pe_world::content::Shape) -> bool {
+    pe_api::edit::insert_fits(&shape.blobs).is_ok()
 }
 
 /// The list: each content root (not `exclude`, not a member's hand or body), as the My Domain page's tab shows it,
@@ -129,9 +133,10 @@ pub fn list(snap: &WorldSnapshot, exclude: &[ObjectId]) -> Vec<Entry> {
         .take(MAX_LIST)
         .filter_map(|i| {
             let Key::Live(id) = i.key else { return None };
-            let piece = snap.content(&[id], Pos::ORIGIN).ok();
-            let protected = piece.as_ref().is_none_or(|p| copy_blocked_by(p, None).is_some());
-            let placeable = piece.as_ref().and_then(placeable).is_some();
+            // Its shape, read without copying a blob.
+            let shape = snap.content_shape(id).ok();
+            let protected = shape.as_ref().is_none_or(|s| s.protected);
+            let placeable = shape.as_ref().is_some_and(placeable);
             let cm = |m: f64| (m * 100.0).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
             Some(Entry {
                 id: id.to_u128(),
@@ -173,14 +178,20 @@ pub fn answer(
             if id.is_none() || ctx.exclude.contains(&id) || !snap.content_roots(&ctx.exclude).contains(&id) {
                 return no(Refused::Unknown);
             }
+            // Its shape first, so nothing too large to place is copied at all.
+            let Ok(shape) = snap.content_shape(id) else { return no(Refused::Unknown) };
+            if !placeable(&shape) {
+                return no(Refused::TooLarge);
+            }
             let Ok(piece) = snap.content(&[id], Pos::ORIGIN) else { return no(Refused::Unknown) };
             if copy_blocked_by(&piece, Some(key)).is_some() {
                 return no(Refused::Protected);
             }
-            match placeable(&piece) {
-                Some(bytes) => (Body::Object(bytes.into()), Some(snap.name(id).unwrap_or_default())),
-                None => no(Refused::TooLarge),
+            let bytes = piece.encode();
+            if bytes.len() > MAX_COPY {
+                return no(Refused::TooLarge);
             }
+            (Body::Object(bytes.into()), Some(snap.name(id).unwrap_or_default()))
         }
     }
 }
@@ -351,8 +362,10 @@ impl Serve {
         }
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("pe-browse-serve".into()).spawn(move || {
-            // A list costs a copy of every root: kept until the snapshot changes.
-            let mut cached: Option<(u64, Vec<Entry>)> = None;
+            // Below the simulation, render and network threads (a member may be in VR).
+            crate::world::lower_priority();
+            // A list, reused for `LIST_FRESH`.
+            let mut cached: Option<(std::time::Instant, Vec<Entry>)> = None;
             loop {
                 let job = {
                     let mut q = me.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -367,15 +380,17 @@ impl Serve {
                     }
                 };
                 let (conn, key, req) = job;
-                let (seen, snap) = shared.wait_newer(0, Duration::ZERO);
+                let snap = shared.wait_newer(0, Duration::ZERO).1;
                 let st = me.state();
                 let (body, copied) = match req.ask {
                     Ask::List if st.browsable && answers() && st.ready && !st.removed.contains(&key) => {
                         let fresh = (req.line == ctx.line && req.build == ctx.build).then(|| match &cached {
-                            Some((at, roots)) if *at == seen => roots.clone(),
+                            Some((at, roots)) if at.elapsed() < LIST_FRESH => roots.clone(),
                             _ => {
+                                #[cfg(test)]
+                                BUILT.fetch_add(1, Ordering::Relaxed);
                                 let roots = list(&snap, &ctx.exclude);
-                                cached = Some((seen, roots.clone()));
+                                cached = Some((std::time::Instant::now(), roots.clone()));
                                 roots
                             }
                         });
@@ -541,14 +556,28 @@ mod tests {
         }
     }
 
-    /// Too large to place: a blob over [`INSERT_BLOB_MAX`] makes a root not placeable, and its copy `TooLarge`.
+    /// Too large to place, by the insert's own rule on the references alone: a simulation blob over the carried cap, a
+    /// display blob over 256 B, or more carried bytes than one change may. The shape agrees with the copy: the same
+    /// blobs, and protected exactly where the copy has a `Protection` row.
     #[test]
-    fn a_copy_too_large_to_place_is_listed_so_and_refused_unsent() {
-        let mut piece = starter();
-        piece.blobs.insert([9; 32], vec![0; INSERT_BLOB_MAX + 1]);
-        assert_eq!(placeable(&piece), None);
-        piece.blobs.clear();
-        assert!(placeable(&piece).is_some());
+    fn placeable_is_the_insert_s_rule_and_the_shape_matches_the_copy() {
+        use pe_world::BlobRef;
+        use pe_world::content::Shape;
+        let b = |n: u8, len: usize, sim| (BlobRef { hash: [n; 32], len: len as u64 }, sim);
+        let shape = |blobs| Shape { blobs, protected: false };
+        assert!(placeable(&shape(vec![b(1, 200, false), b(2, 300 * 1024, true)])));
+        assert!(!placeable(&shape(vec![b(1, pe_world::inline::MAX_CARRIED_BLOB + 1, true)])), "over the carried cap");
+        assert!(!placeable(&shape(vec![b(1, 300, false)])), "a display blob over 256 B doesn't travel in an edit");
+        let half = pe_api::edit::CARRIED_MAX / 2 + 1;
+        assert!(!placeable(&shape(vec![b(1, half, true), b(2, half, true)])), "more carried bytes than one change may");
+        let (snap, locked, free, _) = world();
+        for id in [locked, free] {
+            let s = snap.content_shape(id).unwrap();
+            let piece = snap.content(&[id], Pos::ORIGIN).unwrap();
+            let hashes: BTreeSet<[u8; 32]> = s.blobs.iter().map(|(r, _)| r.hash).collect();
+            assert_eq!(hashes, piece.blobs.keys().copied().filter(|h| *h != [0; 32]).collect(), "the same blobs");
+            assert_eq!(s.protected, copy_blocked_by(&piece, None).is_some());
+        }
     }
 
     /// The served-copy log: newest first, repeats of one key and object fold into one line with a count, at most
@@ -597,19 +626,23 @@ mod tests {
             "no worker yet"
         );
         s.attach(ports.shared.clone(), ctx(&scenery), "Home".into());
+        let built = BUILT.load(Ordering::Relaxed);
         s.request(2, SAM, req(Ask::List));
         s.request(3, SAM, req(Ask::Object(free.to_u128())));
+        s.request(4, SAM, req(Ask::List));
         let mut got = Vec::new();
         for _ in 0..200 {
             got.extend(s.take_answers());
-            if got.len() == 2 {
+            if got.len() == 3 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got.len(), 3, "{got:?}");
         assert!(matches!(&got[0], (2, Reply { body: Body::List { .. }, .. })));
         assert!(matches!(&got[1], (3, Reply { body: Body::Object(_), .. })));
+        assert_eq!(got[2].1.body, got[0].1.body, "the second list is the first");
+        assert_eq!(BUILT.load(Ordering::Relaxed) - built, 1, "a list within LIST_FRESH is reused, not built again");
         assert_eq!(log.lines().len(), 1, "the copy is in the log");
         s.stop();
         assert!(!s.attached());

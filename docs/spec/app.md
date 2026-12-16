@@ -1762,25 +1762,31 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
   to serve; fable-reviewer), and the session's worker runs. The net hook checks once a second, after it sets the card,
   whose network level bounds browsing (pe-net enforces it). A world not in yet keeps the last browsable known.
 - **Off the frame and the network threads:** the hook hands each request to the session's worker (`Serve`), which
-  answers from the session's newest published snapshot; the hook sends the answers on its next tick. At most 16 wait;
-  past that the answer is `Busy`.
+  runs below normal priority and answers from the session's newest published snapshot; the hook sends the answers on
+  its next tick. At most 16 wait; past that the answer is `Busy`.
 - **One answer for every reason it won't answer**, `Unavailable`: not browsable, not answering here, its world isn't in,
   another line (the card's, `StatusCard::line`) or another build. So nothing is probed.
 - **A key removed for cause** (an admin's kick or the game's split, which this replica's agreement reported; an undone
   kick lifts it) gets `Unavailable` for the list and for every copy but of an object it protected itself (the
-  coordinator's ruling, option (b)). A removed player under a new key isn't blocked: keys are free.
+  coordinator's ruling, option (b)). A removed player under a new key isn't blocked: keys are free. Nor is the key by
+  a member that didn't see the kick (one that joined after it, or a home reopened): the world keeps a kick as a leave,
+  not its reason, so each member knows only the kicks its own agreement reported.
 - **The list is what the My Domain page's tab shows** (4.1a): the content roots without the home's scenery, hands or
   bodies, each with its name, glyph, place, whether it is protected (it or anything under it) and whether its copy can
-  be placed, and nothing about the players there. A list is built once per published snapshot.
+  be placed, and nothing about the players there. Its flags come from each root's shape (its blob references and
+  protection, `WorldSnapshot::content_shape`) without copying a blob, and a list is reused for a second, whatever the
+  world did since: it is for display, and a copy is judged afresh.
 - **A copy is judged as an actor with no role:** only an object's owner may copy it while it, or anything under it, is
   protected (world-model.md 7.8), told by the requester's TLS key; `Protected` names nobody. Scenery, an id that isn't a
   root and an unknown id are `Unknown`.
-- **Sizes before the download:** a copy over pe-net's `L_browse_copy`, or with a blob over 960 KiB (pe-world's carried
-  blob cap) is listed as not placeable and refused `TooLarge` unsent [I: pe-api's 768 KiB carried-byte limit may still
-  refuse a placeable copy's insert; the take-out slice measures it].
+- **Sizes before the download:** "placeable" is the take-out's insert's own rule on the copy's blob references
+  (`pe_api::edit::insert_fits`: every blob travels in the change, and its names' and carried bytes are within one
+  change's caps, 1 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
+  so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy.
 - **Copies taken from this machine:** each copy served is noted on this machine only, in `copies-taken.txt` beside the
   identity: who (the key), what (the object's name), how often and when last; repeats of one key and object fold into
-  one line, at most 1,000 lines, newest first. The Sessions page shows it under Browsable (slice 3b).
+  one line, at most 1,000 lines, newest first. A copy is noted when its answer is built, so a copy whose transfer was
+  cut off still counts. The Sessions page shows it under Browsable (slice 3b).
 
 ## 5. What pe-app needs from each crate
 
