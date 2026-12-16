@@ -1190,7 +1190,7 @@ impl Core {
         let (open, rate) = self.browse_gate();
         let lim = self.cfg.browse;
         for b in self.browse.values().filter(|b| b.open && !b.closed) {
-            at.push(b.last.plus(lim.t_idle));
+            at.push(b.last.plus(lim.t_idle).min(b.since.plus(lim.t_hard)));
             if !b.under_way() {
                 at.push(b.since.plus(lim.t_life));
             }
@@ -1410,6 +1410,9 @@ impl Core {
                 browse_close(b, t, CloseCode::Left, "browse idle", &mut self.lifecycle);
             } else if !b.under_way() && now >= b.since.plus(lim.t_life) {
                 browse_close(b, t, CloseCode::Left, "browse lifetime", &mut self.lifecycle);
+            } else if now >= b.since.plus(lim.t_hard) {
+                // The hard end: a reply still under way is cut, however it moves.
+                browse_close(b, t, CloseCode::Left, "browse hard end", &mut self.lifecycle);
             }
         }
         loop {

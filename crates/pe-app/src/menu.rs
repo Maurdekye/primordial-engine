@@ -535,6 +535,8 @@ impl Menu {
                     connected,
                     behind_s,
                     here_line: here_line.map(|l| l.0.0),
+                    answers: crate::serve::answers(),
+                    served: crate::serve::log().newest(crate::sessions_page::SERVED_ROWS),
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -624,6 +626,11 @@ impl Menu {
                 self.host.set_browsable(on);
                 format!("Browsable: turning it {}…", if on { "on" } else { "off" })
             }
+            Action::SetAnswers(on) => match crate::serve::set_answers(on) {
+                Ok(()) if on => "This machine answers browsing again".into(),
+                Ok(()) => "This machine no longer answers browsing".into(),
+                Err(e) => format!("This machine's browsing switch is set, but wasn't saved: {e}"),
+            },
             Action::Favourite(row) => match browser.map(|br| br.favourite(&row)) {
                 Some(Ok(())) => format!("Saved {}", row.label),
                 Some(Err(e)) => format!("Couldn't save the favourites: {e}"),
@@ -1872,6 +1879,8 @@ mod tests {
                 connect_room: true,
                 behind_s: None,
                 here_line: None,
+                answers: true,
+                served: (Vec::new(), 0),
             };
             menu.sessions_page.view(&ctx)
         };

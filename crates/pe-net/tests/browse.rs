@@ -704,3 +704,41 @@ fn a_reply_under_way_outlives_the_idle_limit_and_the_lifetime() {
     net.run(1100);
     assert!(closed(&net.browse(c), 2).is_some_and(|w| w.contains("idle")));
 }
+
+/// The hard end (both reviewers' Low on slice 2): a reply still moving past `t_life` is cut at `t_hard`, so a slow
+/// reader can't hold a slot without limit.
+#[test]
+fn a_reply_still_moving_at_the_hard_end_is_cut() {
+    let mut net = Net::new();
+    net.delay_ms = 1;
+    let lim = Limits {
+        t_idle: Duration::from_secs(1),
+        t_life: Duration::from_secs(1),
+        t_hard: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let a = net.add(1, "10.0.0.1:4433", true, lim);
+    let c = net.add(3, "10.0.0.3:4433", false, lim);
+    net.set_browsable(a, true);
+    net.dial(c, 1, a);
+    net.run(50);
+    assert!(opened(&net.browse(c), 1));
+    assert!(net.ask(c, 1, 1, Ask::Object(1)));
+    net.run(10);
+    let (conn, _, _) = net.requests(a)[0].clone();
+    // 4 MiB at `RATE_ALONE` takes about 4 s, past the hard end.
+    assert!(net.answer(a, conn, Reply { id: 1, body: Body::Object(Bytes::from(vec![6; 4 << 20])) }));
+    let mut ms = 0;
+    let why = loop {
+        net.run(50);
+        ms += 50;
+        let evs = net.browse(c);
+        assert!(reply(&evs, 1).is_none(), "it arrived at {ms} ms");
+        if let Some(w) = closed(&evs, 1) {
+            break w;
+        }
+        assert!(ms < 5000, "never cut");
+    };
+    assert!(why.contains("hard end"), "{why}");
+    assert!((1900..=2300).contains(&ms), "cut at {ms} ms");
+}

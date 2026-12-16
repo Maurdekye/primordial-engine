@@ -1156,9 +1156,10 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
   - `T_browse_life` binds between replies (@engine-architect): past it a request is answered `Busy` and the connection
     closes once nothing is under way, but a reply under way, until the peer has acknowledged it whole, finishes [V]. A
     reader that keeps up with the gate holds its slot at most about `L_browse_copy / R_browse_floor` (about 9 minutes)
-    past it. **Open (slice 3 or 4):** a reader that opens its flow-control window a little at a time keeps a reply
-    moving and its slot held without limit (browse availability only; members are untouched). The fix is a hard end
-    at `T_browse_life` + `L_browse_copy / R_browse_floor`, about 14 minutes in all (both reviewers' Low).
+    past it.
+  - `T_browse_hard`: no browse connection outlives it, a reply under way included, so a reader that opens its
+    flow-control window a little at a time can't hold a slot without limit (both reviewers' Low): `T_browse_life` +
+    `L_browse_copy / R_browse_floor`, about 13.5 minutes [V].
 - **The gate:** a server's reply sends under 4.5.
 - **Reach:** a browse dials the card's or a typed address directly, as a join does; rendezvous (6.7) is the members'
   only. A member behind a NAT that blocks unsolicited QUIC can't be browsed, as it can't be joined.
@@ -1380,7 +1381,7 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `N_browse`, `N_browse_src` | 8, 2 | Browse connections served at once, and from one source address (6.9) |
 | `R_browse_list` | 2 a second | `List` requests per browse connection (6.9) |
 | `L_browse_min` | 64 MiB | Copy bytes served a minute to one source address (6.9) |
-| `T_browse_idle`, `T_browse_life` | 30 s, 5 min | A browse connection's idle limit and lifetime (6.9) |
+| `T_browse_idle`, `T_browse_life`, `T_browse_hard` | 30 s, 5 min, 13.5 min | Browse idle limit, lifetime, hard end (6.9) |
 | `R_browse`, `R_browse_floor`, `R_browse_alone` | a quarter, 64 KiB/s, 1 MiB/s | The browse gate's cap (4.5) |
 | `L_browse_chunk` | 64 KiB | The browse gate's bucket (4.5) |
 | `N_ack_ranges` | 32 | Acknowledgement ranges per lane in one datagram |

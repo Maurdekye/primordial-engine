@@ -1759,7 +1759,9 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
 `serve.rs`'s rows; a stranger's own pe-net endpoint browsing a session, session.rs].
 - **When it answers:** pe-net offers the browse connection while the agreed world says browsable, this machine answers
   browse requests (a local setting, on by default, in `answers-browse.txt` beside the identity: no rule obliges a member
-  to serve; fable-reviewer), and the session's worker runs. The net hook checks once a second, after it sets the card,
+  to serve; fable-reviewer; the Sessions page's **This machine answers browsing** row, Off and On, under Browsable,
+  saying "Whether this machine lists and copies for players browsing while the domain is browsable."), and the
+  session's worker runs. The net hook checks once a second, after it sets the card,
   whose network level bounds browsing (pe-net enforces it). A world not in yet keeps the last browsable known.
 - **Off the frame and the network threads:** the hook hands each request to the session's worker (`Serve`), which
   runs below normal priority and answers from the session's newest published snapshot; the hook sends the answers on
@@ -1786,7 +1788,8 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
 - **Copies taken from this machine:** each copy served is noted on this machine only, in `copies-taken.txt` beside the
   identity: who (the key), what (the object's name), how often and when last; repeats of one key and object fold into
   one line, at most 1,000 lines, newest first. A copy is noted when its answer is built, so a copy whose transfer was
-  cut off still counts. The Sessions page shows it under Browsable (slice 3b).
+  cut off still counts. The Sessions page shows the newest three under Browsable, **Copies taken from this machine**:
+  each object's name and how many times, who took it and how long ago, and how many lines more; "none" without any.
 
 ## 5. What pe-app needs from each crate
 

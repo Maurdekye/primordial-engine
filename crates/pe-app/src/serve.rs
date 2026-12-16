@@ -41,10 +41,6 @@ use crate::mydomain::{Glyph, Key, copy_blocked_by, live_items};
 /// How long a list is reused, whatever the world did since: it is for display, and a copy is judged afresh.
 pub const LIST_FRESH: Duration = Duration::from_secs(1);
 
-/// Lists built (tests: a list reused builds nothing).
-#[cfg(test)]
-static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// Requests waiting for the worker; past it, a request is answered `Busy` at once.
 pub const QUEUE: usize = 16;
 
@@ -57,22 +53,29 @@ pub const LOG_FILE: &str = "copies-taken.txt";
 pub const LOG_MAX: usize = 1000;
 
 static ANSWERS: AtomicBool = AtomicBool::new(true);
+/// The folder the setting was read from, where a change is written (none: a change isn't kept).
+static ANSWERS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Whether this machine answers browse requests (the local setting; on unless turned off).
 pub fn answers() -> bool {
     ANSWERS.load(Ordering::Relaxed)
 }
 
-/// Reads the local setting from `dir` (on without a file, or with anything but `off`).
+/// Reads the local setting from `dir` (on without a file, or with anything but `off`); a change is written there.
 pub fn load_answers(dir: &Path) {
     let off = std::fs::read_to_string(dir.join(ANSWERS_FILE)).is_ok_and(|t| t.trim() == "off");
     ANSWERS.store(!off, Ordering::Relaxed);
+    let _ = ANSWERS_DIR.set(dir.to_path_buf());
 }
 
-/// Sets the local setting and writes it beside the identity in `dir`.
-pub fn set_answers(dir: &Path, on: bool) -> std::io::Result<()> {
+/// Sets the local setting (the Sessions page's switch), and writes it where it was read from. The session's hook
+/// offers or withdraws the browse connection at its next once-a-second look.
+pub fn set_answers(on: bool) -> std::io::Result<()> {
     ANSWERS.store(on, Ordering::Relaxed);
-    std::fs::write(dir.join(ANSWERS_FILE), if on { "on\n" } else { "off\n" })
+    match ANSWERS_DIR.get() {
+        Some(dir) => std::fs::write(dir.join(ANSWERS_FILE), if on { "on\n" } else { "off\n" }),
+        None => Ok(()),
+    }
 }
 
 /// What the session's net hook keeps current, once a second: what a request is judged by.
@@ -128,9 +131,9 @@ fn placeable(shape: &pe_world::content::Shape) -> bool {
 /// The list: each content root (not `exclude`, not a member's hand or body), as the My Domain page's tab shows it,
 /// at most `MAX_LIST`.
 pub fn list(snap: &WorldSnapshot, exclude: &[ObjectId]) -> Vec<Entry> {
+    // Live roots only, then the cap, so the cap counts only what is listed (browser-eng's L2).
     live_items(snap, exclude, Pos::ORIGIN)
         .into_iter()
-        .take(MAX_LIST)
         .filter_map(|i| {
             let Key::Live(id) = i.key else { return None };
             // Its shape, read without copying a blob.
@@ -147,6 +150,7 @@ pub fn list(snap: &WorldSnapshot, exclude: &[ObjectId]) -> Vec<Entry> {
                 placeable,
             })
         })
+        .take(MAX_LIST)
         .collect()
 }
 
@@ -270,6 +274,12 @@ impl Log {
     pub fn lines(&self) -> Vec<Served> {
         self.lines.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
     }
+
+    /// Its newest `n` lines, and how many there are in all (the page reads this each frame).
+    pub fn newest(&self, n: usize) -> (Vec<Served>, usize) {
+        let l = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        (l.iter().take(n).cloned().collect(), l.len())
+    }
 }
 
 static LOG: std::sync::OnceLock<Arc<Log>> = std::sync::OnceLock::new();
@@ -295,6 +305,8 @@ pub struct Serve {
     attached: AtomicBool,
     log: Arc<Log>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Lists this server built (a list reused builds nothing); its own, so other servers' don't count.
+    built: std::sync::atomic::AtomicUsize,
 }
 
 impl Serve {
@@ -308,6 +320,7 @@ impl Serve {
             attached: AtomicBool::new(false),
             log,
             worker: Mutex::new(None),
+            built: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -387,8 +400,7 @@ impl Serve {
                         let fresh = (req.line == ctx.line && req.build == ctx.build).then(|| match &cached {
                             Some((at, roots)) if at.elapsed() < LIST_FRESH => roots.clone(),
                             _ => {
-                                #[cfg(test)]
-                                BUILT.fetch_add(1, Ordering::Relaxed);
+                                me.built.fetch_add(1, Ordering::Relaxed);
                                 let roots = list(&snap, &ctx.exclude);
                                 cached = Some((std::time::Instant::now(), roots.clone()));
                                 roots
@@ -626,7 +638,6 @@ mod tests {
             "no worker yet"
         );
         s.attach(ports.shared.clone(), ctx(&scenery), "Home".into());
-        let built = BUILT.load(Ordering::Relaxed);
         s.request(2, SAM, req(Ask::List));
         s.request(3, SAM, req(Ask::Object(free.to_u128())));
         s.request(4, SAM, req(Ask::List));
@@ -642,7 +653,7 @@ mod tests {
         assert!(matches!(&got[0], (2, Reply { body: Body::List { .. }, .. })));
         assert!(matches!(&got[1], (3, Reply { body: Body::Object(_), .. })));
         assert_eq!(got[2].1.body, got[0].1.body, "the second list is the first");
-        assert_eq!(BUILT.load(Ordering::Relaxed) - built, 1, "a list within LIST_FRESH is reused, not built again");
+        assert_eq!(s.built.load(Ordering::Relaxed), 1, "a list within LIST_FRESH is reused, not built again");
         assert_eq!(log.lines().len(), 1, "the copy is in the log");
         s.stop();
         assert!(!s.attached());

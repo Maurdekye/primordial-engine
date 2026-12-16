@@ -46,6 +46,8 @@ const JOIN: u32 = BASE + 1;
 const NET: u32 = BASE + 3;
 /// (Q6) Browsable off (+ 0) and on (+ 1).
 const BROWSE: u32 = BASE + 5;
+/// (Q6) This machine answers browse requests: off (+ 0) and on (+ 1). A local setting, not the world's.
+const ANSWER: u32 = BASE + 7;
 const ADD: u32 = BASE + 10;
 const JOIN_TYPED: u32 = BASE + 11;
 const CLEAR_TYPED: u32 = BASE + 12;
@@ -76,6 +78,22 @@ pub const BROWSABLE_SAYS: &str = "Lets players who could join copy unprotected o
 /// @fable-reviewer's and @design-reviewer's L2).
 pub const BROWSABLE_SAYS_HOME: &str =
     "Lets players who could join copy unprotected objects without joining. Your home is your inventory.";
+/// (Q6) What the local switch does, under it: no rule obliges a member to serve (fable-reviewer).
+pub const ANSWERS_SAYS: &str =
+    "Whether this machine lists and copies for players browsing while the domain is browsable.";
+/// (Q6) The served-copy lines the page shows at most.
+pub const SERVED_ROWS: usize = 3;
+
+/// How long ago `then` was at `now` (Unix seconds), in a player's words.
+fn ago(now: u64, then: u64) -> String {
+    match now.saturating_sub(then) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
 /// The slots a page hands out before it starts over (each list's ids span this many).
 const SLOTS: u32 = 0x100;
 /// The longest address typed or pasted.
@@ -108,6 +126,10 @@ pub struct Ctx<'a> {
     pub behind_s: Option<u32>,
     /// (B7) The present domain's line, which a row's card may name.
     pub here_line: Option<[u8; 32]>,
+    /// (Q6) Whether this machine answers browse requests (crate::serve::answers), and the newest copies taken from it
+    /// with how many lines its log holds.
+    pub answers: bool,
+    pub served: (Vec<crate::serve::Served>, usize),
 }
 
 /// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
@@ -138,6 +160,8 @@ pub enum Action {
     SetReach(Reach),
     /// (Q6) Turn browsing without joining on or off (an admin's edit).
     SetBrowsable(bool),
+    /// (Q6) Whether this machine answers browse requests (its own setting, nobody else's).
+    SetAnswers(bool),
     Favourite(Domain),
     AddFavourite(String),
     Forget(String),
@@ -344,6 +368,40 @@ impl SessionsPage {
                 dim: false,
                 buttons: pick(BROWSE, u32::from(a.browsable), ["Off", "On"]),
             });
+            // (Q6) This machine's own switch, and the copies taken from it (on this machine only).
+            here.push(Row {
+                text: format!("This machine answers browsing: {}", on_off(ctx.answers)),
+                detail: ANSWERS_SAYS.into(),
+                dim: false,
+                buttons: pick(ANSWER, u32::from(ctx.answers), ["Off", "On"]),
+            });
+            let (lines, all) = &ctx.served;
+            if lines.is_empty() {
+                here.push(Row {
+                    text: "Copies taken from this machine: none".into(),
+                    detail: String::new(),
+                    dim: true,
+                    buttons: Vec::new(),
+                });
+            }
+            for (i, s) in lines.iter().enumerate() {
+                let times = if s.count > 1 { format!(" ({} times)", s.count) } else { String::new() };
+                let more = if i == 0 && *all > lines.len() {
+                    format!(" · {} more", all - lines.len())
+                } else {
+                    String::new()
+                };
+                here.push(Row {
+                    text: if i == 0 {
+                        format!("Copies taken from this machine: {}{times}", s.name)
+                    } else {
+                        format!("{}{times}", s.name)
+                    },
+                    detail: format!("by {}, {}{more}", crate::leave::player(s.key), ago(now, s.last_unix_s)),
+                    dim: false,
+                    buttons: Vec::new(),
+                });
+            }
         }
         // The plain page's buttons, three to a row so they never cover the text; its lines as the rows' text.
         let chunks: Vec<&[Button]> = ctx.session_buttons.chunks(3).collect();
@@ -512,6 +570,7 @@ impl SessionsPage {
             v if v == JOIN || v == JOIN + 1 => Some(Action::SetJoinable(v == JOIN + 1)),
             v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Lan } else { Reach::Anyone })),
             v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
+            v if v == ANSWER || v == ANSWER + 1 => Some(Action::SetAnswers(v == ANSWER + 1)),
             JOIN_TYPED => match crate::address::parse_target(&self.typed) {
                 Ok(a) if asked => Some(Action::Join(a, None)),
                 Ok(_) => ask_first(self),
@@ -722,6 +781,8 @@ mod tests {
             connect_room: true,
             behind_s: None,
             here_line: None,
+            answers: true,
+            served: (Vec::new(), 0),
         }
     }
 
@@ -910,6 +971,27 @@ mod tests {
         let none = p.spec(&Ctx { access: None, ..ctx(&l) });
         let gone = |id: u32| !ids(&none).iter().any(|(i, _)| *i == id);
         assert!([JOIN, JOIN + 1, NET, NET + 1, BROWSE, BROWSE + 1].into_iter().all(gone), "no Access row: no switch");
+        // (Q6) This machine's own switch: on by default, the same off whatever the busy state (it is no edit), and
+        // the copies taken from it with the player who took each, newest first, a repeat counted.
+        assert!(ids(&s).contains(&(ANSWER, true)) && ids(&s).contains(&(ANSWER + 1, false)));
+        assert!(rows(&s).contains(&("This machine answers browsing: on".into(), ANSWERS_SAYS.into())));
+        assert!(rows(&s).iter().any(|(t, _)| t == "Copies taken from this machine: none"));
+        assert_eq!(p.press(ANSWER, 1_000), Some(Action::SetAnswers(false)));
+        assert_eq!(p.press(ANSWER + 1, 1_000), Some(Action::SetAnswers(true)));
+        let k = MemberKey([5; 32]);
+        let lamp = crate::serve::Served { key: k, name: "Lamp".into(), count: 3, last_unix_s: 940 };
+        let crate_ = crate::serve::Served { key: k, name: "Crate".into(), count: 1, last_unix_s: 900 };
+        let taken = p.spec(&Ctx { answers: false, served: (vec![lamp, crate_], 5), ..ctx(&l) });
+        let r = rows(&taken);
+        assert!(r.iter().any(|(t, _)| t == "This machine answers browsing: off"), "{r:?}");
+        let who = crate::leave::player(k);
+        assert!(
+            r.iter().any(|(t, d)| t == "Copies taken from this machine: Lamp (3 times)"
+                && d.starts_with(&format!("by {who}, "))
+                && d.ends_with(" · 3 more")),
+            "{r:?}"
+        );
+        assert!(r.iter().any(|(t, d)| t == "Crate" && d.starts_with(&format!("by {who}, "))), "{r:?}");
         assert_eq!(p.press(LAN_SAVE + 2, 1_000), Some(Action::Favourite(l.lan[1].clone())));
         assert_eq!(p.press(FAV_FORGET, 1_000), Some(Action::Forget("10.0.0.1:24642".into())));
         assert_eq!(p.press(LAN_JOIN + 2, 1_000), None);

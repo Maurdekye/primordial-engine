@@ -834,10 +834,20 @@ fn carry_tx((reach, joinable): (Reach, bool), now: AccessNow) -> Option<Transact
 /// the world's value back only from then on, so a save before the carry can't undo the file, and a change made any
 /// time after it is kept (@design-reviewer's M on cf7a65e18).
 pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<std::sync::atomic::AtomicBool>) {
+    carry_browsable_within(access, want, done, ACCESS_RETRY);
+}
+
+/// [`carry_browsable`], giving up after `limit` (a test's shorter one).
+fn carry_browsable_within(
+    access: &Arc<AccessEdit>,
+    want: bool,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    limit: Duration,
+) {
     let access = access.clone();
     let finish = done.clone();
     let spawned = std::thread::Builder::new().name("pe-browsable-carry".into()).spawn(move || {
-        let end = Instant::now() + ACCESS_RETRY;
+        let end = Instant::now() + limit;
         let mut asked = false;
         loop {
             match access.read_now() {
@@ -1134,6 +1144,138 @@ mod tests {
 
     fn s(n: i64) -> HostTime {
         HostTime(n * 1_000_000_000)
+    }
+
+    /// (Q6; @design-reviewer's L1 on slice 1) The home's browsable carry ends on each of its exits, and only then says
+    /// so (`done`), which is when the saver may write the world's value back: seen already there (no edit), the edit
+    /// taken and seen, or given up at its time limit while the world never takes it.
+    #[test]
+    fn the_home_s_browsable_carry_says_done_on_each_exit_and_only_then() {
+        use pe_seams::world_api::{ApiError, ApplyOpts, Outcome, Status};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let me = MemberKey([1; 32]);
+        let plane = |browsable: bool| -> Arc<dyn WorldApi> {
+            let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
+            let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+            w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+            if browsable {
+                let snap = w.snapshot(pe_seams::Frame(0));
+                let id = snap.roots().into_iter().find(|r| snap.name(*r).as_deref() == Some("World settings"));
+                let mut a = w.access().expect("the plane's Access row");
+                a.browsable = 1;
+                w.set_access(id.expect("World settings"), a).expect("set");
+            }
+            w.set_frame(pe_seams::Frame(4));
+            let facts =
+                crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
+            crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api()
+        };
+        /// The world: browsable or not (`now_on`), read through two real ports; an edit is accepted, and taken only
+        /// if `takes`.
+        struct Stub {
+            off: Arc<dyn WorldApi>,
+            on: Arc<dyn WorldApi>,
+            now_on: AtomicBool,
+            takes: bool,
+            applied: AtomicUsize,
+        }
+        impl Stub {
+            fn now(&self) -> &Arc<dyn WorldApi> {
+                if self.now_on.load(Ordering::SeqCst) { &self.on } else { &self.off }
+            }
+        }
+        impl WorldApi for Stub {
+            fn session(&self, c: &Caller) -> pe_seams::world_api::SessionInfo {
+                self.off.session(c)
+            }
+            fn schema(
+                &self,
+                c: &Caller,
+                q: &pe_seams::world_api::SchemaQuery,
+            ) -> Result<pe_seams::world_api::Schema, ApiError> {
+                self.off.schema(c, q)
+            }
+            fn query(&self, c: &Caller, q: &Query) -> Result<pe_seams::world_api::QueryResult, ApiError> {
+                self.now().query(c, q)
+            }
+            fn apply(&self, c: &Caller, tx: Transaction, _: &ApplyOpts) -> Result<Outcome, ApiError> {
+                self.applied.fetch_add(1, Ordering::SeqCst);
+                let dry = ApplyOpts { mode: pe_seams::world_api::Mode::DryRun, ..Default::default() };
+                let o = self.off.apply(c, tx, &dry)?;
+                if self.takes {
+                    self.now_on.store(true, Ordering::SeqCst);
+                }
+                Ok(Outcome { status: Status::Accepted, dry_run: false, ..o })
+            }
+            fn watch(
+                &self,
+                c: &Caller,
+                f: &pe_seams::world_api::Filter,
+                cursor: Option<&pe_seams::world_api::Cursor>,
+                wait: Duration,
+            ) -> Result<pe_seams::world_api::Changes, ApiError> {
+                self.off.watch(c, f, cursor, wait)
+            }
+            fn history(
+                &self,
+                c: &Caller,
+                q: &pe_seams::world_api::HistoryQuery,
+            ) -> Result<pe_seams::world_api::History, ApiError> {
+                self.off.history(c, q)
+            }
+            fn revert(
+                &self,
+                c: &Caller,
+                change: pe_seams::world_api::TxId,
+                opts: &ApplyOpts,
+            ) -> Result<Outcome, ApiError> {
+                self.off.revert(c, change, opts)
+            }
+            fn capture(
+                &self,
+                c: &Caller,
+                r: &pe_seams::world_api::CaptureRequest,
+                deadline: Instant,
+            ) -> Result<pe_seams::world_api::Capture, ApiError> {
+                self.off.capture(c, r, deadline)
+            }
+            fn code_check(
+                &self,
+                c: &Caller,
+                r: &pe_seams::world_api::CodeCheck,
+            ) -> Result<pe_seams::world_api::Diagnostics, ApiError> {
+                self.off.code_check(c, r)
+            }
+        }
+        let run = |already: bool, takes: bool, limit: Duration| {
+            let stub = Arc::new(Stub {
+                off: plane(false),
+                on: plane(true),
+                now_on: AtomicBool::new(already),
+                takes,
+                applied: AtomicUsize::new(0),
+            });
+            let access = make_access(stub.clone(), me);
+            let done = Arc::new(AtomicBool::new(false));
+            let t0 = Instant::now();
+            carry_browsable_within(&access, true, done.clone(), limit);
+            while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (done.load(Ordering::Acquire), stub.applied.load(Ordering::SeqCst), t0.elapsed(), stub)
+        };
+        // Already there: done at once, no edit.
+        let (done, applied, took, _) = run(true, true, Duration::from_secs(5));
+        assert!(done && applied == 0 && took < Duration::from_secs(2), "{done} {applied} {took:?}");
+        // The edit taken: one edit, done once the world is seen browsable.
+        let (done, applied, took, stub) = run(false, true, Duration::from_secs(5));
+        assert!(done && applied == 1 && took < Duration::from_secs(3), "{done} {applied} {took:?}");
+        assert!(stub.now_on.load(Ordering::SeqCst));
+        // Never taken: one edit, done only at the time limit, not before.
+        let (done, applied, took, stub) = run(false, false, Duration::from_secs(1));
+        assert!(done && applied == 1, "{done} {applied}");
+        assert!(took >= Duration::from_secs(1), "not before the limit: {took:?}");
+        assert!(!stub.now_on.load(Ordering::SeqCst));
     }
 
     #[test]

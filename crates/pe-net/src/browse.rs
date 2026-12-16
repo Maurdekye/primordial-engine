@@ -40,6 +40,10 @@ pub const COPY_BYTES_PER_MIN: u64 = 64 << 20;
 /// A browse connection idles out after `T_IDLE`, and lives at most `T_LIFE`.
 pub const T_IDLE: Duration = Duration::from_secs(30);
 pub const T_LIFE: Duration = Duration::from_secs(5 * 60);
+/// The hard end (both reviewers' Low on slice 2): past `T_LIFE` a reply under way finishes, but no browse connection
+/// outlives `T_LIFE` plus the time `MAX_COPY` takes at `RATE_FLOOR` (about 13.5 minutes in all), so a reader that opens
+/// its window a little at a time can't hold a slot for longer.
+pub const T_HARD: Duration = Duration::from_secs(5 * 60 + (MAX_COPY as u64) / RATE_FLOOR);
 /// The browse gate's rate cap (transport.md 4.4): a quarter of the smallest live member link's rate, at least
 /// `RATE_FLOOR`; `RATE_ALONE` with no member link. Bytes a second.
 pub const RATE_FLOOR: u64 = 64 * 1024;
@@ -56,6 +60,7 @@ pub struct Limits {
     pub copy_bytes_per_min: u64,
     pub t_idle: Duration,
     pub t_life: Duration,
+    pub t_hard: Duration,
 }
 
 impl Default for Limits {
@@ -67,6 +72,7 @@ impl Default for Limits {
             copy_bytes_per_min: COPY_BYTES_PER_MIN,
             t_idle: T_IDLE,
             t_life: T_LIFE,
+            t_hard: T_HARD,
         }
     }
 }
