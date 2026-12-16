@@ -929,6 +929,15 @@ pub enum Want {
     /// (Join alignment A7) This machine's own fold ended its membership (the Sim's callback): back to a session of its
     /// own, saying why; offered to ask to join again only after a void `Admit` (C3 (b)).
     Removed(crate::join::OwnEnd, String),
+    /// (Domain browser M2, background connect) Join the domain at this address in the background: this machine stays
+    /// present where it is, and the new domain runs connected beside it ([`View::connected`]), at most
+    /// [`MAX_DOMAINS`] in all.
+    Connect(crate::address::Target, Option<MemberKey>),
+    /// Leave the connected domain with this id ([`Connected::id`]).
+    Disconnect(u32),
+    /// A connected domain's join failed, or this machine's membership there ended (the Sim's callbacks): it is
+    /// disconnected, saying why. The present domain is left as it is.
+    Dropped(u32, String),
 }
 
 /// A swap's step, for the menu (D2: the step, a count of seconds, the bound when it is long).
@@ -979,6 +988,29 @@ pub struct View {
     pub invite_unavailable: Option<&'static str>,
     /// A join runs that the opener's invite isn't bound to: a friend can use it once that join ends.
     pub invite_busy: bool,
+    /// (Background connect) The domains this machine is connected to but not present in, oldest first.
+    pub connected: Vec<Connected>,
+}
+
+/// The most domains this machine is in at once: the present one and the connected ones (the plan's Q3 default, set
+/// after B8's measurement; @coordinator-opus).
+pub const MAX_DOMAINS: usize = 3;
+
+/// Why a Connect is refused with `connected` domains connected already (besides the present one): `None` if it may go
+/// ahead.
+fn connect_refusal(connected: usize) -> Option<String> {
+    let _ = connected;
+    None
+}
+
+/// A domain this machine is connected to in the background, as the menu shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Connected {
+    /// Names it for [`Want::Disconnect`]: the session's ordinal, never reused in a run.
+    pub id: u32,
+    /// The domain's name as players see it.
+    pub label: String,
+    pub role: Role,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -1234,6 +1266,7 @@ fn manage(
                 set_view(view, |v| (v.failure, v.rejoin) = (Some(why), offer));
                 Start::Open
             }
+            Want::Connect(..) | Want::Disconnect(_) | Want::Dropped(..) => continue,
         };
         // The flag isn't cleared here: a Cancel pressed since the Join (it is queued behind it) cuts the leave short
         // and cancels the join below. A stray Cancel clears it in its own turn above.
@@ -1793,6 +1826,128 @@ mod tests {
         }));
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// A plane opened at `port` whose card answers on the LAN (a new plane starts at LAN and VPN): the session, its
+    /// member, and its address.
+    fn visible_opener(seed: u8, port: u16) -> (Running, MemberKey, SocketAddr) {
+        use pe_world::components::Visibility;
+        let mut spec_a = spec(seed, port);
+        spec_a.preset = pe_world::preset::Preset::Plane;
+        let a = start(&spec_a, &kept(), &Start::Open, &AtomicBool::new(false), 1).expect("the opener's session");
+        let key = a.me.expect("the opener's member");
+        let at = SocketAddr::from(([127, 0, 0, 1], port));
+        let access = a.access.as_ref().expect("the opener's access handle");
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Lan);
+                }
+                access.now().is_ok_and(|v| v == Visibility::Lan)
+                    && crate::address::query(at, Duration::from_millis(300)).is_ok()
+            }),
+            "the opener's card answers on the LAN: {:?}",
+            access.status()
+        );
+        (a, key, at)
+    }
+
+    /// How many players `at`'s card counts now, if it answers.
+    fn players_at(at: SocketAddr) -> Option<u16> {
+        crate::address::query(at, Duration::from_millis(300)).ok().map(|f| f.card.players)
+    }
+
+    /// (Domain browser M2, background connect, B1) B, in a domain of its own, connects to A's domain by its address in
+    /// the background: B joins A's domain (A's card counts two players) while it stays present where it was, its own
+    /// role, its world in the frame slot and that world still drawing. Disconnect leaves A's domain (one player
+    /// again), and B is still where it was. Red with the manager ignoring Connect.
+    #[test]
+    fn a_manager_connects_to_a_domain_in_the_background_and_stays_present_where_it_is() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(63, free_port());
+        let (spec_b, kept_b) = (spec(64, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let present = ask.view().role.clone();
+        assert!(matches!(present, Some(Role::Opener { .. })), "{present:?}");
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && (!v.connected.is_empty() || v.failure.is_some())
+            }),
+            "B's connect ended: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!(v.failure, None, "B connected");
+        assert_eq!(v.connected.len(), 1, "{:?}", v.connected);
+        assert_eq!(v.connected[0].role, Role::Joiner { opener: a_key }, "B is in A's domain, in the background");
+        assert_eq!(v.role, present, "B is still present where it was");
+        assert_eq!(kept_b.slot.world(), 1, "no other world went into B's frame slot");
+        let shown = kept_b.slot.newest_current().map(|f| f.frame);
+        assert!(
+            until(Duration::from_secs(10), || kept_b.slot.newest_current().map(|f| f.frame) > shown),
+            "B's own domain still draws"
+        );
+        assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A's card counts B: {:?}", players_at(at_a));
+        let id = v.connected[0].id;
+        assert!(ask.ask(Want::Disconnect(id)));
+        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "B disconnected: {:?}", ask.view());
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+        let v = ask.view();
+        assert_eq!((v.role, v.failure), (present, None), "B is still where it was");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B1) A background connect to an address where nothing answers fails with a line that says so, and leaves B
+    /// where it is: no new world in its frame slot, nothing connected. Red with the manager ignoring Connect (no
+    /// failure line).
+    #[test]
+    fn a_background_connect_nothing_answers_leaves_the_present_domain_as_it_is() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (spec_b, kept_b) = (spec(65, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let present = ask.view().role.clone();
+        let nobody = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        assert!(ask.ask(Want::Connect(nobody.into(), None)));
+        assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+        let v = ask.view();
+        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't connect")), "{:?}", v.failure);
+        assert_eq!((v.role, v.connected.len()), (present, 0), "B is where it was, connected to nothing");
+        assert_eq!(kept_b.slot.world(), 1, "no swap");
+        m.quit();
+    }
+
+    /// (B1) Quitting leaves every connected domain too: A's card counts B, then one player again once B's run ended.
+    /// Red with the manager ignoring Connect (A never counts B).
+    #[test]
+    fn a_quit_leaves_every_connected_domain() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(66, free_port());
+        let (spec_b, kept_b) = (spec(67, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A counts B: {:?}", ask.view());
+        m.quit();
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B's quit left A's domain");
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B1) At most [`MAX_DOMAINS`] at once: a Connect past it is refused before anything is dialled, saying so.
+    #[test]
+    fn a_connect_past_the_most_domains_is_refused() {
+        for n in 0..MAX_DOMAINS - 1 {
+            assert_eq!(connect_refusal(n), None, "{n} connected");
+        }
+        let why = connect_refusal(MAX_DOMAINS - 1).expect("refused at the most");
+        assert!(why.contains(&MAX_DOMAINS.to_string()), "{why}");
     }
 
     /// Joins at n >= 3 (@item:primordial-engine/pe-app-pe-net-joins-at-n-3-every-member-accepts-a), four sessions in
