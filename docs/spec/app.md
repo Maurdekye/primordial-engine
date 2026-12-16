@@ -1587,6 +1587,27 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   with the card's invite. A failure leaves this machine where it was, with the reason on the menu ("Couldn't join:
   nothing answered at 192.168.1.20:24642: the domain may be closed or behind a firewall"). An address
   is `host`, `host:port`, `[v6]` or `[v6]:port`; the port is 24642 when none is given, and a name is looked up.
+- **Present at** (domain browser M2, B5, option (a); `address::Presence`, `StatusCard::present_port`, card version 2):
+  a machine connected to several domains runs each session on a port of its own, the first on 24642, and its player is
+  present in one. Every card it answers with names the present session's port while that session has a card, and a
+  join asked at another of the machine's ports follows the player there (`address::follow`, in `resolve` and the
+  Sessions page's rows), if the same key answers there. The card says which case it is (`Present`):
+  - **Elsewhere** (a connected session's card): if the follow fails, the card's own domain is joined where it
+    answered, a real join.
+  - **Here** (the present session's own card, named only off 24642): the join goes to that port or fails saying why
+    ("<player> is in their domain on port p, which didn't answer: it takes joins from their LAN and VPN only"). It
+    never dials where the card answered, since that may be the card keeper, which takes no connection
+    (@engine-architect's M on 6ba82d7c7).
+
+  A present session with no card (Closed) gives no other card its port, so where the player is stays unsaid (the
+  plan's Q4: "not answering"). The redirect names a port, never an address, so no LAN address goes into a card that
+  may be read over the internet: the follow reuses the IP the asker reached, and works where that port is reachable
+  (LAN and VPN, as a rule; @engine-architect's limit 1). When the session holding 24642 ends while others stay
+  connected, the **card keeper** (`crate::keeper`) holds 24642 and answers there with the present session's signed
+  card as it is: it follows that session's visibility (nothing while it is Closed), never signs, drops anything that
+  isn't a status query (the old session's peers' QUIC), and lets go when a new session binds 24642. (The keeper is
+  built and tested on its own; the manager starts and releases it with B2's Travel, since until then the session on
+  24642 ends only when a new present one takes it.)
 - **`status <address>`** on the console says what a card holds: the label, the visibility, the players, the admins,
   the round trip, and whether it can be joined.
 - **The port** (C13): 24642 by default (`--listen` still names another). No UPnP or NAT traversal: a LAN, Tailscale

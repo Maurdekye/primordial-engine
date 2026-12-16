@@ -668,6 +668,14 @@ impl Inviter {
         self
     }
 
+    /// This session listens on `port`, in a process whose player's presence is `presence` (its card names where the
+    /// player is: `crate::address`, "Present at").
+    pub fn set_presence(&mut self, presence: std::sync::Arc<crate::address::Presence>, port: u16) {
+        if let Some(a) = self.address.as_mut() {
+            a.set_presence(presence, port);
+        }
+    }
+
     /// Who may join by address now, as the hook just read it from the agreed world (judged at request time).
     pub(crate) fn note_visibility(&mut self, v: pe_world::components::Visibility) {
         if let Some(a) = self.address.as_mut() {

@@ -2060,6 +2060,11 @@ impl MemberHook {
         self.inviter.as_ref()
     }
 
+    /// The inviter, to set what it needs once the session is bound (its card's presence: `crate::address`).
+    pub fn inviter_mut(&mut self) -> Option<&mut Inviter> {
+        self.inviter.as_mut()
+    }
+
     /// The session's welcome naming `members`, the present set, each with its last addresses.
     fn welcome_for(&self, members: &[MemberKey]) -> Welcome {
         Welcome { members: welcome_members(members, self.me, &self.book), ..self.welcome.clone() }

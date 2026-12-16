@@ -916,6 +916,7 @@ mod tests {
             ready: true,
             joining: false,
             behind_s,
+            port: None,
         };
         let s = p.spec(&Ctx { connected: vec![con(4, Some(4))], behind_s: Some(2), ..ctx(&l) });
         assert!(s.sections[1].rows[0].detail.starts_with("4 s behind · "), "{:?}", s.sections[1].rows[0].detail);
@@ -940,6 +941,7 @@ mod tests {
             ready: true,
             joining: false,
             behind_s: None,
+            port: None,
         };
         let two = Ctx { connected: vec![con(4, "Ana's domain"), con(6, "Sam's domain")], ..ctx(&l) };
         let s = p.spec(&two);

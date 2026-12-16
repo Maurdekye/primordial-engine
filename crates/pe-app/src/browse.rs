@@ -15,6 +15,13 @@
 //! - **Recent players** ([`crate::recent`]): every player this machine has been in a session with. The poller asks
 //!   each one's addresses too, and a row shows the domain whose card that player's machine answers with (its key the
 //!   player's), or "not answering". The browser owns the store: sessions note into it, and its thread writes the file.
+//! - **Where the player is present** (M2's B5, `crate::address`, "Present at"): a card naming another port of its
+//!   address is followed there, and if the same key answers there, the row shows that card instead (a favourite or
+//!   a Recent player at the port of the domain the machine's player is present in, a LAN domain likewise). A row
+//!   shows the followed card while it answered within the last two rounds; otherwise the card asked at the row's own
+//!   address, which can't be joined there if it names its own domain at the other port (`Present::Here`: it may be
+//!   the card keeper's), and says why. A follow's answer is matched by its query's nonce, so it never takes another
+//!   query's answer from the same address.
 //! - **Off the render thread:** the page reads [`Browser::listing`], a copy, and redraws only when its `version` moved.
 
 use std::collections::BTreeMap;
@@ -25,12 +32,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pe_net::status::Asker;
+use pe_net::status::{Asker, Nonce};
 use pe_net::udp::UdpReader;
 use pe_net_crypto::status::StatusCard;
 use pe_seams::{HostTime, MemberKey};
 
-use crate::address::{PORT, not_joinable, parse_address};
+use crate::address::{PORT, not_joinable, parse_address, present_unreached, redirect};
 
 /// How often the poller asks again while the page is open.
 pub const ROUND: Duration = Duration::from_secs(3);
@@ -398,6 +405,9 @@ fn poll(
     // Whom each unicast query asked for: favourites by their address text, recent players by key (one address may be
     // both, and is asked once).
     let mut asked_for: BTreeMap<SocketAddr, Vec<Asked>> = BTreeMap::new();
+    // (B5) Each follow query by its nonce: whose rows its answer is for, and the key it must carry (by nonce, so a
+    // follow never takes another query's answer from the same address, @neon-reviewer's H on 6ba82d7c7).
+    let mut follows: BTreeMap<Nonce, (Origin, MemberKey)> = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
         recent.lock().unwrap_or_else(|e| e.into_inner()).save_if_changed(dir);
         if !open.load(Ordering::Acquire) {
@@ -408,6 +418,7 @@ fn poll(
         let saved = favourites.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let players = recent.lock().unwrap_or_else(|e| e.into_inner()).recent.list.clone();
         asked_for.clear();
+        follows.clear();
         let wanted = (saved.list.iter())
             .filter_map(|f| parse_address(&f.address).ok().map(|a| (a, Asked::Favourite(f.address.clone()))))
             .chain(players.iter().flat_map(|p| p.addrs.iter().map(move |a| (*a, Asked::Player(p.key)))));
@@ -428,42 +439,119 @@ fn poll(
             let left = until.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
             let Ok(d) = reader.recv_timeout(left.max(Duration::from_millis(1))) else { continue };
             let from = d.from;
+            let nonce = pe_net::status::decode_reply(&d.data).map(|(n, _)| n);
             let answer = asker.answer(host(), from, &d.data);
             reader.recycle(d.data);
             let Some(answer) = answer else { continue };
             let Ok(card) = StatusCard::verify(&answer.card) else { continue };
             let now_unix = crate::net::unix_now();
-            if let Some(asks) = asked_for.get(&answer.asked) {
-                for who in asks {
-                    match who {
-                        Asked::Favourite(address) => {
-                            let mut row = Row { address: address.clone(), favourite: true, ..Row::empty() };
-                            fill(&mut row, &card, answer.asked, answer.rtt, now_unix);
-                            // Pinned on first use (@shader-reviewer's M3 on f4ac4171): a favourite saved by address has
-                            // no key until its first verified answer, which then becomes the key a later change is
-                            // flagged against.
-                            pin_first(favourites, dir, address, MemberKey(card.key));
-                            fav.insert(address.clone(), (row, round));
+            let key = MemberKey(card.key);
+            // `origin`: whose rows this answer is for; `at`: where it answered (the followed port for a follow's
+            // answer, module doc).
+            let (origin, at) = match nonce.and_then(|n| follows.remove(&n)) {
+                Some((o, k)) if k == key => (o, answer.asked),
+                // Another key at the followed port: the card asked at the origin stands.
+                Some(_) => continue,
+                None => {
+                    let o = origin_of(&asked_for, answer.asked, from);
+                    if let Some(to) = redirect(&card, o.addr())
+                        && !(matches!(o, Origin::Lan(_)) && me == Some(key))
+                    {
+                        let n = random8();
+                        let q = asker.ask(host(), to, n, false);
+                        let _ = socket.send_to(&q, to);
+                        follows.insert(n, (o, key));
+                    }
+                    (o, o.addr())
+                }
+            };
+            let followed = at != origin.addr();
+            // Where this answer's card points, if elsewhere: a row showing that port's card keeps it while it answered
+            // within two rounds, and a card naming its own domain there can't be joined here (module doc).
+            let named = if followed { None } else { redirect(&card, origin.addr()) };
+            let unreached = named
+                .filter(|_| matches!(card.present, Some(pe_net_crypto::status::Present::Here(_))))
+                .map(|to| present_unreached(&card, to));
+            let fill = |row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_unix: u64| {
+                fill(row, card, at, rtt, now_unix);
+                if let Some(why) = &unreached {
+                    row.not_joinable = Some(why.clone());
+                }
+            };
+            let keeps = |r: Option<&(Row, u64)>| {
+                named.is_some_and(|to| r.is_some_and(|(r, rd)| r.at == Some(to) && round.saturating_sub(*rd) < 2))
+            };
+            match origin {
+                Origin::Unicast(asked) => {
+                    for who in asked_for.get(&asked).into_iter().flatten() {
+                        match who {
+                            Asked::Favourite(address) => {
+                                if keeps(fav.get(address)) {
+                                    continue;
+                                }
+                                let mut row = Row { address: address.clone(), favourite: true, ..Row::empty() };
+                                fill(&mut row, &card, at, answer.rtt, now_unix);
+                                // Pinned on first use (@shader-reviewer's M3 on f4ac4171): a favourite saved by address
+                                // has no key until its first verified answer, which then becomes the key a later change
+                                // is flagged against.
+                                pin_first(favourites, dir, address, key);
+                                fav.insert(address.clone(), (row, round));
+                            }
+                            // Only the player's own machine answers for it: another key at its old address is someone
+                            // else's.
+                            Asked::Player(k) if *k == key => {
+                                if keeps(heard.get(k)) {
+                                    continue;
+                                }
+                                let mut row = Row { address: at.to_string(), player: Some(*k), ..Row::empty() };
+                                fill(&mut row, &card, at, answer.rtt, now_unix);
+                                heard.insert(*k, (row, round));
+                            }
+                            Asked::Player(_) => {}
                         }
-                        // Only the player's own machine answers for it: another key at its old address is someone
-                        // else's.
-                        Asked::Player(k) if *k == MemberKey(card.key) => {
-                            let mut row = Row { address: answer.asked.to_string(), player: Some(*k), ..Row::empty() };
-                            fill(&mut row, &card, answer.asked, answer.rtt, now_unix);
-                            heard.insert(*k, (row, round));
-                        }
-                        Asked::Player(_) => {}
                     }
                 }
-            } else if me != Some(MemberKey(card.key)) && (lan.len() < MAX_LAN || lan.contains_key(&from)) {
-                let mut row = Row { address: from.to_string(), ..Row::empty() };
-                fill(&mut row, &card, from, answer.rtt, now_unix);
-                lan.insert(from, (row, Instant::now()));
+                // A LAN domain followed is listed at the followed port instead, while that answers (LAN_GONE).
+                Origin::Lan(asked) => {
+                    let room = lan.len() < MAX_LAN || lan.contains_key(&at) || (followed && lan.contains_key(&asked));
+                    if me != Some(key) && room {
+                        if followed {
+                            lan.remove(&asked);
+                        }
+                        if !named.is_some_and(|to| lan.contains_key(&to)) {
+                            let mut row = Row { address: at.to_string(), ..Row::empty() };
+                            fill(&mut row, &card, at, answer.rtt, now_unix);
+                            lan.insert(at, (row, Instant::now()));
+                        }
+                    }
+                }
             }
             publish(listing, &saved, &fav, &players, &heard, &mut lan, round);
         }
         publish(listing, &saved, &fav, &players, &heard, &mut lan, round);
     }
+}
+
+/// Whose rows an answer is for (B5): those a unicast query to an address asked for (favourites, recent players), or
+/// the LAN domain at the address that answered a broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Unicast(SocketAddr),
+    Lan(SocketAddr),
+}
+
+impl Origin {
+    fn addr(self) -> SocketAddr {
+        match self {
+            Origin::Unicast(a) | Origin::Lan(a) => a,
+        }
+    }
+}
+
+/// An answer to the query sent to `asked`, from `from`: a unicast query's when `asked` was asked for a row, else a
+/// broadcast's, for the LAN domain at `from`, even when `from` is also asked for (a recent player's old address).
+fn origin_of(asked_for: &BTreeMap<SocketAddr, Vec<Asked>>, asked: SocketAddr, from: SocketAddr) -> Origin {
+    if asked_for.contains_key(&asked) { Origin::Unicast(asked) } else { Origin::Lan(from) }
 }
 
 /// Whom a unicast query asked for.
@@ -688,6 +776,131 @@ mod tests {
         };
         assert!(favourite_row(&saved, Some(&(answered_b, 1)), 1).key_changed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (B5) A card signed by machine `seed`, labelled `label`, saying where its player is.
+    fn present_card(
+        seed: u8,
+        label: &str,
+        present: pe_net_crypto::status::Present,
+    ) -> Option<(Vec<u8>, pe_net_crypto::status::Visibility)> {
+        use pe_net_crypto::identity::Identity;
+        use pe_net_crypto::status::Visibility as CardVisibility;
+        let id = Identity::from_seed(&[seed; 32]);
+        let c = StatusCard {
+            key: id.public(),
+            issued_unix_s: crate::net::unix_now(),
+            ticket: [seed; 8],
+            ticket_expiry_unix_s: crate::net::unix_now() + 120,
+            pin: None,
+            visibility: CardVisibility::Lan,
+            players: 1,
+            max_players: 8,
+            not_joinable: None,
+            build: String::new(),
+            label: label.into(),
+            admins: vec![],
+            present: Some(present),
+        };
+        Some((c.sign(&id).unwrap(), CardVisibility::Lan))
+    }
+
+    /// (B5) A keeper on loopback standing in for a session's socket, answering with what is put in its presence.
+    fn stand_in() -> (crate::keeper::Keeper, Arc<crate::address::Presence>) {
+        let p = Arc::new(crate::address::Presence::default());
+        p.set(Some(1));
+        (crate::keeper::Keeper::start(SocketAddr::from(([127, 0, 0, 1], 0)), p.clone()).unwrap(), p)
+    }
+
+    /// (B5) A browser over a fresh folder with these favourites, its page open.
+    fn browsing(name: &str, favourites: &[SocketAddr]) -> (Browser, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pe-app-browse-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let browser = Browser::start(dir.clone(), None).unwrap();
+        for f in favourites {
+            browser.add(&f.to_string()).unwrap();
+        }
+        browser.set_open(true);
+        (browser, dir)
+    }
+
+    /// (B5) Waits up to 10 s for the listing's favourites to satisfy `f`.
+    fn until_favourites(browser: &Browser, f: impl Fn(&[Row]) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if f(&browser.listing().favourites) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// (B5) A favourite asked at one port whose card names another present port shows the card there, with its
+    /// address, while the same key answers there; else the card at its own address, not joinable there when that card
+    /// names its own domain at the other port (the keeper's forward).
+    #[test]
+    fn a_favourite_follows_its_player_to_the_present_port() {
+        use pe_net_crypto::status::Present;
+        let ((there_k, there_p), (held_k, held_p)) = (stand_in(), stand_in());
+        let (there, held) = (there_k.local_addr(), held_k.local_addr());
+        there_p.publish(1, present_card(6, "present", Present::Here(there.port())));
+        held_p.publish(1, present_card(6, "connected", Present::Elsewhere(there.port())));
+        let (browser, dir) = browsing("follow", &[held]);
+        let shows = |label: &str, at: SocketAddr| {
+            until_favourites(&browser, |f| f.first().is_some_and(|r| r.label == label && r.at == Some(at)))
+        };
+        assert!(shows("present", there), "{:?}", browser.listing().favourites);
+        assert_eq!(browser.listing().favourites[0].address, held.to_string(), "the favourite keeps its address");
+        // The present port stops answering: after two rounds the favourite shows the card at its own address.
+        assert!(there_k.release());
+        assert!(shows("connected", held), "{:?}", browser.listing().favourites);
+        // The keeper's forward (the present session's own card) with its port unreachable: shown, not joinable here.
+        held_p.publish(1, present_card(6, "present", Present::Here(there.port())));
+        assert!(shows("present", held), "{:?}", browser.listing().favourites);
+        let row = browser.listing().favourites[0].clone();
+        assert!(row.not_joinable.as_deref().is_some_and(|w| w.contains("didn't answer")), "{row:?}");
+        drop((browser, held_k));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (B5, @neon-reviewer's H on 6ba82d7c7) Two favourites on one host, the first's card naming the second's port:
+    /// both answer, each row its own, whether the second carries the same key (the first then shows it too) or
+    /// another (the first keeps its own card). A follow never takes the second's own answer.
+    #[test]
+    fn two_favourites_on_one_host_where_one_names_the_other_both_answer() {
+        use pe_net_crypto::status::Present;
+        let ((there_k, there_p), (held_k, held_p)) = (stand_in(), stand_in());
+        let (there, held) = (there_k.local_addr(), held_k.local_addr());
+        there_p.publish(1, present_card(8, "present", Present::Here(there.port())));
+        held_p.publish(1, present_card(8, "connected", Present::Elsewhere(there.port())));
+        let (browser, dir) = browsing("two", &[held, there]);
+        let row = |f: &[Row], address: SocketAddr| f.iter().find(|r| r.address == address.to_string()).cloned();
+        let both = |held_label: &str, held_at: SocketAddr, there_label: &str| {
+            until_favourites(&browser, |f| {
+                row(f, held).is_some_and(|r| r.label == held_label && r.at == Some(held_at))
+                    && row(f, there).is_some_and(|r| r.label == there_label && r.at == Some(there))
+            })
+        };
+        assert!(both("present", there, "present"), "same key: {:?}", browser.listing().favourites);
+        // Another machine at the second port: each favourite shows its own card.
+        there_p.publish(1, present_card(9, "someone else", Present::Here(there.port())));
+        assert!(both("connected", held, "someone else"), "another key: {:?}", browser.listing().favourites);
+        drop((browser, held_k, there_k));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (B5, @neon-reviewer's H on 6ba82d7c7) A broadcast's answer is a LAN domain's, even from an address a row asked
+    /// for (a recent player's old address, now someone else's); a unicast query's answer is that row's.
+    #[test]
+    fn a_broadcast_s_answer_is_the_lan_s_even_from_an_address_a_row_asked_for() {
+        let player: SocketAddr = "10.0.0.7:24642".parse().unwrap();
+        let mut asked_for = BTreeMap::new();
+        asked_for.insert(player, vec![Asked::Player(MemberKey([7; 32]))]);
+        let broadcast = SocketAddr::new(Ipv4Addr::BROADCAST.into(), PORT);
+        assert_eq!(origin_of(&asked_for, broadcast, player), Origin::Lan(player));
+        assert_eq!(origin_of(&asked_for, player, player), Origin::Unicast(player));
     }
 
     #[test]

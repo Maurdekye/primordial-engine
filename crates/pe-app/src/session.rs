@@ -147,6 +147,9 @@ pub struct Kept {
     /// Whether the sessions started with this are present: drawn, fed this machine's hands and locomotion, and served
     /// by the dash (its services installed, B4). `false` for a domain connected in the background ([`Kept::away`]).
     pub present: bool,
+    /// Where this machine's player is present (`crate::address`, "Present at"): every networked session's card names
+    /// the present one's port, and the present one's card is what the card keeper answers with.
+    pub presence: Arc<crate::address::Presence>,
     /// The running session's pe-api state, for a test to read whose links are up ([`crate::api::ApiShared::here`]).
     #[cfg(test)]
     pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
@@ -185,6 +188,7 @@ impl Kept {
             meshes: Default::default(),
             away_notes: Default::default(),
             present: false,
+            presence: self.presence.clone(),
             #[cfg(test)]
             api: Default::default(),
             #[cfg(test)]
@@ -316,6 +320,10 @@ pub struct Running {
     home: Option<crate::home::Saver>,
     /// The domain's name as players see it: the home's label, else the preset's world.
     pub label: String,
+    /// The port its endpoint listens on, if networked.
+    pub port: Option<u16>,
+    /// The process's presence, which this session's stop ends if it is the present one.
+    presence: Arc<crate::address::Presence>,
     /// Who may join (M2): the console's `visibility` and the Sessions page change it through this.
     access: Option<Arc<crate::address::AccessEdit>>,
     /// An opener's current invite: a fresh one replaces each one used (joins at n >= 3).
@@ -468,6 +476,14 @@ pub fn start_with(
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
+    // A networked session's port, and its card's view of where this machine's player is ("Present at"). A present
+    // start becomes where the player is once it runs (below); a domain connected in the background never does.
+    let mut port = None;
+    let present = |hook: &mut net::MemberHook, at: u16| {
+        if let Some(i) = hook.inviter_mut() {
+            i.set_presence(kept.presence.clone(), at);
+        }
+    };
     let (sim, role, networked, invite_now) = match start {
         Start::Alone => {
             let frames: Arc<dyn FrameClock> = Arc::new(LocalClock::new((kept.host)(), rate));
@@ -489,6 +505,8 @@ pub fn start_with(
         }
         Start::Open | Start::Builtins => {
             let (ep, warning) = bind(spec, true, &kept.host, &wake)?;
+            let at = ep.local_addr().port();
+            port = Some(at);
             let display_delay_ms = u32::try_from(spec.display_delay.as_millis()).unwrap_or(u32::MAX);
             let p = OpenParams {
                 seed: WORLD_SEED,
@@ -504,6 +522,7 @@ pub fn start_with(
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
             home_line = Some(opened.genesis.line());
             let mut s = opened.session;
+            present(&mut s.hook, at);
             if kept.voice.is_some() {
                 voice_end = s.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
             }
@@ -532,6 +551,8 @@ pub fn start_with(
         }
         Start::Join(invite) => {
             let (mut ep, warning) = bind(spec, false, &kept.host, &wake)?;
+            let at = ep.local_addr().port();
+            port = Some(at);
             if let Some(w) = warning {
                 crate::err!("pe-app: {w}");
             }
@@ -558,6 +579,7 @@ pub fn start_with(
                 b.cancel();
             }
             let mut cj = joined.map_err(|e| join_failure(e, MemberKey(invite.key)))?;
+            present(&mut cj.hook, at);
             if kept.voice.is_some() {
                 voice_end = cj.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
             }
@@ -616,6 +638,11 @@ pub fn start_with(
     let sim = sim::spawn(sim, kept.host.clone(), sim_stack)
         .map_err(|e| Failed(format!("the simulation thread did not start: {e}")))?;
     wake.set(sim.waker());
+    // Running now: a present start is where this machine's player is ("Present at"; a world alone is no session's),
+    // set only once nothing more can fail before the session runs (@neon-reviewer's Low 3 on 6ba82d7c7).
+    if kept.present {
+        kept.presence.set(port);
+    }
     // The voice thread takes this session's end only once its simulation runs, so a start that fails hands it none;
     // and only while it is present (B2): a domain connected in the background keeps its end for when it travels.
     let voice_end = voice_end.map(|e| Arc::new(Mutex::new(e)));
@@ -649,6 +676,8 @@ pub fn start_with(
         my_domain: None,
         home: None,
         label,
+        port,
+        presence: kept.presence.clone(),
         access: None,
         tower: None,
     };
@@ -962,6 +991,8 @@ impl Running {
         }
         *kept.invite.lock().unwrap_or_else(|e| e.into_inner()) = self.invite_now.clone();
         *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = self.replies.clone();
+        // (B5) Where this machine's player is now: every card names this session's port at its next tick.
+        kept.presence.set(self.port);
         Ok(())
     }
 
@@ -1026,6 +1057,10 @@ impl Running {
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
+        // Its card goes first: if it was the present session, none is present now ("Present at").
+        if let Some(p) = self.port {
+            self.presence.ended(p);
+        }
         // Voice first: it is presentation, and the voice thread lets go of this session's end before pe-net stops.
         if let Some(detach) = self.voice.take() {
             detach(None);
@@ -1269,6 +1304,8 @@ pub struct Connected {
     pub joining: bool,
     /// (Q10) How far behind this machine runs it, as [`View::behind_s`].
     pub behind_s: Option<u32>,
+    /// The port its session listens on (B5: a port of the OS's choice).
+    pub port: Option<u16>,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -1862,6 +1899,7 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
         ready: false,
         joining: true,
         behind_s: None,
+        port: None,
     });
     let list = away
         .iter()
@@ -1872,6 +1910,7 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
             ready: !r.importing(),
             joining: false,
             behind_s: behind_s(r.behind()),
+            port: r.port,
         })
         .chain(joining)
         .collect();
@@ -2253,7 +2292,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218): two tests running
+    /// 200-218, and the present port's 70-71): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2292,6 +2331,7 @@ mod tests {
             meshes: Default::default(),
             away_notes: Default::default(),
             present: true,
+            presence: Default::default(),
             api: Default::default(),
             world: Default::default(),
             leave_wait: None,
@@ -2583,6 +2623,9 @@ mod tests {
         (a, key, at)
     }
 
+    /// How long a test's single status query waits.
+    const WAIT_CARD: Duration = Duration::from_millis(300);
+
     /// How many players `at`'s card counts now, if it answers.
     fn players_at(at: SocketAddr) -> Option<u16> {
         crate::address::query(at, Duration::from_millis(300)).ok().map(|f| f.card.players)
@@ -2629,6 +2672,60 @@ mod tests {
         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
         let v = ask.view();
         assert_eq!((v.role, v.failure), (present, None), "B is still where it was");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (Domain browser M2, B5, "Present at") B, present in a visible domain of its own, connects to A's in the
+    /// background. The card B's connected session answers with (A's domain, B's key) names the port B is present at,
+    /// and a join asked there follows B to its present domain (`address::resolve`). B's present card names no other
+    /// port. Red without the present port (the card names none, and the join stays at the connected port).
+    #[test]
+    fn a_join_asked_at_a_connected_domain_follows_the_player_to_where_it_is_present() {
+        use pe_net_crypto::status::Present;
+        use pe_world::components::Visibility;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(70, free_port());
+        let mut spec_b = spec(71, free_port());
+        spec_b.preset = pe_world::preset::Preset::Plane;
+        let kept_b = kept();
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let b_key = b.me.expect("B's member");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], spec_b.listen.port()));
+        let access = b.access.clone().expect("B's access handle");
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Lan);
+                }
+                access.now().is_ok_and(|v| v == Visibility::Lan) && crate::address::query(at_b, WAIT_CARD).is_ok()
+            }),
+            "B's own card answers: {:?}",
+            access.status()
+        );
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        // (B6) A connect shows as joining, with no port, until its join is done.
+        assert!(
+            until(LIVENESS, || ask.view().connected.first().is_some_and(|c| !c.joining)),
+            "B connected: {:?}",
+            ask.view()
+        );
+        let port = ask.view().connected[0].port.expect("the connected session's port");
+        assert_ne!(port, at_b.port());
+        let at_c = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(kept_b.presence.port(), Some(at_b.port()), "B is present where it was");
+        assert!(
+            until(Duration::from_secs(20), || crate::address::query(at_c, WAIT_CARD)
+                .is_ok_and(|f| f.card.present == Some(Present::Elsewhere(at_b.port())))),
+            "B's connected session's card names where B is: {:?}",
+            crate::address::query(at_c, WAIT_CARD).map(|f| (f.card.label, f.card.present))
+        );
+        let (invite, found) = crate::address::resolve(at_c, None).expect("a join asked at the connected port");
+        assert_eq!((invite.addrs, MemberKey(found.card.key)), (vec![at_b], b_key), "it follows B to its domain");
+        let own = crate::address::query(at_b, WAIT_CARD).expect("B's present card");
+        assert_eq!(crate::address::redirect(&own.card, at_b), None, "B's present card names no other port");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
