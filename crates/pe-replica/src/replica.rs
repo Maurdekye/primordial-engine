@@ -198,6 +198,11 @@ pub struct ReplicaConfig {
     /// below the floor goes to a re-run instead. 1 s of frames until it is measured on the laptop [I]. Tests set it,
     /// with a source that gives no D_on, for a floor a fixed number of frames behind the present.
     pub on_loop_cap: u64,
+    /// (Outcomes floor; @coordinator-opus's ruling on @engine-architect's design, 2026-12-16) How far below its present,
+    /// in frames, the replica keeps the outcome it told for each entry ([`pe_seams::agree::OUTCOMES_WINDOW_S`] at the
+    /// rate). Below that and below the final frame told, a swap's re-step is told coarsely
+    /// ([`pe_seams::UnlistedCorrections`]). `u64::MAX` keeps every outcome (a row's control).
+    pub outcomes_window: u64,
 }
 
 /// Which final cuts the replica keeps for a merge's restore at an old final cut `Cb` (divergence.md 9.2, "M2's
@@ -255,6 +260,7 @@ impl ReplicaConfig {
             keyframe_min_resting: GROUPED_MIN_RESTING,
             sig_every: 120,
             on_loop_cap: u64::from(rate.hz()),
+            outcomes_window: (pe_seams::agree::OUTCOMES_WINDOW_S * f64::from(rate.hz())).ceil() as u64,
         }
     }
 }
@@ -1801,6 +1807,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 A4) The lowest frame whose records this replica has noted for its views: 0, or its import's frame. A history
     /// swap notes nothing below it and leaves it as it is (@engine-architect's bound).
     notes_from: Frame,
+    /// (Outcomes floor) The lowest frame whose told outcomes `outcomes` still holds: `min(final_told, frame - window)`
+    /// ([`ReplicaConfig::outcomes_window`]), never above a queued note's record, raised in steps of a second
+    /// ([`Self::raise_outcomes_floor`]). A swap compares and itemises its records from it up; below it, it is told
+    /// coarsely (`unlisted`).
+    outcomes_floor: Frame,
+    /// (Outcomes floor) The span swaps re-stepped below `outcomes_floor` since the last view: the next view's
+    /// [`FrameView::unlisted_corrections`].
+    unlisted: Option<pe_seams::UnlistedCorrections>,
     reruns: RerunCounts,
     last_rerun: Option<RerunDone>,
     /// A late entry below the floor that the live line lacks, until P4 swaps the copy in: the cuts the job covers are
@@ -2263,6 +2277,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             fold_marks: BTreeMap::new(),
             fold_budget: RERUN_FOLD_BUDGET,
             notes_from: Frame(0),
+            outcomes_floor: Frame(0),
+            unlisted: None,
             reruns: RerunCounts::default(),
             last_rerun: None,
             rerun_late: false,
@@ -3589,18 +3605,34 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // for every swap (@engine-architect, 2026-12-10): an ordinary job's base can be below the import too once a
         // history fetch put the line's base there (@vdw-physics's trace: a job from the fetch's g noted 99,473
         // records). For a founder (`notes_from` 0) it binds nothing.
-        let noted = low.max(self.rerun_base).max(self.notes_from);
+        //
+        // (Outcomes floor; @coordinator-opus's ruling on @engine-architect's design, 2026-12-16) Nor below the outcome
+        // floor: the outcomes told there are no longer held, so the records there can't be compared with them. The
+        // span is told coarsely instead (`unlisted`, the view's `unlisted_corrections`), changed or not, and its
+        // records counted (`swap_below_outcomes_floor`). The activation records keep the reach: they are few, and
+        // `acts_played` keeps their keys.
+        let reach = low.max(self.rerun_base).max(self.notes_from);
+        let noted = reach.max(self.outcomes_floor);
         // The swap's records are in frame order (`make_swap`).
         let below = swap.records.partition_point(|(r, _)| r.frame < self.notes_from) as u64;
         self.reruns.swap_handed_below += below;
         if history.is_some() {
             self.reruns.history_handed_below += below;
         }
+        if reach < noted {
+            let under = swap.records.partition_point(|(r, _)| r.frame < noted)
+                - swap.records.partition_point(|(r, _)| r.frame < reach);
+            self.reruns.swap_below_outcomes_floor += under as u64;
+            // Repaired at T, where the swap's state replaced the live line's: at or above every record it changed.
+            let repaired_at = CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: t };
+            let (from, to) = self.unlisted.as_ref().map_or((reach, noted), |u| (u.from.min(reach), u.to.max(noted)));
+            self.unlisted = Some(pe_seams::UnlistedCorrections { from, to, repaired_at });
+        }
         // Nothing below the bound was ever this member's to tell: no outcome stays there, the old line's included.
         self.outcomes.drop_below(self.notes_from);
         self.swap_kept.records.retain(|(r, _)| r.frame < noted);
-        let _ = self.swap_kept.acts.split_off(&noted);
-        self.swap_kept.acts.extend(swap.acts.range(noted..t.max(noted)).map(|(f, a)| (*f, a.clone())));
+        let _ = self.swap_kept.acts.split_off(&reach);
+        self.swap_kept.acts.extend(swap.acts.range(reach..t.max(reach)).map(|(f, a)| (*f, a.clone())));
         self.swap_kept.from = Some(self.swap_kept.from.map_or(noted, |f| f.min(noted)));
         self.swap_kept.noted_from = Some(self.swap_kept.noted_from.map_or(noted, |f| f.min(noted)));
         self.swap_kept.span = self.swap_kept.span.map(|(g, end)| (g, end.min(noted))).filter(|(g, end)| g < end);
@@ -3612,7 +3644,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // P4b: the copy's activation records there, as a replay's: each frame's supersede what views carried for it,
         // and its keys the copy didn't produce are retracted (S5 v1.8; pe-api's told activations take the newest).
         let mut acts = swap.acts;
-        for f in (noted.0..t.0).map(Frame) {
+        for f in (reach.0..t.0).map(Frame) {
             self.note_acts(f, acts.remove(&f).unwrap_or_default());
         }
         // The kept records take the swap's by move (@engine-architect): only a changed one, also noted, is copied.
@@ -5542,6 +5574,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         self.first = Some((c, key.clone()));
         self.notes_from = c;
+        // (Outcomes floor) The history below `c` isn't this member's to tell, and above it the import's line tells
+        // afresh: the floor starts there.
+        self.outcomes_floor = c;
         self.cancel_rerun();
         (self.fold, self.fold_marks) = (None, BTreeMap::new());
         (self.set_cursor, self.set_marks, self.set_stuck) = (None, BTreeMap::new(), false);
@@ -8760,6 +8795,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.outcomes.prune_log(self.notes.front().map(|b| b.seq));
     }
 
+    /// (Outcomes floor; @engine-architect's design as ruled, 2026-12-16) Raises the outcome floor to
+    /// `min(final_told, frame - window)`, and forgets the outcomes told below it. Never above a queued note's record,
+    /// which is told when it drains, so no queued correction goes untold. In steps of a second at least, so a long
+    /// drain's re-derivation log isn't read once per view (@engine-architect's cost note); forgetting re-derives
+    /// nothing, as no queued record is below the floor.
+    fn raise_outcomes_floor(&mut self) {
+        let window = Frame(self.frame.0.saturating_sub(self.config.outcomes_window));
+        let mut to = self.final_told.min(window);
+        if let Some(low) = self.notes.iter().filter_map(NoteBatch::next_frame).min() {
+            to = to.min(low);
+        }
+        if to.0 >= self.outcomes_floor.0.saturating_add(u64::from(self.rate.hz())) {
+            self.outcomes_floor = to;
+            self.outcomes.forget_below(to);
+        }
+    }
+
+    /// (Outcomes floor, test hook) The lowest frame whose told outcomes the replica still holds.
+    #[doc(hidden)]
+    pub fn outcomes_floor(&self) -> Frame {
+        self.outcomes_floor
+    }
+
     /// Swaps' records still queued to be noted ([`Self::drain_notes`]).
     pub fn notes_queued(&self) -> u64 {
         self.notes.iter().flat_map(|b| &b.walk).map(|(i, j)| (j - i) as u64).sum()
@@ -8897,6 +8955,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(f) = view.final_frame {
             self.final_told = self.final_told.max(f);
         }
+        self.raise_outcomes_floor();
+        view.unlisted_corrections = self.unlisted.take();
         view.health = self.repairing_since.map_or(Health::Agreed, |since| Health::Repairing { since });
         view.changes = std::mem::take(&mut self.pending);
         view.objects = objects;
@@ -8940,6 +9000,7 @@ fn empty_view(domain: DomainId) -> FrameView {
         activations_retracted: Vec::new(),
         hits: Vec::new(),
         hits_from: None,
+        unlisted_corrections: None,
         heads: Vec::new(),
     }
 }

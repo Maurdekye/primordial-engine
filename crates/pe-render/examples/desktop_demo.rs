@@ -121,6 +121,7 @@ fn main() {
                 activations_retracted: Vec::new(),
                 hits: Vec::new(),
                 hits_from: None,
+                unlisted_corrections: None,
                 heads: Vec::new(),
             }));
             let next = HostTime(((f + 1) as i128 * 1_000_000_000 / hz as i128) as i64);

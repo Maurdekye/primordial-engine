@@ -771,6 +771,10 @@ pub struct RerunCounts {
     pub swap_unchanged: u64,
     pub swap_walked: u64,
     pub swap_handed_below: u64,
+    /// (Outcomes floor) Records swaps re-stepped below the replica's outcome floor, told coarsely
+    /// ([`pe_seams::UnlistedCorrections`]), not compared or itemised: 0 outside a divergence repair older than the
+    /// outcome window.
+    pub swap_below_outcomes_floor: u64,
     /// (Spread notes, @engine-architect's ruling 2026-12-10) A swap's install notes nothing: it queues the records at
     /// frames whose digest differs (`swap_queued`), and advances from its own on note them under a budget
     /// (`crate::replica::NOTE_RECORDS`), read one by one (`swap_walked`). Queued records a newer write of their entry

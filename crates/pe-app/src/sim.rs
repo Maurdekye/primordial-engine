@@ -720,6 +720,7 @@ fn health_only(view: &FrameView, health: Health) -> FrameView {
         activations_retracted: Vec::new(),
         hits: Vec::new(),
         hits_from: None,
+        unlisted_corrections: None,
         heads: Vec::new(),
         counters: pe_seams::ViewCounters::default(),
         ..view.clone()

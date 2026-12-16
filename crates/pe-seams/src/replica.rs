@@ -841,7 +841,9 @@ pub trait Replica: Send {
     ///   [`Finalized::Damaged`], so rung 2 is due at once.
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance;
 
-    /// An entry's outcome at the frame it was last simulated.
+    /// An entry's outcome at the frame it was last simulated. `None` once that frame is below the replica's outcome
+    /// floor: older than [`crate::agree::OUTCOMES_WINDOW_S`] and below the final frame it told (the outcomes floor,
+    /// @coordinator-opus's ruling 2026-12-16), or never this member's to tell (below its import).
     fn outcome(&self, entry: &EntryRef) -> Option<(Frame, Outcome)>;
 
     /// How many entries' outcomes [`Replica::outcome`] holds now: a measure of the replica's memory, which stays within

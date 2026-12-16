@@ -180,6 +180,14 @@ impl Outcomes {
         }
     }
 
+    /// (Outcomes floor) Forgets the outcomes told below `from`, re-deriving nothing: the caller has no queued record
+    /// below it (the replica's `raise_outcomes_floor`). Reads nothing when none is below it.
+    pub(crate) fn forget_below(&mut self, from: Frame) {
+        if self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
+            self.retain_frames(|f| f >= from);
+        }
+    }
+
     /// The frames from `from` below `to` with outcomes told, and their digests, in frame order.
     pub(crate) fn digests(&self, from: Frame, to: Frame) -> impl Iterator<Item = (Frame, FrameDigest)> + '_ {
         self.by_frame.range(from..to).map(|(f, d)| (*f, *d))

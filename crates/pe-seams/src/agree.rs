@@ -101,6 +101,22 @@ pub fn quorum(n: usize) -> usize {
     (n + t) / 2 + 1
 }
 
+/// (The pe-log trim; @coordinator-opus's ruling on log-trim section 4, design note 5.4 draft 4l) How far back a fork
+/// still moves a chain's prediction, seconds: no refork for a fork whose linked entry is stamped below the later of
+/// (present less this) and the member's kept frame. A protocol constant, so members cut off alike up to their
+/// presents, whatever memory each keeps; it also caps how deep a cheater can force everyone to re-run. It lives here
+/// so that S2 reads it without depending on S3's implementation; pe-agree re-exports it.
+pub const REFORK_WINDOW_S: f64 = 60.0;
+
+/// `keep_s` must be at least [`REFORK_WINDOW_S`] plus this, so an entry inside the window is still in memory.
+pub const REFORK_MARGIN_S: f64 = 5.0;
+
+/// (Outcomes floor; @coordinator-opus's ruling on @engine-architect's design, 2026-12-16) How far below its present a
+/// replica keeps the outcome it told for each entry, seconds: the refork window plus the margin `keep_s` gets. A late
+/// entry the agreement still reforks for is inside it, so its corrections are itemised; a swap below it (a divergence
+/// repair older than this) is told coarsely ([`crate::view::FrameView::unlisted_corrections`]).
+pub const OUTCOMES_WINDOW_S: f64 = REFORK_WINDOW_S + REFORK_MARGIN_S;
+
 /// The payload of a member's graceful leave (agreement.md 8): a [`Class::Protocol`](crate::Class::Protocol) entry
 /// signed by the leaver, and the last entry of its chain. S2's replica applies its world side live at the entry's
 /// stamp, like any entry (pe-world's `World::leave`): a void drops it, and the re-simulation brings the leaver's

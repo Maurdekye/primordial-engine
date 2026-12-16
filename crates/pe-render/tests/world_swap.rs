@@ -67,6 +67,7 @@ fn view(frame: u64, epoch: HostTime, objects: Vec<ViewObject>, effects: Vec<Effe
         activations_retracted: Vec::new(),
         hits: Vec::new(),
         hits_from: None,
+        unlisted_corrections: None,
         heads: Vec::new(),
     })
 }
