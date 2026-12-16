@@ -253,6 +253,12 @@ pub fn install(api: Arc<dyn WorldApi>, member: MemberKey) -> Option<Arc<Spawner>
     Some(s)
 }
 
+/// Make `s`, started earlier ([`Spawner::start`]), the installed spawner: the domain this machine travelled to
+/// (domain browser M2, B2).
+pub fn put(s: &Arc<Spawner>) {
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+}
+
 /// Takes the installed spawner out only if it is `mine`: a session ending leaves another session's in place. The app
 /// runs one session at a time, so the slot is the ending one's; in tests two sessions share one process (an opener and
 /// a joiner on loopback), and the later one's install replaced the earlier's. `true` if `mine` was the installed one.

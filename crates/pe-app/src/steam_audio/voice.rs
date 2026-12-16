@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use pe_app::session::SharedVoiceEnd;
 use pe_app::settings::{Settings, player_key};
 use pe_net::thread::VoiceEnd;
 use pe_net::voice_tier::VoiceTier;
@@ -72,7 +73,7 @@ pub(crate) fn start(trial: &mut super::AudioTrial, settings: Settings) -> Option
 /// The running voice thread; dropping it stops the thread and the mic.
 pub(crate) struct Voice {
     stop: Arc<AtomicBool>,
-    ends: Sender<Option<VoiceEnd>>,
+    ends: Sender<Option<SharedVoiceEnd>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -132,8 +133,10 @@ struct Mic {
 struct State {
     opus: Libopus,
     /// The running session's voice end; `None` between sessions and in a world alone.
-    end: Option<VoiceEnd>,
-    ends: Receiver<Option<VoiceEnd>>,
+    /// The present session's end, shared with that session (it keeps it while it runs, and hands it over again when
+    /// this machine travels back to it).
+    end: Option<SharedVoiceEnd>,
+    ends: Receiver<Option<SharedVoiceEnd>>,
     /// Slots of the last session's speakers, still to be released on the bus.
     releasing: Vec<usize>,
     sink: VoiceSink,
@@ -162,7 +165,7 @@ struct State {
 }
 
 impl State {
-    fn new(opus: Libopus, ends: Receiver<Option<VoiceEnd>>, sink: VoiceSink, settings: Settings) -> Self {
+    fn new(opus: Libopus, ends: Receiver<Option<SharedVoiceEnd>>, sink: VoiceSink, settings: Settings) -> Self {
         let now = Instant::now();
         Self {
             opus,
@@ -222,7 +225,7 @@ impl State {
     }
 
     /// A session handed over its end, or took it back: the last session's speakers go, with their slots.
-    fn switch(&mut self, end: Option<VoiceEnd>) {
+    fn switch(&mut self, end: Option<SharedVoiceEnd>) {
         if self.end.is_some() {
             self.report();
         }
@@ -298,6 +301,7 @@ impl State {
             &mut self.sent,
         );
         let (Some((normal, low)), Some(end)) = (encoder, end) else { return };
+        let mut end = end.lock().unwrap_or_else(|e| e.into_inner());
         self.capture.push(&self.mono, |frame| {
             // Both tiers' encodings of every frame; pe-net hands each link only its own tier's (voice_tier.rs).
             if let Some(len) = normal.encode(frame.pcm, packet) {
@@ -325,7 +329,8 @@ impl State {
 
     fn take_voice(&mut self) {
         let now = self.now_ns();
-        let Some(end) = self.end.as_mut() else { return };
+        let Some(end) = self.end.clone() else { return };
+        let mut end = end.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(v) = end.poll() {
             self.received += 1;
             if !self.remotes.contains_key(&v.from) {
@@ -401,8 +406,8 @@ impl State {
             self.epoch,
             self.sent,
             self.received,
-            self.end.as_ref().map_or(0, |e| e.dropped_out),
-            self.end.as_ref().map_or(0, VoiceEnd::dropped_in),
+            self.end.as_ref().map_or(0, |e| e.lock().unwrap_or_else(|e| e.into_inner()).dropped_out),
+            self.end.as_ref().map_or(0, |e| VoiceEnd::dropped_in(&e.lock().unwrap_or_else(|e| e.into_inner()))),
             self.remotes.len()
         );
         for (member, r) in &self.remotes {

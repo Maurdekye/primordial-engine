@@ -59,6 +59,15 @@ pub fn uninstall() {
     LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// [`uninstall`], only if `mine` is the installed queue: a domain connected in the background that stops, or one
+/// travelled away from, leaves the present domain's in place (B2).
+pub fn uninstall_if(mine: &Arc<EditQueue>) {
+    let installed = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| Arc::ptr_eq(q, mine));
+    if installed {
+        uninstall();
+    }
+}
+
 /// The simulation thread's refresh, from the replica's notes and the snapshot's names.
 pub fn refresh(snap: &WorldSnapshot, notes: &[CycleNote]) {
     let list = entries(snap, notes);

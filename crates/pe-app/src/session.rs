@@ -154,8 +154,8 @@ pub struct Kept {
 
 impl Kept {
     /// What a domain connected in the background starts with (domain browser M2, B1): a frame slot, status line, dash
-    /// state and invite slot of its own that nothing draws or reads, no hands and no locomotion (absent), no voice and
-    /// no captures. It shares the host clock and the quit. Its session installs none of the dash's services, and its
+    /// state and invite slot of its own that nothing draws or reads, no hands and no locomotion (absent), and no
+    /// captures; its voice end is kept, not handed to the voice thread. It shares the host clock and the quit. Its session installs none of the dash's services, and its
     /// simulation takes none of the console's asks and beats no stall watch ([`Kept::present`]).
     pub fn away(&self) -> Kept {
         let none: Arc<dyn pe_seams::HandFeed> = Arc::new(Absent);
@@ -172,7 +172,8 @@ impl Kept {
             link_notes: Default::default(),
             dash_poses: Default::default(),
             desync_choice: Default::default(),
-            voice: None,
+            // The voice thread's attacher: this session keeps its voice end, and hands it over only when present.
+            voice: self.voice.clone(),
             invite: Default::default(),
             meshes: Default::default(),
             present: false,
@@ -216,7 +217,11 @@ impl Spec {
 
 /// Hands the voice thread a session's voice end (`Some`), or takes it back (`None`). Voice is presentation, never
 /// simulation input: the end is split off before the handle becomes the simulation's transport (transport.md 3.7).
-pub type VoiceAttach = Arc<dyn Fn(Option<pe_net::thread::VoiceEnd>) + Send + Sync>;
+pub type VoiceAttach = Arc<dyn Fn(Option<SharedVoiceEnd>) + Send + Sync>;
+
+/// A session's voice end, shared: the session keeps it for as long as it runs, and the voice thread holds it while the
+/// session is present, so travelling away and back hands the same end over again (domain browser M2, B2).
+pub type SharedVoiceEnd = Arc<Mutex<pe_net::thread::VoiceEnd>>;
 
 /// Where [`Kept::invite`] points: the running opener session's own slot.
 pub type CurrentInvite = Arc<Mutex<Option<crate::join::InviteNow>>>;
@@ -247,8 +252,10 @@ pub struct Running {
     pub display_delay: Duration,
     sim: Option<SimThread>,
     networked: bool,
-    /// Set once this session handed the voice thread its end.
+    /// Set while the voice thread holds this session's end (while it is present).
     voice: Option<VoiceAttach>,
+    /// This session's voice end, kept for as long as it runs (B2): handed to the voice thread while present.
+    voice_end: Option<SharedVoiceEnd>,
     ports: Option<Ports>,
     mcp: Option<McpThread>,
     attester: Option<AttesterThread>,
@@ -561,10 +568,12 @@ pub fn start_with(
     let sim = sim::spawn(sim, kept.host.clone(), sim_stack)
         .map_err(|e| Failed(format!("the simulation thread did not start: {e}")))?;
     wake.set(sim.waker());
-    // The voice thread takes this session's end only once its simulation runs, so a start that fails hands it none.
-    let voice = match (&kept.voice, voice_end) {
-        (Some(attach), Some(end)) => {
-            attach(Some(end));
+    // The voice thread takes this session's end only once its simulation runs, so a start that fails hands it none;
+    // and only while it is present (B2): a domain connected in the background keeps its end for when it travels.
+    let voice_end = voice_end.map(|e| Arc::new(Mutex::new(e)));
+    let voice = match (&kept.voice, &voice_end) {
+        (Some(attach), Some(end)) if kept.present => {
+            attach(Some(end.clone()));
             Some(attach.clone())
         }
         _ => None,
@@ -579,6 +588,7 @@ pub fn start_with(
         sim: Some(sim),
         networked,
         voice,
+        voice_end,
         ports: None,
         mcp: None,
         attester: None,
@@ -603,10 +613,8 @@ pub fn start_with(
         exclude.unwrap_or_default(),
         me,
     );
-    // The dash's services serve the present domain only (B4): a domain connected in the background installs none.
-    if kept.present {
-        running.my_domain = Some(crate::mydomain::install(if builtins { service.in_builtins() } else { service }));
-    }
+    // Every session builds its dash services; only the present one installs them (B4, B2: Travel swaps them).
+    running.my_domain = Some(Arc::new(if builtins { service.in_builtins() } else { service }));
     if let (Some((store, content, _)), Some(line)) = (home, home_line) {
         match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content) {
             Ok(s) => running.home = Some(s),
@@ -635,13 +643,10 @@ pub fn start_with(
         Some(q) => ports.with_captures(Arc::new(crate::capture::RenderCaptures(q.clone()))),
         None => ports,
     };
-    if let Some(me) = me
-        && kept.present
-    {
-        running.spawner = crate::spawn::install(ports.api(), me);
-        running.index = crate::index::install(ports.api(), me);
-        let access = crate::address::install_access(ports.api(), me);
-        crate::cycles::install(ports.queue.clone());
+    if let Some(me) = me {
+        running.spawner = crate::spawn::Spawner::start(ports.api(), me);
+        running.index = crate::index::Index::start(ports.api(), me);
+        let access = crate::address::make_access(ports.api(), me);
         if !matches!(running.role, Role::Joiner { .. }) {
             // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
             // that joined takes the domain's as it is.
@@ -659,6 +664,9 @@ pub fn start_with(
         }
     }
     running.ports = Some(ports);
+    if kept.present {
+        running.install_services();
+    }
     Ok(running)
 }
 
@@ -875,6 +883,47 @@ impl Running {
     /// first, then the spawn worker and the Index's reader, MCP and its agent, the attester with any build in flight killed, then the graceful
     /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
+    /// Make this session's dash services the installed ones: it is present (B2).
+    fn install_services(&self) {
+        if let Some(d) = &self.my_domain {
+            crate::mydomain::put(d);
+        }
+        if self.me.is_none() {
+            return;
+        }
+        if let Some(s) = &self.spawner {
+            crate::spawn::put(s);
+        }
+        if let Some(l) = &self.index {
+            crate::index::put(l);
+        }
+        if let Some(a) = &self.access {
+            crate::address::put_access(a);
+        }
+        if let Some(p) = &self.ports {
+            crate::cycles::install(p.queue.clone());
+        }
+    }
+
+    /// Take this session's dash services out where they are the installed ones: it is no longer present (B2).
+    fn uninstall_services(&self) {
+        if let Some(d) = &self.my_domain {
+            crate::mydomain::uninstall_if(d);
+        }
+        if let Some(s) = &self.spawner {
+            let _ = crate::spawn::uninstall_if(s);
+        }
+        if let Some(l) = &self.index {
+            let _ = crate::index::uninstall_if(l);
+        }
+        if let Some(a) = &self.access {
+            crate::address::uninstall_access_if(a);
+        }
+        if let Some(p) = &self.ports {
+            crate::cycles::uninstall_if(&p.queue);
+        }
+    }
+
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
         // Voice first: it is presentation, and the voice thread lets go of this session's end before pe-net stops.
@@ -888,9 +937,11 @@ impl Running {
             crate::mydomain::uninstall_if(&d);
             d.finish();
         }
+        if let Some(p) = &self.ports {
+            crate::cycles::uninstall_if(&p.queue);
+        }
         if let Some(a) = self.access.take() {
             crate::address::uninstall_access_if(&a);
-            crate::cycles::uninstall();
         }
         if let Some(s) = self.spawner.take() {
             // Only this session's own: in tests an opener and a joiner share one process, and each stops its own.

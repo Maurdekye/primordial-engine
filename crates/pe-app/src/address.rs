@@ -522,14 +522,24 @@ fn carry_to(carried: Visibility, now: Visibility) -> Option<Visibility> {
 
 /// The session's handle over `api`, as `member`, installed in place of any before.
 pub fn install_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
-    let a = Arc::new(AccessEdit {
+    let a = make_access(api, member);
+    put_access(&a);
+    a
+}
+
+/// The session's handle over `api`, as `member`, not installed: a domain connected in the background (B2).
+pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
+    Arc::new(AccessEdit {
         api,
         caller: crate::spawn::person(member),
         status: Arc::new(Mutex::new(None)),
         read: Mutex::new(None),
-    });
+    })
+}
+
+/// Make `a` the installed handle: the domain this machine travelled to (B2).
+pub fn put_access(a: &Arc<AccessEdit>) {
     *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
-    a
 }
 
 /// Takes the installed handle out only if it is `mine` (as `spawn::uninstall_if`).

@@ -280,6 +280,11 @@ pub fn install(api: Arc<dyn WorldApi>, member: MemberKey) -> Option<Arc<Index>> 
     Some(l)
 }
 
+/// Make `l`, started earlier ([`Index::start`]), the installed worker: the domain this machine travelled to (B2).
+pub fn put(l: &Arc<Index>) {
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(l.clone());
+}
+
 /// Takes the installed worker out only if it is `mine`: a session ending leaves another session's in place (in tests
 /// an opener and a joiner share one process). `true` if `mine` was the installed one.
 pub fn uninstall_if(mine: &Arc<Index>) -> bool {

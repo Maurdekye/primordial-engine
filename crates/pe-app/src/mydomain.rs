@@ -439,6 +439,11 @@ pub fn install(s: Service) -> std::sync::Arc<Service> {
     s
 }
 
+/// Make `s`, made earlier, the current session's service: the domain this machine travelled to (B2).
+pub fn put(s: &std::sync::Arc<Service>) {
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+}
+
 /// Remove `mine` if it is still the current one (a test's two sessions in one process each remove their own).
 pub fn uninstall_if(mine: &std::sync::Arc<Service>) {
     let mut slot = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
