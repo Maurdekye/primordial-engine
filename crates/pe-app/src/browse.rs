@@ -221,6 +221,8 @@ pub struct Row {
     pub key_changed: bool,
     /// (B7) The line its card names: a domain this machine is in already shows as such.
     pub line: Option<[u8; 32]>,
+    /// (Q6) Its card says it may be browsed without joining (`StatusCard::browsable`).
+    pub browsable: bool,
     pub favourite: bool,
     /// A recent player's row: the player, whose machine answers for it.
     pub player: Option<MemberKey>,
@@ -361,6 +363,7 @@ fn fill(row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_uni
     row.not_joinable = not_joinable(card, now_unix_s);
     row.key = Some(MemberKey(card.key));
     row.line = card.line;
+    row.browsable = card.browsable;
 }
 
 fn random8() -> [u8; 8] {
@@ -579,6 +582,7 @@ impl Row {
             key: None,
             key_changed: false,
             line: None,
+            browsable: false,
             favourite: false,
             player: None,
         }
@@ -730,6 +734,7 @@ mod tests {
             key: Some(MemberKey([2; 32])),
             key_changed: false,
             line: None,
+            browsable: false,
             favourite: true,
             player: None,
         };
@@ -778,6 +783,7 @@ mod tests {
             key: Some(MemberKey([2; 32])),
             key_changed: false,
             line: None,
+            browsable: false,
             favourite: true,
             player: None,
         };

@@ -66,6 +66,8 @@ pub enum Key {
     Builtin(u32),
     /// (T1) A root of the connected domain with this id.
     Away(u32, ObjectId),
+    /// (Q6) A root on the list of the browse with this id (crate::browsing), by its id there.
+    Browsed(u32, u128),
 }
 
 /// (T1) A domain this machine is connected to in the background, as My Domain's page reads it: the session's id
@@ -90,6 +92,51 @@ pub struct AwayTab {
     pub label: String,
     pub ready: bool,
     pub items: Vec<MapItem>,
+}
+
+/// (Q6) A domain browsed without joining it (crate::browsing), as its tab shows it: its list's icons, and what its
+/// header says while it has none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BrowseTab {
+    pub id: u32,
+    pub label: String,
+    /// Its roots, once listed.
+    pub items: Vec<MapItem>,
+    /// The roots its list marks as too large to place (design 6: Take out is off on them, with the reason).
+    pub unplaceable: Vec<u128>,
+    /// Why it ended, if it has.
+    pub ended: Option<String>,
+    /// Its list has come.
+    pub listed: bool,
+    /// A take-out from it is under way.
+    pub taking: bool,
+}
+
+impl BrowseTab {
+    /// The page's view of a browse.
+    pub fn of(t: &crate::browsing::Tab) -> BrowseTab {
+        use crate::browsing::State;
+        let mut b = BrowseTab { id: t.id, label: t.label.clone(), taking: t.taking, ..BrowseTab::default() };
+        match &t.state {
+            State::Opening => {}
+            State::Ended(why) => b.ended = Some(why.clone()),
+            State::Listed(roots) => {
+                b.listed = true;
+                for e in roots {
+                    if !e.placeable {
+                        b.unplaceable.push(e.id);
+                    }
+                    b.items.push(MapItem {
+                        key: Key::Browsed(t.id, e.id),
+                        name: e.name.clone(),
+                        at: [f64::from(e.at_cm[0]) / 100.0, f64::from(e.at_cm[1]) / 100.0],
+                        glyph: crate::serve::glyph_of(e.glyph),
+                    });
+                }
+            }
+        }
+        b
+    }
 }
 
 /// The built-ins domain's name as players see it: a local, read-only domain that ships with the game, which a player
@@ -244,6 +291,8 @@ pub struct Page {
     pub status: Option<String>,
     /// (T1) The connected domains' tabs, oldest first.
     pub away: Vec<AwayTab>,
+    /// (Q6) The domains browsed without joining them, oldest first.
+    pub browse: Vec<BrowseTab>,
 }
 
 /// What the player asked for on the page: the host does it.
@@ -266,6 +315,8 @@ pub enum Act {
     Clear,
     /// (T1) Insert this root of the connected domain with this id into the domain this machine is in.
     TakeOutFrom(u32, ObjectId),
+    /// (Q6) Ask the browse with this id for a copy of this root, and insert it into the domain this machine is in.
+    TakeOutBrowsed(u32, u128),
 }
 
 /// Which tab the page shows.
@@ -278,6 +329,8 @@ pub enum Tab {
     Builtins,
     /// (T1) The connected domain with this id: Take out.
     Away(u32),
+    /// (Q6) The domain browsed with this id: Take out.
+    Browse(u32),
 }
 
 /// The page's state: its selection, and the page the Gnomon draws.
@@ -325,20 +378,33 @@ impl Screen {
             Tab::Home => &p.items,
             Tab::Builtins => &p.builtins,
             Tab::Away(id) => p.away.iter().find(|a| a.id == id).map_or(&[], |a| &a.items),
+            Tab::Browse(id) => p.browse.iter().find(|b| b.id == id).map_or(&[], |b| &b.items),
         }
     }
 
-    /// (T1) The tab after the current one: My Domain, Built-ins, then each connected domain, then My Domain again. A
-    /// connected domain's tab that has gone counts as the last.
-    fn next_tab(&self, p: &Page) -> Tab {
+    /// (Q6) The browse this tab shows, if it is a browse's.
+    pub fn browse_id(&self) -> Option<u32> {
         match self.tab {
-            Tab::Home => Tab::Builtins,
-            Tab::Builtins => p.away.first().map_or(Tab::Home, |a| Tab::Away(a.id)),
-            Tab::Away(id) => {
-                let i = p.away.iter().position(|a| a.id == id);
-                i.and_then(|i| p.away.get(i + 1)).map_or(Tab::Home, |a| Tab::Away(a.id))
-            }
+            Tab::Browse(id) => Some(id),
+            _ => None,
         }
+    }
+
+    /// (T1) The tab after the current one: My Domain, Built-ins, each connected domain, (Q6) each browsed domain, then
+    /// My Domain again. A tab that has gone counts as the last.
+    fn next_tab(&self, p: &Page) -> Tab {
+        let tabs: Vec<Tab> = [Tab::Home, Tab::Builtins]
+            .into_iter()
+            .chain(p.away.iter().map(|a| Tab::Away(a.id)))
+            .chain(p.browse.iter().map(|b| Tab::Browse(b.id)))
+            .collect();
+        let i = tabs.iter().position(|t| *t == self.tab);
+        i.and_then(|i| tabs.get(i + 1)).copied().unwrap_or(Tab::Home)
+    }
+
+    /// (Q6) Show the browse with this id (the Sessions page's Browse opens it).
+    pub fn show_browse(&mut self, id: u32) {
+        (self.tab, self.selected) = (Tab::Browse(id), None);
     }
 
     /// (T1) What the tab button says: the tab it shows next.
@@ -347,6 +413,9 @@ impl Screen {
             Tab::Home => "Show My Domain".into(),
             Tab::Builtins => "Show Built-ins".into(),
             Tab::Away(id) => format!("Show {}", p.away.iter().find(|a| a.id == id).map_or("", |a| a.label.as_str())),
+            Tab::Browse(id) => {
+                format!("Show {}", p.browse.iter().find(|b| b.id == id).map_or("", |b| b.label.as_str()))
+            }
         }
     }
 
@@ -356,6 +425,12 @@ impl Screen {
         // A connected domain's tab whose domain went: back to My Domain.
         if let Tab::Away(id) = self.tab
             && !p.away.iter().any(|a| a.id == id)
+        {
+            (self.tab, self.selected) = (Tab::Home, None);
+        }
+        // (Q6) Likewise a browse that has gone (closed, or past its 5 minutes).
+        if let Tab::Browse(id) = self.tab
+            && !p.browse.iter().any(|b| b.id == id)
         {
             (self.tab, self.selected) = (Tab::Home, None);
         }
@@ -370,7 +445,26 @@ impl Screen {
             _ => String::new(),
         };
         let ready = |id| p.away.iter().any(|a| a.id == id && a.ready);
+        // (Q6) The browse this tab shows, and the selected root's name if its list marks it too large to place.
+        let browse = self.browse_id().and_then(|id| p.browse.iter().find(|b| b.id == id));
+        let too_large = match (browse, self.selected) {
+            (Some(b), Some(Key::Browsed(_, r))) if b.unplaceable.contains(&r) => {
+                items.iter().find(|i| i.key == Key::Browsed(b.id, r)).map(|i| i.name.clone())
+            }
+            _ => None,
+        };
         let header = match (self.tab, &p.holding) {
+            (Tab::Browse(_), _) => match browse {
+                Some(b) if b.ended.is_some() => b.ended.clone().unwrap_or_default(),
+                Some(b) if !b.listed => format!("{} · browsing · asking for its objects…", b.label),
+                Some(b) if b.items.is_empty() => format!("{} · browsing · nothing to take out", b.label),
+                // Take out is off on it, and why (design 6; fable's condition 5).
+                Some(_) if too_large.is_some() => {
+                    format!("The {} is too large to take out here", too_large.clone().unwrap_or_default())
+                }
+                Some(b) => format!("{} · browsing · pick one to take out", b.label),
+                None => String::new(),
+            },
             (Tab::Away(id), _) if !ready(id) => format!("{away_label} · connecting · its world is still coming in"),
             (Tab::Away(_), _) if items.is_empty() => format!("{away_label} · connected · nothing to take out"),
             (Tab::Away(_), _) => format!("{away_label} · connected · pick one to take out"),
@@ -398,6 +492,11 @@ impl Screen {
             // (T1) A connected domain: Take out, into the domain this machine is in (the home included).
             Tab::Away(_) => {
                 vec![enable(Button::new(bid::TAKE_OUT, "Take out"), picked), Button::new(bid::TAB, &tab_label)]
+            }
+            // (Q6) A browsed domain: Take out, off on a root too large to place and while one is under way.
+            Tab::Browse(_) => {
+                let on = picked && too_large.is_none() && browse.is_some_and(|b| !b.taking && b.ended.is_none());
+                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), on), Button::new(bid::TAB, &tab_label)]
             }
             Tab::Builtins => {
                 let enter = if p.in_builtins { "You're here" } else { "Enter" };
@@ -443,7 +542,7 @@ impl Screen {
         use pe_render::gnomon::PageHit;
         use pe_render::page_map::ICON_BASE;
         let builtins = self.tab == Tab::Builtins;
-        let away = matches!(self.tab, Tab::Away(_));
+        let away = matches!(self.tab, Tab::Away(_) | Tab::Browse(_));
         match h {
             PageHit::Button(bid::TAB) => {
                 self.tab = self.next_tab(p);
@@ -458,6 +557,12 @@ impl Screen {
             PageHit::Point(_) if builtins || away => None,
             PageHit::Button(bid::TAKE_OUT) if away => match self.selected? {
                 Key::Away(id, o) => Some(Act::TakeOutFrom(id, o)),
+                // (Q6) Not on a root the list marks too large to place, nor while a take-out is under way.
+                Key::Browsed(id, r) => {
+                    let b = p.browse.iter().find(|b| b.id == id)?;
+                    (!b.unplaceable.contains(&r) && !b.taking && b.ended.is_none())
+                        .then_some(Act::TakeOutBrowsed(id, r))
+                }
                 _ => None,
             },
             PageHit::Button(_) if away => None,
@@ -752,6 +857,42 @@ impl Service {
             spawned: !self.here && self.has_spawned(&snap),
             status,
             away: self.away_tabs(),
+            browse: crate::browsing::installed()
+                .map_or_else(Vec::new, |b| b.tabs().iter().map(BrowseTab::of).collect()),
+        }
+    }
+
+    /// (Q6) Insert `piece`, a browsed root's copy named `name`, into the domain this machine is in (T1's path), unless
+    /// someone else protected it: its line, which the page shows too.
+    pub fn insert_copy(&self, name: &str, piece: &Content, head: Option<TakeOutPose>) -> String {
+        let line = match copy_refused(piece, self.me, name, "take out") {
+            Some(why) => why,
+            None => {
+                let snap = self.snapshot();
+                let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
+                match take_out_tx(piece, 0, &snap, parent, head) {
+                    Some(tx) => self.queue(format!("Taking out {name}"), tx, self.here),
+                    None => format!("{name} can't be taken out: it has no place here"),
+                }
+            }
+        };
+        self.say(line.clone());
+        line
+    }
+
+    /// Shows `line` as the page's last result.
+    pub fn say(&self, line: String) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+        self.forget();
+    }
+
+    /// Queues `tx` as `what`: added to the home while here (`add_home`), else a change to the domain this machine is in.
+    fn queue(&self, what: String, tx: Transaction, add_home: bool) -> String {
+        use crate::spawn::Job;
+        let job = if add_home { Job::AddHome(what.clone(), tx) } else { Job::Tx(what.clone(), tx) };
+        match crate::spawn::installed() {
+            Some(s) if s.ask(job) => format!("{what}…"),
+            _ => format!("{what}: this session takes no changes"),
         }
     }
 
@@ -832,6 +973,8 @@ impl Service {
             Act::TakeOutFrom(id, o) => {
                 self.take_out_from(id, o, head).map(|(name, tx)| queue(format!("Taking out {name}"), tx))
             }
+            // (Q6) Asked of the browsed domain; its reply is inserted by whichever page is installed then.
+            Act::TakeOutBrowsed(id, root) => self.take_out_browsed(id, root, head),
             // In the home, adding a built-in is taking it out there.
             Act::AddBuiltin(i) if self.here => {
                 let name = self.builtin_name(i);
@@ -853,6 +996,30 @@ impl Service {
         };
         self.forget();
         r.unwrap_or_else(|e| e)
+    }
+
+    /// (Q6) Ask browse `id` for a copy of `root`: its reply goes to the page installed when it comes
+    /// ([`Service::insert_copy`]), or its refusal to that page's line.
+    fn take_out_browsed(&self, id: u32, root: u128, head: Option<TakeOutPose>) -> Result<String, String> {
+        let browsing = crate::browsing::installed().ok_or("Browsing isn't running")?;
+        let tab = browsing.tabs().into_iter().find(|t| t.id == id).ok_or("That browse has ended")?;
+        let name = match &tab.state {
+            crate::browsing::State::Listed(roots) => roots.iter().find(|e| e.id == root).map(|e| e.name.clone()),
+            _ => None,
+        }
+        .ok_or("That object isn't on the list any more")?;
+        let done: crate::browsing::Done = Box::new(move |r| match (r, installed()) {
+            (Ok((name, piece)), Some(s)) => {
+                let _ = s.insert_copy(&name, &piece, head);
+            }
+            (Err(why), Some(s)) => s.say(why),
+            (_, None) => {}
+        });
+        if browsing.take_out(id, root, name.clone(), done) {
+            Ok(format!("Asking {} for the {name}…", tab.label))
+        } else {
+            Err(format!("{} isn't listed now", tab.label))
+        }
     }
 
     /// Built-in `i`'s name.
@@ -1458,5 +1625,51 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(s.page().items[1].at, [3.0, -5.0], "the page sees the written file");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (Q6 slice 3b) A browse's tab: its header while it asks, its list's icons once listed, and Take out off, with the
+    /// reason, on a root the list marks too large to place; a placeable root's Take out asks the browse for it. A browse
+    /// that has gone sends the page back to My Domain. Red with no browse tab.
+    #[test]
+    fn a_browse_tab_lists_its_roots_and_takes_out_only_what_it_can_place() {
+        use crate::browsing::{State, Tab as Browse};
+        use pe_render::gnomon::PageHit;
+        let entry = |id: u128, name: &str, placeable| pe_net::browse::Entry {
+            id,
+            name: name.into(),
+            at_cm: [100, -50],
+            glyph: 1,
+            protected: false,
+            placeable,
+        };
+        let tab = |state| BrowseTab::of(&Browse::for_test(7, "Ana's domain", state));
+        let mut sc = Screen::default();
+        sc.show_browse(7);
+        let opening = Page { browse: vec![tab(State::Opening)], ..Page::default() };
+        assert_eq!(sc.content(&opening).header, "Ana's domain · browsing · asking for its objects…");
+        let listed = Page {
+            browse: vec![tab(State::Listed(vec![entry(1, "Lamp", true), entry(2, "Statue", false)]))],
+            ..Page::default()
+        };
+        let c = sc.content(&listed);
+        assert_eq!(c.icons.len(), 2);
+        assert_eq!(c.header, "Ana's domain · browsing · pick one to take out");
+        let take_out =
+            |c: &pe_render::page_map::MapContent| c.buttons.iter().find(|b| b.id == bid::TAKE_OUT).unwrap().enabled;
+        // The statue: too large to place.
+        assert_eq!(sc.hit(&listed, PageHit::Button(pe_render::page_map::ICON_BASE + 1)), None);
+        let c = sc.content(&listed);
+        assert_eq!(c.header, "The Statue is too large to take out here");
+        assert!(!take_out(&c));
+        assert_eq!(sc.hit(&listed, PageHit::Button(bid::TAKE_OUT)), None);
+        // The lamp: Take out asks the browse for it.
+        assert_eq!(sc.hit(&listed, PageHit::Button(pe_render::page_map::ICON_BASE)), None);
+        assert!(take_out(&sc.content(&listed)));
+        assert_eq!(sc.hit(&listed, PageHit::Button(bid::TAKE_OUT)), Some(Act::TakeOutBrowsed(7, 1)));
+        let ended =
+            Page { browse: vec![tab(State::Ended("Ana's domain can't be browsed now".into()))], ..Page::default() };
+        assert_eq!(sc.content(&ended).header, "Ana's domain can't be browsed now");
+        sc.content(&Page::default());
+        assert_eq!(sc.tab(), Tab::Home, "its browse went: back to My Domain");
     }
 }

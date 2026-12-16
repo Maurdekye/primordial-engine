@@ -2426,7 +2426,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, the browse row's 221-222, and the present port's 70-71 and 86-89): two tests running
+    /// 200-218, the browse rows' 221-224, and the present port's 70-71 and 86-89): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2869,6 +2869,60 @@ mod tests {
         assert!(matches!(dial(&mut ctl, conn + 1), Some(BrowseEvent::Closed { .. })));
         drop(ctl);
         let _ = h.stop();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (Q6 slice 3b; @engine-architect's row) Another machine browses A's domain by its address without joining it: the
+    /// card is asked first (not browsable: the browse ends at once, saying so), then the list, then a copy of a
+    /// placeable root, which inserts into another world through the take-out's own change. Stopped, browsing leaves no
+    /// endpoint running.
+    #[test]
+    fn a_browse_lists_a_domain_and_its_copy_inserts_elsewhere() {
+        use crate::browsing::{Browsing, State};
+        use pe_seams::test_util::{EntryBuilder, TestKeys};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(223, free_port());
+        let access = a.access.clone().expect("A's access handle");
+        let b = Browsing::new([224; 32]);
+        let state = |id| b.tabs().into_iter().find(|t| t.id == id).map(|t| t.state);
+        // Not browsable (the default): its card says so, and the browse ends.
+        let id = b.open(crate::address::Target::At(at_a), Some(a_key), "A".into());
+        assert!(until(Duration::from_secs(20), || matches!(state(id), Some(State::Ended(_)))), "{:?}", state(id));
+        b.close(id);
+        access.set_browsable(true);
+        // Browsable: once A's card says so, the list comes.
+        let mut id = 0;
+        let listed = until(Duration::from_secs(40), || {
+            if id == 0 || matches!(state(id), Some(State::Ended(_))) {
+                b.close(id);
+                id = b.open(crate::address::Target::At(at_a), Some(a_key), "A".into());
+            }
+            matches!(state(id), Some(State::Listed(_)))
+        });
+        assert!(listed, "listed: {:?}", state(id));
+        let Some(State::Listed(roots)) = state(id) else { unreachable!() };
+        let free = roots.iter().find(|e| !e.protected && e.placeable).expect("a root anyone may copy").clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(b.take_out(id, free.id, free.name.clone(), Box::new(move |r| drop(tx.send(r)))));
+        let (name, piece) = rx.recv_timeout(Duration::from_secs(20)).expect("an answer").expect("a copy");
+        assert_eq!(name, free.name);
+        assert_eq!(piece.tops().count(), 1);
+        // It inserts elsewhere, through the take-out's own change.
+        let keys = TestKeys::new(1, 1);
+        let user = keys.key(0);
+        let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
+        world.set_member(user, pe_world::perm::ADMIN | pe_world::perm::EDIT);
+        let snap = world.snapshot(pe_seams::Frame(0));
+        let take = crate::mydomain::take_out_tx(&piece, 0, &snap, None, None).expect("a take-out change");
+        let view = pe_api::world::WorldView::new(snap.clone(), None);
+        let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).expect("resolved");
+        let edit = pe_api::edit::to_world(&resolved, pe_world::edit::Actor::Person, &snap, None).expect("mapped");
+        let mut author = EntryBuilder::new(&keys, 0);
+        let entry = author.next(pe_seams::Class::Edit, pe_seams::Frame(0), bytes::Bytes::from(edit.tx.encode()));
+        let (outcome, _) = world.apply_edit(pe_seams::Frame(0), &entry);
+        assert!(matches!(outcome, pe_seams::Outcome::Applied { .. }), "{outcome:?}");
+        b.stop();
+        assert!(!b.running(), "no browse thread after stop");
         let _ = a.stop(&AtomicBool::new(false));
     }
 

@@ -859,6 +859,8 @@ fn main() {
         // (Q6) Whether this machine answers browse requests, and its log of copies taken from it.
         pe_app::serve::load_answers(&dir);
         pe_app::serve::install_log(&dir);
+        // (Q6 slice 3b) Browsing other domains without joining them, as this machine.
+        pe_app::browsing::install(seed);
         let j = if joinable { "joinable" } else { "not joinable" };
         pe_app::out!("address: the domains this machine opens: {j}, network {}", reach.label());
     }
@@ -974,6 +976,10 @@ fn main() {
         #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
         drop(audio_trial);
         close_captures(&quit_captures);
+        // (Q6) Browses end, and their endpoint with them, before the sessions stop.
+        if let Some(b) = pe_app::browsing::installed() {
+            b.stop();
+        }
         manager.quit();
     });
 

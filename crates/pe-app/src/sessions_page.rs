@@ -56,6 +56,8 @@ const PASTE: u32 = BASE + 13;
 const FIELD: u32 = BASE + 14;
 /// Connect to the typed address in the background (B7).
 const CONNECT_TYPED: u32 = BASE + 15;
+/// (Q6) Browse the typed address without joining it.
+const BROWSE_TYPED: u32 = BASE + 16;
 const FAV_JOIN: u32 = BASE + 0x100;
 const FAV_FORGET: u32 = BASE + 0x200;
 const LAN_JOIN: u32 = BASE + 0x300;
@@ -69,7 +71,11 @@ const REC_CONNECT: u32 = BASE + 0x900;
 const DISCONNECT: u32 = BASE + 0xa00;
 /// A connected domain's Travel, by its slot (in its row, or in a row for the same domain).
 const TRAVEL: u32 = BASE + 0xb00;
-const LAST: u32 = BASE + 0xc00;
+/// (Q6) Browse a row's domain without joining it, by its slot.
+const FAV_BROWSE: u32 = BASE + 0xc00;
+const LAN_BROWSE: u32 = BASE + 0xd00;
+const REC_BROWSE: u32 = BASE + 0xe00;
+const LAST: u32 = BASE + 0xf00;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
 /// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
@@ -154,6 +160,9 @@ pub enum Action {
     Disconnect(u32),
     /// (B7) Be present in the connected domain with this id.
     Travel(u32),
+    /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
+    /// one if one is known; the name is what the page called it.
+    Browse(crate::address::Target, Option<MemberKey>, String),
     /// Whether players may join (an admin's edit).
     SetJoinable(bool),
     /// How far joins and browsing reach (an admin's edit).
@@ -303,6 +312,12 @@ impl SessionsPage {
             "Join"
         };
         Button { id, label: label.into(), enabled }
+    }
+
+    /// (Q6) A row's Browse: on while its card says browsable and it answered from an address, off for a favourite whose
+    /// key changed (a browse pins the card's key).
+    fn browse_button(id: u32, d: &Domain) -> Button {
+        Button { id, label: "Browse".into(), enabled: d.browsable && d.at.is_some() && !d.key_changed }
     }
 
     /// (B7) A row's Connect: on for a domain that can be joined, with room for another, and no swap under way.
@@ -478,7 +493,8 @@ impl SessionsPage {
                     let joinable = d.at.is_some() && d.not_joinable.is_none();
                     let join = self.join_button(REC_JOIN + i, !ctx.busy && joinable, false, now);
                     let [a, b] = self.join_buttons(d, join, Self::connect_button(REC_CONNECT + i, joinable, ctx), ctx);
-                    vec![a, b, Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() }]
+                    let save = Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() };
+                    vec![a, b, Self::browse_button(REC_BROWSE + i, d), save]
                 },
             })
             .collect();
@@ -506,7 +522,7 @@ impl SessionsPage {
                     );
                     let connect = Self::connect_button(FAV_CONNECT + i, d.not_joinable.is_none(), ctx);
                     let [a, b] = self.join_buttons(d, join, connect, ctx);
-                    vec![a, b, Button::new(FAV_FORGET + i, "Forget")]
+                    vec![a, b, Self::browse_button(FAV_BROWSE + i, d), Button::new(FAV_FORGET + i, "Forget")]
                 },
             })
             .collect();
@@ -526,7 +542,7 @@ impl SessionsPage {
                     let join = self.join_button(LAN_JOIN + i, !ctx.busy && d.not_joinable.is_none(), false, now);
                     let connect = Self::connect_button(LAN_CONNECT + i, d.not_joinable.is_none(), ctx);
                     let [a, b] = self.join_buttons(d, join, connect, ctx);
-                    vec![a, b, Button::new(LAN_SAVE + i, "Save")]
+                    vec![a, b, Self::browse_button(LAN_BROWSE + i, d), Button::new(LAN_SAVE + i, "Save")]
                 },
             })
             .collect();
@@ -544,6 +560,7 @@ impl SessionsPage {
             buttons: vec![
                 self.join_button(JOIN_TYPED, valid && !ctx.busy, false, now),
                 Self::connect_button(CONNECT_TYPED, valid, ctx),
+                Button { id: BROWSE_TYPED, label: "Browse".into(), enabled: valid },
                 Button { id: ADD, label: "Save".into(), enabled: valid },
                 Button { id: CLEAR_TYPED, label: "Clear".into(), enabled: !self.typed.is_empty() },
                 Button { id: PASTE, label: "Paste".into(), enabled: true },
@@ -564,7 +581,7 @@ impl SessionsPage {
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
     pub fn press(&mut self, id: u32, now_unix: u64) -> Option<Action> {
         // The box and its own buttons keep the keyboard; any other press lets go.
-        self.focused = matches!(id, FIELD | JOIN_TYPED | CONNECT_TYPED | ADD | CLEAR_TYPED | PASTE)
+        self.focused = matches!(id, FIELD | JOIN_TYPED | CONNECT_TYPED | BROWSE_TYPED | ADD | CLEAR_TYPED | PASTE)
             && (self.focused || id == FIELD);
         let asked = self.confirm.take().is_some_and(|(c, until)| c == id && now_unix <= until);
         let ask_first = |s: &mut Self| {
@@ -598,7 +615,30 @@ impl SessionsPage {
                     None
                 }
             },
+            BROWSE_TYPED => match crate::address::parse_target(&self.typed) {
+                Ok(a) => Some(Action::Browse(a, None, self.typed.trim().to_string())),
+                Err(e) => {
+                    self.message = Some(e);
+                    None
+                }
+            },
             ADD => Some(Action::AddFavourite(self.typed.trim().to_string())),
+            // (Q6) A row's Browse: its card's address and key, as its Connect's.
+            i if (FAV_BROWSE..FAV_BROWSE + SLOTS).contains(&i) => {
+                let d = self.favourites.iter().find(|(s, _)| *s == i - FAV_BROWSE)?.1.clone();
+                d.browsable.then_some(())?;
+                Some(Action::Browse(d.at?.into(), d.key, d.label))
+            }
+            i if (LAN_BROWSE..LAN_BROWSE + SLOTS).contains(&i) => {
+                let d = self.lan.iter().find(|(s, _)| *s == i - LAN_BROWSE)?.1.clone();
+                d.browsable.then_some(())?;
+                Some(Action::Browse(d.at?.into(), d.key, d.label))
+            }
+            i if (REC_BROWSE..REC_BROWSE + SLOTS).contains(&i) => {
+                let d = self.recent.iter().find(|(s, _)| *s == i - REC_BROWSE)?.1.clone();
+                d.browsable.then_some(())?;
+                Some(Action::Browse(d.at?.into(), d.key, d.label))
+            }
             i if (FAV_CONNECT..FAV_CONNECT + SLOTS).contains(&i) => {
                 let d = self.favourites.iter().find(|(s, _)| *s == i - FAV_CONNECT)?.1.clone();
                 let a =
@@ -772,6 +812,7 @@ mod tests {
             key: Some(MemberKey([3; 32])),
             key_changed: false,
             line: None,
+            browsable: false,
             favourite: false,
             player: None,
         }
@@ -832,13 +873,14 @@ mod tests {
         let (a, b) = (&rec.rows[0], &rec.rows[1]);
         assert_eq!(a.text, crate::leave::capitalized(crate::leave::player(sam)));
         assert_eq!(a.detail, "in Ana's domain · 1 of 2 players · under 10 ms · joinable");
-        assert!(a.buttons[0].enabled && a.buttons[1].enabled && a.buttons[2].enabled, "Join, Connect and Save");
+        assert!(a.buttons[0].enabled && a.buttons[1].enabled && a.buttons[3].enabled, "Join, Connect and Save");
+        assert!(!a.buttons[2].enabled, "Browse: its card doesn't say browsable");
         assert_eq!(b.detail, crate::browse::NOT_ANSWERING);
         assert!(b.buttons.iter().all(|b| !b.enabled), "nothing to join, connect or save");
         for r in &rec.rows {
             assert!(!r.detail.contains("host") && !r.text.contains("host"), "{r:?}");
         }
-        let (join, save) = (a.buttons[0].id, a.buttons[2].id);
+        let (join, save) = (a.buttons[0].id, a.buttons[3].id);
         assert_eq!(p.press(join, 1_000), None, "Join asks first");
         assert_eq!(p.press(join, 1_001), Some(Action::Join(here.at.unwrap().into(), Some(sam))));
         assert_eq!(p.press(save, 1_002), Some(Action::Favourite(here)));
@@ -865,7 +907,7 @@ mod tests {
         let s = p.spec(&ctx(&Listing::default()));
         assert!(!s.keypad, "no keypad (the user, 2026-11-29)");
         let labels: Vec<String> = s.field.unwrap().buttons.into_iter().map(|b| b.label).collect();
-        assert_eq!(labels, ["Join", "Connect", "Save", "Clear", "Paste"]);
+        assert_eq!(labels, ["Join", "Connect", "Browse", "Save", "Clear", "Paste"]);
         assert_eq!(p.press(PASTE, 1_000), Some(Action::Paste));
         p.paste("192.168.1.20");
         assert_eq!(p.typed(), "192.168.1.20");
@@ -1248,5 +1290,44 @@ mod tests {
             assert!(owns(b.id));
         }
         assert!(!owns(pe_render::page_list::KEY_BASE), "no keypad");
+    }
+
+    /// (Q6 slice 3b) A row whose card says browsable offers Browse, which browses its card's address with its key and
+    /// name; a row whose card doesn't has it off, and pressing it does nothing; the typed address browses too, its key
+    /// left to its card. Red with no Browse button.
+    #[test]
+    fn a_browsable_row_offers_browse_and_a_press_browses_it() {
+        let ana = MemberKey([4; 32]);
+        let row = |label: &str, at: &str, browsable| Domain {
+            address: at.into(),
+            at: Some(at.parse().unwrap()),
+            label: label.into(),
+            players: Some((1, 8)),
+            ping_ms: Some(3),
+            not_joinable: None,
+            key: Some(ana),
+            key_changed: false,
+            line: Some([2; 32]),
+            browsable,
+            favourite: false,
+            player: None,
+        };
+        let l = Listing {
+            lan: vec![row("Ana's domain", "10.0.0.3:24642", true), row("Sam's domain", "10.0.0.4:24642", false)],
+            ..Listing::default()
+        };
+        let mut p = SessionsPage::default();
+        let s = p.spec(&ctx(&l));
+        let lan = &s.sections.iter().find(|x| x.heading == "On this network").unwrap().rows;
+        let browse = |r: &Row| r.buttons.iter().find(|b| b.label == "Browse").cloned().expect("a Browse button");
+        assert!(browse(&lan[0]).enabled, "browsable: on");
+        assert!(!browse(&lan[1]).enabled, "not browsable: off");
+        assert_eq!(
+            p.press(browse(&lan[0]).id, 1_000),
+            Some(Action::Browse(at("10.0.0.3:24642"), Some(ana), "Ana's domain".into()))
+        );
+        assert_eq!(p.press(browse(&lan[1]).id, 1_000), None);
+        p.paste("10.0.0.9");
+        assert_eq!(p.press(BROWSE_TYPED, 1_000), Some(Action::Browse(at("10.0.0.9:24642"), None, "10.0.0.9".into())));
     }
 }

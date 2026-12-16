@@ -550,6 +550,10 @@ impl Menu {
                 let p = self.host.my_domain()?;
                 let note = p.status.clone().or_else(|| self.message.clone());
                 self.my_domain.show(&p, note.as_deref());
+                // (Q6) A browse's list is refreshed while its tab shows.
+                if let (Some(id), Some(b)) = (self.my_domain.browse_id(), crate::browsing::installed()) {
+                    b.shown(id);
+                }
                 Some(self.my_domain.view())
             }
             _ => None,
@@ -600,6 +604,16 @@ impl Menu {
                     "Connecting needs the in-game sessions".into()
                 }
             }
+            // (Q6) Browse without joining: its tab opens on the My Domain page.
+            Action::Browse(addr, key, label) => match crate::browsing::installed() {
+                Some(b) => {
+                    let id = b.open(addr, key, label.clone());
+                    self.section = Section::MyDomain;
+                    self.my_domain.show_browse(id);
+                    format!("Browsing {label}…")
+                }
+                None => "Browsing needs the in-game sessions".into(),
+            },
             Action::Travel(id) => {
                 if self.host.travel(id) {
                     "Travelling…".into()
@@ -1299,6 +1313,13 @@ impl Ui for Menu {
             for uv in points {
                 self.my_domain_hit(PageHit::Point(uv));
             }
+        }
+        // (Q6) Browses close with the My Domain page (design 6).
+        if !(self.open && self.section == Section::MyDomain)
+            && let Some(b) = crate::browsing::installed()
+            && !b.tabs().is_empty()
+        {
+            b.close_all();
         }
         // A press may have changed the page or the dial.
         let (dial, page) = (self.dial(), self.page(now));
