@@ -624,6 +624,53 @@ fn two_askers_far_below_the_floor_are_answered_in_turn_and_a_re_asker_slows_the_
     assert!(spammed.2 <= 2, "more than one job per (asker, chain): {}", spammed.2);
 }
 
+/// (Integration run 49787990516, the 3-min history-fetch row) An asker catching up a chain far below member 0's floor
+/// asks, each round, its lowest gap and the next hole above what it holds, as `ask_gaps` does (`holes_above`). While the
+/// chain's gap is long, there is a new hole above each round. The lowest gap is answered all the same: an ask for a hole
+/// doesn't replace the lowest gap's job, which left it unanswered for good and the chain linking no further at the
+/// asker (a joiner's settled frame stood at frame 573 for 6 min).
+#[test]
+fn an_asker_s_lowest_gap_is_answered_while_it_asks_for_holes_above_it_each_round() {
+    let mut s = Sim::with(3, 9175, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    // An entry every 30 frames, about 240 of them; member 0's floor on member 2's chain is far above seq 100.
+    s.per_frame = vec![None; 3];
+    s.every_ms = vec![500; 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(120_000);
+    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    assert!(s.nodes[0].chain_floor(&key) > 150, "member 2's chain isn't pruned past seq 150 at member 0");
+    let clock = s.clock;
+    let k1 = s.keys.key(1);
+    let ask_low = range_ask(&s, 2, 1, 16);
+    let (mut low, mut holes) = (None, 0usize);
+    let mut next_hole = 20u64;
+    for t in 0..300usize {
+        let at = HostTime(s.now + t as i64 * MS);
+        // A round every 20 ticks: the lowest gap first, then the next hole above what the asker holds.
+        if t % 20 == 0 {
+            if low.is_none() {
+                s.nodes[0].receive(k1, Lane::Protocol, &ask_low, at).unwrap();
+            }
+            let ask_hole = range_ask(&s, 2, next_hole, 8);
+            s.nodes[0].receive(k1, Lane::Protocol, &ask_hole, at).unwrap();
+        }
+        let out = s.nodes[0].tick(at, &clock);
+        for e in answered(&s, &out, 1, 2) {
+            if e.entry.seq == 1 && low.is_none() {
+                low = Some(t + 1);
+            }
+            if e.entry.seq >= next_hole {
+                holes += 1;
+                next_hole = e.entry.seq + 1;
+            }
+        }
+    }
+    eprintln!("the lowest gap answered after {low:?} ticks; {holes} entries above it answered, the next hole at {next_hole}");
+    assert!(low.is_some_and(|t| t <= 100), "the lowest gap went unanswered: each round's hole ask replaced its job");
+    assert!(holes > 0, "no hole above the lowest gap was answered");
+}
+
 /// (@engine-architect's row 1) Entries member 2 made while dark reach member 0 stamped below what it keeps, and link
 /// late. A range ask from far below the floor is answered with every one of them: the read merges what is final in
 /// memory for frames already on disk.
