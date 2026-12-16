@@ -1072,6 +1072,9 @@ pub enum Want {
     /// A connected domain's join failed, or this machine's membership there ended (the Sim's callbacks): it is
     /// disconnected, saying why. The present domain is left as it is.
     Dropped(u32, String),
+    /// (B2) Be present in the connected domain with this id, without joining again: the present domain becomes a
+    /// connected one. Refused while that domain still imports.
+    Travel(u32),
 }
 
 /// A swap's step, for the menu (D2: the step, a count of seconds, the bound when it is long).
@@ -1155,6 +1158,8 @@ pub struct Connected {
     /// The domain's name as players see it.
     pub label: String,
     pub role: Role,
+    /// Its world is in: the join's import ended, so it can be travelled to (B2).
+    pub ready: bool,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -1427,6 +1432,7 @@ fn manage(
                 }
                 continue;
             }
+            Want::Travel(_) => continue,
             Want::Dropped(id, why) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
@@ -1571,7 +1577,10 @@ fn resolve_target(
 
 /// The menu's list of connected domains, from `away`.
 fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
-    let list = away.iter().map(|(id, r)| Connected { id: *id, label: r.label.clone(), role: r.role.clone() }).collect();
+    let list = away
+        .iter()
+        .map(|(id, r)| Connected { id: *id, label: r.label.clone(), role: r.role.clone(), ready: true })
+        .collect();
     set_view(view, |v| v.connected = list);
 }
 
@@ -2258,6 +2267,97 @@ mod tests {
         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B2) B connects to A's domain in the background, then travels there: present in A's domain (its role, A's world
+    /// in B's frame slot and drawing, voice handed over) with its own domain connected instead, and A counting B all
+    /// along (no new join). Then back to its own domain, the same way. Red with the manager ignoring Travel.
+    #[test]
+    fn a_player_travels_to_a_connected_domain_and_back_without_joining_again() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(75, free_port());
+        let (spec_b, (kept_b, voice)) = (spec(76, free_port()), kept_with_voice());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        assert!(matches!(ask.view().role, Some(Role::Opener { .. })));
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(
+            until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)),
+            "A's domain is in, in the background: {:?}",
+            ask.view()
+        );
+        assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A counts B: {:?}", players_at(at_a));
+        let there = ask.view().connected[0].clone();
+        assert_eq!(*voice.lock().unwrap(), [true], "B's own domain holds voice");
+        let drawing = |kept: &Kept| {
+            let shown = kept.slot.newest_current().map(|f| f.frame);
+            until(Duration::from_secs(10), || kept.slot.newest_current().map(|f| f.frame) > shown)
+        };
+
+        assert!(ask.ask(Want::Travel(there.id)));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && (v.role == Some(Role::Joiner { opener: a_key }) || v.failure.is_some())
+            }),
+            "B travelled: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!(
+            (v.role.clone(), v.failure.clone()),
+            (Some(Role::Joiner { opener: a_key }), None),
+            "B is in A's domain"
+        );
+        assert_eq!(v.connected.len(), 1, "{:?}", v.connected);
+        assert!(
+            matches!(v.connected[0].role, Role::Opener { .. }),
+            "B's own domain is connected now: {:?}",
+            v.connected
+        );
+        assert_eq!(kept_b.slot.world(), 2, "A's world went into B's frame slot");
+        assert!(drawing(&kept_b), "A's domain draws in B's slot");
+        assert_eq!(players_at(at_a), Some(2), "A still counts B: B didn't leave or join again");
+        assert_eq!(*voice.lock().unwrap(), [true, false, true], "voice went with B");
+
+        let home = v.connected[0].id;
+        assert!(ask.ask(Want::Travel(home)));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && (matches!(v.role, Some(Role::Opener { .. })) || v.failure.is_some())
+            }),
+            "B travelled back: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!(v.failure, None);
+        assert_eq!(v.connected.iter().map(|c| c.role.clone()).collect::<Vec<_>>(), [Role::Joiner { opener: a_key }]);
+        assert_eq!(kept_b.slot.world(), 3, "B's own world is back in its frame slot");
+        assert!(drawing(&kept_b), "B's own domain draws again");
+        assert_eq!(players_at(at_a), Some(2), "A still counts B");
+        assert_eq!(*voice.lock().unwrap(), [true, false, true, false, true], "voice came back");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B2) Travel to an id that isn't connected is refused with a line, and nothing changes. Red with the manager
+    /// ignoring Travel (no line).
+    #[test]
+    fn travel_to_a_domain_that_isnt_connected_is_refused() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (spec_b, kept_b) = (spec(77, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let present = ask.view().role.clone();
+        assert!(ask.ask(Want::Travel(999)));
+        assert!(until(Duration::from_secs(10), || ask.view().failure.is_some()), "{:?}", ask.view());
+        let v = ask.view();
+        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't travel")), "{:?}", v.failure);
+        assert_eq!((v.role, kept_b.slot.world()), (present, 1), "nothing changed");
+        m.quit();
     }
 
     /// (B1) At most [`MAX_DOMAINS`] at once: a Connect past it is refused before anything is dialled, saying so.
