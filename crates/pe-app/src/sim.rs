@@ -875,6 +875,9 @@ pub struct Sim {
     /// console's asks and beat the stall watch's [`crate::stall::SIM`]. A domain connected in the background beats
     /// [`crate::stall::AWAY`], which nothing watches.
     present: bool,
+    /// (B3) This member's body shows idle here: its `Away` went since it last stopped being present (or since its start,
+    /// for a domain connected in the background).
+    away_sent: bool,
     /// `--check-replay`'s final log ([`crate::replay`]): kept each tick, replayed on the console's `replay`.
     replay: Option<crate::replay::ReplayLog>,
     /// A replay running on its own thread: joined when the simulation thread ends, so it never outlives its session
@@ -1643,6 +1646,7 @@ impl Sim {
             cut_log_pairs: std::collections::BTreeMap::new(),
             fault: crate::fault::armed(),
             present: true,
+            away_sent: false,
             replay: None,
             replaying: None,
             joining: None,
@@ -3267,14 +3271,8 @@ impl Sim {
     /// stays held by a hand that no longer moves. Its grasp starts open when it comes back.
     fn release_held(&mut self) {
         let domain = self.replica.domain();
+        let stamp = self.leave_stamp();
         let Some(l) = &mut self.local else { return };
-        // Never below this chain's own last stamp: its edits, hand modes and admin entries move it without touching
-        // `input_stamp`, and agreement refuses an entry below it (`BelowOwnStamp`; @neon-reviewer).
-        let stamp = [self.input_stamp, l.chain.last_stamp(), Some(self.replica.frame()), Some(self.stamp_floor)]
-            .into_iter()
-            .flatten()
-            .max()
-            .unwrap_or(Frame(0));
         for i in 0..2 {
             let Some(object) = l.grasp.grabbed[i].take() else { continue };
             match local::release(&mut l.chain, &mut *self.agree, domain, stamp, object) {
@@ -3285,14 +3283,52 @@ impl Sim {
         l.grasp.sent = [false; 2];
     }
 
+    /// The stamp of the entries that go as this member stops being present here: its last input's frame, never below
+    /// this chain's own last stamp (its edits, hand modes and admin entries move it without touching `input_stamp`, and
+    /// agreement refuses an entry below it, `BelowOwnStamp`; @neon-reviewer), the replica's frame or the stamp floor.
+    fn leave_stamp(&self) -> Frame {
+        let last = self.local.as_ref().and_then(|l| l.chain.last_stamp());
+        [self.input_stamp, last, Some(self.replica.frame()), Some(self.stamp_floor)]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(Frame(0))
+    }
+
+    /// (B3) Shows this member's body idle here as it is present elsewhere: one `Away` entry for the body its own head
+    /// names in the latest view (world-model.md 8.2), at [`Sim::leave_stamp`]. The world lets go of what the body's
+    /// hands hold, so the grasp starts open when it comes back. Whether it went: not before the body is in the view,
+    /// nor if agreement refused it.
+    fn send_away(&mut self) -> bool {
+        let Some(body) = self.published.as_ref().and_then(|v| v.heads.iter().find(|h| h.own).map(|h| h.body)) else {
+            return false;
+        };
+        let stamp = self.leave_stamp();
+        let domain = self.replica.domain();
+        let Some(l) = &mut self.local else { return false };
+        if local::away(&mut l.chain, &mut *self.agree, domain, stamp, body).is_none() {
+            return false;
+        }
+        l.grasp.grabbed = [None; 2];
+        l.grasp.sent = [false; 2];
+        self.stats.aways += 1;
+        self.away_sent = true;
+        true
+    }
+
     /// (B2) Show itself to `p` from now on, between ticks: the slot it publishes to, the feeds it reads, the display
     /// lead, the status line, the dash's state, the mesh store and the readouts. The dash state it moves to starts
     /// empty, as a new session's does. The next tick publishes even if the replica's view hasn't moved, so the new
     /// slot and mesh store get this world at once, and the status line is shown again from its parts
     /// (@engine-architect's read). Leaving presence lets go of what the hands hold first ([`Sim::release_held`]).
     fn take_presentation(&mut self, p: Presentation) {
+        // Leaving presence: the body shows idle here, which lets go of what its hands hold (B3); without a body yet
+        // (or with the Away refused), the hands' own Releases let go instead.
         if self.present && !p.present {
-            self.release_held();
+            self.away_sent = false;
+            if !self.send_away() {
+                self.release_held();
+            }
         }
         *p.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
         p.dash_poses.clear();
@@ -4574,6 +4610,11 @@ impl Sim {
                 };
                 api.ports.queue.settle(ticket, receipt);
             }
+        }
+        // (B3) Away here and not yet shown so (a domain connected in the background from its start, whose body comes
+        // with its join, or an Away refused at travel): the body shows idle as soon as it is in the view.
+        if fresh && !self.present && !self.away_sent {
+            self.send_away();
         }
         if let (true, Some(l), Some(view)) = (fresh, &mut self.local, &self.published) {
             {
@@ -7491,7 +7532,9 @@ pub(crate) mod tests {
     }
 
     /// (Domain browser M2, B3) A member holding a ball stops being present (Travel): its hand lets go at once by its
-    /// own `Release`, long before the claim would lapse (0.5 s), and its grasp starts open. Red with
+    /// own `Release`, long before the claim would lapse (0.5 s), and its grasp starts open. The ball pit gives it no
+    /// body, so this is the fallback: a member with one shows away instead, which lets go in the world
+    /// (`travel_away_shows_the_body_idle_and_coming_back_clears_it`). Red with
     /// `take_presentation` not calling `release_held`: the ball stays held until the lease runs out.
     #[test]
     fn leaving_presence_lets_go_of_what_the_hands_hold() {

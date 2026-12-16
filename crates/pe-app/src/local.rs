@@ -547,6 +547,19 @@ pub fn release(
     send_input(chain, agree, domain, p, &Input::Release { object })
 }
 
+/// (Domain browser M2, B3) Sends `Away { body }` at stamp `p`: this member is present in another domain now, so its
+/// body here shows idle and lets go of what its hands hold (world-model.md 8.2), until its next `Move`, `Hand` or
+/// `BodyHand`. `None` if agreement didn't take it.
+pub fn away(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    body: ObjectId,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Away { body })
+}
+
 /// Submits `input` at stamp `p` on this member's chain: its entry's id if agreement took it.
 fn send_input(
     chain: &mut Chain,
