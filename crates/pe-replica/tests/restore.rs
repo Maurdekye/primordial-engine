@@ -4493,13 +4493,16 @@ fn a_coupling_beginning_at_a_key_frame_rewinds_to_that_frame() {
 /// its change dropped the ring's tail keys, of the line the first job then replaces. The swap clears them. Today the
 /// follow-up can't chase masked across the swap anyway: the swapped-in physics carries another statics generation
 /// than K's key (`statics_changed`; with K at or above the first job's base, the swapped-in keys are whole:
-/// `no_grouped_key_at_k`), so it runs whole, handed nothing, with the root of the run with masked jobs off.
+/// `no_grouped_key_at_k`), so it runs whole, handed nothing, with the root of the run with masked jobs off. Each run
+/// goes twice: at the fold's own time budget, and at none (each fold call stops at its first check, 16 frames), as on a
+/// loaded runner, where the shoves' base search takes several ticks (the hosted flake, run 49684259780).
 #[test]
 fn a_follow_up_job_across_a_swap_runs_whole() {
-    let run = |masked: bool| {
+    let run = |masked: bool, slow_fold: bool| {
         let mut lane = graze(true, true);
         lane.late.1 = 98;
         let (live, mut s, late, balls) = lane_pit(masked, &lane);
+        let live = if slow_fold { live.with_fold_budget(Duration::ZERO) } else { live };
         let mut live = live.with_reruns().with_swaps(15);
         drive(&mut live, &mut s, lane.late_at, Some(lane.lag), None);
         let keys = keys();
@@ -4517,23 +4520,29 @@ fn a_follow_up_job_across_a_swap_runs_whole() {
             present += 2;
             live.advance(Frame(present), &mut s);
         }
-        assert_eq!(live.reruns().swaps, 2, "the first job and its follow-up swapped in");
+        assert_eq!(live.reruns().swaps, 2, "the first job and its follow-up swapped in: {:?}", live.reruns());
         let end = present + 40;
         live.advance(Frame(end), &mut s);
         (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults())
     };
-    let (whole, _, faults_off) = run(false);
-    let (masked, reports, faults_on) = run(true);
-    if std::env::var_os("PE_MASK_TRACE").is_some() {
-        eprintln!("{reports:#?}");
+    let (whole, _, faults_off) = run(false, false);
+    for slow_fold in [false, true] {
+        let (masked, reports, faults_on) = run(true, slow_fold);
+        if std::env::var_os("PE_MASK_TRACE").is_some() {
+            eprintln!("{reports:#?}");
+        }
+        let [first, r] = reports.as_slice() else { panic!("two jobs (slow fold {slow_fold}): {reports:?}") };
+        assert_eq!(first.refused, Some("too_large"), "the first job runs whole: {first:?}");
+        assert_eq!((r.base, r.refused), (Frame(96), Some("old_line_keys")), "the follow-up runs whole: {r:?}");
+        assert_eq!(r.tail_keys, (0, 0), "no tail key: {r:?}");
+        assert!(whole.is_some());
+        assert_eq!(masked, whole, "the same root as with masked jobs off (slow fold {slow_fold})");
+        assert_eq!(faults_on, faults_off);
+        if slow_fold {
+            let (slow_whole, _, slow_faults) = run(false, true);
+            assert_eq!((slow_whole, slow_faults), (whole, faults_off), "masked off, slow fold");
+        }
     }
-    let [first, r] = reports.as_slice() else { panic!("two jobs: {reports:?}") };
-    assert_eq!(first.refused, Some("too_large"), "the first job runs whole: {first:?}");
-    assert_eq!((r.base, r.refused), (Frame(96), Some("old_line_keys")), "the follow-up runs whole: {r:?}");
-    assert_eq!(r.tail_keys, (0, 0), "no tail key: {r:?}");
-    assert!(whole.is_some());
-    assert_eq!(masked, whole, "the same root as with masked jobs off");
-    assert_eq!(faults_on, faults_off);
 }
 
 /// L4's default-on piece 2's question (@engine-architect): after a swap, is a job based at or above T
