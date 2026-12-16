@@ -13502,12 +13502,12 @@ pub(crate) mod tests {
         again: Option<(f64, f64)>,
     }
 
-    /// (pe-log trim; @coordinator-opus's v0.2.0 pick) A member's chain log holds about the keep window's entries, however
-    /// long the session runs: 2 members sweeping their hands for 4 min, `keep_s` 30 s. Each author makes about 120
-    /// entries a second (measured on b0d28545b: 14,400 a minute per member at n = 2), so the window holds about 7,200 per
-    /// chain; the bound allows the window plus 30 s. Its per-entry indexes (by id, by seq, by arrival: three each) are
-    /// bounded the same way (@coordinator-opus: the whole-process growth is what players feel). Red on b0d28545b: the
-    /// log keeps every entry (57,592 at 4 min).
+    /// (pe-log trim; @coordinator-opus's v0.2.0 pick) A member's chain log holds about the keep window's entries,
+    /// however long the session runs: 2 members sweeping their hands for 4 min, `keep_s` 30 s. Each author makes about
+    /// 120 entries a second (measured on b0d28545b: 14,400 a minute per member at n = 2), so the window holds about
+    /// 7,200 per chain; the bound allows the window plus 30 s. Its per-entry indexes (by id, by seq, by arrival: three
+    /// each) are bounded the same way (@coordinator-opus: the whole-process growth is what players feel). Red on
+    /// b0d28545b: the log keeps every entry (57,592 at 4 min).
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
     fn a_long_session_s_chain_log_stays_within_the_keep_window() {
@@ -13539,11 +13539,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// (pe-log trim; @engine-architect's and @fable-reviewer's rows on the design) A member away longer than `keep_s` (the
-    /// default, 70 s) catches up by entries, as before the trim: the others answer its range asks below their floors
-    /// from the spill. Three ball-pit members; member 2 dark both ways for 100 s, or hearing nothing for 90 s while the
-    /// others hear it. Every member settles to the present, in step, with no divergence, and member 2 takes no world.
-    /// Prints each member's frames back after the return, to set beside main's.
+    /// (pe-log trim; @engine-architect's and @fable-reviewer's rows on the design) A member away longer than `keep_s`
+    /// (the default, 70 s) catches up by entries, as before the trim: the others answer its range asks below their
+    /// floors from the spill. Three ball-pit members; member 2 dark both ways for 100 s, or hearing nothing for 90 s
+    /// while the others hear it. Every member settles to the present, in step, with no divergence, and member 2 takes
+    /// no world. Prints each member's frames back after the return, to set beside main's.
     fn away_past_keep_s(dark: (f64, f64), in_only: bool, seed_note: &str) {
         let keep_s = crate::genesis::world_node(
             pe_world::preset::m1_line(),

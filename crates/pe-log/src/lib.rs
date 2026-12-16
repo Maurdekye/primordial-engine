@@ -48,9 +48,9 @@ pub enum Inserted {
     New,
     /// Already held: the same id.
     Duplicate,
-    /// (The trim) Not kept: its seq is at or below the chain's floor, the highest seq pruned. Entries link in seq order,
-    /// so the linked set is a prefix of the chain and everything pruned was linked: an entry there is a copy or a fork,
-    /// never a hole's filler (@engine-architect).
+    /// (The trim) Not kept: its seq is at or below the chain's floor, the highest seq pruned. Entries link in seq
+    /// order, so the linked set is a prefix of the chain and everything pruned was linked: an entry there is a copy or
+    /// a fork, never a hole's filler (@engine-architect).
     BelowFloor,
 }
 
@@ -102,13 +102,25 @@ struct Chain {
     nonce: Option<[u8; 32]>,
     /// The highest stamp among the pruned entries ([`ChainLog::high_through`]).
     pruned_high: Option<Frame>,
-    /// Pruned entries' stamps: the first pruned, and each at a seq that's a multiple of [`CHECKPOINT_EVERY`]
+    /// Pruned entries' stamps: the first pruned, each at a seq that's a multiple of [`CHECKPOINT_EVERY`], each after a
+    /// stamp gap over [`CHECKPOINT_GAP`], and each over [`CHECKPOINT_SPAN`] frames past the last
     /// ([`ChainLog::low_stamp`]).
     checkpoints: BTreeMap<u64, Frame>,
+    /// The last pruned entry's stamp (the gap rule).
+    last_pruned: Option<Frame>,
 }
 
 /// (The trim) How often a pruned entry's (seq, stamp) is kept: every this many seqs.
 pub const CHECKPOINT_EVERY: u64 = 256;
+
+/// (The trim; @engine-architect's M2) A pruned entry stamped more than this many frames after the chain's previously
+/// pruned one is checkpointed too, so a read from a checkpoint never crosses an idle gap to reach the next entry.
+pub const CHECKPOINT_GAP: u64 = 60;
+
+/// (The trim; @neon-reviewer's High 1) A pruned entry stamped more than this many frames after the chain's last
+/// checkpoint is checkpointed too: a slow author with no single gap still has one every 5 s at 60 Hz, so a read from a
+/// checkpoint to any pruned entry crosses at most this many frames.
+pub const CHECKPOINT_SPAN: u64 = 300;
 
 /// An entry's bytes as [`ChainLog::held`] counts them: its record and its payload.
 fn entry_bytes(e: &SignedEntry) -> usize {
@@ -222,24 +234,25 @@ impl ChainLog {
     }
 
     /// The held entries that directly follow `after` in chain `key` (the chain's first entries when `after` is
-    /// None): one normally, more at a fork, none at a hole or the chain's end. Sorted by id.
+    /// None): one normally, more at a fork, none at a hole or the chain's end. Sorted by id. Empty when `after` isn't
+    /// held (pruned included): [`ChainLog::next_at`] reads past a pruned `after`.
     pub fn next_of(&self, key: &ChainKey, after: Option<EntryRef>) -> Vec<&SignedEntry> {
-        let Some(chain) = self.chains.get(key) else { return Vec::new() };
         let seq = match after {
             None => 1,
-            Some(a) => match chain.by_id.get(&a) {
-                Some(e) => match e.entry.seq.checked_add(1) {
-                    Some(s) => s,
-                    None => return Vec::new(),
-                },
+            Some(a) => match self.get(key, &a).and_then(|e| e.entry.seq.checked_add(1)) {
+                Some(s) => s,
                 None => return Vec::new(),
             },
         };
-        let mut out: Vec<&SignedEntry> = chain
-            .by_seq
-            .get(&seq)
-            .into_iter()
-            .flatten()
+        self.next_at(key, seq, after)
+    }
+
+    /// (The trim; @neon-reviewer's High 3) The held entries at `seq` of chain `key` whose prev is `after`, sorted by
+    /// id: [`ChainLog::next_of`] read by seq, so it finds a fork at the floor's next seq after its predecessor was
+    /// pruned.
+    pub fn next_at(&self, key: &ChainKey, seq: u64, after: Option<EntryRef>) -> Vec<&SignedEntry> {
+        let Some(chain) = self.chains.get(key) else { return Vec::new() };
+        let mut out: Vec<&SignedEntry> = (chain.by_seq.get(&seq).into_iter().flatten())
             .map(|id| &chain.by_id[id])
             .filter(|e| e.entry.prev == after)
             .collect();
@@ -270,7 +283,11 @@ impl ChainLog {
             chain.nonce = Some(n);
         }
         chain.pruned_high = Some(chain.pruned_high.map_or(stamp, |h| h.max(stamp)));
-        if chain.checkpoints.is_empty() || seq.is_multiple_of(CHECKPOINT_EVERY) {
+        let gap = chain.last_pruned.is_some_and(|l| stamp.0 > l.0.saturating_add(CHECKPOINT_GAP));
+        let span =
+            chain.checkpoints.values().next_back().is_some_and(|c| stamp.0 > c.0.saturating_add(CHECKPOINT_SPAN));
+        chain.last_pruned = Some(chain.last_pruned.map_or(stamp, |l| l.max(stamp)));
+        if chain.checkpoints.is_empty() || seq.is_multiple_of(CHECKPOINT_EVERY) || gap || span {
             let at = chain.checkpoints.entry(seq).or_insert(stamp);
             *at = (*at).min(stamp);
         }
@@ -281,10 +298,23 @@ impl ChainLog {
 
     /// (The trim) A re-base moves the linked path to a base's heads: entries above `seq` link again, so the floor comes
     /// down to it (never up). What was pruned above it is on disk, and an entry there is taken in again.
-    pub fn lower_floor(&mut self, key: &ChainKey, seq: u64) {
-        if let Some(c) = self.chains.get_mut(key) {
-            c.floor = c.floor.min(seq);
+    ///
+    /// `high` is the chain's highest stamp through `seq` (the re-base knows it from its base head): what was pruned
+    /// above it no longer counts toward the back-stamp rule, nor do its checkpoints (@engine-architect's M1).
+    pub fn lower_floor(&mut self, key: &ChainKey, seq: u64, high: Option<Frame>) {
+        if let Some(c) = self.chains.get_mut(key)
+            && seq < c.floor
+        {
+            c.floor = seq;
+            c.pruned_high = high;
+            c.checkpoints.retain(|s, _| *s <= seq);
+            c.last_pruned = c.checkpoints.values().next_back().copied();
         }
+    }
+
+    /// The ids held at chain `key`'s `seq`, every branch's.
+    pub fn ids_at(&self, key: &ChainKey, seq: u64) -> Vec<EntryRef> {
+        self.chains.get(key).and_then(|c| c.by_seq.get(&seq)).cloned().unwrap_or_default()
     }
 
     /// Drop entry `id` of chain `key` from memory without moving the floor: a fork copy past the refork cut-off, which
@@ -308,6 +338,12 @@ impl ChainLog {
         self.chains.get(key).map_or(0, |c| c.floor)
     }
 
+    /// The highest stamp among the chain's pruned entries (through its floor), or the one a re-base set: what a chain
+    /// linked from its floor entry starts its high from.
+    pub fn pruned_high(&self, key: &ChainKey) -> Option<Frame> {
+        self.chains.get(key)?.pruned_high
+    }
+
     /// The chain's nonce (on its seq 1 entry), held or kept after the prune.
     pub fn nonce(&self, key: &ChainKey) -> Option<[u8; 32]> {
         let c = self.chains.get(key)?;
@@ -316,10 +352,10 @@ impl ChainLog {
         })
     }
 
-    /// (The trim) A lower bound on the stamp of every stepped entry of chain `key` at or above `seq`, where `seq` is at or
-    /// below the floor: the newest checkpoint at or below it, else the first pruned one. Stamps never decrease along a
-    /// valid chain (a lower one is back-stamped, so void and never stepped), so no such entry is stamped lower. `None`
-    /// above the floor, or with nothing pruned.
+    /// (The trim) A lower bound on the stamp of every stepped entry of chain `key` at or above `seq`, where `seq` is at
+    /// or below the floor: the newest checkpoint at or below it, else the first pruned one. Stamps never decrease along
+    /// a valid chain (a lower one is back-stamped, so void and never stepped), so no such entry is stamped lower.
+    /// `None` above the floor, or with nothing pruned.
     pub fn low_stamp(&self, key: &ChainKey, seq: u64) -> Option<Frame> {
         let c = self.chains.get(key)?;
         if seq > c.floor {
@@ -328,8 +364,8 @@ impl ChainLog {
         (c.checkpoints.range(..=seq).next_back()).or_else(|| c.checkpoints.iter().next()).map(|(_, f)| *f)
     }
 
-    /// The highest stamp on chain `key` through `head`, along its links (void entries included): walked back from `head`
-    /// to the floor, with the pruned entries' highest below it. `None` if a link above the floor isn't held.
+    /// The highest stamp on chain `key` through `head`, along its links (void entries included): walked back from
+    /// `head` to the floor, with the pruned entries' highest below it. `None` if a link above the floor isn't held.
     pub fn high_through(&self, key: &ChainKey, head: EntryRef) -> Option<Frame> {
         let c = self.chains.get(key)?;
         let mut high = c.pruned_high;
@@ -607,13 +643,23 @@ mod tests {
         log.insert(e601.clone(), &keys).unwrap();
         assert_eq!(log.next_of(&key, Some(es[599].id())).first().map(|e| e.id()), Some(e601.id()));
         // A re-base to seq 300's head: the floor comes down, and seq 301 is taken in again.
-        log.lower_floor(&key, 300);
+        log.lower_floor(&key, 300, Some(es[299].entry.stamp));
+        assert_eq!(log.high_through(&key, es[599].id()), None, "seqs 301..520 aren't held again yet");
+        assert_eq!(log.low_stamp(&key, 300), Some(Frame(266)), "checkpoints above the floor are gone, 256's stays");
         assert_eq!(log.floor(&key), 300);
         assert_eq!(log.insert(es[300].clone(), &keys), Ok(Inserted::New));
+        // (@engine-architect's M1, @neon-reviewer's High 2) Relinked through seq 400, the chain's high is seq 400's
+        // stamp, not the one pruned at seq 520 before the re-base: a valid entry stamped between them isn't
+        // back-stamped.
+        for e in &es[301..400] {
+            log.insert(e.clone(), &keys).unwrap();
+        }
+        assert_eq!(log.high_through(&key, es[399].id()), Some(es[399].entry.stamp));
+        assert_eq!(log.pruned_high(&key), Some(es[299].entry.stamp));
     }
 
-    /// (The trim; @engine-architect's edge) A seq below the first pruned one (a re-base started this log above it) reads
-    /// the first pruned entry's stamp.
+    /// (The trim; @engine-architect's edge) A seq below the first pruned one (a re-base started this log above it)
+    /// reads the first pruned entry's stamp.
     #[test]
     fn below_the_first_pruned_seq_the_lower_bound_is_the_first_pruned_stamp() {
         let (keys, mut b, mut log) = setup();
@@ -626,5 +672,59 @@ mod tests {
             assert!(log.prune(&key, &e.id()));
         }
         assert_eq!(log.low_stamp(&key, 3), Some(es[9].entry.stamp));
+    }
+    /// (The trim; @engine-architect's M2, @neon-reviewer's High 1) Every pruned entry's stamp is within a bounded read
+    /// of the checkpoint below it: across a 2-minute silence the first entry after it is a checkpoint itself, and a
+    /// slow author with no single gap still has one every CHECKPOINT_SPAN frames.
+    #[test]
+    fn a_read_from_a_checkpoint_to_any_pruned_entry_crosses_no_silence_and_at_most_the_span() {
+        let (keys, mut b, mut log) = setup();
+        // A burst of 50 (a frame apart), 7,200 frames of silence, a burst of 50, then 200 entries 50 frames apart.
+        let mut stamps: Vec<u64> = (1..=50).collect();
+        stamps.extend((1..=50).map(|i| 7_250 + i));
+        stamps.extend((1..=200).map(|i| 7_300 + 50 * i));
+        let es: Vec<SignedEntry> = stamps.iter().map(|s| next(&mut b, *s)).collect();
+        let key = ChainKey::of(&es[0]);
+        for e in &es {
+            log.insert(e.clone(), &keys).unwrap();
+        }
+        for e in &es[..299] {
+            assert!(log.prune(&key, &e.id()));
+        }
+        assert_eq!(log.low_stamp(&key, 51), Some(es[50].entry.stamp), "the first entry after the silence");
+        for e in &es[..299] {
+            let low = log.low_stamp(&key, e.entry.seq).unwrap();
+            assert!(low <= e.entry.stamp, "a lower bound at seq {}", e.entry.seq);
+            assert!(
+                e.entry.stamp.0 - low.0 <= CHECKPOINT_SPAN + 50,
+                "seq {}: read {}",
+                e.entry.seq,
+                e.entry.stamp.0 - low.0
+            );
+        }
+    }
+
+    /// (The trim; @neon-reviewer's High 3) A fork just above the floor is found by seq after its predecessor was
+    /// pruned, where `next_of` from the pruned predecessor sees nothing.
+    #[test]
+    fn a_fork_above_a_pruned_predecessor_is_found_by_seq() {
+        let (keys, mut b, mut log) = setup();
+        let es: Vec<SignedEntry> = (1..=3).map(|s| next(&mut b, 10 * s)).collect();
+        let key = ChainKey::of(&es[0]);
+        for e in &es {
+            log.insert(e.clone(), &keys).unwrap();
+        }
+        // A second branch at seq 3 after seq 2: the same author's signature over another payload.
+        let mut twin = es[2].entry.clone();
+        twin.payload = vec![9u8; 3].into();
+        let twin = b.sign(twin);
+        log.insert(twin.clone(), &keys).unwrap();
+        assert!(log.prune(&key, &es[0].id()) && log.prune(&key, &es[1].id()));
+        assert!(log.next_of(&key, Some(es[1].id())).is_empty(), "next_of needs its predecessor held");
+        let mut both = vec![es[2].id(), twin.id()];
+        both.sort();
+        let at: Vec<EntryRef> = log.next_at(&key, 3, Some(es[1].id())).iter().map(|e| e.id()).collect();
+        assert_eq!(at, both);
+        assert_eq!(log.pruned_high(&key), Some(es[1].entry.stamp));
     }
 }

@@ -203,8 +203,8 @@ pub enum ConfigError {
     KeepBelowRefork { keep_s: f64 },
 }
 
-/// (The trim; the coordinator's ruling on log-trim section 4, design note 5.4 draft 4l) How far back a fork still moves a
-/// chain's prediction, seconds: no refork for a fork whose linked entry is stamped below the later of (present less
+/// (The trim; the coordinator's ruling on log-trim section 4, design note 5.4 draft 4l) How far back a fork still moves
+/// a chain's prediction, seconds: no refork for a fork whose linked entry is stamped below the later of (present less
 /// this) and the member's kept frame. A protocol constant, so members cut off alike up to their presents, whatever
 /// memory each keeps; it also caps how deep a cheater can force everyone to re-run (main had no cap).
 pub const REFORK_WINDOW_S: f64 = 60.0;
@@ -592,8 +592,16 @@ pub struct Node {
     shed_entries: u64,
     /// (The trim) Entries dropped at intake below their chain's floor ([`Inserted::BelowFloor`]).
     below_floor: u64,
-    /// (The trim) Range asks answered from the spill that hit [`RANGE_SPILL_FRAMES`].
+    /// (The trim) Range jobs the tick's spill budget ([`SPILL_FRAMES_PER_TICK`]) stopped, to go on next tick.
     range_capped: u64,
+    /// (The trim; @engine-architect's M3) Spilled frames the range jobs read this tick, against
+    /// [`SPILL_FRAMES_PER_TICK`]. Reset each tick.
+    spill_frames_tick: u64,
+    /// (The trim) Open range jobs, per asker, its chains' in turn ([`RangeJob`]). At most one per (asker, chain),
+    /// and only for an asker in the present set or a former member.
+    range_jobs: BTreeMap<MemberKey, std::collections::VecDeque<RangeJob>>,
+    /// (The trim) The asker whose job read last: the next tick's turns start after it.
+    range_turn: Option<MemberKey>,
     /// Entries admitted on an outage allowance rather than a token (F3 K8). A diagnostic.
     outage_admitted: u64,
     /// Per (sender, author): how many more entries this member will check (tokens in thousandths), and when.
@@ -1325,6 +1333,8 @@ impl Node {
         // or above it that this node holds is folded again as its chain is predicted below.
         self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
         self.gov_at.clear();
+        // (The trim) The floors and checkpoints the range jobs read from are re-set below (@engine-architect).
+        self.range_jobs.clear();
         self.held_at.clear();
         self.rejudge_from = None;
         self.view_by_frame.clear();
@@ -1340,9 +1350,16 @@ impl Node {
         self.pred_high.clear();
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
         // (to 0 for a chain the base doesn't name), so what links above it is taken in again, the head itself included.
+        // Its high through the new floor is the base head's stamp (the re-base's own `pred_high` below), or, with the
+        // head not held, the lowest stamp it can carry (@engine-architect's M1: the pruned high above it no longer
+        // counts).
         for key in self.log.keys() {
-            let at = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map_or(0, |h| h.seq);
-            self.log.lower_floor(&key, at.saturating_sub(1));
+            let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
+            let at = head.map_or(0, |h| h.seq);
+            let high = head
+                .and_then(|h| self.log.get(&key, &h.entry).map(|e| e.entry.stamp))
+                .or_else(|| self.log.low_stamp(&key, at));
+            self.log.lower_floor(&key, at.saturating_sub(1), high);
         }
         for h in &cut.heads {
             let key = ChainKey { author: h.author, chain: h.chain };
@@ -1459,6 +1476,9 @@ impl Node {
             shed_entries: 0,
             below_floor: 0,
             range_capped: 0,
+            spill_frames_tick: 0,
+            range_jobs: BTreeMap::new(),
+            range_turn: None,
             outage_admitted: 0,
             verify_budget: BTreeMap::new(),
             unchecked: BTreeMap::new(),
@@ -1751,6 +1771,16 @@ impl Node {
         // copies, and verifying each filled its ingest budget. A copy with other signature bytes is no exact copy: it
         // is verified below, and refused as its sender's fault if bad.
         if self.log.get(&key, &id).is_some_and(|held| held.sig == e.sig) {
+            return Ok(false);
+        }
+        // (The trim; @neon-reviewer's Medium 6) At or below the chain's floor: a copy or a fork of what was pruned,
+        // which the log refuses anyway ([`Inserted::BelowFloor`]). Dropped and counted before any signature check, so a
+        // replay costs no verify. Two copies there in one message are judged as an equivocation, under the sender's
+        // verify budget (`equivocation_below_floor`).
+        if e.entry.seq <= self.log.floor(&key) {
+            self.below_floor += 1;
+            self.wanted.remove(&id);
+            self.hinted.remove(&id);
             return Ok(false);
         }
         let solicited = self.wanted.contains_key(&id);
@@ -2868,7 +2898,7 @@ impl Node {
                         self.want([p]);
                     }
                 }
-                if self.log.next_of(&key, prev).len() > 1 {
+                if self.log.next_at(&key, e_seq, prev).len() > 1 {
                     self.found_fork(author, key, prev, e_seq, Some(id));
                 }
                 // (M2 F6, the many-forks row) Its successors too: branches of a fork that arrived before their
@@ -3454,7 +3484,7 @@ impl Node {
         if self.past_refork_cutoff(&key, seq) {
             return;
         }
-        let Some(winner) = self.log.next_of(&key, prev).first().map(|e| e.id()) else { return };
+        let Some(winner) = self.log.next_at(&key, seq, prev).first().map(|e| e.id()) else { return };
         // (M2 F6, from F4b's reviews) Whether the prediction went down another branch at `seq`: walked back from its
         // head, since the entry there may be one it skipped and doesn't serve (back-stamped). Past what the log
         // holds, the predicted entries tell.
@@ -3513,7 +3543,24 @@ impl Node {
             }
         }
         self.predicted.retain(|_, v| !v.is_empty());
-        match prev.and_then(|p| self.log.get(&key, &p).map(|e| (e.entry.seq, p))) {
+        let floor = self.log.floor(&key);
+        let held = prev.and_then(|p| self.log.get(&key, &p).map(|e| (e.entry.seq, p)));
+        // (The trim; @neon-reviewer's High 3) Its predecessor pruned: the fork sits just above the floor (a fork at or
+        // below it is past the cut-off), so the predecessor is the floor entry and the chain's high through it is the
+        // pruned entries' high (checked, not assumed: @fable-reviewer).
+        let pruned_prev = prev.filter(|_| held.is_none() && floor > 0 && seq.checked_sub(1) == Some(floor));
+        match held {
+            None if let Some(p) = pruned_prev => {
+                self.pred_head.insert(key, (floor, p));
+                match self.log.pruned_high(&key) {
+                    Some(high) => {
+                        self.pred_high.insert(key, high);
+                    }
+                    None => {
+                        self.pred_high.remove(&key);
+                    }
+                }
+            }
             Some(h) => {
                 self.pred_head.insert(key, h);
                 // (M2 F6) The chain's highest stamp through the kept head again, walked to the floor (the trim).
@@ -3585,7 +3632,8 @@ impl Node {
             // At a fork the lower entry id wins (M2 F4b, the design note's 5.4): `next_of` lists the branches by id, so
             // the prediction follows the first, and the other branch, with everything chained after it, is never
             // served.
-            let next = self.log.next_of(&key, head.map(|h| h.1));
+            // By seq, so it reads on from a head the trim pruned (a refork back to the floor entry; neon's High 3).
+            let next = self.log.next_at(&key, head.map_or(1, |h| h.0.saturating_add(1)), head.map(|h| h.1));
             let Some(e) = next.first() else { break };
             linked += 1;
             let e = (*e).clone();
@@ -3774,36 +3822,107 @@ impl Node {
         }
     }
 
-    /// (The trim; log-trim-design.md 3 and 7) A range ask's answer from `from_seq` at or below chain `key`'s floor: the
-    /// spill's frames read upward from a stamp no entry at or above `from_seq` is below ([`ChainLog::low_stamp`]), merged
-    /// (spill, then `final_by_frame`, as [`Node::spilled_final`]) with `memory`, what the index still holds from
-    /// `from_seq` (entries kept below the floor, late-linked ones, the chain above it). Deduplicated by id, in seq order,
-    /// at most `count`. The frames read per ask are capped at [`RANGE_SPILL_FRAMES`]; a capped answer gives what it
-    /// found and the asker asks again from the next seq ([`Node::range_capped`] counts them).
-    fn range_from_spill(
-        &mut self,
-        key: &ChainKey,
-        from_seq: u64,
-        count: usize,
-        memory: Vec<SignedEntry>,
-    ) -> Vec<SignedEntry> {
-        let Some(low) = self.log.low_stamp(key, from_seq) else { return memory };
-        let mut found: BTreeMap<(u64, EntryRef), SignedEntry> = BTreeMap::new();
-        let mut f = low;
-        let mut read = 0u64;
-        while f < self.kept_from && found.len() < count {
-            if read >= RANGE_SPILL_FRAMES {
-                self.range_capped += 1;
-                break;
-            }
-            read += 1;
-            for e in self.spilled_final(f).into_iter().flatten() {
-                if ChainKey::of(&e) == *key && e.entry.seq >= from_seq {
-                    found.insert((e.entry.seq, e.id()), e);
+    /// A range answer to `to`, asked from `from_seq`.
+    fn send_range(&mut self, to: PeerId, from_seq: u64, es: Vec<SignedEntry>) {
+        // An answer starting above the asked seq (this member lacks it, or pruned it as final below `kept_from`)
+        // still goes: under loss the asker lacks the entries above it too. Answering only from the asked seq
+        // (@engine-architect's Low on P2-2 round 4) left a member dark on a 20 % lossy link final at frame 24
+        // for good (stamps.rs, seed 71) [V]. Counted, so a hole no range can fill shows in a number
+        // (@fable-reviewer).
+        if es.first().is_some_and(|e| e.entry.seq != from_seq) {
+            self.range_above += 1;
+        }
+        if !es.is_empty() {
+            let b = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
+            self.out.push(Outgoing { to, lane: Lane::Action, bytes: b });
+        }
+    }
+
+    /// The seq `asker`'s open range job on chain `key` was asked from, if one is open.
+    fn range_job_from(&self, asker: PeerId, key: &ChainKey) -> Option<u64> {
+        self.range_jobs.get(&asker)?.iter().find(|j| j.key == *key).map(|j| j.from_seq)
+    }
+
+    /// (The trim; log-trim-design.md 8) Opens `asker`'s range job on chain `key` from `from_seq` (at or below its
+    /// floor), replacing an open one on that chain. `memory`: what the index holds from `from_seq` now.
+    fn open_range_job(&mut self, asker: PeerId, key: ChainKey, from_seq: u64, count: usize, memory: Vec<SignedEntry>) {
+        let Some(at) = self.log.low_stamp(&key, from_seq) else { return self.send_range(asker, from_seq, memory) };
+        let q = self.range_jobs.entry(asker).or_default();
+        q.retain(|j| j.key != key);
+        q.push_back(RangeJob { key, from_seq, count, at, found: BTreeMap::new(), memory });
+    }
+
+    /// (The trim; log-trim-design.md 8) Runs the open range jobs within the tick's [`SPILL_FRAMES_PER_TICK`]: askers in
+    /// turn from the one after the last served, [`RANGE_SLICE_FRAMES`] each, an asker's chains in turn; a whole answer
+    /// goes at once. A job whose asker is neither in the present set nor a former member is dropped (@fable-reviewer).
+    fn run_range_jobs(&mut self) {
+        let (members, former) = (&self.cfg.members, &self.former);
+        self.range_jobs.retain(|k, q| !q.is_empty() && (members.contains(k) || former.contains(k)));
+        while self.spill_frames_tick < SPILL_FRAMES_PER_TICK && !self.range_jobs.is_empty() {
+            let mut askers: Vec<PeerId> = self.range_jobs.keys().copied().collect();
+            let start = self.range_turn.map_or(0, |a| askers.partition_point(|k| *k <= a));
+            askers.rotate_left(start);
+            for asker in askers {
+                if self.spill_frames_tick >= SPILL_FRAMES_PER_TICK {
+                    break;
+                }
+                let Some(mut job) = self.range_jobs.get_mut(&asker).and_then(|q| q.pop_front()) else { continue };
+                self.range_turn = Some(asker);
+                if self.step_range_job(&mut job) {
+                    let (from_seq, es) = self.finish_range_job(job);
+                    self.send_range(asker, from_seq, es);
+                } else if let Some(q) = self.range_jobs.get_mut(&asker) {
+                    q.push_back(job);
+                }
+                if self.range_jobs.get(&asker).is_some_and(|q| q.is_empty()) {
+                    self.range_jobs.remove(&asker);
                 }
             }
-            f = Frame(f.0.saturating_add(1));
         }
+        if !self.range_jobs.is_empty() {
+            self.range_capped += 1;
+        }
+    }
+
+    /// Reads up to [`RANGE_SLICE_FRAMES`] of `job`'s spill frames within the tick's budget. True once its answer is
+    /// whole: `count` entries read off the spill, no seq missing at or below the floor, or the frames read up to
+    /// `kept_from`. Before each frame it skips to the lowest stamp the first missing seq can carry
+    /// ([`ChainLog::low_stamp`]), so a chain's silences cost no reads (@engine-architect's M2, neon's High 1).
+    fn step_range_job(&mut self, job: &mut RangeJob) -> bool {
+        let mut read = 0;
+        loop {
+            if job.found.len() >= job.count {
+                return true;
+            }
+            let mut held: BTreeSet<u64> = job.found.keys().map(|(s, _)| *s).collect();
+            held.extend(job.memory.iter().map(|e| e.entry.seq));
+            let mut missing = job.from_seq;
+            while held.contains(&missing) {
+                missing += 1;
+            }
+            let Some(low) = self.log.low_stamp(&job.key, missing) else { return true };
+            job.at = job.at.max(low);
+            if job.at >= self.kept_from {
+                return true;
+            }
+            if read >= RANGE_SLICE_FRAMES || self.spill_frames_tick >= SPILL_FRAMES_PER_TICK {
+                return false;
+            }
+            read += 1;
+            self.spill_frames_tick += 1;
+            for e in self.spilled_final(job.at).into_iter().flatten() {
+                if ChainKey::of(&e) == job.key && e.entry.seq >= job.from_seq {
+                    job.found.insert((e.entry.seq, e.id()), e);
+                }
+            }
+            job.at = Frame(job.at.0.saturating_add(1));
+        }
+    }
+
+    /// A whole range job's answer, as (asked seq, entries): what it read merged with its memory, deduplicated by id,
+    /// in seq order, at most `count`.
+    fn finish_range_job(&self, job: RangeJob) -> (u64, Vec<SignedEntry>) {
+        let RangeJob { key, from_seq, count, mut found, memory, .. } = job;
         for e in memory {
             found.insert((e.entry.seq, e.id()), e);
         }
@@ -3811,7 +3930,7 @@ impl Node {
         let mut out: Vec<SignedEntry> = Vec::new();
         for ((seq, _), e) in found {
             if out.last().is_some_and(|l| l.entry.seq == seq) {
-                let linked = self.by_seq.get(key).and_then(|m| m.get(&seq)).copied();
+                let linked = self.by_seq.get(&key).and_then(|m| m.get(&seq)).copied();
                 if linked == Some(e.id())
                     && let Some(l) = out.last_mut()
                 {
@@ -3824,30 +3943,42 @@ impl Node {
                 break;
             }
         }
-        out
+        (from_seq, out)
     }
 
-    /// (The trim; agreement.md 5, the coordinator's ruling on log-trim section 4) Two different entries at one (chain, seq)
-    /// at or below this member's floor, in one message, both signed by their author: its equivocation, proven by the
-    /// message alone, since the log no longer holds the branch it linked there. Neither is kept (both are below the
-    /// floor). A lone copy there is only dropped and counted, at intake.
-    fn equivocation_below_floor(&mut self, es: &[SignedEntry]) {
-        let below: Vec<&SignedEntry> = es.iter().filter(|e| e.entry.seq <= self.log.floor(&ChainKey::of(e))).collect();
-        if below.len() < 2 {
-            return;
-        }
-        let mut by_place: BTreeMap<(ChainKey, u64), Vec<&SignedEntry>> = BTreeMap::new();
+    /// (The trim; agreement.md 5, the coordinator's ruling on log-trim section 4) Two different entries at one (chain,
+    /// seq) at or below this member's floor, in one message, both signed by their author: its equivocation, proven by
+    /// the message alone, since the log no longer holds the branch it linked there. Neither is kept (both are below the
+    /// floor). A lone copy there is only dropped and counted, at intake. Raised, not forwarded: a member that still
+    /// held the linked entry forwarded the pair when it found the fork ([`Node::found_fork`]), and one that holds the
+    /// proof alone acts on it through the split rule (@fable-reviewer).
+    fn equivocation_below_floor(&mut self, es: &[SignedEntry], from: PeerId, at: HostTime) {
+        let below = es.iter().filter(|e| {
+            let author = e.entry.author;
+            e.entry.seq <= self.log.floor(&ChainKey::of(e))
+                && self.kept.contains(&author)
+                && !self.former.contains(&author)
+        });
+        let mut by_place: BTreeMap<(ChainKey, u64), BTreeMap<EntryRef, &SignedEntry>> = BTreeMap::new();
         for e in below {
-            by_place.entry((ChainKey::of(e), e.entry.seq)).or_default().push(e);
+            by_place.entry((ChainKey::of(e), e.entry.seq)).or_default().insert(e.id(), e);
         }
-        for ((key, seq), at) in by_place {
-            let mut ids: Vec<EntryRef> = at.iter().map(|e| e.id()).collect();
-            ids.sort();
-            ids.dedup();
-            if ids.len() < 2 || !at.iter().all(|e| self.log.check(e, self.verifier.as_ref()).is_ok()) {
-                continue;
+        // (@neon-reviewer's Medium 6) One place a message, its copies checked under the sender's verify budget, at most
+        // EQUIVOCATION_CHECKS of them. The proof is two distinct copies that each pass every check (shape, line,
+        // signature: @fable-reviewer), so a forged copy beside them neither makes nor hides one.
+        let Some(((key, seq), copies)) = by_place.into_iter().find(|(_, c)| c.len() >= 2) else { return };
+        let mut valid = 0;
+        for e in copies.into_values().take(EQUIVOCATION_CHECKS) {
+            if !self.may_verify(from, key.author, at) {
+                return;
             }
-            self.events.push(AgreeEvent::Equivocation { author: key.author, chain: key.chain, seq });
+            if self.log.check(e, self.verifier.as_ref()).is_ok() {
+                valid += 1;
+            }
+            if valid == 2 {
+                self.events.push(AgreeEvent::Equivocation { author: key.author, chain: key.chain, seq });
+                return;
+            }
         }
     }
 
@@ -3864,19 +3995,28 @@ impl Node {
         self.log.floor(key)
     }
 
-    /// Whether entry `id` (chain `key`, `seq`) is held, or was pruned with its chain's prefix (the trim): an entry at or
-    /// below the floor is a copy or a fork, so intake doesn't charge its author's budget for it, and nothing fetches it.
+    /// Whether entry `id` (chain `key`, `seq`) is held, or was pruned with its chain's prefix (the trim): an entry at
+    /// or below the floor is a copy or a fork, so intake doesn't charge its author's budget for it, and nothing fetches
+    /// it.
     fn known(&self, key: &ChainKey, id: &EntryRef, seq: u64) -> bool {
         self.by_ref.contains_key(id) || seq <= self.log.floor(key)
     }
 
-    /// (The trim; agreement.md 5, docs: world-chunks/log-trim-design.md) Frame `v`'s linked entries, just appended to the
-    /// spill: they leave memory (the chain log and the per-entry indexes) as they reach the disk, except a chain's
+    /// (The trim; agreement.md 5, docs: world-chunks/log-trim-design.md) Frame `v`'s linked entries, just appended to
+    /// the spill: they leave memory (the chain log and the per-entry indexes) as they reach the disk, except a chain's
     /// linked head (the next entry links to it, `h` reads its stamp) and membership entries (the fold below `kept_from`
     /// reads them through [`Node::on_linked_path`]). Called only for a frame the spill covers.
     fn prune_spilled(&mut self, v: &[SignedEntry]) {
         for e in v {
             let (id, key) = (e.id(), ChainKey::of(e));
+            // (@neon-reviewer's High 4) The other branches at its seq go, a kept GovOp's included: final below
+            // `kept_from`, the seq is past the refork cut-off, so they are never served, and the on-path GovOp is then
+            // alone at its seq (`on_linked_path`'s fast path), as log-trim-design.md 2 says.
+            for other in self.log.ids_at(&key, e.entry.seq).into_iter().filter(|o| *o != id) {
+                self.log.remove(&key, &other);
+                self.by_ref.remove(&other);
+                self.arrived.remove(&other);
+            }
             let head = self.pred_head.get(&key).is_some_and(|(_, h)| *h == id)
                 || self.my_head.is_some_and(|(_, _, h)| h == id);
             if head || pe_seams::GovOp::of(e).is_some() || !self.log.prune(&key, &id) {
@@ -4049,7 +4189,7 @@ impl Node {
         new: Option<EntryRef>,
     ) {
         self.events.push(AgreeEvent::Equivocation { author, chain: key.chain, seq });
-        let branches: Vec<SignedEntry> = self.log.next_of(&key, prev).into_iter().cloned().collect();
+        let branches: Vec<SignedEntry> = self.log.next_at(&key, seq, prev).into_iter().cloned().collect();
         // (The trim; the coordinator's ruling) Past the refork cut-off the fork is raised and its pair forwarded once
         // (below), and the copies are dropped, never kept: a later re-base would otherwise relink through the lowest
         // id (`next_of`) and refork after all.
@@ -4083,11 +4223,11 @@ impl Node {
         self.refork(key, prev, seq);
     }
 
-    /// (The trim; the coordinator's ruling on log-trim section 4) Whether a fork at chain `key`'s `seq` is past the refork
-    /// cut-off: at or below the chain's floor (pruned), or its linked entry stamped below the later of (present less
-    /// [`REFORK_WINDOW_S`]) and this member's kept frame. Two members' cut-offs differ by their presents, and for a
-    /// joiner or a member that just took a world (its kept frame is its base) or one trimmed past the window by
-    /// `keep_bytes`; a copy on the boundary may split them, and the ladder cures it.
+    /// (The trim; the coordinator's ruling on log-trim section 4) Whether a fork at chain `key`'s `seq` is past the
+    /// refork cut-off: at or below the chain's floor (pruned), or its linked entry stamped below the later of (present
+    /// less [`REFORK_WINDOW_S`]) and this member's kept frame. Two members' cut-offs differ by their presents, and for
+    /// a joiner or a member that just took a world (its kept frame is its base); a copy on the boundary may split them,
+    /// and the ladder cures it. (`keep_bytes` moves no kept frame since F6: nothing adds to `final_bytes`.)
     fn past_refork_cutoff(&self, key: &ChainKey, seq: u64) -> bool {
         if seq <= self.log.floor(key) {
             return true;
@@ -5129,9 +5269,10 @@ impl EntrySource for Node {
     }
 
     /// (S2 v1.29) From the chain log: [`past_by_chain`], less what the member filter holds (M2 F4b). Below a chain's
-    /// floor (the trim), one conservative item at the lowest stamp the pruned entries can carry, never `None`. The list is what an import lacks of the entries this machine stepped before it;
-    /// a held entry was never stepped, and one served later comes in as a late entry from its stamp, so listing it
-    /// would only wait the import for a refresh it doesn't need.
+    /// floor (the trim), one conservative item at the lowest stamp the pruned entries can carry, never `None`. The list
+    /// is what an import lacks of the entries this machine stepped before it; a held entry was never stepped, and one
+    /// served later comes in as a late entry from its stamp, so listing it would only wait the import for a refresh it
+    /// doesn't need.
     fn entries_past(
         &self,
         heads: &[pe_seams::ChainHead],
@@ -5399,35 +5540,30 @@ impl Agreement for Node {
             }
             Wire::FetchRange { author, chain, from_seq, count } => {
                 let key = ChainKey { author, chain };
+                let below = from_seq <= self.log.floor(&key) && self.log.low_stamp(&key, from_seq).is_some();
+                // (The trim) An ask again from the same seq while its job reads joins the job, and spends nothing.
+                if below && self.range_job_from(from, &key) == Some(from_seq) {
+                    return Ok(());
+                }
                 let count = self.may_serve(from, count as usize, at);
-                let mut es: Vec<SignedEntry> = self
+                let es: Vec<SignedEntry> = self
                     .by_seq
                     .get(&key)
                     .map(|m| {
                         m.range(from_seq..).take(count).filter_map(|(_, id)| self.log.get(&key, id).cloned()).collect()
                     })
                     .unwrap_or_default();
-                // (The trim) Below the chain's floor the linked entries are on disk: read back from the spill and merged
-                // with what memory still holds there, so the answer is today's.
-                if count > 0 && from_seq <= self.log.floor(&key) {
-                    es = self.range_from_spill(&key, from_seq, count, es);
-                }
-                // An answer starting above the asked seq (this member lacks it, or pruned it as final below `kept_from`)
-                // still goes: under loss the asker lacks the entries above it too. Answering only from the asked seq
-                // (@engine-architect's Low on P2-2 round 4) left a member dark on a 20 % lossy link final at frame 24
-                // for good (stamps.rs, seed 71) [V]. Counted, so a hole no range can fill shows in a number
-                // (@fable-reviewer).
-                if es.first().is_some_and(|e| e.entry.seq != from_seq) {
-                    self.range_above += 1;
-                }
-                if !es.is_empty() {
-                    let b = Bytes::from(codec::encode(&Wire::Entries(within_msg_bytes(es))));
-                    self.out.push(Outgoing { to: from, lane: Lane::Action, bytes: b });
+                // (The trim) Below the chain's floor the linked entries are on disk: a job reads them back from the
+                // spill over the next ticks, merged with what memory holds now, so the answer is today's.
+                if count > 0 && below {
+                    self.open_range_job(from, key, from_seq, count, es);
+                } else {
+                    self.send_range(from, from_seq, es);
                 }
                 Ok(())
             }
             Wire::Entries(es) => {
-                self.equivocation_below_floor(&es);
+                self.equivocation_below_floor(&es, from, at);
                 // (Row 5's tick budget) Behind a queue, every entry waits its turn, so arrival order holds.
                 let queued = !self.ingest_queue.is_empty();
                 let mut es = es.into_iter();
@@ -5454,6 +5590,7 @@ impl Agreement for Node {
 
     fn tick(&mut self, now: HostTime, clock: &dyn FrameClock) -> Vec<Outgoing> {
         self.now = now;
+        self.spill_frames_tick = 0;
         let rate = clock.rate_hz();
         if rate != self.rate_hz {
             // The fault rule's span check starts again from entries stamped at the new rate.
@@ -5487,6 +5624,7 @@ impl Agreement for Node {
         if self.rejudge_from.is_some() {
             self.rejudge_step();
         }
+        self.run_range_jobs();
         self.ask_ranges();
         self.ask();
         self.check_relink();
@@ -5675,6 +5813,7 @@ impl Agreement for Node {
             log_bytes: self.log.held().1,
             below_floor: self.below_floor,
             range_capped: self.range_capped,
+            range_jobs: self.range_jobs.values().map(|q| q.len()).sum(),
             index_entries: self.by_ref.len()
                 + self.arrived.len()
                 + self.by_seq.values().map(|m| m.len()).sum::<usize>(),
@@ -5689,6 +5828,36 @@ impl Agreement for Node {
 /// One author's lateness samples: the last LATENESS_SAMPLES, and the largest per arrival frame over LATENESS_WINDOW_S.
 type LateSamples = (std::collections::VecDeque<u64>, std::collections::VecDeque<(Frame, u64)>);
 
+/// (The trim; @engine-architect's M3) Spilled frames the range jobs may read per tick, all askers together:
+/// pe-replica's `RERUN_FEED_SPILLED`, so they add at most about 0.8 ms to a tick [I: 594 frames took 9.36 ms in
+/// diverge-eng's measure], beside the replica's own cap on its reads. Not one shared count: the node can't tell the
+/// replica's reads through `entries_spilled` from anyone else's. A job the budget stops goes on next tick
+/// ([`RangeJob`]).
+const SPILL_FRAMES_PER_TICK: u64 = 48;
+/// (The trim; @neon-reviewer's Medium 6) Signature checks one message's copies below a floor may cost.
+const EQUIVOCATION_CHECKS: usize = 4;
+/// (The trim) Spilled frames one asker's job reads before the next asker's turn within a tick (round-robin by asker,
+/// @fable-reviewer's and @engine-architect's fairness condition).
+const RANGE_SLICE_FRAMES: u64 = 8;
+
+/// (The trim; log-trim-design.md 8) A range ask below a chain's floor, answered from the spill over as many ticks as
+/// it takes: the spill's frames are read upward from `at`, [`SPILL_FRAMES_PER_TICK`] a tick for all jobs together,
+/// and the answer goes once it is whole. One job per (asker, chain): an ask from the same seq joins it, another
+/// replaces it.
+struct RangeJob {
+    key: ChainKey,
+    from_seq: u64,
+    /// At most this many entries (the serving budget took them when the job opened).
+    count: usize,
+    /// The next spill frame to read.
+    at: Frame,
+    /// The chain's entries from `from_seq` read off the spill so far.
+    found: BTreeMap<(u64, EntryRef), SignedEntry>,
+    /// What the index held from `from_seq` when the job opened (entries kept below the floor, late-linked ones, the
+    /// chain above the floor): an entry pruned while the job runs is still answered.
+    memory: Vec<SignedEntry>,
+}
+
 /// (S2 v1.29; the rung-2 item) Each chain's entries in `log` past `heads` (from a chain's start where `heads` doesn't
 /// name its id), read by seq ([`ChainLog::after_by_seq`]) so a fork or a hole past the head doesn't stop it, with a
 /// stamp below `below`, as (chain, seq, stamp), sorted (@shader-lang's read). A key whose chain id `heads` names under
@@ -5701,10 +5870,6 @@ type LateSamples = (std::collections::VecDeque<u64>, std::collections::VecDeque<
 /// entry is void and never served; `Node::repredict` asserts it as it records the chain's high stamp). So every served
 /// entry past that seq, on any branch, is stamped at or above `below`, and the read costs the answer, not the chain's
 /// whole tail. A back-stamped entry past that seq is no longer listed: it was never served.
-/// (The trim) The spill frames one range ask below a chain's floor may read: 10 s at 60 Hz. Past it the answer gives
-/// what it found (@engine-architect's M2: a chain idle for minutes would otherwise scan them on the node's thread).
-const RANGE_SPILL_FRAMES: u64 = 600;
-
 pub(crate) fn past_by_chain(
     log: &ChainLog,
     heads: &[pe_seams::ChainHead],
@@ -5728,18 +5893,17 @@ pub(crate) fn past_by_chain_counted(
         if named.is_some_and(|h| h.author != key.author) {
             continue;
         }
-        let mut from = named.map_or(0, |h| h.seq);
-        // (The trim; @engine-architect's High on log-trim draft 1) Past a head below the chain's floor, what this machine
-        // linked there is on disk, not in the log: one item stands for it, at the lowest stamp any of it can carry
-        // (ChainLog::low_stamp; stamps never decrease along a valid chain), so the import errs toward not serving.
-        let floor = log.floor(&key);
-        if from < floor {
-            if let Some(low) = log.low_stamp(&key, from + 1)
-                && low < below
-            {
-                out.push((key.chain, from + 1, low));
-            }
-            from = floor;
+        let from = named.map_or(0, |h| h.seq);
+        // (The trim; @engine-architect's High on log-trim draft 1) Past a head below the chain's floor, what this
+        // machine linked there is on disk, not in the log: one item stands for it, at the lowest stamp any of it can
+        // carry (ChainLog::low_stamp; stamps never decrease along a valid chain), so the import errs toward not
+        // serving. The entries still held below the floor (GovOps, a linked head) are read on below, by seq: pruned
+        // ones left the log's seq index, so the read visits only those (@neon-reviewer's Medium 5).
+        if from < log.floor(&key)
+            && let Some(low) = log.low_stamp(&key, from + 1)
+            && low < below
+        {
+            out.push((key.chain, from + 1, low));
         }
         for (_, es) in log.after_by_seq(&key, from) {
             read += es.len();
