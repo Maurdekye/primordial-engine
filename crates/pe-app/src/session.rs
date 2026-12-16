@@ -2626,10 +2626,24 @@ mod tests {
     /// How long a test's single status query waits.
     const WAIT_CARD: Duration = Duration::from_millis(300);
 
-    /// How many players `at`'s card counts now, if it answers.
+    /// How many players `at`'s card counts now, if it answers within `ASK_CARD`. One query is one datagram each way,
+    /// and on a loaded machine one is sometimes lost or late (seen on Windows CI and under a full test run), so it asks
+    /// again until it hears or `ASK_CARD` runs out.
     fn players_at(at: SocketAddr) -> Option<u16> {
-        crate::address::query(at, Duration::from_millis(300)).ok().map(|f| f.card.players)
+        let end = std::time::Instant::now() + ASK_CARD;
+        loop {
+            if let Ok(f) = crate::address::query(at, WAIT_CARD) {
+                return Some(f.card.players);
+            }
+            if std::time::Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
+
+    /// How long [`players_at`] keeps asking a card that hasn't answered.
+    const ASK_CARD: Duration = Duration::from_secs(5);
 
     /// (Domain browser M2, background connect, B1) B, in a domain of its own, connects to A's domain by its address in
     /// the background: B joins A's domain (A's card counts two players) while it stays present where it was, its own
