@@ -403,28 +403,13 @@ pub const NOTE_RECORDS: usize = 1024;
 /// it is, less than [`SET_MARK_EVERY`] frames.
 const SET_FOLD_TIME: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// (M2 F6 E) A hold job's makings, made on the live thread: its bases, newest first ([`ReplicaImpl::hold_bases`]), the
-/// set's entries for each frame from the lowest base up ([`ReplicaImpl::read_hold_prep`]), its target frame and the
-/// set's vector there.
+/// (M2 F6 E) A hold job's makings, made on the live thread ([`ReplicaImpl::hold_seed`]): its bases, newest first, the
+/// set's entries for each frame from the lowest base up, its target frame and the set's vector there.
 struct HoldSeed<W: WorldModel> {
     bases: Vec<CopyFrom<W>>,
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     target: Frame,
     set: Vector,
-}
-
-/// A hold job's makings while its entries are read in, over as many advances as the per-advance bounds need (the timed
-/// 3-min row: 594 frames read back from disk took 9.4 ms on the donor's tick when read at once): the seed so far, the
-/// cut whose heads select each frame's entries (the set vouched at the ask, so every frame read is that set's however
-/// late entries link meanwhile), the next frame to read, the job's fallback, the physics epoch at the ask, and the
-/// advances it has waited.
-struct HoldPrep<W: WorldModel> {
-    seed: HoldSeed<W>,
-    cut: Cut,
-    next: Frame,
-    fallback: Vec<(Frame, Option<Hash>, Vector)>,
-    epoch: u64,
-    advances: u64,
 }
 
 /// (M2 F6 E) What a hold job hands back: its state at the target, as a held root keeps one.
@@ -457,21 +442,34 @@ type HoldSlot<S> = Arc<std::sync::Mutex<Option<Option<HoldOut<S>>>>>;
 /// A started hold job: its thread, its answer's slot and its stop flag.
 type HoldParts<S> = (std::thread::JoinHandle<()>, HoldSlot<S>, Arc<AtomicBool>);
 
-/// [`ReplicaImpl::with_hold_thread`]'s makers (where `W` is `Clone + 'static`): a hold job's bases below its target
-/// (`None` with none), and its start from a complete seed (the native stack its copy's runner needs, if any).
-type HoldBases<W> = fn(&ReplicaImpl<W>, Frame, &dyn EntrySource) -> Option<Vec<CopyFrom<W>>>;
-type HoldSpawn<W> =
-    fn(HoldSeed<W>, Option<fn()>, Option<usize>) -> std::io::Result<HoldParts<<W as WorldModel>::Saved>>;
+/// [`ReplicaImpl::with_hold_thread`]'s spawner (where `W` is `Clone + 'static`): `None` with no makings (no base, or
+/// a frame not kept), else the job as started.
+type HoldSpawn<W> = fn(
+    &ReplicaImpl<W>,
+    Frame,
+    &[ChainHead],
+    Vector,
+    &dyn EntrySource,
+    Option<fn()>,
+) -> Option<std::io::Result<HoldParts<<W as WorldModel>::Saved>>>;
 
-/// [`ReplicaImpl::with_hold_thread`]'s setting: the hook its jobs run first, and its makers.
-type HoldThread<W> = (Option<fn()>, HoldBases<W>, HoldSpawn<W>);
+/// [`ReplicaImpl::with_hold_thread`]'s setting: the hook its jobs run first, and its spawner.
+type HoldThread<W> = (Option<fn()>, HoldSpawn<W>);
 
-/// The hold thread's makers for `W`.
-fn hold_makers<W: WorldModel + Clone + 'static>(on_start: Option<fn()>) -> HoldThread<W>
+fn spawn_hold<W: WorldModel + Clone + 'static>(
+    r: &ReplicaImpl<W>,
+    g: Frame,
+    heads: &[ChainHead],
+    set: Vector,
+    source: &dyn EntrySource,
+    on_start: Option<fn()>,
+) -> Option<std::io::Result<HoldParts<W::Saved>>>
 where
     W::Saved: 'static,
 {
-    (on_start, |r, g, source| r.hold_bases(g, source), HoldJob::spawn::<W>)
+    let seed = r.hold_seed(g, heads, set, source)?;
+    let stack = r.runner.as_deref().and_then(|r| r.stack_size());
+    Some(HoldJob::spawn(seed, on_start, stack))
 }
 
 impl<S: Send + 'static> HoldJob<S> {
@@ -1746,12 +1744,6 @@ pub struct ReplicaImpl<W: WorldModel> {
     hold_thread: Option<HoldThread<W>>,
     /// The running hold job, if any.
     hold_job: Option<HoldJob<W::Saved>>,
-    /// A hold job's makings still being read in ([`HoldPrep`]); its job starts once they are complete.
-    hold_prep: Option<HoldPrep<W>>,
-    /// [`Self::spill_reads`] when this advance began: a hold job's makings read back from disk only what this advance's
-    /// [`RERUN_FEED_SPILLED`] leaves after every other read of the advance, the re-run feed's first
-    /// (@engine-architect).
-    spill_tick_base: u64,
     /// (M2 F6 E) Each module an activation names that this machine lacks, with the first frame it was seen lacking:
     /// its `T_module` counts from there ([`Self::module_holds`]).
     module_lacking: BTreeMap<Hash, Frame>,
@@ -2246,8 +2238,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             reaper: crate::rerun::Reaper::default(),
             hold_thread: None,
             hold_job: None,
-            hold_prep: None,
-            spill_tick_base: 0,
             module_lacking: BTreeMap::new(),
             module_gone: BTreeMap::new(),
             floor_rollback: false,
@@ -2679,11 +2669,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let to = if gated { self.rerun_fed } else { cap.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES)).min(ahead) };
         let history_wait = u64::from(self.rate.hz()) * HISTORY_FEED_WAIT_S;
         let spilled_before = self.spill_reads.load(Ordering::Relaxed);
-        // While a donor's hold makings wait to be read in, the feed takes half the advance's reads back from disk, so
-        // neither starves the other and the advance's sum stays the feed's own bound (the timed 3-min row's donor, A,
-        // fed its own re-run 48 a tick, and its makings then waited 151 advances).
-        let spill_cap = if self.hold_prep.is_some() { RERUN_FEED_SPILLED / 2 } else { RERUN_FEED_SPILLED };
-        while self.rerun_fed < to && self.spill_reads.load(Ordering::Relaxed).saturating_sub(spilled_before) < spill_cap
+        while self.rerun_fed < to
+            && self.spill_reads.load(Ordering::Relaxed).saturating_sub(spilled_before) < RERUN_FEED_SPILLED
         {
             let g = self.rerun_fed;
             // (M2 A4) A history job's gap frame at or above the source's h isn't complete yet: wait for it, no fault,
@@ -5951,13 +5938,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (M2 F6 E, @engine-architect's ruling on the donor's hitch) [`Self::hold_at`] with the near-ask re-step on a
     /// thread of its own ([`Self::with_hold_thread`]): an ask below the time floor, where the ring is sparse, is
     /// re-stepped there from copies of its bases and the set's entries, made here, so nothing the live line does while
-    /// it runs changes what it steps. The entries are read in at the re-run feed's bounds a tick ([`HoldPrep`]), so a
-    /// far ask's are read over several advances and its job starts once they are all in. Every other candidate (a held
-    /// root, a state kept at its own frame, or one above the floor, where the young ring is dense) answers at once, as
-    /// [`Self::hold_at`]. `Pending` until [`Self::hold_done`] gives the job's answer; meanwhile the first cheap
-    /// candidate that passes is held as its fallback. Without the thread, [`Self::hold_at`] itself.
+    /// it runs changes what it steps. Every other candidate (a held root, a state kept at its own frame, or one above
+    /// the floor, where the young ring is dense) answers at once, as [`Self::hold_at`]. `Pending` until
+    /// [`Self::hold_done`] gives the job's answer; meanwhile the first cheap candidate that passes is held as its
+    /// fallback. Without the thread, [`Self::hold_at`] itself.
     pub fn hold_at_async(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
-        let Some((_, bases_of, _)) = self.hold_thread else {
+        let Some((on_start, spawn)) = self.hold_thread else {
             return self.hold_within(at_or_below, at_least, source);
         };
         self.cancel_hold();
@@ -5971,83 +5957,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Err(answer) => return answer,
         };
         let below_floor = near.is_some_and(|g| g < self.base_frame());
+        let mut job = None;
         let mut rest = candidates.into_iter().take(HOLD_TRIES);
-        while let Some((f, held, vector)) = rest.next() {
+        for (f, held, vector) in rest.by_ref() {
             if below_floor && Some(f) == near && held.is_none() {
-                // The near-ask frame below the floor: its makings are copied here, the entries over as many advances as
-                // their bounds need, and stepped on the job's thread.
-                let Some(heads) = self.hold_checked(f, held, &vector, source) else { continue };
-                let Some(bases) = bases_of(self, f, source) else { continue };
-                let low = bases.last().map_or(f, |b| b.frame);
-                let cut = Cut { at: CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: f }, heads };
-                let seed = HoldSeed { bases, entries: BTreeMap::new(), target: f, set: vector };
-                // The fallback, should every base fail: the cheaper candidates below it, checked only then
-                // (@engine-architect).
-                let fallback = rest.collect();
-                let epoch = self.epoch;
-                self.hold_prep = Some(HoldPrep { seed, cut, next: low, fallback, epoch, advances: 0 });
-                return match self.read_hold_prep(source) {
-                    // A frame not kept: the job can't start, and its fallback answers.
-                    None => self.hold_prep_failed(source),
-                    Some(true) => self.start_hold_job(source),
-                    Some(false) => {
-                        self.reruns.hold_preps_deferred += 1;
-                        HoldAt::Pending
-                    }
-                };
+                // The near-ask frame below the floor: its makings are copied here and stepped on the job's thread.
+                if let Some(heads) = self.hold_checked(f, held, &vector, source)
+                    && let Some(started) = spawn(self, f, &heads, vector, source, on_start)
+                {
+                    job = Some((f, heads, started));
+                    break;
+                }
+                continue;
             }
             if let Some(found) = self.try_hold(f, held, vector, source) {
                 return HoldAt::Held(found.0, found.1, found.2);
             }
         }
-        HoldAt::Nothing
-    }
-
-    /// Reads the pending hold's entries on, oldest frame first, each frame's filtered by the cut of the set vouched at
-    /// the ask: at most [`RERUN_FEED_FRAMES`] frames a call, and frames read back from the source's disk log only while
-    /// this advance's [`RERUN_FEED_SPILLED`] lasts after every other read of the advance (@engine-architect).
-    /// `Some(true)` once every frame below the target is in; `None` for a frame the source keeps neither in memory nor
-    /// on disk.
-    fn read_hold_prep(&mut self, source: &dyn EntrySource) -> Option<bool> {
-        let Some(prep) = self.hold_prep.as_mut() else { return Some(true) };
-        let set_source = SetSource(source);
-        let end = Frame(prep.next.0.saturating_add(RERUN_FEED_FRAMES)).min(prep.seed.target);
-        while prep.next < end {
-            let f = prep.next;
-            if source.entries_at(f).is_none() {
-                let read = self.spill_reads.load(Ordering::Relaxed).saturating_sub(self.spill_tick_base);
-                if read >= RERUN_FEED_SPILLED {
-                    break;
-                }
-                self.spill_reads.fetch_add(1, Ordering::Relaxed);
-            }
-            prep.seed.entries.insert(f, set_source.entries_for_cut(&prep.cut, f)?);
-            prep.next = Frame(f.0 + 1);
-        }
-        Some(prep.next >= prep.seed.target)
-    }
-
-    /// The pending hold's makings can't be completed (a frame the source no longer keeps): as a job whose every base
-    /// failed, the first cheaper candidate that passes, held here, else `Nothing`.
-    fn hold_prep_failed(&mut self, source: &dyn EntrySource) -> HoldAt {
-        let fallback = self.hold_prep.take().map(|p| p.fallback).unwrap_or_default();
-        let found = fallback.into_iter().find_map(|(f, held, vector)| self.try_hold(f, held, vector, source));
-        found.map_or(HoldAt::Nothing, |(f, root, heads)| HoldAt::Held(f, root, heads))
-    }
-
-    /// The pending hold's job, started from its complete makings: `Pending` until [`Self::hold_done`] answers, or, when
-    /// its thread can't start, the first fallback that passes, held here.
-    fn start_hold_job(&mut self, source: &dyn EntrySource) -> HoldAt {
-        let (Some(prep), Some((on_start, _, spawn))) = (self.hold_prep.take(), self.hold_thread) else {
-            return HoldAt::Nothing;
-        };
-        let stack = self.runner.as_deref().and_then(|r| r.stack_size());
-        let HoldPrep { seed, cut, mut fallback, epoch, advances, .. } = prep;
-        self.reruns.hold_prep_advances_most = self.reruns.hold_prep_advances_most.max(advances);
-        let target = seed.target;
-        match spawn(seed, on_start, stack) {
+        let Some((g, heads, started)) = job else { return HoldAt::Nothing };
+        // The fallback, should every base fail: the cheaper candidates below it, checked only then (@engine-architect).
+        let mut fallback: Vec<_> = rest.collect();
+        match started {
             Ok((handle, out, stop)) => {
-                self.hold_job = Some(HoldJob { target, heads: cut.heads, epoch, fallback, out, stop, handle });
+                self.hold_job = Some(HoldJob { target: g, heads, epoch: self.epoch, fallback, out, stop, handle });
                 HoldAt::Pending
             }
             Err(_) => {
@@ -6057,9 +5989,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
-    /// A hold job's bases below `g`: each state kept there that is the set's below its own frame (newest first, at
-    /// most [`BASE_TRIES`]), copied in with the live runner's fork. `None` with none.
-    fn hold_bases(&self, g: Frame, source: &dyn EntrySource) -> Option<Vec<CopyFrom<W>>>
+    /// The makings of a re-step to `g` with the set `heads` names (its vector `set`), copied in: each base below `g`
+    /// that is the set's below its own frame (newest first, at most [`BASE_TRIES`]) with the live runner's fork, and
+    /// the set's entries for every frame from the lowest base up. `None` with no base, or a frame not kept.
+    fn hold_seed(&self, g: Frame, heads: &[ChainHead], set: Vector, source: &dyn EntrySource) -> Option<HoldSeed<W>>
     where
         W: Clone,
     {
@@ -6091,7 +6024,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 runner: runner_fork()?,
             });
         }
-        (!bases.is_empty()).then_some(bases)
+        let low = bases.last()?.frame;
+        let cut =
+            Cut { at: CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: g }, heads: heads.to_vec() };
+        let set_source = SetSource(source);
+        let mut entries = BTreeMap::new();
+        for f in (low.0..g.0).map(Frame) {
+            entries.insert(f, set_source.entries_for_cut(&cut, f)?);
+        }
+        Some(HoldSeed { bases, entries, target: g, set })
     }
 
     /// (M2 F6 E) The answer of a pending [`Self::hold_at_async`]: `None` while it runs, or with none pending; else what
@@ -6148,7 +6089,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(job) = self.hold_job.take() {
             job.stop.store(true, Ordering::Release);
         }
-        (self.hold_wait, self.hold_answer, self.hold_prep) = (None, None, None);
+        (self.hold_wait, self.hold_answer) = (None, None);
     }
 
     /// (M2 F6 E) Moves a pending ask on, with the source (each advance runs it): an ask that waited for the set cursor
@@ -6165,26 +6106,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             match self.hold_at_async(at_or_below, at_least, source) {
                 HoldAt::Pending => {}
                 answer => self.hold_answer = Some(answer),
-            }
-            return;
-        }
-        // Makings still being read in: on with this advance's share, the job started once they're all in. A prep from
-        // before an import is discarded, as a job's result is; one whose frame the source dropped meanwhile ends as a
-        // job whose every base failed, with its fallback.
-        if let Some(prep) = self.hold_prep.as_mut() {
-            prep.advances += 1;
-            if prep.epoch != self.epoch {
-                self.hold_prep = None;
-                self.hold_answer = Some(HoldAt::Nothing);
-                return;
-            }
-            match self.read_hold_prep(source) {
-                Some(false) => {}
-                Some(true) => match self.start_hold_job(source) {
-                    HoldAt::Pending => {}
-                    answer => self.hold_answer = Some(answer),
-                },
-                None => self.hold_answer = Some(self.hold_prep_failed(source)),
             }
             return;
         }
@@ -6206,7 +6127,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         W: Clone + 'static,
         W::Saved: 'static,
     {
-        self.hold_thread = Some(hold_makers::<W>(on_start));
+        self.hold_thread = Some((on_start, spawn_hold::<W>));
         self
     }
 
@@ -9175,7 +9096,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance {
         let mut out = Advance::default();
-        self.spill_tick_base = self.spill_reads.load(Ordering::Relaxed);
         let mut budget = self.budget;
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
@@ -9974,8 +9894,6 @@ mod f6e_tests {
         changed: Option<Frame>,
         /// Below this, its entries are on disk only (`entries_spilled`), as pe-agree's past `keep_s`.
         kept: Frame,
-        /// Frames read back from disk (`entries_spilled` calls).
-        spilled_reads: std::sync::atomic::AtomicU64,
     }
 
     impl EntrySource for Source {
@@ -9986,7 +9904,6 @@ mod f6e_tests {
             (frame >= self.kept).then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
         }
         fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
-            self.spilled_reads.fetch_add(u64::from(frame < self.kept), Ordering::Relaxed);
             (frame < self.kept).then(|| self.entries.get(&frame).cloned().unwrap_or_default())
         }
         fn kept_from(&self) -> Frame {
@@ -10114,8 +10031,6 @@ mod f6e_tests {
     /// advance runs) before each.
     fn wait_hold(live: &mut ReplicaImpl<MockWorld>, s: &Source) -> Option<(Frame, Hash, Vec<ChainHead>)> {
         for _ in 0..6000 {
-            // Each poll as an advance's: its own reads back from disk.
-            live.spill_tick_base = live.spill_reads.load(Ordering::Relaxed);
             live.poll_hold(s);
             match live.hold_done() {
                 Some(HoldAt::Held(f, root, heads)) => return Some((f, root, heads)),
@@ -10191,9 +10106,17 @@ mod f6e_tests {
         assert!(live.held.values().all(|h| h.frame != Frame(96)));
     }
 
-    /// Hold makers whose job has no base (so every base fails): the fallback paths of `hold_done`.
-    fn spawn_no_base() -> HoldThread<MockWorld> {
-        (None, |_, _, _| Some(vec![]), HoldJob::spawn::<MockWorld>)
+    /// A spawner whose job has no base (so every base fails): the fallback paths of `hold_done`.
+    fn spawn_no_base(
+        _: &ReplicaImpl<MockWorld>,
+        g: Frame,
+        _: &[ChainHead],
+        set: Vector,
+        _: &dyn EntrySource,
+        on_start: Option<fn()>,
+    ) -> Option<std::io::Result<HoldParts<<MockWorld as WorldModel>::Saved>>> {
+        let seed = HoldSeed::<MockWorld> { bases: vec![], entries: BTreeMap::new(), target: g, set };
+        Some(HoldJob::spawn(seed, on_start, None))
     }
 
     /// M2 F6 E (@engine-architect's precision 1): when every base of the job fails, `hold_done` answers the first
@@ -10204,7 +10127,7 @@ mod f6e_tests {
         let mut s = source();
         s.horizon = Some(Frame(0));
         let mut live = threaded_donor(&mut s);
-        live.hold_thread = Some(spawn_no_base());
+        live.hold_thread = Some((None, spawn_no_base));
         let k1 = live.kept_keys(Frame(95)).first().map(|(k, _)| *k).expect("a kept state");
         assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
         let got = wait_hold(&mut live, &s).expect("the fallback");
@@ -10219,7 +10142,7 @@ mod f6e_tests {
         assert_eq!(wait_hold(&mut live, &s), None, "every candidate failed");
         assert_eq!(live.hold_done(), None, "answered once");
         // A job's answer from before an import (another physics epoch) is discarded likewise.
-        live.hold_thread = Some(hold_makers::<MockWorld>(None));
+        live.hold_thread = Some((None, spawn_hold::<MockWorld>));
         assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
         live.epoch += 1;
         assert_eq!(wait_hold(&mut live, &s), None, "discarded");
@@ -10247,7 +10170,7 @@ mod f6e_tests {
             HoldAt::NotYet { retry_after_frames: fits - 96 },
             "the last grid frame below u64::MAX still fits"
         );
-        live.hold_thread = Some(hold_makers::<MockWorld>(None));
+        live.hold_thread = Some((None, spawn_hold::<MockWorld>));
         assert_eq!(live.hold_at_async(Frame(96), Some(Frame(u64::MAX)), &s), HoldAt::Nothing, "with the hold thread");
     }
 
@@ -10277,7 +10200,7 @@ mod f6e_tests {
         assert_eq!(want, Frame(96));
         // A fallback below `at_least` is no answer: with every base of the near-ask job failing, nothing.
         let mut threaded = threaded_donor(&mut s);
-        threaded.hold_thread = Some(spawn_no_base());
+        threaded.hold_thread = Some((None, spawn_no_base));
         assert_eq!(threaded.hold_at_async(Frame(96), Some(Frame(90)), &s), HoldAt::Pending);
         assert!(threaded.hold_job.as_ref().is_some_and(|j| j.fallback.is_empty()), "no fallback at or above 90");
         assert_eq!(wait_hold(&mut threaded, &s), None, "nothing below at_least");
@@ -10566,64 +10489,6 @@ mod f6e_tests {
         s.kept = Frame(300);
         assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending, "the re-step runs on its thread");
         assert_eq!(wait_hold(&mut live, &s), Some(want), "the near-ask state, from the spill");
-    }
-
-    /// The timed 3-min row's donor tick (hosted run 49684259780: 17.1 ms against a frame, 9.4 ms of it reading 594
-    /// frames of the set's entries back from disk for the hold job's makings): a far ask below what the source keeps in
-    /// memory reads its makings back from disk at most [`RERUN_FEED_SPILLED`] frames an advance, the ask's own call
-    /// included, and its job starts once they are all in (counted: `hold_preps_deferred`, `hold_prep_advances_most`).
-    /// Entries that link meanwhile below and above the frame being read, from an author the vouched set leaves out,
-    /// change nothing (@engine-architect): the state held is the one an all-in-memory inline donor holds. Red before:
-    /// every frame was read on the ask's tick.
-    #[test]
-    fn a_far_ask_reads_its_makings_back_from_disk_a_bounded_number_of_frames_an_advance() {
-        let mut s = long_source(1_400);
-        s.horizon = Some(Frame(0));
-        let mut inline = replica();
-        inline.config.on_loop_cap = 60;
-        let mut live = replica().with_hold_thread(None);
-        live.config.on_loop_cap = 60;
-        for p in (10..=1_300).step_by(10) {
-            live.advance(Frame(p), &mut s);
-            inline.advance(Frame(p), &mut s);
-        }
-        let ask = Frame(590);
-        let want = inline.hold_at(ask, &s).expect("the state near the ask");
-        assert!(want.0 < live.floor_frame(), "below the floor: {want:?}");
-        s.kept = Frame(1_200);
-        s.spilled_reads.store(0, Ordering::Relaxed);
-        assert_eq!(live.hold_at_async(ask, None, &s), HoldAt::Pending);
-        let mut worst = s.spilled_reads.swap(0, Ordering::Relaxed);
-        // A late author's entries, below and above the frame being read (the ask's call reads from the base at 0 up to
-        // 48): not in the set vouched at the ask.
-        let keys = TestKeys::new(7, 3);
-        let mut late = EntryBuilder::new(&keys, 2);
-        for f in [20u64, 300] {
-            let ball = MockOp::Spawn {
-                id: ObjectId::from_u128(900 + f as u128),
-                kind: BodyKind::Dynamic,
-                shape: ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
-                pos: [0.5, 3.0, 0.0],
-            };
-            s.entries.entry(Frame(f)).or_default().push(late.next(Class::Edit, Frame(f), Bytes::from(encode(&[ball]))));
-        }
-        let mut present = 1_300;
-        let got = loop {
-            present += 2;
-            live.advance(Frame(present), &mut s);
-            worst = worst.max(s.spilled_reads.swap(0, Ordering::Relaxed));
-            if let Some(done) = live.hold_done() {
-                break done;
-            }
-            assert!(present < 1_300 + 2 * 6_000, "the hold never answered");
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        assert!(worst > 0 && worst <= RERUN_FEED_SPILLED, "frames read back from disk in one advance: {worst}");
-        let counts = live.reruns();
-        assert_eq!(counts.hold_preps_deferred, 1, "one ask's makings read over advances: {counts:?}");
-        let least = want.0.0 / RERUN_FEED_SPILLED - 1;
-        assert!(counts.hold_prep_advances_most >= least, "it waited {least} advances or more: {counts:?}");
-        assert_eq!(got, HoldAt::Held(want.0, want.1, want.2), "the state an inline donor holds");
     }
 
     /// M2 F6 E (row 5's 180 s profile, `settle_at` 4-7 ms a tick): when h jumps across more recorded frames than an

@@ -10541,17 +10541,13 @@ pub(crate) mod tests {
                 f,
                 "Each founder's longest tick (frame period 16.7 ms) that took an image ask: {:?}; that answered one: \
                  {:?}; the longer's phases: {:?}; B's join imported the image at {:?}; B's history fetches in its \
-                 first 10 s: {}; B's own Admit sent {} times; hold makings read in over advances (asks deferred, \
-                 most advances): {:?}",
+                 first 10 s: {}; B's own Admit sent {} times",
                 self.donor_ask_tick_max,
                 self.donor_answer_tick_max,
                 self.donor_tick_phases,
                 self.b_image_at,
                 self.early_fetches,
-                self.b_admits_sent,
-                (self.members().into_iter())
-                    .map(|(who, m)| (who, m.reruns.hold_preps_deferred, m.reruns.hold_prep_advances_most))
-                    .collect::<Vec<_>>()
+                self.b_admits_sent
             )?;
             writeln!(
                 f,
