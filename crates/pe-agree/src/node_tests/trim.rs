@@ -572,7 +572,8 @@ fn below_the_floor_a_forged_copy_neither_makes_nor_hides_an_equivocation() {
 
 /// (@engine-architect's and @fable-reviewer's fairness condition on the range jobs) Two members ask member 0 for a
 /// range far below its floor at once: both are answered, and member 1's answer comes within twice the ticks it takes
-/// alone, also while member 2 asks again every tick from seq 1 or 2 (an ask from above its open job waits for it).
+/// alone, also while member 2 asks again every tick one seq lower than before (each lower ask replacing its job, so it
+/// never ends: the worst case once an ask from above an open job waits for it; @fable-reviewer).
 #[test]
 fn two_askers_far_below_the_floor_are_answered_in_turn_and_a_re_asker_slows_the_other_at_most_twofold() {
     let run = |spam: Option<bool>| -> (Option<usize>, Option<usize>, usize) {
@@ -584,7 +585,11 @@ fn two_askers_far_below_the_floor_are_answered_in_turn_and_a_re_asker_slows_the_
         spill_some(&mut s, &[true, true, true]);
         s.run(20_000);
         // Small asks, so the donor's serving budget (per requester and in all) grants both whole.
-        let (a, b1, b2) = (range_ask(&s, 2, 1, 16), range_ask(&s, 1, 1, 16), range_ask(&s, 1, 2, 16));
+        let (a, b1) = (range_ask(&s, 2, 1, 16), range_ask(&s, 1, 1, 16));
+        // The re-asker's asks, from seq 30 down by one a tick (all below member 0's floor), then from seq 1.
+        let down: Vec<Vec<u8>> = (1..=30u64).rev().map(|q| range_ask(&s, 1, q, 16)).collect();
+        let key1 = pe_log::ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
+        assert!(s.nodes[0].chain_floor(&key1) > 30, "member 1's chain isn't pruned past seq 30 at member 0");
         let clock = s.clock;
         let (k1, k2) = (s.keys.key(1), s.keys.key(2));
         let mut done: (Option<usize>, Option<usize>) = (None, None);
@@ -595,7 +600,7 @@ fn two_askers_far_below_the_floor_are_answered_in_turn_and_a_re_asker_slows_the_
                 s.nodes[0].receive(k1, Lane::Protocol, &a, at).unwrap();
             }
             match spam {
-                Some(true) => s.nodes[0].receive(k2, Lane::Protocol, if t % 2 == 0 { &b1 } else { &b2 }, at).unwrap(),
+                Some(true) => s.nodes[0].receive(k2, Lane::Protocol, down.get(t).unwrap_or(&b1), at).unwrap(),
                 Some(false) if t == 0 => s.nodes[0].receive(k2, Lane::Protocol, &b1, at).unwrap(),
                 _ => {}
             }
