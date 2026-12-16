@@ -483,7 +483,7 @@ fn a_joiner_gives_out_its_own_admit_before_and_after_its_base() {
 }
 
 /// Each genesis member's chain head stamped below `f`, from what it submitted (one chain each, seqs from 1).
-fn heads_below(s: &Sim, who: &[usize], f: Frame) -> Vec<pe_seams::ChainHead> {
+pub(super) fn heads_below(s: &Sim, who: &[usize], f: Frame) -> Vec<pe_seams::ChainHead> {
     let mut heads = Vec::new();
     for &i in who {
         if let Some(idx) = s.submitted_at[i].iter().rposition(|at| *at < f) {

@@ -1,0 +1,857 @@
+//! The trim (pe-log's in-memory chains, world-chunks' log-trim design, agreement.md 5): linked entries leave memory
+//! once they're on disk, and what is asked of them below a chain's floor is answered as before.
+
+use super::*;
+use pe_seams::SignedEntry;
+
+/// Spill to disk for the members `mask` names (the others keep everything in memory: floor 0).
+fn spill_some(s: &mut Sim, mask: &[bool]) {
+    let nodes = std::mem::take(&mut s.nodes);
+    s.nodes = nodes
+        .into_iter()
+        .zip(mask)
+        .map(|(n, on)| {
+            if !*on {
+                return n;
+            }
+            let spill = crate::spill::Spill::create(
+                crate::store::SimFs::new(),
+                std::path::Path::new("spill"),
+                crate::spill::DEFAULT_CAP_BYTES,
+            )
+            .unwrap();
+            n.with_spill(Box::new(spill))
+        })
+        .collect();
+}
+
+/// What a fork copy of an old entry, delivered to every member, did at each: whether it serves the copy anywhere, its
+/// served ids at a recent frame of the forking author, and its voids.
+fn fork_copy_below_floor(seed: u64, mask: &[bool]) -> Vec<(bool, Vec<EntryRef>, usize)> {
+    let mut s = Sim::with(3, seed, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, mask);
+    s.run(1_000);
+    let mut twin = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    let stamp = s.submitted_at[1][k];
+    s.run(4_000);
+    let unsigned = twin.next_unsigned(Class::Input, stamp, Bytes::from(vec![9u8; 8]));
+    let fork = twin.sign(unsigned);
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fork.clone()])));
+    for i in 0..3 {
+        let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(6_000);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let recent = Frame(present.0 - 20);
+    let author = s.keys.key(1);
+    (0..3)
+        .map(|i| {
+            let n = &s.nodes[i];
+            let at_stamp: Vec<SignedEntry> = [
+                n.entries_at(stamp).map(|v| v.to_vec()),
+                pe_seams::EntrySource::entries_spilled(n, stamp),
+                pe_seams::EntrySource::entries_held(n, stamp),
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+            let serves_fork = at_stamp.iter().any(|e| e.id() == fork.id());
+            let mut recent_ids: Vec<EntryRef> = (n.entries_at(recent).unwrap_or(&[]).iter())
+                .filter(|e| e.entry.author == author)
+                .map(|e| e.id())
+                .collect();
+            recent_ids.sort();
+            (serves_fork, recent_ids, s.voids(i).len())
+        })
+        .collect()
+}
+
+/// (The trim; the coordinator's condition 1 on the fork line) A fork copy of an old entry, below the members' floors,
+/// leaves every member's served set equal: nobody serves the copy, and the forking author's recent entries are served
+/// alike. Also with one member keeping everything in memory (its floor 0).
+#[test]
+fn a_fork_copy_below_the_floor_leaves_every_member_s_served_set_equal() {
+    for (seed, mask) in [(9101u64, [true, true, true]), (9102, [true, true, false])] {
+        let seen = fork_copy_below_floor(seed, &mask);
+        eprintln!(
+            "seed {seed} spill {mask:?}: {:?}",
+            seen.iter().map(|(f, r, v)| (*f, r.len(), *v)).collect::<Vec<_>>()
+        );
+        for (i, (fork, recent, voids)) in seen.iter().enumerate() {
+            assert!(!fork, "seed {seed} {mask:?}: member {i} serves the fork copy");
+            assert_eq!(*recent, seen[0].1, "seed {seed} {mask:?}: member {i}'s recent entries of the author differ");
+            assert_eq!(*voids, 0, "seed {seed} {mask:?}: member {i} voided entries");
+        }
+    }
+}
+
+/// (The trim; @fable-reviewer's High on draft 2) An author silent for longer than `keep_s`, still connected, has its
+/// linked head on disk but never out of memory: its next entry links at every member, and the settled frame kept
+/// moving while it was silent.
+#[test]
+fn an_author_silent_past_keep_s_writes_again_and_links_and_h_kept_moving() {
+    let mut s = Sim::with(3, 9111, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    // Member 2 stops authoring for 4 s (4 x keep_s), connected throughout: neither hands nor timed entries.
+    let every = s.every_ms[2];
+    (s.per_frame[2], s.every_ms[2]) = (None, 0);
+    let before = s.final_frame(0);
+    s.run(5_000);
+    let during = s.final_frame(0);
+    assert!(
+        during.0 > before.0 + 120,
+        "member 0's settled frame stood still while member 2 was silent: {before:?} -> {during:?}"
+    );
+    let k = s.submitted[2].len();
+    (s.per_frame[2], s.every_ms[2]) = (Some((1, 0)), every);
+    s.run(7_000);
+    assert!(s.submitted[2].len() > k, "member 2 wrote nothing again");
+    let id = s.submitted[2][k];
+    let stamp = s.submitted_at[2][k];
+    for i in 0..3 {
+        let served = [
+            s.nodes[i].entries_at(stamp).map(|v| v.to_vec()),
+            pe_seams::EntrySource::entries_spilled(&s.nodes[i], stamp),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.id() == id);
+        assert!(served, "member {i} never linked member 2's first entry after its silence");
+    }
+}
+
+/// (The trim; the coordinator's ruling on log-trim section 4) Two different entries one author signed at one place at
+/// or below a member's floor, in one message, are its equivocation, proven by the message alone; neither is kept. A
+/// lone copy there is only dropped and counted.
+#[test]
+fn two_copies_below_the_floor_in_one_message_are_an_equivocation_and_a_lone_one_is_dropped() {
+    let mut s = Sim::with(3, 9112, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    let (mut a, mut b) = (s.builders[1].clone(), s.builders[1].clone());
+    let k = s.submitted[1].len();
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    let stamp = s.submitted_at[1][k];
+    s.run(4_000);
+    let ua = a.next_unsigned(Class::Input, stamp, Bytes::from(vec![7u8; 8]));
+    let ub = b.next_unsigned(Class::Input, stamp, Bytes::from(vec![8u8; 8]));
+    let (fa, fb) = (a.sign(ua), b.sign(ub));
+    let key = pe_log::ChainKey { author: s.keys.key(1), chain: fa.entry.chain };
+    assert!(s.nodes[0].chain_floor(&key) >= fa.entry.seq, "the place isn't below member 0's floor yet");
+    let dropped = s.nodes[0].stats().below_floor;
+    let lone = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fa.clone()])));
+    let _ = s.nodes[0].receive(s.keys.key(2), Lane::Action, &lone, HostTime(s.now));
+    let eq = |s: &Sim| s.events[0].iter().filter(|e| matches!(e, AgreeEvent::Equivocation { .. })).count();
+    s.events[0].extend(s.nodes[0].events());
+    assert_eq!(eq(&s), 0, "a lone copy faults nobody");
+    assert_eq!(s.nodes[0].stats().below_floor, dropped + 1, "the lone copy is counted");
+    let both = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fa.clone(), fb.clone()])));
+    let _ = s.nodes[0].receive(s.keys.key(2), Lane::Action, &both, HostTime(s.now));
+    s.events[0].extend(s.nodes[0].events());
+    assert_eq!(eq(&s), 1, "two copies in one message are the author's equivocation");
+    assert!(!s.nodes[0].holds_entry(&key, &fa.id()) && !s.nodes[0].holds_entry(&key, &fb.id()), "neither is kept");
+}
+
+/// (The trim) Without a spill nothing leaves memory: the chain log keeps growing, as before the trim.
+#[test]
+fn without_a_spill_nothing_is_pruned() {
+    let mut s = Sim::with(2, 9113, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 2];
+    s.run(4_000);
+    let st = s.nodes[0].stats();
+    assert!(st.log_entries > 2 * 3 * 60, "member 0 pruned without a spill: {} entries", st.log_entries);
+}
+
+/// (The trim; @engine-architect's High on draft 1) Past a head below a chain's floor, `entries_past` reports one item
+/// at a stamp at or below every pruned entry's from that seq on, so an import errs toward lacking.
+#[test]
+fn past_a_head_below_the_floor_entries_past_reports_a_lower_bound() {
+    let keys = pe_seams::test_util::TestKeys::new(7, 2);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let mut log = pe_log::ChainLog::new(LineId::origin());
+    let es: Vec<SignedEntry> =
+        (1..=600u64).map(|s| b.next(Class::Input, Frame(10 + s), Bytes::from_static(b"x"))).collect();
+    let key = pe_log::ChainKey::of(&es[0]);
+    for e in &es {
+        log.insert(e.clone(), &keys).unwrap();
+    }
+    for e in &es[..500] {
+        log.prune(&key, &e.id());
+    }
+    // An image whose head is seq 300 (stamp 310): what this machine linked past it, below frame 700.
+    let head = pe_seams::ChainHead { chain: key.chain, author: key.author, seq: 300, entry: es[299].id() };
+    let past = crate::node::past_by_chain(&log, &[head], Frame(700), |_| true);
+    let first = past.first().copied().expect("an item below the floor");
+    assert_eq!((first.0, first.1), (key.chain, 301));
+    assert!(
+        first.2 <= es[300].entry.stamp,
+        "the item's stamp {:?} is above seq 301's {:?}",
+        first.2,
+        es[300].entry.stamp
+    );
+    assert!(past.iter().any(|(_, seq, _)| *seq == 501), "the held entries above the floor are listed too");
+}
+
+/// A fork copy of member 1's entry stamped `age_ms` before `at_ms`, delivered to every member at `at_ms`: whether each
+/// serves the copy, and its voids, with each member's `keep_s` and `keep_bytes` as given.
+fn fork_copy_at(seed: u64, keep: &[(f64, usize)], age_ms: i64, at_ms: i64) -> Vec<(bool, usize)> {
+    let mut s = Sim::with(keep.len() as u32, seed, |c| c.keep_s = 65.0);
+    for (i, (k, b)) in keep.iter().enumerate() {
+        s.nodes[i].set_keep_for_test(*k, *b);
+    }
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); keep.len()];
+    spill_some(&mut s, &vec![true; keep.len()]);
+    s.run(at_ms - age_ms);
+    let twin = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    let stamp = s.submitted_at[1][k];
+    let original = s.submitted[1][k];
+    s.run(at_ms);
+    // A copy that wins the fork rule (the lower id), so a member that refolds serves it.
+    let fork = (0u16..=u16::MAX)
+        .map(|b| {
+            let mut t = twin.clone();
+            let unsigned = t.next_unsigned(Class::Input, stamp, Bytes::from(b.to_le_bytes().to_vec()));
+            t.sign(unsigned)
+        })
+        .find(|f| f.id() < original)
+        .expect("a lower-id copy");
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fork.clone()])));
+    for i in 0..keep.len() {
+        let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(at_ms + 3_000);
+    (0..keep.len())
+        .map(|i| {
+            let n = &s.nodes[i];
+            let at: Vec<SignedEntry> =
+                [n.entries_at(stamp).map(|v| v.to_vec()), pe_seams::EntrySource::entries_spilled(n, stamp)]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect();
+            (at.iter().any(|e| e.id() == fork.id()), s.voids(i).len())
+        })
+        .collect()
+}
+
+/// (The trim; the coordinator's rows on the refork window) Members with different `keep_s` cut off alike: a copy
+/// older than the window is refolded by none, one inside it by all (lowest id), whatever memory each keeps.
+#[test]
+fn members_with_different_keep_s_cut_off_alike_away_from_the_window_s_edge() {
+    let keep = [(65.0, usize::MAX), (65.0, usize::MAX), (120.0, usize::MAX)];
+    let old = fork_copy_at(9121, &keep, 62_000, 70_000);
+    eprintln!("62 s old: {old:?}");
+    assert!(old.iter().all(|(served, voids)| !served && *voids == 0), "past the window, nobody refolds: {old:?}");
+    let young = fork_copy_at(9122, &keep, 20_000, 70_000);
+    eprintln!("20 s old: {young:?}");
+    assert!(
+        young.iter().all(|(served, _)| *served),
+        "inside the window, every member refolds to the lower id: {young:?}"
+    );
+}
+
+/// (The trim; the ruling's member-specific case) A member over `keep_bytes` would trim past the window and cut off at
+/// its kept frame. Under F6 nothing is final, so `final_bytes` never grows and the byte cap never trims [V: node.rs
+/// only resets or lowers it]: a member with a tiny `keep_bytes` refolds a copy inside the window like the others.
+/// Should the byte cap come back, its member cuts off at its kept frame (`past_refork_cutoff`), the known split the
+/// ladder cures.
+#[test]
+fn a_member_with_a_tiny_keep_bytes_refolds_like_the_others_under_f6() {
+    let keep = [(65.0, usize::MAX), (65.0, usize::MAX), (65.0, 20_000)];
+    let seen = fork_copy_at(9123, &keep, 20_000, 70_000);
+    eprintln!("20 s old, member 2 with keep_bytes 20 kB: {seen:?}");
+    assert!(seen.iter().all(|(served, _)| *served), "every member refolds inside the window: {seen:?}");
+}
+
+/// (The trim; the ruling's member-specific case) A member that just re-based (a joiner, or one that took a world) holds
+/// nothing below its base, so its cut-off is its base until the window has passed since: a copy inside the window but
+/// below that base is refolded by the others and not by it. The known split, raised as the author's equivocation, which
+/// the ladder cures (agreement.md 2, the trim).
+#[test]
+fn a_member_that_just_re_based_cuts_off_at_its_base() {
+    let mut s = Sim::with(3, 9124, |c| c.keep_s = 65.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(20_000);
+    let twin = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    let (original, stamp) = (s.submitted[1][k], s.submitted_at[1][k]);
+    s.run(30_000);
+    // Member 2 re-bases 5 s back, above the copy's stamp (10 s before it).
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let base = Frame(present.0 - 300);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    let heads = super::admission::heads_below(&s, &[0, 1, 2], base);
+    s.nodes[2].rebase(crate::JoinBase { frame: base, table, heads });
+    s.run(31_000);
+    let fork = (0u16..=u16::MAX)
+        .map(|b| {
+            let mut t = twin.clone();
+            let unsigned = t.next_unsigned(Class::Input, stamp, Bytes::from(b.to_le_bytes().to_vec()));
+            t.sign(unsigned)
+        })
+        .find(|f| f.id() < original)
+        .expect("a lower-id copy");
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fork.clone()])));
+    for i in 0..3 {
+        let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(33_000);
+    let key = pe_log::ChainKey { author: s.keys.key(1), chain: fork.entry.chain };
+    for i in 0..2 {
+        let served = [
+            s.nodes[i].entries_at(stamp).map(|v| v.to_vec()),
+            pe_seams::EntrySource::entries_spilled(&s.nodes[i], stamp),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.id() == fork.id());
+        assert!(served, "member {i} refolds a copy inside the window");
+    }
+    assert!(!s.nodes[2].holds_entry(&key, &fork.id()), "member 2, cut off at its base, keeps no copy");
+    assert!(s.voids(2).is_empty(), "member 2 voided entries: {:?}", s.voids(2).len());
+}
+
+// ---- The review delta on 458b47558 (log-trim-design.md 8): a row for each High, the conditions' rows ----
+
+/// A range ask for member `author`'s chain from `from_seq`, of up to `count` entries.
+fn range_ask(s: &Sim, author: usize, from_seq: u64, count: u32) -> Vec<u8> {
+    let (key, _) = s.nodes[author].own_head().expect("an own chain");
+    crate::codec::encode(&crate::codec::Wire::FetchRange { author: key.author, chain: key.chain, from_seq, count })
+}
+
+/// The entries of `author`'s chain in member `at`'s outgoing range answers to `asker` among `out`.
+fn answered(s: &Sim, out: &[pe_seams::agree::Outgoing], asker: usize, author: usize) -> Vec<SignedEntry> {
+    let (to, a) = (s.keys.key(asker), s.keys.key(author));
+    (out.iter().filter(|o| o.to == to))
+        .filter_map(|o| match crate::codec::decode(&o.bytes) {
+            Ok(crate::codec::Wire::Entries(es)) => Some(es),
+            _ => None,
+        })
+        .flatten()
+        .filter(|e| e.entry.author == a)
+        .collect()
+}
+
+/// Whether member `i` serves entry `id` at `stamp` (from memory or the spill).
+fn serves(s: &Sim, i: usize, id: EntryRef, stamp: Frame) -> bool {
+    [s.nodes[i].entries_at(stamp).map(|v| v.to_vec()), pe_seams::EntrySource::entries_spilled(&s.nodes[i], stamp)]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.id() == id)
+}
+
+/// (@neon-reviewer's High 1, @engine-architect's M2) Member 1 falls silent for 15 s, longer than the old 600-frame read
+/// of a range ask, while member 2 is dark; member 2 comes back far below every floor and catches up by entries: its
+/// range asks read across the silence (a checkpoint after it), so member 1's entries after it link.
+#[test]
+fn a_member_back_from_dark_reads_a_range_across_an_author_s_long_silence() {
+    let mut s = Sim::with(3, 9131, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    s.partition = Some((2, 1_000, 20_000));
+    s.run(2_000);
+    // Silent: neither its per-frame hands nor its timed entries.
+    let every = s.every_ms[1];
+    (s.per_frame[1], s.every_ms[1]) = (None, 0);
+    s.run(17_000);
+    assert!(s.submitted_at[1].iter().all(|f| f.0 < 2 * 60 + 2), "member 1 wasn't silent");
+    (s.per_frame[1], s.every_ms[1]) = (Some((1, 0)), every);
+    s.run(26_000);
+    let after: Vec<(EntryRef, Frame)> = (s.submitted[1].iter().zip(&s.submitted_at[1]))
+        .filter(|(_, f)| f.0 >= 17 * 60 && f.0 < 20 * 60)
+        .map(|(e, f)| (*e, *f))
+        .collect();
+    assert!(after.len() > 100, "member 1 wrote {} entries after its silence", after.len());
+    let fin: Vec<Frame> = (0..3).map(|i| s.final_frame(i)).collect();
+    eprintln!("final frames at 26 s {fin:?}, member 2's range jobs capped {}", s.nodes[0].stats().range_capped);
+    let missing = after.iter().filter(|(e, f)| !serves(&s, 2, *e, *f)).count();
+    assert_eq!(missing, 0, "member 2 lacks {missing} of member 1's entries after its silence");
+    assert!(fin[2].0 >= 24 * 60, "member 2's settled frame didn't catch up: {fin:?}");
+    assert_eq!((0..3).map(|i| s.voids(i).len()).sum::<usize>(), 0, "voids");
+}
+
+/// (@neon-reviewer's High 3) A fork at the seq just above a member's floor, its predecessor pruned (the author was
+/// silent past `keep_s`, then wrote one entry), is found and refolded by seq at every member, alike with a member that
+/// still holds the predecessor (a larger `keep_s`): every member serves the lower-id copy and voids the same entries.
+#[test]
+fn a_fork_just_above_a_pruned_predecessor_is_refolded_alike() {
+    for seed in [9141u64, 9142] {
+        let mut s = Sim::with(3, seed, |c| c.keep_s = 1.0);
+        s.nodes[2].set_keep_for_test(30.0, usize::MAX);
+        s.clock = Clock(60);
+        s.per_frame = vec![Some((1, 0)); 3];
+        spill_some(&mut s, &[true, true, true]);
+        s.run(1_000);
+        // Silent for 0.5 s (below keep_s, so its last entry isn't the linked head when its frame goes to disk), then
+        // one entry E; the fork copy comes when E's predecessor is pruned at members 0 and 1 and E is still kept.
+        let every = s.every_ms[1];
+        (s.per_frame[1], s.every_ms[1]) = (None, 0);
+        s.run(1_500);
+        let twin = s.builders[1].clone();
+        let k = s.submitted[1].len();
+        (s.per_frame[1], s.every_ms[1]) = (Some((1, 0)), every);
+        while s.submitted[1].len() <= k {
+            let next = s.now / MS + 1;
+            s.run(next);
+        }
+        (s.per_frame[1], s.every_ms[1]) = (None, 0);
+        let (original, stamp) = (s.submitted[1][k], s.submitted_at[1][k]);
+        s.run(2_250);
+        let key = pe_log::ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
+        let fork = (0u16..=u16::MAX)
+            .map(|b| {
+                let mut t = twin.clone();
+                let unsigned = t.next_unsigned(Class::Input, stamp, Bytes::from(b.to_le_bytes().to_vec()));
+                t.sign(unsigned)
+            })
+            .find(|f| f.id() < original)
+            .expect("a lower-id copy");
+        for i in 0..2 {
+            let floor = s.nodes[i].chain_floor(&key);
+            assert_eq!(floor + 1, fork.entry.seq, "seed {seed}: member {i}'s floor isn't the fork's predecessor");
+        }
+        assert!(
+            s.nodes[2].chain_floor(&key) + 1 < fork.entry.seq,
+            "seed {seed}: member 2 doesn't hold the predecessor"
+        );
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![fork.clone()])));
+        for i in 0..3 {
+            let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+        }
+        s.run(4_000);
+        let seen: Vec<(bool, usize)> = (0..3).map(|i| (serves(&s, i, fork.id(), stamp), s.voids(i).len())).collect();
+        eprintln!("seed {seed}: (serves the copy, voids) {seen:?}");
+        for (i, (served, voids)) in seen.iter().enumerate() {
+            assert!(served, "seed {seed}: member {i} doesn't serve the lower-id copy");
+            assert_eq!(*voids, seen[2].1, "seed {seed}: member {i} voided other entries than member 2");
+        }
+    }
+}
+
+/// (@neon-reviewer's High 4; @engine-architect's row on neon's Q2) Member 0 kicks member 2, and a second branch at that
+/// seq (a fork of member 0's chain, the higher id) admits a new key D instead. Once the seq is below the floors of
+/// members 0 and 1: neither holds the losing Admit, the winning kick is in their tables, and D never is.
+#[test]
+fn a_losing_branch_admit_below_the_floor_is_not_held_and_the_winner_is_folded() {
+    use pe_seams::{Remove, RemoveReason};
+    let mut s = Sim::with(3, 9151, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    let twin = s.builders[0].clone();
+    let at = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = Remove { key: s.keys.key(2), reason: RemoveReason::Admin }.encode();
+    let unsigned = s.builders[0].next_unsigned(Class::Protocol, at, payload);
+    let kick = s.nodes[0].submit(unsigned).expect("own kick refused");
+    s.submitted[0].push(kick.id());
+    s.submitted_at[0].push(at);
+    let d = MemberKey([0xD1; 32]);
+    let loser = (1u32..10_000)
+        .map(|r| {
+            let mut t = twin.clone();
+            let u = t.next_unsigned(Class::Protocol, at, crate::node::Admit::new(d, r).encode());
+            t.sign(u)
+        })
+        .find(|e| e.id() > kick.id())
+        .expect("a higher-id Admit");
+    let t = s.now / MS;
+    s.run(t + 30);
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![loser.clone()])));
+    for i in 0..3 {
+        let _ = s.nodes[i].receive(s.keys.key(0), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(6_000);
+    let key = pe_log::ChainKey { author: s.keys.key(0), chain: loser.entry.chain };
+    for i in 0..2 {
+        assert!(s.nodes[i].chain_floor(&key) >= loser.entry.seq, "member {i}: the fork's seq isn't below the floor");
+        assert!(!s.nodes[i].holds_entry(&key, &loser.id()), "member {i} still holds the losing Admit");
+        let roles = Agreement::present_roles(&s.nodes[i]);
+        assert!(roles.iter().all(|(k, _)| *k != s.keys.key(2)), "member {i}: the winning kick isn't folded: {roles:?}");
+        assert!(roles.iter().all(|(k, _)| *k != d), "member {i}: the losing Admit is folded: {roles:?}");
+    }
+}
+
+/// (@neon-reviewer's Medium 5) Past a head below the floor, an entry still held there (a GovOp below the first pruned
+/// seq) is listed by `entries_past` beside the lower-bound item, not skipped.
+#[test]
+fn past_a_head_below_the_floor_entries_past_lists_an_entry_still_held_there() {
+    let keys = pe_seams::test_util::TestKeys::new(7, 2);
+    let mut b = EntryBuilder::new(&keys, 1);
+    let mut log = pe_log::ChainLog::new(LineId::origin());
+    let mut es: Vec<SignedEntry> = vec![b.next(Class::Protocol, Frame(100), Bytes::from_static(b"gov"))];
+    es.extend((2..=20u64).map(|s| b.next(Class::Input, Frame(190 + s), Bytes::from_static(b"x"))));
+    let key = pe_log::ChainKey::of(&es[0]);
+    for e in &es {
+        log.insert(e.clone(), &keys).unwrap();
+    }
+    for e in &es[1..10] {
+        log.prune(&key, &e.id());
+    }
+    let past = crate::node::past_by_chain(&log, &[], Frame(150), |_| true);
+    assert!(past.contains(&(key.chain, 1, Frame(100))), "seq 1, held below the floor, isn't listed: {past:?}");
+}
+
+/// (@neon-reviewer's Medium 6, @fable-reviewer's condition 3) Below the floor the proof is two distinct copies that
+/// each pass every check: a pair with one forged signature raises nothing (an honest author is never proven), and a
+/// forged third copy beside a valid pair doesn't hide it.
+#[test]
+fn below_the_floor_a_forged_copy_neither_makes_nor_hides_an_equivocation() {
+    let mut s = Sim::with(3, 9161, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    let base = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    let stamp = s.submitted_at[1][k];
+    s.run(4_000);
+    let copy = |p: u8| {
+        let mut t = base.clone();
+        let u = t.next_unsigned(Class::Input, stamp, Bytes::from(vec![p; 8]));
+        t.sign(u)
+    };
+    let (fa, fb, fc) = (copy(7), copy(8), copy(9));
+    let mut forged = fc.clone();
+    forged.sig.0[0] ^= 1;
+    let mut forged_b = fb.clone();
+    forged_b.sig.0[0] ^= 1;
+    let key = pe_log::ChainKey { author: s.keys.key(1), chain: fa.entry.chain };
+    assert!(s.nodes[0].chain_floor(&key) >= fa.entry.seq, "the place isn't below member 0's floor yet");
+    let eq = |s: &mut Sim| {
+        s.events[0].extend(s.nodes[0].events());
+        s.events[0].iter().filter(|e| matches!(e, AgreeEvent::Equivocation { .. })).count()
+    };
+    let send = |s: &mut Sim, es: Vec<SignedEntry>| {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+        let _ = s.nodes[0].receive(s.keys.key(2), Lane::Action, &bytes, HostTime(s.now));
+    };
+    send(&mut s, vec![fa.clone(), forged_b]);
+    assert_eq!(eq(&mut s), 0, "a pair with a forged copy proved an equivocation");
+    send(&mut s, vec![fa, fb, forged]);
+    assert_eq!(eq(&mut s), 1, "a forged third copy hid a valid pair");
+}
+
+/// (@engine-architect's and @fable-reviewer's fairness condition on the range jobs) Two members ask member 0 for a
+/// range far below its floor at once: both are answered, and member 1's answer comes within twice the ticks it takes
+/// alone, also while member 2 asks again every tick one seq lower than before (each lower ask replacing its job, so it
+/// never ends: the worst case once an ask from above an open job waits for it; @fable-reviewer).
+#[test]
+fn two_askers_far_below_the_floor_are_answered_in_turn_and_a_re_asker_slows_the_other_at_most_twofold() {
+    let run = |spam: Option<bool>| -> (Option<usize>, Option<usize>, usize) {
+        let mut s = Sim::with(3, 9171, |c| c.keep_s = 1.0);
+        s.clock = Clock(60);
+        // An entry every 30 frames: 16 entries span about 480 spilled frames, ten ticks of reading alone.
+        s.per_frame = vec![None; 3];
+        s.every_ms = vec![500; 3];
+        spill_some(&mut s, &[true, true, true]);
+        s.run(20_000);
+        // Small asks, so the donor's serving budget (per requester and in all) grants both whole.
+        let (a, b1) = (range_ask(&s, 2, 1, 16), range_ask(&s, 1, 1, 16));
+        // The re-asker's asks, from seq 30 down by one a tick (all below member 0's floor), then from seq 1.
+        let down: Vec<Vec<u8>> = (1..=30u64).rev().map(|q| range_ask(&s, 1, q, 16)).collect();
+        let key1 = pe_log::ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
+        assert!(s.nodes[0].chain_floor(&key1) > 30, "member 1's chain isn't pruned past seq 30 at member 0");
+        let clock = s.clock;
+        let (k1, k2) = (s.keys.key(1), s.keys.key(2));
+        let mut done: (Option<usize>, Option<usize>) = (None, None);
+        let mut jobs = 0;
+        for t in 0..400usize {
+            let at = HostTime(s.now + t as i64 * MS);
+            if t == 0 {
+                s.nodes[0].receive(k1, Lane::Protocol, &a, at).unwrap();
+            }
+            match spam {
+                Some(true) => s.nodes[0].receive(k2, Lane::Protocol, down.get(t).unwrap_or(&b1), at).unwrap(),
+                Some(false) if t == 0 => s.nodes[0].receive(k2, Lane::Protocol, &b1, at).unwrap(),
+                _ => {}
+            }
+            let out = s.nodes[0].tick(at, &clock);
+            jobs = jobs.max(s.nodes[0].stats().range_jobs);
+            if done.0.is_none() && answered(&s, &out, 1, 2).iter().any(|e| e.entry.seq == 1) {
+                done.0 = Some(t + 1);
+            }
+            if done.1.is_none() && answered(&s, &out, 2, 1).iter().any(|e| e.entry.seq <= 2) {
+                done.1 = Some(t + 1);
+            }
+        }
+        (done.0, done.1, jobs)
+    };
+    let alone = run(None);
+    let both = run(Some(false));
+    let spammed = run(Some(true));
+    eprintln!(
+        "ticks to member 1's answer (and member 2's), most jobs: alone {alone:?}, both {both:?}, spam {spammed:?}"
+    );
+    let t1 = alone.0.expect("member 1 answered alone");
+    assert!(t1 > 1, "the answer didn't take ticks: the job isn't exercised");
+    assert!(both.0.is_some_and(|t| t <= 2 * t1 + 1), "member 1 waited for member 2's range: {both:?} vs {t1}");
+    assert!(both.1.is_some(), "member 2 never answered beside member 1");
+    assert!(spammed.0.is_some_and(|t| t <= 2 * t1 + 1), "member 2's re-asks slowed member 1: {spammed:?} vs {t1}");
+    assert!(spammed.2 <= 2, "more than one job per (asker, chain): {}", spammed.2);
+}
+
+/// (Integration run 49787990516, the 3-min history-fetch row) An asker catching up a chain far below member 0's floor
+/// asks, each round, its lowest gap and the next hole above what it holds, as `ask_gaps` does (`holes_above`). While the
+/// chain's gap is long, there is a new hole above each round. The lowest gap is answered all the same: an ask for a hole
+/// doesn't replace the lowest gap's job, which left it unanswered for good and the chain linking no further at the
+/// asker (a joiner's settled frame stood at frame 573 for 6 min).
+#[test]
+fn an_asker_s_lowest_gap_is_answered_while_it_asks_for_holes_above_it_each_round() {
+    let mut s = Sim::with(3, 9175, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    // An entry every 30 frames, about 240 of them; member 0's floor on member 2's chain is far above seq 100.
+    s.per_frame = vec![None; 3];
+    s.every_ms = vec![500; 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(120_000);
+    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    assert!(s.nodes[0].chain_floor(&key) > 150, "member 2's chain isn't pruned past seq 150 at member 0");
+    let clock = s.clock;
+    let k1 = s.keys.key(1);
+    let ask_low = range_ask(&s, 2, 1, 16);
+    let (mut low, mut holes) = (None, 0usize);
+    let mut next_hole = 20u64;
+    for t in 0..300usize {
+        let at = HostTime(s.now + t as i64 * MS);
+        // A round every 20 ticks: the lowest gap first, then the next hole above what the asker holds.
+        if t % 20 == 0 {
+            if low.is_none() {
+                s.nodes[0].receive(k1, Lane::Protocol, &ask_low, at).unwrap();
+            }
+            let ask_hole = range_ask(&s, 2, next_hole, 8);
+            s.nodes[0].receive(k1, Lane::Protocol, &ask_hole, at).unwrap();
+        }
+        let out = s.nodes[0].tick(at, &clock);
+        for e in answered(&s, &out, 1, 2) {
+            if e.entry.seq == 1 && low.is_none() {
+                low = Some(t + 1);
+            }
+            if e.entry.seq >= next_hole {
+                holes += 1;
+                next_hole = e.entry.seq + 1;
+            }
+        }
+    }
+    eprintln!(
+        "the lowest gap answered after {low:?} ticks; {holes} entries above it answered, the next hole at {next_hole}"
+    );
+    assert!(low.is_some_and(|t| t <= 100), "the lowest gap went unanswered: each round's hole ask replaced its job");
+    assert!(holes > 0, "no hole above the lowest gap was answered");
+}
+
+/// (@engine-architect's row 1) Entries member 2 made while dark reach member 0 stamped below what it keeps, and link
+/// late. A range ask from far below the floor is answered with every one of them: the read merges what is final in
+/// memory for frames already on disk.
+#[test]
+fn late_linked_entries_below_the_floor_are_in_a_range_answer() {
+    let mut s = Sim::with(3, 9181, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    s.partition = Some((2, 1_000, 5_000));
+    s.run(9_000);
+    let dark: Vec<EntryRef> = (s.submitted[2].iter().zip(&s.submitted_at[2]))
+        .filter(|(_, f)| f.0 >= 70 && f.0 < 290)
+        .map(|(e, _)| *e)
+        .collect();
+    assert!(dark.len() > 100);
+    let key = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    assert!(s.nodes[0].chain_floor(&key) > 70, "member 2's chain isn't pruned past the dark window at member 0");
+    let clock = s.clock;
+    let k1 = s.keys.key(1);
+    let mut got: std::collections::BTreeSet<EntryRef> = std::collections::BTreeSet::new();
+    let mut next = 1u64;
+    for t in 0..2_000usize {
+        let at = HostTime(s.now + t as i64 * MS);
+        if t % 50 == 0 {
+            let ask = range_ask(&s, 2, next, crate::codec::MAX_FETCH as u32);
+            s.nodes[0].receive(k1, Lane::Protocol, &ask, at).unwrap();
+        }
+        let out = s.nodes[0].tick(at, &clock);
+        for e in answered(&s, &out, 1, 2) {
+            next = next.max(e.entry.seq + 1);
+            got.insert(e.id());
+        }
+        if dark.iter().all(|d| got.contains(d)) {
+            break;
+        }
+    }
+    let missing = dark.iter().filter(|d| !got.contains(d)).count();
+    assert_eq!(missing, 0, "{missing} of member 2's {} late-linked entries never answered", dark.len());
+}
+
+/// (@engine-architect's row 2, @fable-reviewer's condition) A back-stamped seq of member 2's chain links, void, and is
+/// never spilled. Member 1, dark meanwhile and back far below every floor, links across it: the entries after it are
+/// served there, and it is void there too.
+#[test]
+fn a_member_back_from_dark_links_across_a_back_stamped_seq_below_the_floor() {
+    let mut s = Sim::with(3, 9191, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)), Some((1, 0)), None];
+    s.every_ms[2] = 0;
+    spill_some(&mut s, &[true, true, true]);
+    s.run(500);
+    s.partition = Some((1, 500, 8_000));
+    s.run(1_000);
+    let p = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let mut es: Vec<SignedEntry> =
+        (0..10u64).map(|i| s.builders[2].next(Class::Input, Frame(p.0 + i), Bytes::from_static(b"a"))).collect();
+    es.push(s.builders[2].next(Class::Input, Frame(p.0 + 5), Bytes::from_static(b"back")));
+    es.extend((0..10u64).map(|i| s.builders[2].next(Class::Input, Frame(p.0 + 20 + i), Bytes::from_static(b"b"))));
+    let back = es[10].id();
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es.clone())));
+    for i in [0, 2] {
+        let _ = s.nodes[i].receive(s.keys.key(2), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(12_000);
+    // Void reasons are kept only for kept frames; the event says it.
+    let back_void = |i: usize| s.voids(i).iter().any(|(id, r, _)| *id == back && *r == VoidReason::BackStamped);
+    assert!(back_void(0), "member 0 didn't void the back-stamped seq");
+    assert!(back_void(1), "member 1 didn't link the back-stamped seq");
+    for e in &es[11..] {
+        assert!(serves(&s, 1, e.id(), e.entry.stamp), "member 1 didn't link across to seq {}", e.entry.seq);
+    }
+}
+
+/// (@neon-reviewer's Low 8) `validate` refuses a `keep_s` below the refork window and its margin.
+#[test]
+fn validate_refuses_a_keep_below_the_refork_window_and_its_margin() {
+    let keys = TestKeys::new(3, 2);
+    let mut c = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut());
+    c.ready_age = 1;
+    c.keep_s = crate::node::REFORK_WINDOW_S + crate::node::REFORK_MARGIN_S - 0.5;
+    assert!(matches!(c.validate(), Err(crate::node::ConfigError::KeepBelowRefork { .. })));
+    c.keep_s = crate::node::REFORK_WINDOW_S + crate::node::REFORK_MARGIN_S;
+    assert_eq!(c.validate(), Ok(()));
+    c.keep_s = f64::NAN;
+    assert!(c.validate().is_err(), "a NaN keep refuses");
+}
+
+/// Two entries member 1 signs at its next seq under a predecessor X nobody holds (a fabricated prev), from `twin`
+/// (member 1's builder cloned before that seq), stamped `stamp`.
+fn fabricated_pair(twin: &EntryBuilder, stamp: Frame) -> (SignedEntry, SignedEntry) {
+    let x = EntryRef(pe_seams::Hash([0x5A; 32]));
+    let make = |p: u8| {
+        let mut t = twin.clone();
+        let mut u = t.next_unsigned(Class::Input, stamp, Bytes::from(vec![p; 8]));
+        u.prev = Some(x);
+        t.sign(u)
+    };
+    (make(1), make(2))
+}
+
+/// (@design-reviewer's H1 and @engine-architect's High on the delta) At an ordinary recent seq, well above every floor
+/// and inside the refork window, two entries of member 1 sharing a predecessor nobody holds are no fork: nothing is
+/// voided, and its real entry at that seq stays served at every member.
+#[test]
+fn a_pair_under_a_predecessor_nobody_holds_voids_nothing_at_a_recent_seq() {
+    let mut s = Sim::with(3, 9201, |c| c.keep_s = 65.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(3_000);
+    let twin = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    let (real, stamp) = (s.submitted[1][k], s.submitted_at[1][k]);
+    s.run(4_000);
+    let (a, b) = fabricated_pair(&twin, stamp);
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![a, b])));
+    for i in 0..3 {
+        let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(6_000);
+    for i in 0..3 {
+        assert!(s.nodes[i].unlinked_forks > 0, "member {i}: the pair never reached intake as two branches");
+        assert_eq!(s.voids(i).len(), 0, "member {i} voided entries for a pair under an unknown predecessor");
+        assert!(serves(&s, i, real, stamp), "member {i} doesn't serve member 1's real entry at that seq");
+    }
+}
+
+/// (@engine-architect's row on the High) The same just above the floor: members 0 and 1 (keep_s 1) pruned member 1's
+/// entry at the floor, member 2 (keep_s 30) holds it. A pair at the floor's next seq under a predecessor that isn't
+/// the floor entry is no fork at any of them: the voids are equal (none), the real entry stays served.
+#[test]
+fn a_pair_just_above_the_floor_under_a_predecessor_that_isn_t_the_floor_entry_is_no_fork() {
+    let mut s = Sim::with(3, 9202, |c| c.keep_s = 1.0);
+    s.nodes[2].set_keep_for_test(30.0, usize::MAX);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    let every = s.every_ms[1];
+    (s.per_frame[1], s.every_ms[1]) = (None, 0);
+    s.run(1_500);
+    let twin = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    (s.per_frame[1], s.every_ms[1]) = (Some((1, 0)), every);
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    (s.per_frame[1], s.every_ms[1]) = (None, 0);
+    let (real, stamp) = (s.submitted[1][k], s.submitted_at[1][k]);
+    s.run(2_250);
+    let (a, b) = fabricated_pair(&twin, stamp);
+    let key = pe_log::ChainKey { author: s.keys.key(1), chain: a.entry.chain };
+    for i in 0..2 {
+        assert_eq!(
+            s.nodes[i].chain_floor(&key) + 1,
+            a.entry.seq,
+            "member {i}'s floor isn't the pair's predecessor seq"
+        );
+    }
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![a, b])));
+    for i in 0..3 {
+        let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(4_000);
+    for i in 0..3 {
+        assert!(s.nodes[i].unlinked_forks > 0, "member {i}: the pair never reached intake as two branches");
+        assert_eq!(s.voids(i).len(), 0, "member {i} voided entries for a pair under another predecessor");
+        assert!(serves(&s, i, real, stamp), "member {i} doesn't serve member 1's real entry");
+    }
+}

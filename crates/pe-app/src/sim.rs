@@ -13354,6 +13354,10 @@ pub(crate) mod tests {
     struct CliffSeen {
         /// (M2 F6) Every pair it compares by frame signatures reads in step at the end.
         in_step: bool,
+        /// (pe-log trim) The entries its chain log holds in memory at the end ([`pe_seams::AgreeStats::log_entries`]),
+        /// and its per-entry indexes' ([`pe_seams::AgreeStats::index_entries`]).
+        log_entries: usize,
+        index_entries: usize,
         /// Its published final frame.
         final_frame: u64,
         diverged: u64,
@@ -13492,6 +13496,101 @@ pub(crate) mod tests {
         refuse_catchups: bool,
         /// (S1 finding 3) Given, the dark member goes dark a second time over this window, the same way.
         again: Option<(f64, f64)>,
+    }
+
+    /// (pe-log trim; @coordinator-opus's v0.2.0 pick) A member's chain log holds about the keep window's entries,
+    /// however long the session runs: 2 members sweeping their hands for 4 min, `keep_s` 30 s. Each author makes about
+    /// 120 entries a second (measured on b0d28545b: 14,400 a minute per member at n = 2), so the window holds about
+    /// 7,200 per chain; the bound allows the window plus 30 s. Its per-entry indexes (by id, by seq, by arrival: three
+    /// each) are bounded the same way (@coordinator-opus: the whole-process growth is what players feel). Red on
+    /// b0d28545b: the log keeps every entry (57,592 at 4 min).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_long_session_s_chain_log_stays_within_the_keep_window() {
+        let keep_s = 30.0;
+        let a = Absence {
+            n: 2,
+            keep_s,
+            dark: (1.0e6, 1.0e6 + 1.0),
+            stagger_s: 0.0,
+            frames: 4 * 60 * 60,
+            cost: None,
+            spill: vec![true; 2],
+            body_bytes: None,
+            link_ms: 25,
+            in_only: false,
+            refuse_catchups: false,
+            into_dark_ms: None,
+            again: None,
+        };
+        let run = absence_run(&a);
+        let bound = 2 * 120 * (keep_s as usize + 30);
+        for (i, m) in run.members.iter().enumerate() {
+            println!(
+                "member {i}: chain log holds {} entries, indexes {} (bound {bound}, x3)",
+                m.log_entries, m.index_entries
+            );
+            assert!(m.log_entries <= bound, "member {i}'s chain log holds {} entries, past {bound}", m.log_entries);
+            assert!(m.index_entries <= 3 * bound, "member {i}'s indexes hold {}, past {}", m.index_entries, 3 * bound);
+        }
+    }
+
+    /// (pe-log trim; @engine-architect's and @fable-reviewer's rows on the design) A member away longer than `keep_s`
+    /// (the default, 70 s) catches up by entries, as before the trim: the others answer its range asks below their
+    /// floors from the spill. Three ball-pit members; member 2 dark both ways for 100 s, or hearing nothing for 90 s
+    /// while the others hear it. Every member settles to the present, in step, with no divergence, and member 2 takes
+    /// no world. Prints each member's frames back after the return, to set beside main's.
+    fn away_past_keep_s(dark: (f64, f64), in_only: bool, seed_note: &str) {
+        let keep_s = crate::genesis::world_node(
+            pe_world::preset::m1_line(),
+            Vec::new(),
+            pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line: pe_world::preset::m1_line(), height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            },
+        )
+        .keep_s;
+        let frames = ((dark.1 + 40.0) * 60.0) as u64;
+        let a = Absence {
+            n: 3,
+            keep_s,
+            dark,
+            stagger_s: 0.0,
+            frames,
+            cost: None,
+            spill: vec![true; 3],
+            body_bytes: None,
+            link_ms: 25,
+            in_only,
+            refuse_catchups: false,
+            into_dark_ms: None,
+            again: None,
+        };
+        let run = absence_run(&a);
+        println!("{seed_note}: back {:?}, own back {:?}", run.back, run.own_back);
+        for (i, m) in run.members.iter().enumerate() {
+            // (@engine-architect's condition 2 on the trim's delta) The worst tick after the return: receive, the
+            // range jobs' spill reads and the replica's re-run together.
+            println!(
+                "{seed_note}: member {i}: final {} of {frames}, log {} entries, worst tick after the return {:?}",
+                m.final_frame, m.log_entries, m.tick_max_after
+            );
+            assert!(m.final_frame + 120 >= frames, "{seed_note}: member {i} didn't settle to the present: {m:?}");
+            assert!(m.diverged == 0 && m.in_step, "{seed_note}: member {i} diverged or isn't in step: {m:?}");
+        }
+        assert_eq!(run.members[2].damaged, 0, "{seed_note}: member 2 took a world instead of catching up by entries");
+    }
+
+    #[test]
+    #[ignore = "release only: 140 s of three ball-pit members"]
+    fn a_member_dark_both_ways_past_keep_s_catches_up_by_entries() {
+        away_past_keep_s((3.0, 103.0), false, "dark both ways 100 s");
+    }
+
+    #[test]
+    #[ignore = "release only: 130 s of three ball-pit members"]
+    fn a_member_hearing_nothing_past_keep_s_catches_up_by_entries() {
+        away_past_keep_s((3.0, 93.0), true, "hearing nothing 90 s");
     }
 
     /// [`cliff_dark_run`]'s run for any [`Absence`]: `n` members of the ball pit on scripted time, 25 ms apart each
@@ -13776,6 +13875,8 @@ pub(crate) mod tests {
                     ever_lost: ever_lost[i],
                     notices: std::mem::take(&mut notices[i]),
                     lost_shown: sim.lost_shown,
+                    log_entries: sim.agree_stats().log_entries,
+                    index_entries: sim.agree_stats().index_entries,
                 }
             })
             .collect();

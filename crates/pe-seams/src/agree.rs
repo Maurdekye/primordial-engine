@@ -546,6 +546,17 @@ pub struct AgreeStats {
     /// their bytes (an estimate: payload plus 200 a record). 0 from a source without them.
     pub held_ahead: usize,
     pub held_ahead_bytes: usize,
+    /// The entries the chain log holds in memory, and their bytes (an estimate: the record plus its payload).
+    pub log_entries: usize,
+    pub log_bytes: usize,
+    /// The per-entry indexes beside the chain log, summed: by id, by seq and by arrival time.
+    pub index_entries: usize,
+    /// (The trim) Entries dropped at intake at or below their chain's floor (a copy or a fork of what was pruned).
+    pub below_floor: u64,
+    /// (The trim) Ticks that ended with a range job still reading the spill (the per-tick spill budget stopped it).
+    pub range_capped: u64,
+    /// (The trim) Range asks below a floor still being answered from the spill: at most one per (asker, chain).
+    pub range_jobs: usize,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].
