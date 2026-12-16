@@ -107,11 +107,18 @@ pub fn lower_priority() {
     }
 }
 
+/// (B8) A test's switch: domains connected in the background keep normal priority ([`background_priority`]).
+#[cfg(test)]
+pub static KEEP_NORMAL_PRIORITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// (Domain browser M2, B6) The calling simulation thread's priority as its domain is connected in the background
 /// (`true`: lowest, so it never takes frame time from the present domain) or present (`false`: normal). Windows
 /// only, where it goes both ways; on Linux a lowered thread can't be raised again without privileges, so a connected
 /// domain runs at normal priority there, and macOS sets none (as [`lower_priority`]). Best effort.
 pub fn background_priority(below: bool) {
+    // B8's measurement compares a background sim left at normal priority.
+    #[cfg(test)]
+    let below = below && !KEEP_NORMAL_PRIORITY.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     {
         unsafe extern "system" {

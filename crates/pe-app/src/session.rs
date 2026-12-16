@@ -2161,7 +2161,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-213): two tests running
+    /// 200-216): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -3005,6 +3005,117 @@ mod tests {
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (Domain browser M2, B8) The measurement, not a check (run with `--ignored --nocapture`): what a domain connected
+    /// in the background costs its own players while this machine's present domain takes every core, as VR would. X
+    /// is A's domain, with C and B in it; B is present in P, a domain of its own, or in X, the two arms alternating
+    /// window by window (away, present, away, ...) so the machine's other load falls on both alike. `PE_B8_SPIN`
+    /// threads at normal priority stand in for the present domain's load all along. Each window samples, at 10 Hz:
+    /// A's and C's settle lag (their newest frame less their agreed one, in frames) and B's lag in X (A's newest frame
+    /// less B's). `PE_B8_PAIRS` pairs (3) of `PE_B8_WINDOW_S` windows (60 s), the first 10 s of each after a travel
+    /// not sampled. `PE_B8_NORMAL=1` leaves the connected domain's sim at normal priority, for comparison.
+    #[test]
+    #[ignore = "a measurement (domain browser M2, B8), minutes long"]
+    fn measure_a_connected_domain_under_load() {
+        let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let pairs = env("PE_B8_PAIRS", 3);
+        let window = Duration::from_secs(env("PE_B8_WINDOW_S", 60));
+        let settle = Duration::from_secs(10);
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+        let spin = env("PE_B8_SPIN", cores);
+        // `PE_B8_NORMAL=1`: the connected domain's sim keeps normal priority, for the comparison.
+        let normal = env("PE_B8_NORMAL", 0) == 1;
+        crate::world::KEEP_NORMAL_PRIORITY.store(normal, Ordering::Relaxed);
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a running session");
+        // X: A opens it, C joins it.
+        let kept_a = kept();
+        let a = start(&spec(214, free_port()), &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A");
+        let join = |seed: u8, k: &Kept, spec: &Spec| {
+            let invite = a.current_invite().expect("A's invite");
+            let r = start(spec, k, &Start::Join(invite), &AtomicBool::new(false), 2).expect("a join");
+            assert!(until(LIVENESS, || !r.importing()), "{seed}'s world is in");
+            r
+        };
+        let kept_c = kept();
+        let c = join(215, &kept_c, &spec(215, free_port()));
+        // B: present in P, its own, and connected to X as a Connect would be.
+        let (spec_b, kept_b) = (spec(216, free_port()), kept());
+        let mut b_p = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own domain");
+        let kept_bx = kept_b.away();
+        let mut b_x = join(216, &kept_bx, &spec_b.away());
+        let (sa, sc, sb) = (api(&kept_a), api(&kept_c), api(&kept_bx));
+        let newest = |s: &crate::api::ApiShared| s.wait_newer(0, Duration::ZERO).1.frame().0 as i64;
+        let agreed = |s: &crate::api::ApiShared| s.agreed_snapshot().frame().0 as i64;
+        // The present domain's load: busy threads at normal priority, all along.
+        let stop = Arc::new(AtomicBool::new(false));
+        let spinners: Vec<_> = (0..spin)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for i in 0..10_000u64 {
+                            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+                        }
+                    }
+                    x
+                })
+            })
+            .collect();
+        let level = if normal { "normal" } else { "lowest" };
+        println!(
+            "b8: {cores} cores, {spin} spinners at normal priority, the connected domain's sim at {level}, {pairs} pairs              of {window:?} windows"
+        );
+        // One window: the 50th, 90th percentile and largest of each series, in frames (60 Hz: 16.7 ms each).
+        type Spread = [i64; 3];
+        let spread = |mut v: Vec<i64>| -> Spread {
+            v.sort_unstable();
+            let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+            [at(0.5), at(0.9), *v.last().expect("samples")]
+        };
+        let sample = || -> [Spread; 3] {
+            std::thread::sleep(settle);
+            let (mut la, mut lc, mut lb) = (Vec::new(), Vec::new(), Vec::new());
+            let end = Instant::now() + window - settle;
+            while Instant::now() < end {
+                la.push(newest(&sa) - agreed(&sa));
+                lc.push(newest(&sc) - agreed(&sc));
+                lb.push(newest(&sa) - newest(&sb));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            [spread(la), spread(lc), spread(lb)]
+        };
+        let mut rows = Vec::new();
+        for pair in 0..pairs {
+            let away = sample();
+            println!("b8: pair {pair} away    A settle {:?} C settle {:?} B behind {:?}", away[0], away[1], away[2]);
+            travel(&kept_b, &mut b_p, &mut b_x).expect("B travels to X");
+            let present = sample();
+            println!(
+                "b8: pair {pair} present A settle {:?} C settle {:?} B behind {:?}",
+                present[0], present[1], present[2]
+            );
+            travel(&kept_b, &mut b_x, &mut b_p).expect("B travels back to P");
+            rows.push((away, present));
+        }
+        for (i, name) in ["A settle", "C settle", "B behind"].into_iter().enumerate() {
+            let d: Vec<String> = rows
+                .iter()
+                .map(|(away, present)| format!("{:+}/{:+}", away[i][0] - present[i][0], away[i][1] - present[i][1]))
+                .collect();
+            println!("b8: {name}, away less present per pair (p50/p90, frames): {}", d.join(", "));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in spinners {
+            let _ = t.join();
+        }
+        let report = b_x.stop(&AtomicBool::new(false));
+        println!("b8: B's X sim at the end: {:?} ticks", report.stats.map(|s| s.ticks));
+        let _ = b_p.stop(&AtomicBool::new(false));
+        let _ = c.stop(&AtomicBool::new(false));
+        let _ = a.stop(&AtomicBool::new(false));
     }
 
     /// (B8) A Join while connected elsewhere: B, present in its own domain and connected to A's, joins C's by its
