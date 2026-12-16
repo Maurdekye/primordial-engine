@@ -175,6 +175,14 @@ pub trait MenuHost: Send {
     fn join_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
     }
+    /// (B7) Connect to it in the background, staying where the player is; `false` with no manager.
+    fn connect_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
+        false
+    }
+    /// (B7) Leave the connected domain with this id; `false` with no manager.
+    fn disconnect(&mut self, _id: u32) -> bool {
+        false
+    }
     /// Who may join this session's world now, and the last change's result; `None` without an Access row.
     fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
         None
@@ -496,6 +504,7 @@ impl Menu {
                 let view = self.host.sessions();
                 let (visibility, visibility_status) =
                     self.host.visibility().map_or((None, None), |(v, s)| (Some(v), s));
+                let connected = view.as_ref().map(|v| v.connected.clone()).unwrap_or_default();
                 let ctx = crate::sessions_page::Ctx {
                     listing: Some(&listing),
                     visibility,
@@ -506,6 +515,8 @@ impl Menu {
                     session_lines: plain.lines,
                     now_unix,
                     keyboard: self.keyboard,
+                    connect_room: 1 + connected.len() < crate::session::MAX_DOMAINS,
+                    connected,
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -560,6 +571,20 @@ impl Menu {
                     format!("Asking {addr}…")
                 } else {
                     "Joining by address needs the in-game sessions".into()
+                }
+            }
+            Action::Connect(addr, pinned) => {
+                if self.host.connect_address(addr.clone(), pinned) {
+                    format!("Connecting to {addr} in the background…")
+                } else {
+                    "Connecting needs the in-game sessions".into()
+                }
+            }
+            Action::Disconnect(id) => {
+                if self.host.disconnect(id) {
+                    "Disconnecting…".into()
+                } else {
+                    "Disconnecting needs the in-game sessions".into()
                 }
             }
             Action::SetVisibility(v) => {
@@ -1417,6 +1442,14 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
     }
 
+    fn connect_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Connect(addr, pinned)))
+    }
+
+    fn disconnect(&mut self, id: u32) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Disconnect(id)))
+    }
+
     fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
         let a = crate::address::access()?;
         a.cached().map(|v| (v, a.status()))
@@ -1778,6 +1811,8 @@ mod tests {
                 session_lines: plain.lines,
                 now_unix: now,
                 keyboard: true,
+                connected: Vec::new(),
+                connect_room: true,
             };
             menu.sessions_page.view(&ctx)
         };

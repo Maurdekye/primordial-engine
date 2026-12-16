@@ -1640,6 +1640,13 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   syntax only, every frame (an IP address and port, or a host name and port: `address::parse_target`); a name is looked
   up only when Join is pressed, by the session manager's thread, never the frame's. In the live v0.1.1 test, a lookup
   per frame of a half-typed `2` took 5.3 s a frame.
+- **Connect** (domain browser M2, B7, with B1's background connect): every row that can be joined (Players you've
+  been with, Favourites, On this network) and the typed address also offer Connect beside Join. Connect joins that
+  domain in the background and keeps the player where they are (`Want::Connect`), at one press, since nothing is left.
+  It is off while a swap runs, for a domain that can't be joined, and once the player is in `session::MAX_DOMAINS`
+  domains. While the player is connected to other domains, a **Connected** section after This domain lists each by
+  its label, with Disconnect (`Want::Disconnect`), which asks first ("Press again to disconnect: you leave <domain>")
+  and names that domain by its id even if the list moved. Travel joins these rows with B2.
 - **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
   a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
   under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per
