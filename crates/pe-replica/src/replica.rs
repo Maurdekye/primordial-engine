@@ -1748,9 +1748,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     hold_job: Option<HoldJob<W::Saved>>,
     /// A hold job's makings still being read in ([`HoldPrep`]); its job starts once they are complete.
     hold_prep: Option<HoldPrep<W>>,
-    /// Frames read back from the source's disk log this advance by the re-run feed and a hold job's makings together:
-    /// both draw on one [`RERUN_FEED_SPILLED`] per advance, the feed first (@engine-architect).
-    tick_spilled: u64,
+    /// [`Self::spill_reads`] when this advance began: a hold job's makings read back from disk only what this advance's
+    /// [`RERUN_FEED_SPILLED`] leaves after every other read of the advance, the re-run feed's first
+    /// (@engine-architect).
+    spill_tick_base: u64,
     /// (M2 F6 E) Each module an activation names that this machine lacks, with the first frame it was seen lacking:
     /// its `T_module` counts from there ([`Self::module_holds`]).
     module_lacking: BTreeMap<Hash, Frame>,
@@ -2246,7 +2247,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             hold_thread: None,
             hold_job: None,
             hold_prep: None,
-            tick_spilled: 0,
+            spill_tick_base: 0,
             module_lacking: BTreeMap::new(),
             module_gone: BTreeMap::new(),
             floor_rollback: false,
@@ -2678,8 +2679,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let to = if gated { self.rerun_fed } else { cap.min(Frame(self.rerun_fed.0 + RERUN_FEED_FRAMES)).min(ahead) };
         let history_wait = u64::from(self.rate.hz()) * HISTORY_FEED_WAIT_S;
         let spilled_before = self.spill_reads.load(Ordering::Relaxed);
-        while self.rerun_fed < to
-            && self.spill_reads.load(Ordering::Relaxed).saturating_sub(spilled_before) < RERUN_FEED_SPILLED
+        // While a donor's hold makings wait to be read in, the feed takes half the advance's reads back from disk, so
+        // neither starves the other and the advance's sum stays the feed's own bound (the timed 3-min row's donor, A,
+        // fed its own re-run 48 a tick, and its makings then waited 151 advances).
+        let spill_cap = if self.hold_prep.is_some() { RERUN_FEED_SPILLED / 2 } else { RERUN_FEED_SPILLED };
+        while self.rerun_fed < to && self.spill_reads.load(Ordering::Relaxed).saturating_sub(spilled_before) < spill_cap
         {
             let g = self.rerun_fed;
             // (M2 A4) A history job's gap frame at or above the source's h isn't complete yet: wait for it, no fault,
@@ -2733,8 +2737,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 Err(_) => return self.fail_rerun(),
             }
         }
-        // What the feed read back from disk this advance: a hold job's makings read only what it left.
-        self.tick_spilled += self.spill_reads.load(Ordering::Relaxed).saturating_sub(spilled_before);
         if let Some(g) = job.take_missed() {
             self.end_history();
             self.drop_rerun();
@@ -6003,7 +6005,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Reads the pending hold's entries on, oldest frame first, each frame's filtered by the cut of the set vouched at
     /// the ask: at most [`RERUN_FEED_FRAMES`] frames a call, and frames read back from the source's disk log only while
-    /// this advance's [`RERUN_FEED_SPILLED`] lasts, which the re-run feed draws on first (@engine-architect).
+    /// this advance's [`RERUN_FEED_SPILLED`] lasts after every other read of the advance (@engine-architect).
     /// `Some(true)` once every frame below the target is in; `None` for a frame the source keeps neither in memory nor
     /// on disk.
     fn read_hold_prep(&mut self, source: &dyn EntrySource) -> Option<bool> {
@@ -6013,10 +6015,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         while prep.next < end {
             let f = prep.next;
             if source.entries_at(f).is_none() {
-                if self.tick_spilled >= RERUN_FEED_SPILLED {
+                let read = self.spill_reads.load(Ordering::Relaxed).saturating_sub(self.spill_tick_base);
+                if read >= RERUN_FEED_SPILLED {
                     break;
                 }
-                self.tick_spilled += 1;
                 self.spill_reads.fetch_add(1, Ordering::Relaxed);
             }
             prep.seed.entries.insert(f, set_source.entries_for_cut(&prep.cut, f)?);
@@ -9173,7 +9175,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance {
         let mut out = Advance::default();
-        self.tick_spilled = 0;
+        self.spill_tick_base = self.spill_reads.load(Ordering::Relaxed);
         let mut budget = self.budget;
         // A span a finalize re-based excuses one report, the first after it; unused, it lapses here.
         let excused = std::mem::take(&mut self.excused);
@@ -10112,6 +10114,8 @@ mod f6e_tests {
     /// advance runs) before each.
     fn wait_hold(live: &mut ReplicaImpl<MockWorld>, s: &Source) -> Option<(Frame, Hash, Vec<ChainHead>)> {
         for _ in 0..6000 {
+            // Each poll as an advance's: its own reads back from disk.
+            live.spill_tick_base = live.spill_reads.load(Ordering::Relaxed);
             live.poll_hold(s);
             match live.hold_done() {
                 Some(HoldAt::Held(f, root, heads)) => return Some((f, root, heads)),
