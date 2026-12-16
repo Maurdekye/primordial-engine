@@ -631,9 +631,18 @@ impl Service {
             Act::TakeOut(i) if !self.here => {
                 let snap = self.snapshot();
                 let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
-                take_out_tx(&self.saved(), i, &snap, parent, head)
-                    .map(|tx| queue("Take out".into(), tx))
-                    .ok_or_else(|| "That object isn't in My Domain any more".into())
+                let saved = self.saved();
+                // (T3) A protected object kept before protections were checked, or someone else's, isn't copied out.
+                let refused = saved.subtree(i, snap.registry()).and_then(|one| {
+                    let name = offline_items(&one).first().map_or_else(|| "That object".into(), |i| i.name.clone());
+                    copy_refused(&one, self.me, &name, "take out")
+                });
+                match refused {
+                    Some(why) => Err(why),
+                    None => take_out_tx(&saved, i, &snap, parent, head)
+                        .map(|tx| queue("Take out".into(), tx))
+                        .ok_or_else(|| "That object isn't in My Domain any more".into()),
+                }
             }
             Act::TakeOut(_) => Err("You're in My Domain: everything here is already out".into()),
             Act::Keep if !self.here => {
@@ -644,6 +653,8 @@ impl Service {
                         let name = snap.name(id).unwrap_or_else(|| "The object".into());
                         let piece =
                             snap.content(&[id], Pos::ORIGIN).map_err(|e| format!("{name} can't be kept: {e:?}"));
+                        // (T3) Someone else's protected object, or one holding one, isn't kept.
+                        let piece = piece.and_then(|p| copy_refused(&p, self.me, &name, "keep").map_or(Ok(p), Err));
                         piece.and_then(|piece| {
                             self.write(&format!("Keeping {name}"), move |store| {
                                 keep(store, &piece).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
@@ -715,6 +726,28 @@ pub const KEPT_STEP: f64 = 0.6;
 pub const KEPT_HALF_WIDTH: f64 = 4.5;
 
 pub(crate) const TAKEN_OUT_REF: &str = "$t";
+
+/// (Domain browser M2, T3; world-model.md 7.8) The owner of a `Protection` row in `content` that isn't `me`, if any:
+/// a protected object, or a subtree holding one, which only its owner may copy, so neither Take out nor Keep makes a
+/// copy of it for anyone else. With no member known (`None`), every `Protection` blocks. A row that isn't an owner's
+/// key blocks too, as an owner nobody is.
+pub fn copy_blocked_by(content: &Content, me: Option<pe_seams::MemberKey>) -> Option<pe_seams::MemberKey> {
+    // The row is read as its owner's 32 bytes: a change to `Protection`'s layout (7.8's later lock flag) must come
+    // here first, or every row would block, the owner's included (@engine-architect's Low on 875939d57).
+    const _: () = assert!(std::mem::size_of::<pe_world::components::Protection>() == 32);
+    (content.items.iter().flat_map(|it| &it.rows))
+        .filter(|(c, _)| *c == ids::PROTECTION)
+        .map(|(_, b)| <[u8; 32]>::try_from(b.as_slice()).map_or(pe_seams::MemberKey([0; 32]), pe_seams::MemberKey))
+        .find(|owner| Some(*owner) != me)
+}
+
+/// Why `name` (one object and its subtree, `content`) can't be copied by `me` as `what` ("take out", "keep"):
+/// [`copy_blocked_by`], in player words.
+pub fn copy_refused(content: &Content, me: Option<pe_seams::MemberKey>, name: &str, what: &str) -> Option<String> {
+    copy_blocked_by(content, me).map(|owner| {
+        format!("{name} is protected by {}: only they can {what} a copy of it", crate::leave::player(owner))
+    })
+}
 
 /// "Take out": the change that inserts top-level item `top` of `content` (with its subtree) under `parent` (a path,
 /// such as `/Spawned` on the plane; `None` makes it a new root, as in a home). Places its footprint in front of the
@@ -1026,6 +1059,72 @@ mod tests {
         assert!(raised.raise_top(0, 1.0));
         assert!((ground_of(&snap(&raised)) - (COURT_FLOOR_Y + 1.0)).abs() < 1e-6);
         assert_eq!(ground_of(&snap(&starter())), 0.0);
+    }
+
+    /// (T3; world-model.md 7.8) A protected object, or a subtree holding one, is copied only by its owner: anyone else
+    /// is refused, saying whose it is, as is a machine with no member known; a malformed row blocks too.
+    #[test]
+    fn a_protected_object_is_copied_only_by_its_owner() {
+        use pe_seams::MemberKey;
+        use pe_world::content::Item;
+        let (ana, sam) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let plain = Content {
+            items: vec![Item { parent: None, rows: Vec::new() }, Item { parent: Some(0), rows: Vec::new() }],
+            ..Content::default()
+        };
+        assert_eq!(copy_blocked_by(&plain, Some(ana)), None);
+        let mut held = plain.clone();
+        held.items[1].rows.push((ids::PROTECTION, sam.0.to_vec()));
+        assert_eq!(copy_blocked_by(&held, Some(ana)), Some(sam), "a subtree holding a protected object");
+        assert_eq!(copy_blocked_by(&held, Some(sam)), None, "its owner copies it");
+        assert_eq!(copy_blocked_by(&held, None), Some(sam), "no member known");
+        let mut bad = plain.clone();
+        bad.items[0].rows.push((ids::PROTECTION, vec![1, 2, 3]));
+        assert!(copy_blocked_by(&bad, Some(ana)).is_some(), "a row that isn't a key blocks");
+        let why = copy_refused(&held, Some(ana), "The lamp", "keep").unwrap();
+        assert!(
+            why.starts_with("The lamp is protected by ") && why.ends_with("only they can keep a copy of it"),
+            "{why}"
+        );
+    }
+
+    /// (T3) Away from home, Take out of a saved object someone else protected is refused before anything is asked of
+    /// the session, saying whose it is; its owner's own Take out goes on to the session as before.
+    #[test]
+    fn take_out_refuses_a_saved_object_someone_else_protected() {
+        use pe_seams::MemberKey;
+        let (ana, sam) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-protected-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::home::Store::at(dir.clone());
+        let mut home = starter();
+        let top = home.tops().nth(1).expect("a starter object");
+        home.items[top as usize].rows.push((ids::PROTECTION, sam.0.to_vec()));
+        home.items[top as usize].rows.sort_by_key(|r| r.0);
+        store.save(&home).unwrap();
+        let service = |me: MemberKey| {
+            let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+            w.set_frame(pe_seams::Frame(1));
+            let facts = crate::api::Facts {
+                world_name: "Plane".into(),
+                line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+                rate: pe_seams::SimRate::DEFAULT,
+                me: Some(me),
+            };
+            let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+            Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), Some(me))
+        };
+        let as_ana = service(ana);
+        let page = as_ana.page();
+        let name = offline_items(&home)[top as usize].name.clone();
+        let Key::Saved(t) = page.items.iter().find(|i| i.name == name).expect("the protected object").key else {
+            panic!("a saved object")
+        };
+        let line = as_ana.act(Act::TakeOut(t), None);
+        assert!(line.contains("is protected by") && line.contains("take out"), "{line}");
+        let line = service(sam).act(Act::TakeOut(t), None);
+        assert!(!line.contains("protected"), "its owner's Take out goes on: {line}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Away from home, the page reads the saved home without writing anything, and a move is written off the

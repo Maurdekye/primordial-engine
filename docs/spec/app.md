@@ -1315,6 +1315,11 @@ the user's rulings, 11-27; @coordinator-opus).
   scripts aren't kept yet" on the page.
 - **Away from home** the page reads the saved file only when it changes, and never writes while reading. Move, Keep
   and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
+- **Protected objects aren't copied** (domain browser M2, T3; world-model.md 7.8: only a protected object's owner
+  may copy it): Keep in My Domain refuses an object someone else protected, or one holding such an object, and Take
+  out refuses a saved one (kept before this check, or saved as such), each saying whose it is ("The lamp is protected
+  by Player 927308f5: only they can keep a copy of it"). Its owner's own Keep and Take out go on. A machine with no
+  member known copies no protected object (`mydomain::copy_blocked_by`).
 - **The built-ins** (@ticket:primordial-engine/my-domain-part-4-built-ins-as-a-local-read-only-d; the user's
   ruling, 11-28): the objects that ship with the game (pe-world's `preset::home::starter`) are a local, read-only
   domain, "Built-ins", a tab on the My Domain page. It arranges its icons and labels in a grid. The home tab
