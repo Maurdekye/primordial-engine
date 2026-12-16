@@ -8106,8 +8106,8 @@ fn the_outcome_window_is_the_refork_window_plus_its_margin() {
 
 /// (Outcomes floor, row (b)) An ordinary late entry's swap, with the floor moving below it, itemises its corrections
 /// as it did with no floor: the same records with the same `corrected` marks, nothing told coarsely, and the same
-/// outcomes. Window 240 frames; the late delete at 600 arrives at 660, above h (560) and below the live floor (620). A late entry above h is always above
-/// the floor, which is at most the final frame told: only a repair re-runs below it.
+/// outcomes. Window 240 frames; the late delete at 600 arrives at 660, above h (560) and below the live floor (620),
+/// so it re-runs from above the history's tail, which here is above the floor.
 #[test]
 fn a_swap_inside_the_outcome_window_itemises_its_corrections_as_without_the_floor() {
     let (run, control) = floor_swap_and_control(240, 600, 660, None);
@@ -8136,7 +8136,10 @@ fn a_swap_inside_the_outcome_window_itemises_its_corrections_as_without_the_floo
 /// ([`pe_seams::agree::REFORK_MARGIN_S`] at the rate, 300 frames), so the floor trails the present by at least 540. A
 /// repair's history job re-runs from 576, exactly the scaled window below the present (816), with the floor already
 /// past 200; the late delete at 600 is in its span. Its swap is in inside the margin, the floor is still below 576
-/// then, and every record is itemised as without the floor.
+/// then, and every record is itemised as without the floor. The replica never sees a refork as such: an agreement
+/// branch change up to the refork window deep reaches it as a re-run from that frame, below the tail by the history
+/// path (or an import, which tells `unknown` anyway). So a history re-run from the present less the refork window is
+/// the deepest refork the replica can be asked to itemise (@engine-architect).
 #[test]
 fn a_re_run_from_the_refork_window_s_edge_is_itemised_in_full() {
     let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());

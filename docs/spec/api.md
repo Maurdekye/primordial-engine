@@ -332,9 +332,9 @@ with `not_ready`.
 - **Corrections are itemised only inside a window** (the outcomes floor; the coordinator's 12-16 ruling): the replica
   keeps the verdicts it told for the last `REFORK_WINDOW` and keep_s's margin (about 65 s), or back to the settled frame
   if that is earlier (a settled frame that stands still keeps more), and compares a re-step's verdicts with them there.
-  A repair that re-steps frames below that floor (a divergence repair older than the window) is told coarsely: one
-  `corrections_unlisted` session item naming the span, and `unknown` with `repaired_at` for every change still tracked
-  with a step in it (5.4).
+  A re-step below that floor (older than the window and below the final frame told, such as a divergence repair's)
+  is told coarsely: one `corrections_unlisted` session item naming the span, and `unknown` with `repaired_at` for
+  every change still tracked with a step in it (5.4).
 - `session`'s `members` give each linked member this machine hasn't heard acting past the bound
   `not_responding_s`: the seconds since (S6 v1.16; app.md 4, "A member that isn't responding"; agreement.md 8). It is
   this machine's judgement alone, and left out while the member is heard.
@@ -1063,7 +1063,8 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
 - `settled` and the statuses agree: a change reads `settled` only once a cut includes it *and* the settled frame (Cv's,
   the same cut `settled` answers from) is past it (5.3.2), so a change told settled is always in `settled`'s state.
 - **The outcome floor:** the replica keeps the verdicts it told only down to its outcome floor (the settled frame
-  or the window of 5.1, whichever is lower, never moving down), so its memory doesn't grow with the session. A
+  or the window of 5.1, whichever is lower, never moving down except at an import, which starts it at the import's
+  frame), so its memory doesn't grow with the session. A
   repair below it carries the span in the view (`FrameView::unlisted_corrections`, with the repair's frame), which
   pe-app hands to the change log before the view's records (`ChangeLog::unlisted`): the coarse tell of 5.4.
 - The change stream behind `watch` and the history index are built from the change records. The stream keeps the

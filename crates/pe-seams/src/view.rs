@@ -465,11 +465,11 @@ pub struct StepRecord {
 /// `[from, to)` a swap re-stepped below the replica's outcome floor `to`. A replica keeps the outcome it told for each
 /// entry only within [`crate::agree::OUTCOMES_WINDOW_S`] of its present and above its final frame, so it can't compare
 /// an older re-step with what it told: the verdicts there may have changed, and none of them is itemised in
-/// [`FrameView::changes`]. It is set whenever a swap re-steps there, changed or not; only a divergence repair older
-/// than the window does. From `to` up, a swap's corrections are itemised as [`StepRecord::corrected`] records, as
-/// before. Two swaps before one publication give one span, from the lower `from` to the higher `to`, at the later
-/// swap's cut. A reader that tracks verdicts treats those it holds in the span as unknown at `repaired_at` (WorldApi:
-/// one `session` item, and `unknown` with `repaired_at`, api.md 5.4).
+/// [`FrameView::changes`]. It is set whenever a swap re-steps there, changed or not: a re-step older than the window
+/// and below the final frame told, such as a divergence repair's (@fable-reviewer). From `to` up, a swap's corrections
+/// are itemised as [`StepRecord::corrected`] records, as before. Two swaps before one publication give one span, from
+/// the lower `from` to the higher `to`, at the later swap's T. A reader that tracks verdicts treats those it holds in
+/// the span as unknown at `repaired_at` (WorldApi: one `session` item, and `unknown` with `repaired_at`, api.md 5.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnlistedCorrections {
     pub from: Frame,

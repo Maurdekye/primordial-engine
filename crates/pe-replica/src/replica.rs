@@ -3630,7 +3630,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // Nothing below the bound was ever this member's to tell: no outcome stays there, the old line's included.
         self.outcomes.drop_below(self.notes_from);
-        self.swap_kept.records.retain(|(r, _)| r.frame < noted);
+        // This swap re-stepped from `reach`: the kept records there are the replaced line's. It keeps none of its own
+        // in `[reach, noted)`, below the outcome floor (@design-reviewer's L1).
+        self.swap_kept.records.retain(|(r, _)| r.frame < reach);
         let _ = self.swap_kept.acts.split_off(&reach);
         self.swap_kept.acts.extend(swap.acts.range(reach..t.max(reach)).map(|(f, a)| (*f, a.clone())));
         self.swap_kept.from = Some(self.swap_kept.from.map_or(noted, |f| f.min(noted)));

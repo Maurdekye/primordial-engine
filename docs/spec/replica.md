@@ -2634,9 +2634,14 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
     from where the swap reached to the floor, repaired at T (merged across swaps before one view), set whether or not
     anything changed there, and `swap_below_outcomes_floor` counts the swap's records there. pe-api tells it as one
     `session` item and marks the changes it tracks in the span `unknown` with `repaired_at` (api.md 5.4).
-  - Only a repair reaches below it: an ordinary late entry comes above h (below the history's tail no ordinary
-    re-run starts), and the floor is at most the final frame told. A late entry the agreement still reforks for is
-    inside the window; the margin covers the job's time to its install.
+  - What reaches below it is a re-step older than the window and below the final frame told: a repair's history
+    swap. An ordinary re-run starts at or above the history's tail, and the floor is at most the final frame told;
+    the tail can sit below the final frame told while h stalls far behind (a silent member), so a late entry between
+    the two would also be told coarsely, which is the ruled behaviour (@fable-reviewer). A late entry the agreement
+    still reforks for is inside the window; the margin covers the job's time to its install. The replica never sees
+    a refork as such: an agreement branch change reaches it as a re-run from that frame, below the tail by the
+    history path or an import, so row (c)'s history re-run from the refork window's edge is the deepest refork it can
+    be asked to itemise (@engine-architect).
   - The activation records keep their old reach: they are few, and `acts_played` keeps their keys. `played` and
     `acts_played` take no new floor: they hold only frames with effects or activations.
   - Limits, recorded and not fixed: memory is bounded only while the final frame moves (a silent member holds it,

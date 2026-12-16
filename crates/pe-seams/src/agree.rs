@@ -113,8 +113,9 @@ pub const REFORK_MARGIN_S: f64 = 5.0;
 
 /// (Outcomes floor; @coordinator-opus's ruling on @engine-architect's design, 2026-12-16) How far below its present a
 /// replica keeps the outcome it told for each entry, seconds: the refork window plus the margin `keep_s` gets. A late
-/// entry the agreement still reforks for is inside it, so its corrections are itemised; a swap below it (a divergence
-/// repair older than this) is told coarsely ([`crate::view::FrameView::unlisted_corrections`]).
+/// entry the agreement still reforks for is inside it, so its corrections are itemised; a re-step older than it and
+/// below the final frame told (a divergence repair's) is told coarsely
+/// ([`crate::view::FrameView::unlisted_corrections`]).
 pub const OUTCOMES_WINDOW_S: f64 = REFORK_WINDOW_S + REFORK_MARGIN_S;
 
 /// The payload of a member's graceful leave (agreement.md 8): a [`Class::Protocol`](crate::Class::Protocol) entry
