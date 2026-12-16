@@ -3191,7 +3191,8 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   bodies has nothing to be away with. Phase 1 (8.1), with the releases: a pose input of the same frame applies first,
   so `Away` wins its frame [V pe-world `an_away_entry_shows_the_body_idle_and_lets_go_of_what_it_holds`,
   `an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_then`,
-  `an_away_entry_is_its_owner_s_and_round_trips`].
+  `an_away_entry_is_its_owner_s_and_round_trips`,
+  `a_late_move_from_before_away_never_previews_over_the_idle_body_and_a_first_move_after_away_takes_no_step`].
 - **The frame, as pe-replica's drive runs it** (@engine-architect, L3): each body's `Player` row into L1's
   `MoverInput` (`walk_axes` in pe-physics turns heading plus stick yaw into world axes with the fork's trig), then
   `move_player` in id order, then the hand targets from the returned pose times each hand's local transform, then the

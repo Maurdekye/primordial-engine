@@ -1054,4 +1054,21 @@ fn a_late_move_from_before_away_never_previews_over_the_idle_body_and_a_first_mo
     let late: SignedEntry = b.next(Class::Input, Frame(2), Bytes::from(walk([0.2, 1.6, 0.0]).encode()));
     assert_eq!(w.preview_move(Frame(2), Frame(6), &late), None, "older than the Away");
     assert_eq!(player(&w, body).away, 1);
+    // A body that never moved, went away and came back by a hand input: a late Move from before the Away still
+    // doesn't preview (the row keeps the Away's stamp).
+    let mut w = plane();
+    let left = hands_of(&w, me)[0];
+    assert!(applied(&input(&mut w, 5, &mut b, &Input::Away { body }).0));
+    let pose = BodyHandPose {
+        offset: Offset([-0.25, 1.2, 0.3]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 0.0,
+        engaged: false,
+        fingers: None,
+    };
+    assert!(applied(&input(&mut w, 6, &mut b, &Input::BodyHand { hand: left, poses: vec![pose], hold: 0 }).0));
+    let p = player(&w, body);
+    assert_eq!((p.away, p.stamp, p.span), (0, 5, 0));
+    let late: SignedEntry = b.next(Class::Input, Frame(4), Bytes::from(walk([0.2, 1.6, 0.0]).encode()));
+    assert_eq!(w.preview_move(Frame(4), Frame(7), &late), None, "older than the Away the body came back from");
 }

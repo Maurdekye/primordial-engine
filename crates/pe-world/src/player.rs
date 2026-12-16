@@ -367,8 +367,9 @@ impl World {
         let Some(crate::Input::Move { body, .. }) = crate::Input::decode(&entry.entry.payload) else { return None };
         let before = *self.store.get::<Player>(body)?;
         // A row at this stamp or newer is newer than the late Move: its own Move's, or an `Away`'s (which keeps a span
-        // of 0 when the body never moved), so a Move from before the owner went away never previews over the idle body.
-        if (before.span > 0 || before.away != 0) && before.stamp >= stamp.0 {
+        // of 0 when the body never moved, and whose stamp stays after a hand input brings the body back), so a Move
+        // from before the owner went away never previews over the body (@neon-reviewer's M2 and Low 1).
+        if (before.span > 0 || before.away != 0 || before.stamp > 0) && before.stamp >= stamp.0 {
             return None;
         }
         let seq = self.input_seq;
