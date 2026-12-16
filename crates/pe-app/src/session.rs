@@ -252,13 +252,52 @@ impl Spec {
     /// the same interface, since the present session holds the set one, and the same advertised addresses on that
     /// port (net.rs puts the port in). No agent and no replay check: both are the present session's.
     pub fn away(&self) -> Spec {
+        Spec { check_replay: false, mcp: None, ..self.any_port() }
+    }
+
+    /// This spec on a port of the OS's choice, on the same interface and with the same advertised addresses on that
+    /// port (net.rs puts the port in): for a domain connected in the background, and (B5) for a present session that
+    /// starts while a connected one holds the set port, which the card then names (`crate::address`, "Present at").
+    pub fn any_port(&self) -> Spec {
         Spec {
             listen: SocketAddr::new(self.listen.ip(), 0),
             advertise: self.advertise.iter().map(|a| SocketAddr::new(a.ip(), 0)).collect(),
-            check_replay: false,
-            mcp: None,
             ..self.clone()
         }
+    }
+}
+
+/// (B5) The card keeper's part in the manager (`crate::keeper`): whether a session among `present` and `away` holds
+/// `port`, the set one.
+fn holds(port: u16, present: Option<&Running>, away: &[(u32, Running)]) -> bool {
+    present.into_iter().chain(away.iter().map(|(_, r)| r)).any(|r| r.port == Some(port))
+}
+
+/// (B5) After a session went: when none left holds the set port (`spec.listen`'s) while some remain, the keeper takes
+/// it and answers there for the present session; once none remains, or the port is held again, it lets go. Nothing for
+/// port 0 (no set port).
+fn keep_card(
+    keeper: &mut Option<crate::keeper::Keeper>,
+    spec: &Spec,
+    kept: &Kept,
+    present: Option<&Running>,
+    away: &[(u32, Running)],
+) {
+    let port = spec.listen.port();
+    // Only for networked sessions: a domain alone or the built-ins has no card to answer with (@neon-reviewer's Low 1).
+    let networked = present.into_iter().chain(away.iter().map(|(_, r)| r)).any(|r| r.port.is_some());
+    let wanted = port != 0 && networked && !holds(port, present, away);
+    match (wanted, keeper.is_some()) {
+        (true, false) => match crate::keeper::Keeper::start(spec.listen, kept.presence.clone()) {
+            Ok(k) => *keeper = Some(k),
+            Err(e) => crate::err!("pe-app: the card keeper couldn't hold {}: {e}", spec.listen),
+        },
+        (false, true) => {
+            if let Some(k) = keeper.take() {
+                k.release();
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1483,6 +1522,8 @@ fn manage(
     let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
+    // (B5) The card keeper, while no session holds the set port.
+    let mut keeper: Option<crate::keeper::Keeper> = None;
     loop {
         // (Q10) How far behind each domain runs, every pass: after whatever the last want changed (a Travel's
         // present domain is no longer named as behind), and at least every BEHIND_POLL (@design-reviewer's L2).
@@ -1619,6 +1660,7 @@ fn manage(
                     // Its leave goes out in full, as the run's final one does: only a second Quit (`cut`) ends the
                     // wait early.
                     disconnect(r, cut);
+                    keep_card(&mut keeper, spec, kept, current.as_ref(), &away);
                 }
                 continue;
             }
@@ -1684,6 +1726,7 @@ fn manage(
                     show_away(view, &away, &joins);
                     set_view(view, |v| v.failure = Some(format!("Disconnected from {label}: {why}")));
                     disconnect(r, &AtomicBool::new(true));
+                    keep_card(&mut keeper, spec, kept, current.as_ref(), &away);
                 }
                 continue;
             }
@@ -1711,7 +1754,21 @@ fn manage(
         cancel.store(false, Ordering::Release);
         ordinal += 1;
         let before = view.lock().unwrap_or_else(|e| e.into_inner()).failure.clone();
-        current = swap_in(spec, kept, &next, view, cancel, quitting, tx, &mut ordinal);
+        // (B5) The new present session takes the set port, which the keeper lets go of, unless a connected session
+        // holds it: then a port of the OS's choice at once, which the cards name (neon's Low 7 on B2).
+        let here = if holds(spec.listen.port(), None, &away) {
+            spec.any_port()
+        } else {
+            if let Some(k) = keeper.take() {
+                k.release();
+            }
+            spec.clone()
+        };
+        current = swap_in(&here, kept, &next, view, cancel, quitting, tx, &mut ordinal);
+        // A Quit meanwhile ends the run below: no keeper to start and release at once (@neon-reviewer's Low 2).
+        if !quitting.load(Ordering::Acquire) {
+            keep_card(&mut keeper, spec, kept, current.as_ref(), &away);
+        }
         if let Some(r) = current.as_mut().filter(|r| matches!(r.role, Role::Joiner { .. })) {
             r.asked = last_join.clone();
         }
@@ -1788,6 +1845,9 @@ fn manage(
         }
         current.take().and_then(|r| stop(r, kept, view, cut))
     });
+    if let Some(k) = keeper.take() {
+        k.release();
+    }
     set_view(view, |v| v.connected.clear());
     kept.status.set_override(None);
     leave
@@ -2292,7 +2352,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, and the present port's 70-71): two tests running
+    /// 200-218, and the present port's 70-71 and 86-89): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2626,10 +2686,24 @@ mod tests {
     /// How long a test's single status query waits.
     const WAIT_CARD: Duration = Duration::from_millis(300);
 
-    /// How many players `at`'s card counts now, if it answers.
+    /// How many players `at`'s card counts now, if it answers within `ASK_CARD`. One query is one datagram each way,
+    /// and on a loaded machine one is sometimes lost or late (seen on Windows CI and under a full test run), so it asks
+    /// again until it hears or `ASK_CARD` runs out.
     fn players_at(at: SocketAddr) -> Option<u16> {
-        crate::address::query(at, Duration::from_millis(300)).ok().map(|f| f.card.players)
+        let end = std::time::Instant::now() + ASK_CARD;
+        loop {
+            if let Ok(f) = crate::address::query(at, WAIT_CARD) {
+                return Some(f.card.players);
+            }
+            if std::time::Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
+
+    /// How long [`players_at`] keeps asking a card that hasn't answered.
+    const ASK_CARD: Duration = Duration::from_secs(5);
 
     /// (Domain browser M2, background connect, B1) B, in a domain of its own, connects to A's domain by its address in
     /// the background: B joins A's domain (A's card counts two players) while it stays present where it was, its own
@@ -2726,6 +2800,129 @@ mod tests {
         assert_eq!((invite.addrs, MemberKey(found.card.key)), (vec![at_b], b_key), "it follows B to its domain");
         let own = crate::address::query(at_b, WAIT_CARD).expect("B's present card");
         assert_eq!(crate::address::redirect(&own.card, at_b), None, "B's present card names no other port");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// B's own domain, opened at its set port and visible on the LAN, under its manager: the manager, B's key and the
+    /// set address.
+    fn visible_b(seed: u8) -> (Manager, Kept, MemberKey, SocketAddr) {
+        use pe_world::components::Visibility;
+        let mut spec_b = spec(seed, free_port());
+        spec_b.preset = pe_world::preset::Preset::Plane;
+        let kept_b = kept();
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let b_key = b.me.expect("B's member");
+        let at_b = SocketAddr::from(([127, 0, 0, 1], spec_b.listen.port()));
+        let access = b.access.clone().expect("B's access handle");
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().is_some_and(|s| s.contains("refused")) {
+                    access.set(Visibility::Lan);
+                }
+                access.now().is_ok_and(|v| v == Visibility::Lan) && crate::address::query(at_b, WAIT_CARD).is_ok()
+            }),
+            "B's own card answers: {:?}",
+            access.status()
+        );
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        (m, kept_b, b_key, at_b)
+    }
+
+    /// B connects to A's domain in the background and travels there: its own domain stays connected, on the set port.
+    fn travel_to(ask: &Asker, at_a: SocketAddr, a_key: MemberKey) {
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(
+            until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)),
+            "B connected: {:?}",
+            ask.view()
+        );
+        let there = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Travel(there)));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && (v.role == Some(Role::Joiner { opener: a_key }) || v.failure.is_some())
+            }),
+            "B travelled: {:?}",
+            ask.view()
+        );
+        assert_eq!(ask.view().failure, None);
+    }
+
+    /// (B5 slice 2, @engine-architect's rule 3) B travels to A's domain, then leaves its own, the session on the set
+    /// port: the card keeper holds that port and answers with B's present card, and a join asked there follows B to
+    /// its present port. A New session then takes the set port back from the keeper and answers there itself. Red
+    /// without the keeper (nothing answers at the set port).
+    #[test]
+    fn the_keeper_answers_at_the_set_port_while_the_player_is_elsewhere_and_lets_go_for_a_new_session() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(86, free_port());
+        let (m, kept_b, b_key, at_b) = visible_b(87);
+        let ask = m.asker();
+        travel_to(&ask, at_a, a_key);
+        let home = ask.view().connected[0].clone();
+        assert_eq!(home.port, Some(at_b.port()), "B's own domain holds the set port");
+        let present = kept_b.presence.port().expect("B is present in A's domain");
+        assert_ne!(present, at_b.port());
+        assert!(ask.ask(Want::Disconnect(home.id)));
+        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+        // The keeper answers at the set port with B's present card, which names its own port.
+        assert!(
+            until(Duration::from_secs(20), || crate::address::query(at_b, WAIT_CARD)
+                .is_ok_and(|f| f.card.present == Some(pe_net_crypto::status::Present::Here(present)))),
+            "the keeper answers with B's present card: {:?}",
+            crate::address::query(at_b, WAIT_CARD).map(|f| (f.card.label, f.card.present))
+        );
+        let (invite, found) = crate::address::resolve(at_b, None).expect("a join asked at the set port");
+        let to_present = SocketAddr::from(([127, 0, 0, 1], present));
+        assert_eq!((invite.addrs, MemberKey(found.card.key)), (vec![to_present], b_key), "it follows B there");
+        // A New session takes the set port back from the keeper.
+        assert!(ask.ask(Want::New));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && matches!(v.role, Some(Role::Opener { .. }))
+            }),
+            "B's new domain: {:?}",
+            ask.view()
+        );
+        assert_eq!(kept_b.presence.port(), Some(at_b.port()), "the new session has the set port");
+        assert!(
+            until(Duration::from_secs(60), || crate::address::query(at_b, WAIT_CARD)
+                .is_ok_and(|f| crate::address::redirect(&f.card, at_b).is_none())),
+            "the new session answers at the set port itself"
+        );
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B5 slice 2, @neon-reviewer's Low 7 on B2) While a connected domain holds the set port, a New session takes a
+    /// port of the OS's choice at once, with no wait for the set one and no "port was busy" warning. Red when the new
+    /// session binds the set port (it waits, then warns).
+    #[test]
+    fn a_new_session_while_a_connected_one_holds_the_set_port_binds_another_at_once() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(88, free_port());
+        let (m, kept_b, _, at_b) = visible_b(89);
+        let ask = m.asker();
+        travel_to(&ask, at_a, a_key);
+        // Back to B's own domain's connected list, the present one A's: a New replaces A's session.
+        assert!(ask.ask(Want::New));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                v.step.is_none() && matches!(v.role, Some(Role::Opener { .. }))
+            }),
+            "B's new domain: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert!(matches!(&v.role, Some(Role::Opener { warning: None, .. })), "no port warning: {:?}", v.role);
+        assert_eq!(v.failure, None);
+        assert!(v.connected.iter().any(|c| c.port == Some(at_b.port())), "the connected one keeps the set port");
+        let present = kept_b.presence.port().expect("the new session is present");
+        assert_ne!(present, at_b.port(), "the new session took another port");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }

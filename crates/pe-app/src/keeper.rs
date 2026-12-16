@@ -294,6 +294,7 @@ mod tests {
             label: label.into(),
             admins: vec![],
             present,
+            line: None,
         };
         card.sign(&id).unwrap()
     }

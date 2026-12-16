@@ -19,13 +19,17 @@
 //!   card says which: the player is present elsewhere ([`Present::Elsewhere`]: the card's own domain can still be
 //!   joined where it answered), or this card's domain is the present one ([`Present::Here`]: join it at that port,
 //!   never where it answered, which may be the card keeper, which takes no connection).
+//! - **The line** (version 2): the session's line id ([`StatusCard::line`]), the same on every member's card, so an
+//!   asker can tell which of the domains it knows a card is for (one it is already in, for one). It is the line's,
+//!   not a lasting domain id: it changes when the line does (a desync repair that splits lines).
 //!
 //! Layout (integers big-endian; a string is a length byte and its UTF-8):
 //! `"PEc2"`, key (32), issued (u64 unix s), ticket (8), ticket expiry (u64 unix s), pin flag (u8) [epoch (u64),
 //! members (32)], visibility (u8), players (u16), most players (u16, 0 = no limit), joinable flag (u8)
 //! [why (string)], build (string), label (string), admins (u8, then each a string), present flag (u8: 0 none,
-//! 1 elsewhere, 2 here) [port (u16), never 0], signature (64) over [`SIGNING_PREFIX`] and everything before it.
-//! Version 1 (`"PEc1"`) is the same without the present flag; it is still read, as a card with no present port, so
+//! 1 elsewhere, 2 here) [port (u16), never 0], line flag (u8) [line id (32)], signature (64) over
+//! [`SIGNING_PREFIX`] and everything before it.
+//! Version 1 (`"PEc1"`) is the same without the present and line flags; it is still read, as a card with neither, so
 //! an older build's domain shows as another build instead of as a bad card.
 
 use crate::identity::{Identity, Invite, PeerId, Pin};
@@ -145,6 +149,9 @@ pub struct StatusCard {
     /// Where this machine's player is present, on the address that answered (M2's B5, [`Present`]): set when a query
     /// there should follow the player to another of the machine's ports. `None` in a version 1 card.
     pub present: Option<Present>,
+    /// The session's line id (`pe_core::LineId`'s bytes): the same on every member's card, and changed when the line
+    /// is (never a lasting domain id). `None` in a version 1 card.
+    pub line: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +235,13 @@ impl StatusCard {
             }
             None => b.push(0),
         }
+        match &self.line {
+            Some(d) => {
+                b.push(1);
+                b.extend_from_slice(d);
+            }
+            None => b.push(0),
+        }
         let sig = identity.sign_raw(&[SIGNING_PREFIX, &b].concat());
         b.extend_from_slice(&sig);
         Ok(b)
@@ -280,6 +294,11 @@ impl StatusCard {
             }
             _ => return Err(CardError::Malformed("present flag")),
         };
+        let line = match if v2 { r.u8()? } else { 0 } {
+            0 => None,
+            1 => Some(r.array()?),
+            _ => return Err(CardError::Malformed("line flag")),
+        };
         if !r.0.is_empty() {
             return Err(CardError::Malformed("bytes left over"));
         }
@@ -297,6 +316,7 @@ impl StatusCard {
             label,
             admins,
             present,
+            line,
         })
     }
 
@@ -373,6 +393,7 @@ mod tests {
             label: "Sam's domain".into(),
             admins: vec!["Sam".into()],
             present: None,
+            line: Some([5; 32]),
         }
     }
 
@@ -384,6 +405,7 @@ mod tests {
             label: "é".repeat(MAX_LABEL / 2),
             admins: vec!["n".repeat(MAX_NAME); MAX_ADMINS],
             present: Some(Present::Elsewhere(u16::MAX)),
+            line: Some([0xff; 32]),
             ..card(id)
         }
     }
@@ -420,29 +442,40 @@ mod tests {
             Err(CardError::Field("present port (0)"))
         );
         // Version 1: the same body without the present flag, under the same prefix.
-        let v2 = card(&id).sign(&id).unwrap();
-        let mut body = v2[..v2.len() - 64 - 1].to_vec();
+        let v2 = StatusCard { line: None, ..card(&id) }.sign(&id).unwrap();
+        let mut body = v2[..v2.len() - 64 - 2].to_vec();
         body[..4].copy_from_slice(b"PEc1");
         let sig = id.sign_raw(&[SIGNING_PREFIX, &body].concat());
         let v1 = [body, sig.to_vec()].concat();
-        assert_eq!(StatusCard::verify(&v1).unwrap(), card(&id), "a version 1 card has no present port");
+        assert_eq!(
+            StatusCard::verify(&v1).unwrap(),
+            StatusCard { line: None, ..card(&id) },
+            "a version 1 card has no present port and no domain"
+        );
         // A version 2 card cut back to version 1's length (no present flag), with a port of 0, or with a flag no
         // version names, isn't a card.
-        let mut cut = v2[..v2.len() - 64 - 1].to_vec();
+        let mut cut = v2[..v2.len() - 64 - 2].to_vec();
         cut[..4].copy_from_slice(b"PEc2");
         let resigned = [cut.clone(), id.sign_raw(&[SIGNING_PREFIX, &cut].concat()).to_vec()].concat();
         assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("too short")));
-        let mut zero = at.sign(&id).unwrap();
-        let n = zero.len() - 64;
-        zero[n - 2..n].copy_from_slice(&[0, 0]);
-        let body = zero[..n].to_vec();
-        let resigned = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
-        assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("present port")));
-        let mut three = at.sign(&id).unwrap();
-        three[n - 3] = 3;
-        let body = three[..n].to_vec();
-        let resigned = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
-        assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("present flag")));
+        // The tail of a card with no line: present flag, port (2), line flag 0.
+        let bare = StatusCard { line: None, ..at.clone() };
+        let resign = |f: &dyn Fn(&mut Vec<u8>, usize)| {
+            let mut b = bare.sign(&id).unwrap();
+            let n = b.len() - 64;
+            f(&mut b, n);
+            let body = b[..n].to_vec();
+            [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat()
+        };
+        let zero = resign(&|b, n| b[n - 3..n - 1].copy_from_slice(&[0, 0]));
+        assert_eq!(StatusCard::verify(&zero), Err(CardError::Malformed("present port")));
+        let three = resign(&|b, n| b[n - 4] = 3);
+        assert_eq!(StatusCard::verify(&three), Err(CardError::Malformed("present flag")));
+        let two = resign(&|b, n| b[n - 1] = 2);
+        assert_eq!(StatusCard::verify(&two), Err(CardError::Malformed("line flag")));
+        // The line is signed with the rest.
+        let d = StatusCard { line: Some([9; 32]), ..at.clone() };
+        assert_eq!(StatusCard::verify(&d.sign(&id).unwrap()).unwrap(), d);
     }
 
     #[test]
