@@ -9401,6 +9401,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.outcomes.get(entry).cloned()
     }
 
+    fn outcomes_held(&self) -> usize {
+        self.outcomes.len()
+    }
+
     /// F6 shim: the root of the state at the cut's frame with exactly the cut's heads applied ([`Self::root_of_set`],
     /// the path [`Replica::root_at`] takes); it holds and votes nothing. Goes with its last caller.
     fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {

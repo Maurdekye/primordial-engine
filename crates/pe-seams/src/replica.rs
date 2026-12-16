@@ -844,6 +844,12 @@ pub trait Replica: Send {
     /// An entry's outcome at the frame it was last simulated.
     fn outcome(&self, entry: &EntryRef) -> Option<(Frame, Outcome)>;
 
+    /// How many entries' outcomes [`Replica::outcome`] holds now: a measure of the replica's memory, which stays within
+    /// its kept window however long the session runs. The default, for a replica that holds none, is 0.
+    fn outcomes_held(&self) -> usize {
+        0
+    }
+
     /// My root at the cut's frame with exactly the cut's entries in effect (divergence.md 3.1): what I vote with,
     /// and what I compare once the cut is final. If my prediction holds other entries below the cut's frame, the
     /// replica computes the root without them; its live state is unchanged. The entries in effect, frame by frame

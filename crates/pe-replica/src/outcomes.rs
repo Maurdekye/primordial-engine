@@ -82,6 +82,11 @@ pub(crate) struct Outcomes {
 }
 
 impl Outcomes {
+    /// How many entries' outcomes are held.
+    pub(crate) fn len(&self) -> usize {
+        self.by_entry.len()
+    }
+
     pub(crate) fn get(&self, entry: &EntryRef) -> Option<&(Frame, Outcome)> {
         self.by_entry.get(entry).map(|t| &t.told)
     }

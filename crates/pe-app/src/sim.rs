@@ -9816,6 +9816,9 @@ pub(crate) mod tests {
         fn outcome(&self, entry: &EntryRef) -> Option<(Frame, pe_seams::Outcome)> {
             self.inner.outcome(entry)
         }
+        fn outcomes_held(&self) -> usize {
+            self.inner.outcomes_held()
+        }
         fn root_at_cut(
             &mut self,
             cut: &Cut,
@@ -13399,6 +13402,8 @@ pub(crate) mod tests {
         notices: Vec<String>,
         /// (S1 finding 3) Whether the catch-up's status line ([`LOST_STATUS`]) is still up at the end.
         lost_shown: bool,
+        /// (Replica memory) The entries whose outcomes its replica holds at the end ([`Replica::outcomes_held`]).
+        outcomes_held: usize,
     }
 
     /// What a [`cliff_dark_run`] saw over the run, besides each member's end.
@@ -13532,6 +13537,40 @@ pub(crate) mod tests {
             );
             assert!(m.log_entries <= bound, "member {i}'s chain log holds {} entries, past {bound}", m.log_entries);
             assert!(m.index_entries <= 3 * bound, "member {i}'s indexes hold {}, past {}", m.index_entries, 3 * bound);
+        }
+    }
+
+    /// (Replica memory, after the pe-log trim; @coordinator-opus's ruling on the outcomes floor) A member's replica
+    /// holds the outcomes of about the outcome window's entries (the refork window plus `keep_s`'s margin, 65 s), however
+    /// long the session runs: 2 members sweeping their hands for 4 min, never
+    /// dark. Each author makes about 120 entries a second and each member applies both chains, so the window holds
+    /// about 120 x 65 a chain; the bound allows the window plus 30 s. Red on the trim's tip 0f476456e: the replica keeps
+    /// every applied entry's outcome (about 300 B each, about 4.3 MB a minute per member at n = 2).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_long_session_s_replica_outcomes_stay_within_the_kept_window() {
+        let keep_s = 70.0;
+        let a = Absence {
+            n: 2,
+            keep_s,
+            dark: (1.0e6, 1.0e6 + 1.0),
+            stagger_s: 0.0,
+            frames: 4 * 60 * 60,
+            cost: None,
+            spill: vec![true; 2],
+            body_bytes: None,
+            link_ms: 25,
+            in_only: false,
+            refuse_catchups: false,
+            into_dark_ms: None,
+            again: None,
+        };
+        let run = absence_run(&a);
+        let bound = 2 * 120 * (65 + 30);
+        for (i, m) in run.members.iter().enumerate() {
+            println!("member {i}: replica holds {} entries' outcomes (bound {bound})", m.outcomes_held);
+            assert!(m.outcomes_held > 0, "member {i}'s replica told no outcome: the row measures nothing");
+            assert!(m.outcomes_held <= bound, "member {i}'s replica holds {} outcomes, past {bound}", m.outcomes_held);
         }
     }
 
@@ -13866,6 +13905,7 @@ pub(crate) mod tests {
                     spill_told,
                     lost_told,
                     tick_max_after,
+                    outcomes_held: sim.replica.outcomes_held(),
                     told,
                     check_root: check_roots.next().flatten(),
                     rollbacks_above_reached: 0,
