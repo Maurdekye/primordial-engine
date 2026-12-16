@@ -1283,6 +1283,7 @@ mod tests {
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
+            present: true,
             api: Default::default(),
             leave_wait: None,
         };

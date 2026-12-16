@@ -739,7 +739,12 @@ impl Endpoint {
         let socket = UdpSocket::bind(listen)?;
         let local = socket.local_addr()?;
         let addrs = if !advertise.is_empty() {
+            // An advertised port 0 is the one the socket got (a domain connected in the background,
+            // session::Spec::away).
             advertise
+                .into_iter()
+                .map(|a| if a.port() == 0 { SocketAddr::new(a.ip(), local.port()) } else { a })
+                .collect()
         } else if local.ip().is_unspecified() {
             let found: Vec<SocketAddr> =
                 route_addresses(local.is_ipv6()).into_iter().map(|ip| SocketAddr::new(ip, local.port())).collect();

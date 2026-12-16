@@ -76,6 +76,11 @@ pub static SIM: Beat = Beat::new("the simulation loop", SIM_PHASES);
 /// The frame loop: the window's, or the XR thread's in VR. A window the system doesn't draw (minimised) also stops
 /// it, and is reported like a stall: the line names pe-render's phase, and the resume gives its length.
 pub static FRAME: Beat = Beat::new("the frame loop", FRAME_PHASES);
+/// The simulation loops of the domains connected in the background (domain browser M2, B1): kept, never watched. A
+/// connected domain that falls behind diverges and catches up like any slow member (divergence.md 4.6), and its stall
+/// isn't the present domain's. Every connected loop shares it, so its phases interleave from several threads: never
+/// arm a watch on it (@engine-architect's Low).
+pub static AWAY: Beat = Beat::new("a connected domain's simulation loop", SIM_PHASES);
 
 /// Nanoseconds since the first call, plus one: 0 is kept for "off".
 fn now_ns() -> u64 {

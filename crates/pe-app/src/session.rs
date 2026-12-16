@@ -141,12 +141,77 @@ pub struct Kept {
     /// The blobs of the world being drawn, for the renderer's meshes: each session's simulation points it at its
     /// world's store.
     pub meshes: crate::look::MeshStore,
+    /// Whether the sessions started with this are present: drawn, fed this machine's hands and locomotion, and served
+    /// by the dash (its services installed, B4). `false` for a domain connected in the background ([`Kept::away`]).
+    pub present: bool,
     /// The running session's pe-api state, for a test to read whose links are up ([`crate::api::ApiShared::here`]).
     #[cfg(test)]
     pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
     /// A test's quit bound for each session's simulation ([`Sim::with_leave_wait`]); `None` follows the link.
     #[cfg(test)]
     pub leave_wait: Option<Duration>,
+}
+
+impl Kept {
+    /// What a domain connected in the background starts with (domain browser M2, B1): a frame slot, status line, dash
+    /// state and invite slot of its own that nothing draws or reads, no hands and no locomotion (absent), no voice and
+    /// no captures. It shares the host clock and the quit. Its session installs none of the dash's services, and its
+    /// simulation takes none of the console's asks and beats no stall watch ([`Kept::present`]).
+    pub fn away(&self) -> Kept {
+        let none: Arc<dyn pe_seams::HandFeed> = Arc::new(Absent);
+        Kept {
+            host: self.host.clone(),
+            slot: Arc::new(FrameSlot::new()),
+            hands: Arc::new(SwitchedHands::new(none.clone(), none)),
+            moves: Arc::new(Absent),
+            display_lead: Arc::new(crate::shown::DisplayLead::default()),
+            status: Arc::new(StatusLine::default()),
+            captures: None,
+            quit: self.quit.clone(),
+            replies: Arc::new(Mutex::new(None)),
+            link_notes: Default::default(),
+            dash_poses: Default::default(),
+            desync_choice: Default::default(),
+            voice: None,
+            invite: Default::default(),
+            meshes: Default::default(),
+            present: false,
+            #[cfg(test)]
+            api: Default::default(),
+            #[cfg(test)]
+            leave_wait: self.leave_wait,
+        }
+    }
+}
+
+/// No hand and no locomotion: a domain connected in the background has none of this machine's input.
+struct Absent;
+
+impl pe_seams::HandFeed for Absent {
+    fn hand_at(&self, _: pe_seams::Hand, _: pe_seams::HostTime) -> Option<pe_seams::HandInput> {
+        None
+    }
+}
+
+impl MoveFeed for Absent {
+    fn move_at(&self, _: pe_seams::HostTime) -> Option<pe_seams::MoveInput> {
+        None
+    }
+}
+
+impl Spec {
+    /// What a domain connected in the background binds and advertises (B5, option (a)): a port of the OS's choice on
+    /// the same interface, since the present session holds the set one, and the same advertised addresses on that
+    /// port (net.rs puts the port in). No agent and no replay check: both are the present session's.
+    pub fn away(&self) -> Spec {
+        Spec {
+            listen: SocketAddr::new(self.listen.ip(), 0),
+            advertise: self.advertise.iter().map(|a| SocketAddr::new(a.ip(), 0)).collect(),
+            check_replay: false,
+            mcp: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// Hands the voice thread a session's voice end (`Some`), or takes it back (`None`). Voice is presentation, never
@@ -174,6 +239,8 @@ pub enum Role {
 pub struct Running {
     /// 1 for the process's first session.
     pub ordinal: u32,
+    /// Whether it started present ([`Kept::present`]); a domain connected in the background doesn't (B1).
+    present: bool,
     pub role: Role,
     pub me: Option<MemberKey>,
     /// The session's display delay (its record's, or the option's): the first presenter's drawn time takes it.
@@ -505,6 +572,7 @@ pub fn start_with(
     let mut running = Running {
         invite_now,
         ordinal,
+        present: kept.present,
         role,
         me,
         display_delay,
@@ -535,7 +603,10 @@ pub fn start_with(
         exclude.unwrap_or_default(),
         me,
     );
-    running.my_domain = Some(crate::mydomain::install(if builtins { service.in_builtins() } else { service }));
+    // The dash's services serve the present domain only (B4): a domain connected in the background installs none.
+    if kept.present {
+        running.my_domain = Some(crate::mydomain::install(if builtins { service.in_builtins() } else { service }));
+    }
     if let (Some((store, content, _)), Some(line)) = (home, home_line) {
         match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content) {
             Ok(s) => running.home = Some(s),
@@ -564,7 +635,9 @@ pub fn start_with(
         Some(q) => ports.with_captures(Arc::new(crate::capture::RenderCaptures(q.clone()))),
         None => ports,
     };
-    if let Some(me) = me {
+    if let Some(me) = me
+        && kept.present
+    {
         running.spawner = crate::spawn::install(ports.api(), me);
         running.index = crate::index::install(ports.api(), me);
         let access = crate::address::install_access(ports.api(), me);
@@ -685,16 +758,23 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
     let sim = sim
         .with_shown(kept.display_lead.clone())
         .with_status(kept.status.clone())
-        .with_lag(crate::lag::readout())
-        .with_groups(pe_render::groups::slot())
-        .with_resim(crate::resimview::board())
         .with_hand_feel(crate::handfeel::console())
         .with_moves(kept.moves.clone())
         .with_link_notes(kept.link_notes.clone(), opener)
         .with_dash_poses(kept.dash_poses.clone())
         .with_desync_choice(kept.desync_choice.clone())
-        .with_slow_frame(crate::slowframe::armed())
-        .with_mesh_store(kept.meshes.clone());
+        .with_mesh_store(kept.meshes.clone())
+        .with_present(kept.present);
+    // The frame-rate label's lag, the groups view, the re-run board and `--slow-frame` are the process's, and show
+    // the present domain (B4).
+    let sim = if kept.present {
+        sim.with_lag(crate::lag::readout())
+            .with_groups(pe_render::groups::slot())
+            .with_resim(crate::resimview::board())
+            .with_slow_frame(crate::slowframe::armed())
+    } else {
+        sim
+    };
     #[cfg(test)]
     let sim = sim.with_leave_wait(kept.leave_wait);
     // `PE_COALESCE_MS=<ms>`: the coalesced pose rollbacks' window (crate::coalesce), 0 for none; default 100 ms.
@@ -871,7 +951,10 @@ impl Running {
         if let Some(h) = self.home.take() {
             h.stop();
         }
-        crate::replay::clear_request();
+        // The console's replay ask is the present domain's (B4): a connected domain's stop leaves it.
+        if self.present {
+            crate::replay::clear_request();
+        }
         if self.ordinal <= 1 && crate::fault::disarm() {
             crate::out!("FAULT INJECTION: the test fault ended with session 1; later sessions run without it");
         }
@@ -949,6 +1032,8 @@ pub enum Step {
     Joining { who: MemberKey, since: Instant, ready: bool },
     /// Starting a session of this machine's own.
     Opening { since: Instant },
+    /// Joining `who`'s domain in the background ([`Want::Connect`]); `ready` as for [`Step::Joining`].
+    Connecting { who: MemberKey, since: Instant, ready: bool },
 }
 
 impl Step {
@@ -969,6 +1054,14 @@ impl Step {
                 secs(since)
             ),
             Step::Opening { since } => format!("Starting a session of your own… {} s", secs(since)),
+            Step::Connecting { who, since, ready: false } => {
+                format!("Connecting to {}'s domain in the background… {} s", crate::leave::player(*who), secs(since))
+            }
+            Step::Connecting { who, since, ready: true } => format!(
+                "Connecting to {}'s domain in the background… {} s (they've let you in: this can't be cancelled)",
+                crate::leave::player(*who),
+                secs(since)
+            ),
         }
     }
 }
@@ -999,8 +1092,8 @@ pub const MAX_DOMAINS: usize = 3;
 /// Why a Connect is refused with `connected` domains connected already (besides the present one): `None` if it may go
 /// ahead.
 fn connect_refusal(connected: usize) -> Option<String> {
-    let _ = connected;
-    None
+    (1 + connected >= MAX_DOMAINS)
+        .then(|| format!("you're in {MAX_DOMAINS} domains already, the most at once: disconnect from one first"))
 }
 
 /// A domain this machine is connected to in the background, as the menu shows it.
@@ -1051,7 +1144,7 @@ impl Asker {
         match &w {
             Want::Cancel => {
                 let v = self.view.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(v.step, Some(Step::Joining { ready: true, .. })) {
+                if matches!(v.step, Some(Step::Joining { ready: true, .. } | Step::Connecting { ready: true, .. })) {
                     return false;
                 }
                 self.cancel.store(true, Ordering::Release);
@@ -1177,6 +1270,8 @@ fn manage(
 ) -> Option<sim::LeaveOutcome> {
     let mut ordinal = first.ordinal;
     let mut current = Some(first);
+    // (B1) The domains connected in the background, oldest first, each with its id.
+    let mut away: Vec<(u32, Running)> = Vec::new();
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
     // waiting (a redial, or what arrived while one waited); and whether it is the manager's own redial.
     let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
@@ -1226,32 +1321,13 @@ fn manage(
             Want::Join(invite) => Start::Join(invite),
             Want::JoinAddress(target, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
-                // A name is looked up here, on the manager's thread, never the frame's.
-                let addr = match target.lookup() {
-                    Ok(a) => a,
-                    Err(why) => {
-                        crate::out!("address: couldn't join {target}: {why}");
-                        set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                match resolve_target(&target, pinned, mine) {
+                    Ok((invite, _)) => Start::Join(invite),
+                    Err(Unreached::Own(why)) => {
+                        set_view(view, |v| v.failure = Some(why));
                         continue;
                     }
-                };
-                match crate::address::resolve(addr, pinned) {
-                    Ok((invite, _)) if mine == Some(MemberKey(invite.key)) => {
-                        set_view(view, |v| v.failure = Some(format!("{addr} is this machine's own domain")));
-                        continue;
-                    }
-                    Ok((invite, found)) => {
-                        crate::out!(
-                            "address: {addr} answered in {} ms: {} ({} of {} players)",
-                            found.rtt.as_millis(),
-                            found.card.label,
-                            found.card.players,
-                            found.card.max_players
-                        );
-                        Start::Join(invite)
-                    }
-                    Err(why) => {
-                        crate::out!("address: couldn't join {addr}: {why}");
+                    Err(Unreached::Failed(why)) => {
                         set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
                         continue;
                     }
@@ -1266,7 +1342,50 @@ fn manage(
                 set_view(view, |v| (v.failure, v.rejoin) = (Some(why), offer));
                 Start::Open
             }
-            Want::Connect(..) | Want::Disconnect(_) | Want::Dropped(..) => continue,
+            Want::Connect(target, pinned) => {
+                if let Some(why) = connect_refusal(away.len()) {
+                    set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+                    continue;
+                }
+                let mine = current.as_ref().and_then(|r| r.me);
+                match resolve_target(&target, pinned, mine) {
+                    // The card can take seconds to answer: a Quit meanwhile starts nothing more.
+                    Ok(_) if quitting.load(Ordering::Acquire) => break,
+                    Ok((invite, label)) => {
+                        ordinal += 1;
+                        if let Some(mut r) = connect(spec, kept, invite, view, cancel, tx, ordinal) {
+                            // The domain's name as its card gave it ("Sam's domain"), for the Sessions page.
+                            r.label = label;
+                            away.push((ordinal, r));
+                        }
+                        show_away(view, &away);
+                    }
+                    Err(Unreached::Own(why) | Unreached::Failed(why)) => {
+                        set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")))
+                    }
+                }
+                continue;
+            }
+            Want::Disconnect(id) => {
+                if let Some(i) = away.iter().position(|(n, _)| *n == id) {
+                    let (_, r) = away.remove(i);
+                    show_away(view, &away);
+                    // Its leave goes out in full, as the run's final one does: only a second Quit (`cut`) ends the
+                    // wait early.
+                    disconnect(r, cut);
+                }
+                continue;
+            }
+            Want::Dropped(id, why) => {
+                if let Some(i) = away.iter().position(|(n, _)| *n == id) {
+                    let (_, r) = away.remove(i);
+                    let label = r.label.clone();
+                    show_away(view, &away);
+                    set_view(view, |v| v.failure = Some(format!("Disconnected from {label}: {why}")));
+                    disconnect(r, &AtomicBool::new(true));
+                }
+                continue;
+            }
         };
         // The flag isn't cleared here: a Cancel pressed since the Join (it is queued behind it) cuts the leave short
         // and cancels the join below. A stray Cancel clears it in its own turn above.
@@ -1345,9 +1464,128 @@ fn manage(
     }
     // The run's final leave reads `cut`, not the swap's `cancel`, which the Quit itself set: with `cancel` the leave was
     // cut short before it went out, so the others saw this member's link drop, and at n >= 3 lost their quorum.
-    let leave = current.take().and_then(|r| stop(r, kept, view, cut));
+    // Every connected domain leaves at the same time as the present one, each within its own bound, so a quit
+    // waits for the slowest leave, not their sum.
+    let leave = std::thread::scope(|scope| {
+        for (_, r) in away.drain(..) {
+            scope.spawn(move || disconnect(r, cut));
+        }
+        current.take().and_then(|r| stop(r, kept, view, cut))
+    });
+    set_view(view, |v| v.connected.clear());
     kept.status.set_override(None);
     leave
+}
+
+/// Why an address can't be dialled ([`resolve_target`]).
+enum Unreached {
+    /// It is this machine's own domain: the line as it shows.
+    Own(String),
+    /// Why not, for the want to put after its own verb ("Couldn't join: …", "Couldn't connect: …").
+    Failed(String),
+}
+
+/// The invite a join by address, or a connect, dials, and the domain's name as its card gives it: `target` looked up
+/// here, on the manager's thread (never the frame's), and its card asked. `mine` is this machine's member, whose own
+/// domain it refuses.
+fn resolve_target(
+    target: &crate::address::Target,
+    pinned: Option<MemberKey>,
+    mine: Option<MemberKey>,
+) -> Result<(Invite, String), Unreached> {
+    let addr = target.lookup().map_err(|why| {
+        crate::out!("address: couldn't reach {target}: {why}");
+        Unreached::Failed(why.to_string())
+    })?;
+    match crate::address::resolve(addr, pinned) {
+        Ok((invite, _)) if mine == Some(MemberKey(invite.key)) => {
+            Err(Unreached::Own(format!("{addr} is this machine's own domain")))
+        }
+        Ok((invite, found)) => {
+            crate::out!(
+                "address: {addr} answered in {} ms: {} ({} of {} players)",
+                found.rtt.as_millis(),
+                found.card.label,
+                found.card.players,
+                found.card.max_players
+            );
+            Ok((invite, found.card.label))
+        }
+        Err(why) => {
+            crate::out!("address: couldn't reach {addr}: {why}");
+            Err(Unreached::Failed(why.to_string()))
+        }
+    }
+}
+
+/// The menu's list of connected domains, from `away`.
+fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
+    let list = away.iter().map(|(id, r)| Connected { id: *id, label: r.label.clone(), role: r.role.clone() }).collect();
+    set_view(view, |v| v.connected = list);
+}
+
+/// (B1) Joins `invite`'s domain in the background as session `id`: it runs beside the present one with
+/// [`Kept::away`]'s presentation and [`Spec::away`]'s port, and its failure or end comes back as [`Want::Dropped`],
+/// never touching the present domain. `None`, with the failure line set, if the join didn't complete.
+fn connect(
+    spec: &Spec,
+    kept: &Kept,
+    invite: Invite,
+    view: &Mutex<View>,
+    cancel: &AtomicBool,
+    tx: &Sender<Want>,
+    id: u32,
+) -> Option<Running> {
+    // The test fault is the first session's alone (app.md 4.1, D5): no replica after it takes it.
+    if crate::fault::disarm() {
+        crate::out!("FAULT INJECTION: the test fault ended with session 1; later sessions run without it");
+    }
+    let step = Step::Connecting { who: MemberKey(invite.key), since: Instant::now(), ready: false };
+    kept.status.set_override(Some(step.line(Instant::now())));
+    set_view(view, |v| v.step = Some(step));
+    let failed = tx.clone();
+    let removed = tx.clone();
+    let ends = Ends {
+        join_failed: Box::new(move |why| {
+            let _ = failed.send(Want::Dropped(id, why));
+        }),
+        removed: Box::new(move |_, why| {
+            let _ = removed.send(Want::Dropped(id, why));
+        }),
+    };
+    let mut ready = || {
+        let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(Step::Connecting { ready, .. }) = &mut v.step {
+            *ready = true;
+            kept.status.set_override(Some(v.step.as_ref().map(|s| s.line(Instant::now())).unwrap_or_default()));
+        }
+        true
+    };
+    let started = start_with(&spec.away(), &kept.away(), &Start::Join(invite), cancel, id, Some(ends), &mut ready);
+    kept.status.set_override(None);
+    cancel.store(false, Ordering::Release);
+    set_view(view, |v| v.step = None);
+    match started {
+        Ok(r) => Some(r),
+        Err(e) => {
+            crate::err!("pe-app: {e}; staying where you are");
+            set_view(view, |v| v.failure = Some(format!("Couldn't connect: {e}")));
+            None
+        }
+    }
+}
+
+/// Leaves a connected domain: its leave, as a session change's (`cut_short` ends the wait), and every thread it ran.
+/// The present domain and the menu's step are untouched.
+fn disconnect(r: Running, cut_short: &AtomicBool) {
+    let label = r.label.clone();
+    let report = r.stop(cut_short);
+    if !report.left_behind.is_empty() {
+        crate::err!("pe-app: leaving {label} left work running: {}", report.left_behind.join(", "));
+    }
 }
 
 /// Stops `r`, showing the leave on the menu and the status line. Returns how its leave ended, if it was networked.
@@ -1562,6 +1800,7 @@ mod tests {
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
+            present: true,
             api: Default::default(),
             leave_wait: None,
         }
@@ -1917,7 +2156,11 @@ mod tests {
         assert!(ask.ask(Want::Connect(nobody.into(), None)));
         assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
         let v = ask.view();
-        assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't connect")), "{:?}", v.failure);
+        assert!(
+            v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't connect: ") && !f.contains("Couldn't join")),
+            "{:?}",
+            v.failure
+        );
         assert_eq!((v.role, v.connected.len()), (present, 0), "B is where it was, connected to nothing");
         assert_eq!(kept_b.slot.world(), 1, "no swap");
         m.quit();
@@ -1937,6 +2180,32 @@ mod tests {
         assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A counts B: {:?}", ask.view());
         m.quit();
         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B's quit left A's domain");
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B1) A connected domain that drops (its join failed, or its membership ended: the Sim's callbacks send
+    /// [`Want::Dropped`]) is disconnected with a line naming it, and the present domain is left as it is; A sees B go.
+    /// The row sends the want itself, as the callbacks do: a removal needs a kick, which is another row's.
+    #[test]
+    fn a_dropped_connected_domain_is_disconnected_and_the_present_one_stays() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(68, free_port());
+        let (spec_b, kept_b) = (spec(69, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let present = ask.view().role.clone();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.len() == 1), "B connected: {:?}", ask.view());
+        let c = ask.view().connected[0].clone();
+        assert!(c.label.contains("domain"), "the card's name for A's domain: {:?}", c.label);
+        assert!(ask.ask(Want::Dropped(c.id, "removed by an admin".into())));
+        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!(v.failure, Some(format!("Disconnected from {}: removed by an admin", c.label)));
+        assert_eq!((v.role, kept_b.slot.world()), (present, 1), "B is where it was");
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+        m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
 

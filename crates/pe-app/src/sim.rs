@@ -868,6 +868,10 @@ pub struct Sim {
     /// `--inject-fault-at`'s fault ([`crate::fault`]): this process's armed one, which its replica injects. The loop
     /// prints its announcement and fails the self-test once it has fired.
     fault: Option<Arc<crate::fault::Fault>>,
+    /// Whether this simulation's domain is the present one (domain browser M2, B1): only then does it take the
+    /// console's asks and beat the stall watch's [`crate::stall::SIM`]. A domain connected in the background beats
+    /// [`crate::stall::AWAY`], which nothing watches.
+    present: bool,
     /// `--check-replay`'s final log ([`crate::replay`]): kept each tick, replayed on the console's `replay`.
     replay: Option<crate::replay::ReplayLog>,
     /// A replay running on its own thread: joined when the simulation thread ends, so it never outlives its session
@@ -1635,6 +1639,7 @@ impl Sim {
             cut_log_settled: None,
             cut_log_pairs: std::collections::BTreeMap::new(),
             fault: crate::fault::armed(),
+            present: true,
             replay: None,
             replaying: None,
             joining: None,
@@ -3248,6 +3253,17 @@ impl Sim {
         self
     }
 
+    /// Whether this simulation's domain is the present one (its `present` field; B1).
+    pub fn with_present(mut self, present: bool) -> Sim {
+        self.present = present;
+        self
+    }
+
+    /// The stall watch's beat this loop keeps: [`crate::stall::SIM`] for the present domain, else one nothing watches.
+    fn beat(&self) -> &'static stall::Beat {
+        if self.present { &stall::SIM } else { &stall::AWAY }
+    }
+
     /// Write the lag readout's figures to `readout` once a second ([`crate::lag`]; display only).
     pub fn with_lag(mut self, readout: Arc<crate::lag::LagReadout>) -> Sim {
         self.lag = Some(crate::lag::LagSink::new(readout));
@@ -4186,7 +4202,7 @@ impl Sim {
     /// One tick at host time `now` (app.md 3): the frame it ticked and what the driver did, or `None` before frame 0.
     pub fn tick(&mut self, now: HostTime) -> Option<(Frame, DriveReport)> {
         // The stall watch's beat at each step (crate::stall): two relaxed stores, no other effect.
-        stall::SIM.enter(stall::sim_phase::INGEST);
+        self.beat().enter(stall::sim_phase::INGEST);
         self.stats.ticks += 1;
         let Some(p) = self.clock.frame_at(now) else {
             self.stats.before_frame_0 += 1;
@@ -4298,7 +4314,7 @@ impl Sim {
         }
         self.tell_drops(now);
         self.stats.phases.ingest_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::INPUTS);
+        self.beat().enter(stall::sim_phase::INPUTS);
         // 2. Local input: both hands at frame `p`'s host time, through the newest view's rig, one input entry each.
         // Before the first view the hands' objects are not known yet, so nothing goes in. Once per frame: a wake (step
         // 7) ticks again within a frame, and that tick takes in messages and re-simulates but adds no second set of
@@ -4433,6 +4449,7 @@ impl Sim {
         }
         // A test harness's admin kick (crate::kick): the console's ask, taken at this frame.
         if !leaving
+            && self.present
             && crate::kick::armed()
             && let Some(short) = crate::kick::take_asked()
         {
@@ -4625,7 +4642,7 @@ impl Sim {
             api.ports.shared.draft(chain, last + 1);
         }
         self.stats.phases.inputs_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::AGREE);
+        self.beat().enter(stall::sim_phase::AGREE);
         // 3. Agreement's time. Its messages go to the network's outbox; a full queue is pe-net's local fault, never
         // a stall (transport.md 7). A world alone has nowhere to send them. First the replica's stepped frame, which
         // agreement reports to its peers and leads by (F3 S2): a slow replica's votes then come for cuts it can root.
@@ -4643,7 +4660,7 @@ impl Sim {
             None => self.stats.unsent += out.len() as u64,
         }
         self.stats.phases.agree_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::DRIVE);
+        self.beat().enter(stall::sim_phase::DRIVE);
         // 4. The replica, through pe-replica's driver. `present` is exclusive, so frame `p` is simulated. First the
         // budget's keep-up floor: what the last call needed to reach its present, rollback included, plus the frames
         // `p` advanced since the previous tick, plus one, capped (`Budget`). A joiner's replica is empty until its import
@@ -4714,7 +4731,7 @@ impl Sim {
             log.poll(now);
         }
         self.stats.phases.drive_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::EVENTS);
+        self.beat().enter(stall::sim_phase::EVENTS);
         if let Some(line) = self.fault.as_ref().and_then(|f| f.take_announcement()) {
             self.notices.push(line);
         }
@@ -4762,7 +4779,7 @@ impl Sim {
         self.stats.recasts = self.agree.stats().recasts;
         self.stats.join_departures = self.net_hook.as_ref().map_or(0, |h| h.join_departures());
         self.stats.phases.events_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::DIVERGE);
+        self.beat().enter(stall::sim_phase::DIVERGE);
         let mut take = None;
         if let Some(d) = &mut self.diverge {
             let pairs = self.agree.pair_states();
@@ -4816,7 +4833,7 @@ impl Sim {
             }
         }
         self.stats.phases.diverge_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::EVENTS);
+        self.beat().enter(stall::sim_phase::EVENTS);
         // A proposal opens each view: the quit's bound follows the smoothed interval between them (app.md 4).
         for _ in events.iter().filter(|e| matches!(e, AgreeEvent::Proposed { .. })) {
             self.view_time.proposed(now);
@@ -4864,7 +4881,7 @@ impl Sim {
             log.lock().expect("the event log").extend(events);
         }
         self.stats.phases.events_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::PUBLISH);
+        self.beat().enter(stall::sim_phase::PUBLISH);
         // 6. The replica's newest view, at the newest frame it completed (S2 v1.10). While it re-simulates the view
         // holds, so nothing new goes out. It carries the composed health, so pe-render's "resyncing" line and
         // session_info read one value (@design-reviewer's Low): while a root split is open, a copy of the view with
@@ -5014,7 +5031,7 @@ impl Sim {
         }
         self.stats.blobs = self.blobs.stats();
         self.stats.phases.publish_ns += lap(&mut mark);
-        stall::SIM.enter(stall::sim_phase::AFTER);
+        self.beat().enter(stall::sim_phase::AFTER);
         // How far finality trails the present at the end of this tick (G9): about how long an action taken now takes
         // to become final. Not while a joiner imports: it has no history to finalize yet.
         // (M2 F6) The settled frame's lag: how long an action taken now takes to settle.
@@ -5201,7 +5218,10 @@ impl Sim {
             let mut watch = self.scripts.borrow_mut();
             let notes = self.replica.script_notes();
             // The order's cycles and the world's pins, for the console's `cycles` (crate::cycles).
-            crate::cycles::refresh(&s, &notes.cycles);
+            // The dash's cycles list is the present domain's (B4).
+            if self.present {
+                crate::cycles::refresh(&s, &notes.cycles);
+            }
             for line in watch.update(&s, &notes) {
                 match line {
                     crate::scripts::Line::Out(l) => crate::out!("{l}"),
@@ -5451,9 +5471,9 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         let left = due.0.saturating_sub(wait_from.0);
         // A wait planned past the stall watch's threshold (before frame 0) is on purpose: not watched.
         if Duration::from_nanos(left.max(0) as u64) < stall::STUCK_AFTER {
-            stall::SIM.enter(stall::sim_phase::WAIT);
+            sim.beat().enter(stall::sim_phase::WAIT);
         } else {
-            stall::SIM.off();
+            sim.beat().off();
         }
         let planned = Duration::from_nanos(left.max(0) as u64);
         // A wait planned past the threshold is on purpose, as above: nothing to tell after it.
@@ -5464,7 +5484,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
             sim.stats.phases.idle_ns += phases::since(start);
         }
     }
-    stall::SIM.off();
+    sim.beat().off();
     if let Some(c) = sim.diverge_counters() {
         sim.stats.diverge = c.clone();
     }

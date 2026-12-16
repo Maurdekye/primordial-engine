@@ -901,6 +901,7 @@ fn main() {
         voice: voice_attach,
         invite: Default::default(),
         meshes: meshes().clone(),
+        present: true,
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());
