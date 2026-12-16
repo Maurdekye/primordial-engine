@@ -77,16 +77,18 @@ pub enum Ev {
     /// node holds in full (`EntrySource::final_cut`). It can lag the line's `Final`: a non-voter can learn that a
     /// cut is final before all its entries arrive (engine-architect).
     Floor { frame: Frame },
-    /// Recorder: the replica answered `Damaged` for the cut at `frame`, from `root_at_cut` when voting or from
-    /// `finalize` (S3 v1.2): a frame the root needs, at or above the floor, is no longer kept. The floor stays, and
+    /// Recorder: the replica answered `Damaged` for the cut at `frame`, from `root_at_cut` or from `finalize`
+    /// (S3 v1.2): a frame the root needs, at or above the floor, is no longer kept. The floor stays, and
     /// rung 2 is due. Once per cut.
     Damaged { frame: Frame },
     /// Recorder: an `Advance` rolled back to `frame` (`Advance.rolled_back_to`) and replayed forward from it.
     RolledBack { frame: Frame },
-    /// Recorder: the entry source broke its contract (P15): it handed over a cut through `rule` (`wants_roots` or
-    /// `final_cut`) while the member lacked an entry the cut names, it reported a void (`verdict`) of an entry it
-    /// does not hold, a final cut's height went back, or `entries_at` below the final frame held an entry the final
-    /// cut does not cover or has voided. All per member (S3 v1.1): never an ordering across members.
+    /// Recorder: the entry source broke its contract (P15, P15s); `rule` names the call that showed it. With the vote
+    /// (P15): it handed over a `final_cut` while the member lacked an entry the cut names, a final cut's height went
+    /// back, or `entries_at` below the final frame held an entry the final cut does not cover or has voided. Without
+    /// it (P15s): `entries_at`, `kept_from` or the served set broke S3's answer, or the horizon went back. Either
+    /// way, a void reported (`verdict`, `void_reason`) for an entry it does not hold. All per member (S3 v1.1): never
+    /// an ordering across members.
     Breach { rule: &'static str, detail: String },
     /// Recorder: a call into code under test panicked.
     Panicked { call: String, message: String },

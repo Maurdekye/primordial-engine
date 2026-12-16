@@ -1,6 +1,6 @@
 //! (M2 F6 H) The vote's root split, without the vote: a corrupted root at a signature frame shows as a `Desynced`
 //! pair on both members, with both roots, after frames where the pair was in step. It replaces tests/n2_root_split.rs
-//! (pe-agree's `RootSplit`, which goes with the vote in H2), over the vote-free lockstep mock (@engine-architect,
+//! (pe-agree's `RootSplit`, which went with the vote in F6), over the vote-free lockstep mock (@engine-architect,
 //! "a corrupted root, then Desynced on both sides, InStep before").
 
 use pe_harness::clock::SessionClock;

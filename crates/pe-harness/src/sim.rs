@@ -40,7 +40,8 @@ pub trait NodeUnderTest {
     /// `now` is the node's HostTime: local monotonic nanoseconds.
     fn tick(&mut self, now: i64) -> Vec<Out>;
     fn drain(&mut self) -> Vec<Ev>;
-    /// The final log, in agreed order, frame by frame (S3's `final_entries`). P2's replay reads only this.
+    /// The log this node holds final (or settled, without the vote), in agreed order, frame by frame. P2's replay
+    /// reads only this.
     fn final_entries(&self) -> Vec<(Frame, Vec<KvEntry>)>;
     /// (M2 F6 H2) Called once when the run ends, before the logs are read: a node may record what it holds then.
     fn at_end(&mut self) {}

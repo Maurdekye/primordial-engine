@@ -22,8 +22,8 @@
 //! - **Wire:** a tag byte, then an entry (S1's encoding), a mark, a fetch or a frame signature. Marks and signatures
 //!   are signed by their author and must come from it. A fault blames the sender, except an equivocation, which the
 //!   two signed entries prove against their author. `receive` never panics; bad bytes are a [`Fault`] and an event.
-//! - **The vote's seam methods** (`wants_roots`, `vote`, `final_cut`, `final_entries` and the rest the seam commit
-//!   names) answer nothing until F6's removal commit deletes them.
+//! - **No vote:** F6 step 5 removed the vote's seam methods. `final_cut` stays, always `None`, until the cut piece
+//!   removes it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -598,7 +598,7 @@ impl LockstepAgreement {
 }
 
 impl EntrySource for LockstepAgreement {
-    /// Nothing is final (M2 F6): goes with F6's removal commit.
+    /// Nothing is final (M2 F6): goes with the cut piece, after F6 step 5.
     fn final_cut(&self) -> Option<&FinalCut> {
         None
     }
