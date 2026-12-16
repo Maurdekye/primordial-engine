@@ -429,6 +429,32 @@ impl ChangeLog {
         self.record_inner(steps, final_frame, Some(health));
     }
 
+    /// pe-app, per publication, before [`ChangeLog::publish`], when the view carries one: a repair re-stepped frames
+    /// below the replica's outcome floor (its `unlisted_corrections`), where it no longer compares the verdicts it
+    /// told, so it lists none of them (the coordinator's 12-16 ruling, @engine-architect's revision). Told
+    /// coarsely, never silently: one `session` item naming the span, then every change still tracked here with a step
+    /// in `[from, to)` resolves as `unknown` with `repaired_at`, through the same path as a step, so `watch`'s `mine`
+    /// and `changes`, `history` and a change's outcome all say it (api.md 5.4, 9.1). One already `dropped` or
+    /// `unknown` says nothing new.
+    pub fn unlisted(&self, u: &pe_seams::UnlistedCorrections) {
+        let (from, to) = (u.from.0, u.to.0);
+        let steps: Vec<StepRecord> = {
+            let g = self.lock();
+            let mut s: Vec<StepRecord> = g
+                .fates
+                .values()
+                .filter(|f| f.frame.is_some_and(|fr| (from..to).contains(&fr)))
+                .filter_map(|f| f.step.clone())
+                .map(|st| StepRecord { outcome: WorldOutcome::Unknown { repaired_at: u.repaired_at }, ..st })
+                .collect();
+            s.sort_by_key(|st| (st.frame, TxId::from(st.entry)));
+            s
+        };
+        let item = SessionEvent::CorrectionsUnlisted { from, to, repaired_at: u.repaired_at.frame.0 };
+        self.push_all(vec![FeedItem::Session(item)]);
+        self.record_inner(&steps, None, None);
+    }
+
     /// [`ChangeLog::publish`] with the health unchanged.
     pub fn record(&self, steps: &[StepRecord], final_frame: Option<Frame>) {
         self.record_inner(steps, final_frame, None);

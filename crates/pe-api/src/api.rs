@@ -3385,6 +3385,36 @@ mod tests {
         pe_seams::Cut { at, heads: vec![head] }
     }
 
+    /// (The outcomes floor; row (e)) A swap below the replica's outcome floor gives the coarse tell: one `session`
+    /// item naming the span, and every change still tracked with a step in it resolves once as `unknown` with
+    /// `repaired_at`; one above the span is untouched, and the same span told again says nothing new.
+    #[test]
+    fn a_swap_below_the_outcome_floor_is_told_coarsely_and_its_changes_are_unknown() {
+        let a = api();
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let (low, first) = own_change(&a, &c, 4);
+        let (high, _) = own_change(&a, &c, 9);
+        // `high` is re-stepped at frame 9, above the span; `low` stays at 4, in it.
+        a.log.publish(&[stepped(high, ALICE, 9, applied(vec![id(10)]))], Some(2), pe_seams::Health::Agreed);
+        let cut = pe_seams::CutRef { line: LineId(Hash([0; 32])), height: u64::MAX, frame: CoreFrame(12) };
+        let u = pe_seams::UnlistedCorrections { from: CoreFrame(3), to: CoreFrame(6), repaired_at: cut };
+        a.log.unlisted(&u);
+        a.log.unlisted(&u);
+        let w = a.watch(&c, &Filter::default(), Some(&first), Duration::ZERO).unwrap();
+        let mine: Vec<_> = w.mine.iter().map(|o| (o.change, o.status, o.repaired_at)).collect();
+        let unknown: Vec<_> = mine.iter().filter(|m| m.1 == Status::Unknown).collect();
+        assert_eq!(unknown.len(), 1, "the change in the span, once: {mine:?}");
+        assert_eq!(unknown[0].2, Some(12), "repaired_at is the swap's frame");
+        let told = |e: EntryRef| a.log.stepped().into_iter().find(|f| f.change == TxId::from(e)).map(|f| f.status);
+        assert_eq!(told(low), Some(Status::Unknown));
+        assert_eq!(told(high), Some(Status::Accepted), "above the span: untouched");
+        let tells: Vec<_> =
+            w.session.iter().filter(|s| matches!(s, SessionEvent::CorrectionsUnlisted { .. })).collect();
+        assert_eq!(tells.len(), 2, "each span told is one session item");
+        assert_eq!(*tells[0], SessionEvent::CorrectionsUnlisted { from: 3, to: 6, repaired_at: 12 });
+        assert!(w.changes.iter().any(|i| i.retracted), "its edit no longer known to have happened is retracted");
+    }
+
     // Coordinator: health from the view, in session and on watch; after a repair, each affected change
     // of the caller's resolves once, explicitly, as unknown with repaired_at.
     #[test]

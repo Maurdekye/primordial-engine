@@ -2133,6 +2133,7 @@ mod tests {
             activations_retracted: vec![],
             hits: vec![],
             hits_from: None,
+            unlisted_corrections: None,
             heads: vec![],
         }
     }

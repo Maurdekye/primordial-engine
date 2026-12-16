@@ -367,6 +367,7 @@ mod tests {
             activations_retracted: Vec::new(),
             hits: Vec::new(),
             hits_from: None,
+            unlisted_corrections: None,
             heads: vec![head(own, 1, at([0.0, 1.6, 0.0]), true), head(other, 2, at([0.0, 1.6, -3.0]), false)],
         };
         let drawn = view

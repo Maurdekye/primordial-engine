@@ -203,14 +203,9 @@ pub enum ConfigError {
     KeepBelowRefork { keep_s: f64 },
 }
 
-/// (The trim; the coordinator's ruling on log-trim section 4, design note 5.4 draft 4l) How far back a fork still moves
-/// a chain's prediction, seconds: no refork for a fork whose linked entry is stamped below the later of (present less
-/// this) and the member's kept frame. A protocol constant, so members cut off alike up to their presents, whatever
-/// memory each keeps; it also caps how deep a cheater can force everyone to re-run (main had no cap).
-pub const REFORK_WINDOW_S: f64 = 60.0;
-
-/// `keep_s` must be at least [`REFORK_WINDOW_S`] plus this, so an entry inside the window is still in memory.
-pub const REFORK_MARGIN_S: f64 = 5.0;
+/// (The trim) The refork window and `keep_s`'s margin above it: protocol constants, defined in pe-seams so the replica's
+/// outcome window ([`pe_seams::agree::OUTCOMES_WINDOW_S`]) is derived from them (main had no cap).
+pub use pe_seams::agree::{REFORK_MARGIN_S, REFORK_WINDOW_S};
 
 /// (Stamp-ahead item) The largest stamp lead an honest driver uses, seconds: pe-app's `LeadConfig::MAX_LEAD`, which
 /// pe-app asserts is no larger. `stamp_ahead_s` is at least this plus the frame tolerance.

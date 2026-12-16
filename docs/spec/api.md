@@ -329,6 +329,12 @@ with `not_ready`.
 - `session` carries `health`, read from the view, never inferred from two frame numbers: `agreed`, or
   `{"repairing": {"since": frame}}`. `watch`'s `session` items report each change of it as `health_changed`:
   `repairing` before the rest of its view's news, `agreed` after the repair's verdicts.
+- **Corrections are itemised only inside a window** (the outcomes floor; the coordinator's 12-16 ruling): the replica
+  keeps the verdicts it told for the last `REFORK_WINDOW` and keep_s's margin (about 65 s), or back to the settled frame
+  if that is earlier (a settled frame that stands still keeps more), and compares a re-step's verdicts with them there.
+  A re-step below that floor (older than the window and below the final frame told, such as a divergence repair's)
+  is told coarsely: one `corrections_unlisted` session item naming the span, and `unknown` with `repaired_at` for
+  every change still tracked with a step in it (5.4).
 - `session`'s `members` give each linked member this machine hasn't heard acting past the bound
   `not_responding_s`: the seconds since (S6 v1.16; app.md 4, "A member that isn't responding"; agreement.md 8). It is
   this machine's judgement alone, and left out while the member is heard.
@@ -657,8 +663,12 @@ A change feed with a cursor. `Filter`:
   it was repaired to), never left pending: whether it happened is not known, so the agent re-reads the state by
   query. A client matching on status must handle `unknown`.
 - `session`: members joining and leaving, this machine catching up, the newest settled frame when it moves (the
-  `settled` event), and the
-  replica's health when it changes (`health_changed`, 5.1).
+  `settled` event), the
+  replica's health when it changes (`health_changed`, 5.1), and `corrections_unlisted` `{from, to, repaired_at}`
+  when a repair re-stepped frames below the window whose verdicts are compared (5.1): verdicts in `[from, to)` may
+  have changed and aren't itemised. Each change still tracked with a step there comes once in `mine` as `unknown`
+  with `repaired_at` (an edit no longer known to have happened is `retracted` in `changes`); re-read the state by
+  query.
 - `motion`: off by default. **Simulation is not a change**: bodies moving and logic-written fields do not appear in
   `changes`. An agent that wants motion queries poses. `motion: {"every_ms": 250}` with a `where` of at most 16 ids
   adds sampled poses of those objects [I].
@@ -676,13 +686,13 @@ Behaviour:
 - **Rollback**: when a re-step changes what a frame did, the feed reports it as a new item for the same change (its
   status moves in `mine`; an edit that no longer happened is `retracted`). It never rewrites items already delivered.
 - **Corrections** (v0.1.3, S5 v1.13, S6 v1.15): a settled status can change. A late change applied where its stamp
-  falls, below the settled frame (5.1: settled is this machine's own view, and an action can still arrive below
-  it), is re-run off the live loop and swapped in, so a change reported settled may now have applied differently,
-  been refused, or applied after all. That record comes as a new item with `"corrected": true`, in `mine` (the new
-  status, still `settled`) and in `changes` (an edit that no longer happened is `retracted` and
-  `corrected`). A correction that restates the status already told is not reported. pe-render shows no notice for it
-  (the coordinator's ruling for v0.1.3). A client that acts on `settled` must accept a later `corrected` item for
-  the same change.
+  falls, below the settled frame (5.1: settled is this machine's own view, and an action can still arrive below it), is
+  re-run off the live loop and swapped in, so a change reported settled may now have applied differently, been refused,
+  or applied after all. That record comes as a new item with `"corrected": true`, in `mine` (the new status, still
+  `settled`) and in `changes` (an edit that no longer happened is `retracted` and `corrected`). Corrections are itemised
+  inside the window of 5.1 only; below it, the coarse tell (`corrections_unlisted`, and `unknown`) stands for them. A
+  correction that restates the status already told is not reported. pe-render shows no notice for it (the coordinator's
+  ruling for v0.1.3). A client that acts on `settled` must accept a later `corrected` item for the same change.
 - Every version a watch result carries enters the connection's table (4.2).
 
 ### 5.5 `history` and `revert`
@@ -1052,6 +1062,11 @@ Rules, agreed with @ballpit-viz (WS-render writes them into pe-render's spec):
   `snapshot_gone`.
 - `settled` and the statuses agree: a change reads `settled` only once a cut includes it *and* the settled frame (Cv's,
   the same cut `settled` answers from) is past it (5.3.2), so a change told settled is always in `settled`'s state.
+- **The outcome floor:** the replica keeps the verdicts it told only down to its outcome floor (the settled frame
+  or the window of 5.1, whichever is lower, never moving down except at an import, which starts it at the import's
+  frame), so its memory doesn't grow with the session. A
+  repair below it carries the span in the view (`FrameView::unlisted_corrections`, with the repair's frame), which
+  pe-app hands to the change log before the view's records (`ChangeLog::unlisted`): the coarse tell of 5.4.
 - The change stream behind `watch` and the history index are built from the change records. The stream keeps the
   last 60 s or 100,000 items, whichever is less; history keeps the session's changes within a memory cap (parameters)
   [I]: `ChangeLog` holds up to 10,000 entries, and pe-app keeps each edit's decoded contents (`WorldSource::edit`)

@@ -841,8 +841,16 @@ pub trait Replica: Send {
     ///   [`Finalized::Damaged`], so rung 2 is due at once.
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance;
 
-    /// An entry's outcome at the frame it was last simulated.
+    /// An entry's outcome at the frame it was last simulated. `None` once that frame is below the replica's outcome
+    /// floor: older than [`crate::agree::OUTCOMES_WINDOW_S`] and below the final frame it told (the outcomes floor,
+    /// @coordinator-opus's ruling 2026-12-16), or never this member's to tell (below its import).
     fn outcome(&self, entry: &EntryRef) -> Option<(Frame, Outcome)>;
+
+    /// How many entries' outcomes [`Replica::outcome`] holds now: a measure of the replica's memory, which stays within
+    /// its kept window however long the session runs. The default, for a replica that holds none, is 0.
+    fn outcomes_held(&self) -> usize {
+        0
+    }
 
     /// My root at the cut's frame with exactly the cut's entries in effect (divergence.md 3.1): what I vote with,
     /// and what I compare once the cut is final. If my prediction holds other entries below the cut's frame, the

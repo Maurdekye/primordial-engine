@@ -1151,6 +1151,15 @@ pub enum SessionEvent {
         handle: String,
         count: u32,
     },
+    /// (The outcomes floor) A repair re-stepped frames `[from, to)`, below the window whose verdicts the replica
+    /// still compares, so the verdicts there may have changed and aren't itemised: every change this machine still
+    /// tracks with a step there resolves as `unknown` with `repaired_at`. Re-read the state by query (api.md 5.4,
+    /// 9.1).
+    CorrectionsUnlisted {
+        from: Frame,
+        to: Frame,
+        repaired_at: Frame,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

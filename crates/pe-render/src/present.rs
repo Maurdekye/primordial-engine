@@ -625,6 +625,7 @@ mod tests {
             activations_retracted: Vec::new(),
             hits: Vec::new(),
             hits_from: None,
+            unlisted_corrections: None,
             heads: Vec::new(),
         })
     }

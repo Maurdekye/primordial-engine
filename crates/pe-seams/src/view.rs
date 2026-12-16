@@ -461,6 +461,24 @@ pub struct StepRecord {
     pub corrected: bool,
 }
 
+/// (Outcomes floor; @coordinator-opus's ruling on @engine-architect's design, 2026-12-16; api.md 5.4) The frames
+/// `[from, to)` a swap re-stepped below the replica's outcome floor `to`. A replica keeps the outcome it told for each
+/// entry only within [`crate::agree::OUTCOMES_WINDOW_S`] of its present and above its final frame, so it can't compare
+/// an older re-step with what it told: the verdicts there may have changed, and none of them is itemised in
+/// [`FrameView::changes`]. It is set whenever a swap re-steps there, changed or not: a re-step older than the window
+/// and below the final frame told, such as a divergence repair's (@fable-reviewer). From `to` up, a swap's corrections
+/// are itemised as [`StepRecord::corrected`] records, as before. Two swaps before one publication give one span, from
+/// the lower `from` to the higher `to`, at the later swap's T. A reader that tracks verdicts treats those it holds in
+/// the span as unknown at `repaired_at` (WorldApi: one `session` item, and `unknown` with `repaired_at`, api.md 5.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlistedCorrections {
+    pub from: Frame,
+    pub to: Frame,
+    /// The swap's frame T, where its state replaced the live line's: at or above every verdict it changed. On the
+    /// origin line at height `u64::MAX`, as the replica names a frame it holds no cut for; only its frame is meant.
+    pub repaired_at: crate::agree::CutRef,
+}
+
 /// A code commit's key in [`FrameView::activations`]: the script asset and the commit, its entry and op (S5 v1.8). A
 /// record published later with the same key supersedes the earlier one, whatever its frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -650,6 +668,9 @@ pub struct FrameView {
     /// The entries stepped since the last publication, with their outcomes; complete at `final_frame` (see
     /// [`StepRecord`]).
     pub changes: Vec<StepRecord>,
+    /// (Outcomes floor; @coordinator-opus's ruling on @engine-architect's design, 2026-12-16; api.md 5.4) A swap since
+    /// the last publication re-stepped frames below the replica's outcome floor ([`UnlistedCorrections`]), or `None`.
+    pub unlisted_corrections: Option<UnlistedCorrections>,
     /// The code commits activated or voided at the ends of the frames this view's steps covered, in step order, then
     /// asset order (S5 v1.8; logic.md 6.2a). Like `changes`, a record a reader takes in every view, in order: a
     /// re-simulated frame end publishes its records again, and a record with the same [`ActivationKey`] supersedes

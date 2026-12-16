@@ -133,6 +133,10 @@ impl Replica for Timed<'_> {
         self.inner.outcome(entry)
     }
 
+    fn outcomes_held(&self) -> usize {
+        self.inner.outcomes_held()
+    }
+
     fn root_at(&mut self, frame: Frame, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
         let start = Instant::now();
         let r = self.inner.root_at(frame, source);

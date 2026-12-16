@@ -82,6 +82,11 @@ pub(crate) struct Outcomes {
 }
 
 impl Outcomes {
+    /// How many entries' outcomes are held.
+    pub(crate) fn len(&self) -> usize {
+        self.by_entry.len()
+    }
+
     pub(crate) fn get(&self, entry: &EntryRef) -> Option<&(Frame, Outcome)> {
         self.by_entry.get(entry).map(|t| &t.told)
     }
@@ -170,6 +175,14 @@ impl Outcomes {
     /// Keeps only the outcomes told at or above `from`; reads nothing when none is below it.
     pub(crate) fn drop_below(&mut self, from: Frame) {
         self.rederive(Frame(0), from);
+        if self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
+            self.retain_frames(|f| f >= from);
+        }
+    }
+
+    /// (Outcomes floor) Forgets the outcomes told below `from`, re-deriving nothing: the caller has no queued record
+    /// below it (the replica's `raise_outcomes_floor`). Reads nothing when none is below it.
+    pub(crate) fn forget_below(&mut self, from: Frame) {
         if self.by_frame.first_key_value().is_some_and(|(f, _)| *f < from) {
             self.retain_frames(|f| f >= from);
         }

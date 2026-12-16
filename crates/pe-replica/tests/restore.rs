@@ -159,12 +159,13 @@ fn pushes_holding(world: &World, to: u64, held: Option<u64>) -> (Source, Option<
     let mut late = None;
     let mut x: u64 = 0x2545_F491_4F6C_DD1D;
     let deletes = PIT_DELETES.with(std::cell::Cell::get);
+    let (d1, d2) = PIT_DELETES_AT.with(std::cell::Cell::get);
     for (n, f) in (6..to).step_by(6).enumerate() {
         x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         let ball = balls[(x >> 33) as usize % balls.len()];
         let side = if (x >> 13) & 1 == 0 { 1.0 } else { -1.0 };
         let input = Input::Push { object: ball, impulse: [0.3 * side, 0.4, 0.2], at: None };
-        let e = if deletes && (f == 60 || f == 102) {
+        let e = if deletes && (f == d1 || f == d2) {
             let ops = vec![Op::Delete { id: Target::Existing(balls[0]) }];
             let t = Transaction {
                 inline: vec![],
@@ -669,6 +670,10 @@ thread_local! {
     /// `ReplicaConfig::on_loop_cap` for the next [`small_pit_with`] built on this thread (`None`: the default). The
     /// test source gives no D_on, so the floor trails the present by this many frames (M2 F6, replica.md 14.2).
     static PIT_ON_LOOP_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The frames of the two deletes [`PIT_DELETES`] puts in place of pushes (multiples of 6; 60 and 102 by default).
+    static PIT_DELETES_AT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((60, 102)) };
+    /// `ReplicaConfig::outcomes_window` for the next [`small_pit_with`] built on this thread (`None`: the default).
+    static PIT_OUTCOMES_WINDOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The small pit with every option: L4's masked jobs and keyframe threshold, M2 F1's signatures.
@@ -708,6 +713,9 @@ fn small_pit_with(
     config.sig_every = sig_every;
     if let Some(cap) = PIT_ON_LOOP_CAP.with(std::cell::Cell::get) {
         config.on_loop_cap = cap;
+    }
+    if let Some(window) = PIT_OUTCOMES_WINDOW.with(std::cell::Cell::get) {
+        config.outcomes_window = window;
     }
     // The set fold's 2 ms budget is wall time: in a loaded debug run a fold can spread over one more tick and start a
     // job later (a dry-run row once ended its job at 196 against 200). Rows here compare runs and frames, so the pits
@@ -7970,4 +7978,217 @@ fn an_inline_rollback_below_a_deferred_change_drops_its_job() {
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(Frame(126), &mut all);
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
+}
+
+/// One run of the outcome-floor rows (@coordinator-opus's ruling on @engine-architect's design, 2026-12-16): the pit
+/// with two deletes, the first at `late_at` held back, and an outcome window of `window` frames, stepped to `add_at`
+/// two frames an advance with h 100 frames behind the present and the live floor 40 behind it. Then the late delete
+/// comes. With `g`, it comes below h, as a divergence repair brings it: only a history job from the never-late
+/// oracle's signed state at `g` re-runs it (no ordinary re-run reaches below the history's tail at h). Without, it
+/// comes as an ordinary late entry above h. The replica is advanced until the swap is in and its notes drained.
+struct FloorSwap {
+    live: ReplicaImpl<PeWorld>,
+    s: Source,
+    late: SignedEntry,
+    /// The outcome floor when the late delete came, and when its swap was in.
+    floor_at_add: Frame,
+    floor_at_install: Frame,
+    /// The present when the swap was in, and at the end.
+    install_at: u64,
+    present: u64,
+    /// The records and the unlisted spans of the views from the late delete's arrival on, in view order.
+    records: Vec<pe_seams::StepRecord>,
+    unlisted: Vec<pe_seams::UnlistedCorrections>,
+}
+
+fn floor_swap(window: u64, late_at: u64, add_at: u64, g: Option<u64>) -> FloorSwap {
+    PIT_DELETES.with(|c| c.set(true));
+    PIT_DELETES_AT.with(|c| c.set((late_at, late_at + 42)));
+    PIT_OUTCOMES_WINDOW.with(|c| c.set(Some(window)));
+    let (live, mut s, late) = small_pit(add_at + 600, 4, 10_000, Some(0), Some(late_at));
+    let (mut oracle, mut all, _) = small_pit(add_at + 600, 4, 10_000, None, None);
+    PIT_OUTCOMES_WINDOW.with(|c| c.set(None));
+    PIT_DELETES_AT.with(|c| c.set((60, 102)));
+    PIT_DELETES.with(|c| c.set(false));
+    let late = late.expect("held back");
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(40);
+    let mut views = Views(None);
+    let mut present = 0;
+    let step = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: &mut u64| {
+        *present += 2;
+        s.horizon = Some(Frame(present.saturating_sub(100)));
+        live.advance(Frame(*present), s);
+    };
+    while present < add_at {
+        step(&mut live, &mut s, &mut present);
+        let _ = views.take(&live);
+    }
+    // The live floor stays where it is from here, so the swap's T is above it.
+    live.set_on_loop_cap(u64::MAX);
+    let floor_at_add = live.outcomes_floor();
+    s.add(late.clone());
+    if let Some(g) = g {
+        assert!(Frame(late_at) < live.settled(), "the late delete is below h");
+        s.changed = None;
+        // Stepped only to `g`: an export reads the donor's present object list, and the deletes above `g` take a ball.
+        oracle.advance(Frame(g), &mut all);
+        let cut = cut_at(&all, 5_000, g);
+        let import = full_import(&mut oracle, &mut all, &cut);
+        let (g, root) = (import.cut.at.frame, import.target_root);
+        assert_eq!(live.rerun_from_signed(g, root, import, &s), Ok(root), "the history job");
+    }
+    let swapped = |live: &ReplicaImpl<PeWorld>| live.reruns().swaps + live.reruns().history_swaps;
+    let (mut records, mut unlisted) = (Vec::new(), Vec::new());
+    let mut seen = |views: &mut Views, live: &ReplicaImpl<PeWorld>| {
+        records.extend(views.take(live));
+        let view = live.view();
+        if let Some(u) = &view.unlisted_corrections
+            && unlisted.last() != Some(u)
+        {
+            unlisted.push(u.clone());
+        }
+    };
+    while swapped(&live) == 0 && present < add_at + 500 {
+        step(&mut live, &mut s, &mut present);
+        seen(&mut views, &live);
+    }
+    assert!(swapped(&live) >= 1, "the swap: {:?}", live.reruns());
+    let (floor_at_install, install_at) = (live.outcomes_floor(), present);
+    while live.notes_queued() > 0 && present < install_at + 400 {
+        step(&mut live, &mut s, &mut present);
+        seen(&mut views, &live);
+    }
+    for _ in 0..4 {
+        step(&mut live, &mut s, &mut present);
+        seen(&mut views, &live);
+    }
+    assert_eq!(live.notes_queued(), 0, "drained: {:?}", live.reruns());
+    FloorSwap { live, s, late, floor_at_add, floor_at_install, install_at, present, records, unlisted }
+}
+
+/// The records the views got, in order, as `(entry, frame, outcome, corrected)`.
+fn told(records: &[pe_seams::StepRecord]) -> Vec<(pe_seams::EntryRef, Frame, pe_seams::Outcome, bool)> {
+    records.iter().map(|r| (r.entry, r.frame, r.outcome.clone(), r.corrected)).collect()
+}
+
+/// [`floor_swap`]'s run and its control, the same run keeping every outcome, with what the row prints.
+fn floor_swap_and_control(window: u64, late_at: u64, add_at: u64, g: Option<u64>) -> (FloorSwap, FloorSwap) {
+    let run = floor_swap(window, late_at, add_at, g);
+    let control = floor_swap(u64::MAX, late_at, add_at, g);
+    eprintln!(
+        "outcome floor {:?} when the late delete came, {:?} at the install (present {}); unlisted {:?}; {} records \
+         (control {}); {:?}",
+        run.floor_at_add,
+        run.floor_at_install,
+        run.install_at,
+        run.unlisted,
+        run.records.len(),
+        control.records.len(),
+        run.live.reruns(),
+    );
+    assert_eq!(control.live.outcomes_floor(), Frame(0), "the control keeps every outcome");
+    assert_eq!(control.live.reruns().swap_below_outcomes_floor, 0);
+    assert!(control.unlisted.is_empty());
+    (run, control)
+}
+
+/// (Outcomes floor) The default window is the refork window plus the margin `keep_s` gets, at the rate: defined from
+/// pe-agree's constants, never a second literal (@fable-reviewer's condition 2).
+#[test]
+fn the_outcome_window_is_the_refork_window_plus_its_margin() {
+    let config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    let hz = f64::from(pe_seams::SimRate::DEFAULT.hz());
+    let want = (pe_seams::agree::REFORK_WINDOW_S + pe_seams::agree::REFORK_MARGIN_S) * hz;
+    assert_eq!(config.outcomes_window, want.ceil() as u64);
+    assert_eq!(config.outcomes_window, 3_900, "65 s at 60 Hz");
+}
+
+/// (Outcomes floor, row (b)) An ordinary late entry's swap, with the floor moving below it, itemises its corrections
+/// as it did with no floor: the same records with the same `corrected` marks, nothing told coarsely, and the same
+/// outcomes. Window 240 frames; the late delete at 600 arrives at 660, above h (560) and below the live floor (620),
+/// so it re-runs from above the history's tail, which here is above the floor.
+#[test]
+fn a_swap_inside_the_outcome_window_itemises_its_corrections_as_without_the_floor() {
+    let (run, control) = floor_swap_and_control(240, 600, 660, None);
+    let c = run.live.reruns();
+    assert!(run.floor_at_add >= Frame(300), "the floor moved: {:?}", run.floor_at_add);
+    assert!(run.floor_at_install <= Frame(600), "the late entry is inside: {:?}", run.floor_at_install);
+    assert!(run.unlisted.is_empty(), "nothing told coarsely: {:?}", run.unlisted);
+    assert_eq!(c.swap_below_outcomes_floor, 0, "{c:?}");
+    assert!(c.swap_noted >= 2, "the swap changed records: {c:?}");
+    assert!(run.records.iter().any(|r| r.entry == run.late.id() && r.frame == Frame(600)), "the late delete itself");
+    assert_eq!(told(&run.records), told(&control.records), "the same records as without the floor");
+    let t = run.live.rerun_floor().expect("the swap's T");
+    let outcome = |r: &ReplicaImpl<PeWorld>, id: &pe_seams::EntryRef| pe_seams::Replica::outcome(r, id);
+    let mut checked = 0;
+    for (_, es) in run.s.entries.range(run.live.outcomes_floor()..t) {
+        for en in es {
+            assert_eq!(outcome(&run.live, &en.id()), outcome(&control.live, &en.id()));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+/// (Outcomes floor, row (c); @fable-reviewer's condition 2) A re-run from the refork window's edge is itemised in full.
+/// The refork window is scaled to 240 frames here, and the outcome window is it plus the real margin
+/// ([`pe_seams::agree::REFORK_MARGIN_S`] at the rate, 300 frames), so the floor trails the present by at least 540. A
+/// repair's history job re-runs from 576, exactly the scaled window below the present (816), with the floor already
+/// past 200; the late delete at 600 is in its span. Its swap is in inside the margin, the floor is still below 576
+/// then, and every record is itemised as without the floor. The replica never sees a refork as such: an agreement
+/// branch change up to the refork window deep reaches it as a re-run from that frame, below the tail by the history
+/// path (or an import, which tells `unknown` anyway). So a history re-run from the present less the refork window is
+/// the deepest refork the replica can be asked to itemise (@engine-architect).
+#[test]
+fn a_re_run_from_the_refork_window_s_edge_is_itemised_in_full() {
+    let hz = u64::from(pe_seams::SimRate::DEFAULT.hz());
+    let margin = (pe_seams::agree::REFORK_MARGIN_S * hz as f64) as u64;
+    let (refork, g) = (240, 576);
+    let (run, control) = floor_swap_and_control(refork + margin, 600, g + refork, Some(g));
+    let c = run.live.reruns();
+    assert!(run.floor_at_add >= Frame(200), "the floor moved: {:?}", run.floor_at_add);
+    assert!(run.install_at < g + refork + margin, "the swap is in inside the margin: {}", run.install_at);
+    assert!(run.floor_at_install <= Frame(g), "{:?}", run.floor_at_install);
+    assert!(run.unlisted.is_empty(), "nothing told coarsely: {:?}", run.unlisted);
+    assert_eq!(c.swap_below_outcomes_floor, 0, "{c:?}");
+    assert!(c.swap_noted >= 2, "the swap changed records: {c:?}");
+    assert!(run.records.iter().any(|r| r.entry == run.late.id() && r.corrected), "the late delete, a correction");
+    assert_eq!(told(&run.records), told(&control.records), "itemised in full");
+}
+
+/// (Outcomes floor, row (d); @fable-reviewer's condition 3, and the replica's half of row (e)) The floor changes
+/// nothing agreed. Window 120 frames; a repair's history job re-runs from 576 at 816, when the floor is past 600: older
+/// than the window. With the floor and without it, the swap is in at the same T, and the replica ends with the same
+/// root and the same views' objects and final frame; the records from the floor up are the same. Only the notes below
+/// the floor differ: none of them reaches the views, the swap's records there are counted, and the view tells the span
+/// coarsely, from the job's base to the floor, repaired at T.
+#[test]
+fn the_outcome_floor_changes_nothing_agreed() {
+    let g = 576;
+    let (mut run, mut control) = floor_swap_and_control(120, 600, g + 240, Some(g));
+    let c = run.live.reruns();
+    let floor = run.floor_at_install;
+    assert!(floor > Frame(600), "the late entry is below the floor: {floor:?}");
+    let t = run.live.rerun_floor().expect("the swap's T");
+    assert_eq!(Some(t), control.live.rerun_floor(), "the same T");
+    assert_eq!(run.present, control.present);
+    let k = run.present / K * K;
+    let (cut, cut_c) = (cut_at(&run.s, 9_999, k), cut_at(&control.s, 9_999, k));
+    let root = run.live.root_at_cut(&cut, &mut run.s).expect("a root");
+    assert_eq!(Some(root), control.live.root_at_cut(&cut_c, &mut control.s).ok(), "the same root at {k}");
+    let (view, view_c) = (run.live.view(), control.live.view());
+    assert_eq!(view.objects, view_c.objects, "the same objects");
+    assert_eq!((view.frame, view.final_frame), (view_c.frame, view_c.final_frame));
+    // The notes: the control itemises below the floor, the run tells that span coarsely.
+    assert!(control.records.iter().any(|r| r.frame < floor && r.corrected), "the control itemised below the floor");
+    assert!(run.records.iter().all(|r| r.frame >= floor), "none below the floor reached the views");
+    let above =
+        |rs: &[pe_seams::StepRecord]| told(&rs.iter().filter(|r| r.frame >= floor).cloned().collect::<Vec<_>>());
+    assert_eq!(above(&run.records), above(&control.records), "the same records from the floor up");
+    assert_eq!(run.unlisted.len(), 1, "one coarse tell: {:?}", run.unlisted);
+    let u = &run.unlisted[0];
+    assert_eq!((u.from, u.to, u.repaired_at.frame), (Frame(g), floor, t), "{u:?}");
+    let span = run.s.entries.range(Frame(g)..floor).map(|(_, es)| es.len() as u64).sum::<u64>();
+    assert!(c.swap_below_outcomes_floor >= span, "{c:?}, {span} entries in the span");
 }

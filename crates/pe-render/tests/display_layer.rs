@@ -65,6 +65,7 @@ fn view(frame: u64, sim_time: HostTime, mut objects: Vec<ViewObject>) -> Arc<Fra
         activations_retracted: Vec::new(),
         hits: Vec::new(),
         hits_from: None,
+        unlisted_corrections: None,
         heads: Vec::new(),
     })
 }
