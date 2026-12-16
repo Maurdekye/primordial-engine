@@ -2024,7 +2024,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 82 and 83): two tests running
+    /// 200 and 201): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2612,8 +2612,8 @@ mod tests {
     #[test]
     fn after_a_travel_each_domains_end_goes_to_where_that_domain_is_now() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (a, a_key, at_a) = visible_opener(82, free_port());
-        let (spec_b, kept_b) = (spec(83, free_port()), kept());
+        let (a, a_key, at_a) = visible_opener(200, free_port());
+        let (spec_b, kept_b) = (spec(201, free_port()), kept());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();

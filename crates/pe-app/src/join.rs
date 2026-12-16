@@ -460,6 +460,7 @@ pub struct Inviter {
     /// Where the session's current invite is published: the menu's "Invite a friend" and the console read it.
     invite_now: Option<InviteNow>,
     /// The epoch and members of the latest tick, and their pin ([`Published::pin_now`]), hashed again only on a change.
+    /// Kept every tick whatever this member's grant: the manager tells the domains it is in by it, admin or not.
     pin_seen: Option<(u64, Vec<MemberKey>, Pin)>,
     /// The epoch as last ticked, for an invite's pin.
     epoch: u64,
