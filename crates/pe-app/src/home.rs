@@ -353,9 +353,15 @@ impl Store {
         atomic_write(&self.content_path(), &content.encode())
     }
 
-    /// The settings file as it is now; the defaults without one or with lines it can't read (as [`Store::load`]).
-    pub fn read_settings(&self) -> Settings {
-        fs::read_to_string(self.dir.join(SETTINGS)).map(|t| Settings::decode(&t)).unwrap_or_default()
+    /// The settings file as it is now: the defaults without one or with lines it can't read (as [`Store::load`]), and
+    /// an error when it is there but can't be read (a sharing violation, say), so a caller writing it back doesn't
+    /// replace its keys with the defaults.
+    pub fn read_settings(&self) -> io::Result<Settings> {
+        match fs::read_to_string(self.dir.join(SETTINGS)) {
+            Ok(t) => Ok(Settings::decode(&t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
@@ -438,7 +444,14 @@ impl Job {
         if now == *said {
             return;
         }
-        let mut s = self.store.read_settings();
+        // A file that is there but can't be read is left alone; `said` stands, so the next save tries again.
+        let mut s = match self.store.read_settings() {
+            Ok(s) => s,
+            Err(e) => {
+                crate::err!("home: browsable is {now}, but domain.toml couldn't be read, so it wasn't written: {e}");
+                return;
+            }
+        };
         s.browsable = now;
         match self.store.save_settings(&s) {
             Ok(()) => {
@@ -550,7 +563,7 @@ mod tests {
             browsable: std::sync::Mutex::new(true),
             carried: carried.clone(),
         };
-        let read = || store.read_settings();
+        let read = || store.read_settings().unwrap();
         // The carry hasn't ended (the world still says off): nothing is written.
         job.keep_browsable(false);
         assert!(read().browsable, "the carry is still under way: the file stands");
@@ -565,6 +578,15 @@ mod tests {
         assert_eq!((s.browsable, s.label.as_str(), s.get("future")), (false, "Robin", Some("7")));
         job.keep_browsable(true);
         assert!(read().browsable, "and back on");
+        // A domain.toml that is there but can't be read (here a folder) is an error, not the defaults, and the saver
+        // writes nothing over it; a missing one reads as the defaults.
+        fs::remove_file(dir.join(SETTINGS)).unwrap();
+        assert_eq!(store.read_settings().unwrap(), Settings::default());
+        fs::create_dir_all(dir.join(SETTINGS)).unwrap();
+        assert!(store.read_settings().is_err());
+        job.keep_browsable(false);
+        assert!(dir.join(SETTINGS).is_dir(), "nothing written over an unreadable file");
+        assert!(*job.browsable.lock().unwrap(), "and the next save tries again");
         let _ = fs::remove_dir_all(dir);
     }
 

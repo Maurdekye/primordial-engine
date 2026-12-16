@@ -787,15 +787,16 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
             match access.read_now() {
                 Ok(now) => {
                     if let Some(tx) = carry_tx(v, now) {
-                        access.apply(
-                            tx,
-                            AccessField::Joinable,
-                            "Who may join: taking this machine's choice…".into(),
-                            |r| match r {
-                                Ok(()) => "Who may join: this machine's choice".into(),
-                                Err(_) => "Who may join: stays as the world has it".into(),
-                            },
-                        );
+                        // The line goes on the Network row when only the network level differs (the reviewers' nit).
+                        let (field, what) = if now.joinable == v.1 {
+                            (AccessField::Reach, "Network")
+                        } else {
+                            (AccessField::Joinable, "Who may join")
+                        };
+                        access.apply(tx, field, format!("{what}: taking this machine's choice…"), move |r| match r {
+                            Ok(()) => format!("{what}: this machine's choice"),
+                            Err(_) => format!("{what}: stays as the world has it"),
+                        });
                     }
                     return;
                 }
