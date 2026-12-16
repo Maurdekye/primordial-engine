@@ -300,7 +300,8 @@ impl ChainLog {
     /// down to it (never up). What was pruned above it is on disk, and an entry there is taken in again.
     ///
     /// `high` is the chain's highest stamp through `seq` (the re-base knows it from its base head): what was pruned
-    /// above it no longer counts toward the back-stamp rule, nor do its checkpoints (@engine-architect's M1).
+    /// above it no longer counts toward the back-stamp rule, nor do its checkpoints (@engine-architect's M1). None when
+    /// the base head isn't held (the joiner's rule).
     pub fn lower_floor(&mut self, key: &ChainKey, seq: u64, high: Option<Frame>) {
         if let Some(c) = self.chains.get_mut(key)
             && seq < c.floor
@@ -656,6 +657,9 @@ mod tests {
         }
         assert_eq!(log.high_through(&key, es[399].id()), Some(es[399].entry.stamp));
         assert_eq!(log.pruned_high(&key), Some(es[299].entry.stamp));
+        // With the base head not held, a re-base sets no high, as a joiner judges a head below its base.
+        log.lower_floor(&key, 200, None);
+        assert_eq!(log.pruned_high(&key), None);
     }
 
     /// (The trim; @engine-architect's edge) A seq below the first pruned one (a re-base started this log above it)

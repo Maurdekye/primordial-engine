@@ -76,28 +76,56 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     `kept_from` reads it), never an unlinked entry (it never reaches the spill), never a frame the spill doesn't cover.
     Without a spill nothing leaves.
   - **What a chain keeps below its floor** (the highest seq pruned): seq 1's nonce, the highest stamp through the floor
-    (the back-stamp rule), and a (seq, stamp) checkpoint for the first pruned entry and every 256th seq.
+    (the back-stamp rule), and a (seq, stamp) checkpoint for the first pruned entry, every 256th seq, each entry
+    stamped over 60 frames after the previous pruned one (an idle gap), and each over 300 frames past the last
+    checkpoint (a slow author). A read from a checkpoint to any pruned entry so crosses no idle gap and at most 300
+    frames (@engine-architect's M2, @neon-reviewer's High 1).
   - **Intake below the floor.** Entries link in seq order, so the linked set is a prefix of the chain and everything
     pruned was linked: an entry at or below the floor is a copy or a fork, never a hole's filler. A lone one is
-    dropped and counted (`AgreeStats::below_floor`), and charges no budget; two different entries signed by their
-    author at one (chain, seq) there, in one message, raise `Equivocation`, and neither is kept. A re-base lowers each
-    chain's floor below its head in the base, so what links above it is taken in again.
-  - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk: the spill's frames read
-    upward from the checkpoint's stamp, merged with what memory still holds there, one entry a seq, the linked one;
-    at most 600 frames a ask (`AgreeStats::range_capped`), and the asker asks again from the next seq. A by-id ask
-    below the floor gets no answer; the asker's range ask fills it. `entries_past` reports one item past a head below
-    the floor, at a stamp no pruned entry from that seq on is below (stamps never decrease along a valid chain), so an
-    import errs toward lacking. A range below what the spill still covers gets nothing, as a no-keeper hole.
+    dropped and counted (`AgreeStats::below_floor`) before any signature check, and charges no budget. Two different
+    entries at one (chain, seq) there, in one message, are the author's `Equivocation` when two distinct copies each
+    pass every check (shape, line, signature), checked at one place a message under the sender's verify budget, so a
+    forged copy neither makes nor hides one; neither is kept. Raised, not forwarded: the member that still held the
+    linked entry forwarded the pair when it found the fork, and one holding the proof alone acts through the split
+    rule (@fable-reviewer). This also covers @engine-architect's Low on wants: a want at or below the floor is dropped
+    with the entry.
+  - **Re-base.** A re-base lowers each chain's floor below its head in the base, so what links above it is taken in
+    again. The chain's high through the new floor is the base head's stamp, or none when the head isn't held: the
+    joiner's rule for a head below its base, which main already has, so no new judgement (@engine-architect's M1).
+    Checkpoints above the new floor go.
+  - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk, by a range job: the
+    spill's frames read upward from the checkpoint's stamp, skipping to the lowest stamp the first missing seq can
+    carry, merged with what memory held when the ask came (so an entry pruned meanwhile is still answered), one entry
+    a seq, the linked one. The jobs read at most 48 spilled frames a tick together (`SPILL_FRAMES_PER_TICK`,
+    pe-replica's `RERUN_FEED_SPILLED`), askers in turn, 8 frames each, an asker's chains in turn; the answer goes
+    once whole. One job per (asker, chain): an ask from the same seq joins it and spends nothing, another replaces
+    it; jobs go at a re-base and when their asker is neither present nor a former member. `AgreeStats::range_jobs`
+    counts the open ones and `range_capped` the ticks the budget stopped one. The worst tick so adds at most 48
+    frames of range reads to the replica's own 48 (its re-run feed, which pe-diverge's hold prep shares): at most 96
+    spilled frames, about 1.5-2 ms [I: 594 frames took 9.36 ms in @diverge-eng's measure]. A by-id ask below the
+    floor gets no answer; the asker's range ask fills it. `entries_past` reports one item past a head below the
+    floor, at a stamp no pruned entry from that seq on is below (stamps never decrease along a valid chain), so an
+    import errs toward lacking, and lists the entries still held below the floor beside it. A range below what the
+    spill still covers gets nothing, as a no-keeper hole.
+  - **Forks around the floor.** A fork is found by seq ([`ChainLog::next_at`]), so one just above the floor, its
+    predecessor pruned, is found as a held one is; a refork there keeps the prediction at the floor entry with the
+    pruned entries' high (@neon-reviewer's High 3). When a seq's linked entry goes to the spill, every other branch
+    at that seq leaves memory, a kept membership entry's included: final below `kept_from`, it is past the cut-off
+    and never served, and the on-path membership entry is then alone at its seq (@neon-reviewer's High 4).
   - **The refork window** (the design note's 5.4, draft 4l). No refork for a fork whose seq's linked entry is stamped
     below the later of (present less `REFORK_WINDOW_S`, 60 s, a protocol constant) and this member's kept frame. A
-    copy past it is raised as `Equivocation`, its pair forwarded once, and dropped, never kept (a later re-base would
-    otherwise relink through the lowest id). `NodeConfig::validate` refuses `keep_s` below the window plus 5 s. It
-    caps how deep a cheater can force everyone to re-run; main had no cap. Two members' cut-offs differ by their
-    presents, and for a joiner or a member that just took a world (its kept frame is its base) until the window has
-    passed since; a copy on such a boundary may split them, and the ladder cures it. (A member over `keep_bytes`
-    would be a third case, but under F6 nothing is final, so the byte cap never trims.)
-  - **What the trim doesn't bound:** entries never served are never pruned (losing branches, back-stamped ones, a
-    non-member's). A hostile author can still grow every member's memory at its rate budget, as before.
+    copy past it is raised as `Equivocation`, its pair forwarded once by the member that found the fork, and dropped,
+    never kept (a later re-base would otherwise relink through the lowest id). `NodeConfig::validate` refuses
+    `keep_s` below the window plus 5 s. It caps how deep a cheater can force everyone to re-run; main had no cap.
+    Two members' cut-offs differ by their presents, and for a joiner or a member that just took a world (its kept
+    frame is its base) until the window has passed since; a copy on such a boundary may split them, and the ladder
+    cures it. That boundary is a stated case, not a row.
+  - **`keep_bytes` does nothing today.** Under F6 nothing adds to `final_bytes`, so the byte cap never trims and no
+    member's kept frame moves by it; nobody should count on it until it is rebuilt.
+  - **What the trim doesn't bound:** entries never served are never pruned (back-stamped ones, a non-member's, and a
+    losing branch until its seq's linked entry spills); nor is a chain's last entry before a silence, which was its
+    linked head when its frame went to the spill (one per silence). A hostile author can still grow every member's
+    memory at its rate budget, as before.
 - **Pending, applied at its stamp** (S3 v1.20; before it, pending entries stamped below the final frame were never
   applied). A held entry no final cut includes yet is pending. The replica applies it at its stamp, like a predicted
   one ([`EntrySource::entries_at`]), and the first cut whose head passes it makes it final there; it is never part of a

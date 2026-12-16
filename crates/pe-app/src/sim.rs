@@ -13573,7 +13573,12 @@ pub(crate) mod tests {
         let run = absence_run(&a);
         println!("{seed_note}: back {:?}, own back {:?}", run.back, run.own_back);
         for (i, m) in run.members.iter().enumerate() {
-            println!("{seed_note}: member {i}: final {} of {frames}, log {} entries", m.final_frame, m.log_entries);
+            // (@engine-architect's condition 2 on the trim's delta) The worst tick after the return: receive, the
+            // range jobs' spill reads and the replica's re-run together.
+            println!(
+                "{seed_note}: member {i}: final {} of {frames}, log {} entries, worst tick after the return {:?}",
+                m.final_frame, m.log_entries, m.tick_max_after
+            );
             assert!(m.final_frame + 120 >= frames, "{seed_note}: member {i} didn't settle to the present: {m:?}");
             assert!(m.diverged == 0 && m.in_step, "{seed_note}: member {i} diverged or isn't in step: {m:?}");
         }

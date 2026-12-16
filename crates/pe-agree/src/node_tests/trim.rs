@@ -399,7 +399,7 @@ fn a_member_back_from_dark_reads_a_range_across_an_author_s_long_silence() {
     let fin: Vec<Frame> = (0..3).map(|i| s.final_frame(i)).collect();
     eprintln!("final frames at 26 s {fin:?}, member 2's range jobs capped {}", s.nodes[0].stats().range_capped);
     let missing = after.iter().filter(|(e, f)| !serves(&s, 2, *e, *f)).count();
-    assert_eq!(missing, 0, "member 2 serves none of {missing} of member 1's entries after its silence");
+    assert_eq!(missing, 0, "member 2 lacks {missing} of member 1's entries after its silence");
     assert!(fin[2].0 >= 24 * 60, "member 2's settled frame didn't catch up: {fin:?}");
     assert_eq!((0..3).map(|i| s.voids(i).len()).sum::<usize>(), 0, "voids");
 }

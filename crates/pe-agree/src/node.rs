@@ -1350,15 +1350,13 @@ impl Node {
         self.pred_high.clear();
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
         // (to 0 for a chain the base doesn't name), so what links above it is taken in again, the head itself included.
-        // Its high through the new floor is the base head's stamp (the re-base's own `pred_high` below), or, with the
-        // head not held, the lowest stamp it can carry (@engine-architect's M1: the pruned high above it no longer
-        // counts).
+        // Its high through the new floor is the base head's stamp, as the re-base's own `pred_high` below; with the head
+        // not held, none: the joiner's rule for a head below its base, which main already has (@engine-architect's M1
+        // and condition 3: the pruned high above it no longer counts, and no new judgement is made here).
         for key in self.log.keys() {
             let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
             let at = head.map_or(0, |h| h.seq);
-            let high = head
-                .and_then(|h| self.log.get(&key, &h.entry).map(|e| e.entry.stamp))
-                .or_else(|| self.log.low_stamp(&key, at));
+            let high = head.and_then(|h| self.log.get(&key, &h.entry).map(|e| e.entry.stamp));
             self.log.lower_floor(&key, at.saturating_sub(1), high);
         }
         for h in &cut.heads {
