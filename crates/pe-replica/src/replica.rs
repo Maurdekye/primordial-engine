@@ -9894,6 +9894,8 @@ mod f6e_tests {
         changed: Option<Frame>,
         /// Below this, its entries are on disk only (`entries_spilled`), as pe-agree's past `keep_s`.
         kept: Frame,
+        /// Frames read back from disk (`entries_spilled` calls).
+        spilled_reads: std::sync::atomic::AtomicU64,
     }
 
     impl EntrySource for Source {
@@ -9904,6 +9906,7 @@ mod f6e_tests {
             (frame >= self.kept).then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
         }
         fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+            self.spilled_reads.fetch_add(u64::from(frame < self.kept), Ordering::Relaxed);
             (frame < self.kept).then(|| self.entries.get(&frame).cloned().unwrap_or_default())
         }
         fn kept_from(&self) -> Frame {
@@ -10489,6 +10492,59 @@ mod f6e_tests {
         s.kept = Frame(300);
         assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending, "the re-step runs on its thread");
         assert_eq!(wait_hold(&mut live, &s), Some(want), "the near-ask state, from the spill");
+    }
+
+    /// The timed 3-min row's donor tick (hosted run 49684259780: 17.1 ms against a frame, 9.4 ms of it reading 594 frames
+    /// of the set's entries back from disk for the hold job's makings): a far ask below what the source keeps in memory
+    /// reads its makings back from disk at most [`RERUN_FEED_SPILLED`] frames an advance, the ask's own call included,
+    /// and its job starts once they are all in. Entries that link meanwhile below and above the frame being read, from
+    /// an author the vouched set leaves out, change nothing (@engine-architect): the state held is the one an
+    /// all-in-memory inline donor holds. Red before: every frame was read on the ask's tick.
+    #[test]
+    fn a_far_ask_reads_its_makings_back_from_disk_a_bounded_number_of_frames_an_advance() {
+        let mut s = long_source(1_400);
+        s.horizon = Some(Frame(0));
+        let mut inline = replica();
+        inline.config.on_loop_cap = 60;
+        let mut live = replica().with_hold_thread(None);
+        live.config.on_loop_cap = 60;
+        for p in (10..=1_300).step_by(10) {
+            live.advance(Frame(p), &mut s);
+            inline.advance(Frame(p), &mut s);
+        }
+        let ask = Frame(590);
+        let want = inline.hold_at(ask, &s).expect("the state near the ask");
+        assert!(want.0 < live.floor_frame(), "below the floor: {want:?}");
+        s.kept = Frame(1_200);
+        s.spilled_reads.store(0, Ordering::Relaxed);
+        assert_eq!(live.hold_at_async(ask, None, &s), HoldAt::Pending);
+        let mut worst = s.spilled_reads.swap(0, Ordering::Relaxed);
+        // A late author's entries, below and above the frame being read (the ask's call reads from the base at 0 up to
+        // 48): not in the set vouched at the ask.
+        let keys = TestKeys::new(7, 3);
+        let mut late = EntryBuilder::new(&keys, 2);
+        for f in [20u64, 300] {
+            let ball = MockOp::Spawn {
+                id: ObjectId::from_u128(900 + f as u128),
+                kind: BodyKind::Dynamic,
+                shape: ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
+                pos: [0.5, 3.0, 0.0],
+            };
+            s.entries.entry(Frame(f)).or_default().push(late.next(Class::Edit, Frame(f), Bytes::from(encode(&[ball]))));
+        }
+        let mut present = 1_300;
+        let got = loop {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+            worst = worst.max(s.spilled_reads.swap(0, Ordering::Relaxed));
+            if let Some(done) = live.hold_done() {
+                break done;
+            }
+            assert!(present < 1_300 + 2 * 6_000, "the hold never answered");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(worst > 0 && worst <= RERUN_FEED_SPILLED, "frames read back from disk in one advance: {worst}");
+        assert_eq!(got, HoldAt::Held(want.0, want.1, want.2), "the state an inline donor holds");
     }
 
     /// M2 F6 E (row 5's 180 s profile, `settle_at` 4-7 ms a tick): when h jumps across more recorded frames than an
