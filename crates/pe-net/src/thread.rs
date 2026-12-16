@@ -102,6 +102,27 @@ pub enum Command {
     /// The status card queries are answered with, and the visibility whose sources it answers, or `None` for none
     /// (transport.md 6.8). A card over `status::MAX_CARD` is ignored: the app's encoder keeps within it.
     SetStatus(Option<(Vec<u8>, pe_net_crypto::status::Visibility)>),
+    /// (Q6) Offer the browse connection or stop (`Core::set_browsable`, transport.md 6.9).
+    SetBrowsable(bool),
+    /// (Q6) Dial a browse connection as `conn`, pinning `pin` (`Core::dial_browse`). Its news comes back as
+    /// `Lifecycle::Browse`.
+    DialBrowse {
+        conn: u64,
+        addr: std::net::SocketAddr,
+        pin: PeerId,
+    },
+    /// (Q6) A request on a browse connection I dialled (`Core::browse_ask`).
+    BrowseAsk {
+        conn: u64,
+        request: crate::browse::Request,
+    },
+    /// (Q6) The answer to a request on a browse connection I serve (`Core::browse_answer`).
+    BrowseAnswer {
+        conn: u64,
+        reply: crate::browse::Reply,
+    },
+    /// (Q6) Close a browse connection (`Core::close_browse`).
+    CloseBrowse(u64),
     Stop,
 }
 
@@ -532,6 +553,17 @@ fn run_on(
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);
                 }
+                Command::SetBrowsable(on) => core.set_browsable(now, on),
+                Command::DialBrowse { conn, addr, pin } => {
+                    let _ = core.dial_browse(now, conn, addr, pin);
+                }
+                Command::BrowseAsk { conn, request } => {
+                    let _ = core.browse_ask(now, conn, &request);
+                }
+                Command::BrowseAnswer { conn, reply } => {
+                    let _ = core.browse_answer(now, conn, reply);
+                }
+                Command::CloseBrowse(conn) => core.close_browse(now, conn),
                 Command::Stop => return shut(&mut core, socket, now),
             }
         }

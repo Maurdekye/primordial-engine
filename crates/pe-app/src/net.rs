@@ -1688,7 +1688,8 @@ fn log_lifecycle_after(l: &Lifecycle, left: bool) {
         Lifecycle::ClockFault(f) => crate::err!("net: clock fault {f:?}"),
         Lifecycle::Redialling { peer, .. } => crate::err!("net: link to {} closed: dialling it again", short(peer)),
         Lifecycle::Lost { peer } => crate::err!("net: link to {} lost: no more dialling", short(peer)),
-        Lifecycle::ClockReady | Lifecycle::Welcomed { .. } | Lifecycle::Introduced { .. } => {}
+        // (Q6) Browse news is the browse worker's (slice 3); nothing serves or dials yet.
+        Lifecycle::ClockReady | Lifecycle::Welcomed { .. } | Lifecycle::Introduced { .. } | Lifecycle::Browse(_) => {}
     }
 }
 

@@ -1,0 +1,576 @@
+//! The browse connection's wire format and limits (transport.md 6.9; domain browser M2, Q6).
+//!
+//! A player who isn't a member lists a browsable domain's top-level objects and copies one out, over a QUIC
+//! connection of its own ALPN (`pe-browse/1`) on the member's socket. It is never a peer: the Core keeps it in a map
+//! of its own ([`crate::core::Core`]'s browse connections), with none of a member link's state.
+//!
+//! One request at a time, each on a unidirectional stream from the client, at most [`MAX_REQUEST`] bytes; each reply
+//! on a unidirectional stream from the server: its kind, the request id and its declared length first, checked
+//! against the kind's bound before a byte more is read, then exactly that many bytes.
+
+use std::time::Duration;
+
+use pe_seams::HostTime;
+
+/// The browse connection's ALPN. A server offers it only while its domain is browsable.
+pub const ALPN: &[u8] = b"pe-browse/1";
+/// The browse protocol's version, the request's first byte.
+pub const VERSION: u8 = 1;
+/// The longest request, in bytes.
+pub const MAX_REQUEST: usize = 256;
+/// The most roots a list carries, and its body's byte bound.
+pub const MAX_LIST: usize = 1024;
+pub const MAX_LIST_BYTES: usize = 256 * 1024;
+/// The largest copy (`Content::encode`), in bytes; a larger one is refused unsent.
+pub const MAX_COPY: usize = 32 << 20;
+/// A list's label and a root's name, in bytes (the server cuts longer ones at a character boundary).
+pub const MAX_LABEL: usize = 64;
+pub const MAX_NAME: usize = 128;
+/// A reply's header: kind (1), request id (4), declared body length (4).
+pub const HEAD: usize = 9;
+
+/// Browse connections a server holds at once, and from one source address (a /64 for IPv6). Keys are free, so the
+/// limits bind by address.
+pub const MAX_CONNS: usize = 8;
+pub const MAX_PER_SOURCE: usize = 2;
+/// `List` requests a second per connection.
+pub const LISTS_PER_S: usize = 2;
+/// `Object` reply bytes a minute per source address.
+pub const COPY_BYTES_PER_MIN: u64 = 64 << 20;
+/// A browse connection idles out after `T_IDLE`, and lives at most `T_LIFE`.
+pub const T_IDLE: Duration = Duration::from_secs(30);
+pub const T_LIFE: Duration = Duration::from_secs(5 * 60);
+/// The browse gate's rate cap (transport.md 4.4): a quarter of the smallest live member link's rate, at least
+/// `RATE_FLOOR`; `RATE_ALONE` with no member link. Bytes a second.
+pub const RATE_FLOOR: u64 = 64 * 1024;
+pub const RATE_ALONE: u64 = 1024 * 1024;
+/// The cap's bucket, and the most a reply is ahead of the gate: bytes handed to quinn beyond what the bucket allows.
+pub const CHUNK: u64 = 64 * 1024;
+
+/// The limits a server keeps (the constants above; a test shrinks them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_conns: usize,
+    pub max_per_source: usize,
+    pub lists_per_s: usize,
+    pub copy_bytes_per_min: u64,
+    pub t_idle: Duration,
+    pub t_life: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_conns: MAX_CONNS,
+            max_per_source: MAX_PER_SOURCE,
+            lists_per_s: LISTS_PER_S,
+            copy_bytes_per_min: COPY_BYTES_PER_MIN,
+            t_idle: T_IDLE,
+            t_life: T_LIFE,
+        }
+    }
+}
+
+/// What a request asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// The domain's top-level objects.
+    List,
+    /// A copy of one root (its `ObjectId`, as a u128).
+    Object(u128),
+}
+
+/// A request, client to server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// The engine build id, as the hello's ([`crate::lifecycle::MAX_BUILD`]).
+    pub build: Vec<u8>,
+    /// The line the requester means (the card's).
+    pub line: [u8; 32],
+    pub id: u32,
+    pub ask: Ask,
+}
+
+/// Why a server won't answer. `Unavailable` stands for every reason the domain won't answer, so nothing is probed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Refused {
+    Unavailable = 1,
+    /// Someone else protected it (or something under or holding it); nobody is named.
+    Protected = 2,
+    Unknown = 3,
+    TooLarge = 4,
+    /// A rate limit.
+    Busy = 5,
+}
+
+impl Refused {
+    fn of(b: u8) -> Option<Self> {
+        Some(match b {
+            1 => Self::Unavailable,
+            2 => Self::Protected,
+            3 => Self::Unknown,
+            4 => Self::TooLarge,
+            5 => Self::Busy,
+            _ => return None,
+        })
+    }
+}
+
+/// One root on a list: exactly what the My Domain page's tab shows, and no more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: u128,
+    pub name: String,
+    /// x and z relative to the domain's origin, in whole centimetres (a map icon's place).
+    pub at_cm: [i32; 2],
+    /// The icon's shape (pe-app's `Glyph`, by its code).
+    pub glyph: u8,
+    pub protected: bool,
+    /// Its copy is within [`MAX_COPY`] and every blob within insert's bound, so a take-out can place it.
+    pub placeable: bool,
+}
+
+/// A reply's body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    List {
+        label: String,
+        roots: Vec<Entry>,
+    },
+    /// `Content::encode` of the copy, which pe-net never decodes.
+    Object(bytes::Bytes),
+    Refused(Refused),
+}
+
+/// A reply, server to client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub id: u32,
+    pub body: Body,
+}
+
+/// What breaks the wire format: the connection closes as a fault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    TooLong,
+    Short,
+    Trailing,
+    Version(u8),
+    Kind(u8),
+    Count(usize),
+    Text,
+    Flags(u8),
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::TooLong => write!(f, "browse: over its bound"),
+            Fault::Short => write!(f, "browse: short"),
+            Fault::Trailing => write!(f, "browse: bytes left over"),
+            Fault::Version(v) => write!(f, "browse: version {v}"),
+            Fault::Kind(k) => write!(f, "browse: kind {k}"),
+            Fault::Count(n) => write!(f, "browse: {n} roots, over {MAX_LIST}"),
+            Fault::Text => write!(f, "browse: text not UTF-8"),
+            Fault::Flags(b) => write!(f, "browse: flags {b:#x}"),
+        }
+    }
+}
+
+struct Rd<'a>(&'a [u8]);
+
+impl Rd<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], Fault> {
+        if self.0.len() < n {
+            return Err(Fault::Short);
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8, Fault> {
+        Ok(self.take(1)?[0])
+    }
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N], Fault> {
+        let mut a = [0; N];
+        a.copy_from_slice(self.take(N)?);
+        Ok(a)
+    }
+    fn bytes(&mut self, max: usize) -> Result<Vec<u8>, Fault> {
+        let n = usize::from(self.u8()?);
+        if n > max {
+            return Err(Fault::TooLong);
+        }
+        Ok(self.take(n)?.to_vec())
+    }
+    fn text(&mut self, max: usize) -> Result<String, Fault> {
+        String::from_utf8(self.bytes(max)?).map_err(|_| Fault::Text)
+    }
+    fn end(&self) -> Result<(), Fault> {
+        if self.0.is_empty() { Ok(()) } else { Err(Fault::Trailing) }
+    }
+}
+
+/// `s` cut to at most `max` bytes at a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    let mut n = s.len().min(max);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+fn put_text(b: &mut Vec<u8>, s: &str, max: usize) {
+    let s = cut(s, max);
+    b.push(s.len() as u8);
+    b.extend_from_slice(s.as_bytes());
+}
+
+impl Request {
+    /// The request's bytes; `None` if its build id is over the hello's bound.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        if self.build.len() > crate::lifecycle::MAX_BUILD {
+            return None;
+        }
+        let mut b = vec![VERSION, self.build.len() as u8];
+        b.extend_from_slice(&self.build);
+        b.extend_from_slice(&self.line);
+        b.extend_from_slice(&self.id.to_le_bytes());
+        match self.ask {
+            Ask::List => b.push(0),
+            Ask::Object(o) => {
+                b.push(1);
+                b.extend_from_slice(&o.to_le_bytes());
+            }
+        }
+        Some(b)
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self, Fault> {
+        if b.len() > MAX_REQUEST {
+            return Err(Fault::TooLong);
+        }
+        let mut r = Rd(b);
+        let v = r.u8()?;
+        if v != VERSION {
+            return Err(Fault::Version(v));
+        }
+        let build = r.bytes(crate::lifecycle::MAX_BUILD)?;
+        let line = r.arr::<32>()?;
+        let id = u32::from_le_bytes(r.arr()?);
+        let ask = match r.u8()? {
+            0 => Ask::List,
+            1 => Ask::Object(u128::from_le_bytes(r.arr()?)),
+            k => return Err(Fault::Kind(k)),
+        };
+        r.end()?;
+        Ok(Self { build, line, id, ask })
+    }
+}
+
+const K_LIST: u8 = 1;
+const K_OBJECT: u8 = 2;
+const K_REFUSED: u8 = 3;
+
+/// A reply's header, read before its body: the kind and the declared length, checked against the kind's bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub kind: u8,
+    pub id: u32,
+    pub len: usize,
+}
+
+impl Head {
+    /// The header from a reply's first [`HEAD`] bytes: a fault if its kind is unknown or its length over the kind's
+    /// bound.
+    pub fn read(b: &[u8; HEAD]) -> Result<Self, Fault> {
+        let kind = b[0];
+        let id = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+        let len = u32::from_le_bytes([b[5], b[6], b[7], b[8]]) as usize;
+        let max = match kind {
+            K_LIST => MAX_LIST_BYTES,
+            K_OBJECT => MAX_COPY,
+            K_REFUSED => 1,
+            k => return Err(Fault::Kind(k)),
+        };
+        if len > max {
+            return Err(Fault::TooLong);
+        }
+        Ok(Self { kind, id, len })
+    }
+}
+
+impl Reply {
+    /// The reply's bytes; `None` if it breaks a bound (a list over [`MAX_LIST`] roots or [`MAX_LIST_BYTES`], a copy
+    /// over [`MAX_COPY`]): the server answers `TooLarge` then.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let (kind, body) = match &self.body {
+            Body::List { label, roots } => {
+                if roots.len() > MAX_LIST {
+                    return None;
+                }
+                let mut b = Vec::with_capacity(4 + roots.len() * 48);
+                put_text(&mut b, label, MAX_LABEL);
+                b.extend_from_slice(&(roots.len() as u16).to_le_bytes());
+                for e in roots {
+                    b.extend_from_slice(&e.id.to_le_bytes());
+                    put_text(&mut b, &e.name, MAX_NAME);
+                    b.extend_from_slice(&e.at_cm[0].to_le_bytes());
+                    b.extend_from_slice(&e.at_cm[1].to_le_bytes());
+                    b.push(e.glyph);
+                    b.push(u8::from(e.protected) | (u8::from(e.placeable) << 1));
+                }
+                if b.len() > MAX_LIST_BYTES {
+                    return None;
+                }
+                (K_LIST, b)
+            }
+            Body::Object(o) => {
+                if o.len() > MAX_COPY {
+                    return None;
+                }
+                (K_OBJECT, o.to_vec())
+            }
+            Body::Refused(r) => (K_REFUSED, vec![*r as u8]),
+        };
+        let mut b = Vec::with_capacity(HEAD + body.len());
+        b.push(kind);
+        b.extend_from_slice(&self.id.to_le_bytes());
+        b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        b.extend_from_slice(&body);
+        Some(b)
+    }
+
+    /// A whole reply: its header, then exactly its declared length.
+    pub fn decode(b: &[u8]) -> Result<Self, Fault> {
+        let head: &[u8; HEAD] = b.get(..HEAD).and_then(|h| h.try_into().ok()).ok_or(Fault::Short)?;
+        let h = Head::read(head)?;
+        let rest = &b[HEAD..];
+        if rest.len() < h.len {
+            return Err(Fault::Short);
+        }
+        if rest.len() > h.len {
+            return Err(Fault::Trailing);
+        }
+        Self::body(h, rest)
+    }
+
+    /// The body of a reply whose header is `h`: exactly `h.len` bytes.
+    pub fn body(h: Head, b: &[u8]) -> Result<Self, Fault> {
+        let body = match h.kind {
+            K_LIST => {
+                let mut r = Rd(b);
+                let label = r.text(MAX_LABEL)?;
+                let n = usize::from(u16::from_le_bytes(r.arr()?));
+                if n > MAX_LIST {
+                    return Err(Fault::Count(n));
+                }
+                let mut roots = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = u128::from_le_bytes(r.arr()?);
+                    let name = r.text(MAX_NAME)?;
+                    let at_cm = [i32::from_le_bytes(r.arr()?), i32::from_le_bytes(r.arr()?)];
+                    let glyph = r.u8()?;
+                    let flags = r.u8()?;
+                    if flags & !3 != 0 {
+                        return Err(Fault::Flags(flags));
+                    }
+                    roots.push(Entry { id, name, at_cm, glyph, protected: flags & 1 != 0, placeable: flags & 2 != 0 });
+                }
+                r.end()?;
+                Body::List { label, roots }
+            }
+            K_OBJECT => Body::Object(bytes::Bytes::copy_from_slice(b)),
+            K_REFUSED => {
+                let mut r = Rd(b);
+                let c = r.u8()?;
+                r.end()?;
+                Body::Refused(Refused::of(c).ok_or(Fault::Kind(c))?)
+            }
+            k => return Err(Fault::Kind(k)),
+        };
+        Ok(Self { id: h.id, body })
+    }
+}
+
+/// The source a limit counts: an IPv4 address, or an IPv6 address's /64.
+pub fn source(a: std::net::SocketAddr) -> [u8; 16] {
+    match a.ip().to_canonical() {
+        std::net::IpAddr::V4(v) => {
+            let mut k = [0; 16];
+            k[..4].copy_from_slice(&v.octets());
+            k[15] = 4;
+            k
+        }
+        std::net::IpAddr::V6(v) => {
+            let mut k = [0; 16];
+            k[..8].copy_from_slice(&v.octets()[..8]);
+            k[15] = 6;
+            k
+        }
+    }
+}
+
+/// The browse gate's token bucket (transport.md 4.4): `rate` bytes a second, at most [`CHUNK`] held.
+#[derive(Clone, Debug)]
+pub struct Bucket {
+    tokens: u64,
+    at: Option<HostTime>,
+}
+
+impl Default for Bucket {
+    fn default() -> Self {
+        Self { tokens: CHUNK, at: None }
+    }
+}
+
+impl Bucket {
+    /// Refill to `now` at `rate`, and return the bytes it holds.
+    pub fn fill(&mut self, now: HostTime, rate: u64) -> u64 {
+        if let Some(at) = self.at {
+            let ns = u64::try_from(now.0.saturating_sub(at.0)).unwrap_or(0);
+            let add = u64::try_from(u128::from(ns) * u128::from(rate) / 1_000_000_000).unwrap_or(u64::MAX);
+            if add == 0 {
+                return self.tokens; // keep `at`, so short steps still add up
+            }
+            self.tokens = self.tokens.saturating_add(add).min(CHUNK);
+        }
+        self.at = Some(now);
+        self.tokens
+    }
+
+    pub fn spend(&mut self, n: u64) {
+        self.tokens = self.tokens.saturating_sub(n);
+    }
+
+    /// When the bucket holds `want` bytes (at most `CHUNK`) at `rate`, if it holds fewer now: `None` while it holds
+    /// enough (something else, quinn's window, is what waits).
+    pub fn ready_at(&self, now: HostTime, rate: u64, want: u64) -> Option<HostTime> {
+        let need = want.min(CHUNK).checked_sub(self.tokens).filter(|n| *n > 0)?;
+        let ns = u128::from(need) * 1_000_000_000 / u128::from(rate.max(1));
+        let at = self.at.unwrap_or(now).plus(Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX)));
+        Some(at.max(now.plus(Duration::from_millis(1))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(ask: Ask) -> Request {
+        Request { build: b"pe 0.2".to_vec(), line: [9; 32], id: 7, ask }
+    }
+
+    #[test]
+    fn a_request_round_trips_and_breaks_on_every_bound() {
+        for ask in [Ask::List, Ask::Object(u128::MAX - 3)] {
+            let b = req(ask).encode().unwrap();
+            assert!(b.len() <= MAX_REQUEST);
+            assert_eq!(Request::decode(&b), Ok(req(ask)));
+            assert_eq!(Request::decode(&b[..b.len() - 1]), Err(Fault::Short));
+            let mut more = b.clone();
+            more.push(0);
+            assert_eq!(Request::decode(&more), Err(Fault::Trailing));
+        }
+        let mut b = req(Ask::List).encode().unwrap();
+        b[0] = 2;
+        assert_eq!(Request::decode(&b), Err(Fault::Version(2)));
+        assert_eq!(Request::decode(&vec![1; MAX_REQUEST + 1]), Err(Fault::TooLong));
+        let mut long = req(Ask::List);
+        long.build = vec![b'x'; crate::lifecycle::MAX_BUILD + 1];
+        assert_eq!(long.encode(), None);
+        let mut b = req(Ask::List).encode().unwrap();
+        *b.last_mut().unwrap() = 9;
+        assert_eq!(Request::decode(&b), Err(Fault::Kind(9)));
+    }
+
+    fn entry(i: u128) -> Entry {
+        Entry {
+            id: i,
+            name: format!("Lamp {i}"),
+            at_cm: [150, -200],
+            glyph: 3,
+            protected: i.is_multiple_of(2),
+            placeable: true,
+        }
+    }
+
+    #[test]
+    fn a_reply_round_trips_and_its_bounds_hold_both_ways() {
+        let list = Reply { id: 4, body: Body::List { label: "Sam's".into(), roots: (0..5).map(entry).collect() } };
+        let obj = Reply { id: 5, body: Body::Object(bytes::Bytes::from_static(b"content")) };
+        let no = Reply { id: 6, body: Body::Refused(Refused::Protected) };
+        for r in [&list, &obj, &no] {
+            let b = r.encode().unwrap();
+            assert_eq!(Reply::decode(&b).as_ref(), Ok(r));
+            assert_eq!(Reply::decode(&b[..b.len() - 1]), Err(Fault::Short), "a short stream");
+            let mut more = b.clone();
+            more.push(0);
+            assert_eq!(Reply::decode(&more), Err(Fault::Trailing), "bytes left over");
+        }
+        // The declared length is checked against the kind's bound before any body is read.
+        let mut head = [0u8; HEAD];
+        head[0] = K_OBJECT;
+        head[5..9].copy_from_slice(&((MAX_COPY + 1) as u32).to_le_bytes());
+        assert_eq!(Head::read(&head), Err(Fault::TooLong), "an oversized declared length");
+        head[0] = K_LIST;
+        head[5..9].copy_from_slice(&((MAX_LIST_BYTES + 1) as u32).to_le_bytes());
+        assert_eq!(Head::read(&head), Err(Fault::TooLong));
+        head[0] = 9;
+        assert_eq!(Head::read(&head), Err(Fault::Kind(9)));
+        // A count over the cap.
+        let mut body = vec![0u8];
+        body.extend_from_slice(&((MAX_LIST + 1) as u16).to_le_bytes());
+        let h = Head { kind: K_LIST, id: 1, len: body.len() };
+        assert_eq!(Reply::body(h, &body), Err(Fault::Count(MAX_LIST + 1)));
+        // The encoder keeps its own bounds: no list over the cap, no copy over MAX_COPY.
+        let over = Reply {
+            id: 1,
+            body: Body::List { label: String::new(), roots: (0..=MAX_LIST as u128).map(entry).collect() },
+        };
+        assert_eq!(over.encode(), None);
+        let big = Reply { id: 1, body: Body::Object(bytes::Bytes::from(vec![0; MAX_COPY + 1])) };
+        assert_eq!(big.encode(), None);
+        // Unknown flags and codes are faults.
+        let mut b = list.encode().unwrap();
+        *b.last_mut().unwrap() = 4;
+        assert_eq!(Reply::decode(&b), Err(Fault::Flags(4)));
+        let mut b = no.encode().unwrap();
+        *b.last_mut().unwrap() = 0;
+        assert_eq!(Reply::decode(&b), Err(Fault::Kind(0)));
+    }
+
+    #[test]
+    fn long_names_are_cut_at_a_character_boundary() {
+        let mut e = entry(1);
+        e.name = "é".repeat(100);
+        let r = Reply { id: 1, body: Body::List { label: "ü".repeat(40), roots: vec![e] } };
+        let Body::List { label, roots } = Reply::decode(&r.encode().unwrap()).unwrap().body else { panic!() };
+        assert_eq!((label.len(), roots[0].name.len()), (64, 128));
+    }
+
+    #[test]
+    fn sources_count_ipv4_by_address_and_ipv6_by_its_64() {
+        let a = |s: &str| source(s.parse().unwrap());
+        assert_eq!(a("10.0.0.1:1"), a("10.0.0.1:2"));
+        assert_ne!(a("10.0.0.1:1"), a("10.0.0.2:1"));
+        assert_eq!(a("[2001:db8:1:2::1]:1"), a("[2001:db8:1:2:ffff::9]:1"));
+        assert_ne!(a("[2001:db8:1:2::1]:1"), a("[2001:db8:1:3::1]:1"));
+        assert_eq!(a("[::ffff:10.0.0.1]:1"), a("10.0.0.1:9"), "a mapped IPv4 address is the IPv4 one");
+    }
+
+    #[test]
+    fn the_bucket_refills_at_its_rate_up_to_one_chunk() {
+        let mut b = Bucket::default();
+        let t0 = HostTime(1_000_000_000);
+        assert_eq!(b.fill(t0, 1000), CHUNK);
+        b.spend(CHUNK);
+        assert_eq!(b.fill(t0.plus(Duration::from_millis(500)), 1000), 500);
+        assert_eq!(b.fill(t0.plus(Duration::from_secs(1000)), 1000), CHUNK);
+        b.spend(CHUNK);
+        let t = t0.plus(Duration::from_secs(1000));
+        assert_eq!(b.ready_at(t, 1000, 100), Some(t.plus(Duration::from_millis(100))));
+        assert_eq!(Bucket::default().ready_at(t, 1000, 100), None, "it holds enough");
+    }
+}
