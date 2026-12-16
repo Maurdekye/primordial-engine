@@ -83,9 +83,40 @@ impl Drop for Run {
     }
 }
 
-/// A UDP port nobody holds now.
+/// This binary's test ports ([`free_port`]); the lib's tests count in 20000..25000.
+const PORTS: std::ops::Range<u16> = 25_000..30_000;
+
+/// A loopback UDP port nothing holds now, for a session a test starts there. Handed out from [`PORTS`], below
+/// every OS's ephemeral range (Linux's starts at 32768, Windows' and macOS's at 49152), each checked free by a
+/// bind and never handed out twice in this process. This binary and the lib's tests count in disjoint
+/// ranges, and each process starts at an offset from its id, so two test processes at once (two worktrees' runs)
+/// rarely walk the same ports (@engine-architect). (S3 G5) A port read back from a bind to port 0 is an ephemeral
+/// one, so between its release and the session's bind any parallel test's ephemeral socket could take it; the
+/// session then fell back to a port of the OS's choice (session::bind) and the test asked the old one.
 fn free_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let len = u32::from(PORTS.end - PORTS.start);
+    let offset = std::process::id().wrapping_mul(97) % len;
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(n < len, "this binary's test ports ({PORTS:?}) are used up");
+        let port = PORTS.start + u16::try_from((offset + n) % len).expect("within the range");
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// (S3 G5) A test's port is never an ephemeral one, which another socket could take before the child binds it, and
+/// never handed out twice. Red on main a33d4624d: a port read back from a bind to port 0.
+#[test]
+fn a_test_port_is_outside_every_ephemeral_range_and_never_handed_out_twice() {
+    let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    for p in &ports {
+        assert!(PORTS.contains(p), "port {p} is outside {PORTS:?}: an ephemeral bind could take it");
+    }
+    let distinct: std::collections::BTreeSet<u16> = ports.iter().copied().collect();
+    assert_eq!(distinct.len(), ports.len(), "a port handed out twice: {ports:?}");
 }
 
 /// The process's OS threads, read from outside it.

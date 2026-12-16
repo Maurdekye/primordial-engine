@@ -1455,11 +1455,46 @@ mod tests {
     }
     use crate::sim::tests::StillHands;
 
-    /// A loopback port nothing holds now.
+    /// The lib's test ports ([`free_port`]); tests/sessions.rs counts in 25000..30000.
+    const PORTS: std::ops::Range<u16> = 20_000..25_000;
+
+    /// A loopback UDP port nothing holds now, for a session a test starts there. Handed out from [`PORTS`], below
+    /// every OS's ephemeral range (Linux's starts at 32768, Windows' and macOS's at 49152), each checked free by a
+    /// bind and never handed out twice in this process. The lib's tests and tests/sessions.rs count in disjoint
+    /// ranges, and each process starts at an offset from its id, so two test processes at once (two worktrees' runs)
+    /// rarely walk the same ports (@engine-architect). (S3 G5) A port read back from a bind to port 0 is an ephemeral
+    /// one, so between its release and the session's bind any parallel test's ephemeral socket could take it; the
+    /// session then fell back to a port of the OS's choice (session::bind) and the test asked the old one.
     fn free_port() -> u16 {
-        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let len = u32::from(PORTS.end - PORTS.start);
+        let offset = std::process::id().wrapping_mul(97) % len;
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            assert!(n < len, "the lib's test ports ({PORTS:?}) are used up");
+            let port = PORTS.start + u16::try_from((offset + n) % len).expect("within the range");
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
     }
 
+    /// (S3 G5) A test's port is never an ephemeral one, which a parallel test's socket could take before the session
+    /// binds it, and never handed out twice. Red on main a33d4624d: a port read back from a bind to port 0.
+    #[test]
+    fn a_test_port_is_outside_every_ephemeral_range_and_never_handed_out_twice() {
+        let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+        for p in &ports {
+            assert!(PORTS.contains(p), "port {p} is outside {PORTS:?}: an ephemeral bind could take it");
+        }
+        let distinct: std::collections::BTreeSet<u16> = ports.iter().copied().collect();
+        assert_eq!(distinct.len(), ports.len(), "a port handed out twice: {ports:?}");
+    }
+
+    /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
+    /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
+    /// (7, 21-25, 42, 51 in vr.rs, 72, 74): two tests running at once with one seed would share a key, a folder of
+    /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
         let dir = std::env::temp_dir().join(format!("pe-app-session-{}-{seed}", std::process::id()));
         Spec {
@@ -1561,7 +1596,7 @@ mod tests {
     #[test]
     fn my_domain_opens_in_the_courtyard_saves_at_the_end_and_opens_again() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let mut spec = spec(71, free_port());
+        let mut spec = spec(171, free_port());
         spec.preset = pe_world::preset::Preset::Home;
         let store = crate::home::Store::beside(&spec.identity);
         let _ = std::fs::remove_dir_all(store.dir());
@@ -1650,11 +1685,11 @@ mod tests {
     #[test]
     fn a_manager_joins_a_running_opener_on_its_invite() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (spec_a, kept_a) = (spec(41, free_port()), kept());
+        let (spec_a, kept_a) = (spec(141, free_port()), kept());
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
         let invite_key = invite.key;
-        let (spec_b, kept_b) = (spec(42, free_port()), kept());
+        let (spec_b, kept_b) = (spec(142, free_port()), kept());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
@@ -1772,13 +1807,13 @@ mod tests {
     /// B's refusal of its early dial.
     #[test]
     fn a_third_and_fourth_player_join_and_every_member_takes_their_links() {
-        four_players(71, false);
+        four_players(175, false);
     }
 
     /// Both early dials expire, and A has no image for D. D must get its world from B or C.
     #[test]
     fn a_fourth_player_imports_from_a_backup_after_both_early_dials_expire() {
-        four_players(75, true);
+        four_players(185, true);
     }
 
     fn four_players(seed: u8, backup: bool) {
@@ -2195,7 +2230,7 @@ mod tests {
     #[test]
     fn a_cancelled_join_to_an_invite_nobody_answers_opens_a_session_of_your_own() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (spec_a, kept_a) = (spec(51, free_port()), kept());
+        let (spec_a, kept_a) = (spec(151, free_port()), kept());
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
         let _ = a.stop(&AtomicBool::new(false));
@@ -2203,7 +2238,7 @@ mod tests {
         // and answer B's join with another key (a local run, 2026-12-15: "peer key is not the pinned key").
         let _nobody = std::net::UdpSocket::bind(spec_a.listen).ok();
         let port = free_port();
-        let (spec_b, (kept_b, voice)) = (spec(52, port), kept_with_voice());
+        let (spec_b, (kept_b, voice)) = (spec(152, port), kept_with_voice());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
@@ -2256,10 +2291,10 @@ mod tests {
     #[test]
     fn rejoining_a_session_just_left_is_answered_at_once() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (spec_a, kept_a) = (spec(61, free_port()), kept());
+        let (spec_a, kept_a) = (spec(161, free_port()), kept());
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
-        let (spec_b, kept_b) = (spec(62, free_port()), kept());
+        let (spec_b, kept_b) = (spec(162, free_port()), kept());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
@@ -2310,15 +2345,15 @@ mod tests {
     }
 
     /// B in A's session, and an invite nobody answers: a join to it would wait for the join's timeout (300 s).
-    fn joined_with_a_dead_invite() -> (Manager, Asker, Kept, Invite, Running, VoiceLog) {
-        let (spec_x, kept_x) = (spec(71, free_port()), kept());
+    fn joined_with_a_dead_invite(seed: u8) -> (Manager, Asker, Kept, Invite, Running, VoiceLog) {
+        let (spec_x, kept_x) = (spec(seed, free_port()), kept());
         let x = start(&spec_x, &kept_x, &Start::Open, &AtomicBool::new(false), 1).expect("X's session");
         let dead = Invite::decode(x.invite().expect("X's invite")).unwrap();
         let _ = x.stop(&AtomicBool::new(false));
-        let (spec_a, kept_a) = (spec(72, free_port()), kept());
+        let (spec_a, kept_a) = (spec(seed + 1, free_port()), kept());
         let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("A's session");
         let invite = Invite::decode(a.invite().expect("A's invite")).unwrap();
-        let (spec_b, (kept_b, voice)) = (spec(73, free_port()), kept_with_voice());
+        let (spec_b, (kept_b, voice)) = (spec(seed + 2, free_port()), kept_with_voice());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
@@ -2340,7 +2375,7 @@ mod tests {
     #[test]
     fn a_quit_while_a_join_leaves_ends_the_manager_and_dials_nobody() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (m, ask, kept_b, dead, a, voice) = joined_with_a_dead_invite();
+        let (m, ask, kept_b, dead, a, voice) = joined_with_a_dead_invite(191);
         let world = kept_b.slot.world();
         let asked = Instant::now();
         assert!(ask.ask(Want::Join(dead)));
@@ -2360,7 +2395,7 @@ mod tests {
     #[test]
     fn a_cancel_while_a_join_leaves_opens_a_session_of_your_own() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (m, ask, _, dead, a, _) = joined_with_a_dead_invite();
+        let (m, ask, _, dead, a, _) = joined_with_a_dead_invite(195);
         let asked = Instant::now();
         assert!(ask.ask(Want::Join(dead)));
         assert!(ask.ask(Want::Cancel));
