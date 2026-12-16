@@ -987,8 +987,9 @@ fn an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_th
             1 => Input::BodyHand { hand: left, poses: vec![pose], hold: 0 },
             _ => Input::Hand { hand: left, poses: vec![hp], hold: 0 },
         };
-        let (o, _) = input(&mut w, 3, &mut b, &returns);
+        let (o, fp) = input(&mut w, 3, &mut b, &returns);
         assert!(applied(&o), "{o:?}");
+        assert!(fp.players.contains(&body), "the return writes the body's row, so its footprint names it ({back})");
         assert_eq!(player(&w, body).away, 0, "back with its owner's input ({back})");
         let o = input(&mut w, 4, &mut b, &grab).0;
         assert!(applied(&o), "and it may grab again ({back}): {o:?}");
@@ -1017,4 +1018,40 @@ fn an_away_entry_is_its_owner_s_and_round_trips() {
     let root = hands_of(&p, keys.key(0))[0];
     let mut b = EntryBuilder::new(&keys, 0);
     assert!(matches!(input(&mut p, 1, &mut b, &Input::Away { body: root }).0, Outcome::Refused { .. }));
+}
+
+#[test]
+fn a_late_move_from_before_away_never_previews_over_the_idle_body_and_a_first_move_after_away_takes_no_step() {
+    let keys = keys();
+    let me = keys.key(0);
+    let mut w = plane();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let body = w.body_of(me).unwrap();
+    let walk = |head| Input::Move { body, samples: vec![sample([60, 0], 0, head)], hold: 2 };
+    // Away before the body ever moved: its span stays 0, and the entry's stamp is the row's.
+    assert!(applied(&input(&mut w, 5, &mut b, &Input::Away { body }).0));
+    let p = player(&w, body);
+    assert_eq!((p.away, p.stamp, p.span), (1, 5, 0));
+    w.end_frame(Frame(5));
+    // A late Move stamped before the Away isn't previewed over the idle body; one stamped after it is (a return).
+    let stale: SignedEntry = b.next(Class::Input, Frame(3), Bytes::from(walk([0.3, 1.6, 0.0]).encode()));
+    let before = player(&w, body);
+    assert_eq!(w.preview_move(Frame(3), Frame(7), &stale), None);
+    assert_eq!(player(&w, body), before, "still away, standing still");
+    let fresh: SignedEntry = b.next(Class::Input, Frame(6), Bytes::from(walk([0.3, 1.6, 0.0]).encode()));
+    assert_eq!(w.preview_move(Frame(6), Frame(7), &fresh), Some(body));
+    let p = player(&w, body);
+    assert_eq!(p.away, 0, "a Move after the Away brings it back");
+    // The body's first Move after an Away is still its first: it adopts the head as "used last frame", so it takes
+    // no room-scale step from the rig's origin.
+    assert_eq!(p.prev_head, [0.3, 1.6, 0.0]);
+    // The same with a Move that had come before the Away: the next Move is no first, and keeps the step's history.
+    let mut w = plane();
+    assert!(applied(&input(&mut w, 1, &mut b, &walk([0.1, 1.6, 0.0])).0));
+    assert!(applied(&input(&mut w, 4, &mut b, &Input::Away { body }).0));
+    let p = player(&w, body);
+    assert_eq!((p.stamp, p.span), (4, 3), "the Away's stamp, the Move's span");
+    let late: SignedEntry = b.next(Class::Input, Frame(2), Bytes::from(walk([0.2, 1.6, 0.0]).encode()));
+    assert_eq!(w.preview_move(Frame(2), Frame(6), &late), None, "older than the Away");
+    assert_eq!(player(&w, body).away, 1);
 }

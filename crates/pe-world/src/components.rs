@@ -767,16 +767,17 @@ impl crate::World {
 }
 
 /// A member's player body (world-model.md 8.2): world logic makes it at admission in a preset with bodies, then
-/// only its owner's `Move` and `Away` inputs (and the pose inputs that end an `Away`) change this row, and physics moves the object. The object's `Transform` is at the
-/// feet; the hands are its children. The row holds the newest Move sample the step reads, and what the step used
-/// last frame, so the mover can take the room-scale step as a difference. pe-physics builds the player's shapes
+/// only its owner's `Move` and `Away` inputs (and the pose inputs that end an `Away`) change this row, and physics
+/// moves the object. The object's `Transform` is at the feet; the hands are its children. The row holds the newest
+/// Move sample the step reads, and what the step used last frame, so the mover can take the room-scale step as a
+/// difference. pe-physics builds the player's shapes
 /// from its own tuning, not from a `Shape` row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Player {
     pub owner: MemberKey,
-    /// The frame the newest Move is stamped at, and how many frames its pack covers (samples plus `hold`); 0 before
-    /// any Move.
+    /// The frame the newest Move (or `Away`) is stamped at, and how many frames the newest Move's pack covers (samples
+    /// plus `hold`); `span` is 0 before any Move, and an `Away` keeps it.
     pub stamp: u64,
     pub span: u32,
     /// The cumulative heading the player asked for, a wrapping angle (2^32 is one turn, positive turning left, 0

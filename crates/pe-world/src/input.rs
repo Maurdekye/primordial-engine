@@ -816,7 +816,7 @@ impl World {
         t.packs.insert(hand, Pack { stamp: now, poses, hold });
         fp.hands.push(hand);
         if let Some(body) = self.store.parent(hand) {
-            self.back(body);
+            self.back(body, fp);
         }
         Ok(())
     }

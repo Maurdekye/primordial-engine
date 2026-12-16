@@ -3179,13 +3179,15 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   body", not a hidden one: vanishing bodies hurt verisimilitude). pe-app sends it when a session stops being present
   (@browser-eng's `Sim::take_presentation`). Applying it sets the row's `away` byte, zeroes the stick, jump and
   tracking, levels the head along the heading (its position stays, since moving it would be a room-scale step) and
-  drops the body's `Move` pack. Each of the author's hands on the body goes to its rest place (the spawn's hand
-  offsets), open, disengaged, with no fingers and no pack, as a fresh one-frame input with no previous one, so
-  pe-replica drives it there and never coasts it; and every claim the author holds with those hands ends as a
-  `Release` would (no throw, no cooldown). The body stays under physics, so it rests on the ground and can be pushed.
-  While it is away its hands' `Grab`s are refused `Invalid`. The owner's next applied `Move`, `Hand` or `BodyHand`
-  brings it back (clears `away`), so a lost "I'm back" can't leave a walking player idle; one who comes back and gives
-  no input stays idle until it does, which is true. Any other member's is refused `NotYourHand`; a world without
+  drops the body's `Move` pack. The row takes the entry's stamp and keeps its span (0 if the body never moved, so its
+  first Move is still a first), so the coalescer's `preview_move` never previews a late Move from before it over the
+  idle body. Each of the author's hands on the body goes to its rest place (the spawn's hand offsets), open,
+  disengaged, with no fingers and no pack, as a fresh one-frame input with no previous one, so pe-replica drives it
+  there and never coasts it; and every claim the author holds with those hands ends as a `Release` would (no throw, no
+  cooldown). The body stays under physics, so it rests on the ground and can be pushed. While it is away its hands'
+  `Grab`s are refused `Invalid`. The owner's next applied `Move`, `Hand` or `BodyHand` brings it back (clears `away`,
+  and names the body in its footprint), so a lost "I'm back" can't leave a walking player idle; one who comes back and
+  gives no input stays idle until it does, which is true. Any other member's is refused `NotYourHand`; a world without
   bodies has nothing to be away with. Phase 1 (8.1), with the releases: a pose input of the same frame applies first,
   so `Away` wins its frame [V pe-world `an_away_entry_shows_the_body_idle_and_lets_go_of_what_it_holds`,
   `an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_then`,

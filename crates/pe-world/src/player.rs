@@ -107,10 +107,11 @@ pub(crate) fn body_pose_valid(p: &BodyHandPose) -> bool {
         && p.fingers.is_none_or(|f| crate::fingers::set_valid(&f))
 }
 
-/// `row` with `s` written as the sample the step reads now. The first sample a body ever gets also sets what the
-/// step "used last frame", so the start is not a room-scale step, and adopts the press count without a jump.
+/// `row` with `s` written as the sample the step reads now. The first sample a body ever gets (no Move yet: `span` 0,
+/// which every Move makes at least 1 and an `Away` keeps) also sets what the step "used last frame", so the start is
+/// not a room-scale step, and adopts the press count without a jump.
 fn with_sample(row: Player, s: &MoveSample) -> Player {
-    let first = row.span == 0 && row.stamp == 0;
+    let first = row.span == 0;
     let rose = !first && s.jumps != row.jumps;
     let mut r = Player {
         stick: s.stick,
@@ -266,7 +267,7 @@ impl World {
         }
         fp.hands.push(hand);
         if let Some(body) = self.store.parent(hand) {
-            self.back(body);
+            self.back(body, fp);
         }
         Ok(())
     }
@@ -278,11 +279,12 @@ impl World {
     }
 
     /// The owner's pose input brings an away body back (B3): `body`'s `away` cleared, if it is a player body.
-    pub(crate) fn back(&mut self, body: ObjectId) {
+    pub(crate) fn back(&mut self, body: ObjectId, fp: &mut Footprint) {
         if self.is_away(body)
             && let Some(&p) = self.store.get::<Player>(body)
         {
             let _ = self.store.insert(body, Player { away: 0, ..p });
+            fp.players.push(body);
         }
     }
 
@@ -303,7 +305,10 @@ impl World {
         fp: &mut Footprint,
     ) -> Result<(), Reason> {
         let old = self.own_body(author, body)?;
-        let row = Player { stick: [0, 0], jump: 0, tracked: 0, head_rot: [0.0, 0.0, 0.0, 1.0], away: 1, ..old };
+        // The row takes the entry's stamp (its span stays, 0 if the body never moved), so a late Move from before it
+        // never previews over the idle body (`preview_move`; @neon-reviewer's M2).
+        let row =
+            Player { stamp: now.0, stick: [0, 0], jump: 0, tracked: 0, head_rot: [0.0, 0.0, 0.0, 1.0], away: 1, ..old };
         self.store.insert(body, row).map_err(|_| Reason::Invalid { field: None })?;
         let hands: Vec<(ObjectId, Hand)> = self
             .store
@@ -361,7 +366,9 @@ impl World {
         }
         let Some(crate::Input::Move { body, .. }) = crate::Input::decode(&entry.entry.payload) else { return None };
         let before = *self.store.get::<Player>(body)?;
-        if before.span > 0 && before.stamp >= stamp.0 {
+        // A row at this stamp or newer is newer than the late Move: its own Move's, or an `Away`'s (which keeps a span
+        // of 0 when the body never moved), so a Move from before the owner went away never previews over the idle body.
+        if (before.span > 0 || before.away != 0) && before.stamp >= stamp.0 {
             return None;
         }
         let seq = self.input_seq;
