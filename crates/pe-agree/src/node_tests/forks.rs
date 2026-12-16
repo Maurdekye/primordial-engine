@@ -189,3 +189,77 @@ fn a_refork_moves_off_a_losing_branch_the_prediction_skipped() {
         s.assert_same_served_below(&[0, 1], low);
     }
 }
+
+/// (The off-path-predecessor item; @engine-architect's and @design-reviewer's finding on the pe-log trim review) Member
+/// 2 equivocates at seq k: its own entry A and a copy X with a higher id, which loses. It then signs two entries at k +
+/// 1 under X. They are a fork of a branch nobody predicts: no member voids anything, every member serves its real entry
+/// R at k + 1, and none moves its prediction onto X's branch. Both orders: the pair after X, and X after the pair. The
+/// `Equivocation` events count the arrivals, so the row proves the pair reached the fork path.
+#[test]
+fn a_fork_under_a_losing_branch_voids_nothing_and_the_prediction_stays_on_the_winner() {
+    for (seed, x_first) in [(9301u64, true), (9302, false)] {
+        let mut s = Sim::new(3, seed);
+        s.run(1_000);
+        let twin = s.builders[2].clone();
+        let k = s.submitted[2].len();
+        while s.submitted[2].len() < k + 2 {
+            let next = s.now / MS + 1;
+            s.run(next);
+        }
+        let (a, stamp_a) = (s.submitted[2][k], s.submitted_at[2][k]);
+        let (real, stamp_r) = (s.submitted[2][k + 1], s.submitted_at[2][k + 1]);
+        // X: member 2's other entry at k, with a higher id than A (so A wins).
+        let (x, after_x) = (0u16..=u16::MAX)
+            .map(|n| {
+                let mut t = twin.clone();
+                let u = t.next_unsigned(Class::Input, stamp_a, Bytes::from(n.to_le_bytes().repeat(4)));
+                let e = t.sign(u);
+                (e, t)
+            })
+            .find(|(e, _)| e.id() > a)
+            .expect("a copy with a higher id");
+        let pair: Vec<pe_seams::SignedEntry> = (0u8..2)
+            .map(|p| {
+                let mut t = after_x.clone();
+                let u = t.next_unsigned(Class::Input, stamp_r, Bytes::from(vec![0xC0 + p; 8]));
+                t.sign(u)
+            })
+            .collect();
+        let send = |s: &mut Sim, es: Vec<pe_seams::SignedEntry>| {
+            let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+            for i in 0..3 {
+                let _ = s.nodes[i].receive(s.keys.key(2), Lane::Action, &bytes, HostTime(s.now));
+            }
+        };
+        let eqs =
+            |s: &Sim, i: usize| s.events[i].iter().filter(|e| matches!(e, AgreeEvent::Equivocation { .. })).count();
+        for i in 0..3 {
+            s.events[i].extend(s.nodes[i].events());
+        }
+        let eq_before: Vec<usize> = (0..3).map(|i| eqs(&s, i)).collect();
+        if x_first {
+            send(&mut s, vec![x.clone()]);
+            send(&mut s, pair.clone());
+        } else {
+            send(&mut s, pair.clone());
+            send(&mut s, vec![x.clone()]);
+        }
+        let t = s.now / MS;
+        s.run(t + 2_000);
+        for (i, before) in eq_before.iter().enumerate() {
+            s.events[i].extend(s.nodes[i].events());
+            assert!(
+                eqs(&s, i) >= before + 2,
+                "seed {seed}: member {i} didn't see both forks (at k and k + 1): the pair never reached the fork path"
+            );
+            let voids = s.voids(i);
+            assert!(voids.is_empty(), "seed {seed} (X first {x_first}): member {i} voided {} entries", voids.len());
+            let served = s.nodes[i].entries_at(stamp_r).unwrap_or(&[]).iter().any(|e| e.id() == real);
+            assert!(served, "seed {seed} (X first {x_first}): member {i} doesn't serve member 2's real entry at k + 1");
+            for e in &pair {
+                let on = s.nodes[i].entries_at(stamp_r).unwrap_or(&[]).iter().any(|f| f.id() == e.id());
+                assert!(!on, "seed {seed} (X first {x_first}): member {i} serves an entry under the losing branch");
+            }
+        }
+    }
+}
