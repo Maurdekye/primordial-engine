@@ -407,6 +407,12 @@ pub struct Core {
     copy_bytes: HashMap<[u8; 16], (HostTime, u64)>,
     /// The browse gate's rate cap (4.4).
     bucket: browse::Bucket,
+    /// The browse's own rate under the cap while member links are live (transport.md 4.5), one for every served
+    /// browse.
+    browse_rate: browse::Rate,
+    /// A served reply had bytes the rate or the gate held back since the last [`Core::browse_step`] (RFC 7661: the
+    /// rate rises only then).
+    browse_limited: bool,
     conns: HashMap<ConnectionHandle, Conn>,
     peers: BTreeMap<PeerId, ConnectionHandle>,
     /// The session's members, as the app last gave them (`set_clock_members`): whose rendezvous I take (6.7).
@@ -548,6 +554,8 @@ impl Core {
             browse_next: 0,
             copy_bytes: HashMap::new(),
             bucket: browse::Bucket::default(),
+            browse_rate: browse::Rate::default(),
+            browse_limited: false,
             conns: HashMap::new(),
             peers: BTreeMap::new(),
             members: BTreeSet::new(),
@@ -719,6 +727,24 @@ impl Core {
             browse_close(b, t, CloseCode::Left, "closed", &mut self.lifecycle);
         }
         self.drive(now);
+    }
+
+    /// (Q6) Whether the browse gate (transport.md 4.5) lets a reply send now: every live member link Up with its
+    /// queueing delay under `D_guard`. For a row or a log; the Core checks it itself.
+    pub fn browse_gate_open(&self) -> bool {
+        self.browse_gate().0
+    }
+
+    /// (Q6) The fast queue signal of the link to `peer` now (lanes.rs `fast_queue`), if there is one: for a row or a
+    /// log.
+    pub fn fast_queue_to(&self, peer: &PeerId) -> Option<Duration> {
+        let c = self.peers.get(peer).and_then(|h| self.conns.get(h))?;
+        c.link.fast_queue(self.now)
+    }
+
+    /// (Q6) The browse's own rate now (`browse::Rate`), bytes a second: for a row or a log.
+    pub fn browse_rate_now(&self) -> u64 {
+        self.browse_rate.now()
     }
 
     /// (Q6) Browse connections open now, mine and served.
@@ -1157,7 +1183,7 @@ impl Core {
             }
         }
         if !self.browse.is_empty() {
-            let gate = self.browse_gate();
+            let gate = self.browse_step(now);
             let handles: Vec<ConnectionHandle> = self.browse.keys().copied().collect();
             for h in handles {
                 self.drive_browse(now, t, h, Vec::new(), None, gate);
@@ -1167,16 +1193,42 @@ impl Core {
 
     /// The browse gate (transport.md 4.4): browse replies send only while every live member link lets its low lanes
     /// send (its queueing delay under `D_guard`) and none is Degraded; and at most a quarter of the smallest live
-    /// member link's rate, at least `RATE_FLOOR`, or `RATE_ALONE` with no member link. (open, bytes a second).
+    /// member link's rate, at least `RATE_MIN`, or `RATE_ALONE` with no member link. (open, bytes a second).
     fn browse_gate(&self) -> (bool, u64) {
         let live = |c: &&Conn| !c.closed && c.peer.is_some() && matches!(c.state, LinkState::Up | LinkState::Degraded);
         let mut open = true;
         let mut least: Option<u64> = None;
+        // (Q6, @engine-architect's ruling on slice 4) Besides the members' own delay guard, the browse gate shuts at
+        // half `D_guard` on the link's fast queue signal (lanes.rs `fast_queue`), which sees a queue a few samples
+        // after it builds; on srtt alone a thin uplink filled before the gate shut.
+        let half = self.cfg.budget.d_guard / 2;
         for c in self.conns.values().filter(live) {
-            open &= c.state == LinkState::Up && c.budget.low_lanes_may_send();
+            open &= c.state == LinkState::Up
+                && c.budget.low_lanes_may_send()
+                && c.link.fast_queue(self.now).is_none_or(|q| q < half);
             least = Some(least.map_or(c.budget.bps(), |m| m.min(c.budget.bps())));
         }
-        (open, least.map_or(browse::RATE_ALONE, |m| (m / 4).max(browse::RATE_FLOOR)))
+        (open, least.map_or(browse::RATE_ALONE, |m| (m / 4).max(browse::RATE_MIN)))
+    }
+
+    /// The gate now and the browse's rate (transport.md 4.5): with member links live, [`browse::Rate`] under the cap;
+    /// with none, the cap (`RATE_ALONE`), since there is no member link to protect, and the rate starts over.
+    fn browse_step(&mut self, now: HostTime) -> (bool, u64) {
+        let (open, cap) = self.browse_gate();
+        let limited = std::mem::take(&mut self.browse_limited);
+        if self.browse_alone() {
+            self.browse_rate = browse::Rate::default();
+            return (open, cap);
+        }
+        (open, self.browse_rate.step(now, open, cap, limited))
+    }
+
+    /// No live member link: the browse has nothing to protect.
+    fn browse_alone(&self) -> bool {
+        !self
+            .conns
+            .values()
+            .any(|c| !c.closed && c.peer.is_some() && matches!(c.state, LinkState::Up | LinkState::Degraded))
     }
 
     /// The browse connections' next timer: quinn's, idle and lifetime, and the gate's bucket while it is what a
@@ -1187,7 +1239,8 @@ impl Core {
         }
         let quinn: Vec<Instant> = self.browse.values_mut().filter_map(|b| b.q.poll_timeout()).collect();
         let mut at: Vec<HostTime> = quinn.into_iter().map(|i| self.host(i)).collect();
-        let (open, rate) = self.browse_gate();
+        let (open, cap) = self.browse_gate();
+        let rate = if self.browse_alone() { cap } else { self.browse_rate.now() };
         let lim = self.cfg.browse;
         for b in self.browse.values().filter(|b| b.open && !b.closed) {
             at.push(b.last.plus(lim.t_idle).min(b.since.plus(lim.t_hard)));
@@ -1241,7 +1294,7 @@ impl Core {
             b.told = false;
         }
         self.browse.insert(h, b);
-        let gate = self.browse_gate();
+        let gate = self.browse_step(now);
         self.drive_browse(now, t, h, readable, lost, gate);
     }
 
@@ -1381,6 +1434,10 @@ impl Core {
                     (true, false) => 0,
                 };
                 let n = rest.len().min(allow);
+                // Held back by the rate or the gate, not by quinn's window: the rate may rise (`browse::Rate`).
+                if b.serve && n < rest.len() {
+                    self.browse_limited = true;
+                }
                 if n > 0
                     && let Ok(w) = b.q.send_stream(id).write(&rest[..n])
                 {

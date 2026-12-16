@@ -41,15 +41,133 @@ pub const COPY_BYTES_PER_MIN: u64 = 64 << 20;
 pub const T_IDLE: Duration = Duration::from_secs(30);
 pub const T_LIFE: Duration = Duration::from_secs(5 * 60);
 /// The hard end (both reviewers' Low on slice 2): past `T_LIFE` a reply under way finishes, but no browse connection
-/// outlives `T_LIFE` plus the time `MAX_COPY` takes at `RATE_FLOOR` (about 13.5 minutes in all), so a reader that opens
-/// its window a little at a time can't hold a slot for longer.
-pub const T_HARD: Duration = Duration::from_secs(5 * 60 + (MAX_COPY as u64) / RATE_FLOOR);
-/// The browse gate's rate cap (transport.md 4.4): a quarter of the smallest live member link's rate, at least
-/// `RATE_FLOOR`; `RATE_ALONE` with no member link. Bytes a second.
-pub const RATE_FLOOR: u64 = 64 * 1024;
+/// outlives 15 minutes, so a reader that opens its window a little at a time can't hold a slot for longer. A copy
+/// that can't finish within it, on a pathological link, fails "browse hard end" (@engine-architect: a placeable copy
+/// is about 1 MiB at most).
+pub const T_HARD: Duration = Duration::from_secs(15 * 60);
+/// The browse gate's rate cap (transport.md 4.5): a quarter of the smallest live member link's rate, at least
+/// `RATE_MIN`; `RATE_ALONE` with no member link. Bytes a second.
 pub const RATE_ALONE: u64 = 1024 * 1024;
+/// Under the cap, while member links are live, the browse's own rate ([`Rate`]; slice 4's measured rows and
+/// @engine-architect's ruling: the cap alone overfills a thin uplink, and the delay guard sees a queue only once it has
+/// built). Bytes a second, and the step's period.
+pub const RATE_MIN: u64 = 2 * 1024;
+pub const RATE_START: u64 = 8 * 1024;
+/// The slow start's first threshold (@engine-architect's ruling, with the fast gate signal): a good link's first
+/// ramp is fast, and a thin link learns its own at the first shut.
+pub const RATE_SSTHRESH: u64 = 64 * 1024;
+pub const RATE_STEP: u64 = 1024;
+pub const RATE_EVERY: Duration = Duration::from_millis(200);
+/// Each `RATE_CALM` without a shut doubles the additive step.
+pub const RATE_CALM: Duration = Duration::from_secs(2);
+/// A browse that has had nothing held back by the rate for this long starts over at `RATE_START` (keeping the
+/// threshold it learnt), as TCP restarts after idle (RFC 7661): a reader who browses cards for a while and then takes
+/// a copy doesn't start it at a rate it never used (@engine-architect's condition 2 on slice 4).
+pub const RATE_IDLE: Duration = Duration::from_secs(1);
 /// The cap's bucket, and the most a reply is ahead of the gate: bytes handed to quinn beyond what the bucket allows.
-pub const CHUNK: u64 = 64 * 1024;
+/// Small, since on a thin uplink every byte past the gate is queue in front of the member link (4 KiB is 80 ms at
+/// 400 kbit/s).
+pub const CHUNK: u64 = 4 * 1024;
+/// The bucket holds at most `BURST` of the rate (at least one packet, `BURST_MIN`, at most `CHUNK`): a burst at the
+/// start of a copy, or after the bucket filled while the browse waited, is one queue in front of the member link, and
+/// 4 KiB is 80 ms of it at 400 kbit/s (@engine-architect's idle-then-copy row on slice 4).
+pub const BURST: Duration = Duration::from_millis(40);
+pub const BURST_MIN: u64 = 1200;
+
+/// What the bucket holds at most at `rate`.
+pub fn depth(rate: u64) -> u64 {
+    (u128::from(rate) * BURST.as_nanos() / 1_000_000_000).clamp(u128::from(BURST_MIN), u128::from(CHUNK)) as u64
+}
+
+/// The browse's own rate under the cap while member links are live (transport.md 4.5; @engine-architect's ruling),
+/// one for every served browse, as the bucket is:
+/// - it starts at `RATE_START` and doubles every `RATE_EVERY` up to the threshold (first `RATE_SSTHRESH`);
+/// - above it, it rises by the step every `RATE_EVERY`, the step starting at `RATE_STEP` and doubling after each
+///   `RATE_CALM` without a shut;
+/// - each time the gate shuts, once, on the transition, the rate is halved (never under `RATE_MIN`), the threshold
+///   becomes that rate, and the step and its calm start over;
+/// - it rises only after a period in which the rate held bytes back (bytes waiting, the bucket spent, or the gate
+///   shut), and starts over at `RATE_START` after `RATE_IDLE` with none held back (RFC 7661's rule);
+/// - it never exceeds the cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rate {
+    rate: u64,
+    ssthresh: u64,
+    step: u64,
+    calm_since: Option<HostTime>,
+    raised: Option<HostTime>,
+    open: bool,
+    /// The rate held bytes back since the last rise, and when it last did.
+    limited: bool,
+    limited_at: Option<HostTime>,
+}
+
+impl Default for Rate {
+    fn default() -> Self {
+        Self {
+            rate: RATE_START,
+            ssthresh: RATE_SSTHRESH,
+            step: RATE_STEP,
+            calm_since: None,
+            raised: None,
+            open: true,
+            limited: false,
+            limited_at: None,
+        }
+    }
+}
+
+impl Rate {
+    /// The rate now.
+    pub fn now(&self) -> u64 {
+        self.rate
+    }
+
+    /// The threshold now.
+    pub fn ssthresh(&self) -> u64 {
+        self.ssthresh
+    }
+
+    /// One look at the gate at `now`, `open` or not, under `cap`, `limited` if the rate or the gate held bytes back
+    /// since the last look: the rate to send at.
+    pub fn step(&mut self, now: HostTime, open: bool, cap: u64, limited: bool) -> u64 {
+        if limited {
+            self.limited = true;
+            self.limited_at = Some(now);
+        }
+        if self.limited_at.is_none_or(|at| now >= at.plus(RATE_IDLE)) {
+            self.rate = RATE_START;
+            self.step = RATE_STEP;
+            self.calm_since = Some(now);
+            // The first look that holds bytes back after idle may rise at once: a copy asked starts its ramp then.
+            self.raised = None;
+            self.limited = false;
+        }
+        let calm = *self.calm_since.get_or_insert(now);
+        let may_rise = self.raised.is_none_or(|r| now >= r.plus(RATE_EVERY));
+        if !open && self.open {
+            self.rate = (self.rate / 2).max(RATE_MIN);
+            self.ssthresh = self.rate;
+            self.step = RATE_STEP;
+            self.calm_since = Some(now);
+        } else if open && may_rise && self.limited {
+            self.limited = false;
+            if self.rate < self.ssthresh {
+                self.rate = self.rate.saturating_mul(2).min(self.ssthresh);
+            } else {
+                if now >= calm.plus(RATE_CALM) {
+                    self.step = self.step.saturating_mul(2);
+                    self.calm_since = Some(now);
+                }
+                self.rate = self.rate.saturating_add(self.step);
+            }
+            self.raised = Some(now);
+        }
+        self.rate = self.rate.min(cap).max(RATE_MIN);
+        self.open = open;
+        self.rate
+    }
+}
 
 /// The limits a server keeps (the constants above; a test shrinks them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -427,7 +545,7 @@ pub struct Bucket {
 
 impl Default for Bucket {
     fn default() -> Self {
-        Self { tokens: CHUNK, at: None }
+        Self { tokens: BURST_MIN, at: None }
     }
 }
 
@@ -440,7 +558,7 @@ impl Bucket {
             if add == 0 {
                 return self.tokens; // keep `at`, so short steps still add up
             }
-            self.tokens = self.tokens.saturating_add(add).min(CHUNK);
+            self.tokens = self.tokens.saturating_add(add).min(depth(rate));
         }
         self.at = Some(now);
         self.tokens
@@ -450,10 +568,10 @@ impl Bucket {
         self.tokens = self.tokens.saturating_sub(n);
     }
 
-    /// When the bucket holds `want` bytes (at most `CHUNK`) at `rate`, if it holds fewer now: `None` while it holds
+    /// When the bucket holds `want` bytes (at most its depth at `rate`) at `rate`, if it holds fewer now: `None` while it holds
     /// enough (something else, quinn's window, is what waits).
     pub fn ready_at(&self, now: HostTime, rate: u64, want: u64) -> Option<HostTime> {
-        let need = want.min(CHUNK).checked_sub(self.tokens).filter(|n| *n > 0)?;
+        let need = want.min(depth(rate)).checked_sub(self.tokens).filter(|n| *n > 0)?;
         let ns = u128::from(need) * 1_000_000_000 / u128::from(rate.max(1));
         let at = self.at.unwrap_or(now).plus(Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX)));
         Some(at.max(now.plus(Duration::from_millis(1))))
@@ -566,16 +684,78 @@ mod tests {
         assert_eq!(a("[::ffff:10.0.0.1]:1"), a("10.0.0.1:9"), "a mapped IPv4 address is the IPv4 one");
     }
 
+    /// The rate (@engine-architect's ruling, and design-reviewer's condition): a slow start doubling to the first
+    /// threshold, then a step that doubles after each calm `RATE_CALM`; a shut halves once however long the gate stays
+    /// shut, and the threshold becomes that rate; never over the cap or under the minimum.
     #[test]
-    fn the_bucket_refills_at_its_rate_up_to_one_chunk() {
+    fn the_rate_slow_starts_halves_once_per_shut_and_learns_its_threshold() {
+        let ms = |n: i64| HostTime(1_000_000_000 + n * 1_000_000);
+        let cap = 1 << 30;
+        let mut r = Rate::default();
+        assert_eq!(r.step(ms(0), true, cap, true), 16 << 10, "the first look that holds bytes back rises at once");
+        let mut t = 0;
+        let mut tick = |r: &mut Rate, open: bool| {
+            t += 200;
+            r.step(ms(t), open, cap, true)
+        };
+        let ramp: Vec<u64> = (0..2).map(|_| tick(&mut r, true)).collect();
+        assert_eq!(ramp, [32 << 10, 64 << 10], "doubling to the threshold");
+        assert_eq!(tick(&mut r, true), (64 << 10) + RATE_STEP, "past the threshold: additive");
+        // A shut held for five looks halves once.
+        let at = r.now();
+        let held: Vec<u64> = (0..5).map(|_| tick(&mut r, false)).collect();
+        assert!(held.iter().all(|x| *x == at / 2), "{held:?}");
+        assert_eq!(r.ssthresh(), at / 2, "the threshold learnt is the halved rate");
+        // Open again: additive at the first step, the step doubling after each calm 2 s.
+        assert_eq!(tick(&mut r, true), at / 2 + RATE_STEP);
+        for _ in 0..9 {
+            tick(&mut r, true);
+        }
+        let before = r.now();
+        assert_eq!(tick(&mut r, true), before + 2 * RATE_STEP, "after a calm 2 s the step doubles");
+        // Never under the minimum, never over the cap.
+        for _ in 0..20 {
+            tick(&mut r, false);
+            tick(&mut r, true);
+        }
+        assert!(r.now() >= RATE_MIN);
+        assert_eq!(Rate::default().step(ms(0), true, 3 * 1024, true), 3 * 1024);
+        assert_eq!(Rate::default().step(ms(0), true, 1, true), RATE_MIN, "the minimum stands under a tiny cap");
+    }
+
+    /// (@engine-architect's condition 2 on slice 4) The rate rises only while it holds bytes back, and starts over at
+    /// `RATE_START`, keeping the threshold it learnt, after `RATE_IDLE` with nothing held back.
+    #[test]
+    fn the_rate_rises_only_while_it_holds_bytes_back_and_starts_over_after_idle() {
+        let ms = |n: i64| HostTime(1_000_000_000 + n * 1_000_000);
+        let cap = 1 << 30;
+        let mut r = Rate::default();
+        let idle: Vec<u64> = (0..50).map(|i| r.step(ms(i * 200), true, cap, false)).collect();
+        assert!(idle.iter().all(|x| *x == RATE_START), "no rise with nothing held back: {idle:?}");
+        let busy: Vec<u64> = (50..54).map(|i| r.step(ms(i * 200), true, cap, true)).collect();
+        assert_eq!(busy, [16 << 10, 32 << 10, 64 << 10, (64 << 10) + RATE_STEP], "rises once held back");
+        // A shut learns a threshold; then 1 s with nothing held back starts over, below the threshold learnt.
+        r.step(ms(54 * 200), false, cap, true);
+        let learnt = r.ssthresh();
+        assert_eq!(learnt, ((64 << 10) + RATE_STEP) / 2);
+        assert_eq!(r.step(ms(54 * 200 + 1_000), true, cap, false), RATE_START, "idle 1 s: starts over");
+        assert_eq!(r.ssthresh(), learnt, "the threshold learnt stays");
+        let again: Vec<u64> = (1..=3).map(|i| r.step(ms(54 * 200 + 1_000 + i * 200), true, cap, true)).collect();
+        assert_eq!(again, [16 << 10, 32 << 10, learnt], "slow start again, to the threshold learnt");
+    }
+
+    #[test]
+    fn the_bucket_refills_at_its_rate_up_to_its_depth() {
+        assert_eq!((depth(1000), depth(50_000), depth(1 << 20)), (BURST_MIN, 2000, CHUNK), "40 ms of the rate");
         let mut b = Bucket::default();
         let t0 = HostTime(1_000_000_000);
-        assert_eq!(b.fill(t0, 1000), CHUNK);
-        b.spend(CHUNK);
+        assert_eq!(b.fill(t0, 1000), BURST_MIN);
+        b.spend(BURST_MIN);
         assert_eq!(b.fill(t0.plus(Duration::from_millis(500)), 1000), 500);
-        assert_eq!(b.fill(t0.plus(Duration::from_secs(1000)), 1000), CHUNK);
+        assert_eq!(b.fill(t0.plus(Duration::from_secs(1000)), 1000), BURST_MIN, "full is one packet at a low rate");
+        assert_eq!(b.fill(t0.plus(Duration::from_secs(2000)), 1 << 20), CHUNK, "and at most a chunk at a high one");
         b.spend(CHUNK);
-        let t = t0.plus(Duration::from_secs(1000));
+        let t = t0.plus(Duration::from_secs(2000));
         assert_eq!(b.ready_at(t, 1000, 100), Some(t.plus(Duration::from_millis(100))));
         assert_eq!(Bucket::default().ready_at(t, 1000, 100), None, "it holds enough");
     }
