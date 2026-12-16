@@ -932,11 +932,6 @@ pub fn start_builds(
 }
 
 impl Running {
-    /// Stops the session (design d3 section 2, M1), in the shutdown's order, each step bounded: pe-api's ports close
-    /// first, then the spawn worker and the Index's reader, MCP and its agent, the attester with any build in flight killed, then the graceful
-    /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
-    /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
-    /// Whether its replica still imports: a joiner's world isn't in yet (B2).
     /// (Q10) How far behind this machine runs its domain ([`sim::Behind`]).
     fn behind(&self) -> sim::Behind {
         #[cfg(test)]
@@ -946,6 +941,7 @@ impl Running {
         self.sim.as_ref().map(SimThread::behind).unwrap_or_default()
     }
 
+    /// Whether its replica still imports: a joiner's world isn't in yet (B2).
     fn importing(&self) -> bool {
         self.sim.as_ref().is_some_and(SimThread::importing)
     }
@@ -1024,6 +1020,10 @@ impl Running {
         }
     }
 
+    /// Stops the session (design d3 section 2, M1), in the shutdown's order, each step bounded: pe-api's ports close
+    /// first, then the spawn worker and the Index's reader, MCP and its agent, the attester with any build in flight killed, then the graceful
+    /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
+    /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
         // Voice first: it is presentation, and the voice thread lets go of this session's end before pe-net stops.
@@ -1447,6 +1447,10 @@ fn manage(
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
+        // (Q10) How far behind each domain runs, every pass: after whatever the last want changed (a Travel's
+        // present domain is no longer named as behind), and at least every BEHIND_POLL (@design-reviewer's L2).
+        show_away(view, &away, &joins);
+        show_behind(view, kept, current.as_ref(), &away);
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
@@ -1455,11 +1459,7 @@ fn manage(
             // (Q10) Otherwise every BEHIND_POLL, for how far behind each domain runs.
             None => match rx.recv_timeout(if shows_importing(view) { IMPORT_POLL } else { BEHIND_POLL }) {
                 Ok(w) => w,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    show_away(view, &away, &joins);
-                    show_behind(view, kept, current.as_ref(), &away);
-                    continue;
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             },
         };
@@ -2149,8 +2149,6 @@ fn swap_in(
     running
 }
 
-/// Tests' holds of a joiner just before its `JoinReady`, by the joiner's listen port: one at a time, each used once
-/// (the next attempt, a redial, isn't held).
 /// (Q10) A test's figure for a session's domain, by its role, in place of its sim's ([`Running::behind`]).
 #[cfg(test)]
 mod force_behind {
@@ -2178,6 +2176,8 @@ mod force_behind {
     }
 }
 
+/// Tests' holds of a joiner just before its `JoinReady`, by the joiner's listen port: one at a time, each used once
+/// (the next attempt, a redial, isn't held).
 #[cfg(test)]
 pub(crate) mod ready_gate {
     use std::collections::BTreeMap;

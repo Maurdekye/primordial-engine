@@ -4023,7 +4023,9 @@ impl Sim {
         // (Q10) The figure as the indicator shows it (up from `SHOW_S`, down after `HIDE_AFTER_S` under it; none while
         // a join catches up), and whether the member has been slow long enough for the present domain's line to say so.
         self.shown_behind_s = (!self.catching_up && self.slow.shown()).then_some(lag_s).filter(|b| *b >= 0.05);
-        self.noted_slow = self.away_note.observe(now, self.slow.slow());
+        // Not while a join catches up, as the figure: its history job counts from the start, and the row says it's
+        // still importing (@engine-architect).
+        self.noted_slow = self.away_note.observe(now, self.slow.slow() && !self.catching_up);
         self.stats.lag_max_ms = (self.slow.lag_max_s * 1000.0) as u64;
         self.stats.slow_ms = self.slow.slow_ns / 1_000_000;
         // Where the replica is stepping, the earlier measure, kept as a diagnostic ([`SimStats::stepping_slow_ms`]).
@@ -7846,6 +7848,38 @@ pub(crate) mod tests {
         assert!(noted_at >= slow_at + 5 * hz && noted_at <= slow_at + 5 * hz + 2, "5 s after: {slow_at} {noted_at}");
         let b = s.behind();
         assert!(b.shown_s.is_some_and(|x| x > 2.0) && !b.cant_catch_up, "{b:?}");
+    }
+
+    /// (Q10; @engine-architect's Medium) While a join catches up, a domain slow for longer than 5 s gets no note (its
+    /// row says it's still importing, and the figure doesn't show); once the catch-up ends and it is still slow, the
+    /// note comes 5 s later. Red with the note taken during the catch-up: "Behind by 0 s".
+    #[test]
+    fn a_join_s_catch_up_is_never_noted_as_behind() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_present(false);
+        // The lag watch alone, its replica held at frame 0: the shown world ages a frame a frame, as a join's long
+        // catch-up's would (the tick's own drive would end the catch-up as this replica catches up at once).
+        let hz = u64::from(RATE.hz());
+        let watch = |s: &mut Sim, f: u64| s.watch_lag(Frame(f), clock.host_time_of(Frame(f)));
+        s.catching_up = true;
+        for f in 1..=20 * hz {
+            watch(&mut s, f);
+            assert_eq!(s.behind(), Behind::default(), "catching up at frame {f}: nothing noted");
+        }
+        assert!(s.slow.slow(), "its lag is past 2 s by now");
+        s.catching_up = false;
+        let ended = 20 * hz;
+        let noted_at = (ended + 1..=ended + 10 * hz).find(|&f| {
+            watch(&mut s, f);
+            s.behind().slow
+        });
+        let noted_at = noted_at.expect("noted once the catch-up ended");
+        assert!(noted_at >= ended + 5 * hz && noted_at <= ended + 5 * hz + 2, "5 s after it ended: {noted_at}");
     }
 
     /// (Q10) The present domain's status line ends with the manager's note on the domains connected in the

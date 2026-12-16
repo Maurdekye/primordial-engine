@@ -505,6 +505,7 @@ impl Menu {
                 let (visibility, visibility_status) =
                     self.host.visibility().map_or((None, None), |(v, s)| (Some(v), s));
                 let connected = view.as_ref().map(|v| v.connected.clone()).unwrap_or_default();
+                let behind_s = view.as_ref().and_then(|v| v.behind_s);
                 let ctx = crate::sessions_page::Ctx {
                     listing: Some(&listing),
                     visibility,
@@ -517,6 +518,7 @@ impl Menu {
                     keyboard: self.keyboard,
                     connect_room: 1 + connected.len() < crate::session::MAX_DOMAINS,
                     connected,
+                    behind_s,
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -1811,6 +1813,7 @@ mod tests {
                 keyboard: true,
                 connected: Vec::new(),
                 connect_room: true,
+                behind_s: None,
             };
             menu.sessions_page.view(&ctx)
         };

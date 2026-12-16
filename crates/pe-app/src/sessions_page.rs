@@ -84,6 +84,19 @@ pub struct Ctx<'a> {
     /// than [`crate::session::MAX_DOMAINS`] in all).
     pub connected: Vec<crate::session::Connected>,
     pub connect_room: bool,
+    /// (Q10) How far behind this machine runs the present domain, while the indicator's rule shows it
+    /// ([`crate::session::View::behind_s`]).
+    pub behind_s: Option<u32>,
+}
+
+/// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
+/// own detail.
+fn with_behind(behind_s: Option<u32>, detail: String) -> String {
+    match (behind_s, detail.is_empty()) {
+        (Some(n), true) => format!("{n} s behind"),
+        (Some(n), false) => format!("{n} s behind · {detail}"),
+        (None, _) => detail,
+    }
 }
 
 /// What a press asks the menu to do.
@@ -281,7 +294,7 @@ impl SessionsPage {
                 String::new()
             };
             let detail = if i == 0 {
-                ctx.session_lines.get(1..).map(|l| l.join(" · ")).unwrap_or_default()
+                with_behind(ctx.behind_s, ctx.session_lines.get(1..).map(|l| l.join(" · ")).unwrap_or_default())
             } else {
                 String::new()
             };
@@ -296,7 +309,10 @@ impl SessionsPage {
                     let asked = self.confirm.is_some_and(|(id, until)| id == DISCONNECT + i && now <= until);
                     Row {
                         text: c.label.clone(),
-                        detail: "Connected in the background: it goes on without you while you're here".into(),
+                        detail: with_behind(
+                            c.behind_s,
+                            "Connected in the background: it goes on without you while you're here".into(),
+                        ),
                         dim: false,
                         buttons: vec![Button {
                             id: DISCONNECT + i,
@@ -625,6 +641,7 @@ mod tests {
             keyboard: true,
             connected: Vec::new(),
             connect_room: true,
+            behind_s: None,
         }
     }
 
@@ -883,6 +900,29 @@ mod tests {
             }
             assert!(!p.spec(&c).field.unwrap().buttons[1].enabled);
         }
+    }
+
+    /// (Q10) How far behind this machine runs a domain shows on its row while the indicator's rule shows it: "4 s
+    /// behind" before the connected row's detail, and on This domain's first row for the present one. Red with the
+    /// figure left off the page.
+    #[test]
+    fn a_domain_s_row_says_how_far_behind_this_machine_runs_it() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let con = |id: u32, behind_s| crate::session::Connected {
+            id,
+            label: "Ana's domain".into(),
+            role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
+            ready: true,
+            joining: false,
+            behind_s,
+        };
+        let s = p.spec(&Ctx { connected: vec![con(4, Some(4))], behind_s: Some(2), ..ctx(&l) });
+        assert!(s.sections[1].rows[0].detail.starts_with("4 s behind · "), "{:?}", s.sections[1].rows[0].detail);
+        assert!(s.sections[0].rows.iter().any(|r| r.detail.starts_with("2 s behind")), "{:?}", s.sections[0].rows);
+        let s = p.spec(&Ctx { connected: vec![con(4, None)], ..ctx(&l) });
+        assert!(!s.sections[1].rows[0].detail.contains("behind ·"), "none while hidden");
+        assert!(s.sections[0].rows.iter().all(|r| !r.detail.contains("s behind")));
     }
 
     /// (B7) While the player is connected to other domains, "Connected" lists each after "This domain", and its
