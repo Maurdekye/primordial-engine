@@ -86,9 +86,21 @@ impl Drop for Run {
 /// This binary's test ports ([`free_port`]); the lib's tests count in 20000..25000.
 const PORTS: std::ops::Range<u16> = 25_000..30_000;
 
-/// A UDP port nobody holds now.
+/// A loopback UDP port nothing holds now, for a session a test starts there. Handed out from a counter in
+/// [`PORTS`], below every OS's ephemeral range (Linux's starts at 32768, Windows' and macOS's at 49152), each checked
+/// free by a bind and never handed out twice in this process; this binary and the lib's tests count in disjoint
+/// ranges, so two test binaries run at once can't meet either. (S3 G5) A port read back from a bind to port 0 is an
+/// ephemeral one, so between its release and the session's bind any parallel test's ephemeral socket could take it;
+/// the session then fell back to a port of the OS's choice (session::bind) and the test asked the old one.
 fn free_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(PORTS.start);
+    loop {
+        let port = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(PORTS.contains(&port), "this binary's test ports ({PORTS:?}) are used up");
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// (S3 G5) A test's port is never an ephemeral one, which another socket could take before the child binds it, and
