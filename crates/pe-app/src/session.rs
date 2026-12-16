@@ -3016,11 +3016,17 @@ mod tests {
     /// X in the background at that level for a window, so the machine's other load falls on every arm alike. Each
     /// window samples, at 10 Hz: A's and C's settle lag (their newest frame less their agreed one, in frames) and B's
     /// lag in X (A's newest frame less B's). `PE_B8_ROUNDS` rounds (3) of `PE_B8_WINDOW_S` windows (60 s), the first
-    /// 10 s of each after a travel not sampled.
+    /// 10 s of each after a travel not sampled. The level is process-wide while it runs (reset at its end), so run it
+    /// alone, with `PE_B8_MEASURE=1` (without it the row returns at once: candidate runs take ignored rows too).
     #[test]
     #[ignore = "a measurement (domain browser M2, B8), minutes long"]
     fn measure_a_connected_domain_under_load() {
         let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        // The candidate runs take every ignored row (`--include-ignored`): this one runs only when asked.
+        if env("PE_B8_MEASURE", 0) != 1 {
+            println!("b8: skipped (set PE_B8_MEASURE=1 to measure)");
+            return;
+        }
         let rounds = env("PE_B8_ROUNDS", 3);
         let levels: Vec<i32> = std::env::var("PE_B8_LEVELS")
             .unwrap_or_else(|_| "-2,-1,0".into())
@@ -3029,6 +3035,15 @@ mod tests {
             .collect();
         let window = Duration::from_secs(env("PE_B8_WINDOW_S", 60));
         let settle = Duration::from_secs(10);
+        // The level is process-wide: put back however the measurement ends, so other rows' background sims keep
+        // normal priority (@engine-architect).
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::world::BACKGROUND_LEVEL.store(i32::MIN, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset;
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
         let spin = env("PE_B8_SPIN", cores);
         let _slot = crate::spawn::test_slot::opens_sessions();
