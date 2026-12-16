@@ -3290,7 +3290,15 @@ impl Sim {
     /// (Q10) Takes the manager's note on the domains connected in the background, while present: shown last on the
     /// line when it changes.
     fn note_away(&mut self) {
-        // (Q10) stubbed
+        if !self.present {
+            return;
+        }
+        let Some(notes) = &self.away_notes else { return };
+        let now = notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if now != self.status_away {
+            self.status_away = now;
+            self.show_status();
+        }
     }
 
     /// Whether this simulation's domain is the present one (its `present` field; B1).
@@ -4012,7 +4020,10 @@ impl Sim {
         let applying = job_gap.max(reruns.history.map_or(0, |h| h.behind));
         let lag_s = shown.max(applying) as f64 / rate;
         let verdict = self.slow.observe(now, lag_s);
-        // (Q10) stubbed
+        // (Q10) The figure as the indicator shows it (up from `SHOW_S`, down after `HIDE_AFTER_S` under it; none while
+        // a join catches up), and whether the member has been slow long enough for the present domain's line to say so.
+        self.shown_behind_s = (!self.catching_up && self.slow.shown()).then_some(lag_s).filter(|b| *b >= 0.05);
+        self.noted_slow = self.away_note.observe(now, self.slow.slow());
         self.stats.lag_max_ms = (self.slow.lag_max_s * 1000.0) as u64;
         self.stats.slow_ms = self.slow.slow_ns / 1_000_000;
         // Where the replica is stepping, the earlier measure, kept as a diagnostic ([`SimStats::stepping_slow_ms`]).

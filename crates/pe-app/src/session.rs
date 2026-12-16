@@ -1871,7 +1871,7 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
             role: r.role.clone(),
             ready: !r.importing(),
             joining: false,
-            behind_s: None, // (Q10) stubbed
+            behind_s: behind_s(r.behind()),
         })
         .chain(joining)
         .collect();
@@ -1888,14 +1888,36 @@ fn behind_s(b: sim::Behind) -> Option<u32> {
 /// again" for one that can't catch up. This machine is the subject: the players there go on without waiting
 /// (@fable-reviewer).
 fn away_note(away: &[(&str, sim::Behind)]) -> Option<String> {
-    let _ = away;
-    None
+    let lost = away
+        .iter()
+        .filter(|(_, b)| b.cant_catch_up)
+        .map(|(label, _)| format!("{label} fell too far behind: disconnect and connect again"));
+    let behind: Vec<String> = away
+        .iter()
+        .filter(|(_, b)| b.slow && !b.cant_catch_up)
+        .map(|(label, b)| format!("{} s in {label}", b.shown_s.unwrap_or(0.0).floor()))
+        .collect();
+    let behind = match behind.as_slice() {
+        [] => None,
+        [one] => Some(format!("Behind by {one}")),
+        [first @ .., last] => Some(format!("Behind by {} and {last}", first.join(", "))),
+    };
+    let parts: Vec<String> = lost.chain(behind).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// (Q10) The present domain's figure into the view, and the note on the connected ones where the present domain's
 /// status line reads it.
 fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away: &[(u32, Running)]) {
-    let _ = (view, kept, current, away);
+    let present = current.and_then(|r| behind_s(r.behind()));
+    if view.lock().unwrap_or_else(|e| e.into_inner()).behind_s != present {
+        set_view(view, |v| v.behind_s = present);
+    }
+    let note = away_note(&away.iter().map(|(_, r)| (r.label.as_str(), r.behind())).collect::<Vec<_>>());
+    let mut notes = kept.away_notes.lock().unwrap_or_else(|e| e.into_inner());
+    if *notes != note {
+        *notes = note;
+    }
 }
 
 /// (B6) A connect whose join runs on a thread of its own, so the manager takes every other want meanwhile

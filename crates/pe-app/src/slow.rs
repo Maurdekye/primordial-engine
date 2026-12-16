@@ -152,8 +152,12 @@ pub struct AwayNote {
 impl AwayNote {
     /// One observation: at `now` the member is slow or not. Whether the note is up.
     pub fn observe(&mut self, now: HostTime, slow: bool) -> bool {
-        let _ = (now, slow);
-        false
+        if !slow {
+            self.slow_since = None;
+            return false;
+        }
+        let since = *self.slow_since.get_or_insert(now);
+        secs(since, now) >= NOTE_AWAY_AFTER_S
     }
 }
 
