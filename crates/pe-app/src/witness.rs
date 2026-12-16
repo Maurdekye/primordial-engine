@@ -87,6 +87,18 @@ impl EntrySource for Witness {
     fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
         Some(vec![(self.entry.entry.chain, 40 + heads.len() as u64, below)])
     }
+    // The reads' count and the bound in the answer, as `entries_past`'s.
+    fn entries_past_from(
+        &self,
+        reads: &[pe_seams::ChainRead],
+        below: Frame,
+    ) -> Option<Vec<(pe_seams::MemberKey, ChainId, u64, Frame)>> {
+        Some(vec![(self.entry.entry.author, self.entry.entry.chain, 60 + reads.len() as u64, below)])
+    }
+    // The bounds in the answer, so a forward that changed one shows.
+    fn forked_on(&self, _chain: &ChainId, after: u64, through: u64) -> u64 {
+        1_000 * after + through
+    }
     fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
         (*entry == self.entry.id()).then(|| HostTime::from_millis(77))
     }
@@ -117,6 +129,9 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     check("entries_spilled", ids(wrapped.entries_spilled(AT)) == ids(w.entries_spilled(AT)));
     check("entries_held", ids(wrapped.entries_held(AT)) == ids(w.entries_held(AT)));
     check("entries_past", wrapped.entries_past(&heads, Frame(6)) == w.entries_past(&heads, Frame(6)));
+    let reads = [pe_seams::ChainRead { chain: heads[0].chain, author: heads[0].author, after: 3, holes: vec![(1, 2)] }];
+    check("entries_past_from", wrapped.entries_past_from(&reads, Frame(6)) == w.entries_past_from(&reads, Frame(6)));
+    check("forked_on", wrapped.forked_on(&heads[0].chain, 2, 5) == w.forked_on(&heads[0].chain, 2, 5));
     check("arrived_at", wrapped.arrived_at(&e) == w.arrived_at(&e));
     check("held_from", wrapped.held_from() == w.held_from());
     out

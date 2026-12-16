@@ -497,6 +497,16 @@ impl EntrySource for Coalesced<'_> {
     ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
         self.inner.entries_past(heads, below)
     }
+    fn entries_past_from(
+        &self,
+        reads: &[pe_seams::ChainRead],
+        below: Frame,
+    ) -> Option<Vec<(pe_seams::MemberKey, pe_seams::ChainId, u64, Frame)>> {
+        self.inner.entries_past_from(reads, below)
+    }
+    fn forked_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        self.inner.forked_on(chain, after, through)
+    }
     fn arrived_at(&self, entry: &EntryRef) -> Option<HostTime> {
         self.inner.arrived_at(entry)
     }

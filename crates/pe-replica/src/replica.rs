@@ -767,6 +767,16 @@ impl EntrySource for SetSource<'_> {
     fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
         self.0.entries_past(heads, below)
     }
+    fn entries_past_from(
+        &self,
+        reads: &[pe_seams::ChainRead],
+        below: Frame,
+    ) -> Option<Vec<(MemberKey, ChainId, u64, Frame)>> {
+        self.0.entries_past_from(reads, below)
+    }
+    fn forked_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+        self.0.forked_on(chain, after, through)
+    }
     fn held_from(&self) -> Option<Frame> {
         self.0.held_from()
     }
@@ -1629,6 +1639,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 F1) The last import's heads with their entry ids: the base a state's absolute heads build on (design note
     /// 2.2, "it must be absolute").
     import_chain_heads: Vec<ChainHead>,
+    /// (S2 v1.33) Where `note_lacked`'s next by-chain read starts, per chain: the highest seq read since the last import
+    /// (its heads to begin with) and the ranges at or below it that no read found yet. Every seq at or below a chain's
+    /// `after`, outside its holes, has been read and is in `lacked` or held by the current line.
+    lacked_read: BTreeMap<(MemberKey, ChainId), pe_seams::ChainRead>,
+    /// (S2 v1.33) Per chain, the source's count of branch changes past the import's head up to the read's `after` at
+    /// the last read (`EntrySource::forked_on`): when it grows, the chain is read again from the head
+    /// (`RerunCounts::lacked_rereads`). A branch change above `after` isn't counted: the read hasn't passed it.
+    lacked_forks: BTreeMap<(MemberKey, ChainId), u64>,
     /// (M2 F1) The root of the state my last import installed, the base its vectors count from: kept after the
     /// import's cut goes final (`imported` is cleared then), so an imported member keeps recording (M1).
     import_root: Option<Hash>,
@@ -2173,6 +2191,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             import_at: None,
             import_heads: BTreeMap::new(),
             import_chain_heads: Vec::new(),
+            lacked_read: BTreeMap::new(),
+            lacked_forks: BTreeMap::new(),
             import_root: None,
             chain_authors: BTreeMap::new(),
             sig_counts: SigCounts::default(),
@@ -3385,6 +3405,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.import_at = Some(h.base);
             self.import_heads = h.heads.iter().map(|x| (x.chain, x.seq)).collect();
             self.import_chain_heads = h.heads.clone();
+            self.reset_lacked_read();
             self.import_root = Some(h.root);
             self.spill_checked_to = Frame(0);
             self.sig_heads.clear();
@@ -3883,6 +3904,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.reruns.refresh_misses += 1;
             return false;
         }
+        // (S2 v1.33) By chain from where the last read stopped, where the source can tell: what's new since, not every
+        // frame in [f, j) again. Each change below the import used to re-read those frames, most from the log on disk:
+        // a joiner's history fetch reports one at its linking frontier every tick (the 3-min row, ~27 million frames).
+        if self.read_lacked_by_chain(j, source) {
+            return true;
+        }
         let mut found = Vec::new();
         for g in (f.0..j.0).map(Frame) {
             // A frame the source doesn't keep whole (a joiner's below its join cut): the entries it still holds there
@@ -3911,6 +3938,83 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.lacked.extend(found);
+        true
+    }
+
+    /// (S2 v1.33) The by-chain reads start again at the last import's heads, with nothing found past them yet.
+    fn reset_lacked_read(&mut self) {
+        self.lacked_read = (self.import_chain_heads.iter())
+            .map(|h| {
+                let read = pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() };
+                ((h.author, h.chain), read)
+            })
+            .collect();
+        self.lacked_forks.clear();
+    }
+
+    /// (S2 v1.33) `note_lacked`'s read by chain: every entry stamped below `j` past each chain's read so far, and in its
+    /// holes, goes to `lacked`; each chain's `after` moves up to the highest seq found, and the seqs it passed over
+    /// that weren't found become holes, read again next time. A chain the source changed branch on at a seq the read
+    /// passed (its `forked_on` count grew: the new branch's entries sit at seqs already read) is read again whole from
+    /// the import's head, counted. False where the source can't tell: the caller reads frame by frame.
+    fn read_lacked_by_chain(&mut self, j: Frame, source: &dyn EntrySource) -> bool {
+        let fetching = self.history.is_some();
+        for (key, read) in &mut self.lacked_read {
+            let head = self.import_heads.get(&key.1).copied().unwrap_or(0);
+            let forks = source.forked_on(&key.1, head, read.after);
+            if forks > self.lacked_forks.get(key).copied().unwrap_or(0) {
+                self.lacked_forks.insert(*key, forks);
+                read.holes = vec![(head + 1, read.after + 1)];
+                self.reruns.lacked_rereads += 1;
+                self.reruns.lacked_rereads_fetch += u64::from(fetching);
+            }
+        }
+        let reads: Vec<_> = self.lacked_read.values().cloned().collect();
+        let Some(past) = source.entries_past_from(&reads, j) else {
+            return false;
+        };
+        let mut seqs: BTreeMap<(MemberKey, ChainId), BTreeSet<u64>> = BTreeMap::new();
+        for (author, chain, seq, stamp) in past {
+            seqs.entry((author, chain)).or_default().insert(seq);
+            self.lacked.insert((chain, seq, stamp));
+        }
+        for ((author, chain), found) in seqs {
+            let read = (self.lacked_read.entry((author, chain))).or_insert_with(|| pe_seams::ChainRead {
+                chain,
+                author,
+                after: 0,
+                holes: Vec::new(),
+            });
+            let mut holes = Vec::new();
+            let mut open = |from: u64, to: u64| {
+                // The seqs in [from, to) not found: what stays open of that range.
+                let mut at = from;
+                for &s in found.range(from..to) {
+                    if s > at {
+                        holes.push((at, s));
+                    }
+                    at = s + 1;
+                }
+                if at < to {
+                    holes.push((at, to));
+                }
+            };
+            for &(from, to) in &read.holes {
+                open(from, to);
+            }
+            if let Some(&top) = found.range(read.after + 1..).next_back() {
+                open(read.after + 1, top + 1);
+                read.after = top;
+            }
+            read.holes = holes;
+        }
+        // The read just returned every kept copy at each seq it passed, so the forks counted at or below each chain's
+        // `after` are taken in: the next check counts only a fork found later (@fable-reviewer). Without this, a fork
+        // counted above the read made the call after the read passed it re-read the whole tail for nothing.
+        for (key, read) in &self.lacked_read {
+            let head = self.import_heads.get(&key.1).copied().unwrap_or(0);
+            self.lacked_forks.insert(*key, source.forked_on(&key.1, head, read.after));
+        }
         true
     }
 
@@ -5652,6 +5756,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.reset_swap_kept();
         self.import_heads = cut.heads.iter().map(|h| (h.chain, h.seq)).collect();
         self.import_chain_heads = cut.heads.clone();
+        self.reset_lacked_read();
         self.import_root = Some(root);
         // (L1) Every record was the replaced history's: the live step records the frames above `c` again, and a
         // signature frame at `c` is the import's own state there.
@@ -10837,5 +10942,379 @@ mod f6e_tests {
         r.rerun_followup = None;
         r.end_late_module_hold();
         assert_eq!(r.late_module_from, None, "the fallback: no re-run left");
+    }
+}
+
+/// (S2 v1.33, the joiner's fetch cost) `note_lacked` by chain: what's new since the last read, not every frame below
+/// the import again on each change (replica.md 6.1a).
+#[cfg(test)]
+mod lacked_tests {
+    use super::*;
+    use crate::mock::{MockClock, MockWorld};
+    use pe_seams::test_util::{EntryBuilder, TestKeys};
+    use pe_seams::{ChainRead, Class};
+    use std::cell::Cell;
+
+    /// Agreement's stand-in: entries by frame, those below `kept` on disk only; by chain, as pe-agree's chain log
+    /// (`by_chain` off: a source that can't tell). Counts its reads.
+    #[derive(Default)]
+    struct Source {
+        entries: BTreeMap<Frame, Vec<SignedEntry>>,
+        kept: Frame,
+        by_chain: bool,
+        /// Per chain, the seqs at which a branch change happened (`forked_on`), as pe-agree's `refork` counts them.
+        forked: BTreeMap<ChainId, BTreeSet<u64>>,
+        spilled_reads: Cell<u64>,
+        chain_reads: Cell<u64>,
+        /// The trim: per chain, the highest seq pruned from the chain log and the lowest stamp the pruned ones can
+        /// carry. A read below it gets one stand-in at that seq, and no pruned seq.
+        floor: BTreeMap<ChainId, (u64, Frame)>,
+    }
+
+    impl Source {
+        fn add(&mut self, e: SignedEntry) {
+            self.entries.entry(e.entry.stamp).or_default().push(e);
+        }
+    }
+
+    impl EntrySource for Source {
+        fn final_cut(&self) -> Option<&FinalCut> {
+            None
+        }
+        fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+            (frame >= self.kept).then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+        }
+        fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+            self.spilled_reads.set(self.spilled_reads.get() + 1);
+            (frame < self.kept).then(|| self.entries.get(&frame).cloned().unwrap_or_default())
+        }
+        fn kept_from(&self) -> Frame {
+            self.kept
+        }
+        fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
+        fn take_changed_from(&mut self) -> Option<Frame> {
+            None
+        }
+        fn horizon(&self) -> Option<Frame> {
+            Some(Frame(0))
+        }
+        fn forked_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+            if through <= after {
+                return 0;
+            }
+            self.forked.get(chain).map_or(0, |s| s.range(after + 1..=through).count() as u64)
+        }
+        /// pe-agree's walk (`past_from`) over these entries: per chain by seq, the holes, then past `after` up to the
+        /// first seq stamped at or past `below`.
+        fn entries_past_from(
+            &self,
+            reads: &[ChainRead],
+            below: Frame,
+        ) -> Option<Vec<(MemberKey, ChainId, u64, Frame)>> {
+            if !self.by_chain {
+                return None;
+            }
+            let mut chains: BTreeMap<(ChainId, MemberKey), BTreeMap<u64, Vec<&SignedEntry>>> = BTreeMap::new();
+            for e in self.entries.values().flatten() {
+                chains.entry((e.entry.chain, e.entry.author)).or_default().entry(e.entry.seq).or_default().push(e);
+            }
+            let mut out = Vec::new();
+            for ((chain, author), by_seq) in &chains {
+                let named = reads.iter().find(|r| r.chain == *chain && r.author == *author);
+                if named.is_none() && reads.iter().any(|r| r.chain == *chain) {
+                    continue;
+                }
+                let floor = self.floor.get(chain).copied();
+                let pruned = |s: &u64| floor.is_some_and(|(f, _)| *s <= f);
+                let after = named.map_or(0, |r| r.after);
+                if let Some((f, low)) = floor.filter(|(f, low)| after < *f && *low < below) {
+                    out.push((*author, *chain, f, low));
+                }
+                let mut groups = Vec::new();
+                for &(from, to) in named.map_or(&[][..], |r| &r.holes[..]) {
+                    groups.extend(by_seq.range(from..to).filter(|(s, _)| !pruned(s)).map(|(_, es)| es));
+                }
+                for (_, es) in by_seq.range(after + 1..).filter(|(s, _)| !pruned(s)) {
+                    groups.push(es);
+                    if es.iter().all(|e| e.entry.stamp >= below) {
+                        break;
+                    }
+                }
+                for es in groups {
+                    self.chain_reads.set(self.chain_reads.get() + es.len() as u64);
+                    let past = es.iter().filter(|e| e.entry.stamp < below);
+                    out.extend(past.map(|e| (*author, *chain, e.entry.seq, e.entry.stamp)));
+                }
+            }
+            out.sort();
+            out.dedup();
+            Some(out)
+        }
+    }
+
+    fn replica() -> ReplicaImpl<MockWorld> {
+        let rate = SimRate::DEFAULT;
+        let config = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(MockClock::new(rate)));
+        ReplicaImpl::new(MockWorld::new(DomainId(0), rate), config).expect("a replica")
+    }
+
+    /// A joiner's replica after an import at `j` whose cut names `heads`, as `import` leaves the note's fields.
+    fn imported(j: Frame, heads: Vec<ChainHead>) -> ReplicaImpl<MockWorld> {
+        let mut live = replica();
+        live.horizon = Some(Frame(0));
+        live.import_at = Some(j);
+        live.import_heads = heads.iter().map(|h| (h.chain, h.seq)).collect();
+        live.import_chain_heads = heads;
+        live.reset_lacked_read();
+        live
+    }
+
+    fn head(b: &EntryBuilder, e: &SignedEntry) -> ChainHead {
+        ChainHead { chain: b.chain(), author: e.entry.author, seq: e.entry.seq, entry: e.id() }
+    }
+
+    /// A member's chain: `n` entries, one a frame from `from`.
+    fn chain_of(keys: &TestKeys, i: usize, from: u64, n: u64) -> (EntryBuilder, Vec<SignedEntry>) {
+        let mut b = EntryBuilder::new(keys, i);
+        let es = (0..n).map(|k| b.next(Class::Edit, Frame(from + k), Bytes::new())).collect();
+        (b, es)
+    }
+
+    fn noted(es: &[SignedEntry]) -> BTreeSet<(ChainId, u64, Frame)> {
+        es.iter().map(|e| (e.entry.chain, e.entry.seq, e.entry.stamp)).collect()
+    }
+
+    /// The 3-min row's shape: a joiner imported at j = 4,000 links a slow member's late entries one frame a call below
+    /// it, the frames below 3,000 on disk only. Each change re-read [f, j) from disk (quadratic: the row's ~27 million
+    /// frames). By chain, no frame is read from disk, the chain read grows with the entries linked, and the note is the
+    /// same. Red before: about 1.4 million frames read back from disk.
+    #[test]
+    fn a_joiner_linking_late_entries_below_its_import_reads_what_is_new_not_every_frame() {
+        let keys = TestKeys::new(9, 2);
+        let (b, es) = chain_of(&keys, 1, 100, 1_000);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        s.add(es[0].clone());
+        for e in &es[1..] {
+            let f = e.entry.stamp;
+            s.add(e.clone());
+            assert!(live.note_lacked(f, &s), "noted at {f:?}");
+        }
+        assert_eq!(live.lacked, noted(&es[1..]), "every late entry past the import's head");
+        assert_eq!(s.spilled_reads.get(), 0, "no frame read back from disk");
+        let read = s.chain_reads.get();
+        assert!(read <= 3 * es.len() as u64, "read by chain: {read} entries for {} linked", es.len());
+        assert_eq!(live.reruns.lacked_rereads, 0);
+    }
+
+    /// The by-chain note equals the frame scan's on a run with a wide gap (the chain's last seq first, as a joiner
+    /// fetching the holes above its lowest gap gets it) and a chain the cut doesn't name; and the entries above the gap
+    /// are read once, not again on every call while the gap stays open.
+    #[test]
+    fn the_by_chain_note_is_the_frame_scan_s_and_a_standing_gap_costs_only_what_fills_it() {
+        let keys = TestKeys::new(9, 3);
+        let (b, es) = chain_of(&keys, 1, 100, 400);
+        let (_, other) = chain_of(&keys, 2, 150, 50);
+        let j = Frame(4_000);
+        let mut chain = imported(j, vec![head(&b, &es[0])]);
+        let mut frames = imported(j, vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        s.add(es[0].clone());
+        let mut order: Vec<&SignedEntry> = vec![&es[399]];
+        order.extend(other.iter());
+        order.extend(es[1..399].iter());
+        let mut most = 0;
+        for e in order {
+            s.add(e.clone());
+            let before = s.chain_reads.get();
+            assert!(chain.note_lacked(e.entry.stamp, &s));
+            most = most.max(s.chain_reads.get() - before);
+            s.by_chain = false;
+            assert!(frames.note_lacked(e.entry.stamp, &s));
+            s.by_chain = true;
+        }
+        assert_eq!(chain.lacked, frames.lacked, "the same note as the frame scan");
+        assert_eq!(chain.lacked.len(), 399 + 50);
+        assert!(most <= 4, "an entry above the gap isn't read again each call: at most {most} a call");
+    }
+
+    /// A change of branch at a seq the read passed (`forked_on` grows): the chain is read again from the import's head,
+    /// counted, and the new branch's entry there is noted. pe-agree's row shows `refork` raises the count.
+    #[test]
+    fn a_change_of_branch_below_the_read_reads_the_chain_again_and_notes_the_new_branch() {
+        let keys = TestKeys::new(9, 3);
+        let (b, es) = chain_of(&keys, 1, 100, 20);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(101), &s));
+        assert_eq!(live.lacked, noted(&es[1..]));
+        // The other branch from seq 10: an entry at seq 10 under another id, stamped lower; the source changes branch.
+        let mut fork = EntryBuilder::new(&keys, 1);
+        let alt = (1..=10u64).map(|k| fork.next(Class::Edit, Frame(50 + k), Bytes::from_static(b"other"))).last();
+        let alt = alt.expect("seq 10");
+        assert_eq!((alt.entry.seq, alt.entry.chain), (10, b.chain()));
+        s.forked.entry(alt.entry.chain).or_default().insert(10);
+        s.add(alt.clone());
+        assert!(live.note_lacked(alt.entry.stamp, &s));
+        assert!(live.lacked.contains(&(alt.entry.chain, 10, alt.entry.stamp)), "the new branch's entry is noted");
+        assert_eq!(live.reruns.lacked_rereads, 1);
+    }
+
+    /// (The trim) A read that starts below a chain's pruned floor gets one stand-in at the floor's seq, at the lowest
+    /// stamp the pruned entries can carry: the note's lowest stamp is the frame scan's, its start jumps past the pruned
+    /// seqs in one read, and over many reads the note gains that one item, not one per pruned seq.
+    #[test]
+    fn a_read_below_a_pruned_floor_jumps_it_once_with_the_frame_scan_s_lowest_stamp() {
+        let keys = TestKeys::new(9, 2);
+        let (b, es) = chain_of(&keys, 1, 100, 300);
+        let j = Frame(4_000);
+        let mut chain = imported(j, vec![head(&b, &es[0])]);
+        let mut frames = imported(j, vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es[..200] {
+            s.add(e.clone());
+        }
+        // Seqs 2..=150 linked and pruned from the log (on disk): the frame scan still reads them from their frames.
+        s.floor.insert(b.chain(), (150, es[1].entry.stamp));
+        for e in &es[200..] {
+            s.add(e.clone());
+            assert!(chain.note_lacked(e.entry.stamp, &s));
+            s.by_chain = false;
+            assert!(frames.note_lacked(Frame(101), &s));
+            s.by_chain = true;
+        }
+        let lowest = |l: &BTreeSet<(ChainId, u64, Frame)>| l.iter().map(|x| x.2).min();
+        assert_eq!(lowest(&chain.lacked), lowest(&frames.lacked), "the frame scan's lowest stamp");
+        assert_eq!(chain.lacked.len(), 1 + 150, "one stand-in and seqs 151..=300");
+        let read = &chain.lacked_read[&(keys.key(1), b.chain())];
+        assert_eq!(read.after, 300);
+    }
+
+    /// Two copies at one seq above a hole (@fable-reviewer): the read passes the seq with the higher copy, the lower
+    /// arrives, the hole fills and the source counts the fork there (pe-agree's
+    /// `two_copies_above_a_hole_count_as_a_fork_once_the_hole_fills`): the chain is read again and the copy that links
+    /// is noted.
+    #[test]
+    fn a_second_copy_at_a_seq_the_read_passed_is_noted_once_the_fork_is_counted() {
+        let keys = TestKeys::new(9, 2);
+        let (b, es) = chain_of(&keys, 1, 100, 10);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        let mut twin = EntryBuilder::new(&keys, 1);
+        let copies: Vec<_> =
+            (1..=6u64).map(|k| twin.next(Class::Edit, Frame(99 + k), Bytes::from_static(b"twin"))).collect();
+        let (one, other) = (&es[5], &copies[5]);
+        assert_eq!((one.entry.seq, other.entry.seq), (6, 6));
+        // Seq 1 (the head) and seq 6's first copy: seqs 2..=5 a hole.
+        s.add(es[0].clone());
+        s.add(one.clone());
+        assert!(live.note_lacked(one.entry.stamp, &s));
+        s.add(other.clone());
+        for e in &es[1..5] {
+            s.add(e.clone());
+        }
+        s.forked.entry(b.chain()).or_default().insert(6);
+        assert!(live.note_lacked(Frame(101), &s));
+        let key = (other.entry.chain, 6, other.entry.stamp);
+        assert!(live.lacked.contains(&key), "the second copy is noted");
+        assert_eq!(live.reruns.lacked_rereads, 1);
+    }
+
+    /// A branch change above the read (at a seq it hasn't passed) reads nothing again: an author forking at the live
+    /// frontier can't make the note re-read its chain's tail (@engine-architect).
+    #[test]
+    fn a_fork_above_the_read_reads_nothing_again() {
+        let keys = TestKeys::new(9, 2);
+        let (b, es) = chain_of(&keys, 1, 100, 20);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es[..10] {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(101), &s));
+        s.forked.entry(b.chain()).or_default().insert(15);
+        for e in &es[10..] {
+            s.add(e.clone());
+        }
+        let before = s.chain_reads.get();
+        assert!(live.note_lacked(Frame(110), &s));
+        assert_eq!(live.reruns.lacked_rereads, 0, "the fork is above what the read had passed");
+        assert_eq!(s.chain_reads.get() - before, 10, "only the new entries read");
+        assert_eq!(live.lacked, noted(&es[1..]));
+        // The read passed the fork's seq with every copy there: the next call reads nothing again (@fable-reviewer).
+        let before = s.chain_reads.get();
+        assert!(live.note_lacked(Frame(119), &s));
+        assert_eq!(live.reruns.lacked_rereads, 0, "the fork the read passed costs nothing later");
+        assert!(s.chain_reads.get() - before <= 1, "nothing read again: {}", s.chain_reads.get() - before);
+    }
+
+    /// A fork counted before an import, at a seq above the new import's head: pe-agree's count outlives the import, and
+    /// the reads that start again at the new heads pass that seq with every copy there, so it costs no re-read later
+    /// (@engine-architect).
+    #[test]
+    fn a_fork_counted_before_an_import_costs_nothing_after_it() {
+        let keys = TestKeys::new(9, 2);
+        let (b, es) = chain_of(&keys, 1, 100, 30);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es[..20] {
+            s.add(e.clone());
+        }
+        s.forked.entry(b.chain()).or_default().insert(15);
+        // An import whose cut holds through seq 10: the reads start again there.
+        live.import_heads = [(b.chain(), 10)].into_iter().collect();
+        live.import_chain_heads = vec![head(&b, &es[9])];
+        live.reset_lacked_read();
+        assert!(live.note_lacked(Frame(110), &s));
+        for e in &es[20..] {
+            s.add(e.clone());
+        }
+        let before = s.chain_reads.get();
+        assert!(live.note_lacked(Frame(120), &s));
+        assert_eq!(live.reruns.lacked_rereads, 0, "the fork the reads passed after the import costs nothing");
+        assert_eq!(s.chain_reads.get() - before, 10, "only the new entries read");
+        assert_eq!(live.lacked, noted(&es[10..]));
+    }
+
+    /// A source that can't read by chain (`None`): the frame scan, as before.
+    #[test]
+    fn a_source_that_cannot_read_by_chain_gets_the_frame_scan() {
+        let keys = TestKeys::new(9, 2);
+        let (b, es) = chain_of(&keys, 1, 100, 30);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), ..Source::default() };
+        for e in &es {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(101), &s));
+        assert_eq!(live.lacked, noted(&es[1..]));
+        assert!(s.spilled_reads.get() > 0, "read frame by frame");
+    }
+
+    /// An import (or the history swap that ends a fetch) starts the reads again at its own heads, and the note keeps
+    /// what that import still lacks (its retain): what it holds isn't noted again, what it lacks still is.
+    #[test]
+    fn an_import_starts_the_reads_again_at_its_heads() {
+        let keys = TestKeys::new(9, 2);
+        let (b, es) = chain_of(&keys, 1, 100, 40);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es[..20] {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(101), &s));
+        live.import_heads = [(b.chain(), 10)].into_iter().collect();
+        live.import_chain_heads = vec![head(&b, &es[9])];
+        live.reset_lacked_read();
+        let heads = live.import_heads.clone();
+        live.lacked.retain(|(ch, seq, _)| heads.get(ch).is_none_or(|h| *seq > *h));
+        for e in &es[20..] {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(130), &s));
+        assert_eq!(live.lacked, noted(&es[10..]));
     }
 }

@@ -1807,6 +1807,68 @@ fn a_served_entry_that_loses_a_fork_is_void_as_fork() {
     assert!(served(&s, low.id()) && !served(&s, high.id()), "the lower copy won");
     assert_eq!(reason, Some(pe_seams::agree::VoidReason::Fork));
     assert_eq!(voided.len(), 1, "reported once");
+    // (S2 v1.33) The branch change counts at its seq, for a by-chain reader that had passed it; nothing below or above.
+    let chain = low.entry.chain;
+    let seq = low.entry.seq;
+    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, seq - 1, seq), 1, "counted at its seq");
+    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, 0, seq - 1), 0, "not below it");
+    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, seq, seq + 100), 0, "not above it");
+}
+
+/// (S2 v1.33, @fable-reviewer) Two copies at seq s arrive above a hole, the higher id first, then the hole fills: the
+/// lower copy links, though the prediction never went down the other, and `forked_on` counts the fork at s, so a
+/// by-chain reader that passed s with the first copy reads the chain again for the one that links.
+#[test]
+fn two_copies_above_a_hole_count_as_a_fork_once_the_hole_fills() {
+    let mut s = Sim::new(3, 714);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let k1 = s.keys.key(1);
+    let p = s.clock.frame_at(HostTime(s.now)).unwrap().0;
+    let mut a = s.builders[2].clone();
+    let hole = a.next(Class::Input, Frame(p + 20), Bytes::from(vec![1u8; 8]));
+    let c1 = a.clone().next(Class::Input, Frame(p + 21), Bytes::from(vec![2u8; 8]));
+    let c2 = a.clone().next(Class::Input, Frame(p + 21), Bytes::from(vec![3u8; 8]));
+    let (low, high) = if c1.id() < c2.id() { (c1, c2) } else { (c2, c1) };
+    let hand = |s: &mut Sim, es: Vec<SignedEntry>| {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+        s.nodes[0].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    };
+    let (chain, seq) = (low.entry.chain, low.entry.seq);
+    hand(&mut s, vec![high.clone()]);
+    hand(&mut s, vec![low.clone()]);
+    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, 0, seq), 0, "above the hole: no fork known yet");
+    hand(&mut s, vec![hole]);
+    let t = s.now / MS;
+    s.run(t + 100);
+    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, seq - 1, seq), 1, "the fork, once the hole fills");
+    let served =
+        |s: &Sim, id: EntryRef| s.nodes[0].entries_at(low.entry.stamp).unwrap_or(&[]).iter().any(|e| e.id() == id);
+    assert!(served(&s, low.id()) && !served(&s, high.id()), "the lower copy links");
+}
+
+/// (S2 v1.33) A back-stamped entry voids at link (`voided_on`), but it is no branch change: `forked_on` stays 0, so a
+/// by-chain reader of the lacked note doesn't read the chain again for it (@fable-reviewer's finding: the guard once
+/// watched `voided_on`, which a branch change never raises and a back-stamp does).
+#[test]
+fn a_back_stamp_is_no_branch_change() {
+    let mut s = Sim::new(3, 713);
+    s.every_ms[2] = 0;
+    s.run(1_000);
+    let k1 = s.keys.key(1);
+    let p = s.clock.frame_at(HostTime(s.now)).unwrap().0;
+    let mut a = s.builders[2].clone();
+    let e1 = a.next(Class::Input, Frame(p + 20), Bytes::from(vec![1u8; 8]));
+    let e2 = a.next(Class::Input, Frame(p + 10), Bytes::from(vec![2u8; 8]));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e1, e2.clone()])));
+    s.nodes[0].receive(k1, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 100);
+    let chain = e2.entry.chain;
+    let reason = pe_seams::EntrySource::void_reason(&s.nodes[0], &e2.id());
+    assert_eq!(reason, Some(pe_seams::agree::VoidReason::BackStamped));
+    assert_eq!(pe_seams::EntrySource::voided_on(&s.nodes[0], &chain, 0, e2.entry.seq), 1, "void at link");
+    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, 0, e2.entry.seq + 10), 0, "no branch change");
 }
 
 /// (The split-on-proof item, design 34 3.3 and @engine-architect's fifth row) A proof now removes its author, so no

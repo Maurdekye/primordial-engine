@@ -9765,6 +9765,16 @@ pub(crate) mod tests {
         ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
             self.inner.entries_past(heads, below)
         }
+        fn entries_past_from(
+            &self,
+            reads: &[pe_seams::ChainRead],
+            below: Frame,
+        ) -> Option<Vec<(pe_seams::MemberKey, pe_seams::ChainId, u64, Frame)>> {
+            self.inner.entries_past_from(reads, below)
+        }
+        fn forked_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+            self.inner.forked_on(chain, after, through)
+        }
     }
 
     /// The rewound source forwards every read, and the two calls that change the source, to the Sim's (piece (a) of
@@ -10498,7 +10508,8 @@ pub(crate) mod tests {
                     f,
                     "{who}: final {:?}; desyncs {} (episodes {}), rechecks {} (changed {}), takes {} (failed {}), rung \
                      failures {}, images imported {} (failed {}); \
-                     replica faults {}, roll-backs above reached {}, refresh misses {}; re-runs started {}, done {}, \
+                     replica faults {}, roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
+                     history fetch); re-runs started {}, done {}, \
                      missed {}, failed {}, no base {}, feed gone {}, cancelled by an import {} or a replay {}, open at \
                      the end {}; agreement faults {:?}",
                     m.final_frame.map(|f| f.0),
@@ -10514,6 +10525,8 @@ pub(crate) mod tests {
                     m.replica_faults,
                     m.rollbacks_above_reached,
                     r.refresh_misses,
+                    r.lacked_rereads,
+                    r.lacked_rereads_fetch,
                     r.started,
                     r.done,
                     r.missed,

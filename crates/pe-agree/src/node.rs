@@ -759,6 +759,9 @@ pub struct Node {
     /// (M2 F6 E, `EntrySource::voided_on`) Per chain, the seqs this node declared void and never serves (back-stamped),
     /// so the replica counts them as filled places in the chain, not holes. Few: one per bad entry.
     void_seqs: BTreeMap<pe_seams::ChainId, BTreeSet<u64>>,
+    /// (S2 v1.33) Per chain, the seqs at which a fork was found and its copies kept (`found_fork`, short of the
+    /// cut-off), with how many times ([`pe_seams::EntrySource::forked_on`]).
+    fork_seqs: BTreeMap<pe_seams::ChainId, BTreeMap<u64, u64>>,
     /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
     /// and arrival time: taken in first at the next tick, under its budget.
     ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
@@ -1539,6 +1542,7 @@ impl Node {
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
+            fork_seqs: BTreeMap::new(),
             ingest_queue: std::collections::VecDeque::new(),
             queued_seqs: BTreeMap::new(),
             receive_times: ReceiveTimes::default(),
@@ -4238,6 +4242,10 @@ impl Node {
             }
             return;
         }
+        // (S2 v1.33) A second copy kept at `seq`, whether or not it moves the prediction: a by-chain reader that passed
+        // `seq` with the first copy (one above a hole, read before it linked) reads the chain again for the one that
+        // links (@fable-reviewer). Dropped copies, past the cut-off above, need no count.
+        *self.fork_seqs.entry(key.chain).or_default().entry(seq).or_default() += 1;
         self.refork(key, prev, seq);
     }
 
@@ -5329,6 +5337,18 @@ impl EntrySource for Node {
         }))
     }
 
+    /// (S2 v1.33) [`Self::entries_past`] from where the replica's last read stopped: [`past_from`].
+    fn entries_past_from(
+        &self,
+        reads: &[pe_seams::ChainRead],
+        below: Frame,
+    ) -> Option<Vec<(MemberKey, pe_seams::ChainId, u64, Frame)>> {
+        Some(past_from(&self.log, reads, below, |e| {
+            let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
+            self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
+        }))
+    }
+
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final
     /// cut voided, or one stamped below `kept_from`.
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::agree::VoidReason> {
@@ -5340,6 +5360,13 @@ impl EntrySource for Node {
             return 0;
         }
         self.void_seqs.get(chain).map_or(0, |s| s.range(after + 1..=through).count() as u64)
+    }
+
+    fn forked_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        if through <= after {
+            return 0;
+        }
+        self.fork_seqs.get(chain).map_or(0, |s| s.range(after + 1..=through).map(|(_, n)| n).sum())
     }
 }
 
@@ -5964,6 +5991,70 @@ pub(crate) fn past_by_chain_counted(
             }
             let past = es.into_iter().filter(|e| e.entry.stamp < below && keep(e));
             out.extend(past.map(|e| (key.chain, e.entry.seq, e.entry.stamp)));
+        }
+    }
+    out.sort();
+    out.dedup();
+    (out, read)
+}
+
+/// (S2 v1.33) [`past_by_chain`] from per-chain starts: for a chain in `reads`, its entries inside each hole range, then
+/// every seq past its `after`; any other chain from its start. A chain is a read's when its id and author both match;
+/// one whose id a read names under another author is skipped, as a named head does in [`past_by_chain`]. The same stop:
+/// a chain's walk past `after` ends at its first seq whose entries are all stamped at or past `below` (stamps rise with
+/// seq on a chain).
+pub(crate) fn past_from(
+    log: &ChainLog,
+    reads: &[pe_seams::ChainRead],
+    below: Frame,
+    keep: impl Fn(&SignedEntry) -> bool,
+) -> Vec<(MemberKey, pe_seams::ChainId, u64, Frame)> {
+    past_from_counted(log, reads, below, keep).0
+}
+
+/// [`past_from`], with how many entries it read (tests: the read costs what's new, not the chain).
+pub(crate) fn past_from_counted(
+    log: &ChainLog,
+    reads: &[pe_seams::ChainRead],
+    below: Frame,
+    keep: impl Fn(&SignedEntry) -> bool,
+) -> (Vec<(MemberKey, pe_seams::ChainId, u64, Frame)>, usize) {
+    let mut out = Vec::new();
+    let mut read = 0usize;
+    for key in log.keys() {
+        let named = reads.iter().find(|r| r.chain == key.chain && r.author == key.author);
+        if named.is_none() && reads.iter().any(|r| r.chain == key.chain) {
+            continue;
+        }
+        let mut groups: Vec<Vec<&SignedEntry>> = Vec::new();
+        if let Some(r) = named {
+            for &(from, to) in &r.holes {
+                let inside = log.after_by_seq(&key, from.saturating_sub(1)).take_while(|(s, _)| *s < to);
+                groups.extend(inside.filter(|(s, _)| *s >= from).map(|(_, es)| es));
+            }
+        }
+        let from = named.map_or(0, |r| r.after);
+        // (The trim) Past a start below the chain's floor, as `past_by_chain`: one item stands for the pruned entries, at
+        // the lowest stamp any of them can carry, but at the floor's seq (the highest pruned), so the reader's next
+        // start is past them in one read and its note gains one item, not one per pruned seq (@engine-architect).
+        let floor = log.floor(&key);
+        if from < floor
+            && let Some(low) = log.low_stamp(&key, from + 1)
+            && low < below
+        {
+            out.push((key.author, key.chain, floor, low));
+        }
+        for (_, es) in log.after_by_seq(&key, from) {
+            let done = es.iter().all(|e| e.entry.stamp >= below);
+            groups.push(es);
+            if done {
+                break;
+            }
+        }
+        for es in groups {
+            read += es.len();
+            let past = es.into_iter().filter(|e| e.entry.stamp < below && keep(e));
+            out.extend(past.map(|e| (key.author, key.chain, e.entry.seq, e.entry.stamp)));
         }
     }
     out.sort();

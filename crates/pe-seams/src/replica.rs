@@ -355,6 +355,15 @@ pub trait EntrySource {
         let _ = (chain, after, through);
         0
     }
+    /// (S2 v1.33) How many times this source found a fork of chain `chain` at a seq in (`after`, `through`] and kept
+    /// its copies (the fork rule, agreement's design note 5.4), whether or not its prediction moved: the copy that
+    /// links may sit at a seq a by-chain read already passed with another copy, so
+    /// [`EntrySource::entries_past_from`]'s reader reads that chain again. A back-stamped entry doesn't count (it is no
+    /// second copy, and never served). The default counts none.
+    fn forked_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+        let _ = (chain, after, through);
+        0
+    }
     /// (S2 v1.15; v0.1.3 design note 2.3, the last resort.) The entries at `frame` below [`EntrySource::kept_from`],
     /// from the entry log kept on disk since the world's start: the set and order [`EntrySource::entries_at`] would
     /// give, owned because they are read from disk. `None` when the source keeps no log there, the default, which
@@ -387,6 +396,19 @@ pub trait EntrySource {
     /// answers `Some` (empty when nothing is past).
     fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(ChainId, u64, Frame)>> {
         let _ = (heads, below);
+        None
+    }
+    /// (S2 v1.33; the joiner's fetch cost.) [`EntrySource::entries_past`] read from where the replica's last read
+    /// stopped, so a note of what an import lacks costs the entries new since then, not every frame below the import
+    /// again (replica.md 6.1a). For each chain in `reads`: its entries at the seqs inside [`ChainRead::holes`], then
+    /// every seq past [`ChainRead::after`]; for every chain not in `reads`, every seq from its start. All of them stamped
+    /// below `below`, as (author, chain, seq, stamp), sorted, with the same walk, member filter and limits as
+    /// `entries_past` (a chain's walk stops at its first seq whose entries are all stamped at or past `below`). A chain
+    /// is a read's when both its id and its author match; a chain whose id a read names under another author is
+    /// skipped, as a head skips it. The author comes back so the next read can name a chain first found from its start.
+    /// `None` from a source that can't tell (the default): the replica then reads frame by frame as before.
+    fn entries_past_from(&self, reads: &[ChainRead], below: Frame) -> Option<Vec<(MemberKey, ChainId, u64, Frame)>> {
+        let _ = (reads, below);
         None
     }
     /// When an entry arrived on this machine, if it came from the network: for "play a new effect only if its cause
@@ -1515,6 +1537,18 @@ pub struct RerunStatus {
     pub history_superseded: u64,
     /// (M2 F6) The last recheck asked ([`Replica::recheck`]), until the next one; `None` before the first.
     pub recheck: Option<Recheck>,
+}
+
+/// (S2 v1.33) Where a by-chain read of one chain starts ([`EntrySource::entries_past_from`]): the seqs past `after`,
+/// and the seqs inside `holes`, half-open ranges `[from, to)` at or below it that an earlier read didn't find (never
+/// received, or held back by the source's member filter). Ranges, so one far-ahead seq over a long gap costs one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainRead {
+    pub chain: ChainId,
+    /// The chain's author, from a cut's head or an earlier read's answer.
+    pub author: MemberKey,
+    pub after: u64,
+    pub holes: Vec<(u64, u64)>,
 }
 
 /// (M2 A4) A history fetch's re-run job ([`RerunStatus::history`]): the signed frame it is based at, whether its

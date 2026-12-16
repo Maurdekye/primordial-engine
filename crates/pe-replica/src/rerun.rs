@@ -793,6 +793,14 @@ pub struct RerunCounts {
     /// 600, and the frames a 2 ms budget allows, so a long history's fold spreads over ticks.
     pub fold_calls: u64,
     pub fold_frames_most: u64,
+    /// (S2 v1.33) Chains `note_lacked`'s by-chain read read again from the import's head because their fork count
+    /// (`EntrySource::forked_on`) grew at a seq the read had passed. Nonzero only on an author's fork, and possibly
+    /// then only inside the two windows pe-agree's fork cut-off doesn't cover (replica.md 6.1a).
+    pub lacked_rereads: u64,
+    /// Of those, the ones while a history fetch's job ran: a window the cut-off doesn't cover (agreement re-based down
+    /// to the fetch's base while the note still reads below the join's import). One outside a fetch or the 60 s after
+    /// a world was taken is worth a look.
+    pub lacked_rereads_fetch: u64,
     /// With masked jobs on, how each job's masked chase went, by reason (L4's default-on piece 1).
     pub mask: MaskCounts,
 }

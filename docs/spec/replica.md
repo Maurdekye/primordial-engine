@@ -1517,6 +1517,52 @@ later. Tests [V]: `a_late_entry_below_a_rung_2_import_that_arrived_before_the_im
 `after_ranges_over_seqs_past_a_missing_head_a_hole_and_a_fork` and pe-agree's
 `a_joiner_s_by_chain_read_lists_the_late_entries_past_e_s_heads`.
 
+Since S2 v1.33 a change below the import is noted by chain too (the joiner's fetch cost, 2026-12-16). Before, each
+change at f re-read every frame in [f, j), most of them from the log on disk, and a joiner's history fetch reports one
+at its linking frontier every tick: pe-app's timed 3-min row read about 27 million frames over the fetch, most of the
+joiner's tick time. `EntrySource::entries_past_from` reads each (author, chain) from where the last read stopped: the
+seqs past its cursor and the hole ranges it passed over without finding them, stamped below j. The cursor and holes
+start at the import's heads, at every import and at a history swap's re-point; the swap's `retain` leaves them alone. So
+every seq at or below a chain's cursor and outside its holes has been read, and is noted or held by the current line.
+A source that answers `None` gets the frame scan.
+
+The by-chain read notes a superset of the frame scan's, since it includes entries stamped below f. Since F6
+`refresh_cut` is never set, so noting too much costs a time with no image served (`image_bound`, `lacking`) until a swap
+or an import clears it. Noting too little would serve a wrong world. An entry above a hole that never fills stays noted,
+as with the import's read. Since the trim, pe-agree's chain log is pruned below each chain's floor (so "never prunes"
+above no longer holds): a read that starts below the floor gets one stand-in at the floor's seq, at the lowest stamp the
+pruned entries can carry, so the lowest noted stamp is the frame scan's and the cursor passes them in one read.
+
+A fork at a seq the cursor passed can put the copy that links at a seq already read: after a change of branch, or as
+a second copy that arrived above a hole after its sibling was read, with the prediction never on the loser.
+`EntrySource::forked_on` counts pe-agree's forks by seq wherever it keeps a fork's copies (`found_fork`, short of the
+cut-off; a back-stamp, which `voided_on` counts, is no fork). When the count over (head, cursor] grows, the chain is
+read again from the import's head, counted in `RerunCounts::lacked_rereads`. After each read the count is taken in
+through the cursor, so a fork the read passed (above the cursor when it was counted) costs nothing later. pe-agree's fork cut-off (no
+change of branch for an entry stamped below the later of present − 60 s and its kept frame) covers most of it, but not
+all [V, code read 2026-12-16]: a join re-bases agreement's kept frame to j, while a history fetch re-bases it down to
+the fetch's base g with the replica's j still the join's until the swap, and a world taken doesn't re-base it at all.
+So the counter can be nonzero in those windows, and the guard is needed.
+
+A hole's entry can't be pruned before the read reaches it [I, @engine-architect]: an entry that fills a hole links one
+stamped below j, and that link is itself a change below the import, so the note reads it then; the trim prunes only
+final entries, later. Known limits [I, @fable-reviewer], each needing a misbehaving author: a seq whose one copy is
+served and another held by the member filter counts as found, so a membership change that serves the held one later
+isn't read again (the frame scan would note it); and `fork_seqs` is keyed by chain id, so a forged chain under the
+same id costs the honest chain a re-read (cost only, as with `void_seqs`).
+
+The pe-replica and pe-agree rows this section names above are no longer in the tree [V, 2026-12-16]; pe-log's is. The
+note is covered now by pe-replica's `lacked_tests` (`a_joiner_linking_late_entries_below_its_import_reads_what_is_new_not_every_frame`,
+`the_by_chain_note_is_the_frame_scan_s_and_a_standing_gap_costs_only_what_fills_it`,
+`a_change_of_branch_below_the_read_reads_the_chain_again_and_notes_the_new_branch`,
+`a_second_copy_at_a_seq_the_read_passed_is_noted_once_the_fork_is_counted`,
+`a_fork_above_the_read_reads_nothing_again`, `a_fork_counted_before_an_import_costs_nothing_after_it`, `a_read_below_a_pruned_floor_jumps_it_once_with_the_frame_scan_s_lowest_stamp`,
+`a_source_that_cannot_read_by_chain_gets_the_frame_scan`, `an_import_starts_the_reads_again_at_its_heads`) and pe-agree's
+`the_read_from_where_the_last_stopped_adds_up_to_the_read_from_the_heads`,
+`the_read_from_where_the_last_stopped_costs_its_answer`, `a_read_naming_another_author_skips_the_chain` and
+`a_read_below_the_floor_stands_one_item_at_the_floor_for_the_pruned_entries`, `a_back_stamp_is_no_branch_change`, `two_copies_above_a_hole_count_as_a_fork_once_the_hole_fills` and
+`a_served_entry_that_loses_a_fork_is_void_as_fork`.
+
 ### 6.2 What rung 2 and joining get from the replica
 
 - **The world-model part** is pe-world's: node hashes by path, export by `LeafKey`, and `World::import`

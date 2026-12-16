@@ -3590,6 +3590,184 @@ fn the_early_stopping_past_read_costs_its_answer_not_the_chain_s_tail() {
     assert!(read <= past.len() + 1, "read {read} entries for an answer of {}", past.len());
 }
 
+/// (S2 v1.33, `past_from`) Over the random logs of the early-stop row (two chains, forks and holes), read from the
+/// heads `past_from` equals `past_by_chain`; and read in steps, each from where the last stopped (a cursor at the
+/// highest seq returned, the seqs it passed over as hole ranges, as pe-replica's note keeps them), the union is the
+/// same list.
+#[test]
+fn the_read_from_where_the_last_stopped_adds_up_to_the_read_from_the_heads() {
+    use pe_log::ChainLog;
+    use pe_seams::ChainRead;
+    for seed in 1..=30u64 {
+        let keys = TestKeys::new(seed, 2);
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut log = ChainLog::new(LineId::origin());
+        let mut later = Vec::new();
+        let mut heads = Vec::new();
+        for who in 0..2 {
+            let mut b = EntryBuilder::new(&keys, who);
+            let mut stamp = 1u64;
+            for seq in 1..=60u64 {
+                stamp += rnd(3);
+                if rnd(12) == 0 {
+                    let mut twin = b.clone();
+                    let f = twin.next(Class::Input, Frame(stamp), Bytes::from(vec![9u8, seq as u8]));
+                    later.push(f);
+                }
+                let e = b.next(Class::Input, Frame(stamp), Bytes::from(vec![who as u8, seq as u8]));
+                if seq == 5 {
+                    heads.push(pe_seams::ChainHead {
+                        chain: e.entry.chain,
+                        author: e.entry.author,
+                        seq,
+                        entry: e.id(),
+                    });
+                }
+                // Some entries come later, as a fetch links them; the rest now.
+                if rnd(3) == 0 {
+                    later.push(e);
+                } else {
+                    let _ = log.insert(e, &keys);
+                }
+            }
+        }
+        let below = Frame(70);
+        let mut reads: Vec<ChainRead> = (heads.iter())
+            .map(|h| ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+            .collect();
+        let mut got = std::collections::BTreeSet::new();
+        let step = |log: &ChainLog, reads: &mut Vec<ChainRead>| {
+            let past = crate::node::past_from(log, reads, below, |_| true);
+            for &(author, chain, _, _) in &past {
+                if !reads.iter().any(|r| r.chain == chain && r.author == author) {
+                    reads.push(ChainRead { chain, author, after: 0, holes: Vec::new() });
+                }
+            }
+            for r in reads.iter_mut() {
+                let found: std::collections::BTreeSet<u64> =
+                    (past.iter()).filter(|p| p.0 == r.author && p.1 == r.chain).map(|p| p.2).collect();
+                let mut holes = Vec::new();
+                let mut open = |from: u64, to: u64| {
+                    let mut at = from;
+                    for &s in found.range(from..to) {
+                        if s > at {
+                            holes.push((at, s));
+                        }
+                        at = s + 1;
+                    }
+                    if at < to {
+                        holes.push((at, to));
+                    }
+                };
+                for &(from, to) in &r.holes {
+                    open(from, to);
+                }
+                if let Some(&top) = found.range(r.after + 1..).next_back() {
+                    open(r.after + 1, top + 1);
+                    r.after = top;
+                }
+                r.holes = holes;
+            }
+            past.into_iter().map(|(_, c, s, f)| (c, s, f))
+        };
+        got.extend(step(&log, &mut reads));
+        for chunk in later.chunks(7) {
+            for e in chunk {
+                let _ = log.insert(e.clone(), &keys);
+            }
+            got.extend(step(&log, &mut reads));
+        }
+        let whole: std::collections::BTreeSet<_> =
+            crate::node::past_by_chain(&log, &heads, below, |_| true).into_iter().collect();
+        assert_eq!(got, whole, "seed {seed}");
+        let from: Vec<ChainRead> = (heads.iter())
+            .map(|h| ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+            .collect();
+        let mut from_heads: Vec<_> =
+            crate::node::past_from(&log, &from, below, |_| true).into_iter().map(|(_, c, s, f)| (c, s, f)).collect();
+        from_heads.sort();
+        assert_eq!(
+            from_heads,
+            crate::node::past_by_chain(&log, &heads, below, |_| true),
+            "seed {seed}: from the heads"
+        );
+    }
+}
+
+/// (S2 v1.33) A read from far along a chain of 10,000, with a hole range near its start, reads the range and the seqs
+/// past its start up to the stop, not the chain: the note's per-call cost is what's new.
+#[test]
+fn the_read_from_where_the_last_stopped_costs_its_answer() {
+    use pe_log::ChainLog;
+    let keys = TestKeys::new(4, 1);
+    let mut log = ChainLog::new(LineId::origin());
+    let mut b = EntryBuilder::new(&keys, 0);
+    for seq in 1..=10_000u64 {
+        let e = b.next(Class::Input, Frame(seq), Bytes::from_static(b"x"));
+        log.insert(e, &keys).unwrap();
+    }
+    let read = pe_seams::ChainRead { chain: b.chain(), author: keys.key(0), after: 9_000, holes: vec![(10, 20)] };
+    let (past, n) = crate::node::past_from_counted(&log, &[read], Frame(9_050), |_| true);
+    let seqs: Vec<u64> = past.iter().map(|p| p.2).collect();
+    let want: Vec<u64> = (10..20).chain(9_001..9_050).collect();
+    assert_eq!(seqs, want);
+    assert!(n <= past.len() + 1, "read {n} entries for an answer of {}", past.len());
+}
+
+/// (S2 v1.33) A read naming a chain under another author skips it, as a head does; the same chain read under its own
+/// author is listed, with that author.
+#[test]
+fn a_read_naming_another_author_skips_the_chain() {
+    use pe_log::ChainLog;
+    let keys = TestKeys::new(5, 2);
+    let mut log = ChainLog::new(LineId::origin());
+    let mut b = EntryBuilder::new(&keys, 0);
+    for seq in 1..=10u64 {
+        log.insert(b.next(Class::Input, Frame(seq), Bytes::from_static(b"x")), &keys).unwrap();
+    }
+    let mut read = pe_seams::ChainRead { chain: b.chain(), author: keys.key(1), after: 0, holes: Vec::new() };
+    assert_eq!(crate::node::past_from(&log, std::slice::from_ref(&read), Frame(50), |_| true), vec![]);
+    read.author = keys.key(0);
+    let past = crate::node::past_from(&log, &[read], Frame(50), |_| true);
+    assert_eq!(past.len(), 10);
+    assert!(past.iter().all(|p| p.0 == keys.key(0)));
+}
+
+/// (S2 v1.33, the trim) Past a start below a chain's floor, one item stands for the pruned entries: at the lowest stamp
+/// they can carry, as `past_by_chain`'s, but at the floor's seq, so a reader that starts past it next time doesn't
+/// creep through the pruned seqs one read at a time (@engine-architect).
+#[test]
+fn a_read_below_the_floor_stands_one_item_at_the_floor_for_the_pruned_entries() {
+    use pe_log::{ChainKey, ChainLog};
+    let keys = TestKeys::new(6, 1);
+    let mut log = ChainLog::new(LineId::origin());
+    let mut b = EntryBuilder::new(&keys, 0);
+    let es: Vec<_> = (1..=100u64).map(|seq| b.next(Class::Input, Frame(10 + seq), Bytes::from_static(b"x"))).collect();
+    for e in &es {
+        log.insert(e.clone(), &keys).unwrap();
+    }
+    let key = ChainKey { author: keys.key(0), chain: b.chain() };
+    for e in &es[..60] {
+        assert!(log.prune(&key, &e.id()));
+    }
+    assert_eq!(log.floor(&key), 60);
+    let read = pe_seams::ChainRead { chain: b.chain(), author: keys.key(0), after: 5, holes: Vec::new() };
+    let past = crate::node::past_from(&log, &[read], Frame(200), |_| true);
+    let low = log.low_stamp(&key, 6).expect("a low stamp");
+    assert_eq!(past.first(), Some(&(keys.key(0), b.chain(), 60, low)), "one stand-in, at the floor");
+    assert_eq!(past.len(), 1 + 40, "the stand-in and seqs 61..=100");
+    let heads = [pe_seams::ChainHead { chain: b.chain(), author: keys.key(0), seq: 5, entry: es[4].id() }];
+    let lowest = |v: &[(pe_seams::ChainId, u64, Frame)]| v.iter().map(|p| p.2).min();
+    let by_heads = crate::node::past_by_chain(&log, &heads, Frame(200), |_| true);
+    assert_eq!(lowest(&by_heads), Some(low), "the same lowest stamp as the read from the heads");
+}
+
 /// (@design-reviewer's M1 row, @engine-architect) A far stamp buys no queue room. A lone node at 120 Hz; an author
 /// spends its tokens at the present, then sends, in one go, three times 10 s of its rate stamped 60 s ahead. What waits
 /// is at most its burst plus 10 s of its rate (the allowance's span counted to the present plus `stamp_ahead_s`); the
