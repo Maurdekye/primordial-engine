@@ -789,6 +789,10 @@ pub struct RerunCounts {
     /// 600, and the frames a 2 ms budget allows, so a long history's fold spreads over ticks.
     pub fold_calls: u64,
     pub fold_frames_most: u64,
+    /// A donor's hold jobs whose makings took more than the ask's own advance to read in (their entries past the
+    /// re-run feed's per-advance bounds), and the most advances one waited before its job started.
+    pub hold_preps_deferred: u64,
+    pub hold_prep_advances_most: u64,
     /// With masked jobs on, how each job's masked chase went, by reason (L4's default-on piece 1).
     pub mask: MaskCounts,
 }
