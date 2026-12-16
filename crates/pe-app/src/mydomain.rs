@@ -590,6 +590,11 @@ impl Service {
     }
 
     /// Whether this session is the built-ins sandbox.
+    /// Whether this page's session is the player's home (its page reads and moves the running home).
+    pub fn is_home(&self) -> bool {
+        self.here
+    }
+
     pub fn is_builtins(&self) -> bool {
         self.in_builtins
     }

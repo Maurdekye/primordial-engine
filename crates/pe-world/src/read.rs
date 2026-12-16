@@ -192,6 +192,16 @@ impl WorldSnapshot {
         self.world.visibility()
     }
 
+    /// Whether the domain may be browsed without joining at this frame (Q6, [`crate::components::Access`]).
+    pub fn browsable(&self) -> bool {
+        self.world.browsable()
+    }
+
+    /// How far joins and browsing reach at this frame (the network access level, [`crate::components::Access`]).
+    pub fn reach(&self) -> crate::components::Reach {
+        self.world.reach()
+    }
+
     /// A member's permission bits, or `None` if `who` is not a member.
     pub fn perms(&self, who: pe_core::MemberKey) -> Option<u32> {
         self.world.members.get(&who).copied()

@@ -353,6 +353,11 @@ impl Store {
         atomic_write(&self.content_path(), &content.encode())
     }
 
+    /// The settings file as it is now; the defaults without one or with lines it can't read (as [`Store::load`]).
+    pub fn read_settings(&self) -> Settings {
+        fs::read_to_string(self.dir.join(SETTINGS)).map(|t| Settings::decode(&t)).unwrap_or_default()
+    }
+
     pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         atomic_write(&self.dir.join(SETTINGS), s.encode().as_bytes())
@@ -384,11 +389,17 @@ struct Job {
     exclude: Vec<pe_seams::ObjectId>,
     /// The bytes last saved, so an unchanged home writes nothing.
     last: std::sync::Mutex<Option<Vec<u8>>>,
+    /// (Q6) `domain.toml`'s browsable as last written, and whether the carry-over of it has ended
+    /// (`crate::address::carry_browsable` sets it: the world seen at the file's value, or already there, or given up).
+    /// Until then nothing is written back, so a save before the carry can't undo the file (@design-reviewer's M).
+    browsable: std::sync::Mutex<bool>,
+    carried: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Job {
     fn save_latest(&self, why: &str) {
         let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
+        self.keep_browsable(snap.browsable());
         let roots = snap.content_roots(&self.exclude);
         let content = match snap.content(&roots, pe_seams::Pos::ORIGIN) {
             Ok(c) => c,
@@ -416,6 +427,29 @@ impl Job {
     }
 }
 
+impl Job {
+    /// (Q6) Writes the world's browsable `now` into `domain.toml` when it differs from the file's, once the carry-over
+    /// has ended. The file is read again first, so a key another build wrote is kept.
+    fn keep_browsable(&self, now: bool) {
+        if !self.carried.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut said = self.browsable.lock().unwrap_or_else(|e| e.into_inner());
+        if now == *said {
+            return;
+        }
+        let mut s = self.store.read_settings();
+        s.browsable = now;
+        match self.store.save_settings(&s) {
+            Ok(()) => {
+                *said = now;
+                crate::out!("home: browsable is {} now (domain.toml written)", if now { "on" } else { "off" });
+            }
+            Err(e) => crate::err!("home: browsable is {now}, but domain.toml wasn't written: {e}"),
+        }
+    }
+}
+
 /// A running home's saver: a thread that saves every [`SAVE_EVERY`] while anything changed, and a last save when the
 /// session stops.
 pub struct Saver {
@@ -436,13 +470,20 @@ impl Saver {
         line: pe_seams::LineId,
         seed: u64,
         opened: &Content,
+        browsable: (bool, std::sync::Arc<std::sync::atomic::AtomicBool>),
     ) -> std::io::Result<Saver> {
         use std::sync::atomic::{AtomicBool, Ordering};
         let lock = store.try_lock()?.ok_or_else(|| io::Error::other(LOCKED))?;
         store.keep_opened(opened)?;
         let exclude = pe_world::preset::home::scenery_ids(line, seed).to_vec();
-        let job =
-            std::sync::Arc::new(Job { store, shared, exclude, last: std::sync::Mutex::new(Some(opened.encode())) });
+        let job = std::sync::Arc::new(Job {
+            store,
+            shared,
+            exclude,
+            last: std::sync::Mutex::new(Some(opened.encode())),
+            browsable: std::sync::Mutex::new(browsable.0),
+            carried: browsable.1,
+        });
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (j, s) = (job.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("pe-home-save".into()).spawn(move || {
@@ -485,6 +526,46 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pe-home-{name}-{}-{}", std::process::id(), unix_s()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    /// (Q6) The saver writes the world's browsable back to `domain.toml` only once the carry-over has ended, then on
+    /// each change; other keys in the file are kept. A change made before the first autosave is kept at stop
+    /// (@design-reviewer's M on cf7a65e18: the carry decides, not a sample).
+    #[test]
+    fn the_saver_writes_browsable_back_once_the_carry_has_ended() {
+        let dir = temp("browsable");
+        let store = Store::at(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(SETTINGS), "label = \"Robin\"\nbrowsable = true\nfuture = 7\n").unwrap();
+        let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
+        let facts = crate::api::Facts { world_name: "Home".into(), line, rate: pe_seams::SimRate::DEFAULT, me: None };
+        let w = pe_world::World::new(0, pe_world::BlobStore::default());
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let carried = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = Job {
+            store: store.clone(),
+            shared: ports.shared.clone(),
+            exclude: Vec::new(),
+            last: std::sync::Mutex::new(None),
+            browsable: std::sync::Mutex::new(true),
+            carried: carried.clone(),
+        };
+        let read = || store.read_settings();
+        // The carry hasn't ended (the world still says off): nothing is written.
+        job.keep_browsable(false);
+        assert!(read().browsable, "the carry is still under way: the file stands");
+        // The carry ended (here it took), and the owner turned it off before the first autosave: the stop's save
+        // writes it, the other keys kept.
+        carried.store(true, std::sync::atomic::Ordering::Release);
+        job.keep_browsable(true);
+        assert!(read().browsable);
+        // The stop's last save samples the world: off now.
+        job.keep_browsable(false);
+        let s = read();
+        assert_eq!((s.browsable, s.label.as_str(), s.get("future")), (false, "Robin", Some("7")));
+        job.keep_browsable(true);
+        assert!(read().browsable, "and back on");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -23,19 +23,28 @@
 //!   asker can tell which of the domains it knows a card is for (one it is already in, for one). It is the line's,
 //!   not a lasting domain id: it changes when the line does (a desync repair that splits lines).
 //!
+//! - **Browsable** (version 3, M2's domain browser Q6): whether the domain may be browsed without joining
+//!   ([`StatusCard::browsable`]), so a browser can offer Browse on its row; display only, since the answering machine
+//!   checks its own replica. A domain that isn't joinable but is browsable (the user's 12-16 ruling: joinable,
+//!   browsable and the network level are three settings) answers with a card that carries nothing a join could use:
+//!   no pin, players, admins or present port, a zero ticket, and "not joinable".
+//!
 //! Layout (integers big-endian; a string is a length byte and its UTF-8):
-//! `"PEc2"`, key (32), issued (u64 unix s), ticket (8), ticket expiry (u64 unix s), pin flag (u8) [epoch (u64),
+//! `"PEc3"`, key (32), issued (u64 unix s), ticket (8), ticket expiry (u64 unix s), pin flag (u8) [epoch (u64),
 //! members (32)], visibility (u8), players (u16), most players (u16, 0 = no limit), joinable flag (u8)
 //! [why (string)], build (string), label (string), admins (u8, then each a string), present flag (u8: 0 none,
-//! 1 elsewhere, 2 here) [port (u16), never 0], line flag (u8) [line id (32)], signature (64) over
-//! [`SIGNING_PREFIX`] and everything before it.
-//! Version 1 (`"PEc1"`) is the same without the present and line flags; it is still read, as a card with neither, so
-//! an older build's domain shows as another build instead of as a bad card.
+//! 1 elsewhere, 2 here) [port (u16), never 0], line flag (u8) [line id (32)], browsable (u8: 0 or 1), signature (64)
+//! over [`SIGNING_PREFIX`] and everything before it.
+//! Version 2 (`"PEc2"`) is the same without the browsable byte, and version 1 (`"PEc1"`) without the present and line
+//! flags too; both are still read, as cards that aren't browsable, so an older build's domain shows as another build
+//! instead of as a bad card.
 
 use crate::identity::{Identity, Invite, PeerId, Pin};
 
-/// The card's first bytes (format version 2, with the present port).
-pub const MAGIC: [u8; 4] = *b"PEc2";
+/// The card's first bytes (format version 3, with browsable).
+pub const MAGIC: [u8; 4] = *b"PEc3";
+/// Version 2's first bytes (the present port and the line): read, never written.
+pub const MAGIC_V2: [u8; 4] = *b"PEc2";
 /// Version 1's first bytes: read, never written.
 pub const MAGIC_V1: [u8; 4] = *b"PEc1";
 /// What a card's signature covers first, so it can't stand for another signature of the same key.
@@ -51,7 +60,8 @@ pub const MAX_BUILD: usize = 64;
 /// The longest "why not joinable".
 pub const MAX_WHY: usize = 120;
 
-/// Who may join by address (app.md; C12). A Closed session answers no query, so it has no card.
+/// How far the domain reaches (app.md 4.3; C12; the network access level since the user's 12-16 ruling): the sources
+/// its card is answered to, and a join or a browse is taken from. A domain neither joinable nor browsable has no card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     /// Private and local addresses: RFC 1918, link-local, IPv6 ULA, and the CGNAT block (RFC 6598), where Tailscale puts its
@@ -152,6 +162,9 @@ pub struct StatusCard {
     /// The session's line id (`pe_core::LineId`'s bytes): the same on every member's card, and changed when the line
     /// is (never a lasting domain id). `None` in a version 1 card.
     pub line: Option<[u8; 32]>,
+    /// (Q6) The domain may be browsed without joining: a browser offers Browse on its row. Display only: the machine
+    /// a browse reaches checks its own replica. `false` in a version 1 or 2 card.
+    pub browsable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +255,7 @@ impl StatusCard {
             }
             None => b.push(0),
         }
+        b.push(u8::from(self.browsable));
         let sig = identity.sign_raw(&[SIGNING_PREFIX, &b].concat());
         b.extend_from_slice(&sig);
         Ok(b)
@@ -252,11 +266,13 @@ impl StatusCard {
         let n = bytes.len().checked_sub(64).ok_or(CardError::Malformed("too short"))?;
         let (body, sig) = bytes.split_at(n);
         let mut r = Reader(body);
-        let v2 = match r.take(4)? {
-            m if m == MAGIC => true,
-            m if m == MAGIC_V1 => false,
+        let version = match r.take(4)? {
+            m if m == MAGIC => 3,
+            m if m == MAGIC_V2 => 2,
+            m if m == MAGIC_V1 => 1,
             _ => return Err(CardError::Malformed("magic")),
         };
+        let v2 = version >= 2;
         let key: PeerId = r.array()?;
         if ed25519_dalek::VerifyingKey::from_bytes(&key).is_err() {
             return Err(CardError::BadKey);
@@ -299,6 +315,11 @@ impl StatusCard {
             1 => Some(r.array()?),
             _ => return Err(CardError::Malformed("line flag")),
         };
+        let browsable = match if version >= 3 { r.u8()? } else { 0 } {
+            0 => false,
+            1 => true,
+            _ => return Err(CardError::Malformed("browsable")),
+        };
         if !r.0.is_empty() {
             return Err(CardError::Malformed("bytes left over"));
         }
@@ -317,6 +338,7 @@ impl StatusCard {
             admins,
             present,
             line,
+            browsable,
         })
     }
 
@@ -394,6 +416,7 @@ mod tests {
             admins: vec!["Sam".into()],
             present: None,
             line: Some([5; 32]),
+            browsable: false,
         }
     }
 
@@ -433,7 +456,7 @@ mod tests {
         let id = Identity::from_seed(&[1; 32]);
         let at = StatusCard { present: Some(Present::Elsewhere(50_123)), ..card(&id) };
         let bytes = at.sign(&id).unwrap();
-        assert_eq!(&bytes[..4], b"PEc2");
+        assert_eq!(&bytes[..4], b"PEc3");
         assert_eq!(StatusCard::verify(&bytes).unwrap(), at);
         let here = StatusCard { present: Some(Present::Here(50_124)), ..card(&id) };
         assert_eq!(StatusCard::verify(&here.sign(&id).unwrap()).unwrap(), here, "elsewhere and here are told apart");
@@ -441,9 +464,9 @@ mod tests {
             StatusCard { present: Some(Present::Here(0)), ..card(&id) }.sign(&id),
             Err(CardError::Field("present port (0)"))
         );
-        // Version 1: the same body without the present flag, under the same prefix.
+        // Version 1: the same body without the present and line flags and the browsable byte, under the same prefix.
         let v2 = StatusCard { line: None, ..card(&id) }.sign(&id).unwrap();
-        let mut body = v2[..v2.len() - 64 - 2].to_vec();
+        let mut body = v2[..v2.len() - 64 - 3].to_vec();
         body[..4].copy_from_slice(b"PEc1");
         let sig = id.sign_raw(&[SIGNING_PREFIX, &body].concat());
         let v1 = [body, sig.to_vec()].concat();
@@ -454,11 +477,11 @@ mod tests {
         );
         // A version 2 card cut back to version 1's length (no present flag), with a port of 0, or with a flag no
         // version names, isn't a card.
-        let mut cut = v2[..v2.len() - 64 - 2].to_vec();
+        let mut cut = v2[..v2.len() - 64 - 3].to_vec();
         cut[..4].copy_from_slice(b"PEc2");
         let resigned = [cut.clone(), id.sign_raw(&[SIGNING_PREFIX, &cut].concat()).to_vec()].concat();
         assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("too short")));
-        // The tail of a card with no line: present flag, port (2), line flag 0.
+        // The tail of a card with no line: present flag, port (2), line flag 0, browsable 0.
         let bare = StatusCard { line: None, ..at.clone() };
         let resign = |f: &dyn Fn(&mut Vec<u8>, usize)| {
             let mut b = bare.sign(&id).unwrap();
@@ -467,15 +490,55 @@ mod tests {
             let body = b[..n].to_vec();
             [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat()
         };
-        let zero = resign(&|b, n| b[n - 3..n - 1].copy_from_slice(&[0, 0]));
+        let zero = resign(&|b, n| b[n - 4..n - 2].copy_from_slice(&[0, 0]));
         assert_eq!(StatusCard::verify(&zero), Err(CardError::Malformed("present port")));
-        let three = resign(&|b, n| b[n - 4] = 3);
+        let three = resign(&|b, n| b[n - 5] = 3);
         assert_eq!(StatusCard::verify(&three), Err(CardError::Malformed("present flag")));
-        let two = resign(&|b, n| b[n - 1] = 2);
+        let two = resign(&|b, n| b[n - 2] = 2);
         assert_eq!(StatusCard::verify(&two), Err(CardError::Malformed("line flag")));
+        let browsable = resign(&|b, n| b[n - 1] = 2);
+        assert_eq!(StatusCard::verify(&browsable), Err(CardError::Malformed("browsable")));
         // The line is signed with the rest.
         let d = StatusCard { line: Some([9; 32]), ..at.clone() };
         assert_eq!(StatusCard::verify(&d.sign(&id).unwrap()).unwrap(), d);
+    }
+
+    /// (Q6) Browsable is signed with the rest; a version 2 card reads as not browsable. A card that isn't joinable
+    /// (browsable only) round-trips with nothing a join could use; a visibility byte of 0 (no level) isn't a card.
+    #[test]
+    fn browsable_round_trips_and_a_card_that_isn_t_joinable_carries_no_join() {
+        let id = Identity::from_seed(&[1; 32]);
+        let open = StatusCard { browsable: true, ..card(&id) };
+        assert_eq!(StatusCard::verify(&open.sign(&id).unwrap()).unwrap(), open);
+        // Version 2: the v3 body without its last byte (browsable), under v2's magic.
+        let v3 = open.sign(&id).unwrap();
+        let mut body = v3[..v3.len() - 64 - 1].to_vec();
+        body[..4].copy_from_slice(b"PEc2");
+        let v2 = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
+        assert_eq!(StatusCard::verify(&v2).unwrap(), StatusCard { browsable: false, ..open.clone() });
+        // Browsable, not joinable: nothing a join could use.
+        let minimal = StatusCard {
+            ticket: [0; 8],
+            ticket_expiry_unix_s: 0,
+            pin: None,
+            visibility: Visibility::Lan,
+            players: 0,
+            max_players: 0,
+            not_joinable: Some("closed".into()),
+            admins: vec![],
+            present: None,
+            browsable: true,
+            ..card(&id)
+        };
+        assert_eq!(StatusCard::verify(&minimal.sign(&id).unwrap()).unwrap(), minimal);
+        // The visibility byte (just after the pin flag, 0 here) set to 0, signed by hand: no level, not a card.
+        let b = minimal.sign(&id).unwrap();
+        let at = 4 + 32 + 8 + 8 + 8 + 1;
+        assert_eq!(b[at], 1, "the visibility byte");
+        let mut body = b[..b.len() - 64].to_vec();
+        body[at] = 0;
+        let forged = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
+        assert_eq!(StatusCard::verify(&forged), Err(CardError::Malformed("visibility")));
     }
 
     #[test]

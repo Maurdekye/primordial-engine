@@ -213,8 +213,10 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 
 /// L4 (b): roots don't move. These fixture roots were computed on 763d951db, before the masked root learned to take
 /// table rows, and regenerated when the engine registry gained `Sound` (3.2, id 17), which moves every root, and when
-/// `Player` gained `away` (B3), which moves the plane's (a world with bodies registers `Player`); the root, and the
-/// root with nothing given (no leaves, no rows), are still the same bytes.
+/// `Player` gained `away` (B3), which moves the plane's (a world with bodies registers `Player`), and when the `Access`
+/// row became reach, joinable and browsable (Q6; the user's 12-16 ruling), which moves the pit's and the plane's (five
+/// kinds has no `Access` row); the root, and the root with nothing given (no leaves, no rows), are still the same
+/// bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let mut pit = ball_pit(9, BlobStore::default(), Pos::ORIGIN);
@@ -225,9 +227,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     let five = pe_world::test_util::five_kinds();
     let plane = pe_world::preset::plane_on(pe_world::preset::m1_line(), 3, BlobStore::default(), Pos::ORIGIN);
     for (name, w, pinned) in [
-        ("ball pit", &pit, "455360fdad1820de879933940243408dbbd15e14e66da4c3cfec14414abecaae"),
+        ("ball pit", &pit, "a0fc5f12533eb99772dbc6f7a810a44dec8c628b04f0b53818d8abb71ba34f30"),
         ("five kinds", &five, "56967248e0ac7cd78542ee0155f1a43f66228137b0488791816f571e3c11ad2e"),
-        ("plane", &plane, "9543b4807c8c3285a95069d811e570a2ee5d1ebdcce9e965d88af37d107f9041"),
+        ("plane", &plane, "397dc1ebd12091e260075898ee5dfe5bb4505967c752b319a264f277073ab663"),
     ] {
         assert_eq!(w.root_hash(D).to_string(), pinned, "{name}");
         assert_eq!(w.root_hash_with(D, &[]), w.root_hash(D), "{name}");

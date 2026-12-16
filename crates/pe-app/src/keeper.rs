@@ -179,8 +179,15 @@ mod tests {
         let me = MemberKey(Identity::from_seed(&s).public());
         let mut o = Opener::new(s, me, LineId::origin(), format!("domain on {port}"));
         o.set_presence(presence.clone(), port);
-        let facts =
-            crate::address::Facts { visibility: vis, members: vec![me], admins: vec![me], epoch: 0, joining: false };
+        let facts = crate::address::Facts {
+            visibility: vis,
+            reach: vis.split().0,
+            browsable: false,
+            members: vec![me],
+            admins: vec![me],
+            epoch: 0,
+            joining: false,
+        };
         o.tick(HostTime(0), crate::net::unix_now(), facts);
         (o, me)
     }
@@ -208,6 +215,8 @@ mod tests {
         // Closed: the present session's card goes, and the keeper says nothing.
         let closed = crate::address::Facts {
             visibility: Visibility::Closed,
+            reach: pe_world::components::Reach::Lan,
+            browsable: false,
             members: vec![me],
             admins: vec![me],
             epoch: 0,
@@ -295,6 +304,7 @@ mod tests {
             admins: vec![],
             present,
             line: None,
+            browsable: false,
         };
         card.sign(&id).unwrap()
     }

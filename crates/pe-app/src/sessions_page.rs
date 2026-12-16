@@ -35,13 +35,17 @@ use pe_render::gnomon::{PageHit, PageView};
 use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
-use pe_world::components::Visibility;
+use pe_world::components::Reach;
 
 use crate::browse::{Listing, Row as Domain};
 
 /// The page's first id.
 pub const BASE: u32 = 0x2_0000;
-const VIS: u32 = BASE + 1; // + Visibility::code()
+/// Joinable off (+ 0) and on (+ 1); the network level, LAN and VPN (+ 0) and Anyone (+ 1).
+const JOIN: u32 = BASE + 1;
+const NET: u32 = BASE + 3;
+/// (Q6) Browsable off (+ 0) and on (+ 1).
+const BROWSE: u32 = BASE + 5;
 const ADD: u32 = BASE + 10;
 const JOIN_TYPED: u32 = BASE + 11;
 const CLEAR_TYPED: u32 = BASE + 12;
@@ -66,6 +70,12 @@ const TRAVEL: u32 = BASE + 0xb00;
 const LAST: u32 = BASE + 0xc00;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
+/// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
+pub const BROWSABLE_SAYS: &str = "Lets players who could join copy unprotected objects without joining.";
+/// What the Browsable switch says in the home, which is the player's inventory (the coordinator, after
+/// @fable-reviewer's and @design-reviewer's L2).
+pub const BROWSABLE_SAYS_HOME: &str =
+    "Lets players who could join copy unprotected objects without joining. Your home is your inventory.";
 /// The slots a page hands out before it starts over (each list's ids span this many).
 const SLOTS: u32 = 0x100;
 /// The longest address typed or pasted.
@@ -74,9 +84,12 @@ pub const MAX_TYPED: usize = 64;
 /// What the page reads each frame besides its own state.
 pub struct Ctx<'a> {
     pub listing: Option<&'a Listing>,
-    /// Who may join this session's world now, if it has an Access row; with the last change's result.
-    pub visibility: Option<Visibility>,
-    pub visibility_status: Option<String>,
+    /// This session's world's access settings now (joinable, the network level, browsable), if it has an Access
+    /// row; with each one's last change's result.
+    pub access: Option<crate::address::AccessNow>,
+    pub access_status: crate::address::AccessStatus,
+    /// This session is the player's home (the Browsable row says it is their inventory).
+    pub home: bool,
     /// A swap under way (no joins then), and the last failure.
     pub busy: bool,
     pub failure: Option<String>,
@@ -119,7 +132,12 @@ pub enum Action {
     Disconnect(u32),
     /// (B7) Be present in the connected domain with this id.
     Travel(u32),
-    SetVisibility(Visibility),
+    /// Whether players may join (an admin's edit).
+    SetJoinable(bool),
+    /// How far joins and browsing reach (an admin's edit).
+    SetReach(Reach),
+    /// (Q6) Turn browsing without joining on or off (an admin's edit).
+    SetBrowsable(bool),
     Favourite(Domain),
     AddFavourite(String),
     Forget(String),
@@ -290,26 +308,41 @@ impl SessionsPage {
     pub fn spec(&mut self, ctx: &Ctx) -> ListSpec {
         let now = ctx.now_unix;
         let mut sections = Vec::new();
-        // This domain: who may join, and the plain page's buttons.
+        // This domain: its three access settings (the user's 12-16 ruling: "two separate toggles, "joinable" and
+        // "browsable", and then a separate network access level"), and the plain page's buttons. Each row shows its
+        // own last change's result (@design-reviewer's L1), else what it does.
         let mut here = Vec::new();
-        if let Some(v) = ctx.visibility {
-            let buttons = [Visibility::Closed, Visibility::Lan, Visibility::Internet]
-                .into_iter()
-                .map(|x| {
-                    let label = match x {
-                        Visibility::Closed => "Closed",
-                        Visibility::Lan => "LAN",
-                        Visibility::Internet => "Internet",
-                    };
-                    let label = if x == v { format!("• {label}") } else { label.to_string() };
-                    Button { id: VIS + x.code(), label, enabled: x != v && !ctx.busy }
-                })
-                .collect();
+        if let Some(a) = ctx.access {
+            let pick = |base: u32, now: u32, labels: [&str; 2]| -> Vec<Button> {
+                (0..2)
+                    .map(|x| Button {
+                        id: base + x,
+                        label: if x == now { format!("• {}", labels[x as usize]) } else { labels[x as usize].into() },
+                        enabled: x != now && !ctx.busy,
+                    })
+                    .collect()
+            };
+            let said = |s: &Option<String>, or: &str| s.clone().unwrap_or_else(|| or.into());
+            let on_off = |b: bool| if b { "on" } else { "off" };
+            let join_says =
+                if a.joinable { "Players can join at this machine's address" } else { "Nobody can join now" };
             here.push(Row {
-                text: format!("Who may join: {}", v.label()),
-                detail: ctx.visibility_status.clone().unwrap_or_else(|| "Any admin can change it".into()),
+                text: format!("Joinable: {}", on_off(a.joinable)),
+                detail: said(&ctx.access_status.joinable, join_says),
                 dim: false,
-                buttons,
+                buttons: pick(JOIN, u32::from(a.joinable), ["Off", "On"]),
+            });
+            here.push(Row {
+                text: format!("Network: {}", a.reach.label()),
+                detail: said(&ctx.access_status.reach, "How far joining and browsing reach"),
+                dim: false,
+                buttons: pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]),
+            });
+            here.push(Row {
+                text: format!("Browsable: {}", on_off(a.browsable)),
+                detail: said(&ctx.access_status.browsable, if ctx.home { BROWSABLE_SAYS_HOME } else { BROWSABLE_SAYS }),
+                dim: false,
+                buttons: pick(BROWSE, u32::from(a.browsable), ["Off", "On"]),
             });
         }
         // The plain page's buttons, three to a row so they never cover the text; its lines as the rows' text.
@@ -476,7 +509,9 @@ impl SessionsPage {
                 self.typed.clear();
                 None
             }
-            v if (VIS..VIS + 3).contains(&v) => Visibility::of_code(v - VIS).map(Action::SetVisibility),
+            v if v == JOIN || v == JOIN + 1 => Some(Action::SetJoinable(v == JOIN + 1)),
+            v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Lan } else { Reach::Anyone })),
+            v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
             JOIN_TYPED => match crate::address::parse_target(&self.typed) {
                 Ok(a) if asked => Some(Action::Join(a, None)),
                 Ok(_) => ask_first(self),
@@ -674,8 +709,9 @@ mod tests {
     fn ctx<'a>(l: &'a Listing) -> Ctx<'a> {
         Ctx {
             listing: Some(l),
-            visibility: Some(Visibility::Closed),
-            visibility_status: None,
+            access: Some(crate::address::AccessNow { reach: Reach::Lan, joinable: false, browsable: false }),
+            access_status: Default::default(),
+            home: false,
             busy: false,
             failure: None,
             session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
@@ -815,7 +851,7 @@ mod tests {
         p.press(FIELD, 1_008);
         p.press(CLEAR_TYPED, 1_008);
         assert!(p.focused() && p.typed().is_empty());
-        p.press(VIS + Visibility::Closed.code(), 1_009);
+        p.press(JOIN, 1_009);
         assert!(!p.focused());
         // Without a keyboard (VR) the box is no button and shows no caret.
         p.press(FIELD, 1_010);
@@ -838,12 +874,42 @@ mod tests {
         assert!(
             b.contains(&(FAV_JOIN, true)) && b.contains(&(LAN_JOIN + 1, false)) && b.contains(&(LAN_JOIN + 2, true))
         );
-        assert!(b.contains(&(VIS + Visibility::Closed.code(), false)), "the current level isn't pressable");
-        assert!(b.contains(&(VIS + Visibility::Lan.code(), true)));
+        assert!(b.contains(&(JOIN, false)) && b.contains(&(JOIN + 1, true)), "the current setting isn't pressable");
         assert!(b.contains(&(crate::menu::id::NEW_SESSION, true)), "the plain page's buttons stay");
         let busy = Ctx { busy: true, ..ctx(&l) };
         assert!(ids(&p.spec(&busy)).iter().filter(|(id, _)| *id == FAV_JOIN || *id == LAN_JOIN + 2).all(|(_, e)| !e));
-        assert_eq!(p.press(VIS + Visibility::Lan.code(), 1_000), Some(Action::SetVisibility(Visibility::Lan)));
+        assert_eq!(p.press(JOIN + 1, 1_000), Some(Action::SetJoinable(true)));
+        // The three settings, each its own row and switch (the user's 12-16 ruling); each row says what it does,
+        // or its own last result.
+        let rows = |s: &ListSpec| -> Vec<(String, String)> {
+            s.sections.iter().flat_map(|x| &x.rows).map(|r| (r.text.clone(), r.detail.clone())).collect()
+        };
+        assert!(b.contains(&(NET, false)) && b.contains(&(NET + 1, true)), "{b:?}");
+        assert!(b.contains(&(BROWSE, false)) && b.contains(&(BROWSE + 1, true)), "{b:?}");
+        let r = rows(&s);
+        assert!(r.contains(&("Joinable: off".into(), "Nobody can join now".into())), "{r:?}");
+        assert!(r.iter().any(|(t, _)| t == "Network: LAN and VPN"), "{r:?}");
+        assert!(r.contains(&("Browsable: off".into(), BROWSABLE_SAYS.into())), "{r:?}");
+        assert_eq!(p.press(NET + 1, 1_000), Some(Action::SetReach(Reach::Anyone)));
+        assert_eq!(p.press(BROWSE + 1, 1_000), Some(Action::SetBrowsable(true)));
+        let open = crate::address::AccessNow { reach: Reach::Anyone, joinable: true, browsable: true };
+        let status =
+            crate::address::AccessStatus { browsable: Some("Browsable: on (…)".into()), ..Default::default() };
+        let on = p.spec(&Ctx { access: Some(open), access_status: status, home: true, ..ctx(&l) });
+        let b = ids(&on);
+        assert!(b.contains(&(JOIN, true)) && b.contains(&(JOIN + 1, false)));
+        assert!(b.contains(&(NET, true)) && b.contains(&(NET + 1, false)));
+        assert!(b.contains(&(BROWSE, true)) && b.contains(&(BROWSE + 1, false)));
+        let r = rows(&on);
+        assert!(r.contains(&("Browsable: on".into(), "Browsable: on (…)".into())), "its own result: {r:?}");
+        assert!(r.contains(&("Joinable: on".into(), "Players can join at this machine's address".into())), "{r:?}");
+        let home = p.spec(&Ctx { access: Some(open), home: true, ..ctx(&l) });
+        assert!(rows(&home).iter().any(|(_, d)| d == BROWSABLE_SAYS_HOME), "the home says it is the inventory");
+        assert_eq!(p.press(BROWSE, 1_000), Some(Action::SetBrowsable(false)));
+        assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Lan)));
+        let none = p.spec(&Ctx { access: None, ..ctx(&l) });
+        let gone = |id: u32| !ids(&none).iter().any(|(i, _)| *i == id);
+        assert!([JOIN, JOIN + 1, NET, NET + 1, BROWSE, BROWSE + 1].into_iter().all(gone), "no Access row: no switch");
         assert_eq!(p.press(LAN_SAVE + 2, 1_000), Some(Action::Favourite(l.lan[1].clone())));
         assert_eq!(p.press(FAV_FORGET, 1_000), Some(Action::Forget("10.0.0.1:24642".into())));
         assert_eq!(p.press(LAN_JOIN + 2, 1_000), None);

@@ -1065,6 +1065,8 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
   link-local, loopback, RFC 6598's CGNAT block (Tailscale's), fe80::/10, fc00::/7, IPv4-mapped as IPv4); any other is dropped. Otherwise a
   LAN session reachable from outside (a forwarded port, a global IPv6 address) would hand any scanner its card, ticket
   included. A spoofed LAN source gains nothing: the reply goes to that source, not to the sender.
+  A domain that isn't joinable but is browsable (app.md 4.3, Q6) answers the same sources, with a card that carries no
+  ticket, pin or players: the network level bounds joins and browsing alike (the user's 12-16 ruling).
 - **The joiner's address** (@design-reviewer's M1 on 387d0ab1): `NetEvent::JoinRequest` names `from`, the address the
   connection's handshake completed from, which QUIC validated (the peer answered there), while the connection is still
   on it; `None` once it has moved. quinn takes a migration to a new address before it validates it [S quinn-proto
@@ -1073,9 +1075,9 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
 - **The nonce** is the asker's, from the OS's randomness, and the reply echoes it: the asker matches a reply to its
   query and times it (the ping), and an off-path sender can't answer a query it didn't see. `status::Asker` keeps the
   queries waiting (`T_status_wait`): one reply to a query sent to one address, one from each host to a broadcast.
-- **Unset, nothing answers** (@coordinator-opus's B7): with no card set (a Closed session), every query is
-  dropped without a reply. A QUIC Initial still draws a handshake from any listening endpoint, so this hides a
-  session from the status scan only, not the port.
+- **Unset, nothing answers** (@coordinator-opus's B7): with no card set (a session neither joinable nor browsable),
+  every query is dropped without a reply. A QUIC Initial still draws a handshake from any listening endpoint, so this
+  hides a session from the status scan only, not the port.
 - **The card changes** whenever the app sets another (`Core::set_status`, the thread's `Command::SetStatus`); a card
   over `L_card` is refused and the previous one stays.
 - **The asker's socket** is the app's choice: pe-app's browser asks from a socket of its own, so it needs no session

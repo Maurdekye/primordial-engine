@@ -731,6 +731,10 @@ pub fn start_with(
         tower: None,
     };
     let Some(ports) = ports else { return Ok(running) };
+    // (Q6) A home's `domain.toml` says whether it is browsable: carried into the world, and written back by the saver.
+    let home_browsable = home.as_ref().map(|(_, _, s)| s.browsable);
+    // Set once the carry-over has ended; the saver writes the world's value back only from then on.
+    let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exclude = match (&home, home_line) {
         (Some(_), Some(line)) => Some(pe_world::preset::home::scenery_ids(line, WORLD_SEED).to_vec()),
         _ => None,
@@ -746,7 +750,8 @@ pub fn start_with(
     // Every session builds its dash services; only the present one installs them (B4, B2: Travel swaps them).
     running.my_domain = Some(Arc::new(if builtins { service.in_builtins() } else { service }));
     if let (Some((store, content, _)), Some(line)) = (home, home_line) {
-        match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content) {
+        let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
+        match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content, browsable) {
             Ok(s) => running.home = Some(s),
             Err(e) => {
                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
@@ -782,6 +787,9 @@ pub fn start_with(
             // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
             // that joined takes the domain's as it is.
             crate::address::carry_over(&access);
+            if let Some(b) = home_browsable {
+                crate::address::carry_browsable(&access, b, browsable_carried.clone());
+            }
         }
         running.access = Some(access);
         if !matches!(running.role, Role::Joiner { .. }) {
@@ -2649,7 +2657,7 @@ mod tests {
         access.set(Visibility::Closed);
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Closed);
                 }
                 // Three unanswered queries in a row: one can time out while the card is still up (a flake, 11-30).
@@ -2678,7 +2686,7 @@ mod tests {
         access.set(Visibility::Lan);
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Lan);
                 }
                 crate::address::query(at_a, Duration::from_millis(300)).is_ok()
@@ -2721,7 +2729,7 @@ mod tests {
         let access = a.access.as_ref().expect("the opener's access handle");
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Lan);
                 }
                 access.now().is_ok_and(|v| v == Visibility::Lan)
@@ -2819,7 +2827,7 @@ mod tests {
         let access = b.access.clone().expect("B's access handle");
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Lan);
                 }
                 access.now().is_ok_and(|v| v == Visibility::Lan) && crate::address::query(at_b, WAIT_CARD).is_ok()
@@ -2867,7 +2875,7 @@ mod tests {
         let access = b.access.clone().expect("B's access handle");
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Lan);
                 }
                 access.now().is_ok_and(|v| v == Visibility::Lan) && crate::address::query(at_b, WAIT_CARD).is_ok()
@@ -3783,7 +3791,7 @@ mod tests {
         access.set(Visibility::Lan);
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Lan);
                 }
                 crate::address::query(at_a, Duration::from_millis(300))
@@ -3915,7 +3923,7 @@ mod tests {
         access.set(Visibility::Lan);
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Lan);
                 }
                 card_shows(port, 1).is_some()
@@ -4090,7 +4098,7 @@ mod tests {
         access.set(Visibility::Lan);
         assert!(
             until(Duration::from_secs(60), || {
-                if access.status().is_some_and(|s| s.contains("refused")) {
+                if access.status().joinable.is_some_and(|s| s.contains("refused")) {
                     access.set(Visibility::Lan);
                 }
                 crate::address::query(at_a, Duration::from_millis(300))

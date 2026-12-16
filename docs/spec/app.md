@@ -1553,30 +1553,56 @@ The user's M2 menu ("a minecraft style server browser, where you can enter an ip
 joinable server. no more join codes"), with U4 (manual IP, favourites and LAN only), C12-C14 and
 @coordinator-opus's B1-B7, on @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib
 (`crate::address`; transport.md 6.8). Players see "domain".
-- **Who may join** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), Closed
-  (nobody can join; it was Invite only), LAN and VPN, or Internet. Every preset starts it at **LAN and VPN** (the
-  user's 2a, 11-29; plane version 6, home and tower 2, the ball pit 2, its settings root added last so no ball's id
-  moves), and Closed stays as the way to lock the
-  door (the user's 1a). Any admin changes it with an ordinary edit, and every member takes it at that edit's frame;
-  pe-world refuses a non-admin's change, a value no level names, and a second Access row. The console's `visibility`
-  says it, and `visibility closed|lan|internet` changes it (`address::AccessEdit`, through pe-api as this machine's
-  member, off the console's thread). A world without the row is Closed.
-- **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change that applies
-  is this machine's own choice, kept in `who-may-join.txt` beside the identity (`address::load_carried`; LAN and VPN
-  until it makes one). Every session this machine opens takes it as its first admin edit when the world's level
-  differs (`address::carry_over`); a member that joins takes the domain's level as it is, and applies no carried
-  choice there. A joiner is an admin, so it may change the level too: the change is the domain's, for every member, and, like
-  any change made on this machine, it also becomes this machine's carried choice for the domains it opens later
-  (xr-eng's N3: accepted as is). The Sessions page says the level
-  on every member's status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
+- **The domain's access** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), three
+  settings, independent (the user's ruling of 12-16: "two separate toggles, "joinable" and "browsable", and then a
+  separate network access level"):
+  - **Joinable** (on or off): whether a player may join. Off is what Closed was (nobody can join; the user's 1a), and
+    the join paths still read one join setting, `World::visibility`: Closed when not joinable, else the network level.
+  - **Network** (LAN and VPN, or Anyone): how far joins and browsing reach. It bounds both (the user: "if the session
+    is lan/vpn only, browsable is also lan/vpn only").
+  - **Browsable** (on or off; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
+    list the domain's objects and copy them out, within the network level, whether or not it is joinable. Each member's
+    machine reads it from its own replica and decides alone whether it answers a browse (Q6's later slices).
+
+  Every preset starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6, home and
+  tower 2, the ball pit 2, its settings root added last so no ball's id moves). Any admin changes each with an ordinary
+  edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
+  name, and a second Access row. A world without the row takes no join and isn't browsable. The Sessions page shows the
+  three as rows with their switches, **Joinable** (Off, On), **Network** (LAN and VPN, Anyone) and **Browsable** (Off,
+  On), each with its own last change's result, or else what it does; Browsable's says "Lets players who could join copy
+  unprotected objects without joining.", and in the home adds "Your home is your inventory." The console's `visibility`
+  says all three; `visibility joinable on|off`, `visibility network lan|anyone` and `visibility browsable on|off`
+  change one, and the old `visibility closed|lan|internet` sets joinable and the level together
+  (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread).
+- **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
+  takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
+  saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world
+  seen at the file's value, or already there, or given up after 10 s), so a save before the carry can't undo the file
+  and a change any time after it is kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
+- **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
+  the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
+  (`address::load_carried`: `lan joinable` or `anyone closed`; an older build's single word still reads, `closed` as LAN
+  and VPN, not joinable; LAN and VPN, joinable, until it makes one). Every session this machine opens takes it as its
+  first admin edit where the world's settings differ (`address::carry_over`); a member that joins takes the domain's as
+  they are, and applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
+  domain's, for every member, and, like any change made on this machine, it also becomes this machine's carried choice
+  for the domains it opens later (xr-eng's N3: accepted as is). The Sessions page says the level on every member's
+  status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
 - **Every member's card** (`address::Opener`, inside each member's inviter, 4's "Every member takes joins"): once a
-  second the hook reads the present world's visibility and admins. While the world is visible, it sets pe-net's status
-  card (transport.md 6.8), signed with this machine's key: the label (by default "<player>'s domain", after the
-  player who created the session, from its record, so every member's card names the domain alike, before and after
-  that player leaves: `net::domain_label`), the admins, the players and the most it takes, the build, the visibility, whether a join is
-  taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any of that
-  changes, and at least every 30 s. Closed clears it, so nothing answers. pe-net answers only sources the
-  visibility takes.
+  second the hook reads the present world's access settings and admins. While the world is joinable, it sets pe-net's
+  status card (transport.md 6.8), signed with this machine's key: the label (by default "<player>'s domain", after the
+  player who created the session, from its record, so every member's card names the domain alike, before and after that
+  player leaves: `net::domain_label`), the admins, the players and the most it takes, the build, the visibility, whether
+  a join is taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any
+  of that changes, and at least every 30 s. pe-net answers only sources the network level takes. The card says whether
+  the domain is browsable (status card version 3, `StatusCard::browsable`), for the browser's rows; it is display only.
+  Neither joinable nor browsable clears the card, so nothing answers.
+- **Not joinable, but browsable** (Q6; the user's rulings of 12-16): the domain still answers status queries, from the
+  sources its network level takes, with a card that carries nothing a join could use: its label, its line and this
+  machine's key (which a browse pins, so a typed address is browsed with the key its own card names), `browsable`, no
+  pin, ticket, players, admins or present port, and "this domain is closed: nobody can join it now" as its
+  not-joinable. Where its player is present stays unsaid, as Q4's "not answering" has it. The card keeper (B5) answers
+  it the same way.
 - **The ticket** (B6): 8 random bytes, replaced every 60 s, each taken for 2 minutes (the newest two). A join by address
   carries it as its hello's token, as an invite's id: the card is an invite you fetch instead of paste.
 - **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while fewer than 4 joiners

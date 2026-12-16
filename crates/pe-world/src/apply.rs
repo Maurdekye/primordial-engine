@@ -541,7 +541,7 @@ impl World {
             if !src.author.is_logic() && !self.permits(src.author, perm::ADMIN) {
                 return Err((None, Reason::NoPermission));
             }
-            let bad = |a: &crate::components::Access| crate::components::Visibility::of_code(a.visibility).is_none();
+            let bad = |a: &crate::components::Access| !a.valid();
             if work.store.count(ids::ACCESS) > 1 || work.store.iter::<crate::components::Access>().any(|(_, a)| bad(a))
             {
                 return Err((None, invalid()));

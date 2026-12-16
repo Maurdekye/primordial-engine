@@ -36,7 +36,7 @@ use pe_net_crypto::identity::{Identity, Invite, Pin};
 use pe_net_crypto::status::{Present, StatusCard, Visibility as CardVisibility};
 use pe_seams::world_api::{ApplyOpts, Caller, Query, RefusalCode, Status, Transaction, WorldApi};
 use pe_seams::{HostTime, LineId, MemberKey};
-use pe_world::components::Visibility;
+use pe_world::components::{Reach, Visibility};
 use serde_json::json;
 
 use crate::leave::player;
@@ -66,7 +66,37 @@ pub const NOT_OPEN: &str = "this domain is closed: nobody can join it now";
 /// Why a join by address from outside the LAN is refused at "LAN and VPN".
 pub const LAN_ONLY: &str = "this domain takes joins from its LAN and VPN only";
 
-/// The card's visibility for the world's; `None` for Closed, which has no card.
+/// The agreed world's access as the opener reads it (pe-world's `Access` row): who may join (Closed when not
+/// joinable), how far joins and browsing reach, whether it is browsable (Q6), and its admins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldAccess {
+    pub visibility: Visibility,
+    pub reach: Reach,
+    pub browsable: bool,
+    pub admins: Vec<MemberKey>,
+}
+
+/// [`AccessEdit`]'s last read and when.
+type AccessRead = Option<(Instant, Option<AccessNow>)>;
+
+/// The card's network level for a reach.
+pub fn card_reach(r: Reach) -> CardVisibility {
+    match r {
+        Reach::Lan => CardVisibility::Lan,
+        Reach::Anyone => CardVisibility::Internet,
+    }
+}
+
+/// The card's network level, if the domain answers status queries at all: when it is joinable (its join setting's
+/// level) or browsable (its reach's), the user's 12-16 ruling; neither, no card.
+pub fn card_visibility_of(v: Visibility, reach: Reach, browsable: bool) -> Option<CardVisibility> {
+    match card_visibility(v) {
+        None if browsable => Some(card_reach(reach)),
+        c => c,
+    }
+}
+
+/// The card's visibility for the world's, for a join; `None` for Closed, which takes none.
 pub fn card_visibility(v: Visibility) -> Option<CardVisibility> {
     match v {
         Visibility::Closed => None,
@@ -157,7 +187,12 @@ impl Presence {
 /// What the opener's card says about the session now (module doc).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
+    /// Who may join (Closed when not joinable).
     pub visibility: Visibility,
+    /// How far the card and browsing reach: the card's level when the domain isn't joinable but is browsable.
+    pub reach: Reach,
+    /// (Q6) The world's `Access.browsable`.
+    pub browsable: bool,
     pub members: Vec<MemberKey>,
     pub admins: Vec<MemberKey>,
     pub epoch: u64,
@@ -178,6 +213,9 @@ pub struct Opener {
     last: Option<(Facts, u64)>,
     /// The visibility the last tick read (admission uses it between ticks).
     visibility: Visibility,
+    /// (Q6) Whether the world was browsable at the last tick, and its reach.
+    browsable: bool,
+    reach: Reach,
     next_tick: Option<HostTime>,
     /// The process's [`Presence`] and this session's own port, once the session is bound (module doc, "Present at").
     presence: Option<(Arc<Presence>, u16)>,
@@ -202,6 +240,8 @@ impl Opener {
             tickets: Vec::new(),
             last: None,
             visibility: Visibility::Closed,
+            browsable: false,
+            reach: Reach::Lan,
             next_tick: None,
             presence: None,
             named: None,
@@ -231,10 +271,21 @@ impl Opener {
         self.visibility
     }
 
-    /// The last agreed visibility and admins (the last card's), for a tick while there is no agreed world: unknown
-    /// keeps them. Never read: Closed and none, so a session that never saw its agreed world takes no join by address.
-    pub fn known(&self) -> (Visibility, Vec<MemberKey>) {
-        (self.visibility, self.last.as_ref().map(|(f, _)| f.admins.clone()).unwrap_or_default())
+    /// The card's visibility as the last tick read it, the minimal card's included (Q6): what pe-net answers to.
+    pub fn card_visibility(&self) -> Option<CardVisibility> {
+        card_visibility_of(self.visibility, self.reach, self.browsable)
+    }
+
+    /// The last agreed access and admins (the last card's), for a tick while there is no agreed world: unknown keeps
+    /// them. Never read: Closed, not browsable and none, so a session that never saw its agreed world takes no join by
+    /// address and answers nothing.
+    pub fn known(&self) -> WorldAccess {
+        WorldAccess {
+            visibility: self.visibility,
+            reach: self.reach,
+            browsable: self.browsable,
+            admins: self.last.as_ref().map(|(f, _)| f.admins.clone()).unwrap_or_default(),
+        }
     }
 
     /// The visibility the hook read from the agreed world at a join request: the join is judged on it.
@@ -273,7 +324,7 @@ impl Opener {
     pub fn tick(&mut self, now: HostTime, now_unix_s: u64, facts: Facts) -> Option<Option<Vec<u8>>> {
         let out = self.tick_card(now, now_unix_s, facts);
         if let Some(c) = &out {
-            self.card = c.clone().zip(card_visibility(self.visibility));
+            self.card = c.clone().zip(self.card_visibility());
         }
         // Every tick, so a session that just became present hands over the card it has.
         if let Some((presence, own)) = &self.presence {
@@ -285,16 +336,24 @@ impl Opener {
     fn tick_card(&mut self, now: HostTime, now_unix_s: u64, facts: Facts) -> Option<Option<Vec<u8>>> {
         self.next_tick = Some(now.plus(Duration::from_secs(1)));
         self.visibility = facts.visibility;
-        let Some(vis) = card_visibility(facts.visibility) else {
+        self.browsable = facts.browsable;
+        self.reach = facts.reach;
+        let Some(vis) = card_visibility_of(facts.visibility, facts.reach, facts.browsable) else {
             self.tickets.clear();
             return self.last.take().map(|_| {
                 self.cleared += 1;
                 None
             });
         };
-        let present = self.present();
+        // (Q6) A domain that isn't joinable but is browsable: its label, line and key, and nothing a join could use:
+        // no ticket, pin, players, admins or present port (Q4's "not answering" still holds for where the player is).
+        let minimal = facts.visibility == Visibility::Closed;
+        if minimal {
+            self.tickets.clear();
+        }
+        let present = if minimal { None } else { self.present() };
         let fresh = self.tickets.first().is_some_and(|(_, at)| now_unix_s < at.saturating_add(TICKET_EVERY.as_secs()));
-        let rotated = !fresh;
+        let rotated = !minimal && !fresh;
         if rotated {
             self.tickets.insert(0, (random8(), now_unix_s));
             self.tickets.truncate(2);
@@ -305,32 +364,42 @@ impl Opener {
         if !rotated && !stale {
             return None;
         }
-        let (ticket, issued_at) = self.tickets[0];
-        let not_joinable = if facts.members.len() >= MAX_PLAYERS {
+        let (ticket, expiry) = match self.tickets.first() {
+            Some((t, at)) => (*t, at.saturating_add(TICKET_VALID.as_secs())),
+            None => ([0; 8], 0),
+        };
+        let not_joinable = if minimal {
+            Some(NOT_OPEN.to_string())
+        } else if facts.members.len() >= MAX_PLAYERS {
             Some(FULL.to_string())
         } else if facts.joining {
             Some(JOINING.to_string())
         } else {
             None
         };
-        let mut admins: Vec<String> =
-            facts.admins.iter().take(pe_net_crypto::status::MAX_ADMINS).map(|a| player(*a)).collect();
+        let mut admins: Vec<String> = if minimal {
+            Vec::new()
+        } else {
+            facts.admins.iter().take(pe_net_crypto::status::MAX_ADMINS).map(|a| player(*a)).collect()
+        };
         admins.sort();
+        let players = if minimal { 0 } else { u16::try_from(facts.members.len()).unwrap_or(u16::MAX) };
         let card = StatusCard {
             key: self.me.0,
             issued_unix_s: now_unix_s,
             ticket,
-            ticket_expiry_unix_s: issued_at.saturating_add(TICKET_VALID.as_secs()),
-            pin: Some(self.pin(facts.epoch, &facts.members)),
+            ticket_expiry_unix_s: expiry,
+            pin: (!minimal).then(|| self.pin(facts.epoch, &facts.members)),
             visibility: vis,
-            players: u16::try_from(facts.members.len()).unwrap_or(u16::MAX),
-            max_players: MAX_PLAYERS as u16,
+            players,
+            max_players: if minimal { 0 } else { MAX_PLAYERS as u16 },
             not_joinable,
             build: self.build.chars().take(pe_net_crypto::status::MAX_BUILD).collect(),
             label: truncated(&self.label, pe_net_crypto::status::MAX_LABEL),
             admins,
             present,
             line: Some(self.line.0.0),
+            browsable: facts.browsable,
         };
         match card.sign(&Identity::from_seed(&self.seed)) {
             Ok(bytes) => {
@@ -570,70 +639,143 @@ pub fn resolve(addr: SocketAddr, pinned: Option<MemberKey>) -> Result<(Invite, F
     Ok((found.card.invite(at), found))
 }
 
-// ---- who may join: the world's Access row, changed by an admin's edit (C12) -----------------------------------
+// ---- the domain's access: joinable, browsable and the network level, changed by an admin's edit (C12; Q6) ------------
 
-/// The session's handle on its world's visibility: the console's `visibility` and the Sessions page read and change
-/// it through pe-api, as this machine's member, off the caller's thread for a change. One per session, as the spawner.
+/// The domain's three access settings as a session reads them (pe-world's `Access` row; the user's 12-16 ruling, "two
+/// separate toggles, "joinable" and "browsable", and then a separate network access level").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessNow {
+    /// How far joins and browsing reach.
+    pub reach: Reach,
+    pub joinable: bool,
+    pub browsable: bool,
+}
+
+impl AccessNow {
+    /// The join setting it makes (Closed when not joinable).
+    pub fn visibility(&self) -> Visibility {
+        Visibility::of(self.reach, self.joinable)
+    }
+}
+
+/// Which setting a change was to: each has its own last result on the Sessions page (@design-reviewer's L1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessField {
+    Joinable,
+    Reach,
+    Browsable,
+}
+
+/// The last change's result of each setting, for the page and the console.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessStatus {
+    pub joinable: Option<String>,
+    pub reach: Option<String>,
+    pub browsable: Option<String>,
+}
+
+impl AccessStatus {
+    fn slot(&mut self, f: AccessField) -> &mut Option<String> {
+        match f {
+            AccessField::Joinable => &mut self.joinable,
+            AccessField::Reach => &mut self.reach,
+            AccessField::Browsable => &mut self.browsable,
+        }
+    }
+}
+
+/// The session's handle on its world's access settings: the console's `visibility` and the Sessions page read and
+/// change them through pe-api, as this machine's member, off the caller's thread for a change. One per session, as the
+/// spawner.
 pub struct AccessEdit {
     api: Arc<dyn WorldApi>,
     caller: Caller,
-    /// The last change's result, for the page and the console.
-    status: Arc<Mutex<Option<String>>>,
+    /// Each setting's last change's result, for the page and the console.
+    status: Arc<Mutex<AccessStatus>>,
     /// The last read and when, so a page drawn every frame asks pe-api at most every [`ACCESS_READ_EVERY`].
-    read: Mutex<Option<(Instant, Option<Visibility>)>>,
+    read: Mutex<AccessRead>,
 }
 
-/// How long a visibility change is asked again while pe-api answers not ready or rate limited.
+/// How long a change is asked again while pe-api answers not ready or rate limited.
 pub const ACCESS_RETRY: Duration = Duration::from_secs(10);
 /// How often [`AccessEdit::cached`] reads the world again.
 pub const ACCESS_READ_EVERY: Duration = Duration::from_millis(500);
 
 static ACCESS: Mutex<Option<Arc<AccessEdit>>> = Mutex::new(None);
 
-/// The file beside the identity that keeps this machine's own choice of who may join: `closed`, `lan` or `internet`.
+/// The file beside the identity that keeps this machine's own choice of who may join: its network level and whether
+/// its domains are joinable, `lan joinable` or `anyone closed` (an older build's single word, `closed`, `lan` or
+/// `internet`, still reads: closed is LAN and VPN, not joinable).
 pub const CARRIED_FILE: &str = "who-may-join.txt";
 
-/// This machine's own last choice of who may join, and the file it lives in: `None` until [`load_carried`] (a test
-/// process never loads one, so nothing it sets carries over into another test's session).
-static CARRIED: Mutex<Option<(Visibility, std::path::PathBuf)>> = Mutex::new(None);
+/// This machine's own last choice of the network level and joinable, and the file it lives in: `None` until
+/// [`load_carried`] (a test process never loads one, so nothing it sets carries over into another test's session).
+static CARRIED: Mutex<Option<((Reach, bool), std::path::PathBuf)>> = Mutex::new(None);
 
-/// Load this machine's choice of who may join from `dir`'s [`CARRIED_FILE`] (the user's bug, 11-29: the choice reset
-/// on every domain change). Without the file, or with text no level names, it is LAN and VPN, as a new world starts
-/// (the user's 2a). From now on every change that applies is written back, and every session this machine opens takes
-/// it ([`carry_over`]).
-pub fn load_carried(dir: &std::path::Path) -> Visibility {
+/// Load this machine's choice of the network level and joinable from `dir`'s [`CARRIED_FILE`] (the user's bug, 11-29:
+/// the choice reset on every domain change). Without the file, or with text it can't read, it is LAN and VPN,
+/// joinable, as a new world starts (the user's 2a). From now on every change that applies is written back, and every
+/// session this machine opens takes it ([`carry_over`]).
+pub fn load_carried(dir: &std::path::Path) -> (Reach, bool) {
     let path = dir.join(CARRIED_FILE);
     let v = read_carried(&path);
     *CARRIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, path));
     v
 }
 
-/// The choice `path` holds: LAN and VPN without the file or with text no level names.
-fn read_carried(path: &std::path::Path) -> Visibility {
-    std::fs::read_to_string(path).ok().and_then(|t| Visibility::parse(&t)).unwrap_or(Visibility::Lan)
+/// The choice `path` holds (see [`CARRIED_FILE`]); LAN and VPN, joinable, without the file or with text it can't read.
+fn read_carried(path: &std::path::Path) -> (Reach, bool) {
+    std::fs::read_to_string(path).ok().and_then(|t| parse_carried(&t)).unwrap_or((Reach::Lan, true))
+}
+
+/// `lan joinable`, `anyone closed`; or an older build's single word.
+fn parse_carried(t: &str) -> Option<(Reach, bool)> {
+    let mut words = t.split_whitespace();
+    let first = words.next()?;
+    match words.next() {
+        None => Visibility::parse(first).map(Visibility::split),
+        Some(j) => {
+            let joinable = match j.to_ascii_lowercase().as_str() {
+                "joinable" => true,
+                "closed" => false,
+                _ => return None,
+            };
+            Some((Reach::parse(first)?, joinable))
+        }
+    }
+}
+
+/// The text [`parse_carried`] reads.
+fn carried_text((reach, joinable): (Reach, bool)) -> String {
+    format!("{} {}\n", reach.as_str(), if joinable { "joinable" } else { "closed" })
 }
 
 /// This machine's carried choice, once [`load_carried`] ran.
-pub fn carried() -> Option<Visibility> {
+pub fn carried() -> Option<(Reach, bool)> {
     CARRIED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(v, _)| *v)
 }
 
-/// Remember `v` as this machine's choice, if a choice was loaded: in memory, and in its file (a failed write is said
-/// and the choice still holds for this run).
-fn remember(v: Visibility) {
+/// Remember a change that applied as this machine's choice, if a choice was loaded: in memory, and in its file (a
+/// failed write is said and the choice still holds for this run). `None` keeps that part as it was.
+fn remember(reach: Option<Reach>, joinable: Option<bool>) {
     let mut c = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
     let Some((now, path)) = c.as_mut() else { return };
-    if *now == v {
+    let next = (reach.unwrap_or(now.0), joinable.unwrap_or(now.1));
+    if *now == next {
         return;
     }
-    *now = v;
-    if let Err(e) = std::fs::write(&*path, format!("{}\n", v.as_str())) {
-        crate::err!("address: who may join is {}, but {} wasn't written: {e}", v.label(), path.display());
+    *now = next;
+    if let Err(e) = std::fs::write(&*path, carried_text(next)) {
+        crate::err!(
+            "address: who may join is {}, but {} wasn't written: {e}",
+            Visibility::of(next.0, next.1).label(),
+            path.display()
+        );
     }
 }
 
 /// A session this machine opened takes its carried choice (the user's bug, 11-29): one admin edit, as a press on the
-/// dash would make, when the world's own level differs. On a thread of its own: the world is read until pe-api
+/// dash would make, of the settings where the world's differ. On a thread of its own: the world is read until pe-api
 /// answers, for up to [`ACCESS_RETRY`] (a session just opened may not answer at once), so a world that has no Access
 /// row is left as it is. Nothing without a loaded choice.
 pub fn carry_over(access: &Arc<AccessEdit>) {
@@ -642,10 +784,18 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
     let spawned = std::thread::Builder::new().name("pe-access-carry".into()).spawn(move || {
         let end = Instant::now() + ACCESS_RETRY;
         loop {
-            match access.now() {
+            match access.read_now() {
                 Ok(now) => {
-                    if let Some(v) = carry_to(v, now) {
-                        access.set(v);
+                    if let Some(tx) = carry_tx(v, now) {
+                        access.apply(
+                            tx,
+                            AccessField::Joinable,
+                            "Who may join: taking this machine's choice…".into(),
+                            |r| match r {
+                                Ok(()) => "Who may join: this machine's choice".into(),
+                                Err(_) => "Who may join: stays as the world has it".into(),
+                            },
+                        );
                     }
                     return;
                 }
@@ -659,9 +809,58 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
     }
 }
 
-/// The edit [`carry_over`] makes: the carried choice, where the world's level `now` differs.
-fn carry_to(carried: Visibility, now: Visibility) -> Option<Visibility> {
-    (now != carried).then_some(carried)
+/// The edit [`carry_over`] makes: the carried network level and joinable, each where the world's differs.
+fn carry_tx((reach, joinable): (Reach, bool), now: AccessNow) -> Option<Transaction> {
+    let mut ops = Vec::new();
+    if now.reach != reach {
+        ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.reach", "value": reach.code()}));
+    }
+    if now.joinable != joinable {
+        let v = u32::from(joinable);
+        ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.joinable", "value": v}));
+    }
+    (!ops.is_empty()).then(|| {
+        serde_json::from_value(json!({"label": "Who may join: this machine's choice", "ops": ops}))
+            .expect("the carried choice is a transaction")
+    })
+}
+
+/// (Q6) A home this machine opened takes its `domain.toml`'s browsable (`crate::home::Settings::browsable`): one admin
+/// edit when the world's differs, on a thread of its own, as [`carry_over`]. `done` is set once the carry has ended,
+/// with the world seen at `want`, or seen already there, or given up after [`ACCESS_RETRY`]: the home's saver writes
+/// the world's value back only from then on, so a save before the carry can't undo the file, and a change made any
+/// time after it is kept (@design-reviewer's M on cf7a65e18).
+pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<std::sync::atomic::AtomicBool>) {
+    let access = access.clone();
+    let finish = done.clone();
+    let spawned = std::thread::Builder::new().name("pe-browsable-carry".into()).spawn(move || {
+        let end = Instant::now() + ACCESS_RETRY;
+        let mut asked = false;
+        loop {
+            match access.read_now() {
+                Ok(now) if now.browsable == want => break,
+                Ok(_) if !asked => {
+                    access.set_browsable(want);
+                    asked = true;
+                }
+                Err(e) if Instant::now() >= end => {
+                    crate::err!("address: browsable stays as the world has it ({e})");
+                    break;
+                }
+                _ if Instant::now() >= end => {
+                    crate::err!("address: the home's browsable didn't take; the world's is kept from now on");
+                    break;
+                }
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        finish.store(true, std::sync::atomic::Ordering::Release);
+    });
+    if let Err(e) = spawned {
+        crate::err!("address: the home's browsable didn't carry over ({e})");
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// The session's handle over `api`, as `member`, installed in place of any before.
@@ -676,7 +875,7 @@ pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit>
     Arc::new(AccessEdit {
         api,
         caller: crate::spawn::person(member),
-        status: Arc::new(Mutex::new(None)),
+        status: Arc::new(Mutex::new(AccessStatus::default())),
         read: Mutex::new(None),
     })
 }
@@ -699,54 +898,144 @@ pub fn access() -> Option<Arc<AccessEdit>> {
     ACCESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The visibility change's transaction: `/World settings`' `Access.visibility`.
-pub fn visibility_tx(v: Visibility) -> Transaction {
-    serde_json::from_value(json!({"label": format!("Who may join: {}", v.label()), "ops": [{
-        "op": "set", "id": crate::spawn::SETTINGS, "field": "Access.visibility", "value": v.code()
+/// One setting's change: `/World settings`' `Access.<field>` to `value`, labelled `label`.
+fn access_tx(field: &str, value: u32, label: &str) -> Transaction {
+    serde_json::from_value(json!({"label": label, "ops": [{
+        "op": "set", "id": crate::spawn::SETTINGS, "field": format!("Access.{field}"), "value": value
     }]}))
-    .expect("a visibility change is a transaction")
+    .expect("an access change is a transaction")
+}
+
+/// The old one-word change (`visibility closed|lan|internet`): joinable, and the network level unless Closed.
+pub fn visibility_tx(v: Visibility) -> Transaction {
+    let (reach, joinable) = v.split();
+    let mut ops = vec![
+        json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.joinable", "value": u32::from(joinable)}),
+    ];
+    if joinable {
+        ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.reach", "value": reach.code()}));
+    }
+    serde_json::from_value(json!({"label": format!("Who may join: {}", v.label()), "ops": ops}))
+        .expect("a visibility change is a transaction")
+}
+
+/// (Q6) The browsable change's transaction: `/World settings`' `Access.browsable`.
+pub fn browsable_tx(on: bool) -> Transaction {
+    access_tx("browsable", u32::from(on), if on { "Browsable: on" } else { "Browsable: off" })
+}
+
+/// On or off, as the page and the console say it.
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
 }
 
 impl AccessEdit {
-    /// The world's visibility now, from pe-api; an error when the world has no Access row.
-    pub fn now(&self) -> Result<Visibility, String> {
+    /// The world's access settings now, from pe-api; an error when the world has no Access row.
+    pub fn read_now(&self) -> Result<AccessNow, String> {
         let q: Query = serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": ["Access"]}))
             .expect("a query");
-        self.api
+        let row = self
+            .api
             .query(&self.caller, &q)
             .ok()
             .and_then(|r| serde_json::to_value(&r).ok())
-            .and_then(|v| v["objects"][0]["components"]["Access"]["visibility"].as_u64())
-            .and_then(|c| u32::try_from(c).ok())
-            .and_then(Visibility::of_code)
-            .ok_or_else(|| "this world has no Access row: who may join is fixed at Closed".into())
+            .map(|v| v["objects"][0]["components"]["Access"].clone());
+        let field = |name: &str| row.as_ref().and_then(|a| a[name].as_u64()).and_then(|c| u32::try_from(c).ok());
+        let reach = field("reach").and_then(Reach::of_code);
+        match (reach, field("joinable"), field("browsable")) {
+            (Some(reach), Some(j @ 0..=1), Some(b @ 0..=1)) => {
+                Ok(AccessNow { reach, joinable: j == 1, browsable: b == 1 })
+            }
+            _ => Err("this world has no Access row: nobody can join it".into()),
+        }
     }
 
-    /// [`AccessEdit::now`], read again at most every [`ACCESS_READ_EVERY`] (the page asks each frame); `None` without
-    /// an Access row.
-    pub fn cached(&self) -> Option<Visibility> {
+    /// The world's join setting now (Closed when not joinable), from pe-api; an error without an Access row.
+    pub fn now(&self) -> Result<Visibility, String> {
+        self.read_now().map(|a| a.visibility())
+    }
+
+    /// [`AccessEdit::read_now`], read again at most every [`ACCESS_READ_EVERY`] (the page asks each frame); `None`
+    /// without an Access row.
+    pub fn cached(&self) -> Option<AccessNow> {
         let mut r = self.read.lock().unwrap_or_else(|e| e.into_inner());
         match *r {
             Some((at, v)) if at.elapsed() < ACCESS_READ_EVERY => v,
             _ => {
-                let v = self.now().ok();
+                let v = self.read_now().ok();
                 *r = Some((Instant::now(), v));
                 v
             }
         }
     }
 
-    /// Change it: one pe-api edit, on a thread of its own (pe-api waits until this machine applied or refused it).
-    /// Only an admin's is applied (pe-world refuses a Guest's).
+    /// The old one-word change (the console's `visibility closed|lan|internet`): joinable and the network level.
     pub fn set(&self, v: Visibility) {
+        let (reach, joinable) = v.split();
+        self.apply(
+            visibility_tx(v),
+            AccessField::Joinable,
+            format!("Who may join: setting {}…", v.label()),
+            move |r| match r {
+                Ok(()) => {
+                    remember(joinable.then_some(reach), Some(joinable));
+                    format!("Who may join: {} (every member takes it at this change's frame)", v.label())
+                }
+                Err(e) => refused("Who may join", e),
+            },
+        );
+    }
+
+    /// Whether players may join (an admin's edit; the network level stays).
+    pub fn set_joinable(&self, on: bool) {
+        let tx = access_tx("joinable", u32::from(on), if on { "Joinable: on" } else { "Joinable: off" });
+        self.apply(tx, AccessField::Joinable, format!("Joinable: turning it {}…", on_off(on)), move |r| match r {
+            Ok(()) => {
+                remember(None, Some(on));
+                format!("Joinable: {} (every member takes it at this change's frame)", on_off(on))
+            }
+            Err(e) => refused("Joinable", e),
+        });
+    }
+
+    /// How far joins and browsing reach (an admin's edit).
+    pub fn set_reach(&self, reach: Reach) {
+        let tx = access_tx("reach", reach.code(), &format!("Network: {}", reach.label()));
+        self.apply(tx, AccessField::Reach, format!("Network: setting {}…", reach.label()), move |r| match r {
+            Ok(()) => {
+                remember(Some(reach), None);
+                format!("Network: {} (every member takes it at this change's frame)", reach.label())
+            }
+            Err(e) => refused("Network", e),
+        });
+    }
+
+    /// (Q6) Change browsable: one pe-api edit (only an admin's is applied).
+    pub fn set_browsable(&self, on: bool) {
+        let what = on_off(on);
+        self.apply(browsable_tx(on), AccessField::Browsable, format!("Browsable: turning it {what}…"), move |r| {
+            match r {
+                Ok(()) => format!("Browsable: {what} (every member takes it at this change's frame)"),
+                Err(e) => refused("Browsable", e),
+            }
+        });
+    }
+
+    /// Applies `tx` on a thread of its own, asked again while pe-api answers not ready or rate limited, for up to
+    /// [`ACCESS_RETRY`]; `field`'s line on the page says `pending`, then what `said` makes of the outcome.
+    fn apply(
+        &self,
+        tx: Transaction,
+        field: AccessField,
+        pending: String,
+        said: impl FnOnce(Result<(), Option<RefusalCode>>) -> String + Send + 'static,
+    ) {
         let (api, caller, status) = (self.api.clone(), self.caller.clone(), self.status.clone());
-        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Who may join: setting {}…", v.label()));
+        *status.lock().unwrap_or_else(|e| e.into_inner()).slot(field) = Some(pending);
         let spawned = std::thread::Builder::new().name("pe-access".into()).spawn(move || {
-            // A machine still catching up (`NotReady`) or over pe-api's rate (`RateLimited`) is asked again, for up
-            // to ACCESS_RETRY: a press right after a join or under load would otherwise just fail.
             let end = Instant::now() + ACCESS_RETRY;
             let outcome = loop {
-                let r = api.apply(&caller, visibility_tx(v), &ApplyOpts::default());
+                let r = api.apply(&caller, tx.clone(), &ApplyOpts::default());
                 let again = matches!(&r, Ok(o) if o.refusal.as_ref().is_some_and(|f| {
                     matches!(f.code, RefusalCode::NotReady | RefusalCode::RateLimited)
                 }));
@@ -755,46 +1044,73 @@ impl AccessEdit {
                 }
                 std::thread::sleep(Duration::from_millis(200));
             };
-            let said = match outcome {
-                Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => {
-                    remember(v);
-                    format!("Who may join: {} (every member takes it at this change's frame)", v.label())
-                }
-                Ok(o) => match o.refusal {
-                    Some(f) if f.code == RefusalCode::NotPermitted => {
-                        "Who may join: only an admin can change it".to_string()
-                    }
-                    Some(f) => format!("Who may join: refused ({:?}: {})", f.code, f.message),
-                    None => format!("Who may join: {:?}", o.status),
-                },
-                Err(e) => format!("Who may join: failed ({e:?})"),
+            let line = match outcome {
+                Ok(o) if matches!(o.status, Status::Accepted | Status::Settled) => said(Ok(())),
+                Ok(o) => said(Err(o.refusal.map(|f| f.code))),
+                Err(_) => said(Err(None)),
             };
-            crate::out!("address: {said}");
-            *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(said);
+            crate::out!("address: {line}");
+            *status.lock().unwrap_or_else(|e| e.into_inner()).slot(field) = Some(line);
         });
-        // Read again at once, so the page shows the change as soon as it is applied.
         *self.read.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Err(e) = spawned {
-            crate::err!("address: the visibility change didn't start ({e})");
+            crate::err!("address: the access change didn't start ({e})");
         }
     }
 
-    /// The last change's result.
-    pub fn status(&self) -> Option<String> {
+    /// Each setting's last change's result.
+    pub fn status(&self) -> AccessStatus {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The console's `visibility` (who may join now) and `visibility closed|lan|internet` (a change).
+    /// The console's `visibility` (the settings now), `visibility closed|lan|internet` (the old one-word change),
+    /// `visibility joinable on|off`, `visibility network lan|anyone` and `visibility browsable on|off`.
     pub fn on_command(&self, args: &str) -> Result<String, String> {
-        let arg = args.trim();
-        if arg.is_empty() {
-            return self
-                .now()
-                .map(|v| format!("who may join: {} (`visibility closed|lan|internet` to change it)", v.label()));
+        const USAGE: &str = "say closed, lan, internet, `joinable on|off`, `network lan|anyone` or `browsable on|off`";
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let on = |w: &str| match w.to_ascii_lowercase().as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        };
+        match words.as_slice() {
+            [] => self.read_now().map(|a| {
+                format!(
+                    "joinable: {}, network: {}, browsable: {} (`visibility joinable on|off`, `visibility network \
+                     lan|anyone`, `visibility browsable on|off`)",
+                    on_off(a.joinable),
+                    a.reach.label(),
+                    on_off(a.browsable)
+                )
+            }),
+            ["joinable", w] => on(w)
+                .map(|j| self.set_joinable(j))
+                .map(|()| format!("joinable {w}: queued"))
+                .ok_or_else(|| USAGE.into()),
+            ["browsable", w] => on(w)
+                .map(|b| self.set_browsable(b))
+                .map(|()| format!("browsable {w}: queued"))
+                .ok_or_else(|| USAGE.into()),
+            ["network", w] => Reach::parse(w)
+                .map(|r| self.set_reach(r))
+                .map(|()| format!("network {w}: queued"))
+                .ok_or_else(|| USAGE.into()),
+            [w] => {
+                let v = Visibility::parse(w).ok_or_else(|| format!("`visibility {w}`: {USAGE}"))?;
+                self.set(v);
+                Ok(format!("visibility {}: queued", v.as_str()))
+            }
+            _ => Err(format!("`visibility {}`: {USAGE}", args.trim())),
         }
-        let v = Visibility::parse(arg).ok_or_else(|| format!("`visibility {arg}`: say closed, lan or internet"))?;
-        self.set(v);
-        Ok(format!("visibility {}: queued", v.as_str()))
+    }
+}
+
+/// A refused change's line: an admin's only, or why.
+fn refused(what: &str, e: Option<RefusalCode>) -> String {
+    match e {
+        Some(RefusalCode::NotPermitted) => format!("{what}: only an admin can change it"),
+        Some(code) => format!("{what}: refused ({code:?})"),
+        None => format!("{what}: not changed"),
     }
 }
 
@@ -803,7 +1119,8 @@ mod tests {
     use super::*;
 
     fn facts(v: Visibility, members: Vec<MemberKey>) -> Facts {
-        Facts { visibility: v, admins: members.clone(), members, epoch: 0, joining: false }
+        let reach = v.split().0;
+        Facts { visibility: v, reach, browsable: false, admins: members.clone(), members, epoch: 0, joining: false }
     }
 
     fn opener() -> (Opener, MemberKey) {
@@ -821,18 +1138,64 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pe-app-carried-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(CARRIED_FILE);
-        assert_eq!(read_carried(&path), Visibility::Lan, "no file: LAN and VPN, as a new world starts");
+        assert_eq!(read_carried(&path), (Reach::Lan, true), "no file: LAN and VPN, joinable, as a new world starts");
+        // An older build's single word.
         std::fs::write(&path, "internet\n").unwrap();
-        assert_eq!(read_carried(&path), Visibility::Internet);
+        assert_eq!(read_carried(&path), (Reach::Anyone, true));
         std::fs::write(&path, "closed").unwrap();
-        assert_eq!(read_carried(&path), Visibility::Closed);
+        assert_eq!(read_carried(&path), (Reach::Lan, false), "closed is LAN and VPN, not joinable");
         std::fs::write(&path, "invite").unwrap();
-        assert_eq!(read_carried(&path), Visibility::Lan, "the old text form names no level now");
+        assert_eq!(read_carried(&path), (Reach::Lan, true), "the old text form names no level now");
+        // This build's two words, written as it reads them.
+        for v in [(Reach::Anyone, false), (Reach::Lan, true), (Reach::Anyone, true)] {
+            std::fs::write(&path, carried_text(v)).unwrap();
+            assert_eq!(read_carried(&path), v);
+        }
+        std::fs::write(&path, "anyone maybe").unwrap();
+        assert_eq!(read_carried(&path), (Reach::Lan, true));
         let _ = std::fs::remove_dir_all(dir);
-        // The session's first edit: only where the world's level differs.
-        assert_eq!(carry_to(Visibility::Internet, Visibility::Lan), Some(Visibility::Internet));
-        assert_eq!(carry_to(Visibility::Closed, Visibility::Lan), Some(Visibility::Closed));
-        assert_eq!(carry_to(Visibility::Lan, Visibility::Lan), None);
+        // The session's first edit: only the settings where the world's differ.
+        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false };
+        let ops = |c, w| carry_tx(c, w).map(|t| t.ops.len());
+        assert_eq!(ops((Reach::Anyone, true), world), Some(1));
+        assert_eq!(ops((Reach::Anyone, false), world), Some(2));
+        assert_eq!(ops((Reach::Lan, true), world), None);
+    }
+
+    /// (Q6) A domain that isn't joinable but is browsable answers with a card that carries nothing a join could use:
+    /// its label, line and key, browsable, at its reach's level; it takes no ticket. A joinable browsable world's card
+    /// says browsable too; one neither joinable nor browsable clears its card (the user's 12-16 ruling).
+    #[test]
+    fn a_browsable_world_that_isn_t_joinable_answers_with_no_join_in_its_card() {
+        let (mut o, me) = opener();
+        let browsable = |v| Facts { browsable: true, ..facts(v, vec![me]) };
+        let card = |o: &Opener| o.card.as_ref().map(|(b, v)| (StatusCard::verify(b).unwrap(), *v));
+        assert!(matches!(o.tick(s(0), 1_000, browsable(Visibility::Closed)), Some(Some(_))));
+        let (c, vis) = card(&o).expect("the card of a domain that isn't joinable");
+        assert_eq!((vis, o.card_visibility()), (CardVisibility::Lan, Some(CardVisibility::Lan)), "its reach's level");
+        assert_eq!(
+            (c.visibility, c.browsable, c.pin, c.ticket, c.ticket_expiry_unix_s),
+            (CardVisibility::Lan, true, None, [0; 8], 0)
+        );
+        assert_eq!((c.players, c.max_players, c.admins.len(), c.present), (0, 0, 0, None));
+        assert_eq!((c.label.as_str(), c.line, MemberKey(c.key)), ("Sam's domain", Some(LineId::origin().0.0), me));
+        assert_eq!(not_joinable(&c, 1_000), Some(NOT_OPEN.into()), "a join is refused before it dials");
+        assert!(!o.takes(&[0; 8], 1_000) && !o.takes(&c.ticket, 1_000), "no ticket is taken");
+        // Reaching anyone, not joinable: the card goes to any source.
+        let anyone = Facts { reach: Reach::Anyone, ..browsable(Visibility::Closed) };
+        assert!(matches!(o.tick(s(1), 1_001, anyone), Some(Some(_))));
+        assert_eq!(
+            card(&o).map(|(c, v)| (c.visibility, v)),
+            Some((CardVisibility::Internet, CardVisibility::Internet))
+        );
+        // Joinable and browsable: the full card, browsable.
+        assert!(matches!(o.tick(s(2), 1_002, browsable(Visibility::Lan)), Some(Some(_))));
+        let (c, vis) = card(&o).unwrap();
+        assert_eq!((vis, c.browsable, c.players), (CardVisibility::Lan, true, 1));
+        assert!(c.pin.is_some() && o.takes(&c.ticket, 1_002));
+        // Neither joinable nor browsable: the card goes.
+        assert_eq!(o.tick(s(3), 1_003, facts(Visibility::Closed, vec![me])), Some(None));
+        assert_eq!((o.card_visibility(), o.card.is_none()), (None, true));
     }
 
     #[test]

@@ -2195,7 +2195,7 @@ impl NetHook for MemberHook {
                         // @design-reviewer's M1 and L2 on f4ac4171). Read only when the hello carries a live ticket.
                         // No agreed world (unknown): the last agreed visibility stands (the session-row flake).
                         if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
-                            && let Some((visibility, _)) = world.access()
+                            && let Some(crate::address::WorldAccess { visibility, .. }) = world.access()
                         {
                             i.note_visibility(visibility);
                         }
@@ -2297,7 +2297,7 @@ impl NetHook for MemberHook {
         if let Some(i) = self.inviter.as_mut().filter(|i| i.address_due(now)) {
             let access = world.access();
             if let Some(card) = i.address_tick(now, access, agree.present(), agree.epoch()) {
-                let lan = i.address().and_then(|a| crate::address::card_visibility(a.visibility()));
+                let lan = i.address().and_then(crate::address::Opener::card_visibility);
                 self.command(Command::SetStatus(card.zip(lan)));
             }
         }

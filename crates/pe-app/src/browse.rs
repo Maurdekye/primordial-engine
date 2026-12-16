@@ -809,6 +809,7 @@ mod tests {
             admins: vec![],
             present: Some(present),
             line: None,
+            browsable: false,
         };
         Some((c.sign(&id).unwrap(), CardVisibility::Lan))
     }

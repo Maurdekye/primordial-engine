@@ -696,15 +696,16 @@ impl Inviter {
     pub(crate) fn address_tick(
         &mut self,
         now: HostTime,
-        access: Option<(pe_world::components::Visibility, Vec<MemberKey>)>,
+        access: Option<crate::address::WorldAccess>,
         members: Vec<MemberKey>,
         epoch: u64,
     ) -> Option<Option<Vec<u8>>> {
         // The card says "joining, try again" only once no joiner by address could be taken: the builders are full.
         let joining = self.builders.values().filter(|j| j.by_address).count() >= MAX_ADDRESS_BUILDERS;
         let a = self.address.as_mut()?;
-        let (visibility, admins) = access.unwrap_or_else(|| a.known());
-        a.tick(now, crate::net::unix_now(), crate::address::Facts { visibility, members, admins, epoch, joining })
+        let crate::address::WorldAccess { visibility, reach, browsable, admins } = access.unwrap_or_else(|| a.known());
+        let facts = crate::address::Facts { visibility, reach, browsable, members, admins, epoch, joining };
+        a.tick(now, crate::net::unix_now(), facts)
     }
 
     /// Whether the address side's once-a-second tick is due.
@@ -1998,7 +1999,14 @@ mod tests {
         let with_card = |v: Visibility, members: &[MemberKey]| {
             let (inv, _) = inviter();
             let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
-            let card = inv.address_tick(T0, Some((v, vec![me])), members.to_vec(), 0).flatten();
+            let card = inv
+                .address_tick(
+                    T0,
+                    Some(crate::address::WorldAccess { visibility: v, admins: vec![me], ..Default::default() }),
+                    members.to_vec(),
+                    0,
+                )
+                .flatten();
             let ticket = card.map(|c| pe_net_crypto::status::StatusCard::verify(&c).unwrap().ticket);
             (inv, ticket)
         };
@@ -2480,7 +2488,18 @@ mod tests {
         let (inv, _) = inviter();
         let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
         inv.set_admins(Some(&[me]), &[me], T0);
-        let card = inv.address_tick(T0, Some((pe_world::components::Visibility::Lan, vec![me])), vec![me], 0).flatten();
+        let card = inv
+            .address_tick(
+                T0,
+                Some(crate::address::WorldAccess {
+                    visibility: pe_world::components::Visibility::Lan,
+                    admins: vec![me],
+                    ..Default::default()
+                }),
+                vec![me],
+                0,
+            )
+            .flatten();
         let ticket = pe_net_crypto::status::StatusCard::verify(&card.expect("a LAN card")).unwrap().ticket;
         (inv, ticket.to_vec(), me)
     }
@@ -2504,7 +2523,7 @@ mod tests {
         assert_eq!(inv.take_acts(), vec![Act::Welcome(B)], "taken by address");
         // An agreed Closed still closes it: the card is cleared.
         let (mut inv, ticket, me) = by_address();
-        let closed = Some((pe_world::components::Visibility::Closed, vec![me]));
+        let closed = Some(crate::address::WorldAccess { admins: vec![me], ..Default::default() });
         assert_eq!(inv.address_tick(T0.plus(Duration::from_secs(1)), closed, vec![me], 0), Some(None), "cleared");
         assert!(!inv.address().unwrap().takes_token(&ticket, crate::net::unix_now()));
         // Never read: Closed, so no card is made.
@@ -2513,7 +2532,7 @@ mod tests {
         let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
         let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
         assert_eq!(inv.address_tick(T0, None, vec![me], 0), None, "no card while never read");
-        assert_eq!(inv.address().unwrap().known(), (pe_world::components::Visibility::Closed, Vec::new()));
+        assert_eq!(inv.address().unwrap().known(), crate::address::WorldAccess::default());
     }
 
     fn lan(n: u8) -> Option<std::net::SocketAddr> {
