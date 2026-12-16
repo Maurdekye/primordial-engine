@@ -14,6 +14,17 @@
 //! - **The joiner's side** ([`query`], [`resolve`]): from a socket of its own (no session needed), up to three
 //!   queries [`RETRY`] apart within [`T_STATUS_WAIT`]; then the card's signature, its build against this one's, its
 //!   "not joinable", and its ticket's expiry, before the invite is made.
+//! - **Present at** (M2's domain browser B5, option (a)): a machine connected to several domains runs each session on
+//!   a port of its own, the first on [`PORT`], and its player is present in one ([`Presence`], which the session
+//!   manager keeps). Every card names the present session's port while that session has a card
+//!   (`StatusCard::present`), and a joiner asked at another port follows it there ([`follow`], in [`resolve`] and
+//!   the browser's rows) if the same key answers there, on the IP it asked (the card names a port, never an address).
+//!   A connected session's card says the player is elsewhere (`Present::Elsewhere`): if the follow fails, its own
+//!   domain is joined where it answered. The present session's own card says it is the present one (`Present::Here`,
+//!   only off [`PORT`]): it may be the card keeper's forward ([`crate::keeper`]), which takes no connection, so a join
+//!   goes to its port or fails saying why, and never dials where it answered (@engine-architect's M on 6ba82d7c7). A
+//!   present session with no card (Closed) gives no other card its port, so where the player is stays unsaid (Q4:
+//!   "not answering").
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -22,7 +33,7 @@ use std::time::{Duration, Instant};
 use pe_net::status::Asker;
 use pe_net::udp::UdpReader;
 use pe_net_crypto::identity::{Identity, Invite, Pin};
-use pe_net_crypto::status::{StatusCard, Visibility as CardVisibility};
+use pe_net_crypto::status::{Present, StatusCard, Visibility as CardVisibility};
 use pe_seams::world_api::{ApplyOpts, Caller, Query, RefusalCode, Status, Transaction, WorldApi};
 use pe_seams::{HostTime, LineId, MemberKey};
 use pe_world::components::Visibility;
@@ -88,6 +99,61 @@ fn random8() -> [u8; 8] {
     b
 }
 
+/// Where this machine's player is present (module doc, "Present at"): the present session's port, and its latest
+/// card with its visibility while it has one. One per process, kept by the session manager ([`crate::session::Kept`]):
+/// every session's [`Opener`] reads it, the present one's writes its card into it, and the card keeper answers with
+/// that card ([`crate::keeper`]).
+#[derive(Debug, Default)]
+pub struct Presence(Mutex<PresentState>);
+
+#[derive(Debug, Default)]
+struct PresentState {
+    port: Option<u16>,
+    card: Option<(Vec<u8>, CardVisibility)>,
+}
+
+impl Presence {
+    /// The session on `port` is present now (`None`: none is). Its card comes with its opener's next tick.
+    pub fn set(&self, port: Option<u16>) {
+        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if p.port != port {
+            *p = PresentState { port, card: None };
+        }
+    }
+
+    /// The session on `port` stopped: if it was the present one, none is now.
+    pub fn ended(&self, port: u16) {
+        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if p.port == Some(port) {
+            *p = PresentState::default();
+        }
+    }
+
+    /// The present session's port.
+    pub fn port(&self) -> Option<u16> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).port
+    }
+
+    /// The present session's latest signed card and its visibility, while it has one: what the keeper answers with.
+    pub fn card(&self) -> Option<(Vec<u8>, CardVisibility)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).card.clone()
+    }
+
+    /// The present session's port while it has a card: the port other cards name.
+    fn shown_port(&self) -> Option<u16> {
+        let p = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        p.card.as_ref().and(p.port)
+    }
+
+    /// The session on `port` has `card` now: kept if it is the present one.
+    pub(crate) fn publish(&self, port: u16, card: Option<(Vec<u8>, CardVisibility)>) {
+        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if p.port == Some(port) && p.card != card {
+            p.card = card;
+        }
+    }
+}
+
 /// What the opener's card says about the session now (module doc).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
@@ -113,6 +179,11 @@ pub struct Opener {
     /// The visibility the last tick read (admission uses it between ticks).
     visibility: Visibility,
     next_tick: Option<HostTime>,
+    /// The process's [`Presence`] and this session's own port, once the session is bound (module doc, "Present at").
+    presence: Option<(Arc<Presence>, u16)>,
+    /// Where the last card said the player is, and the last card set with its visibility (for the [`Presence`]).
+    named: Option<Present>,
+    card: Option<(Vec<u8>, CardVisibility)>,
     /// Cards set (signed and handed to pe-net) and cleared, for the log and tests.
     pub cards: u64,
     pub cleared: u64,
@@ -132,8 +203,26 @@ impl Opener {
             last: None,
             visibility: Visibility::Closed,
             next_tick: None,
+            presence: None,
+            named: None,
+            card: None,
             cards: 0,
             cleared: 0,
+        }
+    }
+
+    /// This session listens on `port`, in a process whose player's presence is `presence` (module doc, "Present at").
+    pub fn set_presence(&mut self, presence: Arc<Presence>, port: u16) {
+        self.presence = Some((presence, port));
+    }
+
+    /// Where this session's card says the player is present now (module doc): the present session's port while it
+    /// has a card, as `Elsewhere`; the present session's own only off [`PORT`], as `Here`.
+    fn present(&self) -> Option<Present> {
+        let (presence, own) = self.presence.as_ref()?;
+        match presence.port() {
+            Some(p) if p == *own => (p != PORT).then_some(Present::Here(p)),
+            _ => presence.shown_port().map(Present::Elsewhere),
         }
     }
 
@@ -182,6 +271,18 @@ impl Opener {
     /// Once a second: the card pe-net is to answer with, if it changed. `Some(None)` clears it (Closed);
     /// `Some(Some(bytes))` sets a new one; `None` leaves pe-net's as it is.
     pub fn tick(&mut self, now: HostTime, now_unix_s: u64, facts: Facts) -> Option<Option<Vec<u8>>> {
+        let out = self.tick_card(now, now_unix_s, facts);
+        if let Some(c) = &out {
+            self.card = c.clone().zip(card_visibility(self.visibility));
+        }
+        // Every tick, so a session that just became present hands over the card it has.
+        if let Some((presence, own)) = &self.presence {
+            presence.publish(*own, self.card.clone());
+        }
+        out
+    }
+
+    fn tick_card(&mut self, now: HostTime, now_unix_s: u64, facts: Facts) -> Option<Option<Vec<u8>>> {
         self.next_tick = Some(now.plus(Duration::from_secs(1)));
         self.visibility = facts.visibility;
         let Some(vis) = card_visibility(facts.visibility) else {
@@ -191,6 +292,7 @@ impl Opener {
                 None
             });
         };
+        let present = self.present();
         let fresh = self.tickets.first().is_some_and(|(_, at)| now_unix_s < at.saturating_add(TICKET_EVERY.as_secs()));
         let rotated = !fresh;
         if rotated {
@@ -199,7 +301,7 @@ impl Opener {
         }
         let stale = self.last.as_ref().is_none_or(|(f, at)| {
             *f != facts || now_unix_s >= at.saturating_add(REISSUE.as_secs()) || now_unix_s < *at
-        });
+        }) || self.named != present;
         if !rotated && !stale {
             return None;
         }
@@ -227,10 +329,12 @@ impl Opener {
             build: self.build.chars().take(pe_net_crypto::status::MAX_BUILD).collect(),
             label: truncated(&self.label, pe_net_crypto::status::MAX_LABEL),
             admins,
+            present,
         };
         match card.sign(&Identity::from_seed(&self.seed)) {
             Ok(bytes) => {
                 self.last = Some((facts, now_unix_s));
+                self.named = present;
                 self.cards += 1;
                 Some(Some(bytes))
             }
@@ -408,22 +512,61 @@ pub fn not_joinable(card: &StatusCard, now_unix_s: u64) -> Option<String> {
     None
 }
 
-/// Query `addr` and make the invite its card stands for, or say why it can't be joined. `pinned`: a favourite's key,
-/// which the card must carry (the key-changed warning is the caller's, before it passes `None` to join anyway).
-pub fn resolve(addr: SocketAddr, pinned: Option<MemberKey>) -> Result<(Invite, Found), String> {
-    let found = query(addr, T_STATUS_WAIT)?;
-    let label = &found.card.label;
-    if let Some(k) = pinned
-        && k.0 != found.card.key
-    {
-        return Err(format!("{addr} now answers with another key than the one saved for {label}"));
+/// Where a card that answered at `asked` says its player is present, when that is another port of the same address
+/// (module doc, "Present at").
+pub fn redirect(card: &StatusCard, asked: SocketAddr) -> Option<SocketAddr> {
+    card.present.map(Present::port).filter(|p| *p != asked.port()).map(|p| SocketAddr::new(asked.ip(), p))
+}
+
+/// Why a card that says its domain is the present one at another port (`Present::Here`) can't be joined, when that
+/// port didn't answer with the same key: in player words.
+pub fn present_unreached(card: &StatusCard, to: SocketAddr) -> String {
+    format!(
+        "{} is in their domain on port {}, which didn't answer: it takes joins from their LAN and VPN only",
+        crate::leave::capitalized(player(MemberKey(card.key))),
+        to.port()
+    )
+}
+
+/// The card `found` that answered at `asked`, or, where it names another present port ([`redirect`]), the card there,
+/// if the same key answers there within `wait`; with the address to dial. Followed once: a card at the present port
+/// names that port. When the port doesn't answer with the same key, a card naming the player elsewhere keeps its own
+/// domain where it answered; a card naming its own domain there (`Present::Here`) can't be joined where it answered
+/// (it may be the keeper's), so that is an error, in player words.
+pub fn follow(asked: SocketAddr, found: Found, wait: Duration) -> Result<(SocketAddr, Found), String> {
+    let Some(to) = redirect(&found.card, asked) else { return Ok((asked, found)) };
+    let why = match query(to, wait) {
+        Ok(there) if there.card.key == found.card.key => return Ok((to, there)),
+        Ok(_) => format!("another key answers at {to}"),
+        Err(e) => e,
+    };
+    crate::out!("address: {asked} names {to} as where its player is; {why}");
+    match found.card.present {
+        Some(Present::Here(_)) => Err(present_unreached(&found.card, to)),
+        _ => Ok((asked, found)),
     }
+}
+
+/// Query `addr`, follow its card to where its player is present ([`follow`]), and make the invite that card stands
+/// for, or say why it can't be joined. `pinned`: a favourite's key, which the card must carry (the key-changed warning
+/// is the caller's, before it passes `None` to join anyway).
+pub fn resolve(addr: SocketAddr, pinned: Option<MemberKey>) -> Result<(Invite, Found), String> {
+    let first = query(addr, T_STATUS_WAIT)?;
+    // The saved key first, so a card with another key draws no query to the port it names (@neon-reviewer's Low 4 on
+    // 6ba82d7c7); a followed card carries the same key.
+    if let Some(k) = pinned
+        && k.0 != first.card.key
+    {
+        return Err(format!("{addr} now answers with another key than the one saved for {}", first.card.label));
+    }
+    let (at, found) = follow(addr, first, T_STATUS_WAIT)?;
+    let label = &found.card.label;
     if let Some(why) = not_joinable(&found.card, unix_now()) {
         return Err(format!("{label} can't be joined: {why}"));
     }
-    // The address asked, not the reply's source: a reply had to carry the query's nonce, but the dial goes where the
-    // player pointed (@design-reviewer's L4 on 387d0ab1).
-    Ok((found.card.invite(addr), found))
+    // The address asked (or followed to), not the reply's source: a reply had to carry the query's nonce, but the dial
+    // goes where the player pointed (@design-reviewer's L4 on 387d0ab1).
+    Ok((found.card.invite(at), found))
 }
 
 // ---- who may join: the world's Access row, changed by an admin's edit (C12) -----------------------------------
@@ -696,6 +839,46 @@ mod tests {
         let (mut o, me) = opener();
         assert_eq!(o.tick(s(0), 1_000, facts(Visibility::Closed, vec![me])), None);
         assert!(!o.takes(&[1; 8], 1_000));
+    }
+
+    /// (B5) The port a card names (module doc, "Present at"): the present session's while it has a card; its own only
+    /// off 24642; none while the present session is Closed. The present session's card goes into the presence, and a
+    /// change of the present port is signed into a new card at the next tick.
+    #[test]
+    fn every_card_names_where_the_player_is_present_while_that_session_has_a_card() {
+        let presence = Arc::new(Presence::default());
+        let named = |o: &mut Opener, t: i64, v: Visibility, me: MemberKey| {
+            o.tick(s(t), 1_000 + t as u64, facts(v, vec![me]));
+            o.card.as_ref().map(|(b, _)| StatusCard::verify(b).unwrap().present)
+        };
+        let (mut first, me) = opener();
+        first.set_presence(presence.clone(), PORT);
+        let (mut later, _) = opener();
+        later.set_presence(presence.clone(), 50_100);
+        // Only one session, present on 24642: no card names another port.
+        presence.set(Some(PORT));
+        assert_eq!(named(&mut first, 0, Visibility::Lan, me), Some(None));
+        assert!(presence.card().is_some(), "the present session's card is the presence's");
+        assert_eq!(
+            named(&mut later, 0, Visibility::Lan, me),
+            Some(Some(Present::Elsewhere(PORT))),
+            "a connected session names 24642"
+        );
+        // Travel to the session on 50100: its card names its own port (the keeper may answer for it), and the first
+        // session's names it at its next tick.
+        presence.set(Some(50_100));
+        assert_eq!(presence.card(), None, "the new present session's card comes with its tick");
+        assert_eq!(named(&mut later, 1, Visibility::Lan, me), Some(Some(Present::Here(50_100))));
+        assert_eq!(presence.card().map(|(b, _)| StatusCard::verify(&b).unwrap().label), Some("Sam's domain".into()));
+        assert_eq!(named(&mut first, 1, Visibility::Lan, me), Some(Some(Present::Elsewhere(50_100))));
+        // The present session goes Closed: no card names its port any more.
+        assert_eq!(named(&mut later, 2, Visibility::Closed, me), None);
+        assert_eq!(presence.card(), None);
+        assert_eq!(named(&mut first, 2, Visibility::Lan, me), Some(None), "where the player is stays unsaid");
+        // The present session ends: none is present.
+        presence.set(Some(50_100));
+        presence.ended(50_100);
+        assert_eq!((presence.port(), presence.card()), (None, None));
     }
 
     #[test]

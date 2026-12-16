@@ -13,16 +13,27 @@
 //!   characters, since a browser shows it.
 //! - **Never panics** on a peer's bytes: any malformed card is a [`CardError`] (transport.md 2.5).
 //!
+//! - **Present at** (version 2, M2's domain browser B5): a machine can be connected to several domains, each session on
+//!   a port of its own, and present in one. Its cards name the port of the domain it is present in
+//!   ([`StatusCard::present`]), so a join by address and a Recent row asked at one port follow the player there. The
+//!   card says which: the player is present elsewhere ([`Present::Elsewhere`]: the card's own domain can still be
+//!   joined where it answered), or this card's domain is the present one ([`Present::Here`]: join it at that port,
+//!   never where it answered, which may be the card keeper, which takes no connection).
+//!
 //! Layout (integers big-endian; a string is a length byte and its UTF-8):
-//! `"PEc1"`, key (32), issued (u64 unix s), ticket (8), ticket expiry (u64 unix s), pin flag (u8) [epoch (u64),
+//! `"PEc2"`, key (32), issued (u64 unix s), ticket (8), ticket expiry (u64 unix s), pin flag (u8) [epoch (u64),
 //! members (32)], visibility (u8), players (u16), most players (u16, 0 = no limit), joinable flag (u8)
-//! [why (string)], build (string), label (string), admins (u8, then each a string), signature (64) over
-//! [`SIGNING_PREFIX`] and everything before it.
+//! [why (string)], build (string), label (string), admins (u8, then each a string), present flag (u8: 0 none,
+//! 1 elsewhere, 2 here) [port (u16), never 0], signature (64) over [`SIGNING_PREFIX`] and everything before it.
+//! Version 1 (`"PEc1"`) is the same without the present flag; it is still read, as a card with no present port, so
+//! an older build's domain shows as another build instead of as a bad card.
 
 use crate::identity::{Identity, Invite, PeerId, Pin};
 
-/// The card's first bytes (format version 1).
-pub const MAGIC: [u8; 4] = *b"PEc1";
+/// The card's first bytes (format version 2, with the present port).
+pub const MAGIC: [u8; 4] = *b"PEc2";
+/// Version 1's first bytes: read, never written.
+pub const MAGIC_V1: [u8; 4] = *b"PEc1";
 /// What a card's signature covers first, so it can't stand for another signature of the same key.
 pub const SIGNING_PREFIX: &[u8] = b"pe.status v1\0";
 /// The longest domain label, in bytes.
@@ -88,6 +99,25 @@ fn lan_v4(v4: std::net::Ipv4Addr) -> bool {
     v4.is_private() || v4.is_link_local() || v4.is_loopback() || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 
+/// Where the machine's player is present, as a card names it (M2's B5), on the address that answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Present {
+    /// In another of the machine's domains, its session on this port: this card's domain can still be joined where
+    /// it answered.
+    Elsewhere(u16),
+    /// In this card's domain, its session on this port: a join goes there, never to where the card answered.
+    Here(u16),
+}
+
+impl Present {
+    /// The port named.
+    pub fn port(self) -> u16 {
+        match self {
+            Present::Elsewhere(p) | Present::Here(p) => p,
+        }
+    }
+}
+
 /// A status card's content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusCard {
@@ -112,6 +142,9 @@ pub struct StatusCard {
     pub label: String,
     /// The admins' names, at most [`MAX_ADMINS`].
     pub admins: Vec<String>,
+    /// Where this machine's player is present, on the address that answered (M2's B5, [`Present`]): set when a query
+    /// there should follow the player to another of the machine's ports. `None` in a version 1 card.
+    pub present: Option<Present>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +220,14 @@ impl StatusCard {
         for a in &self.admins {
             put_str(&mut b, a, MAX_NAME, "admin name")?;
         }
+        match self.present {
+            Some(p) if p.port() == 0 => return Err(CardError::Field("present port (0)")),
+            Some(p) => {
+                b.push(if matches!(p, Present::Here(_)) { 2 } else { 1 });
+                b.extend_from_slice(&p.port().to_be_bytes());
+            }
+            None => b.push(0),
+        }
         let sig = identity.sign_raw(&[SIGNING_PREFIX, &b].concat());
         b.extend_from_slice(&sig);
         Ok(b)
@@ -197,9 +238,11 @@ impl StatusCard {
         let n = bytes.len().checked_sub(64).ok_or(CardError::Malformed("too short"))?;
         let (body, sig) = bytes.split_at(n);
         let mut r = Reader(body);
-        if r.take(4)? != MAGIC {
-            return Err(CardError::Malformed("magic"));
-        }
+        let v2 = match r.take(4)? {
+            m if m == MAGIC => true,
+            m if m == MAGIC_V1 => false,
+            _ => return Err(CardError::Malformed("magic")),
+        };
         let key: PeerId = r.array()?;
         if ed25519_dalek::VerifyingKey::from_bytes(&key).is_err() {
             return Err(CardError::BadKey);
@@ -229,6 +272,14 @@ impl StatusCard {
             return Err(CardError::Malformed("admins"));
         }
         let admins = (0..n_admins).map(|_| r.string(MAX_NAME)).collect::<Result<_, _>>()?;
+        let present = match if v2 { r.u8()? } else { 0 } {
+            0 => None,
+            f @ (1 | 2) => {
+                let p = Some(r.u16()?).filter(|p| *p != 0).ok_or(CardError::Malformed("present port"))?;
+                Some(if f == 2 { Present::Here(p) } else { Present::Elsewhere(p) })
+            }
+            _ => return Err(CardError::Malformed("present flag")),
+        };
         if !r.0.is_empty() {
             return Err(CardError::Malformed("bytes left over"));
         }
@@ -245,6 +296,7 @@ impl StatusCard {
             build,
             label,
             admins,
+            present,
         })
     }
 
@@ -320,6 +372,7 @@ mod tests {
             build: "pe-app src 0123456789ab; scripts 0123456789ab; core 0123456789ab".into(),
             label: "Sam's domain".into(),
             admins: vec!["Sam".into()],
+            present: None,
         }
     }
 
@@ -330,6 +383,7 @@ mod tests {
             build: "b".repeat(MAX_BUILD),
             label: "é".repeat(MAX_LABEL / 2),
             admins: vec!["n".repeat(MAX_NAME); MAX_ADMINS],
+            present: Some(Present::Elsewhere(u16::MAX)),
             ..card(id)
         }
     }
@@ -348,6 +402,47 @@ mod tests {
         );
         let none = StatusCard { pin: None, not_joinable: Some("full".into()), admins: vec![], ..c };
         assert_eq!(StatusCard::verify(&none.sign(&id).unwrap()).unwrap(), none);
+    }
+
+    /// (B5) The present port is signed with the rest, never 0; a version 1 card (no present flag) still reads, as a
+    /// card with none.
+    #[test]
+    fn the_present_port_round_trips_and_a_version_1_card_still_reads() {
+        let id = Identity::from_seed(&[1; 32]);
+        let at = StatusCard { present: Some(Present::Elsewhere(50_123)), ..card(&id) };
+        let bytes = at.sign(&id).unwrap();
+        assert_eq!(&bytes[..4], b"PEc2");
+        assert_eq!(StatusCard::verify(&bytes).unwrap(), at);
+        let here = StatusCard { present: Some(Present::Here(50_124)), ..card(&id) };
+        assert_eq!(StatusCard::verify(&here.sign(&id).unwrap()).unwrap(), here, "elsewhere and here are told apart");
+        assert_eq!(
+            StatusCard { present: Some(Present::Here(0)), ..card(&id) }.sign(&id),
+            Err(CardError::Field("present port (0)"))
+        );
+        // Version 1: the same body without the present flag, under the same prefix.
+        let v2 = card(&id).sign(&id).unwrap();
+        let mut body = v2[..v2.len() - 64 - 1].to_vec();
+        body[..4].copy_from_slice(b"PEc1");
+        let sig = id.sign_raw(&[SIGNING_PREFIX, &body].concat());
+        let v1 = [body, sig.to_vec()].concat();
+        assert_eq!(StatusCard::verify(&v1).unwrap(), card(&id), "a version 1 card has no present port");
+        // A version 2 card cut back to version 1's length (no present flag), with a port of 0, or with a flag no
+        // version names, isn't a card.
+        let mut cut = v2[..v2.len() - 64 - 1].to_vec();
+        cut[..4].copy_from_slice(b"PEc2");
+        let resigned = [cut.clone(), id.sign_raw(&[SIGNING_PREFIX, &cut].concat()).to_vec()].concat();
+        assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("too short")));
+        let mut zero = at.sign(&id).unwrap();
+        let n = zero.len() - 64;
+        zero[n - 2..n].copy_from_slice(&[0, 0]);
+        let body = zero[..n].to_vec();
+        let resigned = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
+        assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("present port")));
+        let mut three = at.sign(&id).unwrap();
+        three[n - 3] = 3;
+        let body = three[..n].to_vec();
+        let resigned = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
+        assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("present flag")));
     }
 
     #[test]

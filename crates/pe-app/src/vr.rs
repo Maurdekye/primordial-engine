@@ -1285,6 +1285,7 @@ mod tests {
             meshes: Default::default(),
             away_notes: Default::default(),
             present: true,
+            presence: Default::default(),
             api: Default::default(),
             world: Default::default(),
             leave_wait: None,

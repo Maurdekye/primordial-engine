@@ -903,6 +903,7 @@ fn main() {
         meshes: meshes().clone(),
         away_notes: Default::default(),
         present: true,
+        presence: Default::default(),
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());
