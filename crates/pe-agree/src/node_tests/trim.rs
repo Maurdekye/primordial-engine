@@ -671,7 +671,9 @@ fn an_asker_s_lowest_gap_is_answered_while_it_asks_for_holes_above_it_each_round
             }
         }
     }
-    eprintln!("the lowest gap answered after {low:?} ticks; {holes} entries above it answered, the next hole at {next_hole}");
+    eprintln!(
+        "the lowest gap answered after {low:?} ticks; {holes} entries above it answered, the next hole at {next_hole}"
+    );
     assert!(low.is_some_and(|t| t <= 100), "the lowest gap went unanswered: each round's hole ask replaced its job");
     assert!(holes > 0, "no hole above the lowest gap was answered");
 }
