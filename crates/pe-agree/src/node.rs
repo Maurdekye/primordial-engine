@@ -3496,6 +3496,13 @@ impl Node {
         if self.past_refork_cutoff(&key, seq) || !self.fork_prev_known(&key, prev, seq) {
             return;
         }
+        // (The off-path-predecessor item; @engine-architect's guard) A fork under an entry the prediction doesn't link
+        // (another branch's, which lost at its own seq) is the author's equivocation, raised and forwarded by
+        // `found_fork`, but nothing to refork: the prediction never went under it, and following it would move the
+        // prediction onto a branch the fork rule says lost, voiding the real entries at and above `seq`.
+        if !self.prev_on_path(&key, prev, seq) {
+            return;
+        }
         let Some(winner) = self.log.next_at(&key, seq, prev).first().map(|e| e.id()) else { return };
         // (M2 F6, from F4b's reviews) Whether the prediction went down another branch at `seq`: walked back from its
         // head, since the entry there may be one it skipped and doesn't serve (back-stamped). Past what the log
@@ -4253,11 +4260,24 @@ impl Node {
         }
     }
 
+    /// (The off-path-predecessor item) Whether `prev` is the entry chain `key`'s prediction links at `seq - 1` (the
+    /// chain's start for seq 1), or the linked entry pruned at the floor with `seq` the floor's next
+    /// ([`ChainLog::floor_id`]).
+    fn prev_on_path(&self, key: &ChainKey, prev: Option<EntryRef>, seq: u64) -> bool {
+        match prev {
+            None => seq == 1,
+            Some(p) => {
+                (self.log.floor_id(key) == Some(p) && seq.checked_sub(1) == Some(self.log.floor(key)))
+                    || seq.checked_sub(1).and_then(|s| self.linked_at(key, s)).is_some_and(|(id, _)| id == p)
+            }
+        }
+    }
+
     /// (The trim; the coordinator's ruling on log-trim section 4) Whether a fork at chain `key`'s `seq` is past the
     /// refork cut-off: at or below the chain's floor (pruned), or its linked entry stamped below the later of (present
     /// less [`REFORK_WINDOW_S`]) and this member's kept frame. Two members' cut-offs differ by their presents, and for
-    /// a joiner or a member that just took a world (its kept frame is its base); a copy on the boundary may split them,
-    /// and the ladder cures it. (`keep_bytes` moves no kept frame since F6: nothing adds to `final_bytes`.)
+    /// a joiner (its kept frame is its base; a world taken moves no kept frame, as agreement isn't re-based at a take);
+    /// a copy on the boundary may split them, and the ladder cures it. (`keep_bytes` moves no kept frame since F6: nothing adds to `final_bytes`.)
     fn past_refork_cutoff(&self, key: &ChainKey, seq: u64) -> bool {
         if seq <= self.log.floor(key) {
             return true;

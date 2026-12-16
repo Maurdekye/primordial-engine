@@ -123,9 +123,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     copy past it is raised as `Equivocation`, its pair forwarded once by the member that found the fork, and dropped,
     never kept (a later re-base would otherwise relink through the lowest id). `NodeConfig::validate` refuses
     `keep_s` below the window plus 5 s. It caps how deep a cheater can force everyone to re-run; main had no cap.
-    Two members' cut-offs differ by their presents, and for a joiner or a member that just took a world (its kept
-    frame is its base) until the window has passed since; a copy on such a boundary may split them, and the ladder
-    cures it. That boundary is a stated case, not a row.
+    Two members' cut-offs differ by their presents, and for a joiner (its kept frame is its base) until the window
+    has passed since; a copy on such a boundary may split them, and the ladder cures it. That boundary is a stated
+    case, not a row. (A member that takes a world isn't such a case: agreement isn't re-based at a take, so its kept
+    frame doesn't move; @fable-reviewer.)
   - **`keep_bytes` does nothing today.** Under F6 nothing adds to `final_bytes`, so the byte cap never trims and no
     member's kept frame moves by it; nobody should count on it until it is rebuilt.
   - **What the trim doesn't bound:** entries never served are never pruned (back-stamped ones, a non-member's, and a
