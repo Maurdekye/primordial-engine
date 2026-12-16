@@ -109,6 +109,10 @@ pub struct Published {
     /// A join the invite isn't bound to (a join by address) holds the join slot: a friend with the invite builds
     /// beside it, and its `JoinReady` waits for the slot ([`AppMsg::JoinBusy`]).
     pub busy: bool,
+    /// The session's pin now: its current epoch and members, as its status card carries it. The invite's own pin is
+    /// the session's as it was at the invite's last rotation (domain browser M2: the manager tells a domain it is in
+    /// already by this).
+    pub pin_now: Option<Pin>,
 }
 
 /// Why the opener's current invite can't be passed on while a player's join holds it: it binds to that player, and a
@@ -455,6 +459,8 @@ pub struct Inviter {
     invite_life: u64,
     /// Where the session's current invite is published: the menu's "Invite a friend" and the console read it.
     invite_now: Option<InviteNow>,
+    /// The epoch and members of the latest tick, and their pin ([`Published::pin_now`]), hashed again only on a change.
+    pin_seen: Option<(u64, Vec<MemberKey>, Pin)>,
     /// The epoch as last ticked, for an invite's pin.
     epoch: u64,
     /// The `Admit` for the simulation thread to write, taken once.
@@ -507,6 +513,7 @@ impl Inviter {
             spent: std::collections::BTreeSet::new(),
             invite_life,
             invite_now: None,
+            pin_seen: None,
             epoch: 0,
             entry: None,
             admit_stamp: None,
@@ -572,8 +579,12 @@ impl Inviter {
     /// The first publication already says why it can't be used (@neon-reviewer's L1 on piece A): before the first
     /// tick a member without a known grant published a usable invite for a frame.
     pub fn with_invite_slot(mut self, slot: InviteNow) -> Inviter {
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Published { invite: self.invite.clone(), unavailable: self.unavailable(&[]), busy: false });
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Published {
+            invite: self.invite.clone(),
+            unavailable: self.unavailable(&[]),
+            busy: false,
+            pin_now: None,
+        });
         self.invite_now = Some(slot);
         self
     }
@@ -594,10 +605,21 @@ impl Inviter {
         let Some(slot) = &self.invite_now else { return };
         let unavailable = self.unavailable(members);
         let busy = unavailable.is_none() && self.join.is_some();
+        let pin_now = self.pin_seen.as_ref().map(|(_, _, p)| *p);
         let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.as_ref().is_some_and(|p| p.invite == self.invite && p.unavailable == unavailable && p.busy == busy) {
-            *s = Some(Published { invite: self.invite.clone(), unavailable, busy });
+        if !s.as_ref().is_some_and(|p| {
+            p.invite == self.invite && p.unavailable == unavailable && p.busy == busy && p.pin_now == pin_now
+        }) {
+            *s = Some(Published { invite: self.invite.clone(), unavailable, busy, pin_now });
         }
+    }
+
+    /// The pin of `epoch` and `members`, kept for [`Published::pin_now`]; hashed again only when either changed.
+    fn see_pin(&mut self, members: &[MemberKey], epoch: u64) {
+        if self.pin_seen.as_ref().is_some_and(|(e, m, _)| *e == epoch && m.as_slice() == members) {
+            return;
+        }
+        self.pin_seen = Some((epoch, members.to_vec(), self.pin_now(members, epoch)));
     }
 
     /// The session's current invite: a fresh one replaces each one used.
@@ -1289,6 +1311,7 @@ impl Inviter {
     pub(crate) fn tick(&mut self, at: &AgreeAt, now: HostTime) {
         self.tick_steps(at, now);
         // At the tick's end, whichever step returned: the invite as the tick left it (a join that just ended included).
+        self.see_pin(&at.members, at.epoch);
         self.publish(&at.members);
     }
 

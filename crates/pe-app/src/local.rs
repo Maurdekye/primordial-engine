@@ -535,7 +535,6 @@ pub fn submit_hand_mode(
     out
 }
 
-/// Submits `input` at stamp `p` on this member's chain: its entry's id if agreement took it.
 /// (Domain browser M2, B3) Sends `Release { object }` at stamp `p`: what this member holds, let go as it travels to
 /// another domain. `None` if agreement didn't take it.
 pub fn release(
@@ -548,6 +547,7 @@ pub fn release(
     send_input(chain, agree, domain, p, &Input::Release { object })
 }
 
+/// Submits `input` at stamp `p` on this member's chain: its entry's id if agreement took it.
 fn send_input(
     chain: &mut Chain,
     agree: &mut dyn Agreement,

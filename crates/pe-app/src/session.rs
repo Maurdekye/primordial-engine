@@ -1738,13 +1738,15 @@ fn travel(kept: &Kept, here: &mut Running, there: &mut Running) -> Result<(), St
     Ok(())
 }
 
-/// Why `invite`'s domain is one this machine is in already, present or connected, if it is: a session whose current
-/// invite carries the card's pin (its epoch and its members' hash, which every member's invite carries). The pin is
-/// per domain; a key is not, since one player can be in several domains (@engine-architect). Just after an epoch
-/// change a session's pin can lag the card's; the dial then meets the inviter's own refusal of a member it has
-/// (join.rs), until the card carries the domain's line (B5).
+/// Why `invite`'s domain is one this machine is in already, present or connected, if it is: a session whose pin now
+/// (its epoch and its members' hash, as its own card would carry it; [`crate::join::Published::pin_now`]) is the
+/// card's. The pin is per domain; a key is not, since one player can be in several domains (@engine-architect). Just
+/// after an epoch change a session's pin can lag the card's by a tick; the dial then meets the inviter's own refusal
+/// of a member it has (join.rs), until the card carries the domain's line (B5).
 fn already_in(invite: &Invite, present: Option<&Running>, away: &[(u32, Running)]) -> Option<String> {
-    let pin = |r: &Running| r.current_invite().and_then(|i| i.pin);
+    let pin = |r: &Running| {
+        r.invite_now.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.pin_now))
+    };
     let present = present.map(|r| (pin(r), r.label.as_str()));
     let away: Vec<_> = away.iter().map(|(_, r)| (pin(r), r.label.as_str())).collect();
     in_already(invite.pin, present, &away)
@@ -2021,7 +2023,8 @@ mod tests {
 
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
-    /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69 and 75-81): two tests running
+    /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
+    /// 82 and 83): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2609,8 +2612,8 @@ mod tests {
     #[test]
     fn after_a_travel_each_domains_end_goes_to_where_that_domain_is_now() {
         let _slot = crate::spawn::test_slot::opens_sessions();
-        let (a, a_key, at_a) = visible_opener(80, free_port());
-        let (spec_b, kept_b) = (spec(81, free_port()), kept());
+        let (a, a_key, at_a) = visible_opener(82, free_port());
+        let (spec_b, kept_b) = (spec(83, free_port()), kept());
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();

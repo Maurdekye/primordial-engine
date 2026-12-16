@@ -3263,14 +3263,20 @@ impl Sim {
     /// present, stamped at its last input's frame, before the display lead changes (@engine-architect), so nothing
     /// stays held by a hand that no longer moves. Its grasp starts open when it comes back.
     fn release_held(&mut self) {
-        let stamp = self.input_stamp.unwrap_or(Frame(0)).max(self.replica.frame()).max(self.stamp_floor);
         let domain = self.replica.domain();
         let Some(l) = &mut self.local else { return };
+        // Never below this chain's own last stamp: its edits, hand modes and admin entries move it without touching
+        // `input_stamp`, and agreement refuses an entry below it (`BelowOwnStamp`; @neon-reviewer).
+        let stamp = [self.input_stamp, l.chain.last_stamp(), Some(self.replica.frame()), Some(self.stamp_floor)]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(Frame(0));
         for i in 0..2 {
-            if let Some(object) = l.grasp.grabbed[i].take()
-                && local::release(&mut l.chain, &mut *self.agree, domain, stamp, object).is_none()
-            {
-                self.notices.push(format!("pe-app: couldn't let go of {object:?} on leaving this domain"));
+            let Some(object) = l.grasp.grabbed[i].take() else { continue };
+            match local::release(&mut l.chain, &mut *self.agree, domain, stamp, object) {
+                Some(_) => self.stats.hands[i].releases += 1,
+                None => self.notices.push(format!("pe-app: couldn't let go of {object:?} on leaving this domain")),
             }
         }
         l.grasp.sent = [false; 2];
@@ -3280,7 +3286,7 @@ impl Sim {
     /// lead, the status line, the dash's state, the mesh store and the readouts. The dash state it moves to starts
     /// empty, as a new session's does. The next tick publishes even if the replica's view hasn't moved, so the new
     /// slot and mesh store get this world at once, and the status line is shown again from its parts
-    /// (@engine-architect's read). The grasp state stays this session's.
+    /// (@engine-architect's read). Leaving presence lets go of what the hands hold first ([`Sim::release_held`]).
     fn take_presentation(&mut self, p: Presentation) {
         if self.present && !p.present {
             self.release_held();
@@ -7463,6 +7469,52 @@ pub(crate) mod tests {
         let lapsed = views.iter().find(|v| !held(v)).expect("the claim lapsed");
         assert!(!marked(lapsed), "a lapse after a re-grab is not marked as the first release");
         assert_eq!(s.stats().hands[1].releases, 1, "only the first open sent a Release");
+    }
+
+    /// (Domain browser M2, B3) A member holding a ball stops being present (Travel): its hand lets go at once by its
+    /// own `Release`, long before the claim would lapse (0.5 s), and its grasp starts open. Red with
+    /// `take_presentation` not calling `release_held`: the ball stays held until the lease runs out.
+    #[test]
+    fn leaving_presence_lets_go_of_what_the_hands_hold() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (s, slot) = in_the_ball_pit(clock.clone(), Budget::new(RATE));
+        let puppet = Puppet::default();
+        puppet.set([0.0, 3.0, 0.0], false);
+        let mut s = s.with_local(crate::world::DEV_MEMBER, [7; 32], Arc::new(puppet.clone()));
+        let mut f = 0;
+        run_frames(&mut s, &clock, &mut f, 120);
+        let ball = top_ball(&slot.newest().expect("published"));
+        let at = rig_at(&slot.newest().expect("published"), ball);
+        let held = |v: &FrameView| v.object(ball).is_some_and(|o| o.held_by.is_some());
+        puppet.set(at, false);
+        run_frames(&mut s, &clock, &mut f, 3);
+        puppet.set(at, true);
+        run_frames(&mut s, &clock, &mut f, 20);
+        assert!(held(&slot.newest().expect("published")), "held");
+        let releases = s.stats().hands[1].releases;
+        // Away: a slot of its own, no hands; the puppet's hand stays closed where it was, as a frozen hand would.
+        let away = Arc::new(FrameSlot::new());
+        s.take_presentation(Presentation {
+            present: false,
+            slot: away.clone(),
+            hands: Arc::new(Puppet::default()),
+            moves: Arc::new(pe_render::desktop_move::DesktopMoveFeed::default()),
+            shown: Arc::new(crate::shown::DisplayLead::default()),
+            status: Arc::new(pe_render::notices::StatusLine::default()),
+            link_notes: Default::default(),
+            dash_poses: Default::default(),
+            desync_choice: Default::default(),
+            meshes: Default::default(),
+            lag: None,
+            groups: None,
+            resim: None,
+            slow_frame: None,
+        });
+        assert_eq!(s.stats().hands[1].releases, releases + 1, "its own Release went out");
+        let grasp = &s.local.as_ref().expect("local").grasp;
+        assert_eq!((grasp.sent, grasp.grabbed), ([false; 2], [None; 2]), "the grasp starts open");
+        run_frames(&mut s, &clock, &mut f, 5);
+        assert!(!held(&away.newest().expect("published away")), "let go within 5 frames, not at the lease's end");
     }
 
     /// B's shown present (app.md 3, [`crate::shown`]): while the XR thread records display times, the replica runs to
