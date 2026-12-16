@@ -1401,7 +1401,7 @@ fn manage(
     view: &Mutex<View>,
     cancel: &AtomicBool,
     quitting: &AtomicBool,
-    cut: &AtomicBool,
+    cut: &Arc<AtomicBool>,
 ) -> Option<sim::LeaveOutcome> {
     let mut ordinal = first.ordinal;
     let mut current = Some(first);
@@ -1409,13 +1409,15 @@ fn manage(
     let mut away: Vec<(u32, Running)> = Vec::new();
     // (B6) The connects whose join still runs, each on a thread of its own.
     let mut joins: Vec<Pending> = Vec::new();
+    // (B6) Wants a redial's wait set aside (a connect's or a session's end): handled once the redial went.
+    let mut later: std::collections::VecDeque<Want> = std::collections::VecDeque::new();
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
     // waiting (a redial, or what arrived while one waited); and whether it is the manager's own redial.
     let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
     // (A7; C3 (b)) Where this machine last asked to join, offered again if that session removes it.
     let mut last_join: Option<(crate::address::Target, Option<MemberKey>)> = None;
     loop {
-        let w = match pending.take() {
+        let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
             // it says when that domain can be travelled to (B2). Decided by what was shown, not by the imports now: one
@@ -1472,7 +1474,7 @@ fn manage(
                 match resolve_target(&target, pinned, mine) {
                     // Before anything stops: a domain this machine is in already isn't joined again (it would stop
                     // the present one, and the inviter then refuses a member it has).
-                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away) => {
+                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away, &joins) => {
                         set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
                         continue;
                     }
@@ -1508,12 +1510,12 @@ fn manage(
                 match resolve_target(&target, pinned, mine) {
                     // The card can take seconds to answer: a Quit meanwhile starts nothing more.
                     Ok(_) if quitting.load(Ordering::Acquire) => break,
-                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away) => {
+                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away, &joins) => {
                         set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
                     }
                     Ok((invite, label)) => {
                         ordinal += 1;
-                        match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, ordinal) {
+                        match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, cut, ordinal) {
                             Ok(p) => joins.push(p),
                             Err(e) => set_view(view, |v| v.failure = Some(format!("Couldn't connect: {e}"))),
                         }
@@ -1553,6 +1555,11 @@ fn manage(
                     // wait early.
                     disconnect(r, cut);
                 }
+                continue;
+            }
+            Want::Travel(id) if let Some(p) = joins.iter().find(|p| p.id == id) => {
+                let label = p.label.clone();
+                set_view(view, |v| v.failure = Some(format!("Couldn't travel: {label} is still joining")));
                 continue;
             }
             Want::Travel(id) => {
@@ -1668,7 +1675,14 @@ fn manage(
                 "address: {addr}'s players changed during the join; dialling again ({} of {ADDRESS_REDIALS})",
                 redials + 1
             );
-            let got = rx.recv_timeout(ADDRESS_REDIAL_AFTER);
+            // A connect's or a session's end meanwhile is no player's want: it is kept for after the redial.
+            let until = Instant::now() + ADDRESS_REDIAL_AFTER;
+            let got = loop {
+                match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(w @ (Want::Joined(_) | Want::Ended(..))) => later.push_back(w),
+                    got => break got,
+                }
+            };
             let stopped = cancel.load(Ordering::Acquire) || quitting.load(Ordering::Acquire);
             match after_redial_wait(got, stopped, Want::JoinAddress(addr, pinned)) {
                 RedialStep::Redial(w) => {
@@ -1774,13 +1788,19 @@ fn travel(kept: &Kept, here: &mut Running, there: &mut Running) -> Result<(), St
 /// card's. The pin is per domain; a key is not, since one player can be in several domains (@engine-architect). Just
 /// after an epoch change a session's pin can lag the card's by a tick; the dial then meets the inviter's own refusal
 /// of a member it has (join.rs), until the card carries the domain's line (B5).
-fn already_in(invite: &Invite, present: Option<&Running>, away: &[(u32, Running)]) -> Option<String> {
+fn already_in(
+    invite: &Invite,
+    present: Option<&Running>,
+    away: &[(u32, Running)],
+    joins: &[Pending],
+) -> Option<String> {
     let pin = |r: &Running| {
         r.invite_now.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.pin_now))
     };
     let present = present.map(|r| (pin(r), r.label.as_str()));
     let away: Vec<_> = away.iter().map(|(_, r)| (pin(r), r.label.as_str())).collect();
-    in_already(invite.pin, present, &away)
+    let joining: Vec<_> = joins.iter().map(|p| (p.pin, p.label.as_str())).collect();
+    in_already(invite.pin, present, &away, &joining)
 }
 
 /// [`already_in`] over the sessions' pins and labels.
@@ -1788,19 +1808,21 @@ fn in_already(
     card: Option<pe_net_crypto::identity::Pin>,
     present: Option<(Option<pe_net_crypto::identity::Pin>, &str)>,
     away: &[(Option<pe_net_crypto::identity::Pin>, &str)],
+    joining: &[(Option<pe_net_crypto::identity::Pin>, &str)],
 ) -> Option<String> {
     let card = card?;
     if let Some((_, label)) = present.filter(|(p, _)| *p == Some(card)) {
         return Some(format!("you're in {label} already"));
     }
-    away.iter()
-        .find(|(p, _)| *p == Some(card))
-        .map(|(_, label)| format!("you're connected to {label} already: travel there"))
+    if let Some((_, label)) = away.iter().find(|(p, _)| *p == Some(card)) {
+        return Some(format!("you're connected to {label} already: travel there"));
+    }
+    joining.iter().find(|(p, _)| *p == Some(card)).map(|(_, label)| format!("you're connecting to {label} already"))
 }
 
 /// Whether the menu shows a connected domain as still importing.
 fn shows_importing(view: &Mutex<View>) -> bool {
-    view.lock().unwrap_or_else(|e| e.into_inner()).connected.iter().any(|c| !c.ready)
+    view.lock().unwrap_or_else(|e| e.into_inner()).connected.iter().any(|c| !c.ready && !c.joining)
 }
 
 /// The menu's list of connected domains, from `away`, then the connects still joining.
@@ -1833,6 +1855,8 @@ struct Pending {
     id: u32,
     label: String,
     role: Role,
+    /// Its card's pin: a Join or Connect to the same domain meanwhile is refused (the already-in guard).
+    pin: Option<pe_net_crypto::identity::Pin>,
     /// The join's own cancel ([`start_with`]'s).
     cancel: Arc<AtomicBool>,
     /// Cancelled, and the session the thread made if it finished first. The thread and the manager take it under its
@@ -1858,6 +1882,7 @@ impl Pending {
 
 /// (B6) Starts `invite`'s join in the background as session `id`, on a thread (`pe-connect`) that leaves the
 /// session in the slot and asks [`Want::Joined`], or reports its failure as [`Want::Ended`].
+#[allow(clippy::too_many_arguments)]
 fn start_connect(
     spec: &Spec,
     kept: &Kept,
@@ -1865,6 +1890,7 @@ fn start_connect(
     label: String,
     asked: (crate::address::Target, Option<MemberKey>),
     tx: &Sender<Want>,
+    cut: &Arc<AtomicBool>,
     id: u32,
 ) -> std::io::Result<Pending> {
     // The test fault is the first session's alone (app.md 4.1, D5): no replica after it takes it.
@@ -1872,7 +1898,11 @@ fn start_connect(
         crate::out!("FAULT INJECTION: the test fault ended with session 1; later sessions run without it");
     }
     let role = Role::Joiner { opener: MemberKey(invite.key) };
+    let pin = invite.pin;
     let cancel = Arc::new(AtomicBool::new(false));
+    // A session the thread finishes after a cancel leaves as the manager's would: in full, unless the run's final
+    // leave was cut short (a second Quit) (@neon-reviewer).
+    let cut = cut.clone();
     let slot = Arc::new(Mutex::new((false, None)));
     let (spec, kept, tx, c, sl, name) =
         (spec.clone(), kept.clone(), tx.clone(), cancel.clone(), slot.clone(), label.clone());
@@ -1884,7 +1914,7 @@ fn start_connect(
                 let mut s = sl.lock().unwrap_or_else(|e| e.into_inner());
                 if s.0 {
                     drop(s);
-                    disconnect(r, &AtomicBool::new(true));
+                    disconnect(r, &cut);
                 } else {
                     s.1 = Some(r);
                     drop(s);
@@ -1897,7 +1927,7 @@ fn start_connect(
             }
         }
     })?;
-    Ok(Pending { id, label, role, cancel, slot })
+    Ok(Pending { id, label, role, pin, cancel, slot })
 }
 
 /// (B1) Joins `invite`'s domain in the background as session `id`: it runs beside the present one with
@@ -2687,25 +2717,31 @@ mod tests {
         let x = Pin { epoch: 3, members: [1; 32] };
         let y = Pin { epoch: 1, members: [2; 32] };
         let z = Pin { epoch: 2, members: [3; 32] };
+        let none: &[(Option<Pin>, &str)] = &[];
         assert_eq!(
-            in_already(Some(y), Some((Some(z), "Z")), &[(Some(x), "X")]),
+            in_already(Some(y), Some((Some(z), "Z")), &[(Some(x), "X")], none),
             None,
             "Y is no domain of this machine's"
         );
         assert_eq!(
-            in_already(Some(x), Some((Some(z), "Z")), &[(Some(x), "X")]).as_deref(),
+            in_already(Some(x), Some((Some(z), "Z")), &[(Some(x), "X")], none).as_deref(),
             Some("you're connected to X already: travel there")
         );
         assert_eq!(
-            in_already(Some(z), Some((Some(z), "Z")), &[(Some(x), "X")]).as_deref(),
+            in_already(Some(z), Some((Some(z), "Z")), &[(Some(x), "X")], none).as_deref(),
             Some("you're in Z already")
         );
-        assert_eq!(in_already(None, Some((None, "Z")), &[]), None, "a card with no pin names no domain");
+        assert_eq!(in_already(None, Some((None, "Z")), none, none), None, "a card with no pin names no domain");
         let later = Pin { epoch: 4, ..x };
         assert_eq!(
-            in_already(Some(later), None, &[(Some(x), "X")]),
+            in_already(Some(later), None, &[(Some(x), "X")], none),
             None,
             "another epoch's pin misses: the inviter refuses"
+        );
+        // (B6) A connect still joining counts too.
+        assert_eq!(
+            in_already(Some(y), Some((Some(z), "Z")), &[(Some(x), "X")], &[(Some(y), "Y")]).as_deref(),
+            Some("you're connecting to Y already")
         );
     }
 
