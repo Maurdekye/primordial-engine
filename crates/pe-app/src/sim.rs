@@ -1067,6 +1067,11 @@ struct ApiLoop {
 #[cfg(test)]
 pub(crate) static REFUSE_IMAGE: std::sync::Mutex<Option<(MemberKey, MemberKey)>> = std::sync::Mutex::new(None);
 
+/// Tests only: a joiner whose key is here holds its join before the import (it asks no donor for the world), so a
+/// session test's quit lands mid-join however late a loaded machine runs it.
+#[cfg(test)]
+pub(crate) static HOLD_IMPORT: std::sync::Mutex<Vec<MemberKey>> = std::sync::Mutex::new(Vec::new());
+
 /// What net.rs does on the simulation thread (@shader-lang). Admission is decided from the agreed
 /// governance, which lives here with agreement, and carried out through pe-net's control end, which the hook owns.
 /// What the network hook may ask of the world (app.md 4: a join's M1 limit, and what this machine can serve).
@@ -2397,9 +2402,15 @@ impl Sim {
         self.drive_hold();
         let mut acts = Vec::new();
         let up = self.links_now();
+        #[cfg(test)]
+        let held =
+            self.local_member().is_some_and(|me| HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).contains(&me));
+        #[cfg(not(test))]
+        let held = false;
         let Some(run) = &mut self.image_join else { return };
         if let (None, Some(inviter)) = (&run.joiner, run.inviter)
             && now.secs_since(run.started) >= DONOR_GRACE.as_secs_f64()
+            && !held
         {
             let order = self.agree.donors(inviter, &up, p);
             let rate = u64::from(self.clock.rate_hz());

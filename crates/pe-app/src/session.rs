@@ -4194,6 +4194,10 @@ mod tests {
     /// cancelled. A plays on alone and joinable. Red with the cancel off [V]: B's quit waited for the import
     /// (agreement refused the `Leave` until then) and ended `Settled` after 0.93 s on an idle machine; under load, an
     /// import slower than the bound ends `NotSent` (the quit row above). With it, the quit ended in 0.27 s.
+    ///
+    /// B's import is held (`sim::HOLD_IMPORT`), so the quit lands mid-join however late a loaded machine runs it: with
+    /// no hold, B's import settled first under pe-app's parallel run (`Settled { after: 197.7 ms }`, 2 of 2 full runs).
+    /// The row waits past `DONOR_GRACE` before quitting to show the hold, not the timing, keeps the join open.
     #[test]
     fn a_quit_before_the_import_cancels_the_join() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -4204,6 +4208,15 @@ mod tests {
         let a_key = a.me.expect("A's member");
         let (spec_b, kept_b) = (spec(85, free_port()), kept());
         let own = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
+        let b_key = own.me.expect("B's member");
+        crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).push(b_key);
+        struct Release(MemberKey);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
+            }
+        }
+        let _release = Release(b_key);
         let mb = Manager::spawn(spec_b, kept_b, own).expect("its manager");
         let ask = mb.asker();
         assert!(ask.ask(Want::Join(Invite::decode(a.invite().expect("A's invite")).unwrap())));
@@ -4217,7 +4230,8 @@ mod tests {
             ask.view()
         );
         assert_eq!(ask.view().role, Some(Role::Joiner { opener: a_key }), "B is admitted");
-        // At once: the import waits `DONOR_GRACE` (1 s) before B even asks for the world.
+        // Past `DONOR_GRACE` (1 s), when B would ask for the world: its import is held, so the join is still open.
+        std::thread::sleep(sim::DONOR_GRACE * 2);
         let asked = Instant::now();
         let outcome = mb.quit();
         let took = asked.elapsed();
