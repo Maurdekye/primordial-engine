@@ -2538,6 +2538,8 @@ elsewhere.
     several advances (`poll_hold`), each frame's filtered by the heads vouched at the ask, and its job starts once
     they are all in. The timed 3-min row's donor read 594 frames back from disk on the ask's tick,
     9.4 ms of a 17.1 ms tick on a hosted runner [V]. Counted: `hold_preps_deferred`, `hold_prep_advances_most`.
+    This budget is the replica's alone: pe-agree's range answers read back from its spill on a budget of their own,
+    also 48, so the worst advance reads about 96 frames back from disk (@engine-architect's bound for that trim).
 - **The set vector comes from standing fold marks.** `set_at(k)` was a fold from the tail. A member far behind
   holds the tail far back (2456 frames, 9.6 ms, in row 5's 30 s case [V]).
   - The set cursor folds forward with the live line, at most 150 frames an advance, and marks every 64 frames
