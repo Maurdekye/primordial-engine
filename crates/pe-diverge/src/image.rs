@@ -242,6 +242,10 @@ impl Diverge {
         if !matches!(why, ImageRefusal::NotYet { .. }) {
             self.images.answered.insert(asker, asked);
         }
+        if why == ImageRefusal::NotHeld {
+            // As a refusal at the ask: a take of mine started since it surfaced is noted against the asker.
+            self.note_refused_taker(asker, bound);
+        }
         self.counters.image_refused += 1;
         self.send(asker, Msg::ImageRefused { at: Key::new(line, bound), root: Hash::ZERO, why });
     }
@@ -277,15 +281,15 @@ impl Diverge {
             Some(ImageRefusal::NotPresent)
         } else if self.line.is_some_and(|l| l != at.line)
             || at_least.is_some_and(|l| l > at.frame)
-            || self.unservable.is_some_and(|u| at_least.is_some_and(|l| l >= u))
             || self.taking_at_or_below(at.frame)
         {
-            // (M2 F6, @coordinator-opus's condition 3) A world I know lacks something I couldn't apply, or (S1, the
-            // no-keeper serve guard) an entry I hold, is no world to give: an ask that needs a state at or above that
-            // frame is refused (one with a lower bound below it is served a state below it: `hold_at` passes over
-            // those). And while I take a world myself, mine at or above
-            // the desync's frame is the one I'm replacing: two members taking from each other at once both fail and
-            // stand, rather than swap worlds (@fable-reviewer's item 5).
+            // While I take a world myself, mine at or above the desync's frame is the one I'm replacing: two members
+            // taking from each other at once both fail and stand, rather than swap worlds (@fable-reviewer's item 5).
+            // A world lacking something (`unservable`: an action I couldn't apply, F6's condition 3, or an entry I
+            // hold, S1's no-keeper guard) is not refused here (S1, @coordinator-opus's ruling (c)): the ask surfaces,
+            // and the driver's hold answers it, as only the driver knows whether a fetch, take or catch-up that brings
+            // the lack in is under way (wait, `NotYet`) or not (`NotHeld`). [`Self::serve_image`] still refuses any
+            // state at or above that frame, whatever the driver names.
             Some(ImageRefusal::NotHeld)
         } else if let Some(ns) = cooling {
             let retry_after_us = u64::try_from(ns).unwrap_or(0).div_ceil(1000).max(1);

@@ -419,14 +419,19 @@ the replay evidence, section 6), then decides, in this order:
    script. A gone module takes no world: the world it would take names the same module [C].
 2. **A late action this machine couldn't apply** (its replica reports it: `RerunStatus::unapplied_from`, a lost change, and
    a module that was gone and has since arrived counts too [C]): a failed self-check. It takes the
-   desynced peers' world at any `n`, with no prompt. Such a machine also refuses an image ask whose lower bound is at
-   or above that frame (`NotHeld`), so nobody takes a world lacking it [C, condition 3]; an ask with a
-   lower bound below it is served a state below it (`hold_at` passes over the rest).
+   desynced peers' world at any `n`, with no prompt. Such a machine also serves no state at or above that frame, so
+   nobody takes a world lacking it [C, condition 3]; an ask with a lower bound below it is served a state below it
+   (`hold_at` passes over the rest).
    The same serving guard (not the self-check) covers entries a machine holds that its world lacks
    (`RerunStatus::lacked_from`: a joiner's late entries below its import, until its history fetch's swap brings them
    in; for good once it gave that fetch up with no member keeping the history). Its images are refused from the
    lower of the two frames (`desync::unservable`) [S1, @fable-reviewer's no-keeper case, @engine-architect's shape]:
    once agreement no longer shows it those entries, its hold's own check (`entries_past`) stops catching them.
+   An ask whose lower bound is at or above that frame is not refused at the ask [S1, @coordinator-opus's ruling (c)]:
+   it surfaces, and the driver's hold answers it (`HoldAt::Lacking`). pe-app answers `NotYet` with a fixed wait while
+   a history fetch, take or catch-up that brings the lack in is under way, since such a donor serves within seconds
+   and a `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
+   `serve_image` refuses a state at or above that frame (`NotHeld`).
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
