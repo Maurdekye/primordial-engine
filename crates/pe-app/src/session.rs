@@ -155,8 +155,9 @@ pub struct Kept {
 impl Kept {
     /// What a domain connected in the background starts with (domain browser M2, B1): a frame slot, status line, dash
     /// state and invite slot of its own that nothing draws or reads, no hands and no locomotion (absent), and no
-    /// captures; its voice end is kept, not handed to the voice thread. It shares the host clock and the quit. Its session installs none of the dash's services, and its
-    /// simulation takes none of the console's asks and beats no stall watch ([`Kept::present`]).
+    /// captures; its voice end is kept, not handed to the voice thread. It shares the host clock and the quit. Its
+    /// session builds the dash's services but installs none, and its simulation takes none of the console's asks and
+    /// beats no stall watch ([`Kept::present`]).
     pub fn away(&self) -> Kept {
         let none: Arc<dyn pe_seams::HandFeed> = Arc::new(Absent);
         Kept {
@@ -287,6 +288,8 @@ pub struct Running {
     voice_end: Option<SharedVoiceEnd>,
     /// Where its console reply codes go, put in the process's slot ([`Kept::replies`]) while present (B2).
     replies: Option<Sender<Reply>>,
+    /// (A7; C3 (b)) The address this session joined, offered again if that domain removes this machine.
+    asked: Option<(crate::address::Target, Option<MemberKey>)>,
     ports: Option<Ports>,
     mcp: Option<McpThread>,
     attester: Option<AttesterThread>,
@@ -622,6 +625,7 @@ pub fn start_with(
         voice,
         voice_end,
         replies,
+        asked: None,
         ports: None,
         mcp: None,
         attester: None,
@@ -1129,23 +1133,30 @@ pub enum Want {
     Cancel,
     /// End the run: leave the session, or stop a join, and end the manager.
     Quit,
-    /// The running join failed while it imported (the Sim's callback): back to a session of this machine's own.
-    JoinFailed(String),
-    /// (Join alignment A7) This machine's own fold ended its membership (the Sim's callback): back to a session of its
-    /// own, saying why; offered to ask to join again only after a void `Admit` (C3 (b)).
-    Removed(crate::join::OwnEnd, String),
+    /// A session's end (the Sim's callbacks), by the session's id (its ordinal): the present one's goes back to a
+    /// session of this machine's own, saying why; a connected one's is disconnected, saying why. Routed by where that
+    /// session is when the end arrives, so a Travel since it started can't misroute it (@engine-architect's High on
+    /// B2).
+    Ended(u32, End, String),
     /// (Domain browser M2, background connect) Join the domain at this address in the background: this machine stays
     /// present where it is, and the new domain runs connected beside it ([`View::connected`]), at most
     /// [`MAX_DOMAINS`] in all.
     Connect(crate::address::Target, Option<MemberKey>),
     /// Leave the connected domain with this id ([`Connected::id`]).
     Disconnect(u32),
-    /// A connected domain's join failed, or this machine's membership there ended (the Sim's callbacks): it is
-    /// disconnected, saying why. The present domain is left as it is.
-    Dropped(u32, String),
     /// (B2) Be present in the connected domain with this id, without joining again: the present domain becomes a
     /// connected one. Refused while that domain still imports.
     Travel(u32),
+}
+
+/// How a session ended ([`Want::Ended`]).
+#[derive(Clone, Debug)]
+pub enum End {
+    /// Its join failed while it imported.
+    JoinFailed,
+    /// (Join alignment A7) This machine's own fold ended its membership: offered to ask to join again only after a
+    /// void `Admit` (C3 (b)).
+    Removed(crate::join::OwnEnd),
 }
 
 /// A swap's step, for the menu (D2: the step, a count of seconds, the bound when it is long).
@@ -1410,9 +1421,10 @@ fn manage(
     loop {
         let w = match pending.take() {
             Some(w) => w,
-            // While a connected domain still imports, the menu's list is read again every IMPORT_POLL, so it says
-            // when that domain can be travelled to (B2).
-            None if away.iter().any(|(_, r)| r.importing()) => match rx.recv_timeout(IMPORT_POLL) {
+            // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
+            // it says when that domain can be travelled to (B2). Decided by what was shown, not by the imports now: one
+            // that ends between the refresh and this check is still shown (@neon-reviewer's Medium).
+            None if shows_importing(view) => match rx.recv_timeout(IMPORT_POLL) {
                 Ok(w) => w,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     show_away(view, &away);
@@ -1479,15 +1491,18 @@ fn manage(
                     }
                 }
             }
-            Want::JoinFailed(why) => {
-                set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
-                Start::Open
-            }
-            Want::Removed(end, why) => {
-                let offer = rejoin_offer(end, &last_join);
-                set_view(view, |v| (v.failure, v.rejoin) = (Some(why), offer));
-                Start::Open
-            }
+            Want::Ended(id, end, why) if current.as_ref().is_some_and(|r| r.ordinal == id) => match end {
+                End::JoinFailed => {
+                    set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                    Start::Open
+                }
+                End::Removed(end) => {
+                    let asked = current.as_ref().and_then(|r| r.asked.clone());
+                    let offer = rejoin_offer(end, &asked);
+                    set_view(view, |v| (v.failure, v.rejoin) = (Some(why), offer));
+                    Start::Open
+                }
+            },
             Want::Connect(target, pinned) => {
                 if let Some(why) = connect_refusal(away.len()) {
                     set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
@@ -1505,6 +1520,7 @@ fn manage(
                         if let Some(mut r) = connect(spec, kept, invite, view, cancel, tx, ordinal) {
                             // The domain's name as its card gave it ("Sam's domain"), for the Sessions page.
                             r.label = label;
+                            r.asked = Some((target.clone(), pinned));
                             away.push((ordinal, r));
                         }
                         show_away(view, &away);
@@ -1562,7 +1578,8 @@ fn manage(
                 show_away(view, &away);
                 continue;
             }
-            Want::Dropped(id, why) => {
+            // A connected domain's end disconnects it; one of a session that is gone already is nothing.
+            Want::Ended(id, _, why) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
                     let label = r.label.clone();
@@ -1597,6 +1614,9 @@ fn manage(
         ordinal += 1;
         let before = view.lock().unwrap_or_else(|e| e.into_inner()).failure.clone();
         current = swap_in(spec, kept, &next, view, cancel, quitting, tx, &mut ordinal);
+        if let Some(r) = current.as_mut().filter(|r| matches!(r.role, Role::Joiner { .. })) {
+            r.asked = last_join.clone();
+        }
         // A join by address the opener refused because its players changed meanwhile (another joiner admitted first,
         // or a member gone): dial again with the card as it is now, its builds kept in the cache (app.md 4.3).
         // This attempt's failure only: the line stays until dismissed, and a joiner that got in has none new.
@@ -1745,6 +1765,11 @@ fn in_already(
         .map(|(_, label)| format!("you're connected to {label} already: travel there"))
 }
 
+/// Whether the menu shows a connected domain as still importing.
+fn shows_importing(view: &Mutex<View>) -> bool {
+    view.lock().unwrap_or_else(|e| e.into_inner()).connected.iter().any(|c| !c.ready)
+}
+
 /// The menu's list of connected domains, from `away`.
 fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
     let list = away
@@ -1755,7 +1780,7 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
 }
 
 /// (B1) Joins `invite`'s domain in the background as session `id`: it runs beside the present one with
-/// [`Kept::away`]'s presentation and [`Spec::away`]'s port, and its failure or end comes back as [`Want::Dropped`],
+/// [`Kept::away`]'s presentation and [`Spec::away`]'s port, and its failure or end comes back as [`Want::Ended`],
 /// never touching the present domain. `None`, with the failure line set, if the join didn't complete.
 fn connect(
     spec: &Spec,
@@ -1777,10 +1802,10 @@ fn connect(
     let removed = tx.clone();
     let ends = Ends {
         join_failed: Box::new(move |why| {
-            let _ = failed.send(Want::Dropped(id, why));
+            let _ = failed.send(Want::Ended(id, End::JoinFailed, why));
         }),
-        removed: Box::new(move |_, why| {
-            let _ = removed.send(Want::Dropped(id, why));
+        removed: Box::new(move |end, why| {
+            let _ = removed.send(Want::Ended(id, End::Removed(end), why));
         }),
     };
     let mut ready = || {
@@ -1856,13 +1881,15 @@ fn swap_in(
         v.step = Some(step);
         v.role = None;
     });
+    // This session's id is its ordinal: its ends name it, whichever domain is present when they come.
+    let id = *ordinal;
     let failed = tx.clone();
     let on_failed: Box<dyn FnOnce(String) + Send> = Box::new(move |why| {
-        let _ = failed.send(Want::JoinFailed(why));
+        let _ = failed.send(Want::Ended(id, End::JoinFailed, why));
     });
     let removed = tx.clone();
     let on_removed: Box<dyn FnOnce(crate::join::OwnEnd, String) + Send> = Box::new(move |end, why| {
-        let _ = removed.send(Want::Removed(end, why));
+        let _ = removed.send(Want::Ended(id, End::Removed(end), why));
     });
     // The join's last chance to be cancelled (L2): under the view's lock, as Asker::ask's Cancel.
     let mut ready = || {
@@ -1994,7 +2021,8 @@ mod tests {
 
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
-    /// (7, 21-25, 42, 51 in vr.rs, 72, 74): two tests running at once with one seed would share a key, a folder of
+    /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69 and 75-81): two tests running
+    /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
         let dir = std::env::temp_dir().join(format!("pe-app-session-{}-{seed}", std::process::id()));
@@ -2414,7 +2442,7 @@ mod tests {
     }
 
     /// (B1) A connected domain that drops (its join failed, or its membership ended: the Sim's callbacks send
-    /// [`Want::Dropped`]) is disconnected with a line naming it, and the present domain is left as it is; A sees B go.
+    /// [`Want::Ended`]) is disconnected with a line naming it, and the present domain is left as it is; A sees B go.
     /// The row sends the want itself, as the callbacks do: a removal needs a kick, which is another row's.
     #[test]
     fn a_dropped_connected_domain_is_disconnected_and_the_present_one_stays() {
@@ -2429,7 +2457,7 @@ mod tests {
         assert!(until(LIVENESS, || ask.view().connected.len() == 1), "B connected: {:?}", ask.view());
         let c = ask.view().connected[0].clone();
         assert!(c.label.contains("domain"), "the card's name for A's domain: {:?}", c.label);
-        assert!(ask.ask(Want::Dropped(c.id, "removed by an admin".into())));
+        assert!(ask.ask(Want::Ended(c.id, End::JoinFailed, "removed by an admin".into())));
         assert!(until(LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
         let v = ask.view();
         assert_eq!(v.failure, Some(format!("Disconnected from {}: removed by an admin", c.label)));
@@ -2572,6 +2600,56 @@ mod tests {
             None,
             "another epoch's pin misses: the inviter refuses"
         );
+    }
+
+    /// (B2; @engine-architect's High) After B travels from its own domain P to A's T, the ends route by where each
+    /// session is now: P's end disconnects P (B stays present in T, with P's line), and then T's end takes B back to a
+    /// domain of its own (the present path), never the other way round. The row sends the ends as the callbacks do,
+    /// each naming its session.
+    #[test]
+    fn after_a_travel_each_domains_end_goes_to_where_that_domain_is_now() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(80, free_port());
+        let (spec_b, kept_b) = (spec(81, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        let t = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Travel(t)));
+        assert!(
+            until(LIVENESS, || ask.view().step.is_none() && ask.view().role == Some(Role::Joiner { opener: a_key })),
+            "B travelled to A's domain: {:?}",
+            ask.view()
+        );
+        let p = ask.view().connected[0].clone();
+        assert!(matches!(p.role, Role::Opener { .. }), "B's own domain is the connected one: {p:?}");
+
+        // The domain B left ends: it is disconnected, and B stays in A's.
+        assert!(ask.ask(Want::Ended(p.id, End::JoinFailed, "its link closed".into())));
+        assert!(until(LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!(v.failure, Some(format!("Disconnected from {}: its link closed", p.label)));
+        assert_eq!(
+            (v.role, kept_b.slot.world()),
+            (Some(Role::Joiner { opener: a_key }), 2),
+            "B is still in A's domain"
+        );
+        ask.dismiss();
+
+        // The domain B is in ends: the present path takes B to a domain of its own.
+        assert!(ask.ask(Want::Ended(t, End::JoinFailed, "removed by an admin".into())));
+        assert!(
+            until(LIVENESS, || ask.view().step.is_none() && matches!(ask.view().role, Some(Role::Opener { .. }))),
+            "B opened a domain of its own: {:?}",
+            ask.view()
+        );
+        assert_eq!(ask.view().failure.as_deref(), Some("Couldn't join: removed by an admin"));
+        assert_eq!(kept_b.slot.world(), 3, "a new world of B's own");
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
     }
 
     /// (B2) Travel to an id that isn't connected is refused with a line, and nothing changes. Red with the manager

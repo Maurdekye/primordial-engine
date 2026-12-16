@@ -234,6 +234,12 @@ impl State {
                 self.releasing.push(slot);
             }
         }
+        // An end handed over again after a Travel (B2) held what arrived while its domain wasn't present: seconds old,
+        // so it is dropped, not played now (@neon-reviewer).
+        if let Some(e) = &end {
+            let mut e = e.lock().unwrap_or_else(|e| e.into_inner());
+            while e.poll().is_some() {}
+        }
         self.end = end;
     }
 

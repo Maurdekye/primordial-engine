@@ -3259,12 +3259,32 @@ impl Sim {
         self
     }
 
+    /// (B3, release at travel) What this member's hands hold is let go by its own `Release` entries as it stops being
+    /// present, stamped at its last input's frame, before the display lead changes (@engine-architect), so nothing
+    /// stays held by a hand that no longer moves. Its grasp starts open when it comes back.
+    fn release_held(&mut self) {
+        let stamp = self.input_stamp.unwrap_or(Frame(0)).max(self.replica.frame()).max(self.stamp_floor);
+        let domain = self.replica.domain();
+        let Some(l) = &mut self.local else { return };
+        for i in 0..2 {
+            if let Some(object) = l.grasp.grabbed[i].take()
+                && local::release(&mut l.chain, &mut *self.agree, domain, stamp, object).is_none()
+            {
+                self.notices.push(format!("pe-app: couldn't let go of {object:?} on leaving this domain"));
+            }
+        }
+        l.grasp.sent = [false; 2];
+    }
+
     /// (B2) Show itself to `p` from now on, between ticks: the slot it publishes to, the feeds it reads, the display
     /// lead, the status line, the dash's state, the mesh store and the readouts. The dash state it moves to starts
     /// empty, as a new session's does. The next tick publishes even if the replica's view hasn't moved, so the new
     /// slot and mesh store get this world at once, and the status line is shown again from its parts
     /// (@engine-architect's read). The grasp state stays this session's.
     fn take_presentation(&mut self, p: Presentation) {
+        if self.present && !p.present {
+            self.release_held();
+        }
         *p.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
         p.dash_poses.clear();
         p.desync_choice.clear();
@@ -4655,7 +4675,9 @@ impl Sim {
         // again, to both hands, at the next tick if agreement refused either (`TooLate` on a member behind, or
         // `BelowOwnStamp`): sending the mode again to a hand that has it changes nothing (@design-reviewer's L1). A
         // member that is leaving sends none.
-        if let (false, Some(feel), Some(l), Some(view)) = (leaving, &self.hand_feel, &mut self.local, &self.published)
+        // The console's hand feel is the present domain's: a connected one leaves the ask for it (B2).
+        if let (false, true, Some(feel), Some(l), Some(view)) =
+            (leaving, self.present, &self.hand_feel, &mut self.local, &self.published)
             && let Some(mode) = feel.take_pending()
         {
             let sent =
