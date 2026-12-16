@@ -16,7 +16,11 @@
 //!   (`Want::Connect`). It asks nothing first, since nothing is left. It is off while a swap runs, and once the
 //!   player is in [`crate::session::MAX_DOMAINS`] domains.
 //! - **Connected** (B7): while the player is connected to domains besides the present one, a section after "This
-//!   domain" lists each, with Disconnect, which asks first (`Want::Disconnect`). Travel joins it with B2.
+//!   domain" lists each, with Travel (`Want::Travel`, once its world is in) and Disconnect, which asks first
+//!   (`Want::Disconnect`).
+//! - **Domains you're in already** (B7, by the line their card names, `StatusCard::line`): a row for the present domain
+//!   says "You're here" and offers nothing; a row for a connected one offers Travel there in place of Join, and no
+//!   Connect.
 //! - **A favourite whose key changed** shows it, and its Join reads "Join anyway": the second press takes the new key
 //!   and joins.
 //! - **Typing** (the window only): a press on the address box gives it the keyboard ([`SessionsPage::type_keys`]):
@@ -57,7 +61,9 @@ const LAN_CONNECT: u32 = BASE + 0x800;
 const REC_CONNECT: u32 = BASE + 0x900;
 /// A connected domain's Disconnect, by its slot.
 const DISCONNECT: u32 = BASE + 0xa00;
-const LAST: u32 = BASE + 0xb00;
+/// A connected domain's Travel, by its slot (in its row, or in a row for the same domain).
+const TRAVEL: u32 = BASE + 0xb00;
+const LAST: u32 = BASE + 0xc00;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
 /// The slots a page hands out before it starts over (each list's ids span this many).
@@ -87,6 +93,8 @@ pub struct Ctx<'a> {
     /// (Q10) How far behind this machine runs the present domain, while the indicator's rule shows it
     /// ([`crate::session::View::behind_s`]).
     pub behind_s: Option<u32>,
+    /// (B7) The present domain's line, which a row's card may name.
+    pub here_line: Option<[u8; 32]>,
 }
 
 /// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
@@ -109,6 +117,8 @@ pub enum Action {
     Connect(crate::address::Target, Option<MemberKey>),
     /// (B7) Leave the connected domain with this id.
     Disconnect(u32),
+    /// (B7) Be present in the connected domain with this id.
+    Travel(u32),
     SetVisibility(Visibility),
     Favourite(Domain),
     AddFavourite(String),
@@ -258,6 +268,24 @@ impl SessionsPage {
         Button { id, label: "Connect".into(), enabled: joinable && ctx.connect_room && !ctx.busy }
     }
 
+    /// (B7) A row's Join and Connect, or, for a domain the player is in already (the line its card names), what
+    /// stands in for them: "You're here" for the present one; Travel (its connected row's) and "Connected" for a
+    /// connected one.
+    fn join_buttons(&self, d: &Domain, join: Button, connect: Button, ctx: &Ctx) -> [Button; 2] {
+        let off = |id: u32, label: &str| Button { id, label: label.into(), enabled: false };
+        match d.line {
+            Some(l) if ctx.here_line == Some(l) => [off(join.id, "You're here"), off(connect.id, "Connect")],
+            Some(l) => match self.connected.iter().find(|(_, c)| c.line.is_some_and(|x| x.0.0 == l)) {
+                Some((i, c)) => {
+                    let travel = Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy };
+                    [travel, off(connect.id, "Connected")]
+                }
+                None => [join, connect],
+            },
+            None => [join, connect],
+        }
+    }
+
     /// What the page shows now.
     pub fn spec(&mut self, ctx: &Ctx) -> ListSpec {
         let now = ctx.now_unix;
@@ -309,16 +337,23 @@ impl SessionsPage {
                     let asked = self.confirm.is_some_and(|(id, until)| id == DISCONNECT + i && now <= until);
                     Row {
                         text: c.label.clone(),
-                        detail: with_behind(
-                            c.behind_s,
-                            "Connected in the background: it goes on without you while you're here".into(),
-                        ),
+                        detail: if c.ready {
+                            with_behind(
+                                c.behind_s,
+                                "Connected in the background: it goes on without you while you're here".into(),
+                            )
+                        } else {
+                            "Connecting: its world is still coming in".into()
+                        },
                         dim: false,
-                        buttons: vec![Button {
-                            id: DISCONNECT + i,
-                            label: if asked { "Press again" } else { "Disconnect" }.into(),
-                            enabled: !ctx.busy,
-                        }],
+                        buttons: vec![
+                            Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy },
+                            Button {
+                                id: DISCONNECT + i,
+                                label: if asked { "Press again" } else { "Disconnect" }.into(),
+                                enabled: !ctx.busy,
+                            },
+                        ],
                     }
                 })
                 .collect();
@@ -336,11 +371,12 @@ impl SessionsPage {
                 text: player_text(d),
                 detail: player_detail(d),
                 dim: d.not_joinable.is_some(),
-                buttons: vec![
-                    self.join_button(REC_JOIN + i, !ctx.busy && d.at.is_some() && d.not_joinable.is_none(), false, now),
-                    Self::connect_button(REC_CONNECT + i, d.at.is_some() && d.not_joinable.is_none(), ctx),
-                    Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() },
-                ],
+                buttons: {
+                    let joinable = d.at.is_some() && d.not_joinable.is_none();
+                    let join = self.join_button(REC_JOIN + i, !ctx.busy && joinable, false, now);
+                    let [a, b] = self.join_buttons(d, join, Self::connect_button(REC_CONNECT + i, joinable, ctx), ctx);
+                    vec![a, b, Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() }]
+                },
             })
             .collect();
         sections.push(Section {
@@ -358,16 +394,17 @@ impl SessionsPage {
                 text: if d.key_changed { format!("{} (its key changed)", d.label) } else { d.label.clone() },
                 detail: detail(d),
                 dim: d.not_joinable.is_some(),
-                buttons: vec![
-                    self.join_button(
+                buttons: {
+                    let join = self.join_button(
                         FAV_JOIN + i,
                         !ctx.busy && (d.not_joinable.is_none() || d.key_changed && d.at.is_some()),
                         d.key_changed,
                         now,
-                    ),
-                    Self::connect_button(FAV_CONNECT + i, d.not_joinable.is_none(), ctx),
-                    Button::new(FAV_FORGET + i, "Forget"),
-                ],
+                    );
+                    let connect = Self::connect_button(FAV_CONNECT + i, d.not_joinable.is_none(), ctx);
+                    let [a, b] = self.join_buttons(d, join, connect, ctx);
+                    vec![a, b, Button::new(FAV_FORGET + i, "Forget")]
+                },
             })
             .collect();
         sections.push(Section {
@@ -382,11 +419,12 @@ impl SessionsPage {
                 text: d.label.clone(),
                 detail: detail(d),
                 dim: d.not_joinable.is_some(),
-                buttons: vec![
-                    self.join_button(LAN_JOIN + i, !ctx.busy && d.not_joinable.is_none(), false, now),
-                    Self::connect_button(LAN_CONNECT + i, d.not_joinable.is_none(), ctx),
-                    Button::new(LAN_SAVE + i, "Save"),
-                ],
+                buttons: {
+                    let join = self.join_button(LAN_JOIN + i, !ctx.busy && d.not_joinable.is_none(), false, now);
+                    let connect = Self::connect_button(LAN_CONNECT + i, d.not_joinable.is_none(), ctx);
+                    let [a, b] = self.join_buttons(d, join, connect, ctx);
+                    vec![a, b, Button::new(LAN_SAVE + i, "Save")]
+                },
             })
             .collect();
         sections.push(Section {
@@ -468,6 +506,10 @@ impl SessionsPage {
             i if (REC_CONNECT..REC_CONNECT + SLOTS).contains(&i) => {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_CONNECT)?.1.clone();
                 Some(Action::Connect(d.at?.into(), d.key))
+            }
+            i if (TRAVEL..TRAVEL + SLOTS).contains(&i) => {
+                let c = self.connected.iter().find(|(s, _)| *s == i - TRAVEL)?.1.clone();
+                c.ready.then_some(Action::Travel(c.id))
             }
             i if (DISCONNECT..DISCONNECT + SLOTS).contains(&i) => {
                 let c = self.connected.iter().find(|(s, _)| *s == i - DISCONNECT)?.1.clone();
@@ -623,6 +665,7 @@ mod tests {
             not_joinable: (!joinable).then(|| "full".into()),
             key: Some(MemberKey([3; 32])),
             key_changed: false,
+            line: None,
             favourite: false,
             player: None,
         }
@@ -642,6 +685,7 @@ mod tests {
             connected: Vec::new(),
             connect_room: true,
             behind_s: None,
+            here_line: None,
         }
     }
 
@@ -917,6 +961,7 @@ mod tests {
             joining: false,
             behind_s,
             port: None,
+            line: None,
         };
         let s = p.spec(&Ctx { connected: vec![con(4, Some(4))], behind_s: Some(2), ..ctx(&l) });
         assert!(s.sections[1].rows[0].detail.starts_with("4 s behind · "), "{:?}", s.sections[1].rows[0].detail);
@@ -942,23 +987,83 @@ mod tests {
             joining: false,
             behind_s: None,
             port: None,
+            line: None,
         };
         let two = Ctx { connected: vec![con(4, "Ana's domain"), con(6, "Sam's domain")], ..ctx(&l) };
         let s = p.spec(&two);
         assert_eq!(s.sections[1].heading, "Connected");
         let rows = &s.sections[1].rows;
         assert_eq!((rows[0].text.as_str(), rows[1].text.as_str()), ("Ana's domain", "Sam's domain"));
-        let sam = rows[1].buttons[0].clone();
+        let sam = rows[1].buttons[1].clone();
         assert_eq!(sam.label, "Disconnect");
         assert_eq!(p.press(sam.id, 1_000), None, "asks first");
         assert!(p.message.as_deref().is_some_and(|m| m.contains("Sam's domain")), "{:?}", p.message);
         // Ana's domain goes: Sam's moves up, and its button says so.
         let one = Ctx { connected: vec![con(6, "Sam's domain")], ..ctx(&l) };
         let s = p.spec(&one);
-        assert_eq!(s.sections[1].rows[0].buttons[0].label, "Press again");
+        assert_eq!(s.sections[1].rows[0].buttons[1].label, "Press again");
         assert_eq!(p.press(sam.id, 1_001), Some(Action::Disconnect(6)), "the domain first named");
         // A swap under way: no Disconnect.
-        assert!(!p.spec(&Ctx { busy: true, ..one }).sections[1].rows[0].buttons[0].enabled);
+        assert!(!p.spec(&Ctx { busy: true, ..one }).sections[1].rows[0].buttons[1].enabled);
+    }
+
+    /// (B7) A connected domain, connected in the background (ready: its world is in).
+    fn connected(id: u32, label: &str, ready: bool, line: u8) -> crate::session::Connected {
+        crate::session::Connected {
+            id,
+            label: label.into(),
+            role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
+            ready,
+            joining: false,
+            behind_s: None,
+            port: None,
+            line: Some(pe_seams::LineId(pe_seams::Hash([line; 32]))),
+        }
+    }
+
+    /// (B7, with B2's travel) Each connected domain offers Travel once its world is in, and one press travels there;
+    /// one still coming in says so, with Travel off.
+    #[test]
+    fn a_connected_domain_offers_travel_once_its_world_is_in() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let c = Ctx {
+            connected: vec![connected(4, "Ana's domain", true, 1), connected(6, "Sam's domain", false, 2)],
+            ..ctx(&l)
+        };
+        let s = p.spec(&c);
+        let rows = &s.sections[1].rows;
+        let (ana, sam) = (&rows[0].buttons[0], &rows[1].buttons[0]);
+        assert_eq!(
+            (ana.label.as_str(), ana.enabled, sam.label.as_str(), sam.enabled),
+            ("Travel", true, "Travel", false)
+        );
+        assert!(rows[1].detail.starts_with("Connecting"), "{}", rows[1].detail);
+        assert_eq!(p.press(ana.id, 1_000), Some(Action::Travel(4)), "one press");
+        assert_eq!(p.press(sam.id, 1_000), None, "not while its world is coming in");
+        assert!(!p.spec(&Ctx { busy: true, ..c }).sections[1].rows[0].buttons[0].enabled, "not during a swap");
+    }
+
+    /// (B7) A row whose card names the present domain's line says "You're here" and offers nothing to join; one whose
+    /// card names a connected domain's line offers Travel there in place of Join, and no Connect; others are as they
+    /// were.
+    #[test]
+    fn rows_for_domains_you_re_in_already_offer_travel_or_nothing() {
+        let row = |addr: &str, line: u8| Domain { line: Some([line; 32]), ..domain(addr, true) };
+        let l = Listing {
+            lan: vec![row("10.0.0.1:24642", 1), row("10.0.0.2:24642", 2), row("10.0.0.3:24642", 3)],
+            version: 1,
+            ..Listing::default()
+        };
+        let mut p = SessionsPage::default();
+        let c = Ctx { here_line: Some([1; 32]), connected: vec![connected(6, "Sam's domain", true, 2)], ..ctx(&l) };
+        let s = p.spec(&c);
+        let lan = &s.sections.iter().find(|s| s.heading == "On this network").unwrap().rows;
+        let labels = |r: &Row| r.buttons.iter().map(|b| (b.label.clone(), b.enabled)).collect::<Vec<_>>();
+        assert_eq!(labels(&lan[0])[..2], [("You're here".into(), false), ("Connect".into(), false)]);
+        assert_eq!(labels(&lan[1])[..2], [("Travel".into(), true), ("Connected".into(), false)]);
+        assert_eq!(labels(&lan[2])[..2], [("Join".into(), true), ("Connect".into(), true)]);
+        assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Travel(6)), "Travel to Sam's domain");
     }
 
     #[test]
@@ -966,11 +1071,11 @@ mod tests {
         let l = Listing {
             favourites: vec![domain("10.0.0.1:1", true)],
             lan: vec![domain("10.0.0.2:1", true)],
+            recent: vec![Domain { player: Some(MemberKey([7; 32])), ..domain("10.0.0.7:1", true) }],
             version: 1,
-            ..Listing::default()
         };
         let mut p = SessionsPage::default();
-        let s = p.spec(&ctx(&l));
+        let s = p.spec(&Ctx { connected: vec![connected(4, "Ana's domain", true, 1)], ..ctx(&l) });
         for (id, _) in ids(&s) {
             assert!(owns(id) != (id == crate::menu::id::NEW_SESSION), "{id:#x}");
         }

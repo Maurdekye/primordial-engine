@@ -361,6 +361,8 @@ pub struct Running {
     pub label: String,
     /// The port its endpoint listens on, if networked.
     pub port: Option<u16>,
+    /// Its line, if networked: what its status card names (`StatusCard::line`), for the Sessions page (B7).
+    pub line: Option<LineId>,
     /// The process's presence, which this session's stop ends if it is the present one.
     presence: Arc<crate::address::Presence>,
     /// Who may join (M2): the console's `visibility` and the Sessions page change it through this.
@@ -518,6 +520,7 @@ pub fn start_with(
     // A networked session's port, and its card's view of where this machine's player is ("Present at"). A present
     // start becomes where the player is once it runs (below); a domain connected in the background never does.
     let mut port = None;
+    let mut line = None;
     let present = |hook: &mut net::MemberHook, at: u16| {
         if let Some(i) = hook.inviter_mut() {
             i.set_presence(kept.presence.clone(), at);
@@ -560,6 +563,7 @@ pub fn start_with(
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
             home_line = Some(opened.genesis.line());
+            line = home_line;
             let mut s = opened.session;
             present(&mut s.hook, at);
             if kept.voice.is_some() {
@@ -629,6 +633,7 @@ pub fn start_with(
                 short(cj.me)
             );
             let (replies, invite_now, admitted) = (cj.replies.clone(), cj.invite_now.clone(), cj.admitted);
+            line = Some(cj.record.line());
             let replica = cj
                 .record
                 .empty_replica(cj.me, cj.frames.clone(), runner)
@@ -716,6 +721,7 @@ pub fn start_with(
         home: None,
         label,
         port,
+        line,
         presence: kept.presence.clone(),
         access: None,
         tower: None,
@@ -1316,6 +1322,8 @@ pub struct View {
     /// (Q10) How far behind this machine runs the present domain, in whole seconds, while the indicator's rule shows it
     /// (the Sessions page's row: "4 s behind").
     pub behind_s: Option<u32>,
+    /// (B7) The present domain's line, if networked: a Sessions page row whose card names it is where the player is.
+    pub line: Option<LineId>,
 }
 
 /// The most domains this machine is in at once: the present one and the connected ones (the plan's Q3 default, set
@@ -1345,6 +1353,8 @@ pub struct Connected {
     pub behind_s: Option<u32>,
     /// The port its session listens on (B5: a port of the OS's choice).
     pub port: Option<u16>,
+    /// Its line, which its status card names (B7: a row for it offers Travel).
+    pub line: Option<LineId>,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -1439,7 +1449,7 @@ impl Manager {
     /// Takes over `first`, the session main.rs started, and carries out what is asked from now on.
     pub fn spawn(spec: Spec, kept: Kept, first: Running) -> std::io::Result<Manager> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let view = Arc::new(Mutex::new(View { role: Some(first.role.clone()), ..View::default() }));
+        let view = Arc::new(Mutex::new(View { role: Some(first.role.clone()), line: first.line, ..View::default() }));
         let cancel = Arc::new(AtomicBool::new(false));
         let quitting = Arc::new(AtomicBool::new(false));
         let cut = Arc::new(AtomicBool::new(false));
@@ -1689,10 +1699,10 @@ fn manage(
                 set_view(view, |v| v.step = Some(step));
                 match travel(kept, &mut here, &mut there) {
                     Ok(()) => {
-                        let role = there.role.clone();
+                        let (role, line) = (there.role.clone(), there.line);
                         away.push((here.ordinal, here));
                         current = Some(there);
-                        set_view(view, |v| v.role = Some(role));
+                        set_view(view, |v| (v.role, v.line) = (Some(role), line));
                     }
                     Err(why) => {
                         crate::err!("pe-app: couldn't travel to {}: {why}", there.label);
@@ -1960,6 +1970,7 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
         joining: true,
         behind_s: None,
         port: None,
+        line: None,
     });
     let list = away
         .iter()
@@ -1971,6 +1982,7 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
             joining: false,
             behind_s: behind_s(r.behind()),
             port: r.port,
+            line: r.line,
         })
         .chain(joining)
         .collect();
@@ -2244,6 +2256,7 @@ fn swap_in(
     set_view(view, |v| {
         v.step = None;
         v.role = running.as_ref().map(|r| r.role.clone());
+        v.line = running.as_ref().and_then(|r| r.line);
     });
     running
 }

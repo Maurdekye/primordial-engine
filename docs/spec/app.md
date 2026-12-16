@@ -1675,7 +1675,15 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   It is off while a swap runs, for a domain that can't be joined, and once the player is in `session::MAX_DOMAINS`
   domains. While the player is connected to other domains, a **Connected** section after This domain lists each by
   its label, with Disconnect (`Want::Disconnect`), which asks first ("Press again to disconnect: you leave <domain>")
-  and names that domain by its id even if the list moved. Travel joins these rows with B2.
+  and names that domain by its id even if the list moved. Each also offers **Travel** (`Want::Travel`, one press),
+  once its world is in; one still coming in says "Connecting" with Travel off.
+- **Domains you're in already** (by the line their card names, `StatusCard::line`): a row for the present domain says
+  "You're here" and offers neither Join nor Connect; a row for a connected one offers Travel there in place of Join,
+  and "Connected" in place of Connect. The manager's own guard refuses a Join or Connect to them anyway (B2). These
+  rows are a display convenience, never a check: a card's line is the answering machine's own claim, and lines aren't
+  secret, so a hostile card naming another domain's line only hides its own Join from the player. After a line split,
+  the session's line no longer matches its cards until the next swap, so such a row shows Join again and the
+  manager's pin guard takes over (@engine-architect's Low on B7 part 2).
 - **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
   a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
   under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per

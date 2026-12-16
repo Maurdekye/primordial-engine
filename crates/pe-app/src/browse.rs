@@ -219,6 +219,8 @@ pub struct Row {
     pub key: Option<MemberKey>,
     /// A favourite whose card carries another key than the saved one.
     pub key_changed: bool,
+    /// (B7) The line its card names: a domain this machine is in already shows as such.
+    pub line: Option<[u8; 32]>,
     pub favourite: bool,
     /// A recent player's row: the player, whose machine answers for it.
     pub player: Option<MemberKey>,
@@ -358,6 +360,7 @@ fn fill(row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_uni
     row.ping_ms = Some(u32::try_from(rtt.as_millis()).unwrap_or(u32::MAX));
     row.not_joinable = not_joinable(card, now_unix_s);
     row.key = Some(MemberKey(card.key));
+    row.line = card.line;
 }
 
 fn random8() -> [u8; 8] {
@@ -575,6 +578,7 @@ impl Row {
             not_joinable: None,
             key: None,
             key_changed: false,
+            line: None,
             favourite: false,
             player: None,
         }
@@ -725,6 +729,7 @@ mod tests {
             not_joinable: None,
             key: Some(MemberKey([2; 32])),
             key_changed: false,
+            line: None,
             favourite: true,
             player: None,
         };
@@ -772,6 +777,7 @@ mod tests {
             not_joinable: None,
             key: Some(MemberKey([2; 32])),
             key_changed: false,
+            line: None,
             favourite: true,
             player: None,
         };
