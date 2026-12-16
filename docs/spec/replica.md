@@ -2620,6 +2620,33 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
     any, and the most one advance read. A batch's records go to the kept records once it has drained.
   - An import (rung 2, a take) drops every queued record: they are the replaced history's, and below the import
     nothing is this member's to tell (@neon-reviewer's Medium).
+- **The told outcomes are kept within a window** (the outcomes floor; @engine-architect's design as
+  @coordinator-opus ruled it, 2026-12-16, with @fable-reviewer's three conditions). Without it a founder kept every
+  applied entry's outcome all session (about 300 B each, about 4.3 MB a minute per member at n = 2 [V, on the pe-log
+  trim's tip]): `notes_from` is 0 for a founder, so nothing was ever dropped.
+  - The floor is `min(final_told, frame - window)`, where the window is `OUTCOMES_WINDOW_S` (pe-seams: pe-agree's
+    `REFORK_WINDOW_S` plus `REFORK_MARGIN_S`, 65 s; `ReplicaConfig::outcomes_window` in frames). It only rises, in
+    steps of a second at least, at a publication, and never above a queued note's record, so no queued correction
+    goes untold and forgetting re-derives nothing (`raise_outcomes_floor`). An import starts it at the import's frame.
+    `Replica::outcome` answers `None` below it.
+  - A swap compares and itemises from `max(late entry, rerun base, notes_from, outcomes floor)`. Below the floor the
+    told outcomes are gone, so the swap tells the span coarsely: the next view's `unlisted_corrections` is `[from, to)`
+    from where the swap reached to the floor, repaired at T (merged across swaps before one view), set whether or not
+    anything changed there, and `swap_below_outcomes_floor` counts the swap's records there. pe-api tells it as one
+    `session` item and marks the changes it tracks in the span `unknown` with `repaired_at` (api.md 5.4).
+  - Only a repair reaches below it: an ordinary late entry comes above h (below the history's tail no ordinary
+    re-run starts), and the floor is at most the final frame told. A late entry the agreement still reforks for is
+    inside the window; the margin covers the job's time to its install.
+  - The activation records keep their old reach: they are few, and `acts_played` keeps their keys. `played` and
+    `acts_played` take no new floor: they hold only frames with effects or activations.
+  - Limits, recorded and not fixed: memory is bounded only while the final frame moves (a silent member holds it,
+    and the floor with it; a hard cap with the same coarse tell past it is a follow-up), and an admin rewrite
+    (post-MVP) is told as a repair, not itemised.
+  - Tests [V]: `sim.rs` (pe-app, release) a founder at n = 2 for 4 min holds about the window's outcomes (red: every
+    applied entry's, 57,590 against 22,800); `restore.rs` the default window is the refork window plus its margin; an
+    ordinary swap with the floor moving below it itemises as without the floor; a re-run from the refork window's edge
+    (scaled, with the real margin) is itemised in full; a re-run older than the window gives the same T, root, objects
+    and final frame as without the floor, the same records from the floor up, none below it, and one coarse span.
 - **Ends:** `history_swaps` at the swap; `history_mismatches` for a wrong root (the donor's); `history_failed` for a
   failure, a dropped feed, a stale or refused swap or a cancel by an import; `cancel_history` ends it uncounted. On
   every end without the swap, the late changes the job superseded at its start go back pending and its lost change
