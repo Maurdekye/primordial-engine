@@ -83,9 +83,23 @@ impl Drop for Run {
     }
 }
 
+/// This binary's test ports ([`free_port`]); the lib's tests count in 20000..25000.
+const PORTS: std::ops::Range<u16> = 25_000..30_000;
+
 /// A UDP port nobody holds now.
 fn free_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// (S3 G5) A test's port is never an ephemeral one, which another socket could take before the child binds it, and
+/// never handed out twice. Red on main a33d4624d: a port read back from a bind to port 0.
+#[test]
+fn a_test_port_is_outside_every_ephemeral_range_and_never_handed_out_twice() {
+    let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    for p in &ports {
+        assert!(PORTS.contains(p), "port {p} is outside {PORTS:?}: an ephemeral bind could take it");
+    }
+    assert!(ports[0] < ports[1] && ports[1] < ports[2], "a port handed out twice: {ports:?}");
 }
 
 /// The process's OS threads, read from outside it.

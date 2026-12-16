@@ -1455,9 +1455,23 @@ mod tests {
     }
     use crate::sim::tests::StillHands;
 
+    /// The lib's test ports ([`free_port`]); tests/sessions.rs counts in 25000..30000.
+    const PORTS: std::ops::Range<u16> = 20_000..25_000;
+
     /// A loopback port nothing holds now.
     fn free_port() -> u16 {
         std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// (S3 G5) A test's port is never an ephemeral one, which a parallel test's socket could take before the session
+    /// binds it, and never handed out twice. Red on main a33d4624d: a port read back from a bind to port 0.
+    #[test]
+    fn a_test_port_is_outside_every_ephemeral_range_and_never_handed_out_twice() {
+        let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+        for p in &ports {
+            assert!(PORTS.contains(p), "port {p} is outside {PORTS:?}: an ephemeral bind could take it");
+        }
+        assert!(ports[0] < ports[1] && ports[1] < ports[2], "a port handed out twice: {ports:?}");
     }
 
     fn spec(seed: u8, port: u16) -> Spec {
