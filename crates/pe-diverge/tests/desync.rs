@@ -13,6 +13,7 @@ use pe_seams::{
     FrameView, GroupSel, Hash, HostTime, ImportError, LineId, MemberKey, Outcome, PairState, PairView, PhysicsImage,
     Recheck, Replica, RerunStatus, RootError, Rung, SignedEntry, Tree,
 };
+use pe_seams::{LeafKey, Mismatch, Node, ObjectId, TreePath};
 
 const NS_PER_FRAME: i64 = 16_666_667;
 
@@ -56,6 +57,32 @@ struct Rep {
     /// Modules the world names, and those this machine holds.
     named: Vec<Hash>,
     held: Vec<Hash>,
+    /// Whether every root has a tree here (a stand-in, for a serve's own checks): none by default.
+    trees: bool,
+}
+
+/// A held root's stand-in tree: [`Diverge::serve_image`] asks only whether one is there.
+struct StubTree(Hash);
+
+impl Tree for StubTree {
+    fn root(&self) -> Hash {
+        self.0
+    }
+    fn frame(&self) -> Frame {
+        Frame(0)
+    }
+    fn node(&self, _path: &TreePath) -> Option<Node> {
+        None
+    }
+    fn export(&self, _keys: &[LeafKey]) -> Vec<pe_seams::Record> {
+        Vec::new()
+    }
+    fn object_hashes(&self, _ids: &[ObjectId]) -> Vec<(ObjectId, Option<Hash>)> {
+        Vec::new()
+    }
+    fn verify(&self) -> Result<(), Mismatch> {
+        Ok(())
+    }
 }
 
 impl Rep {
@@ -92,8 +119,8 @@ impl Replica for Rep {
     fn replay_to(&mut self, _cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
         Err(RootError::NotKept)
     }
-    fn tree(&self, _root: &Hash) -> Option<Box<dyn Tree + '_>> {
-        None
+    fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
+        self.trees.then(|| Box::new(StubTree(*root)) as Box<dyn Tree>)
     }
     fn physics_image(&self, _root: &Hash) -> Option<PhysicsImage> {
         None
@@ -184,6 +211,47 @@ impl Me {
                 _ => None,
             })
             .collect()
+    }
+    /// `from` asks me for my world at or below `at`, at least `at_least`: whether the ask surfaced for the driver,
+    /// and the refusals I sent at once.
+    fn asked(&mut self, from: MemberKey, at: u64, at_least: u64) -> (bool, Vec<pe_diverge::ImageRefusal>) {
+        let ask = pe_diverge::msg::Msg::ImageAsk {
+            at: pe_diverge::msg::Key::new(LineId::origin(), Frame(at)),
+            root: Hash::ZERO,
+            at_least: Some(Frame(at_least)),
+        };
+        let now = self.now();
+        self.d
+            .receive(from, &ask.encode().expect("encodes"), &mut self.rep, &mut self.src, now, &Clock)
+            .expect("taken");
+        let out = self.d.tick(now, &Clock, &mut self.rep, &mut self.src);
+        let surfaced = (self.d.image_events().iter())
+            .any(|e| matches!(e, pe_diverge::ImageEvent::Asked { asker, .. } if *asker == from));
+        (surfaced, Self::refusals(&out))
+    }
+    /// The refusals among messages sent.
+    fn refusals(out: &[pe_seams::Outgoing]) -> Vec<pe_diverge::ImageRefusal> {
+        (out.iter())
+            .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
+            .filter_map(|msg| match msg {
+                pe_diverge::msg::Msg::ImageRefused { why, .. } => Some(why),
+                _ => None,
+            })
+            .collect()
+    }
+    /// The refusals sent since the last tick (a driver's answer goes out at the next one).
+    fn sent(&mut self) -> Vec<pe_diverge::ImageRefusal> {
+        let now = self.now();
+        let out = self.d.tick(now, &Clock, &mut self.rep, &mut self.src);
+        Self::refusals(&out)
+    }
+    /// The driver serves `to`'s surfaced ask a state at `frame`: what was sent (a refusal, or an offer when empty).
+    fn serve(&mut self, to: MemberKey, frame: u64) -> Vec<pe_diverge::ImageRefusal> {
+        let root = Hash([frame as u8; 32]);
+        self.d.serve_image(to, Frame(frame), root, vec![9; 64], Vec::new(), &mut self.rep);
+        let now = self.now();
+        let out = self.d.tick(now, &Clock, &mut self.rep, &mut self.src);
+        Self::refusals(&out)
     }
     fn self_tests(actions: &[Action]) -> usize {
         actions.iter().filter(|a| matches!(a, Action::RunSelfTest { .. })).count()
@@ -649,50 +717,50 @@ fn a_take_that_went_in_amid_a_three_way_split_decides_again_not_failed() {
 
 /// A late action this machine knows it couldn't apply fails its self-check at once, whoever is in step with it: it
 /// takes the world of a member it's desynced with (@coordinator-opus's rulings). Its own images at or above that frame
-/// are refused, so a group that can't apply an entry never makes the one correct member import its world
-/// (condition 3: n = 3, two can't apply, one can).
+/// are never served, so a group that can't apply an entry never makes the one correct member import its world
+/// (condition 3: n = 3, two can't apply, one can). (S1, ruling (c)) The ask surfaces for the driver, whose hold says
+/// whether to wait or refuse; a `NotHeld` the driver sends is noted against an asker my take refused, as one at the ask
+/// is. (The serve's own refusal of a state at or above the frame is the next rows'.)
 #[test]
 fn a_late_action_this_machine_couldn_t_apply_takes_a_world_and_serves_none() {
     let (a, b, c) = (key(0), key(1), key(2));
     // b and c couldn't apply it; a could. From b's side: in step with c, desynced with a.
     let mut rep = Rep::keeping();
     rep.status.unapplied_from = Some(Frame(200));
+    rep.trees = true;
     let mut m = Me::new(b, &[a, b, c], rep);
     let pairs = [desynced(a, b), desynced(a, c), in_step(b, c, 240)];
     m.tick(&pairs);
     m.tick(&pairs);
+    // a asks b for its world at or below 300, at least 240, before b's take starts: surfaced for the driver.
+    let (surfaced, refused) = m.asked(a, 300, 240);
+    assert!(surfaced && refused.is_empty(), "the driver answers it: {refused:?}");
     m.rep.recheck_ends(false);
     let acts = m.tick(&pairs);
     assert_eq!(Me::takes(&acts), vec![(vec![a], Some(Frame(240)))], "{acts:?}");
     assert_eq!(m.d.counters().self_checks_failed, 1);
-    // a asks b for its world at or below 300: refused, nothing held there.
-    let ask = pe_diverge::msg::Msg::ImageAsk {
-        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
-        root: Hash::ZERO,
-        at_least: Some(Frame(240)),
-    };
-    let now = m.now();
-    m.d.receive(a, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
-    let out = m.d.tick(now, &Clock, &mut m.rep, &mut m.src);
-    let refused = out
-        .iter()
-        .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
-        .any(|msg| matches!(msg, pe_diverge::msg::Msg::ImageRefused { why: pe_diverge::ImageRefusal::NotHeld, .. }));
-    assert!(refused, "b serves no world lacking what it couldn't apply");
-    assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
+    assert!(m.d.taking(), "the failed self-check takes a's world");
+    // The driver's hold found nothing to serve: a's ask is refused, and noted as refused while b takes.
+    m.d.refuse_image(a, pe_diverge::ImageRefusal::NotHeld);
+    assert_eq!(m.sent(), vec![pe_diverge::ImageRefusal::NotHeld]);
+    assert_eq!(m.d.refused_while_taking(), vec![a], "the driver's NotHeld counts as one at the ask");
+    assert_eq!(m.d.counters().images_offered, 0);
 }
 
 /// (S1, @fable-reviewer's no-keeper case, ruled by @coordinator-opus; @engine-architect's shape) Entries a machine
 /// holds that its world lacks (`lacked_from`: it gave up a history fetch no member could serve) bar only its serving:
-/// no self-check fails and no world is taken for them, but its images at or above that frame are refused. So two
+/// no self-check fails and no world is taken for them, but no image of its at or above that frame is served. So two
 /// members lacking the same history, in step with each other, never make the one complete member, the odd one out at
-/// n = 3, import their world (the overwrite). Red before: b surfaced the ask for pe-app to serve.
+/// n = 3, import their world (the overwrite). (Ruling (c)) The ask surfaces for the driver, which waits while a fetch
+/// is under way and refuses otherwise; the serve refuses a state at or above the frame whatever the driver names, and
+/// serves one below it.
 #[test]
 fn entries_a_world_lacks_refuse_its_images_and_take_nothing() {
     let (a, b, c) = (key(0), key(1), key(2));
     // b and c lack the history from 200; a holds it. From b's side: in step with c, desynced with a.
     let mut rep = Rep::keeping();
     rep.status.lacked_from = Some(Frame(200));
+    rep.trees = true;
     let mut m = Me::new(b, &[a, b, c], rep);
     let pairs = [desynced(a, b), desynced(a, c), in_step(b, c, 240)];
     m.tick(&pairs);
@@ -701,49 +769,60 @@ fn entries_a_world_lacks_refuse_its_images_and_take_nothing() {
     let acts = m.tick(&pairs);
     assert!(Me::takes(&acts).is_empty(), "b is in the larger group: it takes no world: {acts:?}");
     assert_eq!(m.d.counters().self_checks_failed, 0, "lacked entries fail no self-check");
-    // a, the odd one out, asks b for its world at or below 300: refused, nothing servable there.
-    let ask = pe_diverge::msg::Msg::ImageAsk {
-        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
-        root: Hash::ZERO,
-        at_least: Some(Frame(240)),
-    };
-    let now = m.now();
-    m.d.receive(a, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
-    let out = m.d.tick(now, &Clock, &mut m.rep, &mut m.src);
-    let refused = out
-        .iter()
-        .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
-        .any(|msg| matches!(msg, pe_diverge::msg::Msg::ImageRefused { why: pe_diverge::ImageRefusal::NotHeld, .. }));
-    assert!(refused, "b serves no world lacking entries it holds");
-    assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
+    // a, the odd one out, asks b for its world at or below 300, at least 240: surfaced, and a state there is refused.
+    let (surfaced, refused) = m.asked(a, 300, 240);
+    assert!(surfaced && refused.is_empty(), "the driver answers it: {refused:?}");
+    assert_eq!(m.serve(a, 260), vec![pe_diverge::ImageRefusal::NotHeld], "b serves no world lacking entries it holds");
+    // c asks with a lower bound below the frame: a state below it is offered.
+    let (surfaced, refused) = m.asked(c, 300, 150);
+    assert!(surfaced && refused.is_empty(), "{refused:?}");
+    assert!(m.serve(c, 180).is_empty(), "a state below what b's world lacks is served");
+    assert_eq!(m.d.counters().images_offered, 1);
 }
 
 /// S1 finding 3 (@coordinator-opus's ruling (d)): a member whose replica lost a late action's re-run, with no desync of
 /// its own (its pairs only "catching up"), serves no world at or above the lost frame: a catch-up asking it for one is
-/// refused, so the asker finds a member whose world holds the action, if there is one.
+/// refused (by the driver's hold, or at the serve: ruling (c)), so the asker finds a member whose world holds the
+/// action, if there is one.
 #[test]
 fn a_member_with_a_lost_re_run_and_no_episode_serves_no_world_above_it() {
     let (a, b, c) = (key(0), key(1), key(2));
     let mut rep = Rep::keeping();
     rep.status.unapplied_from = Some(Frame(200));
+    rep.trees = true;
     let mut m = Me::new(b, &[a, b, c], rep);
     let pairs = [in_step(a, c, 240)];
     m.tick(&pairs);
     assert_eq!(m.d.counters().episodes, 0, "no desync, so no episode: {:?}", m.d.counters());
-    let ask = pe_diverge::msg::Msg::ImageAsk {
-        at: pe_diverge::msg::Key::new(LineId::origin(), Frame(300)),
-        root: Hash::ZERO,
-        at_least: Some(Frame(201)),
-    };
-    let now = m.now();
-    m.d.receive(a, &ask.encode().expect("encodes"), &mut m.rep, &mut m.src, now, &Clock).expect("taken");
-    let out = m.d.tick(now, &Clock, &mut m.rep, &mut m.src);
-    let refused = out
-        .iter()
-        .filter_map(|o| pe_diverge::msg::Msg::decode(&o.bytes).ok())
-        .any(|msg| matches!(msg, pe_diverge::msg::Msg::ImageRefused { why: pe_diverge::ImageRefusal::NotHeld, .. }));
-    assert!(refused, "b serves no world lacking the action it lost");
-    assert!(m.d.image_events().is_empty(), "nothing surfaced for pe-app to serve");
+    let (surfaced, refused) = m.asked(a, 300, 201);
+    assert!(surfaced && refused.is_empty(), "the driver answers it: {refused:?}");
+    assert_eq!(
+        m.serve(a, 260),
+        vec![pe_diverge::ImageRefusal::NotHeld],
+        "b serves no world lacking the action it lost"
+    );
+    assert_eq!(m.d.counters().images_offered, 0);
+}
+
+/// (S1, @coordinator-opus's ruling (c)) A donor whose world lacks entries it holds (`lacked_from`) while its history
+/// fetch is under way would serve within seconds: pe-diverge doesn't refuse the ask itself, since a `NotHeld` makes
+/// the asker (a sole donor's joiner) drop this donor for good. The ask surfaces, the driver answers `NotYet`, and the
+/// asker's next ask surfaces again at once. Red before: refused `NotHeld` at the ask, nothing surfaced.
+#[test]
+fn an_ask_above_what_a_world_lacks_surfaces_for_the_driver_to_answer() {
+    let (a, b) = (key(0), key(1));
+    let mut rep = Rep::keeping();
+    rep.status.lacked_from = Some(Frame(200));
+    let mut m = Me::new(b, &[a, b], rep);
+    m.tick(&[in_step(a, b, 240)]);
+    let (surfaced, refused) = m.asked(a, 300, 240);
+    assert_eq!(refused, vec![], "not refused at the ask");
+    assert!(surfaced, "surfaced for the driver");
+    let wait = pe_diverge::ImageRefusal::NotYet { retry_after_us: 6_000_000 };
+    m.d.refuse_image(a, wait);
+    assert_eq!(m.sent(), vec![wait], "the driver's NotYet reaches a");
+    let (surfaced, refused) = m.asked(a, 300, 240);
+    assert!(surfaced && refused.is_empty(), "a NotYet leaves no t_peer wait: {refused:?}");
 }
 
 /// A pair leaves the episode only once it compares in step again, or its peer leaves the present set (no cure then).
