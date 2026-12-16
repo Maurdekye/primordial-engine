@@ -13358,6 +13358,8 @@ pub(crate) mod tests {
     struct CliffSeen {
         /// (M2 F6) Every pair it compares by frame signatures reads in step at the end.
         in_step: bool,
+        /// (pe-log trim) The entries its chain log holds in memory at the end ([`pe_seams::AgreeStats::log_entries`]).
+        log_entries: usize,
         /// Its published final frame.
         final_frame: u64,
         diverged: u64,
@@ -13496,6 +13498,37 @@ pub(crate) mod tests {
         refuse_catchups: bool,
         /// (S1 finding 3) Given, the dark member goes dark a second time over this window, the same way.
         again: Option<(f64, f64)>,
+    }
+
+    /// (pe-log trim; @coordinator-opus's v0.2.0 pick) A member's chain log holds about the keep window's entries, however
+    /// long the session runs: 2 members sweeping their hands for 4 min, `keep_s` 30 s. Each author makes about 120
+    /// entries a second (measured on b0d28545b: 14,400 a minute per member at n = 2), so the window holds about 7,200 per
+    /// chain; the bound allows the window plus 30 s. Red on b0d28545b: the log keeps every entry (57,588 at 4 min).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_long_session_s_chain_log_stays_within_the_keep_window() {
+        let keep_s = 30.0;
+        let a = Absence {
+            n: 2,
+            keep_s,
+            dark: (1.0e6, 1.0e6 + 1.0),
+            stagger_s: 0.0,
+            frames: 4 * 60 * 60,
+            cost: None,
+            spill: vec![true; 2],
+            body_bytes: None,
+            link_ms: 25,
+            in_only: false,
+            refuse_catchups: false,
+            into_dark_ms: None,
+            again: None,
+        };
+        let run = absence_run(&a);
+        let bound = 2 * 120 * (keep_s as usize + 30);
+        for (i, m) in run.members.iter().enumerate() {
+            println!("member {i}: chain log holds {} entries (bound {bound})", m.log_entries);
+            assert!(m.log_entries <= bound, "member {i}'s chain log holds {} entries, past {bound}", m.log_entries);
+        }
     }
 
     /// [`cliff_dark_run`]'s run for any [`Absence`]: `n` members of the ball pit on scripted time, 25 ms apart each
@@ -13780,6 +13813,7 @@ pub(crate) mod tests {
                     ever_lost: ever_lost[i],
                     notices: std::mem::take(&mut notices[i]),
                     lost_shown: sim.lost_shown,
+                    log_entries: sim.agree_stats().log_entries,
                 }
             })
             .collect();

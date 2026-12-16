@@ -5449,6 +5449,8 @@ impl Agreement for Node {
             longest_entry_ns: self.receive_times.longest_entry,
             held_ahead: self.held_ahead.len(),
             held_ahead_bytes: self.held_ahead().1,
+            log_entries: self.log.held().0,
+            log_bytes: self.log.held().1,
         }
     }
 

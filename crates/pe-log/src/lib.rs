@@ -94,10 +94,17 @@ struct Chain {
     by_seq: BTreeMap<u64, Vec<EntryRef>>,
 }
 
+/// An entry's bytes as [`ChainLog::held`] counts them: its record and its payload.
+fn entry_bytes(e: &SignedEntry) -> usize {
+    std::mem::size_of::<SignedEntry>() + e.entry.payload.len()
+}
+
 /// Every author's chains on one line.
 pub struct ChainLog {
     line: LineId,
     chains: HashMap<ChainKey, Chain>,
+    /// The entries held, and their bytes ([`ChainLog::held`]).
+    held: (usize, usize),
 }
 
 /// [`ChainLog::judge`]'s answer: each entry's verdict, and the highest stamp through the head.
@@ -105,7 +112,7 @@ pub type Judged = (Vec<(EntryRef, Verdict)>, Option<Frame>);
 
 impl ChainLog {
     pub fn new(line: LineId) -> ChainLog {
-        ChainLog { line, chains: HashMap::new() }
+        ChainLog { line, chains: HashMap::new(), held: (0, 0) }
     }
 
     pub fn line(&self) -> LineId {
@@ -145,8 +152,16 @@ impl ChainLog {
             return Inserted::Duplicate;
         }
         chain.by_seq.entry(e.entry.seq).or_default().push(id);
+        self.held.0 += 1;
+        self.held.1 += entry_bytes(&e);
         chain.by_id.insert(id, e);
         Inserted::New
+    }
+
+    /// The entries held in memory, and their bytes: each entry's record and payload ([`entry_bytes`]), not the maps'
+    /// own overhead.
+    pub fn held(&self) -> (usize, usize) {
+        self.held
     }
 
     /// Every chain held, sorted.
