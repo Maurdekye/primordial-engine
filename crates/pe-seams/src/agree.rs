@@ -549,6 +549,8 @@ pub struct AgreeStats {
     /// The entries the chain log holds in memory, and their bytes (an estimate: the record plus its payload).
     pub log_entries: usize,
     pub log_bytes: usize,
+    /// The per-entry indexes beside the chain log, summed: by id, by seq and by arrival time.
+    pub index_entries: usize,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].

@@ -13358,8 +13358,10 @@ pub(crate) mod tests {
     struct CliffSeen {
         /// (M2 F6) Every pair it compares by frame signatures reads in step at the end.
         in_step: bool,
-        /// (pe-log trim) The entries its chain log holds in memory at the end ([`pe_seams::AgreeStats::log_entries`]).
+        /// (pe-log trim) The entries its chain log holds in memory at the end ([`pe_seams::AgreeStats::log_entries`]),
+        /// and its per-entry indexes' ([`pe_seams::AgreeStats::index_entries`]).
         log_entries: usize,
+        index_entries: usize,
         /// Its published final frame.
         final_frame: u64,
         diverged: u64,
@@ -13503,7 +13505,9 @@ pub(crate) mod tests {
     /// (pe-log trim; @coordinator-opus's v0.2.0 pick) A member's chain log holds about the keep window's entries, however
     /// long the session runs: 2 members sweeping their hands for 4 min, `keep_s` 30 s. Each author makes about 120
     /// entries a second (measured on b0d28545b: 14,400 a minute per member at n = 2), so the window holds about 7,200 per
-    /// chain; the bound allows the window plus 30 s. Red on b0d28545b: the log keeps every entry (57,588 at 4 min).
+    /// chain; the bound allows the window plus 30 s. Its per-entry indexes (by id, by seq, by arrival: three each) are
+    /// bounded the same way (@coordinator-opus: the whole-process growth is what players feel). Red on b0d28545b: the
+    /// log keeps every entry (57,592 at 4 min).
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
     fn a_long_session_s_chain_log_stays_within_the_keep_window() {
@@ -13526,8 +13530,12 @@ pub(crate) mod tests {
         let run = absence_run(&a);
         let bound = 2 * 120 * (keep_s as usize + 30);
         for (i, m) in run.members.iter().enumerate() {
-            println!("member {i}: chain log holds {} entries (bound {bound})", m.log_entries);
+            println!(
+                "member {i}: chain log holds {} entries, indexes {} (bound {bound}, x3)",
+                m.log_entries, m.index_entries
+            );
             assert!(m.log_entries <= bound, "member {i}'s chain log holds {} entries, past {bound}", m.log_entries);
+            assert!(m.index_entries <= 3 * bound, "member {i}'s indexes hold {}, past {}", m.index_entries, 3 * bound);
         }
     }
 
@@ -13814,6 +13822,7 @@ pub(crate) mod tests {
                     notices: std::mem::take(&mut notices[i]),
                     lost_shown: sim.lost_shown,
                     log_entries: sim.agree_stats().log_entries,
+                    index_entries: sim.agree_stats().index_entries,
                 }
             })
             .collect();

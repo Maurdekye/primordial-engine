@@ -5451,6 +5451,9 @@ impl Agreement for Node {
             held_ahead_bytes: self.held_ahead().1,
             log_entries: self.log.held().0,
             log_bytes: self.log.held().1,
+            index_entries: self.by_ref.len()
+                + self.arrived.len()
+                + self.by_seq.values().map(|m| m.len()).sum::<usize>(),
         }
     }
 
