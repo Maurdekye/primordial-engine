@@ -4512,16 +4512,27 @@ fn a_follow_up_job_across_a_swap_runs_whole() {
             let push = Input::Push { object: balls[i], impulse: [0.0, 0.0, shove], at: None };
             s.add(b3.next(Class::Input, Frame(102), Bytes::from(push.encode())));
         }
-        live.advance(Frame(lane.late_at + 2), &mut s);
+        // The shoves' job starts once the fold has found its base: one call, or several when the fold's time budget runs
+        // out (16 frames a call on a loaded runner). The late push must come while that job runs: before it starts, the
+        // push joins the pending change, and one job takes both, with no follow-up.
+        let mut present = lane.late_at + 2;
+        live.advance(Frame(present), &mut s);
+        while live.rerun_frame().is_none() && present < lane.late_at + 100 {
+            present += 2;
+            live.advance(Frame(present), &mut s);
+        }
+        assert!(live.rerun_frame().is_some(), "the first job started: {:?}", live.reruns());
         assert_eq!(live.reruns().swaps, 0, "the first job still runs");
         s.add(late);
-        let mut present = lane.late_at + 2;
-        while live.reruns().swaps < 2 && present < lane.late_at + 200 {
+        let arrived = present;
+        while live.reruns().swaps < 2 && present < arrived + 200 {
             present += 2;
             live.advance(Frame(present), &mut s);
         }
         assert_eq!(live.reruns().swaps, 2, "the first job and its follow-up swapped in: {:?}", live.reruns());
-        let end = present + 40;
+        // A fixed end, so every run compares the same cut whatever its fold's pace.
+        let end = lane.late_at + 340;
+        assert!(present + 40 <= end, "the follow-up swapped in by {present}");
         live.advance(Frame(end), &mut s);
         (live.live_root(Frame(end / K * K - K)), masked_runs(&live), live.faults())
     };
