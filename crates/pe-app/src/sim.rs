@@ -23,7 +23,7 @@ use pe_seams::world_api::TxId;
 use pe_seams::{
     Advance, AgreeEvent, Agreement, ChainId, Class, Cut, CutRef, EntryRef, Frame, FrameClock, FrameView, Hand,
     HandFeed, Health, HostTime, Lane, MemberKey, MoveFeed, MoveInput, NetEvent, ObjectId, Outcome, Pos, Replica,
-    SelfTest, SimRate, SubmitError, Transport, ViewFlags, VoidReason,
+    SimRate, SubmitError, Transport, ViewFlags, VoidReason,
 };
 
 use crate::clock::HostClock;
@@ -741,8 +741,6 @@ pub struct Sim {
     /// The replay-cost probe its replica measures into, if any (`SimStats::replay_costs`).
     cost_probe: Option<pe_replica::CostProbe>,
     budget: Budget,
-    /// The verdict this tick's votes carry: `NotRun` until pe-diverge asks for a self-test.
-    self_test: SelfTest,
     /// pe-diverge (step 5, [`Sim::with_diverge`]): detection and repair. `None` runs none, so a desync stands.
     diverge: Option<crate::diverge::DivergeLoop>,
     /// (M2 F6) A world pe-diverge asked to take, waiting for the rollback floor to pass the desync's frame
@@ -1603,7 +1601,6 @@ impl Sim {
                 budget.set_need_span(span);
                 budget
             },
-            self_test: SelfTest::NotRun,
             diverge: None,
             take_waiting: None,
             catchup_retry: None,
@@ -4196,11 +4193,6 @@ impl Sim {
     /// `Tied`, or after a failed take): whether it started. The take itself runs as any other (`Sim::start_take`).
     pub fn take_world(&mut self, peer: MemberKey, now: HostTime) -> bool {
         self.diverge.as_mut().is_some_and(|d| d.d.take_world(peer, now))
-    }
-
-    /// The verdict the next votes carry (`NotRun` until a root split asks for a self-test).
-    pub fn self_test(&self) -> SelfTest {
-        self.self_test
     }
 
     /// This machine's member, if there is a local player.
@@ -13702,7 +13694,7 @@ pub(crate) mod tests {
         // Each member's own published final frame: the last frame after the return at which it trailed more than
         // NORMAL_TRAIL (C's root wait: a returner's confirmations wait for its root at a cut far above its floor).
         let mut own_over: Vec<Option<u64>> = vec![None; n];
-        // Each member's votes cast, and its own final frame's longest trail behind the present after the first 20 s
+        // Each member's own final frame's longest trail behind the present after the first 20 s
         // (the slow-link rows, @fable-reviewer's review 1).
         let mut own_trail = vec![0u64; n];
         let (mut held, mut live_trail) = ((0u64, 0u64), (0u64, 0u64));
@@ -14220,7 +14212,7 @@ pub(crate) mod tests {
     const BACK_GUARD: u64 = 20 * 60;
 
     /// C, the slow-link rows (@fable-reviewer's review 1, finding 4): two players 2 s apart each way, no absence, at a
-    /// fixed 4 ms a frame and at the measured cost, for 120 s: each member's votes cast, root works dropped (walking,
+    /// fixed 4 ms a frame and at the measured cost, for 120 s: each member's root works dropped (walking,
     /// by reason) and its own final frame's longest trail behind the present. Once finality trails more than 6 s, a
     /// vote's root is worked on across calls and every finalize moves the floor, which drops a vote's work in progress.
     /// A measurement: it prints.

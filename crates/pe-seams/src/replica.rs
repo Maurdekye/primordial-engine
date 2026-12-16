@@ -255,7 +255,7 @@ pub trait EntrySource {
     /// at any depth: one stamped below the final frame and first included by `cut` is in, at its stamp.
     /// It is a function of the cut and its ancestry only: for a cut whose parent is not final yet it applies the
     /// verdicts that parent will reach, and two cuts at one height each get their own answer. Nothing in it is
-    /// local state about cuts in flight. `cut` is a final cut or one from `Agreement::wants_roots`; at or
+    /// local state about cuts in flight. `cut` is a final cut (or, under the vote, one from `Agreement::wants_roots`, removed in F6 step 5); at or
     /// above its frame the answer is [`EntrySource::entries_at`]'s. `None` when `frame` is below
     /// [`EntrySource::kept_from`].
     ///
@@ -874,8 +874,8 @@ pub trait Replica: Send {
     /// records and from the restored physics itself, replay to the cut with exactly its entries ([`EntrySource::entries_for_cut`]), and take my root
     /// there; then re-simulate on to the present with the source's entries, which becomes the live state whatever
     /// the root. Returns my root at the cut. Moves neither `Cv` nor the floor, and uses no network. The cut is one
-    /// this member holds in full: its [`EntrySource::final_cut`], or a cut it voted on from
-    /// `Agreement::wants_roots`, such as a root split's ("No cut without its entries" in [`crate::agree`]).
+    /// this member holds in full: its [`EntrySource::final_cut`], or under the vote a cut it voted on from
+    /// `Agreement::wants_roots` (removed in F6 step 5), such as a root split's ("No cut without its entries" in [`crate::agree`]).
     /// When `Cv`'s frame is below [`EntrySource::kept_from`], it answers [`RootError::NotKept`] before restoring
     /// anything: the live state is unchanged, and the ladder goes on to rung 2 (S3 v1.2). S3 may trim further while
     /// the replay runs. Below the floor, the replay is then abandoned as [`Replica::advance`] says, and this call, or

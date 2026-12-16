@@ -157,12 +157,12 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
      tells them. The tally keeps every grab of the session, as `--check-replay` keeps every cut: small at M1's scale.
      A reason's name is its `Debug` name.
 3. **Agreement's time.** `Agreement::tick(now, clock)`; its outgoing messages go to the network outbox.
-4. **The replica.** pe-replica's `Driver::drive(replica, agree, p + 1, self_test)` (WS-state, @vdw-physics; @harness-eng's DESIGN.md 3.2). `present` is exclusive, so frame `p`, whose local entries step 2 just
-   submitted, is simulated. It runs `advance`, answers `wants_roots` with `root_at_cut` and `vote` (one vote per cut),
-   and passes `final_cut()` to `finalize` each time it changes. Its `DriveReport` holds `advance`, `votes`,
-   `no_root` (the cuts with no root yet, each with its `RootError`; a `Pending` one is retried on the next call) and
-   `finalized` (each `finalize` result; `NotReady` is retried too), so the driver needs no change for S2 v1.1
-   (@vdw-physics).
+4. **The replica.** pe-replica's `Driver::drive(replica, agree, p + 1)` (WS-state, @vdw-physics; @harness-eng's
+   DESIGN.md 3.2). `present` is exclusive, so frame `p`, whose local entries step 2 just submitted, is simulated. It
+   runs `advance`, passes `final_cut()` to `finalize` each time it changes, and passes the replica's next frame
+   signature due to `sign_frame` (M2 F1). Its `DriveReport` holds `advance`, `finalized` (each `finalize` result;
+   `NotReady` is retried) and `signed`. (M2 F6 step 5: the votes, `wants_roots` answered with `root_at_cut` and
+   `vote`, and the vote holds went with the vote; `final_cut` and `finalize` go in the cut piece.)
 5. **Divergence.** pe-app drains S3's events and hands pe-diverge **one ordered list**: the events drained before
    `drive`, with each of the report's `finalize` results placed right after the `CutFinal` of its cut (first in the
    list if that `CutFinal` came in an earlier tick, because the cut's entries were late), then the events drained after
@@ -183,9 +183,9 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
      (`bundles_dropped`), never blocks. The `pe-io` thread writes it under its name in `<identity file>.bundles`,
      beside the identity file, so two instances on one PC never write one name twice.
 
-   pe-diverge runs in a session (`Sim::with_diverge`); a world alone has no peer to split from. Before `drive`, pe-app
-   keeps the cuts `wants_roots` names, by `CutRef`, until a cut past them is final: a `RootSplit` names only the
-   `CutRef`, and pe-diverge replays to the whole cut. A `RootSplit` for a cut it never kept is counted
+   pe-diverge runs in a session (`Sim::with_diverge`); a world alone has no peer to split from. Under the vote (until
+   F6 step 5 removed `wants_roots`), before `drive` pe-app kept the cuts `wants_roots` named, by `CutRef`, until a
+   cut past them is final: a `RootSplit` names only the `CutRef`, and pe-diverge replays to the whole cut. A `RootSplit` for a cut it never kept is counted
    (`splits_unknown`) and logged.
 
    Its repairs run through S2 v1 (`replay_to`, `import_at_cut`, then `finalize` again; RULINGS.md "S2 v1"), within
