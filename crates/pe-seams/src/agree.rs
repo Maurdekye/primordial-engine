@@ -61,7 +61,7 @@
 //!   are read from the entry log on disk ([`EntrySource::entries_spilled`]).
 //! - **Membership changes at a final cut** (S3 v1.7; agreement.md 8, `Leave` first): a member leaves by submitting
 //!   a `Leave` entry (class Protocol), its last. The members change only when the reconfiguring cut E that makes it
-//!   effective is final ([`Agreement::members`] answers the new epoch's from then on), and E is the last cut of the
+//!   effective is final (`Agreement::members` answered the new epoch's from then on), and E is the last cut of the
 //!   epoch's final log: its suffix cuts are never reported. Entries of the leaver after its `Leave` are void as
 //!   [`VoidReason::AfterLeave`]; the world side (hands, claims, permissions) is the replica's, from the same entry.
 //!   A leaver quits once [`Agreement::leave_settled`]: every remaining member has E final.
