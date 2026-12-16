@@ -373,7 +373,19 @@ impl SessionsPage {
                 text: format!("This machine answers browsing: {}", on_off(ctx.answers)),
                 detail: ANSWERS_SAYS.into(),
                 dim: false,
-                buttons: pick(ANSWER, u32::from(ctx.answers), ["Off", "On"]),
+                // Its own buttons: a local setting, not an edit, so a swap under way doesn't disable it
+                // (@design-reviewer's Low: `pick` would).
+                buttons: (0..2u32)
+                    .map(|x| {
+                        let label = ["Off", "On"][x as usize];
+                        let now = u32::from(ctx.answers);
+                        Button {
+                            id: ANSWER + x,
+                            label: if x == now { format!("• {label}") } else { label.into() },
+                            enabled: x != now,
+                        }
+                    })
+                    .collect(),
             });
             let (lines, all) = &ctx.served;
             if lines.is_empty() {
@@ -976,6 +988,9 @@ mod tests {
         assert!(ids(&s).contains(&(ANSWER, true)) && ids(&s).contains(&(ANSWER + 1, false)));
         assert!(rows(&s).contains(&("This machine answers browsing: on".into(), ANSWERS_SAYS.into())));
         assert!(rows(&s).iter().any(|(t, _)| t == "Copies taken from this machine: none"));
+        let busy = p.spec(&Ctx { busy: true, ..ctx(&l) });
+        assert!(ids(&busy).contains(&(ANSWER, true)), "a swap under way doesn't disable this machine's own switch");
+        assert!(ids(&busy).contains(&(BROWSE + 1, false)), "while the world's switches wait");
         assert_eq!(p.press(ANSWER, 1_000), Some(Action::SetAnswers(false)));
         assert_eq!(p.press(ANSWER + 1, 1_000), Some(Action::SetAnswers(true)));
         let k = MemberKey([5; 32]);
