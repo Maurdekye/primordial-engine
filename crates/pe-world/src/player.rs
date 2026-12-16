@@ -130,6 +130,14 @@ fn with_sample(row: Player, s: &MoveSample) -> Player {
     r
 }
 
+/// Why a `Grab` by an away body's hand is refused (B3): `Invalid` naming `Player`'s `away` field, so a client can say
+/// the body is away.
+pub(crate) fn away_refusal() -> Reason {
+    use pe_sim::Component;
+    let field = Player::fields().iter().position(|f| f.name == "away").expect("Player has an away field") as u32;
+    Reason::Invalid { field: Some(pe_seams::FieldPath { component: Player::ID.0, field }) }
+}
+
 /// One player, as the step reads it (S2's `players()`): the body, its owner and its row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerRow {

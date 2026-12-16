@@ -923,7 +923,7 @@ impl World {
             self.own_hand(author, h)?;
             // An away body's hands are idle (B3): it grabs again once its owner's pose input brings it back.
             if self.store.parent(h).is_some_and(|b| self.is_away(b)) {
-                return Err(invalid());
+                return Err(crate::player::away_refusal());
             }
         }
         if !self.store.has::<Body>(object) {

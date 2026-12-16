@@ -123,7 +123,8 @@ engine_component! {
         pub head_rot: [f32; 4],
         pub prev_head: [f32; 3],
         pub moved: f32,
-        /// Whether the owner is away (connected to this domain, present in another): the body shows idle.
+        /// Whether the owner is away (connected to this domain, present in another): the body shows idle. A `bool`
+        /// here is sound only because the engine writes this byte as 0 or 1, as it does `tracked`.
         pub away: bool,
         _pad: [u8; 3],
         prev_feet: [f64; 3],

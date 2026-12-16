@@ -963,7 +963,9 @@ fn an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_th
         assert!(applied(&input(&mut w, 1, &mut b, &Input::Away { body }).0));
         let ball = ball_by(&mut w, left, me, 0xb0 + back);
         let grab = Input::Grab { object: ball, hand: Some(left) };
-        assert!(matches!(reason(&input(&mut w, 2, &mut b, &grab).0), Reason::Invalid { .. }), "no grab while away");
+        let field = pe_seams::FieldPath { component: pe_world::components::ids::PLAYER.0, field: 14 };
+        let away = Reason::Invalid { field: Some(field) };
+        assert_eq!(reason(&input(&mut w, 2, &mut b, &grab).0), away, "no grab while away, naming Player's away");
         assert_eq!(player(&w, body).away, 1);
         // Another member's pose input for this body is refused, and brings nothing back.
         let theirs = Input::Move { body, samples: vec![sample([0, 0], 0, [0.0, 1.6, 0.0])], hold: 0 };
