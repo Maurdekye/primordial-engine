@@ -1155,7 +1155,10 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
     arriving never idles out, and one that stops moving is cut [V].
   - `T_browse_life` binds between replies (@engine-architect): past it a request is answered `Busy` and the connection
     closes once nothing is under way, but a reply under way, until the peer has acknowledged it whole, finishes [V]. A
-    slot is held at most about `L_browse_copy / R_browse_floor` (about 9 minutes) past it, within the copy budget.
+    reader that keeps up with the gate holds its slot at most about `L_browse_copy / R_browse_floor` (about 9 minutes)
+    past it. **Open (slice 3 or 4):** a reader that opens its flow-control window a little at a time keeps a reply
+    moving and its slot held without limit (browse availability only; members are untouched). The fix is a hard end
+    at `T_browse_life` + `L_browse_copy / R_browse_floor`, about 14 minutes in all (both reviewers' Low).
 - **The gate:** a server's reply sends under 4.5.
 - **Reach:** a browse dials the card's or a typed address directly, as a join does; rendezvous (6.7) is the members'
   only. A member behind a NAT that blocks unsolicited QUIC can't be browsed, as it can't be joined.
