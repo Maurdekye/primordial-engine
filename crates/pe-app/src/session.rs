@@ -200,6 +200,35 @@ impl MoveFeed for Absent {
     }
 }
 
+impl Kept {
+    /// What a session's simulation shows itself to with this `Kept` (B2): the process's, while present.
+    pub fn presentation(&self) -> sim::Presentation {
+        sim::Presentation {
+            present: self.present,
+            slot: self.slot.clone(),
+            hands: self.hands.clone(),
+            moves: self.moves.clone(),
+            shown: self.display_lead.clone(),
+            status: self.status.clone(),
+            link_notes: self.link_notes.clone(),
+            dash_poses: self.dash_poses.clone(),
+            desync_choice: self.desync_choice.clone(),
+            meshes: self.meshes.clone(),
+            lag: self.present.then(crate::lag::readout),
+            groups: self.present.then(pe_render::groups::slot),
+            resim: self.present.then(crate::resimview::board),
+            slow_frame: if self.present { crate::slowframe::armed() } else { None },
+        }
+    }
+}
+
+/// How long Travel waits for a simulation to take its new presentation: it takes it at its next pass, but a long one
+/// (an import's, a re-run's) can hold it (@engine-architect's read).
+const TRAVEL_WAIT: Duration = Duration::from_secs(10);
+
+/// How often the manager reads a connected domain's import again while it lasts ([`Connected::ready`]).
+const IMPORT_POLL: Duration = Duration::from_millis(250);
+
 impl Spec {
     /// What a domain connected in the background binds and advertises (B5, option (a)): a port of the OS's choice on
     /// the same interface, since the present session holds the set one, and the same advertised addresses on that
@@ -256,6 +285,8 @@ pub struct Running {
     voice: Option<VoiceAttach>,
     /// This session's voice end, kept for as long as it runs (B2): handed to the voice thread while present.
     voice_end: Option<SharedVoiceEnd>,
+    /// Where its console reply codes go, put in the process's slot ([`Kept::replies`]) while present (B2).
+    replies: Option<Sender<Reply>>,
     ports: Option<Ports>,
     mcp: Option<McpThread>,
     attester: Option<AttesterThread>,
@@ -571,6 +602,7 @@ pub fn start_with(
     // The voice thread takes this session's end only once its simulation runs, so a start that fails hands it none;
     // and only while it is present (B2): a domain connected in the background keeps its end for when it travels.
     let voice_end = voice_end.map(|e| Arc::new(Mutex::new(e)));
+    let replies = kept.replies.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let voice = match (&kept.voice, &voice_end) {
         (Some(attach), Some(end)) if kept.present => {
             attach(Some(end.clone()));
@@ -589,6 +621,7 @@ pub fn start_with(
         networked,
         voice,
         voice_end,
+        replies,
         ports: None,
         mcp: None,
         attester: None,
@@ -883,6 +916,44 @@ impl Running {
     /// first, then the spawn worker and the Index's reader, MCP and its agent, the attester with any build in flight killed, then the graceful
     /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
+    /// Whether its replica still imports: a joiner's world isn't in yet (B2).
+    fn importing(&self) -> bool {
+        self.sim.as_ref().is_some_and(SimThread::importing)
+    }
+
+    /// (B2) Become the present domain: the frame slot starts over at this world, its simulation shows itself to the
+    /// process and reads this machine's input, its dash services are installed, the voice thread takes its end, and
+    /// the menu's invite and reply codes are its own. `Err`, with nothing changed but the slot's restart, if its
+    /// simulation didn't take the presentation.
+    fn arrive(&mut self, kept: &Kept) -> Result<(), String> {
+        let sim = self.sim.as_ref().ok_or("it has no simulation")?;
+        kept.slot.begin_world(WorldStart { display_delay: self.display_delay });
+        sim.present(kept.presentation(), TRAVEL_WAIT)?;
+        self.present = true;
+        self.install_services();
+        if let (Some(attach), Some(end)) = (&kept.voice, &self.voice_end) {
+            attach(Some(end.clone()));
+            self.voice = Some(attach.clone());
+        }
+        *kept.invite.lock().unwrap_or_else(|e| e.into_inner()) = self.invite_now.clone();
+        *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = self.replies.clone();
+        Ok(())
+    }
+
+    /// (B2) Stop being the present domain: its simulation shows itself to a slot and status line of its own, with no
+    /// input, its dash services come out, and the voice thread gives its end back. `Err`, with nothing changed, if its
+    /// simulation didn't take the presentation.
+    fn depart(&mut self, kept: &Kept) -> Result<(), String> {
+        let sim = self.sim.as_ref().ok_or("it has no simulation")?;
+        sim.present(kept.away().presentation(), TRAVEL_WAIT)?;
+        self.present = false;
+        self.uninstall_services();
+        if let Some(detach) = self.voice.take() {
+            detach(None);
+        }
+        Ok(())
+    }
+
     /// Make this session's dash services the installed ones: it is present (B2).
     fn install_services(&self) {
         if let Some(d) = &self.my_domain {
@@ -1088,6 +1159,8 @@ pub enum Step {
     Opening { since: Instant },
     /// Joining `who`'s domain in the background ([`Want::Connect`]); `ready` as for [`Step::Joining`].
     Connecting { who: MemberKey, since: Instant, ready: bool },
+    /// Becoming present in the connected domain named `to` ([`Want::Travel`]).
+    Travelling { to: String, since: Instant },
 }
 
 impl Step {
@@ -1108,6 +1181,7 @@ impl Step {
                 secs(since)
             ),
             Step::Opening { since } => format!("Starting a session of your own… {} s", secs(since)),
+            Step::Travelling { to, since } => format!("Travelling to {to}… {} s", secs(since)),
             Step::Connecting { who, since, ready: false } => {
                 format!("Connecting to {}'s domain in the background… {} s", crate::leave::player(*who), secs(since))
             }
@@ -1336,6 +1410,16 @@ fn manage(
     loop {
         let w = match pending.take() {
             Some(w) => w,
+            // While a connected domain still imports, the menu's list is read again every IMPORT_POLL, so it says
+            // when that domain can be travelled to (B2).
+            None if away.iter().any(|(_, r)| r.importing()) => match rx.recv_timeout(IMPORT_POLL) {
+                Ok(w) => w,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    show_away(view, &away);
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
             None => match rx.recv() {
                 Ok(w) => w,
                 Err(_) => break,
@@ -1378,6 +1462,12 @@ fn manage(
             Want::JoinAddress(target, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
                 match resolve_target(&target, pinned, mine) {
+                    // Before anything stops: a domain this machine is in already isn't joined again (it would stop
+                    // the present one, and the inviter then refuses a member it has).
+                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away) => {
+                        set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                        continue;
+                    }
                     Ok((invite, _)) => Start::Join(invite),
                     Err(Unreached::Own(why)) => {
                         set_view(view, |v| v.failure = Some(why));
@@ -1407,6 +1497,9 @@ fn manage(
                 match resolve_target(&target, pinned, mine) {
                     // The card can take seconds to answer: a Quit meanwhile starts nothing more.
                     Ok(_) if quitting.load(Ordering::Acquire) => break,
+                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away) => {
+                        set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+                    }
                     Ok((invite, label)) => {
                         ordinal += 1;
                         if let Some(mut r) = connect(spec, kept, invite, view, cancel, tx, ordinal) {
@@ -1432,7 +1525,43 @@ fn manage(
                 }
                 continue;
             }
-            Want::Travel(_) => continue,
+            Want::Travel(id) => {
+                let Some(i) = away.iter().position(|(n, _)| *n == id) else {
+                    set_view(view, |v| v.failure = Some("Couldn't travel: that domain isn't connected".into()));
+                    continue;
+                };
+                if away[i].1.importing() {
+                    let label = away[i].1.label.clone();
+                    set_view(view, |v| v.failure = Some(format!("Couldn't travel: {label} is still joining")));
+                    continue;
+                }
+                let Some(mut here) = current.take() else {
+                    set_view(view, |v| v.failure = Some("Couldn't travel: no domain is present".into()));
+                    continue;
+                };
+                let (_, mut there) = away.remove(i);
+                let step = Step::Travelling { to: there.label.clone(), since: Instant::now() };
+                kept.status.set_override(Some(step.line(Instant::now())));
+                set_view(view, |v| v.step = Some(step));
+                match travel(kept, &mut here, &mut there) {
+                    Ok(()) => {
+                        let role = there.role.clone();
+                        away.push((here.ordinal, here));
+                        current = Some(there);
+                        set_view(view, |v| v.role = Some(role));
+                    }
+                    Err(why) => {
+                        crate::err!("pe-app: couldn't travel to {}: {why}", there.label);
+                        set_view(view, |v| v.failure = Some(format!("Couldn't travel: {why}")));
+                        away.insert(i, (id, there));
+                        current = Some(here);
+                    }
+                }
+                kept.status.set_override(None);
+                set_view(view, |v| v.step = None);
+                show_away(view, &away);
+                continue;
+            }
             Want::Dropped(id, why) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
@@ -1575,11 +1704,52 @@ fn resolve_target(
     }
 }
 
+/// (B2) `here`, the present domain, departs and `there`, a connected one, arrives, in that order: the old
+/// simulation stops drawing into the process's frame slot before the slot starts over at the new world
+/// (@engine-architect's read). If `there` can't arrive, `here` arrives again: nothing changed.
+fn travel(kept: &Kept, here: &mut Running, there: &mut Running) -> Result<(), String> {
+    here.depart(kept)?;
+    if let Err(why) = there.arrive(kept) {
+        if let Err(back) = here.arrive(kept) {
+            crate::err!("pe-app: couldn't come back to {} either: {back}", here.label);
+        }
+        return Err(why);
+    }
+    Ok(())
+}
+
+/// Why `invite`'s domain is one this machine is in already, present or connected, if it is: a session whose current
+/// invite carries the card's pin (its epoch and its members' hash, which every member's invite carries). The pin is
+/// per domain; a key is not, since one player can be in several domains (@engine-architect). Just after an epoch
+/// change a session's pin can lag the card's; the dial then meets the inviter's own refusal of a member it has
+/// (join.rs), until the card carries the domain's line (B5).
+fn already_in(invite: &Invite, present: Option<&Running>, away: &[(u32, Running)]) -> Option<String> {
+    let pin = |r: &Running| r.current_invite().and_then(|i| i.pin);
+    let present = present.map(|r| (pin(r), r.label.as_str()));
+    let away: Vec<_> = away.iter().map(|(_, r)| (pin(r), r.label.as_str())).collect();
+    in_already(invite.pin, present, &away)
+}
+
+/// [`already_in`] over the sessions' pins and labels.
+fn in_already(
+    card: Option<pe_net_crypto::identity::Pin>,
+    present: Option<(Option<pe_net_crypto::identity::Pin>, &str)>,
+    away: &[(Option<pe_net_crypto::identity::Pin>, &str)],
+) -> Option<String> {
+    let card = card?;
+    if let Some((_, label)) = present.filter(|(p, _)| *p == Some(card)) {
+        return Some(format!("you're in {label} already"));
+    }
+    away.iter()
+        .find(|(p, _)| *p == Some(card))
+        .map(|(_, label)| format!("you're connected to {label} already: travel there"))
+}
+
 /// The menu's list of connected domains, from `away`.
 fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
     let list = away
         .iter()
-        .map(|(id, r)| Connected { id: *id, label: r.label.clone(), role: r.role.clone(), ready: true })
+        .map(|(id, r)| Connected { id: *id, label: r.label.clone(), role: r.role.clone(), ready: !r.importing() })
         .collect();
     set_view(view, |v| v.connected = list);
 }
@@ -2340,6 +2510,68 @@ mod tests {
         assert_eq!(*voice.lock().unwrap(), [true, false, true, false, true], "voice came back");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B2; @engine-architect's M on B7) B, present in its own domain and connected to A's, asks to join A's domain
+    /// and to connect to it again: both are refused before anything stops, saying B is connected there already, and
+    /// B stays where it was, still connected to A.
+    #[test]
+    fn a_join_or_connect_to_a_domain_already_connected_is_refused_and_nothing_stops() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(78, free_port());
+        let (spec_b, kept_b) = (spec(79, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let present = ask.view().role.clone();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        for (want, verb) in [
+            (Want::JoinAddress(at_a.into(), Some(a_key)), "Couldn't join: "),
+            (Want::Connect(at_a.into(), Some(a_key)), "Couldn't connect: "),
+        ] {
+            ask.dismiss();
+            assert!(ask.ask(want));
+            assert!(until(Duration::from_secs(20), || ask.view().failure.is_some()), "{:?}", ask.view());
+            let v = ask.view();
+            let line = v.failure.clone().unwrap_or_default();
+            assert!(line.starts_with(verb) && line.contains("connected to") && line.contains("already"), "{line}");
+            assert_eq!((v.role, kept_b.slot.world(), v.connected.len()), (present.clone(), 1, 1), "nothing stopped");
+        }
+        assert_eq!(players_at(at_a), Some(2), "A still counts B, once");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B2) The guard matches a domain by its pin alone: a card from the player this machine joined X through, now
+    /// in another domain Y, carries Y's pin and may be joined; one carrying X's pin is X, present or connected
+    /// (@engine-architect).
+    #[test]
+    fn the_already_in_guard_matches_a_domains_pin_never_a_players_key() {
+        use pe_net_crypto::identity::Pin;
+        let x = Pin { epoch: 3, members: [1; 32] };
+        let y = Pin { epoch: 1, members: [2; 32] };
+        let z = Pin { epoch: 2, members: [3; 32] };
+        assert_eq!(
+            in_already(Some(y), Some((Some(z), "Z")), &[(Some(x), "X")]),
+            None,
+            "Y is no domain of this machine's"
+        );
+        assert_eq!(
+            in_already(Some(x), Some((Some(z), "Z")), &[(Some(x), "X")]).as_deref(),
+            Some("you're connected to X already: travel there")
+        );
+        assert_eq!(
+            in_already(Some(z), Some((Some(z), "Z")), &[(Some(x), "X")]).as_deref(),
+            Some("you're in Z already")
+        );
+        assert_eq!(in_already(None, Some((None, "Z")), &[]), None, "a card with no pin names no domain");
+        let later = Pin { epoch: 4, ..x };
+        assert_eq!(
+            in_already(Some(later), None, &[(Some(x), "X")]),
+            None,
+            "another epoch's pin misses: the inviter refuses"
+        );
     }
 
     /// (B2) Travel to an id that isn't connected is refused with a line, and nothing changes. Red with the manager

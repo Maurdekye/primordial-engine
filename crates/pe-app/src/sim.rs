@@ -3259,6 +3259,42 @@ impl Sim {
         self
     }
 
+    /// (B2) Show itself to `p` from now on, between ticks: the slot it publishes to, the feeds it reads, the display
+    /// lead, the status line, the dash's state, the mesh store and the readouts. The dash state it moves to starts
+    /// empty, as a new session's does. The next tick publishes even if the replica's view hasn't moved, so the new
+    /// slot and mesh store get this world at once, and the status line is shown again from its parts
+    /// (@engine-architect's read). The grasp state stays this session's.
+    fn take_presentation(&mut self, p: Presentation) {
+        *p.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        p.dash_poses.clear();
+        p.desync_choice.clear();
+        self.slot = p.slot;
+        if let Some(l) = &mut self.local {
+            l.hands = p.hands;
+        }
+        self.moves = Some(p.moves);
+        self.shown = Some(p.shown);
+        self.status = Some(p.status);
+        let opener = self.link_notes.as_ref().is_some_and(|(_, o)| *o);
+        self.link_notes = Some((p.link_notes, opener));
+        self.dash_poses = Some(p.dash_poses);
+        let local = self.desync_choice.take().map(|(_, l)| l).unwrap_or_default();
+        self.desync_choice = Some((p.desync_choice, local));
+        self.mesh_store = Some(p.meshes);
+        self.mesh_store_due = true;
+        self.lag = p.lag.map(crate::lag::LagSink::new);
+        self.groups = p.groups.map(|g| {
+            g.clear();
+            (g, pe_render::groups::shown())
+        });
+        self.resim = p.resim.map(crate::resimview::ResimSink::new);
+        self.slow_frame = p.slow_frame;
+        self.present = p.present;
+        self.source_view = None;
+        self.status_logged = None;
+        self.show_status();
+    }
+
     /// The stall watch's beat this loop keeps: [`crate::stall::SIM`] for the present domain, else one nothing watches.
     fn beat(&self) -> &'static stall::Beat {
         if self.present { &stall::SIM } else { &stall::AWAY }
@@ -5293,6 +5329,27 @@ pub struct SimThread {
     shared: Arc<Shared>,
 }
 
+/// What a simulation shows itself to and reads its player from (domain browser M2, B2): the frame slot and status
+/// line it publishes to, the hand and locomotion feeds, the display lead, the dash's state, the mesh store, and the
+/// process's readouts, which only the present domain has. A session's `Kept` makes one
+/// (`session::Kept::presentation`); Travel hands a running simulation another ([`SimThread::present`]).
+pub struct Presentation {
+    pub present: bool,
+    pub slot: Arc<FrameSlot>,
+    pub hands: Arc<dyn HandFeed>,
+    pub moves: Arc<dyn MoveFeed>,
+    pub shown: Arc<crate::shown::DisplayLead>,
+    pub status: Arc<pe_render::notices::StatusLine>,
+    pub link_notes: crate::leave::LinkNotes,
+    pub dash_poses: crate::dash_pose::DashPoses,
+    pub desync_choice: crate::desync_choice::DesyncChoice,
+    pub meshes: crate::look::MeshStore,
+    pub lag: Option<Arc<crate::lag::LagReadout>>,
+    pub groups: Option<Arc<pe_render::groups::GroupSlot>>,
+    pub resim: Option<Arc<crate::resimview::ResimBoard>>,
+    pub slow_frame: Option<Arc<crate::slowframe::SlowFrame>>,
+}
+
 /// What the simulation thread and its owner share beyond the stop flag: the graceful quit (app.md 4).
 #[derive(Default)]
 struct Shared {
@@ -5308,6 +5365,12 @@ struct Shared {
     others: std::sync::Mutex<Vec<MemberKey>>,
     /// Whether they go on without this leaving member, as it sees them ([`Sim::rest_with`]), after the latest tick.
     rest: std::sync::Mutex<Option<crate::leave::Rest>>,
+    /// (B2) A presentation the owner hands over, taken at the start of the loop's next pass.
+    swap: std::sync::Mutex<Option<Presentation>>,
+    /// How many handed-over presentations the loop has taken.
+    swapped: std::sync::atomic::AtomicU64,
+    /// Whether the replica still imports (a joiner's), as of the latest tick.
+    importing: AtomicBool,
 }
 
 /// How a graceful quit ended (app.md 4).
@@ -5329,6 +5392,35 @@ pub enum LeaveOutcome {
 impl SimThread {
     pub fn waker(&self) -> Waker {
         Waker(self.join.thread().clone())
+    }
+
+    /// Whether its replica still imports (a joiner's world isn't in yet), as of its latest tick (B2: Travel waits).
+    pub fn importing(&self) -> bool {
+        self.shared.importing.load(Ordering::Acquire)
+    }
+
+    /// (B2) Hands the loop `p`, which it takes at the start of its next pass, and waits until it has: `Err` only if it
+    /// never took it within `within` (taken back, so nothing changed) or the loop ended. One taken once the bound
+    /// passed is still waited for: the loop acks within its pass, and undoing a take under way would race it
+    /// (@engine-architect's read).
+    pub fn present(&self, p: Presentation, within: Duration) -> Result<(), String> {
+        let before = self.shared.swapped.load(Ordering::Acquire);
+        *self.shared.swap.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        self.join.thread().unpark();
+        let start = Instant::now();
+        loop {
+            if self.shared.swapped.load(Ordering::Acquire) > before {
+                return Ok(());
+            }
+            if self.join.is_finished() {
+                return Err("its simulation has ended".into());
+            }
+            if start.elapsed() >= within && self.shared.swap.lock().unwrap_or_else(|e| e.into_inner()).take().is_some()
+            {
+                return Err(format!("its simulation didn't take it within {} s", within.as_secs()));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Stops the loop after its current tick, and returns what it counted.
@@ -5430,6 +5522,7 @@ impl SimThread {
 pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThread> {
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared::default());
+    shared.importing.store(sim.importing(), Ordering::Release);
     let (flag, inner) = (stop.clone(), shared.clone());
     let join =
         thread::Builder::new().name("pe-sim".into()).stack_size(stack).spawn(move || run(sim, &host, &flag, &inner))?;
@@ -5444,8 +5537,15 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         if shared.leave.load(Ordering::Acquire) {
             sim.leave();
         }
+        // (B2) Travel: another presentation, taken here, before the tick, so no tick sees half of each.
+        let handed = shared.swap.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(p) = handed {
+            sim.take_presentation(p);
+            shared.swapped.fetch_add(1, Ordering::AcqRel);
+        }
         let now = host();
         let ticked = sim.tick(now).map(|(p, _)| p);
+        shared.importing.store(sim.importing(), Ordering::Release);
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
         }
