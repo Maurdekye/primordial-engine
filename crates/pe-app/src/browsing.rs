@@ -371,8 +371,17 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
         let now = Instant::now();
         let mut over = Vec::new();
         for c in conns.iter_mut() {
+            // Past its life it asks nothing new (no refresh, no take-out), and a reply under way still finishes, as the
+            // server lets it (@engine-architect's Low 1); it ends once nothing is asked.
             if now.duration_since(c.started) >= LIFE {
-                over.push(c.id);
+                for p in std::mem::take(&mut c.waiting) {
+                    if let Pending::Object { name, done, .. } = p {
+                        done(Err(format!("The {name} wasn't taken out: the browse ended after 5 minutes")));
+                    }
+                }
+                if c.asked.is_none() {
+                    over.push(c.id);
+                }
                 continue;
             }
             let shown = tabs
@@ -499,7 +508,7 @@ fn on_event(e: BrowseEvent, conns: &mut Vec<Conn>, tabs: &Mutex<Vec<Tab>>) {
     }
 }
 
-/// The endpoint: this machine's identity on a socket of its own (IPv4: hosts listen on IPv4).
+/// The endpoint: this machine's identity on a socket of its own (IPv4: sessions listen on IPv4, so a typed IPv6 address isn't browsed yet).
 fn endpoint(seed: [u8; 32]) -> std::io::Result<NetHandle> {
     let hello = pe_net::lifecycle::Hello {
         protocol: 1,

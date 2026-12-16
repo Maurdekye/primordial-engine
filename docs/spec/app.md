@@ -1801,7 +1801,10 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
 - **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, on a socket of its own, with this machine's
   identity, so the owner of a protected object still gets its copy (the server judges by the TLS key). It runs only
   while a browse needs it, and stops at quit. Like the status asker (transport.md 6.8) it needs no session: a browse
-  works from the Built-ins sandbox and outlasts a Travel.
+  works from the Built-ins sandbox and outlasts a Travel. Known limits: it binds IPv4 only, as sessions listen on
+  IPv4, so a typed IPv6 address isn't browsed yet; and it is a full `Core`, so its port also takes member handshakes,
+  which nothing answers and which time out (@engine-architect's and @design-reviewer's Lows: a client-only `Core`
+  would expose nothing, if pe-net grows that option).
 - **The card first:** a browse asks the address's card. The card must say browsable, carry the key its row pinned (if
   any) and name its line; the browse then pins the card's key (fable-reviewer's addition) and asks for the list. If any
   of that fails, the tab says why ("Sam's domain can't be browsed: its admins haven't made it browsable").
@@ -1810,11 +1813,12 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
   with the page (the dash closed, or another section shown) and after 5 minutes (pe-net's `T_LIFE`).
 - **Take out** is off, with the reason ("The Statue is too large to take out here"), on a root the list marks as too
   large to place, and while a take-out is under way. Otherwise it asks for the root's copy, and the page installed when
-  it arrives inserts it through T1's take-out change, refusing someone else's protected object as T3 does. A refusal is
+  it arrives inserts it into the domain the player is in then (after a Travel, the new one) through T1's take-out change, refusing someone else's protected object as T3 does. A refusal is
   said in player words: "Sam's domain can't be browsed now", "Its owner protected the Lamp: only they can take out a
   copy of it", "Sam's domain is too busy: try again", "The Statue is too large to take out", "The Lamp isn't in Sam's
   domain any more".
-- One request at a time per browse (pe-net's rule): a take-out asked while a list is under way waits its turn.
+- One request at a time per browse (pe-net's rule): a take-out asked while a list is under way waits its turn. Past 5
+  minutes a browse asks nothing new, and a copy under way still arrives, as the server lets it finish.
 
 ## 5. What pe-app needs from each crate
 
