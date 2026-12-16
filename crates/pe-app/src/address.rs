@@ -330,6 +330,7 @@ impl Opener {
             label: truncated(&self.label, pe_net_crypto::status::MAX_LABEL),
             admins,
             present,
+            line: Some(self.line.0.0),
         };
         match card.sign(&Identity::from_seed(&self.seed)) {
             Ok(bytes) => {

@@ -407,7 +407,8 @@ fn poll(
     let mut asked_for: BTreeMap<SocketAddr, Vec<Asked>> = BTreeMap::new();
     // (B5) Each follow query by its nonce: whose rows its answer is for, and the key it must carry (by nonce, so a
     // follow never takes another query's answer from the same address, @neon-reviewer's H on 6ba82d7c7).
-    let mut follows: BTreeMap<Nonce, (Origin, MemberKey)> = BTreeMap::new();
+    // Kept for the round after the one it was sent in, as the asker's own wait is (@neon-reviewer's Low on d17c3953e).
+    let mut follows: BTreeMap<Nonce, (Origin, MemberKey, u64)> = BTreeMap::new();
     while !stop.load(Ordering::Acquire) {
         recent.lock().unwrap_or_else(|e| e.into_inner()).save_if_changed(dir);
         if !open.load(Ordering::Acquire) {
@@ -418,7 +419,7 @@ fn poll(
         let saved = favourites.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let players = recent.lock().unwrap_or_else(|e| e.into_inner()).recent.list.clone();
         asked_for.clear();
-        follows.clear();
+        follows.retain(|_, (_, _, sent)| round.saturating_sub(*sent) < 2);
         let wanted = (saved.list.iter())
             .filter_map(|f| parse_address(&f.address).ok().map(|a| (a, Asked::Favourite(f.address.clone()))))
             .chain(players.iter().flat_map(|p| p.addrs.iter().map(move |a| (*a, Asked::Player(p.key)))));
@@ -449,7 +450,7 @@ fn poll(
             // `origin`: whose rows this answer is for; `at`: where it answered (the followed port for a follow's
             // answer, module doc).
             let (origin, at) = match nonce.and_then(|n| follows.remove(&n)) {
-                Some((o, k)) if k == key => (o, answer.asked),
+                Some((o, k, _)) if k == key => (o, answer.asked),
                 // Another key at the followed port: the card asked at the origin stands.
                 Some(_) => continue,
                 None => {
@@ -460,7 +461,7 @@ fn poll(
                         let n = random8();
                         let q = asker.ask(host(), to, n, false);
                         let _ = socket.send_to(&q, to);
-                        follows.insert(n, (o, key));
+                        follows.insert(n, (o, key, round));
                     }
                     (o, o.addr())
                 }
@@ -801,6 +802,7 @@ mod tests {
             label: label.into(),
             admins: vec![],
             present: Some(present),
+            line: None,
         };
         Some((c.sign(&id).unwrap(), CardVisibility::Lan))
     }

@@ -1605,9 +1605,17 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   (LAN and VPN, as a rule; @engine-architect's limit 1). When the session holding 24642 ends while others stay
   connected, the **card keeper** (`crate::keeper`) holds 24642 and answers there with the present session's signed
   card as it is: it follows that session's visibility (nothing while it is Closed), never signs, drops anything that
-  isn't a status query (the old session's peers' QUIC), and lets go when a new session binds 24642. (The keeper is
-  built and tested on its own; the manager starts and releases it with B2's Travel, since until then the session on
-  24642 ends only when a new present one takes it.)
+  isn't a status query (the old session's peers' QUIC), and lets go when a new session binds 24642. The session
+  manager starts it when a session goes (a Disconnect, a connected domain's end, a swap) and none left holds the set
+  port while some remain, and releases it at quit or when the set port is held again. Travel sets the presence
+  (`Running::arrive`), and the cards follow at their next tick.
+- **A new present session** (New, Join) takes the set port, the keeper letting go of it, unless a connected domain
+  holds it: then a port of the OS's choice at once, with no wait and no "port was busy" warning, which every card then
+  names (@neon-reviewer's Low 7 on B2).
+- **The card names its line** (`StatusCard::line`, the session's line id, the same on every member's card), so a
+  machine can tell a card for a domain it is already in (B2's guard, B7's Travel on such rows). It is the line's, not a
+  lasting domain id: it changes when the line does (a desync repair that splits lines), and then the already-in guard
+  falls back to the pin and the inviter's refusal.
 - **`status <address>`** on the console says what a card holds: the label, the visibility, the players, the admins,
   the round trip, and whether it can be joined.
 - **The port** (C13): 24642 by default (`--listen` still names another). No UPnP or NAT traversal: a LAN, Tailscale
