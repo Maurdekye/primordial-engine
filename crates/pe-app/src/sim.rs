@@ -5396,6 +5396,10 @@ impl Sim {
         let shared = &api.ports.shared;
         // Activations first: the publication's final frame then tells those it passes (api.md 7).
         api.ports.log.activations(&view.activations, &view.activations_retracted);
+        // (The outcomes floor) A repair below the replica's outcome floor: told coarsely first (api.md 5.4, 9.1).
+        if let Some(u) = &view.unlisted_corrections {
+            api.ports.log.unlisted(u);
+        }
         api.ports.log.publish(&view.changes, view.final_frame.map(|f| f.0), view.health);
         if let Some(s) = crate::api::snapshot_of(&*self.replica) {
             // What each active script does here, logged on a change and given to pe-api (crate::scripts, F5).
