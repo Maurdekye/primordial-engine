@@ -61,6 +61,10 @@ pub enum Input {
     /// The author's value of a decoupled field of `component` on `object` (logic.md 7.4): what a shared script's plain
     /// read of that field gathers. The value is the field's bytes, at most 64.
     Publish { object: ObjectId, component: pe_sim::ComponentId, field: u16, value: Vec<u8> },
+    /// The author is away from this domain (the domain browser's B3): connected, but present in another. Its own
+    /// player `body` is shown idle, where it stands: standing still, looking ahead, its hands open at their rest
+    /// places and letting go of what they hold. The author's next `Move`, `Hand` or `BodyHand` brings it back.
+    Away { body: ObjectId },
 }
 
 const TAG_HAND: u8 = 0;
@@ -75,6 +79,7 @@ const TAG_PUBLISH: u8 = 8;
 /// `Hand` and `BodyHand` with a finger section (recorded fingers): written when some pose carries a set.
 const TAG_HAND_FINGERS: u8 = 9;
 const TAG_BODY_HAND_FINGERS: u8 = 10;
+const TAG_AWAY: u8 = 11;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -214,6 +219,7 @@ impl R<'_> {
                 }
                 Input::Publish { object, component, field, value: self.take(n)?.to_vec() }
             }
+            TAG_AWAY => Input::Away { body: self.id()? },
             _ => return None,
         })
     }
@@ -232,7 +238,7 @@ impl Input {
             | Input::Throw { object, .. }
             | Input::Publish { object, .. } => vec![*object],
             Input::Grab { object, hand } => [Some(*object), *hand].into_iter().flatten().collect(),
-            Input::Move { body, .. } => vec![*body],
+            Input::Move { body, .. } | Input::Away { body } => vec![*body],
         }
     }
 
@@ -340,6 +346,10 @@ impl Input {
                 // At most 64 bytes, so one length byte (a longer value encodes, and decodes as malformed).
                 w.u8(value.len().min(255) as u8);
                 w.raw(value);
+            }
+            Input::Away { body } => {
+                w.u8(TAG_AWAY);
+                w.id(*body);
             }
         }
         w.0
@@ -594,6 +604,7 @@ impl World {
             Input::Publish { object, component, field, value } => {
                 self.publish(frame, index, e.author, object, component, field, value)
             }
+            Input::Away { body } => self.away_input(frame, e.author, body, &mut fp),
         };
         match r {
             Ok(()) => (Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes, inverse: None }, fp),
@@ -804,6 +815,9 @@ impl World {
         t.body_packs.remove(&hand);
         t.packs.insert(hand, Pack { stamp: now, poses, hold });
         fp.hands.push(hand);
+        if let Some(body) = self.store.parent(hand) {
+            self.back(body);
+        }
         Ok(())
     }
 
@@ -907,6 +921,10 @@ impl World {
         }
         if let Some(h) = hand {
             self.own_hand(author, h)?;
+            // An away body's hands are idle (B3): it grabs again once its owner's pose input brings it back.
+            if self.store.parent(h).is_some_and(|b| self.is_away(b)) {
+                return Err(invalid());
+            }
         }
         if !self.store.has::<Body>(object) {
             return Err(invalid());

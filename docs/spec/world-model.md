@@ -3142,8 +3142,8 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   under a body, so every child of a body is logic's: its hands and its drawn shape. Under a hand is allowed.
 - **`Player`** holds the owner and the newest Move sample: the stick (i8 steps of 1/127 after the dead zone), the
   stick's yaw, the cumulative heading (a wrapping u32, 2^32 one turn, positive turning left, 0 facing -Z), the press
-  count `jumps`, the head's rig-frame pose and whether it is tracked. Three fields are derived by pe-world, from rows
-  alone, so every machine has them and rollback restores them:
+  count `jumps`, the head's rig-frame pose and whether it is tracked, and `away` (`Input::Away` below). Three fields
+  are derived by pe-world, from rows alone, so every machine has them and rollback restores them:
   - `jump`, 1 only on the frame `jumps` rose: the mover's one-shot jump. The first sample a body gets adopts the count
     without a jump, so a held or re-sent sample never jumps twice;
   - `prev_head` and `prev_heading`, what the step used last frame, rolled forward by `end_frame`: the mover's
@@ -3173,6 +3173,23 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   `Hand` input still works on a body's hand (converted to the body's frame), and each kind of input ends the other's
   pending pack. Both are in phase 0 with `Hand` (8.1): `input_phase` now names tags 0, 6 and 7. A world without bodies
   has no such entries, so its frames apply as before.
+- **`Input::Away { body }`** (tag 11; the domain browser's B3,
+  @item:primordial-engine/domain-browser-m2-b3-away-look-a-visible-idle-bo): the owner is connected to this domain but
+  present in another, and its body shows **idle** where it stands, the user's ruling of 2026-12-16 ("a visible idle
+  body", not a hidden one: vanishing bodies hurt verisimilitude). pe-app sends it when a session stops being present
+  (@browser-eng's `Sim::take_presentation`). Applying it sets the row's `away` byte, zeroes the stick, jump and
+  tracking, levels the head along the heading (its position stays, since moving it would be a room-scale step) and
+  drops the body's `Move` pack. Each of the author's hands on the body goes to its rest place (the spawn's hand
+  offsets), open, disengaged, with no fingers and no pack, as a fresh one-frame input with no previous one, so
+  pe-replica drives it there and never coasts it; and every claim the author holds with those hands ends as a
+  `Release` would (no throw, no cooldown). The body stays under physics, so it rests on the ground and can be pushed.
+  While it is away its hands' `Grab`s are refused `Invalid`. The owner's next applied `Move`, `Hand` or `BodyHand`
+  brings it back (clears `away`), so a lost "I'm back" can't leave a walking player idle; one who comes back and gives
+  no input stays idle until it does, which is true. Any other member's is refused `NotYourHand`; a world without
+  bodies has nothing to be away with. Phase 1 (8.1), with the releases: a pose input of the same frame applies first,
+  so `Away` wins its frame [V pe-world `an_away_entry_shows_the_body_idle_and_lets_go_of_what_it_holds`,
+  `an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_then`,
+  `an_away_entry_is_its_owner_s_and_round_trips`].
 - **The frame, as pe-replica's drive runs it** (@engine-architect, L3): each body's `Player` row into L1's
   `MoverInput` (`walk_axes` in pe-physics turns heading plus stick yaw into world axes with the fork's trig), then
   `move_player` in id order, then the hand targets from the returned pose times each hand's local transform, then the

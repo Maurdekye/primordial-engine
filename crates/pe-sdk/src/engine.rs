@@ -106,7 +106,8 @@ engine_component! {
 }
 
 engine_component! {
-    /// A player's shared movement state, including the head pose relative to the rig.
+    /// A player's shared movement state, including the head pose relative to the rig, and whether its owner is away
+    /// (connected to this domain but present in another, its body shown idle), which a script may read.
     Player = "pe.Player" {
         pub owner: MemberKey,
         pub stamp: u64,
@@ -122,7 +123,9 @@ engine_component! {
         pub head_rot: [f32; 4],
         pub prev_head: [f32; 3],
         pub moved: f32,
-        _pad: u32,
+        /// Whether the owner is away (connected to this domain, present in another): the body shows idle.
+        pub away: bool,
+        _pad: [u8; 3],
         prev_feet: [f64; 3],
     }
 }

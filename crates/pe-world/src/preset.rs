@@ -642,7 +642,7 @@ fn transaction(seed: u64, blobs: &BlobStore, origin: Pos, balls: usize) -> Trans
 }
 
 /// Where a member's hands start, relative to the spawn point: left, then right.
-const HAND_OFFSETS: [[f64; 3]; 2] = [[-0.25, 1.2, 0.3], [0.25, 1.2, 0.3]];
+pub(crate) const HAND_OFFSETS: [[f64; 3]; 2] = [[-0.25, 1.2, 0.3], [0.25, 1.2, 0.3]];
 
 /// The spacing of the spawn slots along the row just outside the pit's near wall.
 const SLOT_SPACING: f64 = 0.6;

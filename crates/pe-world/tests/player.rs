@@ -865,3 +865,154 @@ fn a_member_with_no_body_or_hands_has_its_inputs_refused_and_keeps_its_role() {
     assert!(a.hands.is_some());
     assert_eq!(w.store().objects(), &before[..]);
 }
+
+/// A grabbable ball 0.08 m to the right of `hand`, well within its reach.
+fn ball_by(w: &mut World, hand: ObjectId, member: MemberKey, id: u128) -> ObjectId {
+    let at = w.snapshot(w.frame()).offset_in(hand, None).unwrap().0;
+    let ball = ObjectId::from_u128(id);
+    w.create(ball, None, member, pe_world::GENESIS).unwrap();
+    let at = Pos::ORIGIN.checked_add(Offset([at[0] + 0.08, at[1], at[2]])).unwrap();
+    w.insert(ball, pe_sim::Transform::at(at)).unwrap();
+    w.insert(ball, pe_world::components::Body { grabbable: 1, ..Default::default() }).unwrap();
+    let shape = pe_world::components::Shape {
+        kind: pe_world::components::shape_kind::SPHERE,
+        size: [0.05, 0.0, 0.0],
+        ..Default::default()
+    };
+    w.insert(ball, shape).unwrap();
+    ball
+}
+
+#[test]
+fn an_away_entry_shows_the_body_idle_and_lets_go_of_what_it_holds() {
+    let keys = keys();
+    let mut w = plane();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let me = keys.key(0);
+    let body = w.body_of(me).unwrap();
+    let [left, right] = hands_of(&w, me)[..] else { panic!("two hands") };
+    // Present: walking, looking aside, hands raised and closed, holding a ball, with packs still to come.
+    let head = [0.2, 1.7, -0.1];
+    let look = [0.0, 0.38268343, 0.0, 0.9238795];
+    let walk =
+        Input::Move { body, samples: vec![MoveSample { head_rot: look, ..sample([60, 40], 0, head) }; 4], hold: 3 };
+    assert!(applied(&input(&mut w, 1, &mut b, &walk).0));
+    let raised = |x| BodyHandPose {
+        offset: Offset([x, 1.5, -0.4]),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 1.0,
+        engaged: true,
+        fingers: None,
+    };
+    for (h, x) in [(left, -0.3), (right, 0.3)] {
+        let poses = Input::BodyHand { hand: h, poses: vec![raised(x); 3], hold: 2 };
+        assert!(applied(&input(&mut w, 1, &mut b, &poses).0));
+    }
+    let ball = ball_by(&mut w, left, me, 0xa11);
+    assert!(applied(&input(&mut w, 1, &mut b, &Input::Grab { object: ball, hand: Some(left) }).0));
+    let their_left = hands_of(&w, keys.key(1))[0];
+    let other = ball_by(&mut w, their_left, keys.key(1), 0xa12);
+    let mut b1 = EntryBuilder::new(&keys, 1);
+    let theirs = Input::Grab { object: other, hand: Some(their_left) };
+    assert!(applied(&input(&mut w, 1, &mut b1, &theirs).0));
+    w.end_frame(Frame(1));
+    let before = player(&w, body);
+    assert_eq!(before.away, 0);
+
+    let (o, fp) = input(&mut w, 2, &mut b, &Input::Away { body });
+    assert!(applied(&o), "{o:?}");
+    assert!(fp.players.contains(&body) && fp.hands.contains(&left) && fp.hands.contains(&right), "{fp:?}");
+    let p = player(&w, body);
+    assert_eq!(p.away, 1);
+    assert_eq!((p.stick, p.jump, p.tracked), ([0, 0], 0, 0), "standing still");
+    assert_eq!(p.head_rot, [0.0, 0.0, 0.0, 1.0], "looking ahead");
+    assert_eq!(p.head_pos, before.head_pos, "the head stays over the same spot: no room-scale step");
+    assert_eq!(p.heading, before.heading, "facing as it was");
+    assert!(!w.claims().any(|(o, _)| o == ball), "its hand let go");
+    assert!(w.claims().any(|(o, _)| o == other), "another member's hold is theirs");
+    for (side, h) in [(0, left), (1, right)] {
+        let x = if side == 0 { -0.25 } else { 0.25 };
+        assert_eq!(offset(&w, h, body), [x, 1.2, 0.3], "the hand at its rest place on the body");
+        let r = *w.store().get::<Hand>(h).unwrap();
+        assert_eq!((r.stamp, r.span, r.has_prev, r.grip, r.engaged), (2, 1, 0, 0.0, 0), "a fresh, open hand");
+        assert_eq!(w.hand_fingers(h), None);
+        assert!(w.hand_pack(h).is_none());
+    }
+    // The packs it had are gone: later frames leave the body idle.
+    for f in 2..8 {
+        w.end_frame(Frame(f));
+    }
+    let p = player(&w, body);
+    assert_eq!(p.away, 1);
+    assert_eq!(p.stick, [0, 0]);
+    assert_eq!(p.head_pos, p.prev_head);
+    for (x, h) in [(-0.25, left), (0.25, right)] {
+        assert_eq!(offset(&w, h, body), [x, 1.2, 0.3]);
+    }
+}
+
+#[test]
+fn an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_then() {
+    let keys = keys();
+    let me = keys.key(0);
+    for back in 0..3 {
+        let mut w = plane();
+        let mut b = EntryBuilder::new(&keys, 0);
+        let body = w.body_of(me).unwrap();
+        let left = hands_of(&w, me)[0];
+        assert!(applied(&input(&mut w, 1, &mut b, &Input::Away { body }).0));
+        let ball = ball_by(&mut w, left, me, 0xb0 + back);
+        let grab = Input::Grab { object: ball, hand: Some(left) };
+        assert!(matches!(reason(&input(&mut w, 2, &mut b, &grab).0), Reason::Invalid { .. }), "no grab while away");
+        assert_eq!(player(&w, body).away, 1);
+        // Another member's pose input for this body is refused, and brings nothing back.
+        let theirs = Input::Move { body, samples: vec![sample([0, 0], 0, [0.0, 1.6, 0.0])], hold: 0 };
+        assert_eq!(reason(&input(&mut w, 2, &mut EntryBuilder::new(&keys, 1), &theirs).0), Reason::NotYourHand);
+        assert_eq!(player(&w, body).away, 1);
+        let pose = BodyHandPose {
+            offset: Offset([-0.25, 1.2, 0.3]),
+            rot: [0.0, 0.0, 0.0, 1.0],
+            grip: 0.0,
+            engaged: false,
+            fingers: None,
+        };
+        // A world-frame pose where the hand is (a body hand takes those too).
+        let here = w.snapshot(w.frame()).offset_in(left, None).unwrap().0;
+        let here = Pos::ORIGIN.checked_add(Offset(here)).unwrap();
+        let hp = HandPose { pos: here, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: false, fingers: None };
+        let returns = match back {
+            0 => Input::Move { body, samples: vec![sample([0, 0], 0, [0.0, 1.6, 0.0])], hold: 0 },
+            1 => Input::BodyHand { hand: left, poses: vec![pose], hold: 0 },
+            _ => Input::Hand { hand: left, poses: vec![hp], hold: 0 },
+        };
+        let (o, _) = input(&mut w, 3, &mut b, &returns);
+        assert!(applied(&o), "{o:?}");
+        assert_eq!(player(&w, body).away, 0, "back with its owner's input ({back})");
+        let o = input(&mut w, 4, &mut b, &grab).0;
+        assert!(applied(&o), "and it may grab again ({back}): {o:?}");
+    }
+}
+
+#[test]
+fn an_away_entry_is_its_owner_s_and_round_trips() {
+    let keys = keys();
+    let mut w = plane();
+    let body = w.body_of(keys.key(0)).unwrap();
+    let away = Input::Away { body };
+    assert_eq!(Input::decode(&away.encode()), Some(away.clone()));
+    let mut long = away.encode();
+    long.push(0);
+    assert_eq!(Input::decode(&long), None, "a trailing byte");
+    assert_eq!(away.named_objects(), [body]);
+    let mut b1 = EntryBuilder::new(&keys, 1);
+    let before = player(&w, body);
+    assert_eq!(reason(&input(&mut w, 1, &mut b1, &away).0), Reason::NotYourHand, "another member's body");
+    assert_eq!(player(&w, body), before);
+    let e: SignedEntry = b1.next(Class::Input, Frame(1), Bytes::from(away.encode()));
+    assert_eq!(pe_world::input::input_phase(&e), 1, "with the releases, after the frame's hand inputs");
+    // A world with no bodies has nothing to be away with.
+    let mut p = pit();
+    let root = hands_of(&p, keys.key(0))[0];
+    let mut b = EntryBuilder::new(&keys, 0);
+    assert!(matches!(input(&mut p, 1, &mut b, &Input::Away { body: root }).0, Outcome::Refused { .. }));
+}

@@ -767,7 +767,7 @@ impl crate::World {
 }
 
 /// A member's player body (world-model.md 8.2): world logic makes it at admission in a preset with bodies, then
-/// only its owner's `Move` inputs change this row, and physics moves the object. The object's `Transform` is at the
+/// only its owner's `Move` and `Away` inputs (and the pose inputs that end an `Away`) change this row, and physics moves the object. The object's `Transform` is at the
 /// feet; the hands are its children. The row holds the newest Move sample the step reads, and what the step used
 /// last frame, so the mover can take the room-scale step as a difference. pe-physics builds the player's shapes
 /// from its own tuning, not from a `Shape` row.
@@ -803,7 +803,10 @@ pub struct Player {
     /// How far the feet moved over the last frame's step, in metres: the extra reach slack a grab by this body's
     /// hands gets, since it is judged before the step moves the body (8.2's known looseness, |v|·dt).
     pub moved: f32,
-    pub _pad: u32,
+    /// 1 while the owner is away (the domain browser's B3): connected to this domain but present in another. Its
+    /// `Away` input sets it and shows the body idle; the owner's next `Move`, `Hand` or `BodyHand` clears it.
+    pub away: u8,
+    pub _pad: [u8; 3],
     /// Where the feet were at the end of the last frame, as an offset from the world origin (`pos - ORIGIN`, 4.2).
     pub prev_feet: [f64; 3],
 }
@@ -827,7 +830,8 @@ impl Component for Player {
             "head_rot": head_rot, F32, 4;
             "prev_head": prev_head, F32, 3, "m";
             "moved": moved, F32, 1, "m";
-            "_pad": _pad, U32, 1;
+            "away": away, Bool, 1;
+            "_pad": _pad, U8, 3;
             "prev_feet": prev_feet, F64, 3, "m";
         ]
     }

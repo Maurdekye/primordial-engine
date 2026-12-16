@@ -196,8 +196,9 @@ impl World {
             return Err(Reason::Invalid { field: None });
         }
         let old = self.own_body(author, body)?;
-        let row =
-            Player { stamp: now.0, span: samples.len() as u32 + u32::from(hold), ..with_sample(old, &samples[0]) };
+        let span = samples.len() as u32 + u32::from(hold);
+        // The owner's input brings an away body back (B3).
+        let row = Player { stamp: now.0, span, away: 0, ..with_sample(old, &samples[0]) };
         self.store.insert(body, row).map_err(|_| Reason::Invalid { field: None })?;
         let t = Arc::make_mut(&mut self.inputs);
         if samples.len() > 1 {
@@ -256,6 +257,80 @@ impl World {
             t.body_packs.remove(&hand);
         }
         fp.hands.push(hand);
+        if let Some(body) = self.store.parent(hand) {
+            self.back(body);
+        }
+        Ok(())
+    }
+
+    /// Whether `body` is a player body whose owner is away (B3).
+    pub(crate) fn is_away(&self, body: ObjectId) -> bool {
+        self.store.registry().get(crate::components::ids::PLAYER).is_some()
+            && self.store.get::<Player>(body).is_some_and(|p| p.away != 0)
+    }
+
+    /// The owner's pose input brings an away body back (B3): `body`'s `away` cleared, if it is a player body.
+    pub(crate) fn back(&mut self, body: ObjectId) {
+        if self.is_away(body)
+            && let Some(&p) = self.store.get::<Player>(body)
+        {
+            let _ = self.store.insert(body, Player { away: 0, ..p });
+        }
+    }
+
+    /// An `Away` input (the domain browser's B3): the owner is connected but present in another domain, so its body
+    /// shows idle where it stands, with no stream of its own to read (the user's ruling of 2026-12-16, a visible
+    /// idle body). The row stands still (no stick, jump or tracking) and looks ahead along its heading; the head stays
+    /// over the same spot, since moving it would be a room-scale step. The pending `Move` pack goes. Each of its
+    /// hands goes to its rest place on the body ([`HAND_OFFSETS`](crate::preset)), open, disengaged, with no fingers
+    /// and no pack, as a fresh one-frame input with no previous one, so nothing coasts it on; and every claim the
+    /// author holds with them ends, as a `Release` would (no throw). The body itself stays under physics. Its hands
+    /// grab nothing until the owner's next `Move`, `Hand` or `BodyHand` brings it back. `NotYourHand` for a body
+    /// that isn't the author's.
+    pub(crate) fn away_input(
+        &mut self,
+        now: Frame,
+        author: MemberKey,
+        body: ObjectId,
+        fp: &mut Footprint,
+    ) -> Result<(), Reason> {
+        let old = self.own_body(author, body)?;
+        let row = Player { stick: [0, 0], jump: 0, tracked: 0, head_rot: [0.0, 0.0, 0.0, 1.0], away: 1, ..old };
+        self.store.insert(body, row).map_err(|_| Reason::Invalid { field: None })?;
+        let hands: Vec<(ObjectId, Hand)> = self
+            .store
+            .children(body)
+            .filter_map(|h| self.store.get::<Hand>(h).filter(|r| r.owner == author).map(|r| (h, *r)))
+            .collect();
+        for &(hand, old) in &hands {
+            let side = (old.side as usize).min(1);
+            let rest = BodyHandPose {
+                offset: Offset(crate::preset::HAND_OFFSETS[side]),
+                rot: [0.0, 0.0, 0.0, 1.0],
+                grip: 0.0,
+                engaged: false,
+                fingers: Some(crate::fingers::FINGERS_END),
+            };
+            // Its rest place on its own body is always within reach of the body; a frame that can't hold it (the
+            // body at the edge of the position range) leaves the hand where it is, still idle.
+            let _ = self.place_in_body(hand, &rest);
+            let row =
+                Hand { stamp: now.0, span: 1, prev_stamp: 0, prev_span: 0, has_prev: 0, grip: 0.0, engaged: 0, ..old };
+            let _ = self.store.insert(hand, row);
+            self.hold_fingers(hand, rest.fingers);
+            fp.hands.push(hand);
+        }
+        let t = Arc::make_mut(&mut self.inputs);
+        t.moves.remove(&body);
+        for &(hand, _) in &hands {
+            t.packs.remove(&hand);
+            t.body_packs.remove(&hand);
+        }
+        let held = |c: &crate::world::Claim| c.member == author && hands.iter().any(|&(h, _)| h == c.hand);
+        if self.claims.values().any(held) {
+            Arc::make_mut(&mut self.claims).retain(|_, c| !held(c));
+        }
+        fp.players.push(body);
         Ok(())
     }
 
