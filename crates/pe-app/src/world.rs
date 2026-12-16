@@ -107,35 +107,30 @@ pub fn lower_priority() {
     }
 }
 
-/// (B8) A test's switch: the Windows thread priority a domain connected in the background takes instead of
-/// [`background_priority`]'s own (`i32::MIN`: its own).
+/// (B8) For the measurement only: the Windows thread priority a domain connected in the background takes
+/// (`i32::MIN`: none set). The app sets none: a connected domain's simulation keeps normal priority, as the present
+/// one's, since its own players wait on it. Lowered, it starved under load and held their settling back by seconds,
+/// while the present domain gained nothing measurable (domain browser M2, B8).
 #[cfg(test)]
 pub static BACKGROUND_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
 
-/// (Domain browser M2, B6) The calling simulation thread's priority as its domain is connected in the background
-/// (`true`: lowest, so it never takes frame time from the present domain) or present (`false`: normal). Windows
-/// only, where it goes both ways; on Linux a lowered thread can't be raised again without privileges, so a connected
-/// domain runs at normal priority there, and macOS sets none (as [`lower_priority`]). Best effort.
-pub fn background_priority(below: bool) {
+/// (B8) For the measurement only: the calling simulation thread takes [`BACKGROUND_LEVEL`] while its domain is in the
+/// background (`below`) and normal priority while present, if a test set a level. Windows only.
+#[cfg(test)]
+pub fn test_background_priority(below: bool) {
+    let level = BACKGROUND_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+    if level == i32::MIN {
+        return;
+    }
     #[cfg(windows)]
     {
         unsafe extern "system" {
             fn GetCurrentThread() -> *mut core::ffi::c_void;
             fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
         }
-        /// `THREAD_PRIORITY_LOWEST` and `THREAD_PRIORITY_NORMAL` (@engine-architect: below the presenter's and the
-        /// network's threads by a clear step, not one).
-        const LOWEST: i32 = -2;
+        /// `THREAD_PRIORITY_NORMAL`.
         const NORMAL: i32 = 0;
         // SAFETY: the pseudo-handle of the calling thread, which needs no closing; the call only sets its priority.
-        // B8's measurement compares other levels.
-        #[cfg(test)]
-        let level = match BACKGROUND_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
-            i32::MIN => LOWEST,
-            l => l,
-        };
-        #[cfg(not(test))]
-        let level = LOWEST;
         unsafe { SetThreadPriority(GetCurrentThread(), if below { level } else { NORMAL }) };
     }
     #[cfg(not(windows))]

@@ -3358,8 +3358,10 @@ impl Sim {
         });
         self.resim = p.resim.map(crate::resimview::ResimSink::new);
         self.slow_frame = p.slow_frame;
+        // B8's measurement only: a connected domain's simulation keeps normal priority in the app.
+        #[cfg(test)]
         if self.present != p.present {
-            crate::world::background_priority(!p.present);
+            crate::world::test_background_priority(!p.present);
         }
         self.present = p.present;
         self.source_view = None;
@@ -5625,10 +5627,11 @@ pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThre
 }
 
 fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> SimStats {
-    // (B6) A domain connected in the background runs at the lowest thread priority, so it never takes frame time from
-    // the present one; Travel sets it again ([`Sim::take_presentation`]).
+    // (B8) A domain connected in the background keeps normal priority, as the present one: its own players wait on it.
+    // Only B8's measurement sets another level, through a test knob.
+    #[cfg(test)]
     if !sim.present {
-        crate::world::background_priority(true);
+        crate::world::test_background_priority(true);
     }
     // When the loop's planned wait ended: a tick that ends the stall watch's `STUCK_AFTER` or more after that was
     // stuck, and its player is told how long once it resumes (crate::responding).
