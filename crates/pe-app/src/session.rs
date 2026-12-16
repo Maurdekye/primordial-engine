@@ -1147,6 +1147,8 @@ pub enum Want {
     /// (B2) Be present in the connected domain with this id, without joining again: the present domain becomes a
     /// connected one. Refused while that domain still imports.
     Travel(u32),
+    /// (B6) The connect with this id joined: its thread left the session in the connect's slot for the manager.
+    Joined(u32),
 }
 
 /// How a session ended ([`Want::Ended`]).
@@ -1168,8 +1170,6 @@ pub enum Step {
     Joining { who: MemberKey, since: Instant, ready: bool },
     /// Starting a session of this machine's own.
     Opening { since: Instant },
-    /// Joining `who`'s domain in the background ([`Want::Connect`]); `ready` as for [`Step::Joining`].
-    Connecting { who: MemberKey, since: Instant, ready: bool },
     /// Becoming present in the connected domain named `to` ([`Want::Travel`]).
     Travelling { to: String, since: Instant },
 }
@@ -1193,14 +1193,6 @@ impl Step {
             ),
             Step::Opening { since } => format!("Starting a session of your own… {} s", secs(since)),
             Step::Travelling { to, since } => format!("Travelling to {to}… {} s", secs(since)),
-            Step::Connecting { who, since, ready: false } => {
-                format!("Connecting to {}'s domain in the background… {} s", crate::leave::player(*who), secs(since))
-            }
-            Step::Connecting { who, since, ready: true } => format!(
-                "Connecting to {}'s domain in the background… {} s (they've let you in: this can't be cancelled)",
-                crate::leave::player(*who),
-                secs(since)
-            ),
         }
     }
 }
@@ -1287,7 +1279,7 @@ impl Asker {
         match &w {
             Want::Cancel => {
                 let v = self.view.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(v.step, Some(Step::Joining { ready: true, .. } | Step::Connecting { ready: true, .. })) {
+                if matches!(v.step, Some(Step::Joining { ready: true, .. })) {
                     return false;
                 }
                 self.cancel.store(true, Ordering::Release);
@@ -1415,6 +1407,8 @@ fn manage(
     let mut current = Some(first);
     // (B1) The domains connected in the background, oldest first, each with its id.
     let mut away: Vec<(u32, Running)> = Vec::new();
+    // (B6) The connects whose join still runs, each on a thread of its own.
+    let mut joins: Vec<Pending> = Vec::new();
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
     // waiting (a redial, or what arrived while one waited); and whether it is the manager's own redial.
     let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
@@ -1429,7 +1423,7 @@ fn manage(
             None if shows_importing(view) => match rx.recv_timeout(IMPORT_POLL) {
                 Ok(w) => w,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    show_away(view, &away);
+                    show_away(view, &away, &joins);
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1506,7 +1500,7 @@ fn manage(
                 }
             },
             Want::Connect(target, pinned) => {
-                if let Some(why) = connect_refusal(away.len()) {
+                if let Some(why) = connect_refusal(away.len() + joins.len()) {
                     set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
                     continue;
                 }
@@ -1519,13 +1513,11 @@ fn manage(
                     }
                     Ok((invite, label)) => {
                         ordinal += 1;
-                        if let Some(mut r) = connect(spec, kept, invite, view, cancel, tx, ordinal) {
-                            // The domain's name as its card gave it ("Sam's domain"), for the Sessions page.
-                            r.label = label;
-                            r.asked = Some((target.clone(), pinned));
-                            away.push((ordinal, r));
+                        match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, ordinal) {
+                            Ok(p) => joins.push(p),
+                            Err(e) => set_view(view, |v| v.failure = Some(format!("Couldn't connect: {e}"))),
                         }
-                        show_away(view, &away);
+                        show_away(view, &away, &joins);
                     }
                     Err(Unreached::Own(why) | Unreached::Failed(why)) => {
                         set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")))
@@ -1533,10 +1525,30 @@ fn manage(
                 }
                 continue;
             }
+            Want::Disconnect(id) if joins.iter().any(|p| p.id == id) => {
+                let i = joins.iter().position(|p| p.id == id).expect("just found");
+                let p = joins.remove(i);
+                show_away(view, &away, &joins);
+                // A session its thread finished meanwhile is left here; else the thread stops what it makes.
+                if let Some(r) = p.cancel() {
+                    disconnect(r, cut);
+                }
+                continue;
+            }
+            Want::Joined(id) => {
+                if let Some(i) = joins.iter().position(|p| p.id == id) {
+                    let p = joins.remove(i);
+                    if let Some(r) = p.take() {
+                        away.push((id, r));
+                    }
+                    show_away(view, &away, &joins);
+                }
+                continue;
+            }
             Want::Disconnect(id) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
-                    show_away(view, &away);
+                    show_away(view, &away, &joins);
                     // Its leave goes out in full, as the run's final one does: only a second Quit (`cut`) ends the
                     // wait early.
                     disconnect(r, cut);
@@ -1577,7 +1589,19 @@ fn manage(
                 }
                 kept.status.set_override(None);
                 set_view(view, |v| v.step = None);
-                show_away(view, &away);
+                show_away(view, &away, &joins);
+                continue;
+            }
+            // A connect whose join failed says so.
+            Want::Ended(id, _, why) if joins.iter().any(|p| p.id == id) => {
+                let i = joins.iter().position(|p| p.id == id).expect("just found");
+                let p = joins.remove(i);
+                show_away(view, &away, &joins);
+                set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+                // Cancelled, so a session its thread finishes after all is left, not handed over unasked.
+                if let Some(r) = p.cancel() {
+                    disconnect(r, &AtomicBool::new(true));
+                }
                 continue;
             }
             // A connected domain's end disconnects it; one of a session that is gone already is nothing.
@@ -1585,7 +1609,7 @@ fn manage(
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
                     let label = r.label.clone();
-                    show_away(view, &away);
+                    show_away(view, &away, &joins);
                     set_view(view, |v| v.failure = Some(format!("Disconnected from {label}: {why}")));
                     disconnect(r, &AtomicBool::new(true));
                 }
@@ -1675,6 +1699,11 @@ fn manage(
     // Every connected domain leaves at the same time as the present one, each within its own bound, so a quit
     // waits for the slowest leave, not their sum.
     let leave = std::thread::scope(|scope| {
+        for p in joins.drain(..) {
+            if let Some(r) = p.cancel() {
+                scope.spawn(move || disconnect(r, cut));
+            }
+        }
         for (_, r) in away.drain(..) {
             scope.spawn(move || disconnect(r, cut));
         }
@@ -1774,8 +1803,15 @@ fn shows_importing(view: &Mutex<View>) -> bool {
     view.lock().unwrap_or_else(|e| e.into_inner()).connected.iter().any(|c| !c.ready)
 }
 
-/// The menu's list of connected domains, from `away`.
-fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
+/// The menu's list of connected domains, from `away`, then the connects still joining.
+fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
+    let joining = joins.iter().map(|p| Connected {
+        id: p.id,
+        label: p.label.clone(),
+        role: p.role.clone(),
+        ready: false,
+        joining: true,
+    });
     let list = away
         .iter()
         .map(|(id, r)| Connected {
@@ -1785,29 +1821,96 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
             ready: !r.importing(),
             joining: false,
         })
+        .chain(joining)
         .collect();
     set_view(view, |v| v.connected = list);
 }
 
-/// (B1) Joins `invite`'s domain in the background as session `id`: it runs beside the present one with
-/// [`Kept::away`]'s presentation and [`Spec::away`]'s port, and its failure or end comes back as [`Want::Ended`],
-/// never touching the present domain. `None`, with the failure line set, if the join didn't complete.
-fn connect(
+/// (B6) A connect whose join runs on a thread of its own, so the manager takes every other want meanwhile
+/// (@engine-architect's Medium on B1). Its session comes back through `slot` and [`Want::Joined`]; a failure as
+/// [`Want::Ended`].
+struct Pending {
+    id: u32,
+    label: String,
+    role: Role,
+    /// The join's own cancel ([`start_with`]'s).
+    cancel: Arc<AtomicBool>,
+    /// Cancelled, and the session the thread made if it finished first. The thread and the manager take it under its
+    /// lock, so a cancel and a finished join never cross: one of them stops the session.
+    slot: Arc<Mutex<(bool, Option<Running>)>>,
+}
+
+impl Pending {
+    /// Cancel it: its join stops where it is, and the thread stops whatever session it makes from now on. A session
+    /// it finished already is handed back, for the caller to leave.
+    fn cancel(self) -> Option<Running> {
+        self.cancel.store(true, Ordering::Release);
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.0 = true;
+        slot.1.take()
+    }
+
+    /// The session its thread made ([`Want::Joined`]).
+    fn take(self) -> Option<Running> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).1.take()
+    }
+}
+
+/// (B6) Starts `invite`'s join in the background as session `id`, on a thread (`pe-connect`) that leaves the
+/// session in the slot and asks [`Want::Joined`], or reports its failure as [`Want::Ended`].
+fn start_connect(
     spec: &Spec,
     kept: &Kept,
     invite: Invite,
-    view: &Mutex<View>,
-    cancel: &AtomicBool,
+    label: String,
+    asked: (crate::address::Target, Option<MemberKey>),
     tx: &Sender<Want>,
     id: u32,
-) -> Option<Running> {
+) -> std::io::Result<Pending> {
     // The test fault is the first session's alone (app.md 4.1, D5): no replica after it takes it.
     if crate::fault::disarm() {
         crate::out!("FAULT INJECTION: the test fault ended with session 1; later sessions run without it");
     }
-    let step = Step::Connecting { who: MemberKey(invite.key), since: Instant::now(), ready: false };
-    kept.status.set_override(Some(step.line(Instant::now())));
-    set_view(view, |v| v.step = Some(step));
+    let role = Role::Joiner { opener: MemberKey(invite.key) };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let slot = Arc::new(Mutex::new((false, None)));
+    let (spec, kept, tx, c, sl, name) =
+        (spec.clone(), kept.clone(), tx.clone(), cancel.clone(), slot.clone(), label.clone());
+    std::thread::Builder::new().name("pe-connect".into()).stack_size(SESSION_STACK).spawn(move || {
+        match connect(&spec, &kept, invite, &c, &tx, id) {
+            Ok(mut r) => {
+                r.label = name;
+                r.asked = Some(asked);
+                let mut s = sl.lock().unwrap_or_else(|e| e.into_inner());
+                if s.0 {
+                    drop(s);
+                    disconnect(r, &AtomicBool::new(true));
+                } else {
+                    s.1 = Some(r);
+                    drop(s);
+                    let _ = tx.send(Want::Joined(id));
+                }
+            }
+            Err(e) => {
+                crate::err!("pe-app: {e}; staying where you are");
+                let _ = tx.send(Want::Ended(id, End::JoinFailed, e.0));
+            }
+        }
+    })?;
+    Ok(Pending { id, label, role, cancel, slot })
+}
+
+/// (B1) Joins `invite`'s domain in the background as session `id`: it runs beside the present one with
+/// [`Kept::away`]'s presentation and [`Spec::away`]'s port, and its failure or end comes back as [`Want::Ended`],
+/// never touching the present domain. Runs on its connect's thread (B6).
+fn connect(
+    spec: &Spec,
+    kept: &Kept,
+    invite: Invite,
+    cancel: &AtomicBool,
+    tx: &Sender<Want>,
+    id: u32,
+) -> Result<Running, Failed> {
     let failed = tx.clone();
     let removed = tx.clone();
     let ends = Ends {
@@ -1826,28 +1929,10 @@ fn connect(
         if let Some(gate) = ready_gate::take(held) {
             gate();
         }
-        let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(Step::Connecting { ready, .. }) = &mut v.step {
-            *ready = true;
-            kept.status.set_override(Some(v.step.as_ref().map(|s| s.line(Instant::now())).unwrap_or_default()));
-        }
-        true
+        // The join's last chance to be cancelled: a Disconnect or a Quit until here stops it.
+        !cancel.load(Ordering::Acquire)
     };
-    let started = start_with(&spec.away(), &kept.away(), &Start::Join(invite), cancel, id, Some(ends), &mut ready);
-    kept.status.set_override(None);
-    cancel.store(false, Ordering::Release);
-    set_view(view, |v| v.step = None);
-    match started {
-        Ok(r) => Some(r),
-        Err(e) => {
-            crate::err!("pe-app: {e}; staying where you are");
-            set_view(view, |v| v.failure = Some(format!("Couldn't connect: {e}")));
-            None
-        }
-    }
+    start_with(&spec.away(), &kept.away(), &Start::Join(invite), cancel, id, Some(ends), &mut ready)
 }
 
 /// Leaves a connected domain: its leave, as a session change's (`cut_short` ends the wait), and every thread it ran.
@@ -2390,7 +2475,7 @@ mod tests {
         assert!(
             until(LIVENESS, || {
                 let v = ask.view();
-                v.step.is_none() && (!v.connected.is_empty() || v.failure.is_some())
+                v.step.is_none() && (v.connected.first().is_some_and(|c| !c.joining) || v.failure.is_some())
             }),
             "B's connect ended: {:?}",
             ask.view()
@@ -2472,7 +2557,11 @@ mod tests {
         let ask = m.asker();
         let present = ask.view().role.clone();
         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
-        assert!(until(LIVENESS, || ask.view().connected.len() == 1), "B connected: {:?}", ask.view());
+        assert!(
+            until(LIVENESS, || ask.view().connected.first().is_some_and(|c| !c.joining)),
+            "B connected: {:?}",
+            ask.view()
+        );
         let c = ask.view().connected[0].clone();
         assert!(c.label.contains("domain"), "the card's name for A's domain: {:?}", c.label);
         assert!(ask.ask(Want::Ended(c.id, End::JoinFailed, "removed by an admin".into())));

@@ -734,9 +734,7 @@ impl Menu {
             lines.push(step.line(std::time::Instant::now()));
             let cancellable = matches!(
                 step,
-                crate::session::Step::Leaving { .. }
-                    | crate::session::Step::Joining { ready: false, .. }
-                    | crate::session::Step::Connecting { ready: false, .. }
+                crate::session::Step::Leaving { .. } | crate::session::Step::Joining { ready: false, .. }
             );
             if cancellable {
                 b.push(Button::new(id::CANCEL, "Cancel"));
