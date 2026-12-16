@@ -1562,7 +1562,7 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
     is lan/vpn only, browsable is also lan/vpn only").
   - **Browsable** (on or off; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
     list the domain's objects and copy them out, within the network level, whether or not it is joinable. Each member's
-    machine reads it from its own replica and decides alone whether it answers a browse (Q6's later slices).
+    machine reads it from its own replica and decides alone whether it answers a browse (4.5).
 
   A fourth field, **private** (0 or 1, the user's 12-16 ruling: "a new setting for domains, to be "private" / "invite
   only""), is carried in the row and the card so their formats move once; what it does (not listed or announced,
@@ -1750,6 +1750,37 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   that image's layout for hits and size, so what is hit is what is drawn. Pings in buckets keep a 3 s round from
   changing the content. Who may join is read from pe-api at most every 0.5 s. Saving favourites writes a small file on
   the frame thread (a press) or the poller's (a first-use pin).
+
+### 4.5 Browsing a domain without joining it: the serving side (M2, Q6 slice 3a)
+
+A player who isn't a member lists a browsable domain's top-level objects and copies one out (design
+api-eng/q6/design.md 5; pe-net's browse connection, transport.md 6.9). Every member's machine serves on its own
+session's socket, connected sessions too, from its own replica; nothing is a world entry. Built in `crate::serve` [V
+`serve.rs`'s rows; a stranger's own pe-net endpoint browsing a session, session.rs].
+- **When it answers:** pe-net offers the browse connection while the agreed world says browsable, this machine answers
+  browse requests (a local setting, on by default, in `answers-browse.txt` beside the identity: no rule obliges a member
+  to serve; fable-reviewer), and the session's worker runs. The net hook checks once a second, after it sets the card,
+  whose network level bounds browsing (pe-net enforces it). A world not in yet keeps the last browsable known.
+- **Off the frame and the network threads:** the hook hands each request to the session's worker (`Serve`), which
+  answers from the session's newest published snapshot; the hook sends the answers on its next tick. At most 16 wait;
+  past that the answer is `Busy`.
+- **One answer for every reason it won't answer**, `Unavailable`: not browsable, not answering here, its world isn't in,
+  another line (the card's, `StatusCard::line`) or another build. So nothing is probed.
+- **A key removed for cause** (an admin's kick or the game's split, which this replica's agreement reported; an undone
+  kick lifts it) gets `Unavailable` for the list and for every copy but of an object it protected itself (the
+  coordinator's ruling, option (b)). A removed player under a new key isn't blocked: keys are free.
+- **The list is what the My Domain page's tab shows** (4.1a): the content roots without the home's scenery, hands or
+  bodies, each with its name, glyph, place, whether it is protected (it or anything under it) and whether its copy can
+  be placed, and nothing about the players there. A list is built once per published snapshot.
+- **A copy is judged as an actor with no role:** only an object's owner may copy it while it, or anything under it, is
+  protected (world-model.md 7.8), told by the requester's TLS key; `Protected` names nobody. Scenery, an id that isn't a
+  root and an unknown id are `Unknown`.
+- **Sizes before the download:** a copy over pe-net's `L_browse_copy`, or with a blob over 960 KiB (pe-world's carried
+  blob cap) is listed as not placeable and refused `TooLarge` unsent [I: pe-api's 768 KiB carried-byte limit may still
+  refuse a placeable copy's insert; the take-out slice measures it].
+- **Copies taken from this machine:** each copy served is noted on this machine only, in `copies-taken.txt` beside the
+  identity: who (the key), what (the object's name), how often and when last; repeats of one key and object fold into
+  one line, at most 1,000 lines, newest first. The Sessions page shows it under Browsable (slice 3b).
 
 ## 5. What pe-app needs from each crate
 

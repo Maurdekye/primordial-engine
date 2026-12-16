@@ -856,6 +856,9 @@ fn main() {
         // user's bug, 11-29), LAN and VPN until it makes one.
         let dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
         let (reach, joinable) = pe_app::address::load_carried(&dir);
+        // (Q6) Whether this machine answers browse requests, and its log of copies taken from it.
+        pe_app::serve::load_answers(&dir);
+        pe_app::serve::install_log(&dir);
         let j = if joinable { "joinable" } else { "not joinable" };
         pe_app::out!("address: the domains this machine opens: {j}, network {}", reach.label());
     }

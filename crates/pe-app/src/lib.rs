@@ -68,6 +68,7 @@ mod resolve_cost;
 pub mod responding;
 pub mod scripted;
 pub mod scripts;
+pub mod serve;
 pub mod session;
 pub mod sessions_page;
 pub mod settings;

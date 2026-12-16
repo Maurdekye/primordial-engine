@@ -375,6 +375,8 @@ pub struct Running {
     invite_now: Option<crate::join::InviteNow>,
     /// The tower game's installer (pe-world `preset::tower`): the opener's, or a world alone's; a joiner's never.
     tower: Option<crate::tower::Installer>,
+    /// (Q6) Its browse server (crate::serve), on a networked session other than the built-ins.
+    serve: Option<Arc<crate::serve::Serve>>,
 }
 
 /// How a session's stop went: each thread left behind past its bound, and the leave's outcome.
@@ -525,10 +527,13 @@ pub fn start_with(
     // start becomes where the player is once it runs (below); a domain connected in the background never does.
     let mut port = None;
     let mut line = None;
+    // (Q6) The session's browse server: its hook hands it requests; its worker starts once the ports exist.
+    let serve = crate::serve::Serve::new(crate::serve::log());
     let present = |hook: &mut net::MemberHook, at: u16| {
         if let Some(i) = hook.inviter_mut() {
             i.set_presence(kept.presence.clone(), at);
         }
+        hook.set_serve(serve.clone());
     };
     let (sim, role, networked, invite_now) = match start {
         Start::Alone => {
@@ -729,6 +734,7 @@ pub fn start_with(
         presence: kept.presence.clone(),
         access: None,
         tower: None,
+        serve: None,
     };
     let Some(ports) = ports else { return Ok(running) };
     // (Q6) A home's `domain.toml` says whether it is browsable: carried into the world, and written back by the saver.
@@ -749,6 +755,13 @@ pub fn start_with(
     .with_away(kept.away_worlds.clone());
     // Every session builds its dash services; only the present one installs them (B4, B2: Travel swaps them).
     running.my_domain = Some(Arc::new(if builtins { service.in_builtins() } else { service }));
+    // (Q6) A networked session answers browse requests from its published snapshots; never the built-ins sandbox.
+    if let (true, false, Some(line)) = (running.networked, builtins, running.line) {
+        let exclude = running.my_domain.as_ref().map(|m| m.exclude().to_vec()).unwrap_or_default();
+        let ctx = crate::serve::Ctx { build: net::build_id().to_vec(), line: line.0.0, exclude };
+        serve.attach(ports.shared.clone(), ctx, running.label.clone());
+        running.serve = Some(serve);
+    }
     if let (Some((store, content, _)), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
         match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content, browsable) {
@@ -1115,6 +1128,10 @@ impl Running {
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
+        // (Q6) Its browse server stops answering first.
+        if let Some(s) = self.serve.take() {
+            s.stop();
+        }
         // Its card goes first: if it was the present session, none is present now ("Present at").
         if let Some(p) = self.port {
             self.presence.ended(p);
@@ -2409,7 +2426,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, and the present port's 70-71 and 86-89): two tests running
+    /// 200-218, the browse row's 221-222, and the present port's 70-71 and 86-89): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2762,6 +2779,98 @@ mod tests {
 
     /// How long [`players_at`] keeps asking a card that hasn't answered.
     const ASK_CARD: Duration = Duration::from_secs(5);
+
+    /// (Q6 slice 3a) A stranger's own pe-net endpoint browses a session on its socket: nothing while the domain isn't
+    /// browsable (the handshake fails on ALPN); once it is, the list is the domain's roots and a free root's copy
+    /// decodes, noted in this machine's served-copy log; turned off again, the open browse closes and a new one fails.
+    #[test]
+    fn a_browsable_session_answers_a_stranger_s_list_and_copy_only_while_browsable() {
+        use pe_net::browse::{Ask, Body, Request};
+        use pe_net::core::{BrowseEvent, Config, Core, Lifecycle};
+        use pe_net::thread::{Command, HostClock, NetControl, NetHandle};
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(221, free_port());
+        let line = a.line.expect("A's line").0.0;
+        let access = a.access.clone().expect("A's access handle");
+        // The stranger: a pe-net endpoint of its own, no session.
+        let t0 = std::time::Instant::now();
+        let clock: HostClock =
+            Arc::new(move || pe_seams::HostTime(i64::try_from(t0.elapsed().as_nanos()).unwrap_or(i64::MAX)));
+        let hello = pe_net::lifecycle::Hello {
+            protocol: 1,
+            build: crate::net::build_id().to_vec(),
+            selftest: [0; 32],
+            selftest_unix_s: 0,
+            line: [0; 32],
+            token: Vec::new(),
+            addrs: Vec::new(),
+            clock_ready: false,
+        };
+        let id = pe_net_crypto::identity::Identity::from_seed(&[222; 32]);
+        let me = MemberKey(id.public());
+        let core = Core::new(Config::new(hello, false), id, [222; 32]).expect("the stranger's core");
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket");
+        let mut h = NetHandle::spawn(core, sock, clock, 4096).expect("the stranger's net thread");
+        let mut ctl = h.control().expect("control").expect("its control end");
+        let next = |ctl: &mut NetControl, conn: u64, wait: Duration| {
+            let end = std::time::Instant::now() + wait;
+            while std::time::Instant::now() < end {
+                while let Some(l) = ctl.poll_lifecycle() {
+                    match l {
+                        Lifecycle::Browse(e @ (BrowseEvent::Open { conn: c } | BrowseEvent::Reply { conn: c, .. }))
+                        | Lifecycle::Browse(e @ BrowseEvent::Closed { conn: c, .. })
+                            if c == conn =>
+                        {
+                            return Some(e);
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None
+        };
+        let dial = |ctl: &mut NetControl, conn: u64| {
+            assert!(ctl.command(Command::DialBrowse { conn, addr: at_a, pin: a_key }));
+            next(ctl, conn, Duration::from_secs(10))
+        };
+        let ask = |ask| Request { build: crate::net::build_id().to_vec(), line, id: 1, ask };
+        // Not browsable (the default): the handshake fails.
+        assert!(matches!(dial(&mut ctl, 1), Some(BrowseEvent::Closed { .. })), "not browsable: no browse");
+        // Browsable: once A's hook offers it (once a second), a browse opens.
+        access.set_browsable(true);
+        let mut conn = 2;
+        let opened = until(Duration::from_secs(30), || {
+            conn += 1;
+            matches!(dial(&mut ctl, conn), Some(BrowseEvent::Open { .. }))
+        });
+        assert!(opened, "a browse opens once browsable: {:?}", access.status());
+        assert!(ctl.command(Command::BrowseAsk { conn, request: ask(Ask::List) }));
+        let Some(BrowseEvent::Reply { reply, .. }) = next(&mut ctl, conn, Duration::from_secs(20)) else {
+            panic!("no list")
+        };
+        let Body::List { roots, .. } = reply.body else { panic!("{reply:?}") };
+        let free = roots.iter().find(|e| !e.protected && e.placeable).expect("a root anyone may copy");
+        let request = Request { id: 2, ..ask(Ask::Object(free.id)) };
+        assert!(ctl.command(Command::BrowseAsk { conn, request }));
+        let Some(BrowseEvent::Reply { reply, .. }) = next(&mut ctl, conn, Duration::from_secs(20)) else {
+            panic!("no copy")
+        };
+        let Body::Object(bytes) = reply.body else { panic!("{reply:?}") };
+        let piece = pe_world::content::Content::decode(&bytes).expect("the copy decodes");
+        assert_eq!(piece.tops().count(), 1);
+        assert!(crate::serve::log().lines().iter().any(|s| s.key == me), "the copy is in the served-copy log");
+        // Off again: the open browse closes, and a new one fails.
+        access.set_browsable(false);
+        assert!(
+            matches!(next(&mut ctl, conn, Duration::from_secs(20)), Some(BrowseEvent::Closed { .. })),
+            "the open browse closes"
+        );
+        assert!(matches!(dial(&mut ctl, conn + 1), Some(BrowseEvent::Closed { .. })));
+        drop(ctl);
+        let _ = h.stop();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
 
     /// (Domain browser M2, background connect, B1) B, in a domain of its own, connects to A's domain by its address in
     /// the background: B joins A's domain (A's card counts two players) while it stays present where it was, its own

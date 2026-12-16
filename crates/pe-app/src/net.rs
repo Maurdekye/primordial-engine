@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use pe_agree::Node;
 use pe_agree::core::members_hash;
 use pe_net::core::CoreError;
-use pe_net::core::{Config, Core, Lifecycle};
+use pe_net::core::{BrowseEvent, Config, Core, Lifecycle};
 use pe_net::lifecycle::{CloseCode, Hello, HelloError, Refusal, Welcome};
 use pe_net::thread::{Arrival, Command, HostClock, NetControl, NetHandle};
 use pe_net_crypto::identity::{Identity, Invite, Pin, Reply, StrictVerifier};
@@ -1778,6 +1778,13 @@ pub struct MemberHook {
     split_out: Option<MemberKey>,
     /// Keys whose split's retry was logged: once each.
     split_retried: BTreeSet<MemberKey>,
+    /// (Q6) The session's browse server (crate::serve), once the session gives it.
+    serve: Option<std::sync::Arc<crate::serve::Serve>>,
+    /// (Q6) Whether pe-net offers the browse connection now, and the agreed world's browsable as last read.
+    browse_offered: bool,
+    browse_last: Option<bool>,
+    /// (Q6) Keys an admin kicked or the game split from (removed for cause), undone kicks taken out again.
+    removed_for_cause: BTreeSet<MemberKey>,
 }
 
 /// How long a member holds a non-member's dial for its introduction: a joiner dials the welcome's members as the
@@ -1861,6 +1868,51 @@ impl MemberHook {
             split_queue: VecDeque::new(),
             split_out: None,
             split_retried: BTreeSet::new(),
+            serve: None,
+            browse_offered: false,
+            browse_last: None,
+            removed_for_cause: BTreeSet::new(),
+        }
+    }
+
+    /// (Q6) The session's browse server: requests go to it, its answers to pe-net, and pe-net offers the browse
+    /// connection while the agreed world is browsable, this machine answers browse requests, and its worker runs.
+    pub fn set_serve(&mut self, s: std::sync::Arc<crate::serve::Serve>) {
+        self.serve = Some(s);
+    }
+
+    /// (Q6) Once a second: the browse server's view of the world, and pe-net's offer. `browsable` is the agreed
+    /// world's, `None` while there is none (the last one known stands).
+    fn browse_tick(&mut self, browsable: Option<bool>) {
+        let Some(s) = self.serve.clone() else { return };
+        if browsable.is_some() {
+            self.browse_last = browsable;
+        }
+        let on = self.browse_last == Some(true);
+        s.set_state(crate::serve::State {
+            browsable: on,
+            ready: browsable.is_some(),
+            removed: self.removed_for_cause.clone(),
+        });
+        let want = on && crate::serve::answers() && s.attached();
+        if want != self.browse_offered {
+            self.browse_offered = want;
+            self.command(Command::SetBrowsable(want));
+        }
+    }
+
+    /// (Q6) A browse connection's news: a request goes to the server (answered `Unavailable` without one), a close
+    /// drops what it waits for.
+    fn on_browse(&mut self, e: &BrowseEvent) {
+        match (e, self.serve.clone()) {
+            (BrowseEvent::Request { conn, key, request, .. }, Some(s)) => s.request(*conn, *key, request.clone()),
+            (BrowseEvent::Request { conn, request, .. }, None) => {
+                let body = pe_net::browse::Body::Refused(pe_net::browse::Refused::Unavailable);
+                let reply = pe_net::browse::Reply { id: request.id, body };
+                self.command(Command::BrowseAnswer { conn: *conn, reply });
+            }
+            (BrowseEvent::Closed { conn, .. }, Some(s)) => s.closed(*conn),
+            _ => {}
         }
     }
 
@@ -2122,6 +2174,18 @@ impl NetHook for MemberHook {
         rate_hz: u64,
         now: HostTime,
     ) {
+        // (Q6) Keys removed for cause: an admin's kick or the game's split, not a leave, a departure or a vote.
+        for e in events {
+            if let pe_seams::AgreeEvent::Kicked { member, undone, reason, .. } = e
+                && matches!(reason, pe_seams::RemoveReason::Admin | pe_seams::RemoveReason::Split)
+            {
+                if *undone {
+                    self.removed_for_cause.remove(member);
+                } else {
+                    self.removed_for_cause.insert(*member);
+                }
+            }
+        }
         // (The split-on-proof item) A proof against a present member: an admin's game splits from it.
         self.splits.events(events, Some(self.me));
         let (admin, members) = (self.own_admin(agree), agree.present());
@@ -2262,6 +2326,7 @@ impl NetHook for MemberHook {
                     self.left_confirmed.push(peer);
                 }
                 Lifecycle::Introduced { by, peer } => introduced.push((by, peer)),
+                Lifecycle::Browse(ref e) => self.on_browse(e),
                 // (The split-on-proof item) A present member closed with the split code: split in turn, at any size
                 // (crate::split, the mirror).
                 Lifecycle::Refused { peer, ref refusal, by_me: false } if refusal.code == CloseCode::Split => {
@@ -2278,6 +2343,12 @@ impl NetHook for MemberHook {
                 _ => {}
             }
             log_lifecycle_after(&l, self.left);
+        }
+        // (Q6) The browse server's answers, to pe-net.
+        if let Some(s) = self.serve.clone() {
+            for (conn, reply) in s.take_answers() {
+                self.command(Command::BrowseAnswer { conn, reply });
+            }
         }
         self.tick_joiners(introduced, &*agree);
         self.tick_mesh(&agree.present());
@@ -2297,10 +2368,13 @@ impl NetHook for MemberHook {
         // Join by address (M2, crate::address): once a second, the world's visibility and admins, and pe-net's card.
         if let Some(i) = self.inviter.as_mut().filter(|i| i.address_due(now)) {
             let access = world.access();
+            let browsable = access.as_ref().map(|a| a.browsable);
             if let Some(card) = i.address_tick(now, access, agree.present(), agree.epoch()) {
                 let lan = i.address().and_then(crate::address::Opener::card_visibility);
                 self.command(Command::SetStatus(card.zip(lan)));
             }
+            // After the card, whose network level bounds browsing (pe-net checks it).
+            self.browse_tick(browsable);
         }
     }
 
