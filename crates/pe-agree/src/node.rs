@@ -618,6 +618,10 @@ pub struct Node {
     /// Tests: entries this member forwarded as a fork's branches.
     #[cfg(test)]
     pub(crate) forks_forwarded: u64,
+    /// Tests: entries that made two branches under a predecessor this member neither holds nor pruned at its floor,
+    /// taken as no fork ([`Node::fork_prev_known`]).
+    #[cfg(test)]
+    pub(crate) unlinked_forks: u64,
     /// Range answers this member gave that started above the seq asked for (it lacks that seq, or no longer indexes
     /// it; a diagnostic, P2-4).
     range_above: u64,
@@ -1350,14 +1354,15 @@ impl Node {
         self.pred_high.clear();
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
         // (to 0 for a chain the base doesn't name), so what links above it is taken in again, the head itself included.
-        // Its high through the new floor is the base head's stamp, as the re-base's own `pred_high` below; with the head
-        // not held, none: the joiner's rule for a head below its base, which main already has (@engine-architect's M1
-        // and condition 3: the pruned high above it no longer counts, and no new judgement is made here).
+        // Its high through the new floor is the base head's stamp, as the re-base's own `pred_high` below; with the
+        // head not held, none: the joiner's rule for a head below its base, which main already has (@engine-architect's
+        // M1 and condition 3: the pruned high above it no longer counts, and no new judgement is made here).
         for key in self.log.keys() {
             let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
             let at = head.map_or(0, |h| h.seq);
-            let high = head.and_then(|h| self.log.get(&key, &h.entry).map(|e| e.entry.stamp));
-            self.log.lower_floor(&key, at.saturating_sub(1), high);
+            let held = head.and_then(|h| self.log.get(&key, &h.entry));
+            let (high, below) = (held.map(|e| e.entry.stamp), held.and_then(|e| e.entry.prev));
+            self.log.lower_floor(&key, at.saturating_sub(1), high, below);
         }
         for h in &cut.heads {
             let key = ChainKey { author: h.author, chain: h.chain };
@@ -1483,6 +1488,8 @@ impl Node {
             unchecked_shed: 0,
             #[cfg(test)]
             forks_forwarded: 0,
+            #[cfg(test)]
+            unlinked_forks: 0,
             receipt_wants: BTreeMap::new(),
             range_above: 0,
             #[cfg(test)]
@@ -2897,7 +2904,14 @@ impl Node {
                     }
                 }
                 if self.log.next_at(&key, e_seq, prev).len() > 1 {
-                    self.found_fork(author, key, prev, e_seq, Some(id));
+                    if self.fork_prev_known(&key, prev, e_seq) {
+                        self.found_fork(author, key, prev, e_seq, Some(id));
+                    } else {
+                        #[cfg(test)]
+                        {
+                            self.unlinked_forks += 1;
+                        }
+                    }
                 }
                 // (M2 F6, the many-forks row) Its successors too: branches of a fork that arrived before their
                 // predecessor (a late entry) went unseen, since `next_of` lists nothing after an entry not held.
@@ -3479,7 +3493,7 @@ impl Node {
     /// already final stays: while the vote decides, the final log wins.
     fn refork(&mut self, key: ChainKey, prev: Option<EntryRef>, seq: u64) {
         // (The trim; agreement.md 5) No refork past the cut-off ([`Node::past_refork_cutoff`]).
-        if self.past_refork_cutoff(&key, seq) {
+        if self.past_refork_cutoff(&key, seq) || !self.fork_prev_known(&key, prev, seq) {
             return;
         }
         let Some(winner) = self.log.next_at(&key, seq, prev).first().map(|e| e.id()) else { return };
@@ -3546,7 +3560,9 @@ impl Node {
         // (The trim; @neon-reviewer's High 3) Its predecessor pruned: the fork sits just above the floor (a fork at or
         // below it is past the cut-off), so the predecessor is the floor entry and the chain's high through it is the
         // pruned entries' high (checked, not assumed: @fable-reviewer).
-        let pruned_prev = prev.filter(|_| held.is_none() && floor > 0 && seq.checked_sub(1) == Some(floor));
+        let pruned_prev = prev.filter(|p| {
+            held.is_none() && floor > 0 && seq.checked_sub(1) == Some(floor) && self.log.floor_id(&key) == Some(*p)
+        });
         match held {
             None if let Some(p) = pruned_prev => {
                 self.pred_head.insert(key, (floor, p));
@@ -3847,15 +3863,17 @@ impl Node {
         let Some(at) = self.log.low_stamp(&key, from_seq) else { return self.send_range(asker, from_seq, memory) };
         let q = self.range_jobs.entry(asker).or_default();
         q.retain(|j| j.key != key);
-        q.push_back(RangeJob { key, from_seq, count, at, found: BTreeMap::new(), memory });
+        let seqs = memory.iter().map(|e| e.entry.seq).collect();
+        q.push_back(RangeJob { key, from_seq, count, at, found: BTreeMap::new(), memory, seqs, missing: from_seq });
     }
 
     /// (The trim; log-trim-design.md 8) Runs the open range jobs within the tick's [`SPILL_FRAMES_PER_TICK`]: askers in
     /// turn from the one after the last served, [`RANGE_SLICE_FRAMES`] each, an asker's chains in turn; a whole answer
-    /// goes at once. A job whose asker is neither in the present set nor a former member is dropped (@fable-reviewer).
+    /// goes at once. A job whose asker isn't in the present set is dropped (@fable-reviewer; @engine-architect: no
+    /// honest path has a member that left ask for ranges, and this node never lists one in `former`).
     fn run_range_jobs(&mut self) {
-        let (members, former) = (&self.cfg.members, &self.former);
-        self.range_jobs.retain(|k, q| !q.is_empty() && (members.contains(k) || former.contains(k)));
+        let members = &self.cfg.members;
+        self.range_jobs.retain(|k, q| !q.is_empty() && members.contains(k));
         while self.spill_frames_tick < SPILL_FRAMES_PER_TICK && !self.range_jobs.is_empty() {
             let mut askers: Vec<PeerId> = self.range_jobs.keys().copied().collect();
             let start = self.range_turn.map_or(0, |a| askers.partition_point(|k| *k <= a));
@@ -3892,13 +3910,11 @@ impl Node {
             if job.found.len() >= job.count {
                 return true;
             }
-            let mut held: BTreeSet<u64> = job.found.keys().map(|(s, _)| *s).collect();
-            held.extend(job.memory.iter().map(|e| e.entry.seq));
-            let mut missing = job.from_seq;
-            while held.contains(&missing) {
-                missing += 1;
+            // (@design-reviewer's L1) The first seq still missing, from a cursor: amortized O(1) a frame.
+            while job.seqs.contains(&job.missing) {
+                job.missing += 1;
             }
-            let Some(low) = self.log.low_stamp(&job.key, missing) else { return true };
+            let Some(low) = self.log.low_stamp(&job.key, job.missing) else { return true };
             job.at = job.at.max(low);
             if job.at >= self.kept_from {
                 return true;
@@ -3910,6 +3926,7 @@ impl Node {
             self.spill_frames_tick += 1;
             for e in self.spilled_final(job.at).into_iter().flatten() {
                 if ChainKey::of(&e) == job.key && e.entry.seq >= job.from_seq {
+                    job.seqs.insert(e.entry.seq);
                     job.found.insert((e.entry.seq, e.id()), e);
                 }
             }
@@ -4219,6 +4236,20 @@ impl Node {
             return;
         }
         self.refork(key, prev, seq);
+    }
+
+    /// (The trim; @design-reviewer's and @engine-architect's High on the delta) Whether branches at chain `key`'s `seq`
+    /// after `prev` can be a fork: `prev` is held (main's rule, `next_of`), or it is the linked entry at the floor and
+    /// `seq` the floor's next. Two entries sharing a predecessor nobody holds are no fork: as a fork they would void
+    /// the chain's real entry at `seq`, and differently by `keep_s`.
+    fn fork_prev_known(&self, key: &ChainKey, prev: Option<EntryRef>, seq: u64) -> bool {
+        match prev {
+            None => seq == 1,
+            Some(p) => {
+                self.log.get(key, &p).is_some()
+                    || (self.log.floor_id(key) == Some(p) && seq.checked_sub(1) == Some(self.log.floor(key)))
+            }
+        }
     }
 
     /// (The trim; the coordinator's ruling on log-trim section 4) Whether a fork at chain `key`'s `seq` is past the
@@ -5854,6 +5885,9 @@ struct RangeJob {
     /// What the index held from `from_seq` when the job opened (entries kept below the floor, late-linked ones, the
     /// chain above the floor): an entry pruned while the job runs is still answered.
     memory: Vec<SignedEntry>,
+    /// The seqs `found` and `memory` hold, and the first one from `from_seq` they don't: where the read skips to.
+    seqs: BTreeSet<u64>,
+    missing: u64,
 }
 
 /// (S2 v1.29; the rung-2 item) Each chain's entries in `log` past `heads` (from a chain's start where `heads` doesn't

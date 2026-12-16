@@ -712,3 +712,92 @@ fn validate_refuses_a_keep_below_the_refork_window_and_its_margin() {
     c.keep_s = f64::NAN;
     assert!(c.validate().is_err(), "a NaN keep refuses");
 }
+
+/// Two entries member 1 signs at its next seq under a predecessor X nobody holds (a fabricated prev), from `twin`
+/// (member 1's builder cloned before that seq), stamped `stamp`.
+fn fabricated_pair(twin: &EntryBuilder, stamp: Frame) -> (SignedEntry, SignedEntry) {
+    let x = EntryRef(pe_seams::Hash([0x5A; 32]));
+    let make = |p: u8| {
+        let mut t = twin.clone();
+        let mut u = t.next_unsigned(Class::Input, stamp, Bytes::from(vec![p; 8]));
+        u.prev = Some(x);
+        t.sign(u)
+    };
+    (make(1), make(2))
+}
+
+/// (@design-reviewer's H1 and @engine-architect's High on the delta) At an ordinary recent seq, well above every floor
+/// and inside the refork window, two entries of member 1 sharing a predecessor nobody holds are no fork: nothing is
+/// voided, and its real entry at that seq stays served at every member.
+#[test]
+fn a_pair_under_a_predecessor_nobody_holds_voids_nothing_at_a_recent_seq() {
+    let mut s = Sim::with(3, 9201, |c| c.keep_s = 65.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(3_000);
+    let twin = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    let (real, stamp) = (s.submitted[1][k], s.submitted_at[1][k]);
+    s.run(4_000);
+    let (a, b) = fabricated_pair(&twin, stamp);
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![a, b])));
+    for i in 0..3 {
+        let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(6_000);
+    for i in 0..3 {
+        assert!(s.nodes[i].unlinked_forks > 0, "member {i}: the pair never reached intake as two branches");
+        assert_eq!(s.voids(i).len(), 0, "member {i} voided entries for a pair under an unknown predecessor");
+        assert!(serves(&s, i, real, stamp), "member {i} doesn't serve member 1's real entry at that seq");
+    }
+}
+
+/// (@engine-architect's row on the High) The same just above the floor: members 0 and 1 (keep_s 1) pruned member 1's
+/// entry at the floor, member 2 (keep_s 30) holds it. A pair at the floor's next seq under a predecessor that isn't
+/// the floor entry is no fork at any of them: the voids are equal (none), the real entry stays served.
+#[test]
+fn a_pair_just_above_the_floor_under_a_predecessor_that_isn_t_the_floor_entry_is_no_fork() {
+    let mut s = Sim::with(3, 9202, |c| c.keep_s = 1.0);
+    s.nodes[2].set_keep_for_test(30.0, usize::MAX);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    let every = s.every_ms[1];
+    (s.per_frame[1], s.every_ms[1]) = (None, 0);
+    s.run(1_500);
+    let twin = s.builders[1].clone();
+    let k = s.submitted[1].len();
+    (s.per_frame[1], s.every_ms[1]) = (Some((1, 0)), every);
+    while s.submitted[1].len() <= k {
+        let next = s.now / MS + 1;
+        s.run(next);
+    }
+    (s.per_frame[1], s.every_ms[1]) = (None, 0);
+    let (real, stamp) = (s.submitted[1][k], s.submitted_at[1][k]);
+    s.run(2_250);
+    let (a, b) = fabricated_pair(&twin, stamp);
+    let key = pe_log::ChainKey { author: s.keys.key(1), chain: a.entry.chain };
+    for i in 0..2 {
+        assert_eq!(
+            s.nodes[i].chain_floor(&key) + 1,
+            a.entry.seq,
+            "member {i}'s floor isn't the pair's predecessor seq"
+        );
+    }
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![a, b])));
+    for i in 0..3 {
+        let _ = s.nodes[i].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now));
+    }
+    s.run(4_000);
+    for i in 0..3 {
+        assert!(s.nodes[i].unlinked_forks > 0, "member {i}: the pair never reached intake as two branches");
+        assert_eq!(s.voids(i).len(), 0, "member {i} voided entries for a pair under another predecessor");
+        assert!(serves(&s, i, real, stamp), "member {i} doesn't serve member 1's real entry");
+    }
+}

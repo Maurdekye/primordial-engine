@@ -99,7 +99,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     a seq, the linked one. The jobs read at most 48 spilled frames a tick together (`SPILL_FRAMES_PER_TICK`,
     pe-replica's `RERUN_FEED_SPILLED`), askers in turn, 8 frames each, an asker's chains in turn; the answer goes
     once whole. One job per (asker, chain): an ask from the same seq joins it and spends nothing, another replaces
-    it; jobs go at a re-base and when their asker is neither present nor a former member. `AgreeStats::range_jobs`
+    it; jobs go at a re-base and when their asker leaves the present set (no honest path has a member that left
+    ask for ranges). `AgreeStats::range_jobs`
     counts the open ones and `range_capped` the ticks the budget stopped one. The worst tick so adds at most 48
     frames of range reads to the replica's own 48 (its re-run feed, which pe-diverge's hold prep shares): at most 96
     spilled frames, about 1.5-2 ms [I: 594 frames took 9.36 ms in @diverge-eng's measure]. A by-id ask below the
@@ -109,7 +110,11 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     spill still covers gets nothing, as a no-keeper hole.
   - **Forks around the floor.** A fork is found by seq ([`ChainLog::next_at`]), so one just above the floor, its
     predecessor pruned, is found as a held one is; a refork there keeps the prediction at the floor entry with the
-    pruned entries' high (@neon-reviewer's High 3). When a seq's linked entry goes to the spill, every other branch
+    pruned entries' high (@neon-reviewer's High 3). Branches are a fork only under a predecessor this member holds, or
+    the linked entry it pruned at the floor (`ChainLog::floor_id`; a re-base sets it to what the base head links to)
+    with the branches at the floor's next seq: two entries sharing a predecessor nobody holds are no fork, as on main,
+    or they would void the chain's real entry at that seq, and differently by `keep_s` (@design-reviewer's and
+    @engine-architect's High on the delta). When a seq's linked entry goes to the spill, every other branch
     at that seq leaves memory, a kept membership entry's included: final below `kept_from`, it is past the cut-off
     and never served, and the on-path membership entry is then alone at its seq (@neon-reviewer's High 4).
   - **The refork window** (the design note's 5.4, draft 4l). No refork for a fork whose seq's linked entry is stamped

@@ -108,6 +108,9 @@ struct Chain {
     checkpoints: BTreeMap<u64, Frame>,
     /// The last pruned entry's stamp (the gap rule).
     last_pruned: Option<Frame>,
+    /// The linked entry pruned at the floor's seq, or the one a re-base's head links to: a fork just above the floor
+    /// is a fork only under it (@engine-architect's and @design-reviewer's High on the delta).
+    floor_id: Option<EntryRef>,
 }
 
 /// (The trim) How often a pruned entry's (seq, stamp) is kept: every this many seqs.
@@ -278,6 +281,9 @@ impl ChainLog {
                 chain.by_seq.remove(&seq);
             }
         }
+        if seq >= chain.floor {
+            chain.floor_id = Some(*id);
+        }
         chain.floor = chain.floor.max(seq);
         if let Some(n) = e.entry.nonce {
             chain.nonce = Some(n);
@@ -301,12 +307,13 @@ impl ChainLog {
     ///
     /// `high` is the chain's highest stamp through `seq` (the re-base knows it from its base head): what was pruned
     /// above it no longer counts toward the back-stamp rule, nor do its checkpoints (@engine-architect's M1). None when
-    /// the base head isn't held (the joiner's rule).
-    pub fn lower_floor(&mut self, key: &ChainKey, seq: u64, high: Option<Frame>) {
+    /// the base head isn't held (the joiner's rule). `id`: the entry at `seq` the base head links to, if known.
+    pub fn lower_floor(&mut self, key: &ChainKey, seq: u64, high: Option<Frame>, id: Option<EntryRef>) {
         if let Some(c) = self.chains.get_mut(key)
             && seq < c.floor
         {
             c.floor = seq;
+            c.floor_id = id;
             c.pruned_high = high;
             c.checkpoints.retain(|s, _| *s <= seq);
             c.last_pruned = c.checkpoints.values().next_back().copied();
@@ -337,6 +344,11 @@ impl ChainLog {
     /// The chain's floor: the highest seq pruned, 0 before any.
     pub fn floor(&self, key: &ChainKey) -> u64 {
         self.chains.get(key).map_or(0, |c| c.floor)
+    }
+
+    /// The linked entry at the chain's floor ([`ChainLog::lower_floor`]'s or the last pruned one), if known.
+    pub fn floor_id(&self, key: &ChainKey) -> Option<EntryRef> {
+        self.chains.get(key)?.floor_id
     }
 
     /// The highest stamp among the chain's pruned entries (through its floor), or the one a re-base set: what a chain
@@ -627,6 +639,7 @@ mod tests {
             assert!(log.prune(&key, &e.id()));
         }
         assert_eq!(log.floor(&key), 520);
+        assert_eq!(log.floor_id(&key), Some(es[519].id()));
         assert_eq!(log.nonce(&key), nonce);
         assert_eq!(log.held().0, 80);
         assert!(log.held().1 < bytes);
@@ -644,7 +657,8 @@ mod tests {
         log.insert(e601.clone(), &keys).unwrap();
         assert_eq!(log.next_of(&key, Some(es[599].id())).first().map(|e| e.id()), Some(e601.id()));
         // A re-base to seq 300's head: the floor comes down, and seq 301 is taken in again.
-        log.lower_floor(&key, 300, Some(es[299].entry.stamp));
+        log.lower_floor(&key, 300, Some(es[299].entry.stamp), Some(es[299].id()));
+        assert_eq!(log.floor_id(&key), Some(es[299].id()));
         assert_eq!(log.high_through(&key, es[599].id()), None, "seqs 301..520 aren't held again yet");
         assert_eq!(log.low_stamp(&key, 300), Some(Frame(266)), "checkpoints above the floor are gone, 256's stays");
         assert_eq!(log.floor(&key), 300);
@@ -658,7 +672,7 @@ mod tests {
         assert_eq!(log.high_through(&key, es[399].id()), Some(es[399].entry.stamp));
         assert_eq!(log.pruned_high(&key), Some(es[299].entry.stamp));
         // With the base head not held, a re-base sets no high, as a joiner judges a head below its base.
-        log.lower_floor(&key, 200, None);
+        log.lower_floor(&key, 200, None, None);
         assert_eq!(log.pruned_high(&key), None);
     }
 
