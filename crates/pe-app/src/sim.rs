@@ -355,6 +355,9 @@ pub struct SimStats {
     /// feed. The Move entry (locomotion L3) is made from the sample.
     pub moves_sampled: u64,
     pub moves_absent: u64,
+    /// (Domain browser M2, B3) The `Away` entries agreement took: one each time this member stops being present here
+    /// (Travel, or a domain connected in the background from its start), once it has a body.
+    pub aways: u64,
     /// The local player's `Move` entries (locomotion L3): those agreement took, those it refused, and the frames a
     /// backlog or a standing stamp thinned one with no jump pressed since the last sent.
     pub moves_sent: u64,
@@ -7533,6 +7536,130 @@ pub(crate) mod tests {
         assert!(away.newest().is_none(), "an away domain draws nothing");
         let latest = s.published.clone().expect("the sim's own latest view");
         assert!(!held(&latest), "let go within 5 frames, not at the lease's end");
+    }
+
+    /// No hands and no locomotion, as a domain connected in the background has ([`crate::session`]'s `Absent`).
+    struct Gone;
+
+    impl pe_seams::HandFeed for Gone {
+        fn hand_at(&self, _: pe_seams::Hand, _: HostTime) -> Option<pe_seams::HandInput> {
+            None
+        }
+    }
+
+    impl pe_seams::MoveFeed for Gone {
+        fn move_at(&self, _: HostTime) -> Option<MoveInput> {
+            None
+        }
+    }
+
+    /// Standing still on the plane, tracked: a Move a frame.
+    struct Stand;
+
+    impl pe_seams::MoveFeed for Stand {
+        fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+            Some(MoveInput {
+                sampled_at: at,
+                stick: [0.0, 0.0],
+                stick_yaw: 0.0,
+                heading: 0,
+                jumps: 0,
+                head: pe_seams::RigPose { position: [0.0, 1.6, 0.0], orientation: [0.0, 0.0, 0.0, 1.0] },
+                tracked: true,
+            })
+        }
+    }
+
+    /// A member alone on the plane, with a body: its sim (present as `present` says, fed `hands` and `moves`), its
+    /// frame slot, its body and the clock.
+    fn on_the_plane_with_a_body(
+        present: bool,
+        hands: Arc<dyn pe_seams::HandFeed>,
+        moves: Arc<dyn pe_seams::MoveFeed>,
+    ) -> (Sim, Arc<FrameSlot>, ObjectId, Arc<dyn FrameClock>) {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let mut world =
+            pe_world::preset::plane_on(pe_world::preset::m1_line(), 7, pe_world::BlobStore::default(), Pos::ORIGIN);
+        let spawn = world.join_spawn();
+        let all = pe_world::perm::ADMIN | pe_world::perm::EDIT | pe_world::perm::AGENT;
+        world.admit(pe_world::preset::m1_line(), me, all, Frame(0), spawn).expect("admitted");
+        let body = world.body_of(me).expect("the plane gives me a body");
+        let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, clock.clone());
+        config.local = Some(me);
+        let pw = crate::fault::FaultWorld::new(pe_replica::PeWorld::new(world, pe_seams::DomainId(0)), None);
+        let replica = pe_replica::ReplicaImpl::new(pw, config).expect("a replica").with_runner(runner());
+        let slot = Arc::new(FrameSlot::new());
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let s = Sim::new(agree, Box::new(replica), clock.clone(), slot.clone(), Budget::new(RATE))
+            .with_local(me, [7; 32], hands)
+            .with_moves(moves)
+            .with_present(present);
+        (s, slot, body, clock)
+    }
+
+    /// Whether `body`'s `Player.away` is set in `s`'s world (world-model.md 8.2).
+    fn shows_away(s: &Sim, body: ObjectId) -> bool {
+        let w = s.world().expect("the world");
+        let away = w.fields(body, "Player").and_then(|f| f.into_iter().find(|(k, _)| k == "away"));
+        matches!(away, Some((_, pe_world::Value::Bool(true))))
+    }
+
+    /// A presentation as the session's manager makes it: `present`, fed `hands` and `moves`, drawing into `slot`.
+    fn presentation_of(
+        present: bool,
+        slot: Arc<FrameSlot>,
+        hands: Arc<dyn pe_seams::HandFeed>,
+        moves: Arc<dyn pe_seams::MoveFeed>,
+    ) -> Presentation {
+        Presentation {
+            present,
+            slot,
+            hands,
+            moves,
+            shown: Arc::new(crate::shown::DisplayLead::default()),
+            status: Arc::new(pe_render::notices::StatusLine::default()),
+            link_notes: Default::default(),
+            dash_poses: Default::default(),
+            desync_choice: Default::default(),
+            meshes: Default::default(),
+            lag: None,
+            groups: None,
+            resim: None,
+            slow_frame: None,
+        }
+    }
+
+    /// (Domain browser M2, B3) Travel shows this member's body idle where it travelled from (`Input::Away`, one entry,
+    /// world-model.md 8.2), and coming back clears it with the first Move. Red with no `Away` sent: the body never
+    /// shows away.
+    #[test]
+    fn travel_away_shows_the_body_idle_and_coming_back_clears_it() {
+        let hands: Arc<dyn pe_seams::HandFeed> = Arc::new(StillHands([0.0, 1.2, -0.4]));
+        let (mut s, slot, body, clock) = on_the_plane_with_a_body(true, hands.clone(), Arc::new(Stand));
+        let mut f = 0;
+        run_frames(&mut s, &clock, &mut f, 60);
+        assert!(!shows_away(&s, body), "present: not away");
+        s.take_presentation(presentation_of(false, Arc::new(FrameSlot::new()), Arc::new(Gone), Arc::new(Gone)));
+        run_frames(&mut s, &clock, &mut f, 10);
+        assert!(shows_away(&s, body), "away: the body shows idle");
+        assert_eq!(s.stats().aways, 1, "one Away entry");
+        run_frames(&mut s, &clock, &mut f, 60);
+        assert_eq!(s.stats().aways, 1, "and only one while away");
+        s.take_presentation(presentation_of(true, slot, hands, Arc::new(Stand)));
+        run_frames(&mut s, &clock, &mut f, 10);
+        assert!(!shows_away(&s, body), "back: the first Move clears it");
+    }
+
+    /// (B3) A domain connected in the background from its start (a Connect) shows this member's body idle there once
+    /// it has one, with one `Away` entry. Red with no `Away` sent.
+    #[test]
+    fn a_domain_connected_in_the_background_shows_the_body_idle_from_its_start() {
+        let (mut s, _slot, body, clock) = on_the_plane_with_a_body(false, Arc::new(Gone), Arc::new(Gone));
+        let mut f = 0;
+        run_frames(&mut s, &clock, &mut f, 60);
+        assert!(shows_away(&s, body), "the body shows idle");
+        assert_eq!(s.stats().aways, 1, "one Away entry");
     }
 
     /// (Domain browser M2, B8) Travel causes no rollback, alone in a domain: a member drawn at a 46 ms display lead
