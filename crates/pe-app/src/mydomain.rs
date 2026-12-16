@@ -11,6 +11,12 @@
 //! - **A move in the home is an edit** ([`move_tx`]): the object's position, relative to the world's origin, at the
 //!   map's x and z and a little above the floor, from where it falls and settles (physics on by default).
 //!
+//! - **Connected domains** (domain browser M2, T1): each domain this machine is connected to in the background has
+//!   a tab of its own, listing its top-level objects from its own newest snapshot ([`AwayWorld`]), read-only. Take out
+//!   copies the picked one from that replica (`Content::from_world`, which leaves hands and bodies out) into the domain
+//!   the player is present in, as Take out from the home does. An object someone else protected, or one under such an
+//!   object, isn't copied (world-model.md 7.8; [`copy_blocked_by`] and the snapshot's `protected_by`).
+//!
 //! The page is drawn by pe-render's `page_map` (a Gnomon `PageView`); [`Screen`] here holds its selection, builds
 //! what it shows from the host's [`Page`] and turns its hits into [`Act`]s for the host (crate::menu).
 
@@ -58,6 +64,28 @@ pub enum Key {
     Saved(u32),
     /// A top-level item of the built-ins (its index in pe-world's `preset::home::starter`).
     Builtin(u32),
+    /// (T1) A root of the connected domain with this id.
+    Away(u32, ObjectId),
+}
+
+/// (T1) A domain this machine is connected to in the background, as My Domain's page reads it: the session's id
+/// (`session::Connected::id`), its name, and its pe-api state (its newest snapshot).
+#[derive(Clone)]
+pub struct AwayWorld {
+    pub id: u32,
+    pub label: String,
+    pub shared: std::sync::Arc<crate::api::ApiShared>,
+}
+
+/// (T1) The connected domains, kept by the session manager (`session::Kept`), read by every session's page.
+pub type AwayWorlds = std::sync::Arc<std::sync::Mutex<Vec<AwayWorld>>>;
+
+/// (T1) A connected domain's tab: its id, its name and its icons.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AwayTab {
+    pub id: u32,
+    pub label: String,
+    pub items: Vec<MapItem>,
 }
 
 /// The built-ins domain's name as players see it: a local, read-only domain that ships with the game, which a player
@@ -210,6 +238,8 @@ pub struct Page {
     /// The last write to the saved home: "…" while it runs, then its result (an act's line comes back at once; a write
     /// away from home runs off the menu's thread and reports here).
     pub status: Option<String>,
+    /// (T1) The connected domains' tabs, oldest first.
+    pub away: Vec<AwayTab>,
 }
 
 /// What the player asked for on the page: the host does it.
@@ -230,6 +260,8 @@ pub enum Act {
     /// Copy this built-in into the saved home: a plain copy that never updates.
     AddBuiltin(u32),
     Clear,
+    /// (T1) Insert this root of the connected domain with this id into the domain this machine is in.
+    TakeOutFrom(u32, ObjectId),
 }
 
 /// Which tab the page shows.
@@ -240,6 +272,8 @@ pub enum Tab {
     Home,
     /// The built-ins that ship with the game: Enter (the sandbox), Take out and Add to My Domain.
     Builtins,
+    /// (T1) The connected domain with this id: Take out.
+    Away(u32),
 }
 
 /// The page's state: its selection, and the page the Gnomon draws.
@@ -286,18 +320,54 @@ impl Screen {
         match self.tab {
             Tab::Home => &p.items,
             Tab::Builtins => &p.builtins,
+            Tab::Away(id) => p.away.iter().find(|a| a.id == id).map_or(&[], |a| &a.items),
+        }
+    }
+
+    /// (T1) The tab after the current one: My Domain, Built-ins, then each connected domain, then My Domain again. A
+    /// connected domain's tab that has gone counts as the last.
+    fn next_tab(&self, p: &Page) -> Tab {
+        match self.tab {
+            Tab::Home => Tab::Builtins,
+            Tab::Builtins => p.away.first().map_or(Tab::Home, |a| Tab::Away(a.id)),
+            Tab::Away(id) => {
+                let i = p.away.iter().position(|a| a.id == id);
+                i.and_then(|i| p.away.get(i + 1)).map_or(Tab::Home, |a| Tab::Away(a.id))
+            }
+        }
+    }
+
+    /// (T1) What the tab button says: the tab it shows next.
+    fn tab_label(&self, p: &Page) -> String {
+        match self.next_tab(p) {
+            Tab::Home => "Show My Domain".into(),
+            Tab::Builtins => "Show Built-ins".into(),
+            Tab::Away(id) => format!("Show {}", p.away.iter().find(|a| a.id == id).map_or("", |a| a.label.as_str())),
         }
     }
 
     /// What the page shows for `p`, the selection dropped if its object is gone.
     pub fn content(&mut self, p: &Page) -> pe_render::page_map::MapContent {
         use pe_render::menu::Button;
+        // A connected domain's tab whose domain went: back to My Domain.
+        if let Tab::Away(id) = self.tab
+            && !p.away.iter().any(|a| a.id == id)
+        {
+            (self.tab, self.selected) = (Tab::Home, None);
+        }
+        let tab_label = self.tab_label(p);
         let items = self.items(p);
         if self.selected.is_some_and(|k| !items.iter().any(|i| i.key == k)) {
             self.selected = None;
         }
         let picked = self.selected.is_some();
+        let away_label = match self.tab {
+            Tab::Away(id) => p.away.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default(),
+            _ => String::new(),
+        };
         let header = match (self.tab, &p.holding) {
+            (Tab::Away(_), _) if items.is_empty() => format!("{away_label} · connected · nothing to take out"),
+            (Tab::Away(_), _) => format!("{away_label} · connected · pick one to take out"),
             (Tab::Builtins, _) if p.in_builtins => "You're in Built-ins · changes here aren't saved".to_string(),
             (Tab::Builtins, _) => "Built-ins ship with the game · pick one to take out or add".to_string(),
             (Tab::Home, _) if items.is_empty() => "My Domain is empty · add objects from Built-ins".to_string(),
@@ -316,8 +386,12 @@ impl Screen {
                     b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
                 }
                 b.push(enable(Button::new(bid::KEEP, "Keep in My Domain"), !p.here && p.holding.is_some()));
-                b.push(Button::new(bid::TAB, "Show Built-ins"));
+                b.push(Button::new(bid::TAB, &tab_label));
                 b
+            }
+            // (T1) A connected domain: Take out, into the domain this machine is in (the home included).
+            Tab::Away(_) => {
+                vec![enable(Button::new(bid::TAKE_OUT, "Take out"), picked), Button::new(bid::TAB, &tab_label)]
             }
             Tab::Builtins => {
                 let enter = if p.in_builtins { "You're here" } else { "Enter" };
@@ -327,7 +401,7 @@ impl Screen {
                     b.push(enable(Button::new(bid::TAKE_OUT, "Take out"), picked));
                 }
                 b.push(enable(Button::new(bid::ADD, "Add to My Domain"), picked));
-                b.push(Button::new(bid::TAB, "Show My Domain"));
+                b.push(Button::new(bid::TAB, &tab_label));
                 b
             }
         };
@@ -363,9 +437,10 @@ impl Screen {
         use pe_render::gnomon::PageHit;
         use pe_render::page_map::ICON_BASE;
         let builtins = self.tab == Tab::Builtins;
+        let away = matches!(self.tab, Tab::Away(_));
         match h {
             PageHit::Button(bid::TAB) => {
-                self.tab = if builtins { Tab::Home } else { Tab::Builtins };
+                self.tab = self.next_tab(p);
                 self.selected = None;
                 None
             }
@@ -374,7 +449,12 @@ impl Screen {
                 self.selected = if self.selected == Some(k) { None } else { Some(k) };
                 None
             }
-            PageHit::Point(_) if builtins => None,
+            PageHit::Point(_) if builtins || away => None,
+            PageHit::Button(bid::TAKE_OUT) if away => match self.selected? {
+                Key::Away(id, o) => Some(Act::TakeOutFrom(id, o)),
+                _ => None,
+            },
+            PageHit::Button(_) if away => None,
             PageHit::Point(uv) => {
                 let k = self.selected?;
                 Some(Act::Move(k, from_uv([uv[0] as f32, uv[1] as f32])))
@@ -423,6 +503,8 @@ pub struct Service {
     saved: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Content)>>,
     /// What [`Page::status`] says.
     status: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// (T1) The connected domains (the session manager's list).
+    away: AwayWorlds,
     /// A standing warning, shown when there's no status (the home session runs unsaved).
     warning: std::sync::Mutex<Option<String>>,
     /// The one write to the saved home that may be running (off the menu's thread; @shader-reviewer's M2).
@@ -479,6 +561,7 @@ impl Service {
             cache: std::sync::Mutex::new(None),
             saved: std::sync::Mutex::new(None),
             status: std::sync::Arc::default(),
+            away: AwayWorlds::default(),
             warning: std::sync::Mutex::new(None),
             writer: std::sync::Mutex::new(None),
             show_clear: std::sync::atomic::AtomicBool::new(false),
@@ -508,6 +591,54 @@ impl Service {
     /// The service of the built-ins sandbox.
     pub fn in_builtins(self) -> Service {
         Service { in_builtins: true, ..self }
+    }
+
+    /// (T1) This page's connected domains: the session manager's list.
+    pub fn with_away(self, away: AwayWorlds) -> Service {
+        Service { away, ..self }
+    }
+
+    /// (T1) The connected domains' tabs: each one's roots from its newest snapshot.
+    fn away_tabs(&self) -> Vec<AwayTab> {
+        let away = self.away.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        away.into_iter()
+            .map(|a| {
+                let snap = a.shared.wait_newer(0, std::time::Duration::ZERO).1;
+                let items = live_items(&snap, &[], Pos::ORIGIN)
+                    .into_iter()
+                    .filter_map(|i| match i.key {
+                        Key::Live(o) => Some(MapItem { key: Key::Away(a.id, o), ..i }),
+                        _ => None,
+                    })
+                    .collect();
+                AwayTab { id: a.id, label: a.label, items }
+            })
+            .collect()
+    }
+
+    /// (T1) Take out `o` of the connected domain `id`: its copy from that domain's newest snapshot, refused for an
+    /// object someone else protected or one under it, as the change that inserts it into the domain this machine is
+    /// in, with its name.
+    fn take_out_from(&self, id: u32, o: ObjectId, head: Option<TakeOutPose>) -> Result<(String, Transaction), String> {
+        let away = self.away.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let a = away.into_iter().find(|a| a.id == id).ok_or("That domain isn't connected any more")?;
+        let there = a.shared.wait_newer(0, std::time::Duration::ZERO).1;
+        let name = there.name(o).unwrap_or_else(|| "The object".into());
+        if let Some(owner) = there.protected_by(o).filter(|owner| Some(*owner) != self.me) {
+            return Err(format!(
+                "{name} is protected by {}: only they can take out a copy of it",
+                crate::leave::player(owner)
+            ));
+        }
+        let piece = there.content(&[o], Pos::ORIGIN).map_err(|e| format!("{name} can't be taken out: {e:?}"))?;
+        if let Some(why) = copy_refused(&piece, self.me, &name, "take out") {
+            return Err(why);
+        }
+        let snap = self.snapshot();
+        let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
+        let tx = take_out_tx(&piece, 0, &snap, parent, head)
+            .ok_or_else(|| format!("{name} can't be taken out: it has no place here"))?;
+        Ok((name, tx))
     }
 
     /// The saved home, read without writing ([`crate::home::Store::peek`]) and kept until its file changes, so the
@@ -594,13 +725,14 @@ impl Service {
             holding,
             spawned: !self.here && self.has_spawned(&snap),
             status,
+            away: self.away_tabs(),
         }
     }
 
     /// Do `act` (all but Enter, which is the session manager's). Take out uses the player's head pose for placement.
     pub fn act(&self, act: Act, head: Option<TakeOutPose>) -> String {
         use crate::spawn::Job;
-        let add_home = self.here && matches!(act, Act::AddBuiltin(_) | Act::TakeOutBuiltin(_));
+        let add_home = self.here && matches!(act, Act::AddBuiltin(_) | Act::TakeOutBuiltin(_) | Act::TakeOutFrom(..));
         let queue = |what: String, tx: Transaction| {
             let job = if add_home { Job::AddHome(what.clone(), tx) } else { Job::Tx(what.clone(), tx) };
             match crate::spawn::installed() {
@@ -671,6 +803,9 @@ impl Service {
             }
             Act::Keep => Err("You're in My Domain: it keeps what's here by itself".into()),
             Act::TakeOutBuiltin(i) => self.take_out_builtin(i, head, "Take out", &queue),
+            Act::TakeOutFrom(id, o) => {
+                self.take_out_from(id, o, head).map(|(name, tx)| queue(format!("Taking out {name}"), tx))
+            }
             // In the home, adding a built-in is taking it out there.
             Act::AddBuiltin(i) if self.here => {
                 let name = self.builtin_name(i);
@@ -1129,6 +1264,89 @@ mod tests {
         assert!(line.contains("is protected by") && line.contains("take out"), "{line}");
         let line = service(sam).act(Act::TakeOut(t), None);
         assert!(!line.contains("protected"), "its owner's Take out goes on: {line}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (T1) The tab button goes My Domain, Built-ins, then each connected domain, then My Domain again. A connected
+    /// domain's tab is read-only (no move) and its Take out asks for that domain's object; when the domain goes, the
+    /// page is back on My Domain.
+    #[test]
+    fn a_connected_domain_has_a_tab_whose_take_out_copies_from_it() {
+        use pe_render::gnomon::PageHit;
+        let o = ObjectId::from_u128(42);
+        let item = |key| MapItem { key, name: "Lamp".into(), at: [1.0, 2.0], glyph: Glyph::Other };
+        let mut p = Page {
+            away: vec![AwayTab { id: 4, label: "Sam's domain".into(), items: vec![item(Key::Away(4, o))] }],
+            ..Page::default()
+        };
+        let mut s = Screen::default();
+        let tab =
+            |s: &mut Screen, p: &Page| s.content(p).buttons.iter().find(|b| b.id == bid::TAB).unwrap().label.clone();
+        assert_eq!(tab(&mut s, &p), "Show Built-ins");
+        s.hit(&p, PageHit::Button(bid::TAB));
+        assert_eq!((s.tab(), tab(&mut s, &p)), (Tab::Builtins, "Show Sam's domain".into()));
+        s.hit(&p, PageHit::Button(bid::TAB));
+        assert_eq!((s.tab(), tab(&mut s, &p)), (Tab::Away(4), "Show My Domain".into()));
+        let c = s.content(&p);
+        assert!(c.header.starts_with("Sam's domain · connected"), "{}", c.header);
+        assert_eq!(s.hit(&p, PageHit::Button(pe_render::page_map::ICON_BASE)), None, "picks the lamp");
+        assert_eq!(s.hit(&p, PageHit::Point([0.5, 0.5])), None, "read-only: no move");
+        assert_eq!(s.hit(&p, PageHit::Button(bid::TAKE_OUT)), Some(Act::TakeOutFrom(4, o)));
+        assert_eq!(s.hit(&p, PageHit::Button(bid::KEEP)), None);
+        // The domain disconnects: back to My Domain.
+        p.away.clear();
+        let _ = s.content(&p);
+        assert_eq!((s.tab(), s.selected()), (Tab::Home, None));
+    }
+
+    /// (T1) Take out from a connected domain copies the object from that domain's own snapshot into the domain this
+    /// machine is in, as a take-out there; an object someone else protected is refused before anything is asked,
+    /// saying whose it is.
+    #[test]
+    fn take_out_from_a_connected_domain_copies_from_its_replica_and_refuses_a_protected_one() {
+        use pe_seams::MemberKey;
+        let (ana, sam) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let line = pe_seams::LineId(pe_seams::Hash([3; 32]));
+        let facts = |me| crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me };
+        // Sam's domain: the starter objects, its second one protected by its creator (the world's genesis author, the
+        // zero key: only an object's creator may protect it), who isn't Ana.
+        let mut content = starter();
+        let protected = content.tops().nth(1).unwrap();
+        content.items[protected as usize].rows.push((ids::PROTECTION, vec![0; 32]));
+        content.items[protected as usize].rows.sort_by_key(|r| r.0);
+        let protected_name = offline_items(&content)[protected as usize].name.clone();
+        let sams = pe_world::preset::home::home_on(line, 1, pe_world::BlobStore::default(), Pos::ORIGIN, &content)
+            .unwrap()
+            .world
+            .snapshot(pe_seams::Frame(0));
+        let there = crate::api::Ports::new(sams, facts(Some(sam)), || {});
+        let away: AwayWorlds = std::sync::Arc::default();
+        away.lock().unwrap().push(AwayWorld { id: 4, label: "Sam's domain".into(), shared: there.shared.clone() });
+        // Ana, present in a plane of her own.
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-away-{}", std::process::id()));
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let here = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts(Some(ana)), || {});
+        let s = Service::new(false, crate::home::Store::at(dir.clone()), here.shared.clone(), Vec::new(), Some(ana))
+            .with_away(away);
+        let page = s.page();
+        assert_eq!(page.away.len(), 1);
+        let tab = &page.away[0];
+        assert_eq!(tab.label, "Sam's domain");
+        let key = |name: &str| tab.items.iter().find(|i| i.name == name).map(|i| i.key);
+        let Some(Key::Away(4, locked)) = key(&protected_name) else { panic!("the protected object's icon: {tab:?}") };
+        let free = tab.items.iter().find_map(|i| match i.key {
+            Key::Away(4, o) if o != locked => Some((o, i.name.clone())),
+            _ => None,
+        });
+        let (free, free_name) = free.expect("an object nobody protected");
+        let line = s.act(Act::TakeOutFrom(4, locked), None);
+        assert!(line.contains("is protected by") && line.contains("take out"), "{line}");
+        // Nobody's: the copy goes to this session (which takes no changes in this test, and says so).
+        let line = s.act(Act::TakeOutFrom(4, free), None);
+        assert!(line.starts_with(&format!("Taking out {free_name}")), "{line}");
+        assert!(!line.contains("protected"), "{line}");
+        assert_eq!(s.act(Act::TakeOutFrom(9, free), None), "That domain isn't connected any more");
         let _ = std::fs::remove_dir_all(dir);
     }
 

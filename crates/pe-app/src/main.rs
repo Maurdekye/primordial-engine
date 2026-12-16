@@ -904,6 +904,7 @@ fn main() {
         away_notes: Default::default(),
         present: true,
         presence: Default::default(),
+        away_worlds: Default::default(),
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());

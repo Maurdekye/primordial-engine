@@ -1315,6 +1315,12 @@ the user's rulings, 11-27; @coordinator-opus).
   scripts aren't kept yet" on the page.
 - **Away from home** the page reads the saved file only when it changes, and never writes while reading. Move, Keep
   and Add to My Domain write it on their own thread, one at a time, and the page shows "…" and then the result.
+- **Connected domains** (domain browser M2, T1): each domain this machine is connected to in the background has a
+  tab on the My Domain page (the tab button goes My Domain, Built-ins, then each connected domain), listing its
+  top-level objects from that domain's own newest snapshot, read-only. Take out copies the picked one from that
+  replica (`Content::from_world`, which leaves hands and bodies out) into the domain the player is present in, placed
+  in front of them as any take-out is (in the home, as adding it there). An object someone else protected, or one under
+  such an object (the snapshot's `protected_by`), isn't copied, and the line says whose it is.
 - **Protected objects aren't copied** (domain browser M2, T3; world-model.md 7.8: only a protected object's owner
   may copy it): Keep in My Domain refuses an object someone else protected, or one holding such an object, and Take
   out refuses a saved one (kept before this check, or saved as such), each saying whose it is ("The lamp is protected
