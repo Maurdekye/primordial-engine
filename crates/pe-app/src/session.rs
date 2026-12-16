@@ -3008,25 +3008,29 @@ mod tests {
     }
 
     /// (Domain browser M2, B8) The measurement, not a check (run with `--ignored --nocapture`): what a domain connected
-    /// in the background costs its own players while this machine's present domain takes every core, as VR would. X
-    /// is A's domain, with C and B in it; B is present in P, a domain of its own, or in X, the two arms alternating
-    /// window by window (away, present, away, ...) so the machine's other load falls on both alike. `PE_B8_SPIN`
-    /// threads at normal priority stand in for the present domain's load all along. Each window samples, at 10 Hz:
-    /// A's and C's settle lag (their newest frame less their agreed one, in frames) and B's lag in X (A's newest frame
-    /// less B's). `PE_B8_PAIRS` pairs (3) of `PE_B8_WINDOW_S` windows (60 s), the first 10 s of each after a travel
-    /// not sampled. `PE_B8_NORMAL=1` leaves the connected domain's sim at normal priority, for comparison.
+    /// in the background costs its own players, and takes from the present domain, while the present domain takes
+    /// every core, as VR would. X is A's domain, with C and B in it; B is present in P, a domain of its own, or in X.
+    /// `PE_B8_SPIN` threads at normal priority stand in for the present domain's load all along, and their work rate
+    /// shows what the rest takes. Each round goes through `PE_B8_LEVELS` (-2 lowest, -1 below normal, 0 normal, the
+    /// Windows thread priority X's sim takes while in the background): B present in X for a window, then back in P with
+    /// X in the background at that level for a window, so the machine's other load falls on every arm alike. Each
+    /// window samples, at 10 Hz: A's and C's settle lag (their newest frame less their agreed one, in frames) and B's
+    /// lag in X (A's newest frame less B's). `PE_B8_ROUNDS` rounds (3) of `PE_B8_WINDOW_S` windows (60 s), the first
+    /// 10 s of each after a travel not sampled.
     #[test]
     #[ignore = "a measurement (domain browser M2, B8), minutes long"]
     fn measure_a_connected_domain_under_load() {
         let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let pairs = env("PE_B8_PAIRS", 3);
+        let rounds = env("PE_B8_ROUNDS", 3);
+        let levels: Vec<i32> = std::env::var("PE_B8_LEVELS")
+            .unwrap_or_else(|_| "-2,-1,0".into())
+            .split(',')
+            .map(|l| l.trim().parse().expect("a level"))
+            .collect();
         let window = Duration::from_secs(env("PE_B8_WINDOW_S", 60));
         let settle = Duration::from_secs(10);
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
         let spin = env("PE_B8_SPIN", cores);
-        // `PE_B8_NORMAL=1`: the connected domain's sim keeps normal priority, for the comparison.
-        let normal = env("PE_B8_NORMAL", 0) == 1;
-        crate::world::KEEP_NORMAL_PRIORITY.store(normal, Ordering::Relaxed);
         let _slot = crate::spawn::test_slot::opens_sessions();
         let api = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a running session");
         // X: A opens it, C joins it.
@@ -3050,24 +3054,24 @@ mod tests {
         let agreed = |s: &crate::api::ApiShared| s.agreed_snapshot().frame().0 as i64;
         // The present domain's load: busy threads at normal priority, all along.
         let stop = Arc::new(AtomicBool::new(false));
+        // The spinners' work done, in batches: what the connected domain takes from the present one shows as less.
+        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let spinners: Vec<_> = (0..spin)
             .map(|_| {
-                let stop = stop.clone();
+                let (stop, done) = (stop.clone(), done.clone());
                 std::thread::spawn(move || {
                     let mut x = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         for i in 0..10_000u64 {
                             x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
                         }
+                        done.fetch_add(1, Ordering::Relaxed);
                     }
                     x
                 })
             })
             .collect();
-        let level = if normal { "normal" } else { "lowest" };
-        println!(
-            "b8: {cores} cores, {spin} spinners at normal priority, the connected domain's sim at {level}, {pairs} pairs              of {window:?} windows"
-        );
+        println!("b8: {cores} cores, {spin} spinners, {rounds} rounds through levels {levels:?}, {window:?} windows");
         // One window: the 50th, 90th percentile and largest of each series, in frames (60 Hz: 16.7 ms each).
         type Spread = [i64; 3];
         let spread = |mut v: Vec<i64>| -> Spread {
@@ -3075,9 +3079,10 @@ mod tests {
             let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
             [at(0.5), at(0.9), *v.last().expect("samples")]
         };
-        let sample = || -> [Spread; 3] {
+        let sample = || -> ([Spread; 3], u64) {
             std::thread::sleep(settle);
             let (mut la, mut lc, mut lb) = (Vec::new(), Vec::new(), Vec::new());
+            let (from, t0) = (done.load(Ordering::Relaxed), Instant::now());
             let end = Instant::now() + window - settle;
             while Instant::now() < end {
                 la.push(newest(&sa) - agreed(&sa));
@@ -3085,27 +3090,41 @@ mod tests {
                 lb.push(newest(&sa) - newest(&sb));
                 std::thread::sleep(Duration::from_millis(100));
             }
-            [spread(la), spread(lc), spread(lb)]
+            let rate = (done.load(Ordering::Relaxed) - from) as f64 / t0.elapsed().as_secs_f64();
+            ([spread(la), spread(lc), spread(lb)], rate as u64)
         };
-        let mut rows = Vec::new();
-        for pair in 0..pairs {
-            let away = sample();
-            println!("b8: pair {pair} away    A settle {:?} C settle {:?} B behind {:?}", away[0], away[1], away[2]);
-            travel(&kept_b, &mut b_p, &mut b_x).expect("B travels to X");
-            let present = sample();
-            println!(
-                "b8: pair {pair} present A settle {:?} C settle {:?} B behind {:?}",
-                present[0], present[1], present[2]
-            );
-            travel(&kept_b, &mut b_x, &mut b_p).expect("B travels back to P");
-            rows.push((away, present));
+        // Per level: each away window less the present one before it (settle p50 and p90 for A, C, B; spinner rate).
+        let mut rows: Vec<(i32, [[i64; 2]; 3], i64)> = Vec::new();
+        for round in 0..rounds {
+            for &level in &levels {
+                travel(&kept_b, &mut b_p, &mut b_x).expect("B travels to X");
+                let (present, present_rate) = sample();
+                println!(
+                    "b8: round {round} present     A settle {:?} C {:?} B behind {:?} spin {present_rate}/s",
+                    present[0], present[1], present[2]
+                );
+                crate::world::BACKGROUND_LEVEL.store(level, Ordering::Relaxed);
+                travel(&kept_b, &mut b_x, &mut b_p).expect("B travels back to P");
+                let (away, away_rate) = sample();
+                println!(
+                    "b8: round {round} away at {level:>2} A settle {:?} C {:?} B behind {:?} spin {away_rate}/s",
+                    away[0], away[1], away[2]
+                );
+                let d = |i: usize| [away[i][0] - present[i][0], away[i][1] - present[i][1]];
+                rows.push((level, [d(0), d(1), d(2)], away_rate as i64 - present_rate as i64));
+            }
         }
-        for (i, name) in ["A settle", "C settle", "B behind"].into_iter().enumerate() {
-            let d: Vec<String> = rows
-                .iter()
-                .map(|(away, present)| format!("{:+}/{:+}", away[i][0] - present[i][0], away[i][1] - present[i][1]))
-                .collect();
-            println!("b8: {name}, away less present per pair (p50/p90, frames): {}", d.join(", "));
+        for &level in &levels {
+            let at: Vec<_> = rows.iter().filter(|r| r.0 == level).collect();
+            let fmt = |i: usize| at.iter().map(|r| format!("{:+}/{:+}", r.1[i][0], r.1[i][1])).collect::<Vec<_>>();
+            let rate: Vec<String> = at.iter().map(|r| format!("{:+}", r.2)).collect();
+            println!(
+                "b8: level {level:>2}, away less present: A settle p50/p90 {:?}; C {:?}; B behind {:?}; spin/s {:?}",
+                fmt(0),
+                fmt(1),
+                fmt(2),
+                rate
+            );
         }
         stop.store(true, Ordering::Relaxed);
         for t in spinners {
