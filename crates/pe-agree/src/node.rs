@@ -4276,8 +4276,8 @@ impl Node {
     /// (The trim; the coordinator's ruling on log-trim section 4) Whether a fork at chain `key`'s `seq` is past the
     /// refork cut-off: at or below the chain's floor (pruned), or its linked entry stamped below the later of (present
     /// less [`REFORK_WINDOW_S`]) and this member's kept frame. Two members' cut-offs differ by their presents, and for
-    /// a joiner or a member that just took a world (its kept frame is its base); a copy on the boundary may split them,
-    /// and the ladder cures it. (`keep_bytes` moves no kept frame since F6: nothing adds to `final_bytes`.)
+    /// a joiner (its kept frame is its base; a world taken moves no kept frame, as agreement isn't re-based at a take);
+    /// a copy on the boundary may split them, and the ladder cures it. (`keep_bytes` moves no kept frame since F6: nothing adds to `final_bytes`.)
     fn past_refork_cutoff(&self, key: &ChainKey, seq: u64) -> bool {
         if seq <= self.log.floor(key) {
             return true;
