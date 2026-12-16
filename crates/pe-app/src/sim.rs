@@ -876,8 +876,10 @@ pub struct Sim {
     /// [`crate::stall::AWAY`], which nothing watches.
     present: bool,
     /// (B3) This member's body shows idle here: its `Away` went since it last stopped being present (or since its start,
-    /// for a domain connected in the background).
+    /// for a domain connected in the background), and agreement hasn't voided it.
     away_sent: bool,
+    /// (B3) The entry of that `Away`, watched for a void ([`Sim::count_voids`]).
+    away_entry: Option<EntryRef>,
     /// `--check-replay`'s final log ([`crate::replay`]): kept each tick, replayed on the console's `replay`.
     replay: Option<crate::replay::ReplayLog>,
     /// A replay running on its own thread: joined when the simulation thread ends, so it never outlives its session
@@ -1647,6 +1649,7 @@ impl Sim {
             fault: crate::fault::armed(),
             present: true,
             away_sent: false,
+            away_entry: None,
             replay: None,
             replaying: None,
             joining: None,
@@ -3306,9 +3309,10 @@ impl Sim {
         let stamp = self.leave_stamp();
         let domain = self.replica.domain();
         let Some(l) = &mut self.local else { return false };
-        if local::away(&mut l.chain, &mut *self.agree, domain, stamp, body).is_none() {
+        let Some(entry) = local::away(&mut l.chain, &mut *self.agree, domain, stamp, body) else {
             return false;
-        }
+        };
+        self.away_entry = Some(entry);
         l.grasp.grabbed = [None; 2];
         l.grasp.sent = [false; 2];
         self.stats.aways += 1;
@@ -4145,6 +4149,14 @@ impl Sim {
     /// Agreement's voids this tick, by author ([`SimStats::voided_own`]), and a console line when there are any, so a
     /// run's log shows the actions that never happen even where no rollback line does.
     fn count_voids(&mut self, events: &[AgreeEvent]) {
+        // (B3) A voided `Away` (late on a bad link, or a fork) left the body walking and holding here: while still away,
+        // the tick sends another, at a new stamp (@engine-architect).
+        if let Some(away) = self.away_entry
+            && events.iter().any(|e| matches!(e, AgreeEvent::Voided { entry, .. } if *entry == away))
+        {
+            self.away_entry = None;
+            self.away_sent = false;
+        }
         let (own, others) = voids_by_author(events, self.local_member());
         let mine: u64 = own.values().sum();
         if mine + others == 0 {
@@ -7689,9 +7701,28 @@ pub(crate) mod tests {
         assert_eq!(s.stats().aways, 1, "one Away entry");
         run_frames(&mut s, &clock, &mut f, 60);
         assert_eq!(s.stats().aways, 1, "and only one while away");
+        assert!(shows_away(&s, body), "and it stays idle");
         s.take_presentation(presentation_of(true, slot, hands, Arc::new(Stand)));
         run_frames(&mut s, &clock, &mut f, 10);
         assert!(!shows_away(&s, body), "back: the first Move clears it");
+    }
+
+    /// (B3; @engine-architect's Low) An `Away` agreement voids (late on a bad link, or a fork) goes again while the
+    /// member is still away, at a new stamp: the body shows idle again. Red with the void ignored: no second `Away`.
+    #[test]
+    fn a_voided_away_goes_again() {
+        let (mut s, _slot, body, clock) = on_the_plane_with_a_body(false, Arc::new(Gone), Arc::new(Gone));
+        let mut f = 0;
+        run_frames(&mut s, &clock, &mut f, 60);
+        assert_eq!(s.stats().aways, 1, "one Away entry");
+        let entry = s.away_entry.expect("its entry");
+        let cut = CutRef { line: LineId::origin(), height: 1, frame: Frame(f) };
+        let me = s.local_member().expect("a local member");
+        s.count_voids(&[AgreeEvent::Voided { entry, author: me, reason: pe_seams::VoidReason::Late, cut }]);
+        run_frames(&mut s, &clock, &mut f, 10);
+        assert_eq!(s.stats().aways, 2, "the Away went again");
+        assert_ne!(s.away_entry, Some(entry), "as a new entry");
+        assert!(shows_away(&s, body), "the body shows idle");
     }
 
     /// (B3) A domain connected in the background from its start (a Connect) shows this member's body idle there once
