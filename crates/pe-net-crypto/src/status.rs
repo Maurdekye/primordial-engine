@@ -33,9 +33,9 @@
 //! `"PEc3"`, key (32), issued (u64 unix s), ticket (8), ticket expiry (u64 unix s), pin flag (u8) [epoch (u64),
 //! members (32)], visibility (u8), players (u16), most players (u16, 0 = no limit), joinable flag (u8)
 //! [why (string)], build (string), label (string), admins (u8, then each a string), present flag (u8: 0 none,
-//! 1 elsewhere, 2 here) [port (u16), never 0], line flag (u8) [line id (32)], browsable (u8: 0 or 1), signature (64)
-//! over [`SIGNING_PREFIX`] and everything before it.
-//! Version 2 (`"PEc2"`) is the same without the browsable byte, and version 1 (`"PEc1"`) without the present and line
+//! 1 elsewhere, 2 here) [port (u16), never 0], line flag (u8) [line id (32)], flags (u8: bit 0 browsable, bit 1
+//! private; any other bit is malformed), signature (64) over [`SIGNING_PREFIX`] and everything before it.
+//! Version 2 (`"PEc2"`) is the same without the flags byte, and version 1 (`"PEc1"`) without the present and line
 //! flags too; both are still read, as cards that aren't browsable, so an older build's domain shows as another build
 //! instead of as a bad card.
 
@@ -165,6 +165,9 @@ pub struct StatusCard {
     /// (Q6) The domain may be browsed without joining: a browser offers Browse on its row. Display only: the machine
     /// a browse reaches checks its own replica. `false` in a version 1 or 2 card.
     pub browsable: bool,
+    /// The domain is private (invite only; the user's 12-16 ruling): carried in the flags byte so the card's format
+    /// moves once. Its meaning is the Private item's; nothing here sets it. `false` in a version 1 or 2 card.
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,7 +258,7 @@ impl StatusCard {
             }
             None => b.push(0),
         }
-        b.push(u8::from(self.browsable));
+        b.push(u8::from(self.browsable) | (u8::from(self.private) << 1));
         let sig = identity.sign_raw(&[SIGNING_PREFIX, &b].concat());
         b.extend_from_slice(&sig);
         Ok(b)
@@ -315,11 +318,11 @@ impl StatusCard {
             1 => Some(r.array()?),
             _ => return Err(CardError::Malformed("line flag")),
         };
-        let browsable = match if version >= 3 { r.u8()? } else { 0 } {
-            0 => false,
-            1 => true,
-            _ => return Err(CardError::Malformed("browsable")),
-        };
+        let flags = if version >= 3 { r.u8()? } else { 0 };
+        if flags & !3 != 0 {
+            return Err(CardError::Malformed("flags"));
+        }
+        let (browsable, private) = (flags & 1 != 0, flags & 2 != 0);
         if !r.0.is_empty() {
             return Err(CardError::Malformed("bytes left over"));
         }
@@ -339,6 +342,7 @@ impl StatusCard {
             present,
             line,
             browsable,
+            private,
         })
     }
 
@@ -417,6 +421,7 @@ mod tests {
             present: None,
             line: Some([5; 32]),
             browsable: false,
+            private: false,
         }
     }
 
@@ -496,8 +501,11 @@ mod tests {
         assert_eq!(StatusCard::verify(&three), Err(CardError::Malformed("present flag")));
         let two = resign(&|b, n| b[n - 2] = 2);
         assert_eq!(StatusCard::verify(&two), Err(CardError::Malformed("line flag")));
-        let browsable = resign(&|b, n| b[n - 1] = 2);
-        assert_eq!(StatusCard::verify(&browsable), Err(CardError::Malformed("browsable")));
+        let flags = resign(&|b, n| b[n - 1] = 4);
+        assert_eq!(StatusCard::verify(&flags), Err(CardError::Malformed("flags")));
+        // Private is the flags byte's bit 1, signed with the rest, beside browsable.
+        let private = StatusCard { private: true, browsable: true, ..at.clone() };
+        assert_eq!(StatusCard::verify(&private.sign(&id).unwrap()).unwrap(), private);
         // The line is signed with the rest.
         let d = StatusCard { line: Some([9; 32]), ..at.clone() };
         assert_eq!(StatusCard::verify(&d.sign(&id).unwrap()).unwrap(), d);

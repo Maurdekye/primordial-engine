@@ -400,6 +400,8 @@ impl Opener {
             present,
             line: Some(self.line.0.0),
             browsable: facts.browsable,
+            // The Private item sets it (@browser-eng); carried in the card's flags so its format moves once.
+            private: false,
         };
         match card.sign(&Identity::from_seed(&self.seed)) {
             Ok(bytes) => {

@@ -1564,6 +1564,11 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
     list the domain's objects and copy them out, within the network level, whether or not it is joinable. Each member's
     machine reads it from its own replica and decides alone whether it answers a browse (Q6's later slices).
 
+  A fourth field, **private** (0 or 1, the user's 12-16 ruling: "a new setting for domains, to be "private" / "invite
+  only""), is carried in the row and the card so their formats move once; what it does (not listed or announced,
+  reached by invited players only, a home starting Private) is the Private item's (@browser-eng), and nothing reads it
+  yet.
+
   Every preset starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6, home and
   tower 2, the ball pit 2, its settings root added last so no ball's id moves). Any admin changes each with an ordinary
   edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
@@ -1595,7 +1600,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   player leaves: `net::domain_label`), the admins, the players and the most it takes, the build, the visibility, whether
   a join is taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any
   of that changes, and at least every 30 s. pe-net answers only sources the network level takes. The card says whether
-  the domain is browsable (status card version 3, `StatusCard::browsable`), for the browser's rows; it is display only.
+  the domain is browsable (status card version 3's flags byte, `StatusCard::browsable`), for the browser's rows; it is
+  display only. The same byte's next bit is `StatusCard::private`, carried for the Private setting below.
   Neither joinable nor browsable clears the card, so nothing answers.
 - **Not joinable, but browsable** (Q6; the user's rulings of 12-16): the domain still answers status queries, from the
   sources its network level takes, with a card that carries nothing a join could use: its label, its line and this

@@ -123,6 +123,7 @@ fn the_largest_signed_card_is_taken() {
         present: Some(pe_net_crypto::status::Present::Here(u16::MAX)),
         line: Some([0xff; 32]),
         browsable: true,
+        private: false,
     };
     let bytes = card.sign(&id).unwrap();
     assert!(core(1).set_status(Some((bytes, Visibility::Internet))));

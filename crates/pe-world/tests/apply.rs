@@ -1167,6 +1167,7 @@ fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
         Access { reach: 3, ..Access::default() },
         Access { joinable: 2, ..Access::default() },
         Access { browsable: 2, ..Access::default() },
+        Access { private: 2, ..Access::default() },
     ] {
         assert_eq!(
             refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(bad)]))).0),
@@ -1187,10 +1188,15 @@ fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
     );
     assert_eq!(f.w.visibility(), Visibility::Lan);
     // (Q6) The three settings are independent: browsable while not joinable, at Anyone.
-    let browse = Access { reach: Reach::Anyone.code(), joinable: 0, browsable: 1 };
+    let browse = Access { reach: Reach::Anyone.code(), joinable: 0, browsable: 1, private: 0 };
     let theirs = apply(&mut f.w, &entry(&mut f.b, &tx(vec![set(browse)]))).0;
     assert_eq!(refused(&theirs), (None, Reason::NoPermission), "a guest can't make it browsable");
     assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(browse)]))).0, Outcome::Applied { .. }));
+    assert_eq!((f.w.visibility(), f.w.reach(), f.w.browsable()), (Visibility::Closed, Reach::Anyone, true));
+    // Private is carried, an admin's to set, and changes nothing else here (the Private item gives it meaning).
+    let private = Access { private: 1, ..browse };
+    assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(private)]))).0, Outcome::Applied { .. }));
+    assert_eq!(f.w.access().map(|a| a.private), Some(1));
     assert_eq!((f.w.visibility(), f.w.reach(), f.w.browsable()), (Visibility::Closed, Reach::Anyone, true));
     // The old text forms (the carried choice, the console) split into a reach and joinable.
     for v in [Visibility::Closed, Visibility::Lan, Visibility::Internet] {

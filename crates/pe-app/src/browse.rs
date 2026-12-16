@@ -810,6 +810,7 @@ mod tests {
             present: Some(present),
             line: None,
             browsable: false,
+            private: false,
         };
         Some((c.sign(&id).unwrap(), CardVisibility::Lan))
     }

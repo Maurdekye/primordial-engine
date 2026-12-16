@@ -806,8 +806,11 @@ impl Reach {
 /// - `browsable` (0 or 1; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
 ///   list this domain's objects and copy them out, within the reach. Each member's machine reads it from its own
 ///   replica and decides alone whether it answers a browse ([`World::browsable`](crate::World::browsable)).
+/// - `private` (0 or 1; the user's 12-16 ruling, "a new setting for domains, to be "private" / "invite only""): not
+///   listed or announced, reached by invited players only. Carried here so the row's layout moves once; what it does
+///   is the Private item's (@browser-eng), and nothing in this slice reads it.
 ///
-/// Every preset starts at LAN and VPN, joinable, not browsable (C10).
+/// Every preset starts at LAN and VPN, joinable, not browsable, not private (C10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Access {
@@ -817,19 +820,21 @@ pub struct Access {
     pub joinable: u32,
     /// 1 if the domain may be browsed without joining, else 0.
     pub browsable: u32,
+    /// 1 if the domain is private (invite only), else 0.
+    pub private: u32,
 }
 
 impl Default for Access {
-    /// A preset's start: LAN and VPN, joinable, not browsable.
+    /// A preset's start: LAN and VPN, joinable, not browsable, not private.
     fn default() -> Self {
-        Access { reach: Reach::Lan.code(), joinable: 1, browsable: 0 }
+        Access { reach: Reach::Lan.code(), joinable: 1, browsable: 0, private: 0 }
     }
 }
 
 impl Access {
     /// Whether every field holds a value it names (an edit can't write any other).
     pub fn valid(&self) -> bool {
-        Reach::of_code(self.reach).is_some() && self.joinable <= 1 && self.browsable <= 1
+        Reach::of_code(self.reach).is_some() && self.joinable <= 1 && self.browsable <= 1 && self.private <= 1
     }
 }
 
@@ -837,7 +842,9 @@ impl Component for Access {
     const ID: ComponentId = ids::ACCESS;
     const NAME: &'static str = "Access";
     fn fields() -> Vec<FieldDesc> {
-        fields![Access; "reach": reach, U32, 1; "joinable": joinable, U32, 1; "browsable": browsable, U32, 1;]
+        fields![Access;
+            "reach": reach, U32, 1; "joinable": joinable, U32, 1; "browsable": browsable, U32, 1; "private": private, U32, 1;
+        ]
     }
 }
 

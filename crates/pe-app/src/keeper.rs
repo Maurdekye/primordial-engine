@@ -305,6 +305,7 @@ mod tests {
             present,
             line: None,
             browsable: false,
+            private: false,
         };
         card.sign(&id).unwrap()
     }
