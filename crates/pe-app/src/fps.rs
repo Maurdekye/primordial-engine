@@ -297,6 +297,9 @@ mod tests {
         // A readout of its own: the process's is written by any session test running alongside.
         static OFF: AtomicBool = AtomicBool::new(false);
         let mut ui = FpsUi::with_lag(None, Arc::default(), &OFF);
+        // Not stuck, of its own: the process's stall watch (`crate::stall::SIM`) is beaten by any session test running
+        // alongside, and on a slow runner reads stuck (tier 2's macos-arm64 run 49902082178).
+        ui.sim_stuck = || None;
         // The window, 60 Hz: a label after the first second, ahead of the camera and above the centre.
         let mut out = UiOutput::default();
         for i in 0..=61 {
@@ -347,6 +350,8 @@ mod tests {
         static ON: AtomicBool = AtomicBool::new(true);
         let readout = Arc::new(crate::lag::LagReadout::default());
         let mut ui = FpsUi::with_lag(None, readout.clone(), &ON);
+        // Not stuck, of its own, as above: a stuck simulation adds a line under the readout.
+        ui.sim_stuck = || None;
         let frame = |ui: &mut FpsUi, i: i64| ui.frame(&input(None, false, HostTime(i * 1_000_000_000 / 60)));
         let mut out = UiOutput::default();
         for i in 0..=61 {
