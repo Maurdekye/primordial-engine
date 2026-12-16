@@ -3858,7 +3858,8 @@ impl Node {
     }
 
     /// (The trim; log-trim-design.md 8) Opens `asker`'s range job on chain `key` from `from_seq` (at or below its
-    /// floor), replacing an open one on that chain. `memory`: what the index holds from `from_seq` now.
+    /// floor), replacing an open one on that chain, which asked from higher up (an ask from at or above an open job's
+    /// seq waits for it). `memory`: what the index holds from `from_seq` now.
     fn open_range_job(&mut self, asker: PeerId, key: ChainKey, from_seq: u64, count: usize, memory: Vec<SignedEntry>) {
         let Some(at) = self.log.low_stamp(&key, from_seq) else { return self.send_range(asker, from_seq, memory) };
         let q = self.range_jobs.entry(asker).or_default();
@@ -5570,8 +5571,12 @@ impl Agreement for Node {
             Wire::FetchRange { author, chain, from_seq, count } => {
                 let key = ChainKey { author, chain };
                 let below = from_seq <= self.log.floor(&key) && self.log.low_stamp(&key, from_seq).is_some();
-                // (The trim) An ask again from the same seq while its job reads joins the job, and spends nothing.
-                if below && self.range_job_from(from, &key) == Some(from_seq) {
+                // (The trim) An ask again from the same seq while its job reads joins the job, and spends nothing. So
+                // does one from above it: an asker asks its lowest gap and then the holes above it each round
+                // (`holes_above`), and a hole's ask replacing the job left the lowest gap unanswered for good while the
+                // gap was long (integration run 49787990516). The asker asks for the hole again next round. Only a
+                // lower ask replaces the job.
+                if below && self.range_job_from(from, &key).is_some_and(|open| from_seq >= open) {
                     return Ok(());
                 }
                 let count = self.may_serve(from, count as usize, at);

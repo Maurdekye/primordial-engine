@@ -98,7 +98,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     carry, merged with what memory held when the ask came (so an entry pruned meanwhile is still answered), one entry
     a seq, the linked one. The jobs read at most 48 spilled frames a tick together (`SPILL_FRAMES_PER_TICK`,
     pe-replica's `RERUN_FEED_SPILLED`), askers in turn, 8 frames each, an asker's chains in turn; the answer goes
-    once whole. One job per (asker, chain): an ask from the same seq joins it and spends nothing, another replaces
+    once whole. One job per (asker, chain): an ask from the same seq or above it joins it and spends nothing (an
+    asker asks its lowest gap and then the holes above it each round, and asks again next round), a lower one replaces
     it; jobs go at a re-base and when their asker leaves the present set (no honest path has a member that left
     ask for ranges). `AgreeStats::range_jobs`
     counts the open ones and `range_capped` the ticks the budget stopped one. The worst tick so adds at most 48

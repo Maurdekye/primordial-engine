@@ -572,7 +572,7 @@ fn below_the_floor_a_forged_copy_neither_makes_nor_hides_an_equivocation() {
 
 /// (@engine-architect's and @fable-reviewer's fairness condition on the range jobs) Two members ask member 0 for a
 /// range far below its floor at once: both are answered, and member 1's answer comes within twice the ticks it takes
-/// alone, also while member 2 asks again every tick from another seq (each ask replacing its job, so it never ends).
+/// alone, also while member 2 asks again every tick from seq 1 or 2 (an ask from above its open job waits for it).
 #[test]
 fn two_askers_far_below_the_floor_are_answered_in_turn_and_a_re_asker_slows_the_other_at_most_twofold() {
     let run = |spam: Option<bool>| -> (Option<usize>, Option<usize>, usize) {
