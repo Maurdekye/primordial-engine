@@ -108,7 +108,7 @@ pub fn lower_priority() {
 }
 
 /// (Domain browser M2, B6) The calling simulation thread's priority as its domain is connected in the background
-/// (`true`: below normal, so it never takes frame time from the present domain) or present (`false`: normal). Windows
+/// (`true`: lowest, so it never takes frame time from the present domain) or present (`false`: normal). Windows
 /// only, where it goes both ways; on Linux a lowered thread can't be raised again without privileges, so a connected
 /// domain runs at normal priority there, and macOS sets none (as [`lower_priority`]). Best effort.
 pub fn background_priority(below: bool) {
@@ -118,11 +118,12 @@ pub fn background_priority(below: bool) {
             fn GetCurrentThread() -> *mut core::ffi::c_void;
             fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
         }
-        /// `THREAD_PRIORITY_BELOW_NORMAL` and `THREAD_PRIORITY_NORMAL`.
-        const BELOW_NORMAL: i32 = -1;
+        /// `THREAD_PRIORITY_LOWEST` and `THREAD_PRIORITY_NORMAL` (@engine-architect: below the presenter's and the
+        /// network's threads by a clear step, not one).
+        const LOWEST: i32 = -2;
         const NORMAL: i32 = 0;
         // SAFETY: the pseudo-handle of the calling thread, which needs no closing; the call only sets its priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), if below { BELOW_NORMAL } else { NORMAL }) };
+        unsafe { SetThreadPriority(GetCurrentThread(), if below { LOWEST } else { NORMAL }) };
     }
     #[cfg(not(windows))]
     let _ = below;

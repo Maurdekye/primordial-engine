@@ -5569,8 +5569,8 @@ pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThre
 }
 
 fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> SimStats {
-    // (B6) A domain connected in the background runs below normal priority, so it never takes frame time from the
-    // present one; Travel sets it again ([`Sim::take_presentation`]).
+    // (B6) A domain connected in the background runs at the lowest thread priority, so it never takes frame time from
+    // the present one; Travel sets it again ([`Sim::take_presentation`]).
     if !sim.present {
         crate::world::background_priority(true);
     }
