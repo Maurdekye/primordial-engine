@@ -250,7 +250,7 @@ struct BrowseConn {
     closed: bool,
     /// Its `Closed` was raised, or is never to be (closed by the app, or refused before it was taken).
     told: bool,
-    /// When it came up, and when it last moved a message.
+    /// When it came up, and when it last moved a byte of a message, either way.
     since: HostTime,
     last: HostTime,
     /// The request in flight: on a server, asked and not yet answered; on a dialler, sent and not yet replied to.
@@ -261,6 +261,16 @@ struct BrowseConn {
     inbound: Option<(StreamId, Vec<u8>)>,
     /// The message being sent, its stream once opened, and its bytes quinn hasn't taken yet.
     out: Option<(Option<StreamId>, Bytes)>,
+    /// A message all handed to quinn and finished, until the peer has acknowledged it whole: a close before then
+    /// would cut its tail.
+    unacked: Option<StreamId>,
+}
+
+impl BrowseConn {
+    /// A message is under way, either way: the lifetime waits for it (only idleness cuts it).
+    fn under_way(&self) -> bool {
+        self.asked.is_some() || self.out.is_some() || self.unacked.is_some()
+    }
 }
 
 impl BrowseConn {
@@ -280,6 +290,7 @@ impl BrowseConn {
             lists: VecDeque::new(),
             inbound: None,
             out: None,
+            unacked: None,
         }
     }
 }
@@ -573,7 +584,24 @@ impl Core {
             return false;
         }
         self.status = card;
+        // (Q6) A browse connection from a source the level no longer admits closes, as when browsable turns off
+        // (@engine-architect's Medium on slice 2).
+        let level = self.status.as_ref().map(|(_, v)| *v);
+        let outside = |b: &BrowseConn| b.serve && !b.closed && !level.is_some_and(|v| v.admits(b.from.ip()));
+        if self.browse.values().any(outside) {
+            let t = self.inst(self.now);
+            for b in self.browse.values_mut().filter(|b| outside(b)) {
+                browse_close(b, t, CloseCode::Left, "not browsable", &mut self.lifecycle);
+            }
+            self.dirty = true;
+        }
         true
+    }
+
+    /// (Q6) Whether a browse from `a` is in reach: the network level (the status card's visibility, set while the
+    /// domain is joinable or browsable) admits it. The reach is the Core's, so a source outside it learns nothing.
+    fn browse_admits(&self, a: SocketAddr) -> bool {
+        self.status.as_ref().is_some_and(|(_, v)| v.admits(a.ip()))
     }
 
     /// The status queries taken so far.
@@ -623,7 +651,8 @@ impl Core {
     }
 
     /// (Q6) Dial a browse connection to `addr`, pinning `pin` (the key on its card), as connection `conn` (a dialler's
-    /// own id, below [`SERVED`]). `false` if the id is taken or not a dialler's. Its `Open` or `Closed` follows.
+    /// own id, below [`SERVED`]). `false` if the id is taken or not a dialler's (nothing raised), or if the dial can't
+    /// start (`Closed` raised). Otherwise its `Open` or `Closed` follows.
     pub fn dial_browse(&mut self, now: HostTime, conn: u64, addr: SocketAddr, pin: PeerId) -> bool {
         if conn & SERVED != 0 || self.browse.values().any(|b| b.id == conn) {
             return false;
@@ -670,6 +699,8 @@ impl Core {
         b.asked = None;
         b.out = Some((None, bytes.into()));
         if copied > 0 {
+            // Sources whose minute is over are forgotten, so the map holds only this minute's.
+            self.copy_bytes.retain(|_, (at, _)| now < at.plus(Duration::from_secs(60)));
             let e = self.copy_bytes.entry(browse::source(b.from)).or_insert((now, 0));
             if now >= e.0.plus(Duration::from_secs(60)) {
                 *e = (now, 0);
@@ -986,20 +1017,26 @@ impl Core {
         let t = self.inst(now);
         let mut buf = Vec::new();
         match self.endpoint.handle(t, from, None, None, BytesMut::from(data), &mut buf) {
-            Some(DatagramEvent::NewConnection(inc)) => match self.endpoint.accept(inc, t, &mut buf, None) {
-                Ok((h, q)) => {
-                    let hello = self.cfg.hello.clone();
-                    self.conns.insert(
-                        h,
-                        Conn::new(q, Role::Acceptor, hello, self.cfg.lanes.clone(), self.cfg.budget.clone()),
-                    );
-                }
-                Err(e) => {
-                    if let Some(tx) = e.response {
-                        self.out.push_back(Transmit { to: tx.destination, bytes: buf[..tx.size].to_vec() });
+            // (Q6) A source the network level doesn't admit is offered no browse ALPN, so its browse fails as at a
+            // machine that isn't browsable (6.9); a member's handshake from it goes on as ever.
+            Some(DatagramEvent::NewConnection(inc)) => {
+                let plain =
+                    (self.browsable && !self.browse_admits(inc.remote_address())).then(|| self.server_plain.clone());
+                match self.endpoint.accept(inc, t, &mut buf, plain) {
+                    Ok((h, q)) => {
+                        let hello = self.cfg.hello.clone();
+                        self.conns.insert(
+                            h,
+                            Conn::new(q, Role::Acceptor, hello, self.cfg.lanes.clone(), self.cfg.budget.clone()),
+                        );
+                    }
+                    Err(e) => {
+                        if let Some(tx) = e.response {
+                            self.out.push_back(Transmit { to: tx.destination, bytes: buf[..tx.size].to_vec() });
+                        }
                     }
                 }
-            },
+            }
             Some(DatagramEvent::ConnectionEvent(h, ev)) => {
                 if let Some(c) = self.conns.get_mut(&h) {
                     c.q.handle_event(ev);
@@ -1153,7 +1190,10 @@ impl Core {
         let (open, rate) = self.browse_gate();
         let lim = self.cfg.browse;
         for b in self.browse.values().filter(|b| b.open && !b.closed) {
-            at.push(b.last.plus(lim.t_idle).min(b.since.plus(lim.t_life)));
+            at.push(b.last.plus(lim.t_idle));
+            if !b.under_way() {
+                at.push(b.since.plus(lim.t_life));
+            }
             if b.serve
                 && open
                 && let Some((_, rest)) = &b.out
@@ -1193,7 +1233,7 @@ impl Core {
         b.told = true;
         if key.is_none() {
             browse_close(&mut b, t, CloseCode::Fault, "no peer key", &mut self.lifecycle);
-        } else if !self.browsable {
+        } else if !self.browsable || !self.browse_admits(from) {
             browse_close(&mut b, t, CloseCode::Left, "not browsable", &mut self.lifecycle);
         } else if all >= lim.max_conns || same >= lim.max_per_source {
             browse_close(&mut b, t, CloseCode::Overloaded, "browse busy", &mut self.lifecycle);
@@ -1234,6 +1274,12 @@ impl Core {
                     }
                 }
                 Event::Stream(StreamEvent::Readable { id }) => readable.push(id),
+                Event::Stream(StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. })
+                    if b.unacked == Some(id) =>
+                {
+                    b.unacked = None;
+                    b.last = now;
+                }
                 _ => {}
             }
         }
@@ -1254,7 +1300,7 @@ impl Core {
             if b.closed {
                 break;
             }
-            let msg = match browse_read(b, id) {
+            let msg = match browse_read(b, id, now) {
                 Ok(None) => continue,
                 Ok(Some(m)) => m,
                 Err(what) => {
@@ -1276,22 +1322,24 @@ impl Core {
                     }
                 };
                 // The rate limits answer Busy here, before the app hears of it.
-                let busy = match r.ask {
-                    browse::Ask::List => {
-                        while b.lists.front().is_some_and(|x| now >= x.plus(Duration::from_secs(1))) {
-                            b.lists.pop_front();
+                let busy = now >= b.since.plus(lim.t_life)
+                    || match r.ask {
+                        browse::Ask::List => {
+                            while b.lists.front().is_some_and(|x| now >= x.plus(Duration::from_secs(1))) {
+                                b.lists.pop_front();
+                            }
+                            let over = b.lists.len() >= lim.lists_per_s;
+                            if !over {
+                                b.lists.push_back(now);
+                            }
+                            over
                         }
-                        let over = b.lists.len() >= lim.lists_per_s;
-                        if !over {
-                            b.lists.push_back(now);
+                        browse::Ask::Object(_) => {
+                            self.copy_bytes.get(&browse::source(b.from)).is_some_and(|(at, n)| {
+                                now < at.plus(Duration::from_secs(60)) && *n >= lim.copy_bytes_per_min
+                            })
                         }
-                        over
-                    }
-                    browse::Ask::Object(_) => self
-                        .copy_bytes
-                        .get(&browse::source(b.from))
-                        .is_some_and(|(at, n)| now < at.plus(Duration::from_secs(60)) && *n >= lim.copy_bytes_per_min),
-                };
+                    };
                 if busy {
                     b.out = Some((None, refusal(r.id, browse::Refused::Busy).into()));
                 } else {
@@ -1318,7 +1366,7 @@ impl Core {
         }
         // Out: a server's reply only through the browse gate, in what the bucket allows; quinn's own send window
         // (`W_send`) bounds what it holds unsent, so no more than about a chunk waits in quinn when the gate shuts.
-        let mut sent_all = false;
+        let mut sent_all = None;
         if b.open
             && !b.closed
             && let Some((sid, rest)) = &mut b.out
@@ -1346,18 +1394,21 @@ impl Core {
                 }
                 if rest.is_empty() {
                     let _ = b.q.send_stream(id).finish();
-                    sent_all = true;
+                    sent_all = Some(id);
                 }
             }
         }
-        if sent_all {
+        if let Some(id) = sent_all {
             b.out = None;
+            b.unacked = Some(id);
         }
         // Idle and lifetime (6.9): the Core's own, since the transport config's `T_idle` is the members'.
         if b.open && !b.closed {
+            // Idle: nothing moved for `t_idle`, a reply under way included (every chunk read or written moves
+            // `last`). The lifetime binds only between replies: a reply under way finishes (@engine-architect).
             if now >= b.last.plus(lim.t_idle) {
                 browse_close(b, t, CloseCode::Left, "browse idle", &mut self.lifecycle);
-            } else if now >= b.since.plus(lim.t_life) {
+            } else if !b.under_way() && now >= b.since.plus(lim.t_life) {
                 browse_close(b, t, CloseCode::Left, "browse lifetime", &mut self.lifecycle);
             }
         }
@@ -2262,7 +2313,7 @@ fn browse_close(b: &mut BrowseConn, t: Instant, code: CloseCode, why: &str, out:
 /// Read what has arrived of a browse message: `Some` when its stream has finished, an error when it breaks a bound
 /// (a request over `MAX_REQUEST`; a reply over what its header declares, the header checked first) or a second
 /// stream comes while one is read.
-fn browse_read(b: &mut BrowseConn, id: StreamId) -> Result<Option<Vec<u8>>, String> {
+fn browse_read(b: &mut BrowseConn, id: StreamId, now: HostTime) -> Result<Option<Vec<u8>>, String> {
     if b.inbound.as_ref().is_some_and(|(s, _)| *s != id) {
         return Err("browse: a second stream at once".into());
     }
@@ -2281,6 +2332,8 @@ fn browse_read(b: &mut BrowseConn, id: StreamId) -> Result<Option<Vec<u8>>, Stri
         loop {
             match chunks.next(usize::MAX) {
                 Ok(Some(ch)) => {
+                    // Every chunk moves `last`, so a reply still arriving never idles out (@design-reviewer's High).
+                    b.last = now;
                     buf.extend_from_slice(&ch.bytes);
                     let bound = if serve {
                         browse::MAX_REQUEST

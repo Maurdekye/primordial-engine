@@ -591,8 +591,10 @@ pause Bulk and rides (@engine-architect's read). So browse sends under a gate of
   link is Degraded, and keeps to the cap with none].
 - **The numbers are guesses** [I] until slice 4's measured row: a member's Action lane p50 and p95 delay on a capped
   link, with and without a full-size browse of that member. It passes if the browse raises the p95 by no more than
-  `D_guard`. A known weakness: an idle member link's budget is its starting window over its RTT, so on a quiet session
-  the cap sits near the floor (a 300 KiB copy beside an idle 20 ms link took 2 s in the row).
+  `D_guard`. Don't raise the floor before then.
+- **A known weakness:** an idle link's budget (`cwnd / srtt`) measures its starting window, not the uplink, so on a
+  quiet session the cap sits near the floor (a 300 KiB copy beside an idle 20 ms link took 2 s in the row). The cap is
+  a guess; the gate's `D_guard` test is what protects the members (@engine-architect).
 
 ## 5. The clock
 
@@ -1115,6 +1117,12 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
   carry on untouched [V: off and on with a member link up, no close and no reconnect]. A machine that isn't browsable
   fails a browse handshake on ALPN, as one without the feature does, so it gives nothing away; turning it off closes
   every browse connection it serves.
+- **The reach is the Core's:** the browse ALPN goes only to sources the network level admits, the visibility of the
+  status card the app sets while the domain is joinable or browsable (6.8; app.md 4.3), and none without a card.
+  quinn accepts any other source with the server config that lacks it, so its browse fails on ALPN as at a machine that
+  isn't browsable, learns nothing, and takes no slot, while a member's handshake from it goes on to the app's join rule
+  [V]. The hand-over checks again (the level can change mid-handshake), and a card set at a narrower level closes the
+  browse connections from sources it no longer admits [V].
 - **Both sides keep their raw-public-key TLS.** The dialler pins the key from the card or address book
   (`Core::dial_browse`), so a browse can't be answered by a stranger [V]. The server learns the requester's key, which
   the app uses for the owner's exemption and its log, never for limits.
@@ -1138,11 +1146,16 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
 - **Limits bind by source address,** since keys are free: at most `N_browse` connections served at once and
   `N_browse_src` from one source (an IPv4 address, an IPv6 /64; IPv4-mapped as IPv4). Past them the connection closes
   with code `Overloaded`, detail "browse busy", and the app hears nothing [V]. `R_browse_list` `List` requests a second
-  per connection, and `L_browse_min` copy bytes a minute per source; past them the Core answers `Busy` itself [V]. A
+  per connection, and `L_browse_min` copy bytes a minute per source; past them the Core answers `Busy` itself [V]. The
+  copy budget is checked when a request arrives and counted when it is answered, so a source just under it can still
+  take one more copy on each of its connections: at most `L_browse_min` + `N_browse_src` x `L_browse_copy` a minute. A
   connection still handshaking can't be told from a join, which is the cost joins carry today.
-- **Its own timers:** `T_browse_idle` with no message moving and `T_browse_life` in all, enforced by the Core (the
-  transport config's `T_idle` is the members') [V]. Open for slice 4: at `R_browse_floor`, a copy at `L_browse_copy`
-  takes about 8.5 minutes, past `T_browse_life`.
+- **Its own timers,** enforced by the Core (the transport config's `T_idle` is the members'):
+  - `T_browse_idle`: nothing moved, either way, for that long. Every chunk read or written counts, so a reply still
+    arriving never idles out, and one that stops moving is cut [V].
+  - `T_browse_life` binds between replies (@engine-architect): past it a request is answered `Busy` and the connection
+    closes once nothing is under way, but a reply under way, until the peer has acknowledged it whole, finishes [V]. A
+    slot is held at most about `L_browse_copy / R_browse_floor` (about 9 minutes) past it, within the copy budget.
 - **The gate:** a server's reply sends under 4.5.
 - **Reach:** a browse dials the card's or a typed address directly, as a join does; rendezvous (6.7) is the members'
   only. A member behind a NAT that blocks unsolicited QUIC can't be browsed, as it can't be joined.

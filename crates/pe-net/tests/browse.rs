@@ -9,6 +9,7 @@ use pe_net::browse::{self, Ask, Body, Entry, Limits, Refused, Reply, Request};
 use pe_net::core::{BrowseEvent, Config, Core, Lifecycle, SERVED};
 use pe_net::lifecycle::{Hello, Welcome};
 use pe_net_crypto::identity::{Identity, Invite};
+use pe_net_crypto::status::Visibility;
 use pe_seams::{HostTime, Lane, NetEvent, PeerId, Received, Transport};
 
 fn hello() -> Hello {
@@ -124,9 +125,18 @@ impl Net {
         assert!(self.nodes[a].events.contains(&NetEvent::LinkUp { peer: kb }), "the member link is up");
     }
 
+    /// Browsable on or off; on, with a card at the network level Anyone (the app sets the card while browsable).
     fn set_browsable(&mut self, i: usize, on: bool) {
         let now = self.now;
+        if on {
+            self.set_level(i, Some(Visibility::Internet));
+        }
         self.nodes[i].core.set_browsable(now, on);
+    }
+
+    /// The status card's network level, or no card.
+    fn set_level(&mut self, i: usize, level: Option<Visibility>) {
+        assert!(self.nodes[i].core.set_status(level.map(|v| (vec![1; 16], v))));
     }
 
     /// Client `c` dials a browse connection `conn` to `s`, pinning `s`'s key.
@@ -407,7 +417,7 @@ fn the_rate_limits_answer_busy() {
     assert_eq!(reply(&net.browse(c), 1), Some(Reply { id: 6, body: Body::Refused(Refused::Busy) }));
 }
 
-/// A browse connection idles out after `t_idle` with nothing moving, and ends at `t_life` however busy, both sides
+/// A browse connection idles out after `t_idle` with nothing moving, and ends at `t_life` between replies, both sides
 /// told.
 #[test]
 fn a_browse_idles_out_and_ends_at_its_lifetime() {
@@ -589,4 +599,108 @@ fn a_reply_keeps_to_the_gate_s_rate_cap() {
         assert!(ms < 3000, "never arrived");
     }
     assert!((450..=800).contains(&ms), "{ms} ms");
+}
+
+/// The reach is the Core's (@engine-architect's Medium): with the network level LAN and VPN, a browse from a public
+/// source fails on ALPN as at a machine that isn't browsable, and the member hears nothing, while a member's
+/// handshake from that source still goes on (the join rule is the app's). A LAN browser is served. Narrowing the
+/// level closes a public source's open browse and leaves a LAN one.
+#[test]
+fn the_network_level_bounds_browsing_at_the_transport() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, Limits::default());
+    let lan = net.add(3, "10.0.0.3:4433", false, Limits::default());
+    let public = net.add(4, "203.0.113.5:4433", false, Limits::default());
+    let joiner = net.add(5, "203.0.113.6:4433", false, Limits::default());
+    net.set_browsable(a, true);
+    net.set_level(a, Some(Visibility::Lan));
+    net.dial(public, 1, a);
+    net.dial(lan, 2, a);
+    net.run(200);
+    let evs = net.browse(public);
+    assert!(!opened(&evs, 1) && closed(&evs, 1).is_some(), "refused on ALPN: {evs:?}");
+    assert!(opened(&net.browse(lan), 2), "a LAN browser is served");
+    assert_eq!(net.nodes[a].core.browse_open(), 1);
+    assert!(net.nodes[a].life.is_empty(), "nothing raised for the public source: {:?}", net.nodes[a].life);
+    // A member's handshake from a public source still reaches the app's join rule.
+    let inv = Invite {
+        id: [5; 8],
+        key: net.nodes[a].key.0,
+        expiry_unix_s: u64::MAX,
+        addrs: vec![net.nodes[a].addr],
+        pin: None,
+    };
+    let now = net.now;
+    net.nodes[joiner].core.dial(now, &inv);
+    net.run(200);
+    let kj = net.nodes[joiner].key;
+    assert!(
+        net.nodes[a].events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kj)),
+        "the join handshake went on: {:?}",
+        net.nodes[a].events
+    );
+    // Anyone: the public source browses; narrowed to LAN and VPN again, it is closed and the LAN one stays.
+    net.set_level(a, Some(Visibility::Internet));
+    net.dial(public, 3, a);
+    net.run(200);
+    assert!(opened(&net.browse(public), 3));
+    assert_eq!(net.nodes[a].core.browse_open(), 2);
+    net.set_level(a, Some(Visibility::Lan));
+    net.run(100);
+    assert!(closed(&net.browse(public), 3).is_some_and(|w| w.contains("not browsable")));
+    assert!(closed(&net.browse(lan), 2).is_none());
+    assert_eq!(net.nodes[a].core.browse_open(), 1);
+    // No card at all (neither joinable nor browsable): nothing is in reach.
+    net.set_level(a, None);
+    net.run(100);
+    assert!(closed(&net.browse(lan), 2).is_some());
+}
+
+/// A reply still moving never idles out, on either side (@design-reviewer's High): with `t_idle` 1 s, 2 MiB at
+/// `RATE_ALONE` takes about 2 s and arrives; with nothing in flight the connection still idles out. And a reply under
+/// way when `t_life` passes finishes, then the connection ends (@engine-architect's call).
+#[test]
+fn a_reply_under_way_outlives_the_idle_limit_and_the_lifetime() {
+    let mut net = Net::new();
+    net.delay_ms = 1;
+    let lim = Limits { t_idle: Duration::from_secs(1), t_life: Duration::from_secs(2), ..Limits::default() };
+    let a = net.add(1, "10.0.0.1:4433", true, lim);
+    let c = net.add(3, "10.0.0.3:4433", false, lim);
+    net.set_browsable(a, true);
+    net.dial(c, 1, a);
+    net.run(50);
+    assert!(opened(&net.browse(c), 1));
+    net.run(900);
+    assert!(net.ask(c, 1, 1, Ask::Object(1)));
+    net.run(10);
+    let (conn, _, _) = net.requests(a)[0].clone();
+    let copy = Bytes::from(vec![5; 2 << 20]);
+    assert!(net.answer(a, conn, Reply { id: 1, body: Body::Object(copy.clone()) }));
+    let mut ms = 0;
+    let mut evs = Vec::new();
+    let got = loop {
+        net.run(50);
+        ms += 50;
+        evs.extend(net.browse(c));
+        if let Some(r) = reply(&evs, 1) {
+            break r;
+        }
+        assert!(closed(&evs, 1).is_none(), "closed at {ms} ms before the reply: {evs:?}");
+        assert!(ms < 5000, "never arrived");
+    };
+    assert!(ms > 1500, "it took longer than t_idle ({ms} ms) and past t_life");
+    assert_eq!(got, Reply { id: 1, body: Body::Object(copy) });
+    // Past the lifetime with nothing in flight: it ends, after the reply.
+    net.run(100);
+    evs.extend(net.browse(c));
+    let at = |f: &dyn Fn(&BrowseEvent) -> bool| evs.iter().position(f);
+    let (r, c_at) = (at(&|e| matches!(e, BrowseEvent::Reply { .. })), at(&|e| matches!(e, BrowseEvent::Closed { .. })));
+    assert!(r < c_at, "{r:?} then {c_at:?}");
+    assert!(closed(&evs, 1).is_some_and(|w| w.contains("lifetime")), "{:?}", closed(&evs, 1));
+    // Idle with nothing in flight: a fresh connection still idles out at t_idle.
+    net.dial(c, 2, a);
+    net.run(50);
+    assert!(opened(&net.browse(c), 2));
+    net.run(1100);
+    assert!(closed(&net.browse(c), 2).is_some_and(|w| w.contains("idle")));
 }
