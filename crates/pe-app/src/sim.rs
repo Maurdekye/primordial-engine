@@ -296,6 +296,8 @@ pub struct SimStats {
     /// (M2 F6 E) Image asks this member answered, served or refused (row 5 reads these ticks too: a pending hold's
     /// answer is served there).
     pub image_answers: u64,
+    /// (S1) Of those, the asks answered `NotYet` (the backup-import red: a donor that can't serve yet said so).
+    pub image_not_yets: u64,
     /// (M2 F5) The frame of the signed image this member's join imported (row 5 reads it).
     pub join_image_at: Option<Frame>,
     /// (Join alignment A1, C4 (b)) This joiner's own `Admit` sent: with its image asks, and to each linked member
@@ -2650,6 +2652,7 @@ impl Sim {
                     }
                 }
                 self.stats.image_answers += 1;
+                self.stats.image_not_yets += 1;
                 d.d.refuse_image(a, pe_diverge::ImageRefusal::NotYet { retry_after_us });
             }
         }
@@ -9742,6 +9745,10 @@ pub(crate) mod tests {
         /// after its history fetch's swap, A asks B for an image of the last 5 s every 5 s to the run's end; B's
         /// donor counters' change since the first ask: (images offered, asks refused).
         b_probe: Option<(u64, u64)>,
+        /// (S1, fable-reviewer's (c)) With `probe_b` and a keeper: while B's history fetch runs (it lacks entries, the
+        /// fetch hasn't swapped), A asks B every 1.5 s as a joiner would, at or above a second back. A's asks then, and
+        /// what B answered by the swap: offered, refused, and of those `NotYet`.
+        b_mid_fetch: Option<(u64, u64, u64, u64)>,
         /// (S1, @engine-architect's lifetime check) With `probe_b`: the lowest stamp B's world lacked
         /// (`RerunStatus::lacked_from`) seen before its history fetch's swap, and what it read 2 s after the swap.
         b_lacked: (Option<Frame>, Option<Option<Frame>>),
@@ -10069,6 +10076,9 @@ pub(crate) mod tests {
         // for an image every 5 s to the run's end; B's donor counters at the first ask.
         let mut probe_from: Option<(u64, u64)> = None;
         let mut probe_due: Option<u64> = None;
+        // (S1) The mid-fetch probe: B's counters at A's first ask, and the frame of A's next one.
+        let mut mid_from: Option<(u64, u64, u64)> = None;
+        let mut mid_due = 0;
         for f in 1.. {
             let now = clock.host_time_of(Frame(f));
             if probe_b
@@ -10082,6 +10092,25 @@ pub(crate) mod tests {
                 let lacked = sims[nf].0.replica.rerun_status().lacked_from;
                 if !cured && let Some(l) = lacked {
                     seen.b_lacked.0 = Some(seen.b_lacked.0.map_or(l, |m| m.min(l)));
+                }
+                let fetching = sims[nf].0.history_check.as_ref().is_some_and(|c| c.swaps.is_some());
+                let d = sims[nf].0.diverge_counters().cloned().unwrap_or_default();
+                let not_yets = sims[nf].0.stats().image_not_yets;
+                if !no_keeper && !cured && lacked.is_some() && fetching && f >= mid_due {
+                    let (offered, refused, _) = *mid_from.get_or_insert((d.images_offered, d.image_refused, not_yets));
+                    let asks = seen.b_mid_fetch.map_or(0, |m| m.0) + 1;
+                    seen.b_mid_fetch = Some((asks, d.images_offered - offered, d.image_refused - refused, 0));
+                    let line = sims[0].0.agree.line();
+                    let ask = sims[0].0.diverge.as_mut().expect("pe-diverge");
+                    // A joiner's ask: no image below a second back (its `Admit`), none above the present.
+                    ask.d.ask_image(bk, line, Frame(f), Some(Frame(f - hz)), now);
+                    mid_due = f + 3 * hz / 2;
+                }
+                // What B answered, read until its swap (an answer pending then is counted at the swap).
+                if let (Some((offered, refused, ny)), Some(m)) = (mid_from, seen.b_mid_fetch.as_mut())
+                    && !cured
+                {
+                    *m = (m.0, d.images_offered - offered, d.image_refused - refused, not_yets - ny);
                 }
                 if (out || cured) && probe_due.is_none() {
                     probe_due = Some(f + 2 * hz);
@@ -10782,6 +10811,27 @@ pub(crate) mod tests {
         assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
         assert!(seen.b_lacked.0.is_some(), "B's world lacked nothing before its history came: the row tests nothing");
         assert_eq!(seen.b_lacked.1, Some(None), "B's world still lacked entries after its history came: {seen}");
+    }
+
+    /// (S1; @fable-reviewer's (c), @coordinator-opus's ruling) A member whose history fetch is in flight
+    /// will serve within seconds, so it tells a joiner not yet, never no: in the join-refresh row with a keeper, while
+    /// B's fetch runs (its world lacks entries, the fetch hasn't swapped), A asks B as a joiner would, every 1.5 s. Each
+    /// refusal is `NotYet`; after the swap B serves. Red on main: pe-diverge refused each ask `NotHeld` before pe-app's
+    /// hold (`at_least` at or above `lacked_from`), and a joiner drops a `NotHeld` donor for good.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_member_mid_history_fetch_tells_a_joiner_not_yet() {
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true);
+        println!("B mid-fetch, asked as a joiner (asks, offered, refused, not yet): {:?}", seen.b_mid_fetch);
+        println!("after its swap: {:?}", seen.b_probe);
+        assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
+        let (asks, offered, refused, not_yets) =
+            seen.b_mid_fetch.expect("A never asked B while its fetch ran: the row tests nothing");
+        assert!(asks >= 1 && refused >= 1, "B answered none of A's asks during its fetch: {seen}");
+        assert_eq!(offered, 0, "B offered an image of a world that lacks entries: {seen}");
+        assert_eq!(refused, not_yets, "B refused a joiner NotHeld mid-fetch, though its fetch brings them in: {seen}");
+        let (served, _) = seen.b_probe.expect("A never asked B after its swap");
+        assert!(served >= 1, "B served nothing after its swap: {seen}");
     }
 
     /// The inviter's hook in [`a_kicked_joiner_joins_again_and_plays`]: writes each planned membership entry once its
