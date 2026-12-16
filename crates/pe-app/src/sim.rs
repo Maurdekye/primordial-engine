@@ -13539,6 +13539,59 @@ pub(crate) mod tests {
         }
     }
 
+    /// (pe-log trim; @engine-architect's and @fable-reviewer's rows on the design) A member away longer than `keep_s` (the
+    /// default, 70 s) catches up by entries, as before the trim: the others answer its range asks below their floors
+    /// from the spill. Three ball-pit members; member 2 dark both ways for 100 s, or hearing nothing for 90 s while the
+    /// others hear it. Every member settles to the present, in step, with no divergence, and member 2 takes no world.
+    /// Prints each member's frames back after the return, to set beside main's.
+    fn away_past_keep_s(dark: (f64, f64), in_only: bool, seed_note: &str) {
+        let keep_s = crate::genesis::world_node(
+            pe_world::preset::m1_line(),
+            Vec::new(),
+            pe_seams::agree::Cut {
+                at: pe_seams::agree::CutRef { line: pe_world::preset::m1_line(), height: 0, frame: Frame(0) },
+                heads: Vec::new(),
+            },
+        )
+        .keep_s;
+        let frames = ((dark.1 + 40.0) * 60.0) as u64;
+        let a = Absence {
+            n: 3,
+            keep_s,
+            dark,
+            stagger_s: 0.0,
+            frames,
+            cost: None,
+            spill: vec![true; 3],
+            body_bytes: None,
+            link_ms: 25,
+            in_only,
+            refuse_catchups: false,
+            into_dark_ms: None,
+            again: None,
+        };
+        let run = absence_run(&a);
+        println!("{seed_note}: back {:?}, own back {:?}", run.back, run.own_back);
+        for (i, m) in run.members.iter().enumerate() {
+            println!("{seed_note}: member {i}: final {} of {frames}, log {} entries", m.final_frame, m.log_entries);
+            assert!(m.final_frame + 120 >= frames, "{seed_note}: member {i} didn't settle to the present: {m:?}");
+            assert!(m.diverged == 0 && m.in_step, "{seed_note}: member {i} diverged or isn't in step: {m:?}");
+        }
+        assert_eq!(run.members[2].damaged, 0, "{seed_note}: member 2 took a world instead of catching up by entries");
+    }
+
+    #[test]
+    #[ignore = "release only: 140 s of three ball-pit members"]
+    fn a_member_dark_both_ways_past_keep_s_catches_up_by_entries() {
+        away_past_keep_s((3.0, 103.0), false, "dark both ways 100 s");
+    }
+
+    #[test]
+    #[ignore = "release only: 130 s of three ball-pit members"]
+    fn a_member_hearing_nothing_past_keep_s_catches_up_by_entries() {
+        away_past_keep_s((3.0, 93.0), true, "hearing nothing 90 s");
+    }
+
     /// [`cliff_dark_run`]'s run for any [`Absence`]: `n` members of the ball pit on scripted time, 25 ms apart each
     /// way, the last one dark both ways over `dark` while it keeps sweeping its hands.
     fn absence_run(a: &Absence) -> CliffRun {

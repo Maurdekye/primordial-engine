@@ -67,6 +67,37 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   their place, as at a member whose bound had them in effect already, so a bound only ever changes timing (a kicked
   player re-admitted below the stamp is an ordinary rejoin). `submit` refuses an own entry stamped past the bound (`SubmitError::StampAhead`). Tests:
   node_tests/stamp_ahead.rs (red before: an entry 15 s ahead was in effect at its frame on arrival).
+- **Memory follows the disk: the trim** (pe-log trim ticket; world-chunks' log-trim design, reviewed by
+  @engine-architect and @fable-reviewer; @coordinator-opus's rulings). Measured on main b0d28545b: 120 entries a
+  second per author, about 760 B each in memory, so a member grew by about n x 330 MB an hour; nothing was ever freed.
+  - **What leaves memory.** In each trim step, right after a frame's linked entries are appended to the spill, they
+    leave the chain log and the per-entry indexes (by id, by seq, by arrival). Never a chain's linked head (the next
+    entry links to it, and `h` reads its stamp), never a membership entry on the linked path (the fold below
+    `kept_from` reads it), never an unlinked entry (it never reaches the spill), never a frame the spill doesn't cover.
+    Without a spill nothing leaves.
+  - **What a chain keeps below its floor** (the highest seq pruned): seq 1's nonce, the highest stamp through the floor
+    (the back-stamp rule), and a (seq, stamp) checkpoint for the first pruned entry and every 256th seq.
+  - **Intake below the floor.** Entries link in seq order, so the linked set is a prefix of the chain and everything
+    pruned was linked: an entry at or below the floor is a copy or a fork, never a hole's filler. A lone one is
+    dropped and counted (`AgreeStats::below_floor`), and charges no budget; two different entries signed by their
+    author at one (chain, seq) there, in one message, raise `Equivocation`, and neither is kept. A re-base lowers each
+    chain's floor below its head in the base, so what links above it is taken in again.
+  - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk: the spill's frames read
+    upward from the checkpoint's stamp, merged with what memory still holds there, one entry a seq, the linked one;
+    at most 600 frames a ask (`AgreeStats::range_capped`), and the asker asks again from the next seq. A by-id ask
+    below the floor gets no answer; the asker's range ask fills it. `entries_past` reports one item past a head below
+    the floor, at a stamp no pruned entry from that seq on is below (stamps never decrease along a valid chain), so an
+    import errs toward lacking. A range below what the spill still covers gets nothing, as a no-keeper hole.
+  - **The refork window** (the design note's 5.4, draft 4l). No refork for a fork whose seq's linked entry is stamped
+    below the later of (present less `REFORK_WINDOW_S`, 60 s, a protocol constant) and this member's kept frame. A
+    copy past it is raised as `Equivocation`, its pair forwarded once, and dropped, never kept (a later re-base would
+    otherwise relink through the lowest id). `NodeConfig::validate` refuses `keep_s` below the window plus 5 s. It
+    caps how deep a cheater can force everyone to re-run; main had no cap. Two members' cut-offs differ by their
+    presents, and for a joiner or a member that just took a world (its kept frame is its base) until the window has
+    passed since; a copy on such a boundary may split them, and the ladder cures it. (A member over `keep_bytes`
+    would be a third case, but under F6 nothing is final, so the byte cap never trims.)
+  - **What the trim doesn't bound:** entries never served are never pruned (losing branches, back-stamped ones, a
+    non-member's). A hostile author can still grow every member's memory at its rate budget, as before.
 - **Pending, applied at its stamp** (S3 v1.20; before it, pending entries stamped below the final frame were never
   applied). A held entry no final cut includes yet is pending. The replica applies it at its stamp, like a predicted
   one ([`EntrySource::entries_at`]), and the first cut whose head passes it makes it final there; it is never part of a
@@ -2102,6 +2133,6 @@ every member reaches the same verdict at the same cut. pe-agree's `ready` module
 One branch merging with the main line (model v2); quorum loss, unconfirmed play, the one-minute bound and split
 groups (model v3).
 
-- **Catching up from far behind needs an import.** Peers serve only their last 256 committed blocks. They serve
-  entries from a ChainLog that is never pruned today; once pruning comes, a member behind by more than the kept
-  window needs the import path for the entries too (@design-reviewer).
+- **Catching up from far behind.** Peers serve only their last 256 committed blocks. The chain log is pruned now
+  (section 2, the trim), and entries below a chain's floor are served from the spill; past what the spill covers, a
+  member behind needs the import path (@design-reviewer).

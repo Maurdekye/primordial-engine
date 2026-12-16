@@ -3483,6 +3483,8 @@ mod forks;
 mod staged;
 // v0.1.3 ((i-2)): a final cut read out over several ticks finalizes as one read out at once.
 mod sliced;
+// The trim (pe-log's in-memory chains): linked entries leave memory once on disk.
+mod trim;
 
 /// The old full read, for the rows below: every entry past the head stamped below `below`, the whole tail scanned.
 fn past_by_chain_full(

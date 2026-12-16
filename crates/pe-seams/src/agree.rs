@@ -551,6 +551,10 @@ pub struct AgreeStats {
     pub log_bytes: usize,
     /// The per-entry indexes beside the chain log, summed: by id, by seq and by arrival time.
     pub index_entries: usize,
+    /// (The trim) Entries dropped at intake at or below their chain's floor (a copy or a fork of what was pruned), and
+    /// range asks below a floor whose spill read hit its per-ask cap.
+    pub below_floor: u64,
+    pub range_capped: u64,
 }
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].
