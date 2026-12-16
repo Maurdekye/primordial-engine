@@ -7535,6 +7535,80 @@ pub(crate) mod tests {
         assert!(!held(&latest), "let go within 5 frames, not at the lease's end");
     }
 
+    /// (Domain browser M2, B8) Travel causes no rollback, alone in a domain: a member drawn at a 46 ms display lead
+    /// (its stamps a frame ahead) travels away, where no lead is recorded and its stamps fall back to the present, and
+    /// then back, where the lead steps them ahead again; edits go in every third frame throughout. No stamp steps down
+    /// and nothing rolls back (plan B2's stamping: `shown_floor` holds the stamp as the lead goes, and becoming present
+    /// only moves it ahead).
+    #[test]
+    fn travel_away_and_back_alone_never_rolls_back() {
+        use crate::api::{Facts, Ports};
+        use pe_api::queue::Submission;
+        use pe_world::edit::{Actor, Op, Target, Transaction};
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
+        let genesis = crate::api::snapshot_of(&*replica).expect("a pe-world replica");
+        let facts = Facts { world_name: "Pit".into(), line: LineId::origin(), rate: RATE, me: Some(me) };
+        let ports = Ports::new(genesis, facts, || {});
+        let (s, slot) = with_replica(replica, clock.clone(), Budget::new(RATE));
+        let lead = Arc::new(crate::shown::DisplayLead::default());
+        let hands: Arc<dyn pe_seams::HandFeed> = Arc::new(StillHands([0.0, 1.0, -0.4]));
+        let mut s = s.with_local(me, [7; 32], hands.clone()).with_api(ports.clone()).with_shown(lead.clone());
+        let tx = Transaction {
+            inline: vec![],
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![] }],
+            blobs: vec![],
+        };
+        let presentation = |present: bool, slot: Arc<FrameSlot>, shown: Arc<crate::shown::DisplayLead>| Presentation {
+            present,
+            slot,
+            hands: hands.clone(),
+            moves: Arc::new(pe_render::desktop_move::DesktopMoveFeed::default()),
+            shown,
+            status: Arc::new(pe_render::notices::StatusLine::default()),
+            link_notes: Default::default(),
+            dash_poses: Default::default(),
+            desync_choice: Default::default(),
+            meshes: Default::default(),
+            lag: None,
+            groups: None,
+            resim: None,
+            slow_frame: None,
+        };
+        let mut f = 0;
+        let mut stamps = Vec::new();
+        let mut run = |s: &mut Sim, f: &mut u64, frames: u64, record: bool| {
+            for k in 0..frames {
+                if record {
+                    lead.record(clock.host_time_of(Frame(*f + 1)), 46_000_000);
+                }
+                if k % 3 == 0 {
+                    let _ = ports.queue.submit(Submission { tx: tx.clone(), base: *f });
+                }
+                run_frames(s, &clock, f, 1);
+                stamps.push(s.local.as_ref().expect("local").chain.last_stamp());
+            }
+        };
+        run_frames(&mut s, &clock, &mut f, 30);
+        run(&mut s, &mut f, 120, true);
+        assert_eq!(s.stats().shown_ahead, 1, "drawn a frame ahead");
+        // Away: no display lead is recorded there.
+        s.take_presentation(presentation(false, Arc::new(FrameSlot::new()), Arc::new(Default::default())));
+        run(&mut s, &mut f, 240, false);
+        assert_eq!(s.stats().shown_ahead, 0, "away, at the present");
+        // Back: the same lead again.
+        s.take_presentation(presentation(true, slot.clone(), lead.clone()));
+        run(&mut s, &mut f, 120, true);
+        assert_eq!(s.stats().shown_ahead, 1, "drawn a frame ahead again");
+        assert!(stamps.windows(2).all(|w| w[0] <= w[1]), "stamps never step down: {stamps:?}");
+        assert!(s.stats().edits >= 100, "the edits went in: {}", s.stats().edits);
+        assert_eq!(s.stats().phases.rollbacks, 0, "alone, travel never rolls back: {:?}", s.stats().phases);
+    }
+
     /// B's shown present (app.md 3, [`crate::shown`]): while the XR thread records display times, the replica runs to
     /// the last frame that ends by the newest (the newest hand sample's time), and this member's hand entries are
     /// stamped there. With none for two seconds it falls back to the present, and no stamp ever steps down.

@@ -147,6 +147,9 @@ pub struct Kept {
     /// The running session's pe-api state, for a test to read whose links are up ([`crate::api::ApiShared::here`]).
     #[cfg(test)]
     pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
+    /// (B8) The running session's pe-api, for a test to edit its world as this machine's member.
+    #[cfg(test)]
+    pub world: Arc<Mutex<Option<Arc<dyn pe_seams::world_api::WorldApi>>>>,
     /// A test's quit bound for each session's simulation ([`Sim::with_leave_wait`]); `None` follows the link.
     #[cfg(test)]
     pub leave_wait: Option<Duration>,
@@ -180,6 +183,8 @@ impl Kept {
             present: false,
             #[cfg(test)]
             api: Default::default(),
+            #[cfg(test)]
+            world: Default::default(),
             #[cfg(test)]
             leave_wait: self.leave_wait,
         }
@@ -428,6 +433,7 @@ pub fn start_with(
     #[cfg(test)]
     {
         *kept.api.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *kept.world.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     let (settings, run) = net::runner_settings();
     let runner =
@@ -666,6 +672,7 @@ pub fn start_with(
     #[cfg(test)]
     {
         *kept.api.lock().unwrap_or_else(|e| e.into_inner()) = Some(ports.shared.clone());
+        *kept.world.lock().unwrap_or_else(|e| e.into_inner()) = Some(ports.api());
     }
     let builds = me.and_then(|me| start_builds(inbox, &ports, me, &spec.identity));
     let ports = match builds {
@@ -2154,7 +2161,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-205): two tests running
+    /// 200-213): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2193,6 +2200,7 @@ mod tests {
             meshes: Default::default(),
             present: true,
             api: Default::default(),
+            world: Default::default(),
             leave_wait: None,
         }
     }
@@ -2886,6 +2894,146 @@ mod tests {
         }
         let why = connect_refusal(MAX_DOMAINS - 1).expect("refused at the most");
         assert!(why.contains(&MAX_DOMAINS.to_string()), "{why}");
+    }
+
+    /// Waits for `ask`'s manager to be present as `role`, with no step under way.
+    fn present_as(ask: &Asker, role: &Role) -> bool {
+        until(LIVENESS, || {
+            let v = ask.view();
+            v.step.is_none() && (v.role.as_ref() == Some(role) || v.failure.is_some())
+        }) && ask.view().role.as_ref() == Some(role)
+    }
+
+    /// (Domain browser M2, B8) Three domains in one process, over loopback: B, present in its own, connects to A's
+    /// and C's (the most, [`MAX_DOMAINS`]); each card counts B. B travels to A's, then straight on to C's, then home:
+    /// each a new world in B's frame slot, the other two connected, and both cards counting B all along (no join
+    /// again). Quit leaves both.
+    #[test]
+    fn three_domains_at_once_travel_among_them_and_quit_leaves_them_all() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(206, free_port());
+        let (c, c_key, at_c) = visible_opener(207, free_port());
+        let (spec_b, kept_b) = (spec(208, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().role.clone().expect("B's own domain");
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(ask.ask(Want::Connect(at_c.into(), Some(c_key))));
+        assert!(
+            until(LIVENESS, || {
+                let v = ask.view();
+                (v.connected.len() == 2 && v.connected.iter().all(|c| c.ready)) || v.failure.is_some()
+            }),
+            "both in, in the background: {:?}",
+            ask.view()
+        );
+        assert_eq!(ask.view().failure, None);
+        let counts = || (players_at(at_a), players_at(at_c));
+        assert!(until(LIVENESS, || counts() == (Some(2), Some(2))), "both cards count B: {:?}", counts());
+        let id_of = |role: &Role| ask.view().connected.iter().find(|c| c.role == *role).map(|c| c.id);
+        let (in_a, in_c) = (Role::Joiner { opener: a_key }, Role::Joiner { opener: c_key });
+        for (to, world) in [(&in_a, 2), (&in_c, 3), (&home, 4)] {
+            let id = id_of(to).unwrap_or_else(|| panic!("{to:?} is connected: {:?}", ask.view()));
+            assert!(ask.ask(Want::Travel(id)));
+            assert!(present_as(&ask, to), "B travelled to {to:?}: {:?}", ask.view());
+            let v = ask.view();
+            assert_eq!(v.failure, None);
+            let mut others: Vec<Role> = v.connected.iter().map(|c| c.role.clone()).collect();
+            others.sort_by_key(|r| format!("{r:?}"));
+            let mut want: Vec<Role> = [&home, &in_a, &in_c].into_iter().filter(|r| *r != to).cloned().collect();
+            want.sort_by_key(|r| format!("{r:?}"));
+            assert_eq!(others, want, "the other two are connected");
+            assert_eq!(kept_b.slot.world(), world, "{to:?}'s world went into B's frame slot");
+            assert_eq!(counts(), (Some(2), Some(2)), "both cards still count B: no leave, no join again");
+        }
+        m.quit();
+        assert!(until(LIVENESS, || counts() == (Some(1), Some(1))), "B's quit left both: {:?}", counts());
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = c.stop(&AtomicBool::new(false));
+    }
+
+    /// (B8) My Domain keeps saving while it is only connected: B, present in its home, travels to A's domain; a move
+    /// in the home then (its arrival marker, through the home's own pe-api, as an agent's edit would be) is in the
+    /// saved home within the saver's period, while B stays in A's domain.
+    #[test]
+    fn my_domain_keeps_saving_while_it_is_only_connected() {
+        use pe_seams::world_api::ApplyOpts;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(209, free_port());
+        let mut spec_b = spec(210, free_port());
+        spec_b.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec_b.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let kept_b = kept();
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's home");
+        let world = kept_b.world.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the home's pe-api");
+        let me = kept_b.api.lock().unwrap_or_else(|e| e.into_inner()).clone().and_then(|s| s.me()).expect("B");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        let there = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Travel(there)));
+        let in_a = Role::Joiner { opener: a_key };
+        assert!(present_as(&ask, &in_a), "B travelled to A's domain: {:?}", ask.view());
+        let saved = || std::fs::read(store.dir().join(crate::home::CONTENT)).ok();
+        let before = saved().expect("the home was saved as it opened");
+        // The arrival marker moved, as My Domain's map moves a thing.
+        let shared = kept_b.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("the home's pe-api state");
+        let snap = shared.wait_newer(0, Duration::ZERO).1;
+        let marker = snap
+            .content_roots(&[])
+            .into_iter()
+            .find(|&id| snap.name(id).as_deref() == Some(pe_world::preset::ARRIVAL))
+            .expect("the home's arrival marker");
+        let tx = crate::mydomain::move_tx(marker, [2.0, 3.0], crate::mydomain::ground_of(&snap));
+        let mut last = None;
+        let applied = until(Duration::from_secs(30), || {
+            let o = world.apply(&crate::spawn::person(me), tx.clone(), &ApplyOpts::default());
+            let ok = o.as_ref().is_ok_and(|o| o.refusal.is_none());
+            last = Some(o);
+            ok
+        });
+        assert!(applied, "the move went into the home while B is away: {last:?}");
+        assert!(
+            until(crate::home::SAVE_EVERY + LIVENESS, || saved().is_some_and(|now| now != before)),
+            "the home saved the move while B is away"
+        );
+        pe_world::content::Content::decode(&saved().expect("saved")).expect("the save decodes");
+        assert_eq!(ask.view().role, Some(in_a), "B is still in A's domain");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (B8) A Join while connected elsewhere: B, present in its own domain and connected to A's, joins C's by its
+    /// address. B is present in C's, A's stays connected (A's card still counts B), and B's own domain, the one it
+    /// was present in, is left as a Join always leaves it.
+    #[test]
+    fn a_join_while_connected_elsewhere_keeps_the_connected_domain() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(211, free_port());
+        let (c, c_key, at_c) = visible_opener(212, free_port());
+        let (spec_b, kept_b) = (spec(213, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        assert!(ask.ask(Want::JoinAddress(at_c.into(), Some(c_key))));
+        let in_c = Role::Joiner { opener: c_key };
+        assert!(present_as(&ask, &in_c), "B joined C's domain: {:?}", ask.view());
+        let v = ask.view();
+        assert_eq!(v.failure, None);
+        assert_eq!(v.connected.iter().map(|c| c.role.clone()).collect::<Vec<_>>(), [Role::Joiner { opener: a_key }]);
+        assert_eq!(kept_b.slot.world(), 2, "C's world went into B's frame slot");
+        let counts = || (players_at(at_a), players_at(at_c));
+        assert!(until(LIVENESS, || counts() == (Some(2), Some(2))), "both cards count B: {:?}", counts());
+        m.quit();
+        assert!(until(LIVENESS, || counts() == (Some(1), Some(1))), "B's quit left both: {:?}", counts());
+        let _ = a.stop(&AtomicBool::new(false));
+        let _ = c.stop(&AtomicBool::new(false));
     }
 
     /// Joins at n >= 3 (@item:primordial-engine/pe-app-pe-net-joins-at-n-3-every-member-accepts-a), four sessions in
