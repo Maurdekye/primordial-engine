@@ -69,22 +69,26 @@ pub enum Key {
 }
 
 /// (T1) A domain this machine is connected to in the background, as My Domain's page reads it: the session's id
-/// (`session::Connected::id`), its name, and its pe-api state (its newest snapshot).
+/// (`session::Connected::id`), its name, its pe-api state (its newest snapshot), whether its world is in (its join's
+/// import ended), and the roots its page leaves out (a home's scenery, [`Service::exclude`]).
 #[derive(Clone)]
 pub struct AwayWorld {
     pub id: u32,
     pub label: String,
     pub shared: std::sync::Arc<crate::api::ApiShared>,
+    pub ready: bool,
+    pub exclude: Vec<ObjectId>,
 }
 
 /// (T1) The connected domains, kept by the session manager (`session::Kept`), read by every session's page.
 pub type AwayWorlds = std::sync::Arc<std::sync::Mutex<Vec<AwayWorld>>>;
 
-/// (T1) A connected domain's tab: its id, its name and its icons.
+/// (T1) A connected domain's tab: its id, its name, whether its world is in, and its icons (none until it is).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AwayTab {
     pub id: u32,
     pub label: String,
+    pub ready: bool,
     pub items: Vec<MapItem>,
 }
 
@@ -365,7 +369,9 @@ impl Screen {
             Tab::Away(id) => p.away.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default(),
             _ => String::new(),
         };
+        let ready = |id| p.away.iter().any(|a| a.id == id && a.ready);
         let header = match (self.tab, &p.holding) {
+            (Tab::Away(id), _) if !ready(id) => format!("{away_label} · connecting · its world is still coming in"),
             (Tab::Away(_), _) if items.is_empty() => format!("{away_label} · connected · nothing to take out"),
             (Tab::Away(_), _) => format!("{away_label} · connected · pick one to take out"),
             (Tab::Builtins, _) if p.in_builtins => "You're in Built-ins · changes here aren't saved".to_string(),
@@ -593,6 +599,11 @@ impl Service {
         Service { in_builtins: true, ..self }
     }
 
+    /// The roots this page leaves out: a home's scenery (the floor and the rest of the plane), never taken out.
+    pub fn exclude(&self) -> &[ObjectId] {
+        &self.exclude
+    }
+
     /// (T1) This page's connected domains: the session manager's list.
     pub fn with_away(self, away: AwayWorlds) -> Service {
         Service { away, ..self }
@@ -603,27 +614,37 @@ impl Service {
         let away = self.away.lock().unwrap_or_else(|e| e.into_inner()).clone();
         away.into_iter()
             .map(|a| {
+                if !a.ready {
+                    return AwayTab { id: a.id, label: a.label, ready: false, items: Vec::new() };
+                }
                 let snap = a.shared.wait_newer(0, std::time::Duration::ZERO).1;
-                let items = live_items(&snap, &[], Pos::ORIGIN)
+                let items = live_items(&snap, &a.exclude, Pos::ORIGIN)
                     .into_iter()
                     .filter_map(|i| match i.key {
                         Key::Live(o) => Some(MapItem { key: Key::Away(a.id, o), ..i }),
                         _ => None,
                     })
                     .collect();
-                AwayTab { id: a.id, label: a.label, items }
+                AwayTab { id: a.id, label: a.label, ready: true, items }
             })
             .collect()
     }
 
-    /// (T1) Take out `o` of the connected domain `id`: its copy from that domain's newest snapshot, refused for an
-    /// object someone else protected or one under it, as the change that inserts it into the domain this machine is
-    /// in, with its name.
+    /// (T1) Take out `o` of the connected domain `id`: its copy from that domain's newest snapshot, refused while that
+    /// domain's world is still coming in, for a root its page leaves out (a home's scenery, so a stale page can't ask
+    /// for one), and for an object someone else protected or one under it; as the change that inserts it into the
+    /// domain this machine is in, with its name.
     fn take_out_from(&self, id: u32, o: ObjectId, head: Option<TakeOutPose>) -> Result<(String, Transaction), String> {
         let away = self.away.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let a = away.into_iter().find(|a| a.id == id).ok_or("That domain isn't connected any more")?;
+        if !a.ready {
+            return Err(format!("{}'s world is still coming in", a.label));
+        }
         let there = a.shared.wait_newer(0, std::time::Duration::ZERO).1;
         let name = there.name(o).unwrap_or_else(|| "The object".into());
+        if a.exclude.contains(&o) {
+            return Err(format!("{name} is part of {}'s ground and can't be taken out", a.label));
+        }
         if let Some(owner) = there.protected_by(o).filter(|owner| Some(*owner) != self.me) {
             return Err(format!(
                 "{name} is protected by {}: only they can take out a copy of it",
@@ -1276,7 +1297,12 @@ mod tests {
         let o = ObjectId::from_u128(42);
         let item = |key| MapItem { key, name: "Lamp".into(), at: [1.0, 2.0], glyph: Glyph::Other };
         let mut p = Page {
-            away: vec![AwayTab { id: 4, label: "Sam's domain".into(), items: vec![item(Key::Away(4, o))] }],
+            away: vec![AwayTab {
+                id: 4,
+                label: "Sam's domain".into(),
+                ready: true,
+                items: vec![item(Key::Away(4, o))],
+            }],
             ..Page::default()
         };
         let mut s = Screen::default();
@@ -1293,6 +1319,11 @@ mod tests {
         assert_eq!(s.hit(&p, PageHit::Point([0.5, 0.5])), None, "read-only: no move");
         assert_eq!(s.hit(&p, PageHit::Button(bid::TAKE_OUT)), Some(Act::TakeOutFrom(4, o)));
         assert_eq!(s.hit(&p, PageHit::Button(bid::KEEP)), None);
+        // Still coming in: the header says so, and there's nothing to pick.
+        p.away[0] = AwayTab { ready: false, items: Vec::new(), ..p.away[0].clone() };
+        let c = s.content(&p);
+        assert_eq!(c.header, "Sam's domain · connecting · its world is still coming in");
+        assert!(c.buttons.iter().any(|b| b.id == bid::TAKE_OUT && !b.enabled), "Take out off");
         // The domain disconnects: back to My Domain.
         p.away.clear();
         let _ = s.content(&p);
@@ -1301,7 +1332,8 @@ mod tests {
 
     /// (T1) Take out from a connected domain copies the object from that domain's own snapshot into the domain this
     /// machine is in, as a take-out there; an object someone else protected is refused before anything is asked,
-    /// saying whose it is.
+    /// saying whose it is. A connected home's tab leaves its scenery out and refuses to take it out (@engine-architect's
+    /// and @design-reviewer's Medium on T1), and a domain still coming in has an empty tab and refuses.
     #[test]
     fn take_out_from_a_connected_domain_copies_from_its_replica_and_refuses_a_protected_one() {
         use pe_seams::MemberKey;
@@ -1321,18 +1353,35 @@ mod tests {
             .snapshot(pe_seams::Frame(0));
         let there = crate::api::Ports::new(sams, facts(Some(sam)), || {});
         let away: AwayWorlds = std::sync::Arc::default();
-        away.lock().unwrap().push(AwayWorld { id: 4, label: "Sam's domain".into(), shared: there.shared.clone() });
+        let scenery = pe_world::preset::home::scenery_ids(line, 1).to_vec();
+        let sams = |ready| AwayWorld {
+            id: 4,
+            label: "Sam's domain".into(),
+            shared: there.shared.clone(),
+            ready,
+            exclude: scenery.clone(),
+        };
+        away.lock().unwrap().push(sams(true));
         // Ana, present in a plane of her own.
         let dir = std::env::temp_dir().join(format!("pe-mydomain-away-{}", std::process::id()));
         let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
         w.set_frame(pe_seams::Frame(1));
         let here = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts(Some(ana)), || {});
         let s = Service::new(false, crate::home::Store::at(dir.clone()), here.shared.clone(), Vec::new(), Some(ana))
-            .with_away(away);
+            .with_away(away.clone());
         let page = s.page();
         assert_eq!(page.away.len(), 1);
         let tab = &page.away[0];
-        assert_eq!(tab.label, "Sam's domain");
+        assert_eq!((tab.label.as_str(), tab.ready), ("Sam's domain", true));
+        assert!(
+            there.shared.wait_newer(0, std::time::Duration::ZERO).1.name(scenery[0]).is_some(),
+            "the floor is there"
+        );
+        let listed: Vec<_> =
+            tab.items.iter().filter_map(|i| if let Key::Away(_, o) = i.key { Some(o) } else { None }).collect();
+        assert!(!listed.is_empty() && !listed.iter().any(|o| scenery.contains(o)), "no scenery listed: {listed:?}");
+        let line = s.act(Act::TakeOutFrom(4, scenery[0]), None);
+        assert!(line.contains("ground and can't be taken out"), "{line}");
         let key = |name: &str| tab.items.iter().find(|i| i.name == name).map(|i| i.key);
         let Some(Key::Away(4, locked)) = key(&protected_name) else { panic!("the protected object's icon: {tab:?}") };
         let free = tab.items.iter().find_map(|i| match i.key {
@@ -1347,6 +1396,11 @@ mod tests {
         assert!(line.starts_with(&format!("Taking out {free_name}")), "{line}");
         assert!(!line.contains("protected"), "{line}");
         assert_eq!(s.act(Act::TakeOutFrom(9, free), None), "That domain isn't connected any more");
+        // Still coming in: an empty tab, and Take out refused.
+        *away.lock().unwrap() = vec![sams(false)];
+        let page = s.page();
+        assert_eq!((page.away[0].ready, page.away[0].items.len()), (false, 0));
+        assert_eq!(s.act(Act::TakeOutFrom(4, free), None), "Sam's domain's world is still coming in");
         let _ = std::fs::remove_dir_all(dir);
     }
 

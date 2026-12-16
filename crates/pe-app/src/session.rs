@@ -1972,7 +1972,9 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
     let worlds = (away.iter())
         .filter_map(|(id, r)| {
             let shared = r.ports.as_ref()?.shared.clone();
-            Some(crate::mydomain::AwayWorld { id: *id, label: r.label.clone(), shared })
+            let ready = !r.importing();
+            let exclude = r.my_domain.as_ref().map(|s| s.exclude().to_vec()).unwrap_or_default();
+            Some(crate::mydomain::AwayWorld { id: *id, label: r.label.clone(), shared, ready, exclude })
         })
         .collect();
     *kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()) = worlds;
@@ -3047,6 +3049,12 @@ mod tests {
         );
         assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A counts B: {:?}", players_at(at_a));
         let there = ask.view().connected[0].clone();
+        // (T1) My Domain's connected tabs follow the manager's list: each connected domain, once its world is in.
+        let tabs = |kept: &Kept| {
+            let w = kept.away_worlds.lock().unwrap().clone();
+            w.iter().map(|w| (w.id, w.ready)).collect::<Vec<_>>()
+        };
+        assert_eq!(tabs(&kept_b), [(there.id, true)]);
         assert_eq!(*voice.lock().unwrap(), [true], "B's own domain holds voice");
         let drawing = |kept: &Kept| {
             let shown = kept.slot.newest_current().map(|f| f.frame);
@@ -3077,6 +3085,7 @@ mod tests {
         assert_eq!(kept_b.slot.world(), 2, "A's world went into B's frame slot");
         assert!(drawing(&kept_b), "A's domain draws in B's slot");
         assert_eq!(players_at(at_a), Some(2), "A still counts B: B didn't leave or join again");
+        assert_eq!(tabs(&kept_b), [(v.connected[0].id, true)], "B's own domain is the connected tab now");
         assert_eq!(*voice.lock().unwrap(), [true, false, true], "voice went with B");
 
         let home = v.connected[0].id;
@@ -3095,6 +3104,7 @@ mod tests {
         assert_eq!(kept_b.slot.world(), 3, "B's own world is back in its frame slot");
         assert!(drawing(&kept_b), "B's own domain draws again");
         assert_eq!(players_at(at_a), Some(2), "A still counts B");
+        assert_eq!(tabs(&kept_b), [(v.connected[0].id, true)], "A's domain is the connected tab again");
         assert_eq!(*voice.lock().unwrap(), [true, false, true, false, true], "voice came back");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));

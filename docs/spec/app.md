@@ -1321,6 +1321,12 @@ the user's rulings, 11-27; @coordinator-opus).
   replica (`Content::from_world`, which leaves hands and bodies out) into the domain the player is present in, placed
   in front of them as any take-out is (in the home, as adding it there). An object someone else protected, or one under
   such an object (the snapshot's `protected_by`), isn't copied, and the line says whose it is.
+  A connected home's tab leaves out its scenery (the floor and the rest of the plane), as the home's own page does, and
+  Take out refuses it. A domain whose world is still coming in has a tab saying "Connecting" with nothing to pick.
+  Your own home, once you travel away from it, shows twice: My Domain reads the saved home, and its connected tab
+  reads the running home's replica, spawned things included; Take out on that tab copies from the replica. A
+  component the present domain's registry lacks (one a script declared there) isn't carried in the copy, and the
+  present session refuses the take-out as an invalid field.
 - **Protected objects aren't copied** (domain browser M2, T3; world-model.md 7.8: only a protected object's owner
   may copy it): Keep in My Domain refuses an object someone else protected, or one holding such an object, and Take
   out refuses a saved one (kept before this check, or saved as such), each saying whose it is ("The lamp is protected
