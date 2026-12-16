@@ -4165,7 +4165,12 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         config.policy.dense = dense;
     }
     config.masked_tail_keys = lane.tail_keys;
+    // No time budget on the fold: it goes its 600 frames a call, more than any lane's base search needs, whatever the
+    // runner's load, so a job's start, and with it its P0, is the same on every run. With the 2 ms budget a loaded
+    // runner's fold goes 16 frames a tick (a_join_on_the_last_masked_step_rewinds_before_the_handover's P0 moved from
+    // 160 to 172). A row that wants the slow fold sets its own budget.
     let live = ReplicaImpl::new(PeWorld::new(world, DomainId(0)), config).expect("a replica");
+    let live = live.with_fold_budget(Duration::MAX);
     let live = if lane.late_commit { live.with_runner(Box::new(Idle)) } else { live };
     (live, s, late, balls)
 }
