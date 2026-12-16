@@ -864,6 +864,14 @@ pub struct Sim {
     settling: crate::settling::Settling,
     /// The status line's part about settling (crate::settling).
     status_settling: Option<String>,
+    /// (Q10) The note on the domains connected in the background, last on the line, and where the manager writes it.
+    status_away: Option<String>,
+    away_notes: Option<AwayNotes>,
+    /// (Q10) The behind indicator's figure (`None` while it doesn't show), and whether this member has been slow
+    /// long enough for the present domain's line to say so ([`Sim::behind`]).
+    shown_behind_s: Option<f64>,
+    away_note: crate::slow::AwayNote,
+    noted_slow: bool,
     /// (S1, M2) When the cut log last got a `settled` line, and the state it last wrote for each of this machine's
     /// pairs, by the other member (crate::cutlog).
     cut_log_settled: Option<HostTime>,
@@ -1644,6 +1652,11 @@ impl Sim {
             joiners: crate::responding::Joining::default(),
             settling: crate::settling::Settling::default(),
             status_settling: None,
+            status_away: None,
+            away_notes: None,
+            shown_behind_s: None,
+            away_note: crate::slow::AwayNote::default(),
+            noted_slow: false,
             cut_log_settled: None,
             cut_log_pairs: std::collections::BTreeMap::new(),
             fault: crate::fault::armed(),
@@ -3263,6 +3276,23 @@ impl Sim {
         self
     }
 
+    /// (Q10) Where the sessions' manager writes the note on the domains connected in the background.
+    pub fn with_away_notes(mut self, notes: AwayNotes) -> Sim {
+        self.away_notes = Some(notes);
+        self
+    }
+
+    /// (Q10) How far behind this machine runs this domain, as of the latest tick.
+    pub(crate) fn behind(&self) -> Behind {
+        Behind { shown_s: self.shown_behind_s, slow: self.noted_slow, cant_catch_up: self.cant_catch_up }
+    }
+
+    /// (Q10) Takes the manager's note on the domains connected in the background, while present: shown last on the
+    /// line when it changes.
+    fn note_away(&mut self) {
+        // (Q10) stubbed
+    }
+
     /// Whether this simulation's domain is the present one (its `present` field; B1).
     pub fn with_present(mut self, present: bool) -> Sim {
         self.present = present;
@@ -3358,6 +3388,8 @@ impl Sim {
         });
         self.resim = p.resim.map(crate::resimview::ResimSink::new);
         self.slow_frame = p.slow_frame;
+        self.away_notes = Some(p.away_notes);
+        self.status_away = None;
         // B8's measurement only: a connected domain's simulation keeps normal priority in the app.
         #[cfg(test)]
         if self.present != p.present {
@@ -3559,6 +3591,9 @@ impl Sim {
             (Some(slowed), Some(line)) => Some(format!("{slowed} · {line}")),
             (slowed, line) => slowed.or(line),
         };
+        // (Q10) How far behind this machine runs the domains connected in the background: last, after everything
+        // about the domain the player stands in (@fable-reviewer).
+        let line = crate::responding::compose(line, self.status_away.as_deref());
         // The log gets the line as it shows, turns to another message and comes down, so a headless run carries what
         // the window shows. A number changing in it, such as how far behind, is the same message (@coordinator-opus, after K4's R3').
         let kind = line.as_deref().map(status_kind);
@@ -3977,6 +4012,7 @@ impl Sim {
         let applying = job_gap.max(reruns.history.map_or(0, |h| h.behind));
         let lag_s = shown.max(applying) as f64 / rate;
         let verdict = self.slow.observe(now, lag_s);
+        // (Q10) stubbed
         self.stats.lag_max_ms = (self.slow.lag_max_s * 1000.0) as u64;
         self.stats.slow_ms = self.slow.slow_ns / 1_000_000;
         // Where the replica is stepping, the earlier measure, kept as a diagnostic ([`SimStats::stepping_slow_ms`]).
@@ -3984,6 +4020,7 @@ impl Sim {
         let _ = self.stepping.observe(now, stepping_s);
         self.stats.stepping_lag_max_ms = (self.stepping.lag_max_s * 1000.0) as u64;
         self.stats.stepping_slow_ms = self.stepping.slow_ns / 1_000_000;
+        self.note_away();
         if let Some(s) = &self.slow_frame {
             self.stats.slow_frame_ms = s.ms();
             self.stats.slowed_frames = s.frames();
@@ -5445,7 +5482,26 @@ pub struct Presentation {
     pub groups: Option<Arc<pe_render::groups::GroupSlot>>,
     pub resim: Option<Arc<crate::resimview::ResimBoard>>,
     pub slow_frame: Option<Arc<crate::slowframe::SlowFrame>>,
+    /// (Q10) The status line's note on the domains connected in the background (shown while present).
+    pub away_notes: AwayNotes,
 }
+
+/// (Domain browser M2, Q10) How far behind this machine runs a domain: the age of the world its copy shows, by this
+/// machine's own clock of that domain (never against another machine's), as the Sessions page and the present
+/// domain's status line read it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Behind {
+    /// The figure, in seconds, while the indicator's own rule shows it ([`crate::slow::SlowWatch::shown`]).
+    pub shown_s: Option<f64>,
+    /// Slow for [`crate::slow::NOTE_AWAY_AFTER_S`] on end: the present domain's status line says so.
+    pub slow: bool,
+    /// It fell too far behind to catch up ([`cant_catch_up_status`]): its player has to disconnect and connect again.
+    pub cant_catch_up: bool,
+}
+
+/// (Q10) The present domain's status line's last part: how far behind this machine runs the domains connected in the
+/// background, written by the sessions' manager.
+pub type AwayNotes = Arc<std::sync::Mutex<Option<String>>>;
 
 /// What the simulation thread and its owner share beyond the stop flag: the graceful quit (app.md 4).
 #[derive(Default)]
@@ -5468,6 +5524,8 @@ struct Shared {
     swapped: std::sync::atomic::AtomicU64,
     /// Whether the replica still imports (a joiner's), as of the latest tick.
     importing: AtomicBool,
+    /// (Q10) How far behind, as of the latest tick.
+    behind: std::sync::Mutex<Behind>,
 }
 
 /// How a graceful quit ended (app.md 4).
@@ -5494,6 +5552,11 @@ impl SimThread {
     /// Whether its replica still imports (a joiner's world isn't in yet), as of its latest tick (B2: Travel waits).
     pub fn importing(&self) -> bool {
         self.shared.importing.load(Ordering::Acquire)
+    }
+
+    /// (Q10) How far behind it runs its domain, as of its latest tick.
+    pub fn behind(&self) -> Behind {
+        *self.shared.behind.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// (B2) Hands the loop `p`, which it takes at the start of its next pass, and waits until it has: `Err` only if it
@@ -5620,6 +5683,7 @@ pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThre
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared::default());
     shared.importing.store(sim.importing(), Ordering::Release);
+    *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
     let (flag, inner) = (stop.clone(), shared.clone());
     let join =
         thread::Builder::new().name("pe-sim".into()).stack_size(stack).spawn(move || run(sim, &host, &flag, &inner))?;
@@ -5649,6 +5713,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         let now = host();
         let ticked = sim.tick(now).map(|(p, _)| p);
         shared.importing.store(sim.importing(), Ordering::Release);
+        *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
         }
@@ -7586,6 +7651,7 @@ pub(crate) mod tests {
             groups: None,
             resim: None,
             slow_frame: None,
+            away_notes: Default::default(),
         });
         assert_eq!(s.stats().hands[1].releases, releases + 1, "its own Release went out");
         let grasp = &s.local.as_ref().expect("local").grasp;
@@ -7685,6 +7751,7 @@ pub(crate) mod tests {
             groups: None,
             resim: None,
             slow_frame: None,
+            away_notes: Default::default(),
         }
     }
 
@@ -7739,6 +7806,65 @@ pub(crate) mod tests {
         assert_eq!(s.stats().aways, 1, "one Away entry");
     }
 
+    /// (Domain browser M2, Q10) A member whose replica runs at half speed from frame 60 falls behind its own clock: the
+    /// indicator's figure shows, and once it has been slow (over 2 s behind) for 5 s, [`Sim::behind`] says so, for the
+    /// present domain's line to carry when this domain is connected in the background. Red with the note stubbed.
+    #[test]
+    fn a_domain_run_at_half_speed_is_noted_once_slow_for_five_seconds() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+        let inner = crate::world::ball_pit_replica(world, &[me], me, RATE, clock.clone(), runner()).expect("pit");
+        let replica = Box::new(Damaged { half_from: Some(Frame(60)), ..counted(inner) });
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_present(false);
+        let hz = u64::from(RATE.hz());
+        let (mut slow_at, mut noted_at) = (None, None);
+        for f in 1..=40 * hz {
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+            if s.slow.slow() {
+                slow_at.get_or_insert(f);
+            }
+            if s.behind().slow {
+                noted_at.get_or_insert(f);
+            }
+        }
+        let (slow_at, noted_at) = (slow_at.expect("it went slow"), noted_at.expect("and was noted"));
+        assert!(noted_at >= slow_at + 5 * hz && noted_at <= slow_at + 5 * hz + 2, "5 s after: {slow_at} {noted_at}");
+        let b = s.behind();
+        assert!(b.shown_s.is_some_and(|x| x > 2.0) && !b.cant_catch_up, "{b:?}");
+    }
+
+    /// (Q10) The present domain's status line ends with the manager's note on the domains connected in the
+    /// background, after its own state, and loses it when the note goes. Red with the note stubbed.
+    #[test]
+    fn the_present_status_line_ends_with_the_note_on_the_connected_domains() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let replica = crate::world::open_ball_pit(7, me, RATE, clock.clone(), runner()).expect("pit");
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let notes = AwayNotes::default();
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, replica, clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_status(status.clone())
+            .with_away_notes(notes.clone());
+        let mut f = 0;
+        run_frames(&mut s, &clock, &mut f, 30);
+        assert_eq!(status.get(), None);
+        *notes.lock().unwrap() = Some("Behind by 4 s in Ball pit".into());
+        run_frames(&mut s, &clock, &mut f, 2);
+        assert_eq!(status.get().as_deref(), Some("Behind by 4 s in Ball pit"));
+        s.set_status(Some("Behind by 1.2 s".into()));
+        assert_eq!(status.get().as_deref(), Some("Behind by 1.2 s · Behind by 4 s in Ball pit"), "last on the line");
+        s.set_status(None);
+        *notes.lock().unwrap() = None;
+        run_frames(&mut s, &clock, &mut f, 2);
+        assert_eq!(status.get(), None, "gone with the note");
+    }
+
     /// (Domain browser M2, B8) Travel causes no rollback, alone in a domain: a member drawn at a 46 ms display lead
     /// (its stamps a frame ahead) travels away, where no lead is recorded and its stamps fall back to the present, and
     /// then back, where the lead steps them ahead again; edits go in every third frame throughout. No stamp steps down
@@ -7782,6 +7908,7 @@ pub(crate) mod tests {
             groups: None,
             resim: None,
             slow_frame: None,
+            away_notes: Default::default(),
         };
         let mut f = 0;
         let mut stamps = Vec::new();

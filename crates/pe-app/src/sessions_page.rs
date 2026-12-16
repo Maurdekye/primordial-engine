@@ -899,6 +899,7 @@ mod tests {
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready: true,
             joining: false,
+            behind_s: None,
         };
         let two = Ctx { connected: vec![con(4, "Ana's domain"), con(6, "Sam's domain")], ..ctx(&l) };
         let s = p.spec(&two);

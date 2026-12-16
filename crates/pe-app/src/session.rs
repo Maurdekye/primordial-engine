@@ -141,6 +141,9 @@ pub struct Kept {
     /// The blobs of the world being drawn, for the renderer's meshes: each session's simulation points it at its
     /// world's store.
     pub meshes: crate::look::MeshStore,
+    /// (Q10) The present domain's status line's note on the domains connected in the background, which the manager
+    /// writes ([`sim::AwayNotes`]).
+    pub away_notes: sim::AwayNotes,
     /// Whether the sessions started with this are present: drawn, fed this machine's hands and locomotion, and served
     /// by the dash (its services installed, B4). `false` for a domain connected in the background ([`Kept::away`]).
     pub present: bool,
@@ -180,6 +183,7 @@ impl Kept {
             voice: self.voice.clone(),
             invite: Default::default(),
             meshes: Default::default(),
+            away_notes: Default::default(),
             present: false,
             #[cfg(test)]
             api: Default::default(),
@@ -224,6 +228,7 @@ impl Kept {
             groups: self.present.then(pe_render::groups::slot),
             resim: self.present.then(crate::resimview::board),
             slow_frame: if self.present { crate::slowframe::armed() } else { None },
+            away_notes: self.away_notes.clone(),
         }
     }
 }
@@ -234,6 +239,9 @@ const TRAVEL_WAIT: Duration = Duration::from_secs(10);
 
 /// How often the manager reads a connected domain's import again while it lasts ([`Connected::ready`]).
 const IMPORT_POLL: Duration = Duration::from_millis(250);
+
+/// (Q10) How often the manager reads how far behind each domain runs ([`View::behind_s`], [`Connected::behind_s`]).
+const BEHIND_POLL: Duration = Duration::from_secs(1);
 
 impl Spec {
     /// What a domain connected in the background binds and advertises (B5, option (a)): a port of the OS's choice on
@@ -816,6 +824,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_dash_poses(kept.dash_poses.clone())
         .with_desync_choice(kept.desync_choice.clone())
         .with_mesh_store(kept.meshes.clone())
+        .with_away_notes(kept.away_notes.clone())
         .with_present(kept.present);
     // The frame-rate label's lag, the groups view, the re-run board and `--slow-frame` are the process's, and show
     // the present domain (B4).
@@ -928,6 +937,15 @@ impl Running {
     /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     /// Whether its replica still imports: a joiner's world isn't in yet (B2).
+    /// (Q10) How far behind this machine runs its domain ([`sim::Behind`]).
+    fn behind(&self) -> sim::Behind {
+        #[cfg(test)]
+        if let Some(b) = force_behind::get(&self.role) {
+            return b;
+        }
+        self.sim.as_ref().map(SimThread::behind).unwrap_or_default()
+    }
+
     fn importing(&self) -> bool {
         self.sim.as_ref().is_some_and(SimThread::importing)
     }
@@ -1221,6 +1239,9 @@ pub struct View {
     pub invite_busy: bool,
     /// (Background connect) The domains this machine is connected to but not present in, oldest first.
     pub connected: Vec<Connected>,
+    /// (Q10) How far behind this machine runs the present domain, in whole seconds, while the indicator's rule shows it
+    /// (the Sessions page's row: "4 s behind").
+    pub behind_s: Option<u32>,
 }
 
 /// The most domains this machine is in at once: the present one and the connected ones (the plan's Q3 default, set
@@ -1246,6 +1267,8 @@ pub struct Connected {
     pub ready: bool,
     /// (B6) Its join still runs, in the background: Disconnect cancels it.
     pub joining: bool,
+    /// (Q10) How far behind this machine runs it, as [`View::behind_s`].
+    pub behind_s: Option<u32>,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -1429,17 +1452,15 @@ fn manage(
             // While the menu shows a connected domain as still importing, its list is read again every IMPORT_POLL, so
             // it says when that domain can be travelled to (B2). Decided by what was shown, not by the imports now: one
             // that ends between the refresh and this check is still shown (@neon-reviewer's Medium).
-            None if shows_importing(view) => match rx.recv_timeout(IMPORT_POLL) {
+            // (Q10) Otherwise every BEHIND_POLL, for how far behind each domain runs.
+            None => match rx.recv_timeout(if shows_importing(view) { IMPORT_POLL } else { BEHIND_POLL }) {
                 Ok(w) => w,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     show_away(view, &away, &joins);
+                    show_behind(view, kept, current.as_ref(), &away);
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match rx.recv() {
-                Ok(w) => w,
-                Err(_) => break,
             },
         };
         if quitting.load(Ordering::Acquire) {
@@ -1840,6 +1861,7 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
         role: p.role.clone(),
         ready: false,
         joining: true,
+        behind_s: None,
     });
     let list = away
         .iter()
@@ -1849,10 +1871,31 @@ fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
             role: r.role.clone(),
             ready: !r.importing(),
             joining: false,
+            behind_s: None, // (Q10) stubbed
         })
         .chain(joining)
         .collect();
     set_view(view, |v| v.connected = list);
+}
+
+/// (Q10) A figure as the Sessions page shows it: whole seconds, floored, while the indicator's rule shows it.
+fn behind_s(b: sim::Behind) -> Option<u32> {
+    b.shown_s.map(|s| s.floor() as u32)
+}
+
+/// (Q10) The present domain's status line's note on the domains connected in the background (`(label, behind)`):
+/// "Behind by 4 s in A and 7 s in B" for those slow for 5 s, and "A fell too far behind: disconnect and connect
+/// again" for one that can't catch up. This machine is the subject: the players there go on without waiting
+/// (@fable-reviewer).
+fn away_note(away: &[(&str, sim::Behind)]) -> Option<String> {
+    let _ = away;
+    None
+}
+
+/// (Q10) The present domain's figure into the view, and the note on the connected ones where the present domain's
+/// status line reads it.
+fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away: &[(u32, Running)]) {
+    let _ = (view, kept, current, away);
 }
 
 /// (B6) A connect whose join runs on a thread of its own, so the manager takes every other want meanwhile
@@ -2086,6 +2129,33 @@ fn swap_in(
 
 /// Tests' holds of a joiner just before its `JoinReady`, by the joiner's listen port: one at a time, each used once
 /// (the next attempt, a redial, isn't held).
+/// (Q10) A test's figure for a session's domain, by its role, in place of its sim's ([`Running::behind`]).
+#[cfg(test)]
+mod force_behind {
+    use super::{Role, sim::Behind};
+    use std::sync::Mutex;
+
+    static FORCED: Mutex<Vec<(Role, Behind)>> = Mutex::new(Vec::new());
+
+    /// Forces `b` for `role`'s session until the guard drops.
+    pub fn set(role: Role, b: Behind) -> Guard {
+        FORCED.lock().unwrap_or_else(|e| e.into_inner()).push((role.clone(), b));
+        Guard(role)
+    }
+
+    pub fn get(role: &Role) -> Option<Behind> {
+        FORCED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == role).map(|(_, b)| *b)
+    }
+
+    pub struct Guard(Role);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(r, _)| *r != self.0);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod ready_gate {
     use std::collections::BTreeMap;
@@ -2161,7 +2231,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-216): two tests running
+    /// 200-218): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2198,6 +2268,7 @@ mod tests {
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
+            away_notes: Default::default(),
             present: true,
             api: Default::default(),
             world: Default::default(),
@@ -2882,6 +2953,65 @@ mod tests {
         let _ = go.send(());
         assert_eq!(ask.view().role, present, "B is where it was");
         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A doesn't count B: {:?}", players_at(at_a));
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (Q10) The note's words: whole seconds floored, two domains joined with "and", one that can't catch up first.
+    /// Red with the note stubbed.
+    #[test]
+    fn the_note_says_how_far_behind_this_machine_runs_each_connected_domain() {
+        let slow = |s: f64| sim::Behind { shown_s: Some(s), slow: true, cant_catch_up: false };
+        let shown = sim::Behind { shown_s: Some(3.0), slow: false, cant_catch_up: false };
+        let lost = sim::Behind { shown_s: Some(70.0), slow: true, cant_catch_up: true };
+        assert_eq!(away_note(&[("A", shown)]), None, "shown but not slow for 5 s: no note");
+        assert_eq!(away_note(&[("A", slow(4.7))]).as_deref(), Some("Behind by 4 s in A"));
+        assert_eq!(
+            away_note(&[("A", slow(4.7)), ("B", slow(7.2))]).as_deref(),
+            Some("Behind by 4 s in A and 7 s in B")
+        );
+        assert_eq!(
+            away_note(&[("A", slow(4.7)), ("B", lost)]).as_deref(),
+            Some("B fell too far behind: disconnect and connect again · Behind by 4 s in A")
+        );
+        assert_eq!((behind_s(slow(4.7)), behind_s(sim::Behind::default())), (Some(4), None));
+    }
+
+    /// (Q10) B, present in its own domain and connected to A's, runs A's 4.7 s behind (forced, as the sim would report
+    /// it): the Sessions page's row shows 4 s, and B's status line ends with "Behind by 4 s in <A's domain>". When it
+    /// catches up, both go. Red with the manager's poll stubbed.
+    #[test]
+    fn a_connected_domain_running_behind_shows_on_its_row_and_the_present_status_line() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(217, free_port());
+        let (spec_b, kept_b) = (spec(218, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        let label = ask.view().connected[0].label.clone();
+        let in_a = Role::Joiner { opener: a_key };
+        let _forced = force_behind::set(in_a, sim::Behind { shown_s: Some(4.7), slow: true, cant_catch_up: false });
+        assert!(
+            until(Duration::from_secs(10), || ask.view().connected[0].behind_s == Some(4)),
+            "the row: {:?}",
+            ask.view().connected
+        );
+        let line = format!("Behind by 4 s in {label}");
+        assert!(
+            until(Duration::from_secs(10), || kept_b.status.get().is_some_and(|l| l.ends_with(&line))),
+            "the present line: {:?}",
+            kept_b.status.get()
+        );
+        drop(_forced);
+        assert!(
+            until(Duration::from_secs(10), || ask.view().connected[0].behind_s.is_none()
+                && !kept_b.status.get().is_some_and(|l| l.contains(&line))),
+            "both go as it catches up: {:?} {:?}",
+            ask.view().connected,
+            kept_b.status.get()
+        );
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }

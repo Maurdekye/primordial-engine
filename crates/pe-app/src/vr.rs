@@ -1283,6 +1283,7 @@ mod tests {
             voice: None,
             invite: Default::default(),
             meshes: Default::default(),
+            away_notes: Default::default(),
             present: true,
             api: Default::default(),
             world: Default::default(),

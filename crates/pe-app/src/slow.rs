@@ -131,6 +131,30 @@ impl SlowWatch {
     pub fn slow(&self) -> bool {
         self.slow_since.is_some()
     }
+
+    /// Whether the indicator shows: up from [`SHOW_S`] behind, down after [`HIDE_AFTER_S`] under it.
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+}
+
+/// (Domain browser M2, Q10) How long a domain connected in the background stays slow ([`SlowWatch::slow`]) before
+/// the present domain's status line says how far behind this machine runs it (@fable-reviewer's rule, ruled by
+/// @coordinator-opus): the slow stint's own hysteresis raises and clears it, with no threshold of its own.
+pub const NOTE_AWAY_AFTER_S: f64 = 5.0;
+
+/// (Q10) Whether a member has been slow ([`SlowWatch::slow`]) for [`NOTE_AWAY_AFTER_S`] on end.
+#[derive(Debug, Default)]
+pub struct AwayNote {
+    slow_since: Option<HostTime>,
+}
+
+impl AwayNote {
+    /// One observation: at `now` the member is slow or not. Whether the note is up.
+    pub fn observe(&mut self, now: HostTime, slow: bool) -> bool {
+        let _ = (now, slow);
+        false
+    }
 }
 
 /// The status line while the member is behind.
@@ -153,6 +177,20 @@ pub fn resyncing_status(behind_s: f64, attempt: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (Q10) The note on a domain connected in the background goes up once its member has been slow for 5 s on end,
+    /// and comes down as the slow stint ends (its own hysteresis: under 1 s for 5 s), starting over the next time.
+    #[test]
+    fn an_away_note_goes_up_after_five_slow_seconds_and_down_as_the_stint_ends() {
+        let mut n = AwayNote::default();
+        assert!(!n.observe(at(0.0), true), "not at once");
+        assert!(!n.observe(at(4.9), true), "nor within 5 s");
+        assert!(n.observe(at(5.0), true), "after 5 s slow");
+        assert!(n.observe(at(30.0), true), "for as long as it lasts");
+        assert!(!n.observe(at(31.0), false), "down as the stint ends");
+        assert!(!n.observe(at(32.0), true), "and a new stint starts over");
+        assert!(n.observe(at(37.0), true));
+    }
 
     fn at(s: f64) -> HostTime {
         HostTime((s * 1e9) as i64)
