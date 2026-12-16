@@ -4499,8 +4499,9 @@ fn a_coupling_beginning_at_a_key_frame_rewinds_to_that_frame() {
 /// follow-up can't chase masked across the swap anyway: the swapped-in physics carries another statics generation
 /// than K's key (`statics_changed`; with K at or above the first job's base, the swapped-in keys are whole:
 /// `no_grouped_key_at_k`), so it runs whole, handed nothing, with the root of the run with masked jobs off. Each run
-/// goes twice: at the fold's own time budget, and at none (each fold call stops at its first check, 16 frames), as on a
-/// loaded runner, where the shoves' base search takes several ticks (the hosted flake, run 49684259780).
+/// goes twice: with the lanes' untimed fold, and with no time at all (each fold call stops at its first check, 16
+/// frames), as on a loaded runner, where the shoves' base search takes several ticks (the hosted flake, run
+/// 49684259780).
 #[test]
 fn a_follow_up_job_across_a_swap_runs_whole() {
     let run = |masked: bool, slow_fold: bool| {
@@ -4517,9 +4518,9 @@ fn a_follow_up_job_across_a_swap_runs_whole() {
             let push = Input::Push { object: balls[i], impulse: [0.0, 0.0, shove], at: None };
             s.add(b3.next(Class::Input, Frame(102), Bytes::from(push.encode())));
         }
-        // The shoves' job starts once the fold has found its base: one call, or several when the fold's time budget runs
-        // out (16 frames a call on a loaded runner). The late push must come while that job runs: before it starts, the
-        // push joins the pending change, and one job takes both, with no follow-up.
+        // The shoves' job starts once the fold has found its base: one call, or several when the fold's time budget
+        // runs out (16 frames a call on a loaded runner). The late push must come while that job runs: before it
+        // starts, the push joins the pending change, and one job takes both, with no follow-up.
         let mut present = lane.late_at + 2;
         live.advance(Frame(present), &mut s);
         while live.rerun_frame().is_none() && present < lane.late_at + 100 {
