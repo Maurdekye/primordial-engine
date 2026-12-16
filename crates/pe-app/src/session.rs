@@ -1245,6 +1245,8 @@ pub struct Connected {
     pub role: Role,
     /// Its world is in: the join's import ended, so it can be travelled to (B2).
     pub ready: bool,
+    /// (B6) Its join still runs, in the background: Disconnect cancels it.
+    pub joining: bool,
 }
 
 /// The sessions' manager: a thread that owns the running session and carries out each [`Want`] in turn.
@@ -1776,7 +1778,13 @@ fn shows_importing(view: &Mutex<View>) -> bool {
 fn show_away(view: &Mutex<View>, away: &[(u32, Running)]) {
     let list = away
         .iter()
-        .map(|(id, r)| Connected { id: *id, label: r.label.clone(), role: r.role.clone(), ready: !r.importing() })
+        .map(|(id, r)| Connected {
+            id: *id,
+            label: r.label.clone(),
+            role: r.role.clone(),
+            ready: !r.importing(),
+            joining: false,
+        })
         .collect();
     set_view(view, |v| v.connected = list);
 }
@@ -1810,7 +1818,14 @@ fn connect(
             let _ = removed.send(Want::Ended(id, End::Removed(end), why));
         }),
     };
+    #[cfg(test)]
+    let held = invite.addrs.first().map_or(0, |a| a.port());
     let mut ready = || {
+        // A test's hold of this connect just before its `JoinReady`, by the port it dials.
+        #[cfg(test)]
+        if let Some(gate) = ready_gate::take(held) {
+            gate();
+        }
         let mut v = view.lock().unwrap_or_else(|e| e.into_inner());
         if cancel.load(Ordering::Acquire) {
             return false;
@@ -2024,7 +2039,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200 and 201): two tests running
+    /// 200-205): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2671,6 +2686,71 @@ mod tests {
         assert!(v.failure.as_deref().is_some_and(|f| f.starts_with("Couldn't travel")), "{:?}", v.failure);
         assert_eq!((v.role, kept_b.slot.world()), (present, 1), "nothing changed");
         m.quit();
+    }
+
+    /// (B6) A connect held just before its `JoinReady` (a test gate on the port it dials, for up to 60 s), and B quits
+    /// meanwhile: the quit returns within seconds, not when the connect's join gives up, and A never counts B. Red with
+    /// the join on the manager's thread (B1): the quit waits for the held join.
+    #[test]
+    fn a_quit_during_a_background_connect_returns_at_once() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(202, free_port());
+        let (spec_b, kept_b) = (spec(203, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+        let ask = m.asker();
+        let (held, hold) = std::sync::mpsc::channel::<()>();
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            at_a.port(),
+            Box::new(move || {
+                let _ = held.send(());
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }),
+        );
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        hold.recv_timeout(LIVENESS).expect("B's connect reached its JoinReady");
+        let t = Instant::now();
+        m.quit();
+        let took = t.elapsed();
+        let _ = go.send(());
+        assert!(took < Duration::from_secs(20), "the quit waited for the held connect: {took:?}");
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A doesn't count B: {:?}", players_at(at_a));
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (B6) A connect still joining shows on the menu (`joining`), and Disconnect cancels it at once: the list is empty
+    /// again and A never counts B. Red with the join on the manager's thread: nothing shows while it joins.
+    #[test]
+    fn a_disconnect_cancels_a_connect_that_is_still_joining() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(204, free_port());
+        let (spec_b, kept_b) = (spec(205, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+        let ask = m.asker();
+        let present = ask.view().role.clone();
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            at_a.port(),
+            Box::new(move || {
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }),
+        );
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(
+            until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.joining && !c.ready)),
+            "the connect shows while it joins: {:?}",
+            ask.view()
+        );
+        let id = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Disconnect(id)));
+        assert!(until(Duration::from_secs(5), || ask.view().connected.is_empty()), "cancelled: {:?}", ask.view());
+        let _ = go.send(());
+        assert_eq!(ask.view().role, present, "B is where it was");
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "A doesn't count B: {:?}", players_at(at_a));
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
     }
 
     /// (B1) At most [`MAX_DOMAINS`] at once: a Connect past it is refused before anything is dialled, saying so.
