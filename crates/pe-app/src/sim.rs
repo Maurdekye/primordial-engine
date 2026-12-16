@@ -3315,6 +3315,9 @@ impl Sim {
         });
         self.resim = p.resim.map(crate::resimview::ResimSink::new);
         self.slow_frame = p.slow_frame;
+        if self.present != p.present {
+            crate::world::background_priority(!p.present);
+        }
         self.present = p.present;
         self.source_view = None;
         self.status_logged = None;
@@ -3478,6 +3481,10 @@ impl Sim {
     }
 
     fn show_status(&mut self) {
+        // (B6) A domain connected in the background shows no line: its own status line has no reader.
+        if !self.present {
+            return;
+        }
         let Some(status) = self.status.clone() else { return };
         self.hand_feel_shown = self.hand_feel.as_ref().map_or(0, |f| f.version());
         if self.status_flash.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
@@ -5048,22 +5055,26 @@ impl Sim {
                     out = Arc::new(released_local(&out, &let_go));
                 }
             }
-            if self.mesh_store_due
-                && let Some(m) = &self.mesh_store
-                && let Some(snap) = crate::api::snapshot_of(&*self.replica)
-            {
-                m.follow(snap.blob_store());
-                self.mesh_store_due = false;
+            // (B6) A domain connected in the background draws nothing: what it would put in its own slot, mesh store
+            // and groups nobody reads, so it skips them (@engine-architect). Travel forces the next publication.
+            if self.present {
+                if self.mesh_store_due
+                    && let Some(m) = &self.mesh_store
+                    && let Some(snap) = crate::api::snapshot_of(&*self.replica)
+                {
+                    m.follow(snap.blob_store());
+                    self.mesh_store_due = false;
+                }
+                // The group tint's groups go up before the view, so the presenter finds them with it. Only a reading
+                // at the view's own frame is kept (S2 v1.18).
+                if let Some((slot, on)) = &self.groups
+                    && on.load(Ordering::Relaxed)
+                    && let Some(g) = self.replica.physics_groups().filter(|g| g.frame == out.frame)
+                {
+                    slot.push(g);
+                }
+                self.slot.publish(out.clone());
             }
-            // The group tint's groups go up before the view, so the presenter finds them with it. Only a reading at
-            // the view's own frame is kept (S2 v1.18).
-            if let Some((slot, on)) = &self.groups
-                && on.load(Ordering::Relaxed)
-                && let Some(g) = self.replica.physics_groups().filter(|g| g.frame == out.frame)
-            {
-                slot.push(g);
-            }
-            self.slot.publish(out.clone());
             if let Some(p) = self.published.as_ref().filter(|p| p.frame < out.frame) {
                 self.rig_before = Some((p.sim_time, p.local_rig));
             }
@@ -5558,6 +5569,11 @@ pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThre
 }
 
 fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> SimStats {
+    // (B6) A domain connected in the background runs below normal priority, so it never takes frame time from the
+    // present one; Travel sets it again ([`Sim::take_presentation`]).
+    if !sim.present {
+        crate::world::background_priority(true);
+    }
     // When the loop's planned wait ended: a tick that ends the stall watch's `STUCK_AFTER` or more after that was
     // stuck, and its player is told how long once it resumes (crate::responding).
     let mut wait_ended: Option<Instant> = None;
@@ -7514,7 +7530,9 @@ pub(crate) mod tests {
         let grasp = &s.local.as_ref().expect("local").grasp;
         assert_eq!((grasp.sent, grasp.grabbed), ([false; 2], [None; 2]), "the grasp starts open");
         run_frames(&mut s, &clock, &mut f, 5);
-        assert!(!held(&away.newest().expect("published away")), "let go within 5 frames, not at the lease's end");
+        assert!(away.newest().is_none(), "an away domain draws nothing");
+        let latest = s.published.clone().expect("the sim's own latest view");
+        assert!(!held(&latest), "let go within 5 frames, not at the lease's end");
     }
 
     /// B's shown present (app.md 3, [`crate::shown`]): while the XR thread records display times, the replica runs to
