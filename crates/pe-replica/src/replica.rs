@@ -1974,7 +1974,7 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// merged again only when either changes.
     order_inputs: std::sync::Mutex<Option<(Arc<pe_seams::replica::OrderInputs>, Arc<pe_seams::replica::OrderInputs>)>>,
     /// Per module, the first live frame stepped with its row active and the module missing: the frames from there
-    /// are wrong here until stepped again with it ([`Replica::vote_holds`]). Dropped by a rollback to at or below the
+    /// are wrong here until stepped again with it (`Replica::vote_holds`). Dropped by a rollback to at or below the
     /// frame (the re-step records again if it's still missing) and by an import.
     missing_from: BTreeMap<Hash, Frame>,
 }
@@ -9658,12 +9658,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn sig_counts(&self) -> SigCounts {
         ReplicaImpl::sig_counts(self)
-    }
-
-    /// F6 shim: empty. A module this machine lacks holds the frame signatures instead ([`ReplicaImpl::module_holds`] in
-    /// [`ReplicaImpl::sig_points`]). Goes with its last caller.
-    fn vote_holds(&self) -> Vec<Frame> {
-        Vec::new()
     }
 
     /// The modules its world names (S2 v1.18), from the world model.

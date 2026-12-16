@@ -252,10 +252,6 @@ impl Replica for Timed<'_> {
         self.inner.saved_at_cut(cut)
     }
 
-    fn vote_holds(&self) -> Vec<Frame> {
-        self.inner.vote_holds()
-    }
-
     fn set_inline_budget(&mut self, budget: Option<std::time::Duration>) {
         self.inner.set_inline_budget(budget)
     }

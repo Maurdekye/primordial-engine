@@ -109,9 +109,6 @@ struct Sim {
     drive_protocol: bool,
     /// Per member: the protocol payloads it signed through `drive_protocol`, with their stamps.
     protocol: Vec<Vec<(EntryRef, Bytes, Frame)>>,
-    /// (S3 v1.19) Per member, the digest its merge pair reports at every live grid cut of the open merge (the
-    /// driver's `ready_root`), or none: it never catches up.
-    ready_root: Vec<Option<Hash>>,
     /// The world's frame clock.
     clock: Clock,
     /// (hands, edits): entries a member submits each frame, on one chain (overrides `every_ms` when set).
@@ -259,7 +256,6 @@ impl Sim {
             deaf: None,
             drive_protocol: false,
             protocol: vec![Vec::new(); n as usize],
-            ready_root: vec![None; n as usize],
             clock: Clock(60),
             per_frame: vec![None; n as usize],
             last_frame: vec![None; n as usize],
@@ -601,14 +597,6 @@ impl Sim {
                 // Refused locally (too late): the builder's chain moved on without it, so start a fresh chain.
                 self.builders[i] = EntryBuilder::new(&self.keys, i);
                 self.every_ms[i] = 0;
-            }
-        }
-        // The merge layer's pair: its digest at each live grid cut of the open merge.
-        if let Some(root) = self.ready_root.get(i).copied().flatten()
-            && let Some(v) = Agreement::landing(&self.nodes[i])
-        {
-            for (x, _) in v.grid {
-                Agreement::ready_root(&mut self.nodes[i], v.package, x, root);
             }
         }
         // pe-app's driver: what agreement asks this member to sign (silence votes, departures), at the frame's stamp.

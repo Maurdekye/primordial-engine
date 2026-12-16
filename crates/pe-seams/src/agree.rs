@@ -1,6 +1,11 @@
 //! Seam S3, agreement: agreed cuts at fixed membership (plan 3.2; models/cuts; divergence.md 11.2; the harness's
 //! DESIGN.md 10).
 //!
+//! (M2 F6) Frame signatures replaced the vote (divergence.md 3; the frame-signature design note). The list below is
+//! the v0.1.4 record of S3 under the vote: its quorum, votes, root splits, epochs and merges are gone, and the vote's
+//! methods with them (step 5, see [`Agreement`]). What still holds: sans-IO, the no-late rule, the signed chains and
+//! admission by `Admit`, now folded by stamp; the cut methods on [`EntrySource`] remain until their own piece.
+//!
 //! Version tags below are S3's. S3 v1.20 has two parts, landed separately: (a) [`Agreement::not_heard`] and
 //! [`NotHeard`], for "not responding"; (b) the v0.1.3 no-late text (no entry is late, pending entries applied at their
 //! stamp, the admission frame).
@@ -12,7 +17,7 @@
 //!   `n >= 4`.
 //! - **Votes are over (cut, the voter's own root)**, so a cut is final only with a root that a quorum computed for
 //!   itself. A member whose root differs still votes; its vote counts for nothing, and everyone sees it. When no root
-//!   can reach a quorum, [`AgreeEvent::RootSplit`]. After a repair the driver votes again ([`Agreement::vote`]).
+//!   can reach a quorum, `AgreeEvent::RootSplit`. After a repair the driver votes again (`Agreement::vote`).
 //! - **Cuts** come on a fixed cadence (a duration, a world setting), carry the line id, and name per author the last
 //!   entry they include.
 //! - **Dissemination before finality** (S3 v1.1, RULINGS.md): an entry held by any honest member of a log is held by
@@ -30,7 +35,7 @@
 //!   the replica re-runs them ([`EntrySource::take_changed_from`], [`EntrySource::horizon`]). pe-agree never voids as
 //!   [`VoidReason::Late`] and never refuses [`SubmitError::TooLate`]. Two different entries at one seq of a chain are
 //!   a fork fault, never two pending entries.
-//! - **No cut without its entries** (S3 v1.1): [`Agreement::wants_roots`] and [`EntrySource::final_cut`] never hand
+//! - **No cut without its entries** (S3 v1.1): `Agreement::wants_roots` and [`EntrySource::final_cut`] never hand
 //!   over a cut unless this member holds every entry it newly includes, void ones among them: for each author,
 //!   every entry after the head the previous final cut named, up to the head this cut names. The d1 rule is S3's
 //!   alone. The replica can't check it, because a cut may include void entries that [`EntrySource::entries_at`]
@@ -50,7 +55,7 @@
 //!   unless the time cap or a byte limit (so a busy minute can't grow without bound) trimmed past it. It may trim at
 //!   any time, a running replay included: the replica copes ([`crate::Replica::advance`]), so S3 never waits for it.
 //!   [`EntrySource::kept_from`] reports what is kept, truthfully, and [`EntrySource::entries_at`] answers `None`
-//!   below it. The window serves rung 1, and a merge only while it lasts ([`Agreement::final_entries`]); the world
+//!   below it. The window serves rung 1, and a merge only while it lasts (`Agreement::final_entries`); the world
 //!   record on disk is separate and not bounded by it. (S3 v1.20) It also keeps from the tail the replica names
 //!   ([`EntrySource::keep_from`]) for its history below the floor, and the entries below what it keeps in memory
 //!   are read from the entry log on disk ([`EntrySource::entries_spilled`]).
@@ -65,7 +70,7 @@
 //!   final log, the same at every member: void as [`VoidReason::NotAuthorized`] or [`VoidReason::NoChange`], or
 //!   effective, and then the key is a member from the next epoch on. The joiner starts from the inviter's start record
 //!   (pe-agree's epoch certificate), which the inviter's app sends it (app.md 4): S3 v1.11's
-//!   [`Agreement::epoch_start`], beside [`Agreement::epoch`], which an invite pins.
+//!   `Agreement::epoch_start`, beside [`Agreement::epoch`], which an invite pins.
 //! - **Silent members** (S3 v1.14; agreement.md 8): a member that hears nothing new signed by k for the silence time
 //!   signs a vote, `Remove{k, Silent}` ([`crate::gov::Remove`]), offered by [`Agreement::take_protocol`]. The vote that
 //!   brings the epoch's tally to a quorum takes k out as an admin's `Remove` does; the world follows by the remaining
@@ -207,21 +212,6 @@ impl SelfTest {
     }
 }
 
-/// What became of a vote ([`Agreement::vote`], S3 v1.3; @coordinator-opus).
-#[must_use = "the vote may not have been cast in this view"]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum VoteResult {
-    /// Cast in the cut's current view.
-    Voted,
-    /// This member already voted in the cut's current view. The new root counts only from the next view; agreement
-    /// sends the self-test verdict now as a signed self-test report (a Protocol-lane message naming the split cut, not
-    /// a vote: lock and finality do not change). A driver revoting after a repair expects this, and it is no error.
-    AlreadyVotedThisView,
-    /// Not votable: the cut is final or unknown, is not the current view's proposal, failed its check or still has
-    /// entries being fetched, or lies past a vote hold ([`Agreement::hold_votes_from`]).
-    NotVotable,
-}
-
 /// A message to send, on a lane, to one peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outgoing {
@@ -318,23 +308,10 @@ pub enum HoldReason {
 pub enum AgreeEvent {
     /// A proposal for a cut was made or received.
     Proposed { cut: CutRef, proposer: MemberKey },
-    /// This member voted, with its root.
-    Voted { cut: CutRef, root: Hash, self_test: SelfTest },
     /// A cut is final on the line, with the root a quorum computed for itself, and who voted for it. The replica's
     /// source reports it as its final cut only once this member holds every entry it names, void ones included
     /// ([`EntrySource::final_cut`]).
     CutFinal { cut: CutRef, root: Hash, voters: Vec<MemberKey> },
-    /// Votes for one cut split so that no root can reach a quorum; every member sees who holds which root, with each
-    /// voter's self-test verdict, for the tie rule at n = 2 (divergence.md 5).
-    ///
-    /// Emitted again whenever a voter's verdict for this split arrives, by vote or by self-test report, with every
-    /// voter's verdict for this split. A verdict is final for its split ([`SelfTest`]); a second, different one from the
-    /// same member is equivocation, shown as `Failed`, so every member shows the same verdicts whatever order they
-    /// arrive in. The newest `RootSplit` for a cut supersedes the earlier ones (S3 v1.3), so whatever counts splits
-    /// counts distinct cuts. A report never changes a vote: roots count only from votes, a report changes only the
-    /// verdict shown here, it is signed over (line, the split cut, the verdict), and one from a member that did not
-    /// vote on the cut is ignored (@world-chunks).
-    RootSplit { cut: CutRef, roots: Vec<(Hash, Vec<(MemberKey, SelfTest)>)> },
     /// A final cut voided an entry (stamped below its author's previous stamp, or a membership rule's no effect).
     /// Queued no later than the call in which [`EntrySource::final_cut`] first reports `cut`, so a driver that acts
     /// when `final_cut` moves has the cut's voids already drained, while a `CutFinal` event may come a tick or more
@@ -388,42 +365,11 @@ pub enum AgreeEvent {
     /// or [`crate::RemoveReason::Split`] for an admin's game's automatic removal on a proof, told as a split (the
     /// split-on-proof item).
     Kicked { member: MemberKey, at: Frame, undone: bool, reason: crate::RemoveReason },
-    /// No quorum is reachable. Play continues unconfirmed (Q5): this must never stop the simulation.
-    QuorumLost { at: Frame },
     /// Play is unconfirmed since this frame (provisional: v1).
     Unconfirmed { since: Frame },
     /// This member lacks committed cuts that every other member says it no longer keeps: it can't catch up in this
     /// session, and nothing it plays from here becomes final (v0.1.3, the block-fetch cliff). Reported once.
     CannotCatchUp,
-    /// Below quorum past the one-minute bound: the sides became separate lines (provisional: v1, M3).
-    LineDiverged { line: LineId, at: Frame },
-    /// (S3 v1.15; package.rs.) A merge entry `M` became final and S3 decided it: every member reports the same
-    /// outcome for the same entry. `final_frame` is `F_M`, the frame of the final cut that first includes `M`. An
-    /// `Accepted` merge lands at `A`, placed by `Ready` entries ([`AgreeEvent::Landed`], S3 v1.19), or fails
-    /// ([`AgreeEvent::MergeFailed`]). An `Accepted` package's intents are fetched by its id ([`Agreement::package`]).
-    Merged {
-        entry: EntryRef,
-        package: crate::package::PackageId,
-        segment: crate::package::SegmentId,
-        final_frame: Frame,
-        outcome: crate::package::MergeOutcome,
-    },
-    /// (S3 v1.17; divergence.md 9.2, the hold's bound.) A deferred merge's hold ([`Agreement::hold_merge`])
-    /// lapsed before the driver released it: at the first final cut past `at`, twice `merge_window_s` (in final-log
-    /// frames) past the merge's final cut, alike at every member that held it. The merge layer refuses the merge
-    /// then (`MergeLapsed`, @diverge-eng's proposal), and the package and its history may go. The merge layer decides
-    /// by `at`, the same at every member, never by when the event arrives (which trim pass first saw it).
-    MergeLapsed { package: crate::package::PackageId, at: Frame },
-    /// (S3 v1.19; divergence.md 9.2, agreement.md 8a.3.) The accepted merge of `package` lands: `cut` is the first
-    /// final cut, in final order, whose heads give one `(M, x, root)` `q_E` distinct signers of the electorate frozen
-    /// at `M`'s epoch, and at which the current voters whose heads carry that `Ready` form the current quorum (the
-    /// highest such `x` if several do). `A` is `cut.frame`, and the landing is the first thing at `A`: queued after
-    /// the cut's `Merged` events and before any later cut's, so with a `Branch` at the same frame the driver installs
-    /// `S_A` first (divergence.md 9.3, r12). The next accepted merge's landing opens at this cut.
-    Landed { package: crate::package::PackageId, x: CutRef, root: Hash, cut: CutRef },
-    /// (S3 v1.19; agreement.md 8a.3.) The accepted merge of `package` can't land, decided at `cut` alike at every
-    /// member. The next accepted merge's landing opens at this cut.
-    MergeFailed { package: crate::package::PackageId, cut: CutRef, reason: crate::package::MergeFailure },
     /// Play paused. Must never fire (P8): it is in the vocabulary so the harness can prove it never appears.
     Paused { at: Frame },
     /// A peer's bad bytes.
@@ -503,7 +449,7 @@ pub struct AgreeStats {
     pub view: u64,
     /// (S3 v1.12; a diagnostic.) Votes this member cast again on a pinned re-proposal of a split cut (the pin,
     /// divergence.md 5), at most one a view: a split episode's view churn. A vote cast afresh through
-    /// [`Agreement::vote`] (pe-diverge's revotes) isn't one. 0 from a source without the pin.
+    /// `Agreement::vote` (pe-diverge's revotes) isn't one. 0 from a source without the pin.
     pub recasts: u64,
     /// (S3 v1.18; agreement.md 3, "Implausible chains".) Implausible pairs this member found in other members' signed
     /// chains, for the admin indicators' "implausible reports". It removes nobody. 0 from a source without it.
@@ -561,13 +507,12 @@ pub struct AgreeStats {
 
 /// S3. pe-agree implements it; it is also the replica's [`EntrySource`].
 ///
-/// (M2 F6, the seam commit.) The vote, the cuts and the epochs go in F6 (world-chunks/f6-plan.md, section 2). These
-/// methods go with them, and nothing new may call them: `wants_roots`, `vote`, `hold_votes_from`,
-/// `release_votes_from`, `final_entries`, `voters`, `package`, `pin_history`, `unpin_history`, `hold_merge`,
-/// `release_merge`, `offer_package`, `epoch`, `epoch_start`, `ready_root`, `ready_reset`, `landing`, `would_land`,
-/// `awaiting_departure` and `awaited`; on [`EntrySource`], `final_cut`, `entries_for_cut` and `keep_final_from`.
-/// They aren't `#[deprecated]`, since the workspace builds with warnings denied and the vote still runs until F6's
-/// removal commit. [`Agreement::present`] and [`Agreement::present_rev`] are the membership readers from here on.
+/// (M2 F6) The vote, the cuts and the epochs went in F6 (world-chunks/f6-plan.md, section 2). Step 5 removed the vote's
+/// methods here: `wants_roots`, `vote`, `hold_votes_from`, `release_votes_from`, `final_entries`, `voters`, `package`,
+/// `pin_history`, `unpin_history`, `hold_merge`, `release_merge`, `offer_package`, `epoch_start`, `ready_root`,
+/// `ready_reset`, `landing`, `would_land` and `awaited`. Still here and going with the cut methods, a later piece:
+/// `epoch` and `awaiting_departure`; on [`EntrySource`], `final_cut`, `entries_for_cut` and `keep_final_from`. Nothing
+/// new may call them. [`Agreement::present`] and [`Agreement::present_rev`] are the membership readers.
 pub trait Agreement: EntrySource + Send {
     /// This member's line.
     fn line(&self) -> LineId;
@@ -582,45 +527,6 @@ pub trait Agreement: EntrySource + Send {
 
     /// Advance on local time. The frame comes from `clock`. Returns what to send.
     fn tick(&mut self, now: HostTime, clock: &dyn FrameClock) -> Vec<Outgoing>;
-
-    /// The cuts this member should vote on now: it holds every entry each one names, void ones included (the d1
-    /// rule, S3's alone: "No cut without its entries" in [`crate::agree`]). The driver
-    /// answers each with [`Agreement::vote`], from [`crate::Replica::root_at_cut`].
-    fn wants_roots(&self) -> Vec<Cut> {
-        Vec::new()
-    }
-
-    /// Vote for a cut with my root. Called again after a repair, with the repaired root (`revote`): in the same view
-    /// that answers [`VoteResult::AlreadyVotedThisView`], and the verdict goes out as a self-test report.
-    fn vote(&mut self, cut: &CutRef, root: Hash, self_test: SelfTest) -> VoteResult {
-        let _ = (cut, root, self_test);
-        VoteResult::NotVotable
-    }
-
-    /// Do not vote for any cut at or past `frame` until released: a build of newly committed code is pending
-    /// (logic.md 6.2, N3). Holds nest by frame; the earliest unreleased one counts.
-    fn hold_votes_from(&mut self, frame: Frame) {
-        let _ = frame;
-    }
-
-    /// Release the hold placed at `frame`.
-    fn release_votes_from(&mut self, frame: Frame) {
-        let _ = frame;
-    }
-
-    /// The final log between two final cuts, in agreed order: the fault bundle and the merge read it here, never from
-    /// a node's internals; rung 1's replay reads the same log through [`EntrySource::entries_at`]. (S3 v1.20) By
-    /// height: every entry a final cut in `(from, to]` made final, at its stamp, which may lie below `from`'s frame, so
-    /// ranges that chain hold each final entry exactly once. A caller that needs `from`'s state as a base checks that
-    /// no entry in the range is stamped below `from`'s frame. `None` when the log from `from` is no longer kept whole
-    /// ([`EntrySource::kept_from`], S3 v1.2). The window keeps the log since `Cv`
-    /// for up to `T_diverge`, which covers a split healed within `T_diverge` (divergence.md 9 and 11.1), unless the
-    /// byte limit trimmed it sooner. Where a merge's base and log come from beyond that (the split point's log, or
-    /// the world record, M3) is settled with the merge engine (M2); this window promises nothing more.
-    fn final_entries(&self, from: &CutRef, to: &CutRef) -> Option<Vec<SignedEntry>> {
-        let _ = (from, to);
-        None
-    }
 
     /// (M2 F6, design note 5.5 4f.) The present set: the keys whose membership is open in this member's fold at its
     /// end, over everything it is served, sorted by key. Local: two members can differ until they hold the same
@@ -674,77 +580,11 @@ pub trait Agreement: EntrySource + Send {
     /// since a dropped event would leave a reader stale and a revision is never dropped.
     fn present_rev(&self) -> u64;
 
-    /// (S3 v1.16; agreement.md 8, "Non-voters".) The members of the current epoch that vote, sorted by key: q, the
-    /// proposer rotation and timeouts count these only. Every member votes unless a `Voter` entry said otherwise.
-    fn voters(&self) -> Vec<MemberKey> {
-        self.present()
-    }
-
-    /// (S3 v1.15; package.rs.) A package this member holds, verified against its commitment: what merge.rs reads a
-    /// merge's intents from. `None` until it has been fetched.
-    fn package(
-        &self,
-        id: &crate::package::PackageId,
-    ) -> Option<(crate::package::SignedCommitment, Vec<crate::package::SignedIntent>)> {
-        let _ = id;
-        None
-    }
-
-    /// (S3 v1.17; agreement.md 8a.2; row 4a Part 3.) Keep the final log from `from` on under `key` (the driver's
-    /// choice, a segment's hash for example), past the time and byte caps, until [`Agreement::unpin_history`] or
-    /// until `from` falls out of the merge window. B pins its base from the trigger; a voter needs no pin of its own
-    /// while a member doesn't vote or a merge is pending (S3 pins the window then). A pin below what is already
-    /// trimmed keeps from [`EntrySource::kept_from`].
-    fn pin_history(&mut self, key: Hash, from: Frame) {
-        let _ = (key, from);
-    }
-
-    /// (S3 v1.17.) Drop the pin under `key`, once the merge is applied or given up.
-    fn unpin_history(&mut self, key: &Hash) {
-        let _ = key;
-    }
-
-    /// (S3 v1.17; divergence.md 9.2, "A merge across an earlier landing".) Hold an accepted merge's package and the
-    /// final log from `base` on past the merge window, while its pass is deferred, until
-    /// [`Agreement::release_merge`]. A hold lapses at twice `merge_window_s` past the merge's final cut, and is
-    /// counted then, so a driver that never releases can't grow memory. While held, the package is never evicted: a
-    /// third package from its author is refused as [`OfferError::Busy`](crate::package::OfferError::Busy), unless
-    /// it is needed itself. Returns whether it holds: `false` when the merge's record is no longer in the window here
-    /// (not accepted, or already past it), so the merge layer refuses the merge at once rather than finding the
-    /// history missing at the deferred pass (@design-reviewer's L1). `false` from a source without holds.
-    fn hold_merge(&mut self, package: crate::package::PackageId, base: Frame) -> bool {
-        let _ = (package, base);
-        false
-    }
-
-    /// (S3 v1.17.) Drop the hold on `package`, once the deferred pass ran and its `S_A` is fixed.
-    fn release_merge(&mut self, package: &crate::package::PackageId) {
-        let _ = package;
-    }
-    /// (S3 v1.17; agreement.md 8a.) B stores its own sealed package, so it can serve it and submit `M`: B journals
-    /// the signed commitment before it submits `M` (pe-app). Verified as a fetched one is.
-    fn offer_package(
-        &mut self,
-        p: crate::package::SignedCommitment,
-        intents: Vec<crate::package::SignedIntent>,
-    ) -> Result<crate::package::PackageId, crate::package::OfferError> {
-        let _ = (p, intents);
-        Err(crate::package::OfferError::Unsupported)
-    }
-
     /// (S3 v1.11; agreement.md 8, app.md 4 "Joining from a cut".) The epoch this member is in: 0 from genesis, one
     /// more at each reconfiguring cut. An invite pins it, so the inviter's app can tell whether the session is still in
     /// the epoch its invite names. 0 in a source without epochs.
     fn epoch(&self) -> u64 {
         0
-    }
-
-    /// (S3 v1.11; agreement.md 8.) The start record of the current epoch: what a member admitted at its reconfiguring
-    /// cut E starts its agreement from (pe-agree's `Node::join`). The inviter's app sends it to the joiner once E is
-    /// final here (`JoinStart`, app.md 4). `None` in epoch 0, if this member no longer held E's certified chain when E
-    /// became final here, and in a source without epochs.
-    fn epoch_start(&self) -> Option<Vec<u8>> {
-        None
     }
 
     /// (S3 v1.7; agreement.md 8, @design-reviewer's M2 on e3597563.) After this member's own `Leave`: whether every
@@ -804,36 +644,6 @@ pub trait Agreement: EntrySource + Send {
         None
     }
 
-    /// (S3 v1.19; divergence.md 9.2, agreement.md 8a.3.) The driver's merge pair for the pending merge `package` has
-    /// digest `root` at the grid cut `x` (a cut of [`Agreement::landing`]'s `grid`). The source decides what to sign:
-    /// the newest grid cut it has a digest for, and each older one inside the age limit that another electorate
-    /// member's final `Ready` names, each once, offered through [`Agreement::take_protocol`]. A digest for another
-    /// package, or for a cut that isn't a live grid cut, is ignored. A source without merges keeps this default.
-    fn ready_root(&mut self, package: crate::package::PackageId, x: CutRef, root: Hash) {
-        let _ = (package, x, root);
-    }
-
-    /// (S3 v1.19.) The driver restarted its pair for `package` (a rung-1 or rung-2 repair, or a `ReadyMismatch`):
-    /// the digests given so far are dropped and nothing more is signed until new ones come. `Ready` entries already
-    /// signed stay as they are.
-    fn ready_reset(&mut self, package: &crate::package::PackageId) {
-        let _ = package;
-    }
-
-    /// (S3 v1.19.) The pending merge whose landing is open, as this member's final log has it, or `None`.
-    fn landing(&self) -> Option<crate::package::LandingView> {
-        None
-    }
-
-    /// (S3 v1.19; divergence.md 9.2, @design-reviewer's L1.) The landing `cut` would place if it became the next final
-    /// cut after this member's final cut, as `(package, x, root)`; `None` if it wouldn't, or if `cut` isn't a child
-    /// of the final cut whose entries this member holds. Under two-chain finality a voter votes on a cut whose parent
-    /// is only certified; if that parent would place `A`, the voter roots the cut with `S_A` applied.
-    fn would_land(&self, cut: &Cut) -> Option<(crate::package::PackageId, CutRef, Hash)> {
-        let _ = cut;
-        None
-    }
-
     /// (S3 v1.14; agreement.md 8, "Silent members".) The keys the silence tally removed whose `Remove{k, Departed}`
     /// isn't final here yet. Agreement voids an `Admit` of one as `NoChange` (coordinator), so an
     /// inviter holds its `Admit` back until the key is gone from here: stamped after that, it follows the departure in
@@ -856,17 +666,6 @@ pub trait Agreement: EntrySource + Send {
     /// member judges by what it has heard, on its own clock. Empty in a source with no one to hear.
     fn not_heard(&self) -> NotHeard {
         NotHeard::default()
-    }
-
-    /// (S3 v1.23; v0.1.3's join guard, the user's U3 (b).) The present members, this one aside, whose entries stamped
-    /// below `frame` this member can't yet count as all held: the stamp their chains' contiguous prefix reaches here,
-    /// raised by their head announcements, is below `frame` (the per-member part of [`EntrySource::horizon`]). A
-    /// silent member stays in it. An inviter holds its `Admit` while it isn't empty at the frame its joiner became
-    /// ready, since v0.1.3 carries no old-epoch entry past an epoch's end; M2's frame signatures remove the guard.
-    /// Empty in a source with no announcements.
-    fn awaited(&self, frame: Frame) -> Vec<MemberKey> {
-        let _ = frame;
-        Vec::new()
     }
 
     /// (M2 F5's live join, on the F6 switch.) A joiner's donors in the order to try them: the highest signed next-stamp

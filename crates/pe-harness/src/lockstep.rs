@@ -32,8 +32,8 @@ use pe_seams::test_util::{TestKeys, TestSigner};
 use pe_seams::{
     AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry, EntryRef,
     EntrySource, Fault, FaultKind, FinalCut, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing,
-    PairState, PairView, PeerId, SelfTest, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier,
-    VoidReason, VoteResult, is_sig_frame,
+    PairState, PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
+    is_sig_frame,
 };
 
 /// The final frame lagging the clock by more than this makes the mock pause: the old 2 s window.
@@ -710,25 +710,6 @@ impl Agreement for LockstepAgreement {
             self.paused = false;
         }
         std::mem::take(&mut self.outbox)
-    }
-
-    /// Goes with F6's removal commit: there is no vote.
-    fn wants_roots(&self) -> Vec<Cut> {
-        Vec::new()
-    }
-
-    /// Goes with F6's removal commit: there is no vote.
-    fn vote(&mut self, _cut: &CutRef, _root: Hash, _self_test: SelfTest) -> VoteResult {
-        VoteResult::NotVotable
-    }
-
-    fn hold_votes_from(&mut self, _frame: Frame) {}
-
-    fn release_votes_from(&mut self, _frame: Frame) {}
-
-    /// Goes with F6's removal commit: nothing is final.
-    fn final_entries(&self, _from: &CutRef, _to: &CutRef) -> Option<Vec<SignedEntry>> {
-        None
     }
 
     /// Signs my state at `point.frame` and sends it to the others (module doc). A frame off the interval is ignored;

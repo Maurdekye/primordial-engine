@@ -953,7 +953,7 @@ fn the_author_predicts_its_commit_and_steps_again_from_c_when_it_is_decided() {
     let (_, mut s) = predicted_entries(attest);
     let mut author = replica_for(world, Some(keys().key(0)));
     author.advance(Frame(11), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]));
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
     assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(6), "predicted");
     assert!((ball_x(&author) - 0.05).abs() < 1e-4, "frames 6 to 10: {}", ball_x(&author));
     let key = ActivationKey { asset: asset(), version: Version { entry: commit_of(&s).id(), op: 1 } };
@@ -968,7 +968,7 @@ fn the_author_predicts_its_commit_and_steps_again_from_c_when_it_is_decided() {
         (author.view().activations.clone(), author.view().activations_retracted.clone()),
         (vec![agreed], vec![])
     );
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(13));
     assert_eq!((author.faults(), plain.faults()), (0, 0));
     assert_eq!(roots(&mut author, 24), roots(&mut plain, 24));
@@ -1079,7 +1079,7 @@ fn a_prediction_voided_before_d_steps_again_with_the_old_code_throughout() {
     author.advance(Frame(11), &mut s);
     assert_eq!(keys_of(&author.view()), (6..11).map(ping).collect::<Vec<_>>(), "predicted pings");
     author.advance(Frame(24), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     let p = &author.world().world().pending()[&asset()];
     assert_eq!(p.void, Some((Frame(12), pe_world::VoidKind::QuorumUnreachable)));
     assert!(ball_x(&author).abs() < 1e-9, "the old code throughout: {}", ball_x(&author));
@@ -1131,11 +1131,11 @@ fn a_re_step_for_a_cut_s_root_never_predicts() {
     let mut author = replica_for(world, Some(keys.key(0)));
     author.advance(Frame(12), &mut s);
     assert!(matches!(author.outcome(&mine.id()), Some((_, Outcome::Refused { .. }))), "refused live");
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     let cut = cut_at(std::slice::from_ref(&mine), 1, 8);
     let want = plain.root_at_cut(&cut, &mut s).expect("the plain replica's root");
     assert_eq!(author.root_at_cut(&cut, &mut s).expect("the author's root"), want);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]), "the re-step started no prediction");
+    assert_eq!(author.predicted_from(), None, "the re-step started no prediction");
     assert_eq!(author.world().world().pending()[&asset()].author, keys.key(1), "the live state is as it was");
 }
 
@@ -1171,17 +1171,17 @@ fn rollbacks_while_a_prediction_stands_keep_it_and_the_roots_agree() {
     s.add(push3);
     let adv = author.advance(Frame(10), &mut s);
     assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 3), "to c or below: {adv:?}");
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]));
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
     assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(6), "predicted again at c");
     s.add(push8);
     let adv = author.advance(Frame(11), &mut s);
     assert!(adv.rolled_back_to.is_some_and(|f| f.0 > 5 && f.0 <= 8), "after c: {adv:?}");
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]));
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
     assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(6), "still predicted");
     assert!((ball_x(&author) - 0.05).abs() < 1e-4, "frames 6 to 10: {}", ball_x(&author));
     s.add(attest);
     author.advance(Frame(24), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(13));
     assert_eq!((author.faults(), plain.faults()), (0, 0));
     assert_eq!(roots(&mut author, 24), roots(&mut plain, 24));
@@ -1207,10 +1207,10 @@ fn a_prediction_that_reaches_d_steps_again_with_the_old_code_throughout() {
     // It steps again from c over hundreds of cuts with no vote: past the 32 a re-step leaves to votes (E3).
     let mut author = replica_keeping(world, Some(keys.key(0)), false);
     author.advance(deadline, &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]), "predicting until D");
+    assert_eq!(author.predicted_from(), Some(Frame(6)), "predicting until D");
     let adv = author.advance(Frame(end), &mut s);
     assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 5), "stepped again from c or below: {adv:?}");
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     let p = &author.world().world().pending()[&asset()];
     assert_eq!(p.void, Some((deadline, pe_world::VoidKind::Unattested)));
     let key = ActivationKey { asset: asset(), version: p.version };
@@ -1237,10 +1237,10 @@ fn a_build_failure_ends_the_prediction_and_the_commit_voids() {
     let (_, mut s) = predicted_entries(failed);
     let mut author = replica_for(world, Some(keys().key(0)));
     author.advance(Frame(11), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]));
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
     let adv = author.advance(Frame(24), &mut s);
     assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 5), "stepped again from c or below: {adv:?}");
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     let p = &author.world().world().pending()[&asset()];
     assert_eq!(p.void, Some((Frame(12), pe_world::VoidKind::QuorumUnreachable)));
     assert_eq!(p.failures(), [(keys().key(1), pe_seams::BuildFailure::Compile)]);
@@ -1281,15 +1281,15 @@ fn a_late_leave_before_c_does_not_end_the_prediction() {
     }
     let mut author = replica_for(world, Some(keys.key(0)));
     author.advance(Frame(10), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]));
+    assert_eq!(author.predicted_from(), Some(Frame(6)));
     s.add(leave);
     let adv = author.advance(Frame(10), &mut s);
     assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 3), "past the leave: {adv:?}");
-    assert_eq!((author.predicted_from(), author.vote_holds()), (Some(Frame(6)), vec![]), "still predicting");
+    assert_eq!(author.predicted_from(), Some(Frame(6)), "still predicting");
     assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(6), "predicted again at c");
     s.add(attest);
     author.advance(Frame(24), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     assert_eq!(author.world().world().modules()[&asset()].activate_at, Frame(13));
     assert_eq!((author.faults(), plain.faults()), (0, 0));
     assert_eq!(roots(&mut author, 24), roots(&mut plain, 24));
@@ -1336,7 +1336,7 @@ fn a_prediction_ended_without_a_decision_retracts_its_record() {
     let key = ActivationKey { asset: asset(), version: Version { entry: commit_of(&s).id(), op: 1 } };
     assert_eq!(author.view().activations.iter().map(|a| a.key).collect::<Vec<_>>(), [key]);
     author.advance(Frame(24), &mut s);
-    assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]));
+    assert_eq!(author.predicted_from(), None);
     assert!(author.view().activations.is_empty(), "{:?}", author.view().activations);
     assert_eq!(author.view().activations_retracted, [key]);
     let p = &author.world().world().pending()[&asset()];
@@ -2306,7 +2306,7 @@ fn at_one_member_a_commit_is_its_own_attestation_and_nothing_is_predicted() {
     for f in [8, 12, 24] {
         author.advance(Frame(f), &mut s);
         plain.advance(Frame(f), &mut s);
-        assert_eq!((author.predicted_from(), author.vote_holds()), (None, vec![]), "at {f}");
+        assert_eq!(author.predicted_from(), None, "at {f}");
         assert!((ball_x(&author) - ball_x(&plain)).abs() < 1e-9, "at {f}");
     }
     assert!(ball_x(&author) > 0.1, "the mover ran from 6 under the rule: {}", ball_x(&author));
@@ -2898,7 +2898,6 @@ fn a_module_that_arrives_late_holds_signatures_then_signs_the_replayed_roots() {
     let h = activation(&late);
     assert!(signed_late.keys().all(|f| *f < h), "it lacks the module: nothing signed from {h:?}: {signed_late:?}");
     assert!(signed_full.keys().any(|f| *f >= h), "the full replica signs past the activation: {signed_full:?}");
-    assert!(late.vote_holds().is_empty(), "the shim: no vote holds");
     // The module arrives: the next advance steps again from the activation, and the frames from it are signed then.
     have.store(true, std::sync::atomic::Ordering::Relaxed);
     for p in 41..=80 {

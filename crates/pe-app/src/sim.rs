@@ -419,7 +419,6 @@ pub struct SimStats {
     /// Edits step 2 took from pe-api's queue that agreement took, and those it refused (app.md 3.1).
     pub edits: u64,
     pub edits_refused: u64,
-    pub votes: u64,
     pub finalized: u64,
     /// (M2 F6) The settled frame at the latest tick: agreement's horizon h, every frame below it holding every present
     /// member's entries (no vote any more; it replaces `finalized` as "the session confirms").
@@ -5351,7 +5350,7 @@ impl Sim {
             };
             // (M2 F1) Frame signatures are paced at the rate in force.
             self.driver.set_rate(self.clock.rate_hz());
-            self.driver.drive(&mut timed, &mut *self.agree, Frame(p.0 + 1), self.self_test)
+            self.driver.drive(&mut timed, &mut *self.agree, Frame(p.0 + 1))
         };
         self.stats.coalesce = self.coalesce.stats;
         self.stats.sig_signed += u64::from(report.signed.is_some());
@@ -5361,7 +5360,6 @@ impl Sim {
         }
         // The next keep-up floor: what reaching the present asked of this call, rollback included.
         self.budget.called(frames, (p.0 + 1).saturating_sub(self.replica.frame().0));
-        self.stats.votes += report.votes.len() as u64;
         self.stats.finalized += report.finalized.len() as u64;
         self.stats.finals_skipped += report.skipped.len() as u64;
         if let Some(api) = &self.api {
@@ -9978,9 +9976,6 @@ pub(crate) mod tests {
         fn saved_at_cut(&self, cut: &pe_seams::Cut) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
             self.inner.saved_at_cut(cut)
         }
-        fn vote_holds(&self) -> Vec<Frame> {
-            self.inner.vote_holds()
-        }
         fn refresh_wanted(&self) -> Option<pe_seams::Cut> {
             self.inner.refresh_wanted()
         }
@@ -13709,7 +13704,7 @@ pub(crate) mod tests {
         let mut own_over: Vec<Option<u64>> = vec![None; n];
         // Each member's votes cast, and its own final frame's longest trail behind the present after the first 20 s
         // (the slow-link rows, @fable-reviewer's review 1).
-        let (mut votes, mut own_trail) = (vec![0u64; n], vec![0u64; n]);
+        let mut own_trail = vec![0u64; n];
         let (mut held, mut live_trail) = ((0u64, 0u64), (0u64, 0u64));
         let held_from = ((dark.0 + 2.0) * 60.0).ceil() as u64;
         for f in 1..=frames {
@@ -13730,9 +13725,7 @@ pub(crate) mod tests {
             }
             for (i, (sim, _, _)) in sims.iter_mut().enumerate() {
                 let t = std::time::Instant::now();
-                if let Some((_, r)) = sim.tick(now) {
-                    votes[i] += r.votes.len() as u64;
-                }
+                let _ = sim.tick(now);
                 if f >= returned {
                     tick_max_after[i] = tick_max_after[i].max(t.elapsed());
                 }
@@ -13807,15 +13800,8 @@ pub(crate) mod tests {
             let d = sim.diverge_counters().cloned().unwrap_or_default();
             println!(
                 "member {i}: root drops {:?}; desync episodes {}, desyncs {}, worlds taken {}, rung 1 cures {}, \
-                 rung failures {}; votes cast {}, own trail at most {} frames after 20 s",
-                r.root_drops,
-                d.episodes,
-                d.desyncs,
-                d.takes,
-                d.cured_by_rung[0],
-                d.rung_failures,
-                votes[i],
-                own_trail[i]
+                 rung failures {}; own trail at most {} frames after 20 s",
+                r.root_drops, d.episodes, d.desyncs, d.takes, d.cured_by_rung[0], d.rung_failures, own_trail[i]
             );
             assert_eq!(
                 {
