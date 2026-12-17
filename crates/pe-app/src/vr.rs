@@ -1286,6 +1286,7 @@ mod tests {
             away_notes: Default::default(),
             present: true,
             presence: Default::default(),
+            away_worlds: Default::default(),
             api: Default::default(),
             world: Default::default(),
             leave_wait: None,

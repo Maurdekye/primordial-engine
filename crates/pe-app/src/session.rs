@@ -150,6 +150,9 @@ pub struct Kept {
     /// Where this machine's player is present (`crate::address`, "Present at"): every networked session's card names
     /// the present one's port, and the present one's card is what the card keeper answers with.
     pub presence: Arc<crate::address::Presence>,
+    /// (T1) The domains connected in the background, for My Domain's page: kept by the manager, read by every session's
+    /// page, so the present one can browse them and take out from them.
+    pub away_worlds: crate::mydomain::AwayWorlds,
     /// The running session's pe-api state, for a test to read whose links are up ([`crate::api::ApiShared::here`]).
     #[cfg(test)]
     pub api: Arc<Mutex<Option<Arc<crate::api::ApiShared>>>>,
@@ -189,6 +192,7 @@ impl Kept {
             away_notes: Default::default(),
             present: false,
             presence: self.presence.clone(),
+            away_worlds: self.away_worlds.clone(),
             #[cfg(test)]
             api: Default::default(),
             #[cfg(test)]
@@ -737,7 +741,8 @@ pub fn start_with(
         ports.shared.clone(),
         exclude.unwrap_or_default(),
         me,
-    );
+    )
+    .with_away(kept.away_worlds.clone());
     // Every session builds its dash services; only the present one installs them (B4, B2: Travel swaps them).
     running.my_domain = Some(Arc::new(if builtins { service.in_builtins() } else { service }));
     if let (Some((store, content, _)), Some(line)) = (home, home_line) {
@@ -1537,7 +1542,7 @@ fn manage(
     loop {
         // (Q10) How far behind each domain runs, every pass: after whatever the last want changed (a Travel's
         // present domain is no longer named as behind), and at least every BEHIND_POLL (@design-reviewer's L2).
-        show_away(view, &away, &joins);
+        show_away(view, kept, &away, &joins);
         show_behind(view, kept, current.as_ref(), &away);
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
@@ -1635,7 +1640,7 @@ fn manage(
                             Ok(p) => joins.push(p),
                             Err(e) => set_view(view, |v| v.failure = Some(format!("Couldn't connect: {e}"))),
                         }
-                        show_away(view, &away, &joins);
+                        show_away(view, kept, &away, &joins);
                     }
                     Err(Unreached::Own(why) | Unreached::Failed(why)) => {
                         set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")))
@@ -1646,7 +1651,7 @@ fn manage(
             Want::Disconnect(id) if joins.iter().any(|p| p.id == id) => {
                 let i = joins.iter().position(|p| p.id == id).expect("just found");
                 let p = joins.remove(i);
-                show_away(view, &away, &joins);
+                show_away(view, kept, &away, &joins);
                 // A session its thread finished meanwhile is left here; else the thread stops what it makes.
                 if let Some(r) = p.cancel() {
                     disconnect(r, cut);
@@ -1659,14 +1664,14 @@ fn manage(
                     if let Some(r) = p.take() {
                         away.push((id, r));
                     }
-                    show_away(view, &away, &joins);
+                    show_away(view, kept, &away, &joins);
                 }
                 continue;
             }
             Want::Disconnect(id) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
-                    show_away(view, &away, &joins);
+                    show_away(view, kept, &away, &joins);
                     // Its leave goes out in full, as the run's final one does: only a second Quit (`cut`) ends the
                     // wait early.
                     disconnect(r, cut);
@@ -1713,14 +1718,14 @@ fn manage(
                 }
                 kept.status.set_override(None);
                 set_view(view, |v| v.step = None);
-                show_away(view, &away, &joins);
+                show_away(view, kept, &away, &joins);
                 continue;
             }
             // A connect whose join failed says so.
             Want::Ended(id, _, why) if joins.iter().any(|p| p.id == id) => {
                 let i = joins.iter().position(|p| p.id == id).expect("just found");
                 let p = joins.remove(i);
-                show_away(view, &away, &joins);
+                show_away(view, kept, &away, &joins);
                 set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
                 // Cancelled, so a session its thread finishes after all is left, not handed over unasked.
                 if let Some(r) = p.cancel() {
@@ -1733,7 +1738,7 @@ fn manage(
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
                     let label = r.label.clone();
-                    show_away(view, &away, &joins);
+                    show_away(view, kept, &away, &joins);
                     set_view(view, |v| v.failure = Some(format!("Disconnected from {label}: {why}")));
                     disconnect(r, &AtomicBool::new(true));
                     keep_card(&mut keeper, spec, kept, current.as_ref(), &away);
@@ -1859,6 +1864,7 @@ fn manage(
         k.release();
     }
     set_view(view, |v| v.connected.clear());
+    kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()).clear();
     kept.status.set_override(None);
     leave
 }
@@ -1961,7 +1967,17 @@ fn shows_importing(view: &Mutex<View>) -> bool {
 }
 
 /// The menu's list of connected domains, from `away`, then the connects still joining.
-fn show_away(view: &Mutex<View>, away: &[(u32, Running)], joins: &[Pending]) {
+fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[Pending]) {
+    // (T1) My Domain's page reads the connected domains' worlds.
+    let worlds = (away.iter())
+        .filter_map(|(id, r)| {
+            let shared = r.ports.as_ref()?.shared.clone();
+            let ready = !r.importing();
+            let exclude = r.my_domain.as_ref().map(|s| s.exclude().to_vec()).unwrap_or_default();
+            Some(crate::mydomain::AwayWorld { id: *id, label: r.label.clone(), shared, ready, exclude })
+        })
+        .collect();
+    *kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()) = worlds;
     let joining = joins.iter().map(|p| Connected {
         id: p.id,
         label: p.label.clone(),
@@ -2405,6 +2421,7 @@ mod tests {
             away_notes: Default::default(),
             present: true,
             presence: Default::default(),
+            away_worlds: Default::default(),
             api: Default::default(),
             world: Default::default(),
             leave_wait: None,
@@ -3032,6 +3049,12 @@ mod tests {
         );
         assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A counts B: {:?}", players_at(at_a));
         let there = ask.view().connected[0].clone();
+        // (T1) My Domain's connected tabs follow the manager's list: each connected domain, once its world is in.
+        let tabs = |kept: &Kept| {
+            let w = kept.away_worlds.lock().unwrap().clone();
+            w.iter().map(|w| (w.id, w.ready)).collect::<Vec<_>>()
+        };
+        assert_eq!(tabs(&kept_b), [(there.id, true)]);
         assert_eq!(*voice.lock().unwrap(), [true], "B's own domain holds voice");
         let drawing = |kept: &Kept| {
             let shown = kept.slot.newest_current().map(|f| f.frame);
@@ -3062,6 +3085,7 @@ mod tests {
         assert_eq!(kept_b.slot.world(), 2, "A's world went into B's frame slot");
         assert!(drawing(&kept_b), "A's domain draws in B's slot");
         assert_eq!(players_at(at_a), Some(2), "A still counts B: B didn't leave or join again");
+        assert_eq!(tabs(&kept_b), [(v.connected[0].id, true)], "B's own domain is the connected tab now");
         assert_eq!(*voice.lock().unwrap(), [true, false, true], "voice went with B");
 
         let home = v.connected[0].id;
@@ -3080,6 +3104,7 @@ mod tests {
         assert_eq!(kept_b.slot.world(), 3, "B's own world is back in its frame slot");
         assert!(drawing(&kept_b), "B's own domain draws again");
         assert_eq!(players_at(at_a), Some(2), "A still counts B");
+        assert_eq!(tabs(&kept_b), [(v.connected[0].id, true)], "A's domain is the connected tab again");
         assert_eq!(*voice.lock().unwrap(), [true, false, true, false, true], "voice came back");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
