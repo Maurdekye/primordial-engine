@@ -1094,13 +1094,13 @@ pub trait WorldFacts {
     /// no agreed world: unknown, never Closed. A member that has just joined has none until its settled frame passes
     /// its image's, and loses it again while a late entry holds that frame below the image's; the caller keeps the
     /// last agreed value then (the session-row flake, @engine-architect).
-    fn access(&self) -> Option<(pe_world::components::Visibility, Vec<MemberKey>)> {
+    fn access(&self) -> Option<crate::address::WorldAccess> {
         None
     }
     /// The agreed world's admins as [`WorldFacts::access`] reads them, or `None` while there is no agreed world yet,
     /// so who is an admin can't be told: a member that has just joined has none until its first verified cut.
     fn admins(&self) -> Option<Vec<MemberKey>> {
-        self.access().map(|(_, admins)| admins)
+        self.access().map(|a| a.admins)
     }
 
     /// The stamp an entry the hook hands over this tick would carry ([`NetHook::take_entry`]); `None` when not asked
@@ -1197,13 +1197,19 @@ impl WorldFacts for ReplicaFacts<'_> {
         out.into_values().collect()
     }
 
-    fn access(&self) -> Option<(pe_world::components::Visibility, Vec<MemberKey>)> {
+    fn access(&self) -> Option<crate::address::WorldAccess> {
         let s = crate::api::agreed_of(self.0)?;
-        Some((s.visibility(), s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect()))
+        let admins = s.members().filter(|(_, p)| p & pe_world::perm::ADMIN != 0).map(|(k, _)| k).collect();
+        Some(crate::address::WorldAccess {
+            visibility: s.visibility(),
+            reach: s.reach(),
+            browsable: s.browsable(),
+            admins,
+        })
     }
 
     fn admins(&self) -> Option<Vec<MemberKey>> {
-        self.access().map(|(_, admins)| admins)
+        self.access().map(|a| a.admins)
     }
 }
 
@@ -1227,7 +1233,7 @@ impl WorldFacts for AdmitFacts<'_> {
     }
 
     // The agreed world's, as the tick reads them (piece A): the trait's defaults would answer "no admins".
-    fn access(&self) -> Option<(pe_world::components::Visibility, Vec<MemberKey>)> {
+    fn access(&self) -> Option<crate::address::WorldAccess> {
         self.0.access()
     }
 

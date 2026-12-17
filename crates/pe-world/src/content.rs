@@ -61,6 +61,15 @@ pub struct Content {
     pub skipped_rows: usize,
 }
 
+/// (Q6) What a copy of one root's subtree would hold, without its bytes ([`Content::shape_in_world`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shape {
+    /// Every blob its rows reference, once each, with whether a simulation field holds it.
+    pub blobs: Vec<(BlobRef, bool)>,
+    /// Some object in it has a `Protection` row.
+    pub protected: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentError {
     /// The bytes are not content of a known version, or are malformed (with what was being read).
@@ -141,6 +150,40 @@ impl Content {
             }
         }
         Ok(c)
+    }
+
+    /// (Q6) What a copy of `root`'s subtree ([`Content::from_world`]) would hold, read without copying a blob: every
+    /// blob its rows reference, once each, with whether a simulation field holds it, and whether any object in it has
+    /// a `Protection` row. The same rows as the copy: no node or body state, no script component; the same errors.
+    pub fn shape_in_world(world: &World, root: ObjectId) -> Result<Shape, ContentError> {
+        let store = world.store();
+        if !store.exists(root) {
+            return Err(ContentError::Unknown(root));
+        }
+        if store.parent(root).is_some() {
+            return Err(ContentError::NotRoot(root));
+        }
+        let mut shape = Shape::default();
+        let mut seen = std::collections::BTreeSet::new();
+        for &x in &store.subtree(root) {
+            if store.has::<Hand>(x) || store.has::<Player>(x) {
+                return Err(ContentError::MemberObject(x));
+            }
+            for desc in store.registry().iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
+                let id = desc.id();
+                let Some(row) = store.get_raw(id, x) else { continue };
+                if id.0 >= ComponentId::FIRST_USER {
+                    continue;
+                }
+                shape.protected |= id == ids::PROTECTION;
+                for (r, sim) in inline::row_blobs(desc, row).unwrap_or_default() {
+                    if !r.is_none() && seen.insert(r.hash) {
+                        shape.blobs.push((r, sim));
+                    }
+                }
+            }
+        }
+        Ok(shape)
     }
 
     /// The `Create` ops that put this content into a world, under `parent` (top-level objects at `origin` plus their
@@ -481,6 +524,12 @@ impl crate::WorldSnapshot {
     /// [`Content::from_world`] of the world this snapshot shows (a running session's save, off the simulation thread).
     pub fn content(&self, roots: &[ObjectId], origin: Pos) -> Result<Content, ContentError> {
         Content::from_world(&self.world, roots, origin)
+    }
+
+    /// (Q6) [`Content::shape_in_world`] of the world this snapshot shows: what a copy of `root` would hold, read
+    /// without copying a blob.
+    pub fn content_shape(&self, root: ObjectId) -> Result<Shape, ContentError> {
+        Content::shape_in_world(&self.world, root)
     }
 
     /// [`World::content_roots`] of the world this snapshot shows.

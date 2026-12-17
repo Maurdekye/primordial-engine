@@ -165,7 +165,7 @@ fn scenery(blobs: &BlobStore, origin: Pos, top: f64, ground: f64) -> Transaction
         Light { kind: light_kind::POINT, intensity: 80.0, range: 16.0, color: [1.0, 0.95, 0.85], ..Light::default() };
     let lamp = vec![row(Transform::at(lamp_at)), name(blobs, &mut used, names::LAMP), row(lamp)];
     let limits = crate::components::Limits { max_shapes: crate::edit::MAX_SHAPES as u32 };
-    let access = crate::components::Access { visibility: crate::components::Visibility::Lan.code() };
+    let access = crate::components::Access::default();
     let settings = vec![row(Transform::at(origin)), name(blobs, &mut used, names::SETTINGS), row(limits), row(access)];
     let ops = [floor, lamp, settings]
         .into_iter()

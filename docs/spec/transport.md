@@ -574,6 +574,69 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
   the user's rulings' business [I; R18 and the trust survey].
 - **Poses** thin out before anything else (3.4).
 
+### 4.5 The browse gate: a rule across links (Q6)
+
+The budget above is one link's, and quinn gives every connection its own congestion controller, so a browse reply
+(6.9) would be one more flow competing equally for the member's uplink: a 32 MiB reply on a 10 Mbit/s uplink takes
+about 27 s, builds a standing queue, and every member link's Action lane waits behind it while their own delay guards
+pause Bulk and rides (@engine-architect's read). So browse sends under a gate of its own, across the member's links:
+- **Only while every live member link lets its low lanes send:** each Up or Degraded link to a peer has its queueing
+  delay under `D_guard` (4.3), none is Degraded, **and its fast queue signal is under `D_guard / 2`**. Otherwise browse
+  replies wait, and the stream's flow control holds the rest.
+- **The fast queue signal** (slice 4, @engine-architect's ruling): srtt sees a queue only once it has built, and on a
+  thin uplink the browse had filled it by then. So each link also keeps the round trip of every Protocol and Action
+  message sent once and acknowledged (Karn's rule; the lane's own delay, its ack timer included, since quinn keeps its
+  latest sample private): a fast average (weight 1/2), less the least that average has been over `W_base` (kept in
+  1 s buckets, as `base_rtt` is in 4.3), is the queue. The baseline ages so that a rise in the link's base round trip
+  with no queue (a VPN path moving to a relay, a reroute) stops reading as queue within `W_base`, on the members' own
+  clock; a lifetime least would shut the gate for the rest of that link's life (both reviewers' finding on slice 4).
+  The signal is the least of the last `N_browse_fast` such values (a queue raises every sample, jitter only some), and is ignored once
+  no sample has come for `T_browse_fast_stale` (a quiet lane says nothing; the srtt guard alone stands). The members'
+  own guard (4.3) stays on srtt and `D_guard`.
+- **At most `R_browse`:** a quarter of the smallest live member link's budget (4.2), at least `R_browse_min`, or
+  `R_browse_alone` with no member link; a token bucket holding `T_browse_burst` of the rate, at least one packet and
+  at most `L_browse_chunk` (4 KiB): on a thin uplink every byte past the gate is queue in front of the member link,
+  and a full chunk after the browse waited would be 80 ms of it at 400 kbit/s.
+- **Under it, the browse's own rate** (`browse::Rate`, one for every served browse, while member links are live): it
+  starts at `R_browse_start` and doubles every `T_browse_step` up to a threshold, first `R_browse_ssthresh`; above it,
+  it rises by a step every `T_browse_step`, the step starting at 1 KiB/s and doubling after each `T_browse_calm` without
+  a shut. Each time the gate shuts, once, the rate is halved (never under `R_browse_min`), the threshold becomes that
+  rate, and the step starts over. It rises only after a `T_browse_step` in which it held bytes back (a reply waiting on
+  the bucket or the shut gate, not on quinn's window), and after `T_browse_rate_idle` with nothing held back it starts
+  over at `R_browse_start`, keeping the threshold it learnt (RFC 7661's rule): a reader who browses cards for a while
+  and then takes a copy starts it low, not at a rate it never used (@engine-architect's condition on slice 4). Alone,
+  the browse runs at `R_browse_alone`.
+- **Nothing ahead of the gate:** the Core hands a reply to quinn only in what the bucket allows, and only while the
+  gate is open, when it drives each browse connection. quinn's send window (`W_send`) bounds what it holds unsent, so
+  at most about one chunk is past the gate when it shuts [V `pe-net/tests/browse.rs`: a reply waits while a member
+  link is Degraded, and keeps to the cap with none].
+- **The measured rows** (slice 4, pe-net `tests/browse.rs`; an in-memory link, a member's uplink shared by its member
+  link and the browse, 20 ms one way, a 30-byte Action to its peer every 33 ms, a stranger copying 16 MiB the whole
+  time). The harness steps its own clock 1 ms at a time, so the numbers are the same on any machine and under any
+  load. The bars (@engine-architect): the Action p95 within `D_guard` of quiet, and the browse still moving. Measured
+  [V]:
+
+  | Row | Quiet p50/p95 | Beside the browse | Browsed |
+  |---|---|---|---|
+  | 4 Mbit/s, 64 KB queue, 8 s | 21/21 ms | 21/21 ms | 767 KiB |
+  | 400 kbit/s, 64 KB queue, 10 s, one browser | 23/23 ms | 23/34 ms (gate shut 4 times) | 454 KiB |
+  | the same, two browsers at once | 23/23 ms | 24/35 ms | 467 KiB |
+  | 4 Mbit/s, the member link jittering up to 10 ms each way, 8 s | – | – | 262 KiB (gate shut 6 times) |
+  | 400 kbit/s, the member's Actions stopping once the fast signal reads past `D_guard / 2` | – | the gate open 4,030 of the last 5,000 ms | 160 KiB in 6 s |
+  | 400 kbit/s, the member link's one-way delay rising 40 ms with no queue, mid-copy | – | the gate shut 30 s, open again from +30 s (`W_base`) | 158 KiB in the next 5 s, asked again |
+  | 400 kbit/s, a browse open 10 s with nothing asked, then a copy | 23/23 ms | the first 2 s p95 103 ms, as a copy asked at once (103); the first 10 s 37 ms | 447 KiB in 10 s |
+
+  A first 300 KiB copy beside an idle member link at 20 ms takes 4.3 s (the bar: 4 s, 4.5 accepted rather than
+  reshape). On the thin link any copy's first 2 s reach an Action p95 of about 100 ms: the rate's slow start passes
+  the link's rate before the fast signal halves it; the bar is over the 10 s. In the delay-rise row the browse the
+  gate held for `W_base` has idled out (`T_browse_idle`, also 30 s) by the time the gate opens, and the reader asks
+  again. The rows' reds, each failing its row [V]: the gate as first designed (srtt only, a 64 KiB/s floor, 64 KiB
+  chunks, no rate) lets the thin link's p95 reach 994 ms; a signal on the least raw sample starves the jittery row
+  (21 KiB); a signal that never goes stale holds the gate shut on a quiet lane (open 0 of 5,000 ms); a baseline that
+  never forgets holds it shut after the delay rise (all 40 s, 1 KiB); a rate that rises whenever the gate is open
+  starts the copy after an idle browse at 67 KiB/s (the first 2 s p95 152 ms against 121 for a copy asked at once)
+  and lets two browsers reach 68 ms. The numbers hold for these links; others may tune them.
+
 ## 5. The clock
 
 It keeps the old fault-tolerant midpoint and drops the frequency loop, converges before frame 0, then steers
@@ -1065,6 +1128,8 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
   link-local, loopback, RFC 6598's CGNAT block (Tailscale's), fe80::/10, fc00::/7, IPv4-mapped as IPv4); any other is dropped. Otherwise a
   LAN session reachable from outside (a forwarded port, a global IPv6 address) would hand any scanner its card, ticket
   included. A spoofed LAN source gains nothing: the reply goes to that source, not to the sender.
+  A domain that isn't joinable but is browsable (app.md 4.3, Q6) answers the same sources, with a card that carries no
+  ticket, pin or players: the network level bounds joins and browsing alike (the user's 12-16 ruling).
 - **The joiner's address** (@design-reviewer's M1 on 387d0ab1): `NetEvent::JoinRequest` names `from`, the address the
   connection's handshake completed from, which QUIC validated (the peer answered there), while the connection is still
   on it; `None` once it has moved. quinn takes a migration to a new address before it validates it [S quinn-proto
@@ -1073,13 +1138,70 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
 - **The nonce** is the asker's, from the OS's randomness, and the reply echoes it: the asker matches a reply to its
   query and times it (the ping), and an off-path sender can't answer a query it didn't see. `status::Asker` keeps the
   queries waiting (`T_status_wait`): one reply to a query sent to one address, one from each host to a broadcast.
-- **Unset, nothing answers** (@coordinator-opus's B7): with no card set (a Closed session), every query is
-  dropped without a reply. A QUIC Initial still draws a handshake from any listening endpoint, so this hides a
-  session from the status scan only, not the port.
+- **Unset, nothing answers** (@coordinator-opus's B7): with no card set (a session neither joinable nor browsable),
+  every query is dropped without a reply. A QUIC Initial still draws a handshake from any listening endpoint, so this
+  hides a session from the status scan only, not the port.
 - **The card changes** whenever the app sets another (`Core::set_status`, the thread's `Command::SetStatus`); a card
   over `L_card` is refused and the previous one stays.
 - **The asker's socket** is the app's choice: pe-app's browser asks from a socket of its own, so it needs no session
   (app.md).
+
+### 6.9 The browse connection (M2, Q6)
+
+A player who isn't a member lists a browsable domain's top-level objects and copies one out, without joining (app.md
+4.3; design api-eng/q6/design.md). pe-net carries it; what is listed and copied, and who may have it, are the app's.
+Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
+- **Same socket, its own ALPN.** The member's endpoint and port take it, so every address a browser knows works: card
+  rows, Recent, a typed address, the card keeper's "present at" port. The server offers `pe/1` and, only while the app
+  says browsable (`Core::set_browsable`, the thread's `Command::SetBrowsable`), `pe-browse/1`. The Core builds both
+  server configs once, sharing one transport config and one token key, and swaps them, so member links and tokens
+  carry on untouched [V: off and on with a member link up, no close and no reconnect]. A machine that isn't browsable
+  fails a browse handshake on ALPN, as one without the feature does, so it gives nothing away; turning it off closes
+  every browse connection it serves.
+- **The reach is the Core's:** the browse ALPN goes only to sources the network level admits, the visibility of the
+  status card the app sets while the domain is joinable or browsable (6.8; app.md 4.3), and none without a card.
+  quinn accepts any other source with the server config that lacks it, so its browse fails on ALPN as at a machine that
+  isn't browsable, learns nothing, and takes no slot, while a member's handshake from it goes on to the app's join rule
+  [V]. The hand-over checks again (the level can change mid-handshake), and a card set at a narrower level closes the
+  browse connections from sources it no longer admits [V].
+- **Both sides keep their raw-public-key TLS.** The dialler pins the key from the card or address book
+  (`Core::dial_browse`), so a browse can't be answered by a stranger [V]. The server learns the requester's key, which
+  the app uses for the owner's exemption and its log, never for limits.
+- **Never a peer.** The Core accepts on the Initial, before TLS has picked an ALPN, so a browse handshake starts in the
+  connection map like any other; when it completes with `pe-browse/1` it moves to a map of its own, with none of a
+  member link's hello, lanes, budget or clock, so no peer path reaches it [V: no join request, link or lane traffic].
+  A dialler's browse connection is in that map from the start. Its news comes as `Lifecycle::Browse`: `Open` (a dial is
+  up), `Request` (with the requester's key and address), `Reply`, and `Closed` (once per connection).
+- **Uni streams both ways,** under the members' transport config: a request on a stream from the dialler, its reply on
+  one from the server, one message at a time each way.
+- **A request** is at most `L_browse_req` (256 B): the version (1), the build id (as the hello's, `MAX_BUILD`), the
+  line the requester means (the card's), a request id, and `List` or `Object(id)`. Anything past its fields, another
+  version or kind, or a second request before the reply is a fault (code 6) and closes the connection.
+- **A reply** starts with its kind, the request id and its declared length, checked against the kind's bound before a
+  byte more is read: a `List` at most `L_browse_list` (at most `N_browse_list` roots), an `Object` (the copy's
+  `Content::encode`, opaque to pe-net) at most `L_browse_copy`, a refusal one byte (`Unavailable`, `Protected`,
+  `Unknown`, `TooLarge`, `Busy`). Then exactly that many bytes: an oversized declared length, a short stream, bytes
+  left over, a count over the cap, unknown flags, or a reply to nothing asked is a fault [V, a row each]. A list's root
+  is its id, its name (at most 128 B), its map place in whole centimetres, its glyph, and protected and placeable flags.
+  A reply the app builds over its bound goes as `TooLarge`.
+- **Limits bind by source address,** since keys are free: at most `N_browse` connections served at once and
+  `N_browse_src` from one source (an IPv4 address, an IPv6 /64; IPv4-mapped as IPv4). Past them the connection closes
+  with code `Overloaded`, detail "browse busy", and the app hears nothing [V]. `R_browse_list` `List` requests a second
+  per connection, and `L_browse_min` copy bytes a minute per source; past them the Core answers `Busy` itself [V]. The
+  copy budget is checked when a request arrives and counted when it is answered, so a source just under it can still
+  take one more copy on each of its connections: at most `L_browse_min` + `N_browse_src` x `L_browse_copy` a minute. A
+  connection still handshaking can't be told from a join, which is the cost joins carry today.
+- **Its own timers,** enforced by the Core (the transport config's `T_idle` is the members'):
+  - `T_browse_idle`: nothing moved, either way, for that long. Every chunk read or written counts, so a reply still
+    arriving never idles out, and one that stops moving is cut [V].
+  - `T_browse_life` binds between replies (@engine-architect): past it a request is answered `Busy` and the connection
+    closes once nothing is under way, but a reply under way, until the peer has acknowledged it whole, finishes [V].
+  - `T_browse_hard` (15 minutes): no browse connection outlives it, a reply under way included, so a reader that opens
+    its flow-control window a little at a time can't hold a slot without limit (both reviewers' Low) [V]. A copy that
+    can't finish within it, on a pathological link, fails "browse hard end"; a placeable copy is about 1 MiB at most.
+- **The gate:** a server's reply sends under 4.5.
+- **Reach:** a browse dials the card's or a typed address directly, as a join does; rendezvous (6.7) is the members'
+  only. A member behind a NAT that blocks unsolicited QUIC can't be browsed, as it can't be joined.
 
 ## 7. Threads and the sans-IO core
 
@@ -1292,6 +1414,20 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | Name | Value | Meaning |
 |---|---|---|
 | `T_ack` | 10 ms | Longest wait before an acknowledgement-only datagram |
+| `L_browse_req` | 256 B | A browse request's bound (6.9) |
+| `L_browse_list`, `N_browse_list` | 256 KiB, 1,024 | A browse list's bound and its most roots (6.9) |
+| `L_browse_copy` | 32 MiB | A browsed copy's bound (6.9) |
+| `N_browse`, `N_browse_src` | 8, 2 | Browse connections served at once, and from one source address (6.9) |
+| `R_browse_list` | 2 a second | `List` requests per browse connection (6.9) |
+| `L_browse_min` | 64 MiB | Copy bytes served a minute to one source address (6.9) |
+| `T_browse_idle`, `T_browse_life`, `T_browse_hard` | 30 s, 5 min, 15 min | Browse idle limit, lifetime, hard end (6.9) |
+| `R_browse`, `R_browse_min`, `R_browse_alone` | a quarter, 2 KiB/s, 1 MiB/s | The browse gate's cap and the least rate (4.5) |
+| `R_browse_start`, `R_browse_ssthresh` | 8 KiB/s, 64 KiB/s | The browse rate's start and first threshold (4.5) [V] |
+| `T_browse_step`, `T_browse_calm` | 200 ms, 2 s | The rate's step period, and the calm that doubles the step (4.5) [V] |
+| `N_browse_fast`, `T_browse_fast_stale` | 3, 500 ms | The fast queue signal's run and staleness (4.5) [V] |
+| The fast signal's baseline window | `W_base` (30 s), 1 s buckets | The least fast average it reads queue from (4.5) [V] |
+| `T_browse_rate_idle` | 1 s | With nothing held back this long, the browse rate starts over (4.5) [V] |
+| `L_browse_chunk`, `T_browse_burst` | 4 KiB, 40 ms | The browse gate's bucket: 40 ms of the rate, at least 1,200 B, at most 4 KiB (4.5) [V] |
 | `N_ack_ranges` | 32 | Acknowledgement ranges per lane in one datagram |
 | `N_voice` | 4 | Voice packets queued per link (3.7) |
 | `T_voice_age` | 60 ms | A voice packet waiting longer is dropped (3.7) |

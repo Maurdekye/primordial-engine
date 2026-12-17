@@ -218,6 +218,17 @@ struct Pending {
     backoff: u32,
 }
 
+/// (Q6) The browse gate's fast signal reads the least of this many samples' queues, and none older than
+/// `FAST_STALE` (@engine-architect's ruling on slice 4).
+pub const FAST_RUN: usize = 3;
+pub const FAST_STALE: Duration = Duration::from_millis(500);
+/// (Q6) The fast signal's baseline is the least fast average over this window, the members' `W_base` (4.3), kept in
+/// buckets of `FAST_BASE_BUCKET`: so a rise in the link's base round trip with no queue (a VPN path moving to a
+/// relay, a reroute) stops reading as queue within it, on the same clock as the members' own guard (@design-reviewer's
+/// M1 and @engine-architect's condition 1 on slice 4).
+pub const FAST_BASE: Duration = Duration::from_secs(30);
+pub const FAST_BASE_BUCKET: Duration = Duration::from_secs(1);
+
 /// The lanes of one link.
 #[derive(Debug)]
 pub struct Link {
@@ -243,6 +254,16 @@ pub struct Link {
     control_out: VecDeque<Control>,
     srtt: Duration,
     rttvar: Duration,
+    /// (Q6, the browse gate's own signal; transport.md 4.5) A fast average (weight 1/2) of the round trips of
+    /// Protocol and Action messages sent once and acknowledged, and the least such average over `FAST_BASE`: their difference is
+    /// the queue an Action waits in now, seen a few samples after it builds rather than srtt's many.
+    fast_rtt: Option<Duration>,
+    /// (bucket start, least fast average in it), oldest first, over the last [`FAST_BASE`].
+    fast_base: VecDeque<(i64, Duration)>,
+    /// The queue after each of the last [`FAST_RUN`] samples, newest last, and when the last sample came: the signal
+    /// is their least (a queue raises every sample, jitter only some), and stale after [`FAST_STALE`].
+    fast_run: VecDeque<Duration>,
+    fast_at: Option<HostTime>,
     /// Lane traffic may go out (`send`) and be taken in (`recv`). Before the welcome (transport.md 6.4) a link
     /// carries only control records; the Core opens each side as the welcome exchange goes.
     open_send: bool,
@@ -293,6 +314,10 @@ impl Link {
             ack_due: None,
             control_out: VecDeque::new(),
             srtt: Duration::from_millis(100),
+            fast_rtt: None,
+            fast_base: VecDeque::new(),
+            fast_run: VecDeque::new(),
+            fast_at: None,
             rttvar: Duration::from_millis(50),
             open_send: true,
             open_recv: true,
@@ -317,6 +342,16 @@ impl Link {
     }
 
     /// The path's round-trip estimate, from QUIC's statistics (transport.md 4.1).
+    /// (Q6) The queue an Action waits in now: the fast average of acknowledged messages' round trips less its least,
+    /// the least over the last [`FAST_RUN`] samples (@engine-architect: a queue raises every sample, jitter only
+    /// some). `None` before the first sample, and once none has come for [`FAST_STALE`] (a quiet lane says nothing).
+    pub fn fast_queue(&self, now: HostTime) -> Option<Duration> {
+        if self.fast_at.is_none_or(|at| now >= at.plus(FAST_STALE)) || self.fast_run.len() < FAST_RUN {
+            return None;
+        }
+        self.fast_run.iter().min().copied()
+    }
+
     pub fn set_rtt(&mut self, srtt: Duration, rttvar: Duration) {
         self.srtt = srtt;
         self.rttvar = rttvar;
@@ -602,7 +637,38 @@ impl Link {
 
     /// Only a message that has been transmitted can be acknowledged: an ack (replayed, or from a peer acking
     /// ahead) never drops one still queued (found by the sequence fuzz target, @design-reviewer's ask).
-    fn apply_acks(&mut self, i: usize, next: u64, ranges: &[(u64, u64)]) {
+    fn apply_acks(&mut self, now: HostTime, i: usize, next: u64, ranges: &[(u64, u64)]) {
+        let pend = &mut self.pending[i];
+        // (Q6) A round trip from each message sent once (Karn's rule: a resent one can't say which send was acked).
+        let samples: Vec<Duration> = pend
+            .iter()
+            .filter(|(s, _)| *s < &next || ranges.iter().any(|(a, b)| (*a..*b).contains(*s)))
+            .filter_map(|(_, p)| p.first_sent.filter(|f| p.sent_at == Some(*f)))
+            .filter_map(|f| u64::try_from(now.0 - f.0).ok().map(Duration::from_nanos))
+            .collect();
+        for rtt in samples {
+            let fast = self.fast_rtt.map_or(rtt, |f| (f + rtt) / 2);
+            self.fast_rtt = Some(fast);
+            // The baseline is the least of the average, not of raw samples: under jitter the least raw sample sits
+            // at the jitter's low edge, and every ordinary sample would read as queue.
+            // And it ages: the least over the last `FAST_BASE`, in buckets, as `Budget::observe` keeps `base_rtt`.
+            let bucket = FAST_BASE_BUCKET.as_nanos() as i64;
+            let b = now.0.div_euclid(bucket) * bucket;
+            match self.fast_base.back_mut() {
+                Some((s, m)) if *s == b => *m = (*m).min(fast),
+                _ => self.fast_base.push_back((b, fast)),
+            }
+            let horizon = now.0 - FAST_BASE.as_nanos() as i64;
+            while self.fast_base.front().is_some_and(|(s, _)| *s + bucket <= horizon) {
+                self.fast_base.pop_front();
+            }
+            let least = self.fast_base.iter().map(|(_, m)| *m).min().unwrap_or(fast);
+            self.fast_run.push_back(fast.saturating_sub(least));
+            if self.fast_run.len() > FAST_RUN {
+                self.fast_run.pop_front();
+            }
+            self.fast_at = Some(now);
+        }
         let pend = &mut self.pending[i];
         let acked: Vec<u64> = pend
             .iter()
@@ -705,7 +771,7 @@ impl Link {
         }
         // Only now, with the whole datagram valid, act on its acknowledgements.
         for (i, (next, ranges)) in acks.into_iter().enumerate() {
-            self.apply_acks(i, next, &ranges);
+            self.apply_acks(now, i, next, &ranges);
         }
         if wants_ack && self.ack_due.is_none() {
             self.ack_due = Some(now.plus(self.p.t_ack));

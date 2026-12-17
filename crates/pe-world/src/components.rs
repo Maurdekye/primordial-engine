@@ -657,15 +657,15 @@ impl crate::World {
     }
 }
 
-/// Who may join this world's session by its address (M2; app.md, "Join by address"): the user's C12, set by any
-/// admin. Joining by address is the only way in (the user, 2026-11-29: invites removed "for now"). A world's preset
-/// starts it at LAN and VPN (the user's 2a), and the opener carries its own last choice over (pe-app); `Closed` stays
-/// as the way to lock the door (the user's 1a). A visible session answers status queries (transport.md 6.8) and
-/// admits a join by address at once from an address its visibility takes (C14), as an admin (the user's ruling).
+/// Who may join this world's session by its address (M2; app.md, "Join by address"), as the join paths read it: derived
+/// from the [`Access`] row's `joinable` and `reach` ([`Visibility::of`]). Joining by address is the only way in (the
+/// user, 2026-11-29: invites removed "for now"). A joinable session admits a join by address at once from an address
+/// its reach takes (C14), as an admin (the user's ruling). Since the user's 12-16 ruling ("two separate toggles,
+/// "joinable" and "browsable", and then a separate network access level") Closed is "not joinable": the text forms
+/// `closed`, `lan` and `internet` stay for the carried choice and the console.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Visibility {
-    /// Closed: nobody can join, and no status query is answered. A world without an Access row and a
-    /// row's unknown value read as this.
+    /// Closed: nobody can join. A world without an Access row, or whose row isn't joinable, reads as this.
     #[default]
     Closed,
     /// Joins from private and local addresses, Tailscale's included ("LAN and VPN").
@@ -718,24 +718,133 @@ impl Visibility {
             Visibility::Internet => "Internet",
         }
     }
+
+    /// The join setting a row's `reach` and `joinable` make: Closed when not joinable, else the reach's level.
+    pub fn of(reach: Reach, joinable: bool) -> Visibility {
+        match (joinable, reach) {
+            (false, _) => Visibility::Closed,
+            (true, Reach::Lan) => Visibility::Lan,
+            (true, Reach::Anyone) => Visibility::Internet,
+        }
+    }
+
+    /// The reach and joinable this join setting names (the carried choice's and the console's old text forms): Closed
+    /// is LAN and VPN, not joinable.
+    pub fn split(self) -> (Reach, bool) {
+        match self {
+            Visibility::Closed => (Reach::Lan, false),
+            Visibility::Lan => (Reach::Lan, true),
+            Visibility::Internet => (Reach::Anyone, true),
+        }
+    }
+}
+
+/// The network access level (the user's 12-16 ruling): how far joins and browsing reach. LAN and VPN by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Reach {
+    /// Private and local addresses, Tailscale's included ("LAN and VPN").
+    #[default]
+    Lan,
+    /// Any address.
+    Anyone,
+}
+
+impl Reach {
+    /// The row's value: 1 or 2 (0 is no level, so a zeroed row is refused by an edit).
+    pub fn code(self) -> u32 {
+        match self {
+            Reach::Lan => 1,
+            Reach::Anyone => 2,
+        }
+    }
+
+    /// The level a row's value names; `None` for any other.
+    pub fn of_code(c: u32) -> Option<Self> {
+        match c {
+            1 => Some(Reach::Lan),
+            2 => Some(Reach::Anyone),
+            _ => None,
+        }
+    }
+
+    /// The text form (the carried choice, the console): `lan`, `anyone`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reach::Lan => "lan",
+            Reach::Anyone => "anyone",
+        }
+    }
+
+    /// The level a text form names (case-insensitive); `internet` is read as Anyone.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lan" => Some(Reach::Lan),
+            "anyone" | "internet" => Some(Reach::Anyone),
+            _ => None,
+        }
+    }
+
+    /// What a player reads: "LAN and VPN", "Anyone".
+    pub fn label(self) -> &'static str {
+        match self {
+            Reach::Lan => "LAN and VPN",
+            Reach::Anyone => "Anyone",
+        }
+    }
 }
 
 /// The world's access row: world state, so an admin's edit changes it and every member takes it at that edit's frame,
-/// as [`Limits`]. On the `World settings` root. Only an admin changes it, and only to a value
-/// [`Visibility::of_code`] names. The first row in id order counts ([`World::visibility`](crate::World::visibility));
-/// without one, Closed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+/// as [`Limits`]. On the `World settings` root. Only an admin changes it, and only to values its fields name. The first
+/// row in id order counts; without one, the world takes no join and isn't browsable.
+///
+/// Three settings, independent (the user's 12-16 ruling, "two separate toggles, "joinable" and "browsable", and then
+/// a separate network access level"):
+/// - `reach` ([`Reach::code`]): how far joins and browsing reach, LAN and VPN or anyone; it bounds both (the user:
+///   "if the session is lan/vpn only, browsable is also lan/vpn only").
+/// - `joinable` (0 or 1): whether a player may join ([`World::visibility`](crate::World::visibility) is Closed when
+///   not).
+/// - `browsable` (0 or 1; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
+///   list this domain's objects and copy them out, within the reach. Each member's machine reads it from its own
+///   replica and decides alone whether it answers a browse ([`World::browsable`](crate::World::browsable)).
+/// - `private` (0 or 1; the user's 12-16 ruling, "a new setting for domains, to be "private" / "invite only""): not
+///   listed or announced, reached by invited players only. Carried here so the row's layout moves once; what it does
+///   is the Private item's (@browser-eng), and nothing in this slice reads it.
+///
+/// Every preset starts at LAN and VPN, joinable, not browsable, not private (C10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct Access {
-    /// [`Visibility::code`].
-    pub visibility: u32,
+    /// [`Reach::code`].
+    pub reach: u32,
+    /// 1 if a player may join, else 0.
+    pub joinable: u32,
+    /// 1 if the domain may be browsed without joining, else 0.
+    pub browsable: u32,
+    /// 1 if the domain is private (invite only), else 0.
+    pub private: u32,
+}
+
+impl Default for Access {
+    /// A preset's start: LAN and VPN, joinable, not browsable, not private.
+    fn default() -> Self {
+        Access { reach: Reach::Lan.code(), joinable: 1, browsable: 0, private: 0 }
+    }
+}
+
+impl Access {
+    /// Whether every field holds a value it names (an edit can't write any other).
+    pub fn valid(&self) -> bool {
+        Reach::of_code(self.reach).is_some() && self.joinable <= 1 && self.browsable <= 1 && self.private <= 1
+    }
 }
 
 impl Component for Access {
     const ID: ComponentId = ids::ACCESS;
     const NAME: &'static str = "Access";
     fn fields() -> Vec<FieldDesc> {
-        fields![Access; "visibility": visibility, U32, 1;]
+        fields![Access;
+            "reach": reach, U32, 1; "joinable": joinable, U32, 1; "browsable": browsable, U32, 1; "private": private, U32, 1;
+        ]
     }
 }
 
@@ -752,17 +861,27 @@ impl crate::World {
         self.insert(id, access)
     }
 
-    /// Who may join by address (M2): the first [`Access`] row's level, in id order; Closed without one, or for a
-    /// value no level names (an edit can't write one; see `apply`).
+    /// The first [`Access`] row, in id order, if it holds values its fields name (an edit can't write others; see
+    /// `apply`).
+    pub fn access(&self) -> Option<Access> {
+        self.store.registry().get(ids::ACCESS)?;
+        self.store.iter::<Access>().min_by_key(|(id, _)| *id).map(|(_, a)| *a).filter(Access::valid)
+    }
+
+    /// Who may join by address (M2), as the join paths read it: Closed without an Access row or when it isn't
+    /// joinable, else its reach's level ([`Visibility::of`]).
     pub fn visibility(&self) -> Visibility {
-        if self.store.registry().get(ids::ACCESS).is_none() {
-            return Visibility::Closed;
-        }
-        self.store
-            .iter::<Access>()
-            .min_by_key(|(id, _)| *id)
-            .and_then(|(_, a)| Visibility::of_code(a.visibility))
-            .unwrap_or_default()
+        self.access().map_or(Visibility::Closed, |a| Visibility::of(self.reach(), a.joinable == 1))
+    }
+
+    /// How far joins and browsing reach (the network access level); LAN and VPN without an Access row.
+    pub fn reach(&self) -> Reach {
+        self.access().and_then(|a| Reach::of_code(a.reach)).unwrap_or_default()
+    }
+
+    /// Whether the domain may be browsed without joining (Q6), within [`World::reach`]; off without an Access row.
+    pub fn browsable(&self) -> bool {
+        self.access().is_some_and(|a| a.browsable == 1)
     }
 }
 

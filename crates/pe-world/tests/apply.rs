@@ -1148,40 +1148,66 @@ fn an_admin_changes_the_shape_limit_with_an_edit_and_no_one_else_may() {
 /// new plane, Closed.
 #[test]
 fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
-    use pe_world::components::{Access, Visibility};
+    use pe_world::components::{Access, Reach, Visibility};
     let mut f = fx();
-    assert_eq!(f.w.visibility(), Visibility::Closed, "no row");
+    assert_eq!((f.w.visibility(), f.w.reach(), f.w.browsable()), (Visibility::Closed, Reach::Lan, false), "no row");
     f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
     let id = ObjectId::from_u128(9_998);
     f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
-    f.w.set_access(id, Access::default()).expect("its access row");
-    assert_eq!(f.w.visibility(), Visibility::Closed);
-    let set = |v: u32| Op::SetRow { id: Target::Existing(id), row: row(Access { visibility: v }) };
-    let theirs = apply(&mut f.w, &entry(&mut f.b, &tx(vec![set(Visibility::Internet.code())]))).0;
+    let shut = Access { joinable: 0, ..Access::default() };
+    f.w.set_access(id, shut).expect("its access row");
+    assert_eq!(f.w.visibility(), Visibility::Closed, "not joinable");
+    let set = |a: Access| Op::SetRow { id: Target::Existing(id), row: row(a) };
+    let open = Access { reach: Reach::Anyone.code(), ..Access::default() };
+    let theirs = apply(&mut f.w, &entry(&mut f.b, &tx(vec![set(open)]))).0;
     assert_eq!(refused(&theirs), (None, Reason::NoPermission), "a guest can't open the world");
-    assert_eq!(
-        refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(3)]))).0),
-        (None, Reason::Invalid { field: None })
-    );
+    // Each field holds only the values it names: a reach of 0 or 3, a joinable or browsable of 2.
+    for bad in [
+        Access { reach: 0, ..Access::default() },
+        Access { reach: 3, ..Access::default() },
+        Access { joinable: 2, ..Access::default() },
+        Access { browsable: 2, ..Access::default() },
+        Access { private: 2, ..Access::default() },
+    ] {
+        assert_eq!(
+            refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(bad)]))).0),
+            (None, Reason::Invalid { field: None }),
+            "{bad:?}"
+        );
+    }
     assert_eq!(f.w.visibility(), Visibility::Closed, "nothing changed");
-    let lan = apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(Visibility::Lan.code())]))).0;
+    let lan = apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(Access::default())]))).0;
     assert!(matches!(lan, Outcome::Applied { .. }), "{lan:?}");
     assert_eq!(f.w.visibility(), Visibility::Lan);
     // A second Access row, even an admin's, is refused: the settings root's is the world's only one.
-    let second = Op::Create {
-        new: 0,
-        parent: Target::Root,
-        index: None,
-        rows: vec![row(Transform::at(at(1.0))), row(Access { visibility: Visibility::Closed.code() })],
-    };
+    let second =
+        Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![row(Transform::at(at(1.0))), row(shut)] };
     assert_eq!(
         refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![second]))).0),
         (None, Reason::Invalid { field: None })
     );
     assert_eq!(f.w.visibility(), Visibility::Lan);
+    // (Q6) The three settings are independent: browsable while not joinable, at Anyone.
+    let browse = Access { reach: Reach::Anyone.code(), joinable: 0, browsable: 1, private: 0 };
+    let theirs = apply(&mut f.w, &entry(&mut f.b, &tx(vec![set(browse)]))).0;
+    assert_eq!(refused(&theirs), (None, Reason::NoPermission), "a guest can't make it browsable");
+    assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(browse)]))).0, Outcome::Applied { .. }));
+    assert_eq!((f.w.visibility(), f.w.reach(), f.w.browsable()), (Visibility::Closed, Reach::Anyone, true));
+    // Private is carried, an admin's to set, and changes nothing else here (the Private item gives it meaning).
+    let private = Access { private: 1, ..browse };
+    assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![set(private)]))).0, Outcome::Applied { .. }));
+    assert_eq!(f.w.access().map(|a| a.private), Some(1));
+    assert_eq!((f.w.visibility(), f.w.reach(), f.w.browsable()), (Visibility::Closed, Reach::Anyone, true));
+    // The old text forms (the carried choice, the console) split into a reach and joinable.
     for v in [Visibility::Closed, Visibility::Lan, Visibility::Internet] {
         assert_eq!((Visibility::of_code(v.code()), Visibility::parse(v.as_str())), (Some(v), Some(v)));
+        let (r, j) = v.split();
+        assert_eq!(Visibility::of(r, j), v);
     }
     assert_eq!(Visibility::parse(" LAN "), Some(Visibility::Lan));
     assert_eq!(Visibility::parse("friends"), None);
+    assert_eq!(
+        (Reach::parse("Internet"), Reach::parse("anyone"), Reach::parse("x")),
+        (Some(Reach::Anyone), Some(Reach::Anyone), None)
+    );
 }

@@ -35,13 +35,19 @@ use pe_render::gnomon::{PageHit, PageView};
 use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
-use pe_world::components::Visibility;
+use pe_world::components::Reach;
 
 use crate::browse::{Listing, Row as Domain};
 
 /// The page's first id.
 pub const BASE: u32 = 0x2_0000;
-const VIS: u32 = BASE + 1; // + Visibility::code()
+/// Joinable off (+ 0) and on (+ 1); the network level, LAN and VPN (+ 0) and Anyone (+ 1).
+const JOIN: u32 = BASE + 1;
+const NET: u32 = BASE + 3;
+/// (Q6) Browsable off (+ 0) and on (+ 1).
+const BROWSE: u32 = BASE + 5;
+/// (Q6) This machine answers browse requests: off (+ 0) and on (+ 1). A local setting, not the world's.
+const ANSWER: u32 = BASE + 7;
 const ADD: u32 = BASE + 10;
 const JOIN_TYPED: u32 = BASE + 11;
 const CLEAR_TYPED: u32 = BASE + 12;
@@ -50,6 +56,8 @@ const PASTE: u32 = BASE + 13;
 const FIELD: u32 = BASE + 14;
 /// Connect to the typed address in the background (B7).
 const CONNECT_TYPED: u32 = BASE + 15;
+/// (Q6) Browse the typed address without joining it.
+const BROWSE_TYPED: u32 = BASE + 16;
 const FAV_JOIN: u32 = BASE + 0x100;
 const FAV_FORGET: u32 = BASE + 0x200;
 const LAN_JOIN: u32 = BASE + 0x300;
@@ -63,9 +71,35 @@ const REC_CONNECT: u32 = BASE + 0x900;
 const DISCONNECT: u32 = BASE + 0xa00;
 /// A connected domain's Travel, by its slot (in its row, or in a row for the same domain).
 const TRAVEL: u32 = BASE + 0xb00;
-const LAST: u32 = BASE + 0xc00;
+/// (Q6) Browse a row's domain without joining it, by its slot.
+const FAV_BROWSE: u32 = BASE + 0xc00;
+const LAN_BROWSE: u32 = BASE + 0xd00;
+const REC_BROWSE: u32 = BASE + 0xe00;
+const LAST: u32 = BASE + 0xf00;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
+/// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
+pub const BROWSABLE_SAYS: &str = "Lets players who could join copy unprotected objects without joining.";
+/// What the Browsable switch says in the home, which is the player's inventory (the coordinator, after
+/// @fable-reviewer's and @design-reviewer's L2).
+pub const BROWSABLE_SAYS_HOME: &str =
+    "Lets players who could join copy unprotected objects without joining. Your home is your inventory.";
+/// (Q6) What the local switch does, under it: no rule obliges a member to serve (fable-reviewer).
+pub const ANSWERS_SAYS: &str =
+    "Whether this machine lists and copies for players browsing while the domain is browsable.";
+/// (Q6) The served-copy lines the page shows at most.
+pub const SERVED_ROWS: usize = 3;
+
+/// How long ago `then` was at `now` (Unix seconds), in a player's words.
+fn ago(now: u64, then: u64) -> String {
+    match now.saturating_sub(then) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
 /// The slots a page hands out before it starts over (each list's ids span this many).
 const SLOTS: u32 = 0x100;
 /// The longest address typed or pasted.
@@ -74,9 +108,12 @@ pub const MAX_TYPED: usize = 64;
 /// What the page reads each frame besides its own state.
 pub struct Ctx<'a> {
     pub listing: Option<&'a Listing>,
-    /// Who may join this session's world now, if it has an Access row; with the last change's result.
-    pub visibility: Option<Visibility>,
-    pub visibility_status: Option<String>,
+    /// This session's world's access settings now (joinable, the network level, browsable), if it has an Access
+    /// row; with each one's last change's result.
+    pub access: Option<crate::address::AccessNow>,
+    pub access_status: crate::address::AccessStatus,
+    /// This session is the player's home (the Browsable row says it is their inventory).
+    pub home: bool,
     /// A swap under way (no joins then), and the last failure.
     pub busy: bool,
     pub failure: Option<String>,
@@ -95,6 +132,10 @@ pub struct Ctx<'a> {
     pub behind_s: Option<u32>,
     /// (B7) The present domain's line, which a row's card may name.
     pub here_line: Option<[u8; 32]>,
+    /// (Q6) Whether this machine answers browse requests (crate::serve::answers), and the newest copies taken from it
+    /// with how many lines its log holds.
+    pub answers: bool,
+    pub served: (Vec<crate::serve::Served>, usize),
 }
 
 /// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
@@ -119,7 +160,17 @@ pub enum Action {
     Disconnect(u32),
     /// (B7) Be present in the connected domain with this id.
     Travel(u32),
-    SetVisibility(Visibility),
+    /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
+    /// one if one is known; the name is what the page called it.
+    Browse(crate::address::Target, Option<MemberKey>, String),
+    /// Whether players may join (an admin's edit).
+    SetJoinable(bool),
+    /// How far joins and browsing reach (an admin's edit).
+    SetReach(Reach),
+    /// (Q6) Turn browsing without joining on or off (an admin's edit).
+    SetBrowsable(bool),
+    /// (Q6) Whether this machine answers browse requests (its own setting, nobody else's).
+    SetAnswers(bool),
     Favourite(Domain),
     AddFavourite(String),
     Forget(String),
@@ -263,6 +314,12 @@ impl SessionsPage {
         Button { id, label: label.into(), enabled }
     }
 
+    /// (Q6) A row's Browse: on while its card says browsable and it answered from an address, off for a favourite whose
+    /// key changed (a browse pins the card's key).
+    fn browse_button(id: u32, d: &Domain) -> Button {
+        Button { id, label: "Browse".into(), enabled: d.browsable && d.at.is_some() && !d.key_changed }
+    }
+
     /// (B7) A row's Connect: on for a domain that can be joined, with room for another, and no swap under way.
     fn connect_button(id: u32, joinable: bool, ctx: &Ctx) -> Button {
         Button { id, label: "Connect".into(), enabled: joinable && ctx.connect_room && !ctx.busy }
@@ -290,27 +347,88 @@ impl SessionsPage {
     pub fn spec(&mut self, ctx: &Ctx) -> ListSpec {
         let now = ctx.now_unix;
         let mut sections = Vec::new();
-        // This domain: who may join, and the plain page's buttons.
+        // This domain: its three access settings (the user's 12-16 ruling: "two separate toggles, "joinable" and
+        // "browsable", and then a separate network access level"), and the plain page's buttons. Each row shows its
+        // own last change's result (@design-reviewer's L1), else what it does.
         let mut here = Vec::new();
-        if let Some(v) = ctx.visibility {
-            let buttons = [Visibility::Closed, Visibility::Lan, Visibility::Internet]
-                .into_iter()
-                .map(|x| {
-                    let label = match x {
-                        Visibility::Closed => "Closed",
-                        Visibility::Lan => "LAN",
-                        Visibility::Internet => "Internet",
-                    };
-                    let label = if x == v { format!("• {label}") } else { label.to_string() };
-                    Button { id: VIS + x.code(), label, enabled: x != v && !ctx.busy }
-                })
-                .collect();
+        if let Some(a) = ctx.access {
+            let pick = |base: u32, now: u32, labels: [&str; 2]| -> Vec<Button> {
+                (0..2)
+                    .map(|x| Button {
+                        id: base + x,
+                        label: if x == now { format!("• {}", labels[x as usize]) } else { labels[x as usize].into() },
+                        enabled: x != now && !ctx.busy,
+                    })
+                    .collect()
+            };
+            let said = |s: &Option<String>, or: &str| s.clone().unwrap_or_else(|| or.into());
+            let on_off = |b: bool| if b { "on" } else { "off" };
+            let join_says =
+                if a.joinable { "Players can join at this machine's address" } else { "Nobody can join now" };
             here.push(Row {
-                text: format!("Who may join: {}", v.label()),
-                detail: ctx.visibility_status.clone().unwrap_or_else(|| "Any admin can change it".into()),
+                text: format!("Joinable: {}", on_off(a.joinable)),
+                detail: said(&ctx.access_status.joinable, join_says),
                 dim: false,
-                buttons,
+                buttons: pick(JOIN, u32::from(a.joinable), ["Off", "On"]),
             });
+            here.push(Row {
+                text: format!("Network: {}", a.reach.label()),
+                detail: said(&ctx.access_status.reach, "How far joining and browsing reach"),
+                dim: false,
+                buttons: pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]),
+            });
+            here.push(Row {
+                text: format!("Browsable: {}", on_off(a.browsable)),
+                detail: said(&ctx.access_status.browsable, if ctx.home { BROWSABLE_SAYS_HOME } else { BROWSABLE_SAYS }),
+                dim: false,
+                buttons: pick(BROWSE, u32::from(a.browsable), ["Off", "On"]),
+            });
+            // (Q6) This machine's own switch, and the copies taken from it (on this machine only).
+            here.push(Row {
+                text: format!("This machine answers browsing: {}", on_off(ctx.answers)),
+                detail: ANSWERS_SAYS.into(),
+                dim: false,
+                // Its own buttons: a local setting, not an edit, so a swap under way doesn't disable it
+                // (@design-reviewer's Low: `pick` would).
+                buttons: (0..2u32)
+                    .map(|x| {
+                        let label = ["Off", "On"][x as usize];
+                        let now = u32::from(ctx.answers);
+                        Button {
+                            id: ANSWER + x,
+                            label: if x == now { format!("• {label}") } else { label.into() },
+                            enabled: x != now,
+                        }
+                    })
+                    .collect(),
+            });
+            let (lines, all) = &ctx.served;
+            if lines.is_empty() {
+                here.push(Row {
+                    text: "Copies taken from this machine: none".into(),
+                    detail: String::new(),
+                    dim: true,
+                    buttons: Vec::new(),
+                });
+            }
+            for (i, s) in lines.iter().enumerate() {
+                let times = if s.count > 1 { format!(" ({} times)", s.count) } else { String::new() };
+                let more = if i == 0 && *all > lines.len() {
+                    format!(" · {} more", all - lines.len())
+                } else {
+                    String::new()
+                };
+                here.push(Row {
+                    text: if i == 0 {
+                        format!("Copies taken from this machine: {}{times}", s.name)
+                    } else {
+                        format!("{}{times}", s.name)
+                    },
+                    detail: format!("by {}, {}{more}", crate::leave::player(s.key), ago(now, s.last_unix_s)),
+                    dim: false,
+                    buttons: Vec::new(),
+                });
+            }
         }
         // The plain page's buttons, three to a row so they never cover the text; its lines as the rows' text.
         let chunks: Vec<&[Button]> = ctx.session_buttons.chunks(3).collect();
@@ -375,7 +493,8 @@ impl SessionsPage {
                     let joinable = d.at.is_some() && d.not_joinable.is_none();
                     let join = self.join_button(REC_JOIN + i, !ctx.busy && joinable, false, now);
                     let [a, b] = self.join_buttons(d, join, Self::connect_button(REC_CONNECT + i, joinable, ctx), ctx);
-                    vec![a, b, Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() }]
+                    let save = Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() };
+                    vec![a, b, Self::browse_button(REC_BROWSE + i, d), save]
                 },
             })
             .collect();
@@ -403,7 +522,7 @@ impl SessionsPage {
                     );
                     let connect = Self::connect_button(FAV_CONNECT + i, d.not_joinable.is_none(), ctx);
                     let [a, b] = self.join_buttons(d, join, connect, ctx);
-                    vec![a, b, Button::new(FAV_FORGET + i, "Forget")]
+                    vec![a, b, Self::browse_button(FAV_BROWSE + i, d), Button::new(FAV_FORGET + i, "Forget")]
                 },
             })
             .collect();
@@ -423,7 +542,7 @@ impl SessionsPage {
                     let join = self.join_button(LAN_JOIN + i, !ctx.busy && d.not_joinable.is_none(), false, now);
                     let connect = Self::connect_button(LAN_CONNECT + i, d.not_joinable.is_none(), ctx);
                     let [a, b] = self.join_buttons(d, join, connect, ctx);
-                    vec![a, b, Button::new(LAN_SAVE + i, "Save")]
+                    vec![a, b, Self::browse_button(LAN_BROWSE + i, d), Button::new(LAN_SAVE + i, "Save")]
                 },
             })
             .collect();
@@ -441,6 +560,7 @@ impl SessionsPage {
             buttons: vec![
                 self.join_button(JOIN_TYPED, valid && !ctx.busy, false, now),
                 Self::connect_button(CONNECT_TYPED, valid, ctx),
+                Button { id: BROWSE_TYPED, label: "Browse".into(), enabled: valid },
                 Button { id: ADD, label: "Save".into(), enabled: valid },
                 Button { id: CLEAR_TYPED, label: "Clear".into(), enabled: !self.typed.is_empty() },
                 Button { id: PASTE, label: "Paste".into(), enabled: true },
@@ -461,7 +581,7 @@ impl SessionsPage {
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
     pub fn press(&mut self, id: u32, now_unix: u64) -> Option<Action> {
         // The box and its own buttons keep the keyboard; any other press lets go.
-        self.focused = matches!(id, FIELD | JOIN_TYPED | CONNECT_TYPED | ADD | CLEAR_TYPED | PASTE)
+        self.focused = matches!(id, FIELD | JOIN_TYPED | CONNECT_TYPED | BROWSE_TYPED | ADD | CLEAR_TYPED | PASTE)
             && (self.focused || id == FIELD);
         let asked = self.confirm.take().is_some_and(|(c, until)| c == id && now_unix <= until);
         let ask_first = |s: &mut Self| {
@@ -476,7 +596,10 @@ impl SessionsPage {
                 self.typed.clear();
                 None
             }
-            v if (VIS..VIS + 3).contains(&v) => Visibility::of_code(v - VIS).map(Action::SetVisibility),
+            v if v == JOIN || v == JOIN + 1 => Some(Action::SetJoinable(v == JOIN + 1)),
+            v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Lan } else { Reach::Anyone })),
+            v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
+            v if v == ANSWER || v == ANSWER + 1 => Some(Action::SetAnswers(v == ANSWER + 1)),
             JOIN_TYPED => match crate::address::parse_target(&self.typed) {
                 Ok(a) if asked => Some(Action::Join(a, None)),
                 Ok(_) => ask_first(self),
@@ -492,7 +615,30 @@ impl SessionsPage {
                     None
                 }
             },
+            BROWSE_TYPED => match crate::address::parse_target(&self.typed) {
+                Ok(a) => Some(Action::Browse(a, None, self.typed.trim().to_string())),
+                Err(e) => {
+                    self.message = Some(e);
+                    None
+                }
+            },
             ADD => Some(Action::AddFavourite(self.typed.trim().to_string())),
+            // (Q6) A row's Browse: its card's address and key, as its Connect's.
+            i if (FAV_BROWSE..FAV_BROWSE + SLOTS).contains(&i) => {
+                let d = self.favourites.iter().find(|(s, _)| *s == i - FAV_BROWSE)?.1.clone();
+                d.browsable.then_some(())?;
+                Some(Action::Browse(d.at?.into(), d.key, d.label))
+            }
+            i if (LAN_BROWSE..LAN_BROWSE + SLOTS).contains(&i) => {
+                let d = self.lan.iter().find(|(s, _)| *s == i - LAN_BROWSE)?.1.clone();
+                d.browsable.then_some(())?;
+                Some(Action::Browse(d.at?.into(), d.key, d.label))
+            }
+            i if (REC_BROWSE..REC_BROWSE + SLOTS).contains(&i) => {
+                let d = self.recent.iter().find(|(s, _)| *s == i - REC_BROWSE)?.1.clone();
+                d.browsable.then_some(())?;
+                Some(Action::Browse(d.at?.into(), d.key, d.label))
+            }
             i if (FAV_CONNECT..FAV_CONNECT + SLOTS).contains(&i) => {
                 let d = self.favourites.iter().find(|(s, _)| *s == i - FAV_CONNECT)?.1.clone();
                 let a =
@@ -666,6 +812,7 @@ mod tests {
             key: Some(MemberKey([3; 32])),
             key_changed: false,
             line: None,
+            browsable: false,
             favourite: false,
             player: None,
         }
@@ -674,8 +821,9 @@ mod tests {
     fn ctx<'a>(l: &'a Listing) -> Ctx<'a> {
         Ctx {
             listing: Some(l),
-            visibility: Some(Visibility::Closed),
-            visibility_status: None,
+            access: Some(crate::address::AccessNow { reach: Reach::Lan, joinable: false, browsable: false }),
+            access_status: Default::default(),
+            home: false,
             busy: false,
             failure: None,
             session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
@@ -686,6 +834,8 @@ mod tests {
             connect_room: true,
             behind_s: None,
             here_line: None,
+            answers: true,
+            served: (Vec::new(), 0),
         }
     }
 
@@ -723,13 +873,14 @@ mod tests {
         let (a, b) = (&rec.rows[0], &rec.rows[1]);
         assert_eq!(a.text, crate::leave::capitalized(crate::leave::player(sam)));
         assert_eq!(a.detail, "in Ana's domain · 1 of 2 players · under 10 ms · joinable");
-        assert!(a.buttons[0].enabled && a.buttons[1].enabled && a.buttons[2].enabled, "Join, Connect and Save");
+        assert!(a.buttons[0].enabled && a.buttons[1].enabled && a.buttons[3].enabled, "Join, Connect and Save");
+        assert!(!a.buttons[2].enabled, "Browse: its card doesn't say browsable");
         assert_eq!(b.detail, crate::browse::NOT_ANSWERING);
         assert!(b.buttons.iter().all(|b| !b.enabled), "nothing to join, connect or save");
         for r in &rec.rows {
             assert!(!r.detail.contains("host") && !r.text.contains("host"), "{r:?}");
         }
-        let (join, save) = (a.buttons[0].id, a.buttons[2].id);
+        let (join, save) = (a.buttons[0].id, a.buttons[3].id);
         assert_eq!(p.press(join, 1_000), None, "Join asks first");
         assert_eq!(p.press(join, 1_001), Some(Action::Join(here.at.unwrap().into(), Some(sam))));
         assert_eq!(p.press(save, 1_002), Some(Action::Favourite(here)));
@@ -756,7 +907,7 @@ mod tests {
         let s = p.spec(&ctx(&Listing::default()));
         assert!(!s.keypad, "no keypad (the user, 2026-11-29)");
         let labels: Vec<String> = s.field.unwrap().buttons.into_iter().map(|b| b.label).collect();
-        assert_eq!(labels, ["Join", "Connect", "Save", "Clear", "Paste"]);
+        assert_eq!(labels, ["Join", "Connect", "Browse", "Save", "Clear", "Paste"]);
         assert_eq!(p.press(PASTE, 1_000), Some(Action::Paste));
         p.paste("192.168.1.20");
         assert_eq!(p.typed(), "192.168.1.20");
@@ -815,7 +966,7 @@ mod tests {
         p.press(FIELD, 1_008);
         p.press(CLEAR_TYPED, 1_008);
         assert!(p.focused() && p.typed().is_empty());
-        p.press(VIS + Visibility::Closed.code(), 1_009);
+        p.press(JOIN, 1_009);
         assert!(!p.focused());
         // Without a keyboard (VR) the box is no button and shows no caret.
         p.press(FIELD, 1_010);
@@ -838,12 +989,66 @@ mod tests {
         assert!(
             b.contains(&(FAV_JOIN, true)) && b.contains(&(LAN_JOIN + 1, false)) && b.contains(&(LAN_JOIN + 2, true))
         );
-        assert!(b.contains(&(VIS + Visibility::Closed.code(), false)), "the current level isn't pressable");
-        assert!(b.contains(&(VIS + Visibility::Lan.code(), true)));
+        assert!(b.contains(&(JOIN, false)) && b.contains(&(JOIN + 1, true)), "the current setting isn't pressable");
         assert!(b.contains(&(crate::menu::id::NEW_SESSION, true)), "the plain page's buttons stay");
         let busy = Ctx { busy: true, ..ctx(&l) };
         assert!(ids(&p.spec(&busy)).iter().filter(|(id, _)| *id == FAV_JOIN || *id == LAN_JOIN + 2).all(|(_, e)| !e));
-        assert_eq!(p.press(VIS + Visibility::Lan.code(), 1_000), Some(Action::SetVisibility(Visibility::Lan)));
+        assert_eq!(p.press(JOIN + 1, 1_000), Some(Action::SetJoinable(true)));
+        // The three settings, each its own row and switch (the user's 12-16 ruling); each row says what it does,
+        // or its own last result.
+        let rows = |s: &ListSpec| -> Vec<(String, String)> {
+            s.sections.iter().flat_map(|x| &x.rows).map(|r| (r.text.clone(), r.detail.clone())).collect()
+        };
+        assert!(b.contains(&(NET, false)) && b.contains(&(NET + 1, true)), "{b:?}");
+        assert!(b.contains(&(BROWSE, false)) && b.contains(&(BROWSE + 1, true)), "{b:?}");
+        let r = rows(&s);
+        assert!(r.contains(&("Joinable: off".into(), "Nobody can join now".into())), "{r:?}");
+        assert!(r.iter().any(|(t, _)| t == "Network: LAN and VPN"), "{r:?}");
+        assert!(r.contains(&("Browsable: off".into(), BROWSABLE_SAYS.into())), "{r:?}");
+        assert_eq!(p.press(NET + 1, 1_000), Some(Action::SetReach(Reach::Anyone)));
+        assert_eq!(p.press(BROWSE + 1, 1_000), Some(Action::SetBrowsable(true)));
+        let open = crate::address::AccessNow { reach: Reach::Anyone, joinable: true, browsable: true };
+        let status =
+            crate::address::AccessStatus { browsable: Some("Browsable: on (…)".into()), ..Default::default() };
+        let on = p.spec(&Ctx { access: Some(open), access_status: status, home: true, ..ctx(&l) });
+        let b = ids(&on);
+        assert!(b.contains(&(JOIN, true)) && b.contains(&(JOIN + 1, false)));
+        assert!(b.contains(&(NET, true)) && b.contains(&(NET + 1, false)));
+        assert!(b.contains(&(BROWSE, true)) && b.contains(&(BROWSE + 1, false)));
+        let r = rows(&on);
+        assert!(r.contains(&("Browsable: on".into(), "Browsable: on (…)".into())), "its own result: {r:?}");
+        assert!(r.contains(&("Joinable: on".into(), "Players can join at this machine's address".into())), "{r:?}");
+        let home = p.spec(&Ctx { access: Some(open), home: true, ..ctx(&l) });
+        assert!(rows(&home).iter().any(|(_, d)| d == BROWSABLE_SAYS_HOME), "the home says it is the inventory");
+        assert_eq!(p.press(BROWSE, 1_000), Some(Action::SetBrowsable(false)));
+        assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Lan)));
+        let none = p.spec(&Ctx { access: None, ..ctx(&l) });
+        let gone = |id: u32| !ids(&none).iter().any(|(i, _)| *i == id);
+        assert!([JOIN, JOIN + 1, NET, NET + 1, BROWSE, BROWSE + 1].into_iter().all(gone), "no Access row: no switch");
+        // (Q6) This machine's own switch: on by default, the same off whatever the busy state (it is no edit), and
+        // the copies taken from it with the player who took each, newest first, a repeat counted.
+        assert!(ids(&s).contains(&(ANSWER, true)) && ids(&s).contains(&(ANSWER + 1, false)));
+        assert!(rows(&s).contains(&("This machine answers browsing: on".into(), ANSWERS_SAYS.into())));
+        assert!(rows(&s).iter().any(|(t, _)| t == "Copies taken from this machine: none"));
+        let busy = p.spec(&Ctx { busy: true, ..ctx(&l) });
+        assert!(ids(&busy).contains(&(ANSWER, true)), "a swap under way doesn't disable this machine's own switch");
+        assert!(ids(&busy).contains(&(BROWSE + 1, false)), "while the world's switches wait");
+        assert_eq!(p.press(ANSWER, 1_000), Some(Action::SetAnswers(false)));
+        assert_eq!(p.press(ANSWER + 1, 1_000), Some(Action::SetAnswers(true)));
+        let k = MemberKey([5; 32]);
+        let lamp = crate::serve::Served { key: k, name: "Lamp".into(), count: 3, last_unix_s: 940 };
+        let crate_ = crate::serve::Served { key: k, name: "Crate".into(), count: 1, last_unix_s: 900 };
+        let taken = p.spec(&Ctx { answers: false, served: (vec![lamp, crate_], 5), ..ctx(&l) });
+        let r = rows(&taken);
+        assert!(r.iter().any(|(t, _)| t == "This machine answers browsing: off"), "{r:?}");
+        let who = crate::leave::player(k);
+        assert!(
+            r.iter().any(|(t, d)| t == "Copies taken from this machine: Lamp (3 times)"
+                && d.starts_with(&format!("by {who}, "))
+                && d.ends_with(" · 3 more")),
+            "{r:?}"
+        );
+        assert!(r.iter().any(|(t, d)| t == "Crate" && d.starts_with(&format!("by {who}, "))), "{r:?}");
         assert_eq!(p.press(LAN_SAVE + 2, 1_000), Some(Action::Favourite(l.lan[1].clone())));
         assert_eq!(p.press(FAV_FORGET, 1_000), Some(Action::Forget("10.0.0.1:24642".into())));
         assert_eq!(p.press(LAN_JOIN + 2, 1_000), None);
@@ -1085,5 +1290,44 @@ mod tests {
             assert!(owns(b.id));
         }
         assert!(!owns(pe_render::page_list::KEY_BASE), "no keypad");
+    }
+
+    /// (Q6 slice 3b) A row whose card says browsable offers Browse, which browses its card's address with its key and
+    /// name; a row whose card doesn't has it off, and pressing it does nothing; the typed address browses too, its key
+    /// left to its card. Red with no Browse button.
+    #[test]
+    fn a_browsable_row_offers_browse_and_a_press_browses_it() {
+        let ana = MemberKey([4; 32]);
+        let row = |label: &str, at: &str, browsable| Domain {
+            address: at.into(),
+            at: Some(at.parse().unwrap()),
+            label: label.into(),
+            players: Some((1, 8)),
+            ping_ms: Some(3),
+            not_joinable: None,
+            key: Some(ana),
+            key_changed: false,
+            line: Some([2; 32]),
+            browsable,
+            favourite: false,
+            player: None,
+        };
+        let l = Listing {
+            lan: vec![row("Ana's domain", "10.0.0.3:24642", true), row("Sam's domain", "10.0.0.4:24642", false)],
+            ..Listing::default()
+        };
+        let mut p = SessionsPage::default();
+        let s = p.spec(&ctx(&l));
+        let lan = &s.sections.iter().find(|x| x.heading == "On this network").unwrap().rows;
+        let browse = |r: &Row| r.buttons.iter().find(|b| b.label == "Browse").cloned().expect("a Browse button");
+        assert!(browse(&lan[0]).enabled, "browsable: on");
+        assert!(!browse(&lan[1]).enabled, "not browsable: off");
+        assert_eq!(
+            p.press(browse(&lan[0]).id, 1_000),
+            Some(Action::Browse(at("10.0.0.3:24642"), Some(ana), "Ana's domain".into()))
+        );
+        assert_eq!(p.press(browse(&lan[1]).id, 1_000), None);
+        p.paste("10.0.0.9");
+        assert_eq!(p.press(BROWSE_TYPED, 1_000), Some(Action::Browse(at("10.0.0.9:24642"), None, "10.0.0.9".into())));
     }
 }

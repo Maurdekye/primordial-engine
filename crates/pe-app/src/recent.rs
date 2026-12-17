@@ -42,11 +42,11 @@ pub struct Recent {
     pub list: Vec<Player>,
 }
 
-fn hex32(k: &[u8; 32]) -> String {
+pub(crate) fn hex32(k: &[u8; 32]) -> String {
     k.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn unhex32(s: &str) -> Option<[u8; 32]> {
     let b = s.as_bytes();
     if b.len() != 64 || !s.is_ascii() {
         return None;

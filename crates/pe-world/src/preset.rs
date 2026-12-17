@@ -507,7 +507,7 @@ fn plane_transaction(blobs: &BlobStore, origin: Pos) -> Transaction {
     // The world's limits, on a root of their own and as the last op, so the course's and the templates' objects
     // keep their ids (@world-model).
     let limits = crate::components::Limits { max_shapes: crate::edit::MAX_SHAPES as u32 };
-    let access = crate::components::Access { visibility: crate::components::Visibility::Lan.code() };
+    let access = crate::components::Access::default();
     create(
         &mut ops,
         Target::Root,
@@ -625,7 +625,7 @@ fn transaction(seed: u64, blobs: &BlobStore, origin: Pos, balls: usize) -> Trans
         create(&mut ops, under, rows);
     }
     // Who may join by address, on a root of its own and as the last op, so the pit's objects keep their ids.
-    let access = crate::components::Access { visibility: crate::components::Visibility::Lan.code() };
+    let access = crate::components::Access::default();
     create(
         &mut ops,
         Target::Root,

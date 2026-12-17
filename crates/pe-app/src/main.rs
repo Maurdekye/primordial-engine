@@ -489,7 +489,7 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 }
                 continue;
             }
-            // Who may join by address (M2, C12): `visibility`, or `visibility closed|lan|internet` (an admin's edit).
+            // The domain's access (M2, C12; Q6): `visibility`, or a change (an admin's edit; AccessEdit::on_command).
             if line == "visibility" || line.starts_with("visibility ") {
                 match pe_app::address::access() {
                     Some(a) => match a.on_command(&line["visibility".len()..]) {
@@ -630,7 +630,8 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
             }
             pe_app::err!(
                 "pe-app: `{line}` isn't a command here: `quit`, `new`, `join <address>`, `cancel`, \
-                 `status <address>`, `visibility closed|lan|internet`, `hands <routine|file|stop>`, \
+                 `status <address>`, `visibility [closed|lan|internet|joinable on|off|network lan|anyone|\
+                 browsable on|off]`, `hands <routine|file|stop>`, \
                  `spawn box|sphere|capsule|stack [count]|clear`, `fault` (with --arm-fault), `kick <short key>` (with \
                  --arm-kick), `slow <ms>` (with \
                  --slow-frame), `replay` (--check-replay), `hand-mode closed|reach`, `draw latched|simulated`, \
@@ -854,8 +855,14 @@ fn main() {
         // Who may join the sessions this machine opens: its own last choice, carried over every domain change (the
         // user's bug, 11-29), LAN and VPN until it makes one.
         let dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
-        let v = pe_app::address::load_carried(&dir);
-        pe_app::out!("address: who may join the domains this machine opens: {}", v.label());
+        let (reach, joinable) = pe_app::address::load_carried(&dir);
+        // (Q6) Whether this machine answers browse requests, and its log of copies taken from it.
+        pe_app::serve::load_answers(&dir);
+        pe_app::serve::install_log(&dir);
+        // (Q6 slice 3b) Browsing other domains without joining them, as this machine.
+        pe_app::browsing::install(seed);
+        let j = if joinable { "joinable" } else { "not joinable" };
+        pe_app::out!("address: the domains this machine opens: {j}, network {}", reach.label());
     }
     let mcp: Option<session::McpOpts> = mcp_wanted.then(|| {
         let (name, agent, pipe, http) =
@@ -969,6 +976,10 @@ fn main() {
         #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
         drop(audio_trial);
         close_captures(&quit_captures);
+        // (Q6) Browses end, and their endpoint with them, before the sessions stop.
+        if let Some(b) = pe_app::browsing::installed() {
+            b.stop();
+        }
         manager.quit();
     });
 

@@ -736,6 +736,34 @@ pub const INLINE_MAX: usize = 1024;
 /// whose old values grew through a race still fits.
 pub const CARRIED_MAX: usize = 768 * 1024;
 
+/// (Q6) Whether one insert of content whose rows reference `blobs` (each once, with whether a simulation field holds
+/// it) fits one change, by the insert's own rules below: every blob travels in the entry
+/// (`pe_world::inline::is_carried`), and its names' bytes and its carried bytes are within [`INLINE_MAX`] and
+/// [`CARRIED_MAX`]. Why not, if not. A caller that knows only the references (a browse list, which says whether a
+/// root's copy can be placed) judges by this without the bytes.
+pub fn insert_fits(blobs: &[(BlobRef, bool)]) -> Result<(), String> {
+    let (mut names, mut carried) = (0u64, 0u64);
+    for (b, sim) in blobs {
+        if b.is_none() || b.len == 0 {
+            continue;
+        }
+        if !pe_world::inline::is_carried(b, *sim) {
+            return Err("a blob too large to travel in an edit".into());
+        }
+        if b.len > pe_world::inline::MAX_INLINE_BLOB as u64 {
+            carried += b.len;
+        } else {
+            names += b.len;
+        }
+    }
+    for (what, n, limit) in [("names", names, INLINE_MAX), ("meshes or hulls", carried, CARRIED_MAX)] {
+        if n > limit as u64 {
+            return Err(format!("{n} bytes of {what}, more than the {limit} one change may"));
+        }
+    }
+    Ok(())
+}
+
 /// The bytes among `blobs` that travel in the entry (world-model.md 3.4, `pe_world::inline::is_carried`): the
 /// inline-class ones, and those over 256 B a simulation field holds (`sim`), each once, in ascending order of hash. A
 /// display blob over 256 B stays in this machine's store, and the other members fetch it (W7, blobs.md).

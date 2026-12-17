@@ -1553,30 +1553,62 @@ The user's M2 menu ("a minecraft style server browser, where you can enter an ip
 joinable server. no more join codes"), with U4 (manual IP, favourites and LAN only), C12-C14 and
 @coordinator-opus's B1-B7, on @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib
 (`crate::address`; transport.md 6.8). Players see "domain".
-- **Who may join** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), Closed
-  (nobody can join; it was Invite only), LAN and VPN, or Internet. Every preset starts it at **LAN and VPN** (the
-  user's 2a, 11-29; plane version 6, home and tower 2, the ball pit 2, its settings root added last so no ball's id
-  moves), and Closed stays as the way to lock the
-  door (the user's 1a). Any admin changes it with an ordinary edit, and every member takes it at that edit's frame;
-  pe-world refuses a non-admin's change, a value no level names, and a second Access row. The console's `visibility`
-  says it, and `visibility closed|lan|internet` changes it (`address::AccessEdit`, through pe-api as this machine's
-  member, off the console's thread). A world without the row is Closed.
-- **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change that applies
-  is this machine's own choice, kept in `who-may-join.txt` beside the identity (`address::load_carried`; LAN and VPN
-  until it makes one). Every session this machine opens takes it as its first admin edit when the world's level
-  differs (`address::carry_over`); a member that joins takes the domain's level as it is, and applies no carried
-  choice there. A joiner is an admin, so it may change the level too: the change is the domain's, for every member, and, like
-  any change made on this machine, it also becomes this machine's carried choice for the domains it opens later
-  (xr-eng's N3: accepted as is). The Sessions page says the level
-  on every member's status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
+- **The domain's access** is world state: the `Access` row on `/World settings` (pe-world `components::Access`), three
+  settings, independent (the user's ruling of 12-16: "two separate toggles, "joinable" and "browsable", and then a
+  separate network access level"):
+  - **Joinable** (on or off): whether a player may join. Off is what Closed was (nobody can join; the user's 1a), and
+    the join paths still read one join setting, `World::visibility`: Closed when not joinable, else the network level.
+  - **Network** (LAN and VPN, or Anyone): how far joins and browsing reach. It bounds both (the user: "if the session
+    is lan/vpn only, browsable is also lan/vpn only").
+  - **Browsable** (on or off; M2's domain browser Q6, the user's 11-27 ruling): whether a player who isn't a member may
+    list the domain's objects and copy them out, within the network level, whether or not it is joinable. Each member's
+    machine reads it from its own replica and decides alone whether it answers a browse (4.5).
+
+  A fourth field, **private** (0 or 1, the user's 12-16 ruling: "a new setting for domains, to be "private" / "invite
+  only""), is carried in the row and the card so their formats move once; what it does (not listed or announced,
+  reached by invited players only, a home starting Private) is the Private item's (@browser-eng), and nothing reads it
+  yet.
+
+  Every preset starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6, home and
+  tower 2, the ball pit 2, its settings root added last so no ball's id moves). Any admin changes each with an ordinary
+  edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
+  name, and a second Access row. A world without the row takes no join and isn't browsable. The Sessions page shows the
+  three as rows with their switches, **Joinable** (Off, On), **Network** (LAN and VPN, Anyone) and **Browsable** (Off,
+  On), each with its own last change's result, or else what it does; Browsable's says "Lets players who could join copy
+  unprotected objects without joining.", and in the home adds "Your home is your inventory." The console's `visibility`
+  says all three; `visibility joinable on|off`, `visibility network lan|anyone` and `visibility browsable on|off`
+  change one, and the old `visibility closed|lan|internet` sets joinable and the level together
+  (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread).
+- **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
+  takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
+  saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world
+  seen at the file's value, or already there, or given up after 10 s), so a save before the carry can't undo the file
+  and a change any time after it is kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
+- **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
+  the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
+  (`address::load_carried`: `lan joinable` or `anyone closed`; an older build's single word still reads, `closed` as LAN
+  and VPN, not joinable; LAN and VPN, joinable, until it makes one). Every session this machine opens takes it as its
+  first admin edit where the world's settings differ (`address::carry_over`); a member that joins takes the domain's as
+  they are, and applies no carried choice there. A joiner is an admin, so it may change the level too: the change is the
+  domain's, for every member, and, like any change made on this machine, it also becomes this machine's carried choice
+  for the domains it opens later (xr-eng's N3: accepted as is). The Sessions page says the level on every member's
+  status lines ("Who may join: LAN and VPN (join at this machine's address)"), so a closed domain shows.
 - **Every member's card** (`address::Opener`, inside each member's inviter, 4's "Every member takes joins"): once a
-  second the hook reads the present world's visibility and admins. While the world is visible, it sets pe-net's status
-  card (transport.md 6.8), signed with this machine's key: the label (by default "<player>'s domain", after the
-  player who created the session, from its record, so every member's card names the domain alike, before and after
-  that player leaves: `net::domain_label`), the admins, the players and the most it takes, the build, the visibility, whether a join is
-  taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any of that
-  changes, and at least every 30 s. Closed clears it, so nothing answers. pe-net answers only sources the
-  visibility takes.
+  second the hook reads the present world's access settings and admins. While the world is joinable, it sets pe-net's
+  status card (transport.md 6.8), signed with this machine's key: the label (by default "<player>'s domain", after the
+  player who created the session, from its record, so every member's card names the domain alike, before and after that
+  player leaves: `net::domain_label`), the admins, the players and the most it takes, the build, the visibility, whether
+  a join is taken now, and an invite part (this machine's key, a ticket, the epoch pin). The card is set again when any
+  of that changes, and at least every 30 s. pe-net answers only sources the network level takes. The card says whether
+  the domain is browsable (status card version 3's flags byte, `StatusCard::browsable`), for the browser's rows; it is
+  display only. The same byte's next bit is `StatusCard::private`, carried for the Private setting below.
+  Neither joinable nor browsable clears the card, so nothing answers.
+- **Not joinable, but browsable** (Q6; the user's rulings of 12-16): the domain still answers status queries, from the
+  sources its network level takes, with a card that carries nothing a join could use: its label, its line and this
+  machine's key (which a browse pins, so a typed address is browsed with the key its own card names), `browsable`, no
+  pin, ticket, players, admins or present port, and "this domain is closed: nobody can join it now" as its
+  not-joinable. Where its player is present stays unsaid, as Q4's "not answering" has it. The card keeper (B5) answers
+  it the same way.
 - **The ticket** (B6): 8 random bytes, replaced every 60 s, each taken for 2 minutes (the newest two). A join by address
   carries it as its hello's token, as an invite's id: the card is an invite you fetch instead of paste.
 - **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while fewer than 4 joiners
@@ -1718,6 +1750,75 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   that image's layout for hits and size, so what is hit is what is drawn. Pings in buckets keep a 3 s round from
   changing the content. Who may join is read from pe-api at most every 0.5 s. Saving favourites writes a small file on
   the frame thread (a press) or the poller's (a first-use pin).
+
+### 4.5 Browsing a domain without joining it: the serving side (M2, Q6 slice 3a)
+
+A player who isn't a member lists a browsable domain's top-level objects and copies one out (design
+api-eng/q6/design.md 5; pe-net's browse connection, transport.md 6.9). Every member's machine serves on its own
+session's socket, connected sessions too, from its own replica; nothing is a world entry. Built in `crate::serve` [V
+`serve.rs`'s rows; a stranger's own pe-net endpoint browsing a session, session.rs].
+- **When it answers:** pe-net offers the browse connection while the agreed world says browsable, this machine answers
+  browse requests (a local setting, on by default, in `answers-browse.txt` beside the identity: no rule obliges a member
+  to serve; fable-reviewer; the Sessions page's **This machine answers browsing** row, Off and On, under Browsable,
+  saying "Whether this machine lists and copies for players browsing while the domain is browsable."), and the
+  session's worker runs. The net hook checks once a second, after it sets the card,
+  whose network level bounds browsing (pe-net enforces it). A world not in yet keeps the last browsable known.
+- **Off the frame and the network threads:** the hook hands each request to the session's worker (`Serve`), which
+  runs below normal priority and answers from the session's newest published snapshot; the hook sends the answers on
+  its next tick. At most 16 wait; past that the answer is `Busy`.
+- **One answer for every reason it won't answer**, `Unavailable`: not browsable, not answering here, its world isn't in,
+  another line (the card's, `StatusCard::line`) or another build. So nothing is probed.
+- **A key removed for cause** (an admin's kick or the game's split, which this replica's agreement reported; an undone
+  kick lifts it) gets `Unavailable` for the list and for every copy but of an object it protected itself (the
+  coordinator's ruling, option (b)). A removed player under a new key isn't blocked: keys are free. Nor is the key by
+  a member that didn't see the kick (one that joined after it, or a home reopened): the world keeps a kick as a leave,
+  not its reason, so each member knows only the kicks its own agreement reported.
+- **The list is what the My Domain page's tab shows** (4.1a): the content roots without the home's scenery, hands or
+  bodies, each with its name, glyph, place, whether it is protected (it or anything under it) and whether its copy can
+  be placed, and nothing about the players there. Its flags come from each root's shape (its blob references and
+  protection, `WorldSnapshot::content_shape`) without copying a blob, and a list is reused for a second, whatever the
+  world did since: it is for display, and a copy is judged afresh.
+- **A copy is judged as an actor with no role:** only an object's owner may copy it while it, or anything under it, is
+  protected (world-model.md 7.8), told by the requester's TLS key; `Protected` names nobody. Scenery, an id that isn't a
+  root and an unknown id are `Unknown`.
+- **Sizes before the download:** "placeable" is the take-out's insert's own rule on the copy's blob references
+  (`pe_api::edit::insert_fits`: every blob travels in the change, and its names' and carried bytes are within one
+  change's caps, 1 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
+  so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy.
+- **Copies taken from this machine:** each copy served is noted on this machine only, in `copies-taken.txt` beside the
+  identity: who (the key), what (the object's name), how often and when last; repeats of one key and object fold into
+  one line, at most 1,000 lines, newest first. A copy is noted when its answer is built, so a copy whose transfer was
+  cut off still counts. The Sessions page shows the newest three under Browsable, **Copies taken from this machine**:
+  each object's name and how many times, who took it and how long ago, and how many lines more; "none" without any.
+
+### 4.6 Browsing a domain without joining it: the requesting side (M2, Q6 slice 3b)
+
+A player browses a domain they aren't a member of, and takes a copy of one of its top-level objects out into the domain
+they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`'s browse tabs) [V `browsing`,
+`sessions_page` and `mydomain` rows; session.rs, a browse from another machine whose copy inserts].
+- **Browse** is on a Sessions page row (Players you've been with, Favourites, On this network) whose card says browsable
+  (`StatusCard::browsable`; off for a favourite whose key changed), and beside the address box for a typed address.
+- **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, on a socket of its own, with this machine's
+  identity, so the owner of a protected object still gets its copy (the server judges by the TLS key). It runs only
+  while a browse needs it, and stops at quit. Like the status asker (transport.md 6.8) it needs no session: a browse
+  works from the Built-ins sandbox and outlasts a Travel. Known limits: it binds IPv4 only, as sessions listen on
+  IPv4, so a typed IPv6 address isn't browsed yet; and it is a full `Core`, so its port also takes member handshakes,
+  which nothing answers and which time out (@engine-architect's and @design-reviewer's Lows: a client-only `Core`
+  would expose nothing, if pe-net grows that option).
+- **The card first:** a browse asks the address's card. The card must say browsable, carry the key its row pinned (if
+  any) and name its line; the browse then pins the card's key (fable-reviewer's addition) and asks for the list. If any
+  of that fails, the tab says why ("Sam's domain can't be browsed: its admins haven't made it browsable").
+- **Its tab on the My Domain page**, after the connected domains' tabs: its roots read-only on the map, with the header
+  "<domain> · browsing · pick one to take out". Its list is asked again every 10 s while the tab is shown. Browses close
+  with the page (the dash closed, or another section shown) and after 5 minutes (pe-net's `T_LIFE`).
+- **Take out** is off, with the reason ("The Statue is too large to take out here"), on a root the list marks as too
+  large to place, and while a take-out is under way. Otherwise it asks for the root's copy, and the page installed when
+  it arrives inserts it into the domain the player is in then (after a Travel, the new one) through T1's take-out change, refusing someone else's protected object as T3 does. A refusal is
+  said in player words: "Sam's domain can't be browsed now", "Its owner protected the Lamp: only they can take out a
+  copy of it", "Sam's domain is too busy: try again", "The Statue is too large to take out", "The Lamp isn't in Sam's
+  domain any more".
+- One request at a time per browse (pe-net's rule): a take-out asked while a list is under way waits its turn. Past 5
+  minutes a browse asks nothing new, and a copy under way still arrives, as the server lets it finish.
 
 ## 5. What pe-app needs from each crate
 

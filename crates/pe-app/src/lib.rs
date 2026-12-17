@@ -26,6 +26,8 @@ pub mod api;
 pub mod artifact;
 pub mod blobs;
 pub mod browse;
+/// (Q6 slice 3b) Browsing a domain without joining it: the requesting side.
+pub mod browsing;
 pub mod builds;
 pub mod capture;
 pub mod clock;
@@ -68,6 +70,7 @@ mod resolve_cost;
 pub mod responding;
 pub mod scripted;
 pub mod scripts;
+pub mod serve;
 pub mod session;
 pub mod sessions_page;
 pub mod settings;

@@ -5,6 +5,7 @@
 //! inputs and returns bytes and events, so the harness drives exactly the production code.
 //!
 //! - [`core`]: the sans-IO `Core` (7): quinn-proto's endpoint and connections, the lanes over them, the lifecycle.
+//! - [`browse`]: the browse connection's wire format and limits (6.9).
 //! - [`budget`]: one link's rate budget, delay guard and ride gate (4).
 //! - [`clock`]: the session clock (5) and the published `FrameClock` model (5.7).
 //! - [`lanes`]: one link's lanes (3): framing, reliability, the pose slot, the stream path.
@@ -17,6 +18,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod browse;
 pub mod budget;
 pub mod clock;
 pub mod core;

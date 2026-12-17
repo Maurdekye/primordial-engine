@@ -187,12 +187,21 @@ pub trait MenuHost: Send {
     fn travel(&mut self, _id: u32) -> bool {
         false
     }
-    /// Who may join this session's world now, and the last change's result; `None` without an Access row.
-    fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
+    /// This session's world's access settings now (joinable, the network level, browsable) and each one's last
+    /// change's result; `None` without an Access row.
+    fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
         None
     }
-    /// Change it (an admin's edit, crate::address::AccessEdit).
-    fn set_visibility(&mut self, _v: pe_world::components::Visibility) {}
+    /// Whether players may join (an admin's edit, crate::address::AccessEdit).
+    fn set_joinable(&mut self, _on: bool) {}
+    /// How far joins and browsing reach (an admin's edit).
+    fn set_reach(&mut self, _r: pe_world::components::Reach) {}
+    /// (Q6) Whether the world may be browsed without joining (an admin's edit).
+    fn set_browsable(&mut self, _on: bool) {}
+    /// Whether this session is the player's home.
+    fn in_home(&self) -> bool {
+        false
+    }
     /// The local settings store (crate::settings), while voice runs: the mic switch, People and the voice volume
     /// read and write it. `None`: voice isn't in this build or didn't start.
     fn settings(&self) -> Option<crate::settings::Settings> {
@@ -506,15 +515,16 @@ impl Menu {
                 let plain = self.spec(now_unix);
                 let listing = b.listing();
                 let view = self.host.sessions();
-                let (visibility, visibility_status) =
-                    self.host.visibility().map_or((None, None), |(v, s)| (Some(v), s));
+                let (access, access_status) =
+                    self.host.access().map_or((None, Default::default()), |(a, s)| (Some(a), s));
                 let connected = view.as_ref().map(|v| v.connected.clone()).unwrap_or_default();
                 let behind_s = view.as_ref().and_then(|v| v.behind_s);
                 let here_line = view.as_ref().and_then(|v| v.line);
                 let ctx = crate::sessions_page::Ctx {
                     listing: Some(&listing),
-                    visibility,
-                    visibility_status,
+                    access,
+                    access_status,
+                    home: self.host.in_home(),
                     busy: self.leaving || view.as_ref().is_some_and(|v| v.step.is_some()),
                     failure: view.and_then(|v| v.failure),
                     session_buttons: plain.buttons,
@@ -525,6 +535,8 @@ impl Menu {
                     connected,
                     behind_s,
                     here_line: here_line.map(|l| l.0.0),
+                    answers: crate::serve::answers(),
+                    served: crate::serve::log().newest(crate::sessions_page::SERVED_ROWS),
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -538,6 +550,10 @@ impl Menu {
                 let p = self.host.my_domain()?;
                 let note = p.status.clone().or_else(|| self.message.clone());
                 self.my_domain.show(&p, note.as_deref());
+                // (Q6) A browse's list is refreshed while its tab shows.
+                if let (Some(id), Some(b)) = (self.my_domain.browse_id(), crate::browsing::installed()) {
+                    b.shown(id);
+                }
                 Some(self.my_domain.view())
             }
             _ => None,
@@ -588,6 +604,16 @@ impl Menu {
                     "Connecting needs the in-game sessions".into()
                 }
             }
+            // (Q6) Browse without joining: its tab opens on the My Domain page.
+            Action::Browse(addr, key, label) => match crate::browsing::installed() {
+                Some(b) => {
+                    let id = b.open(addr, key, label.clone());
+                    self.section = Section::MyDomain;
+                    self.my_domain.show_browse(id);
+                    format!("Browsing {label}…")
+                }
+                None => "Browsing needs the in-game sessions".into(),
+            },
             Action::Travel(id) => {
                 if self.host.travel(id) {
                     "Travelling…".into()
@@ -602,10 +628,23 @@ impl Menu {
                     "Disconnecting needs the in-game sessions".into()
                 }
             }
-            Action::SetVisibility(v) => {
-                self.host.set_visibility(v);
-                format!("Who may join: setting {}…", v.label())
+            Action::SetJoinable(on) => {
+                self.host.set_joinable(on);
+                format!("Joinable: turning it {}…", if on { "on" } else { "off" })
             }
+            Action::SetReach(r) => {
+                self.host.set_reach(r);
+                format!("Network: setting {}…", r.label())
+            }
+            Action::SetBrowsable(on) => {
+                self.host.set_browsable(on);
+                format!("Browsable: turning it {}…", if on { "on" } else { "off" })
+            }
+            Action::SetAnswers(on) => match crate::serve::set_answers(on) {
+                Ok(()) if on => "This machine answers browsing again".into(),
+                Ok(()) => "This machine no longer answers browsing".into(),
+                Err(e) => format!("This machine's browsing switch is set, but wasn't saved: {e}"),
+            },
             Action::Favourite(row) => match browser.map(|br| br.favourite(&row)) {
                 Some(Ok(())) => format!("Saved {}", row.label),
                 Some(Err(e)) => format!("Couldn't save the favourites: {e}"),
@@ -789,11 +828,11 @@ impl Menu {
                 if self.host.in_builtins() {
                     lines.push(crate::mydomain::BUILTINS_NOTE.into());
                 }
-                lines.push(who_may_join_line(self.host.visibility().map(|(v, _)| v)));
+                lines.push(who_may_join_line(self.host.access().map(|(a, _)| a.visibility())));
             }
             Role::Joiner => {
                 b.push(Button::new(id::LEAVE, LEAVE_DOMAIN));
-                lines.push(who_may_join_line(self.host.visibility().map(|(v, _)| v)));
+                lines.push(who_may_join_line(self.host.access().map(|(a, _)| a.visibility())));
             }
             Role::Alone => {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
@@ -1275,6 +1314,13 @@ impl Ui for Menu {
                 self.my_domain_hit(PageHit::Point(uv));
             }
         }
+        // (Q6) Browses close with the My Domain page (design 6).
+        if !(self.open && self.section == Section::MyDomain)
+            && let Some(b) = crate::browsing::installed()
+            && !b.tabs().is_empty()
+        {
+            b.close_all();
+        }
         // A press may have changed the page or the dial.
         let (dial, page) = (self.dial(), self.page(now));
         let custom = if self.open { self.sync_custom(now) } else { None };
@@ -1467,15 +1513,31 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Travel(id)))
     }
 
-    fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
+    fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
         let a = crate::address::access()?;
-        a.cached().map(|v| (v, a.status()))
+        a.cached().map(|now| (now, a.status()))
     }
 
-    fn set_visibility(&mut self, v: pe_world::components::Visibility) {
+    fn set_joinable(&mut self, on: bool) {
         if let Some(a) = crate::address::access() {
-            a.set(v);
+            a.set_joinable(on);
         }
+    }
+
+    fn set_reach(&mut self, r: pe_world::components::Reach) {
+        if let Some(a) = crate::address::access() {
+            a.set_reach(r);
+        }
+    }
+
+    fn set_browsable(&mut self, on: bool) {
+        if let Some(a) = crate::address::access() {
+            a.set_browsable(on);
+        }
+    }
+
+    fn in_home(&self) -> bool {
+        crate::mydomain::installed().is_some_and(|s| s.is_home())
     }
 
     fn cancel(&mut self) -> bool {
@@ -1820,8 +1882,14 @@ mod tests {
             let plain = menu.spec(now);
             let ctx = crate::sessions_page::Ctx {
                 listing: Some(&listing),
-                visibility: Some(pe_world::components::Visibility::Internet),
-                visibility_status: None,
+                access: Some(crate::address::AccessNow {
+                    reach: pe_world::components::Reach::Anyone,
+                    joinable: true,
+                    browsable: false,
+                }),
+                access_status: Default::default(),
+                // The home's longer Browsable words, so the render check sees them.
+                home: true,
                 busy: false,
                 failure: None,
                 session_buttons: plain.buttons,
@@ -1832,6 +1900,8 @@ mod tests {
                 connect_room: true,
                 behind_s: None,
                 here_line: None,
+                answers: true,
+                served: (Vec::new(), 0),
             };
             menu.sessions_page.view(&ctx)
         };

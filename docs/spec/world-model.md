@@ -247,7 +247,8 @@ which fixes the origin's role deliberately.
   the old prototype's 0.2 kg/m³ made them 0.18 g, lighter than air: @design-reviewer's Medium), damping 0.1
   linear and 0.3 angular, rolling resistance 0.2, the old prototype's layout with a seed-dependent jitter). The world's physics origin is set to
   `origin`. It has no members and no hands. Since 2026-11-30 (pe-app's pit version 2) a second root, "World settings",
-  carries the world's `Access` row at LAN and VPN, so a pit can be joined by address (app.md, "Join by address"). It
+  carries the world's `Access` row at LAN and VPN, joinable, not browsable and not private (its reach, joinable,
+  browsable and private; app.md 4.3), so a pit can be joined by address (app.md, "Join by address"). It
   is the transaction's last op, so the floor's, walls', lamp's and balls' ids don't move.
 - **An interim session's line comes from its genesis record** (@engine-architect, @world-chunks; @coordinator-opus gives the call to world-model). Until join entries exist, an M1
   session starts from a genesis record both machines check (pe-app's `pe_app::genesis`). Its line is
