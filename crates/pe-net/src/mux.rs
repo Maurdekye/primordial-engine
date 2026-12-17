@@ -26,8 +26,9 @@
 //!   session's card under its own network level, under one [`Limiter`](crate::status::Limiter) for the socket
 //!   ([`answer`]). A tagless query gets the present domain's card if it answers this source, else the oldest open
 //!   one's that does, with the **also-here list** of the others that answer it; a tagged one gets that session's
-//!   card alone. Every domain open on the machine answers under its own settings (the user's ruling,
-//!   "a"), and a card is the same bytes whichever query brought it (@engine-architect's conditions).
+//!   card alone. Every domain open on the machine answers under its own settings (the user's ruling of 2026-12-16
+//!   on one endpoint, option "a"), and a card is the same bytes whichever query brought it (@engine-architect's
+//!   conditions).
 //! - **Tag 0 is reserved** ([`RESERVED`]): no session draws it (the Private item's machine-wide ask).
 //! - **Waking:** a session's handle pushes an empty datagram on the session's own channel ([`MuxSession::waker`]);
 //!   the reader never routes an empty datagram, so a wake-up can't come from the network.
@@ -138,16 +139,21 @@ impl Ledger {
     }
 
     /// This session's status card and the level it answers (`None`: no status query gets it), which the mux answers
-    /// with (`Core::set_status` on a mux calls this). At most `status::MAX_CARD` bytes (else refused, `false`).
+    /// with (`Core::set_status` on a mux calls this). `false`, and nothing set, if it is over `status::MAX_CARD`
+    /// bytes, or if the table has no slot for this tag: a [`MuxIds::standalone`] ledger's, which nothing answers by,
+    /// or a session already dropped (@engine-architect's nit on bc85aa468).
     pub fn set_card(&self, card: Option<(Vec<u8>, Visibility)>) -> bool {
         if card.as_ref().is_some_and(|(c, _)| c.len() > crate::status::MAX_CARD) {
             return false;
         }
         let mut s = self.table.status.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = s.cards.iter_mut().find(|(t, _)| *t == self.tag) {
-            slot.1 = card;
+        match s.cards.iter_mut().find(|(t, _)| *t == self.tag) {
+            Some(slot) => {
+                slot.1 = card;
+                true
+            }
+            None => false,
         }
-        true
     }
 
     /// Whether no claim is waiting to be attributed: true between endpoint calls (@engine-architect's check).
@@ -551,7 +557,8 @@ impl MuxSession {
     }
 
     /// This session's status card and the network level it answers (`None`: it answers no status query), as
-    /// `Core::set_status` takes them on a socket of its own. At most `status::MAX_CARD` bytes (else refused, `false`).
+    /// `Core::set_status` takes them on a socket of its own. `false` if over `status::MAX_CARD` bytes (refused) or once
+    /// the session's slot is gone ([`Ledger::set_card`]).
     pub fn set_card(&self, card: Option<(Vec<u8>, Visibility)>) -> bool {
         self.ledger.set_card(card)
     }

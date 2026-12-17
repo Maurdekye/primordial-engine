@@ -1186,7 +1186,7 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
   over `L_card` is refused and the previous one stays.
 - **The asker's socket** is the app's choice: pe-app's browser asks from a socket of its own, so it needs no session
   (app.md).
-- **Several domains on one socket** (one endpoint, 6.1; the user's ruling, "a"): the mux answers every
+- **Several domains on one socket** (one endpoint, 6.1; the user's ruling of 2026-12-16 on one endpoint, option "a"): the mux answers every
   status query from its table of the sessions' cards, each under its own session's visibility, under one limiter for
   the socket (`mux::answer`). A **tagless** query gets the present domain's card if it answers this source, else the
   oldest open domain's that does, with the **also-here list**: the tags of the others that answer this source, at
@@ -1522,7 +1522,7 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_redial_first` / `T_redial_max` | 0.5 s / 4 s | First gap between redial attempts, doubling up to the last (6.5) |
 | `T_queue` | 1 s | Outgoing queue capacity, in traffic time |
 | `L_status_query` / `L_card` | 1,200 B / 1,100 B | A status query's least size / a status card's most (6.8) |
-| `R_status_src` / `R_status` / `T_status` | 8 / 64 / 1 s | Status replies to one source prefix / in all, per window (6.8) |
+| `R_status_src` / `R_status` / `T_status` | 16 / 64 / 1 s | Status replies to one source prefix / in all, per window (6.8) |
 | `T_status_wait` | 2 s (pe-app's) | How long an asker takes replies to a query (6.8) |
 | `L_also` | 4 tags | A status reply's most also-here tags (6.8) |
 | `L_ids` | 1,024 | The most connection ids one session holds claimed on a machine's socket (6.1) |

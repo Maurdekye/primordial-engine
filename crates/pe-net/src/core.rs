@@ -465,6 +465,9 @@ pub struct Core {
     status: Option<(Vec<u8>, Visibility)>,
     limiter: crate::status::Limiter,
     status_counts: StatusCounts,
+    /// (One endpoint) Member dials made on a mux with no tag known for the member (@design-reviewer's L2 on
+    /// bc85aa468): that member's mux drops them unanswered.
+    untagged_dials: u64,
 }
 
 /// The status queries this endpoint took (6.8), for the app's log.
@@ -610,6 +613,7 @@ impl Core {
             status: None,
             limiter: crate::status::Limiter::new(crate::status::LimitParams::default()),
             status_counts: StatusCounts::default(),
+            untagged_dials: 0,
         })
     }
 
@@ -644,6 +648,12 @@ impl Core {
     /// domain is joinable or browsable) admits it. The reach is the Core's, so a source outside it learns nothing.
     fn browse_admits(&self, a: SocketAddr) -> bool {
         self.status.as_ref().is_some_and(|(_, v)| v.admits(a.ip()))
+    }
+
+    /// (One endpoint) Member dials on a mux that named no tag (the member's tag wasn't known yet): a mux there drops
+    /// them, so a count that grows names a mesh edge that stays down (@design-reviewer's L2 on bc85aa468).
+    pub fn untagged_dials(&self) -> u64 {
+        self.untagged_dials
     }
 
     /// The status queries taken so far.
@@ -1760,6 +1770,9 @@ impl Core {
         alpn: &[u8],
     ) -> Option<(ConnectionHandle, Connection)> {
         let tag = self.tags.get(pin).copied();
+        if tag.is_none() && self.cfg.mux.is_some() {
+            self.untagged_dials += 1;
+        }
         self.connect_to(t, addr, pin, alpn, tag)
     }
 

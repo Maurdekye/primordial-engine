@@ -12,7 +12,7 @@
 //!   whether it can be joined, and for a favourite whether its key changed.
 //! - **What it can't find:** a machine on another port than 24642 is found only as a favourite; Tailscale and other
 //!   VPNs carry no broadcast, so a VPN domain is added by address. IPv6 LANs are not searched in M2.
-//! - **Several domains on one machine** (one endpoint; the user's ruling, "a"): a broadcast's answer is
+//! - **Several domains on one machine** (one endpoint; the user's ruling of 2026-12-16 on one endpoint, option "a"): a broadcast's answer is
 //!   one card and the machine's other domains that answer this asker (its also-here list); the poller asks each of
 //!   those by its tag, so every domain the machine has open, under its own settings, gets a row. LAN rows are keyed by
 //!   the machine's key and the session's tag, never by address (@fable-reviewer's condition).

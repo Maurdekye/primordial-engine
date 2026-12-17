@@ -154,7 +154,7 @@ fn replies_are_rate_limited_per_source_and_in_total() {
     for i in 0..20u8 {
         c.handle_datagram(ms(i64::from(i)), addr("198.51.100.7:9"), &encode_query([i; 8], None));
     }
-    assert_eq!(sent(&mut c).len(), 8, "8 a second to one /24");
+    assert_eq!(sent(&mut c).len(), 16, "16 a second to one /24");
     for i in 0..200u8 {
         let from = SocketAddr::new(std::net::Ipv4Addr::new(10, i, 0, 1).into(), 9);
         c.handle_datagram(ms(100), from, &encode_query([i; 8], None));
@@ -162,8 +162,8 @@ fn replies_are_rate_limited_per_source_and_in_total() {
     assert_eq!(sent(&mut c).len(), 64, "64 a second in all to LAN and VPN sources (10/8 is private)");
     c.handle_datagram(ms(1_100), addr("198.51.100.7:9"), &encode_query([1; 8], None));
     assert_eq!(sent(&mut c).len(), 1, "the next second");
-    assert_eq!(c.status_counts().limited, 12 + 136);
-    // The Internet's sources have a budget of their own (198.51.100/24 used 8 of it above).
+    assert_eq!(c.status_counts().limited, 4 + 136);
+    // The Internet's sources have a budget of their own (198.51.100/24 used 16 of it above).
     for i in 0..100u8 {
         let from = SocketAddr::new(std::net::Ipv4Addr::new(203, 0, i, 1).into(), 9);
         c.handle_datagram(ms(1_200), from, &encode_query([i; 8], None));

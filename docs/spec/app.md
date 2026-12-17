@@ -1635,7 +1635,7 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   (`Presence::mux`), bound by the first networked session at the set port (24642 unless `--listen` names another) and
   closed when the last one ends. Each session has a tag there (`Endpoint::tag`), which its card, its invites and its
   reply codes carry (`pe2:`), and every dial names the tag of the session it means. So every domain open on a machine
-  answers at its one port, under its own settings (the user's ruling, "a"): a tagless status query gets
+  answers at its one port, under its own settings (the user's ruling of 2026-12-16 on one endpoint, option "a"): a tagless status query gets
   the present domain's card with the others on its also-here list, and a tagged one gets that domain's card
   (transport.md 6.8). If the set port is busy when the socket is first bound (perhaps an earlier copy of the game),
   the socket takes a port of the OS's choice after `REBIND_WAIT` (2 s) and says so ("port 24642 was busy …"), once per machine:

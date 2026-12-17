@@ -388,7 +388,9 @@ fn short(k: MemberKey) -> String {
 /// The machine's one socket (one endpoint, pe-net's mux), bound at `listen` by the first networked session, waiting up
 /// to [`REBIND_WAIT`] while the port is in use (an earlier run's socket closes as its last session ends). Past that,
 /// the same interface on a port of the OS's choice, and why (D8): once per machine, since every later session, a
-/// domain connected in the background included, registers on the same socket.
+/// domain connected in the background included, registers on the same socket. The wait runs inside
+/// [`crate::address::Presence::mux`]'s lock, so a second session starting meanwhile waits on it: for the same socket,
+/// which it would have waited for anyway (@engine-architect's nit on bc85aa468).
 fn machine_mux(spec: &Spec, presence: &crate::address::Presence) -> Result<(Arc<Mux>, Option<String>), Failed> {
     let mut warning = None;
     let bind = || -> Result<Arc<Mux>, String> {

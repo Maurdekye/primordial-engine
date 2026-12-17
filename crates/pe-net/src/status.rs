@@ -18,7 +18,8 @@
 //! - **Version 2, one endpoint** (`crate::mux`): a query may name a session's tag (all zeros: none), and a reply
 //!   carries an **also-here list**, the tags of the machine's other domains that would answer this source too, at
 //!   most [`MAX_ALSO`]. A tagless query gets one reply, the present domain's card if it answers this source, else the
-//!   oldest open one's that does; the asker sends a tagged query for each tag on the list (@engine-architect: chosen over a padded "all" query, so a reply stays one card and smaller than its query).
+//!   oldest open one's that does; the asker sends a tagged query for each tag on the list (@engine-architect on the
+//!   one-endpoint design: chosen over a padded "all" query, so a reply stays one card and smaller than its query).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -123,9 +124,12 @@ pub struct LimitParams {
 
 impl Default for LimitParams {
     fn default() -> Self {
-        // A browser asks each address every 3 s while its page is open, so 8 a second from one /24 serves a LAN of
-        // two dozen open browsers; 64 a second in total is at most ~70 kB/s of replies.
-        Self { window: Duration::from_secs(1), per_source: 8, total: 64 }
+        // A browser asks each machine every 3 s while its page is open, once and then once per also-here tag (one
+        // endpoint: up to 3 domains a machine, pe-app's `MAX_DOMAINS`), so at most 4 queries a round to one machine:
+        // 16 a second from one /24 serves a LAN of a dozen open browsers asking a three-domain machine, two dozen
+        // asking a one-domain machine (@design-reviewer's L1 on bc85aa468). 64 a second in total is at most ~70 kB/s of
+        // replies.
+        Self { window: Duration::from_secs(1), per_source: 16, total: 64 }
     }
 }
 
