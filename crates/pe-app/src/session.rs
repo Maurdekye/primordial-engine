@@ -1590,11 +1590,13 @@ fn manage(
                 match resolve_target(&target, pinned, mine) {
                     // Before anything stops: a domain this machine is in already isn't joined again (it would stop
                     // the present one, and the inviter then refuses a member it has).
-                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away, &joins) => {
+                    Ok((invite, _, line))
+                        if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins) =>
+                    {
                         set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
                         continue;
                     }
-                    Ok((invite, _)) => Start::Join(invite),
+                    Ok((invite, _, _)) => Start::Join(invite),
                     Err(Unreached::Own(why)) => {
                         set_view(view, |v| v.failure = Some(why));
                         continue;
@@ -1626,10 +1628,12 @@ fn manage(
                 match resolve_target(&target, pinned, mine) {
                     // The card can take seconds to answer: a Quit meanwhile starts nothing more.
                     Ok(_) if quitting.load(Ordering::Acquire) => break,
-                    Ok((invite, _)) if let Some(why) = already_in(&invite, current.as_ref(), &away, &joins) => {
+                    Ok((invite, _, line))
+                        if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins) =>
+                    {
                         set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
                     }
-                    Ok((invite, label)) => {
+                    Ok((invite, label, _)) => {
                         ordinal += 1;
                         match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, cut, ordinal) {
                             Ok(p) => joins.push(p),
@@ -1878,7 +1882,7 @@ fn resolve_target(
     target: &crate::address::Target,
     pinned: Option<MemberKey>,
     mine: Option<MemberKey>,
-) -> Result<(Invite, String), Unreached> {
+) -> Result<(Invite, String, Option<[u8; 32]>), Unreached> {
     let addr = target.lookup().map_err(|why| {
         crate::out!("address: couldn't reach {target}: {why}");
         Unreached::Failed(why.to_string())
@@ -1895,7 +1899,7 @@ fn resolve_target(
                 found.card.players,
                 found.card.max_players
             );
-            Ok((invite, found.card.label))
+            Ok((invite, found.card.label, found.card.line))
         }
         Err(why) => {
             crate::out!("address: couldn't reach {addr}: {why}");
@@ -1918,13 +1922,15 @@ fn travel(kept: &Kept, here: &mut Running, there: &mut Running) -> Result<(), St
     Ok(())
 }
 
-/// Why `invite`'s domain is one this machine is in already, present or connected, if it is: a session whose pin now
-/// (its epoch and its members' hash, as its own card would carry it; [`crate::join::Published::pin_now`]) is the
-/// card's. The pin is per domain; a key is not, since one player can be in several domains (@engine-architect). Just
-/// after an epoch change a session's pin can lag the card's by a tick; the dial then meets the inviter's own refusal
-/// of a member it has (join.rs), until the card carries the domain's line (B5).
+/// Why `invite`'s domain is one this machine is in already, present or connected, if it is: a session whose line is
+/// the one the card names (`line`, B5), or whose pin now (its epoch and its members' hash, as its own card would carry
+/// it; [`crate::join::Published::pin_now`]) is the card's. Both are per domain; a key is not, since one player can be
+/// in several domains (@engine-architect). The line is what matches: it holds across epochs, where a session's pin
+/// can lag the card's after an epoch change (tier 2 run 49947511863, windows debug). The pin still matches a card
+/// with no line (version 1) and a connect still joining, which has no line yet.
 fn already_in(
     invite: &Invite,
+    line: Option<[u8; 32]>,
     present: Option<&Running>,
     away: &[(u32, Running)],
     joins: &[Pending],
@@ -1932,27 +1938,41 @@ fn already_in(
     let pin = |r: &Running| {
         r.invite_now.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.pin_now))
     };
-    let present = present.map(|r| (pin(r), r.label.as_str()));
-    let away: Vec<_> = away.iter().map(|(_, r)| (pin(r), r.label.as_str())).collect();
-    let joining: Vec<_> = joins.iter().map(|p| (p.pin, p.label.as_str())).collect();
-    in_already(invite.pin, present, &away, &joining)
+    let mark = |r: &Running| Mark { line: r.line.map(|l| l.0.0), pin: pin(r) };
+    let present = present.map(|r| (mark(r), r.label.as_str()));
+    let away: Vec<_> = away.iter().map(|(_, r)| (mark(r), r.label.as_str())).collect();
+    let joining: Vec<_> = joins.iter().map(|p| (Mark { line: None, pin: p.pin }, p.label.as_str())).collect();
+    in_already(Mark { line, pin: invite.pin }, present, &away, &joining)
+}
+
+/// What [`already_in`] knows a domain by: its line, and its pin now.
+#[derive(Clone, Copy, Debug, Default)]
+struct Mark {
+    line: Option<[u8; 32]>,
+    pin: Option<pe_net_crypto::identity::Pin>,
+}
+
+impl Mark {
+    /// Whether the card's mark `self` names the session marked `s`: the same line, or the same pin.
+    fn names(self, s: Mark) -> bool {
+        self.line.is_some_and(|l| s.line == Some(l)) || self.pin.is_some_and(|p| s.pin == Some(p))
+    }
 }
 
 /// [`already_in`] over the sessions' pins and labels.
 fn in_already(
-    card: Option<pe_net_crypto::identity::Pin>,
-    present: Option<(Option<pe_net_crypto::identity::Pin>, &str)>,
-    away: &[(Option<pe_net_crypto::identity::Pin>, &str)],
-    joining: &[(Option<pe_net_crypto::identity::Pin>, &str)],
+    card: Mark,
+    present: Option<(Mark, &str)>,
+    away: &[(Mark, &str)],
+    joining: &[(Mark, &str)],
 ) -> Option<String> {
-    let card = card?;
-    if let Some((_, label)) = present.filter(|(p, _)| *p == Some(card)) {
+    if let Some((_, label)) = present.filter(|(m, _)| card.names(*m)) {
         return Some(format!("you're in {label} already"));
     }
-    if let Some((_, label)) = away.iter().find(|(p, _)| *p == Some(card)) {
+    if let Some((_, label)) = away.iter().find(|(m, _)| card.names(*m)) {
         return Some(format!("you're connected to {label} already: travel there"));
     }
-    joining.iter().find(|(p, _)| *p == Some(card)).map(|(_, label)| format!("you're connecting to {label} already"))
+    joining.iter().find(|(m, _)| card.names(*m)).map(|(_, label)| format!("you're connecting to {label} already"))
 }
 
 /// Whether the menu shows a connected domain as still importing.
@@ -3125,31 +3145,43 @@ mod tests {
         let x = Pin { epoch: 3, members: [1; 32] };
         let y = Pin { epoch: 1, members: [2; 32] };
         let z = Pin { epoch: 2, members: [3; 32] };
-        let none: &[(Option<Pin>, &str)] = &[];
+        let p = |pin| Mark { line: None, pin: Some(pin) };
+        let none: &[(Mark, &str)] = &[];
+        assert_eq!(in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], none), None, "Y is no domain of this machine's");
         assert_eq!(
-            in_already(Some(y), Some((Some(z), "Z")), &[(Some(x), "X")], none),
-            None,
-            "Y is no domain of this machine's"
-        );
-        assert_eq!(
-            in_already(Some(x), Some((Some(z), "Z")), &[(Some(x), "X")], none).as_deref(),
+            in_already(p(x), Some((p(z), "Z")), &[(p(x), "X")], none).as_deref(),
             Some("you're connected to X already: travel there")
         );
+        assert_eq!(in_already(p(z), Some((p(z), "Z")), &[(p(x), "X")], none).as_deref(), Some("you're in Z already"));
         assert_eq!(
-            in_already(Some(z), Some((Some(z), "Z")), &[(Some(x), "X")], none).as_deref(),
-            Some("you're in Z already")
+            in_already(Mark::default(), Some((Mark::default(), "Z")), none, none),
+            None,
+            "a card with no pin and no line names no domain"
         );
-        assert_eq!(in_already(None, Some((None, "Z")), none, none), None, "a card with no pin names no domain");
         let later = Pin { epoch: 4, ..x };
         assert_eq!(
-            in_already(Some(later), None, &[(Some(x), "X")], none),
+            in_already(p(later), None, &[(p(x), "X")], none),
             None,
-            "another epoch's pin misses: the inviter refuses"
+            "another epoch's pin misses on a card with no line: the inviter refuses"
         );
         // (B6) A connect still joining counts too.
         assert_eq!(
-            in_already(Some(y), Some((Some(z), "Z")), &[(Some(x), "X")], &[(Some(y), "Y")]).as_deref(),
+            in_already(p(y), Some((p(z), "Z")), &[(p(x), "X")], &[(p(y), "Y")]).as_deref(),
             Some("you're connecting to Y already")
+        );
+        // (Tier 2 run 49947511863) The card names the session's line while its pin has moved on an epoch.
+        let x_now = Mark { line: Some([7; 32]), pin: Some(x) };
+        let z_now = Mark { line: Some([9; 32]), pin: Some(z) };
+        assert_eq!(
+            in_already(Mark { line: Some([7; 32]), pin: Some(later) }, Some((z_now, "Z")), &[(x_now, "X")], none)
+                .as_deref(),
+            Some("you're connected to X already: travel there"),
+            "the line holds across epochs"
+        );
+        assert_eq!(
+            in_already(Mark { line: Some([8; 32]), pin: Some(y) }, Some((z_now, "Z")), &[(x_now, "X")], none),
+            None,
+            "another line is another domain"
         );
     }
 
