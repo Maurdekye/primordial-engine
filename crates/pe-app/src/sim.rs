@@ -1571,6 +1571,10 @@ impl Local {
 /// A simulation that ends stops its beat, as the loop's own end does ([`run`]): the process's
 /// [`crate::stall::SIM`] is shared, so a dropped simulation whose beat stayed on would read as stuck to whatever reads
 /// it next. Tests drop many (tier 2's macos-arm64 fps rows, 49902082178, read "isn't responding" from the last one).
+/// The beat isn't this simulation's alone: dropping one present simulation while another present one's loop is stuck
+/// would turn off the stuck one's beat, and that stall would go unreported. The product runs one present simulation,
+/// so this is at most a session-switch edge (@engine-architect's Low); an owner token stored at the beat's start
+/// would close it.
 impl Drop for Sim {
     fn drop(&mut self) {
         self.beat().off();
