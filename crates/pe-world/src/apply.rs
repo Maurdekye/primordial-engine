@@ -525,7 +525,10 @@ impl World {
             }
             let bad =
                 |l: &crate::components::Limits| l.max_shapes == 0 || l.max_shapes > crate::components::SHAPES_CEILING;
-            if work.store.iter::<crate::components::Limits>().any(|(_, l)| bad(l)) {
+            // At most one row, as `Access` below: the first in id order is the one read (`World::shape_limit`), so a
+            // second could silently override the settings root's.
+            if work.store.count(ids::LIMITS) > 1 || work.store.iter::<crate::components::Limits>().any(|(_, l)| bad(l))
+            {
                 return Err((None, invalid()));
             }
         }

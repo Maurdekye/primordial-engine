@@ -1184,6 +1184,16 @@ mod tests {
     use super::*;
     use pe_world::preset::home::{STARTER_ROW_Z, starter};
 
+    /// (12-17, the coordinator's ruling) My Domain's tabs, the present domain's and a connected one's alike
+    /// ([`live_items`]), leave the domain's settings root off: it's no object to move or take out.
+    #[test]
+    fn the_tab_leaves_the_settings_root_off() {
+        let snap = crate::serve::tests::plane();
+        let settings = crate::serve::tests::settings_of(&snap);
+        let items = live_items(&snap, &[], pe_seams::Pos::ORIGIN);
+        assert!(!items.is_empty() && items.iter().all(|i| i.key != Key::Live(settings)), "{items:?}");
+    }
+
     #[test]
     fn the_map_is_the_floor_ahead_is_up_and_off_the_floor_is_the_edge() {
         assert_eq!(to_uv([0.0, 0.0]), [0.5, 0.5]);

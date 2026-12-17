@@ -539,14 +539,18 @@ impl crate::WorldSnapshot {
 }
 
 impl World {
-    /// The roots that make up a domain's content: every root except those in `exclude` (a domain's own scenery) and
-    /// those holding a member's hand or body, in id order.
+    /// The roots that make up a domain's content: every root except those in `exclude` (a domain's own scenery), those
+    /// holding a member's hand or body, and the domain's settings root (one holding a [`ids::SETTINGS`] row: its
+    /// `Limits` or `Access`, which no player carries off; the coordinator's ruling 12-17), in id order.
     pub fn content_roots(&self, exclude: &[ObjectId]) -> Vec<ObjectId> {
         let store = self.store();
+        let settings = |x: ObjectId| ids::SETTINGS.iter().any(|&c| store.get_raw(c, x).is_some());
         store
             .roots()
             .filter(|r| !exclude.contains(r))
-            .filter(|&r| !store.subtree(r).iter().any(|&x| store.has::<Hand>(x) || store.has::<Player>(x)))
+            .filter(|&r| {
+                !store.subtree(r).iter().any(|&x| store.has::<Hand>(x) || store.has::<Player>(x) || settings(x))
+            })
             .collect()
     }
 }

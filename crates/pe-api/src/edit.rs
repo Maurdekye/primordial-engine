@@ -1216,6 +1216,17 @@ pub fn to_world_built(
                         if *c == pe_world::components::ids::STARTER && snap.component_desc(*c).is_none() {
                             continue;
                         }
+                        // A domain's settings (its `World settings` root's rows) are its own and no object a player
+                        // carries: none comes in with content, said before the component check, which a domain
+                        // without them would answer in component numbers (the coordinator's ruling 12-17).
+                        if pe_world::components::ids::SETTINGS.contains(c) {
+                            return Err(refused_at(
+                                prev,
+                                RefusalCode::Invalid,
+                                "These are a domain's World settings: they stay with it and can't be added here."
+                                    .into(),
+                            ));
+                        }
                         let Some(desc) = snap.component_desc(*c) else {
                             return Err(refused_at(
                                 prev,
@@ -2167,6 +2178,28 @@ mod tests {
         let (code, msg) = refused(json!([{"op": "insert", "content": "pe1c:zz", "root": true}])).unwrap();
         assert_eq!(code, RefusalCode::Invalid);
         assert!(msg.contains("lower-case hex") && !msg.contains("Malformed"), "words, not Debug: {msg}");
+
+        // (12-17, the coordinator's ruling) A domain's settings (`World settings`: its Limits or Access row) never come
+        // in with content, said in words rather than as a component this domain lacks.
+        use pe_world::components::{Access, Limits, ids};
+        for (c, bytes) in [
+            (ids::LIMITS, bytemuck::bytes_of(&Limits { max_shapes: 900 }).to_vec()),
+            (ids::ACCESS, bytemuck::bytes_of(&Access::default()).to_vec()),
+        ] {
+            let mut b = Builder::default();
+            b.top(
+                &[row(pe_sim::ComponentId::TRANSFORM, bytemuck::bytes_of(&Transform::local([0.0; 3]))), row(c, &bytes)],
+                "World settings",
+            );
+            let ops = json!([{"op": "insert", "parent": "/Shelf", "content": b.finish().to_text()}]);
+            match to_world(&resolved(&v, ops), Actor::Person, &s, None) {
+                Err(Unmapped::Refused(f)) => {
+                    assert_eq!((f.code, f.op), (RefusalCode::Invalid, Some(0)), "{c:?}");
+                    assert!(f.message.contains("World settings") && !f.message.contains('#'), "{}", f.message);
+                }
+                other => panic!("{c:?}: {other:?}"),
+            }
+        }
 
         // A name the content brings keeps a create's rules.
         for bad in ["", "a/b"] {
