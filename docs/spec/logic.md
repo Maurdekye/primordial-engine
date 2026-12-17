@@ -1808,7 +1808,8 @@ real one, and is never sent, voted on or hashed into anything shared.
   votes), and keeps the newest 600 frames (10 s at 60 Hz) above its floor. So its memory is what a live replica's is
   over 10 s of history, however long the fork runs. `fork.rollback` reaches back at most 600 frames, and never below
   the fork's start; `code.test` rolls back at most 30 [I; @vdw-physics to confirm that a local final cut is all the
-  replica needs to trim its history].
+  replica needs to trim its history]. (F6's cut retirement, 2026-12-17: `FinalCut` went; the fork's source gives no
+  final cut, and its floor trails its present by `KEEP`, 600 frames [V `pe-fork`].)
 - **Where the code lives:** a new crate, `pe-fork` (ruled), owned by WS-world for A1, depending on pe-replica (with
   `logic`), pe-world and pe-logic. Its one need in pe-replica is
   `fork_at_agreed` above; otherwise it uses `with_runner` and the `Replica` trait, as pe-replica's own tests do.

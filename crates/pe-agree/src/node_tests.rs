@@ -686,8 +686,9 @@ impl Sim {
                 if let Some(log) = self.receive_cost.as_mut() {
                     let ns = started.elapsed().as_nanos() as u64;
                     let present = self.clock.frame_at(HostTime(k.0)).map_or(0, |f| f.0);
-                    let fin = self.nodes[to].final_cut().map_or(0, |c| c.cut.at.frame.0);
-                    log.push((to, present.saturating_sub(fin), lane, ns));
+                    // No final cut is made since M2 F6 (its read went in the cut retirement): the lag counts from
+                    // frame 0, as the read's `None` did.
+                    log.push((to, present, lane, ns));
                 }
                 // A message an honest member relayed for the hostile member (scale fix 5.1's bridge) is charged to the
                 // relayer by design ("a relay can't get its origin blamed"), but it is the hostile member's bytes.
@@ -1719,11 +1720,9 @@ fn a_stall_of_25_s_keeps_an_honest_authors_backlog_waiting_without_blame() {
     // final cut) are simply held, within its rate budget: nothing of an honest author waits, is shed or is refused.
     // The premise is that member 1 holds more than that many beyond its final cut when the stall ends.
     let key0 = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
-    let fin0 = s.nodes[1]
-        .final_cut()
-        .and_then(|c| c.cut.heads.iter().find(|h| h.chain == key0.chain).map(|h| h.seq))
-        .unwrap_or(0);
-    let beyond = s.nodes[1].linked_seq(&key0).saturating_sub(fin0);
+    // No final cut is made since M2 F6 (its read went in the cut retirement): beyond it is the whole linked chain,
+    // as the read's `None` gave.
+    let beyond = s.nodes[1].linked_seq(&key0);
     let waiting = s.nodes[1].deferred_entries();
     s.release();
     s.run(48_000);

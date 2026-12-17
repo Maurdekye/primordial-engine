@@ -9,9 +9,9 @@
 //! tail of keyframes from `tail` (the newest kept state at or below the horizon) up to the floor, for the background
 //! re-run of a late entry. Nothing on the loop rolls back to them: the live rollback stays clamped at the floor.
 //!
-//! Held roots are not keyframes. A held root is the state with exactly its cut's entries (`root_at_cut`), which the
-//! history's keyframe at that frame need not share, and a rollback below it must not take it away. The replica keeps
-//! each as its own snapshot, by root (replica.md 8: `save() -> Saved`).
+//! Held roots are not keyframes. A held root is the state with exactly its set's entries (`root_of_set`'s re-step),
+//! which the history's keyframe at that frame need not share, and a rollback below it must not take it away. The
+//! replica keeps each as its own snapshot, by root (replica.md 8: `save() -> Saved`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

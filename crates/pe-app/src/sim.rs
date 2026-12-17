@@ -4407,14 +4407,6 @@ impl Sim {
         self.published.clone()
     }
 
-    /// The replica's root at `frame`, a frame of its cut grid it still keeps, through S2's `root_at_cut` on a cut with
-    /// no entries: the keep-up floor's test compares it (the floor changes how fast, never what is computed).
-    #[cfg(test)]
-    pub(crate) fn root_at(&mut self, frame: Frame) -> Result<pe_seams::Hash, pe_seams::RootError> {
-        let cut = Cut { at: CutRef { line: self.agree.line(), height: 1, frame }, heads: Vec::new() };
-        self.replica.root_at_cut(&cut, &mut *self.agree)
-    }
-
     /// One tick at host time `now` (app.md 3): the frame it ticked and what the driver did, or `None` before frame 0.
     pub fn tick(&mut self, now: HostTime) -> Option<(Frame, DriveReport)> {
         // The stall watch's beat at each step (crate::stall): two relaxed stores, no other effect.
@@ -7012,7 +7004,6 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 budget_frames: None,
-                hold_final_below: None,
                 stalled: None,
                 short_job: None,
                 bad_root: None,
@@ -7067,7 +7058,6 @@ pub(crate) mod tests {
             half_base: None,
             rewind: None,
             budget_frames: None,
-            hold_final_below: None,
             stalled: Some((60..120, gap)),
             short_job: None,
             bad_root: None,
@@ -7149,7 +7139,6 @@ pub(crate) mod tests {
             half_base: None,
             rewind: Some((Frame(300), 200)),
             budget_frames: Some(60),
-            hold_final_below: Some(Frame(360)),
             stalled: None,
             short_job: None,
             bad_root: None,
@@ -9689,9 +9678,6 @@ pub(crate) mod tests {
         /// The most simulated time one call may step, in frames, whatever the Sim's budget: a deep rollback then
         /// takes a few ticks.
         budget_frames: Option<u64>,
-        /// Below this frame the replica finalizes nothing (`NotReady`), so its floor stays at frame 0 and a rollback
-        /// can go deep.
-        hold_final_below: Option<Frame>,
         /// While the replica's frame is in this range, it reports a stalled late-entry re-run whose copy trails the
         /// present by `.1` frames (P5's status line).
         stalled: Option<(std::ops::Range<u64>, u64)>,
@@ -9757,8 +9743,8 @@ pub(crate) mod tests {
         fn entries_at(&self, frame: Frame) -> Option<&[pe_seams::SignedEntry]> {
             self.inner.entries_at(frame)
         }
-        fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<pe_seams::SignedEntry>> {
-            self.inner.entries_for_cut(cut, frame)
+        fn entries_of_set(&self, cut: &Cut, frame: Frame) -> Option<Vec<pe_seams::SignedEntry>> {
+            self.inner.entries_of_set(cut, frame)
         }
         fn kept_from(&self) -> Frame {
             self.inner.kept_from()
@@ -9879,43 +9865,12 @@ pub(crate) mod tests {
         fn outcomes_held(&self) -> usize {
             self.inner.outcomes_held()
         }
-        fn root_at_cut(
-            &mut self,
-            cut: &Cut,
-            source: &mut dyn pe_seams::EntrySource,
-        ) -> Result<pe_seams::Hash, pe_seams::RootError> {
-            self.inner.root_at_cut(cut, source)
-        }
         fn root_at(
             &mut self,
             frame: Frame,
             source: &mut dyn pe_seams::EntrySource,
         ) -> Result<pe_seams::Hash, pe_seams::RootError> {
             self.inner.root_at(frame, source)
-        }
-        fn finalize(
-            &mut self,
-            cut: &pe_seams::FinalCut,
-            source: &mut dyn pe_seams::EntrySource,
-        ) -> pe_seams::Finalized {
-            if self.hold_final_below.is_some_and(|f| self.inner.frame() < f) {
-                return pe_seams::Finalized::NotReady;
-            }
-            let f = self.inner.finalize(cut, source);
-            self.note_seen();
-            f
-        }
-        fn replay_to(
-            &mut self,
-            cut: &Cut,
-            source: &mut dyn pe_seams::EntrySource,
-        ) -> Result<pe_seams::Hash, pe_seams::RootError> {
-            let (out, cancelled) = self.cancels(|d| d.inner.replay_to(cut, source));
-            if cancelled && let Some(seen) = &self.seen {
-                seen.lock().expect("the counts").replay_cancelled += 1;
-            }
-            self.note_seen();
-            out
         }
         fn tree(&self, root: &pe_seams::Hash) -> Option<Box<dyn pe_seams::Tree + '_>> {
             self.inner.tree(root)
@@ -9931,19 +9886,6 @@ pub(crate) mod tests {
         }
         fn set_served(&mut self, roots: &[pe_seams::Hash]) {
             self.inner.set_served(roots)
-        }
-        fn import_at_cut(
-            &mut self,
-            group: &pe_seams::GroupSel,
-            import: pe_seams::CutImport,
-            source: &mut dyn pe_seams::EntrySource,
-        ) -> Result<pe_seams::Hash, pe_seams::ImportError> {
-            let (out, cancelled) = self.cancels(|d| d.inner.import_at_cut(group, import, source));
-            if cancelled && let Some(seen) = &self.seen {
-                seen.lock().expect("the counts").import_cancelled += 1;
-            }
-            self.note_seen();
-            out
         }
         // (M2 F5) The signed-image path, forwarded as the cut path is: without these the defaults answered, so every
         // donor in this wrapper refused `NotHeld` and every import failed (@diverge-eng's trace of F6 row 5).
@@ -10032,12 +9974,6 @@ pub(crate) mod tests {
         }
         fn agreed_snapshot(&self) -> Option<(Frame, Arc<dyn std::any::Any + Send + Sync>)> {
             self.inner.agreed_snapshot()
-        }
-        fn saved_at_cut(&self, cut: &pe_seams::Cut) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-            self.inner.saved_at_cut(cut)
-        }
-        fn refresh_wanted(&self) -> Option<pe_seams::Cut> {
-            self.inner.refresh_wanted()
         }
         fn module_sources(&self) -> Vec<(pe_seams::Hash, u64)> {
             self.inner.module_sources()
@@ -10142,7 +10078,6 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 budget_frames: None,
-                hold_final_below: None,
                 stalled: None,
                 short_job: None,
                 bad_root: None,
@@ -10298,14 +10233,13 @@ pub(crate) mod tests {
     }
 
     /// A member's replica counts in [`join_refresh_run`] ([`Damaged::seen`]): pe-replica's protocol faults and re-run
-    /// counts, and the running jobs an import or a rung-1 replay cancelled (pe-replica's `cancel_rerun`, which counts
-    /// none), each counted in the wrapper around the call that cancels.
+    /// counts, and the running jobs an import cancelled (pe-replica's `cancel_rerun`, which counts none), counted in
+    /// the wrapper around the call that cancels.
     #[derive(Clone, Copy, Debug, Default)]
     struct SeenCounts {
         faults: u64,
         reruns: pe_replica::rerun::RerunCounts,
         import_cancelled: u64,
-        replay_cancelled: u64,
         /// pe-replica's roll-backs to a key above `reached` (`rollbacks_above_reached`): nonzero means the live frame
         /// passed `reached`, a bug ([`assert_no_rollback_above_reached`]).
         rollbacks_above_reached: u64,
@@ -10327,7 +10261,6 @@ pub(crate) mod tests {
             half_base: None,
             rewind: None,
             budget_frames: None,
-            hold_final_below: None,
             stalled: None,
             short_job: None,
             bad_root: None,
@@ -10365,9 +10298,8 @@ pub(crate) mod tests {
         reruns: pe_replica::rerun::RerunCounts,
         /// Agreement's faults, as it reported them.
         agree_faults: Vec<String>,
-        /// Running jobs an import, and a rung-1 replay, cancelled ([`SeenCounts`]).
+        /// Running jobs an import cancelled ([`SeenCounts`]).
         import_cancelled: u64,
-        replay_cancelled: u64,
         /// Whether a re-run job still ran at the end.
         job_open: bool,
         final_frame: Option<Frame>,
@@ -10537,7 +10469,7 @@ pub(crate) mod tests {
                      failures {}, images imported {} (failed {}); \
                      replica faults {}, roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
                      history fetch), entries noted lacked {} ({} during a history fetch); re-runs started {}, done {}, \
-                     missed {}, failed {}, no base {}, feed gone {}, cancelled by an import {} or a replay {}, open at \
+                     missed {}, failed {}, no base {}, feed gone {}, cancelled by an import {}, open at \
                      the end {}; agreement faults {:?}",
                     m.final_frame.map(|f| f.0),
                     d.desyncs,
@@ -10563,7 +10495,6 @@ pub(crate) mod tests {
                     r.no_base,
                     r.feed_gone,
                     m.import_cancelled,
-                    m.replay_cancelled,
                     m.job_open,
                     m.agree_faults
                 )?;
@@ -11127,7 +11058,6 @@ pub(crate) mod tests {
                 // F6: the settled frame, h (no final cuts any more).
                 final_frame: sim.agree.horizon(),
                 import_cancelled: c.import_cancelled,
-                replay_cancelled: c.replay_cancelled,
                 job_open: sim.replica.rerun_status().job.is_some(),
                 rollbacks_above_reached: c.rollbacks_above_reached,
             }
@@ -11244,18 +11174,11 @@ pub(crate) mod tests {
             );
             let r = &m.reruns;
             assert_eq!(
-                (r.failed, r.no_base, r.feed_gone, m.replay_cancelled, m.job_open, r.started),
+                (r.failed, r.no_base, r.feed_gone, m.job_open, r.started),
                 // A job a history job dropped at its start is put back, not lost (@diverge-eng's 136039c2b). A history
                 // job whose image wasn't the signed one ends at its root check, the donor's fault (row 2).
-                (
-                    0,
-                    0,
-                    0,
-                    0,
-                    false,
-                    r.done + r.missed + m.import_cancelled + r.history_superseded + r.history_mismatches
-                ),
-                "{who}'s re-run jobs failed, had no base, were fed past a dropped frame, were cancelled by a replay or \
+                (0, 0, 0, false, r.done + r.missed + m.import_cancelled + r.history_superseded + r.history_mismatches),
+                "{who}'s re-run jobs failed, had no base, were fed past a dropped frame or \
                  didn't all end: {seen}"
             );
         }
@@ -12021,7 +11944,6 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 budget_frames: None,
-                hold_final_below: None,
                 stalled: None,
                 short_job: None,
                 bad_root: None,
@@ -12784,7 +12706,8 @@ pub(crate) mod tests {
     /// @design-reviewer's L1 on cbd81a02: a void entry inside its deciding cut's frames. The cut
     /// voids seq 2 of `replay_run`'s forged pair as back-stamped and makes seq 1 effective, and S3's final log, which A
     /// kept, has seq 1 and not seq 2. The replay steps exactly that log, and reaches every final cut's root: the agreed
-    /// roots were taken with the cut's effective entries only (`Replica::root_at_cut`).
+    /// roots were taken with the cut's effective entries only (`Replica::root_at_cut` then, gone with F6's cut
+    /// retirement, 2026-12-17; `Replica::root_at` at the signature frames now).
     #[test]
     fn the_replay_equals_the_live_run_with_a_void_entry() {
         use pe_seams::agree::VoidReason;
@@ -16615,16 +16538,19 @@ pub(crate) mod tests {
 
     /// Test 4: the keep-up floor changes how fast a replica catches up, never what it computes. A pe-world replica
     /// that comes back from a quarter-second stall in larger steps publishes the same objects at the same frame as one
-    /// ticked every frame. Kept short: a ball-pit frame costs about 20 ms in a debug build, so the cap allows a few
-    /// frames a tick there, and the replica then gains about one frame a tick. The budgets count that 20 ms a frame
-    /// whatever the machine measures, so a loaded machine's dearer frames don't shrink the cap to S2's floor.
+    /// ticked every frame, and the same root at a signature frame both stepped after the catch-up. Kept short: a
+    /// ball-pit frame costs about 20 ms in a debug build, so the cap allows a few frames a tick there, and the replica
+    /// then gains about one frame a tick. The budgets count that 20 ms a frame whatever the machine measures, so a
+    /// loaded machine's dearer frames don't shrink the cap to S2's floor. (It runs just past the first signature frame
+    /// after 0, 120 at the pit's 2 s interval, for the root: F6's cut retirement took the cut root it read at 66.)
     #[test]
     fn the_keep_up_floor_gives_the_same_state_as_stepping_every_frame() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let budget = || Budget::new(RATE).with_fixed_cost(Duration::from_millis(20));
         let (mut steady, steady_slot) = in_the_ball_pit(clock.clone(), budget());
         let (mut stalled, stalled_slot) = in_the_ball_pit(clock.clone(), budget());
-        let end = 70u64;
+        let sig = Frame(120);
+        let end = sig.0 + 2;
         for f in 1..=end {
             steady.tick(clock.host_time_of(Frame(f)));
         }
@@ -16642,8 +16568,19 @@ pub(crate) mod tests {
         assert_eq!(a.frame, Frame(end + 1));
         assert_eq!(b.frame, a.frame, "caught up by frame {end}");
         assert_eq!(b.objects, a.objects);
-        // And the same root at a frame of the 6-frame grid both keep (@design-reviewer's nit on da7f4947).
-        let (r_steady, r_stalled) = (steady.root_at(Frame(66)), stalled.root_at(Frame(66)));
+        // And the same root, the whole state's, at a signature frame both stepped after the catch-up
+        // (@design-reviewer's nit on da7f4947; `Replica::root_at`, the trait's root since F6's cut retirement).
+        let root = |s: &mut Sim| {
+            let mut r = Err(pe_seams::RootError::Pending);
+            for _ in 0..100 {
+                r = s.replica.root_at(sig, &mut *s.agree);
+                if r != Err(pe_seams::RootError::Pending) {
+                    break;
+                }
+            }
+            r
+        };
+        let (r_steady, r_stalled) = (root(&mut steady), root(&mut stalled));
         assert!(r_steady.is_ok(), "{r_steady:?}");
         assert_eq!(r_stalled, r_steady);
     }

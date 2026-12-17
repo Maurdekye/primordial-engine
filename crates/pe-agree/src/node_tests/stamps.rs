@@ -6,7 +6,7 @@
 
 use super::*;
 
-/// The entries member `i`'s final log holds at frame `f`: what `entries_for_cut` answers for its final cut.
+/// The entries member `i`'s final log holds at frame `f`: what `entries_of_set` answers for its final cut.
 /// (M2 F6) Member `i`'s served entries at frame `f` (from memory, or the spill below what it keeps).
 fn final_ids(s: &Sim, i: usize, f: Frame) -> Vec<EntryRef> {
     let n = &s.nodes[i];

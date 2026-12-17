@@ -3299,7 +3299,8 @@ The plan's sketch splits between pe-replica (WS-state) and pe-world. My proposal
   floor, `Cv`, and the final cuts within `T_keep` (a duration, 1.5 s by default, at least the last 2 cuts); the
   earlier "last 8 final cuts" is withdrawn, since every limit is a duration.
 - **How S2 reaches the tree** (ruling 1): `Replica::tree(&root)` gives pe-world's `Tree` on one held root, with
-  `node`, `export`, `object_hashes` and `verify`; the receiver of an import is pe-replica's `import_at_cut`.
+  `node`, `export`, `object_hashes` and `verify`; the receiver of an import is pe-replica's `import_at_cut` (since
+  F6's cut retirement, 2026-12-17, `import_signed`).
 - **pe-world's side of a step** (ruling 9; replica.md 3): `World::apply` returns, with each applied entry's
   outcome, its physics effects (the objects whose physics-relevant rows changed, pushes, a carried check), which
   pe-replica acts on before the next entry; `World::end_frame(f)` then expires claims and cooldowns. Stepping,

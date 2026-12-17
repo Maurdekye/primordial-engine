@@ -25,10 +25,9 @@ use bytes::Bytes;
 use pe_diverge::msg::Msg;
 use pe_diverge::{Action, Config, Diverge, ImageEvent, ImageRefusal};
 use pe_seams::{
-    Advance, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame,
-    FrameClock, FrameView, GroupSel, Hash, HostTime, ImportError, LeafKey, LineId, MemberKey, Mismatch, Nibbles, Node,
-    ObjectId, Outcome, PhysicsImage, Pos, Record, Replica, RigTransform, RootError, Signature, SignedEntry, Tree,
-    TreePath, ViewCounters,
+    Advance, CutImport, CutRef, DivergeEvent, DomainId, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash,
+    HostTime, ImportError, LeafKey, LineId, MemberKey, Mismatch, Nibbles, Node, ObjectId, Outcome, PhysicsImage, Pos,
+    Record, Replica, RigTransform, RootError, Signature, SignedEntry, Tree, TreePath, ViewCounters,
 };
 
 pub const NS_PER_FRAME: i64 = 16_666_667;
@@ -373,7 +372,8 @@ pub struct Mock {
     roots: BTreeMap<u64, Hash>,
     pub cv: Option<u64>,
     pub floor: u64,
-    /// finalize calls for a cut below the floor: pe-replica counts each as a protocol fault.
+    /// finalize calls for a cut below the floor, each a protocol fault in pe-replica (gone with F6's cut retirement,
+    /// 2026-12-17).
     pub below_floor: u32,
     /// A computational fault: this object steps differently here.
     pub faulty: Option<u128>,
@@ -403,10 +403,10 @@ pub struct Mock {
     /// Named objects whose blob is not their name but this many bytes ([`blob_for`]; set with [`Mock::set_blob_len`]).
     pub sizes: BTreeMap<u128, usize>,
     pub blobs: BTreeMap<Hash, Bytes>,
-    /// As pe-replica: a replay forgets the votes that kept its cut's snapshot, so the root there is not held again
-    /// until `root_at_cut` is asked (replica.md 4.1).
+    /// As pe-replica did: a replay forgot the votes that kept its cut's snapshot, so the root there was not held again
+    /// until `root_at_cut` was asked (replica.md 4.1; gone with F6's cut retirement, 2026-12-17).
     pub forget_after_replay: bool,
-    /// With `forget_after_replay`: `root_at_cut` at a forgotten cut answers `Pending` this many times first (S2 v1.1).
+    /// With `forget_after_replay`: `root_at_cut` at a forgotten cut answered `Pending` this many times first (S2 v1.1).
     pub root_pending: u32,
     unheld: BTreeSet<u64>,
     /// Every list `set_served` was given (S2 v1.9), in order.
@@ -628,77 +628,6 @@ impl Replica for Mock {
     fn outcome(&self, _entry: &EntryRef) -> Option<(Frame, Outcome)> {
         None
     }
-    fn root_at_cut(&mut self, cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        let f = cut.at.frame.0;
-        if f > self.now {
-            return Err(RootError::NotYetSimulated);
-        }
-        if self.damaged_at(f) {
-            return Err(RootError::Damaged);
-        }
-        if self.unheld.contains(&f) && self.root_pending > 0 {
-            self.root_pending -= 1;
-            return Err(RootError::Pending);
-        }
-        let root = self.roots.get(&f).copied().ok_or(RootError::NotKept)?;
-        self.unheld.remove(&f);
-        Ok(root)
-    }
-    fn finalize(&mut self, cut: &FinalCut, _source: &mut dyn EntrySource) -> Finalized {
-        self.finalize_calls += 1;
-        if self.not_ready > 0 {
-            self.not_ready -= 1;
-            return Finalized::NotReady;
-        }
-        let f = cut.cut.at.frame.0;
-        if f < self.floor {
-            // As pe-replica: a cut below the floor is a protocol fault, answered NotReady.
-            self.below_floor += 1;
-            return Finalized::NotReady;
-        }
-        if f > self.now || self.importing.is_some_and(|i| i.0 == cut.cut.at && self.now < i.2) {
-            return Finalized::NotReady;
-        }
-        if self.damaged_at(f) {
-            return Finalized::Damaged;
-        }
-        let mine = self.root_of(f);
-        self.floor = self.floor.max(f);
-        if mine == cut.root {
-            self.cv = Some(f);
-            Finalized::Agreed
-        } else {
-            Finalized::Diverged { mine }
-        }
-    }
-    fn replay_to(&mut self, cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        if let Some((_, root)) = self.replayed.filter(|r| r.0 == cut.at) {
-            return Ok(root);
-        }
-        match self.replay {
-            Some((c, ready)) if c == cut.at => {
-                if self.now < ready {
-                    return Err(RootError::Pending);
-                }
-                self.replay = None;
-            }
-            _ => {
-                if self.cv.is_none_or(|cv| cv < self.kept_from) {
-                    return Err(RootError::NotKept);
-                }
-                if self.pending_frames > 0 {
-                    self.replay = Some((cut.at, self.now + self.pending_frames));
-                    return Err(RootError::Pending);
-                }
-            }
-        }
-        let root = self.run_replay(&cut.at)?;
-        self.replayed = Some((cut.at, root));
-        if self.forget_after_replay {
-            self.unheld.insert(cut.at.frame.0);
-        }
-        Ok(root)
-    }
     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
         let f = self.held(root)?;
         Some(Box::new(MockTree {
@@ -717,14 +646,6 @@ impl Replica for Mock {
             global: phys_hash(&p.bytes),
             bytes: Bytes::from(p.bytes.clone()),
         })
-    }
-    fn import_at_cut(
-        &mut self,
-        _group: &GroupSel,
-        import: CutImport,
-        _source: &mut dyn EntrySource,
-    ) -> Result<Hash, ImportError> {
-        self.import(import, false)
     }
     /// M2 F5: a signed image, the whole state from empty, checked against the signed root.
     fn import_signed(

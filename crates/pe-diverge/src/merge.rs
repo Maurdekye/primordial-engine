@@ -45,7 +45,7 @@ pub trait Line: Send + Sized + 'static {
     /// `Send`: the driver takes it on the main loop's thread and moves it to `W`'s for [`WHalf::finish`].
     type Live: Send;
     /// The values of a set of keyed rows, with the motion state and physics image of the bodies they name: one side
-    /// of a [`Diff`]. `S_A` is `W`'s side, as the staged switch installs it through `import_at_cut` (row 4b). For an
+    /// of a [`Diff`]. `S_A` is `W`'s side, as the staged switch installs it through an import at `A` (row 4b). For an
     /// object gone on one side, that side carries its tombstone if it has one ([`Line::land_prior`] reads its frame
     /// only where no pass recorded the delete, r15).
     type Rows: Send;

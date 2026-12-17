@@ -27,15 +27,15 @@ struct Source {
     withheld: Option<Frame>,
     /// S3's verdicts on the entries final cuts voided (S2 v1.5's `void_reason`).
     voided: BTreeMap<EntryRef, VoidReason>,
-    /// S3's answer for any cut below its frame, when set (S3 v1.4's `entries_for_cut`), as a pipelining S3 gives it.
+    /// S3's answer for any cut below its frame, when set (S3 v1.4's `entries_of_set`), as a pipelining S3 gives it.
     for_cut: Option<BTreeMap<Frame, Vec<SignedEntry>>>,
     /// The history horizon it gives (v0.1.3 P2).
     horizon: Option<Frame>,
-    /// While set, the next `entries_for_cut` read costs `slow_read` and clears it: pe-agree rebuilding a cut's entry
+    /// While set, the next `entries_of_set` read costs `slow_read` and clears it: pe-agree rebuilding a cut's entry
     /// set after an insert, on the tick's first read (C's walk floor, 2026-12-04).
     slow_next: std::cell::Cell<bool>,
     slow_read: Duration,
-    /// What every `entries_for_cut` read costs (C's slice time cap): a frame of re-step far dearer than its cost says.
+    /// What every `entries_of_set` read costs (C's slice time cap): a frame of re-step far dearer than its cost says.
     slow_each: Duration,
     /// `entries_held` answers `None` (a source without S2 v1.28's read): the refresh's miss row.
     holds_nothing: bool,
@@ -113,7 +113,7 @@ impl EntrySource for Source {
         let logged = self.spill_from.is_some_and(|from| frame >= from);
         (frame < self.kept && logged).then(|| self.spilled.get(&frame).cloned().unwrap_or_default())
     }
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+    fn entries_of_set(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         if self.slow_next.replace(false) {
             std::thread::sleep(self.slow_read);
         }

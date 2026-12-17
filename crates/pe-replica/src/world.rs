@@ -543,7 +543,7 @@ pub trait WorldModel: Send {
     /// frame, so a prediction still starts and ends there (C4). Set before each live frame's end. The default never
     /// predicts.
     fn set_canonical(&mut self, _canonical: bool) {}
-    /// Whether the replica is stepping off its live history (`root_at_cut`'s re-step from a first difference): the
+    /// Whether the replica is stepping off its live history (`root_of_set`'s re-step from a first difference): the
     /// model's machine state must not change there, so no prediction starts or runs in such a step. The default has
     /// no such state.
     fn set_scratch(&mut self, _scratch: bool) {}
@@ -630,10 +630,11 @@ pub trait WorldModel: Send {
         None
     }
 
-    /// A saved state itself, opaque, for [`pe_seams::Replica::saved_at_cut`]: `Some(Arc::new(saved.clone()))` from a
-    /// model whose `Saved` is `'static`. No default, so a wrapper can't silently answer `None`: the S7 job would then
-    /// send a whole state onto a base the replica does hold, and the import would miss every leaf the merge removed
-    /// (@design-reviewer's M1 on fa2cab365). A wrapper forwards its inner model's.
+    /// A saved state itself, opaque (for the trait's saved state at a cut until F6's cut retirement):
+    /// `Some(Arc::new(saved.clone()))` from a model whose `Saved` is `'static`. No default, so a wrapper can't
+    /// silently answer `None`: the S7 job would then send a whole state onto a base the replica does hold, and the
+    /// import would miss every leaf the merge removed (@design-reviewer's M1 on fa2cab365). A wrapper forwards its
+    /// inner model's.
     fn saved_any(saved: &Self::Saved) -> Option<Arc<dyn Any + Send + Sync>>;
 
     // what the replica writes

@@ -7,24 +7,25 @@
 //!   so `advance` re-simulates from the source's earliest changed frame. Nothing trims it: with no final cut (M2 F6)
 //!   nothing moves a floor.
 //! - **Sets:** [`KvSeamReplica::root_of_set`] replays from genesis with exactly a set's entries (a [`Cut`]'s heads,
-//!   through `entries_for_cut`) and leaves the live state alone. S2's cut methods (`root_at_cut`, `finalize`,
-//!   `replay_to`) are shims until the cut retirement's slice 4 removes them from the trait.
+//!   through `entries_of_set`) and leaves the live state alone. (S2's cut methods went in F6's cut retirement,
+//!   2026-12-17, with this stand-in's shims of them.)
 //! - **Frame signatures** (M2 F6 H): with a signature interval set ([`KvSeamReplica::with_sig_interval`]), the
 //!   replica signs its state at each signature frame below the source's horizon h (settled there) that it has
 //!   stepped: [`Replica::sig_points_due`] gives the frame, the set digest of the entries it applied below it and its
 //!   root. [`KvSeamReplica::root_at`] answers the root of a kept signature frame (piece E's proposed method,
 //!   @vdw-physics).
-//! - **Not in this stand-in yet:** the state tree, physics images and imports (rung 2). `tree` and `physics_image`
-//!   hold nothing, and `import_at_cut` answers `NotKept`. They come when pe-diverge's tests need them (DESIGN.md 12).
+//! - **Not in this stand-in yet:** the state tree, physics images and imports (rung 2). `tree` and `physics_image` hold
+//!   nothing, and `import_signed` keeps the trait's refusal. They come when pe-diverge's tests need them (DESIGN.md
+//!   12).
 //! - **Faults:** test_util's [`pe_seams::test_util::Corrupt`] changes a field outside any entry.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pe_seams::{
-    Advance, ChainId, Cut, CutImport, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameView, GroupSel,
-    Hash, HostTime, ImportError, MemberKey, ObjectId, Outcome, PhysicsImage, Pos, Reason, Replica, RigTransform,
-    RootError, SigPoint, SignedEntry, Tree, ViewCounters, is_sig_frame, set_digest,
+    Advance, ChainId, Cut, DomainId, EntryRef, EntrySource, Frame, FrameView, Hash, HostTime, MemberKey, ObjectId,
+    Outcome, PhysicsImage, Pos, Reason, Replica, RigTransform, RootError, SigPoint, SignedEntry, Tree, ViewCounters,
+    is_sig_frame, set_digest,
 };
 
 use pe_replica::{Phase, apply_order};
@@ -175,7 +176,7 @@ impl KvSeamReplica {
         &self.live
     }
 
-    /// The root at `set.at.frame` with exactly the set's entries (`entries_for_cut`), replayed from genesis; the live
+    /// The root at `set.at.frame` with exactly the set's entries (`entries_of_set`), replayed from genesis; the live
     /// state is left alone. `NotYetSimulated` above my present; `Damaged` when a frame the replay needs is no longer
     /// kept (S3 v1.2: never stepped empty).
     pub fn root_of_set(&self, set: &Cut, source: &dyn EntrySource) -> Result<Hash, RootError> {
@@ -236,11 +237,11 @@ impl KvSeamReplica {
     /// the source rightly leaves out, so a replica cannot tell "missing" from "void" there.
     ///
     /// A frame no longer kept is never stepped empty (S3 v1.2): the root cannot be taken, `Damaged`. Each frame steps
-    /// S3's set-exact answer, `entries_for_cut` (S3 v1.4), never `entries_at` filtered by the heads: a pipelining S3
+    /// S3's set-exact answer, `entries_of_set` (S3 v1.4), never `entries_at` filtered by the heads: a pipelining S3
     /// may hold entries there that the set voids (the pipelined-void defect).
     fn replay_set(&self, mut base: KvReplica, set: &Cut, source: &dyn EntrySource) -> Result<KvReplica, RootError> {
         while base.frame() < set.at.frame.0 {
-            let Some(mine) = source.entries_for_cut(set, Frame(base.frame())) else {
+            let Some(mine) = source.entries_of_set(set, Frame(base.frame())) else {
                 return Err(RootError::Damaged);
             };
             self.step(&mut base, &mine, None);
@@ -323,27 +324,6 @@ impl Replica for KvSeamReplica {
         KvSeamReplica::root_at(self, frame, source)
     }
 
-    /// Shim until the cut retirement's slice 4: [`KvSeamReplica::root_of_set`].
-    fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        self.root_of_set(cut, source)
-    }
-
-    /// Shim until slice 4: compares my root of the cut's set with the cut's root and moves nothing (no final cut is
-    /// ever made under M2 F6).
-    fn finalize(&mut self, cut: &FinalCut, source: &mut dyn EntrySource) -> Finalized {
-        match self.root_of_set(&cut.cut, source) {
-            Ok(mine) if mine == cut.root => Finalized::Agreed,
-            Ok(mine) => Finalized::Diverged { mine },
-            Err(RootError::Damaged) => Finalized::Damaged,
-            Err(_) => Finalized::NotReady,
-        }
-    }
-
-    /// Shim until slice 4: there is no `Cv` to replay from.
-    fn replay_to(&mut self, _cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        Err(RootError::NotKept)
-    }
-
     /// (M2 F6 H.) Each signature frame above the last signed one, below the source's horizon (settled there, so no
     /// rollback can change it) and stepped here, oldest first, at most `max`: its frame, the set digest of the
     /// entries served below it (what this replica applied) and its root.
@@ -379,15 +359,6 @@ impl Replica for KvSeamReplica {
 
     fn physics_image(&self, _root: &Hash) -> Option<PhysicsImage> {
         None
-    }
-
-    fn import_at_cut(
-        &mut self,
-        _group: &GroupSel,
-        _import: CutImport,
-        _source: &mut dyn EntrySource,
-    ) -> Result<Hash, ImportError> {
-        Err(ImportError::NotKept)
     }
 
     fn view(&self) -> Arc<FrameView> {

@@ -49,8 +49,8 @@ pub mod world_api;
 pub mod test_util;
 
 pub use agree::{
-    AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, Fault, FaultKind, FinalCut, LEAVE, LatenessReport,
-    NotHeard, Outgoing, SelfTest, SubmitError, VoidReason, is_leave, quorum,
+    AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, Fault, FaultKind, LEAVE, LatenessReport, NotHeard,
+    Outgoing, SelfTest, SubmitError, VoidReason, is_leave, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{
@@ -64,10 +64,10 @@ pub use ids::{
 };
 pub use membership::{GovOp, GovPlace, Membership, gov_place};
 pub use replica::{
-    Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, Finalized, GroupSel, HistoryJob, HoldAt,
-    ImportError, Lacking, LateChange, LeafKey, Mismatch, Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup,
-    PhysicsGroups, PhysicsImage, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport,
-    ResimRouting, ResimRunning, RootDrops, RootError, RunnerIdentity, Stage, Tree, TreePath, Version, module_wait,
+    Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, HistoryJob, HoldAt, ImportError, Lacking,
+    LateChange, LeafKey, Mismatch, Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage,
+    Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops,
+    RootError, RunnerIdentity, Stage, Tree, TreePath, Version, module_wait,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};

@@ -77,9 +77,9 @@ pub enum Ev {
     /// node holds in full (`EntrySource::final_cut`). It can lag the line's `Final`: a non-voter can learn that a
     /// cut is final before all its entries arrive (engine-architect).
     Floor { frame: Frame },
-    /// Recorder: the replica answered `Damaged` for the cut at `frame`, from `root_at_cut` or from `finalize`
-    /// (S3 v1.2): a frame the root needs, at or above the floor, is no longer kept. The floor stays, and
-    /// rung 2 is due. Once per cut.
+    /// Recorder: the replica answered `Damaged` for the cut at `frame` (S3 v1.2): a frame the root needs, at or above
+    /// the floor, is no longer kept. The floor stays, and rung 2 is due. Once per cut. (Its calls, `root_at_cut` and
+    /// `finalize`, went with F6's cut retirement, 2026-12-17.)
     Damaged { frame: Frame },
     /// Recorder: an `Advance` rolled back to `frame` (`Advance.rolled_back_to`) and replayed forward from it.
     RolledBack { frame: Frame },

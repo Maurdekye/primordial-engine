@@ -3,7 +3,7 @@
 //!
 //! The node keeps final entries in memory down to `kept_from` (the time cap, `keep_s`). Below it, a late entry's
 //! re-run job still needs the frames it reads, so every frame `Node::trim` drops from memory is first appended here,
-//! and the replica reads it back through `entries_spilled` and `entries_for_cut`. A cache, not a record: nothing is
+//! and the replica reads it back through `entries_spilled` and `entries_of_set`. A cache, not a record: nothing is
 //! synced, and a crash loses it with the session, so it never needs recovering. A new spill starts in a folder of its
 //! own, and dropping it removes its files and the folder. A crash leaves them, for the app's start-up sweep.
 //!

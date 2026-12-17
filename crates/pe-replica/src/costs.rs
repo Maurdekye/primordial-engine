@@ -142,8 +142,8 @@ impl Histogram {
 pub struct ReplayCosts {
     /// Replays measured: rewinds for a changed frame.
     pub replays: u64,
-    /// (1) Root time in re-stepped live frames, in first-time live frames, and for a vote or finalize off the live
-    /// history (`root_at_cut`'s re-step: its grid steps' roots and the one at the cut). A vote that reuses a live root
+    /// (1) Root time in re-stepped live frames, in first-time live frames, and for a set's root off the live history
+    /// (`root_of_set`'s re-step: its grid steps' roots and the one at its frame). A set root that reuses a live root
     /// adds nothing.
     pub root_replayed_ns: u64,
     pub root_live_ns: u64,
@@ -471,7 +471,7 @@ impl Probe {
         f(&mut g)
     }
 
-    /// A root `root_at_cut`'s re-step took at the cut itself, off the grid steps (`my_root`).
+    /// A root the set root's re-step (`root_of_set`'s) took at its frame itself, off the grid steps (`scratch_finish`).
     pub(crate) fn scratch_root(&mut self, ns: u64) {
         self.with(|t| t.root_scratch_ns += ns);
     }

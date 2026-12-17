@@ -673,7 +673,7 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     shed its oldest segment past its byte cap, or broke) lowers that mark and is `Damaged` (rung 2 is due), never a
     wait (@neon-reviewer, H2), on the one-call path and across calls (5.3a) alike. It is a fault of the live history,
     counted once per frame in the live count even when a re-step off it meets the gap, not in the scratch's
-    (@neon-reviewer's Low on C). Replays and covered roots read `entries_for_cut`, which pe-agree serves from the log
+    (@neon-reviewer's Low on C). Replays and covered roots read `entries_of_set`, which pe-agree serves from the log
     already.
     Since the tail is held at the absent member's horizon, the on-time members keep the state at their tail for the
     whole absence (exempt from the caps, P2 above) and re-run it from there.
@@ -841,7 +841,8 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     frame, so it can't tell a real change at or above T in the same report from the re-base's. That is one roll-back to
     T per re-base, where before there was one to the floor and a second job. The late entries no longer vanish from the
     live line until the floor reaches T, and the re-base starts no job. Every other roll-back already clamps at T
-    (`rollback_floor`); `abandon_replay` runs after `replay_to` cancelled the re-run. A debug build trips on a roll-back
+    (`rollback_floor`); `abandon_replay` runs after `replay_to` cancelled the re-run (`replay_to` went in F6's cut
+    retirement, 2026-12-17). A debug build trips on a roll-back
     below a pinned T (`Ring::truncate_after`), the pin being a tripwire, not a lock, in release.
     `RerunCounts::live_rebased` counts the mark, so the backstop firing in a session shows (a test hook,
     `with_rebase_below_t`, keeps its rows). (F6's cut retirement, 2026-12-17: the excuse a finalize's re-base armed
@@ -862,7 +863,8 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     `a_cut_a_follow_up_s_copy_rooted_goes_final_only_after_its_swap` (a push stamped just above the floor landing after
     the first swap, one more landing above the stateless floor after a waiting cut went final; asked one cut at a
     time, pipelined, and in new views; red on main: with one cut asked the live line silently lacks the second push,
-    and at a floor of 3000 final stops at 3960 with the present at 7400, stranded 0).
+    and at a floor of 3000 final stops at 3960 with the present at 7400, stranded 0). (F6's cut retirement,
+    2026-12-17: `Finalized` went with `finalize`; no final cut is passed since F6.)
   - **Records** (S5 v1.13): the copy's records from the lowest late entry up to T reach the next view, those below the
     final frame views carried marked `corrected`. With swaps on, an entry a final cut left out and nothing voided is
     held over, never `Dropped { Late }` (pe-api re-sends its own `Late` voids, which would do the action twice): it is
@@ -883,7 +885,8 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Rung 1:** `Cv`'s held state predates the swap and lacks the late entries, which are stamped below the old floor,
     so below `Cv`. While `Cv` is below T and above the lowest late entry, `replay_to` answers `NotKept` before restoring
     anything, and the ladder goes on to rung 2 (replaying from `Cv` gave the line without them). It also refuses a cut
-    in that span that lacks them, where `Cv` would serve: conservative.
+    in that span that lacks them, where `Cv` would serve: conservative. (`replay_to` went in F6's cut retirement,
+    2026-12-17.)
   - **Park above the floor:** the job parks only at a grid frame above the live floor, which the live thread sends with
     the present (`set_swap_floor`), and the install refuses a T at or below it: a swap below the floor is stale, and
     with finality close to the present every job parked within the window alone landed there. Not at the floor either
@@ -1220,7 +1223,8 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   in frames by 3.5's rule (`ReplicaConfig::cut_every`). The replica computes the root at every grid frame it steps,
   live or re-simulated, and keeps those roots from the floor to the present, with the ids of the entries each frame
   stepped.
-- **A root at a cut** (`root_at_cut`, 8) needs the state with exactly the cut's entries. The replica starts from the
+- **A root at a cut** (`root_at_cut`, 8; since F6's cut retirement, 2026-12-17, `ReplicaImpl::root_of_cut`, and the
+  trait's `root_at` at a signature frame) needs the state with exactly the cut's entries. The replica starts from the
   newest keyframe at or before the first frame whose live entries are not exactly the cut's (`first_difference`), or
   at the cut's frame when they all are, and re-steps to the cut's frame through the same frame function, off the live
   history; then it puts the live state back. When the live history stepped exactly the cut's entries, the root is
@@ -1412,7 +1416,9 @@ c9e2829a. The kept grid frames: @coordinator-opus]
 
 It is triggered when a cut at frame g is final with agreed root H and my `root(g)` differs: `finalize` answers
 `Diverged`, and pe-diverge asks for `replay_to(&cut, source)` (S2 v1). As built [V
-`crates/pe-replica/src/replica.rs`, `replay_to`]:
+`crates/pe-replica/src/replica.rs`, `replay_to`]. (Gone in F6's cut retirement, 2026-12-17: `replay_to`, `finalize`,
+`FinalCut`, `Finalized` and the source's `keep_final_from`; nothing is final after F6, and a signature mismatch's
+rung 1 is `root_of_set`'s re-step and the re-run path, 14.1. The rest of 6.1 is the design as it stood.)
 
 1. **Start from `Cv`,** my last agreed cut, at frame a ≤ g: the newest final cut where my root equalled the agreed
    one. Its keyframe stays pinned in the ring (4.1). S3 keeps its entries from a on (S3 v1.2: `finalize` tells the
@@ -1469,7 +1475,8 @@ protocol fault: each such entry (past C's head on its chain) is noted, a cut tha
 (`root_at_cut` `Pending`, `finalize` `NotReady`), and the newest such cut is `refresh_wanted()`. pe-diverge refreshes
 by an import at or past it (divergence.md 4.5b), which clears what it brings. The import's frame and heads are kept
 past the `finalize` that ends a join. Test [V]: `tests/replica.rs`'s
-`a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault`.
+`a_joiner_lacking_an_entry_stamped_below_its_import_wants_a_refresh_not_a_fault`. (F6's cut retirement, 2026-12-17:
+`root_at_cut`, `finalize` and `refresh_wanted` went; what the note costs since F6 is below.)
 
 A real source keeps nothing below a joiner's join cut: pe-agree's joiner node starts with `kept_from` at C's frame, and
 `entries_at` and `entries_spilled` answer `None` below it. Until S2 v1.28 the note then failed, the late entry counted
@@ -1594,7 +1601,9 @@ note is covered now by pe-replica's `lacked_tests` (`a_joiner_linking_late_entri
 - **The physics part, in M1, is the donor's whole canonical transfer at the cut:** S2's `physics_image(root)`, one blob
   with the root's `physics_global` (pe-seams ruling 5), in @diverge-eng's 4.2a. There is no exact per-body setter in the fork, and
   WS-state will not add one: 5.2 is why.
-- **`import_at_cut(group, import, source)`** (S2 v1.2, round 3) [V `replica.rs`, `import_at_cut`]:
+- **`import_at_cut(group, import, source)`** (S2 v1.2, round 3) [V `replica.rs`, `import_at_cut`] (the trait's call went
+  in F6's cut retirement, 2026-12-17; `import_signed(frame, root, import, source)` imports at a signed frame, checked
+  against the signed root):
   - **Checked whole before the live state changes:** every record against `import.target_root` (the quorum's root, or
     a root split's reference root); the physics transfer against the target root's `physics_global` (`PhysicsCheck`
     otherwise; pe-physics's `from_transfer_hashed` rebuilds the transfer and refuses it unless the rebuilt world's
@@ -1771,6 +1780,8 @@ ruling 3). The calls, and what the replica does behind each:
      cut. A cut at or past a hold waits, unasked, until the hold is released;
   4. calls `finalize` when S3's final cut changed, or was not ready last time.
 
+  (F6's cut retirement, 2026-12-17: steps 3 and 4 are gone, with `root_at_cut` and `finalize`.)
+
   Messages, local input, S3's `tick` and pe-diverge stay outside, in pe-app and the harness. pe-harness's `SeamNode`
   still runs its own copy of this loop, which places no vote holds, until it moves to this driver (@harness-eng).
 - **`set_budget(simulated)`** bounds each call's stepping (S2 v1.1; 4.2).
@@ -1787,7 +1798,8 @@ ruling 3). The calls, and what the replica does behind each:
   until the cut is final or superseded. It answers `Pending` or `NotYetSimulated` before the replica gets there,
   `NotKept` below the floor, and `Damaged` where no root of mine will come (a frame no longer kept, a stop, or below my
   last import): rung 2 is due. A cut may cover void entries that `entries_at` leaves out, so the replica never answers
-  "missing entries"; that rule is S3's (@coordinator-opus).
+  "missing entries"; that rule is S3's (@coordinator-opus). (Gone in F6's cut retirement, 2026-12-17: `root_at(frame,
+  source)` is my root at a signature frame.)
 - **`finalize(&FinalCut, source)`** moves `Cv` and the floor (6.1); it may be called again for the same cut after a
   repair. A final cut below my last import, while my floor is still below the import, has no history of mine to
   compare, and `finalize` answers `Damaged` there. `RerunStatus::below_import` (S2 v1.27) names that import's frame, the
@@ -1795,8 +1807,8 @@ ruling 3). The calls, and what the replica does behind each:
   no verdict, counted in `DriveReport::skipped` (glue item, fault 2). It happens when the import is at a cut not final
   yet: a split repair, or a joiner's refresh, after which a lower cut goes final alone (a read-out that publishes one
   commit's cuts a tick apart; at n = 2, two-chain finality [I]). What I imported is compared at the first final cut at
-  or above it.
-- **`replay_to(&cut, source)`** is rung 1 (6.1).
+  or above it. (Gone in F6's cut retirement, 2026-12-17, with `FinalCut` and `Finalized`: nothing is final after F6.)
+- **`replay_to(&cut, source)`** is rung 1 (6.1). (Gone in F6's cut retirement, 2026-12-17; 14.1.)
 - **`tree(&root)`** gives pe-world's tree calls on a held root: `node`, `export`, `object_hashes` and `verify`
   (ruling 1), over S2's paths by nibble prefix, with `Node::hash` the one hash definition. The roots held are the
   floor, `Cv`, the final cuts within `T_keep` (1.5 s by default, and at least the last 2; ruling 7), my root at a cut I
@@ -1810,7 +1822,8 @@ ruling 3). The calls, and what the replica does behind each:
 - **`set_served(&roots)`** (S2 v1.9) names the roots this member is serving as a donor, to a resync or a join: each
   stays held until a later call leaves it out (4.1). pe-app's `phases::Timed` forwards it, and a test checks that it
   does.
-- **`import_at_cut(group, import, source)`** is rung 2's and a joiner's import (6.2).
+- **`import_at_cut(group, import, source)`** is rung 2's and a joiner's import (6.2). (Gone in F6's cut retirement,
+  2026-12-17: `import_signed(frame, root, import, source)` imports a signed image; `hold_at` is the donor's side.)
 - **`view()`** is the last published frame view (7). Since S2 v1.10 it is at the newest frame the live history
   completed, whether or not that is the present; before, a replica published only once it reached the present.
 - **`world_snapshot()` and `agreed_snapshot()`** (S2 v1.7) are the world model's read-only snapshots of the live state
@@ -1823,7 +1836,8 @@ ruling 3). The calls, and what the replica does behind each:
   state against it off the simulation thread, then imports the diff, so the diff and the import start from the same
   state and the import's root check closes it (divergence.md 9.3a). `None` below the floor, with no root of mine held
   at the cut's frame (a joiner that started after it, a `Damaged` answer there), and by default: the job then sends
-  a whole state, which the import takes onto an empty base. A clone of a structurally shared state.
+  a whole state, which the import takes onto an empty base. A clone of a structurally shared state. (Gone in F6's cut
+  retirement, 2026-12-17, with `import_at_cut`.)
 - **`vote_holds()`** (S2 v1.7) is the frames from which this machine must not vote yet (8.2).
 - **`runner_identity()` and `module(&hash)`** (S2 v1.7) are the script runner's identity and the metered bytes of a
   module it holds (8.2), meant for the hello and the fault bundle (divergence.md 6). The hello compares the runner's
@@ -2545,9 +2559,11 @@ The S2 calls:
   step 5 was dead: no live source gives a final cut. Slice 1 (pe-replica) removes the driver's finalize step and
   the dead internals: the kept final cuts (`kept`, `restore_final`, the off-loop copy's cut replay, the kept base
   kinds and their counters), the excuse and `refresh_cut`. Its rows take a cut's root through
-  `ReplicaImpl::root_of_cut`, the `root_at_cut` shim's body as it stood. The trait's shims (`root_at_cut`,
-  `finalize`, `replay_to`, `import_at_cut`, `saved_at_cut`, `refresh_wanted`) go in slice 4, with `FinalCut`,
-  `Finalized` and the source's `final_cut` and `keep_final_from`.
+  `ReplicaImpl::root_of_cut`, the `root_at_cut` shim's body as it stood. Slice 4 removed the trait's shims
+  (`root_at_cut`, `finalize`, `replay_to`, `import_at_cut`, `saved_at_cut`, `refresh_wanted`) with `FinalCut`,
+  `Finalized` and the source's `final_cut` and `keep_final_from`; and renamed `entries_for_cut` to `entries_of_set`
+  (the entries of a set, exact by its heads). What replaces them, where anything does: `root_at`,
+  `import_signed` and `hold_at`.
 - Why the settled state needs the base rule and fresh rows: a kept state is taken from a ring key as the floor passes,
   so it can lack a late entry below its frame that went to rung 1 afterwards, or carry stale rows. `Cv`'s held state
   was certified, so neither reached pe-api's final view or a fork. Row (with the step where the held states go): a
