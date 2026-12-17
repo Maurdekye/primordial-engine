@@ -15,7 +15,7 @@
 //! retirement, slice 1) The finalize step went too: no source gives a final cut (`final_cut()` is `None` in every
 //! live one), so it never passed one.
 
-use pe_seams::{Advance, Agreement, CutRef, FinalCut, Finalized, Frame, Replica, SigPoint};
+use pe_seams::{Advance, Agreement, Frame, Replica, SigPoint};
 
 /// (M2 F1) The most frame signatures this driver passes on a second: below pe-agree's refill for a sender's signature
 /// budget, 4 a second (`pe_agree::sigs::SIG_REFILL_NS`), with a margin for arrival jitter, which can bunch two inside
@@ -33,13 +33,8 @@ pub fn sign_gap(rate_hz: u32) -> u64 {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DriveReport {
     pub advance: Advance,
-    /// F6: always empty, since no final cut is passed any more (the cut retirement's slice 1). Goes with pe-app's
-    /// readers in slice 3, as do `passed` and `skipped`.
-    pub finalized: Vec<(CutRef, Finalized)>,
-    pub passed: Option<FinalCut>,
     /// (M2 F1) The frame signature passed to `sign_frame`, if one was due.
     pub signed: Option<SigPoint>,
-    pub skipped: Vec<CutRef>,
 }
 
 /// The loop's memory between ticks.

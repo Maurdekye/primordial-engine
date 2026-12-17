@@ -3947,7 +3947,6 @@ B's console {notices_b:?}",
             let c = s.diverge_counters().expect("pe-diverge");
             assert!(c.desyncs == 0 && c.episodes == 0, "{who}: {c:?}");
         }
-        assert_eq!(sim.final_root(), sim_b.final_root(), "equal roots at the same final cut");
         let on_a = head(&sim.published().expect("A's view")).expect("A's head");
         let on_b = head(&slot_b.newest().expect("B's view")).expect("A's head on B");
         for (who, h) in [("A", on_a), ("B", on_b)] {

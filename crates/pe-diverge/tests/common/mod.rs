@@ -872,12 +872,11 @@ impl Mock {
     }
 }
 
-/// The mock steps on its own rules, whatever the entries. It holds the newest final cut, set when the net decides
-/// one, unless the peer is made to lag on finality. A test may give it entries by frame, which only the bundle's
-/// evidence reads (divergence.md 6), and a `kept_from` below which `entries_at` answers `None`.
+/// The mock steps on its own rules, whatever the entries. A test may give it entries by frame, which only the
+/// bundle's evidence reads (divergence.md 6), and a `kept_from` below which `entries_at` answers `None`. (The final
+/// cut it held went in F6's cut retirement.)
 #[derive(Default)]
 pub struct NoEntries {
-    pub final_cut: Option<FinalCut>,
     pub entries: BTreeMap<u64, Vec<SignedEntry>>,
     pub kept_from: u64,
 }

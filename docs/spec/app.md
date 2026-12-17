@@ -160,9 +160,10 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
 4. **The replica.** pe-replica's `Driver::drive(replica, agree, p + 1)` (WS-state, @vdw-physics; @harness-eng's
    DESIGN.md 3.2). `present` is exclusive, so frame `p`, whose local entries step 2 just submitted, is simulated. It
    runs `advance`, passes `final_cut()` to `finalize` each time it changes, and passes the replica's next frame
-   signature due to `sign_frame` (M2 F1). Its `DriveReport` holds `advance`, `finalized` (each `finalize` result;
-   `NotReady` is retried) and `signed`. (M2 F6 step 5: the votes, `wants_roots` answered with `root_at_cut` and
-   `vote`, and the vote holds went with the vote; `final_cut` and `finalize` go in the cut piece.)
+   signature due to `sign_frame` (M2 F1). Its `DriveReport` holds `advance` and `signed`. (M2 F6 step 5: the votes,
+   `wants_roots` answered with `root_at_cut` and `vote`, and the vote holds went with the vote; `final_cut` and
+   `finalize` go in the cut piece. F6's cut retirement, 2026-12-17: the report's `finalized`, `passed` and `skipped`
+   went, and with them `SimStats::finalized` and `finals_skipped`.)
 5. **Divergence.** pe-app drains S3's events and hands pe-diverge **one ordered list**: the events drained before
    `drive`, with each of the report's `finalize` results placed right after the `CutFinal` of its cut (first in the
    list if that `CutFinal` came in an earlier tick, because the cut's entries were late), then the events drained after
@@ -962,6 +963,9 @@ with @fable-reviewer's refinements, and):
      the simulation thread writes a new one, never overwriting. A `#` line gives the Unix time it opened, then each
      result of finalizing a final cut writes one line:
      `cut t=<s> line=<16 hex> height=<n> frame=<n> root=<64 hex> result=agreed|diverged|damaged [mine=<64 hex>]`.
+     (F6's cut retirement, 2026-12-17: these lines' writer went, as no final cut is finalized; each frame signature
+     this machine passes writes a `result=signed` line instead, height being its frame, and `cutlog::parse` still
+     reads the old lines. The points below describe them as they were.)
      - `t` counts host seconds since the log opened, as `--log`'s lines do, so a line's Unix time is the `#` line's
        plus `t`. `line` is the cut's line id's first 8 bytes, and `root` is the root the cut is final with.
      - `result` is this machine's own: `agreed` when its root there is `root`, `diverged` with its own root as
@@ -1885,7 +1889,10 @@ from frame 0 (next paragraph), and every final cut's root must be the live one.
 @item:primordial-engine/m1-acceptance-the-live-run-equals-the-replay-a-r; @coordinator-opus). `--check-replay` makes the opener keep its session's final log. The console's `replay` then replays
 the log from frame 0, on a thread of its own, and prints one verdict line: "replay: the live run equals the replay: N
 final cuts …", or the first final cut whose root differs, or why it couldn't replay.
-- **The log** is the one the session already keeps. As the driver finalizes each final cut, the simulation first takes
+- **The log** is the one the session already keeps. (F6's cut retirement, 2026-12-17: the final cuts it took, and the
+  replay's `root_at_cut` and finalize at each, went; it takes each frame signature this machine signs, with the settled
+  entries below it, and the replay compares its root there with the signed one. The rest of this item and the next
+  describe the final cuts as they were.) As the driver finalizes each final cut, the simulation first takes
   that cut's entries from S3: `entries_for_cut` at each frame since the previous final cut, with the cut and its root
   (phases.rs's `Timed`). It must come before the replica's finalize: that moves the replica's `Cv`, and agreement keeps
   its final log only from `Cv`. At n = 1, a cut is voted, final and finalized within one `drive`. Void entries aren't

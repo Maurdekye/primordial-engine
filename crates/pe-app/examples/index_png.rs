@@ -24,25 +24,19 @@ use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::TestKeys;
 use pe_seams::view::{Appearance, Hand, Holder, ObjectClass, Shape, ViewFlags, ViewObject};
-use pe_seams::{
-    DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, ObjectId, Offset, Pos, Replica, SignedEntry,
-};
+use pe_seams::{DomainId, EntrySource, Frame, Hash, HostTime, LineId, ObjectId, Offset, Pos, Replica, SignedEntry};
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, perm};
 
 struct Empty;
 
 impl EntrySource for Empty {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, _frame: Frame) -> Option<&[SignedEntry]> {
         Some(&[])
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
     }

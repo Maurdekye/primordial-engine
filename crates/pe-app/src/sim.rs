@@ -426,13 +426,10 @@ pub struct SimStats {
     /// Edits step 2 took from pe-api's queue that agreement took, and those it refused (app.md 3.1).
     pub edits: u64,
     pub edits_refused: u64,
-    pub finalized: u64,
     /// (M2 F6) The settled frame at the latest tick: agreement's horizon h, every frame below it holding every present
-    /// member's entries (no vote any more; it replaces `finalized` as "the session confirms").
+    /// member's entries (no vote any more; it replaces the `finalized` count, gone with `finals_skipped` in F6's cut
+    /// retirement, as "the session confirms").
     pub settled: Option<Frame>,
-    /// Final cuts the driver skipped below this replica's last import (S2 v1.27, glue item, fault 2): no history of
-    /// this machine's there to compare, so no verdict, as for a height `final_cut()` jumps over.
-    pub finals_skipped: u64,
     /// This member's `Leave` submissions agreement refused (app.md 4): each is tried again at the next tick.
     pub leave_refused: u64,
     /// (@engine-architect's ruling 2026-12-10) The departures this member's inviter wrote for admitted joiners that
@@ -4345,11 +4342,6 @@ impl Sim {
         &self.signed_points
     }
 
-    /// Agreement's final cut, once one is (S3's `EntrySource::final_cut`).
-    pub fn final_cut(&self) -> Option<Cut> {
-        self.agree.final_cut().map(|f| f.cut.clone())
-    }
-
     /// The re-sim frame budget's routing on or off ([`Sim::inline_budget`]); off by default.
     pub fn with_inline_budget(mut self, on: bool) -> Sim {
         self.inline_budget = on;
@@ -4399,12 +4391,6 @@ impl Sim {
 
     pub fn budget(&self) -> &Budget {
         &self.budget
-    }
-
-    /// Agreement's final cut's root (S3's `final_cut`), for tests.
-    #[cfg(test)]
-    pub(crate) fn final_root(&self) -> Option<pe_seams::Hash> {
-        self.agree.final_cut().map(|fc| fc.root)
     }
 
     /// The replica's present world as pe-world's snapshot, for tests.
@@ -4923,20 +4909,14 @@ impl Sim {
             self.watch_responding();
             self.watch_desync(p, now);
         }
-        // `PE_CUT_LOG` (crate::cutlog): each finalize result with the root its cut is final with: the final cut the
-        // driver passed (`final_cut()`, or an older one whose root the replica still worked on, C). The poll flushes
-        // within a second even when no cut follows.
+        // `PE_CUT_LOG` (crate::cutlog): the frame signatures, the settled frame and the pair states. The poll flushes
+        // within a second even when nothing else is written.
         #[cfg(test)]
         if let Some(point) = &report.signed {
             self.signed_points.push(*point);
         }
         let me = self.local_member();
         if let Some(log) = &mut self.cut_log {
-            if let Some(fc) = &report.passed {
-                for (cut, f) in report.finalized.iter().filter(|(c, _)| *c == fc.cut.at) {
-                    log.record(now, cut, &fc.root, f);
-                }
-            }
             // (M2 F6) The frame signature passed this tick, with its root.
             if let Some(point) = &report.signed {
                 log.record_signed(now, self.agree.line(), point.frame, &point.root);
@@ -5407,8 +5387,6 @@ impl Sim {
         }
         // The next keep-up floor: what reaching the present asked of this call, rollback included.
         self.budget.called(frames, (p.0 + 1).saturating_sub(self.replica.frame().0));
-        self.stats.finalized += report.finalized.len() as u64;
-        self.stats.finals_skipped += report.skipped.len() as u64;
         if let Some(api) = &self.api {
             // A swap's corrections reach below the frame it rolled back to (P6): pe-api's kept snapshots go from there.
             let back = report.advance.rolled_back_to.into_iter().chain(report.advance.corrected_from).min();
@@ -9757,9 +9735,6 @@ pub(crate) mod tests {
     }
 
     impl pe_seams::EntrySource for Rewound<'_> {
-        fn final_cut(&self) -> Option<&pe_seams::FinalCut> {
-            self.inner.final_cut()
-        }
         fn entries_at(&self, frame: Frame) -> Option<&[pe_seams::SignedEntry]> {
             self.inner.entries_at(frame)
         }
@@ -9768,9 +9743,6 @@ pub(crate) mod tests {
         }
         fn kept_from(&self) -> Frame {
             self.inner.kept_from()
-        }
-        fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-            self.inner.keep_final_from(cv, floor)
         }
         fn take_changed_from(&mut self) -> Option<Frame> {
             match (self.inner.take_changed_from(), self.from.take()) {
@@ -9821,7 +9793,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The rewound source forwards every read, and the two calls that change the source, to the Sim's (piece (a) of
+    /// The rewound source forwards every read, and the call that changes the source, to the Sim's (piece (a) of
     /// the pe-app refresh row ruling; @fable-reviewer's Medium on the joiner refresh item). It didn't forward the
     /// horizon, `keep_from` or `held_from` before this row: the replica under [`Damaged`] saw no horizon.
     #[test]
@@ -9831,9 +9803,8 @@ pub(crate) mod tests {
         let mut s = Rewound { inner: &mut w, from: Some(Frame(7)) };
         assert_eq!(crate::witness::differences(&s), Vec::<&str>::new(), "every read forwarded");
         assert_eq!(s.take_changed_from(), Some(Frame(7)), "the rewind, once");
-        s.keep_final_from(Frame(3), Frame(1));
         s.keep_from(Frame(2));
-        assert_eq!((w.kept_final, w.kept_tail), (Some((Frame(3), Frame(1))), Some(Frame(2))));
+        assert_eq!(w.kept_tail, Some(Frame(2)));
     }
 
     impl Replica for Damaged {
@@ -10500,8 +10471,6 @@ pub(crate) mod tests {
         /// B's tick time while it held entries below E, and otherwise: (ticks, mean, longest), wall time.
         tick_holding: (u64, Duration, Duration),
         tick_rest: (u64, Duration, Duration),
-        /// Each member's final frame (A, C, B) at each whole second.
-        finality: Vec<(u64, [Option<u64>; 3])>,
         /// When A's `Admit` went (the join guard may hold it past 3 s), and the run's last frame.
         admit_at: Option<HostTime>,
         last_frame: u64,
@@ -10514,19 +10483,6 @@ pub(crate) mod tests {
             v.extend(self.d.as_ref().map(|d| ("D", d)));
             v.push(("B", &self.b));
             v
-        }
-
-        /// Each member's longest stand-still of finality once B is in, in whole seconds (A, C, B).
-        fn longest_still(&self) -> [u64; 3] {
-            let after: Vec<_> = self.finality.iter().filter(|(_, ff)| ff[2].is_some()).collect();
-            std::array::from_fn(|i| {
-                let (mut run, mut most) = (0, 0);
-                for w in after.windows(2) {
-                    run = if w[1].1[i] == w[0].1[i] { run + 1 } else { 0 };
-                    most = most.max(run);
-                }
-                most
-            })
         }
 
         /// The time at quantile `q` (0 to 1) of B's ticks while a fetch ran, its swap's apart; zero if none ran.
@@ -10663,13 +10619,7 @@ pub(crate) mod tests {
                 self.b_link_trace
             )?;
             writeln!(f, "B's notices on joining and history: {:?}", self.b_notices)?;
-            writeln!(
-                f,
-                "B's ticks while holding (n, mean, max) {:?}, otherwise {:?}",
-                self.tick_holding, self.tick_rest
-            )?;
-            writeln!(f, "longest finality stand-still once B is in, s (A, C, B): {:?}", self.longest_still())?;
-            write!(f, "final frames by second (A, C, B): {:?}", self.finality)
+            write!(f, "B's ticks while holding (n, mean, max) {:?}, otherwise {:?}", self.tick_holding, self.tick_rest)
         }
     }
 
@@ -11113,10 +11063,6 @@ pub(crate) mod tests {
                     }
                 }
                 sims.push((sim, counts, log));
-            }
-            if f % hz == 0 {
-                let ff = |i: usize| sims.get(i).and_then(|s| s.0.agree.final_cut()).map(|c| c.cut.at.frame.0);
-                seen.finality.push((f / hz, [ff(0), ff(1), ff(nf)]));
             }
             assert!(f < (age_s as u64 + 40) * hz || end.is_some(), "A never admitted B");
             if lossy && end.is_some_and(|e| f == e.saturating_sub(15 * hz)) {
@@ -15967,7 +15913,6 @@ pub(crate) mod tests {
         fn kept_from(&self) -> Frame {
             Frame(0)
         }
-        fn keep_final_from(&mut self, _: Frame, _: Frame) {}
         fn take_changed_from(&mut self) -> Option<Frame> {
             None
         }

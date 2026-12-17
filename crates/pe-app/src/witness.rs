@@ -6,19 +6,18 @@
 
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, ChainId, Class, Cut, CutRef, EntryRef, EntrySource, FinalCut, Frame, Hash, HostTime, LineId,
-    SignedEntry, VoidReason,
+    ChainHead, ChainId, Class, Cut, CutRef, EntryRef, EntrySource, Frame, HostTime, LineId, SignedEntry, VoidReason,
 };
 
 /// The frame every per-frame read answers at; elsewhere the witness answers `None`.
 pub const AT: Frame = Frame(5);
 
-/// Answers that differ from every provided default, and a record of the calls that change the source.
+/// Answers that differ from every provided default, and a record of the call that changes the source.
 pub struct Witness {
     entry: SignedEntry,
-    fin: FinalCut,
-    /// The last `keep_final_from` and `keep_from` it was told.
-    pub kept_final: Option<(Frame, Frame)>,
+    /// The cut `entries_for_cut` is asked at.
+    cut: Cut,
+    /// The last `keep_from` it was told. (`final_cut` and `keep_final_from` went in F6's cut retirement.)
     pub kept_tail: Option<Frame>,
 }
 
@@ -28,9 +27,7 @@ impl Witness {
         let keys = TestKeys::new(17, 1);
         let entry = EntryBuilder::new(&keys, 0).next(Class::Input, AT, bytes::Bytes::from_static(b"witness"));
         let at = CutRef { line: LineId::origin(), height: 3, frame: Frame(8) };
-        let fin =
-            FinalCut { cut: Cut { at, heads: Vec::new() }, root: Hash::of("pe-app.witness", b"w"), voters: Vec::new() };
-        Witness { entry, fin, kept_final: None, kept_tail: None }
+        Witness { entry, cut: Cut { at, heads: Vec::new() }, kept_tail: None }
     }
 
     pub fn entry_ref(&self) -> EntryRef {
@@ -49,9 +46,6 @@ impl Witness {
 }
 
 impl EntrySource for Witness {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        Some(&self.fin)
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         (frame == AT).then(|| std::slice::from_ref(&self.entry))
     }
@@ -61,9 +55,6 @@ impl EntrySource for Witness {
     }
     fn kept_from(&self) -> Frame {
         Frame(2)
-    }
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-        self.kept_final = Some((cv, floor));
     }
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
@@ -124,9 +115,8 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
             out.push(name);
         }
     };
-    check("final_cut", wrapped.final_cut() == w.final_cut());
     check("entries_at", ids(wrapped.entries_at(AT).map(<[_]>::to_vec)) == ids(w.entries_at(AT).map(<[_]>::to_vec)));
-    let cut = &w.fin.cut;
+    let cut = &w.cut;
     check("entries_for_cut", ids(wrapped.entries_for_cut(cut, AT)) == ids(w.entries_for_cut(cut, AT)));
     check("kept_from", wrapped.kept_from() == w.kept_from());
     check("horizon", wrapped.horizon() == w.horizon());
@@ -151,7 +141,7 @@ mod tests {
     use crate::coalesce::{Coalesce, Coalesced};
 
     /// The coalescer's source forwards every read but `held_from`, which answers the coalescer's own hold (nothing
-    /// held here), and passes the two calls that change the source on.
+    /// held here), and passes the call that changes the source on.
     #[test]
     fn the_coalescer_s_source_forwards_every_read_to_the_agreement_s() {
         let mut w = Witness::new();
@@ -159,8 +149,7 @@ mod tests {
         let mut s = Coalesced { inner: &mut w, coalesce: &mut c, stepped: Frame(6) };
         assert_eq!(differences(&s), vec!["held_from"], "every other read forwarded");
         assert_eq!(s.held_from(), None, "the coalescer holds nothing");
-        s.keep_final_from(Frame(3), Frame(1));
         s.keep_from(Frame(2));
-        assert_eq!((w.kept_final, w.kept_tail), (Some((Frame(3), Frame(1))), Some(Frame(2))));
+        assert_eq!(w.kept_tail, Some(Frame(2)));
     }
 }
