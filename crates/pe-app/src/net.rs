@@ -146,6 +146,9 @@ pub const PROTOCOL: u16 = 1;
 
 /// Each direction of pe-net's queues, in messages: about `T_queue` of traffic (transport.md 10).
 pub const QUEUE: usize = 4096;
+/// (One endpoint) Datagrams the machine's mux holds for one session's network thread, as its own reader did (pe-net's 128),
+/// with room for a burst; past it the mux drops and counts.
+const MUX_QUEUE: usize = 256;
 
 /// How far ahead of the session's start A puts frame 0, so B's clock converges first (transport.md 5.4).
 pub const EPOCH_LEAD: Duration = Duration::from_secs(2);
@@ -569,6 +572,8 @@ pub struct Endpoint {
     addrs: Vec<SocketAddr>,
     /// The address the socket is bound to.
     local: SocketAddr,
+    /// (One endpoint) This session's tag on the machine's mux: its invites, replies and card name it.
+    tag: [u8; 4],
     host: HostClock,
     /// The session's welcome, once there is one: a member that reconnects is welcomed with it again.
     welcome: Option<Welcome>,
@@ -726,7 +731,21 @@ impl Endpoint {
         Self::bind_with(seed, listen, advertise, member, host, arrival, |_| {})
     }
 
-    /// As [`Endpoint::bind`], with `tweak` applied to pe-net's settings (tests shorten its timers).
+    /// (One endpoint) A session on `mux`, the machine's one socket (`crate::session::Kept::mux`): it registers there,
+    /// with a tag of its own, instead of binding a port. Otherwise as [`Endpoint::bind`].
+    pub fn on_mux(
+        seed: [u8; 32],
+        mux: &pe_net::mux::Mux,
+        advertise: Vec<SocketAddr>,
+        member: bool,
+        host: HostClock,
+        arrival: Option<Arrival>,
+    ) -> Result<Endpoint, NetError> {
+        Self::on_mux_with(seed, mux, advertise, member, host, arrival, |_| {})
+    }
+
+    /// As [`Endpoint::bind`], with `tweak` applied to pe-net's settings (tests shorten its timers): a mux of its own
+    /// at `listen`, with this one session on it.
     fn bind_with(
         seed: [u8; 32],
         listen: SocketAddr,
@@ -736,8 +755,20 @@ impl Endpoint {
         arrival: Option<Arrival>,
         tweak: impl FnOnce(&mut Config),
     ) -> Result<Endpoint, NetError> {
-        let socket = UdpSocket::bind(listen)?;
-        let local = socket.local_addr()?;
+        let mux = pe_net::mux::Mux::bind(listen, pe_net_crypto::random::os())?;
+        Self::on_mux_with(seed, &mux, advertise, member, host, arrival, tweak)
+    }
+
+    fn on_mux_with(
+        seed: [u8; 32],
+        mux: &pe_net::mux::Mux,
+        advertise: Vec<SocketAddr>,
+        member: bool,
+        host: HostClock,
+        arrival: Option<Arrival>,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Result<Endpoint, NetError> {
+        let local = mux.local_addr()?;
         let addrs = if !advertise.is_empty() {
             // An advertised port 0 is the one the socket got (a domain connected in the background,
             // session::Spec::away).
@@ -784,6 +815,8 @@ impl Endpoint {
             token: Vec::new(),
             addrs: addrs.clone(),
             clock_ready: member,
+            tag: [0; 4],
+            meant: [0; 4],
         };
         let identity = Identity::from_seed(&seed);
         let me = MemberKey(identity.public());
@@ -792,18 +825,26 @@ impl Endpoint {
         }
         let mut quinn_seed = [0u8; 32];
         pe_net_crypto::random::os().fill(&mut quinn_seed).map_err(|_| NetError::Core("no randomness".into()))?;
+        let session = mux.register(MUX_QUEUE);
+        let tag = session.tag();
         let mut cfg = Config::new(hello, member);
+        cfg.mux = Some(session.ids());
         tweak(&mut cfg);
         let core = Core::new(cfg, identity, quinn_seed).map_err(|e| match e {
             CoreError::Hello(e) => NetError::Hello(e),
             e => NetError::Core(format!("{e:?}")),
         })?;
-        let handle = NetHandle::spawn_with(core, socket, host.clone(), QUEUE, arrival)?;
-        Ok(Endpoint { seed, me, handle, addrs, local, host, welcome: None })
+        let handle = NetHandle::spawn_on(core, session, host.clone(), QUEUE, arrival)?;
+        Ok(Endpoint { seed, me, handle, addrs, local, tag, host, welcome: None })
     }
 
     pub fn me(&self) -> MemberKey {
         self.me
+    }
+
+    /// (One endpoint) This session's tag on the machine's mux.
+    pub fn tag(&self) -> [u8; 4] {
+        self.tag
     }
 
     /// The address the socket is bound to (with `--listen 0.0.0.0:24642`, that one, not an advertised one).
@@ -823,12 +864,13 @@ impl Endpoint {
             expiry_unix_s: unix_now().saturating_add(valid_for.as_secs()),
             addrs: self.addrs.clone(),
             pin,
+            tag: self.tag,
         })
     }
 
     /// B's reply to `invite`: its key and addresses, which A takes so the session can name B (the interim).
     pub fn reply(&self, invite: &Invite) -> Reply {
-        Reply { invite_id: invite.id, key: self.me.0, addrs: self.addrs.clone() }
+        Reply { invite_id: invite.id, key: self.me.0, addrs: self.addrs.clone(), tag: self.tag }
     }
 
     /// B: dial the invite's addresses (the app checks the expiry).
@@ -941,6 +983,7 @@ impl Endpoint {
         let members = genesis.keys();
         self.command(Command::SetClockMembers(others(&members, self.me)))?;
         let welcome = Welcome {
+            tags: vec![],
             // pe-net's welcome must name the hellos' line (transport.md 6.4); the session's own line is the record's,
             // which B derives itself (module docs).
             line: pre_genesis_line(),
@@ -991,6 +1034,7 @@ impl Endpoint {
         // pe-net's welcome names the hellos' line (module doc); its members are the current epoch's when it goes out
         // (`MemberHook::welcome_for`).
         self.welcome = Some(Welcome {
+            tags: vec![],
             line: pre_genesis_line(),
             epoch_ns,
             rate_hz: p.rate.hz(),
@@ -1622,7 +1666,9 @@ fn closed_refusing(refusal: &Refusal) -> NetError {
 /// What a joiner waiting for the welcome does with a refusal on its connection to the opener: `Some` ends the join
 /// with that error, `None` keeps waiting.
 /// - **The other side's** ends it, except `Overloaded`, a close for want of a decision: A dials again once it takes
-///   the reply.
+///   the reply; and `Session` (one endpoint): the dial reached another session on that machine's socket than the one
+///   it meant (a Retry's held id evicted under a flood, @design-reviewer's Low on f5c1a8288), so the next dial tries
+///   again.
 /// - **This side's own** ends it only for a mismatch the hello's guards found (transport.md 6.3): the protocol, the
 ///   build, the physics self-test or the line. A redial would meet the same mismatch, and before K3 the joiner waited
 ///   out its whole timeout (pe-app's is 300 s) with only a log line to say why. Both sides run the same guards, so
@@ -1633,7 +1679,7 @@ fn welcome_refusal(refusal: &Refusal, by_me: bool) -> Option<NetError> {
         if refusal.code == CloseCode::Split {
             return Some(NetError::Refused(crate::split::SPLIT_REFUSED.into()));
         }
-        return (refusal.code != CloseCode::Overloaded)
+        return (!matches!(refusal.code, CloseCode::Overloaded | CloseCode::Session))
             .then(|| NetError::Refused(format!("{:?}: {}", refusal.code, refusal.detail)));
     }
     let what = match refusal.code {
@@ -2652,6 +2698,10 @@ mod tests {
             assert!(welcome_refusal(&r(code), true).is_none(), "{code:?} by this side isn't final");
         }
         assert!(welcome_refusal(&r(CloseCode::Overloaded), false).is_none(), "A dials again once it takes the reply");
+        assert!(
+            welcome_refusal(&r(CloseCode::Session), false).is_none(),
+            "the wrong session: the next dial tries again"
+        );
         let theirs = welcome_refusal(&r(CloseCode::SelfTest), false).map(|e| e.to_string());
         assert_eq!(theirs.as_deref(), Some("refused: SelfTest: ours 1, theirs 2"), "the other side's, as before");
         // (The split-on-proof item) A session that split from this machine says what the players can do.
@@ -2952,6 +3002,7 @@ mod tests {
         };
         let (g, _, _) = Genesis::ball_pit(&p, frames, runner()).unwrap();
         let w = Welcome {
+            tags: vec![],
             line: pre_genesis_line(),
             epoch_ns: 123,
             rate_hz: RATE.hz(),
@@ -3021,9 +3072,16 @@ mod tests {
         };
         let (g, _, _) = Genesis::ball_pit(&p, frames, runner()).unwrap();
         let pin = Pin { epoch: 0, members: members_hash(g.line(), 0, &[a]).0 };
-        let invite =
-            Invite { id: [4; 8], key: a.0, expiry_unix_s: unix_now() + 600, addrs: vec![loopback()], pin: Some(pin) };
+        let invite = Invite {
+            tag: [0; 4],
+            id: [4; 8],
+            key: a.0,
+            expiry_unix_s: unix_now() + 600,
+            addrs: vec![loopback()],
+            pin: Some(pin),
+        };
         let w = Welcome {
+            tags: vec![],
             line: pre_genesis_line(),
             epoch_ns: 123,
             rate_hz: RATE.hz(),
@@ -3038,7 +3096,10 @@ mod tests {
         let host = crate::clock::shared();
         let seed = [74; 32];
         let mut d = Endpoint::bind(seed, loopback(), Vec::new(), true, host.clone(), None).unwrap();
-        let b = Endpoint::bind([72; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        let mut b = Endpoint::bind([72; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        // (One endpoint) Each knows the other's session tag, as a welcome received over the wire would say.
+        d.command(Command::SetTag { peer: b.me, tag: b.tag() }).unwrap();
+        b.command(Command::SetTag { peer: d.me, tag: d.tag() }).unwrap();
         let (mut welcome, invite, _, _) = a_running_welcome();
         if listed {
             welcome.members.push((b.me, b.addrs.clone()));
@@ -3145,6 +3206,7 @@ mod tests {
             ..invite.clone()
         };
         let naming = |members: &[MemberKey]| Welcome {
+            tags: vec![],
             members: members.iter().map(|m| (*m, Vec::new())).collect(),
             ..w.clone()
         };

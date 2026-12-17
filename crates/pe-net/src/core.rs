@@ -114,6 +114,9 @@ pub struct Config {
     pub random: &'static dyn Random,
     /// (Q6) The limits a browse server keeps (6.9).
     pub browse: browse::Limits,
+    /// (One endpoint) The mux this session's socket is (`crate::mux`): its claim and the process's keys. `None`: a
+    /// socket of the session's own.
+    pub mux: Option<crate::mux::MuxIds>,
 }
 
 impl Config {
@@ -141,6 +144,7 @@ impl Config {
             w_send: 64 * 1024,
             random: pe_net_crypto::random::os(),
             browse: browse::Limits::default(),
+            mux: None,
         }
     }
 }
@@ -414,6 +418,10 @@ pub struct Core {
     /// rate rises only then).
     browse_limited: bool,
     conns: HashMap<ConnectionHandle, Conn>,
+    /// (One endpoint) Each peer's session tag in this domain, as last learned: a dial to it names the tag.
+    tags: HashMap<PeerId, pe_net_crypto::quinn::Tag>,
+    /// (One endpoint) On a mux, the ids each connection holds claimed, released when it goes (`settle_ids`).
+    owned_ids: HashMap<ConnectionHandle, Vec<[u8; Cids::LEN]>>,
     peers: BTreeMap<PeerId, ConnectionHandle>,
     /// The session's members, as the app last gave them (`set_clock_members`): whose rendezvous I take (6.7).
     members: BTreeSet<PeerId>,
@@ -493,17 +501,33 @@ fn tls<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Tls(e.to_string())
 }
 
+/// A session tag as a log line says it.
+fn short_tag(t: &[u8; 4]) -> String {
+    t.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn key(p: &PeerId) -> [u8; 32] {
     p.0
 }
 
 impl Core {
     /// `seed` seeds quinn's own randomness (packet numbers, padding); the harness passes a fixed one (8).
-    pub fn new(cfg: Config, identity: Identity, seed: [u8; 32]) -> Result<Self, CoreError> {
+    pub fn new(mut cfg: Config, identity: Identity, seed: [u8; 32]) -> Result<Self, CoreError> {
         cfg.hello.check().map_err(CoreError::Hello)?;
+        // (One endpoint) On a mux, every hello says this session's tag.
+        if let Some(m) = &cfg.mux {
+            cfg.hello.tag = m.tag;
+        }
         let rng = cfg.random;
-        let mut ecfg = EndpointConfig::new(Arc::new(ResetKey::new(rng).map_err(tls)?));
-        ecfg.cid_generator(move || Box::new(Cids::new(rng)));
+        // (One endpoint) On a mux, the process's reset key and a generator that claims each id in the mux's table.
+        let mut ecfg = match &cfg.mux {
+            Some(m) => EndpointConfig::new(m.reset.clone()),
+            None => EndpointConfig::new(Arc::new(ResetKey::new(rng).map_err(tls)?)),
+        };
+        match cfg.mux.as_ref().map(|m| m.claim.clone()) {
+            Some(claim) => ecfg.cid_generator(move || Box::new(Cids::with_claim(rng, claim.clone()))),
+            None => ecfg.cid_generator(move || Box::new(Cids::new(rng))),
+        };
         // No fixed-bit greasing (RFC 9287), so a datagram with QUIC's fixed bit clear is never QUIC: the status
         // query's prefix relies on it (6.8). Every peer is pe-net, so nothing is lost.
         ecfg.grease_quic_bit(false);
@@ -529,7 +553,10 @@ impl Core {
             .with_cert_resolver(Arc::new(rustls::server::AlwaysResolvesServerRawPublicKeys::new(ck)));
         // (Q6) Two server configs, built once: without and with the browse ALPN, sharing the transport config and
         // the token key, so a swap leaves tokens valid (@engine-architect's clearance).
-        let token_key: Arc<dyn quinn_proto::crypto::HandshakeTokenKey> = Arc::new(TokenKey::new(rng).map_err(tls)?);
+        let token_key: Arc<dyn quinn_proto::crypto::HandshakeTokenKey> = match &cfg.mux {
+            Some(m) => m.token.clone(),
+            None => Arc::new(TokenKey::new(rng).map_err(tls)?),
+        };
         let server_with = |alpn: Vec<Vec<u8>>| -> Result<Arc<ServerConfig>, CoreError> {
             let mut sc = sc.clone();
             sc.alpn_protocols = alpn;
@@ -557,6 +584,8 @@ impl Core {
             browse_rate: browse::Rate::default(),
             browse_limited: false,
             conns: HashMap::new(),
+            tags: HashMap::new(),
+            owned_ids: HashMap::new(),
             peers: BTreeMap::new(),
             members: BTreeSet::new(),
             presence: Presence::default(),
@@ -591,6 +620,11 @@ impl Core {
         if card.as_ref().is_some_and(|(c, _)| c.len() > crate::status::MAX_CARD) {
             return false;
         }
+        // (One endpoint) On a mux, the mux answers status queries: it takes the card (status never reaches a Core
+        // there).
+        if let Some(m) = &self.cfg.mux {
+            m.ledger.set_card(card.clone());
+        }
         self.status = card;
         // (Q6) A browse connection from a source the level no longer admits closes, as when browsable turns off
         // (@engine-architect's Medium on slice 2).
@@ -617,21 +651,26 @@ impl Core {
         self.status_counts
     }
 
-    /// A status datagram (6.8): a query from a source the visibility admits is answered with the card, while one is
-    /// set and the limit allows; anything else is dropped. Never handed to quinn. A spoofed LAN source gains nothing:
-    /// the reply goes to that source, not to the sender.
+    /// A status datagram (6.8) on a socket of its own (no mux: pe-net's tests and a browse dialer's endpoint; on a
+    /// mux, the mux answers and status never reaches a Core). One rule answers it either way, [`crate::mux::answer`]
+    /// over this session's card alone: a query from a source the visibility admits is answered while a card is set
+    /// and the limit allows, with no also-here list; anything else is dropped. Never handed to quinn. A spoofed LAN
+    /// source gains nothing: the reply goes to that source, not to the sender.
     fn on_status(&mut self, now: HostTime, from: SocketAddr, data: &[u8]) {
-        let reply = match (&self.status, crate::status::decode_query(data)) {
-            (Some((card, vis)), Some(nonce)) if vis.admits(from.ip()) => {
-                if !self.limiter.allow(now, from) {
-                    self.status_counts.limited += 1;
-                    return;
-                }
-                crate::status::encode_reply(nonce, card)
-            }
-            _ => None,
+        let own = self.cfg.mux.as_ref().map_or([0; 4], |m| m.tag);
+        let answer = crate::status::decode_query(data).and_then(|(nonce, tag)| {
+            let cards = [(own, self.status.clone())];
+            crate::mux::answer(&cards, None, from, tag).map(|(card, also)| (nonce, card, also))
+        });
+        let Some((nonce, card, also)) = answer else {
+            self.status_counts.dropped += 1;
+            return;
         };
-        match reply {
+        if !self.limiter.allow(now, from) {
+            self.status_counts.limited += 1;
+            return;
+        }
+        match crate::status::encode_reply(nonce, &also, &card) {
             Some(bytes) => {
                 self.status_counts.answered += 1;
                 self.out.push_back(Transmit { to: from, bytes });
@@ -661,12 +700,21 @@ impl Core {
     /// (Q6) Dial a browse connection to `addr`, pinning `pin` (the key on its card), as connection `conn` (a dialler's
     /// own id, below [`SERVED`]). `false` if the id is taken or not a dialler's (nothing raised), or if the dial can't
     /// start (`Closed` raised). Otherwise its `Open` or `Closed` follows.
-    pub fn dial_browse(&mut self, now: HostTime, conn: u64, addr: SocketAddr, pin: PeerId) -> bool {
+    pub fn dial_browse(
+        &mut self,
+        now: HostTime,
+        conn: u64,
+        addr: SocketAddr,
+        pin: PeerId,
+        tag: Option<pe_net_crypto::quinn::Tag>,
+    ) -> bool {
         if conn & SERVED != 0 || self.browse.values().any(|b| b.id == conn) {
             return false;
         }
         let t = self.inst(now);
-        let Some((h, q)) = self.connect(t, addr, &pin, browse::ALPN) else {
+        // (One endpoint) The browsed session's own tag: one machine's sessions share its key, so a browse names the
+        // one its card came from, not the key's last tag here.
+        let Some((h, q)) = self.connect_to(t, addr, &pin, browse::ALPN, tag) else {
             let why = "couldn't dial".into();
             self.lifecycle.push_back(Lifecycle::Browse(BrowseEvent::Closed { conn, why }));
             return false;
@@ -910,6 +958,10 @@ impl Core {
     /// Dial an invite: its addresses `T_stagger` apart, all pinning its key (6.2). The app checks the expiry.
     pub fn dial(&mut self, now: HostTime, invite: &Invite) {
         let pin = MemberKey(invite.key);
+        // (One endpoint) The invite names its session's tag: the dial names it too.
+        if invite.tag != [0; 4] {
+            self.note_tag(pin, invite.tag);
+        }
         for (i, a) in invite.addrs.iter().enumerate() {
             let at = now.plus(self.cfg.t_stagger * u32::try_from(i).unwrap_or(u32::MAX));
             self.dials.push((at, *a, pin, invite.id.to_vec()));
@@ -920,6 +972,11 @@ impl Core {
     /// Dial `peer` at `addrs` with no token, as the welcome's mesh does (6.7): a new member connects to any member it
     /// was missing, such as one that refused its first dial before it knew of the join. Skipped while a connection to
     /// it is live or a dial to it is pending.
+    /// (One endpoint) `peer`'s session in this domain has `tag`: a dial to it names it from now on.
+    pub fn note_tag(&mut self, peer: PeerId, tag: pe_net_crypto::quinn::Tag) {
+        self.tags.insert(peer, tag);
+    }
+
     pub fn dial_member(&mut self, now: HostTime, peer: PeerId, addrs: &[SocketAddr]) {
         let live = self.peers.get(&peer).and_then(|h| self.conns.get(h)).is_some_and(|c| !c.closed);
         if peer == self.me() || live || self.dialling(&peer) || self.presence.is_removed(&peer) {
@@ -938,6 +995,10 @@ impl Core {
         // (The split-on-proof item, @neon-reviewer's Low) Nothing dials a key the session split from.
         if self.presence.is_split(&pin) {
             return;
+        }
+        // (One endpoint) The reply names the joiner's session's tag: the dial back names it.
+        if reply.tag != [0; 4] {
+            self.note_tag(pin, reply.tag);
         }
         for a in &reply.addrs {
             self.dials.push((now, *a, pin, reply.invite_id.to_vec()));
@@ -964,6 +1025,14 @@ impl Core {
     /// Admit a peer whose `JoinRequest` I raised: send the welcome (6.4).
     pub fn admit(&mut self, now: HostTime, peer: PeerId, welcome: &Welcome) {
         let Some(h) = self.peers.get(&peer).copied() else { return };
+        // (One endpoint) The members' tags as this session knows them, and its own: the joiner's mesh dials name them.
+        let mut welcome = welcome.clone();
+        let known = welcome.members.iter().filter_map(|(k, _)| self.tags.get(k).map(|t| (*k, *t)));
+        let more: Vec<_> = known
+            .chain([(self.me(), self.cfg.hello.tag)])
+            .filter(|(k, t)| *t != [0; 4] && !welcome.tags.iter().any(|(x, _)| x == k))
+            .collect();
+        welcome.tags.extend(more);
         if let Some(c) = self.conns.get_mut(&h)
             && c.member
             && c.theirs.is_some()
@@ -1042,10 +1111,30 @@ impl Core {
         }
         let t = self.inst(now);
         let mut buf = Vec::new();
+        self.check_settled();
         match self.endpoint.handle(t, from, None, None, BytesMut::from(data), &mut buf) {
             // (Q6) A source the network level doesn't admit is offered no browse ALPN, so its browse fails as at a
             // machine that isn't browsable (6.9); a member's handshake from it goes on as ever.
+            // (One endpoint, @design-reviewer's lockout M) On a mux under load, a new connection from an address not
+            // yet validated gets a Retry: no state, and its id is held only briefly, so spoofed Initials that never
+            // answer can't fill the session's cap. An address that comes back with the token is accepted as ever.
+            Some(DatagramEvent::NewConnection(inc))
+                if !inc.remote_address_validated()
+                    && inc.may_retry()
+                    && self.cfg.mux.as_ref().is_some_and(|m| m.ledger.under_load()) =>
+            {
+                self.settle_ids(None);
+                match self.endpoint.retry(inc, &mut buf) {
+                    Ok(tx) => self.out.push_back(Transmit { to: tx.destination, bytes: buf[..tx.size].to_vec() }),
+                    Err(e) => self.endpoint.ignore(e.into_incoming()),
+                }
+                if let Some(m) = &self.cfg.mux {
+                    m.ledger.hold_retry(m.ledger.take_fresh());
+                }
+            }
             Some(DatagramEvent::NewConnection(inc)) => {
+                // Anything `handle` drew belongs to no connection.
+                self.settle_ids(None);
                 let plain =
                     (self.browsable && !self.browse_admits(inc.remote_address())).then(|| self.server_plain.clone());
                 match self.endpoint.accept(inc, t, &mut buf, plain) {
@@ -1055,6 +1144,7 @@ impl Core {
                             h,
                             Conn::new(q, Role::Acceptor, hello, self.cfg.lanes.clone(), self.cfg.budget.clone()),
                         );
+                        self.settle_ids(Some(h));
                     }
                     Err(e) => {
                         if let Some(tx) = e.response {
@@ -1075,7 +1165,43 @@ impl Core {
             }
             None => {}
         }
+        // (One endpoint) Ids quinn drew for no connection (a refused Initial's close, a Retry) leave at once.
+        self.settle_ids(None);
         self.drive(now);
+    }
+
+    /// (One endpoint, @engine-architect's M1 on a7c55f9df) On a mux: the ids this session's generator claimed since
+    /// the last call belong to connection `h`, the one whose endpoint call just ran (`None`: none came of them, so
+    /// they leave the table now). A connection that is gone (drained, or never kept) releases every id it held. Off a
+    /// mux, nothing.
+    /// (Debug) No claim waits to be attributed: every endpoint call's ids were settled before the next call, so none
+    /// can be credited to another connection (@engine-architect's check).
+    fn check_settled(&self) {
+        debug_assert!(self.cfg.mux.as_ref().is_none_or(|m| m.ledger.settled()), "connection ids left unattributed");
+    }
+
+    /// (Debug) Every connection holding ids is still kept: none leaks toward the cap.
+    fn check_owned(&self) {
+        debug_assert!(
+            self.owned_ids.keys().all(|h| self.conns.contains_key(h) || self.browse.contains_key(h)),
+            "ids held for a connection that is gone"
+        );
+    }
+
+    fn settle_ids(&mut self, h: Option<ConnectionHandle>) {
+        let Some(ledger) = self.cfg.mux.as_ref().map(|m| m.ledger.clone()) else { return };
+        let fresh = ledger.take_fresh();
+        match h {
+            Some(h) if self.conns.contains_key(&h) || self.browse.contains_key(&h) => {
+                self.owned_ids.entry(h).or_default().extend(fresh);
+            }
+            Some(h) => {
+                let mut ids = self.owned_ids.remove(&h).unwrap_or_default();
+                ids.extend(fresh);
+                ledger.release(&ids);
+            }
+            None => ledger.release(&fresh),
+        }
     }
 
     /// Time passed: timers fire.
@@ -1163,6 +1289,8 @@ impl Core {
             if let Some((h, q)) = self.connect(t, addr, &pin, ALPN) {
                 let mut hello = self.cfg.hello.clone();
                 hello.token = token;
+                // (One endpoint) The session this dial means, which its Initials name too (`connect`).
+                hello.meant = self.tags.get(&pin).copied().unwrap_or_default();
                 self.conns.insert(
                     h,
                     Conn::new(q, Role::Dialler { pin }, hello, self.cfg.lanes.clone(), self.cfg.budget.clone()),
@@ -1174,21 +1302,28 @@ impl Core {
         }
         let handles: Vec<ConnectionHandle> = self.conns.keys().copied().collect();
         for h in handles {
+            self.check_settled();
             self.drive_conn(now, t, h);
+            self.settle_ids(Some(h));
         }
         if self.introduce() {
             let handles: Vec<ConnectionHandle> = self.conns.keys().copied().collect();
             for h in handles {
+                self.check_settled();
                 self.drive_conn(now, t, h);
+                self.settle_ids(Some(h));
             }
         }
         if !self.browse.is_empty() {
             let gate = self.browse_step(now);
             let handles: Vec<ConnectionHandle> = self.browse.keys().copied().collect();
             for h in handles {
+                self.check_settled();
                 self.drive_browse(now, t, h, Vec::new(), None, gate);
+                self.settle_ids(Some(h));
             }
         }
+        self.check_owned();
     }
 
     /// The browse gate (transport.md 4.4): browse replies send only while every live member link lets its low lanes
@@ -1624,6 +1759,19 @@ impl Core {
         pin: &PeerId,
         alpn: &[u8],
     ) -> Option<(ConnectionHandle, Connection)> {
+        let tag = self.tags.get(pin).copied();
+        self.connect_to(t, addr, pin, alpn, tag)
+    }
+
+    /// [`Core::connect`] naming `tag` (`None`: none, a socket of its own).
+    fn connect_to(
+        &mut self,
+        t: Instant,
+        addr: SocketAddr,
+        pin: &PeerId,
+        alpn: &[u8],
+        tag: Option<pe_net_crypto::quinn::Tag>,
+    ) -> Option<(ConnectionHandle, Connection)> {
         let rng = self.cfg.random;
         let p = pe_net_crypto::provider_with(rng);
         let ck = self.identity.certified_key(&p).ok()?;
@@ -1635,9 +1783,22 @@ impl Core {
             .with_client_cert_resolver(Arc::new(rustls::client::AlwaysResolvesClientRawPublicKeys::new(ck)));
         cc.alpn_protocols = vec![alpn.to_vec()];
         let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::new(cc).ok()?));
-        cfg.initial_dst_cid_provider(Cids::initial_dcid(rng));
+        // (One endpoint) A dial to a session whose tag is known names it, so a mux there routes it to that session.
+        match tag {
+            Some(tag) => cfg.initial_dst_cid_provider(Cids::initial_dcid_for(rng, tag)),
+            None => cfg.initial_dst_cid_provider(Cids::initial_dcid(rng)),
+        };
         cfg.transport_config(self.transport.clone());
-        self.endpoint.connect(t, cfg, addr, "pe").ok()
+        self.check_settled();
+        let made = self.endpoint.connect(t, cfg, addr, "pe").ok();
+        // (@engine-architect's M on c29421cab) The new connection's ids are its own at once, whichever map the caller
+        // keeps it in; a failed dial's leave now.
+        match (&made, self.cfg.mux.as_ref().map(|m| m.ledger.clone())) {
+            (Some((h, _)), Some(ledger)) => self.owned_ids.entry(*h).or_default().extend(ledger.take_fresh()),
+            (None, _) => self.settle_ids(None),
+            (Some(_), None) => {}
+        }
+        made
     }
 
     fn drive_conn(&mut self, now: HostTime, t: Instant, h: ConnectionHandle) {
@@ -1941,12 +2102,29 @@ impl Core {
                 };
                 // A removed key's session handshake (no invite token) is refused before the app hears of it (M2 F6);
                 // its join goes on to the join rule like a newcomer's.
-                if let Some(refusal) =
-                    c.hello.guard(&theirs).or_else(|| self.presence.refusal(&peer, Handshake::of(&theirs)))
+                // (One endpoint) A dial that reached this session while it meant another on this machine's mux is
+                // refused first (the guard after the line, @engine-architect): the pinned key can't tell sessions
+                // apart, since they share it.
+                let wrong = (matches!(c.role, Role::Acceptor) && c.hello.tag != [0; 4] && theirs.meant != c.hello.tag)
+                    .then(|| Refusal {
+                        code: CloseCode::Session,
+                        detail: format!(
+                            "session: this is {}, the dial meant {}",
+                            short_tag(&c.hello.tag),
+                            short_tag(&theirs.meant)
+                        ),
+                    });
+                if let Some(refusal) = wrong
+                    .or_else(|| c.hello.guard(&theirs))
+                    .or_else(|| self.presence.refusal(&peer, Handshake::of(&theirs)))
                 {
                     close(c, t, &refusal);
                     self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: true });
                     return;
+                }
+                // (One endpoint) Its session's tag: a redial to it names it.
+                if theirs.tag != [0; 4] {
+                    self.tags.insert(peer, theirs.tag);
                 }
                 c.theirs = Some(theirs);
                 if member {
@@ -1984,6 +2162,10 @@ impl Core {
                     c.open_send = true;
                     c.open_recv = true;
                     open_stream(c, 10, Bytes::from_static(&[K_UP]));
+                    // (One endpoint) The members' session tags it names: the mesh dials below name them.
+                    for (k, tag) in w.tags.iter().filter(|(_, t)| *t != [0; 4]) {
+                        self.tags.insert(*k, *tag);
+                    }
                     // Converge on the members it names, until the start cut's list replaces them (5.4, 6.4).
                     // The mesh (6.7): dial every member the welcome names, as one would dial an invite.
                     for (k, addrs) in w.members.iter().filter(|(k, _)| *k != peer && *k != me) {

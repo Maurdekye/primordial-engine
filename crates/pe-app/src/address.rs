@@ -14,17 +14,14 @@
 //! - **The joiner's side** ([`query`], [`resolve`]): from a socket of its own (no session needed), up to three
 //!   queries [`RETRY`] apart within [`T_STATUS_WAIT`]; then the card's signature, its build against this one's, its
 //!   "not joinable", and its ticket's expiry, before the invite is made.
-//! - **Present at** (M2's domain browser B5, option (a)): a machine connected to several domains runs each session on
-//!   a port of its own, the first on [`PORT`], and its player is present in one ([`Presence`], which the session
-//!   manager keeps). Every card names the present session's port while that session has a card
-//!   (`StatusCard::present`), and a joiner asked at another port follows it there ([`follow`], in [`resolve`] and
-//!   the browser's rows) if the same key answers there, on the IP it asked (the card names a port, never an address).
-//!   A connected session's card says the player is elsewhere (`Present::Elsewhere`): if the follow fails, its own
-//!   domain is joined where it answered. The present session's own card says it is the present one (`Present::Here`,
-//!   only off [`PORT`]): it may be the card keeper's forward ([`crate::keeper`]), which takes no connection, so a join
-//!   goes to its port or fails saying why, and never dials where it answered (@engine-architect's M on 6ba82d7c7). A
-//!   present session with no card (Closed) gives no other card its port, so where the player is stays unsaid (Q4:
-//!   "not answering").
+//! - **Present at** (M2's domain browser, one endpoint, B5 option (b)): every session of a machine is on its one
+//!   socket, [`PORT`] (pe-net's mux), each with a tag, and its player is present in one ([`Presence`], which the
+//!   session manager keeps). Every other session's card names the present session's tag while that session has a card
+//!   (`StatusCard::present`), and a joiner follows it with a query naming that tag at the address it asked
+//!   ([`follow`], in [`resolve`] and the browser's rows) if the same key answers. A present session with no card
+//!   (Closed) gives no other card its tag, so where the player is stays unsaid (Q4: "not answering").
+//! - **Every dial names a tag** (one endpoint): a card's `tag` goes into the invite it stands for, and a card without
+//!   one (an older build's) can't be dialled, which [`not_joinable`] says at once (@design-reviewer's M2 on a7c55f9df).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
@@ -33,7 +30,7 @@ use std::time::{Duration, Instant};
 use pe_net::status::Asker;
 use pe_net::udp::UdpReader;
 use pe_net_crypto::identity::{Identity, Invite, Pin};
-use pe_net_crypto::status::{Present, StatusCard, Visibility as CardVisibility};
+use pe_net_crypto::status::{StatusCard, Tag, Visibility as CardVisibility};
 use pe_seams::world_api::{ApplyOpts, Caller, Query, RefusalCode, Status, Transaction, WorldApi};
 use pe_seams::{HostTime, LineId, MemberKey};
 use pe_world::components::{Reach, Visibility};
@@ -129,56 +126,81 @@ fn random8() -> [u8; 8] {
     b
 }
 
-/// Where this machine's player is present (module doc, "Present at"): the present session's port, and its latest
-/// card with its visibility while it has one. One per process, kept by the session manager ([`crate::session::Kept`]):
-/// every session's [`Opener`] reads it, the present one's writes its card into it, and the card keeper answers with
-/// that card ([`crate::keeper`]).
-#[derive(Debug, Default)]
-pub struct Presence(Mutex<PresentState>);
+/// Where this machine's player is present (module doc, "Present at"): the present session's tag, and its latest card
+/// with its visibility while it has one. One per machine, kept by the session manager ([`crate::session::Kept`]): every
+/// session's [`Opener`] reads it, and the present one's writes its card into it.
+#[derive(Default)]
+pub struct Presence {
+    state: Mutex<PresentState>,
+    /// (One endpoint) The machine's one socket, held weakly: every session of the machine registers on it, and it
+    /// closes once the last of them stops ([`Presence::mux`]).
+    mux: Mutex<std::sync::Weak<pe_net::mux::Mux>>,
+}
+
+impl std::fmt::Debug for Presence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Presence").field("state", &self.state).finish_non_exhaustive()
+    }
+}
 
 #[derive(Debug, Default)]
 struct PresentState {
-    port: Option<u16>,
+    tag: Option<Tag>,
     card: Option<(Vec<u8>, CardVisibility)>,
 }
 
 impl Presence {
-    /// The session on `port` is present now (`None`: none is). Its card comes with its opener's next tick.
-    pub fn set(&self, port: Option<u16>) {
-        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if p.port != port {
-            *p = PresentState { port, card: None };
+    /// The session with `tag` is present now (`None`: none is). Its card comes with its opener's next tick.
+    pub fn set(&self, tag: Option<Tag>) {
+        let mut p = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if p.tag != tag {
+            *p = PresentState { tag, card: None };
         }
     }
 
-    /// The session on `port` stopped: if it was the present one, none is now.
-    pub fn ended(&self, port: u16) {
-        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if p.port == Some(port) {
+    /// The session with `tag` stopped: if it was the present one, none is now.
+    pub fn ended(&self, tag: Tag) {
+        let mut p = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if p.tag == Some(tag) {
             *p = PresentState::default();
         }
     }
 
-    /// The present session's port.
-    pub fn port(&self) -> Option<u16> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).port
+    /// The present session's tag.
+    pub fn tag(&self) -> Option<Tag> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tag
     }
 
-    /// The present session's latest signed card and its visibility, while it has one: what the keeper answers with.
+    /// The present session's latest signed card and its visibility, while it has one.
     pub fn card(&self) -> Option<(Vec<u8>, CardVisibility)> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).card.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).card.clone()
     }
 
-    /// The present session's port while it has a card: the port other cards name.
-    fn shown_port(&self) -> Option<u16> {
-        let p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        p.card.as_ref().and(p.port)
+    /// The present session's tag while it has a card: the tag other cards name.
+    fn shown_tag(&self) -> Option<Tag> {
+        let p = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        p.card.as_ref().and(p.tag)
     }
 
-    /// The session on `port` has `card` now: kept if it is the present one.
-    pub(crate) fn publish(&self, port: u16, card: Option<(Vec<u8>, CardVisibility)>) {
-        let mut p = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if p.port == Some(port) && p.card != card {
+    /// (One endpoint) The machine's mux while any session holds it, else one that `bind` makes, kept for the next
+    /// session; and whether `bind` made it (the caller says why a fallback port was taken).
+    pub fn mux(
+        &self,
+        bind: impl FnOnce() -> Result<Arc<pe_net::mux::Mux>, String>,
+    ) -> Result<(Arc<pe_net::mux::Mux>, bool), String> {
+        let mut m = self.mux.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mux) = m.upgrade() {
+            return Ok((mux, false));
+        }
+        let mux = bind()?;
+        *m = Arc::downgrade(&mux);
+        Ok((mux, true))
+    }
+
+    /// The session with `tag` has `card` now: kept if it is the present one.
+    pub(crate) fn publish(&self, tag: Tag, card: Option<(Vec<u8>, CardVisibility)>) {
+        let mut p = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if p.tag == Some(tag) && p.card != card {
             p.card = card;
         }
     }
@@ -217,10 +239,11 @@ pub struct Opener {
     browsable: bool,
     reach: Reach,
     next_tick: Option<HostTime>,
-    /// The process's [`Presence`] and this session's own port, once the session is bound (module doc, "Present at").
-    presence: Option<(Arc<Presence>, u16)>,
+    /// The machine's [`Presence`] and this session's own tag, once the session is on the mux (module doc, "Present
+    /// at").
+    presence: Option<(Arc<Presence>, Tag)>,
     /// Where the last card said the player is, and the last card set with its visibility (for the [`Presence`]).
-    named: Option<Present>,
+    named: Option<Tag>,
     card: Option<(Vec<u8>, CardVisibility)>,
     /// Cards set (signed and handed to pe-net) and cleared, for the log and tests.
     pub cards: u64,
@@ -251,19 +274,21 @@ impl Opener {
         }
     }
 
-    /// This session listens on `port`, in a process whose player's presence is `presence` (module doc, "Present at").
-    pub fn set_presence(&mut self, presence: Arc<Presence>, port: u16) {
-        self.presence = Some((presence, port));
+    /// This session has `tag` on the machine's mux, whose player's presence is `presence` (module doc, "Present at").
+    pub fn set_presence(&mut self, presence: Arc<Presence>, tag: Tag) {
+        self.presence = Some((presence, tag));
     }
 
-    /// Where this session's card says the player is present now (module doc): the present session's port while it
-    /// has a card, as `Elsewhere`; the present session's own only off [`PORT`], as `Here`.
-    fn present(&self) -> Option<Present> {
+    /// Where this session's card says the player is present now (module doc): the present session's tag while it
+    /// has a card, when that is another session's; `None` for the present one's own card.
+    fn present(&self) -> Option<Tag> {
         let (presence, own) = self.presence.as_ref()?;
-        match presence.port() {
-            Some(p) if p == *own => (p != PORT).then_some(Present::Here(p)),
-            _ => presence.shown_port().map(Present::Elsewhere),
-        }
+        presence.shown_tag().filter(|t| t != own)
+    }
+
+    /// This session's own tag (all zeros before it is on the mux: no card is dialled by it then).
+    fn own_tag(&self) -> Tag {
+        self.presence.as_ref().map_or([0; 4], |(_, t)| *t)
     }
 
     /// The visibility the last tick read.
@@ -385,6 +410,7 @@ impl Opener {
         admins.sort();
         let players = if minimal { 0 } else { u16::try_from(facts.members.len()).unwrap_or(u16::MAX) };
         let card = StatusCard {
+            tag: self.own_tag(),
             key: self.me.0,
             issued_unix_s: now_unix_s,
             ticket,
@@ -438,6 +464,8 @@ pub struct Found {
     /// The address that answered: the one to dial.
     pub from: SocketAddr,
     pub rtt: Duration,
+    /// (One endpoint) The machine's other domains that answer this asker too: ask each with [`query_for`].
+    pub also: Vec<Tag>,
 }
 
 /// An address as a player types it, checked without a lookup ([`parse_target`]): an IP address with its port, or a
@@ -447,6 +475,9 @@ pub enum Target {
     At(SocketAddr),
     /// `host:port`, the host a name ([`is_host_name`]).
     Name(String),
+    /// (One endpoint) One session of the machine at this address, by its tag: a LAN row of a domain the machine has
+    /// open beside its present one. Its card is asked for by the tag and never followed elsewhere.
+    Session(SocketAddr, Tag),
 }
 
 impl Target {
@@ -454,7 +485,7 @@ impl Target {
     /// block for seconds (5.3 s on the user's PC for a name that doesn't resolve), so never call it on the frame thread.
     pub fn lookup(&self) -> Result<SocketAddr, String> {
         match self {
-            Target::At(a) => Ok(*a),
+            Target::At(a) | Target::Session(a, _) => Ok(*a),
             // IPv4 first: hosts listen on IPv4, and a LAN name often resolves to an IPv6 or link-local address
             // first (LLMNR, mDNS), which nothing serves.
             Target::Name(n) => {
@@ -468,6 +499,22 @@ impl Target {
             }
         }
     }
+
+    /// The session it names, if one: a query there asks for this tag.
+    pub fn tag(&self) -> Option<Tag> {
+        match self {
+            Target::Session(_, t) => Some(*t),
+            Target::At(_) | Target::Name(_) => None,
+        }
+    }
+
+    /// A row's session at `at`, by the tag its card carried (an older build's untagged card: the address alone).
+    pub fn session(at: SocketAddr, tag: Option<Tag>) -> Target {
+        match tag {
+            Some(t) if t != [0; 4] => Target::Session(at, t),
+            _ => Target::At(at),
+        }
+    }
 }
 
 impl From<SocketAddr> for Target {
@@ -479,7 +526,7 @@ impl From<SocketAddr> for Target {
 impl std::fmt::Display for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Target::At(a) => a.fmt(f),
+            Target::At(a) | Target::Session(a, _) => a.fmt(f),
             Target::Name(n) => f.write_str(n),
         }
     }
@@ -537,8 +584,14 @@ pub fn parse_address(s: &str) -> Result<SocketAddr, String> {
     parse_target(s)?.lookup()
 }
 
-/// Query `addr` for its card, from a socket of this function's own, waiting up to `wait`.
+/// Query `addr` for its card, from a socket of this function's own, waiting up to `wait`: whichever domain there
+/// answers (the present one first), with the others that answer on its also-here list ([`Found::also`]).
 pub fn query(addr: SocketAddr, wait: Duration) -> Result<Found, String> {
+    query_for(addr, None, wait)
+}
+
+/// [`query`], naming the session with `tag` (`None`: whichever answers).
+pub fn query_for(addr: SocketAddr, tag: Option<Tag>, wait: Duration) -> Result<Found, String> {
     let bind: SocketAddr =
         if addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
     let socket = Arc::new(UdpSocket::bind(bind).map_err(|e| format!("couldn't open a socket to ask {addr}: {e}"))?);
@@ -550,7 +603,7 @@ pub fn query(addr: SocketAddr, wait: Duration) -> Result<Found, String> {
     let mut next_send = Duration::ZERO;
     while start.elapsed() < wait {
         if start.elapsed() >= next_send {
-            let q = asker.ask(host(), addr, random8(), false);
+            let q = asker.ask_for(host(), addr, random8(), false, tag);
             let _ = socket.send_to(&q, addr);
             next_send = start.elapsed() + RETRY;
         }
@@ -560,7 +613,7 @@ pub fn query(addr: SocketAddr, wait: Duration) -> Result<Found, String> {
         reader.recycle(d.data);
         if let Some(a) = answer {
             let card = StatusCard::verify(&a.card).map_err(|e| format!("{addr} answered with a bad card: {e}"))?;
-            return Ok(Found { card, from: a.from, rtt: a.rtt });
+            return Ok(Found { card, from: a.from, rtt: a.rtt, also: a.also });
         }
     }
     Err(format!(
@@ -578,52 +631,42 @@ pub fn not_joinable(card: &StatusCard, now_unix_s: u64) -> Option<String> {
     if let Some(why) = &card.not_joinable {
         return Some(why.clone());
     }
+    // (One endpoint) A card without a tag can't be dialled: the machine's socket drops a dial naming none.
+    if card.tag == [0; 4] {
+        return Some(format!("it runs another version of the game ({})", card.build));
+    }
     if now_unix_s >= card.ticket_expiry_unix_s {
         return Some("its answer is too old (check this machine's clock)".into());
     }
     None
 }
 
-/// Where a card that answered at `asked` says its player is present, when that is another port of the same address
-/// (module doc, "Present at").
-pub fn redirect(card: &StatusCard, asked: SocketAddr) -> Option<SocketAddr> {
-    card.present.map(Present::port).filter(|p| *p != asked.port()).map(|p| SocketAddr::new(asked.ip(), p))
-}
-
-/// Why a card that says its domain is the present one at another port (`Present::Here`) can't be joined, when that
-/// port didn't answer with the same key: in player words.
-pub fn present_unreached(card: &StatusCard, to: SocketAddr) -> String {
-    format!(
-        "{} is in their domain on port {}, which didn't answer: it takes joins from their LAN and VPN only",
-        crate::leave::capitalized(player(MemberKey(card.key))),
-        to.port()
-    )
-}
-
-/// The card `found` that answered at `asked`, or, where it names another present port ([`redirect`]), the card there,
-/// if the same key answers there within `wait`; with the address to dial. Followed once: a card at the present port
-/// names that port. When the port doesn't answer with the same key, a card naming the player elsewhere keeps its own
-/// domain where it answered; a card naming its own domain there (`Present::Here`) can't be joined where it answered
-/// (it may be the keeper's), so that is an error, in player words.
+/// The card `found` that answered at `asked`, or, where it names another session as the present one
+/// (`StatusCard::present`), that session's card at the same address, asked by its tag, if the same key answers within
+/// `wait`. Followed once: the present session's own card names none. When it doesn't answer with the same key, the
+/// card that answered stands: its own domain is joined where it answered.
 pub fn follow(asked: SocketAddr, found: Found, wait: Duration) -> Result<(SocketAddr, Found), String> {
-    let Some(to) = redirect(&found.card, asked) else { return Ok((asked, found)) };
-    let why = match query(to, wait) {
-        Ok(there) if there.card.key == found.card.key => return Ok((to, there)),
-        Ok(_) => format!("another key answers at {to}"),
+    let Some(tag) = found.card.present else { return Ok((asked, found)) };
+    let why = match query_for(asked, Some(tag), wait) {
+        Ok(there) if there.card.key == found.card.key => return Ok((asked, there)),
+        Ok(_) => "another key answers for it".to_string(),
         Err(e) => e,
     };
-    crate::out!("address: {asked} names {to} as where its player is; {why}");
-    match found.card.present {
-        Some(Present::Here(_)) => Err(present_unreached(&found.card, to)),
-        _ => Ok((asked, found)),
-    }
+    crate::out!("address: {asked} names its player's present domain; {why}");
+    Ok((asked, found))
 }
 
 /// Query `addr`, follow its card to where its player is present ([`follow`]), and make the invite that card stands
 /// for, or say why it can't be joined. `pinned`: a favourite's key, which the card must carry (the key-changed warning
 /// is the caller's, before it passes `None` to join anyway).
 pub fn resolve(addr: SocketAddr, pinned: Option<MemberKey>) -> Result<(Invite, Found), String> {
-    let first = query(addr, T_STATUS_WAIT)?;
+    resolve_in(addr, pinned, None)
+}
+
+/// [`resolve`], or with `tag` the session of the machine at `addr` that has it ([`Target::Session`]): its card is
+/// asked for by the tag and not followed, since the row named that domain and no other.
+pub fn resolve_in(addr: SocketAddr, pinned: Option<MemberKey>, tag: Option<Tag>) -> Result<(Invite, Found), String> {
+    let first = query_for(addr, tag, T_STATUS_WAIT)?;
     // The saved key first, so a card with another key draws no query to the port it names (@neon-reviewer's Low 4 on
     // 6ba82d7c7); a followed card carries the same key.
     if let Some(k) = pinned
@@ -631,7 +674,7 @@ pub fn resolve(addr: SocketAddr, pinned: Option<MemberKey>) -> Result<(Invite, F
     {
         return Err(format!("{addr} now answers with another key than the one saved for {}", first.card.label));
     }
-    let (at, found) = follow(addr, first, T_STATUS_WAIT)?;
+    let (at, found) = if tag.is_some() { (addr, first) } else { follow(addr, first, T_STATUS_WAIT)? };
     let label = &found.card.label;
     if let Some(why) = not_joinable(&found.card, unix_now()) {
         return Err(format!("{label} can't be joined: {why}"));
@@ -1350,49 +1393,52 @@ mod tests {
         assert!(!o.takes(&[1; 8], 1_000));
     }
 
-    /// (B5) The port a card names (module doc, "Present at"): the present session's while it has a card; its own only
-    /// off 24642; none while the present session is Closed. The present session's card goes into the presence, and a
-    /// change of the present port is signed into a new card at the next tick.
+    /// (One endpoint) What a card names (module doc, "Present at"): its own session's tag always, and the present
+    /// session's tag when that is another session's and has a card; the present one's own card names none, and none
+    /// is named while the present session is Closed. The present session's card goes into the presence, and a change
+    /// of the present session is signed into a new card at the next tick.
     #[test]
-    fn every_card_names_where_the_player_is_present_while_that_session_has_a_card() {
+    fn every_card_names_its_tag_and_where_the_player_is_present_while_that_session_has_a_card() {
         let presence = Arc::new(Presence::default());
-        let named = |o: &mut Opener, t: i64, v: Visibility, me: MemberKey| {
+        let card = |o: &mut Opener, t: i64, v: Visibility, me: MemberKey| {
             o.tick(s(t), 1_000 + t as u64, facts(v, vec![me]));
-            o.card.as_ref().map(|(b, _)| StatusCard::verify(b).unwrap().present)
+            o.card.as_ref().map(|(b, _)| StatusCard::verify(b).unwrap())
         };
+        let named = |o: &mut Opener, t: i64, v: Visibility, me: MemberKey| card(o, t, v, me).map(|c| c.present);
+        let (one, two) = ([1, 1, 1, 1], [2, 2, 2, 2]);
         let (mut first, me) = opener();
-        first.set_presence(presence.clone(), PORT);
+        first.set_presence(presence.clone(), one);
         let (mut later, _) = opener();
-        later.set_presence(presence.clone(), 50_100);
-        // Only one session, present on 24642: no card names another port.
-        presence.set(Some(PORT));
-        assert_eq!(named(&mut first, 0, Visibility::Lan, me), Some(None));
+        later.set_presence(presence.clone(), two);
+        presence.set(Some(one));
+        let c = card(&mut first, 0, Visibility::Lan, me).unwrap();
+        assert_eq!((c.tag, c.present), (one, None), "the present session's own card names its tag, and no other");
         assert!(presence.card().is_some(), "the present session's card is the presence's");
         assert_eq!(
             named(&mut later, 0, Visibility::Lan, me),
-            Some(Some(Present::Elsewhere(PORT))),
-            "a connected session names 24642"
+            Some(Some(one)),
+            "a connected session names the present one"
         );
-        // Travel to the session on 50100: its card names its own port (the keeper may answer for it), and the first
-        // session's names it at its next tick.
-        presence.set(Some(50_100));
+        // Travel to the other session: its card names none, and the first session's names it at its next tick.
+        presence.set(Some(two));
         assert_eq!(presence.card(), None, "the new present session's card comes with its tick");
-        assert_eq!(named(&mut later, 1, Visibility::Lan, me), Some(Some(Present::Here(50_100))));
+        assert_eq!(named(&mut later, 1, Visibility::Lan, me), Some(None));
         assert_eq!(presence.card().map(|(b, _)| StatusCard::verify(&b).unwrap().label), Some("Sam's domain".into()));
-        assert_eq!(named(&mut first, 1, Visibility::Lan, me), Some(Some(Present::Elsewhere(50_100))));
-        // The present session goes Closed: no card names its port any more.
+        assert_eq!(named(&mut first, 1, Visibility::Lan, me), Some(Some(two)));
+        // The present session goes Closed: no card names it any more.
         assert_eq!(named(&mut later, 2, Visibility::Closed, me), None);
         assert_eq!(presence.card(), None);
         assert_eq!(named(&mut first, 2, Visibility::Lan, me), Some(None), "where the player is stays unsaid");
         // The present session ends: none is present.
-        presence.set(Some(50_100));
-        presence.ended(50_100);
-        assert_eq!((presence.port(), presence.card()), (None, None));
+        presence.set(Some(two));
+        presence.ended(two);
+        assert_eq!((presence.tag(), presence.card()), (None, None));
     }
 
     #[test]
     fn a_visible_world_s_card_is_signed_and_names_a_ticket_it_then_takes() {
         let (mut o, me) = opener();
+        o.set_presence(Arc::new(Presence::default()), [4, 3, 2, 1]);
         let card = o.tick(s(0), 1_000, facts(Visibility::Lan, vec![me])).flatten().expect("a card");
         let c = StatusCard::verify(&card).unwrap();
         assert_eq!((c.key, c.players, c.max_players, c.not_joinable.as_deref()), (me.0, 1, MAX_PLAYERS as u16, None));
@@ -1404,7 +1450,11 @@ mod tests {
         assert!(!o.takes(&c.ticket, 1_120), "2 minutes");
         assert!(!o.takes(&[0; 8], 1_000));
         assert!(not_joinable(&c, 1_000).is_none());
-        assert_eq!(c.invite("10.0.0.2:24642".parse().unwrap()).id, c.ticket);
+        let invite = c.invite("10.0.0.2:24642".parse().unwrap());
+        assert_eq!((invite.id, invite.tag), (c.ticket, [4, 3, 2, 1]), "the invite names the session's tag");
+        // (One endpoint, @design-reviewer's M2 on a7c55f9df) A card naming no tag can't be dialled, said at once.
+        let untagged = StatusCard { tag: [0; 4], ..c };
+        assert!(not_joinable(&untagged, 1_000).is_some_and(|w| w.contains("another version")));
     }
 
     #[test]
@@ -1489,6 +1539,12 @@ mod tests {
         }
         assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
         assert_eq!(Target::Name("sam-pc:9".into()).to_string(), "sam-pc:9");
+        // (One endpoint) A row's session: by its tag, shown as its address; an untagged card's row is the address.
+        let ana: SocketAddr = "10.0.0.3:24642".parse().unwrap();
+        let s = Target::session(ana, Some([1, 2, 3, 4]));
+        assert_eq!((s.lookup(), s.tag(), s.to_string()), (Ok(ana), Some([1, 2, 3, 4]), "10.0.0.3:24642".into()));
+        assert_eq!(Target::session(ana, Some([0; 4])), Target::At(ana));
+        assert_eq!(Target::session(ana, None).tag(), None);
         assert_eq!(at("10.0.0.1:5").lookup(), Ok("10.0.0.1:5".parse().unwrap()));
     }
 

@@ -9,8 +9,9 @@ use pe_seams::PeerId;
 
 use crate::lanes::{FrameError, Reader, put_varint};
 
-/// Format version of the hello and the welcome.
-const VERSION: u8 = 1;
+/// Format version of the hello and the welcome: 2 since one endpoint (the hello's `tag` and `meant`, the welcome's
+/// `tags`).
+const VERSION: u8 = 2;
 /// Bounds on what a peer may send (2.5's "no panics on a peer's input" also means no unbounded allocation).
 pub const MAX_BUILD: usize = 64;
 pub const MAX_TOKEN: usize = 64;
@@ -37,6 +38,13 @@ pub struct Hello {
     pub addrs: Vec<SocketAddr>,
     /// Whether its clock is ready (5.4).
     pub clock_ready: bool,
+    /// (One endpoint, 6.1) The sender's own session tag on its socket's mux: a dial back to it names it. All zeros on
+    /// a socket of its own.
+    pub tag: [u8; 4],
+    /// (One endpoint) The tag the dialler meant to reach (all zeros: none, or an acceptor's own hello). An acceptor on
+    /// a mux refuses a hello that meant another session (`CloseCode::Session`): every session on a machine has the
+    /// machine's key, so the pinned key alone can't tell (@engine-architect).
+    pub meant: [u8; 4],
 }
 
 /// The close reasons of 6.6, sent as QUIC application error codes.
@@ -59,6 +67,9 @@ pub enum CloseCode {
     /// the other side's link closed with this code. Every handshake of the key is refused for the rest of the session,
     /// a join's included: unlike a removal, this is no ordinary leave.
     Split = 10,
+    /// (One endpoint) The dial reached another session on that machine's mux than the one it meant (the hello's
+    /// `meant`): a bug or a spoofed tag. Refused at once, never admitted.
+    Session = 11,
 }
 
 impl CloseCode {
@@ -75,6 +86,7 @@ impl CloseCode {
             8 => Self::Overloaded,
             9 => Self::Removed,
             10 => Self::Split,
+            11 => Self::Session,
             _ => return None,
         })
     }
@@ -174,6 +186,8 @@ impl Hello {
         put_bytes(&mut o, &self.token);
         put_addrs(&mut o, &self.addrs);
         o.push(u8::from(self.clock_ready));
+        o.extend_from_slice(&self.tag);
+        o.extend_from_slice(&self.meant);
         o
     }
 
@@ -195,8 +209,10 @@ impl Hello {
             1 => true,
             k => return Err(FrameError::BadKind(k)),
         };
+        let tag = array(&mut r)?;
+        let meant = array(&mut r)?;
         end(&r)?;
-        Ok(Self { protocol, build, selftest, selftest_unix_s, line, token, addrs, clock_ready })
+        Ok(Self { protocol, build, selftest, selftest_unix_s, line, token, addrs, clock_ready, tag, meant })
     }
 }
 
@@ -209,6 +225,9 @@ pub struct Welcome {
     pub rate_hz: u32,
     /// The members, with their keys and last addresses (6.7).
     pub members: Vec<(PeerId, Vec<SocketAddr>)>,
+    /// (One endpoint) The members' session tags, as the welcoming member knows them (its own included): the joiner's
+    /// mesh dials name them. pe-net fills it as it sends the welcome (`Core::admit`); what the app passes is kept.
+    pub tags: Vec<(PeerId, [u8; 4])>,
     /// What pe-agree needs to start the join: pe-agree's bytes.
     pub agree: Vec<u8>,
 }
@@ -226,6 +245,12 @@ impl Welcome {
             put_addrs(&mut o, a);
         }
         put_bytes(&mut o, &self.agree);
+        let tags = &self.tags[..self.tags.len().min(MAX_MEMBERS)];
+        put_varint(&mut o, tags.len() as u64);
+        for (k, t) in tags {
+            o.extend_from_slice(&k.0);
+            o.extend_from_slice(t);
+        }
         o
     }
 
@@ -245,8 +270,13 @@ impl Welcome {
             members.push((key, get_addrs(&mut r)?));
         }
         let agree = get_bytes(&mut r, MAX_AGREE)?;
+        let n = bounded(&mut r, MAX_MEMBERS)?;
+        let mut tags = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            tags.push((pe_seams::MemberKey(array(&mut r)?), array(&mut r)?));
+        }
         end(&r)?;
-        Ok(Self { line, epoch_ns, rate_hz, members, agree })
+        Ok(Self { line, epoch_ns, rate_hz, members, agree, tags })
     }
 }
 
@@ -352,6 +382,8 @@ mod tests {
             token: vec![1, 2, 3],
             addrs: vec!["192.0.2.1:4433".parse().unwrap(), "[2001:db8::1]:4433".parse().unwrap()],
             clock_ready: true,
+            tag: [0; 4],
+            meant: [0; 4],
         }
     }
 
@@ -383,8 +415,12 @@ mod tests {
             rate_hz: 60,
             members: vec![(pe_seams::MemberKey([3; 32]), h.addrs.clone())],
             agree: vec![0xaa; 100],
+            tags: vec![(pe_seams::MemberKey([3; 32]), [1, 2, 3, 4])],
         };
         assert_eq!(Welcome::decode(&w.encode()).unwrap(), w);
+        let mut tagged = h.clone();
+        (tagged.tag, tagged.meant) = ([5; 4], [6; 4]);
+        assert_eq!(Hello::decode(&tagged.encode()).unwrap(), tagged, "the tag and meant round trip");
     }
 
     #[test]

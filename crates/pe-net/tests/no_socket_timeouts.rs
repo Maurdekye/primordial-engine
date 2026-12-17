@@ -75,6 +75,8 @@ fn a_stopped_network_thread_leaves_no_reader_thread_behind() {
         token: Vec::new(),
         addrs: Vec::new(),
         clock_ready: true,
+        tag: [0; 4],
+        meant: [0; 4],
     };
     let start = Instant::now();
     let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));

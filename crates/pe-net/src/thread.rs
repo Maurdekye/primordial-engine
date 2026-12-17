@@ -35,7 +35,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use crate::udp::{Datagram, UdpReader};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -99,6 +99,11 @@ pub enum Command {
         peer: PeerId,
         addrs: Vec<std::net::SocketAddr>,
     },
+    /// (One endpoint) `peer`'s session in this domain has this tag: dials to it name it (`Core::note_tag`).
+    SetTag {
+        peer: PeerId,
+        tag: pe_net_crypto::quinn::Tag,
+    },
     /// The status card queries are answered with, and the visibility whose sources it answers, or `None` for none
     /// (transport.md 6.8). A card over `status::MAX_CARD` is ignored: the app's encoder keeps within it.
     SetStatus(Option<(Vec<u8>, pe_net_crypto::status::Visibility)>),
@@ -110,6 +115,8 @@ pub enum Command {
         conn: u64,
         addr: std::net::SocketAddr,
         pin: PeerId,
+        /// (One endpoint) The browsed session's tag, from its card: the dial names it.
+        tag: Option<pe_net_crypto::quinn::Tag>,
     },
     /// (Q6) A request on a browse connection I dialled (`Core::browse_ask`).
     BrowseAsk {
@@ -183,8 +190,7 @@ type VoiceOut = (VoiceTier, Bytes);
 pub struct VoiceEnd {
     out: SyncSender<VoiceOut>,
     inbox: Receiver<VoiceReceived>,
-    socket: UdpSocket,
-    to: SocketAddr,
+    wake: Wake,
     shared: Arc<VoiceShared>,
     /// Packets this end couldn't queue (its channel was full).
     pub dropped_out: u64,
@@ -196,7 +202,7 @@ impl VoiceEnd {
     pub fn send(&mut self, tier: VoiceTier, bytes: Bytes) -> bool {
         match self.out.try_send((tier, bytes)) {
             Ok(()) => {
-                let _ = self.socket.send_to(&[], self.to);
+                self.wake.wake();
                 true
             }
             Err(_) => {
@@ -217,11 +223,38 @@ impl VoiceEnd {
     }
 }
 
+/// How the thread is woken: an empty datagram to its own socket from a loopback socket, or, on a mux, an empty
+/// datagram on its session's own channel (the mux never routes one from the network).
+enum Wake {
+    Udp { socket: UdpSocket, to: SocketAddr },
+    Chan(SyncSender<Datagram>),
+}
+
+impl Wake {
+    fn wake(&self) {
+        match self {
+            Wake::Udp { socket, to } => {
+                let _ = socket.send_to(&[], *to);
+            }
+            Wake::Chan(tx) => {
+                let at = std::time::Instant::now();
+                let _ = tx.try_send(Datagram { data: Vec::new(), from: SocketAddr::from(([0, 0, 0, 0], 0)), at });
+            }
+        }
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(match self {
+            Wake::Udp { socket, to } => Wake::Udp { socket: socket.try_clone()?, to: *to },
+            Wake::Chan(tx) => Wake::Chan(tx.clone()),
+        })
+    }
+}
+
 /// Queues a command and wakes the thread.
 struct Waker {
     cmd: SyncSender<Command>,
-    socket: UdpSocket,
-    to: SocketAddr,
+    wake: Wake,
 }
 
 impl Waker {
@@ -233,12 +266,12 @@ impl Waker {
     #[allow(clippy::result_large_err)]
     fn try_command(&self, c: Command) -> Result<(), TrySendError<Command>> {
         self.cmd.try_send(c)?;
-        let _ = self.socket.send_to(&[], self.to);
+        self.wake.wake();
         Ok(())
     }
 
     fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self { cmd: self.cmd.clone(), socket: self.socket.try_clone()?, to: self.to })
+        Ok(Self { cmd: self.cmd.clone(), wake: self.wake.try_clone()? })
     }
 }
 
@@ -296,12 +329,39 @@ impl NetHandle {
         queue: usize,
         arrival: Option<Arrival>,
     ) -> io::Result<Self> {
-        let frame_clock = core.frame_clock();
         let wake_to = crate::udp::loopback_to(socket.local_addr()?);
         let waker = UdpSocket::bind(SocketAddr::new(
             if wake_to.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() },
             0,
         ))?;
+        Self::start(core, Socket::Own(socket), Wake::Udp { socket: waker, to: wake_to }, clock, queue, arrival)
+    }
+
+    /// (One endpoint) As [`NetHandle::spawn_with`], for a session on a mux (`crate::mux`): the thread takes the
+    /// session's channel instead of a reader of its own, sends on the shared socket, and is woken on the channel.
+    /// `core` must have been made with the session's ids (`Config::mux`). The session leaves the mux when the thread
+    /// ends.
+    pub fn spawn_on(
+        core: Core,
+        mut session: crate::mux::MuxSession,
+        clock: HostClock,
+        queue: usize,
+        arrival: Option<Arrival>,
+    ) -> io::Result<Self> {
+        let inbox = session.take_inbox().ok_or_else(|| io::Error::other("the session's channel was taken"))?;
+        let wake = Wake::Chan(session.waker());
+        Self::start(core, Socket::Mux(session, inbox), wake, clock, queue, arrival)
+    }
+
+    fn start(
+        core: Core,
+        socket: Socket,
+        wake: Wake,
+        clock: HostClock,
+        queue: usize,
+        arrival: Option<Arrival>,
+    ) -> io::Result<Self> {
+        let frame_clock = core.frame_clock();
         let (cmd, cmd_rx) = sync_channel(queue);
         let (out_tx, out) = sync_channel(queue);
         let (life_tx, life) = sync_channel(queue);
@@ -318,7 +378,7 @@ impl NetHandle {
         })?;
         Ok(Self {
             frame_clock,
-            waker: Waker { cmd, socket: waker, to: wake_to },
+            waker: Waker { cmd, wake },
             out,
             life: Some(life),
             life_dropped,
@@ -336,9 +396,9 @@ impl NetHandle {
     /// Split off the voice end (AV1). `None` if it was taken already.
     pub fn voice(&mut self) -> io::Result<Option<VoiceEnd>> {
         let Some((out, inbox)) = self.voice.take() else { return Ok(None) };
-        let socket = self.waker.socket.try_clone()?;
+        let wake = self.waker.wake.try_clone()?;
         self.voice_shared.taken.store(true, Ordering::Release);
-        Ok(Some(VoiceEnd { out, inbox, socket, to: self.waker.to, shared: self.voice_shared.clone(), dropped_out: 0 }))
+        Ok(Some(VoiceEnd { out, inbox, wake, shared: self.voice_shared.clone(), dropped_out: 0 }))
     }
 
     /// Queue a command and wake the thread. A full queue keeps it in the handle's overflow, behind any already
@@ -436,7 +496,7 @@ impl NetHandle {
     fn stop_thread(&mut self) -> io::Result<()> {
         let Some(join) = self.join.take() else { return Ok(()) };
         let _ = self.waker.cmd.send(Command::Stop);
-        let _ = self.waker.socket.send_to(&[], self.waker.to);
+        self.waker.wake.wake();
         match join.join() {
             Ok(r) => r,
             Err(_) => Err(io::Error::other("the network thread panicked")),
@@ -492,30 +552,86 @@ struct Voice {
     shared: Arc<VoiceShared>,
 }
 
+/// The thread's socket: its own, with a reader of its own, or a session's place on a mux.
+enum Socket {
+    Own(UdpSocket),
+    Mux(crate::mux::MuxSession, Receiver<Datagram>),
+}
+
+/// Where the thread's datagrams come from: its own reader, or its session's channel on a mux.
+enum Inbox<'a> {
+    Reader(&'a UdpReader),
+    Chan(&'a Receiver<Datagram>),
+}
+
+impl Inbox<'_> {
+    fn take_waiting(&self, max: usize, mut f: impl FnMut(Datagram)) -> io::Result<usize> {
+        match self {
+            Inbox::Reader(r) => r.take_waiting(max, f),
+            Inbox::Chan(rx) => {
+                for n in 0..max {
+                    match rx.try_recv() {
+                        Ok(d) => f(d),
+                        Err(TryRecvError::Empty) => return Ok(n),
+                        Err(TryRecvError::Disconnected) => return Err(io::Error::other("the mux is gone")),
+                    }
+                }
+                Ok(max)
+            }
+        }
+    }
+
+    fn recv_timeout(&self, wait: Duration) -> io::Result<Datagram> {
+        match self {
+            Inbox::Reader(r) => r.recv_timeout(wait),
+            Inbox::Chan(rx) => match rx.recv_timeout(wait) {
+                Ok(d) => Ok(d),
+                Err(RecvTimeoutError::Timeout) => Err(io::ErrorKind::TimedOut.into()),
+                Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the mux is gone")),
+            },
+        }
+    }
+
+    fn recycle(&self, data: Vec<u8>) {
+        if let Inbox::Reader(r) = self {
+            r.recycle(data);
+        }
+    }
+}
+
 fn run(
     core: Core,
-    socket: UdpSocket,
+    socket: Socket,
     clock: HostClock,
     cmds: Receiver<Command>,
     out: (SyncSender<Output>, Option<Arrival>),
     life: (SyncSender<Lifecycle>, usize, Arc<AtomicU64>, Arc<AtomicU64>),
     voice: Voice,
 ) -> io::Result<()> {
-    // No timeout on the socket (udp.rs: on Windows a timed-out receive could write into this thread's stack).
-    let socket = Arc::new(socket);
-    let reader = UdpReader::spawn(&socket, "pe-net-rx", READ_QUEUE)?;
-    let ran = run_on(core, &socket, &reader, clock, cmds, out, life, voice);
-    // A stopped handle leaves no reader thread behind (a session restarted in-game starts a new one).
-    let stopped = reader.stop();
-    ran?;
-    if stopped { Ok(()) } else { Err(io::Error::other("the socket's reader thread didn't stop")) }
+    match socket {
+        Socket::Own(socket) => {
+            // No timeout on the socket (udp.rs: on Windows a timed-out receive could write into this thread's stack).
+            let socket = Arc::new(socket);
+            let reader = UdpReader::spawn(&socket, "pe-net-rx", READ_QUEUE)?;
+            let ran = run_on(core, &socket, &Inbox::Reader(&reader), clock, cmds, out, life, voice);
+            // A stopped handle leaves no reader thread behind (a session restarted in-game starts a new one).
+            let stopped = reader.stop();
+            ran?;
+            if stopped { Ok(()) } else { Err(io::Error::other("the socket's reader thread didn't stop")) }
+        }
+        // The session leaves the mux as this returns (its drop).
+        Socket::Mux(session, inbox) => {
+            let socket = session.socket();
+            run_on(core, &socket, &Inbox::Chan(&inbox), clock, cmds, out, life, voice)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_on(
     mut core: Core,
     socket: &UdpSocket,
-    reader: &UdpReader,
+    reader: &Inbox<'_>,
     clock: HostClock,
     cmds: Receiver<Command>,
     (out, arrival): (SyncSender<Output>, Option<Arrival>),
@@ -550,12 +666,13 @@ fn run_on(
                 Command::SetClockMembers(m) => core.set_clock_members(m),
                 Command::Split { peer } => core.split(now, peer),
                 Command::Connect { peer, addrs } => core.dial_member(now, peer, &addrs),
+                Command::SetTag { peer, tag } => core.note_tag(peer, tag),
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);
                 }
                 Command::SetBrowsable(on) => core.set_browsable(now, on),
-                Command::DialBrowse { conn, addr, pin } => {
-                    let _ = core.dial_browse(now, conn, addr, pin);
+                Command::DialBrowse { conn, addr, pin, tag } => {
+                    let _ = core.dial_browse(now, conn, addr, pin, tag);
                 }
                 Command::BrowseAsk { conn, request } => {
                     let _ = core.browse_ask(now, conn, &request);
@@ -647,7 +764,7 @@ fn run_on(
 
 /// Hand `d` to the Core at its receive time on the host clock, never before `given`, the last time the Core was
 /// given, which it then becomes. An empty datagram is a wake-up: nothing for the Core.
-fn feed(core: &mut Core, reader: &UdpReader, clock: &HostClock, given: &mut HostTime, d: Datagram) {
+fn feed(core: &mut Core, reader: &Inbox<'_>, clock: &HostClock, given: &mut HostTime, d: Datagram) {
     if !d.data.is_empty() {
         let waited = i64::try_from(d.at.elapsed().as_nanos()).unwrap_or(i64::MAX);
         let t = HostTime(clock().0.saturating_sub(waited).max(given.0));

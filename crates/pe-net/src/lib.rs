@@ -10,6 +10,7 @@
 //! - [`clock`]: the session clock (5) and the published `FrameClock` model (5.7).
 //! - [`lanes`]: one link's lanes (3): framing, reliability, the pose slot, the stream path.
 //! - [`lifecycle`]: the hello, the welcome and the close reasons (6.3-6.6).
+//! - [`mux`]: one UDP socket for every session of a process, routing by connection id and tag (6.1).
 //! - [`status`]: the status query and its reply on the session's socket (6.8).
 //! - [`thread`]: the network thread and the simulation thread's handle (7).
 //! - [`udp`]: receiving on a UDP socket with a deadline and no socket timeout (7).
@@ -24,6 +25,7 @@ pub mod clock;
 pub mod core;
 pub mod lanes;
 pub mod lifecycle;
+pub mod mux;
 pub mod outage;
 pub mod presence;
 pub mod status;

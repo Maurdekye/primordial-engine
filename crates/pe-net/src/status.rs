@@ -15,15 +15,20 @@
 //!   ping), and an off-path sender can't answer a query it didn't see.
 //! - **Unset, nothing answers** (B7): a Closed session drops every query, so a scan can't find it by this
 //!   query. (A QUIC Initial still draws a handshake from any listening endpoint; that is not hidden.)
+//! - **Version 2, one endpoint** (`crate::mux`): a query may name a session's tag (all zeros: none), and a reply
+//!   carries an **also-here list**, the tags of the machine's other domains that would answer this source too, at
+//!   most [`MAX_ALSO`]. A tagless query gets one reply, the present domain's card if it answers this source, else the
+//!   oldest open one's that does; the asker sends a tagged query for each tag on the list (@engine-architect: chosen over a padded "all" query, so a reply stays one card and smaller than its query).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use pe_net_crypto::quinn::Tag;
 use pe_seams::HostTime;
 
-/// The version byte after the prefix.
-pub const VERSION: u8 = 1;
+/// The version byte after the prefix: 2 since one endpoint (the tag and the also-here list).
+pub const VERSION: u8 = 2;
 /// A query's prefix (first byte 0: QUIC's fixed bit clear).
 pub const QUERY_PREFIX: [u8; 8] = *b"\0PEstat?";
 /// A reply's prefix.
@@ -32,10 +37,12 @@ pub const REPLY_PREFIX: [u8; 8] = *b"\0PEstat!";
 pub const QUERY_LEN: usize = 1200;
 /// The most bytes of card a reply carries.
 pub const MAX_CARD: usize = 1100;
-/// The prefix, the version and the nonce before a reply's card.
+/// The prefix, the version and the nonce: a query's and a reply's head.
 const HEAD: usize = 8 + 1 + 8;
+/// The most tags a reply's also-here list holds: a process holds at most a few domains (pe-app's `MAX_DOMAINS`, 3).
+pub const MAX_ALSO: usize = 4;
 /// A reply's most bytes: always under [`QUERY_LEN`].
-pub const MAX_REPLY: usize = HEAD + MAX_CARD;
+pub const MAX_REPLY: usize = HEAD + 1 + 4 * MAX_ALSO + MAX_CARD;
 const _: () = assert!(MAX_REPLY < QUERY_LEN);
 
 /// A query's nonce, echoed by its reply.
@@ -46,43 +53,60 @@ pub fn is_status(data: &[u8]) -> bool {
     data.len() >= 8 && (data[..8] == QUERY_PREFIX || data[..8] == REPLY_PREFIX)
 }
 
-/// A query with this nonce, padded to [`QUERY_LEN`].
-pub fn encode_query(nonce: Nonce) -> Vec<u8> {
+/// The tag that names no session in a query: all zeros (the reserved tag, `crate::mux::RESERVED`, which no
+/// session's card has).
+const NO_TAG: Tag = [0; 4];
+
+/// A query with this nonce, naming the session with `tag` (`None`: whichever answers), padded to [`QUERY_LEN`].
+pub fn encode_query(nonce: Nonce, tag: Option<Tag>) -> Vec<u8> {
     let mut b = Vec::with_capacity(QUERY_LEN);
     b.extend_from_slice(&QUERY_PREFIX);
     b.push(VERSION);
     b.extend_from_slice(&nonce);
+    b.extend_from_slice(&tag.unwrap_or(NO_TAG));
     b.resize(QUERY_LEN, 0);
     b
 }
 
-/// A query's nonce, if `data` is a whole query of this version.
-pub fn decode_query(data: &[u8]) -> Option<Nonce> {
+/// A query's nonce and the tag it names, if `data` is a whole query of this version.
+pub fn decode_query(data: &[u8]) -> Option<(Nonce, Option<Tag>)> {
     if data.len() < QUERY_LEN || data[..8] != QUERY_PREFIX || data[8] != VERSION {
         return None;
     }
-    data[9..HEAD].try_into().ok()
+    let tag: Tag = data[HEAD..HEAD + 4].try_into().ok()?;
+    Some((data[9..HEAD].try_into().ok()?, (tag != NO_TAG).then_some(tag)))
 }
 
-/// A reply carrying `card` for the query with `nonce`. `None` if the card is over [`MAX_CARD`].
-pub fn encode_reply(nonce: Nonce, card: &[u8]) -> Option<Vec<u8>> {
-    if card.len() > MAX_CARD {
+/// A reply carrying `card` for the query with `nonce`, and the machine's other domains' tags that answer the asker
+/// (`also`). `None` if the card is over [`MAX_CARD`] or the list over [`MAX_ALSO`].
+pub fn encode_reply(nonce: Nonce, also: &[Tag], card: &[u8]) -> Option<Vec<u8>> {
+    if card.len() > MAX_CARD || also.len() > MAX_ALSO {
         return None;
     }
-    let mut b = Vec::with_capacity(HEAD + card.len());
+    let mut b = Vec::with_capacity(HEAD + 1 + 4 * also.len() + card.len());
     b.extend_from_slice(&REPLY_PREFIX);
     b.push(VERSION);
     b.extend_from_slice(&nonce);
+    b.push(also.len() as u8);
+    for t in also {
+        b.extend_from_slice(t);
+    }
     b.extend_from_slice(card);
     Some(b)
 }
 
-/// A reply's nonce and card, if `data` is a reply of this version within the bounds.
-pub fn decode_reply(data: &[u8]) -> Option<(Nonce, &[u8])> {
-    if data.len() < HEAD || data.len() > MAX_REPLY || data[..8] != REPLY_PREFIX || data[8] != VERSION {
+/// A reply's nonce, also-here list and card, if `data` is a reply of this version within the bounds.
+pub fn decode_reply(data: &[u8]) -> Option<(Nonce, Vec<Tag>, &[u8])> {
+    if data.len() < HEAD + 1 || data.len() > MAX_REPLY || data[..8] != REPLY_PREFIX || data[8] != VERSION {
         return None;
     }
-    Some((data[9..HEAD].try_into().ok()?, &data[HEAD..]))
+    let n = usize::from(data[HEAD]);
+    if n > MAX_ALSO {
+        return None;
+    }
+    let list = data.get(HEAD + 1..HEAD + 1 + 4 * n)?;
+    let also = list.as_chunks::<4>().0.to_vec();
+    Some((data[9..HEAD].try_into().ok()?, also, &data[HEAD + 1 + 4 * n..]))
 }
 
 /// The reply limits (transport.md 10): per source prefix (an IPv4 /24, an IPv6 /48) and in total, per window.
@@ -171,6 +195,8 @@ pub struct Answer {
     /// The round trip: the ping.
     pub rtt: Duration,
     pub card: Vec<u8>,
+    /// (One endpoint) The machine's other domains that answer this asker too: ask each with its tag.
+    pub also: Vec<Tag>,
 }
 
 /// The asker's side, sans-IO: it makes queries and matches replies to them by nonce. A query to one address takes
@@ -205,6 +231,18 @@ impl Asker {
     /// A query to `to` with `nonce` (from the OS's randomness), to send from the asker's socket. `broadcast`: more
     /// than one host may answer (a directed broadcast; the limited broadcast is always one).
     pub fn ask(&mut self, now: HostTime, to: SocketAddr, nonce: Nonce, broadcast: bool) -> Vec<u8> {
+        self.ask_for(now, to, nonce, broadcast, None)
+    }
+
+    /// [`Asker::ask`], naming the session with `tag` (`None`: whichever answers).
+    pub fn ask_for(
+        &mut self,
+        now: HostTime,
+        to: SocketAddr,
+        nonce: Nonce,
+        broadcast: bool,
+        tag: Option<Tag>,
+    ) -> Vec<u8> {
         self.expire(now);
         if self.pending.len() >= self.cap
             && let Some(oldest) = self.pending.iter().min_by_key(|(_, p)| p.at).map(|(n, _)| *n)
@@ -213,13 +251,13 @@ impl Asker {
         }
         let broadcast = broadcast || limited_broadcast(to);
         self.pending.insert(nonce, Pending { at: now, to, broadcast, answered: Vec::new() });
-        encode_query(nonce)
+        encode_query(nonce, tag)
     }
 
     /// A datagram arrived on the asker's socket: the reply to one of its queries, or `None`.
     pub fn answer(&mut self, now: HostTime, from: SocketAddr, data: &[u8]) -> Option<Answer> {
         self.expire(now);
-        let (nonce, card) = decode_reply(data)?;
+        let (nonce, also, card) = decode_reply(data)?;
         let p = self.pending.get_mut(&nonce)?;
         if p.answered.contains(&from) {
             return None;
@@ -229,6 +267,7 @@ impl Asker {
             from,
             rtt: Duration::from_nanos(u64::try_from(now.0.saturating_sub(p.at.0)).unwrap_or(0)),
             card: card.to_vec(),
+            also,
         };
         if p.broadcast {
             p.answered.push(from);
@@ -264,17 +303,24 @@ mod tests {
 
     #[test]
     fn a_query_and_a_reply_round_trip_within_their_bounds() {
-        let q = encode_query([1; 8]);
+        let q = encode_query([1; 8], None);
         assert_eq!(q.len(), QUERY_LEN);
         assert!(is_status(&q));
-        assert_eq!(decode_query(&q), Some([1; 8]));
+        assert_eq!(decode_query(&q), Some(([1; 8], None)));
+        assert_eq!(decode_query(&encode_query([1; 8], Some([4, 3, 2, 1]))), Some(([1; 8], Some([4, 3, 2, 1]))));
         assert_eq!(decode_query(&q[..QUERY_LEN - 1]), None, "a short query is dropped");
-        let r = encode_reply([1; 8], b"card").unwrap();
+        let r = encode_reply([1; 8], &[[7; 4], [8; 4]], b"card").unwrap();
         assert!(is_status(&r));
-        assert_eq!(decode_reply(&r), Some(([1; 8], &b"card"[..])));
+        assert_eq!(decode_reply(&r), Some(([1; 8], vec![[7; 4], [8; 4]], &b"card"[..])));
+        assert_eq!(decode_reply(&encode_reply([1; 8], &[], b"c").unwrap()), Some(([1; 8], vec![], &b"c"[..])));
         assert_eq!(decode_query(&r), None);
-        assert!(encode_reply([0; 8], &[0; MAX_CARD]).unwrap().len() < QUERY_LEN, "never amplifies");
-        assert_eq!(encode_reply([0; 8], &[0; MAX_CARD + 1]), None);
+        let most = encode_reply([0; 8], &[[1; 4]; MAX_ALSO], &[0; MAX_CARD]).unwrap();
+        assert!(most.len() == MAX_REPLY && most.len() < QUERY_LEN, "never amplifies");
+        assert_eq!(encode_reply([0; 8], &[], &[0; MAX_CARD + 1]), None);
+        assert_eq!(encode_reply([0; 8], &[[1; 4]; MAX_ALSO + 1], b"c"), None);
+        let mut lying = r.clone();
+        lying[HEAD] = 9;
+        assert_eq!(decode_reply(&lying), None, "a list longer than the most");
         let mut other = q.clone();
         other[8] = VERSION + 1;
         assert_eq!(decode_query(&other), None, "another version");
@@ -330,16 +376,19 @@ mod tests {
         let mut a = Asker::new(Duration::from_secs(2), 8);
         let to = addr("192.168.1.5:24642");
         let q = a.ask(ms(0), to, [3; 8], false);
-        assert_eq!(decode_query(&q), Some([3; 8]));
-        let r = encode_reply([3; 8], b"x").unwrap();
+        assert_eq!(decode_query(&q), Some(([3; 8], None)));
+        let tagged = a.ask_for(ms(0), addr("192.168.1.7:24642"), [6; 8], false, Some([1, 2, 3, 4]));
+        assert_eq!(decode_query(&tagged), Some(([6; 8], Some([1, 2, 3, 4]))));
+        let r = encode_reply([3; 8], &[[9; 4]], b"x").unwrap();
         let got = a.answer(ms(12), to, &r).unwrap();
         assert_eq!((got.asked, got.from, got.rtt, &got.card[..]), (to, to, Duration::from_millis(12), &b"x"[..]));
+        assert_eq!(got.also, [[9; 4]], "the also-here list");
         assert_eq!(a.answer(ms(13), to, &r), None, "answered once");
-        assert_eq!(a.answer(ms(13), to, &encode_reply([4; 8], b"x").unwrap()), None, "a nonce nobody asked");
+        assert_eq!(a.answer(ms(13), to, &encode_reply([4; 8], &[], b"x").unwrap()), None, "a nonce nobody asked");
 
         let all = addr("255.255.255.255:24642");
         a.ask(ms(100), all, [5; 8], false);
-        let r = encode_reply([5; 8], b"y").unwrap();
+        let r = encode_reply([5; 8], &[], b"y").unwrap();
         assert!(a.answer(ms(101), addr("192.168.1.5:24642"), &r).is_some());
         assert!(a.answer(ms(102), addr("192.168.1.6:24642"), &r).is_some());
         assert_eq!(a.answer(ms(103), addr("192.168.1.6:24642"), &r), None, "one per host");
@@ -354,6 +403,10 @@ mod tests {
         a.ask(ms(1), addr("10.0.0.2:1"), [2; 8], false);
         a.ask(ms(2), addr("10.0.0.3:1"), [3; 8], false);
         assert_eq!(a.waiting(), 2);
-        assert_eq!(a.answer(ms(3), addr("10.0.0.1:1"), &encode_reply([1; 8], b"").unwrap()), None, "the oldest went");
+        assert_eq!(
+            a.answer(ms(3), addr("10.0.0.1:1"), &encode_reply([1; 8], &[], b"").unwrap()),
+            None,
+            "the oldest went"
+        );
     }
 }

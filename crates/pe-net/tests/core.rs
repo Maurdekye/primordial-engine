@@ -21,6 +21,8 @@ fn hello(build: &str) -> Hello {
         token: Vec::new(),
         addrs: Vec::new(),
         clock_ready: true,
+        tag: [0; 4],
+        meant: [0; 4],
     }
 }
 
@@ -189,6 +191,7 @@ impl Net {
 
     fn invite(&self, i: usize) -> Invite {
         Invite {
+            tag: [0; 4],
             id: [5; 8],
             key: self.nodes[i].key.0,
             expiry_unix_s: u64::MAX,
@@ -280,7 +283,14 @@ impl Net {
             })
             .collect();
         for p in reqs {
-            let w = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: b"agree".to_vec() };
+            let w = Welcome {
+                tags: vec![],
+                line: [9; 32],
+                epoch_ns: 0,
+                rate_hz: 60,
+                members: vec![],
+                agree: b"agree".to_vec(),
+            };
             self.nodes[i].core.admit(now, p, &w);
         }
         self.nodes[i].events.retain(|e| !matches!(e, NetEvent::JoinRequest { .. }));
@@ -481,7 +491,7 @@ fn two_dials_at_once_keep_one_connection_on_both_sides() {
     let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
     let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
     let inv = net.invite(a);
-    let reply = Reply { invite_id: inv.id, key: net.nodes[b].key.0, addrs: vec![net.nodes[b].addr] };
+    let reply = Reply { tag: [0; 4], invite_id: inv.id, key: net.nodes[b].key.0, addrs: vec![net.nodes[b].addr] };
     let now = net.now;
     net.nodes[b].core.dial(now, &inv);
     net.nodes[a].core.take_reply(now, &reply);
@@ -950,7 +960,7 @@ fn a_reply_taken_while_the_joiner_s_closed_connection_drains_still_dials() {
     assert_eq!(requests(&net.nodes[a]), 1, "B's early dial");
     let now = net.now;
     net.nodes[a].core.refuse(now, kb, Refusal { code: CloseCode::Overloaded, detail: "no decision".into() });
-    let reply = Reply { invite_id: inv.id, key: kb.0, addrs: vec!["10.0.0.2:4433".parse().unwrap()] };
+    let reply = Reply { tag: [0; 4], invite_id: inv.id, key: kb.0, addrs: vec!["10.0.0.2:4433".parse().unwrap()] };
     net.nodes[a].core.take_reply(now, &reply);
     net.run(300);
     assert_eq!(requests(&net.nodes[a]), 2, "A's own dial reached B: {:?}", net.nodes[a].events);
@@ -995,6 +1005,7 @@ fn a_joiner_welcomed_by_one_member_is_ready_with_another_never_reachable() {
     net.nodes[b].core.dial(now, &inv);
     net.run(100);
     let w = Welcome {
+        tags: vec![],
         line: [9; 32],
         epoch_ns: epoch,
         rate_hz: 60,
@@ -1023,7 +1034,14 @@ fn a_joiner_converges_on_the_first_members_clock() {
     let now_b = net.now.plus_nanos(net.nodes[b].skew);
     net.nodes[b].core.dial(now_b, &inv);
     net.run(100);
-    let w = Welcome { line: [9; 32], epoch_ns: epoch, rate_hz: 60, members: vec![(ka, vec![])], agree: vec![] };
+    let w = Welcome {
+        tags: vec![],
+        line: [9; 32],
+        epoch_ns: epoch,
+        rate_hz: 60,
+        members: vec![(ka, vec![])],
+        agree: vec![],
+    };
     let now = net.now;
     net.nodes[a].core.admit(now, kb, &w);
     net.run(3_000);
@@ -1056,7 +1074,14 @@ fn a_genesis_member_whose_host_clock_is_days_away_converges_without_a_clock_faul
     net.nodes[b].core.dial(net.now.plus_nanos(skew), &inv);
     net.run(100);
     net.nodes[a].core.set_clock_members(vec![kb]);
-    let w = Welcome { line: [9; 32], epoch_ns: epoch, rate_hz: 60, members: vec![(ka, vec![])], agree: vec![] };
+    let w = Welcome {
+        tags: vec![],
+        line: [9; 32],
+        epoch_ns: epoch,
+        rate_hz: 60,
+        members: vec![(ka, vec![])],
+        agree: vec![],
+    };
     let now = net.now;
     net.nodes[a].core.admit(now, kb, &w);
     // The clock events of both sides, with the time each was first seen, ms after the welcome.
@@ -2339,4 +2364,65 @@ fn a_connection_whose_hello_has_not_come_is_spared_until_it_says_what_it_asks() 
             assert_eq!(join_requests(&net.nodes[a], kb), 0, "{how}: {:?}", net.nodes[a].events);
         }
     }
+}
+
+/// What a Core on a mux takes, without the mux (the guard needs only the session's own tag).
+fn mux_ids(tag: [u8; 4]) -> pe_net::mux::MuxIds {
+    pe_net::mux::MuxIds::standalone(tag, pe_net_crypto::random::os()).unwrap()
+}
+
+/// (One endpoint, E2d; @engine-architect) A dial that reaches a session on a mux while it meant another (a bug or a
+/// spoofed tag: here B means A's other session) is refused at the hello with `Session`, naming both tags, before any
+/// other guard and before the app hears of it; never admitted.
+#[test]
+fn a_dial_that_meant_another_session_is_refused_at_the_hello() {
+    let mut net = Net::new();
+    let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", |c: &mut Config| c.mux = Some(mux_ids([2, 2, 2, 2])));
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let ka = net.nodes[a].key;
+    net.nodes[b].core.note_tag(ka, [1, 1, 1, 1]);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(200);
+    let r = refused(&net.nodes[a]).expect("A refuses it");
+    assert_eq!(r.code, CloseCode::Session);
+    assert!(r.detail.contains("02020202") && r.detail.contains("01010101"), "{}", r.detail);
+    assert_eq!(refused(&net.nodes[b]).map(|r| r.code), Some(CloseCode::Session), "and B is told");
+    assert!(!net.nodes[a].events.iter().any(|e| matches!(e, NetEvent::JoinRequest { .. })), "no join request");
+    // The same dial meaning A's session gets through.
+    let mut net = Net::new();
+    let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", |c: &mut Config| c.mux = Some(mux_ids([2, 2, 2, 2])));
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let ka = net.nodes[a].key;
+    net.nodes[b].core.note_tag(ka, [2, 2, 2, 2]);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(200);
+    assert!(net.nodes[a].events.iter().any(|e| matches!(e, NetEvent::JoinRequest { .. })), "meant A: asked");
+}
+
+/// (One endpoint, E2d) A welcome carries the members' tags as the welcoming session knows them, its own included:
+/// the joiner learns A's tag from it, so its redials and mesh dials name A's session.
+#[test]
+fn a_welcome_names_the_welcoming_session_s_tag() {
+    let mut net = Net::new();
+    let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", |c: &mut Config| c.mux = Some(mux_ids([3, 3, 3, 3])));
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let ka = net.nodes[a].key;
+    net.nodes[b].core.note_tag(ka, [3, 3, 3, 3]);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.run(100);
+    let welcome = net.nodes[b].life.iter().find_map(|l| match l {
+        Lifecycle::Welcomed { welcome, .. } => Some(welcome.clone()),
+        _ => None,
+    });
+    let welcome = welcome.expect("B is welcomed");
+    assert!(welcome.tags.contains(&(ka, [3, 3, 3, 3])), "{:?}", welcome.tags);
+    assert_eq!(net.nodes[b].core.hello_of(&ka).map(|h| h.tag), Some([3, 3, 3, 3]), "A's hello says it too");
 }

@@ -10219,6 +10219,7 @@ pub(crate) mod tests {
             unsigned: bool,
         ) -> (BackupOnly, Arc<std::sync::Mutex<BackupSeen>>) {
             let invite = pe_net_crypto::identity::Invite {
+                tag: [0; 4],
                 id: [9; 8],
                 key: me.0,
                 expiry_unix_s: crate::net::unix_now() + 600,

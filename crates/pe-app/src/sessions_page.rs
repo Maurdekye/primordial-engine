@@ -247,6 +247,13 @@ pub fn ping_bucket(ms: u32) -> &'static str {
     }
 }
 
+/// (One endpoint) Where a LAN row's Join, Connect and Browse go: its own session on its machine, by its card's tag
+/// (one machine can have several domains open, each a row: `crate::browse`). A favourite or a recent player is asked
+/// by its address alone, and followed to wherever its player is.
+fn lan_target(d: &Domain) -> Option<crate::address::Target> {
+    Some(crate::address::Target::session(d.at?, d.tag))
+}
+
 fn detail(d: &Domain) -> String {
     let mut parts = Vec::new();
     if let Some((n, max)) = d.players {
@@ -505,7 +512,13 @@ impl SessionsPage {
         });
         self.favourites =
             listing.favourites.iter().take(MAX_ROWS).map(|d| (self.slot("fav", &d.address), d.clone())).collect();
-        self.lan = listing.lan.iter().take(MAX_ROWS).map(|d| (self.slot("lan", &d.address), d.clone())).collect();
+        // (One endpoint) A machine's domains share its address: each is its own row by its session's tag.
+        self.lan = listing
+            .lan
+            .iter()
+            .take(MAX_ROWS)
+            .map(|d| (self.slot("lan", &format!("{} {:?}", d.address, d.tag)), d.clone()))
+            .collect();
         let fav_rows = self
             .favourites
             .iter()
@@ -632,7 +645,7 @@ impl SessionsPage {
             i if (LAN_BROWSE..LAN_BROWSE + SLOTS).contains(&i) => {
                 let d = self.lan.iter().find(|(s, _)| *s == i - LAN_BROWSE)?.1.clone();
                 d.browsable.then_some(())?;
-                Some(Action::Browse(d.at?.into(), d.key, d.label))
+                Some(Action::Browse(lan_target(&d)?, d.key, d.label))
             }
             i if (REC_BROWSE..REC_BROWSE + SLOTS).contains(&i) => {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_BROWSE)?.1.clone();
@@ -647,7 +660,7 @@ impl SessionsPage {
             }
             i if (LAN_CONNECT..LAN_CONNECT + SLOTS).contains(&i) => {
                 let d = self.lan.iter().find(|(s, _)| *s == i - LAN_CONNECT)?.1.clone();
-                Some(Action::Connect(d.at?.into(), d.key))
+                Some(Action::Connect(lan_target(&d)?, d.key))
             }
             i if (REC_CONNECT..REC_CONNECT + SLOTS).contains(&i) => {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_CONNECT)?.1.clone();
@@ -690,7 +703,7 @@ impl SessionsPage {
                 if !asked {
                     return ask_first(self);
                 }
-                Some(Action::Join(d.at?.into(), d.key))
+                Some(Action::Join(lan_target(&d)?, d.key))
             }
             i if (LAN_SAVE..LAN_SAVE + SLOTS).contains(&i) => {
                 self.lan.iter().find(|(s, _)| *s == i - LAN_SAVE).map(|(_, d)| Action::Favourite(d.clone()))
@@ -801,6 +814,11 @@ mod tests {
         crate::address::Target::At(s.parse().unwrap())
     }
 
+    /// A LAN row's session at `s` ([`domain`]'s tag): what its Join, Connect and Browse name.
+    fn lan_at(s: &str) -> crate::address::Target {
+        crate::address::Target::Session(s.parse().unwrap(), [1, 2, 3, 4])
+    }
+
     fn domain(addr: &str, joinable: bool) -> Domain {
         Domain {
             address: addr.into(),
@@ -815,6 +833,7 @@ mod tests {
             browsable: false,
             favourite: false,
             player: None,
+            tag: Some([1, 2, 3, 4]),
         }
     }
 
@@ -1052,7 +1071,10 @@ mod tests {
         assert_eq!(p.press(LAN_SAVE + 2, 1_000), Some(Action::Favourite(l.lan[1].clone())));
         assert_eq!(p.press(FAV_FORGET, 1_000), Some(Action::Forget("10.0.0.1:24642".into())));
         assert_eq!(p.press(LAN_JOIN + 2, 1_000), None);
-        assert_eq!(p.press(LAN_JOIN + 2, 1_001), Some(Action::Join(at("10.0.0.3:24642"), Some(MemberKey([3; 32])))));
+        assert_eq!(
+            p.press(LAN_JOIN + 2, 1_001),
+            Some(Action::Join(lan_at("10.0.0.3:24642"), Some(MemberKey([3; 32]))))
+        );
     }
 
     /// A domain that appears in between Join's two presses moves the rows, but the second press still names the
@@ -1072,7 +1094,7 @@ mod tests {
         assert_eq!(s.sections[3].rows[1].buttons[0].label, "Press again", "the asked domain still says so");
         assert_eq!(
             p.press(join, 1_001),
-            Some(Action::Join(at("10.0.0.5:24642"), Some(MemberKey([3; 32])))),
+            Some(Action::Join(lan_at("10.0.0.5:24642"), Some(MemberKey([3; 32])))),
             "the domain first named, not row 0's"
         );
         // Gone from the list: a press of its slot does nothing.
@@ -1133,7 +1155,7 @@ mod tests {
         assert_eq!((field.buttons[1].id, field.buttons[1].label.as_str()), (CONNECT_TYPED, "Connect"));
         assert_eq!(
             p.press(LAN_CONNECT + 3, 1_000),
-            Some(Action::Connect(at("10.0.0.3:24642"), Some(MemberKey([3; 32]))))
+            Some(Action::Connect(lan_at("10.0.0.3:24642"), Some(MemberKey([3; 32]))))
         );
         assert_eq!(p.press(REC_CONNECT, 1_000), Some(Action::Connect(at("10.0.0.7:24642"), Some(sam))));
         assert_eq!(
@@ -1292,9 +1314,32 @@ mod tests {
         assert!(!owns(pe_render::page_list::KEY_BASE), "no keypad");
     }
 
+    /// (One endpoint) Two domains open on one machine are two LAN rows at one address: each has its own buttons, and
+    /// each Join names its own session by its tag. Red with rows slotted by address alone (one slot for both).
+    #[test]
+    fn two_domains_of_one_machine_are_two_rows_each_joining_its_own() {
+        let one = Domain { tag: Some([1; 4]), label: "one".into(), ..domain("10.0.0.3:24642", true) };
+        let two = Domain { tag: Some([2; 4]), label: "two".into(), ..domain("10.0.0.3:24642", true) };
+        let l = Listing { lan: vec![one, two], ..Listing::default() };
+        let mut p = SessionsPage::default();
+        let s = p.spec(&ctx(&l));
+        let lan = &s.sections.iter().find(|x| x.heading == "On this network").unwrap().rows;
+        let join = |r: &Row| r.buttons.iter().find(|b| b.label == "Join").expect("Join").id;
+        assert_ne!(join(&lan[0]), join(&lan[1]), "a slot each");
+        let at: std::net::SocketAddr = "10.0.0.3:24642".parse().unwrap();
+        for (r, t) in [(&lan[0], [1; 4]), (&lan[1], [2; 4])] {
+            assert_eq!(p.press(join(r), 1_000), None, "asks first");
+            assert_eq!(
+                p.press(join(r), 1_001),
+                Some(Action::Join(crate::address::Target::Session(at, t), Some(MemberKey([3; 32]))))
+            );
+        }
+    }
+
     /// (Q6 slice 3b) A row whose card says browsable offers Browse, which browses its card's address with its key and
     /// name; a row whose card doesn't has it off, and pressing it does nothing; the typed address browses too, its key
-    /// left to its card. Red with no Browse button.
+    /// left to its card. Red with no Browse button. (One endpoint) A LAN row names its session by its card's tag, so
+    /// a machine's other domain is the one browsed, joined or connected; a favourite is asked by its address alone.
     #[test]
     fn a_browsable_row_offers_browse_and_a_press_browses_it() {
         let ana = MemberKey([4; 32]);
@@ -1311,22 +1356,36 @@ mod tests {
             browsable,
             favourite: false,
             player: None,
+            tag: Some([1, 2, 3, 4]),
         };
         let l = Listing {
             lan: vec![row("Ana's domain", "10.0.0.3:24642", true), row("Sam's domain", "10.0.0.4:24642", false)],
+            favourites: vec![Domain { favourite: true, ..row("Ana's domain", "10.0.0.3:24642", true) }],
             ..Listing::default()
         };
+        let ana_s = crate::address::Target::Session("10.0.0.3:24642".parse().unwrap(), [1, 2, 3, 4]);
         let mut p = SessionsPage::default();
         let s = p.spec(&ctx(&l));
         let lan = &s.sections.iter().find(|x| x.heading == "On this network").unwrap().rows;
-        let browse = |r: &Row| r.buttons.iter().find(|b| b.label == "Browse").cloned().expect("a Browse button");
+        let button = |r: &Row, label: &str| r.buttons.iter().find(|b| b.label == label).cloned().expect(label);
+        let browse = |r: &Row| button(r, "Browse");
         assert!(browse(&lan[0]).enabled, "browsable: on");
         assert!(!browse(&lan[1]).enabled, "not browsable: off");
         assert_eq!(
             p.press(browse(&lan[0]).id, 1_000),
-            Some(Action::Browse(at("10.0.0.3:24642"), Some(ana), "Ana's domain".into()))
+            Some(Action::Browse(ana_s.clone(), Some(ana), "Ana's domain".into()))
         );
         assert_eq!(p.press(browse(&lan[1]).id, 1_000), None);
+        assert_eq!(p.press(button(&lan[0], "Connect").id, 1_000), Some(Action::Connect(ana_s.clone(), Some(ana))));
+        let join = button(&lan[0], "Join").id;
+        assert_eq!(p.press(join, 1_000), None, "asks first");
+        assert_eq!(p.press(join, 1_001), Some(Action::Join(ana_s, Some(ana))));
+        let fav = &s.sections.iter().find(|x| x.heading == "Favourites").unwrap().rows;
+        assert_eq!(
+            p.press(browse(&fav[0]).id, 1_002),
+            Some(Action::Browse(at("10.0.0.3:24642"), Some(ana), "Ana's domain".into())),
+            "a favourite by its address"
+        );
         p.paste("10.0.0.9");
         assert_eq!(p.press(BROWSE_TYPED, 1_000), Some(Action::Browse(at("10.0.0.9:24642"), None, "10.0.0.9".into())));
     }

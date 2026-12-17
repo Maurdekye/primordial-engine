@@ -131,6 +131,8 @@ fn hello() -> Hello {
         token: Vec::new(),
         addrs: Vec::new(),
         clock_ready: false,
+        tag: [0; 4],
+        meant: [0; 4],
     }
 }
 

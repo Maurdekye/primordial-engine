@@ -22,6 +22,8 @@ fn hello() -> Hello {
         token: Vec::new(),
         addrs: Vec::new(),
         clock_ready: true,
+        tag: [0; 4],
+        meant: [0; 4],
     }
 }
 
@@ -174,6 +176,7 @@ impl Net {
     /// B joins member A from A's invite.
     fn join(&mut self, a: usize, b: usize) {
         let inv = Invite {
+            tag: [0; 4],
             id: [5; 8],
             key: self.nodes[a].key.0,
             expiry_unix_s: u64::MAX,
@@ -192,7 +195,14 @@ impl Net {
             })
             .collect();
         for p in reqs {
-            let w = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: b"agree".to_vec() };
+            let w = Welcome {
+                tags: vec![],
+                line: [9; 32],
+                epoch_ns: 0,
+                rate_hz: 60,
+                members: vec![],
+                agree: b"agree".to_vec(),
+            };
             self.nodes[a].core.admit(now, p, &w);
         }
         self.run(200);
@@ -217,7 +227,7 @@ impl Net {
     /// Client `c` dials a browse connection `conn` to `s`, pinning `s`'s key.
     fn dial(&mut self, c: usize, conn: u64, s: usize) {
         let (now, addr, pin) = (self.now, self.nodes[s].addr, self.nodes[s].key);
-        assert!(self.nodes[c].core.dial_browse(now, conn, addr, pin));
+        assert!(self.nodes[c].core.dial_browse(now, conn, addr, pin, None));
     }
 
     fn ask(&mut self, c: usize, conn: u64, id: u32, ask: Ask) -> bool {
@@ -412,7 +422,7 @@ fn a_browse_pinning_another_key_never_opens() {
     let (mut net, a, b, c) = three();
     net.set_browsable(a, true);
     let (now, addr, wrong) = (net.now, net.nodes[a].addr, net.nodes[b].key);
-    assert!(net.nodes[c].core.dial_browse(now, 1, addr, wrong));
+    assert!(net.nodes[c].core.dial_browse(now, 1, addr, wrong, None));
     net.run(200);
     let evs = net.browse(c);
     assert!(!opened(&evs, 1) && closed(&evs, 1).is_some(), "{evs:?}");
@@ -711,6 +721,7 @@ fn the_network_level_bounds_browsing_at_the_transport() {
     assert!(net.nodes[a].life.is_empty(), "nothing raised for the public source: {:?}", net.nodes[a].life);
     // A member's handshake from a public source still reaches the app's join rule.
     let inv = Invite {
+        tag: [0; 4],
         id: [5; 8],
         key: net.nodes[a].key.0,
         expiry_unix_s: u64::MAX,

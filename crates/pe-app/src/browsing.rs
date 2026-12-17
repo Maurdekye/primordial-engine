@@ -81,7 +81,7 @@ enum Cmd {
     /// The card's answer for browse `id`: where to dial, the key to pin and the line to ask for.
     Ready {
         id: u32,
-        found: Result<(SocketAddr, MemberKey, [u8; 32], String), String>,
+        found: Result<Judged, String>,
     },
     TakeOut {
         id: u32,
@@ -256,13 +256,14 @@ fn label_of(tabs: &Mutex<Vec<Tab>>, id: u32) -> String {
     tabs.iter().find(|t| t.id == id).map_or_else(|| "That domain".into(), |t| t.label.clone())
 }
 
+/// A card judged for a browse: where to dial, its key, its line, its name and its session's tag.
+type Judged = (SocketAddr, MemberKey, [u8; 32], String, [u8; 4]);
+
 /// The card at `target`, judged for a browse: where to dial, its key, its line and its name.
-fn card_for(
-    target: &crate::address::Target,
-    key: Option<MemberKey>,
-) -> Result<(SocketAddr, MemberKey, [u8; 32], String), String> {
+fn card_for(target: &crate::address::Target, key: Option<MemberKey>) -> Result<Judged, String> {
     let addr = target.lookup()?;
-    let found = crate::address::query(addr, CARD_WAIT)?;
+    // (One endpoint) A LAN row of a machine's other domain names it by its tag.
+    let found = crate::address::query_for(addr, target.tag(), CARD_WAIT)?;
     let card = found.card;
     let name = card.label.clone();
     if !card.browsable {
@@ -272,7 +273,11 @@ fn card_for(
         return Err(format!("{name} answered with another key than the one saved for it"));
     }
     let line = card.line.ok_or_else(|| format!("{name} can't be browsed: its card names no line"))?;
-    Ok((found.from, MemberKey(card.key), line, name))
+    // (One endpoint) A card without a tag (an older build's) can't be dialled.
+    if card.tag == [0; 4] {
+        return Err(format!("{name} runs another version of the game ({})", card.build));
+    }
+    Ok((found.from, MemberKey(card.key), line, name, card.tag))
 }
 
 /// The worker, until `rx` ends (quit): each browse's requests and replies. The endpoint runs only while a browse
@@ -322,7 +327,7 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
                 Cmd::Ready { id, found } => {
                     let Some(c) = conns.iter_mut().find(|c| c.id == id) else { continue };
                     match found {
-                        Ok((addr, key, line, name)) => {
+                        Ok((addr, key, line, name, tag)) => {
                             tab(&tabs, id, |t| t.label = name);
                             if net.is_none() {
                                 match endpoint(seed) {
@@ -338,7 +343,7 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
                             let Some(n) = net.as_mut() else { continue };
                             c.dialled = Some((key.0, line));
                             c.waiting.push_back(Pending::List);
-                            n.command(Command::DialBrowse { conn: u64::from(id), addr, pin: key });
+                            n.command(Command::DialBrowse { conn: u64::from(id), addr, pin: key, tag: Some(tag) });
                         }
                         Err(why) => {
                             tab(&tabs, id, |t| t.state = State::Ended(why));
@@ -519,6 +524,8 @@ fn endpoint(seed: [u8; 32]) -> std::io::Result<NetHandle> {
         token: Vec::new(),
         addrs: Vec::new(),
         clock_ready: false,
+        tag: [0; 4],
+        meant: [0; 4],
     };
     let identity = pe_net_crypto::identity::Identity::from_seed(&seed);
     let mut rng = [0u8; 32];

@@ -135,6 +135,8 @@ pub enum TextError {
     BadExpiry,
     BadCheck,
     BadPin,
+    /// (One endpoint) A code from before the tag (`pe1:`, `pe1r:`): another version's, which this build can't dial.
+    OldVersion,
 }
 
 impl fmt::Display for TextError {
@@ -155,6 +157,9 @@ pub struct Invite {
     /// members and its start's certificate against (agreement.md 8; app.md 4, "Joining from a cut"). `None` for an
     /// invite that names no session, as pe-net's own tests make.
     pub pin: Option<Pin>,
+    /// (One endpoint) The inviting session's tag on its machine's one socket: the dial names it, so the machine's mux
+    /// routes it to that session.
+    pub tag: [u8; 4],
 }
 
 /// An invite's pin: an epoch, and pe-agree's `members_hash` of its members (the line, the epoch and the members,
@@ -170,27 +175,34 @@ pub struct Reply {
     pub invite_id: [u8; 8],
     pub key: PeerId,
     pub addrs: Vec<SocketAddr>,
+    /// (One endpoint) The replying session's tag: the inviter's dial back names it.
+    pub tag: [u8; 4],
 }
 
 impl Invite {
-    /// `pe1:<id>/<key>/<expiry>/<addrs>[/<epoch>.<members>]/<check>`: the pin, when there is one, is a fifth field.
+    /// `pe2:<id>/<key>/<expiry>/<addrs>/<tag>[/<epoch>.<members>]/<check>`: the pin, when there is one, is a sixth
+    /// field. Version 2 (one endpoint) added the tag; a `pe1:` code is refused as another version's.
     pub fn encode(&self) -> String {
         let pin = self.pin.map(|p| format!("/{}.{}", p.epoch, hex(&p.members))).unwrap_or_default();
         with_check(format!(
-            "pe1:{}/{}/{}/{}{pin}",
+            "pe2:{}/{}/{}/{}/{}{pin}",
             hex(&self.id),
             hex(&self.key),
             self.expiry_unix_s,
-            addrs_text(&self.addrs)
+            addrs_text(&self.addrs),
+            hex(&self.tag)
         ))
     }
 
     pub fn decode(s: &str) -> Result<Self, TextError> {
-        let body = checked_body(s, "pe1:")?;
+        if s.trim().starts_with("pe1:") {
+            return Err(TextError::OldVersion);
+        }
+        let body = checked_body(s, "pe2:")?;
         let f: Vec<&str> = body.split('/').collect();
-        let (id, key, expiry, addrs, pin) = match f[..] {
-            [id, key, expiry, addrs] => (id, key, expiry, addrs, None),
-            [id, key, expiry, addrs, pin] => (id, key, expiry, addrs, Some(parse_pin(pin)?)),
+        let (id, key, expiry, addrs, tag, pin) = match f[..] {
+            [id, key, expiry, addrs, tag] => (id, key, expiry, addrs, tag, None),
+            [id, key, expiry, addrs, tag, pin] => (id, key, expiry, addrs, tag, Some(parse_pin(pin)?)),
             _ => return Err(TextError::BadFields),
         };
         Ok(Self {
@@ -199,6 +211,7 @@ impl Invite {
             expiry_unix_s: parse_u64(expiry).ok_or(TextError::BadExpiry)?,
             addrs: parse_addrs(addrs)?,
             pin,
+            tag: unhex_n(tag)?,
         })
     }
 
@@ -208,15 +221,21 @@ impl Invite {
 }
 
 impl Reply {
+    /// `pe2r:<id>/<key>/<addrs>/<tag>/<check>` (version 2, one endpoint: the tag); a `pe1r:` code is refused as
+    /// another version's.
     pub fn encode(&self) -> String {
-        with_check(format!("pe1r:{}/{}/{}", hex(&self.invite_id), hex(&self.key), addrs_text(&self.addrs)))
+        let (id, key, addrs, tag) = (hex(&self.invite_id), hex(&self.key), addrs_text(&self.addrs), hex(&self.tag));
+        with_check(format!("pe2r:{id}/{key}/{addrs}/{tag}"))
     }
 
     pub fn decode(s: &str) -> Result<Self, TextError> {
-        let body = checked_body(s, "pe1r:")?;
+        if s.trim().starts_with("pe1r:") {
+            return Err(TextError::OldVersion);
+        }
+        let body = checked_body(s, "pe2r:")?;
         let f: Vec<&str> = body.split('/').collect();
-        let [id, key, addrs] = f[..] else { return Err(TextError::BadFields) };
-        Ok(Self { invite_id: unhex_n(id)?, key: parse_key(key)?, addrs: parse_addrs(addrs)? })
+        let [id, key, addrs, tag] = f[..] else { return Err(TextError::BadFields) };
+        Ok(Self { invite_id: unhex_n(id)?, key: parse_key(key)?, addrs: parse_addrs(addrs)?, tag: unhex_n(tag)? })
     }
 }
 
@@ -442,6 +461,7 @@ mod tests {
 
     fn invite() -> Invite {
         Invite {
+            tag: [0xa1, 0xb2, 0xc3, 0xd4],
             id: [1, 2, 3, 4, 5, 6, 7, 8],
             key: Identity::from_seed(&[9; 32]).public(),
             expiry_unix_s: 1_800_000_000,
@@ -458,7 +478,7 @@ mod tests {
         assert_eq!(Invite::decode(&s).unwrap(), i);
         assert_eq!(Invite::decode(&invite().encode()).unwrap().pin, None, "an invite without a pin keeps none");
         let bad = |pin: &str| {
-            let body = format!("pe1:0102030405060708/{}/1800000000/10.0.0.1:1/{pin}", hex(&i.key));
+            let body = format!("pe2:0102030405060708/{}/1800000000/10.0.0.1:1/a1b2c3d4/{pin}", hex(&i.key));
             Invite::decode(&with_check(body))
         };
         assert_eq!(bad("3"), Err(TextError::BadPin));
@@ -470,8 +490,12 @@ mod tests {
     fn invite_round_trip_and_expiry() {
         let i = invite();
         let s = i.encode();
-        assert!(s.starts_with("pe1:0102030405060708/"));
+        assert!(s.starts_with("pe2:0102030405060708/"), "{s}");
         assert_eq!(Invite::decode(&s).unwrap(), i);
+        assert_eq!(Invite::decode(&s).unwrap().tag, [0xa1, 0xb2, 0xc3, 0xd4], "the tag round trips");
+        // (One endpoint) A code from before the tag is another version's, said so.
+        let old = with_check(format!("pe1:0102030405060708/{}/1800000000/10.0.0.1:1", hex(&i.key)));
+        assert_eq!(Invite::decode(&old), Err(TextError::OldVersion));
         assert_eq!(Invite::decode(&format!("  {s}\n")).unwrap(), i);
         assert!(!i.is_expired(1_799_999_999));
         assert!(i.is_expired(1_800_000_000));
@@ -480,6 +504,7 @@ mod tests {
     #[test]
     fn reply_round_trip() {
         let r = Reply {
+            tag: [0; 4],
             invite_id: [8; 8],
             key: Identity::from_seed(&[3; 32]).public(),
             addrs: vec!["10.0.0.2:5000".parse().unwrap()],

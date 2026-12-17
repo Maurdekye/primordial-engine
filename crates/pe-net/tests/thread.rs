@@ -23,6 +23,8 @@ fn hello() -> Hello {
         token: Vec::new(),
         addrs: Vec::new(),
         clock_ready: true,
+        tag: [0; 4],
+        meant: [0; 4],
     }
 }
 
@@ -52,14 +54,14 @@ fn a_joiner_connects_over_loopback_and_messages_flow() {
     let mut a = NetHandle::spawn(ca, sa, clock.clone(), 4096).unwrap();
     let mut b = NetHandle::spawn(cb, sb, clock, 4096).unwrap();
 
-    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
     assert!(b.command(Command::Dial(invite)));
     let mut a_events = Vec::new();
     assert!(until(|| {
         a_events.extend(a.events());
         a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
     }));
-    let welcome = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
     assert!(a.command(Command::Admit { peer: kb, welcome }));
     let mut welcomed = false;
     assert!(until(|| {
@@ -106,14 +108,14 @@ fn events_never_drop_a_received_message_and_poll_serves_them_in_order() {
     let cb = Core::new(Config::new(hello(), false), ib, [2; 32]).unwrap();
     let mut a = NetHandle::spawn(ca, sa, clock.clone(), 4096).unwrap();
     let mut b = NetHandle::spawn(cb, sb, clock, 4096).unwrap();
-    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
     assert!(b.command(Command::Dial(invite)));
     let mut a_events = Vec::new();
     assert!(until(|| {
         a_events.extend(a.events());
         a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
     }));
-    let welcome = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
     assert!(a.command(Command::Admit { peer: kb, welcome }));
     let mut welcomed = false;
     assert!(until(|| {
@@ -165,7 +167,7 @@ fn the_control_end_dials_and_admits_while_the_handles_stay_transports() {
     is_send(&ctl_b);
 
     // The joiner's control end dials and waits for the welcome on another thread.
-    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
     let joiner = std::thread::spawn(move || {
         assert!(ctl_b.command(Command::Dial(invite)));
         let mut welcomed = false;
@@ -184,7 +186,7 @@ fn the_control_end_dials_and_admits_while_the_handles_stay_transports() {
         a_events.extend(a.events());
         a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
     }));
-    let welcome = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
     assert!(ctl_a.command(Command::Admit { peer: kb, welcome }));
     let ctl_b = joiner.join().unwrap();
     assert!(b.poll_lifecycle().is_none(), "outcomes go to the control end once it is split off");
@@ -225,7 +227,7 @@ fn unpolled_lifecycle_outcomes_are_capped_and_a_welcome_survives() {
     let mut b = NetHandle::spawn(cb, sb, clock, 4).unwrap();
     let mut ctl_a = a.control().unwrap().unwrap();
     let mut ctl_b = b.control().unwrap().unwrap();
-    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
     for round in 0..=N {
         assert!(ctl_b.command(Command::Dial(invite.clone())), "round {round}");
         assert!(
@@ -237,7 +239,14 @@ fn unpolled_lifecycle_outcomes_are_capped_and_a_welcome_survives() {
         } else {
             Command::Admit {
                 peer: kb,
-                welcome: Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] },
+                welcome: Welcome {
+                    tags: vec![],
+                    line: [9; 32],
+                    epoch_ns: 0,
+                    rate_hz: 60,
+                    members: vec![],
+                    agree: vec![],
+                },
             }
         };
         assert!(ctl_a.command(c));
@@ -302,7 +311,7 @@ fn the_arrival_callback_fires_when_messages_reach_the_handle() {
     });
     let mut a = NetHandle::spawn_with(ca, sa, clock.clone(), 4096, Some(arrival)).unwrap();
     let mut b = NetHandle::spawn(cb, sb, clock, 4096).unwrap();
-    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
     assert!(b.command(Command::Dial(invite)));
     // The join request is an event on a's handle: it wakes.
     assert!(until(|| woken.load(Ordering::Relaxed) > 0));
@@ -311,7 +320,7 @@ fn the_arrival_callback_fires_when_messages_reach_the_handle() {
         joined |= a.events().iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb));
         joined
     }));
-    let welcome = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
     assert!(a.command(Command::Admit { peer: kb, welcome }));
     assert!(until(|| matches!(b.poll_lifecycle(), Some(Lifecycle::Welcomed { .. }))));
     // A message wakes it again.
@@ -339,14 +348,14 @@ fn a_burst_past_a_full_command_queue_is_delayed_never_dropped() {
     let cb = Core::new(Config::new(hello(), false), ib, [2; 32]).unwrap();
     let mut a = NetHandle::spawn(ca, sa, clock.clone(), 4096).unwrap();
     let mut b = NetHandle::spawn(cb, sb, clock, 2).unwrap();
-    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
     assert!(b.command(Command::Dial(invite)));
     let mut a_events = Vec::new();
     assert!(until(|| {
         a_events.extend(a.events());
         a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
     }));
-    let welcome = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
     assert!(a.command(Command::Admit { peer: kb, welcome }));
     let mut welcomed = false;
     assert!(until(|| {
@@ -439,14 +448,14 @@ fn linked() -> (NetHandle, NetHandle, MemberKey, Vec<NetEvent>) {
     let cb = Core::new(Config::new(hello(), false), ib, [2; 32]).unwrap();
     let mut a = NetHandle::spawn(ca, sa, clock.clone(), 4096).unwrap();
     let mut b = NetHandle::spawn(cb, sb, clock, 4096).unwrap();
-    let invite = Invite { id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![addr_a], pin: None };
     assert!(b.command(Command::Dial(invite)));
     let mut a_events = Vec::new();
     assert!(until(|| {
         a_events.extend(a.events());
         a_events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
     }));
-    let welcome = Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
     assert!(a.command(Command::Admit { peer: kb, welcome }));
     assert!(until(|| {
         a_events.extend(a.events());
@@ -519,4 +528,323 @@ fn a_dropped_handle_closes_its_connections_and_the_peer_sees_the_link_go_down() 
     drop(b);
     assert!(sees_down(&mut a, kb, events, "drop"), "A saw no LinkDown within 5 s of dropping B's handle");
     a.stop().unwrap();
+}
+
+/// (One endpoint, E2b) Two sessions of one machine (one identity) on one socket, a mux: B dials the second and C the
+/// first, each naming its session's tag, through the one port. Each session sees only its own joiner, admits it, and
+/// messages flow on both links. A dial naming a tag nobody holds gets nowhere. The sessions' ends clear their ids.
+#[test]
+fn two_sessions_on_one_mux_are_each_joined_through_the_one_port_by_their_tags() {
+    use pe_net::mux::Mux;
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), pe_net_crypto::random::os()).unwrap();
+    let at = mux.local_addr().unwrap();
+    let ka = MemberKey(Identity::from_seed(&[1; 32]).public());
+    let on_mux = |s: pe_net::mux::MuxSession| {
+        let mut cfg = Config::new(hello(), true);
+        cfg.mux = Some(s.ids());
+        let core = Core::new(cfg, Identity::from_seed(&[1; 32]), [1; 32]).unwrap();
+        NetHandle::spawn_on(core, s, clock.clone(), 4096, None).unwrap()
+    };
+    let (s1, s2) = (mux.register(128), mux.register(128));
+    let (t1, t2) = (s1.tag(), s2.tag());
+    let (mut a1, mut a2) = (on_mux(s1), on_mux(s2));
+    let joiner = |seed: u8, tag| {
+        let id = Identity::from_seed(&[seed; 32]);
+        let k = MemberKey(id.public());
+        let core = Core::new(Config::new(hello(), false), id, [seed; 32]).unwrap();
+        let mut h = NetHandle::spawn(core, UdpSocket::bind("127.0.0.1:0").unwrap(), clock.clone(), 4096).unwrap();
+        assert!(h.command(Command::SetTag { peer: ka, tag }));
+        let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![at], pin: None };
+        assert!(h.command(Command::Dial(invite)));
+        (h, k)
+    };
+    let (mut b, kb) = joiner(2, t2);
+    let (mut c, kc) = joiner(3, t1);
+    let (mut e1, mut e2) = (Vec::new(), Vec::new());
+    let asked =
+        |e: &[NetEvent], k: MemberKey| e.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == k));
+    assert!(until(|| {
+        e1.extend(a1.events());
+        e2.extend(a2.events());
+        asked(&e2, kb) && asked(&e1, kc)
+    }));
+    assert!(!asked(&e1, kb) && !asked(&e2, kc), "each session sees only its own joiner");
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    assert!(a2.command(Command::Admit { peer: kb, welcome: welcome.clone() }));
+    assert!(a1.command(Command::Admit { peer: kc, welcome }));
+    let welcomed = |h: &mut NetHandle| {
+        let mut w = false;
+        until(|| {
+            while let Some(l) = h.poll_lifecycle() {
+                w |= matches!(l, Lifecycle::Welcomed { peer, .. } if peer == ka);
+            }
+            w
+        })
+    };
+    assert!(welcomed(&mut b) && welcomed(&mut c));
+    b.send(ka, Lane::Action, Bytes::from_static(b"to two"));
+    c.send(ka, Lane::Action, Bytes::from_static(b"to one"));
+    let (mut got1, mut got2) = (None, None);
+    assert!(until(|| {
+        got1 = got1.take().or_else(|| a1.poll());
+        got2 = got2.take().or_else(|| a2.poll());
+        got1.is_some() && got2.is_some()
+    }));
+    assert_eq!(
+        (got1.unwrap().bytes, got2.unwrap().bytes),
+        (Bytes::from_static(b"to one"), Bytes::from_static(b"to two"))
+    );
+    // A dial naming a tag nobody holds: nothing on either session.
+    let (mut d, kd) = joiner(4, [0xee; 4]);
+    std::thread::sleep(Duration::from_millis(500));
+    e1.extend(a1.events());
+    e2.extend(a2.events());
+    assert!(!asked(&e1, kd) && !asked(&e2, kd), "an unknown tag reaches no session");
+    assert!(mux.claimed() > 0);
+    for h in [a1, a2, b, c] {
+        h.stop().unwrap();
+    }
+    d.events();
+    d.stop().unwrap();
+    assert_eq!(mux.claimed(), 0, "the sessions' ends cleared their ids");
+    assert!(mux.stop());
+}
+
+/// (One endpoint; @engine-architect's M1 on a7c55f9df) A session's ids leave with their connections, and a cap
+/// bounds them: B is linked to A's session on a mux; then 12 strangers from as many sources each dial A's tag with a
+/// pin that isn't A's key, so every handshake fails. Their connections' ids leave as they drain, and the table comes
+/// back to what B's link holds. At a cap of that, a new stranger's Initials are dropped and counted, and B's link
+/// still carries messages.
+#[test]
+fn a_flood_of_failed_handshakes_to_a_tag_leaves_the_id_table_bounded() {
+    use pe_net::mux::Mux;
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), pe_net_crypto::random::os()).unwrap();
+    let at = mux.local_addr().unwrap();
+    let ka = MemberKey(Identity::from_seed(&[1; 32]).public());
+    let s = mux.register(256);
+    let tag = s.tag();
+    let mut cfg = Config::new(hello(), true);
+    cfg.mux = Some(s.ids());
+    let mut a = NetHandle::spawn_on(
+        Core::new(cfg, Identity::from_seed(&[1; 32]), [1; 32]).unwrap(),
+        s,
+        clock.clone(),
+        4096,
+        None,
+    )
+    .unwrap();
+    let dial = |seed: u8, pin: MemberKey| {
+        let core = Core::new(Config::new(hello(), false), Identity::from_seed(&[seed; 32]), [seed; 32]).unwrap();
+        let mut h = NetHandle::spawn(core, UdpSocket::bind("127.0.0.1:0").unwrap(), clock.clone(), 4096).unwrap();
+        assert!(h.command(Command::SetTag { peer: pin, tag }));
+        let invite =
+            Invite { tag: [0; 4], id: [5; 8], key: pin.0, expiry_unix_s: u64::MAX, addrs: vec![at], pin: None };
+        assert!(h.command(Command::Dial(invite)));
+        h
+    };
+    let mut b = dial(2, ka);
+    let kb = MemberKey(Identity::from_seed(&[2; 32]).public());
+    let mut ev = Vec::new();
+    assert!(until(|| {
+        ev.extend(a.events());
+        ev.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
+    }));
+    let welcome = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    assert!(a.command(Command::Admit { peer: kb, welcome }));
+    assert!(until(|| {
+        ev.extend(a.events());
+        ev.iter().any(|e| matches!(e, NetEvent::LinkUp { peer } if *peer == kb))
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    let linked = mux.claimed();
+    assert!(linked > 0, "B's link holds ids");
+    let wrong = MemberKey(Identity::from_seed(&[99; 32]).public());
+    let strangers: Vec<NetHandle> = (10..22).map(|seed| dial(seed, wrong)).collect();
+    // Their handshakes claim ids on A first (a connection's drain takes about three probe timeouts).
+    assert!(until(|| mux.claimed() >= linked + 12), "the strangers claimed ids: {}", mux.claimed());
+    // Each stranger's handshake fails (A's key isn't the one it pins) and its connection on A drains.
+    let mut settled = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            a.events();
+            if mux.claimed() <= n {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+    assert!(settled(linked + 2), "the strangers' ids left: {} claimed, B's link held {linked}", mux.claimed());
+    for h in strangers {
+        h.stop().unwrap();
+    }
+    // At a cap of what B's link holds, a new connection's Initials are dropped and counted.
+    mux.set_cap(mux.claimed());
+    let late = dial(30, ka);
+    assert!(until(|| mux.capped() > 0), "a new connection past the cap is dropped");
+    late.stop().unwrap();
+    b.send(ka, Lane::Action, Bytes::from_static(b"still here"));
+    let mut got = None;
+    assert!(until(|| {
+        got = got.take().or_else(|| a.poll());
+        got.is_some()
+    }));
+    assert_eq!(got.unwrap().bytes, Bytes::from_static(b"still here"), "B's link carries on");
+    a.stop().unwrap();
+    b.stop().unwrap();
+    assert_eq!(mux.claimed(), 0);
+    assert!(mux.stop());
+}
+
+/// A session on `mux` with identity seed 1, as a member.
+fn on_mux(mux: &pe_net::mux::Mux, clock: &HostClock) -> (NetHandle, [u8; 4]) {
+    let s = mux.register(256);
+    let tag = s.tag();
+    let mut cfg = Config::new(hello(), true);
+    cfg.mux = Some(s.ids());
+    let core = Core::new(cfg, Identity::from_seed(&[1; 32]), [1; 32]).unwrap();
+    (NetHandle::spawn_on(core, s, clock.clone(), 4096, None).unwrap(), tag)
+}
+
+/// (One endpoint; @engine-architect's M on c29421cab) A dial's ids are its own from the moment it is made. A, on a
+/// mux with no default session (so a misrouted packet goes nowhere), accepts B, then dials C (as a joiner of C's
+/// session, two addresses, one dead, so two dials). B leaves and its link on A drains: fewer ids are claimed, and
+/// C's link to A still carries messages, which it couldn't if A's dial to C had been credited to B's link.
+#[test]
+fn a_dial_s_ids_stay_its_own_when_another_link_drains() {
+    use pe_net::mux::Mux;
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), pe_net_crypto::random::os()).unwrap();
+    let at = mux.local_addr().unwrap();
+    let (mut a, tag) = on_mux(&mux, &clock);
+    let ka = MemberKey(Identity::from_seed(&[1; 32]).public());
+    let welcome = || Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: vec![] };
+    let mut ea = Vec::new();
+    // B joins A.
+    let kb = MemberKey(Identity::from_seed(&[2; 32]).public());
+    let core = Core::new(Config::new(hello(), false), Identity::from_seed(&[2; 32]), [2; 32]).unwrap();
+    let mut b = NetHandle::spawn(core, UdpSocket::bind("127.0.0.1:0").unwrap(), clock.clone(), 4096).unwrap();
+    assert!(b.command(Command::SetTag { peer: ka, tag }));
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![at], pin: None };
+    assert!(b.command(Command::Dial(invite)));
+    assert!(until(|| {
+        ea.extend(a.events());
+        ea.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
+    }));
+    assert!(a.command(Command::Admit { peer: kb, welcome: welcome() }));
+    assert!(until(|| {
+        ea.extend(a.events());
+        ea.iter().any(|e| matches!(e, NetEvent::LinkUp { peer } if *peer == kb))
+    }));
+    // A dials C (a member on a socket of its own): a dead address first, then C's.
+    let kc = MemberKey(Identity::from_seed(&[3; 32]).public());
+    let sc = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let c_at = sc.local_addr().unwrap();
+    let core = Core::new(Config::new(hello(), true), Identity::from_seed(&[3; 32]), [3; 32]).unwrap();
+    let mut c = NetHandle::spawn(core, sc, clock.clone(), 4096).unwrap();
+    let dead = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let invite =
+        Invite { tag: [0; 4], id: [6; 8], key: kc.0, expiry_unix_s: u64::MAX, addrs: vec![dead, c_at], pin: None };
+    assert!(a.command(Command::Dial(invite)));
+    let mut ec = Vec::new();
+    assert!(until(|| {
+        ec.extend(c.events());
+        ec.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == ka))
+    }));
+    assert!(c.command(Command::Admit { peer: ka, welcome: welcome() }));
+    // Two members: each admits the other (6.4).
+    assert!(until(|| {
+        ea.extend(a.events());
+        ea.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kc))
+    }));
+    assert!(a.command(Command::Admit { peer: kc, welcome: welcome() }));
+    assert!(until(|| {
+        ec.extend(c.events());
+        ea.extend(a.events());
+        ec.iter().any(|e| matches!(e, NetEvent::LinkUp { peer } if *peer == ka))
+            && ea.iter().any(|e| matches!(e, NetEvent::LinkUp { peer } if *peer == kc))
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    let both = mux.claimed();
+    b.stop().unwrap();
+    assert!(
+        until(|| {
+            a.events();
+            mux.claimed() < both
+        }),
+        "B's link drained and its ids left: {} of {both}",
+        mux.claimed()
+    );
+    // Past the drain, C's packets still route to A.
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(ka, Lane::Action, Bytes::from_static(b"from C"));
+    let mut got = None;
+    assert!(
+        until(|| {
+            got = got.take().or_else(|| a.poll());
+            got.is_some()
+        }),
+        "C's link to A carries on"
+    );
+    assert_eq!(got.unwrap().bytes, Bytes::from_static(b"from C"));
+    a.stop().unwrap();
+    c.stop().unwrap();
+    assert_eq!(mux.claimed(), 0);
+}
+
+/// (One endpoint; @design-reviewer's lockout M on c29421cab) Spoofed-looking Initials that never answer can't fill a
+/// session's cap: 40 sources each send A's tag a real first Initial (from a client Core) and nothing more. Past half
+/// the cap, A answers unvalidated Initials with a Retry, which holds no connection, so the table stays under the cap
+/// and nothing is dropped at it; a real dialer then still joins, through the Retry.
+#[test]
+fn half_open_initials_from_many_sources_never_fill_the_cap_and_a_real_dialer_joins() {
+    use pe_net::mux::Mux;
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), pe_net_crypto::random::os()).unwrap();
+    mux.set_cap(16);
+    let at = mux.local_addr().unwrap();
+    let (mut a, tag) = on_mux(&mux, &clock);
+    let ka = MemberKey(Identity::from_seed(&[1; 32]).public());
+    let invite = Invite { tag: [0; 4], id: [5; 8], key: ka.0, expiry_unix_s: u64::MAX, addrs: vec![at], pin: None };
+    let mut peak = 0;
+    for seed in 10..50u8 {
+        let mut core = Core::new(Config::new(hello(), false), Identity::from_seed(&[seed; 32]), [seed; 32]).unwrap();
+        core.note_tag(ka, tag);
+        core.dial(clock(), &invite);
+        let source = UdpSocket::bind("127.0.0.1:0").unwrap();
+        while let Some(t) = core.poll_transmit() {
+            source.send_to(&t.bytes, t.to).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        a.events();
+        peak = peak.max(mux.claimed());
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    a.events();
+    peak = peak.max(mux.claimed());
+    assert!(peak < 16, "the table stayed under the cap: peak {peak}");
+    assert_eq!(mux.capped(), 0, "nothing was dropped at the cap");
+    // A real dialer, through the Retry.
+    let kb = MemberKey(Identity::from_seed(&[2; 32]).public());
+    let core = Core::new(Config::new(hello(), false), Identity::from_seed(&[2; 32]), [2; 32]).unwrap();
+    let mut b = NetHandle::spawn(core, UdpSocket::bind("127.0.0.1:0").unwrap(), clock.clone(), 4096).unwrap();
+    assert!(b.command(Command::SetTag { peer: ka, tag }));
+    assert!(b.command(Command::Dial(invite)));
+    let mut ev = Vec::new();
+    assert!(
+        until(|| {
+            ev.extend(a.events());
+            ev.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb))
+        }),
+        "a real dialer still reaches A: {} claimed",
+        mux.claimed()
+    );
+    a.stop().unwrap();
+    b.stop().unwrap();
 }
