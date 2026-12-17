@@ -12500,9 +12500,17 @@ pub(crate) mod tests {
         let (sides, frames) = fault_run(&fault, None);
         a_fault_was_found_and_rung_2_restored_the_ball(&sides, &fault, frames);
         // (The bundle-only diff) The take's pull pinned member 1's state at the image's frame a few frames after it, so
-        // its rung-2 bundle names the leaves: the injected ball alone.
+        // its one rung-2 bundle names the leaves: the injected ball, and no other object. The domain's physics leaf
+        // may differ too (the doubled radius reaches `physics_global` once the shape is rebuilt), depending on timing.
         let ball = pe_seams::LeafKey::Object(fault.ball().expect("it fired"));
-        assert_eq!(sides[1].differing, vec![Some(vec![ball])], "member 1's rung-2 bundle names the ball");
+        let [Some(named)] = sides[1].differing.as_slice() else {
+            panic!("member 1's one rung-2 bundle names its leaves: {:?}", sides[1].differing)
+        };
+        assert!(named.contains(&ball), "the injected ball is named: {named:?}");
+        assert!(
+            named.iter().all(|l| *l == ball || matches!(l, pe_seams::LeafKey::Physics(_))),
+            "no other object or table: {named:?}"
+        );
     }
 
     /// S3 v1.22 (@fable-reviewer's M2 on P2-3): no entry of a member is stamped below the highest frame it passed to
