@@ -3046,6 +3046,9 @@ fn hold_at_answers_below_a_waiting_late_entry_and_at_or_above_a_standing_swap() 
 
 /// An image join cannot use the old line between a late entry and the swap that applied it.
 /// Its entire ask window may be in that gap. The joiner must not lose this donor permanently.
+/// (S2 v1.37, the swapped hold) With the hold thread, the window's grid frame is re-stepped there from a swapped-in
+/// copy's state instead of waiting for T's release: `Pending`, then held at the bound with the state of a replica that
+/// received the push on time. Without the thread (`hold_within`) the ask still waits, as before.
 #[test]
 fn a_join_window_inside_a_standing_swap_does_not_permanently_lose_the_donor() {
     use pe_seams::HoldAt;
@@ -3075,10 +3078,25 @@ fn a_join_window_inside_a_standing_swap_does_not_permanently_lose_the_donor() {
     let mut live = live.with_hold_thread(None);
     let expected = HoldAt::NotYet { retry_after_frames: t.0 + K + 60 - live.frame().0 };
     assert_eq!(first, expected);
-    assert_eq!(live.hold_at_async(bound, Some(admit), &source), expected);
+    let (mut oracle, mut all, _) = small_pit(600, 16, 10_000, None, None);
+    oracle.advance(bound, &mut all);
+    let want = oracle.hold_at(bound, &all).expect("a replica that received the push on time");
+    let swapped = |live: &mut ReplicaImpl<PeWorld>, least: Frame| {
+        assert_eq!(live.hold_at_async(bound, Some(least), &source), HoldAt::Pending, "re-stepped on the hold thread");
+        for _ in 0..6000 {
+            live.poll_hold(&source);
+            if let Some(answer) = live.hold_done() {
+                return answer;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the hold job never answered");
+    };
+    assert_eq!(swapped(&mut live, admit), HoldAt::Held(want.0, want.1, want.2.clone()), "the swapped hold");
     // The last safe grid frame is 144. Admission can precede the late push but still miss that grid.
     assert_eq!(live.hold_within(bound, Some(Frame(149)), &source), expected);
-    assert_eq!(live.hold_at_async(bound, Some(stamp), &source), expected);
+    assert_eq!(swapped(&mut live, stamp), HoldAt::Held(want.0, want.1, want.2.clone()), "the swapped hold");
+    assert_eq!(live.rerun_status().swapped_holds, 2);
     // An in-range safe grid frame does not guarantee a usable base. Keep the usual hold result.
     assert!(!matches!(live.hold_within(bound, Some(Frame(144)), &source), HoldAt::NotYet { .. }));
     assert!(matches!(live.hold_within(t, Some(admit), &source), HoldAt::Held(f, ..) if f == t));
@@ -3092,9 +3110,6 @@ fn a_join_window_inside_a_standing_swap_does_not_permanently_lose_the_donor() {
     let HoldAt::Held(f, root, heads) = live.hold_within(bound, Some(admit), &source) else {
         panic!("the same window can be served once the swap clears");
     };
-    let (mut oracle, mut all, _) = small_pit(600, 16, 10_000, None, None);
-    oracle.advance(bound, &mut all);
-    let want = oracle.hold_at(bound, &all).expect("a replica that received the push on time");
     assert_eq!(f, bound);
     assert_eq!((f, root, heads), want);
 }

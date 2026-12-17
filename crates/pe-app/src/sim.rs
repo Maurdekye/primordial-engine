@@ -400,6 +400,18 @@ pub struct SimStats {
     pub rerun_fold_fallbacks: u64,
     /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
+    /// (S2 v1.37) Join asks served inside a standing swap's replaced span, re-stepped from a swapped-in copy's state
+    /// (`RerunStatus::swapped_holds`), and the copy-root mismatches among their self-checks: each a determinism break
+    /// between a copy and a re-step of one set, to report.
+    pub swapped_holds: u64,
+    pub swapped_hold_mismatches: u64,
+    /// Of those, the ones from a live base below the span, the longest re-step in frames and in ms on the hold
+    /// thread, and the swapped holds refused for want of the entries down to any base (@fable-reviewer's coverage
+    /// check).
+    pub swapped_hold_live_bases: u64,
+    pub swapped_hold_frames_max: u64,
+    pub swapped_hold_ms_max: u64,
+    pub swapped_hold_no_entries: u64,
     /// The re-sim frame budget's swaps (replica.md 4.4): re-run jobs' swaps installed, the longest one's time on the
     /// simulation thread in microseconds, and those over [`SWAP_LONG`] (the trigger for moving the swap's check off
     /// this thread, @ticket:primordial-engine/re-sim-swap-check-rows-write-and-root-off-the-li).
@@ -4126,6 +4138,12 @@ impl Sim {
         (self.stats.rerun_stalls, self.stats.rerun_capped) = (reruns.stalls, reruns.capped);
         (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
         self.stats.rerun_stranded_alone = reruns.stranded_alone;
+        (self.stats.swapped_holds, self.stats.swapped_hold_mismatches) =
+            (reruns.swapped_holds, reruns.swapped_hold_mismatches);
+        (self.stats.swapped_hold_live_bases, self.stats.swapped_hold_frames_max) =
+            (reruns.swapped_hold_live_bases, reruns.swapped_hold_frames_max);
+        (self.stats.swapped_hold_ms_max, self.stats.swapped_hold_no_entries) =
+            (reruns.swapped_hold_ns_max / 1_000_000, reruns.swapped_hold_no_entries);
         let sigs = self.replica.sig_counts();
         (self.stats.sig_unrecorded, self.stats.sig_dropped, self.stats.sig_wrong_set) =
             (sigs.unrecorded, sigs.dropped, sigs.wrong_set);
@@ -10330,6 +10348,8 @@ pub(crate) mod tests {
         /// Its SimStats' swaps, long swaps, stalled re-runs, oldest re-run (ms) and image asks told `NotYet`: the
         /// swap-wait row's shape ([`late_c_ns`](join_refresh_run_with)).
         swap_wait: (u64, u64, u64, u64, u64),
+        /// (S2 v1.37) Its swapped holds served and their copy-root mismatches ([`SimStats::swapped_holds`]).
+        swapped: (u64, u64),
     }
 
     /// What [`join_refresh_run`] saw.
@@ -11098,6 +11118,7 @@ pub(crate) mod tests {
                     let st = sim.stats();
                     (st.swaps, st.swaps_long, st.rerun_stalls, st.rerun_age_max_ms, st.image_not_yets)
                 },
+                swapped: (sim.stats().swapped_holds, sim.stats().swapped_hold_mismatches),
             }
         };
         seen.a = member(&sims[0]);
@@ -11818,6 +11839,12 @@ pub(crate) mod tests {
                 seen.joined_after
             );
             assert!(seen.b_hands_missing.is_empty(), "a world without B's hands: {seen}");
+            // (S2 v1.37, fable's Low 4) B got in through the swapped hold, a re-step from a swapped-in copy's state, and
+            // no copy root disagreed with it.
+            let d = seen.d.as_ref().expect("D");
+            let (held, mismatches) = (seen.a.swapped.0 + d.swapped.0, seen.a.swapped.1 + d.swapped.1);
+            assert!(held >= 1, "no donor served B through the swapped hold: A {:?}, D {:?}", seen.a.swapped, d.swapped);
+            assert_eq!(mismatches, 0, "a swapped hold's copy root disagreed");
         }
         /// The same with C's entries about three minutes older than B's base: the freeze at "a few minutes".
         #[test]

@@ -411,6 +411,19 @@ struct HoldSeed<W: WorldModel> {
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     target: Frame,
     set: Vector,
+    /// (S2 v1.37, a swapped hold) The root a swapped-in copy took at the target with this set, when it passed it: a
+    /// base whose root there differs is refused, and counted in `checks`.
+    expect: Option<Hash>,
+    checks: Option<Arc<SwappedChecks>>,
+}
+
+/// (S2 v1.37) A swapped hold's root self-checks, counted on the hold thread ([`HoldSeed::expect`]).
+#[derive(Debug, Default)]
+struct SwappedChecks {
+    checks: AtomicU64,
+    mismatches: AtomicU64,
+    /// Seeds left with no base: the source no longer kept the entries down to any of them.
+    no_entries: AtomicU64,
 }
 
 /// (M2 F6 E) What a hold job hands back: its state at the target, as a held root keeps one.
@@ -420,11 +433,22 @@ struct HoldOut<S> {
     vector: Vector,
     transfer: Bytes,
     global: Hash,
+    /// (S2 v1.37) The base it re-stepped from, whether that was a swapped-in copy's state, and the job's wall time.
+    from: Frame,
+    copy: bool,
+    ns: u64,
 }
 
 /// (M2 F6 E) A running hold job ([`ReplicaImpl::hold_at_async`]).
 struct HoldJob<S> {
     target: Frame,
+    /// (S2 v1.37) A swapped hold ([`ReplicaImpl::hold_seed`] inside a replaced span), and whether its seed had a copy
+    /// root to check against.
+    swapped: Option<bool>,
+    /// (EA's and DR's Medium) A swapped hold's swap-wait `NotYet`, what its ask answers should the job and its
+    /// fallback end with no state, with the copy-root mismatch count when it started: a mismatch since (a determinism
+    /// break) answers `Nothing`, so the joiner turns to another donor.
+    on_fail: Option<(HoldAt, u64)>,
     heads: Vec<ChainHead>,
     /// The live physics epoch when it started: a result from before an import is discarded.
     epoch: u64,
@@ -503,12 +527,14 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
     /// Steps a copy of each base to the target with the set's entries, newest base first, and keeps the first whose
     /// vector there is the set's. `None` when every base fails, or `stop` is set.
     fn run(self, stop: &Arc<AtomicBool>) -> Option<HoldOut<W::Saved>> {
-        let HoldSeed { bases, entries, target, set } = self;
+        let HoldSeed { bases, entries, target, set, expect, checks } = self;
+        let started = std::time::Instant::now();
         for base in bases {
             if stop.load(Ordering::Acquire) {
                 return None;
             }
             let k = base.frame;
+            let from_copy = matches!(base.physics, SeedPhysics::Image(..));
             let Some(r) = base.build(Some(stop.clone())) else { continue };
             let mut copy = crate::offloop::OffLoop::of_replica(r);
             let mut stepped = true;
@@ -529,11 +555,34 @@ impl<W: WorldModel + Clone> HoldSeed<W> {
             if at != target || *r.vector() != set {
                 continue;
             }
+            // (S2 v1.37) A swapped hold's self-check: the copy that saved the base took this set's root here too.
+            if let Some(want) = expect {
+                if let Some(c) = &checks {
+                    c.checks.fetch_add(1, Ordering::Relaxed);
+                }
+                if root != want {
+                    if let Some(c) = &checks {
+                        c.mismatches.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+            }
             let (Ok(transfer), Ok(global)) = (r.physics().save_transfer(), r.physics().physics_hash()) else {
                 continue;
             };
             let transfer = Bytes::from(transfer.to_bytes());
-            return Some(HoldOut { root, world: r.world().save(), vector: set, transfer, global: Hash(global) });
+            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let world = r.world().save();
+            return Some(HoldOut {
+                root,
+                world,
+                vector: set,
+                transfer,
+                global: Hash(global),
+                from: k,
+                copy: from_copy,
+                ns,
+            });
         }
         None
     }
@@ -1733,6 +1782,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     hold_thread: Option<HoldThread<W>>,
     /// The running hold job, if any.
     hold_job: Option<HoldJob<W::Saved>>,
+    /// (S2 v1.37) Swapped holds served, those with no copy root to check against, and the hold thread's self-checks.
+    swapped_holds: u64,
+    swapped_unchecked: u64,
+    swapped_checks: Arc<SwappedChecks>,
+    /// (S2 v1.37) Of those, the ones from a live base, and the longest re-step in frames and wall time.
+    swapped_live: u64,
+    swapped_frames_max: u64,
+    swapped_ns_max: u64,
     /// (M2 F6 E) Each module an activation names that this machine lacks, with the first frame it was seen lacking:
     /// its `T_module` counts from there ([`Self::module_holds`]).
     module_lacking: BTreeMap<Hash, Frame>,
@@ -2233,6 +2290,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
             reaper: crate::rerun::Reaper::default(),
             hold_thread: None,
             hold_job: None,
+            swapped_holds: 0,
+            swapped_unchecked: 0,
+            swapped_checks: Arc::new(SwappedChecks::default()),
+            swapped_live: 0,
+            swapped_frames_max: 0,
+            swapped_ns_max: 0,
             module_lacking: BTreeMap::new(),
             module_gone: BTreeMap::new(),
             floor_rollback: false,
@@ -5911,7 +5974,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn hold_within(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
         self.cancel_hold();
         self.release_images();
-        let (candidates, _) = match self.hold_candidates(at_or_below, at_least, false, source) {
+        // (S2 v1.37) No swapped hold here: it is re-stepped only on the hold thread (fable's 3), so without one a join
+        // ask inside a replaced span waits for T's release, as before.
+        let (candidates, ..) = match self.hold_candidates(at_or_below, at_least, false, false, source) {
             Ok(found) => found,
             Err(answer) => return answer,
         };
@@ -5922,18 +5987,62 @@ impl<W: WorldModel> ReplicaImpl<W> {
         found.map_or(HoldAt::Nothing, |(f, root, heads)| HoldAt::Held(f, root, heads))
     }
 
+    /// (EA's and DR's Medium) A job that ended with no state: a swapped hold's swap-wait `NotYet`, unless a copy-root
+    /// mismatch came since it started (a determinism break: `Nothing`, so the joiner turns to another donor); else
+    /// `Nothing`.
+    fn hold_failed(&self, on_fail: Option<(HoldAt, u64)>) -> HoldAt {
+        match on_fail {
+            Some((answer, at)) if self.swapped_checks.mismatches.load(Ordering::Relaxed) == at => answer,
+            _ => HoldAt::Nothing,
+        }
+    }
+
+    /// A hold job's state, held to serve ([`Self::hold_done`]), with a swapped hold counted (`Some(checked)`).
+    fn hold_out(
+        &mut self,
+        g: Frame,
+        out: HoldOut<W::Saved>,
+        heads: Vec<ChainHead>,
+        swapped: Option<bool>,
+    ) -> (Frame, Hash, Vec<ChainHead>) {
+        if let Some(checked) = swapped {
+            self.swapped_holds += 1;
+            self.swapped_unchecked += u64::from(!checked);
+            self.swapped_live += u64::from(!out.copy);
+            self.swapped_frames_max = self.swapped_frames_max.max(g.0.saturating_sub(out.from.0));
+            self.swapped_ns_max = self.swapped_ns_max.max(out.ns);
+        }
+        let held = Held {
+            frame: g,
+            world: out.world,
+            vector: out.vector,
+            transfer: out.transfer,
+            global: out.global,
+            epoch: self.epoch,
+        };
+        if self.held_here(&out.root).is_none() {
+            self.held.insert(out.root, held);
+        }
+        self.image_held.insert(out.root);
+        (g, out.root, heads)
+    }
+
     /// [`Self::hold_at`]'s candidates, newest first (a held root first where both are at one frame: no re-step), with
     /// the near-ask frame when one was added: the newest grid frame at or below the bound, where no kept state is. None
     /// below `at_least`. `Err` with the answer when there can be none: `Nothing` with no bound, `NotYet` while the
-    /// newest grid frame is under `at_least` or a swap excludes all otherwise available frames.
+    /// newest grid frame is under `at_least` or a swap excludes all otherwise available frames. (S2 v1.37) And the
+    /// swapped hold's frame when one was added: a join ask's grid frame inside a standing swap's replaced span, where a
+    /// base for [`Self::hold_seed`]'s swapped re-step exists, with `swapped_ok` (the hold thread runs it); with the
+    /// answer should it fail, the swap-wait `NotYet` the ask had without it (EA's and DR's Medium).
     #[allow(clippy::type_complexity)]
     fn hold_candidates(
         &mut self,
         at_or_below: Frame,
         at_least: Option<Frame>,
         strict: bool,
+        swapped_ok: bool,
         source: &dyn EntrySource,
-    ) -> Result<(Vec<(Frame, Option<Hash>, Vector)>, Option<Frame>), HoldAt> {
+    ) -> Result<(Vec<(Frame, Option<Hash>, Vector)>, Option<Frame>, Option<(Frame, Option<HoldAt>)>), HoldAt> {
         let bound = self.image_bound(at_or_below).ok_or(HoldAt::Nothing)?;
         let every = self.config.cut_every.max(1);
         let least = at_least.unwrap_or(Frame(0));
@@ -5962,11 +6071,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let release = next.saturating_add(self.on_loop_window(source));
             HoldAt::NotYet { retry_after_frames: release.saturating_sub(self.frame.0).max(1) }
         };
-        if let Some(t) = swap_wait
-            && self.replaced_at(least)
+        // (S2 v1.37, the stuck-donor join) A join ask whose grid frame lies in the span is re-stepped there from a
+        // swapped-in copy's state (below), and waits for T's release only when no base for that can be had.
+        let g_span = Frame(bound.0 / every * every);
+        let span_ask = swapped_ok && at_least.is_some() && g_span >= least && self.replaced_at(g_span);
+        let waited = swap_wait.filter(|_| self.replaced_at(least));
+        if let Some(t) = waited
+            && !span_ask
         {
             return Err(retry(t));
         }
+        // (@engine-architect's and design-reviewer's Medium) A swapped hold that can't start, or whose job ends with no
+        // state other than for a copy-root mismatch, answers the swap-wait, never `Nothing` (a final refusal): the
+        // swapped hold only adds holds. From `swap_wait` itself, not only `waited` (their Low): a swapped candidate means
+        // the span covers the bound, so the swap stands, and an ask whose `least` lies just below the late entry (the
+        // end check's `g < least` case) waits too. At worst a pre-(B) `Nothing` becomes a wait, never the reverse.
+        let on_fail = swap_wait.map(retry);
         // (@engine-architect: strict) No long fold on the donor's tick: until the set cursor has passed the bound,
         // `Pending`, and the ask is taken again once it has.
         if strict && !self.set_ready(bound) {
@@ -6009,17 +6129,39 @@ impl<W: WorldModel> ReplicaImpl<W> {
             candidates.push((g, None, set));
             near = Some(g);
         }
+        let mut swapped = None;
+        if span_ask
+            && !candidates.iter().any(|(f, ..)| *f >= g_span)
+            && let Some(set) = self.set_at(g_span, source)
+            && self.swapped_base(g_span, source)
+        {
+            candidates.push((g_span, None, set));
+            swapped = Some((g_span, on_fail));
+        }
         candidates.retain(|(f, ..)| *f >= least);
         // Admission can precede the late entry but miss the last safe grid frame. Give any
         // surviving off-grid key in that narrow interval its chance before asking for a retry.
         if let Some(t) = swap_wait
             && candidates.is_empty()
-            && g.is_some_and(|grid| grid < least)
+            && (waited.is_some() || g.is_some_and(|grid| grid < least))
         {
             return Err(retry(t));
         }
         candidates.sort_by_key(|(f, held, _)| std::cmp::Reverse((*f, held.is_some())));
-        Ok((candidates, near))
+        Ok((candidates, near, swapped))
+    }
+
+    /// (S2 v1.37) Whether [`Self::hold_seed`] has a base for a swapped hold at `g`: a swapped-in copy's saved state at
+    /// or below `g`, or a live kept state at or below it outside the span, whose vector is the set's below its frame.
+    /// Whether the source still keeps the entries from there up is the seed's to find.
+    fn swapped_base(&self, g: Frame, source: &dyn EntrySource) -> bool {
+        let fits = |k: Frame, v: &Vector| self.set_at(k, source).is_some_and(|set| set == *v);
+        // As `hold_seed` takes them (fable's Low 2): any copy state that fits, else a live one below the span.
+        self.rerun_states.range(..=g).any(|(k, s)| fits(*k, &s.vector))
+            || (self.kept_keys(g).into_iter())
+                .filter(|(k, _)| *k < g && !self.replaced_at(*k))
+                .take(BASE_TRIES)
+                .any(|(k, key)| fits(k, &key.vector))
     }
 
     /// (M2 F6 E, @engine-architect's ruling on row 2) Whether the kept and held states at `f` are a standing swap's
@@ -6098,7 +6240,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         self.cancel_hold();
         self.release_images();
-        let (candidates, near) = match self.hold_candidates(at_or_below, at_least, true, source) {
+        let (candidates, near, swapped) = match self.hold_candidates(at_or_below, at_least, true, true, source) {
             Ok(found) => found,
             Err(HoldAt::Pending) => {
                 self.hold_wait = Some((at_or_below, at_least));
@@ -6110,12 +6252,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut job = None;
         let mut rest = candidates.into_iter().take(HOLD_TRIES);
         for (f, held, vector) in rest.by_ref() {
-            if below_floor && Some(f) == near && held.is_none() {
+            // (S2 v1.37) A swapped hold is always re-stepped on the job's thread, never on this one (fable's 3).
+            let swapped_here = swapped.as_ref().is_some_and(|(g, _)| *g == f) && held.is_none();
+            if (below_floor && Some(f) == near && held.is_none()) || swapped_here {
                 // The near-ask frame below the floor: its makings are copied here and stepped on the job's thread.
+                let checked = swapped_here.then(|| self.rerun_passed.get(&f).is_some_and(|(v, _)| *v == vector));
                 if let Some(heads) = self.hold_checked(f, held, &vector, source)
                     && let Some(started) = spawn(self, f, &heads, vector, source, on_start)
                 {
-                    job = Some((f, heads, started));
+                    job = Some((f, heads, started, checked));
                     break;
                 }
                 continue;
@@ -6124,17 +6269,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 return HoldAt::Held(found.0, found.1, found.2);
             }
         }
-        let Some((g, heads, started)) = job else { return HoldAt::Nothing };
+        let on_fail = swapped.and_then(|(_, answer)| answer);
+        let Some((g, heads, started, swapped)) = job else { return on_fail.unwrap_or(HoldAt::Nothing) };
         // The fallback, should every base fail: the cheaper candidates below it, checked only then (@engine-architect).
+        // (S2 v1.37) A swapped hold's too: they are outside the span (`replaced_at` filtered them), the live line's own
+        // states, as before the swapped hold (fable's Low 3).
         let mut fallback: Vec<_> = rest.collect();
+        let mismatches = self.swapped_checks.mismatches.load(Ordering::Relaxed);
         match started {
             Ok((handle, out, stop)) => {
-                self.hold_job = Some(HoldJob { target: g, heads, epoch: self.epoch, fallback, out, stop, handle });
+                let epoch = self.epoch;
+                let on_fail = on_fail.map(|answer| (answer, mismatches));
+                let job = HoldJob { target: g, swapped, on_fail, heads, epoch, fallback, out, stop, handle };
+                self.hold_job = Some(job);
                 HoldAt::Pending
             }
             Err(_) => {
                 let found = fallback.drain(..).find_map(|(f, held, vector)| self.try_hold(f, held, vector, source));
-                found.map_or(HoldAt::Nothing, |(f, root, heads)| HoldAt::Held(f, root, heads))
+                found.map_or(on_fail.unwrap_or(HoldAt::Nothing), |(f, root, heads)| HoldAt::Held(f, root, heads))
             }
         }
     }
@@ -6142,6 +6294,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The makings of a re-step to `g` with the set `heads` names (its vector `set`), copied in: each base below `g`
     /// that is the set's below its own frame (newest first, at most [`BASE_TRIES`]) with the live runner's fork, and
     /// the set's entries for every frame from the lowest base up. `None` with no base, or a frame not kept.
+    ///
+    /// (S2 v1.37, a swapped hold; coordinator's ruling on the stuck-donor join, fable's conditions) With `g` inside a
+    /// standing swap's replaced span, the kept states there are the replaced line's, so the bases are first the
+    /// swapped-in copies' own saved states at or below `g` (`rerun_states`, newest first, each with its copy's own
+    /// registry), then the live line's kept states below the span (@engine-architect): each only where its vector is
+    /// the set's below its frame, the kept-state check. A state is its set's whichever line saved it. The entries go
+    /// down from `g` as far as they are kept, and bases below that are left out. The copy's own root at `g`, where it
+    /// passed `g` with this set (`rerun_passed`), is the job's self-check.
     fn hold_seed(&self, g: Frame, heads: &[ChainHead], set: Vector, source: &dyn EntrySource) -> Option<HoldSeed<W>>
     where
         W: Clone,
@@ -6155,9 +6315,33 @@ impl<W: WorldModel> ReplicaImpl<W> {
             None => Some(None),
         };
         let registry = Arc::new(self.physics.registry_snapshot());
+        let swapped = self.replaced_at(g);
         let mut bases = Vec::new();
+        if swapped {
+            for (&k, state) in self.rerun_states.range(..=g).rev() {
+                if bases.len() >= BASE_TRIES {
+                    break;
+                }
+                if self.set_at(k, source).is_none_or(|v| v != state.vector) {
+                    continue;
+                }
+                bases.push(CopyFrom {
+                    world: self.world.clone(),
+                    config: self.config.clone(),
+                    saved: state.world.clone(),
+                    physics: SeedPhysics::Image(state.image.clone(), state.registry.clone()),
+                    frame: k,
+                    stale: None,
+                    vector: state.vector.clone(),
+                    runner: runner_fork()?,
+                });
+            }
+        }
+        // (design-reviewer's Low 2) A swapped hold takes the live line's states below the span only with no copy state
+        // fitting: its entries reach down to the lowest base, read here on the live thread.
+        let live_bases = !swapped || bases.is_empty();
         for (k, key) in self.kept_keys(g) {
-            if bases.len() >= BASE_TRIES || k >= g {
+            if !live_bases || bases.len() >= BASE_TRIES || k >= g || (swapped && self.replaced_at(k)) {
                 continue;
             }
             if self.set_at(k, source).is_none_or(|v| v != key.vector) {
@@ -6174,15 +6358,32 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 runner: runner_fork()?,
             });
         }
-        let low = bases.last()?.frame;
+        let low = bases.iter().map(|b| b.frame).min()?;
         let cut =
             Cut { at: CutRef { line: pe_seams::LineId::origin(), height: u64::MAX, frame: g }, heads: heads.to_vec() };
         let set_source = SetSource(source);
         let mut entries = BTreeMap::new();
-        for f in (low.0..g.0).map(Frame) {
-            entries.insert(f, set_source.entries_of_set(&cut, f)?);
+        if swapped {
+            // A live state far below the span may lie below what the source still keeps: its base goes, not the job.
+            let mut reach = g;
+            for f in (low.0..g.0).rev().map(Frame) {
+                let Some(v) = set_source.entries_of_set(&cut, f) else { break };
+                entries.insert(f, v);
+                reach = f;
+            }
+            bases.retain(|b| b.frame >= reach);
+            if bases.is_empty() {
+                self.swapped_checks.no_entries.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        } else {
+            for f in (low.0..g.0).map(Frame) {
+                entries.insert(f, set_source.entries_of_set(&cut, f)?);
+            }
         }
-        Some(HoldSeed { bases, entries, target: g, set })
+        let expect = (self.rerun_passed.get(&g).filter(|(v, _)| swapped && *v == set)).map(|(_, root)| *root);
+        let checks = swapped.then(|| self.swapped_checks.clone());
+        Some(HoldSeed { bases, entries, target: g, set, expect, checks })
     }
 
     /// (M2 F6 E) The answer of a pending [`Self::hold_at_async`]: `None` while it runs, or with none pending; else what
@@ -6210,8 +6411,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 Some(None) => {
                     *slot = None;
                     drop(slot);
-                    self.hold_job = None;
-                    return Some(HoldAt::Nothing);
+                    let job = self.hold_job.take();
+                    return Some(job.map_or(HoldAt::Nothing, |job| self.hold_failed(job.on_fail)));
                 }
                 Some(Some(_)) => {}
             }
@@ -6220,19 +6421,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let Some(Some(out)) = job.out.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return Some(HoldAt::Nothing);
         };
-        let held = Held {
-            frame: job.target,
-            world: out.world,
-            vector: out.vector,
-            transfer: out.transfer,
-            global: out.global,
-            epoch: self.epoch,
-        };
-        if self.held_here(&out.root).is_none() {
-            self.held.insert(out.root, held);
-        }
-        self.image_held.insert(out.root);
-        Some(HoldAt::Held(job.target, out.root, job.heads))
+        let (g, root, heads) = self.hold_out(job.target, out, job.heads, job.swapped);
+        Some(HoldAt::Held(g, root, heads))
     }
 
     /// (M2 F6 E) Drops the running hold job, if any: its thread stops at its next frame, and its result goes unread.
@@ -6267,7 +6457,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         });
         if failed && let Some(job) = self.hold_job.take() {
             let found = job.fallback.into_iter().find_map(|(f, held, vector)| self.try_hold(f, held, vector, source));
-            let found = found.map_or(HoldAt::Nothing, |(f, root, heads)| HoldAt::Held(f, root, heads));
+            let failed = self.hold_failed(job.on_fail);
+            let found = found.map_or(failed, |(f, root, heads)| HoldAt::Held(f, root, heads));
             self.hold_answer = Some((found, self.epoch));
         }
     }
@@ -9744,6 +9935,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             late_module: self.late_gone_modules().into_iter().min_by_key(|(_, f)| *f),
             lacked_from: self.lacked.iter().map(|(_, _, stamp)| *stamp).min(),
             replaced: self.replaced_span(),
+            swapped_holds: self.swapped_holds,
+            swapped_hold_checks: self.swapped_checks.checks.load(Ordering::Relaxed),
+            swapped_hold_mismatches: self.swapped_checks.mismatches.load(Ordering::Relaxed),
+            swapped_hold_unchecked: self.swapped_unchecked,
+            swapped_hold_live_bases: self.swapped_live,
+            swapped_hold_frames_max: self.swapped_frames_max,
+            swapped_hold_ns_max: self.swapped_ns_max,
+            swapped_hold_no_entries: self.swapped_checks.no_entries.load(Ordering::Relaxed),
             root_slices: self.root_stats.slices,
             root_slice_frames: self.root_stats.frames,
             root_longest_slice_ns: self.root_stats.longest_ns,
@@ -10158,14 +10357,18 @@ mod f6e_tests {
         changed: Option<Frame>,
         /// Below this, its entries are on disk only (`entries_spilled`), as pe-agree's past `keep_s`.
         kept: Frame,
+        /// A frame whose entries are gone, not even on disk (a hole in what the source keeps).
+        hole: Option<Frame>,
     }
 
     impl EntrySource for Source {
         fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
-            (frame >= self.kept).then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+            (frame >= self.kept && Some(frame) != self.hole)
+                .then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
         }
         fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
-            (frame < self.kept).then(|| self.entries.get(&frame).cloned().unwrap_or_default())
+            (frame < self.kept && Some(frame) != self.hole)
+                .then(|| self.entries.get(&frame).cloned().unwrap_or_default())
         }
         fn kept_from(&self) -> Frame {
             self.kept
@@ -10376,7 +10579,14 @@ mod f6e_tests {
         _: &dyn EntrySource,
         on_start: Option<fn()>,
     ) -> Option<std::io::Result<HoldParts<<MockWorld as WorldModel>::Saved>>> {
-        let seed = HoldSeed::<MockWorld> { bases: vec![], entries: BTreeMap::new(), target: g, set };
+        let seed = HoldSeed::<MockWorld> {
+            bases: vec![],
+            entries: BTreeMap::new(),
+            target: g,
+            set,
+            expect: None,
+            checks: None,
+        };
         Some(HoldJob::spawn(seed, on_start, None))
     }
 
@@ -10535,6 +10745,179 @@ mod f6e_tests {
                 assert_eq!(live.replaced_at(Frame(f)), inside, "frame {f}, T {t:?}, low {low:?}");
             }
         }
+    }
+
+    /// A late ball stamped `at`, reported as a change.
+    fn late_ball(s: &mut Source, b: &mut EntryBuilder, n: u128, at: u64) {
+        let ball = MockOp::Spawn {
+            id: ObjectId::from_u128(5_000 + n),
+            kind: BodyKind::Dynamic,
+            shape: ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
+            pos: [n as f64 * 0.01, 3.0, 0.0],
+        };
+        s.entries.entry(Frame(at)).or_default().push(b.next(Class::Edit, Frame(at), Bytes::from(encode(&[ball]))));
+        s.changed = Some(s.changed.map_or(Frame(at), |c| c.min(Frame(at))));
+    }
+
+    /// The stuck donor's shape (tier 2 run 50099076951): a late ball 90 frames behind the present every 10 frames,
+    /// below the floor (W = 60), so a swap's line stands from the first one on and never ends. The donor ends at
+    /// 2,400 with its jobs settled; returns it, the source and the late balls' builder.
+    fn swapping_donor() -> (ReplicaImpl<MockWorld>, Source, EntryBuilder) {
+        let mut s = long_source(4_000);
+        let mut live = replica().with_reruns().with_swaps(15).with_hold_thread(None);
+        live.config.on_loop_cap = 60;
+        for p in (10..=2_000).step_by(10) {
+            live.advance(Frame(p), &mut s);
+        }
+        let keys = TestKeys::new(7, 2);
+        let mut b = EntryBuilder::new(&keys, 1);
+        let mut n = 0;
+        for p in (2_002..=2_400).step_by(2) {
+            if p % 10 == 0 {
+                late_ball(&mut s, &mut b, n, p - 90);
+                n += 1;
+            }
+            live.advance(Frame(p), &mut s);
+        }
+        for p in (2_402..=2_440).step_by(2) {
+            live.advance(Frame(p), &mut s);
+        }
+        (live, s, b)
+    }
+
+    /// (S2 v1.37, the stuck-donor join; coordinator's ruling (B), fable's conditions) A join ask whose window lies in a
+    /// standing swap's replaced span, on a donor whose line never ends, is re-stepped on the hold thread from a
+    /// swapped-in copy's own saved state: `Pending`, then held at the window's grid frame, with the root of the set
+    /// there that a replica which had every entry in time computes. The copy's own root there was checked, and
+    /// matched. Red (the swapped hold off): `NotYet` while the line stands, on every ask.
+    #[test]
+    fn a_join_ask_inside_a_replaced_span_is_re_stepped_from_a_swapped_in_copy_s_state() {
+        let (mut live, mut s, _) = swapping_donor();
+        let (a, z) = live.rerun_status().replaced.expect("a swap's line stands");
+        assert!(a <= Frame(1_921) && z >= Frame(2_300), "the span covers the late balls: {a:?}..={z:?}");
+        let (least, bound) = (Frame(2_010), Frame(2_070));
+        let g = Frame(2_064);
+        assert!(live.replaced_at(least) && live.replaced_at(g), "the whole window is replaced");
+        assert_eq!(live.hold_at_async(bound, Some(least), &s), HoldAt::Pending, "re-stepped on the hold thread");
+        let (f, root, heads) = wait_hold(&mut live, &s).expect("held");
+        assert_eq!(f, g, "at the window's grid frame");
+        let mut plain = replica();
+        plain.advance(Frame(2_440), &mut s);
+        assert_eq!(plain.root_of_set(g, &heads, &s), Ok(root), "the root of the set at {g:?}");
+        assert!(live.tree(&root).is_some() && live.physics_image(&root).is_some(), "held, to serve");
+        let st = live.rerun_status();
+        assert_eq!(st.swapped_holds, 1, "served through the swapped hold");
+        assert_eq!((st.swapped_hold_mismatches, st.swapped_hold_unchecked), (0, 0));
+        assert!(st.swapped_hold_checks >= 1, "the copy's own root was checked: {st:?}");
+    }
+
+    /// (S2 v1.37, fable's condition 1) A state only an earlier copy saved, below a later late entry, isn't the set's
+    /// any more: it is never a base. The donor's copy states are put back to those of the line before a late entry
+    /// stamped below all of them; the swapped hold's seed then takes none of them (and serves nothing from them).
+    #[test]
+    fn an_earlier_copy_s_state_below_a_later_late_entry_is_never_a_base() {
+        let (mut live, mut s, mut b) = swapping_donor();
+        let g = Frame(2_064);
+        let stale: Vec<Frame> = live.rerun_states.range(..=g).map(|(k, _)| *k).collect();
+        let earlier: Vec<_> = (live.rerun_states.range(..=g))
+            .map(|(k, st)| {
+                let st = RerunState {
+                    world: st.world.clone(),
+                    image: st.image.clone(),
+                    vector: st.vector.clone(),
+                    registry: st.registry.clone(),
+                };
+                (*k, st)
+            })
+            .collect();
+        let low = stale.first().copied().unwrap_or(g);
+        late_ball(&mut s, &mut b, 900, low.0 - 1);
+        for p in (2_442..=2_600).step_by(2) {
+            live.advance(Frame(p), &mut s);
+        }
+        assert!(live.replaced_at(g), "the line still stands");
+        live.rerun_states.extend(earlier);
+        let set = live.set_at(g, &s).expect("the set at g");
+        let heads = live.absolute_heads(&set).expect("its heads");
+        let seed = live.hold_seed(g, &heads, set, &s);
+        let used: Vec<Frame> = seed.iter().flat_map(|seed| seed.bases.iter().map(|b| b.frame)).collect();
+        assert!(!stale.is_empty(), "the earlier copy saved states at or below {g:?}");
+        let mut gone = 0;
+        for k in &stale {
+            if live.rerun_states.get(k).is_some_and(|st| Some(&st.vector) != live.set_at(*k, &s).as_ref()) {
+                assert!(!used.contains(k), "the earlier copy's state at {k:?} is no base: {used:?}");
+                gone += 1;
+            }
+        }
+        assert!(gone >= 1, "a state of the earlier copy is no longer the set's: {stale:?}");
+    }
+
+    /// (S2 v1.37, @engine-architect's point 2) The self-check bites: with the copy's own root at the ask's frame
+    /// planted wrong, the swapped hold's base is refused and counted, and nothing is served: `Nothing`, so the joiner
+    /// turns to another donor (a determinism break, not a wait).
+    #[test]
+    fn a_swapped_hold_whose_copy_root_differs_is_refused_and_counted() {
+        let (mut live, s, _) = swapping_donor();
+        let g = Frame(2_064);
+        let (v, _) = live.rerun_passed.get(&g).cloned().expect("the copy passed the ask's frame");
+        live.rerun_passed.insert(g, (v, Hash([9; 32])));
+        assert_eq!(live.hold_at_async(Frame(2_070), Some(Frame(2_010)), &s), HoldAt::Pending);
+        assert_eq!(wait_hold(&mut live, &s), None, "nothing served");
+        let st = live.rerun_status();
+        assert!(st.swapped_hold_mismatches >= 1 && st.swapped_hold_checks >= 1, "{st:?}");
+        assert_eq!(st.swapped_holds, 0);
+    }
+
+    /// (S2 v1.37, @engine-architect's and design-reviewer's Medium) A span ask whose swapped hold has no entries down to
+    /// any base (a source trimmed past them) answers the swap-wait `NotYet` it had before the swapped hold, with the
+    /// refusal counted, never `Nothing` (NotHeld, final for that donor). Red without `on_fail`: `Nothing`.
+    #[test]
+    fn a_swapped_hold_with_no_entries_down_to_a_base_answers_the_swap_wait() {
+        let (mut live, mut s, _) = swapping_donor();
+        // A copy state k0, the ask at the next set mark g above it (so the set at g needs no entry below it), no copy
+        // state in between, and the entries of the frame after k0 gone: no base reaches g.
+        let mark = |k: Frame| Frame(k.0.div_ceil(SET_MARK_EVERY) * SET_MARK_EVERY);
+        let k0 = (live.rerun_states.keys().copied())
+            .rfind(|k| {
+                let g = mark(*k);
+                k.0 + 1 < g.0 && live.set_marks.contains_key(&g) && live.replaced_at(*k) && live.replaced_at(g)
+            })
+            .expect("a copy state below a kept set mark, both in the span");
+        let g = Frame(k0.0.div_ceil(SET_MARK_EVERY) * SET_MARK_EVERY);
+        assert!(live.replaced_at(g), "the ask's frame {g:?} is in the span {:?}", live.rerun_status().replaced);
+        live.rerun_states.retain(|k, _| *k <= k0);
+        let entries = s.entries.get(&Frame(k0.0 + 1)).map_or(0, Vec::len);
+        s.hole = Some(Frame(k0.0 + 1));
+        let least = Frame(g.0 - 8).max(Frame(k0.0 + 2));
+        assert!(live.set_at(g, &s).is_some(), "the set at {g:?} needs no entry below its mark");
+        assert!(live.swapped_base(g, &s), "the copy state at {k0:?} is a base");
+        let answer = live.hold_at_async(Frame(g.0 + 6), Some(least), &s);
+        assert!(matches!(answer, HoldAt::NotYet { .. }), "the swap-wait answer: {answer:?}");
+        let st = live.rerun_status();
+        assert!(st.swapped_hold_no_entries >= 1, "tried and refused for entries ({entries} at the hole): {st:?}");
+        assert_eq!(st.swapped_holds, 0);
+    }
+
+    /// (S2 v1.37, fable's Low 1) A swapped hold whose job starts and ends with no state, and no copy-root mismatch
+    /// (here every base of its seed is gone: the test spawner's empty seed), answers the swap-wait `NotYet` through
+    /// `hold_done`, never `Nothing`. Red without `on_fail`: `Nothing`.
+    #[test]
+    fn a_swapped_hold_whose_job_ends_with_nothing_answers_the_swap_wait() {
+        let (mut live, s, _) = swapping_donor();
+        live.hold_thread = Some((None, spawn_no_base));
+        assert_eq!(live.hold_at_async(Frame(2_070), Some(Frame(2_010)), &s), HoldAt::Pending);
+        let answer = (0..6000)
+            .find_map(|_| {
+                live.poll_hold(&s);
+                let answer = live.hold_done();
+                if answer.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                answer
+            })
+            .expect("the job answered");
+        assert!(matches!(answer, HoldAt::NotYet { .. }), "the swap-wait answer: {answer:?}");
+        assert_eq!(live.rerun_status().swapped_hold_mismatches, 0);
     }
 
     #[test]

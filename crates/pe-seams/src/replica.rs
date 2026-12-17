@@ -1427,6 +1427,23 @@ pub struct RerunStatus {
     /// it standing, from the lowest late entry of all of them up to below the newest T. Log and diagnosis only
     /// (@api-eng's swap-wait term). `None` when no swap's line stands, and in every implementation without re-runs.
     pub replaced: Option<(Frame, Frame)>,
+    /// (S2 v1.37) Join asks served inside that span (pe-replica's swapped hold): states held at the ask's grid frame,
+    /// re-stepped on the hold thread from a swapped-in copy's own saved state, or from the live line's below the span.
+    /// Beside them: the roots checked against the copy's own root at that frame, the mismatches among them (a copy
+    /// and a re-step of one set that disagree, a determinism break: each one is a bug to report, and the state is never
+    /// served), and those served with no copy root there to check against.
+    pub swapped_holds: u64,
+    pub swapped_hold_checks: u64,
+    pub swapped_hold_mismatches: u64,
+    pub swapped_hold_unchecked: u64,
+    /// (S2 v1.37, @fable-reviewer's coverage check) Of those served, the ones re-stepped from a live kept state below
+    /// the span (a copy's state there was evicted or no longer the set's); the longest re-step, in frames and in wall
+    /// time on the hold thread; and the swapped holds refused because the source no longer kept the entries down to
+    /// any base.
+    pub swapped_hold_live_bases: u64,
+    pub swapped_hold_frames_max: u64,
+    pub swapped_hold_ns_max: u64,
+    pub swapped_hold_no_entries: u64,
     /// (S2 v1.25) Roots at cuts worked on across calls (C, the 5-minute absence): the slices of re-step paused or
     /// resumed and the frames they stepped, the longest such slice (wall time, including its restores and saves, and
     /// frames), the works dropped (a lineage or epoch change, a replay, a cut no longer asked for), and the cut's frame

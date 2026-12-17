@@ -2581,8 +2581,10 @@ only signature frames (E3's skip, F1c).
 ### 14.2 The time floor
 
 - **The window** W = min(D_on, D_cap), in frames, local to each machine (no agreed floor).
-  - D_on is `EntrySource::on_loop_lag`: pe-agree's lateness lag (the 95th percentile of arrival against stamp, or
-    the largest lately, plus a margin, clamped to 0.05-1 s). `None` without samples.
+  - D_on is meant to be `EntrySource::on_loop_lag`: pe-agree's lateness lag (the 95th percentile of arrival against
+    stamp, or the largest lately, plus a margin, clamped to 0.05-1 s), `None` without samples. **Not wired** [V,
+    2026-12-17, @fable-reviewer]: no source implements it, the trait's default answers `None`, so W = D_cap on every
+    machine today. Wiring it is a separate change.
   - D_cap is `ReplicaConfig::on_loop_cap`: how deep an inline rollback may go, so the longest pause a late entry can
     cause on the live line. 1 s of frames until measured [I].
   - With no D_on, W = D_cap.
@@ -2643,6 +2645,23 @@ elsewhere.
   Outstanding jobs can delay release. A request without a lower bound still searches for an earlier state.
   `RerunStatus::replaced` (S2 v1.36) names the frames the standing line covers, `a..=b`, for a donor's log
   (@api-eng's swap-wait term); `None` while no swap's line stands.
+- **A swapped hold** (S2 v1.37; the stuck-donor join, tier 2 run 50099076951; coordinator's ruling (B), @fable-reviewer's
+  conditions). Back-to-back swaps keep a line standing for as long as late entries keep coming below the floor, so a
+  join ask whose window lies in its span would wait for good. When the ask's grid frame g is in the span, it is
+  re-stepped there instead, always on the hold thread (a replica without one, such as pe-harness's gate or a test's,
+  waits as above; the app's replicas always have it):
+  - **Bases:** first the swapped-in copies' own saved states at or below g (`rerun_states`, newest first, each through
+    its own copy's registry), then the live line's kept states at or below g outside the span (@engine-architect).
+    Each counts only where its vector is the set's below its frame, the kept-state check: a state is its set's
+    whichever line saved it, and an earlier copy's state below a later late entry is no longer one. Never a held root.
+  - **Entries:** the set's, from g down as far as the source keeps them; a base below that goes.
+  - **Self-check:** where the copy that saved the base passed g with this set (`rerun_passed`), the job's root there
+    must equal the copy's, or the base is refused. `RerunStatus` counts the swapped holds served, the checks, the
+    mismatches (a copy and a re-step of one set that disagree: a determinism break to report) and those served with no
+    copy root to check; pe-app's `SimStats` carries the served and the mismatches.
+  - **No fallback:** a span ask's job has none, since a fallback is held on the live thread.
+  - **Held** as any hold job's state (`held`, `image_held`), so a plain swap's `release()` keeps it until its serve
+    ends. A history swap drops it, as it drops every held state below its T.
 
 Rows: `a_far_re_step_runs_off_thread_and_holds_what_the_inline_path_holds`,
 `set_at_from_the_cursor_s_marks_is_the_full_fold_s_before_and_after_a_deep_change`,
