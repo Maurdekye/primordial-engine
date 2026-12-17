@@ -2368,7 +2368,8 @@ impl Sim {
         let log = self.replay.as_ref()?;
         let job = log.job(&*self.replica);
         let stack = crate::replay::MIN_STACK.max(crate::net::runner_settings().0.thread_stack());
-        self.notices.push(format!("replay: replaying {} final cuts from frame 0 on a thread of its own", log.cuts()));
+        self.notices
+            .push(format!("replay: replaying {} signature frames from frame 0 on a thread of its own", log.cuts()));
         Some(crate::replay::spawn(job, stack))
     }
 
@@ -12680,7 +12681,7 @@ pub(crate) mod tests {
     }
 
     /// @item:primordial-engine/m1-acceptance-the-live-run-equals-the-replay-a-r: A's replay of its session from frame 0
-    /// reaches every final cut's root, B's hand entries and the pit's contacts included.
+    /// reaches the root at every signature frame A signed, B's hand entries and the pit's contacts included.
     #[test]
     fn the_openers_replay_from_frame_0_reaches_every_final_cuts_root() {
         let Ran { verdict, cuts, .. } = replay_run(Case::Plain);
@@ -12694,8 +12695,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The control: a log missing one of B's entries replays to another root, and the replay names the first final cut
-    /// whose root differs.
+    /// The control: a log missing one of B's entries replays to another root, and the replay names the first signature
+    /// frame whose root differs.
     #[test]
     fn a_replay_of_a_log_missing_an_entry_differs() {
         let verdict = replay_run(Case::Dropped).verdict;
@@ -12705,7 +12706,7 @@ pub(crate) mod tests {
 
     /// @design-reviewer's L1 on cbd81a02: a void entry inside its deciding cut's frames. The cut
     /// voids seq 2 of `replay_run`'s forged pair as back-stamped and makes seq 1 effective, and S3's final log, which A
-    /// kept, has seq 1 and not seq 2. The replay steps exactly that log, and reaches every final cut's root: the agreed
+    /// kept, has seq 1 and not seq 2. The replay steps exactly that log, and reaches every signed root: the agreed
     /// roots were taken with the cut's effective entries only (`Replica::root_at_cut` then, gone with F6's cut
     /// retirement, 2026-12-17; `Replica::root_at` at the signature frames now).
     #[test]

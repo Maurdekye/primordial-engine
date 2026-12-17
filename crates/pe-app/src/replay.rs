@@ -16,7 +16,7 @@
 //!   `CommitScript`'s `author_module`). It loads them from the live replica's bytes as they ran ([`Replica::module`],
 //!   pe-logic's `Script::load_metered`, which checks the bytes against the hash).
 //! - **Who replays:** a machine whose history starts at frame 0, the opener. A joiner starts at its import of E, and
-//!   at n = 2 every final cut's root is both members' root, so the opener's replay covers the session.
+//!   at n = 2 each signature frame's root is both members' root, so the opener's replay covers the session.
 //! - A machine with a test fault armed refuses `--check-replay` (main.rs): its replay would compute the fault again.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -203,9 +203,9 @@ pub struct ReplayJob {
 /// What a replay found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
-    /// Every recorded final cut's root is the live one.
+    /// The replay's root at every recorded signature frame is the signed one.
     Equal { cuts: usize, last: Frame, modules: usize },
-    /// The first final cut whose root differs, after `equal` cuts that matched.
+    /// The first signature frame whose root differs (`cut` names its frame), after `equal` that matched.
     Differs { cut: CutRef, live: Hash, replay: Hash, equal: usize },
     /// The replay couldn't run: why.
     Failed(String),
@@ -216,14 +216,14 @@ impl Verdict {
     pub fn line(&self) -> String {
         match self {
             Verdict::Equal { cuts, last, modules } => format!(
-                "replay: the live run equals the replay: {cuts} final cuts from frame 0 to frame {}, every root equal \
-                 ({modules} modules)",
+                "replay: the live run equals the replay: {cuts} signature frames from frame 0 to frame {}, every root \
+                 equal ({modules} modules)",
                 last.0
             ),
             Verdict::Differs { cut, live, replay, equal } => format!(
-                "replay: DIFFERS at the final cut of height {} at frame {} (after {equal} equal): live root {live:?}, \
-                 replay root {replay:?}",
-                cut.height, cut.frame.0
+                "replay: DIFFERS at the signature frame {} (after {equal} equal): live root {live:?}, replay root \
+                 {replay:?}",
+                cut.frame.0
             ),
             Verdict::Failed(why) => format!("replay: couldn't replay: {why}"),
         }

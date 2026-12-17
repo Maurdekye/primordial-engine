@@ -1931,12 +1931,12 @@ among the kept ones: it must be `F + 2`, where `F` is the activation frame A's `
 new code runs from `F + 1` (logic.md 6.2 step 3), and a snapshot at frame f is the state before f is stepped (3.1),
 so `F + 2` is the first state the new code wrote (@vdw-physics's reading of the first run with the bind fixed).
 Touch isn't in it: headless has no hands, so a person checks touch in the demo itself. Last, A replays its session
-from frame 0 (next paragraph), and every final cut's root must be the live one.
+from frame 0 (next paragraph), and the root at every signature frame A signed must be the signed one.
 
 **The live run equals the replay** (the plan's M1 acceptance; replay.rs;
 @item:primordial-engine/m1-acceptance-the-live-run-equals-the-replay-a-r; @coordinator-opus). `--check-replay` makes the opener keep its session's final log. The console's `replay` then replays
 the log from frame 0, on a thread of its own, and prints one verdict line: "replay: the live run equals the replay: N
-final cuts …", or the first final cut whose root differs, or why it couldn't replay.
+signature frames …", or the first signature frame whose root differs, or why it couldn't replay.
 - **The log** is the one the session already keeps. (F6's cut retirement, 2026-12-17: the final cuts it took, and the
   replay's `root_at_cut` and finalize at each, went; it takes each frame signature this machine signs, with the settled
   entries below it, and the replay compares its root there with the signed one. The rest of this item and the next
