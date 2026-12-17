@@ -649,6 +649,14 @@ impl Inviter {
     }
 
     /// Whether this session's invite may start a join for `key` now: not spent, and not bound to another key.
+    /// (The Private item, @design-reviewer's M2) A join by an invite link of a key that isn't a member and isn't on a
+    /// Private domain's invited list: refused first, as by address. An invite link is a code, and Private admits keys
+    /// only. (A reply code an admin pastes names the key itself, so it is that admin's own choice, and isn't judged.)
+    fn private_refusal(&self, key: MemberKey, members: &[MemberKey]) -> Option<&'static str> {
+        let a = self.address.as_ref()?;
+        (!a.admits_key(key) && !members.contains(&key)).then_some(crate::address::NOT_NOW)
+    }
+
     fn invite_refusal(&self, key: MemberKey) -> Option<&'static str> {
         match self.invite_bound {
             Some(k) if k != key => Some(INVITE_TAKEN),
@@ -683,6 +691,14 @@ impl Inviter {
         }
     }
 
+    /// Whether the domain is Private and who is invited, as the hook just read them from the agreed world (judged at
+    /// request time, as the visibility is).
+    pub(crate) fn note_private(&mut self, private: bool, invited: Vec<MemberKey>) {
+        if let Some(a) = self.address.as_mut() {
+            a.note_private(private, invited);
+        }
+    }
+
     /// The join by address side, if this session has one.
     pub fn address(&self) -> Option<&crate::address::Opener> {
         self.address.as_ref()
@@ -703,7 +719,9 @@ impl Inviter {
         // The card says "joining, try again" only once no joiner by address could be taken: the builders are full.
         let joining = self.builders.values().filter(|j| j.by_address).count() >= MAX_ADDRESS_BUILDERS;
         let a = self.address.as_mut()?;
-        let crate::address::WorldAccess { visibility, reach, browsable, admins } = access.unwrap_or_else(|| a.known());
+        let crate::address::WorldAccess { visibility, reach, browsable, private, invited, admins } =
+            access.unwrap_or_else(|| a.known());
+        a.note_private(private, invited);
         let facts = crate::address::Facts { visibility, reach, browsable, members, admins, epoch, joining };
         a.tick(now, crate::net::unix_now(), facts)
     }
@@ -1112,7 +1130,7 @@ impl Inviter {
             None if !self.expired() && peer != DEV_MEMBER => {
                 if token != self.invite.id {
                     self.held.insert(peer, now);
-                } else if let Some(why) = self.invite_refusal(peer).or(
+                } else if let Some(why) = self.private_refusal(peer, members).or(self.invite_refusal(peer)).or(
                     // MAX_PLAYERS already (B5): as by address.
                     (members.len() >= crate::address::MAX_PLAYERS).then_some(crate::address::FULL),
                 ) {
@@ -1148,7 +1166,11 @@ impl Inviter {
         let Some(a) = &self.address else { return false };
         let visibility = a.visibility();
         let pin = a.pin(epoch, members);
-        let why = if visibility == pe_world::components::Visibility::Closed {
+        // (The Private item) First, so a key without an invite learns nothing else about the domain: not whether it is
+        // closed, LAN only or full. A key that is a member already isn't judged by the list (@engine-architect's 2).
+        let why = if !a.admits_key(peer) && !members.contains(&peer) {
+            Some(crate::address::NOT_NOW)
+        } else if visibility == pe_world::components::Visibility::Closed {
             Some(crate::address::NOT_OPEN)
         } else if !crate::address::admits(visibility, from) {
             Some(crate::address::LAN_ONLY)
@@ -1913,6 +1935,21 @@ mod tests {
     /// Invite-only (the user's ruling): B's hello carrying the invite's id starts the join with no
     /// reply, and B's addresses come from the hello. A hello with another token, or none (an older build), is held for
     /// a reply as before. A third player's hello with the same id, once B is a member, is refused: single-use.
+    /// (The Private item, @design-reviewer's M2) An invite link is a code, and a Private domain admits keys: a hello
+    /// with the invite's id from a key that isn't invited is refused first, as by address, and an invited one joins.
+    #[test]
+    fn a_private_domain_refuses_an_invite_link_from_a_key_that_isn_t_invited() {
+        let (inv, _) = inviter();
+        let mut inv = inv.with_address([9; 32], "Home".into());
+        inv.note_private(true, vec![A]);
+        assert!(inv.on_join_request(B, &[4; 8], None, &[A], 0, T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::NOT_NOW))]);
+        assert_eq!(inv.join(), None);
+        inv.note_private(true, vec![A, B]);
+        assert!(inv.on_join_request(B, &[4; 8], None, &[A], 0, T0));
+        assert_eq!(inv.join(), Some((B, Step::Welcomed, false)), "invited: welcomed");
+    }
+
     #[test]
     fn a_hello_with_the_invite_s_id_starts_the_join_without_a_reply() {
         let (mut inv, _) = inviter();

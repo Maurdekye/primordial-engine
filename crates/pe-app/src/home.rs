@@ -56,19 +56,35 @@ pub const LOCKED: &str = "My Domain is open in another pe-app with this identity
 /// The home's label until a player renames it.
 pub const DEFAULT_LABEL: &str = "My Domain";
 
+/// Always set: a setting the genesis sets has no carry-over to wait for ([`Job::keep`]).
+static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// The home's settings (`domain.toml`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub label: String,
     /// Whether others may browse the home without entering it (C10: off by default).
     pub browsable: bool,
+    /// (The Private item) Whether the home is invite only: on for a new home (the user's 2 b, "home starts Private"),
+    /// and for a `domain.toml` written before the setting existed, which never chose.
+    pub private: bool,
+    /// (The Private item) The home's invited list, kept here because its `World settings` root is scenery, which the
+    /// save never keeps (@design-reviewer's H1): an invite lasts until an admin removes it, across openings. Written as
+    /// `invited = <hex key>,<hex key>`; a key it can't read is skipped.
+    pub invited: Vec<pe_seams::MemberKey>,
     /// Lines this build doesn't read, kept in order.
     pub other: Vec<(String, String)>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { label: DEFAULT_LABEL.into(), browsable: false, other: Vec::new() }
+        Settings {
+            label: DEFAULT_LABEL.into(),
+            browsable: false,
+            private: true,
+            invited: Vec::new(),
+            other: Vec::new(),
+        }
     }
 }
 
@@ -88,7 +104,16 @@ impl Settings {
 
     pub fn encode(&self) -> String {
         let mut s = String::from("# My Domain's settings (Primordial Engine). Edited by the game; safe to read.\n");
-        s.push_str(&format!("format = 1\nlabel = {}\nbrowsable = {}\n", quote(&self.label), self.browsable));
+        s.push_str(&format!(
+            "format = 1\nlabel = {}\nbrowsable = {}\nprivate = {}\n",
+            quote(&self.label),
+            self.browsable,
+            self.private
+        ));
+        if !self.invited.is_empty() {
+            let keys: Vec<String> = self.invited.iter().map(|k| crate::recent::hex32(&k.0)).collect();
+            s.push_str(&format!("invited = {}\n", keys.join(",")));
+        }
         for (k, v) in &self.other {
             s.push_str(&format!("{k} = {v}\n"));
         }
@@ -109,6 +134,14 @@ impl Settings {
                     }
                 }
                 "browsable" => s.browsable = v == "true",
+                "private" => s.private = v != "false",
+                "invited" => {
+                    s.invited = v
+                        .split(',')
+                        .filter_map(|k| crate::recent::unhex32(k.trim()))
+                        .map(pe_seams::MemberKey)
+                        .collect();
+                }
                 _ if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => {
                     s.other.push((k.into(), v.into()));
                 }
@@ -400,12 +433,16 @@ struct Job {
     /// Until then nothing is written back, so a save before the carry can't undo the file (@design-reviewer's M).
     browsable: std::sync::Mutex<bool>,
     carried: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// (The Private item) `domain.toml`'s private and invited list as last written. The genesis set the world's from
+    /// them, so there is no carry to wait for.
+    private: std::sync::Mutex<(bool, Vec<pe_seams::MemberKey>)>,
 }
 
 impl Job {
     fn save_latest(&self, why: &str) {
         let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
         self.keep_browsable(snap.browsable());
+        self.keep_private(snap.private(), snap.invited());
         let roots = snap.content_roots(&self.exclude);
         let content = match snap.content(&roots, pe_seams::Pos::ORIGIN) {
             Ok(c) => c,
@@ -437,10 +474,30 @@ impl Job {
     /// (Q6) Writes the world's browsable `now` into `domain.toml` when it differs from the file's, once the carry-over
     /// has ended. The file is read again first, so a key another build wrote is kept.
     fn keep_browsable(&self, now: bool) {
-        if !self.carried.load(std::sync::atomic::Ordering::Acquire) {
+        self.keep("browsable", &self.browsable, &self.carried, now, |s, v| s.browsable = v);
+    }
+
+    /// (The Private item) Writes the world's private and invited list into `domain.toml` when they differ from the
+    /// file's.
+    fn keep_private(&self, private: bool, invited: Vec<pe_seams::MemberKey>) {
+        let now = (private, invited);
+        self.keep("private", &self.private, &crate::home::DONE, now, |s, (p, i)| (s.private, s.invited) = (p, i));
+    }
+
+    /// Writes setting `name`'s world value `now` into `domain.toml` (by `write`) when it differs from `said`, the
+    /// file's as last written, once `carried` says its carry-over has ended.
+    fn keep<T: Clone + PartialEq + std::fmt::Debug>(
+        &self,
+        name: &str,
+        said: &std::sync::Mutex<T>,
+        carried: &std::sync::atomic::AtomicBool,
+        now: T,
+        write: impl FnOnce(&mut Settings, T),
+    ) {
+        if !carried.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let mut said = self.browsable.lock().unwrap_or_else(|e| e.into_inner());
+        let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
         if now == *said {
             return;
         }
@@ -448,17 +505,17 @@ impl Job {
         let mut s = match self.store.read_settings() {
             Ok(s) => s,
             Err(e) => {
-                crate::err!("home: browsable is {now}, but domain.toml couldn't be read, so it wasn't written: {e}");
+                crate::err!("home: {name} is {now:?}, but domain.toml couldn't be read, so it wasn't written: {e}");
                 return;
             }
         };
-        s.browsable = now;
+        write(&mut s, now.clone());
         match self.store.save_settings(&s) {
             Ok(()) => {
+                crate::out!("home: {name} is {now:?} now (domain.toml written)");
                 *said = now;
-                crate::out!("home: browsable is {} now (domain.toml written)", if now { "on" } else { "off" });
             }
-            Err(e) => crate::err!("home: browsable is {now}, but domain.toml wasn't written: {e}"),
+            Err(e) => crate::err!("home: {name} is {now:?}, but domain.toml wasn't written: {e}"),
         }
     }
 }
@@ -475,8 +532,8 @@ pub struct Saver {
 
 impl Saver {
     /// Starts saving the home on `line` (built with `seed`) from `shared`'s snapshots into `store`. `opened` is the
-    /// content the session started from, which counts as saved. Refused while another instance holds the home's
-    /// lock ([`LOCKED`]).
+    /// content the session started from, which counts as saved. `browsable` and `private` are `domain.toml`'s values
+    /// and their carries' end flags. Refused while another instance holds the home's lock ([`LOCKED`]).
     pub fn start(
         store: Store,
         shared: std::sync::Arc<crate::api::ApiShared>,
@@ -484,6 +541,7 @@ impl Saver {
         seed: u64,
         opened: &Content,
         browsable: (bool, std::sync::Arc<std::sync::atomic::AtomicBool>),
+        private: (bool, Vec<pe_seams::MemberKey>),
     ) -> std::io::Result<Saver> {
         use std::sync::atomic::{AtomicBool, Ordering};
         let lock = store.try_lock()?.ok_or_else(|| io::Error::other(LOCKED))?;
@@ -496,6 +554,7 @@ impl Saver {
             last: std::sync::Mutex::new(Some(opened.encode())),
             browsable: std::sync::Mutex::new(browsable.0),
             carried: browsable.1,
+            private: std::sync::Mutex::new(private),
         });
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (j, s) = (job.clone(), stop.clone());
@@ -562,6 +621,7 @@ mod tests {
             last: std::sync::Mutex::new(None),
             browsable: std::sync::Mutex::new(true),
             carried: carried.clone(),
+            private: std::sync::Mutex::new((true, Vec::new())),
         };
         let read = || store.read_settings().unwrap();
         // The carry hasn't ended (the world still says off): nothing is written.
@@ -884,11 +944,23 @@ mod tests {
 
     #[test]
     fn settings_round_trip_and_keep_unknown_keys() {
-        let mut s = Settings { label: "Robin's \"place\"".into(), browsable: true, other: Vec::new() };
+        let keys = vec![pe_seams::MemberKey([1; 32]), pe_seams::MemberKey([0xab; 32])];
+        let mut s = Settings {
+            label: "Robin's \"place\"".into(),
+            browsable: true,
+            private: false,
+            invited: keys.clone(),
+            other: Vec::new(),
+        };
         s.set("visibility", "\"lan\"");
         let back = Settings::decode(&s.encode());
         assert_eq!(back, s);
         assert_eq!(back.get("visibility"), Some("\"lan\""));
         assert_eq!(Settings::decode("label = \nbrowsable = maybe\n= x\n"), Settings::default());
+        // (The Private item) A file from before Private reads as Private with no list; a key it can't read is skipped.
+        let old = Settings::decode("label = \"Robin\"\nbrowsable = false\n");
+        assert_eq!((old.private, old.invited.len()), (true, 0));
+        let k = crate::recent::hex32(&keys[1].0);
+        assert_eq!(Settings::decode(&format!("invited = zz,{k}, 12\n")).invited, [keys[1]]);
     }
 }

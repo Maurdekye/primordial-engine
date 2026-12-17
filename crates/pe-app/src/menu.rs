@@ -198,6 +198,12 @@ pub trait MenuHost: Send {
     fn set_reach(&mut self, _r: pe_world::components::Reach) {}
     /// (Q6) Whether the world may be browsed without joining (an admin's edit).
     fn set_browsable(&mut self, _on: bool) {}
+    /// (The Private item) Whether the world is Private (an admin's edit).
+    fn set_private(&mut self, _on: bool) {}
+    /// (The Private item) The present domain's invited keys, as last read.
+    fn invited(&self) -> Vec<pe_seams::MemberKey> {
+        Vec::new()
+    }
     /// Whether this session is the player's home.
     fn in_home(&self) -> bool {
         false
@@ -537,6 +543,7 @@ impl Menu {
                     here_line: here_line.map(|l| l.0.0),
                     answers: crate::serve::answers(),
                     served: crate::serve::log().newest(crate::sessions_page::SERVED_ROWS),
+                    invited: self.host.invited(),
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -544,6 +551,9 @@ impl Menu {
                 let settings = self.host.settings();
                 let split = self.host.desync_choice().map(|c| c.view().rows).unwrap_or_default();
                 self.people_page.set_split(split);
+                // (The Private item) Invite and Remove while the domain has an Access row.
+                let invited = self.host.access().map(|_| self.host.invited());
+                self.people_page.set_invited(invited);
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
             Section::MyDomain => {
@@ -639,6 +649,18 @@ impl Menu {
             Action::SetBrowsable(on) => {
                 self.host.set_browsable(on);
                 format!("Browsable: turning it {}…", if on { "on" } else { "off" })
+            }
+            Action::SetPrivate(on) => {
+                self.host.set_private(on);
+                format!("Private: turning it {}…", if on { "on" } else { "off" })
+            }
+            Action::Invite(k) => {
+                crate::invite::ask(k, true);
+                format!("Inviting {}…", crate::leave::player(k))
+            }
+            Action::Uninvite(k) => {
+                crate::invite::ask(k, false);
+                format!("Taking back the invite of {}…", crate::leave::player(k))
             }
             Action::SetAnswers(on) => match crate::serve::set_answers(on) {
                 Ok(()) if on => "This machine answers browsing again".into(),
@@ -1536,6 +1558,16 @@ impl MenuHost for AppHost {
         }
     }
 
+    fn set_private(&mut self, on: bool) {
+        if let Some(a) = crate::address::access() {
+            a.set_private(on);
+        }
+    }
+
+    fn invited(&self) -> Vec<pe_seams::MemberKey> {
+        crate::address::access().map(|a| a.invited_cached()).unwrap_or_default()
+    }
+
     fn in_home(&self) -> bool {
         crate::mydomain::installed().is_some_and(|s| s.is_home())
     }
@@ -1886,6 +1918,7 @@ mod tests {
                     reach: pe_world::components::Reach::Anyone,
                     joinable: true,
                     browsable: false,
+                    private: false,
                 }),
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
@@ -1902,6 +1935,7 @@ mod tests {
                 here_line: None,
                 answers: true,
                 served: (Vec::new(), 0),
+                invited: Vec::new(),
             };
             menu.sessions_page.view(&ctx)
         };

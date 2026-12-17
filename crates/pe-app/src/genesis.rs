@@ -160,6 +160,9 @@ pub struct Genesis {
     /// A home's content (preset `home`), which the frame-0 root covers: the opener's, so its frame-0 world can be built
     /// again (a replay). Not in the record's bytes: a joiner never builds the world, it imports it at a cut.
     pub home: Option<Arc<pe_world::content::Content>>,
+    /// (The Private item) A home's Private and invited list, from its `domain.toml`, which the frame-0 root covers
+    /// too; beside the record as `home` is.
+    pub home_access: Option<pe_world::preset::HomeAccess>,
 }
 
 /// What A chooses; the record follows from it ([`Genesis::ball_pit`]).
@@ -184,6 +187,8 @@ pub struct Params {
     pub epoch_ns: i64,
     /// The content a home starts from (preset `home`; `None`: an empty home). Other presets ignore it.
     pub home: Option<Arc<pe_world::content::Content>>,
+    /// (The Private item) A home's Private and invited list (`None`: not Private, no list). Other presets ignore it.
+    pub home_access: Option<pe_world::preset::HomeAccess>,
 }
 
 /// Why a record is refused, naming the field.
@@ -335,6 +340,7 @@ impl Genesis {
             root: Hash([0; 32]),
             replica_root: Hash([0; 32]),
             home: params.home.clone(),
+            home_access: params.home_access.clone(),
         };
         genesis.bounds()?;
         let world = genesis.world()?;
@@ -606,6 +612,7 @@ impl Genesis {
             root,
             replica_root,
             home: None,
+            home_access: None,
         })
     }
 
@@ -684,7 +691,7 @@ impl Genesis {
             agree: self.agree.0.to_vec(),
             members: self.members.iter().map(|&(key, role)| (key, role.perms())).collect(),
         };
-        preset::m1_session_with(&session, BlobStore::default(), self.home.as_deref())
+        preset::m1_session_home(&session, BlobStore::default(), self.home.as_deref(), self.home_access.as_ref())
             .map_err(|e| GenesisError::World(format!("{e:?}")))
     }
 
@@ -953,6 +960,7 @@ mod tests {
             origin: Pos::ORIGIN,
             epoch_ns: 2_000_000_000,
             home: None,
+            home_access: None,
         }
     }
 

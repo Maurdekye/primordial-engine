@@ -338,7 +338,7 @@ pub(crate) enum NotPerPlayer {
 
 /// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
 /// when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 20] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 21] = {
     use crate::components::ids;
     use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
@@ -355,6 +355,7 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 20]
         (ids::PROTECTION, None, RuleRead),
         (ids::LIMITS, None, RuleRead),
         (ids::ACCESS, None, RuleRead),
+        (ids::INVITED, None, RuleRead),
         (ids::LIGHT, Some("kind"), Enum),
         // `Light::invalid_angle`: a spot's 0 <= inner <= outer <= pi/2, any other kind's angles 0.
         (ids::LIGHT, Some("inner_angle"), CrossField),
@@ -591,10 +592,17 @@ mod tests {
     /// one's fields never.
     #[test]
     fn every_engine_component_is_open_or_excluded_by_name() {
-        use crate::components::{Access, Folder, Limits, Player, Starter};
+        use crate::components::{Access, Folder, Invited, Limits, Player, Starter};
         use pe_sim::Component;
         let mut descs: Vec<pe_sim::ComponentDesc> = crate::components::engine_registry().iter().cloned().collect();
-        descs.extend([Limits::desc(), Folder::desc(), Starter::desc(), Access::desc(), Player::desc()]);
+        descs.extend([
+            Limits::desc(),
+            Folder::desc(),
+            Starter::desc(),
+            Access::desc(),
+            Invited::desc(),
+            Player::desc(),
+        ]);
         let open = ["Appearance", "Light", "Sound", "Folder", "Starter"];
         // A whole component's entry; a field's entry is checked per field below.
         let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, f, _)| n == c && f.is_none()).map(|&(_, _, why)| why);

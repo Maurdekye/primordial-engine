@@ -243,6 +243,11 @@ pub const SERVED: u64 = 1 << 63;
 struct BrowseConn {
     id: u64,
     q: Connection,
+    /// (Private) A `pe-here/1` connection: one request kind ([`browse::Ask::Here`]), its own limits.
+    here: bool,
+    /// (Private) Its one ask was taken: a second is a fault, and the answer, once acknowledged, closes it
+    /// (@engine-architect's M1 and M2).
+    taken: bool,
     /// I accepted it (I serve); otherwise I dialled it.
     serve: bool,
     /// A dialler's pinned key; a server's requester key.
@@ -282,6 +287,8 @@ impl BrowseConn {
         Self {
             id,
             q,
+            here: false,
+            taken: false,
             serve,
             key,
             from,
@@ -402,6 +409,13 @@ pub struct Core {
     server: Arc<ServerConfig>,
     server_plain: Arc<ServerConfig>,
     server_browse: Arc<ServerConfig>,
+    /// (Private) The config a connection naming the reserved tag is accepted with on a mux: `pe-here/1` alone.
+    server_here: Arc<ServerConfig>,
+    /// (Private) Whether the mux may answer status queries with this session's card: false for a Private domain,
+    /// whose card goes only by the authenticated ask (transport.md 6.10). The card stays this Core's for browse reach.
+    listed: bool,
+    /// (Private) `pe-here/1` asks taken per source this minute, by when.
+    here_asks: HashMap<[u8; 16], VecDeque<HostTime>>,
     browsable: bool,
     transport: Arc<TransportConfig>,
     /// (Q6) Browse connections (6.9), never in `conns` once their handshake is done.
@@ -569,6 +583,7 @@ impl Core {
         };
         let server = server_with(vec![ALPN.to_vec()])?;
         let server_browse = server_with(vec![ALPN.to_vec(), browse::ALPN.to_vec()])?;
+        let server_here = server_with(vec![browse::HERE_ALPN.to_vec()])?;
         let endpoint = Endpoint::new(Arc::new(ecfg), Some(server.clone()), true, Some(seed));
         let clock = Clock::idle(cfg.clock.clone());
         Ok(Self {
@@ -578,6 +593,9 @@ impl Core {
             server_plain: server.clone(),
             server,
             server_browse,
+            server_here,
+            listed: true,
+            here_asks: HashMap::new(),
             browsable: false,
             transport,
             browse: HashMap::new(),
@@ -621,19 +639,26 @@ impl Core {
     /// answers only queries from LAN and VPN addresses, `Visibility::admits`), or `None` to answer none (an
     /// Closed session). `false`, and nothing changes, if the card is over `status::MAX_CARD`.
     pub fn set_status(&mut self, card: Option<(Vec<u8>, Visibility)>) -> bool {
+        self.set_status_listed(card, true)
+    }
+
+    /// [`Core::set_status`], saying whether a status query may get the card (`listed`): a Private domain's isn't
+    /// (transport.md 6.10). An unlisted card still sets the browse reach, and the app hands it out by the ask.
+    pub fn set_status_listed(&mut self, card: Option<(Vec<u8>, Visibility)>, listed: bool) -> bool {
         if card.as_ref().is_some_and(|(c, _)| c.len() > crate::status::MAX_CARD) {
             return false;
         }
         // (One endpoint) On a mux, the mux answers status queries: it takes the card (status never reaches a Core
-        // there).
+        // there), unless it is unlisted (Private).
         if let Some(m) = &self.cfg.mux {
-            m.ledger.set_card(card.clone());
+            m.ledger.set_card(card.clone().filter(|_| listed));
         }
+        self.listed = listed;
         self.status = card;
         // (Q6) A browse connection from a source the level no longer admits closes, as when browsable turns off
         // (@engine-architect's Medium on slice 2).
         let level = self.status.as_ref().map(|(_, v)| *v);
-        let outside = |b: &BrowseConn| b.serve && !b.closed && !level.is_some_and(|v| v.admits(b.from.ip()));
+        let outside = |b: &BrowseConn| b.serve && !b.here && !b.closed && !level.is_some_and(|v| v.admits(b.from.ip()));
         if self.browse.values().any(outside) {
             let t = self.inst(self.now);
             for b in self.browse.values_mut().filter(|b| outside(b)) {
@@ -700,7 +725,7 @@ impl Core {
         self.endpoint.set_server_config(Some(self.server.clone()));
         if !on {
             let t = self.inst(now);
-            for b in self.browse.values_mut().filter(|b| b.serve) {
+            for b in self.browse.values_mut().filter(|b| b.serve && !b.here) {
                 browse_close(b, t, CloseCode::Left, "not browsable", &mut self.lifecycle);
             }
         }
@@ -730,6 +755,27 @@ impl Core {
             return false;
         };
         self.browse.insert(h, BrowseConn::new(conn, q, false, pin, addr, now));
+        self.drive(now);
+        true
+    }
+
+    /// (Private) Dial the machine-wide ask (`pe-here/1`, transport.md 6.10) at `addr`, pinning `pin` (the machine's
+    /// key, a Recent row's), as connection `conn`: it names the reserved tag, so a mux there hands it to its present
+    /// session. Then [`Core::browse_ask`] with [`browse::Ask::Here`] once it is `Open`. As [`Core::dial_browse`]
+    /// otherwise.
+    pub fn dial_here(&mut self, now: HostTime, conn: u64, addr: SocketAddr, pin: PeerId) -> bool {
+        if conn & SERVED != 0 || self.browse.values().any(|b| b.id == conn) {
+            return false;
+        }
+        let t = self.inst(now);
+        let Some((h, q)) = self.connect_to(t, addr, &pin, browse::HERE_ALPN, Some(crate::mux::RESERVED)) else {
+            let why = "couldn't dial".into();
+            self.lifecycle.push_back(Lifecycle::Browse(BrowseEvent::Closed { conn, why }));
+            return false;
+        };
+        let mut b = BrowseConn::new(conn, q, false, pin, addr, now);
+        b.here = true;
+        self.browse.insert(h, b);
         self.drive(now);
         true
     }
@@ -1145,9 +1191,23 @@ impl Core {
             Some(DatagramEvent::NewConnection(inc)) => {
                 // Anything `handle` drew belongs to no connection.
                 self.settle_ids(None);
+                // (Private) On a mux, a connection whose first id named the reserved tag is the machine-wide ask: it
+                // is offered `pe-here/1` alone, always; no other is offered it (transport.md 6.10).
+                let named = Cids::tag_of_initial(inc.orig_dst_cid()) == Some(crate::mux::RESERVED);
+                // Its first id must prove the dialler knows this machine's key (`Cids::here_proved`; after a Retry, the
+                // original id the token carries): otherwise nothing comes back, as the mux already drops it.
+                let here =
+                    named && self.cfg.mux.is_some() && Cids::here_proved(inc.orig_dst_cid(), &self.identity.public());
                 let plain =
                     (self.browsable && !self.browse_admits(inc.remote_address())).then(|| self.server_plain.clone());
-                match self.endpoint.accept(inc, t, &mut buf, plain) {
+                let config = if here { Some(self.server_here.clone()) } else { plain };
+                if named && !here {
+                    self.endpoint.ignore(inc);
+                    self.settle_ids(None);
+                    self.drive(now);
+                    return;
+                }
+                match self.endpoint.accept(inc, t, &mut buf, config) {
                     Ok((h, q)) => {
                         let hello = self.cfg.hello.clone();
                         self.conns.insert(
@@ -1388,7 +1448,8 @@ impl Core {
         let rate = if self.browse_alone() { cap } else { self.browse_rate.now() };
         let lim = self.cfg.browse;
         for b in self.browse.values().filter(|b| b.open && !b.closed) {
-            at.push(b.last.plus(lim.t_idle).min(b.since.plus(lim.t_hard)));
+            let idle = if b.here { lim.here_idle } else { lim.t_idle };
+            at.push(b.last.plus(idle).min(b.since.plus(lim.t_hard)));
             if !b.under_way() {
                 at.push(b.since.plus(lim.t_life));
             }
@@ -1412,6 +1473,7 @@ impl Core {
         h: ConnectionHandle,
         readable: Vec<StreamId>,
         lost: Option<ConnectionError>,
+        here: bool,
     ) {
         let Some(c) = self.conns.remove(&h) else { return };
         let q = c.q;
@@ -1420,20 +1482,42 @@ impl Core {
         self.browse_next += 1;
         let mut b = BrowseConn::new(SERVED | self.browse_next, q, true, key.unwrap_or(MemberKey([0; 32])), from, now);
         b.open = true;
+        b.here = here;
         let src = browse::source(from);
         let lim = self.cfg.browse;
+        // (Private) `pe-here/1` connections count apart from the browse connections, under their own caps.
         let (all, same) = self
             .browse
             .values()
-            .filter(|o| o.serve && !o.closed)
+            .filter(|o| o.serve && !o.closed && o.here == here)
             .fold((0, 0), |(a, n), o| (a + 1, n + usize::from(browse::source(o.from) == src)));
+        let (max_all, max_same) =
+            if here { (lim.here_max_conns, lim.here_per_source) } else { (lim.max_conns, lim.max_per_source) };
         // Nothing was raised for it yet: a refusal here raises nothing either.
         b.told = true;
         if key.is_none() {
             browse_close(&mut b, t, CloseCode::Fault, "no peer key", &mut self.lifecycle);
+        } else if here {
+            // Asks a minute from one source: counted as they are taken, so a refused one counts too.
+            self.here_asks.retain(|_, v| {
+                while v.front().is_some_and(|x| now >= x.plus(Duration::from_secs(60))) {
+                    v.pop_front();
+                }
+                !v.is_empty()
+            });
+            let asks = self.here_asks.entry(src).or_default();
+            let minute = asks.len() >= lim.here_per_min;
+            if !minute {
+                asks.push_back(now);
+            }
+            if minute || all >= max_all || same >= max_same {
+                browse_close(&mut b, t, CloseCode::Overloaded, "busy", &mut self.lifecycle);
+            } else {
+                b.told = false;
+            }
         } else if !self.browsable || !self.browse_admits(from) {
             browse_close(&mut b, t, CloseCode::Left, "not browsable", &mut self.lifecycle);
-        } else if all >= lim.max_conns || same >= lim.max_per_source {
+        } else if all >= max_all || same >= max_same {
             browse_close(&mut b, t, CloseCode::Overloaded, "browse busy", &mut self.lifecycle);
         } else {
             b.told = false;
@@ -1477,6 +1561,11 @@ impl Core {
                 {
                     b.unacked = None;
                     b.last = now;
+                    // (Private) An ask's connection carries one answer: acknowledged, it closes, so its slot frees
+                    // at once and the minute's cap counts asks (@engine-architect's M1 and M2).
+                    if b.serve && b.here {
+                        browse_close(b, t, CloseCode::Left, "answered", &mut self.lifecycle);
+                    }
                 }
                 _ => {}
             }
@@ -1513,12 +1602,23 @@ impl Core {
                         browse_close(b, t, CloseCode::Fault, "browse: a second request in flight", &mut self.lifecycle);
                         break;
                     }
+                    Ok(_) if b.here && b.taken => {
+                        browse_close(b, t, CloseCode::Fault, "pe-here: one ask per connection", &mut self.lifecycle);
+                        break;
+                    }
                     Ok(r) => r,
                     Err(f) => {
                         browse_close(b, t, CloseCode::Fault, &f.to_string(), &mut self.lifecycle);
                         break;
                     }
                 };
+                b.taken = true;
+                // (Private) A `pe-here/1` connection takes only the ask, and a browse connection never: anything
+                // else is answered Unavailable here, before the app hears of it.
+                if b.here != matches!(r.ask, browse::Ask::Here) {
+                    b.out = Some((None, refusal(r.id, browse::Refused::Unavailable).into()));
+                    continue;
+                }
                 // The rate limits answer Busy here, before the app hears of it.
                 let busy = now >= b.since.plus(lim.t_life)
                     || match r.ask {
@@ -1537,6 +1637,8 @@ impl Core {
                                 now < at.plus(Duration::from_secs(60)) && *n >= lim.copy_bytes_per_min
                             })
                         }
+                        // Counted per connection as it was taken (`adopt_browse`).
+                        browse::Ask::Here => false,
                     };
                 if busy {
                     b.out = Some((None, refusal(r.id, browse::Refused::Busy).into()));
@@ -1608,7 +1710,7 @@ impl Core {
         if b.open && !b.closed {
             // Idle: nothing moved for `t_idle`, a reply under way included (every chunk read or written moves
             // `last`). The lifetime binds only between replies: a reply under way finishes (@engine-architect).
-            if now >= b.last.plus(lim.t_idle) {
+            if now >= b.last.plus(if b.here { lim.here_idle } else { lim.t_idle }) {
                 browse_close(b, t, CloseCode::Left, "browse idle", &mut self.lifecycle);
             } else if !b.under_way() && now >= b.since.plus(lim.t_life) {
                 browse_close(b, t, CloseCode::Left, "browse lifetime", &mut self.lifecycle);
@@ -1798,6 +1900,10 @@ impl Core {
         let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::new(cc).ok()?));
         // (One endpoint) A dial to a session whose tag is known names it, so a mux there routes it to that session.
         match tag {
+            // (Private) The machine-wide ask: tag 0 with the proof that this dialler knows the pinned key.
+            Some(tag) if tag == crate::mux::RESERVED => {
+                cfg.initial_dst_cid_provider(Cids::initial_dcid_here(rng, pin.0))
+            }
             Some(tag) => cfg.initial_dst_cid_provider(Cids::initial_dcid_for(rng, tag)),
             None => cfg.initial_dst_cid_provider(Cids::initial_dcid(rng)),
         };
@@ -1844,7 +1950,10 @@ impl Core {
             }
         }
         if connected && alpn(&c.q).as_deref() == Some(browse::ALPN) {
-            return self.adopt_browse(now, t, h, readable, lost);
+            return self.adopt_browse(now, t, h, readable, lost, false);
+        }
+        if connected && alpn(&c.q).as_deref() == Some(browse::HERE_ALPN) {
+            return self.adopt_browse(now, t, h, readable, lost, true);
         }
         if connected {
             self.on_connected(now, t, h, me);

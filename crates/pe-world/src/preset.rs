@@ -207,6 +207,25 @@ pub fn m1_session_with(
     blobs: BlobStore,
     home: Option<&crate::content::Content>,
 ) -> Result<World, SessionError> {
+    m1_session_home(s, blobs, home, None)
+}
+
+/// (The Private item) A home's Private and invited list, as its `domain.toml` keeps them: world logic sets them at
+/// genesis ([`World::set_home_access`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeAccess {
+    pub private: bool,
+    pub invited: Vec<MemberKey>,
+}
+
+/// [`m1_session_with`], with a [`Preset::Home`]'s access (`None`: as the preset has it, not Private and no list),
+/// set after the members are admitted so a Private home's owner is on its list. Other presets ignore `access`.
+pub fn m1_session_home(
+    s: &Session,
+    blobs: BlobStore,
+    home: Option<&crate::content::Content>,
+    access: Option<&HomeAccess>,
+) -> Result<World, SessionError> {
     let mut w = match s.preset {
         Preset::BallPit { balls } => ball_pit_on(s.line, s.seed, blobs, s.origin, balls),
         Preset::Plane => plane_on(s.line, s.seed, blobs, s.origin),
@@ -228,6 +247,10 @@ pub fn m1_session_with(
     for (i, &(m, perms)) in members.iter().enumerate() {
         let feet = arrival_feet(&w, i);
         w.admit(s.line, m, perms, Frame(0), feet).map_err(SessionError::World)?;
+    }
+    if let (Preset::Home, Some(a)) = (s.preset, access) {
+        w.set_home_access(a.private, &a.invited)
+            .map_err(|e| SessionError::Home(home::HomeError::Refused(format!("its access: {e:?}"))))?;
     }
     Ok(w)
 }

@@ -62,15 +62,29 @@ pub const JOINING: &str = "a player is joining: try again in a moment";
 pub const NOT_OPEN: &str = "this domain is closed: nobody can join it now";
 /// Why a join by address from outside the LAN is refused at "LAN and VPN".
 pub const LAN_ONLY: &str = "this domain takes joins from its LAN and VPN only";
+/// Why a join by address of a key that isn't invited to a Private domain is refused (the Private item). It doesn't
+/// say "private" (@engine-architect's 5): someone without an invite learns nothing about the domain from it.
+pub const NOT_NOW: &str = "you can't join this domain now";
 
 /// The agreed world's access as the opener reads it (pe-world's `Access` row): who may join (Closed when not
-/// joinable), how far joins and browsing reach, whether it is browsable (Q6), and its admins.
+/// joinable), how far joins and browsing reach, whether it is browsable (Q6), whether it is Private and who is invited
+/// (the Private item), and its admins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorldAccess {
     pub visibility: Visibility,
     pub reach: Reach,
     pub browsable: bool,
+    pub private: bool,
+    pub invited: Vec<MemberKey>,
     pub admins: Vec<MemberKey>,
+}
+
+impl WorldAccess {
+    /// Whether a key that isn't a member may join or browse as far as Private goes: always when the domain isn't
+    /// Private, else an invited key or an admin (@coordinator-opus, 2026-12-17: admins are always admitted).
+    pub fn admits_key(&self, key: MemberKey) -> bool {
+        !self.private || self.invited.contains(&key) || self.admins.contains(&key)
+    }
 }
 
 /// [`AccessEdit`]'s last read and when.
@@ -132,6 +146,8 @@ fn random8() -> [u8; 8] {
 #[derive(Default)]
 pub struct Presence {
     state: Mutex<PresentState>,
+    /// (Private) Every session's card on this machine, for the machine-wide ask ([`Presence::here_for`]).
+    here: Mutex<std::collections::BTreeMap<Tag, Here>>,
     /// (One endpoint) The machine's one socket, held weakly: every session of the machine registers on it, and it
     /// closes once the last of them stops ([`Presence::mux`]).
     mux: Mutex<std::sync::Weak<pe_net::mux::Mux>>,
@@ -149,6 +165,20 @@ struct PresentState {
     card: Option<(Vec<u8>, CardVisibility)>,
 }
 
+/// (Private) A session's card as the machine-wide ask answers it ([`Presence::here_for`]).
+#[derive(Clone, Debug)]
+struct Here {
+    card: Vec<u8>,
+    level: CardVisibility,
+    /// While the domain is Private: the keys it admits (its invited list and its members).
+    open_to: Option<Vec<MemberKey>>,
+}
+
+/// The members the last card was made with.
+fn facts_members(last: &Option<(Facts, u64)>) -> Vec<MemberKey> {
+    last.as_ref().map(|(f, _)| f.members.clone()).unwrap_or_default()
+}
+
 impl Presence {
     /// The session with `tag` is present now (`None`: none is). Its card comes with its opener's next tick.
     pub fn set(&self, tag: Option<Tag>) {
@@ -160,6 +190,8 @@ impl Presence {
 
     /// The session with `tag` stopped: if it was the present one, none is now.
     pub fn ended(&self, tag: Tag) {
+        // (Private) Its card leaves the machine-wide ask's answers too.
+        self.here.lock().unwrap_or_else(|e| e.into_inner()).remove(&tag);
         let mut p = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if p.tag == Some(tag) {
             *p = PresentState::default();
@@ -180,6 +212,33 @@ impl Presence {
     fn shown_tag(&self) -> Option<Tag> {
         let p = self.state.lock().unwrap_or_else(|e| e.into_inner());
         p.card.as_ref().and(p.tag)
+    }
+
+    /// (Private) Session `tag`'s card and the level it answers, and, while it is Private, the keys it admits (its
+    /// invited list and its members): what the machine-wide ask answers from. `None` card: it answers nothing.
+    pub(crate) fn offer(&self, tag: Tag, card: Option<(Vec<u8>, CardVisibility)>, open_to: Option<Vec<MemberKey>>) {
+        let mut h = self.here.lock().unwrap_or_else(|e| e.into_inner());
+        match card {
+            Some((card, level)) => {
+                h.insert(tag, Here { card, level, open_to });
+            }
+            None => {
+                h.remove(&tag);
+            }
+        }
+    }
+
+    /// (Private, transport.md 6.10) The answer to the machine-wide ask from `key` at `from`: the signed card of every
+    /// domain on this machine whose own settings admit that key from that source (its level admits the source, and,
+    /// if it is Private, the key is invited or a member), Private ones included, oldest tag first, at most
+    /// `pe_net::browse::MAX_HERE`. The same empty answer whether nothing here is Private or nothing admits the key.
+    pub fn here_for(&self, key: MemberKey, from: std::net::SocketAddr) -> Vec<Vec<u8>> {
+        let h = self.here.lock().unwrap_or_else(|e| e.into_inner());
+        h.values()
+            .filter(|e| e.level.admits(from.ip()) && e.open_to.as_ref().is_none_or(|k| k.contains(&key)))
+            .map(|e| e.card.clone())
+            .take(pe_net::browse::MAX_HERE)
+            .collect()
     }
 
     /// (One endpoint) The machine's mux while any session holds it, else one that `bind` makes, kept for the next
@@ -238,6 +297,11 @@ pub struct Opener {
     /// (Q6) Whether the world was browsable at the last tick, and its reach.
     browsable: bool,
     reach: Reach,
+    /// (The Private item) Whether the world was Private, and its invited list, at the last tick or join request.
+    private: bool,
+    invited: Vec<MemberKey>,
+    /// Whether the last card signed said Private: a change reissues it at the next tick.
+    carded_private: bool,
     next_tick: Option<HostTime>,
     /// The machine's [`Presence`] and this session's own tag, once the session is on the mux (module doc, "Present
     /// at").
@@ -265,6 +329,9 @@ impl Opener {
             visibility: Visibility::Closed,
             browsable: false,
             reach: Reach::Lan,
+            private: false,
+            invited: Vec::new(),
+            carded_private: false,
             next_tick: None,
             presence: None,
             named: None,
@@ -277,6 +344,17 @@ impl Opener {
     /// This session has `tag` on the machine's mux, whose player's presence is `presence` (module doc, "Present at").
     pub fn set_presence(&mut self, presence: Arc<Presence>, tag: Tag) {
         self.presence = Some((presence, tag));
+    }
+
+    /// (Private) The machine's presence, which answers the machine-wide ask, once the session is on the mux.
+    pub fn presence(&self) -> Option<&Arc<Presence>> {
+        self.presence.as_ref().map(|(p, _)| p)
+    }
+
+    /// (Private) Whether a status query may get this session's card: not while the domain is Private, whose card goes
+    /// only by the machine-wide ask (transport.md 6.10).
+    pub fn listed(&self) -> bool {
+        !self.private
     }
 
     /// Where this session's card says the player is present now (module doc): the present session's tag while it
@@ -309,8 +387,22 @@ impl Opener {
             visibility: self.visibility,
             reach: self.reach,
             browsable: self.browsable,
+            private: self.private,
+            invited: self.invited.clone(),
             admins: self.last.as_ref().map(|(f, _)| f.admins.clone()).unwrap_or_default(),
         }
+    }
+
+    /// Whether the domain was Private, and who was invited, as the hook last read them from the agreed world: a join
+    /// by address of a key that isn't a member is judged on them (the Private item).
+    pub fn note_private(&mut self, private: bool, invited: Vec<MemberKey>) {
+        (self.private, self.invited) = (private, invited);
+    }
+
+    /// Whether a key that isn't a member may join as far as Private goes ([`WorldAccess::admits_key`]), as last read:
+    /// an invited key or an admin.
+    pub fn admits_key(&self, key: MemberKey) -> bool {
+        !self.private || self.invited.contains(&key) || self.known().admins.contains(&key)
     }
 
     /// The visibility the hook read from the agreed world at a join request: the join is judged on it.
@@ -351,9 +443,18 @@ impl Opener {
         if let Some(c) = &out {
             self.card = c.clone().zip(self.card_visibility());
         }
-        // Every tick, so a session that just became present hands over the card it has.
+        // Every tick, so a session that just became present hands over the card it has. A Private one hands over
+        // none: no other card may name its tag (a tag is 4 public bytes; the Private item).
         if let Some((presence, own)) = &self.presence {
-            presence.publish(*own, self.card.clone());
+            presence.publish(*own, self.card.clone().filter(|_| !self.private));
+            // Invited keys, members and admins (@coordinator-opus, 2026-12-17: admins are always admitted).
+            let open_to = self.private.then(|| {
+                let mut k = self.invited.clone();
+                k.extend(facts_members(&self.last));
+                k.extend(self.last.as_ref().map(|(f, _)| f.admins.clone()).unwrap_or_default());
+                k
+            });
+            presence.offer(*own, self.card.clone(), open_to);
         }
         out
     }
@@ -385,7 +486,8 @@ impl Opener {
         }
         let stale = self.last.as_ref().is_none_or(|(f, at)| {
             *f != facts || now_unix_s >= at.saturating_add(REISSUE.as_secs()) || now_unix_s < *at
-        }) || self.named != present;
+        }) || self.named != present
+            || self.carded_private != self.private;
         if !rotated && !stale {
             return None;
         }
@@ -426,13 +528,14 @@ impl Opener {
             present,
             line: Some(self.line.0.0),
             browsable: facts.browsable,
-            // The Private item sets it (@browser-eng); carried in the card's flags so its format moves once.
-            private: false,
+            // (The Private item) Display only, like `browsable`: a Private card goes only by the ask.
+            private: self.private,
         };
         match card.sign(&Identity::from_seed(&self.seed)) {
             Ok(bytes) => {
                 self.last = Some((facts, now_unix_s));
                 self.named = present;
+                self.carded_private = self.private;
                 self.cards += 1;
                 Some(Some(bytes))
             }
@@ -656,6 +759,26 @@ pub fn follow(asked: SocketAddr, found: Found, wait: Duration) -> Result<(Socket
     Ok((asked, found))
 }
 
+/// (The Private item, transport.md 6.10) The card of a domain on the machine at `addr` (key `key`) that admits this
+/// machine's key, by the machine-wide ask (`crate::browsing::Browsing::ask_here`): the one with `tag` if one is named,
+/// else the present one's (the card naming no other), else the first. Only cards signed by `key` count. Blocks up to
+/// `browsing::HERE_WAIT`.
+pub fn here_card(addr: SocketAddr, key: MemberKey, tag: Option<Tag>) -> Result<Found, String> {
+    let b = crate::browsing::installed().ok_or("nothing to ask with")?;
+    let start = Instant::now();
+    let cards: Vec<StatusCard> =
+        b.ask_here(addr, key)?.iter().filter_map(|c| StatusCard::verify(c).ok()).filter(|c| c.key == key.0).collect();
+    let pick = match tag {
+        Some(t) => cards.into_iter().find(|c| c.tag == t),
+        None => {
+            let present = cards.iter().position(|c| c.present.is_none()).unwrap_or(0);
+            cards.into_iter().nth(present)
+        }
+    };
+    let card = pick.ok_or_else(|| format!("no domain at {addr} admits this machine"))?;
+    Ok(Found { card, from: addr, rtt: start.elapsed(), also: Vec::new() })
+}
+
 /// Query `addr`, follow its card to where its player is present ([`follow`]), and make the invite that card stands
 /// for, or say why it can't be joined. `pinned`: a favourite's key, which the card must carry (the key-changed warning
 /// is the caller's, before it passes `None` to join anyway).
@@ -666,7 +789,15 @@ pub fn resolve(addr: SocketAddr, pinned: Option<MemberKey>) -> Result<(Invite, F
 /// [`resolve`], or with `tag` the session of the machine at `addr` that has it ([`Target::Session`]): its card is
 /// asked for by the tag and not followed, since the row named that domain and no other.
 pub fn resolve_in(addr: SocketAddr, pinned: Option<MemberKey>, tag: Option<Tag>) -> Result<(Invite, Found), String> {
-    let first = query_for(addr, tag, T_STATUS_WAIT)?;
+    // (The Private item) Nothing answering a status query, a known key asks the machine which of its domains admit
+    // this one: a Private domain's card goes only that way (transport.md 6.10).
+    let first = match query_for(addr, tag, T_STATUS_WAIT) {
+        Ok(f) => f,
+        Err(e) => match pinned {
+            Some(k) => here_card(addr, k, tag).map_err(|_| e)?,
+            None => return Err(e),
+        },
+    };
     // The saved key first, so a card with another key draws no query to the port it names (@neon-reviewer's Low 4 on
     // 6ba82d7c7); a followed card carries the same key.
     if let Some(k) = pinned
@@ -694,6 +825,8 @@ pub struct AccessNow {
     pub reach: Reach,
     pub joinable: bool,
     pub browsable: bool,
+    /// (The Private item) Invite only.
+    pub private: bool,
 }
 
 impl AccessNow {
@@ -709,6 +842,7 @@ pub enum AccessField {
     Joinable,
     Reach,
     Browsable,
+    Private,
 }
 
 /// The last change's result of each setting, for the page and the console.
@@ -717,6 +851,7 @@ pub struct AccessStatus {
     pub joinable: Option<String>,
     pub reach: Option<String>,
     pub browsable: Option<String>,
+    pub private: Option<String>,
 }
 
 impl AccessStatus {
@@ -725,6 +860,7 @@ impl AccessStatus {
             AccessField::Joinable => &mut self.joinable,
             AccessField::Reach => &mut self.reach,
             AccessField::Browsable => &mut self.browsable,
+            AccessField::Private => &mut self.private,
         }
     }
 }
@@ -739,6 +875,8 @@ pub struct AccessEdit {
     status: Arc<Mutex<AccessStatus>>,
     /// The last read and when, so a page drawn every frame asks pe-api at most every [`ACCESS_READ_EVERY`].
     read: Mutex<AccessRead>,
+    /// (The Private item) The invited list's last read and when, as `read`.
+    invited: Mutex<Option<(Instant, Vec<MemberKey>)>>,
 }
 
 /// How long a change is asked again while pe-api answers not ready or rate limited.
@@ -871,17 +1009,29 @@ fn carry_tx((reach, joinable): (Reach, bool), now: AccessNow) -> Option<Transact
     })
 }
 
+/// A home setting `domain.toml` carries into the world ([`carry_browsable`]; a home's Private and invited list are
+/// set by its genesis instead): its name for the log, how to read it from the world's access, and how to change it.
+#[derive(Clone, Copy)]
+struct Carried {
+    name: &'static str,
+    read: fn(&AccessNow) -> bool,
+    set: fn(&AccessEdit, bool),
+}
+
+const BROWSABLE: Carried = Carried { name: "browsable", read: |a| a.browsable, set: AccessEdit::set_browsable };
+
 /// (Q6) A home this machine opened takes its `domain.toml`'s browsable (`crate::home::Settings::browsable`): one admin
 /// edit when the world's differs, on a thread of its own, as [`carry_over`]. `done` is set once the carry has ended,
 /// with the world seen at `want`, or seen already there, or given up after [`ACCESS_RETRY`]: the home's saver writes
 /// the world's value back only from then on, so a save before the carry can't undo the file, and a change made any
 /// time after it is kept (@design-reviewer's M on cf7a65e18).
 pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<std::sync::atomic::AtomicBool>) {
-    carry_browsable_within(access, want, done, ACCESS_RETRY);
+    carry_within(BROWSABLE, access, want, done, ACCESS_RETRY);
 }
 
-/// [`carry_browsable`], giving up after `limit` (a test's shorter one).
-fn carry_browsable_within(
+/// [`carry_browsable`] (`what`), giving up after `limit` (a test's shorter one).
+fn carry_within(
+    what: Carried,
     access: &Arc<AccessEdit>,
     want: bool,
     done: Arc<std::sync::atomic::AtomicBool>,
@@ -889,22 +1039,23 @@ fn carry_browsable_within(
 ) {
     let access = access.clone();
     let finish = done.clone();
-    let spawned = std::thread::Builder::new().name("pe-browsable-carry".into()).spawn(move || {
+    let name = what.name;
+    let spawned = std::thread::Builder::new().name(format!("pe-{name}-carry")).spawn(move || {
         let end = Instant::now() + limit;
         let mut asked = false;
         loop {
             match access.read_now() {
-                Ok(now) if now.browsable == want => break,
+                Ok(now) if (what.read)(&now) == want => break,
                 Ok(_) if !asked => {
-                    access.set_browsable(want);
+                    (what.set)(&access, want);
                     asked = true;
                 }
                 Err(e) if Instant::now() >= end => {
-                    crate::err!("address: browsable stays as the world has it ({e})");
+                    crate::err!("address: {name} stays as the world has it ({e})");
                     break;
                 }
                 _ if Instant::now() >= end => {
-                    crate::err!("address: the home's browsable didn't take; the world's is kept from now on");
+                    crate::err!("address: the home's {name} didn't take; the world's is kept from now on");
                     break;
                 }
                 _ => {}
@@ -914,7 +1065,7 @@ fn carry_browsable_within(
         finish.store(true, std::sync::atomic::Ordering::Release);
     });
     if let Err(e) = spawned {
-        crate::err!("address: the home's browsable didn't carry over ({e})");
+        crate::err!("address: the home's {name} didn't carry over ({e})");
         done.store(true, std::sync::atomic::Ordering::Release);
     }
 }
@@ -933,6 +1084,7 @@ pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit>
         caller: crate::spawn::person(member),
         status: Arc::new(Mutex::new(AccessStatus::default())),
         read: Mutex::new(None),
+        invited: Mutex::new(None),
     })
 }
 
@@ -980,9 +1132,28 @@ pub fn browsable_tx(on: bool) -> Transaction {
     access_tx("browsable", u32::from(on), if on { "Browsable: on" } else { "Browsable: off" })
 }
 
+/// (The Private item) The Private change's transaction: `/World settings`' `Access.private`. Turning it on puts every
+/// member of its frame on the invited list (pe-world's apply).
+pub fn private_tx(on: bool) -> Transaction {
+    access_tx("private", u32::from(on), if on { "Private: on" } else { "Private: off" })
+}
+
 /// On or off, as the page and the console say it.
 fn on_off(on: bool) -> &'static str {
     if on { "on" } else { "off" }
+}
+
+/// (The Private item) The keys of an `Invited` row as pe-api shows it (`count`, then `keys` as member ids), the first
+/// `count`; empty for anything else.
+fn invited_of(row: Option<&serde_json::Value>) -> Vec<MemberKey> {
+    let Some(row) = row else { return Vec::new() };
+    let n = row["count"].as_u64().map_or(0, |n| n as usize).min(pe_world::components::MAX_INVITED);
+    let keys = row["keys"].as_array().map(|a| a.as_slice()).unwrap_or_default();
+    keys.iter()
+        .take(n)
+        .filter_map(|k| pe_seams::world_api::MemberId::parse(k.as_str()?))
+        .map(|m| MemberKey(m.0))
+        .collect()
 }
 
 impl AccessEdit {
@@ -998,12 +1169,35 @@ impl AccessEdit {
             .map(|v| v["objects"][0]["components"]["Access"].clone());
         let field = |name: &str| row.as_ref().and_then(|a| a[name].as_u64()).and_then(|c| u32::try_from(c).ok());
         let reach = field("reach").and_then(Reach::of_code);
-        match (reach, field("joinable"), field("browsable")) {
-            (Some(reach), Some(j @ 0..=1), Some(b @ 0..=1)) => {
-                Ok(AccessNow { reach, joinable: j == 1, browsable: b == 1 })
+        match (reach, field("joinable"), field("browsable"), field("private")) {
+            (Some(reach), Some(j @ 0..=1), Some(b @ 0..=1), Some(p @ 0..=1)) => {
+                Ok(AccessNow { reach, joinable: j == 1, browsable: b == 1, private: p == 1 })
             }
             _ => Err("this world has no Access row: nobody can join it".into()),
         }
+    }
+
+    /// (The Private item) The domain's invited keys, from pe-api's `Invited` row on the settings object (empty without
+    /// one), read again at most every [`ACCESS_READ_EVERY`].
+    pub fn invited_cached(&self) -> Vec<MemberKey> {
+        let mut r = self.invited.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, v)) = &*r
+            && at.elapsed() < ACCESS_READ_EVERY
+        {
+            return v.clone();
+        }
+        let q: Query =
+            serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": ["Invited"]}))
+                .expect("a query");
+        let row = self
+            .api
+            .query(&self.caller, &q)
+            .ok()
+            .and_then(|r| serde_json::to_value(&r).ok())
+            .map(|v| v["objects"][0]["components"]["Invited"].clone());
+        let v = invited_of(row.as_ref());
+        *r = Some((Instant::now(), v.clone()));
+        v
     }
 
     /// The world's join setting now (Closed when not joinable), from pe-api; an error without an Access row.
@@ -1077,6 +1271,16 @@ impl AccessEdit {
         });
     }
 
+    /// (The Private item) Change Private: one pe-api edit (only an admin's is applied). Turning it on puts every member
+    /// then on the invited list.
+    pub fn set_private(&self, on: bool) {
+        let what = on_off(on);
+        self.apply(private_tx(on), AccessField::Private, format!("Private: turning it {what}…"), move |r| match r {
+            Ok(()) => format!("Private: {what} (every member takes it at this change's frame)"),
+            Err(e) => refused("Private", e),
+        });
+    }
+
     /// Applies `tx` on a thread of its own, asked again while pe-api answers not ready or rate limited, for up to
     /// [`ACCESS_RETRY`]; `field`'s line on the page says `pending`, then what `said` makes of the outcome.
     fn apply(
@@ -1122,7 +1326,7 @@ impl AccessEdit {
     /// The console's `visibility` (the settings now), `visibility closed|lan|internet` (the old one-word change),
     /// `visibility joinable on|off`, `visibility network lan|anyone` and `visibility browsable on|off`.
     pub fn on_command(&self, args: &str) -> Result<String, String> {
-        const USAGE: &str = "say closed, lan, internet, `joinable on|off`, `network lan|anyone` or `browsable on|off`";
+        const USAGE: &str = "say closed, lan, internet, `joinable on|off`, `network lan|anyone`, `browsable on|off` or `private on|off`";
         let words: Vec<&str> = args.split_whitespace().collect();
         let on = |w: &str| match w.to_ascii_lowercase().as_str() {
             "on" => Some(true),
@@ -1132,11 +1336,12 @@ impl AccessEdit {
         match words.as_slice() {
             [] => self.read_now().map(|a| {
                 format!(
-                    "joinable: {}, network: {}, browsable: {} (`visibility joinable on|off`, `visibility network \
-                     lan|anyone`, `visibility browsable on|off`)",
+                    "joinable: {}, network: {}, browsable: {}, private: {} (`visibility joinable on|off`, \
+                     `visibility network lan|anyone`, `visibility browsable on|off`, `visibility private on|off`)",
                     on_off(a.joinable),
                     a.reach.label(),
-                    on_off(a.browsable)
+                    on_off(a.browsable),
+                    on_off(a.private)
                 )
             }),
             ["joinable", w] => on(w)
@@ -1147,6 +1352,9 @@ impl AccessEdit {
                 .map(|b| self.set_browsable(b))
                 .map(|()| format!("browsable {w}: queued"))
                 .ok_or_else(|| USAGE.into()),
+            ["private", w] => {
+                on(w).map(|p| self.set_private(p)).map(|()| format!("private {w}: queued")).ok_or_else(|| USAGE.into())
+            }
             ["network", w] => Reach::parse(w)
                 .map(|r| self.set_reach(r))
                 .map(|()| format!("network {w}: queued"))
@@ -1301,7 +1509,7 @@ mod tests {
             let access = make_access(stub.clone(), me);
             let done = Arc::new(AtomicBool::new(false));
             let t0 = Instant::now();
-            carry_browsable_within(&access, true, done.clone(), limit);
+            carry_within(BROWSABLE, &access, true, done.clone(), limit);
             while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(10) {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -1343,7 +1551,7 @@ mod tests {
         assert_eq!(read_carried(&path), (Reach::Lan, true));
         let _ = std::fs::remove_dir_all(dir);
         // The session's first edit: only the settings where the world's differ.
-        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false };
+        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, private: false };
         let ops = |c, w| carry_tx(c, w).map(|t| t.ops.len());
         assert_eq!(ops((Reach::Anyone, true), world), Some(1));
         assert_eq!(ops((Reach::Anyone, false), world), Some(2));
@@ -1433,6 +1641,104 @@ mod tests {
         presence.set(Some(two));
         presence.ended(two);
         assert_eq!((presence.tag(), presence.card()), (None, None));
+    }
+
+    /// (Private, transport.md 6.10) A Private domain's card says so and answers no status query (`listed` false), and
+    /// no other card of the machine names its tag while it is present. Switching Private on or off reissues the card
+    /// at the next tick. The machine-wide ask answers every domain whose own settings admit the asker: a domain that
+    /// isn't Private to any key its level admits from that source, a Private one only to its invited keys and members;
+    /// the same empty answer when none does; an ended session's card leaves the answers.
+    #[test]
+    fn a_private_card_goes_only_by_the_ask_to_the_keys_it_admits() {
+        let presence = Arc::new(Presence::default());
+        let (one, two) = ([1, 1, 1, 1], [2, 2, 2, 2]);
+        let (mut private, me) = opener();
+        private.set_presence(presence.clone(), one);
+        let (mut open, _) = opener();
+        open.set_presence(presence.clone(), two);
+        presence.set(Some(one));
+        let (friend, stranger) = (MemberKey([7; 32]), MemberKey([8; 32]));
+        let card = |o: &mut Opener, t: i64| {
+            o.tick(s(t), 1_000 + t as u64, facts(Visibility::Lan, vec![me]));
+            o.card.as_ref().map(|(b, _)| StatusCard::verify(b).unwrap())
+        };
+        // Not Private yet: listed, and the other card names the present one.
+        assert_eq!(card(&mut private, 0).map(|c| c.private), Some(false));
+        assert!(private.listed());
+        assert_eq!(card(&mut open, 0).map(|c| c.present), Some(Some(one)));
+        // Private on: the card is reissued at the next tick and says so, it isn't listed, and the present card's tag
+        // goes from the other card.
+        private.note_private(true, vec![friend]);
+        assert!(!private.listed());
+        assert_eq!(card(&mut private, 1).map(|c| c.private), Some(true), "reissued at once");
+        assert_eq!(card(&mut open, 1).map(|c| c.present), Some(None), "no card names a Private domain's tag");
+        // The ask: the open domain to anyone its level admits; the Private one to its invited key and its member.
+        let lan: SocketAddr = "10.0.0.3:5".parse().unwrap();
+        let public: SocketAddr = "203.0.113.9:5".parse().unwrap();
+        let labels = |key, from| -> Vec<bool> {
+            presence.here_for(key, from).iter().map(|b| StatusCard::verify(b).unwrap().private).collect()
+        };
+        assert_eq!(labels(friend, lan), [true, false], "invited: both, the Private one's tag first");
+        assert_eq!(labels(me, lan), [true, false], "a member: both");
+        assert_eq!(labels(stranger, lan), [false], "not invited: only the open one");
+        assert!(labels(friend, public).is_empty(), "a LAN level admits no public source, Private or not");
+        // The same answer from every machine (@fable-reviewer's 4): one with nothing Private, and one whose Private
+        // domain doesn't admit the key, both answer a key nothing admits with the same empty list.
+        let nothing_private = Presence::default();
+        let closed_only = Presence::default();
+        closed_only.offer(two, None, None);
+        assert_eq!(nothing_private.here_for(stranger, lan), closed_only.here_for(stranger, lan));
+        let only_private = Presence::default();
+        only_private.offer(
+            one,
+            presence.here.lock().unwrap().get(&one).map(|h| (h.card.clone(), h.level)),
+            Some(vec![]),
+        );
+        assert_eq!(only_private.here_for(stranger, lan), nothing_private.here_for(stranger, lan), "byte for byte");
+        assert!(only_private.here_for(stranger, lan).is_empty());
+        // Ended: its card leaves.
+        presence.ended(one);
+        assert_eq!(labels(friend, lan), [false]);
+        // Off again: reissued, listed.
+        private.note_private(false, vec![friend]);
+        assert_eq!(card(&mut private, 2).map(|c| c.private), Some(false));
+        assert!(private.listed());
+    }
+
+    /// (The Private item; @coordinator-opus, 2026-12-17) Admins are always admitted: a Private domain admits an
+    /// invited key or an admin, whether or not it is a member now, and the machine-wide ask answers an admin too.
+    #[test]
+    fn a_private_domain_admits_its_admins_as_well_as_its_invited() {
+        let (boss, friend, stranger) = (MemberKey([1; 32]), MemberKey([2; 32]), MemberKey([3; 32]));
+        let a = WorldAccess {
+            visibility: Visibility::Lan,
+            reach: Reach::Lan,
+            browsable: true,
+            private: true,
+            invited: vec![friend],
+            admins: vec![boss],
+        };
+        assert!(a.admits_key(boss) && a.admits_key(friend) && !a.admits_key(stranger));
+        let (mut o, me) = opener();
+        let presence = Arc::new(Presence::default());
+        o.set_presence(presence.clone(), [4, 4, 4, 4]);
+        o.note_private(true, vec![friend]);
+        let f = Facts { admins: vec![me, boss], ..facts(Visibility::Lan, vec![me]) };
+        o.tick(s(0), 1_000, f);
+        assert!(o.admits_key(boss) && o.admits_key(friend) && !o.admits_key(stranger));
+        let lan: SocketAddr = "10.0.0.3:5".parse().unwrap();
+        assert_eq!(presence.here_for(boss, lan).len(), 1, "an admin who isn't here gets the card");
+        assert!(presence.here_for(stranger, lan).is_empty());
+    }
+
+    /// (The Private item) The invited list as pe-api shows it: the first `count` member ids; nothing for anything else.
+    #[test]
+    fn the_invited_list_reads_its_first_count_keys() {
+        let id = |b: u8| pe_seams::world_api::MemberId::from(MemberKey([b; 32])).to_string();
+        let row = json!({"count": 2, "keys": [id(1), id(2), id(0)]});
+        assert_eq!(invited_of(Some(&row)), [MemberKey([1; 32]), MemberKey([2; 32])]);
+        assert!(invited_of(None).is_empty());
+        assert!(invited_of(Some(&json!({"count": 1, "keys": ["not an id"]}))).is_empty());
     }
 
     #[test]

@@ -32,11 +32,13 @@ use crate::settings::{SettingValue, Settings, player_key};
 /// The page's first button id (the Sessions page's end below, My Domain's 0x100000 above).
 pub const BASE: u32 = 0x3_0000;
 /// Ids per player.
-const PER: u32 = 4;
+const PER: u32 = 5;
 const QUIETER: u32 = 0;
 const LOUDER: u32 = 1;
 const MUTE: u32 = 2;
 const TAKE: u32 = 3;
+/// (The Private item) Invite this player to the domain, or take the invite back.
+const INVITE: u32 = 4;
 /// The most slots before the page starts over.
 const SLOTS: u32 = 0x1000;
 const LAST: u32 = BASE + SLOTS * PER;
@@ -79,6 +81,8 @@ pub struct PeoplePage {
     split: Vec<crate::desync_choice::Row>,
     /// A Take their world being held, and how far, in percent.
     fill: Option<(u32, u8)>,
+    /// (The Private item) The domain's invited keys while it has an Access row to invite to; `None`: no Invite.
+    invited: Option<Vec<MemberKey>>,
 }
 
 impl Default for PeoplePage {
@@ -89,6 +93,7 @@ impl Default for PeoplePage {
             message: None,
             split: Vec::new(),
             fill: None,
+            invited: None,
         }
     }
 }
@@ -126,6 +131,12 @@ impl PeoplePage {
         *self.slots.entry(*k).or_insert(next)
     }
 
+    /// (The Private item) The domain's invited keys, while it has an Access row (each row then offers Invite or
+    /// Remove); `None` offers none.
+    pub fn set_invited(&mut self, invited: Option<Vec<MemberKey>>) {
+        self.invited = invited;
+    }
+
     /// The split rows to show (crate::desync_choice's view).
     pub fn set_split(&mut self, rows: Vec<crate::desync_choice::Row>) {
         self.split = rows;
@@ -156,12 +167,17 @@ impl PeoplePage {
                 Row { text: name(&r.who), detail: r.detail.clone(), dim: false, buttons }
             })
             .collect();
+        let invited = self.invited.clone();
+        let invite = |id: u32, k: &MemberKey| {
+            invited.as_ref().map(|i| Button::new(id + INVITE, if i.contains(k) { "Remove" } else { "Invite" }))
+        };
         let rows = others
             .iter()
             .map(|k| {
                 let id = BASE + self.slot(k) * PER;
                 let Some(s) = settings else {
-                    return Row { text: name(k), detail: "Voice isn't running".into(), dim: true, buttons: Vec::new() };
+                    let buttons = invite(id, k).into_iter().collect();
+                    return Row { text: name(k), detail: "Voice isn't running".into(), dim: true, buttons };
                 };
                 let (volume, muted) = player(s, k);
                 let detail = if muted { format!("Muted (voice {volume}%)") } else { format!("Voice {volume}%") };
@@ -173,7 +189,10 @@ impl PeoplePage {
                         Button { id: id + QUIETER, label: "Quieter".into(), enabled: volume > 0 },
                         Button { id: id + LOUDER, label: "Louder".into(), enabled: volume < MAX },
                         Button::new(id + MUTE, if muted { "Unmute" } else { "Mute" }),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(invite(id, k))
+                    .collect(),
                 }
             })
             .collect();
@@ -198,6 +217,15 @@ impl PeoplePage {
     pub fn press(&mut self, id: u32, settings: Option<&Settings>) -> Option<String> {
         let (slot, action) = ((id - BASE) / PER, (id - BASE) % PER);
         let k = *self.slots.iter().find(|(_, s)| **s == slot)?.0;
+        // (The Private item) The present session writes it at its next frame (crate::invite).
+        if action == INVITE {
+            let on = !self.invited.as_ref()?.contains(&k);
+            crate::invite::ask(k, on);
+            let said =
+                if on { format!("Inviting {}…", name(&k)) } else { format!("Taking back {}'s invite…", name(&k)) };
+            self.message = Some(said.clone());
+            return Some(said);
+        }
         let s = settings?;
         let (volume, muted) = player(s, &k);
         let (key, value, said) = match action {
@@ -241,6 +269,25 @@ mod tests {
 
     fn ids(spec: &ListSpec, row: usize) -> Vec<(u32, String, bool)> {
         spec.sections[0].rows[row].buttons.iter().map(|b| (b.id, b.label.clone(), b.enabled)).collect()
+    }
+
+    /// (The Private item) While the domain has an Access row, each player's row offers Invite, or Remove once invited,
+    /// voice or not; a press asks the present session to write it (crate::invite). Without one, no such button.
+    #[test]
+    fn a_player_s_row_offers_invite_or_remove_while_there_is_a_domain_to_invite_to() {
+        let mut p = PeoplePage::default();
+        let label = |spec: &ListSpec, row: usize| spec.sections[0].rows[row].buttons.last().map(|b| b.label.clone());
+        let spec = p.spec(&[A, B], None);
+        assert!(spec.sections[0].rows.iter().all(|r| r.buttons.is_empty()), "no Access row: no Invite");
+        p.set_invited(Some(vec![A]));
+        let spec = p.spec(&[A, B], None);
+        assert_eq!((label(&spec, 0).as_deref(), label(&spec, 1).as_deref()), (Some("Remove"), Some("Invite")));
+        let s = Settings::in_memory();
+        let spec = p.spec(&[A, B], Some(&s));
+        assert_eq!(label(&spec, 1).as_deref(), Some("Invite"), "beside the voice buttons");
+        let invite = spec.sections[0].rows[1].buttons.last().unwrap().id;
+        assert!(p.press(invite, Some(&s)).is_some_and(|m| m.starts_with("Inviting")));
+        assert!(crate::invite::take().contains(&(B, true)));
     }
 
     /// Each other player gets a row with Quieter, Louder and Mute; the presses change the local store's per-player

@@ -43,6 +43,9 @@ use pe_net_crypto::status::Tag;
 
 /// How often the poller asks again while the page is open.
 pub const ROUND: Duration = Duration::from_secs(3);
+/// (The Private item) A recent player whose machine answers no status query is asked by the machine-wide ask once when
+/// the page opens, and again at most this often while it stays open (@fable-reviewer's Q2).
+pub const HERE_EVERY: Duration = Duration::from_secs(60);
 /// A LAN domain not heard for this long leaves the list.
 pub const LAN_GONE: Duration = Duration::from_secs(10);
 /// The most LAN domains listed.
@@ -230,6 +233,9 @@ pub struct Row {
     pub player: Option<MemberKey>,
     /// (One endpoint) Its card's session tag: what a join or a browse of this row names.
     pub tag: Option<Tag>,
+    /// (The Private item) A recent player's card that came by the machine-wide ask, not a status query: its domain
+    /// admits this machine ("Private (you're invited)").
+    pub invited: bool,
 }
 
 /// What the page shows. `version` moves whenever anything in it changes.
@@ -412,6 +418,13 @@ fn poll(
     let mut fav: BTreeMap<String, (Row, u64)> = BTreeMap::new();
     // Recent players' latest answers, by player, with the round they came in.
     let mut heard: BTreeMap<MemberKey, (Row, u64)> = BTreeMap::new();
+    // (The Private item) Recent players' cards by the machine-wide ask, when each was last asked, and the answers
+    // coming back from the asks' own threads (an ask takes seconds).
+    let mut invited: BTreeMap<MemberKey, Row> = BTreeMap::new();
+    let mut asked_here: BTreeMap<MemberKey, Instant> = BTreeMap::new();
+    let (here_tx, here_rx) =
+        std::sync::mpsc::channel::<(MemberKey, SocketAddr, Result<crate::address::Found, String>)>();
+    let mut was_open = false;
     let mut round = 0u64;
     // Whom each unicast query asked for: favourites by their address text, recent players by key (one address may be
     // both, and is asked once).
@@ -424,8 +437,14 @@ fn poll(
     while !stop.load(Ordering::Acquire) {
         recent.lock().unwrap_or_else(|e| e.into_inner()).save_if_changed(dir);
         if !open.load(Ordering::Acquire) {
+            was_open = false;
             std::thread::sleep(Duration::from_millis(100));
             continue;
+        }
+        // (The Private item) A page just opened asks each recent player again.
+        if !was_open {
+            asked_here.clear();
+            was_open = true;
         }
         round += 1;
         let saved = favourites.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -446,6 +465,32 @@ fn poll(
         for b in broadcasts() {
             let q = asker.ask(host(), b, random8(), true);
             let _ = socket.send_to(&q, b);
+        }
+        // (The Private item) The machine-wide ask's answers, then new asks: a recent player that answered no status
+        // query for two rounds, once when the page opened and at most every HERE_EVERY after. Never for the LAN.
+        while let Ok((key, at, found)) = here_rx.try_recv() {
+            match found {
+                Ok(f) => {
+                    let mut row = Row { address: at.to_string(), player: Some(key), invited: true, ..Row::empty() };
+                    fill(&mut row, &f.card, at, f.rtt, crate::net::unix_now());
+                    invited.insert(key, row);
+                }
+                Err(_) => {
+                    invited.remove(&key);
+                }
+            }
+        }
+        if crate::browsing::installed().is_some() {
+            for p in &players {
+                let silent = heard.get(&p.key).is_none_or(|(_, r)| round.saturating_sub(*r) >= 2);
+                let due = asked_here.get(&p.key).is_none_or(|at| at.elapsed() >= HERE_EVERY);
+                let Some(&at) = p.addrs.first().filter(|_| silent && due && me != Some(p.key)) else { continue };
+                asked_here.insert(p.key, Instant::now());
+                let (tx, key) = (here_tx.clone(), p.key);
+                let _ = std::thread::Builder::new().name("pe-browse-here".into()).spawn(move || {
+                    let _ = tx.send((key, at, crate::address::here_card(at, key, None)));
+                });
+            }
         }
         let until = Instant::now() + ROUND;
         while Instant::now() < until && !stop.load(Ordering::Acquire) {
@@ -530,9 +575,9 @@ fn poll(
                 }
                 Origin::Lan(_) => {}
             }
-            publish(listing, &saved, &fav, &players, &heard, &mut lan, round);
+            publish(listing, &saved, &fav, &players, &heard, &invited, &mut lan, round);
         }
-        publish(listing, &saved, &fav, &players, &heard, &mut lan, round);
+        publish(listing, &saved, &fav, &players, &heard, &invited, &mut lan, round);
     }
 }
 
@@ -590,6 +635,7 @@ impl Row {
             favourite: false,
             player: None,
             tag: None,
+            invited: false,
         }
     }
 }
@@ -599,9 +645,11 @@ pub const NOT_ANSWERING: &str = "not answering";
 
 /// A recent player's row: its latest answer if it came within the last two rounds, else [`NOT_ANSWERING`] (offline,
 /// or in a domain that takes no joins, which answers nobody).
-fn recent_row(p: &crate::recent::Player, answer: Option<&(Row, u64)>, round: u64) -> Row {
+fn recent_row(p: &crate::recent::Player, answer: Option<&(Row, u64)>, invited: Option<&Row>, round: u64) -> Row {
     match answer.filter(|(_, r)| round.saturating_sub(*r) < 2) {
         Some((row, _)) => row.clone(),
+        // (The Private item) No status answer, but the machine-wide ask found a domain that admits this machine.
+        None if let Some(row) = invited => row.clone(),
         None => Row {
             address: p.addrs.first().map(SocketAddr::to_string).unwrap_or_default(),
             not_joinable: Some(NOT_ANSWERING.into()),
@@ -630,12 +678,14 @@ fn publish(
     fav: &BTreeMap<String, (Row, u64)>,
     players: &[crate::recent::Player],
     heard: &BTreeMap<MemberKey, (Row, u64)>,
+    invited: &BTreeMap<MemberKey, Row>,
     lan: &mut BTreeMap<(MemberKey, Tag), (Row, Instant)>,
     round: u64,
 ) {
     lan.retain(|_, (_, at)| at.elapsed() < LAN_GONE);
     let favourites: Vec<Row> = saved.list.iter().map(|f| favourite_row(f, fav.get(&f.address), round)).collect();
-    let recent: Vec<Row> = players.iter().map(|p| recent_row(p, heard.get(&p.key), round)).collect();
+    let recent: Vec<Row> =
+        players.iter().map(|p| recent_row(p, heard.get(&p.key), invited.get(&p.key), round)).collect();
     let mut lan_rows: Vec<Row> = lan
         .values()
         .map(|(r, _)| r.clone())
@@ -743,6 +793,7 @@ mod tests {
             favourite: true,
             player: None,
             tag: None,
+            invited: false,
         };
         let r = favourite_row(&f, Some(&(answered.clone(), 4)), 5);
         assert!(r.key_changed);
@@ -750,20 +801,23 @@ mod tests {
         assert_eq!(favourite_row(&f, Some(&(answered, 3)), 5).not_joinable.as_deref(), Some("no answer"));
     }
 
-    /// A recent player's row (U3 a, 11-30): its own machine's latest answer within two rounds, else "not answering",
-    /// at its first address, still naming the player.
+    /// A recent player's row (U3 a, 11-30): its own machine's latest answer within two rounds, else (the Private item)
+    /// the card the machine-wide ask found, else "not answering", at its first address, still naming the player.
     #[test]
     fn a_recent_player_with_no_answer_for_two_rounds_is_not_answering() {
         let at: SocketAddr = "10.0.0.7:24642".parse().unwrap();
         let p = crate::recent::Player { key: MemberKey([7; 32]), addrs: vec![at], seen_unix: 1 };
-        let quiet = recent_row(&p, None, 5);
+        let quiet = recent_row(&p, None, None, 5);
         assert_eq!(
             (quiet.player, quiet.address.as_str(), quiet.not_joinable.as_deref()),
             (Some(p.key), "10.0.0.7:24642", Some(NOT_ANSWERING))
         );
         let answered = Row { label: "Sam's domain".into(), at: Some(at), player: Some(p.key), ..Row::empty() };
-        assert_eq!(recent_row(&p, Some(&(answered.clone(), 4)), 5), answered);
-        assert_eq!(recent_row(&p, Some(&(answered, 3)), 5).not_joinable.as_deref(), Some(NOT_ANSWERING));
+        assert_eq!(recent_row(&p, Some(&(answered.clone(), 4)), None, 5), answered);
+        assert_eq!(recent_row(&p, Some(&(answered.clone(), 3)), None, 5).not_joinable.as_deref(), Some(NOT_ANSWERING));
+        let private = Row { label: "Sam's home".into(), invited: true, ..answered.clone() };
+        assert_eq!(recent_row(&p, Some(&(answered.clone(), 3)), Some(&private), 5), private, "the ask's card");
+        assert_eq!(recent_row(&p, Some(&(answered.clone(), 4)), Some(&private), 5), answered, "a status answer first");
     }
 
     /// A favourite added by address is pinned to the key of its first verified answer; a later answer with another
@@ -793,6 +847,7 @@ mod tests {
             favourite: true,
             player: None,
             tag: None,
+            invited: false,
         };
         assert!(favourite_row(&saved, Some(&(answered_b, 1)), 1).key_changed);
         let _ = std::fs::remove_dir_all(&dir);

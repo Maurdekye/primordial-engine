@@ -5005,3 +5005,45 @@ fn a_plain_member_s_departure_of_another_key_is_a_forged_claim_and_its_own_or_an
     assert!(matches!(outcome, Some(Outcome::Applied { .. })), "A's departure of B: {outcome:?}");
     assert!(a_hand && !b_hand, "A's departure of B takes B's hand, A's stays");
 }
+
+/// (The Private item, @engine-architect's 4; @coordinator-opus, 2026-12-17) Any removal of a member takes its key
+/// off a Private domain's invited list at the removal's apply, so it can't join again until an admin invites it again:
+/// an admin's kick of B, and B's forged kick of A (B, not an admin, goes). B's own leave keeps its invite.
+#[test]
+fn a_kick_takes_the_kicked_key_off_the_invited_list_and_a_leave_keeps_it() {
+    let keys = keys();
+    let (ka, kb) = (keys.key(0), keys.key(1));
+    let world = || {
+        let mut w = with_bs_hand();
+        w.create(oid(900), None, ka, GENESIS).expect("the settings object");
+        let private = pe_world::components::Access { private: 1, ..Default::default() };
+        w.set_access(oid(900), private).expect("its access row");
+        w.add_invited([ka, kb]).expect("both invited");
+        w
+    };
+    let mut a = EntryBuilder::new(&keys, 0);
+    let kick = a.next(
+        Class::Protocol,
+        Frame(10),
+        pe_seams::Remove { key: kb, reason: pe_seams::RemoveReason::Admin }.encode(),
+    );
+    let mut b = EntryBuilder::new(&keys, 1);
+    let forged = b.next(
+        Class::Protocol,
+        Frame(10),
+        pe_seams::Remove { key: ka, reason: pe_seams::RemoveReason::Admin }.encode(),
+    );
+    let (_, leave) = grab_then_leave();
+    for (entry, want) in [(kick, vec![ka]), (forged, vec![ka]), (leave, vec![ka, kb])] {
+        let mut s = Source::default();
+        s.add(entry.clone());
+        let mut r = replica_of(world());
+        r.advance(Frame(20), &mut s);
+        assert_eq!(r.faults(), 0);
+        assert!(matches!(r.outcome(&entry.id()).map(|o| o.1), Some(Outcome::Applied { .. })));
+        let w = r.world().world();
+        assert!(!w.permits(kb, 0), "B is gone");
+        assert_eq!(w.invited(), want);
+        assert_eq!((w.admits_key(kb), w.admits_key(ka)), (want.contains(&kb), true));
+    }
+}

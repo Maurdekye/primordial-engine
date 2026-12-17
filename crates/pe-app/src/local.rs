@@ -560,6 +560,20 @@ pub fn away(
     send_input(chain, agree, domain, p, &Input::Away { body })
 }
 
+/// (The Private item) Sends `Invite { key }` (`on`) or `Uninvite { key }` at stamp `p`: the world applies it only from
+/// an admin. `None` if agreement didn't take it.
+pub fn invite(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    key: MemberKey,
+    on: bool,
+) -> Option<EntryRef> {
+    let input = if on { Input::Invite { key } } else { Input::Uninvite { key } };
+    send_input(chain, agree, domain, p, &input)
+}
+
 /// Submits `input` at stamp `p` on this member's chain: its entry's id if agreement took it.
 fn send_input(
     chain: &mut Chain,

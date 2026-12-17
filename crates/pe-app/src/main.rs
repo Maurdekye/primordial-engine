@@ -414,7 +414,7 @@ fn presenter(
 /// A debug build also takes `panic`, which panics this thread: the test of `--log`'s panic path (tests/console_log.rs).
 /// The console's lines, on a thread of its own, for the whole run. A reply code goes to the current opener session's
 /// admission (the hidden fallback); `new`, `join <invite>` and `cancel` ask the session manager (D6), once it runs.
-fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::Asker>>) {
+fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::Asker>>, data: std::path::PathBuf) {
     let read = move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let line = line.trim();
@@ -497,6 +497,28 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                         Err(e) => pe_app::err!("pe-app: {e}"),
                     },
                     None => pe_app::err!("pe-app: `visibility` needs a session with a member"),
+                }
+                continue;
+            }
+            // (The Private item) `invite <key>` / `uninvite <key>`: a player named by a key prefix among the invited
+            // list and the recent players; the present session writes it at its next frame (crate::invite).
+            let invite = line.strip_prefix("invite ").map(|a| (a, true));
+            if let Some((arg, on)) = invite.or_else(|| line.strip_prefix("uninvite ").map(|a| (a, false))) {
+                let Some(a) = pe_app::address::access() else {
+                    pe_app::err!("pe-app: `{line}` needs a session with a member");
+                    continue;
+                };
+                let mut known = a.invited_cached();
+                known.extend(
+                    pe_app::recent::Recent::load(&data).map(|r| r.list).unwrap_or_default().iter().map(|p| p.key),
+                );
+                match pe_app::invite::pick(arg, &known) {
+                    Ok(k) => {
+                        pe_app::invite::ask(k, on);
+                        let what = if on { "inviting" } else { "taking back the invite of" };
+                        pe_app::out!("{what} {}: queued", pe_app::leave::player(k));
+                    }
+                    Err(e) => pe_app::err!("pe-app: {e}"),
                 }
                 continue;
             }
@@ -915,7 +937,8 @@ fn main() {
     };
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());
-    read_console(options.check_replay, console.clone(), sessions.clone());
+    let data = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+    read_console(options.check_replay, console.clone(), sessions.clone(), data);
     // The first session (D9, @coordinator-opus): a headless `--join` joins before anything else, and a
     // failure ends the run with exit code 2, as the scripts expect. In VR or a window, `--join` opens a session of
     // this machine's own first and joins in-game, so the display starts at once and the menu shows the join.

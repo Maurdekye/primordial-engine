@@ -491,6 +491,19 @@ pub struct Cids {
     claim: Option<Claim>,
 }
 
+/// (The Private item) The proof in a machine-wide ask's first id ([`Cids::initial_dcid_here`]).
+fn here_proof(key: &[u8; 32], r: &[u8]) -> [u8; 8] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"pe-here/1");
+    h.update(key);
+    h.update(r);
+    let d = h.finalize();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&d[..8]);
+    out
+}
+
 impl Cids {
     /// Connection id length: 8 bytes, as quinn-proto's default.
     pub const LEN: usize = 8;
@@ -530,6 +543,31 @@ impl Cids {
             b[..4].copy_from_slice(&tag);
             ConnectionId::new(&b)
         })
+    }
+
+    /// (The Private item) The machine-wide ask's first destination id, proving the dialler knows the machine's key
+    /// `key` before anything comes back (@design-reviewer's M1): the reserved tag 0, 8 random bytes `r`, then the
+    /// first 8 bytes of SHA-256("pe-here/1" || key || r). A prober with only an address can't make one, so the
+    /// machine stays silent to it ([`Cids::here_proved`]). Not bound to a time: no shared "now" is assumed, so a replay
+    /// of a seen id by an on-path attacker completes a handshake (it already sees the address).
+    pub fn initial_dcid_here(rng: &'static dyn Random, key: [u8; 32]) -> Arc<dyn Fn() -> ConnectionId + Send + Sync> {
+        Arc::new(move || {
+            let mut b = [0u8; Self::INITIAL_LEN];
+            let _ = rng.as_secure_random().fill(&mut b[4..12]);
+            let proof = here_proof(&key, &b[4..12]);
+            b[12..].copy_from_slice(&proof);
+            ConnectionId::new(&b)
+        })
+    }
+
+    /// (The Private item) Whether `dcid` is a machine-wide ask's first id made with `key` ([`Cids::initial_dcid_here`]):
+    /// the reserved tag, and the proof over its `r` (compared in constant time).
+    pub fn here_proved(dcid: &[u8], key: &[u8; 32]) -> bool {
+        if dcid.len() != Self::INITIAL_LEN || dcid[..4] != [0; 4] {
+            return false;
+        }
+        let want = here_proof(key, &dcid[4..12]);
+        dcid[12..].iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
     }
 
     /// The tag a client's first destination connection id names ([`Cids::initial_dcid_for`]): its first 4 bytes, for
@@ -577,6 +615,23 @@ impl quinn_proto::ConnectionIdGenerator for Cids {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (The Private item) The ask's first id carries its proof: made with the machine's key it proves, with another
+    /// key or altered by a bit it doesn't, and a tagged id never does.
+    #[test]
+    fn the_ask_s_first_id_proves_the_dialler_knows_the_key() {
+        let (key, other) = ([7u8; 32], [8u8; 32]);
+        let id = Cids::initial_dcid_here(crate::random::os(), key)();
+        assert_eq!((id.len(), &id[..4]), (Cids::INITIAL_LEN, &[0u8; 4][..]), "the reserved tag");
+        assert!(Cids::here_proved(&id, &key));
+        assert!(!Cids::here_proved(&id, &other), "another key's");
+        let mut bent = id.to_vec();
+        bent[19] ^= 1;
+        assert!(!Cids::here_proved(&bent, &key), "a bit off");
+        let tagged = Cids::initial_dcid_for(crate::random::os(), [0; 4])();
+        assert!(!Cids::here_proved(&tagged, &key), "random bytes in place of the proof");
+        assert!(!Cids::here_proved(&id[..8], &key), "too short");
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()

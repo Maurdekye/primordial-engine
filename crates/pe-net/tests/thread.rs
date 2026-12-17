@@ -848,3 +848,82 @@ fn half_open_initials_from_many_sources_never_fill_the_cap_and_a_real_dialer_joi
     a.stop().unwrap();
     b.stop().unwrap();
 }
+
+/// (Private, transport.md 6.10) An unlisted card (a Private domain's) answers no status query on the mux, tagless or
+/// naming its tag; listed again, it answers. The ask (`pe-here/1`) is the only way to it.
+#[test]
+fn an_unlisted_card_answers_no_status_query_on_the_mux() {
+    use pe_net::mux::Mux;
+    use pe_net::status::{decode_reply, encode_query};
+    use pe_net_crypto::status::Visibility;
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), pe_net_crypto::random::os()).unwrap();
+    let at = mux.local_addr().unwrap();
+    let (mut a, tag) = on_mux(&mux, &clock);
+    let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
+    asker.set_nonblocking(true).unwrap();
+    // No socket timeout anywhere (tests/no_socket_timeouts.rs): a non-blocking socket, polled.
+    let answered = |nonce: u8, t: Option<[u8; 4]>| {
+        asker.send_to(&encode_query([nonce; 8], t), at).unwrap();
+        let end = Instant::now() + Duration::from_millis(300);
+        let mut buf = [0u8; 2048];
+        while Instant::now() < end {
+            if let Ok((n, _)) = asker.recv_from(&mut buf) {
+                return decode_reply(&buf[..n]).is_some_and(|(got, _, _)| got == [nonce; 8]);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    };
+    let card = Some((b"A's card".to_vec(), Visibility::Lan));
+    assert!(a.command(Command::SetStatusListed(card.clone(), false)));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!answered(1, None), "unlisted: no tagless answer");
+    assert!(!answered(2, Some(tag)), "unlisted: no answer naming its tag");
+    assert!(a.command(Command::SetStatusListed(card, true)));
+    assert!(until(|| answered(3, None)), "listed again, it answers");
+    a.stop().unwrap();
+    assert!(mux.stop());
+}
+
+/// (Private, transport.md 6.10; @design-reviewer's M1) Over raw UDP to a real mux with a present session: a client's
+/// Initial naming the reserved tag gets no datagram back unless its first id proves the dialler knows this machine's
+/// key, so a prober with only an address hears nothing. The same dial pinning the right key is answered.
+#[test]
+fn a_tag_0_initial_without_the_proof_hears_nothing() {
+    use pe_net::mux::Mux;
+    let start = Instant::now();
+    let clock: HostClock = Arc::new(move || HostTime(start.elapsed().as_nanos() as i64));
+    let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), pe_net_crypto::random::os()).unwrap();
+    let at = mux.local_addr().unwrap();
+    let (a, tag) = on_mux(&mux, &clock);
+    mux.set_default(Some(tag));
+    let key = MemberKey(Identity::from_seed(&[1; 32]).public());
+    mux.set_here_key(Some(key.0));
+    // The datagrams that come back to a dial of `pin` from a socket of its own, within half a second.
+    let answered = |pin: MemberKey, seed: u8| -> usize {
+        let mut c = Core::new(Config::new(hello(), false), Identity::from_seed(&[seed; 32]), [seed; 32]).unwrap();
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_nonblocking(true).unwrap();
+        assert!(c.dial_here(clock(), 1, at, pin));
+        while let Some(t) = c.poll_transmit() {
+            s.send_to(&t.bytes, t.to).unwrap();
+        }
+        let end = Instant::now() + Duration::from_millis(500);
+        let (mut got, mut buf) = (0, [0u8; 2048]);
+        while Instant::now() < end {
+            if s.recv_from(&mut buf).is_ok() {
+                got += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        got
+    };
+    assert_eq!(answered(MemberKey([9; 32]), 3), 0, "a proof for another key: silence");
+    assert!(answered(key, 4) > 0, "the proof for this machine's key: answered");
+    mux.set_here_key(None);
+    assert_eq!(answered(key, 5), 0, "no key set: no ask is taken");
+    a.stop().unwrap();
+    assert!(mux.stop());
+}

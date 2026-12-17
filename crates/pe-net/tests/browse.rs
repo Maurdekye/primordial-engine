@@ -224,6 +224,24 @@ impl Net {
         assert!(self.nodes[i].core.set_status(level.map(|v| (vec![1; 16], v))));
     }
 
+    /// (Private) A node on a mux (a standalone one: its ids routed by nothing), as every pe-app session is: it takes
+    /// the machine-wide ask on the reserved tag.
+    fn add_on_mux(&mut self, seed: u8, addr: &str, limits: Limits) -> usize {
+        let i = self.add(seed, addr, true, limits);
+        let id = Identity::from_seed(&[seed; 32]);
+        let mut cfg = Config::new(hello(), true);
+        cfg.browse = limits;
+        cfg.mux = Some(pe_net::mux::MuxIds::standalone([seed, 1, 2, 3], pe_net_crypto::random::os()).unwrap());
+        self.nodes[i].core = Core::new(cfg, id, [seed; 32]).unwrap();
+        i
+    }
+
+    /// (Private) Client `c` dials the machine-wide ask `conn` to `s`, pinning `s`'s key.
+    fn dial_here(&mut self, c: usize, conn: u64, s: usize) {
+        let (now, addr, pin) = (self.now, self.nodes[s].addr, self.nodes[s].key);
+        assert!(self.nodes[c].core.dial_here(now, conn, addr, pin));
+    }
+
     /// Client `c` dials a browse connection `conn` to `s`, pinning `s`'s key.
     fn dial(&mut self, c: usize, conn: u64, s: usize) {
         let (now, addr, pin) = (self.now, self.nodes[s].addr, self.nodes[s].key);
@@ -364,6 +382,131 @@ fn a_browsable_member_lists_and_copies_and_the_browser_is_never_a_peer() {
     net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"still here"));
     net.run(50);
     assert!(net.nodes[b].got.iter().any(|r| r.bytes == Bytes::from_static(b"still here")));
+}
+
+/// (Private, transport.md 6.10) The machine-wide ask: a connection naming the reserved tag, with the proof that its
+/// dialler knows the machine's key, reaches a session on a mux with `pe-here/1` alone, whether or not its domain is
+/// browsable. It is never a peer and carries one ask (the app hears the requester's TLS key and answers with cards):
+/// acknowledged, the server closes it (@engine-architect's M1 and M2), so a second ask on it is never answered, and two
+/// asks back to back from one address both are. Anything but `Ask::Here` on it is answered `Unavailable` by the Core,
+/// unheard. A dial proving another key gets no handshake (@design-reviewer's M1). A browse naming the reserved tag isn't
+/// offered the browse ALPN, a browse connection's `Ask::Here` is `Unavailable`, and a Core on a socket of its own (no
+/// mux) offers no ask.
+#[test]
+fn the_machine_wide_ask_is_taken_on_the_reserved_tag_alone() {
+    let mut net = Net::new();
+    let a = net.add_on_mux(1, "10.0.0.1:4433", Limits::default());
+    let plain = net.add(2, "10.0.0.2:4433", true, Limits::default());
+    let c = net.add(3, "10.0.0.3:4433", false, Limits::default());
+    let here = |id| Request { build: b"pe 0.2".to_vec(), line: [0; 32], id, ask: Ask::Here };
+    let cards = |id| Reply { id, body: Body::Here(vec![b"card one".to_vec(), b"card two".to_vec()]) };
+    // Not browsable, the ask still opens, and is answered.
+    net.dial_here(c, 1, a);
+    net.run(100);
+    assert!(opened(&net.browse(c), 1), "the ask's connection is up");
+    let now = net.now;
+    assert!(net.nodes[c].core.browse_ask(now, 1, &here(5)));
+    net.run(50);
+    let reqs = net.requests(a);
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    let (conn, key, req) = reqs[0].clone();
+    assert_eq!((key, req.ask), (net.nodes[c].key, Ask::Here), "the asker's TLS key");
+    assert!(net.answer(a, conn, cards(5)));
+    net.run(200);
+    let evs = net.browse(c);
+    assert_eq!(reply(&evs, 1), Some(cards(5)));
+    // One answer per connection: acknowledged, the server closes it, and its slot is free at once.
+    assert!(closed(&evs, 1).is_some(), "closed once answered: {evs:?}");
+    assert_eq!(net.nodes[a].core.browse_open(), 0);
+    let now = net.now;
+    assert!(!net.nodes[c].core.browse_ask(now, 1, &here(6)), "a second ask on it isn't sent");
+    // Two asks back to back from one address: both answered.
+    net.dial_here(c, 2, a);
+    net.run(100);
+    assert!(opened(&net.browse(c), 2), "the next ask from the same address opens at once");
+    let now = net.now;
+    assert!(net.nodes[c].core.browse_ask(now, 2, &here(7)));
+    net.run(50);
+    let (conn, _, _) = net.requests(a)[0].clone();
+    assert!(net.answer(a, conn, cards(7)));
+    net.run(200);
+    assert_eq!(reply(&net.browse(c), 2), Some(cards(7)));
+    // Anything but the ask on an ask's connection: Unavailable from the Core, and the app hears nothing.
+    net.dial_here(c, 3, a);
+    net.run(100);
+    assert!(opened(&net.browse(c), 3));
+    assert!(net.ask(c, 3, 8, Ask::List));
+    net.run(50);
+    assert!(net.requests(a).is_empty());
+    assert_eq!(reply(&net.browse(c), 3), Some(Reply { id: 8, body: Body::Refused(Refused::Unavailable) }));
+    let kc = net.nodes[c].key;
+    assert!(!net.nodes[a].core.peers().contains(&kc), "never a peer");
+    // A dial whose first id proves another key (it pins another machine's): no handshake, nothing heard.
+    let (now, addr, wrong) = (net.now, net.nodes[a].addr, net.nodes[plain].key);
+    assert!(net.nodes[c].core.dial_here(now, 4, addr, wrong));
+    net.run(500);
+    assert!(!opened(&net.browse(c), 4), "silence");
+    assert!(net.requests(a).is_empty() && net.nodes[a].life.is_empty(), "{:?}", net.nodes[a].life);
+    // A browse naming the reserved tag: not offered the browse ALPN, even while browsable.
+    net.set_browsable(a, true);
+    let (now, addr, pin) = (net.now, net.nodes[a].addr, net.nodes[a].key);
+    assert!(net.nodes[c].core.dial_browse(now, 5, addr, pin, Some(pe_net::mux::RESERVED)));
+    net.run(200);
+    let evs = net.browse(c);
+    assert!(!opened(&evs, 5) && closed(&evs, 5).is_some(), "{evs:?}");
+    // A browse connection's Ask::Here: Unavailable, unheard.
+    net.dial(c, 6, a);
+    net.run(100);
+    assert!(opened(&net.browse(c), 6));
+    let now = net.now;
+    assert!(net.nodes[c].core.browse_ask(now, 6, &here(9)));
+    net.run(50);
+    assert!(net.requests(a).is_empty());
+    assert_eq!(reply(&net.browse(c), 6), Some(Reply { id: 9, body: Body::Refused(Refused::Unavailable) }));
+    // A Core with no mux takes no ask: silence, and it hears nothing.
+    net.dial_here(c, 7, plain);
+    net.run(500);
+    let evs = net.browse(c);
+    assert!(!opened(&evs, 7), "{evs:?}");
+    assert!(net.nodes[plain].life.is_empty(), "{:?}", net.nodes[plain].life);
+}
+
+/// (Private) The ask's caps (@engine-architect's: 4 a machine, 1 an address, 10 a minute an address; smaller here)
+/// count apart from browsing's: past them a connection closes busy, unheard.
+#[test]
+fn the_ask_s_caps_bind_by_address_and_by_the_minute() {
+    let mut net = Net::new();
+    let lim = Limits { here_max_conns: 2, here_per_source: 1, here_per_min: 2, ..Limits::default() };
+    let a = net.add_on_mux(1, "10.0.0.1:4433", lim);
+    let same: Vec<usize> =
+        (0..3).map(|i| net.add(10 + i, &format!("10.0.0.9:{}", 5000 + u16::from(i)), false, lim)).collect();
+    net.dial_here(same[0], 1, a);
+    net.run(100);
+    net.dial_here(same[1], 2, a);
+    net.run(100);
+    assert!(opened(&net.browse(same[0]), 1));
+    assert!(closed(&net.browse(same[1]), 2).is_some_and(|w| w.contains("busy")), "one at a time from an address");
+    // A browse from that address isn't counted against the ask, nor the ask against it.
+    net.set_browsable(a, true);
+    net.dial(same[2], 9, a);
+    net.run(100);
+    assert!(opened(&net.browse(same[2]), 9), "browsing counts apart");
+    // Two in all: another address fits, a third doesn't.
+    let other: Vec<usize> = (0..2).map(|i| net.add(20 + i, &format!("10.0.1.{}:4433", i + 1), false, lim)).collect();
+    net.dial_here(other[0], 3, a);
+    net.run(100);
+    net.dial_here(other[1], 4, a);
+    net.run(100);
+    assert!(opened(&net.browse(other[0]), 3));
+    assert!(closed(&net.browse(other[1]), 4).is_some_and(|w| w.contains("busy")), "two in all");
+    // The first address has taken two this minute (one refused): after its first closes, a third is still busy.
+    let now = net.now;
+    net.nodes[same[0]].core.close_browse(now, 1);
+    net.run(100);
+    net.dial_here(same[0], 5, a);
+    net.run(100);
+    assert!(closed(&net.browse(same[0]), 5).is_some_and(|w| w.contains("busy")), "two a minute");
+    assert!(net.requests(a).is_empty(), "nothing raised for a refused one");
 }
 
 /// Not browsable, the browse ALPN isn't offered: the handshake fails as at a machine without the feature, and the

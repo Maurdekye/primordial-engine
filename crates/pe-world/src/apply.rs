@@ -550,6 +550,32 @@ impl World {
                 return Err((None, invalid()));
             }
         }
+        // The invited list (the Private item, `components::Invited`) changes only by its operations, applied in order
+        // (an admin's `Invite` and `Uninvite` inputs, the seeding below, a removal for cause), never by an edit's write
+        // of the row, which would lose a crossing invite or bring back a key just removed (@fable-reviewer's 1).
+        if work.store.registry().get(ids::INVITED).is_some()
+            && !src.author.is_logic()
+            && work.store.column_raw(ids::INVITED) != self.store.column_raw(ids::INVITED)
+        {
+            return Err((None, invalid()));
+        }
+        // Turning Private on puts every member of this frame on the invited list, in the apply, so every replica seeds
+        // the same set and a join landing between the admin's composing and this frame isn't missed
+        // (@engine-architect's 1). Turning it off keeps the list.
+        if work.private() && !self.private() {
+            // World logic's own key (a preset's genesis) is never a player's, so it is never invited.
+            let members: Vec<MemberKey> = self.members.keys().copied().filter(|k| *k != MemberKey::LOGIC).collect();
+            for &k in &members {
+                self.note_table(crate::putback::Read::Member(k));
+            }
+            // The list holds more keys than a session holds members, so a seeding finds room unless the list was
+            // already nearly full; then the members that fit go on (the rest need an admin's room first).
+            let had = work.invited();
+            let _ = work.add_invited(members);
+            if let Some(at) = work.settings_object().filter(|_| work.invited() != had) {
+                cx.fp.rows.push((at, ids::INVITED));
+            }
+        }
         // The world's shape limit (7.1; 7.6 step 5), on the state after every op: never past `shape_limit` by an edit
         // that adds shapes. An edit that adds none (a delete, a colour, a move) passes even past it.
         // The limit is the world's after the edit (`shape_limit`), so one edit may raise it and add shapes together.
