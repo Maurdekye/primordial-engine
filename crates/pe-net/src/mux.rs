@@ -710,7 +710,7 @@ mod tests {
     /// the same bytes (condition 3); an unset card or a source no card answers gets nothing.
     #[test]
     fn a_status_answer_lists_only_the_domains_that_answer_that_source() {
-        let (lan, public) = ("192.168.1.9:5".parse().unwrap(), "203.0.113.9:5".parse().unwrap());
+        let (lan, public) = ("192.168.1.7:5".parse().unwrap(), "203.0.113.9:5".parse().unwrap());
         let card = |c: &[u8], v| Some((c.to_vec(), v));
         let cards =
             vec![(A, card(b"lan A", Visibility::Lan)), (B, card(b"anyone B", Visibility::Internet)), ([9; 4], None)];
