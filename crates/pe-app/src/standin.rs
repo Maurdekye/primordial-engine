@@ -6,10 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pe_seams::{
-    Advance, AgreeEvent, AgreeStats, Agreement, Cut, CutImport, DomainId, Entry, EntryRef, EntrySource, Fault,
-    FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash, HostTime, ImportError, Lane, LineId, MemberKey,
-    Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica, RigTransform, RootError, Signature, SignedEntry, SimRate,
-    SubmitError, Tree, ViewCounters,
+    Advance, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame, FrameClock,
+    FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica,
+    RigTransform, Signature, SignedEntry, SimRate, SubmitError, Tree, ViewCounters,
 };
 
 /// Agreement with one member and no peers. Its entries are final as soon as they are held, so it never makes a cut
@@ -228,28 +227,12 @@ impl Replica for EmptyReplica {
         None
     }
 
-    fn root_at_cut(&mut self, _: &Cut, _: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        Err(RootError::NotKept)
-    }
-
-    fn finalize(&mut self, _: &FinalCut, _: &mut dyn EntrySource) -> Finalized {
-        Finalized::NotReady
-    }
-
-    fn replay_to(&mut self, _: &Cut, _: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        Err(RootError::NotKept)
-    }
-
     fn tree(&self, _: &Hash) -> Option<Box<dyn Tree + '_>> {
         None
     }
 
     fn physics_image(&self, _: &Hash) -> Option<PhysicsImage> {
         None
-    }
-
-    fn import_at_cut(&mut self, _: &GroupSel, _: CutImport, _: &mut dyn EntrySource) -> Result<Hash, ImportError> {
-        Err(ImportError::NotKept)
     }
 
     fn view(&self) -> Arc<FrameView> {

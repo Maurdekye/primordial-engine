@@ -288,6 +288,17 @@ impl Genesis {
         clock: Arc<dyn FrameClock>,
         runner: Box<dyn ScriptRunner>,
     ) -> Result<(Genesis, Box<dyn Replica>, NodeConfig), GenesisError> {
+        let (genesis, replica, node) = Self::ball_pit_concrete(params, clock, runner)?;
+        Ok((genesis, Box::new(replica), node))
+    }
+
+    /// [`Genesis::ball_pit`] with A's replica unboxed, so a row can read its root at the genesis cut
+    /// (`ReplicaImpl::root_of_cut`; the trait's cut root went in F6's cut retirement, 2026-12-17).
+    pub(crate) fn ball_pit_concrete(
+        params: &Params,
+        clock: Arc<dyn FrameClock>,
+        runner: Box<dyn ScriptRunner>,
+    ) -> Result<(Genesis, ReplicaImpl<FaultWorld>, NodeConfig), GenesisError> {
         if params.joiner == Some(params.opener) {
             return Err(GenesisError::Members("the two keys are the same"));
         }
@@ -452,6 +463,17 @@ impl Genesis {
         clock: Arc<dyn FrameClock>,
         runner: Box<dyn ScriptRunner>,
     ) -> Result<(Box<dyn Replica>, NodeConfig), GenesisError> {
+        let (replica, node) = self.build_concrete(me, clock, runner)?;
+        Ok((Box::new(replica), node))
+    }
+
+    /// [`Genesis::build`] with B's replica unboxed, as [`Genesis::ball_pit_concrete`].
+    pub(crate) fn build_concrete(
+        &self,
+        me: MemberKey,
+        clock: Arc<dyn FrameClock>,
+        runner: Box<dyn ScriptRunner>,
+    ) -> Result<(ReplicaImpl<FaultWorld>, NodeConfig), GenesisError> {
         if !self.members.iter().any(|m| m.0 == me) {
             return Err(GenesisError::Members("this machine is not one of them"));
         }
@@ -485,7 +507,7 @@ impl Genesis {
         if built != self.replica_root {
             return Err(GenesisError::ReplicaRoot { built, record: self.replica_root });
         }
-        Ok(replica)
+        Ok(Box::new(replica))
     }
 
     /// A joiner's replica (app.md 4, "B's state at E"): empty, a bare world at the record's rate on this build's cut
@@ -705,7 +727,7 @@ impl Genesis {
         me: Option<MemberKey>,
         clock: Arc<dyn FrameClock>,
         runner: Box<dyn ScriptRunner>,
-    ) -> Result<(Box<dyn Replica>, NodeConfig, Hash), GenesisError> {
+    ) -> Result<(ReplicaImpl<FaultWorld>, NodeConfig, Hash), GenesisError> {
         if clock.rate_hz() != self.rate.hz() {
             return Err(GenesisError::ClockRate { clock: clock.rate_hz(), record: self.rate.hz() });
         }
@@ -737,7 +759,7 @@ impl Genesis {
             .with_runner(runner);
         let replica = crate::world::probed(crate::world::with_reruns(replica));
         let root = replica.live_root(Frame(0)).ok_or_else(|| GenesisError::World("no root at frame 0".into()))?;
-        Ok((Box::new(replica), node, root))
+        Ok((replica, node, root))
     }
 }
 
@@ -968,18 +990,18 @@ mod tests {
     /// and each machine's own member marked local. The record survives its bytes.
     #[test]
     fn the_second_machine_rebuilds_the_first_machine_s_world_from_the_record() {
-        let (g, mut a, node_a) = Genesis::ball_pit(&params(), clock(), runner()).expect("A's genesis");
+        let (g, mut a, node_a) = Genesis::ball_pit_concrete(&params(), clock(), runner()).expect("A's genesis");
         assert_eq!(g.members, vec![(B, Role::Joiner), (A, Role::Opener)], "sorted by key, with roles");
         let bytes = g.encode();
         let got = Genesis::decode(&bytes).expect("a record");
         assert_eq!(got, g);
         got.check(B, A, BUILD).expect("B's check");
-        let (mut b, node_b) = got.build(B, clock(), runner()).expect("B's genesis");
-        let mut source = crate::standin::SoloAgreement::new(g.line());
-        let ra = a.root_at_cut(&g.genesis_cut(), &mut source).expect("A's root at frame 0");
-        let rb = b.root_at_cut(&g.genesis_cut(), &mut source).expect("B's root at frame 0");
+        let (mut b, node_b) = got.build_concrete(B, clock(), runner()).expect("B's genesis");
+        let source = crate::standin::SoloAgreement::new(g.line());
+        let ra = a.root_of_cut(&g.genesis_cut(), &source).expect("A's root at frame 0");
+        let rb = b.root_of_cut(&g.genesis_cut(), &source).expect("B's root at frame 0");
         // The record's root is the world's as built; constructing a replica writes into it (its physics), the same on
-        // both machines, and the record's replica root is what each votes at the genesis cut.
+        // both machines, and the record's replica root is each one's root at the genesis cut.
         assert_eq!((ra, rb), (g.replica_root, g.replica_root), "both replicas start from the record's state");
         assert_ne!(g.replica_root, g.root, "the replica's physics is in its root");
         let world = got.world().expect("the record's world");
@@ -993,7 +1015,7 @@ mod tests {
         assert_eq!((node_a.line, node_a.members.clone()), (g.line(), vec![B, A]));
         assert_eq!(node_a.genesis.at, CutRef { line: g.line(), height: 0, frame: Frame(0) });
         let mine = |r: &dyn Replica, k| r.view().objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == k)).count();
-        assert_eq!((mine(&*a, A), mine(&*b, B)), (2, 2), "both members' hands are in both worlds");
+        assert_eq!((mine(&a, A), mine(&b, B)), (2, 2), "both members' hands are in both worlds");
     }
 
     /// The friend test's plane (`--preset plane`): the record names `plane` v1 with no balls, B rebuilds the same
@@ -1002,15 +1024,15 @@ mod tests {
     #[test]
     fn a_plane_record_rebuilds_the_plane_and_a_plane_with_balls_is_refused() {
         let p = Params { preset: preset::Preset::Plane, ..params() };
-        let (g, mut a, _) = Genesis::ball_pit(&p, clock(), runner()).expect("A's genesis");
+        let (g, mut a, _) = Genesis::ball_pit_concrete(&p, clock(), runner()).expect("A's genesis");
         assert_eq!((g.preset.name.as_str(), g.preset.version, g.preset.balls), (PLANE, PLANE_VERSION, 0));
         let got = Genesis::decode(&g.encode()).expect("a record");
         assert_eq!(got.preset(), Ok(preset::Preset::Plane));
         got.check(B, A, BUILD).expect("B's check");
-        let (mut b, _) = got.build(B, clock(), runner()).expect("B's genesis");
-        let mut source = crate::standin::SoloAgreement::new(g.line());
-        let ra = a.root_at_cut(&g.genesis_cut(), &mut source).expect("A's root");
-        let rb = b.root_at_cut(&g.genesis_cut(), &mut source).expect("B's root");
+        let (mut b, _) = got.build_concrete(B, clock(), runner()).expect("B's genesis");
+        let source = crate::standin::SoloAgreement::new(g.line());
+        let ra = a.root_of_cut(&g.genesis_cut(), &source).expect("A's root");
+        let rb = b.root_of_cut(&g.genesis_cut(), &source).expect("B's root");
         assert_eq!((ra, rb), (g.replica_root, g.replica_root));
         let world = got.world().expect("the plane");
         assert!(preset::find(&world, preset::plane_names::TEMPLATES).is_some());

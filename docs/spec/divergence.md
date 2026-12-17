@@ -211,8 +211,9 @@ bundle-only diff (6) [C].
      peer has asked for stays servable, and is named to the replica so its snapshot isn't released, while that peer
      asks again within `T_join_peer`, for at most `T_join` from its first request. A join's or a resync's fetch can
      so outlast `T_keep`. Proofs built by the requester from the nodes it already checked are M2 (@coordinator-opus).
-   - **With no root of mine at `C`** (S2 v1.2 `Finalized::Damaged` or `RootError::Damaged`: a frame from my floor up
-     to `C` is no longer kept, which only S3's time cap does, for a member more than `T_diverge` plus `T_keep` behind):
+   - **With no root of mine at `C`** (S2 v1.2 `Finalized::Damaged`, gone in F6's cut retirement, 2026-12-17, or
+     `RootError::Damaged`: a frame from my floor up to `C` is no longer kept, which only S3's time cap does, for a
+     member more than `T_diverge` plus `T_keep` behind):
      nothing is diffed. Every leaf and the physics image are fetched, nothing is named absent, and the replica
      imports the whole state from empty, as a joiner does [pe-seams RULINGS, S2 v1.2 round 3]. Diffing against the
      floor's root instead is a later optimization.
@@ -287,11 +288,12 @@ bundle-only diff (6) [C].
          pulls them again [C].
        - A source exports a record's blobs, or an oversize record, once per peer and key, so a tombstones table
          holding many meshes costs it one copy of them per pulling peer.
-4. **Patch** my state at `C` with the records (S2 `import_at_cut`). Its root must now equal `C`'s. If it does not,
+4. **Patch** my state at `C` with the records (S2 `import_at_cut`; `import_signed` at a signed frame since F6's cut
+   retirement, 2026-12-17). Its root must now equal `C`'s. If it does not,
    the patch is incomplete: descend again, fetching every leaf this time, at most `N_descend` times, then fail the
    rung. The replica re-simulates to the present within its budget and answers `Pending` meanwhile; pe-diverge asks
    again with the same import on each tick (no peer is timed out while it waits). Then `finalize(C)` again moves
-   `Cv`.
+   `Cv` (`finalize` went in F6's cut retirement).
 5. **Replay forward** from `C.frame` to the current frame, with every entry held since: final ones and
    predictions, my own included. This is the same replay as after a late entry.
 6. **Record:** write a fault bundle (section 6) and count a rung-2 cure.
@@ -536,7 +538,8 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
 - **The pull** (`Diverge::accept_offer`): after pe-app's checks the joiner pulls the image as rung 2 pulls a `Damaged`
   cut's whole state (4.5), keyed by the signed-frame key `CutRef { line, height: u64::MAX, frame }` instead of a cut,
   from the donor alone, waiting `T_join_peer` on it as a join does, and imports it with
-  `Replica::import_signed(frame, root, ..)`: `import_at_cut` at the signed frame, checked against the signed root.
+  `Replica::import_signed(frame, root, ..)`: `import_at_cut`'s import at the signed frame, checked against the signed
+  root (`import_at_cut` itself went in F6's cut retirement, 2026-12-17).
   It is planned: no divergence, evidence, bundle, event or stop-rule count, and only `images_offered`,
   `image_refused`, `images_imported` and `image_failures` count it (7).
 - **How it ends** (`Diverge::image_events`): `Imported { frame, root }`; `ImportFailed` with `RootMismatch` (the image
@@ -858,7 +861,8 @@ ruling that merges run in the background for as long as they take, and existing 
   agreement.md 8a.3]. Short merges (9.7) younger than `T_ready` skip this rule: the next cut's ordinary root vote
   checks them [R 11-29, @coordinator-opus].
 - **`S_A` is a diff:** `W`'s records that differ from main's own state just before the landing at `A`, on the live
-  replica, installed through `import_at_cut` like a rung-2 import (4.2). It carries the motion state and the physics
+  replica, installed through `import_at_cut` like a rung-2 import (4.2; `import_at_cut` went in F6's cut retirement,
+  2026-12-17, and a rung-2 import is `import_signed` now). It carries the motion state and the physics
   image of each body it changes (putback-api.md 3, `copy_motion`). The same diff is the merge's **change set** that a
   later merge puts back (below; `PriorMerge.changed`). **Catch-up:** a current member without the pair, a joiner
   included, takes both `O` and `W` at a signed `X` by diff against its live replica at `X`, plus the carry (the
@@ -1920,7 +1924,9 @@ pe-diverge's `merge` replays the model's traces (plan 4.1, rule 2).
 
 **Settled in pe-seams** (`crates/pe-seams`, `RULINGS.md`): v0 on main at f3c1e6a7 with 019234f7's four changes for
 WS-diverge; S2 v1 (c93fa631) after the code review of ff37b4fd; S2 v1.1 (budgets) and S3/S2 v1.2 (retention). What
-pe-diverge uses, which replaces the proposal kept below for the record:
+pe-diverge used in M1 (since the rekey, 11.1's list; F6's cut retirement, 2026-12-17, removed `finalize`, `FinalCut`,
+`Finalized`, `replay_to`, `import_at_cut` and the source's `final_cut`), which replaces the proposal kept below for
+the record:
 - **Only `finalize` moves `Cv` and the floor.** `Replica::finalize(&FinalCut)` returns `Agreed`, `Diverged { mine }`,
   `NotReady` or `Damaged`. The driver passes each final cut and the replica's verdict to `Diverge::on_final`; after a
   repair at a final cut, pe-diverge calls `finalize` for it again.

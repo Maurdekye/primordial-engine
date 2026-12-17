@@ -161,9 +161,9 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
    DESIGN.md 3.2). `present` is exclusive, so frame `p`, whose local entries step 2 just submitted, is simulated. It
    runs `advance`, passes `final_cut()` to `finalize` each time it changes, and passes the replica's next frame
    signature due to `sign_frame` (M2 F1). Its `DriveReport` holds `advance` and `signed`. (M2 F6 step 5: the votes,
-   `wants_roots` answered with `root_at_cut` and `vote`, and the vote holds went with the vote; `final_cut` and
-   `finalize` go in the cut piece. F6's cut retirement, 2026-12-17: the report's `finalized`, `passed` and `skipped`
-   went, and with them `SimStats::finalized` and `finals_skipped`.)
+   `wants_roots` answered with `root_at_cut` and `vote`, and the vote holds went with the vote. F6's cut retirement,
+   2026-12-17: the finalize step went, then `final_cut`, `finalize` and `root_at_cut` themselves; the report's
+   `finalized`, `passed` and `skipped` went, and with them `SimStats::finalized` and `finals_skipped`.)
 5. **Divergence.** pe-app drains S3's events and hands pe-diverge **one ordered list**: the events drained before
    `drive`, with each of the report's `finalize` results placed right after the `CutFinal` of its cut (first in the
    list if that `CutFinal` came in an earlier tick, because the cut's entries were late), then the events drained after
@@ -190,7 +190,8 @@ At host time `now`, with `p = clock.frame_at(now)` (no tick before frame 0):
    (`splits_unknown`) and logged.
 
    Its repairs run through S2 v1 (`replay_to`, `import_at_cut`, then `finalize` again; RULINGS.md "S2 v1"), within
-   the replica's budget (below).
+   the replica's budget (below). (F6's cut retirement, 2026-12-17: those three went; a signed image is imported through
+   `import_signed` or made a re-run's base, divergence.md 4.2 and 4.5c.)
 6. **Publish.** `FrameSlot::publish(replica.view())`, the snapshot port and the change record (3.1), and the
    effects queue. Before the slot, an object one of this member's own `Release`s let go of (an applied record of a
    `Release` step 2 sent, in this or an earlier publication) is marked `ViewFlags::RELEASED_LOCAL` in a copy of the
@@ -325,7 +326,8 @@ the MCP thread's handlers read them (@coordinator-opus).
   tick or more later), one `ChangeLog::confirm_cut(cut, voided)`, with the entries of every `Voided` event drained
   since the last one, so an entry a cut includes and voids is never shown final. It relies on S3's ordering: a cut's
   `Voided` events are queued no later than the call in which `final_cut` first reports the cut (pe-agree queues them
-  and then moves `final_cut`, in one call [V node.rs]; @design-reviewer's Medium on draft 5).
+  and then moves `final_cut`, in one call [V node.rs]; @design-reviewer's Medium on draft 5). (Since F6 `confirm_cut`
+  follows the settled frame h [V sim.rs]; `final_cut` went in F6's cut retirement, 2026-12-17.)
 - **The edit port:** step 2 takes at most one `Submission` a frame from pe-api's `EditQueue`, makes an `Edit` entry
   on the member's chain from its transaction (pe-world's codec) and submits it, first in the frame, before the hand
   entries, so that a dry run made while the queue was empty names the seq the edit then gets (@api-eng's L1). It
@@ -558,7 +560,8 @@ ruling for drawing the world.
    and a joiner's clock converges before its replica starts (transport.md 5.4).
 5. **The replica:** a new world from the origin or a preset, an opened save (M5), or for a joiner the whole state at
    the cut E that admitted it: fetched from the inviter as pe-diverge's rung 2 fetches it from empty, on the Repair
-   lane, imported (`import_at_cut`) into an empty replica, then simulated on to the present ("Joining from a cut",
+   lane, imported (`import_at_cut`; `import_signed` at a signed frame since F6's cut retirement, 2026-12-17) into an
+   empty replica, then simulated on to the present ("Joining from a cut",
    below).
 6. **The simulation thread**, then the XR thread (VR) or the main thread's drawing (desktop), then the MCP transports.
    **Headless** (`--headless`, for tests and machines without a display; @coordinator-opus) makes no
@@ -761,9 +764,9 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
 - **B's state at E.** B builds its replica empty (`WorldModel::empty` at the record's rate; replica.md 6.2,
   "Joining") and doesn't step it. pe-diverge fetches E's whole state from A on the Repair lane, keyed by E and
   `Node::start_root`, as rung 2 does when it holds no root of its own at a final cut: every leaf, the physics image
-  and the inline blobs (pe-diverge ladder.rs, the `Damaged` path). `import_at_cut` checks every record against that
-  root before applying any, so B's world at E is the one E's certificate covers [V for a mock world: pe-replica's
-  `a_joiner_imports_the_whole_state_from_empty`]. B then refuses, by name, an imported world whose members aren't the
+  and the inline blobs (pe-diverge ladder.rs, the `Damaged` path). `import_at_cut` (since F6's cut retirement,
+  2026-12-17, `import_signed`) checks every record against that root before applying any, so B's world at E is the
+  one E's certificate covers [V for a mock world: pe-replica's `a_joiner_imports_the_whole_state_from_empty`]. B then refuses, by name, an imported world whose members aren't the
   start's [V: pe-app's `an_imported_world_whose_members_are_not_agreement_s_is_refused`, of the check], simulates on
   to the present with the new epoch's entries, and votes [V: pe-app's
   `a_joiner_joins_at_the_cut_that_admits_it_and_both_finalize`, 8 and 500 balls, over real UDP on loopback]. M1's 500 balls are about 1.2 MB,
@@ -1938,10 +1941,10 @@ final cuts …", or the first final cut whose root differs, or why it couldn't r
   replay's `root_at_cut` and finalize at each, went; it takes each frame signature this machine signs, with the settled
   entries below it, and the replay compares its root there with the signed one. The rest of this item and the next
   describe the final cuts as they were.) As the driver finalizes each final cut, the simulation first takes
-  that cut's entries from S3: `entries_for_cut` at each frame since the previous final cut, with the cut and its root
+  that cut's entries from S3: `entries_of_set` at each frame since the previous final cut, with the cut and its root
   (phases.rs's `Timed`). It must come before the replica's finalize: that moves the replica's `Cv`, and agreement keeps
   its final log only from `Cv`. At n = 1, a cut is voted, final and finalized within one `drive`. Void entries aren't
-  in it, since a final cut's `entries_for_cut` is its effective entries (S3 v1.4). Nothing is written to a file, and
+  in it, since a final cut's `entries_of_set` is its effective entries (S3 v1.4). Nothing is written to a file, and
   nothing is dropped: the log grows in memory for the whole session, so the check suits a demo-length run, not a long
   one (@design-reviewer's nit on cbd81a02).
 - **The replay** starts from the genesis record's frame-0 replica (`Genesis::replay_replica`, whose root the record

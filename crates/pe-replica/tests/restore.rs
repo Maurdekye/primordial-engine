@@ -70,16 +70,16 @@ struct Source {
     /// Below this it has no entries at all, whatever it promised (`keep_from`): a source that broke its promise, as
     /// pe-agree's time cap on kept entries (keep_s) does for a member dark longer than it. 0 unless a test drops.
     gone: Frame,
-    /// For the cuts at or above this frame, `entries_for_cut` leaves this entry out though the cut includes it: a
+    /// For the cuts at or above this frame, `entries_of_set` leaves this entry out though the cut includes it: a
     /// source that broke its promise silently (the C1 backstop's forced row). `None` unless a test sets it.
     hidden: Option<(Frame, pe_seams::EntryRef)>,
     /// A change at or past this frame is dropped, never reported: a driver that withholds changes the live line steps
     /// anyway, as pe-app's coalescer does at or past the replica's frame (the seam allows it). `None` unless a test
     /// sets it, before each advance, to the replica's frame.
     withhold: Option<Frame>,
-    /// How many frames `entries_for_cut` gave (C's fold row).
+    /// How many frames `entries_of_set` gave (C's fold row).
     reads: std::cell::Cell<u64>,
-    /// At a chain's head, `entries_for_cut` gives only the entry the cut names (C's fork rows: an equivocating
+    /// At a chain's head, `entries_of_set` gives only the entry the cut names (C's fork rows: an equivocating
     /// author's two entries at one seq). Off unless a test sets it.
     named_heads: bool,
 }
@@ -101,7 +101,7 @@ impl EntrySource for Source {
         }
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+    fn entries_of_set(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.reads.set(self.reads.get() + 1);
         let all = self.entries_at(frame)?;
         if frame >= cut.at.frame {

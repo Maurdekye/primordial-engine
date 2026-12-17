@@ -15,9 +15,9 @@ pub const AT: Frame = Frame(5);
 /// Answers that differ from every provided default, and a record of the call that changes the source.
 pub struct Witness {
     entry: SignedEntry,
-    /// The cut `entries_for_cut` is asked at.
+    /// The cut `entries_of_set` is asked at.
     cut: Cut,
-    /// The last `keep_from` it was told. (`final_cut` and `keep_final_from` went in F6's cut retirement.)
+    /// The last `keep_from` it was told. (The final cut and its retention call went in F6's cut retirement.)
     pub kept_tail: Option<Frame>,
 }
 
@@ -50,7 +50,7 @@ impl EntrySource for Witness {
         (frame == AT).then(|| std::slice::from_ref(&self.entry))
     }
     // Twice the entry: the default would answer it once.
-    fn entries_for_cut(&self, _cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+    fn entries_of_set(&self, _cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         (frame == AT).then(|| vec![self.entry.clone(), self.entry.clone()])
     }
     fn kept_from(&self) -> Frame {
@@ -117,7 +117,7 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     };
     check("entries_at", ids(wrapped.entries_at(AT).map(<[_]>::to_vec)) == ids(w.entries_at(AT).map(<[_]>::to_vec)));
     let cut = &w.cut;
-    check("entries_for_cut", ids(wrapped.entries_for_cut(cut, AT)) == ids(w.entries_for_cut(cut, AT)));
+    check("entries_of_set", ids(wrapped.entries_of_set(cut, AT)) == ids(w.entries_of_set(cut, AT)));
     check("kept_from", wrapped.kept_from() == w.kept_from());
     check("horizon", wrapped.horizon() == w.horizon());
     check("void_reason", wrapped.void_reason(&e) == w.void_reason(&e));

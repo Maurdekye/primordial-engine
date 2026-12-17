@@ -22,8 +22,8 @@
 //! - **Wire:** a tag byte, then an entry (S1's encoding), a mark, a fetch or a frame signature. Marks and signatures
 //!   are signed by their author and must come from it. A fault blames the sender, except an equivocation, which the
 //!   two signed entries prove against their author. `receive` never panics; bad bytes are a [`Fault`] and an event.
-//! - **No vote, no cuts:** F6 step 5 removed the vote's seam methods. The mock overrides none of S3's cut reads
-//!   (`final_cut`, `keep_final_from`): retention follows the signed frames ([`LockstepAgreement::trim_below_signed`]).
+//! - **No vote, no cuts:** F6 step 5 removed the vote's seam methods, and F6's cut retirement S3's cut reads:
+//!   retention follows the signed frames ([`LockstepAgreement::trim_below_signed`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -9,9 +9,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use pe_diverge::{Action, Config, Diverge, Standing};
 use pe_seams::{
-    Advance, Cut, CutImport, DivergeEvent, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock,
-    FrameView, GroupSel, Hash, HostTime, ImportError, LineId, MemberKey, Outcome, PairState, PairView, PhysicsImage,
-    Recheck, Replica, RerunStatus, RootError, Rung, SignedEntry, Tree,
+    Advance, DivergeEvent, DomainId, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash, HostTime, LineId,
+    MemberKey, Outcome, PairState, PairView, PhysicsImage, Recheck, Replica, RerunStatus, RootError, Rung, SignedEntry,
+    Tree,
 };
 use pe_seams::{LeafKey, Mismatch, Node, ObjectId, TreePath};
 
@@ -110,28 +110,11 @@ impl Replica for Rep {
     fn outcome(&self, _entry: &EntryRef) -> Option<(Frame, Outcome)> {
         None
     }
-    fn root_at_cut(&mut self, _cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        Err(RootError::NotKept)
-    }
-    fn finalize(&mut self, _cut: &FinalCut, _source: &mut dyn EntrySource) -> Finalized {
-        Finalized::NotReady
-    }
-    fn replay_to(&mut self, _cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        Err(RootError::NotKept)
-    }
     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
         self.trees.then(|| Box::new(StubTree(*root)) as Box<dyn Tree>)
     }
     fn physics_image(&self, _root: &Hash) -> Option<PhysicsImage> {
         None
-    }
-    fn import_at_cut(
-        &mut self,
-        _group: &GroupSel,
-        _import: CutImport,
-        _source: &mut dyn EntrySource,
-    ) -> Result<Hash, ImportError> {
-        Err(ImportError::NotKept)
     }
     fn view(&self) -> Arc<FrameView> {
         unreachable!("pe-diverge reads no view")

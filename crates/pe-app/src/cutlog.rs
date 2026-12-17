@@ -13,27 +13,16 @@
 //! the root it signed at that signature frame (height is the frame). Two machines' lines at one frame carry equal
 //! roots when they are in step; agreement's pair states say whether they are.
 //!
-//! Until F6's cut retirement (2026-12-17) the log also had one `cut` line per finalize result (`result=agreed`,
-//! `result=diverged mine=<64 hex>`, `result=damaged`); their writer went with it, and [`parse`] still reads them in
-//! older logs. The fields, those lines' as they were:
-//!
 //! - `t` is host seconds since the log opened, as `--log`'s lines count. The `#` line gives the Unix time of the
 //!   opening, so a line's Unix time is that plus `t`, and two machines' logs line up to within their clocks' offset.
 //!   Lines match across machines by `line`, `height` and `frame`, not by `t`.
-//! - `line` is the first 8 bytes of the cut's line, `root` the root the cut is final with (S3's `final_cut`), both in
-//!   hex.
-//! - `result` is this machine's `Finalized`: `agreed` when its own root at the cut is `root`; `diverged`, with its
-//!   own root as `mine`; `damaged` when it holds no root of its own there. `NotReady` writes nothing: the driver asks
-//!   again on a later tick. Otherwise the driver finalizes each final cut once, so a cut has at most one line.
-//! - **The log holds the cuts this machine's driver finalized, not every final cut.** Each tick the driver finalizes
-//!   only the newest final cut, so a cut that went final in the same tick as a newer one, or while an older one was
-//!   still `NotReady`, gets no line here. That happens most when this machine catches up, after a stall or a slow
-//!   stretch, and two machines then skip different heights. A height missing from one log means it wasn't judged on
-//!   that machine, not a gap in agreement: compare the heights both logs carry, and count the rest as skipped.
-//! - `diverged` and `damaged` need a cut final at a root this machine didn't vote (n >= 3), or its root there changing
-//!   after its vote. At n = 2 every final cut needs both votes, so a split's cut goes final only after the repair has
-//!   revoted the reference's root: it shows once, `agreed`, after a gap in `t`. The split itself is in `--log`
-//!   (pe-diverge's `RootSplitStarted` and `RootSplitEnded`).
+//! - `line` is the first 8 bytes of the signature's line, `root` the root signed at the frame, both in hex.
+//!
+//! Until F6's cut retirement (2026-12-17) the log also had one `cut` line per finalize result (`result=agreed`,
+//! `result=diverged mine=<64 hex>`, `result=damaged`: `root` the root the cut was final with, `mine` this machine's
+//! own); their writer went with it, and [`parse`] still reads them in older logs. Such a log holds only the cuts its
+//! driver finalized (the newest final cut each tick), so a height missing from one log was skipped there, not a gap in
+//! agreement.
 //!
 //! **Settling and pairs** (S1 on M2; @shader-lang's s1check.py parses these names exactly, so a change to them is
 //! told to it first):
@@ -68,9 +57,8 @@
 //! - `at` lists the entries agreement now holds at `changed` (`*` marks this machine's own), empty when `changed` is
 //!   `-`. `voided` lists the voids agreement reported in the same tick. Together they say what the replica re-stepped
 //!   for: a late entry at `changed`, a void, or the end of a prediction.
-//! - A finalize's rebase onto the floor (replica.md 6.1) re-steps the live history without a rollback, so it writes no
-//!   line. At n = 1 that happens at the last member's leave, which agreement voids (`LastMember`) after the live
-//!   history stepped it (1.11's probe).
+//! - A finalize's rebase onto the floor (replica.md 6.1) re-stepped the live history without a rollback, so it wrote
+//!   no line (gone with F6's cut retirement, 2026-12-17).
 //!
 //! [`parse_rollbacks`] reads the lines back.
 //!

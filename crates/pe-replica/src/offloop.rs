@@ -333,10 +333,10 @@ impl OffLoop<PeWorld> {
     }
 
     /// S7 row 4b, piece 4, the staged switch: the import that makes the live replica's state at `cut` (`A`) this
-    /// copy's, `S_A`, through `import_at_cut` (its root check, epoch and ring reset, then the re-simulation to the
+    /// copy's, `S_A`, through an import at `A` (its root check, epoch and ring reset, then the re-simulation to the
     /// present). The copy must be at `A` between frames, with its root there, which is the import's target root.
     ///
-    /// With `live` (the live replica's own state at `A`, `saved_at_cut`'s), the import carries only the objects that
+    /// With `live` (the live replica's own state at `A`), the import carries only the objects that
     /// differ: each one this copy has, with its proof, and each one it lacks as `absent`. Without it (a member with no
     /// state of its own at `A`: a joiner, or one that answered `Damaged` there), it carries every object, which is
     /// the import from empty. Either way it carries every table and the config record (small, and a table is one leaf

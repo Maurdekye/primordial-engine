@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
-use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, FinalCut, Outgoing, SubmitError};
+use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, SubmitError};
 use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
@@ -513,7 +513,6 @@ pub struct Node {
     out: Vec<Outgoing>,
     events: Vec<AgreeEvent>,
 
-    final_cut: Option<FinalCut>,
     /// The last cut reported final (the genesis cut before any), and its block.
     final_heads: Cut,
     /// Per author: checked entries over its budget, admitted as it refills.
@@ -1418,7 +1417,6 @@ impl Node {
             my_head: None,
             out: Vec::new(),
             events: Vec::new(),
-            final_cut: None,
             final_heads: cfg.genesis.clone(),
             deferred: BTreeMap::new(),
             defer_store: None,
@@ -4944,7 +4942,7 @@ impl Node {
     }
 
     /// Keep the entry log on disk in `spill` (v0.1.3 P2-8): each frame of final entries leaving memory is appended
-    /// there first, and `entries_spilled` and `entries_for_cut` read it back. A local setting: members may differ.
+    /// there first, and `entries_spilled` and `entries_of_set` read it back. A local setting: members may differ.
     pub fn with_spill(mut self, spill: Box<dyn crate::spill::SpillLog>) -> Node {
         self.spill = Some(std::cell::RefCell::new(spill));
         self
@@ -5889,7 +5887,8 @@ impl Agreement for Node {
             members: self.cfg.members.len(),
             quorum: pe_seams::agree::quorum(self.cfg.members.len()),
             final_height: self.final_heads.at.height,
-            final_frame: self.final_cut.as_ref().map(|c| c.cut.at.frame),
+            // No final cut is made (M2 F6; its type went in the cut retirement, 2026-12-17).
+            final_frame: None,
             unconfirmed_since: None,
             pending_entries: self.predicted.values().map(|v| v.len()).sum(),
             view: 0,

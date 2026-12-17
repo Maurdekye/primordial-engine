@@ -396,8 +396,8 @@ impl EntrySource for Coalesced<'_> {
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         self.inner.entries_at(frame)
     }
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
-        self.inner.entries_for_cut(cut, frame)
+    fn entries_of_set(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+        self.inner.entries_of_set(cut, frame)
     }
     fn kept_from(&self) -> Frame {
         self.inner.kept_from()

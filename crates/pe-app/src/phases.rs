@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use pe_seams::{
-    Advance, Cut, CutImport, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameView, GroupSel, Hash,
-    ImportError, Outcome, PhysicsImage, Replica, RootError, RunnerIdentity, Tree,
+    Advance, CutImport, DomainId, EntryRef, EntrySource, Frame, FrameView, Hash, ImportError, Outcome, PhysicsImage,
+    Replica, RootError, RunnerIdentity, Tree,
 };
 
 /// Totals over a run, in nanoseconds unless named otherwise. Steps 1 to 6 are the tick's (app.md 3); `advance_ns`,
@@ -37,10 +37,11 @@ pub struct PhaseTimes {
     pub drive_ns: u64,
     /// The replica's `advance`: new frames stepped and frames simulated again after a rollback.
     pub advance_ns: u64,
-    /// `root_at_cut`, the roots this member votes with (the lazy hashing, world-model.md 6), and how many calls.
+    /// `root_at`, the roots at the signature frames this member signs (the lazy hashing, world-model.md 6), and how
+    /// many calls.
     pub roots_ns: u64,
     pub roots: u64,
-    /// `finalize` on final cuts.
+    /// Was `finalize` on final cuts; nothing adds to it since F6's cut retirement (2026-12-17), so it stays 0.
     pub finalize_ns: u64,
     /// Step 5: S3's events and the confirmed-cut log.
     pub events_ns: u64,
@@ -82,10 +83,10 @@ pub fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// A replica that times `advance`, `root_at_cut` and `finalize` into `times` and passes every call through unchanged,
-/// the provided methods included, so the driver sees the replica it wraps. With `log`, each frame signature the driver
-/// signs is recorded in `--check-replay`'s log (crate::replay), while agreement still keeps the entries below it (the
-/// final cuts it once recorded at each finalize went in F6's cut retirement).
+/// A replica that times `advance` and `root_at` into `times` and passes every call through unchanged, the provided
+/// methods included, so the driver sees the replica it wraps. With `log`, each frame signature the driver signs is
+/// recorded in `--check-replay`'s log (crate::replay), while agreement still keeps the entries below it (the final
+/// cuts it once recorded at each finalize went in F6's cut retirement).
 pub struct Timed<'a> {
     pub inner: &'a mut dyn Replica,
     pub times: &'a mut PhaseTimes,
@@ -144,25 +145,6 @@ impl Replica for Timed<'_> {
         r
     }
 
-    fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        let start = Instant::now();
-        let r = self.inner.root_at_cut(cut, source);
-        self.times.roots_ns += since(start);
-        self.times.roots += 1;
-        r
-    }
-
-    fn finalize(&mut self, cut: &FinalCut, source: &mut dyn EntrySource) -> Finalized {
-        let start = Instant::now();
-        let f = self.inner.finalize(cut, source);
-        self.times.finalize_ns += since(start);
-        f
-    }
-
-    fn replay_to(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        self.inner.replay_to(cut, source)
-    }
-
     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
         self.inner.tree(root)
     }
@@ -181,15 +163,6 @@ impl Replica for Timed<'_> {
 
     fn set_served(&mut self, roots: &[Hash]) {
         self.inner.set_served(roots)
-    }
-
-    fn import_at_cut(
-        &mut self,
-        group: &GroupSel,
-        import: CutImport,
-        source: &mut dyn EntrySource,
-    ) -> Result<Hash, ImportError> {
-        self.inner.import_at_cut(group, import, source)
     }
 
     fn hold_at(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> pe_seams::HoldAt {
@@ -252,10 +225,6 @@ impl Replica for Timed<'_> {
         self.inner.agreed_snapshot()
     }
 
-    fn saved_at_cut(&self, cut: &Cut) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.inner.saved_at_cut(cut)
-    }
-
     fn set_inline_budget(&mut self, budget: Option<std::time::Duration>) {
         self.inner.set_inline_budget(budget)
     }
@@ -290,10 +259,6 @@ impl Replica for Timed<'_> {
 
     fn sig_counts(&self) -> pe_seams::SigCounts {
         self.inner.sig_counts()
-    }
-
-    fn refresh_wanted(&self) -> Option<Cut> {
-        self.inner.refresh_wanted()
     }
 
     fn module_sources(&self) -> Vec<(Hash, u64)> {

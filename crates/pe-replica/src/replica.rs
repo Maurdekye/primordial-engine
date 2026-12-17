@@ -1,74 +1,69 @@
 //! The replica (seam S2) over a [`WorldModel`] and pe-physics: one frame (replica.md 3), rollback (4), roots at cuts
-//! (5), finalize and rung 1 (6.1, 8), within a budget of simulated time per call (S2 v1.1).
+//! (5), finalize and rung 1 (6.1, 8), within a budget of simulated time per call (S2 v1.1). (F6's cut retirement,
+//! 2026-12-17: the trait's cut calls went, `finalize`, rung 1's replay and the import at a cut among them; where the
+//! text below names them, it describes them as they were.)
 //!
-//! **The live history** runs from the floor (the newest cut I finalized, or frame 0) to `frame`, the next frame to
+//! **The live history** runs from the floor (the time floor, replica.md 14.2, or frame 0) to `frame`, the next frame to
 //! step. Nothing below the floor changes again, except that rung 1 rebuilds the history from `Cv`. `reached` is the
 //! newest frame the live history has been at: after a rollback, the frames up to it are re-simulated, and the next
 //! view waits until they are (S2 v1.10).
 //!
 //! **Roots.** At every cut-grid frame (multiples of the cut interval in frames) the replica writes the physics rows and
 //! takes the root, live or re-simulated. It keeps those roots from the floor to the present, with the ids of the
-//! entries each frame stepped. `root_at_cut` re-steps from the newest keyframe at or before the first frame whose live
-//! entries are not exactly the cut's (the cut's frame itself when they all are), through the same frame function as
-//! the live history, and puts the live state back. Every root it gives out is held as a snapshot of its own (world
-//! state, physics image and transfer) until its cut is final or superseded; the floor's and `Cv`'s stay held.
+//! entries each frame stepped. A set's root (`root_of_set`) re-steps from the newest keyframe at or before the first
+//! frame whose live entries are not exactly the set's (its frame itself when they all are), through the same frame
+//! function as the live history, and puts the live state back. It holds nothing (each root `root_at_cut` gave out was
+//! held until its cut was final, gone with F6's cut retirement, 2026-12-17); the floor's and `Cv`'s stay held.
 //!
-//! **Resuming from a held root** (replica.md 5.3, was O13). A vote's re-step starts instead from my root held at an
-//! earlier voted cut, the newest one above that keyframe, whose cut's entries below its frame are exactly this cut's.
-//! A held root records what it was stepped from: the lineage (the base it started on: the floor, or my last import,
-//! and no rung-1 replay since) and a digest of its cut's entry ids, frame by frame, from the base to its frame. One
-//! pass over the cut's entries, with no physics, finds both the first difference and the digests to compare. Each
-//! vote then re-steps about one cut interval, not the distance to a first difference pinned near the floor, as in a
-//! finality stall where entries void in every cut stay in S3's live view until a final cut voids them. Determinism
-//! makes the root the same as a full re-step's. `finalize` always re-steps from the first difference: its re-base on
-//! the floor takes that re-step's records from there.
+//! **Resuming from a held root** (replica.md 5.3, was O13): a vote's re-step started from my root held at an earlier
+//! voted cut, about one cut interval back, not from a first difference pinned near the floor (gone with F6's cut
+//! retirement, 2026-12-17).
 //!
 //! **A cut the live history matches** (replica.md 5.4). When every frame from the base to the cut stepped exactly the
-//! cut's entries, the live step already took my root at the cut's frame, from the same state: a vote and `finalize`
-//! take it from there, with no restore, re-step or hash, unless my own predicted code commit ran at or below the cut
-//! (the live history then runs its preview, which a re-step never does; C4). Its snapshot is the one already held for
-//! that root, or the ring's keyframe at the cut's frame with the transfer the live take_root serialized. Each take_root
-//! keeps the physics transfer it serializes and the `physics_global` it hashes, so a snapshot of the same state never
-//! serializes or hashes it again. `ReplicaConfig::reuse_live` off restores the old paths, for tests that compare the two.
+//! cut's entries, the live step already took my root at the cut's frame, from the same state: a set's root
+//! (`root_of_set`) takes it from there, with no restore, re-step or hash, unless my own predicted code commit ran at
+//! or below the cut (the live history then runs its preview, which a re-step never does; C4). Its snapshot is the one
+//! already held for that root, or the ring's keyframe at the cut's frame with the transfer the live take_root
+//! serialized. Each take_root keeps the physics transfer it serializes and the `physics_global` it hashes, so a
+//! snapshot of the same state never serializes or hashes it again. `ReplicaConfig::reuse_live` off restores the old
+//! paths, for tests that compare the two.
 //!
-//! **Bounded work.** Each call steps at most the budget's frames (never fewer than two). A rollback, a re-simulation
-//! or a rung-1 replay that does not fit resumes on the next call; the results never depend on the split. Two steps
-//! are not budgeted yet (@design-reviewer's Lows on 3d13ff88):
-//! - `root_at_cut`'s re-step off the live history, from the first frame whose entries differ from the cut's, or from a
-//!   held root, to the cut's frame: at most the distance from the floor to the cut, normally one or two cut
-//!   intervals;
-//! - `replay_to`'s check of `Cv`: a full tree `verify` and a physics rehash, O(world) in one call (M2's worker).
+//! **Bounded work.** Each call steps at most the budget's frames (never fewer than two). A rollback or a
+//! re-simulation that does not fit resumes on the next call; the results never depend on the split. One step is not
+//! budgeted yet (@design-reviewer's Lows on 3d13ff88): the set root's re-step (`root_of_set`'s) off the live history,
+//! from the first frame whose entries differ from the set's to its frame: at most the distance from the floor to it,
+//! normally one or two cut intervals. (Rung 1's replay and its check of `Cv`, the other, went with F6's cut
+//! retirement, 2026-12-17.)
 //!
-//! **Entries S3 no longer keeps (S3 v1.2).** Rung 1 replays from `Cv`, which can be older than the floor, and reads
-//! those frames' entries from the source too. Whenever `finalize` moves `Cv` or the floor, it tells the source both
-//! (`keep_final_from(cv, floor)`). S3 never trims at or above the floor except by its time cap, and below the floor
-//! it keeps from `Cv` on unless the time cap or its byte cap trimmed past it. Each case of a trimmed frame
-//! (`entries_at` answers `None`) is handled once, never by stepping it empty:
-//! - **Before a replay:** a cap trimmed past `Cv`, so `replay_to` answers `NotKept` before restoring anything, and
-//!   the ladder goes to rung 2.
-//! - **During a replay, below the floor:** the byte cap trimmed since the replay began. The replay is abandoned
-//!   and answers `NotKept` when asked again; this is no fault. The live state goes back to the floor's snapshot, and
-//!   the next call re-simulates from there, so the member keeps simulating while rung 2 goes ahead
-//!   (@design-reviewer).
+//! **Entries S3 no longer keeps (S3 v1.2).** Rung 1's replay re-stepped from `Cv`, which could be older than the
+//! floor, and read those frames' entries from the source too; `finalize` moved `Cv` and the floor and told the source
+//! both (its retention call; all gone with F6's cut retirement, 2026-12-17: the floor moves by time). S3 never trims
+//! at or above the floor except by its time cap, and below the floor it keeps from `Cv` on unless the time cap or its
+//! byte cap trimmed past it. Each case of a trimmed frame (`entries_at` answers `None`) is handled once, never by
+//! stepping it empty:
+//! - **Before a replay** (as it was): a cap trimmed past `Cv`, so the replay answered `NotKept` before restoring
+//!   anything, and the ladder went to rung 2.
+//! - **During a replay, below the floor** (as it was): the byte cap trimmed since the replay began. The replay was
+//!   abandoned and answered `NotKept` when asked again, with no fault; the live state went back to the floor's
+//!   snapshot and re-simulated from there, so the member kept simulating while rung 2 went ahead (@design-reviewer).
 //! - **At or above the floor, met by `advance`:** only a replica more than the time cap behind, or an S3 fault,
 //!   meets one. The live history stops there, with one fault per stop, and the view keeps the last state it
-//!   published. `root_at_cut` answers `Damaged` for any cut past that frame, and `finalize` answers
-//!   `Finalized::Damaged`, so rung 2 is due at once. A replay stops there too: `replay_to` answers `Damaged` if its
-//!   cut's root needed that frame, and otherwise the root it took below the frame.
+//!   published. A root at any cut past that frame answers `Damaged` ([`ReplicaImpl::root_of_cut`]), as `finalize`
+//!   did, so rung 2 is due at once. (Rung 1's replay stopped there too, until F6's cut retirement.)
 //! - **At or above the floor, needed for a root:** a root needs every frame from the floor to the cut's frame, to
-//!   compare with the live history and to re-step. When one of them is trimmed, `root_at_cut` and `finalize` answer
-//!   as for a stop, with one fault per such frame, not one per call (@chunks-reviewer's Medium on 3d8e9442, option
-//!   (a) by @coordinator-opus).
+//!   compare with the live history and to re-step. When one of them is trimmed, the root answers as for a stop
+//!   (`root_at_cut` and `finalize` did, until F6's cut retirement), with one fault per such frame, not one per call
+//!   (@chunks-reviewer's Medium on 3d8e9442, option (a) by @coordinator-opus).
 //!
-//! **The d1 rule is S3's.** `root_at_cut` and `replay_to` never answer "missing entries": a cut may cover void
+//! **The d1 rule is S3's.** Roots and replays never answer "missing entries": a cut may cover void
 //! entries that `entries_at` leaves out, so the replica cannot count them (@coordinator-opus).
 //!
-//! **Rung 2 and joining** (`import_at_cut`, 6.2; S2 v1.2 round 3): the import is checked whole before the live state
-//! changes, then the live state is the imported one at the cut's frame, in a new physics world, and re-simulates to
-//! the present through the replay. pe-physics restores a transfer only into a new world, whose images are not the
-//! old world's, so the ring starts again at the cut, and until the floor reaches the cut the replica keeps no
-//! history below it (`base_frame`): there, roots answer `Damaged` (rung 2 again), changes are faults, and no replay
-//! starts from an older `Cv`.
+//! **Rung 2 and joining** (now [`Replica::import_signed`], 6.2; S2 v1.2 round 3): the import is checked whole
+//! before the live state changes, then the live state is the imported one at the cut's frame, in a new physics
+//! world, and re-simulates to the present through the replay. pe-physics restores a transfer only into a new world,
+//! whose images are not the old world's, so the ring starts again at the cut, and until the floor reaches the cut the
+//! replica keeps no history below it (`base_frame`): there, roots answer `Damaged` (rung 2 again), changes are
+//! faults, and no replay starts from an older `Cv`.
 //!
 //! **Logic stages** (3, steps 3 and 8; crate::logic): `LogicPrePhysics` after the entries and `LogicPostPhysics` after
 //! the write-back, through the runner the replica is given. Without one it refuses to step a world with scripts.
@@ -88,10 +83,10 @@ use pe_physics::{
 };
 use pe_seams::{
     Activation, ActivationKey, Advance, ChainHead, ChainId, Cut, CutImport, CutRef, DomainId, Effect, EffectCause,
-    EffectKey, EffectKind, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash,
-    Health, Hit, HoldAt, HostTime, ImportError, Lacking, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos,
-    Replica, RigTransform, RootError, RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree,
-    ViewCounters, ViewFlags, frames_ceil, set_digest,
+    EffectKey, EffectKind, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash, Health, Hit, HoldAt, HostTime,
+    ImportError, Lacking, MemberKey, ObjectId, Offset, Outcome, PhysicsImage, Pos, Replica, RigTransform, RootError,
+    RunnerIdentity, SigPoint, SignedEntry, SimRate, Stage, StepRecord, Tree, ViewCounters, ViewFlags, frames_ceil,
+    set_digest,
 };
 
 use crate::bodies;
@@ -702,21 +697,18 @@ fn entries_kept<'s>(source: &'s dyn EntrySource, f: Frame, spilled: &AtomicU64) 
 }
 
 /// (M2 F1) A source whose entries for a cut are its entries at the frame that the cut's heads include, the trait's
-/// default [`EntrySource::entries_for_cut`], whatever the inner source's own rule for cuts: [`ReplicaImpl::root_of_set`]
+/// default [`EntrySource::entries_of_set`], whatever the inner source's own rule for cuts: [`ReplicaImpl::root_of_set`]
 /// asks for a set, not for a cut of the vote's.
 struct SetSource<'a>(&'a dyn EntrySource);
 
 impl EntrySource for SetSource<'_> {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.0.final_cut()
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         self.0.entries_at(frame)
     }
     /// The trait's default rule (the entries the cut's heads include), over the source's memory, else, below
     /// [`EntrySource::kept_from`], its entry log on disk, as [`entries_kept`] reads: a donor's re-step far back (row
     /// 5's 180 s case, where the trait's default answered `None` below `kept_from` and no hold job could start).
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+    fn entries_of_set(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         let all = match self.0.entries_at(frame) {
             Some(es) => es.to_vec(),
             None => self.0.entries_spilled(frame)?,
@@ -729,7 +721,6 @@ impl EntrySource for SetSource<'_> {
     fn kept_from(&self) -> Frame {
         self.0.kept_from()
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
     }
@@ -1595,8 +1586,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Row B (v0.1.3's joiner refresh, the design note's 4): the last import's frame (kept after `finalize` clears
     /// `imported`) and its cut heads, by chain; the entries past
     /// them stamped below its frame that came since (chain -> lowest such seq), which the imported state lacks; and the
-    /// newest cut asked of me that includes one (`Replica::refresh_wanted`). Such a cut gets no root of mine until an
-    /// import at or past it brings them (never a wrong root, never a fault).
+    /// newest cut asked of me that includes one (the trait's refresh call, gone in F6's cut retirement). Such a cut
+    /// gets no root of mine until an import at or past it brings them (never a wrong root, never a fault).
     import_at: Option<Frame>,
     import_heads: BTreeMap<ChainId, u64>,
     /// (M2 F1) The last import's heads with their entry ids: the base a state's absolute heads build on (design note
@@ -1936,7 +1927,7 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The frame the live history stopped at for want of a runner, so that each stop counts one fault; cleared once a
     /// live step passes it (@engine-architect's Low 2 on 4ac9019f).
     refused_at: Option<Frame>,
-    /// The same for the re-steps off the live history (`root_at_cut`'s scratch), kept apart from the live one.
+    /// The same for the re-steps off the live history (`root_of_set`'s scratch), kept apart from the live one.
     scratch_refused_at: Option<Frame>,
     /// An off-loop copy's wait for a script module it lacks (P4b): its cancel flag. Before a scratch step, each
     /// module of a script active in the frame must be held; one that isn't is waited for, and a wait that ends without
@@ -1951,7 +1942,7 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Keys a view carried for frames a history off the live steps replaced (a rung-2 import), retracted in the next
     /// view (@engine-architect's Low 3 on 4ac9019f).
     retract: Vec<EffectKey>,
-    /// The script events of the frames `root_at_cut`'s scratch re-stepped, for a rebase on that history.
+    /// The script events of the frames `root_of_set`'s scratch re-stepped, for a rebase on that history.
     scratch_events: BTreeMap<Frame, Vec<(ScriptEvent, Pos)>>,
     /// Each frame's activation records (what became of code commits at its end) from its latest live step, until the
     /// next publication (S5 v1.8).
@@ -1962,14 +1953,14 @@ pub struct ReplicaImpl<W: WorldModel> {
     acts_stepped: BTreeSet<Frame>,
     /// Activation keys views carried for frames a history off the live steps replaced (a rung-2 import).
     acts_retract: Vec<ActivationKey>,
-    /// The activation records of the frames `root_at_cut`'s scratch re-stepped, for a rebase on that history.
+    /// The activation records of the frames `root_of_set`'s scratch re-stepped, for a rebase on that history.
     scratch_acts: BTreeMap<Frame, Vec<Activation>>,
     /// Each frame's collision hits from its latest live step, until a view at a later frame publishes them (S5 v1.11):
     /// a re-step of the frame replaces them, and a frame whose latest step had none has no entry.
     hits: BTreeMap<Frame, Vec<Hit>>,
     /// The lowest frame live-stepped since the last publication: the next view's `hits_from` (S5 v1.11).
     hits_low: Option<Frame>,
-    /// The collision hits of the frames `root_at_cut`'s scratch re-stepped, for a rebase on that history.
+    /// The collision hits of the frames `root_of_set`'s scratch re-stepped, for a rebase on that history.
     scratch_hits: BTreeMap<Frame, Vec<Hit>>,
     script_counts: ScriptCounts,
     /// The scripts its last live logic step didn't run, with the runner's reason ([`Replica::script_notes`]).
@@ -2058,7 +2049,7 @@ impl AbsentBlobs {
     }
 }
 
-/// What re-steps off the live history (`root_at_cut`'s scratch) counted.
+/// What re-steps off the live history (`root_of_set`'s scratch) counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scratch {
     pub faults: u64,
@@ -4446,7 +4437,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let settings = r.world.settings();
         let config = physics_config(r.config.physics, &settings, settings.rate)?;
         r.physics = PhysicsWorld::from_transfer_hashed(config, transfer, &global.0)?;
-        // Off the live history for good, as `root_at_cut`'s re-step is: no prediction starts or runs in the copy, so
+        // Off the live history for good, as `root_of_set`'s re-step is: no prediction starts or runs in the copy, so
         // its roots are every member's, never the local author's preview (@design-reviewer's F1).
         r.world.set_scratch(true);
         r.frame = frame;
@@ -5599,7 +5590,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (M2 F5, F6 E) A donor's image imported at the signed frame `c`, checked against the signed root `root`
     /// (S2's [`Replica::import_signed`]): `import` patched onto an empty world (no state of mine is kept at a signed
-    /// frame to patch onto; `saved_at_cut` gives none), a physics world built from its image for the imported world's
+    /// frame to patch onto), a physics world built from its image for the imported world's
     /// settings, and its root at `c` checked against `root`. `RootMismatch` is the donor's fault; every other error
     /// is local, and an error changes nothing. On success a new history starts at `c`, wherever my floor was (a
     /// signed frame is below the signer's time floor, so a repair's always is below mine): the live line is the
@@ -6176,7 +6167,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let set_source = SetSource(source);
         let mut entries = BTreeMap::new();
         for f in (low.0..g.0).map(Frame) {
-            entries.insert(f, set_source.entries_for_cut(&cut, f)?);
+            entries.insert(f, set_source.entries_of_set(&cut, f)?);
         }
         Some(HoldSeed { bases, entries, target: g, set })
     }
@@ -6724,7 +6715,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// The entries frame `f` steps: the source's ([`entries_kept`]: below `kept_from`, its entry log on disk), or below
-    /// a replay's cut frame exactly what S3 answers for that cut ([`EntrySource::entries_for_cut`], S3 v1.4). `None`
+    /// a replay's cut frame exactly what S3 answers for that cut ([`EntrySource::entries_of_set`], S3 v1.4). `None`
     /// when the source keeps the frame's entries neither in memory nor on disk (S3 v1.2).
     fn entries_for<'s>(&self, source: &'s dyn EntrySource, f: Frame) -> Option<Cow<'s, [SignedEntry]>> {
         entries_kept(source, f, &self.spill_reads)
@@ -8452,7 +8443,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn first_difference(&self, cut: &Cut, source: &dyn EntrySource) -> Option<Frame> {
         (self.base_frame().0..cut.at.frame.0).map(Frame).find(|&g| {
             // A frame no longer kept counts as different (`my_root` refuses before asking).
-            let Some(all) = source.entries_for_cut(cut, g) else { return true };
+            let Some(all) = source.entries_of_set(cut, g) else { return true };
             let want: Vec<EntryRef> = apply_order(&all, W::phase).iter().map(|e| e.id()).collect();
             self.stepped.get(&g).is_none_or(|had| *had != want)
         })
@@ -8745,7 +8736,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut root = None;
         let mut clock: Option<std::time::Instant> = None;
         while self.frame < until {
-            let Some(entries) = source.entries_for_cut(cut, self.frame) else {
+            let Some(entries) = source.entries_of_set(cut, self.frame) else {
                 // A spilled frame the log no longer has: no root here will come, rung 2 is due.
                 return Err(if self.spill_lost(self.frame, source) { RootError::Damaged } else { RootError::NotKept });
             };
@@ -9560,12 +9551,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.outcomes.len()
     }
 
-    /// F6 shim: the root of the state at the cut's frame with exactly the cut's heads applied ([`Self::root_of_set`],
-    /// the path [`Replica::root_at`] takes); it holds and votes nothing. Goes with its last caller.
-    fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        self.root_of_cut(cut, &*source)
-    }
-
     /// (M2 F6, replica.md 14.1) The root at signature frame `frame` of my kept history: the root recorded with the
     /// state's heads there (taken by the live step that recorded them, or by the re-run's copy that passed the frame,
     /// [`Self::sig_heads`]); else the root of that set ([`Self::root_of_set`]: the live root, an owed keyframe, or a
@@ -9594,25 +9579,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             state.root = Some(root);
         }
         Ok(root)
-    }
-
-    /// F6 shim: compares only, moves nothing. My root at the cut ([`Replica::root_at_cut`]'s shim) against the cut's:
-    /// `Agreed` when equal, `Diverged` when not, `Damaged` where a frame is no longer kept, else `NotReady`. No floor,
-    /// held state or record changes (the floor moves by time, records settle at h). Goes with its last caller.
-    fn finalize(&mut self, cut: &FinalCut, source: &mut dyn EntrySource) -> Finalized {
-        match self.root_at_cut(&cut.cut, source) {
-            Ok(mine) if mine == cut.root => Finalized::Agreed,
-            Ok(mine) => Finalized::Diverged { mine },
-            Err(RootError::Damaged) => Finalized::Damaged,
-            Err(_) => Finalized::NotReady,
-        }
-    }
-
-    /// F6 shim: `Err(RootError::NotKept)`, with nothing restored: no state is kept at a last agreed cut, so the ladder
-    /// goes on to rung 2 (replica.md 14.1). Goes with pe-diverge's rekey, its last caller.
-    fn replay_to(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        let _ = (cut, source);
-        Err(RootError::NotKept)
     }
 
     fn tree(&self, root: &Hash) -> Option<Box<dyn Tree + '_>> {
@@ -9654,19 +9620,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.served.extend_from_slice(roots);
         // M2 F5: an image's state goes with its serve (no final cut releases it).
         self.release_images();
-    }
-
-    /// F6 shim: `Err(ImportError::NotKept)`, changing nothing. Imports go by signed frame ([`ReplicaImpl::hold_at`] on
-    /// the donor, `import_signed` on the joiner; M2 F5). Goes with its last caller (pe-diverge's rung 2, moved to
-    /// `import_signed` by its rekey).
-    fn import_at_cut(
-        &mut self,
-        _group: &GroupSel,
-        import: CutImport,
-        source: &mut dyn EntrySource,
-    ) -> Result<Hash, ImportError> {
-        let _ = (import, source);
-        Err(ImportError::NotKept)
     }
 
     fn hold_at(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
@@ -9732,17 +9685,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn agreed_snapshot(&self) -> Option<(Frame, Arc<dyn std::any::Any + Send + Sync>)> {
         let (frame, saved) = self.agreed_state()?;
         W::snapshot_of(saved, frame).map(|s| (frame, s))
-    }
-
-    /// F6 shim: `None`, no state is kept at a cut. Goes with its last caller.
-    fn saved_at_cut(&self, cut: &Cut) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        let _ = cut;
-        None
-    }
-
-    /// F6 shim: `None`, nothing sets a cut to refresh at. Goes with its last caller.
-    fn refresh_wanted(&self) -> Option<Cut> {
-        None
     }
 
     /// P5: the running job's age and gap in live frames as of the last advance, whether it stalled, and the stalls.

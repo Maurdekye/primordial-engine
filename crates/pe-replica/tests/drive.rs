@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use pe_replica::{DriveReport, Driver};
 use pe_seams::{
-    Advance, AgreeEvent, AgreeStats, Agreement, Cut, CutImport, DomainId, Entry, EntryRef, EntrySource, Fault,
-    FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash, HostTime, ImportError, Lane, LineId, MemberKey,
-    Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica, RigTransform, RootError, Signature, SignedEntry,
-    SubmitError, Tree, ViewCounters,
+    Advance, AgreeEvent, AgreeStats, Agreement, DomainId, Entry, EntryRef, EntrySource, Fault, Frame, FrameClock,
+    FrameView, Hash, HostTime, Lane, LineId, MemberKey, Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica,
+    RigTransform, Signature, SignedEntry, SubmitError, Tree, ViewCounters,
 };
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -71,12 +70,10 @@ impl Agreement for Agree {
     }
 }
 
-/// A replica that has simulated every frame below the last `present` it was advanced to. `pending` roots answer
-/// `RootError::Pending` once each, as a replica whose budget ran out does (S2 v1.1).
+/// A replica that has simulated every frame below the last `present` it was advanced to.
 struct Rep {
     log: Log,
     present: u64,
-    pending: Vec<u64>,
     view: Arc<FrameView>,
     /// (M2 F1) The frame signatures due, oldest first: `sig_points_due` hands out the first `max`.
     due: VecDeque<pe_seams::SigPoint>,
@@ -107,32 +104,11 @@ impl Replica for Rep {
     fn outcome(&self, _: &EntryRef) -> Option<(Frame, Outcome)> {
         None
     }
-    fn root_at_cut(&mut self, cut: &Cut, _: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        note(&self.log, format!("replica.root_at_cut h{}", cut.at.height));
-        if cut.at.frame.0 > self.present {
-            return Err(RootError::NotYetSimulated);
-        }
-        if let Some(i) = self.pending.iter().position(|&h| h == cut.at.height) {
-            self.pending.remove(i);
-            return Err(RootError::Pending);
-        }
-        Ok(Hash([cut.at.height as u8; 32]))
-    }
-    fn finalize(&mut self, cut: &FinalCut, _: &mut dyn EntrySource) -> Finalized {
-        note(&self.log, format!("replica.finalize h{}", cut.cut.at.height));
-        Finalized::Agreed
-    }
-    fn replay_to(&mut self, _: &Cut, _: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        Err(RootError::NotKept)
-    }
     fn tree(&self, _: &Hash) -> Option<Box<dyn Tree + '_>> {
         None
     }
     fn physics_image(&self, _: &Hash) -> Option<PhysicsImage> {
         None
-    }
-    fn import_at_cut(&mut self, _: &GroupSel, _: CutImport, _: &mut dyn EntrySource) -> Result<Hash, ImportError> {
-        Err(ImportError::NotKept)
     }
     fn view(&self) -> Arc<FrameView> {
         self.view.clone()
@@ -169,7 +145,7 @@ fn node() -> Node {
     });
     Node {
         agree: Agree { log: log.clone(), none: Vec::new() },
-        replica: Rep { log: log.clone(), present: 0, pending: Vec::new(), view, due: VecDeque::new() },
+        replica: Rep { log: log.clone(), present: 0, view, due: VecDeque::new() },
         driver: Driver::new(),
         log,
     }

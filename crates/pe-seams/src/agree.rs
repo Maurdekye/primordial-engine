@@ -4,7 +4,8 @@
 //! (M2 F6) Frame signatures replaced the vote (divergence.md 3; the frame-signature design note). The list below is
 //! the v0.1.4 record of S3 under the vote: its quorum, votes, root splits, epochs and merges are gone, and the vote's
 //! methods with them (step 5, see [`Agreement`]). What still holds: sans-IO, the no-late rule, the signed chains and
-//! admission by `Admit`, now folded by stamp; the cut methods on [`EntrySource`] remain until their own piece.
+//! admission by `Admit`, now folded by stamp. The cut methods on [`EntrySource`] and the final cut's type went in F6's
+//! cut retirement (2026-12-17); the set-exact read is [`EntrySource::entries_of_set`].
 //!
 //! Version tags below are S3's. S3 v1.20 has two parts, landed separately: (a) [`Agreement::not_heard`] and
 //! [`NotHeard`], for "not responding"; (b) the v0.1.3 no-late text (no entry is late, pending entries applied at their
@@ -22,7 +23,7 @@
 //!   entry they include.
 //! - **Dissemination before finality** (S3 v1.1, RULINGS.md): an entry held by any honest member of a log is held by
 //!   each honest member of that log before that member reports the first cut that includes it through
-//!   [`EntrySource::final_cut`], or reports a verdict on it under that cut ([`AgreeEvent::Voided`]). The promise is
+//!   `EntrySource::final_cut`, or reports a verdict on it under that cut ([`AgreeEvent::Voided`]). The promise is
 //!   per member, not a barrier: one honest member may report a cut while another is still fetching its entries. So
 //!   honest members apply and void the same entries, at the same cut. An entry that only its faulty author holds is
 //!   out of scope. pe-agree relays each new entry once (the fast path), and keeps the promise by fetching what a cut
@@ -35,30 +36,30 @@
 //!   the replica re-runs them ([`EntrySource::take_changed_from`], [`EntrySource::horizon`]). pe-agree never voids as
 //!   [`VoidReason::Late`] and never refuses [`SubmitError::TooLate`]. Two different entries at one seq of a chain are
 //!   a fork fault, never two pending entries.
-//! - **No cut without its entries** (S3 v1.1): `Agreement::wants_roots` and [`EntrySource::final_cut`] never hand
+//! - **No cut without its entries** (S3 v1.1): `Agreement::wants_roots` and `EntrySource::final_cut` never hand
 //!   over a cut unless this member holds every entry it newly includes, void ones among them: for each author,
 //!   every entry after the head the previous final cut named, up to the head this cut names. The d1 rule is S3's
 //!   alone. The replica can't check it, because a cut may include void entries that [`EntrySource::entries_at`]
 //!   rightly leaves out, so it relies on this line.
 //! - **A cut's root is a function of the cut and its ancestry** (S3 v1.4; @coordinator-opus, after
 //!   @harness-eng's pipelined-void repro): for every cut handed over for roots, and every final cut,
-//!   [`crate::EntrySource::entries_for_cut`] answers exactly what the final log yields at that cut were it final:
+//!   [`crate::EntrySource::entries_of_set`] answers exactly what the final log yields at that cut were it final:
 //!   the same entries, verdicts and order, so the root a quorum certifies is the one the final log replays to. (S3
 //!   v1.20) With no late verdict, a cut's verdicts depend on its parent only through forks, while a cut's order
 //!   still picks between two forked entries. Nothing speculative enters [`crate::EntrySource::entries_at`] or the
 //!   pending set; two candidates at one height each get their own answer.
-//! - **Retention for rung 1** (S3 v1.2): the replica tells S3 what it still needs
-//!   ([`EntrySource::keep_final_from`]): `Cv`'s frame, for rung 1's replay, and its floor, for re-simulation, both
-//!   forward only. S3 never trims a final entry at or above the floor except by the time cap: `T_diverge` (one
-//!   minute, the user's divergence bound, divergence.md 14) plus `T_keep`, behind the frame of this member's final
-//!   cut, in frames at the world's `SimRate`, never a fixed frame count. Below the floor it keeps from `Cv` on,
-//!   unless the time cap or a byte limit (so a busy minute can't grow without bound) trimmed past it. It may trim at
-//!   any time, a running replay included: the replica copes ([`crate::Replica::advance`]), so S3 never waits for it.
-//!   [`EntrySource::kept_from`] reports what is kept, truthfully, and [`EntrySource::entries_at`] answers `None`
-//!   below it. The window serves rung 1, and a merge only while it lasts (`Agreement::final_entries`); the world
-//!   record on disk is separate and not bounded by it. (S3 v1.20) It also keeps from the tail the replica names
-//!   ([`EntrySource::keep_from`]) for its history below the floor, and the entries below what it keeps in memory
-//!   are read from the entry log on disk ([`EntrySource::entries_spilled`]).
+//! - **Retention for rung 1** (S3 v1.2): the replica tells S3 what it still needs (its retention call, gone in F6's cut
+//!   retirement): `Cv`'s frame, for rung 1's replay, and its floor, for re-simulation, both forward only. S3 never
+//!   trims a final entry at or above the floor except by the time cap: `T_diverge` (one minute, the user's divergence
+//!   bound, divergence.md 14) plus `T_keep`, behind the frame of this member's final cut, in frames at the world's
+//!   `SimRate`, never a fixed frame count. Below the floor it keeps from `Cv` on, unless the time cap or a byte limit
+//!   (so a busy minute can't grow without bound) trimmed past it. It may trim at any time, a running replay included:
+//!   the replica copes ([`crate::Replica::advance`]), so S3 never waits for it. [`EntrySource::kept_from`] reports what
+//!   is kept, truthfully, and [`EntrySource::entries_at`] answers `None` below it. The window serves rung 1, and a
+//!   merge only while it lasts (`Agreement::final_entries`); the world record on disk is separate and not bounded by
+//!   it. (S3 v1.20) It also keeps from the tail the replica names ([`EntrySource::keep_from`]) for its history below
+//!   the floor, and the entries below what it keeps in memory are read from the entry log on disk
+//!   ([`EntrySource::entries_spilled`]).
 //! - **Membership changes at a final cut** (S3 v1.7; agreement.md 8, `Leave` first): a member leaves by submitting
 //!   a `Leave` entry (class Protocol), its last. The members change only when the reconfiguring cut E that makes it
 //!   effective is final (`Agreement::members` answered the new epoch's from then on), and E is the last cut of the
@@ -171,7 +172,7 @@ pub struct CutRef {
 /// includes; an entry it includes that is back-stamped is void ([`VoidReason`]). An entry stamped below a final
 /// cut's frame that the cut does not include is not void but pending, until a later cut includes it (S3 v1.1), and
 /// applied at its stamp meanwhile (S3 v1.20).
-/// The root it is final with is in [`FinalCut`].
+/// (Under the vote, the root it was final with came with it; that type went in F6's cut retirement, 2026-12-17.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cut {
     pub at: CutRef,
@@ -187,15 +188,6 @@ impl Cut {
             Err(_) => false,
         }
     }
-}
-
-/// A final cut: the cut, the root its quorum voted with, and the quorum's signatures over (cut, root).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FinalCut {
-    pub cut: Cut,
-    pub root: Hash,
-    /// The voters whose votes carried `root`, with their signatures, sorted by key.
-    pub voters: Vec<(MemberKey, crate::entry::Signature)>,
 }
 
 /// A member's last self-test verdict, carried in its votes and self-test reports, so a tie at n = 2 can be broken by
@@ -327,10 +319,10 @@ pub enum AgreeEvent {
     Proposed { cut: CutRef, proposer: MemberKey },
     /// A cut is final on the line, with the root a quorum computed for itself, and who voted for it. The replica's
     /// source reports it as its final cut only once this member holds every entry it names, void ones included
-    /// ([`EntrySource::final_cut`]).
+    /// (`EntrySource::final_cut`, gone in F6's cut retirement).
     CutFinal { cut: CutRef, root: Hash, voters: Vec<MemberKey> },
     /// A final cut voided an entry (stamped below its author's previous stamp, or a membership rule's no effect).
-    /// Queued no later than the call in which [`EntrySource::final_cut`] first reports `cut`, so a driver that acts
+    /// Queued no later than the call in which `EntrySource::final_cut` first reported `cut`, so a driver that acts
     /// when `final_cut` moves has the cut's voids already drained, while a `CutFinal` event may come a tick or more
     /// before them (S3 v1.6; @design-reviewer's Medium on app.md draft 5).
     Voided {
@@ -474,7 +466,7 @@ pub struct AgreeStats {
     /// (S3 v1.21; v0.1.3 P2-8.) How often `EntrySource::entries_spilled` (a late entry's re-run reading below
     /// `kept_from`) had nothing to give: the history it needed is no longer on this machine (past the spill's cap, a
     /// failed disk, or no spill), so the replica repairs from the other members instead. The app tells the player.
-    /// Other reads below `kept_from` (`entries_for_cut`) don't count. 0 from a source on the seam's default
+    /// Other reads below `kept_from` (`entries_of_set`) don't count. 0 from a source on the seam's default
     /// `entries_spilled`.
     pub spill_misses: u64,
     /// (S3 v1.24; v0.1.3 P2-2.) Whether the store for entries waiting on disk failed a write or a read: from then on
@@ -527,9 +519,10 @@ pub struct AgreeStats {
 /// (M2 F6) The vote, the cuts and the epochs went in F6 (world-chunks/f6-plan.md, section 2). Step 5 removed the vote's
 /// methods here: `wants_roots`, `vote`, `hold_votes_from`, `release_votes_from`, `final_entries`, `voters`, `package`,
 /// `pin_history`, `unpin_history`, `hold_merge`, `release_merge`, `offer_package`, `epoch_start`, `ready_root`,
-/// `ready_reset`, `landing`, `would_land` and `awaited`. Still here and going with the cut methods, a later piece:
-/// `epoch` and `awaiting_departure`; on [`EntrySource`], `final_cut`, `entries_for_cut` and `keep_final_from`. Nothing
-/// new may call them. [`Agreement::present`] and [`Agreement::present_rev`] are the membership readers.
+/// `ready_reset`, `landing`, `would_land` and `awaited`. Still here, going in a later piece: `epoch` and
+/// `awaiting_departure`. Nothing new may call them. On [`EntrySource`], F6's cut retirement (slice 4, 2026-12-17)
+/// removed `final_cut` and its retention call, and renamed the set read [`EntrySource::entries_of_set`].
+/// [`Agreement::present`] and [`Agreement::present_rev`] are the membership readers.
 pub trait Agreement: EntrySource + Send {
     /// This member's line.
     fn line(&self) -> LineId;

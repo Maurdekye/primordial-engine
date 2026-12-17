@@ -1047,8 +1047,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     A member reporting high only lifts the cap back to where it was before S2: at n = 2 a member 8 s behind that
     reports itself current stalls finality as it did then (`a_false_high_report_is_clamped_and_costs_only_what_the_cap_saved`).
     - *After a rollback, an import or a resync* the driver's replica may be below what it reported, until it re-steps.
-      That costs latency, not correctness: rooting a cut re-steps to it (`root_at_cut`), and the cap waits for no
-      report to come down (@engine-architect, @diverge-eng's point 3).
+      That costs latency, not correctness: rooting a cut re-steps to it (`root_at_cut`, gone in F6's cut retirement,
+      2026-12-17), and the cap waits for no report to come down (@engine-architect, @diverge-eng's point 3).
     - Through a slow stretch (a member stepping 40 of 60 frames a second for 20 s, to 400 frames behind, then catching
       up), the final frame stays within 30 frames of its stepped frame and never stands still more than 100 ms; with
       `NoProgressCap` it stood still 24 s. Hitches (1 s every 3 s) pull the final lag to 72 frames at most
@@ -1085,6 +1085,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   block is fixed by the certificates B's proposal carries, the same at every member that processed it. Members
   differ only in whether they hold that cut's entries yet (`EntrySource::final_cut` lags `CutFinal` while fetching),
   so pe-diverge picks its reference only once `final_cut()` names the cut of the newest `CutFinal` it has seen.
+  (`final_cut` went in F6's cut retirement, 2026-12-17; the split and its pick went with the vote in F6.)
 - **The order within a frame** (D37, coordinator, choice (a)): stamp, then the tie rank
   `H(line id, frame, author key)`, then author, chain and seq. *Residual:* keys are chosen before joining and the
   origin line's id is public, so a member can grind a key: about N frames of advantage against one chosen victim
@@ -1174,6 +1175,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - **Fetch by name.** A member does not report a cut through `final_cut`, issue a verdict under it, or offer it through
   `wants_roots`, until it holds every entry the cut names, void ones included. It fetches what it lacks from any
   voter; at least one honest voter holds each (model: the per-cut void-set property; d1 skips the fetch).
+  (`wants_roots` went with the vote in F6, and `final_cut` in F6's cut retirement, 2026-12-17.)
 - **Heads in votes.** Votes carry the voter's chain heads beyond the cut, so the next proposer learns what it lacks
   and fetches it before proposing; an entry an honest member holds is then included within a bounded number of cuts
   (model v0.2: bounded progress). The heads are hints (@design-reviewer, Medium 2):
@@ -1289,8 +1291,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - `final_entries(from, to)`: the final log between two final cuts, in agreed order (stamp, then the seeded rank),
   for rung 1's replay, the fault bundle and the merge.
 - Events are `pe_seams::AgreeEvent`; below-quorum events (`QuorumLost`, `Unconfirmed`, `LineDiverged`) are v1's.
-- **A cut's root is over its own final log** (pe-seams v1.6 `EntrySource::entries_for_cut`; @harness-eng's
-  pipelined-void finding, coordinator). For a cut handed out for roots, or the final cut,
+- **A cut's root is over its own final log** (pe-seams v1.6 `EntrySource::entries_of_set`, the entries of a set, exact
+  by its heads; @harness-eng's pipelined-void finding, coordinator). For a cut handed out for roots, or the final cut,
   the entries returned at each frame below the cut's frame are exactly what the final log yields there if the cut
   becomes final: the same entries, verdicts (back-stamped, forks, the membership rules) and order. The answer is computed from the
   cut's own ancestry, never from local in-flight state: each block from just above the final cut up to the cut's is
@@ -1305,7 +1307,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     every entry its whole uncommitted ancestry includes, not only the newest segment; the rest is fetched first.
   - A cut can be final on the line before this member holds its entries (`AgreeEvent::CutFinal` comes first);
     `EntrySource::final_cut` reports it only once they are held. A driver that reads `final_entries` must do it
-    from `final_cut`, before `Replica::finalize` lets the trim pass.
+    from `final_cut`, before `Replica::finalize` lets the trim pass. (`final_cut` and `finalize` went in F6's cut
+    retirement, 2026-12-17: no live source gives a final cut since F6.)
   - *Read out over ticks* (v0.1.3, the on-time ticks after a long return; **M2 F6: gone with the final queue.** The F6
     follow-up removed its leftover budget, `APPLY_PER_TICK`, `Node::set_apply_per_tick` and
     `Node::max_applied_per_tick`, which nothing read. The rest of this item is the v0.1.4 record.) Each final cut whose entries are held is
@@ -1341,7 +1344,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     ever fires, or after M1, `Cut` should name its parent or block (a seam change for @engine-architect;
     @design-reviewer, @harness-eng).
   - The log and its indexes (`ChainLog`, `by_ref`, `arrived`) grow for the whole session; pruning them is open work.
-    The root cache (`entries_for_cut` above the final cut) is kept while the final block and the cut's ancestry stand:
+    The root cache (`entries_of_set` above the final cut) is kept while the final block and the cut's ancestry stand:
     each call walks the ancestry again, judging nothing, so a commit that abandons the cut's branch, or a second block
     carrying the cut under another parent, answers as a fresh build does. An entry arriving keeps it: the cache is
     built only from a complete ancestry, and a later entry can't change a complete segment's verdicts (a fork adds
@@ -1386,7 +1389,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     `take_changed_from` reports it, below the replica's floor and below the horizon too. The replica routes it
     (rollback, a background re-run, or its last resort).
   - *Final at its stamp.* The first cut whose head passes a pending entry makes it final at its stamp. A cut's own
-    log (`entries_for_cut`) holds, below its frame, every entry it includes at any depth: for the final cut or an
+    log (`entries_of_set`) holds, below its frame, every entry it includes at any depth: for the final cut or an
     older final one, the final entries its heads include, so an entry made final only by a later cut is not in an
     older cut's log.
   - *`submit` never refuses `TooLate`.* `BelowOwnStamp`, `NotNext` and `AfterLeave` stay (they catch this machine's
@@ -1510,7 +1513,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     cap (`keep_s`); the byte limit doesn't trim at or above the tail. Below what is kept, the entry log on disk
     serves them (`entries_spilled`, P2-8, next).
   - *The entry log on disk* (P2-8; `pe_agree::spill`). Every frame `trim` drops from memory is first appended to a
-    local log, and `entries_spilled(f)` and `entries_for_cut(cut, f)` below `kept_from` read it back: the frame's
+    local log, and `entries_spilled(f)` and `entries_of_set(cut, f)` below `kept_from` read it back: the frame's
     final entries from disk, with any made final there since it was spilled (and, for `entries_spilled`, the pending
     ones served at it), in `entries_at`'s order. It covers every frame from where the first trim began, empty frames
     included. It is a cache of this session on this machine: nothing synced, never recovered after a crash, never
@@ -1533,7 +1536,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     about 8 ms for those 46,694 rows [V], linear in the backlog. Rows (node_tests/staged.rs): a trim bounded to one
     entry a tick reads as an unbounded member's, also across an epoch switch.
   - *A miss* (`AgreeStats::spill_misses`): `entries_spilled` below `kept_from` with nothing to give: past the cap,
-    a failed disk, or no log. Only that read counts, since it is a late entry's re-run (`entries_for_cut` below
+    a failed disk, or no log. Only that read counts, since it is a late entry's re-run (`entries_of_set` below
     `kept_from` doesn't). The replica then fails the job and repairs from the other members; pe-app tells the player
     "A late action reached further back than this machine still keeps, so this game may need to re-sync with the
     other players.", at most once a minute.

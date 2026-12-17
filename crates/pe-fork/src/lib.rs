@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use pe_core::{ChainId, LineId, MemberKey};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner};
-use pe_seams::{Class, Entry, EntryRef, EntrySource, FinalCut, Frame, Hash, Outcome, Replica, Signature, SignedEntry};
+use pe_seams::{Class, Entry, EntryRef, EntrySource, Frame, Hash, Outcome, Replica, Signature, SignedEntry};
 use pe_world::World;
 use pe_world::edit::Transaction;
 
@@ -62,16 +62,12 @@ impl ForkSource {
 }
 
 impl EntrySource for ForkSource {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }

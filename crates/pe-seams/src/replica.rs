@@ -10,11 +10,11 @@
 //! - **Keyframes stay inside the replica.** pe-agree and pe-diverge never handle them: they see roots, trees,
 //!   images, imports and outcomes. Nobody outside restores an arbitrary state.
 //! - **The driver** (pe-app's simulation thread, and the harness) runs: deliver messages to S3, `submit` local
-//!   entries, `tick`, [`Replica::advance`] to the present, give S3 the roots it asks for
-//!   ([`Replica::root_at_cut`]), and pass the source's final cut ([`EntrySource::final_cut`]) to
-//!   [`Replica::finalize`] each time it changes, and S3's events to pe-diverge. That loop is one
-//!   function, which WS-state writes in pe-replica (`drive`), so the harness tests the loop that ships
-//!   (@harness-eng's DESIGN.md 3.2).
+//!   entries, `tick`, [`Replica::advance`] to the present, hand S3 the frame signatures due
+//!   ([`Replica::sig_points_due`]), and S3's events to pe-diverge. That loop is one function, which WS-state writes
+//!   in pe-replica (`drive`), so the harness tests the loop that ships (@harness-eng's DESIGN.md 3.2). (Under the
+//!   vote it also gave S3 the roots it asked for and passed the source's final cut to the replica's finalize: both
+//!   went, the cut calls in F6's cut retirement, 2026-12-17.)
 //!
 //! **Kept state** (the user's ruling that every limit is a duration): the floor (the newest final cut), my last
 //! agreed cut `Cv` if older, and the roots of the final cuts within `T_keep` (1.5 s by default, at least the last 2
@@ -23,9 +23,8 @@
 //! serving to a resync or a join, for as long as it names it ([`Replica::set_served`], S2 v1.9). Merge bases are kept
 //! apart (M2).
 //!
-//! **Only `finalize` moves `Cv` and the floor** (v1, after @design-reviewer's High on pe-diverge ff37b4fd). Repairs
-//! change the live state only, so a root split's repair at a cut not yet final gives nothing up if that cut is
-//! superseded.
+//! **Only `finalize` moved `Cv` and the floor** (v1, after @design-reviewer's High on pe-diverge ff37b4fd), while the
+//! vote ran. `finalize` went in F6's cut retirement (2026-12-17): the floor moves by time (replica.md 14.2).
 //!
 //! **The tree** (v1, with @world-model, world-model.md 6.2 r12, and @diverge-eng): upper levels by name, a domain's
 //! objects trie by nibble prefix ([`TreePath`]), and [`Node::hash`], the one definition of every node's hash.
@@ -41,7 +40,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::agree::{ChainHead, Cut, CutRef, FinalCut, VoidReason};
+use crate::agree::{ChainHead, Cut, CutRef, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
 use crate::frames::{SigCounts, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
@@ -220,19 +219,6 @@ pub enum GroupSel {
 /// Where a replica's entries come from: S3 in the engine ([`crate::Agreement`] extends it), a mock or the harness
 /// in tests.
 pub trait EntrySource {
-    /// The newest final cut whose entries this member holds in full, once there is one: the replica's floor follows
-    /// it. It can lag the line's newest final cut ([`crate::AgreeEvent::CutFinal`]): a member that was not among a
-    /// cut's voters may learn the cut is final while some of its entries are still on their way. S3 reports a cut
-    /// here only once this member holds every entry it names, void ones included ([`crate::agree`], "Dissemination
-    /// before finality" and "No cut without its entries").
-    ///
-    /// (S2 v1.15; v0.1.3 design note 2.3.) Frames at or below it can still change: an entry stamped below the final
-    /// frame that no final cut includes yet is pending, and applied at its stamp ([`EntrySource::entries_at`]), so its
-    /// arrival, or a later void of it, changes those frames ([`EntrySource::take_changed_from`]). Only frames below
-    /// [`EntrySource::horizon`] never change again.
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     /// The entries to simulate at `frame`: exactly what a step at `frame` applies, world-refused ones included (a
     /// refusal is the world's verdict, taken in the step). (S2 v1.15; v0.1.3 design note 2.3 and 5.) Every entry held
     /// here and stamped at `frame` is in, final, predicted or pending alike (pending: stamped below the final cut's
@@ -248,22 +234,16 @@ pub trait EntrySource {
     /// `None` when `frame` is below [`EntrySource::kept_from`]: its entries are no longer kept in memory, which is
     /// never the same as a frame kept and empty, `Some(&[])` (S3 v1.2). Below it, [`EntrySource::entries_spilled`].
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]>;
-    /// The entries to simulate at `frame` for a root at `cut`, or for a replay to it: exactly what the final log
-    /// would hold at `frame` were `cut` final, with the same entries, the same verdicts (back-stamped, forks,
-    /// membership rules) and the same order as [`EntrySource::entries_at`] (S3 v1.4; @coordinator-opus, after
-    /// @harness-eng's pipelined-void repro). (S2 v1.15) Below the cut's frame, that is every entry the cut includes,
-    /// at any depth: one stamped below the final frame and first included by `cut` is in, at its stamp.
-    /// It is a function of the cut and its ancestry only: for a cut whose parent is not final yet it applies the
-    /// verdicts that parent will reach, and two cuts at one height each get their own answer. Nothing in it is
-    /// local state about cuts in flight. `cut` is a final cut (or, under the vote, one from `Agreement::wants_roots`, removed in F6 step 5); at or
-    /// above its frame the answer is [`EntrySource::entries_at`]'s. `None` when `frame` is below
-    /// [`EntrySource::kept_from`].
+    /// The entries of a set, exact by its heads: the entries to simulate at `frame` for the state with exactly the
+    /// set `cut` names, with the same entries, the same verdicts (back-stamped, forks, membership rules) and the same
+    /// order as [`EntrySource::entries_at`] (S3 v1.4; @coordinator-opus, after @harness-eng's pipelined-void repro).
+    /// (S2 v1.15) Below the set's frame, that is every entry its heads include, at any depth. At or above its frame
+    /// the answer is [`EntrySource::entries_at`]'s. `None` when `frame` is below [`EntrySource::kept_from`].
     ///
-    /// The default, `entries_at` filtered by [`Cut::includes`], is right only while `entries_at` already leaves out
-    /// every entry the cut voids: an S3 that hands a cut over for roots only once its parent is final, as the
-    /// lockstep harness does. An S3 that hands cuts over before their parents are final (pipelining) must override
-    /// it (@design-reviewer).
-    fn entries_for_cut(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
+    /// The default, `entries_at` filtered by [`Cut::includes`], is right while `entries_at` already leaves out every
+    /// entry the set voids. A source whose `entries_at` may hold entries the set voids must override it
+    /// (@design-reviewer).
+    fn entries_of_set(&self, cut: &Cut, frame: Frame) -> Option<Vec<SignedEntry>> {
         let all = self.entries_at(frame)?;
         if frame >= cut.at.frame {
             return Some(all.to_vec());
@@ -271,21 +251,8 @@ pub trait EntrySource {
         Some(all.iter().filter(|e| cut.includes(&e.entry.chain, e.entry.seq)).cloned().collect())
     }
     /// The earliest frame whose entries are still kept (S3 v1.2): [`EntrySource::entries_at`] is complete for every
-    /// frame at or above it, and answers `None` below it. It passes the `floor` last given to
-    /// [`EntrySource::keep_final_from`] only through the time cap, for a replica that fell more than `T_diverge` plus
-    /// `T_keep` behind this member's final cut; below the floor it can pass `cv` through either cap ([`crate::agree`],
-    /// "Retention for rung 1"). A source that never trims answers `Frame(0)`.
+    /// frame at or above it, and answers `None` below it. A source that never trims answers `Frame(0)`.
     fn kept_from(&self) -> Frame;
-    /// What the replica still needs (S3 v1.2), given from [`Replica::finalize`] whenever `Cv` or the floor moves:
-    /// `cv`, `Cv`'s frame, for rung 1's replay ([`Replica::replay_to`]), and `floor`, its floor's frame, for
-    /// re-simulation ([`Replica::advance`]). Each only moves forward: a lower frame changes nothing, and so does a
-    /// frame below what is already trimmed, which [`EntrySource::kept_from`] then reports truthfully. S3 never trims
-    /// at or above `floor` except by the time cap, and below it keeps from `cv` unless a cap trimmed past it, so a
-    /// member that stays diverged pins only its own memory, and only for a bounded time. Before the first call, both
-    /// are frame 0.
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-        let _ = (cv, floor);
-    }
     /// The earliest frame whose entries changed since the last call, if any. (S2 v1.15) At any depth: below the final
     /// frame, below the replica's floor, and below [`EntrySource::horizon`] too (the last resort: a bug, or a chain
     /// this member wrongly took as gap-free). The replica routes it: ordinary rollback at or above its floor, a
@@ -328,11 +295,10 @@ pub trait EntrySource {
     fn on_loop_lag(&self) -> Option<u64> {
         None
     }
-    /// What the replica's history below its floor needs (v0.1.3 part (1), P2): the entries from `tail` on, which can
-    /// be below the frames [`EntrySource::keep_final_from`] names. Called only while [`EntrySource::horizon`] is
-    /// `Some`, and it only moves forward, except after an import, which starts a new history: the replica never drops
-    /// the state at the tail, even for a change below it, which breaks the horizon's promise and is counted. The
-    /// default keeps nothing extra.
+    /// What the replica's history below its floor needs (v0.1.3 part (1), P2): the entries from `tail` on. Called
+    /// only while [`EntrySource::horizon`] is `Some`, and it only moves forward, except after an import, which starts
+    /// a new history: the replica never drops the state at the tail, even for a change below it, which breaks the
+    /// horizon's promise and is counted. The default keeps nothing extra.
     fn keep_from(&mut self, tail: Frame) {
         let _ = tail;
     }
@@ -466,33 +432,11 @@ pub struct Advance {
     pub caught_up: bool,
 }
 
-/// What [`Replica::finalize`] found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Finalized {
-    /// My root at the cut is the quorum's: the cut is my new floor and my `Cv`.
-    Agreed,
-    /// My root differs: I diverged at this cut. The floor moves to it (its entries are final), `Cv` stays, and a
-    /// repair is due. After the repair, the driver calls [`Replica::finalize`] again for the same cut.
-    Diverged { mine: Hash },
-    /// I have not yet re-simulated to the cut's frame within my budget: nothing compared, and the floor stays. The
-    /// driver calls again on a later tick. (Missing entries are not a case: the driver passes
-    /// [`EntrySource::final_cut`], which S3 reports only once this member holds every entry the cut names. Nor is a
-    /// frame no longer kept: that is [`Finalized::Damaged`].)
-    NotReady,
-    /// I cannot take my root at the cut, and waiting will not change that: [`RootError::Damaged`], such as a frame
-    /// from my floor up to the cut's frame that is no longer kept (S3 v1.2). The fault is counted; nothing is
-    /// compared, `Cv` and the floor stay, and the driver does not call again for this cut. Rung 2 is due at once:
-    /// the same trigger as `RootError::Damaged` from [`Replica::root_at_cut`], so pe-diverge has one, not two. I hold
-    /// no root of my own at the cut, so rung 2 imports the group's whole state there ([`Replica::import_at_cut`]).
-    /// After the repair, the driver calls [`Replica::finalize`] again for the same cut, as after `Diverged`.
-    Damaged,
-}
-
-/// Why [`Replica::root_at_cut`] or [`Replica::replay_to`] has no root.
+/// Why [`Replica::root_at`] (or [`Replica::recheck`]) has no root. (The cut calls that also answered it went in F6's
+/// cut retirement, 2026-12-17.)
 ///
-/// There is no "missing entries" case: the d1 rule is S3's alone (`Agreement::wants_roots` and
-/// [`EntrySource::final_cut`] hand over only cuts whose entries the member holds). The replica cannot check it, since a
-/// cut may cover void entries that [`EntrySource::entries_at`] rightly leaves out (@coordinator-opus).
+/// There is no "missing entries" case: a set may cover void entries that [`EntrySource::entries_at`] rightly leaves
+/// out, so the replica cannot tell missing from void (@coordinator-opus).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootError {
     /// The state needed is no longer kept: the cut's frame is below my floor, which is benign; or, for a replay,
@@ -505,8 +449,7 @@ pub enum RootError {
     /// its records or from the restored physics itself; or (S3 v1.2) a frame from my floor up to the cut's frame is
     /// no longer kept, whether [`Replica::advance`] stopped short of the cut at it or had stepped it before the trim.
     /// Only S3's time cap trims there, for a replica more than `T_diverge` plus `T_keep` behind its final cut, or a
-    /// fault in S3. [`Replica::finalize`] answers [`Finalized::Damaged`] for the same condition. A frame below the
-    /// floor that a replay needs is [`RootError::NotKept`] instead ([`Replica::replay_to`]).
+    /// fault in S3. A frame below the floor that a replay needed was [`RootError::NotKept`] instead.
     Damaged,
     /// The work did not fit in this call's budget ([`Replica::set_budget`]) and is under way: call again with the
     /// same cut on a later tick.
@@ -857,10 +800,9 @@ pub enum Lacking {
 /// on every tick, so a new method here, provided or not, is forwarded there in the same change (@design-reviewer's
 /// Low on app/phase-times 1668eada).
 ///
-/// **Only [`Replica::finalize`] moves `Cv` and the floor.** A repair ([`Replica::replay_to`],
-/// [`Replica::import_at_cut`]) changes the live state only, so it may run at a cut that is not final, as in a root
-/// split; if that cut is then superseded, nothing below it was given up. When the repaired cut is final, the driver
-/// calls `finalize` for it again, which moves `Cv` once my root matches.
+/// **No call moves a final floor.** Under the vote only `finalize` moved `Cv` and the floor; it went, with the other
+/// cut calls (`root_at_cut`, rung 1's replay and the import at a cut), in F6's cut retirement (2026-12-17). The floor
+/// moves by time (replica.md 14.2), and imports go by signed frame ([`Replica::import_signed`]).
 ///
 /// **Bounded work per call** (v1.1; @design-reviewer on docs/spec/app.md). A deep rollback, or a
 /// repair's replay of up to `W_fg`, would otherwise stall the simulation thread, and agreement with it, for hundreds
@@ -891,15 +833,13 @@ pub trait Replica: Send {
     /// the budget ([`Advance::caught_up`]). Never waits for the network: an entry not held yet is simply absent. Never
     /// aborts on input. A frame it must step that is no longer kept ([`EntrySource::entries_at`] answers `None`) is
     /// never stepped empty (S3 v1.2):
-    /// - **Below the floor**, which only a pending replay reaches (rung 1 replays from `Cv`, and either of S3's caps
-    ///   may trim there at any time): the replay is abandoned, which is no fault. The replica goes back to its floor's
-    ///   state, which it always holds, and re-simulates on from there within the budget, as if the replay had never
-    ///   run. [`Replica::replay_to`] answers [`RootError::NotKept`] for the replay's cut, and the ladder goes on to
-    ///   rung 2 while the member keeps simulating.
+    /// - **Below the floor**, which only a pending replay reached (rung 1 replayed from `Cv` until F6's cut
+    ///   retirement, and either of S3's caps may trim there at any time): the replay is abandoned, which is no fault.
+    ///   The replica goes back to its floor's state, which it always holds, and re-simulates on from there within the
+    ///   budget, as if the replay had never run.
     /// - **At or above the floor** (only S3's time cap trims there, for a replica more than `T_diverge` plus `T_keep`
     ///   behind its final cut, or S3 broke its contract): the replica stops at that frame and counts the fault once.
-    ///   A root at any cut past it is then [`RootError::Damaged`], and [`Replica::finalize`] answers
-    ///   [`Finalized::Damaged`], so rung 2 is due at once.
+    ///   A root at any frame past it is then [`RootError::Damaged`], so rung 2 is due at once.
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance;
 
     /// An entry's outcome at the frame it was last simulated. `None` once that frame is below the replica's outcome
@@ -913,44 +853,16 @@ pub trait Replica: Send {
         0
     }
 
-    /// My root at the cut's frame with exactly the cut's entries in effect (divergence.md 3.1): what I vote with,
-    /// and what I compare once the cut is final. If my prediction holds other entries below the cut's frame, the
-    /// replica computes the root without them; its live state is unchanged. The entries in effect, frame by frame
-    /// and in order, are what [`EntrySource::entries_for_cut`] answers for the cut (S3 v1.4): one the cut includes
-    /// but its ancestry voids is not among them.
-    fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError>;
-
     /// (M2 F6, replica.md 14.1) The root of my kept history at signature frame `frame`: the state at its start, which
     /// stepped every frame below it with the entries I applied, the root a frame signature there carries
     /// ([`crate::SigPoint`]). [`RootError::NotYetSimulated`] above my present; [`RootError::NotKept`] when `frame` isn't
     /// a signature frame or its state is no longer held; [`RootError::Pending`] while a re-step for it is under way
-    /// across calls ([`Replica::set_budget`]). It replaces [`Replica::root_at_cut`] once the vote goes. The default, for
-    /// a replica that keeps no signature frames, is `NotKept`.
+    /// across calls ([`Replica::set_budget`]). It replaced `root_at_cut` (gone in F6's cut retirement, 2026-12-17).
+    /// The default, for a replica that keeps no signature frames, is `NotKept`.
     fn root_at(&mut self, frame: Frame, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
         let _ = (frame, source);
         Err(RootError::NotKept)
     }
-
-    /// The source's final cut changed, or a repair at that cut ended: compare my root at it with the quorum's. The
-    /// only call that moves `Cv` and the floor. Agreed: the cut becomes the floor and `Cv`, and older state is
-    /// released beyond what is kept. Diverged: the floor moves, `Cv` stays, and my own root at the cut stays held
-    /// (rung 2 diffs against it, through [`Replica::tree`]) until a later call agrees. Damaged: nothing moves, and
-    /// rung 2 is due ([`Finalized::Damaged`]). When `Cv` or the floor moves, it tells the source with
-    /// [`EntrySource::keep_final_from`] (S3 v1.2).
-    fn finalize(&mut self, cut: &FinalCut, source: &mut dyn EntrySource) -> Finalized;
-
-    /// Repair rung 1 (divergence.md 4.1), at a final cut or at a cut not final yet: restore `Cv`, verify it from its
-    /// records and from the restored physics itself, replay to the cut with exactly its entries ([`EntrySource::entries_for_cut`]), and take my root
-    /// there; then re-simulate on to the present with the source's entries, which becomes the live state whatever
-    /// the root. Returns my root at the cut. Moves neither `Cv` nor the floor, and uses no network. The cut is one
-    /// this member holds in full: its [`EntrySource::final_cut`], or under the vote a cut it voted on from
-    /// `Agreement::wants_roots` (removed in F6 step 5), such as a root split's ("No cut without its entries" in [`crate::agree`]).
-    /// When `Cv`'s frame is below [`EntrySource::kept_from`], it answers [`RootError::NotKept`] before restoring
-    /// anything: the live state is unchanged, and the ladder goes on to rung 2 (S3 v1.2). S3 may trim further while
-    /// the replay runs. Below the floor, the replay is then abandoned as [`Replica::advance`] says, and this call, or
-    /// the next for the same cut, answers `NotKept` too. At or above the floor, the frame stops the replay as it
-    /// stops `advance`, and the answer is [`RootError::Damaged`] if the cut's root needs that frame.
-    fn replay_to(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError>;
 
     /// A root this replica holds, for pe-world's tree calls: the floor, `Cv`, the final cuts within `T_keep`, my own
     /// root at a cut I diverged at until a later `finalize` agrees, my current root at each cut not yet final
@@ -1002,20 +914,6 @@ pub trait Replica: Send {
     /// Ignored by default, by a replica that keeps nothing of its own.
     fn set_served(&mut self, _roots: &[Hash]) {}
 
-    /// Rung 2's and a joiner's receiver: replace the group's state at the cut by the imported parts, each checked
-    /// against the target root before anything is applied, then re-simulate on to the present. Returns my root at
-    /// the cut afterwards, which [`Replica::root_at_cut`] and [`Replica::finalize`] then take as my root there, with
-    /// no re-step of the frames below the cut. Moves neither `Cv` nor the floor. `group` is `Domain` in M1. When I
-    /// hold no root of my own at the cut (a joiner, or a replica that answered [`Finalized::Damaged`] or
-    /// [`RootError::Damaged`] there), the import is the group's whole state at the cut, and replaces it from empty,
-    /// so `absent` has nothing to remove (S3 v1.2).
-    fn import_at_cut(
-        &mut self,
-        group: &GroupSel,
-        import: CutImport,
-        source: &mut dyn EntrySource,
-    ) -> Result<Hash, ImportError>;
-
     /// (M2 F5) A donor's frame to serve a joiner from: the newest state I keep at or below `at_or_below` (a held root,
     /// or a ring keyframe at or above my base, re-stepped with exactly the set it stepped), with my root there and the
     /// heads of that set; the state is held, so its parts serve until the serve that names it ends
@@ -1058,11 +956,12 @@ pub trait Replica: Send {
         None
     }
 
-    /// (M2 F5) A joiner's import of a donor's image at the signed frame `frame`, whose signed root is `root`: as
-    /// [`Replica::import_at_cut`] (`import.cut`'s heads are the set's at `frame`), but keyed by the frame and checked
-    /// against `root`, whatever `import` names. `ImportError::RootMismatch` is the donor's fault (the image isn't the
-    /// signed one); every other error is local. Replaces `import_at_cut` for joins once F6's piece E removes it. The
-    /// default refuses.
+    /// (M2 F5) A joiner's import of a donor's image at the signed frame `frame`, whose signed root is `root`: the
+    /// group's whole state there, replaced from empty, each part checked against the target root before anything is
+    /// applied, then re-simulated on to the present (`import.cut`'s heads are the set's at `frame`), keyed by the frame
+    /// and checked against `root`, whatever `import` names. `ImportError::RootMismatch` is the donor's fault (the
+    /// image isn't the signed one); every other error is local. It replaced the import at a cut (gone in F6's cut
+    /// retirement, 2026-12-17). The default refuses.
     fn import_signed(
         &mut self,
         frame: Frame,
@@ -1150,20 +1049,6 @@ pub trait Replica: Send {
         None
     }
 
-    /// The world model's own saved state at `cut`, opaque here as for [`Replica::agreed_snapshot`] (pe-world's COW
-    /// `World` for pe-replica's PeWorld): exactly the base [`Replica::import_at_cut`] patches an import onto at that
-    /// cut. So a diff computed against it off this thread, and imported there, starts from the same state, and the
-    /// import's root check closes it. The S7 merge job takes it at `A` for its diff of the merged state (divergence.md
-    /// 9.3a). `None` when this replica holds no root of its own at the cut's frame (a joiner that started after it, a
-    /// replica that answered `Damaged` there), below its floor, and by default: the caller then sends a whole state.
-    /// So an implementation answers `None` only where its `import_at_cut` at that cut patches onto an empty base, or
-    /// refuses: a `None` where the import patches onto a held state would lose every leaf the sender's whole state
-    /// can't list as absent (@design-reviewer's M1 on fa2cab365). Cheap: a clone of a structurally shared state,
-    /// unchanged while held (S2 v1.13).
-    fn saved_at_cut(&self, _cut: &Cut) -> Option<Arc<dyn Any + Send + Sync>> {
-        None
-    }
-
     /// (S2 v1.22; M2 F1, @fable-reviewer's design note 2.3) The frame signatures due, at most `max`, oldest first:
     /// this machine's own state at signature frames that no rollback can change any more (below its rollback floor,
     /// which while the vote runs is its newest final cut), each with the set digest of the entries it applied and its
@@ -1186,15 +1071,6 @@ pub trait Replica: Send {
     /// re-runs).
     fn rerun_status(&self) -> RerunStatus {
         RerunStatus::default()
-    }
-
-    /// (S2 v1.17, v0.1.3's joiner refresh; divergence.md 4.5b) The newest cut asked of this replica whose set holds an
-    /// entry stamped below its last import that the import lacks (it came after the import). Such a cut gets no root
-    /// (`root_at_cut` answers `Pending`, `finalize` `NotReady`) until an import at or past it brings the entry: a
-    /// refresh, which pe-diverge runs as a planned rung-2 import, not a divergence. `None` by default. A stopgap that
-    /// M2's frame signatures remove.
-    fn refresh_wanted(&self) -> Option<Cut> {
-        None
     }
 
     /// (S2 v1.32; the re-sim frame budget, replica.md 4.4) The most time a rollback may take on the driver's thread:
