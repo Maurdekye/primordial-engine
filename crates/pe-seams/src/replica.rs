@@ -769,6 +769,11 @@ pub enum HoldAt {
     Pending,
     /// I keep no such state (the donor answers `NotHeld`).
     Nothing,
+    /// (F5 follow-ups piece 4, @design-reviewer's LN2) The state changed under the job: an import, or later a history
+    /// swap (@diverge-eng). Its answer no longer stands, and says nothing about what I hold now, so the embedding
+    /// holds again for each waiter at its own bounds, never answering `NotHeld` for it. Only [`Replica::hold_done`]
+    /// gives it, never the inline [`Replica::hold_at`].
+    Stale,
     /// The joiner's requested interval has no grid frame yet or a standing swap temporarily
     /// excludes every candidate. The donor estimates when to ask again, in frames.
     NotYet { retry_after_frames: u64 },
