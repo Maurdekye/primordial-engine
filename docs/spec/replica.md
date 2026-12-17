@@ -1509,10 +1509,13 @@ report notes it and a cut that includes it would be rooted from a state that lac
 notes them: `EntrySource::entries_past(C's heads, C's frame)` gives, per chain, every entry the source holds past C's
 head (from a chain's start where C doesn't name it) stamped below C's frame, and each goes to the lacked set, so a cut
 that includes one waits for the refresh as above. pe-agree answers it from its chain log, which it never prunes, ranged
-by seq (`ChainLog::after`), so a fork, a hole or a head it never held doesn't stop it, and no frame need still be kept:
-a final cut newer than C can include an entry stamped below pe-agree's `kept_from`. It notes forks and back-stamped
-entries too (too much costs a refresh, too little a wrong root); an entry not yet taken in is noted by its change report
-later. Tests [V]: `a_late_entry_below_a_rung_2_import_that_arrived_before_the_import_is_still_noted`,
+by seq (`ChainLog::after`), so a fork or a head it never held doesn't stop it, and no frame need still be kept: a
+final cut newer than C can include an entry stamped below pe-agree's `kept_from`. It reads only up to each chain's
+linked tip, what `entries_at` serves or served, and leaves out back-stamped entries, judged on the stamps (stamped
+below the chain's high through the entry's predecessor; pe-agree's `back_stamped`) (the hostile-hole item,
+2026-12-17): neither was ever stepped here. It notes a fork's losing copy at or below the tip when it is stamped at or
+above the chain's high (too much costs a time with no image served, too little a wrong root). An entry not yet taken in, or past a hole that fills later, is noted by
+its change report then. Tests [V]: `a_late_entry_below_a_rung_2_import_that_arrived_before_the_import_is_still_noted`,
 `a_rung_2_import_notes_an_earlier_late_entry_and_the_newer_final_cut_waits_for_the_refresh`, pe-log's
 `after_ranges_over_seqs_past_a_missing_head_a_hole_and_a_fork` and pe-agree's
 `a_joiner_s_by_chain_read_lists_the_late_entries_past_e_s_heads`.
@@ -1528,8 +1531,27 @@ A source that answers `None` gets the frame scan.
 
 The by-chain read notes a superset of the frame scan's, since it includes entries stamped below f. Since F6
 `refresh_cut` is never set, so noting too much costs a time with no image served (`image_bound`, `lacking`) until a swap
-or an import clears it. Noting too little would serve a wrong world. An entry above a hole that never fills stays noted,
-as with the import's read. Since the trim, pe-agree's chain log is pruned below each chain's floor (so "never prunes"
+or an import clears it. Noting too little would serve a wrong world. Neither read notes an entry above its chain's
+linked tip, nor a back-stamped one, judged on the stamps so that the trim dropping a void's record doesn't bring it
+back (the hostile-hole item, 2026-12-17). Before, a member's entry signed over a
+hole it never fills was noted at every import and every read, and nothing ever cleared it: no import's head passes a
+seq that never links, so this machine served no image at or above its stamp for good, its author kicked or not [V,
+pe-agree's `an_entry_over_a_hole_never_filled_is_never_served_nor_listed_after_its_author_is_kicked`, red on
+b6d355354]. An honest transient hole (a lost packet) pinned the bound the same way until an import passed it. An entry
+past a hole that fills later is served from its stamp once linked, and that change's report reads it: the cursor never
+passed it, since the read stops at the tip [V, `an_entry_past_a_hole_is_listed_only_once_the_hole_fills`]. A fork's
+losing copy at or below the tip, stamped at or above the chain's high, is still noted until an import's head passes
+its seq, and nothing starts one: a donor lacking it answers `NotHeld`. That is cheap for an author: one equivocation at
+its next seq, the loser stamped at its last served stamp, which an idle author keeps old, pins every machine that
+imported after that entry. The known limit; the path-only reads (`on_linked_path`) are the next piece.
+`RerunCounts::lacked_noted` counts the entries the by-chain read notes, and `lacked_noted_fetch` those while a history
+fetch's job runs. A world taken's swap resets the reads to its image's heads, as an import does, so a fill stamped below
+its base that comes after it is noted from those heads by its change report [V,
+`after_a_history_swap_a_fill_below_its_base_is_noted_from_the_image_s_heads`]. That can happen honestly: a desync
+take's image is bounded by the taker's live frame, not its settled frame h (pe-app's `take_bound`), since a silent or
+flooding member can hold h below the desync. Only the catch-up's image is capped at h (`catchup_bound`), and since h
+stops at an open hole, nothing honest fills below that base later. The change report always reaches `note_lacked`:
+no re-base has armed an excused span (`excused`) since the M2 switch (235e007e6), so `expected` is false. Since the trim, pe-agree's chain log is pruned below each chain's floor (so "never prunes"
 above no longer holds): a read that starts below the floor gets one stand-in at the floor's seq, at the lowest stamp the
 pruned entries can carry, so the lowest noted stamp is the frame scan's and the cursor passes them in one read.
 

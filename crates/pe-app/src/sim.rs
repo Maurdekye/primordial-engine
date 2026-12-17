@@ -10360,6 +10360,10 @@ pub(crate) mod tests {
         b_present: usize,
         /// A's pairs in step on a frame in the run's last 4 s, of all its pairs.
         pairs_in_step: (usize, usize),
+        /// (The hostile-hole item) B's `lacked_noted` and `lacked_noted_fetch` at its first history swap: with the
+        /// totals at the end, what it noted as a joiner before the fetch, during it, and after the swap (a world taken's
+        /// install, the same as a take's).
+        b_noted_at_swap: Option<(u64, u64)>,
         /// (A7) Whether B's own fold ended its membership: a history re-base far below its base must say nothing
         /// (@world-chunks' re-base guard keeps the present set until every chain relinks).
         b_removed: Option<crate::join::OwnEnd>,
@@ -10496,7 +10500,7 @@ pub(crate) mod tests {
                     "{who}: final {:?}; desyncs {} (episodes {}), rechecks {} (changed {}), takes {} (failed {}), rung \
                      failures {}, images imported {} (failed {}); \
                      replica faults {}, roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
-                     history fetch); re-runs started {}, done {}, \
+                     history fetch), entries noted lacked {} ({} during a history fetch); re-runs started {}, done {}, \
                      missed {}, failed {}, no base {}, feed gone {}, cancelled by an import {} or a replay {}, open at \
                      the end {}; agreement faults {:?}",
                     m.final_frame.map(|f| f.0),
@@ -10514,6 +10518,8 @@ pub(crate) mod tests {
                     r.refresh_misses,
                     r.lacked_rereads,
                     r.lacked_rereads_fetch,
+                    r.lacked_noted,
+                    r.lacked_noted_fetch,
                     r.started,
                     r.done,
                     r.missed,
@@ -10636,13 +10642,13 @@ pub(crate) mod tests {
     /// as a build runs them (`crate::world::threaded`; @engine-architect: the row's tick budgets are judged on that
     /// wiring, which `cfg!(test)` would otherwise keep on the simulation thread).
     fn join_refresh_run(age_s: f64, with_d: bool, after_s: u64, held_lane: Option<Lane>) -> JoinSeen {
-        join_refresh_run_with(age_s, with_d, after_s, held_lane, false, None, false, false)
+        join_refresh_run_with(age_s, with_d, after_s, held_lane, false, None, false, false, false)
     }
 
     /// [`join_refresh_run`] with D running the backup kick (row 5): what D's backup saw, with the run's.
     fn join_refresh_run_backup(age_s: f64, after_s: u64) -> (JoinSeen, BackupSeen) {
         let backup = Arc::new(std::sync::Mutex::new(None));
-        let seen = join_refresh_run_with(age_s, true, after_s, None, false, Some(backup.clone()), false, false);
+        let seen = join_refresh_run_with(age_s, true, after_s, None, false, Some(backup.clone()), false, false, false);
         let b = backup
             .lock()
             .expect("the backup")
@@ -10653,6 +10659,9 @@ pub(crate) mod tests {
 
     /// [`join_refresh_run`]; with `no_keeper`, no founder holds a history image (each answers a history ask `NotHeld`,
     /// as a member keeps none that old), while the join's own image is served as usual.
+    /// With `lossy`, every Action-lane message into B is lost 1 in 10 and duplicated 1 in 20 from its join until 15 s
+    /// before `after_s` ends (the hostile-hole item's row (b)): holes in the founders' chains on B, which its fetches
+    /// fill, many below its import and during its history fetch.
     #[allow(clippy::too_many_arguments)]
     fn join_refresh_run_with(
         age_s: f64,
@@ -10663,6 +10672,7 @@ pub(crate) mod tests {
         backup: Option<BackupOut>,
         bad_first_history: bool,
         probe_b: bool,
+        lossy: bool,
     ) -> JoinSeen {
         use pe_agree::Node;
         use pe_seams::test_util::TestKeys;
@@ -10753,6 +10763,7 @@ pub(crate) mod tests {
         let mut last_head = 0u64;
         let mut last_asked: Option<MemberKey> = None;
         let mut history_swaps = 0u64;
+        let mut b_seen: Option<Seen> = None;
         // (S1) The probe: from 2 s after B's pairs first read out of sync, or after its history fetch's swap, A asks B
         // for an image every 5 s to the run's end; B's donor counters at the first ask.
         let mut probe_from: Option<(u64, u64)> = None;
@@ -10947,6 +10958,10 @@ pub(crate) mod tests {
                 if fetches > 0 && hb.is_none_or(|b| ha.is_some_and(|a| b.0 + 2 * hz < a.0)) {
                     seen.b_behind_until = f;
                 }
+                if swaps > history_swaps && seen.b_noted_at_swap.is_none() {
+                    let r = b_seen.as_ref().map(|c| c.lock().expect("B's counts").reruns).unwrap_or_default();
+                    seen.b_noted_at_swap = Some((r.lacked_noted, r.lacked_noted_fetch));
+                }
                 if fetching && swaps > history_swaps {
                     // The history job's swap, timed apart (its allowance, [`assert_ticks`]).
                     real += took;
@@ -11014,6 +11029,7 @@ pub(crate) mod tests {
                     ..damaged(crate::world::threaded(inner))
                 };
                 let counts = replica.seen.clone().expect("counted");
+                b_seen = Some(counts.clone());
                 let log = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let slot = Arc::new(FrameSlot::new());
                 let mut sim = Sim::new(Box::new(node), Box::new(replica), clock.clone(), slot, Budget::new(RATE))
@@ -11029,6 +11045,12 @@ pub(crate) mod tests {
                 seen.e = stamp;
                 sim.join_from_image(a, stamp, now).expect("B's join starts");
                 end = Some(f + after_s * hz);
+                if lossy {
+                    *hub.loss_lane.lock().expect("the loss lane") = Some(Lane::Action);
+                    for from in [a, c, d] {
+                        hub.loss_dup.lock().expect("the losses").insert((from, b), (100, 50));
+                    }
+                }
                 sims.push((sim, counts, log));
             }
             if f % hz == 0 {
@@ -11036,6 +11058,9 @@ pub(crate) mod tests {
                 seen.finality.push((f / hz, [ff(0), ff(1), ff(nf)]));
             }
             assert!(f < (age_s as u64 + 40) * hz || end.is_some(), "A never admitted B");
+            if lossy && end.is_some_and(|e| f == e.saturating_sub(15 * hz)) {
+                hub.loss_dup.lock().expect("the losses").clear();
+            }
             // Each tick while a member's re-run job or B's history fetch is open is paced ([`pace_while_open`]); past
             // `after_s`, on until they have ended (at most 30 s more), so the end state holds no job still running.
             let open_now = sims.iter().any(|(sim, _, _)| sim.replica.rerun_status().job.is_some())
@@ -11413,7 +11438,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_wrong_first_history_image_is_fetched_again_from_the_next_holder() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, true, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, true, false, false);
         println!("wrong first history image, 30 s: {seen}");
         // Each holder asked, and every founder's swap window (L, T) then: a donor refuses only asks in (L, T)
         // (@engine-architect's ruling, vdw-physics' fffbdbefd).
@@ -11440,7 +11465,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_history_no_member_keeps_ends_as_a_desync_the_player_is_told_of() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, false, false);
         println!("no keeper row, 30 s: {seen}");
         assert!(seen.history.0 > 0, "B started no history fetch: the row doesn't test the case: {seen}");
         assert_eq!(seen.history.1, 0, "a fetch was done though no member keeps the history: {seen}");
@@ -11468,7 +11493,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_that_gave_up_history_serves_no_image_of_its_lacking_world() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, true);
+        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, true, false);
         println!("no keeper, B asked for an image: {:?}", seen.b_probe);
         assert!(
             seen.history.0 > 0 && seen.history.1 == 0,
@@ -11487,7 +11512,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_whose_history_came_lacks_nothing_after_the_swap() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false);
         println!("history came, B lacked {:?}; asked for an image: {:?}", seen.b_lacked, seen.b_probe);
         assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
         assert!(seen.b_lacked.0.is_some(), "B's world lacked nothing before its history came: the row tests nothing");
@@ -11502,7 +11527,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_mid_history_fetch_tells_a_joiner_not_yet() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false);
         println!("B mid-fetch, asked as a joiner (asks, offered, refused, not yet): {:?}", seen.b_mid_fetch);
         println!("after its swap: {:?}", seen.b_probe);
         assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
@@ -11687,6 +11712,32 @@ pub(crate) mod tests {
             let out: Vec<_> = pairs.iter().filter(|p| !matches!(p.state, pe_seams::PairState::InStep { .. })).collect();
             assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
         }
+    }
+
+    /// (The hostile-hole item, row (b) through real nodes: a joiner, and during its history fetch) [`join_refresh_run`]
+    /// with C's entries 30 s older than B's base and every Action message into B lost 1 in 10 and duplicated 1 in 20
+    /// from its join until 15 s before the end. Entries past a hole on B aren't listed by its agreement's past reads
+    /// any more; each is noted only once its hole fills, by the fill's change report. B still ends with nothing
+    /// damaged or diverged and every pair in step, and it noted filled entries below its import, during its history
+    /// fetch too. Red with the fill's note dropped (diverge/hole-p1-red, never lands).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_over_lossy_links_notes_each_filled_entry_below_its_import_and_ends_in_step() {
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, false, true);
+        println!("lossy join row: {seen}");
+        assert_clean(&seen);
+        assert!(seen.history.1 > 0, "B fetched no history: the row doesn't test the fetch: {seen}");
+        let r = &seen.b.reruns;
+        let (at_swap, fetch_at_swap) = seen.b_noted_at_swap.unwrap_or((r.lacked_noted, r.lacked_noted_fetch));
+        println!(
+            "B's entries noted lacked: {} as a joiner before its fetch, {} during it, {} after its swap ({} in all)",
+            at_swap - fetch_at_swap,
+            fetch_at_swap,
+            r.lacked_noted - at_swap,
+            r.lacked_noted
+        );
+        assert!(r.lacked_noted > 0, "B noted nothing below its import: no fill was read: {seen}");
+        assert_eq!(seen.pairs_in_step.0, seen.pairs_in_step.1, "every pair in step at the end: {seen}");
     }
 
     /// The rows that bound B's and the donors' ticks in wall time ([`assert_ticks`]): a donor's tick a frame period, B's

@@ -25,6 +25,72 @@ fn spill_some(s: &mut Sim, mask: &[bool]) {
         .collect();
 }
 
+/// (The hostile-hole item; @fable-reviewer's case, 2026-12-17) A back-stamped entry whose author signs on past it. It
+/// is never served, so the trim never prunes it, while its served neighbours are pruned once on disk: it sits below
+/// the floor with its predecessor gone, and the past reads still reach it (they read on below the floor by seq). The
+/// node's slot for the entry itself (`path_high`: the high it was judged against) still judges it, and neither read
+/// lists it. n = 3 (seed 9120, a 1 s keep window, every member spilling): member 2 goes idle; a twin of its chain signs
+/// an entry 40 frames ahead, one 20 frames ahead (back-stamped), and 60 more from 41 frames ahead, handed to member 0.
+/// Red on 11e38f3fb (its predecessor's high alone): listed once the trim pruned around it.
+#[test]
+fn a_back_stamped_entry_its_author_signs_past_stays_unlisted_once_the_trim_prunes_around_it() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::with(3, 9120, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    s.per_frame = vec![Some((1, 0)); 3];
+    spill_some(&mut s, &[true, true, true]);
+    s.run(1_000);
+    (s.per_frame[2], s.every_ms[2]) = (None, 0);
+    let t = s.now / MS;
+    s.run(t + 300);
+    let k2 = s.keys.key(2);
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let head = s.nodes[0].linked_seq(&chain);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let mut twin = s.builders[2].clone();
+    let at = |d: u64| Frame(present.0 + d);
+    let mut es = vec![twin.next(Class::Input, at(40), Bytes::from(vec![1u8; 8]))];
+    let void = twin.next(Class::Input, at(20), Bytes::from(vec![2u8; 8]));
+    es.push(void.clone());
+    es.extend((0..60).map(|i| twin.next(Class::Input, at(41 + i), Bytes::from(vec![3u8; 8]))));
+    assert_eq!((es[0].entry.seq, void.entry.seq), (head + 1, head + 2), "past member 2's linked head");
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es.clone())));
+    s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 6_000);
+    let n = &s.nodes[0];
+    let (prev_held, void_held, next_held) =
+        (n.holds_entry(&chain, &es[0].id()), n.holds_entry(&chain, &void.id()), n.holds_entry(&chain, &es[2].id()));
+    let reason = EntrySource::void_reason(n, &void.id());
+    let heads: Vec<pe_seams::ChainHead> = (0..3)
+        .map(|m| {
+            let key = pe_log::ChainKey { author: s.keys.key(m), chain: s.builders[m].chain() };
+            let seq = if m == 2 { head } else { n.linked_seq(&key) };
+            pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: void.id() }
+        })
+        .collect();
+    let below = Frame(present.0 + 200);
+    let past = EntrySource::entries_past(n, &heads, below).expect("a past read");
+    let reads: Vec<pe_seams::ChainRead> = (heads.iter())
+        .map(|h| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+        .collect();
+    let from = EntrySource::entries_past_from(n, &reads, below).expect("a read from");
+    let listed = past.iter().any(|(c, q, _)| *c == chain.chain && *q == void.entry.seq);
+    let listed_from = from.iter().any(|(_, c, q, _)| *c == chain.chain && *q == void.entry.seq);
+    eprintln!(
+        "void seq {} at {:?}: linked {}, reason {reason:?}; held: before {prev_held}, it {void_held}, after \
+         {next_held}; listed {listed}, {listed_from}",
+        void.entry.seq,
+        void.entry.stamp,
+        n.linked_seq(&chain)
+    );
+    assert!(n.linked_seq(&chain) >= es[61].entry.seq, "the twin's chain linked through");
+    assert!(!prev_held && !next_held, "the trim pruned both neighbours (before {prev_held}, after {next_held})");
+    assert!(void_held, "the void entry stays in the log, below the floor");
+    assert!(!listed, "entries_past lists the back-stamped entry below the floor");
+    assert!(!listed_from, "entries_past_from lists the back-stamped entry below the floor");
+}
+
 /// What a fork copy of an old entry, delivered to every member, did at each: whether it serves the copy anywhere, its
 /// served ids at a recent frame of the forking author, and its voids.
 fn fork_copy_below_floor(seed: u64, mask: &[bool]) -> Vec<(bool, Vec<EntryRef>, usize)> {
@@ -198,7 +264,7 @@ fn past_a_head_below_the_floor_entries_past_reports_a_lower_bound() {
     }
     // An image whose head is seq 300 (stamp 310): what this machine linked past it, below frame 700.
     let head = pe_seams::ChainHead { chain: key.chain, author: key.author, seq: 300, entry: es[299].id() };
-    let past = crate::node::past_by_chain(&log, &[head], Frame(700), |_| true);
+    let past = crate::node::past_by_chain(&log, &[head], Frame(700), |_| u64::MAX, |_, _, _| None, |_| true);
     let first = past.first().copied().expect("an item below the floor");
     assert_eq!((first.0, first.1), (key.chain, 301));
     assert!(
@@ -522,7 +588,7 @@ fn past_a_head_below_the_floor_entries_past_lists_an_entry_still_held_there() {
     for e in &es[1..10] {
         log.prune(&key, &e.id());
     }
-    let past = crate::node::past_by_chain(&log, &[], Frame(150), |_| true);
+    let past = crate::node::past_by_chain(&log, &[], Frame(150), |_| u64::MAX, |_, _, _| None, |_| true);
     assert!(past.contains(&(key.chain, 1, Frame(100))), "seq 1, held below the floor, isn't listed: {past:?}");
 }
 

@@ -3977,7 +3977,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut seqs: BTreeMap<(MemberKey, ChainId), BTreeSet<u64>> = BTreeMap::new();
         for (author, chain, seq, stamp) in past {
             seqs.entry((author, chain)).or_default().insert(seq);
-            self.lacked.insert((chain, seq, stamp));
+            if self.lacked.insert((chain, seq, stamp)) {
+                self.reruns.lacked_noted += 1;
+                self.reruns.lacked_noted_fetch += u64::from(fetching);
+            }
         }
         for ((author, chain), found) in seqs {
             let read = (self.lacked_read.entry((author, chain))).or_insert_with(|| pe_seams::ChainRead {

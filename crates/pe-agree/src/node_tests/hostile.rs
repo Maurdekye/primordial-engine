@@ -1089,6 +1089,236 @@ fn a_contradicted_announcement_does_not_carry_h_past_the_hole() {
     }
 }
 
+/// (@ticket:primordial-engine/pe-agree-a-hostile-member-s-far-ahead-entry-over; red on main b6d355354) A member signs
+/// one entry far past its chain's linked tip, stamped below the present, and never fills the hole below it. n = 4
+/// (seed 699): member 2 goes idle and a twin of its chain signs 40 seqs ahead; nodes 0 and 1 are handed only the last.
+/// Each raises `BrokenPromise` and holds its settled frame at the hole (the contradicted-announcement rule), until
+/// member 0 kicks member 2. Then the settled frame moves on, and the entry, still over an open hole, is never served
+/// (`entries_at`): no world steps it and no image includes it. So the import reads must not list it (read at the
+/// settled frame from each chain's linked tip): a replica takes what they list as an entry it holds and its world
+/// lacks (`lacked`) and serves no image at or above its stamp while it stays listed, here for good, the kick
+/// notwithstanding. Red on main b6d355354: `entries_past` and `entries_past_from` both list it. An import whose head
+/// on that chain is the far entry's (above this machine's tip) lists nothing of the chain either.
+#[test]
+fn an_entry_over_a_hole_never_filled_is_never_served_nor_listed_after_its_author_is_kicked() {
+    use pe_seams::{EntrySource, Remove, RemoveReason};
+    let mut s = Sim::new(4, 699);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let k2 = s.keys.key(2);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let stamp = Frame(present.0 - 5);
+    let mut twin = s.builders[2].clone();
+    let far = (0..40).map(|_| twin.next(Class::Input, stamp, Bytes::from(vec![9u8; 8]))).last().expect("signed");
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![far.clone()])));
+    for to in [0, 1] {
+        s.nodes[to].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    }
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let broken = |s: &Sim, i: usize| {
+        s.events[i].iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { author, .. } if *author == k2)).count()
+    };
+    let held = [s.nodes[0].settled_frame(), s.nodes[1].settled_frame()];
+    eprintln!(
+        "far seq {} stamp {stamp:?}; held at {held:?}; broken {} {}",
+        far.entry.seq,
+        broken(&s, 0),
+        broken(&s, 1)
+    );
+    assert!(held.iter().all(|h| *h <= Frame(stamp.0 + 2)), "the settled frames {held:?} held at the hole");
+    let now = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let payload = Remove { key: k2, reason: RemoveReason::Admin }.encode();
+    let e = s.builders[0].next_unsigned(Class::Protocol, now, payload);
+    s.nodes[0].submit(e).expect("own Remove refused");
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let is_far = |c: &pe_seams::ChainId, q: u64| *c == far.entry.chain && q == far.entry.seq;
+    for i in [0, 1] {
+        let n = &s.nodes[i];
+        let linked = n.linked_seq(&chain);
+        let served =
+            (stamp.0..=present.0).any(|f| n.entries_at(Frame(f)).unwrap_or(&[]).iter().any(|x| x.id() == far.id()));
+        // An image's heads at the settled frame (F6: no final cut): each chain at its linked tip. The past reads use
+        // only a head's chain, author and seq.
+        let at = n.settled_frame();
+        let heads: Vec<pe_seams::ChainHead> = (0..4)
+            .map(|m| {
+                let key = pe_log::ChainKey { author: s.keys.key(m), chain: s.builders[m].chain() };
+                pe_seams::ChainHead { chain: key.chain, author: key.author, seq: n.linked_seq(&key), entry: far.id() }
+            })
+            .collect();
+        let past = EntrySource::entries_past(n, &heads, at).expect("a past read");
+        let listed = past.iter().any(|(c, q, _)| is_far(c, *q));
+        let reads: Vec<pe_seams::ChainRead> = (heads.iter())
+            .map(|h| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+            .collect();
+        let from = EntrySource::entries_past_from(n, &reads, at).expect("a read from");
+        let listed_from = from.iter().any(|(_, c, q, _)| is_far(c, *q));
+        eprintln!(
+            "node {i}: linked {linked}, settled {at:?} (present {present:?}); broken {}; served {served}; entries_past lists it {listed}, entries_past_from {listed_from}",
+            broken(&s, i)
+        );
+        assert_eq!(broken(&s, i), 1, "node {i} raised BrokenPromise for member 2");
+        assert!(linked < far.entry.seq, "node {i}: the hole stayed open (linked {linked})");
+        assert!(!served, "node {i}: an entry over an open hole is never served");
+        assert!(at.0 > stamp.0 + 60, "node {i}: the settled frame {at:?} moved on after the kick");
+        assert!(!listed, "node {i}: entries_past lists an entry no world steps (seq {})", far.entry.seq);
+        assert!(!listed_from, "node {i}: entries_past_from lists an entry no world steps (seq {})", far.entry.seq);
+        let mut above = heads.clone();
+        for h in above.iter_mut().filter(|h| h.chain == chain.chain) {
+            h.seq = far.entry.seq;
+        }
+        let past = EntrySource::entries_past(n, &above, at).expect("a past read");
+        assert!(
+            past.iter().all(|(c, _, _)| *c != chain.chain),
+            "node {i}: a head above my tip lists nothing: {past:?}"
+        );
+    }
+}
+
+/// (The hostile-hole item, @engine-architect's row (b) at the node) An entry past a hole that fills later: not listed
+/// while the hole is open (it isn't served yet), then served and listed once its chain links to it, by `entries_past`
+/// from the old tip and by `entries_past_from` from a read whose `after` stayed at it. n = 3 (seed 700): member 2 goes
+/// idle and a twin of its chain signs three entries; node 0 is handed the second and third, then the first. Red on main
+/// b6d355354: the open hole's entries were listed.
+#[test]
+fn an_entry_past_a_hole_is_listed_only_once_the_hole_fills() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::new(3, 700);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let k2 = s.keys.key(2);
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let tip = s.nodes[0].linked_seq(&chain);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let st = Frame(present.0 - 10);
+    let mut twin = s.builders[2].clone();
+    let es: Vec<SignedEntry> =
+        (0..3).map(|i| twin.next(Class::Input, Frame(st.0 + i), Bytes::from(vec![7u8; 8]))).collect();
+    let hand = |s: &mut Sim, e: &SignedEntry| {
+        let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![e.clone()])));
+        s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    };
+    let heads = |s: &Sim, seq: u64| -> Vec<pe_seams::ChainHead> {
+        (0..3)
+            .map(|m| {
+                let key = pe_log::ChainKey { author: s.keys.key(m), chain: s.builders[m].chain() };
+                let seq = if m == 2 { seq } else { s.nodes[0].linked_seq(&key) };
+                pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: es[0].id() }
+            })
+            .collect()
+    };
+    let reads = |hs: &[pe_seams::ChainHead]| -> Vec<pe_seams::ChainRead> {
+        (hs.iter())
+            .map(|h| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+            .collect()
+    };
+    let below = Frame(present.0 + 60);
+    let listed = |s: &Sim| {
+        let hs = heads(s, tip);
+        let past = EntrySource::entries_past(&s.nodes[0], &hs, below).expect("a past read");
+        let from = EntrySource::entries_past_from(&s.nodes[0], &reads(&hs), below).expect("a read from");
+        let a: Vec<u64> = past.iter().filter(|(c, _, _)| *c == chain.chain).map(|x| x.1).collect();
+        let b: Vec<u64> = from.iter().filter(|(_, c, _, _)| *c == chain.chain).map(|x| x.2).collect();
+        (a, b)
+    };
+    for e in &es[1..] {
+        hand(&mut s, e);
+    }
+    let t = s.now / MS;
+    s.run(t + 200);
+    let open = listed(&s);
+    eprintln!(
+        "tip {tip}, entries at {:?}; hole open: linked {}, listed {open:?}",
+        es.iter().map(|e| e.entry.seq).collect::<Vec<_>>(),
+        s.nodes[0].linked_seq(&chain)
+    );
+    assert_eq!(s.nodes[0].linked_seq(&chain), tip, "the hole holds the chain at its tip");
+    assert_eq!(open, (Vec::new(), Vec::new()), "nothing past the open hole is listed");
+    hand(&mut s, &es[0]);
+    let t = s.now / MS;
+    s.run(t + 200);
+    let want: Vec<u64> = es.iter().map(|e| e.entry.seq).collect();
+    let filled = listed(&s);
+    eprintln!("hole filled: linked {}, listed {filled:?}", s.nodes[0].linked_seq(&chain));
+    assert_eq!(s.nodes[0].linked_seq(&chain), es[2].entry.seq, "the fill links all three");
+    for e in &es {
+        let served = s.nodes[0].entries_at(e.entry.stamp).unwrap_or(&[]).iter().any(|x| x.id() == e.id());
+        assert!(served, "seq {} served at its stamp once linked", e.entry.seq);
+    }
+    assert_eq!(filled, (want.clone(), want), "all three listed once the hole fills");
+}
+
+/// (The hostile-hole item, @fable-reviewer's addition) A member's next seq signed with a low stamp, no hole: linking
+/// voids it as back-stamped and serves it nowhere, so no past read lists it, though it sits at the linked tip. n = 3
+/// (seed 701, a 0.2 s keep window): member 2 goes idle and a twin of its chain signs its next seq stamped at frame 5.
+/// The kept frame passes that stamp (at once, with this window), so the void's record is gone or never kept (the trim
+/// drops it by stamp) and only the stamps can judge it (@design-reviewer's M1). Red on main b6d355354: both reads listed it. Red on
+/// 030ad2a91 (skip by the void's record): listed again once the record went.
+#[test]
+fn a_back_stamped_next_entry_is_linked_void_and_never_listed() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::with(3, 701, |c| c.keep_s = 0.2);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let k2 = s.keys.key(2);
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let tip = s.nodes[0].linked_seq(&chain);
+    let mut twin = s.builders[2].clone();
+    let low = twin.next(Class::Input, Frame(5), Bytes::from(vec![5u8; 8]));
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![low.clone()])));
+    s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 200);
+    for _ in 0..30 {
+        if EntrySource::kept_from(&s.nodes[0]) > Frame(5) {
+            break;
+        }
+        let t = s.now / MS;
+        s.run(t + 500);
+    }
+    let n = &s.nodes[0];
+    let kept = EntrySource::kept_from(n);
+    assert!(kept > Frame(5), "the kept frame {kept:?} passed the low stamp");
+    let reason = EntrySource::void_reason(n, &low.id());
+    let served = n.entries_at(Frame(5)).unwrap_or(&[]).iter().any(|x| x.id() == low.id());
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let heads: Vec<pe_seams::ChainHead> = (0..3)
+        .map(|m| {
+            let key = pe_log::ChainKey { author: s.keys.key(m), chain: s.builders[m].chain() };
+            let seq = if m == 2 { tip } else { n.linked_seq(&key) };
+            pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: low.id() }
+        })
+        .collect();
+    let reads: Vec<pe_seams::ChainRead> = (heads.iter())
+        .map(|h| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+        .collect();
+    let past = EntrySource::entries_past(n, &heads, present).expect("a past read");
+    let from = EntrySource::entries_past_from(n, &reads, present).expect("a read from");
+    let listed = past.iter().any(|(c, q, _)| *c == chain.chain && *q == low.entry.seq);
+    let listed_from = from.iter().any(|(_, c, q, _)| *c == chain.chain && *q == low.entry.seq);
+    eprintln!(
+        "seq {} at frame 5 (tip was {tip}): linked {}, kept from {kept:?}, void record {reason:?}, served {served}; \
+         listed {listed}, {listed_from}",
+        low.entry.seq,
+        n.linked_seq(&chain)
+    );
+    assert_eq!(n.linked_seq(&chain), low.entry.seq, "linked: no hole below it");
+    assert_eq!(reason, None, "its void record went with the kept frame (kept from {kept:?})");
+    assert!(!served, "never served");
+    assert!(!listed, "entries_past lists no back-stamped entry");
+    assert!(!listed_from, "entries_past_from lists no back-stamped entry");
+}
+
 /// (@engine-architect's Low on 0f3ee60a4) A promise-breaker kicked and admitted again is counted by its announcements
 /// again: an idle re-admitted key doesn't hold h at its admission frame. n = 4 (seed 697): member 2 is idle, a twin of
 /// its chain signs an entry below its announced next, and node 0 raises `BrokenPromise`; member 0 kicks member 2 and
