@@ -2901,7 +2901,11 @@ mod tests {
         });
         assert!(listed, "listed: {:?}", state(id));
         let Some(State::Listed(roots)) = state(id) else { unreachable!() };
-        let free = roots.iter().find(|e| !e.protected && e.placeable).expect("a root anyone may copy").clone();
+        // A named root, not the list's first: the list follows the world's object ids, which differ each run, and the
+        // `World settings` root's `Limits` row has no component in the bare world below (hosted run 49964302517).
+        let plane = pe_world::preset::plane_names::ROOT;
+        let free = roots.iter().find(|e| e.name == plane).expect("the plane's root is listed").clone();
+        assert!(!free.protected && free.placeable, "anyone may copy the plane's root: {free:?}");
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(b.take_out(id, free.id, free.name.clone(), Box::new(move |r| drop(tx.send(r)))));
         let (name, piece) = rx.recv_timeout(Duration::from_secs(20)).expect("an answer").expect("a copy");
