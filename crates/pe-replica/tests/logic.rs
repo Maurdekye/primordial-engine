@@ -12,8 +12,8 @@ use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl, ScriptRunner, event_kind};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     Activation, ActivationKey, ActivationOutcome, ChainHead, Class, Cut, CutRef, DomainId, EffectCause, EffectKey,
-    EffectKind, EntrySource, FinalCut, Finalized, Frame, FrameView, Hash, HostTime, LineId, MemberKey, ObjectId,
-    Offset, Outcome, Pos, Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
+    EffectKind, EntrySource, Frame, FrameView, Hash, HostTime, LineId, MemberKey, ObjectId, Offset, Outcome, Pos,
+    Replica, RunnerIdentity, SignedEntry, Stage, Version, VoidedWhy,
 };
 use pe_sim::{Component, ComponentId, SimStore, Transform};
 use pe_world::components::{Body, BodyState, Shape, body_kind, shape_kind};
@@ -222,16 +222,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn horizon(&self) -> Option<Frame> {
         self.horizon
     }
@@ -642,8 +638,8 @@ fn a_floor_re_based_over_a_late_entry_carries_the_effects_of_the_frames_it_re_ba
     // S3 voids the late entry as the cut at 24 goes final, and reports the change.
     s.entries.clear();
     s.changed = Some(Frame(20));
-    let fc24 = FinalCut { cut: cut_at(&[], 3, 24), root: clean.live_root(Frame(24)).expect("at 24"), voters: vec![] };
-    assert_eq!(a.finalize(&fc24, &mut s), pe_seams::Finalized::Agreed);
+    let (c24, r24) = (cut_at(&[], 3, 24), clean.live_root(Frame(24)).expect("at 24"));
+    assert_eq!(a.root_of_cut(&c24, &s), Ok(r24));
     a.advance(Frame(48), &mut s);
     let view = a.view();
     assert_eq!(keys_of(&view), (20..48).map(ping).collect::<Vec<_>>(), "the re-based frames' pings, then the rest");
@@ -918,8 +914,8 @@ fn a_final_cut_under_the_author_s_first_prediction_keeps_the_held_state() {
             author.advance(Frame(f), &mut s);
         }
         let cut = cut_at(&entries, height as u64 + 1, f);
-        let root = plain.root_at_cut(&cut, &mut ps).expect("the rule's root");
-        assert_eq!(author.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed, "at {f}");
+        let root = plain.root_of_cut(&cut, &ps).expect("the rule's root");
+        assert_eq!(author.root_of_cut(&cut, &s), Ok(root), "at {f}");
         // (A rebase onto the floor activates the prediction again above it, as at 16's late entry.)
         assert!(author.predicted_from().is_some_and(|p| p.0 <= f), "still predicting at {f}");
         assert!(!author.ring_without_rows().contains(&author.floor_frame()), "the floor's keyframe at {f}");
@@ -1133,8 +1129,8 @@ fn a_re_step_for_a_cut_s_root_never_predicts() {
     assert!(matches!(author.outcome(&mine.id()), Some((_, Outcome::Refused { .. }))), "refused live");
     assert_eq!(author.predicted_from(), None);
     let cut = cut_at(std::slice::from_ref(&mine), 1, 8);
-    let want = plain.root_at_cut(&cut, &mut s).expect("the plain replica's root");
-    assert_eq!(author.root_at_cut(&cut, &mut s).expect("the author's root"), want);
+    let want = plain.root_of_cut(&cut, &s).expect("the plain replica's root");
+    assert_eq!(author.root_of_cut(&cut, &s).expect("the author's root"), want);
     assert_eq!(author.predicted_from(), None, "the re-step started no prediction");
     assert_eq!(author.world().world().pending()[&asset()].author, keys.key(1), "the live state is as it was");
 }
@@ -2345,13 +2341,11 @@ fn measure_the_author_s_cost_while_it_predicts() {
         let cut = cut_at(&mine, f / K, f);
         let t = std::time::Instant::now();
         plain.advance(Frame(f + 4), &mut ps);
-        let want = plain.root_at_cut(&cut, &mut ps).expect("the plain replica's root");
-        plain.finalize(&FinalCut { cut: cut.clone(), root: want, voters: vec![] }, &mut ps);
+        let want = plain.root_of_cut(&cut, &ps).expect("the plain replica's root");
         let p = ms(t);
         let t = std::time::Instant::now();
         author.advance(Frame(f + 4), &mut s);
-        let mine_root = author.root_at_cut(&cut, &mut s);
-        author.finalize(&FinalCut { cut, root: want, voters: vec![] }, &mut s);
+        let mine_root = author.root_of_cut(&cut, &s);
         let x = ms(t);
         assert_eq!(mine_root, Ok(want), "the roots at {f}");
         println!("{f:9} | {x:9.3} | {p:8.3}");

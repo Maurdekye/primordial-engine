@@ -11,9 +11,9 @@ use pe_replica::world::{BodyKind, ShapeRow};
 use pe_replica::{Phase, ReplicaConfig, ReplicaImpl, WorldModel, apply_order};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntryRef, EntrySource, FinalCut, Finalized, Frame, FrameClock,
-    FrameView, Hash, Health, Hit, ImportError, LeafKey, LineId, ObjectId, Offset, Outcome, Pos, Replica, RootError,
-    SignedEntry, SimRate, StepRecord, VoidReason,
+    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntryRef, EntrySource, Frame, FrameClock, FrameView, Hash,
+    Health, Hit, ImportError, LeafKey, LineId, ObjectId, Offset, Outcome, Pos, Replica, RootError, SignedEntry,
+    SimRate, StepRecord, VoidReason,
 };
 
 /// Agreement's stand-in: entries by frame, in a fixed order (chain, then seq), whatever order they arrive in.
@@ -25,8 +25,6 @@ struct Source {
     kept: Frame,
     /// A frame at or above `kept` that answers `None` anyway: an S3 fault.
     withheld: Option<Frame>,
-    /// What the replica last said it needs, `(cv, floor)`, each forward only.
-    asked: Option<(Frame, Frame)>,
     /// S3's verdicts on the entries final cuts voided (S2 v1.5's `void_reason`).
     voided: BTreeMap<EntryRef, VoidReason>,
     /// S3's answer for any cut below its frame, when set (S3 v1.4's `entries_for_cut`), as a pipelining S3 gives it.
@@ -75,18 +73,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         (frame >= self.kept && self.withheld != Some(frame))
             .then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         self.kept
-    }
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-        self.asked = Some(self.asked.map_or((cv, floor), |(c, f)| (c.max(cv), f.max(floor))));
     }
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
@@ -340,12 +332,10 @@ fn diverged_at_32() -> (ReplicaImpl<MockWorld>, Source, Cut, Hash, Hash) {
     let mut bad = ReplicaImpl::new(world, config).expect("a replica");
     bad.advance(Frame(48), &mut s);
     let r16 = good.grid_root(Frame(16)).expect("live");
-    assert_eq!(bad.finalize(&FinalCut { cut: cut(&all, 2, 16), root: r16, voters: vec![] }, &mut s), Finalized::Agreed);
+    assert_eq!(bad.root_of_cut(&cut(&all, 2, 16), &s), Ok(r16));
     let (c32, r32) = (cut(&all, 4, 32), good.grid_root(Frame(32)).expect("live"));
-    let Finalized::Diverged { mine } = bad.finalize(&FinalCut { cut: c32.clone(), root: r32, voters: vec![] }, &mut s)
-    else {
-        panic!("the glitch shows at 32")
-    };
+    let mine = bad.root_of_cut(&c32, &s).expect("the glitch shows at 32");
+    assert_ne!(mine, r32);
     (bad, s, c32, r32, mine)
 }
 
@@ -407,32 +397,29 @@ fn a_stop_ends_when_s3_answers_for_the_frame_again() {
     a.advance(Frame(48), &mut s);
     assert_eq!((a.frame(), a.faults() - f0), (Frame(28), 1));
     let c32 = cut(&scene(), 4, 32);
-    assert_eq!(a.root_at_cut(&c32, &mut s), Err(RootError::Damaged));
+    assert_eq!(a.root_of_cut(&c32, &s), Err(RootError::Damaged));
     s.withheld = None;
     assert!(a.advance(Frame(48), &mut s).caught_up);
     assert_eq!((roots(&mut a, 48), a.faults() - f0), (roots(&mut clean, 48), 1));
-    assert_eq!(a.root_at_cut(&c32, &mut s).ok(), clean.grid_root(Frame(32)));
+    assert_eq!(a.root_of_cut(&c32, &s).ok(), clean.grid_root(Frame(32)));
 }
 
-/// S3's time cap trimmed frames above my floor before I finalized a cut over them (a member far behind). No root
-/// there will ever come, so `finalize` answers `Damaged` instead of `NotReady` for ever, with one fault however often
-/// it is asked. The floor stays, and `root_at_cut` answers `Damaged` too, so rung 2 is due at once (@chunks-reviewer's
+/// S3's time cap trimmed frames above my floor before I took a cut's root over them (a member far behind). No root
+/// there will ever come, so my root at that cut answers `Damaged` instead of `NotReady` for ever, with one fault
+/// however often it is asked. The floor stays, so rung 2 is due at once (@chunks-reviewer's
 /// probe on 3d8e9442, zz_probe_cap_trim.rs; option (a) by @coordinator-opus).
 #[test]
 fn a_cut_over_frames_trimmed_above_the_floor_is_damaged_not_a_silent_stall() {
-    let (mut clean, _) = reference(48);
-    let quorum = clean.grid_root(Frame(24)).expect("live");
     let (mut a, mut s) = reference(48);
     s.trim_below(Frame(5));
     let f0 = a.faults();
-    let fc = FinalCut { cut: cut(&scene(), 3, 24), root: quorum, voters: vec![] };
     for _ in 0..3 {
-        assert_eq!(a.finalize(&fc, &mut s), Finalized::Damaged);
+        assert_eq!(a.root_of_cut(&cut(&scene(), 3, 24), &s), Err(RootError::Damaged));
         a.advance(Frame(48), &mut s);
     }
     assert_eq!((a.floor_frame(), a.faults() - f0), (Frame(0), 1), "the floor stays; one fault, not one per call");
-    assert_eq!(a.root_at_cut(&cut(&scene(), 3, 24), &mut s), Err(RootError::Damaged));
-    assert_eq!((a.faults() - f0, s.asked), (1, None), "nothing finalized, nothing asked");
+    assert_eq!(a.root_of_cut(&cut(&scene(), 3, 24), &s), Err(RootError::Damaged));
+    assert_eq!(a.faults() - f0, 1, "one fault however often it is asked");
 }
 
 /// The donor's import at its cut: every leaf as a record (nothing absent), its physics image, its root as the target.
@@ -452,7 +439,7 @@ fn import_from(donor: &mut ReplicaImpl<MockWorld>, ds: &mut Source, cut: &Cut) -
 }
 
 /// M2 F6 E (F5): `import` by its signed frame and root ([`ReplicaImpl::import_signed`]), the join path that replaces
-/// `import_at_cut`.
+/// the import at a cut.
 fn signed_import(r: &mut ReplicaImpl<MockWorld>, import: CutImport, s: &mut Source) -> Result<Hash, ImportError> {
     r.import_signed(import.cut.at.frame, import.target_root, import, s)
 }
@@ -493,8 +480,7 @@ fn a_joiner_imports_the_whole_state_from_empty() {
     let mut joiner = replica();
     assert_eq!(signed_import(&mut joiner, import.clone(), &mut s), Ok(import.target_root));
     assert_eq!(joiner.frame(), Frame(32));
-    let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
-    assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
+    assert_eq!(joiner.root_of_cut(&c32, &s), Ok(import.target_root));
     joiner.advance(Frame(48), &mut s);
     let from_32 = |r: &mut ReplicaImpl<MockWorld>| roots(r, 48).into_iter().filter(|r| r.0 >= 32).collect::<Vec<_>>();
     assert_eq!(from_32(&mut joiner), from_32(&mut good));
@@ -546,39 +532,14 @@ fn a_frame_applies_its_inputs_before_its_edits() {
         r.advance(Frame(16), &mut s);
         let c8 = cut(&entries, 1, 8);
         let live = r.grid_root(Frame(8)).expect("live");
-        assert_eq!(r.root_at_cut(&c8, &mut s), Ok(live));
-        assert_eq!(r.finalize(&FinalCut { cut: c8, root: live, voters: vec![] }, &mut s), Finalized::Agreed);
+        assert_eq!(r.root_of_cut(&c8, &s), Ok(live));
+        assert_eq!(r.root_of_cut(&c8, &s), Ok(live));
         assert_eq!((r.frame(), r.faults()), (Frame(16), 0), "no re-base on the floor");
         r.world().position(id(10)).expect("the ball")
     };
     let (a, b) = (run(0), run(1));
     assert_eq!(a, b, "either agreed order");
     assert!((a[0] - by_edit[0]).abs() < 0.01 && a[2].abs() < 0.01, "the edit's place stands: {a:?}");
-}
-
-/// M2 F6 E, the shims until their last callers go (@engine-architect): `finalize` only compares. A final cut whose
-/// root isn't mine answers `Diverged` with my root, one whose root is mine `Agreed`, and neither moves the floor (it
-/// moves by time) or anything else: the live roots, the frame, the settled state. `replay_to` answers `NotKept` and
-/// restores nothing.
-#[test]
-fn the_finalize_shim_only_compares_and_replay_to_restores_nothing() {
-    let (mut r, mut s) = reference(48);
-    r.set_on_loop_cap(16);
-    r.advance(Frame(56), &mut s);
-    let floor = r.floor_frame();
-    assert_eq!(floor, Frame(40), "the time floor at 56 - 16");
-    let before = (roots(&mut r, 56), r.frame(), r.agreed_state().map(|a| a.0));
-    let c48 = cut(&scene(), 6, 48);
-    let mine = r.grid_root(Frame(48)).expect("my root at 48");
-    let wrong = FinalCut { cut: c48.clone(), root: Hash([1; 32]), voters: vec![] };
-    assert_eq!(r.finalize(&wrong, &mut s), Finalized::Diverged { mine });
-    assert_eq!(r.floor_frame(), floor, "a divergence moves no floor");
-    let right = FinalCut { cut: c48.clone(), root: mine, voters: vec![] };
-    assert_eq!(r.finalize(&right, &mut s), Finalized::Agreed);
-    assert_eq!(r.floor_frame(), floor, "nor does an agreement");
-    assert_eq!(r.replay_to(&c48, &mut s), Err(RootError::NotKept));
-    assert_eq!((roots(&mut r, 56), r.frame(), r.agreed_state().map(|a| a.0)), before, "nothing restored or moved");
-    assert_eq!(r.faults(), 0);
 }
 
 // ---- the world's settings on import (world-model.md 6.6; @coordinator-opus) --------------------------
@@ -1024,7 +985,7 @@ fn a_root_s_walk_moves_on_by_its_frames_when_a_read_costs_more_than_its_time() {
         a.advance(Frame(AT + 16), &mut s);
         // An insert since the last tick: the first read rebuilds.
         s.slow_next.set(true);
-        match a.root_at_cut(&c, &mut s) {
+        match a.root_of_cut(&c, &s) {
             Ok(h) => root = Some(h),
             Err(RootError::Pending) => {}
             Err(e) => panic!("call {calls}: {e:?}"),
@@ -1112,7 +1073,7 @@ fn a_live_line_behind_the_present_still_leaves_the_root_its_reserve() {
         // 8 frames a tick against a budget of 4: the live line never catches up.
         present += 8;
         a.advance(Frame(present), &mut s);
-        match a.root_at_cut(&c, &mut s) {
+        match a.root_of_cut(&c, &s) {
             Ok(h) => root = Some(h),
             Err(RootError::Pending) => {}
             Err(e) => panic!("tick {ticks}: {e:?}"),

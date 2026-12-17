@@ -643,14 +643,8 @@ pub struct RerunCounts {
     /// (the job reads no frame the live line hasn't stepped): never counted as a stall, as the copy can go no faster
     /// than the live line there. Nonzero says the live line itself trails the present.
     pub catchup_capped: u64,
-    /// Rung-1 replays refused because `Cv`'s held state lacks an entry the repaired cut includes stamped below it
-    /// (v0.1.3's base rule, the design note's 4): rung 2 imports instead. Counted apart from rung 2's other causes, so
-    /// trials show how often a kept cut below `Cv` would have served (@engine-architect).
-    pub rung1_no_base: u64,
-    /// Each started job's base (L4 design 1.6): a kept final cut with its grouped image, one without (a whole base on
-    /// its transfer), a swapped-in copy's state, a derived state, the first state, or a ring keyframe.
-    pub base_kept_grouped: u64,
-    pub base_kept_whole: u64,
+    /// Each started job's base (L4 design 1.6): a swapped-in copy's state, a derived state, the first state, or a ring
+    /// keyframe. (The kept final cuts' two kinds went with the cuts, F6's cut retirement.)
     pub base_swapped: u64,
     pub base_derived: u64,
     pub base_first: u64,
@@ -686,11 +680,6 @@ pub struct RerunCounts {
     /// Times the live line was rolled back below a standing T (fix (i)'s mark set): none in normal flow since (ii)
     /// keeps the swap's line through a re-base; a backstop firing in a session shows here.
     pub live_rebased: u64,
-    /// Change reports inside a re-base's excused span that came after its excuse lapsed (one advance), until the
-    /// floor's next move: read as a real change, they start a re-run if one is due, as before the count. A lapsed excuse
-    /// can't be told from a real late entry. pe-app's dark rows on main show at most one per returner, with no more jobs
-    /// than before (ii).
-    pub excuse_lapsed: u64,
     /// The re-sim frame budget's R2 (replica.md 4.4): changes at or above the floor whose re-simulation was predicted
     /// over the inline budget, sent to a job instead of an inline rollback.
     pub deferred: u64,

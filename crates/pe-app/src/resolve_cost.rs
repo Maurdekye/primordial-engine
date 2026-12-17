@@ -1178,8 +1178,7 @@ fn reruns_json(r: &pe_replica::rerun::RerunCounts) -> serde_json::Value {
         r.mask.named().into_iter().map(|(name, n)| (name, n.into())).collect();
     serde_json::json!({
         "started": r.started, "done": r.done, "swaps": r.swaps, "missed": r.missed, "failed": r.failed,
-        "base": { "kept_grouped": r.base_kept_grouped, "kept_whole": r.base_kept_whole, "swapped": r.base_swapped,
-            "derived": r.base_derived, "first": r.base_first, "ring": r.base_ring, "unknown": r.base_unknown },
+        "base": { "swapped": r.base_swapped, "derived": r.base_derived, "first": r.base_first, "ring": r.base_ring, "unknown": r.base_unknown },
         "masked_reports": r.mask.reports,
         "masked": mask,
     })

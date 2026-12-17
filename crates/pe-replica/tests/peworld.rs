@@ -12,8 +12,8 @@ use pe_replica::world::{BodyKind, Change, Phase, ShapeReason, ShapeRow, Unbuilda
 use pe_replica::{CorrectedInteraction, PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, FrameClock, Hash, Hit,
-    HostTime, ImportError, LeafKey, LineId, MemberKey, ObjectId, Offset, Outcome, Pos, Reason, Replica, SignedEntry,
+    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, Frame, FrameClock, Hash, Hit, HostTime,
+    ImportError, LeafKey, LineId, MemberKey, ObjectId, Offset, Outcome, Pos, Reason, Replica, SignedEntry,
 };
 use pe_sim::Transform;
 use pe_world::components::{Appearance, Body, BodyState, Hand, Name, Shape, body_kind, shape_kind};
@@ -211,16 +211,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
@@ -500,7 +496,7 @@ fn measure_vote_cost_in_a_stall() {
         let cut = cut_at(&covered, h as u64 + 2, f);
         let before = r.scratch().frames;
         let t = std::time::Instant::now();
-        r.root_at_cut(&cut, &mut s).expect("a root");
+        r.root_of_cut(&cut, &s).expect("a root");
         let took = t.elapsed().as_secs_f64() * 1e3;
         let stepped = r.scratch().frames - before;
         println!("vote {f:5} | {:5} | {stepped:5} | {took:8.3} | {:3}", f - 10, r.held_count());
@@ -1121,8 +1117,7 @@ fn a_joiner_imports_the_real_world_through_pe_world_s_tree() {
         joiner.import_signed(import.cut.at.frame, import.target_root, import.clone(), &s),
         Ok(import.target_root)
     );
-    let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
-    assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
+    assert_eq!(joiner.root_of_cut(&c32, &s), Ok(import.target_root));
     host.advance(Frame(64), &mut hs);
     joiner.advance(Frame(64), &mut s);
     assert_eq!(from(&mut joiner, 32, 64), from(&mut host, 32, 64));
@@ -1153,8 +1148,7 @@ fn a_joiner_takes_gravity_and_origin_from_the_real_world_it_imports() {
         Ok(import.target_root)
     );
     assert_eq!(joiner.world().world().settings(), host.world().world().settings(), "the host's gravity and origin");
-    let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
-    assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
+    assert_eq!(joiner.root_of_cut(&c32, &s), Ok(import.target_root));
     joiner.advance(Frame(48), &mut s);
     s.add(late.clone());
     let adv = joiner.advance(Frame(64), &mut s);
@@ -1251,8 +1245,7 @@ fn a_joiner_takes_every_world_setting_from_the_real_world_it_imports() {
     assert_eq!(record(&joiner), record(&host), "every setting is the host's");
     assert_eq!(joiner.world().world().input_settings(), input_settings);
     assert_eq!(joiner.world().world().m1_marker(), Some(line));
-    let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
-    assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
+    assert_eq!(joiner.root_of_cut(&c32, &s), Ok(import.target_root));
     host.advance(Frame(64), &mut hs);
     joiner.advance(Frame(64), &mut s);
     assert_eq!(
@@ -4003,8 +3996,7 @@ fn a_joiner_with_the_switch_off_imports_meshes_and_rebuilds_one_after_a_scale_ed
         Ok(import.target_root)
     );
     assert!(joiner.world().world().settings().blob_shapes, "the imported world's setting");
-    let fc32 = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
-    assert_eq!(joiner.finalize(&fc32, &mut s), Finalized::Agreed);
+    assert_eq!(joiner.root_of_cut(&c32, &s), Ok(import.target_root));
     joiner.advance(Frame(44), &mut s);
     s.add(late);
     let adv = joiner.advance(Frame(64), &mut s);
@@ -4725,8 +4717,7 @@ mod frame_sigs {
         }
         // M1 (@fable-reviewer on F1b): once the import's cut goes final, the joiner still records, with the host's
         // heads.
-        let fc = FinalCut { cut: c32, root: import.target_root, voters: vec![] };
-        assert_eq!(joiner.finalize(&fc, &mut s), Finalized::Agreed);
+        assert_eq!(joiner.root_of_cut(&c32, &s), Ok(import.target_root));
         host.advance(Frame(8 * N), &mut hs);
         joiner.advance(Frame(8 * N), &mut s);
         for k in [6 * N, 7 * N] {
@@ -4747,11 +4738,11 @@ mod frame_sigs {
         // The drop stamped N + 2 arrives late: the live history rolls back to it and re-steps 2N and 3N.
         s.add(late);
         r.advance(Frame(3 * N + 10), &mut s);
-        let (mut oracle, mut os) = run(genesis(), &entries, 4 * N, true);
+        let (mut oracle, os) = run(genesis(), &entries, 4 * N, true);
         let fin = cut_at(&entries, 1, 3 * N + 8);
-        let root = r.root_at_cut(&fin, &mut s).expect("my root");
-        assert_eq!(Some(root), oracle.root_at_cut(&fin, &mut os).ok(), "the same state at the cut");
-        assert_eq!(r.finalize(&FinalCut { cut: fin, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        let root = r.root_of_cut(&fin, &s).expect("my root");
+        assert_eq!(Some(root), oracle.root_of_cut(&fin, &os).ok(), "the same state at the cut");
+        assert_eq!(r.root_of_cut(&fin, &s), Ok(root));
         let mut points = Vec::new();
         loop {
             let p = r.sig_points(Frame(3 * N + 8), None, 10, &s);

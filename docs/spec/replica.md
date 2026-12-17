@@ -574,14 +574,11 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     apply from that set below k has its vector, never merely what the source holds there (@engine-architect). The
     vector comparison is the whole rule. For a ring keyframe, C4's guard also holds: none at or above the first frame
     of my own predicted code commit is a base, since it holds the preview (until section 6 of the note removes it).
-  - **A late change:** one reported at frame f (`take_changed_from`) clears a hint on every kept final cut's state
-    above f, "holds everything held now" (`kept_vector`). Such a state stays the base for a set without the late
-    entry: rung 1 at an older cut, an unmatched cut's re-step, or a join served there (@coordinator-opus, on
-    @fable-reviewer's point). The ring's keyframes above f go with the rollback, as before.
-  - Tests [V]: the vector's unit tests; `each_kept_state_has_its_vector_and_a_late_change_invalidates_those_above_it`
-    (with a `restore_final` copy stepping on); `a_rollback_restores_the_vector_and_the_re_step_folds_each_frame_once`;
-    `a_keyframe_of_the_author_s_own_preview_is_no_base`; and the vector after rung 1
-    (`rung_one_repairs_a_transient_fault`) and after an import (`rung_2_imports_the_quorum_s_state_and_finalize_agrees`).
+  - **A late change:** one reported at frame f (`take_changed_from`): the ring's keyframes above f go with the
+    rollback, as before. (The kept final cuts, whose "holds everything held now" hint a late change cleared, went with
+    the cuts in F6's cut retirement, 2026-12-17: nothing kept one since F6.)
+  - Tests [V]: the vector's unit tests; `a_rollback_restores_the_vector_and_the_re_step_folds_each_frame_once`;
+    `a_keyframe_of_the_author_s_own_preview_is_no_base`.
   - Nothing reads it yet: the re-run job (P3) picks its base by it, and rung 1 will (pe-diverge, after P3).
 - **History below the floor** (v0.1.3 part (1), P2; the note's 2.2-2.3) [V `replica.rs`, `ring.rs`]. It only
   keeps history for the background re-run (P3); the live rollback stays clamped at the floor until the swap (P4), so
@@ -589,14 +586,12 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **The horizon** (`EntrySource::horizon`, default `None`, today's S3): every entry with an effect stamped below h
     is known, so a state at k <= h is complete. The replica clamps to the largest it has been given and counts each
     lower one (`horizon_seen`). With `None` none of what follows happens, and the ring's trim is the one before P2.
-  - **The tail:** the newest valid kept state at or below min(h, floor) (a kept final cut's, a derived one, or the
-    first state), held at or below a re-run waiting for its base, a follow-up, the running job's feed and a held-over
+  - **The tail:** the newest valid kept state at or below min(h, floor) (a derived one, or the first state), held at or below a re-run waiting for its base, a follow-up, the running job's feed and a held-over
     entry of mine whose re-run hasn't started, and never below the tail already told to the source. Valid: equal to the
-    fold's mark at its frame where the fold has one; otherwise the state's birth flag. A kept final cut is born valid
-    only if the live line stepped exactly its set, it leaves out no held-over entry of mine below it, and no re-run of
-    late entries is under way; a derived state is never made above such an entry, nor from the old line's keys below
-    a swap's T; a change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut
-    that left out a backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
+    fold's mark at its frame where the fold has one; otherwise the state's birth flag. A derived state is never made
+    above a held-over entry of mine whose re-run hasn't started, nor from the old line's keys below a swap's T; a
+    change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut that left out a
+    backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
     within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`).
   - **Derived states:** a keyframe the trim lets go becomes one, at most one per `KeptPolicy` slot, unless a kept
     final cut holds the slot (a certified state replaces a derived one in its slot) or the keyframe lacks a grid
@@ -621,12 +616,12 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   `replica.rs`]. Opt-in (`with_reruns`, or `with_threaded_reruns` for a job on a thread of its own); without it, and
   with no horizon, a change below the floor stays the protocol fault it was.
   - **Start:** a change at f below the floor and at or above the tail starts a job. The base is the newest state at or
-    below f (a ring tail key, a derived state, a kept final cut, the first state) whose vector is the set's there,
+    below f (a ring tail key, a derived state, a swapped-in copy's state, the first state) whose vector is the set's there,
     found by a fold of the frames' entries from the tail (`entries_kept`, below), at most 600 frames and 2 ms an
     advance (`RERUN_FOLD_BUDGET`, checked every 16 frames: row 5's 180 s history spent 5-12 ms a tick folding frames
     read back from the spill), carrying on at the next advance, and kept between jobs. Only a job's start waits. The
     copy is
-    built from a kept cut's transfer, or a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
+    built from a keyframe's image with a registry snapshot (pe-physics's `from_image_with`),
     on the job's thread when threaded.
   - **The job** (`RerunJob`) steps every fed entry: 120 frames fed an advance, never more than 240 ahead of its own
     frame (`RERUN_FEED_AHEAD`), so a long backlog read from the entry log on disk doesn't wait in its queue in memory. It keeps a state of its own
@@ -834,8 +829,7 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     T) as a difference at a finalize from then on (`kept_line`; a vote's or a frame signature's set root still asks the
     ids alone, so at or above T it takes the live root): its stepped ids match a lacking cut's there while the state
     doesn't, so a second lacking cut below T re-bases too (`RerunCounts::kept_rebases` counts these re-bases). A re-base
-    whose only difference is that span arms no excuse, since no change report is coming for it and an armed excuse would
-    take a real late entry in its span for one, fixes the records in [g, floor) as before, and keeps the live outcomes
+    whose only difference is that span fixes the records in [g, floor) as before, and keeps the live outcomes
     from the floor up. The records in [g, floor) then describe the cut's history while the live state follows the swap's
     line, which holds the left-out entry: the held-over rule's normal state. The next cut that includes the entry goes
     final from the swap's line (below T from the copy's root, at or above it from T's held state) with no job, and gives
@@ -850,11 +844,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     (`rollback_floor`); `abandon_replay` runs after `replay_to` cancelled the re-run. A debug build trips on a roll-back
     below a pinned T (`Ring::truncate_after`), the pin being a tripwire, not a lock, in release.
     `RerunCounts::live_rebased` counts the mark, so the backstop firing in a session shows (a test hook,
-    `with_rebase_below_t`, keeps its rows). A re-base's report excused only for the next advance and arriving later is
-    read as a real change and re-runs, wasted but correct (a lapsed excuse can't be told from a real late entry);
-    `RerunCounts::excuse_lapsed` counts it (pe-app's dark rows on main: at most one per returner, with no more jobs than
-    before (ii)); the spans expire at the next floor move. A later floor move onto a frame in (floor, T) finds no live
-    key there by design, and doesn't count it as a refused hold (`kept_key_unheld`).
+    `with_rebase_below_t`, keeps its rows). (F6's cut retirement, 2026-12-17: the excuse a finalize's re-base armed
+    for its own change report, `excused` and `RerunCounts::excuse_lapsed`, went with `finalize`; nothing had armed one
+    since the M2 switch, 235e007e6.)
   - **A cut a running copy rooted** (C(1), 2026-12-03; the told row's member 1 at 4 ms, whose floor went to 3324 with no
     state and stayed there): my root at a cut can come from a follow-up's copy that no swap has handed over yet
     (`rerun_roots`), at or above T or below it, when a late entry landed below T after the swap. Such a cut waits
@@ -951,7 +943,7 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     copy that wrote its image (each copy's physics has its own). They become bases (`rerun_states`, the newest 16 and the pinned one, B1), and
     the swap winds the base fold back below them, so it marks them. The follow-up then starts near its change, not
     below the previous job's late entries, which the live states there lack. The seed takes the state at k whose vector
-    is the set's (a kept cut's and a copy's can share a frame on different lines).
+    is the set's (a swapped-in copy's and the live line's can share a frame on different lines).
   - **The follow-up's base** (B1, 2026-12-03; the told row's chain, every follow-up from frame 6): a backlog relayed
     oldest first arrives behind a copy that outruns it (8 frames an advance against the arrival edge's 2 there), so the
     rest of it waits for a follow-up whose change is near the edge, while the copy keeps only its newest 8 states. The
@@ -1045,9 +1037,7 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   are.
 - **The floor.** f is never below the floor, nor below the cut of my last import (`base_frame`), whose history the
   replica no longer has (6.2), nor, while a rung-1 replay runs, below the replay's cut frame (`rollback_floor`). A
-  change reported below `base_frame` is a protocol fault: counted, and not acted on below it, and nothing panics. The
-  one exception is expected: after a `finalize` re-based the live history on the floor (6.1), a report inside the
-  re-based span, from its first differing frame g up to the floor, is excused in the first advance after it.
+  change reported below `base_frame` is a protocol fault: counted, and not acted on below it, and nothing panics.
 - **Bounded work per call** (S2 v1.1): `set_budget` gives the simulated time one call may step, at least two frames.
   A rollback, a re-simulation or a rung-1 replay that does not fit resumes on the next call, and the results never
   depend on the split [V test `the_budget_never_changes_the_result`]. A root at a cut far above the base is worked on
@@ -1436,9 +1426,7 @@ It is triggered when a cut at frame g is final with agreed root H and my `root(g
      `Cv` would lack it and diverge again on every replay. The fold starts as P6's does for a covered cut: at the
      newest of the fold's marks from the tail to a that holds nothing past the cut's heads, else at the tail's own
      state. It folds the cut's entries on to the cut's frame, where the set must end at the cut's heads (L1). No
-     start, an unkept frame or a set that doesn't end at the heads is no base. Refused: `NotKept`, counted
-     (`RerunCounts::rung1_no_base`, apart from rung 2's other causes, so trials show how often a kept cut below `Cv`
-     would have served). P4's swap case (late entries installed below `Cv`) is one instance, and a debug check holds
+     start, an unkept frame or a set that doesn't end at the heads is no base. Refused: `NotKept`. P4's swap case (late entries installed below `Cv`) is one instance, and a debug check holds
      it to the rule. Kept cuts below `Cv` are not tried as bases (a follow-up if the count says so). Tests [V]:
      `restore.rs`'s `rung_1_refuses_cv_when_the_cut_holds_an_entry_stamped_below_it_that_cv_lacks`, `replica.rs`'s
      `rung_1_at_a_cut_holding_an_entry_stamped_below_cv_is_refused_while_its_job_runs` and
@@ -1529,8 +1517,8 @@ start at the import's heads, at every import and at a history swap's re-point; t
 every seq at or below a chain's cursor and outside its holes has been read, and is noted or held by the current line.
 A source that answers `None` gets the frame scan.
 
-The by-chain read notes a superset of the frame scan's, since it includes entries stamped below f. Since F6
-`refresh_cut` is never set, so noting too much costs a time with no image served (`image_bound`, `lacking`) until a swap
+The by-chain read notes a superset of the frame scan's, since it includes entries stamped below f. Since F6 nothing
+asks for a refresh at a cut (`refresh_cut` went in F6's cut retirement), so noting too much costs a time with no image served (`image_bound`, `lacking`) until a swap
 or an import clears it. Noting too little would serve a wrong world. Neither read notes an entry above its chain's
 linked tip, nor a back-stamped one, judged on the stamps so that the trim dropping a void's record doesn't bring it
 back (the hostile-hole item, 2026-12-17). Before, a member's entry signed over a
@@ -1551,7 +1539,8 @@ its base that comes after it is noted from those heads by its change report [V,
 take's image is bounded by the taker's live frame, not its settled frame h (pe-app's `take_bound`), since a silent or
 flooding member can hold h below the desync. Only the catch-up's image is capped at h (`catchup_bound`), and since h
 stops at an open hole, nothing honest fills below that base later. The change report always reaches `note_lacked`:
-no re-base has armed an excused span (`excused`) since the M2 switch (235e007e6), so `expected` is false. Since the trim, pe-agree's chain log is pruned below each chain's floor (so "never prunes"
+no re-base had armed an excused span since the M2 switch (235e007e6), and the excuse went in F6's cut retirement.
+Since the trim, pe-agree's chain log is pruned below each chain's floor (so "never prunes"
 above no longer holds): a read that starts below the floor gets one stand-in at the floor's seq, at the lowest stamp the
 pruned entries can carry, so the lowest noted stamp is the frame scan's and the cursor passes them in one read.
 
@@ -2552,6 +2541,13 @@ The S2 calls:
   re-run path (@diverge-eng).
 - `import_at_cut` and `saved_at_cut` stay on F5's path until its signed import (`hold_at`) replaces them.
   `refresh_wanted` stays until pe-diverge's piece rekeys rung 2 by frame.
+- (F6's cut retirement, 2026-12-17; plan reports/f6-cut-retirement-plan.md) What was left of the cut surface after
+  step 5 was dead: no live source gives a final cut. Slice 1 (pe-replica) removes the driver's finalize step and
+  the dead internals: the kept final cuts (`kept`, `restore_final`, the off-loop copy's cut replay, the kept base
+  kinds and their counters), the excuse and `refresh_cut`. Its rows take a cut's root through
+  `ReplicaImpl::root_of_cut`, the `root_at_cut` shim's body as it stood. The trait's shims (`root_at_cut`,
+  `finalize`, `replay_to`, `import_at_cut`, `saved_at_cut`, `refresh_wanted`) go in slice 4, with `FinalCut`,
+  `Finalized` and the source's `final_cut` and `keep_final_from`.
 - Why the settled state needs the base rule and fresh rows: a kept state is taken from a ring key as the floor passes,
   so it can lack a late entry below its frame that went to rung 1 afterwards, or carry stale rows. `Cv`'s held state
   was certified, so neither reached pe-api's final view or a fork. Row (with the step where the held states go): a
