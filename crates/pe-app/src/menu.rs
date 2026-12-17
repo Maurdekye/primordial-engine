@@ -183,6 +183,10 @@ pub trait MenuHost: Send {
     fn disconnect(&mut self, _id: u32) -> bool {
         false
     }
+    /// (B7) Be present in the connected domain with this id; `false` with no manager.
+    fn travel(&mut self, _id: u32) -> bool {
+        false
+    }
     /// Who may join this session's world now, and the last change's result; `None` without an Access row.
     fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
         None
@@ -506,6 +510,7 @@ impl Menu {
                     self.host.visibility().map_or((None, None), |(v, s)| (Some(v), s));
                 let connected = view.as_ref().map(|v| v.connected.clone()).unwrap_or_default();
                 let behind_s = view.as_ref().and_then(|v| v.behind_s);
+                let here_line = view.as_ref().and_then(|v| v.line);
                 let ctx = crate::sessions_page::Ctx {
                     listing: Some(&listing),
                     visibility,
@@ -519,6 +524,7 @@ impl Menu {
                     connect_room: 1 + connected.len() < crate::session::MAX_DOMAINS,
                     connected,
                     behind_s,
+                    here_line: here_line.map(|l| l.0.0),
                 };
                 Some(self.sessions_page.view(&ctx))
             }
@@ -580,6 +586,13 @@ impl Menu {
                     format!("Connecting to {addr} in the background…")
                 } else {
                     "Connecting needs the in-game sessions".into()
+                }
+            }
+            Action::Travel(id) => {
+                if self.host.travel(id) {
+                    "Travelling…".into()
+                } else {
+                    "Travelling needs the in-game sessions".into()
                 }
             }
             Action::Disconnect(id) => {
@@ -1450,6 +1463,10 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Disconnect(id)))
     }
 
+    fn travel(&mut self, id: u32) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Travel(id)))
+    }
+
     fn visibility(&self) -> Option<(pe_world::components::Visibility, Option<String>)> {
         let a = crate::address::access()?;
         a.cached().map(|v| (v, a.status()))
@@ -1814,6 +1831,7 @@ mod tests {
                 connected: Vec::new(),
                 connect_room: true,
                 behind_s: None,
+                here_line: None,
             };
             menu.sessions_page.view(&ctx)
         };
