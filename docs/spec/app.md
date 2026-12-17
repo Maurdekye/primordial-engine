@@ -1471,6 +1471,10 @@ with its 2-player delta; version A, an admin's game signs. (crates/pe-app/src/sp
   agreement.md 3). A forged admin claim already removes its author in every fold. A bad signature is not proof (it is
   the sending machine's fault), and nothing unprovable moves anyone: a world mismatch stays the repair ladder's, and
   back-dating inside the window, the rate and silence stay as they are.
+- **An unfilled hole** (agreement.md 5, "An unfilled hole"): a member that signs over a hole on its own chain below
+  its announced next and never fills it holds the settled frame of every member holding the entry. Its
+  `BrokenPromise` is proof like any other, so the removal below ends the hold with no person acting [V,
+  net.rs `an_unfilled_hole_splits_its_author_off_and_the_others_settle_past_it`].
 - **The removal** is `Remove{X, Split}` (reason 3), a kick in every rule (pe-seams gov.rs, membership.rs; the world
   applies it as one), signed once by the game of any admin holding a proof against a present member X. A non-admin's
   game does nothing. Every machine's `Kicked` carries the reason, so each tells it as a split.
