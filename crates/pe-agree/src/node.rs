@@ -158,13 +158,6 @@ pub struct NodeConfig {
     /// (S3 v1.17; the coordinator's ruling C.) The most bytes of final entries from a merge's base to its final cut
     /// (each entry counts its payload plus 200): over it, `M` is refused (`HistoryBudget`). Must match.
     pub history_budget_bytes: u64,
-    /// (S3 v1.19; agreement.md 8a.3.) `R_ready`, seconds: a grid cut is the first final cut at or above each multiple
-    /// of this many seconds' frames, and a `Ready` names one. Members with different grids would never match.
-    pub ready_every_s: f64,
-    /// (S3 v1.19; the coordinator's ruling of 2026-11-28.) The age limit `N`, in grid steps: a `Ready` counts only if
-    /// the final cut that includes it is at most this many grid cuts past its `X`. [`NodeConfig::validate`] refuses
-    /// `ready_age * ready_every_s` at or above `keep_s` less [`READY_FETCH_MARGIN_S`].
-    pub ready_age: u32,
     /// (M2 F1, S3 v1.26.) `N`: members sign their state every this many frames ([`crate::sigs`]). Counted in frames, so
     /// it means the same at any speed (design note 2.1: 120, a world setting). Members with different intervals sign
     /// different frames and never compare.
@@ -174,16 +167,9 @@ pub struct NodeConfig {
     pub mutation: Option<crate::mutants::Mutation>,
 }
 
-/// (S3 v1.19.) The least time [`NodeConfig::validate`] leaves between the `Ready` age limit and `keep_s` for a
-/// catch-up's fetch and stepping, seconds [I]. The defaults leave 40 s (70 s kept, 30 s of age).
-pub const READY_FETCH_MARGIN_S: f64 = 30.0;
-
 /// A start configuration [`NodeConfig::validate`] refuses.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ConfigError {
-    /// `ready_age * ready_every_s` (`span_s`) is at or above `keep_s` less [`READY_FETCH_MARGIN_S`], or a `Ready`
-    /// setting is zero.
-    ReadyAge { span_s: f64, keep_s: f64 },
     /// (M2 F1) `sig_every` is 0.
     SigEvery,
     /// (Stamp-ahead item) `stamp_ahead_s` is below [`MIN_STAMP_AHEAD_S`] plus `frame_tolerance_s`, or NaN.
@@ -264,8 +250,6 @@ impl NodeConfig {
             // [I] Above 8 members x 255 entries a second at 60 Hz x (600 s + the checkpoint's 1 s of rounding) x about
             // 264 bytes each (a 64-byte payload plus 200): about 324 MB.
             history_budget_bytes: 512 << 20,
-            ready_every_s: 1.0,
-            ready_age: 30,
             sig_every: 120,
             #[cfg(feature = "mutants")]
             mutation: None,
@@ -327,9 +311,6 @@ impl NodeConfig {
             // Members with different windows or budgets reach different merge verdicts.
             merge_window_s,
             history_budget_bytes,
-            // Members with different grids or age limits count different `Ready` entries.
-            ready_every_s,
-            ready_age,
             // Members with different intervals sign different frames.
             sig_every,
             // Local.
@@ -382,7 +363,9 @@ impl NodeConfig {
         // ranged catch-up from a member's committed block, and committed bodies kept by bytes.
         // v21: sig_every joined the set; members sign their state every `sig_every` frames (Wire::FrameSig, M2 F1,
         // S3 v1.26), a wire change.
-        let mut h = Hasher::new("pe.agree.consensus.v22");
+        // v23: ready_every_s and ready_age left the set (M2 F6 follow-up): `Ready` entries and the landing went with the
+        // vote, so nothing reads them.
+        let mut h = Hasher::new("pe.agree.consensus.v23");
         h.write_u64(frame_tolerance_s.to_bits());
         h.write_u64(*entries_per_frame as u64).write_u64(*extra_per_s as u64);
         h.write_u64(budget_slack.to_bits()).write_u64(burst_s.to_bits()).write_u64(backlog_s.to_bits());
@@ -391,7 +374,6 @@ impl NodeConfig {
         h.write_u64(silence_s.to_bits());
         h.write_u64(*voter_rule as u64);
         h.write_u64(merge_window_s.to_bits()).write_u64(*history_budget_bytes);
-        h.write_u64(ready_every_s.to_bits()).write_u64(*ready_age as u64);
         h.write_u64(*sig_every);
         h.write_u64(timing.cadence_ns as u64)
             .write_u64(timing.min_timeout_ns as u64)
@@ -399,17 +381,9 @@ impl NodeConfig {
         h.finish()
     }
 
-    /// (S3 v1.19; divergence.md 9.2.) Refuses a start configuration whose `Ready` age limit outlasts the kept final
-    /// log: a member catching up from a signed `X` fetches the final entries from `X` on from other members' memory
-    /// (`keep_s`), so `ready_age * ready_every_s` must stay below `keep_s` less the fetch margin. pe-app checks it
-    /// before it starts a node.
+    /// Refuses a start configuration that can't run: a signature interval of 0, a stamp lead below the honest one, or a
+    /// kept log shorter than the refork window. pe-app checks it before it starts a node.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let span = self.ready_age as f64 * self.ready_every_s;
-        // Written as one positive test so that a NaN anywhere refuses.
-        let ok = self.ready_every_s > 0.0 && self.ready_age > 0 && span < self.keep_s - READY_FETCH_MARGIN_S;
-        if !ok {
-            return Err(ConfigError::ReadyAge { span_s: span, keep_s: self.keep_s });
-        }
         // (M2 F1) No signature frame at an interval of 0 (@fable-reviewer's Low).
         if self.sig_every == 0 {
             return Err(ConfigError::SigEvery);
@@ -425,11 +399,6 @@ impl NodeConfig {
             return Err(ConfigError::KeepBelowRefork { keep_s: self.keep_s });
         }
         Ok(())
-    }
-
-    /// The grid step for `Ready` at `rate` frames a second: at least 1.
-    pub fn ready_every(&self, rate: u32) -> u64 {
-        ((self.ready_every_s.max(0.0) * rate.max(1) as f64).round() as u64).max(1)
     }
 
     /// The cut grid at the world's frame rate: every cut's frame is a multiple of this many frames (at least 1). The
@@ -499,14 +468,6 @@ const ENTRIES_MSG_BYTES: usize = 1 << 20;
 /// log on disk [V]). The rest goes on the next ticks; until then `kept_from` stays at the first frame still in memory,
 /// so every read is served as before.
 const TRIM_PER_TICK: usize = 5_000;
-
-/// How many judged entries [`Node::finalize`] reads out of the log per tick, at most, before it publishes a final cut
-/// (v0.1.3 (i-2), the on-time ticks after a long return: one cut of a 5-minute backlog judged 55,094 entries, and its
-/// finalize took ~110 ms in one tick [V]). The judge walk is one call per cut. The final queue's cuts that can be judged
-/// are read out in order and published together, all at once, in the tick the last read-out completes, as one call
-/// published them all before. Until then they stay in the final queue: the state a cut waiting for an entry is in, so
-/// nothing reads a part of them.
-const APPLY_PER_TICK: usize = 5_000;
 
 /// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
 /// cap's span, so the bucket is unchanged at the defaults.
@@ -827,12 +788,6 @@ pub struct Node {
     trim_per_tick: usize,
     trim_budget: usize,
     trim_pending: bool,
-    /// [`APPLY_PER_TICK`] (a setting), what this tick may still read out, the read-outs of the final queue's first cuts
-    /// (in queue order), and the most read out in one tick so far.
-    apply_per_tick: usize,
-    apply_budget: usize,
-    applied_this_tick: usize,
-    max_applied_per_tick: usize,
     /// Holds that lapsed before the driver released them.
     merges_lapsed: u64,
     /// Votes cast again on a pinned re-proposal.
@@ -1554,10 +1509,6 @@ impl Node {
             trim_per_tick: TRIM_PER_TICK,
             trim_budget: TRIM_PER_TICK,
             trim_pending: false,
-            apply_per_tick: APPLY_PER_TICK,
-            apply_budget: APPLY_PER_TICK,
-            applied_this_tick: 0,
-            max_applied_per_tick: 0,
             merges_lapsed: 0,
             recasts: 0,
             floored: 0,
@@ -5118,17 +5069,6 @@ impl Node {
         self.deferred.values().map(|q| q.entries.values().filter(|w| matches!(w.0, Waiting::Disk { .. })).count()).sum()
     }
 
-    /// How many judged entries finalize reads out of the log a tick, at most ([`APPLY_PER_TICK`]), from the next tick
-    /// on: a setting for tests (1 reads a final cut out over as many ticks as it has entries), not for tuning.
-    pub fn set_apply_per_tick(&mut self, n: usize) {
-        self.apply_per_tick = n.max(1);
-    }
-
-    /// The most judged entries finalize read out in one tick so far (the judge walk itself not counted).
-    pub fn max_applied_per_tick(&self) -> usize {
-        self.max_applied_per_tick
-    }
-
     /// Tests: how many final entries a tick may trim ([`TRIM_PER_TICK`]), from now on.
     #[cfg(test)]
     pub(crate) fn set_trim_per_tick(&mut self, n: usize) {
@@ -5644,8 +5584,6 @@ impl Agreement for Node {
         self.sigs.set_every(pe_seams::sig_interval(self.cfg.sig_every, self.cfg.cut_every(rate)));
         self.ticked = true;
         self.trim_budget = self.trim_per_tick;
-        self.apply_budget = self.apply_per_tick;
-        self.applied_this_tick = 0;
         self.present = clock.frame_at(now);
         self.release_ahead();
         self.drain_ingest();

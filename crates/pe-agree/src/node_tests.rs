@@ -1222,27 +1222,6 @@ fn the_budget_follows_the_worlds_rate() {
 type Change = Box<dyn Fn(&mut NodeConfig)>;
 
 #[test]
-fn start_validation_refuses_a_ready_age_that_outlasts_the_kept_log() {
-    // S3 v1.19: N x R_ready must stay below keep_s less the fetch margin (30 s): the defaults leave 40 s.
-    let keys = TestKeys::new(3, 2);
-    let mut c = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut());
-    assert_eq!(c.validate(), Ok(()));
-    c.ready_age = 40;
-    assert!(matches!(c.validate(), Err(crate::node::ConfigError::ReadyAge { .. })), "40 s of age against 70 s kept");
-    c.ready_age = 30;
-    c.keep_s = 60.0;
-    assert!(c.validate().is_err(), "30 s of age against 60 s kept leaves exactly the margin");
-    c.keep_s = 70.0;
-    c.ready_every_s = 0.0;
-    assert!(c.validate().is_err());
-    c.ready_every_s = f64::NAN;
-    assert!(c.validate().is_err(), "a NaN step refuses");
-    c.ready_every_s = 1.0;
-    c.keep_s = f64::NAN;
-    assert!(c.validate().is_err(), "a NaN keep refuses");
-}
-
-#[test]
 fn the_consensus_hash_covers_exactly_the_must_match_settings() {
     // For the M1 interim's genesis record (coordinator).
     let keys = TestKeys::new(3, 2);
@@ -1264,8 +1243,6 @@ fn the_consensus_hash_covers_exactly_the_must_match_settings() {
         ("voter_rule", Box::new(|c| c.voter_rule = crate::node::VoterRule::SelfOnly)),
         ("merge_window_s", Box::new(|c| c.merge_window_s = 60.0)),
         ("history_budget_bytes", Box::new(|c| c.history_budget_bytes += 1)),
-        ("ready_every_s", Box::new(|c| c.ready_every_s = 2.0)),
-        ("ready_age", Box::new(|c| c.ready_age = 31)),
         ("sig_every", Box::new(|c| c.sig_every = 60)),
         ("cadence", Box::new(|c| c.timing.cadence_ns += 1)),
         ("min timeout", Box::new(|c| c.timing.min_timeout_ns += 1)),
