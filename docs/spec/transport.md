@@ -776,13 +776,45 @@ its frame this way (seam S3).
 
 ### 6.1 The endpoint and its addresses
 
-- **One UDP socket per member,** on a fixed port (chosen once, kept in the member's settings) so that invites
-  stay valid. It is dual-stack where the system allows, otherwise one socket per address family. All
-  connections share it, and simultaneous open needs that: the punch packets leave from the port the peer will
-  answer.
+- **One UDP socket per machine** (one endpoint, @ticket:primordial-engine/domain-browser-one-endpoint-for-every-session-b5;
+  `pe_net::mux`), on a fixed port (chosen once, kept in the machine's settings) so that invites stay valid. It is
+  dual-stack where the system allows, otherwise one socket per address family. Every connection of every session
+  the machine has open shares it (the present domain, any connected in the background, browse connections), and
+  simultaneous open needs that: the punch packets leave from the port the peer will answer. So every domain open
+  on a machine is reachable at its one port. Each session keeps its own Core, connections and network thread; only
+  the socket and its one reader are shared.
+- **A session's tag:** each session on the socket has a 4-byte tag, drawn at random (all zeros is reserved and never
+  drawn). Every way to name a session carries it: an invite and a reply code (below), the hello (6.3), the welcome's
+  member list (6.4), a status card (6.8).
+- **Routing** (the mux's reader, `mux::classify`):
+  - **A new connection names its session** in the first 4 bytes of the destination connection id its client picks
+    (`Cids::initial_dcid_for`), which the client keeps on its Initials until the server answers (RFC 9000 7.2). **A
+    tag no session holds is dropped** (@engine-architect): every session on a machine shares its identity key, so a
+    stale tag (an ended session, an old Recent row) must never start a handshake with a domain the dialler didn't
+    mean. A dialler from before one endpoint draws its id at random, so it gets no answer.
+  - **Everything after that** is routed by exact lookup: each session's id generator claims every id it draws
+    before quinn sends it, and the session releases them when the connection drains, or at once when none came of
+    it (a refused Initial, a Retry). The ids stay random, so migration stays unlinkable (RFC 9000 9.5). An id of a
+    live connection is never evicted.
+  - **An unknown short-header id** goes to the **default session** (the present one), so quinn's stateless-reset
+    rules live in one place; all sessions share one reset key, so that reset is the one the issuing session would
+    have sent. With no default session it is dropped.
+  - **Status datagrams** (6.8) never reach a session: the mux answers them.
+- **A cap per session** (`L_ids`, 1,024 ids): past it a new connection's Initials to that tag are dropped and
+  counted, and existing connections keep working, so a flood of Initials can't grow the table without bound.
+- **A Retry under load** (@design-reviewer's lockout M): a session holding half its cap or more answers a new
+  connection from an address not yet validated with a QUIC Retry, which keeps no state, so spoofed Initials can't
+  fill the cap and lock joins out. A Retry's source id stays routable for `T_retry_hold` (10 s, a round trip and
+  more), at most a quarter of the cap at once, oldest released first. **Known limit** (@engine-architect's L1): past
+  about 256 Retries a round trip, a held id can be released before its client comes back with the token; the
+  client's Initial then reaches another session or nothing, and that dial is refused with code 11 (6.6) or times
+  out, and the next dial tries again. The way out, if it is ever needed: the Retry token is sealed with the
+  machine's shared token key and holds the original destination id, tag included, so the mux could open it and
+  route a retried Initial with no state.
 - **An invite's addresses:** every non-loopback, non-link-local interface address (LAN and VPN), with the
   socket's port, plus any the user adds. A reply code carries the joiner's the same way.
-- **Formats:** `pe1:` for an invite, `pe1r:` for a reply code. Both have a version, an expiry, and a checksum
+- **Formats:** `pe2:` for an invite, `pe2r:` for a reply code (`pe1` before one endpoint, now refused as another
+  version's), each naming its session's tag. Both have a version, an expiry, and a checksum
   against typing errors. Both are checked as ASCII before parsing, and any malformed text is an error, never a
   panic (2.5).
 
@@ -829,7 +861,8 @@ its frame this way (seam S3).
   - the line it means: the `LineId` of `docs/spec/world-model.md` r9 (called the world id in earlier drafts);
   - the invite id or token;
   - its addresses;
-  - whether its clock is ready (5.4).
+  - whether its clock is ready (5.4);
+  - (one endpoint; hello version 2) its own session's tag, and the tag the dialler meant to reach (all zeros: none).
 - **Its bounds:** the build id and the token are at most 64 bytes each (`MAX_BUILD`, `MAX_TOKEN`), and a peer
   drops a hello over either as malformed. So this side refuses its own hello where it is built: `Core::new`
   returns `CoreError::Hello`, and pe-app's `bind` returns `NetError::Hello`. Sent, the hello would be dropped on
@@ -840,6 +873,10 @@ its frame this way (seam S3).
     why before it joins (the plan's M1 acceptance).
   - The joiner checks the other side's hello too, and refuses on a mismatch, rather than learning of it only
     from a close [@design-reviewer's Low 4].
+- **The session meant** (one endpoint): an acceptor whose own tag isn't the one the dialler's hello meant refuses at
+  once with code 11, before any other guard and never admitted: the dial reached another session on that machine's
+  socket (a Retry's id released under a flood, 6.1, or a bug). The dialler's app reads it as "try again", not as the
+  end of the join.
 - **Then admission:** pe-net raises `JoinRequest { peer, hello }`, and the app decides from the agreed governance
   (2.3) by calling `admit(peer, welcome)` or `refuse(peer, reason)`.
 
@@ -849,6 +886,8 @@ its frame this way (seam S3).
   - the line id;
   - the epoch and the tick rate (5.1);
   - the members, with their keys and last addresses, for 6.7;
+  - (one endpoint) the members' session tags as the welcoming member knows them, its own included, which the
+    joiner's mesh dials (6.7) name;
   - what pe-agree needs to start the join (pe-agree's to define).
 - **The M1 interim** (@coordinator-opus, until pe-agree's join from a cut lands): the joiner becomes
   a member at genesis. The opener starts the session only when it takes the joiner's reply, and the welcome's
@@ -1018,6 +1057,7 @@ These are the application error codes on a QUIC close. The joiner's app shows th
 | 8 | overloaded |
 | 9 | removed from this session (M2 F6; below) |
 | 10 | this session split from yours (the split-on-proof item; below) |
+| 11 | another session (one endpoint): the dial reached another session on that machine's socket than the one its hello meant (6.3); the dialler tries again |
 
 **Code 9, removed** (M2 F6). The app's member list is the present set, the keys whose membership is open in this
 member's fold. A key that leaves it is removed: every connection to it, live or connecting, closes with code 9 and
@@ -1111,7 +1151,8 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
 `pe-net/tests/status.rs`].
 - **The same socket as QUIC** (@coordinator-opus's B1): one port to type and one firewall rule, and a
   LAN broadcast reaches the session's own port. A status datagram starts with an 8-byte prefix, ` PEstat?` for a
-  query and ` PEstat!` for a reply, then a version byte (1) and an 8-byte nonce.
+  query and ` PEstat!` for a reply, then a version byte (2 since one endpoint) and an 8-byte nonce. A query then
+  names a session's tag (all zeros: none); a reply carries its also-here list (below), then the card.
   - Its first byte is 0, so QUIC's fixed bit (0x40) is clear. pe-net turns quinn's fixed-bit greasing off
     (`EndpointConfig::grease_quic_bit(false)`; on by default in quinn-proto 0.11 [S]), so no QUIC packet to or from
     a pe-net endpoint has that bit clear, and the prefix's other 7 bytes make a stray match negligible anyway.
@@ -1145,6 +1186,18 @@ pe-net; what it says and who may join are the app's. Built in `pe_net::status` a
   over `L_card` is refused and the previous one stays.
 - **The asker's socket** is the app's choice: pe-app's browser asks from a socket of its own, so it needs no session
   (app.md).
+- **Several domains on one socket** (one endpoint, 6.1; the user's ruling of 2026-12-16 on one endpoint, option "a"): the mux answers every
+  status query from its table of the sessions' cards, each under its own session's visibility, under one limiter for
+  the socket (`mux::answer`). A **tagless** query gets the present domain's card if it answers this source, else the
+  oldest open domain's that does, with the **also-here list**: the tags of the others that answer this source, at
+  most `L_also` (4). A **tagged** query gets that session's card alone, or nothing. The asker sends a tagged query for
+  each tag on the list (@engine-architect: chosen over one padded "all" query, so a reply stays one card and smaller
+  than its query), and every domain open on the machine shows as a row of its own under its own settings. A card is
+  the same bytes whichever query brought it. A Core on a socket of its own (pe-net's tests, a browse dialler)
+  answers by the same rule over its one card.
+- **The card (v4)** names its own session's tag and, when the machine's player is present in another of its
+  sessions, that session's tag ("Present at": a join asked of this card follows the player there by a tagged query,
+  while the same key answers). A card without a tag is an older build's, which can't be dialled.
 
 ### 6.9 The browse connection (M2, Q6)
 
@@ -1152,7 +1205,8 @@ A player who isn't a member lists a browsable domain's top-level objects and cop
 4.3; design api-eng/q6/design.md). pe-net carries it; what is listed and copied, and who may have it, are the app's.
 Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
 - **Same socket, its own ALPN.** The member's endpoint and port take it, so every address a browser knows works: card
-  rows, Recent, a typed address, the card keeper's "present at" port. The server offers `pe/1` and, only while the app
+  rows, Recent, a typed address. On a machine's one socket (6.1) a browse names the browsed session's tag, the one
+  its card carries. The server offers `pe/1` and, only while the app
   says browsable (`Core::set_browsable`, the thread's `Command::SetBrowsable`), `pe-browse/1`. The Core builds both
   server configs once, sharing one transport config and one token key, and swaps them, so member links and tokens
   carry on untouched [V: off and on with a member link up, no close and no reconnect]. A machine that isn't browsable
@@ -1468,8 +1522,11 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_redial_first` / `T_redial_max` | 0.5 s / 4 s | First gap between redial attempts, doubling up to the last (6.5) |
 | `T_queue` | 1 s | Outgoing queue capacity, in traffic time |
 | `L_status_query` / `L_card` | 1,200 B / 1,100 B | A status query's least size / a status card's most (6.8) |
-| `R_status_src` / `R_status` / `T_status` | 8 / 64 / 1 s | Status replies to one source prefix / in all, per window (6.8) |
+| `R_status_src` / `R_status` / `T_status` | 16 / 64 / 1 s | Status replies to one source prefix / in all, per window (6.8) |
 | `T_status_wait` | 2 s (pe-app's) | How long an asker takes replies to a query (6.8) |
+| `L_also` | 4 tags | A status reply's most also-here tags (6.8) |
+| `L_ids` | 1,024 | The most connection ids one session holds claimed on a machine's socket (6.1) |
+| `T_retry_hold` | 10 s | How long a Retry's source id stays routable, at most a quarter of `L_ids` at once (6.1) |
 
 ## 11. Open questions
 

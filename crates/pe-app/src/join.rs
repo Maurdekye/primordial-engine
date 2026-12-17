@@ -668,11 +668,11 @@ impl Inviter {
         self
     }
 
-    /// This session listens on `port`, in a process whose player's presence is `presence` (its card names where the
+    /// This session has `tag` on the machine's mux, whose player's presence is `presence` (its card names where the
     /// player is: `crate::address`, "Present at").
-    pub fn set_presence(&mut self, presence: std::sync::Arc<crate::address::Presence>, port: u16) {
+    pub fn set_presence(&mut self, presence: std::sync::Arc<crate::address::Presence>, tag: [u8; 4]) {
         if let Some(a) = self.address.as_mut() {
-            a.set_presence(presence, port);
+            a.set_presence(presence, tag);
         }
     }
 
@@ -1677,13 +1677,14 @@ mod tests {
     fn inviter() -> (Inviter, Reply) {
         let pin = pe_net_crypto::identity::Pin { epoch: 0, members: pe_agree::core::members_hash(LINE, 0, &[A]).0 };
         let invite = Invite {
+            tag: [0; 4],
             id: [4; 8],
             key: A.0,
             expiry_unix_s: crate::net::unix_now() + 600,
             addrs: vec!["127.0.0.1:1".parse().unwrap()],
             pin: Some(pin),
         };
-        let reply = Reply { invite_id: invite.id, key: B.0, addrs: vec!["127.0.0.1:2".parse().unwrap()] };
+        let reply = Reply { tag: [0; 4], invite_id: invite.id, key: B.0, addrs: vec!["127.0.0.1:2".parse().unwrap()] };
         let (_, replies) = std::sync::mpsc::channel();
         let mut inv = Inviter::new(A, LINE, invite, replies, T_JOIN);
         // A holds an admin grant, as every member does today (piece A: no `Admit` is handed out without one).
@@ -2172,7 +2173,7 @@ mod tests {
         assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(NOT_ADMIN))]);
         assert_eq!(inv.take_notices(), vec![couldnt_join(c, NOT_ADMIN)]);
         // A pasted reply.
-        let reply = Reply { invite_id: id, key: c.0, addrs: vec!["127.0.0.1:2".parse().unwrap()] };
+        let reply = Reply { tag: [0; 4], invite_id: id, key: c.0, addrs: vec!["127.0.0.1:2".parse().unwrap()] };
         inv.on_reply(reply.clone(), &[A], 0, T0);
         assert!(inv.take_acts().is_empty(), "no dial");
         assert_eq!(inv.take_notices(), vec![format!("That reply code can't be used: {NOT_ADMIN}.")]);

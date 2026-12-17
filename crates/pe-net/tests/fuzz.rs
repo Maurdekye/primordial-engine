@@ -178,12 +178,15 @@ fn a_hello(r: &mut Rng) -> Hello {
         token: r.some(64),
         addrs: (0..n).map(|_| addr(r)).collect(),
         clock_ready: r.below(2) == 0,
+        tag: [0; 4],
+        meant: [0; 4],
     }
 }
 
 fn a_welcome(r: &mut Rng) -> Welcome {
     let n = r.below(5);
     Welcome {
+        tags: vec![],
         line: [9; 32],
         epoch_ns: r.next() as i64,
         rate_hz: [1, 60, 90, 1000][r.below(4)],
@@ -481,11 +484,13 @@ fn hello() -> Hello {
         token: Vec::new(),
         addrs: Vec::new(),
         clock_ready: true,
+        tag: [0; 4],
+        meant: [0; 4],
     }
 }
 
 fn welcome() -> Welcome {
-    Welcome { line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: b"agree".to_vec() }
+    Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: b"agree".to_vec() }
 }
 
 impl Net {
@@ -541,6 +546,7 @@ impl Net {
 
     fn invite(&self, i: usize) -> Invite {
         Invite {
+            tag: [0; 4],
             id: [5; 8],
             key: self.nodes[i].key.0,
             expiry_unix_s: u64::MAX,

@@ -1610,9 +1610,8 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
 - **Not joinable, but browsable** (Q6; the user's rulings of 12-16): the domain still answers status queries, from the
   sources its network level takes, with a card that carries nothing a join could use: its label, its line and this
   machine's key (which a browse pins, so a typed address is browsed with the key its own card names), `browsable`, no
-  pin, ticket, players, admins or present port, and "this domain is closed: nobody can join it now" as its
-  not-joinable. Where its player is present stays unsaid, as Q4's "not answering" has it. The card keeper (B5) answers
-  it the same way.
+  pin, ticket, players, admins or present tag, and "this domain is closed: nobody can join it now" as its
+  not-joinable. Where its player is present stays unsaid, as Q4's "not answering" has it.
 - **The ticket** (B6): 8 random bytes, replaced every 60 s, each taken for 2 minutes (the newest two). A join by address
   carries it as its hello's token, as an invite's id: the card is an invite you fetch instead of paste.
 - **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while fewer than 4 joiners
@@ -1635,31 +1634,27 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   with the card's invite. A failure leaves this machine where it was, with the reason on the menu ("Couldn't join:
   nothing answered at 192.168.1.20:24642: the domain may be closed or behind a firewall"). An address
   is `host`, `host:port`, `[v6]` or `[v6]:port`; the port is 24642 when none is given, and a name is looked up.
-- **Present at** (domain browser M2, B5, option (a); `address::Presence`, `StatusCard::present_port`, card version 2):
-  a machine connected to several domains runs each session on a port of its own, the first on 24642, and its player is
-  present in one. Every card it answers with names the present session's port while that session has a card, and a
-  join asked at another of the machine's ports follows the player there (`address::follow`, in `resolve` and the
-  Sessions page's rows), if the same key answers there. The card says which case it is (`Present`):
-  - **Elsewhere** (a connected session's card): if the follow fails, the card's own domain is joined where it
-    answered, a real join.
-  - **Here** (the present session's own card, named only off 24642): the join goes to that port or fails saying why
-    ("<player> is in their domain on port p, which didn't answer: it takes joins from their LAN and VPN only"). It
-    never dials where the card answered, since that may be the card keeper, which takes no connection
-    (@engine-architect's M on 6ba82d7c7).
-
-  A present session with no card (Closed) gives no other card its port, so where the player is stays unsaid (the
-  plan's Q4: "not answering"). The redirect names a port, never an address, so no LAN address goes into a card that
-  may be read over the internet: the follow reuses the IP the asker reached, and works where that port is reachable
-  (LAN and VPN, as a rule; @engine-architect's limit 1). When the session holding 24642 ends while others stay
-  connected, the **card keeper** (`crate::keeper`) holds 24642 and answers there with the present session's signed
-  card as it is: it follows that session's visibility (nothing while it is Closed), never signs, drops anything that
-  isn't a status query (the old session's peers' QUIC), and lets go when a new session binds 24642. The session
-  manager starts it when a session goes (a Disconnect, a connected domain's end, a swap) and none left holds the set
-  port while some remain, and releases it at quit or when the set port is held again. Travel sets the presence
-  (`Running::arrive`), and the cards follow at their next tick.
-- **A new present session** (New, Join) takes the set port, the keeper letting go of it, unless a connected domain
-  holds it: then a port of the OS's choice at once, with no wait and no "port was busy" warning, which every card then
-  names (@neon-reviewer's Low 7 on B2).
+- **One endpoint** (@ticket:primordial-engine/domain-browser-one-endpoint-for-every-session-b5; transport.md 6.1):
+  every session a machine runs, the present one and any connected in the background, is on the machine's one socket
+  (`Presence::mux`), bound by the first networked session at the set port (24642 unless `--listen` names another) and
+  closed when the last one ends. Each session has a tag there (`Endpoint::tag`), which its card, its invites and its
+  reply codes carry (`pe2:`), and every dial names the tag of the session it means. So every domain open on a machine
+  answers at its one port, under its own settings (the user's ruling of 2026-12-16 on one endpoint, option "a"): a tagless status query gets
+  the present domain's card with the others on its also-here list, and a tagged one gets that domain's card
+  (transport.md 6.8). If the set port is busy when the socket is first bound (perhaps an earlier copy of the game),
+  the socket takes a port of the OS's choice after `REBIND_WAIT` (2 s) and says so ("port 24642 was busy …"), once per machine:
+  later sessions share that socket with no warning. `--advertise` naming the busy port fails instead.
+- **Present at** (`address::Presence`, `StatusCard::present`, card version 4): a machine connected to several domains
+  has its player present in one, the socket's default session (`Mux::set_default`, at start and on Travel). Every card
+  of the machine names the present session's tag while that session has a card, and a join asked of another of its
+  cards follows the player there with a query naming that tag (`address::follow`, in `resolve` and the Sessions
+  page's favourites and recent players) if the same key answers; otherwise the card's own domain is joined where it
+  answered. A present session with no card (Closed) gives no other card its tag, so where the player is stays unsaid
+  (the plan's Q4: "not answering"). The present card names no other. Travel sets the presence (`Running::arrive`),
+  and the cards follow at their next tick.
+- **A card without a tag** is an older build's: it can't be dialled, and a join, connect or browse of it says the
+  domain "runs another version of the game" at once. A dial the other machine refuses as meant for another session
+  (pe-net's close code 11, transport.md 6.3) isn't final: the next dial tries again.
 - **The card names its line** (`StatusCard::line`, the session's line id, the same on every member's card), so a
   machine can tell a card for a domain it is already in (B2's guard, B7's Travel on such rows). It is the line's, not a
   lasting domain id: it changes when the line does (a desync repair that splits lines), and then the already-in guard
@@ -1735,16 +1730,23 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
 - **Join asks first,** as the menu's Join does: the first press says "Press again" on its button and what happens; only
   a second press of the same button within 10 s joins (`Want::JoinAddress`, 4.3). Nothing is offered while a swap is
   under way. A failure shows under the lists until the next press. Each row's buttons name their domain (a slot per
-  list and address for the page's life), not their place in the list, so a second press after the list moved joins
-  the domain the first named, or nothing if it left (@shader-reviewer's M2 on f4ac4171).
+  list and address for the page's life, and per session tag for a LAN row), not their place in the list, so a second
+  press after the list moved joins the domain the first named, or nothing if it left (@shader-reviewer's M2 on
+  f4ac4171).
 - **The poller** (`browse::Browser`, a thread of its own, from the menu's start): only while the Sessions page is open,
   every 3 s it asks each favourite's address (a name is looked up each round) and each recent player's addresses (one
   query per address), and broadcasts the query on UDP 24642,
   to 255.255.255.255 and to each private IPv4 address's /24, from one socket of its own; replies are matched by nonce
-  (transport.md 6.8). A favourite with no answer for two rounds says "no answer". It finds no session on another port
+  (transport.md 6.8). A favourite with no answer for two rounds says "no answer". It finds no machine on another port
   (add it by address), nothing over a VPN (no broadcast: add a Tailscale address by hand), and no IPv6 LAN in M2. The
   directed broadcast assumes a /24: on a wider subnet only the limited broadcast (255.255.255.255) finds domains. LAN
   rows list joinable domains first, then by label.
+- **Several domains on one machine** (one endpoint, 4.3): a broadcast's answer is one card and the machine's
+  also-here list; the poller asks for each tag on the list, so every domain the machine has open shows as a LAN row of
+  its own, keyed by the machine's key and the session's tag, never by address (@fable-reviewer's condition). A LAN
+  row's Join, Connect and Browse name its session by that tag (`address::Target::Session`) and never follow its card
+  elsewhere; a favourite or a recent player is asked by its address alone and follows its player (4.3, "Present
+  at").
 - **favourites.toml** in the data folder, beside the identity file: one `[[favourite]]` table each with `address` (as
   typed), `label`, and `key` (64 hex, the card's key when it was saved). Written whole to a temporary file and renamed;
   read back leniently (a line or table it doesn't know is skipped). At most 64.

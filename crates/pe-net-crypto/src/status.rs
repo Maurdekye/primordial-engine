@@ -41,8 +41,10 @@
 
 use crate::identity::{Identity, Invite, PeerId, Pin};
 
-/// The card's first bytes (format version 3, with browsable).
-pub const MAGIC: [u8; 4] = *b"PEc3";
+/// The card's first bytes (format version 4, one endpoint: the session's tag, and the present one's).
+pub const MAGIC: [u8; 4] = *b"PEc4";
+/// Version 3's first bytes (browsable): read, never written.
+pub const MAGIC_V3: [u8; 4] = *b"PEc3";
 /// Version 2's first bytes (the present port and the line): read, never written.
 pub const MAGIC_V2: [u8; 4] = *b"PEc2";
 /// Version 1's first bytes: read, never written.
@@ -113,24 +115,8 @@ fn lan_v4(v4: std::net::Ipv4Addr) -> bool {
     v4.is_private() || v4.is_link_local() || v4.is_loopback() || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 
-/// Where the machine's player is present, as a card names it (M2's B5), on the address that answered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Present {
-    /// In another of the machine's domains, its session on this port: this card's domain can still be joined where
-    /// it answered.
-    Elsewhere(u16),
-    /// In this card's domain, its session on this port: a join goes there, never to where the card answered.
-    Here(u16),
-}
-
-impl Present {
-    /// The port named.
-    pub fn port(self) -> u16 {
-        match self {
-            Present::Elsewhere(p) | Present::Here(p) => p,
-        }
-    }
-}
+/// A session's routing tag on its machine's one socket (pe-net's `mux`): 4 public bytes.
+pub type Tag = [u8; 4];
 
 /// A status card's content.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,9 +142,10 @@ pub struct StatusCard {
     pub label: String,
     /// The admins' names, at most [`MAX_ADMINS`].
     pub admins: Vec<String>,
-    /// Where this machine's player is present, on the address that answered (M2's B5, [`Present`]): set when a query
-    /// there should follow the player to another of the machine's ports. `None` in a version 1 card.
-    pub present: Option<Present>,
+    /// (Version 4, one endpoint) The tag of the machine's session the player is present in, when it isn't this
+    /// card's: a browser can ask for that card by its tag. `None` when this card's domain is the present one, or the
+    /// card says nothing about it (a minimal card; versions 1 to 3, whose present port is read and dropped).
+    pub present: Option<Tag>,
     /// The session's line id (`pe_core::LineId`'s bytes): the same on every member's card, and changed when the line
     /// is (never a lasting domain id). `None` in a version 1 card.
     pub line: Option<[u8; 32]>,
@@ -168,6 +155,10 @@ pub struct StatusCard {
     /// The domain is private (invite only; the user's 12-16 ruling): carried in the flags byte so the card's format
     /// moves once. Its meaning is the Private item's; nothing here sets it. `false` in a version 1 or 2 card.
     pub private: bool,
+    /// (Version 4, one endpoint) This card's session's tag on its machine's one socket: a join or a browse names it
+    /// in its first packet, so the machine's mux routes it to this domain. All zeros in a version 1 to 3 card, which
+    /// a dial can't use (pe-net drops a tag no session holds).
+    pub tag: Tag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,10 +235,9 @@ impl StatusCard {
             put_str(&mut b, a, MAX_NAME, "admin name")?;
         }
         match self.present {
-            Some(p) if p.port() == 0 => return Err(CardError::Field("present port (0)")),
-            Some(p) => {
-                b.push(if matches!(p, Present::Here(_)) { 2 } else { 1 });
-                b.extend_from_slice(&p.port().to_be_bytes());
+            Some(t) => {
+                b.push(1);
+                b.extend_from_slice(&t);
             }
             None => b.push(0),
         }
@@ -259,6 +249,7 @@ impl StatusCard {
             None => b.push(0),
         }
         b.push(u8::from(self.browsable) | (u8::from(self.private) << 1));
+        b.extend_from_slice(&self.tag);
         let sig = identity.sign_raw(&[SIGNING_PREFIX, &b].concat());
         b.extend_from_slice(&sig);
         Ok(b)
@@ -270,7 +261,8 @@ impl StatusCard {
         let (body, sig) = bytes.split_at(n);
         let mut r = Reader(body);
         let version = match r.take(4)? {
-            m if m == MAGIC => 3,
+            m if m == MAGIC => 4,
+            m if m == MAGIC_V3 => 3,
             m if m == MAGIC_V2 => 2,
             m if m == MAGIC_V1 => 1,
             _ => return Err(CardError::Malformed("magic")),
@@ -305,11 +297,13 @@ impl StatusCard {
             return Err(CardError::Malformed("admins"));
         }
         let admins = (0..n_admins).map(|_| r.string(MAX_NAME)).collect::<Result<_, _>>()?;
-        let present = match if v2 { r.u8()? } else { 0 } {
-            0 => None,
-            f @ (1 | 2) => {
-                let p = Some(r.u16()?).filter(|p| *p != 0).ok_or(CardError::Malformed("present port"))?;
-                Some(if f == 2 { Present::Here(p) } else { Present::Elsewhere(p) })
+        let present = match (version, if v2 { r.u8()? } else { 0 }) {
+            (_, 0) => None,
+            (4, 1) => Some(r.array()?),
+            // Versions 2 and 3 named a port (1 elsewhere, 2 here): read and dropped, since one port carries every
+            // session now.
+            (2 | 3, 1 | 2) => {
+                Some(r.u16()?).filter(|p| *p != 0).ok_or(CardError::Malformed("present port")).map(|_| None)?
             }
             _ => return Err(CardError::Malformed("present flag")),
         };
@@ -323,6 +317,7 @@ impl StatusCard {
             return Err(CardError::Malformed("flags"));
         }
         let (browsable, private) = (flags & 1 != 0, flags & 2 != 0);
+        let tag = if version >= 4 { r.array()? } else { [0; 4] };
         if !r.0.is_empty() {
             return Err(CardError::Malformed("bytes left over"));
         }
@@ -343,6 +338,7 @@ impl StatusCard {
             line,
             browsable,
             private,
+            tag,
         })
     }
 
@@ -355,6 +351,7 @@ impl StatusCard {
             expiry_unix_s: self.ticket_expiry_unix_s,
             addrs: vec![addr],
             pin: self.pin,
+            tag: self.tag,
         }
     }
 }
@@ -406,6 +403,7 @@ mod tests {
 
     fn card(id: &Identity) -> StatusCard {
         StatusCard {
+            tag: [0; 4],
             key: id.public(),
             issued_unix_s: 1_800_000_000,
             ticket: [7; 8],
@@ -432,8 +430,9 @@ mod tests {
             build: "b".repeat(MAX_BUILD),
             label: "é".repeat(MAX_LABEL / 2),
             admins: vec!["n".repeat(MAX_NAME); MAX_ADMINS],
-            present: Some(Present::Elsewhere(u16::MAX)),
+            present: Some([0xff; 4]),
             line: Some([0xff; 32]),
+            tag: [0xfe; 4],
             ..card(id)
         }
     }
@@ -454,59 +453,57 @@ mod tests {
         assert_eq!(StatusCard::verify(&none.sign(&id).unwrap()).unwrap(), none);
     }
 
-    /// (B5) The present port is signed with the rest, never 0; a version 1 card (no present flag) still reads, as a
-    /// card with none.
+    /// Re-signs `body` (a card's bytes without the signature) under `id`.
+    fn signed(id: &Identity, body: &[u8]) -> Vec<u8> {
+        [body.to_vec(), id.sign_raw(&[SIGNING_PREFIX, body].concat()).to_vec()].concat()
+    }
+
+    /// (One endpoint) A version 4 card signs the session's tag and the present one's with the rest. Versions 1 to 3
+    /// still read, with no tag (all zeros) and no present tag, a version 2 or 3 present port read and dropped. A
+    /// malformed present flag, line flag, flags byte or present port isn't a card.
     #[test]
-    fn the_present_port_round_trips_and_a_version_1_card_still_reads() {
+    fn the_tags_round_trip_and_older_cards_still_read() {
         let id = Identity::from_seed(&[1; 32]);
-        let at = StatusCard { present: Some(Present::Elsewhere(50_123)), ..card(&id) };
+        let at = StatusCard { present: Some([1, 2, 3, 4]), tag: [9, 8, 7, 6], ..card(&id) };
         let bytes = at.sign(&id).unwrap();
-        assert_eq!(&bytes[..4], b"PEc3");
+        assert_eq!(&bytes[..4], b"PEc4");
         assert_eq!(StatusCard::verify(&bytes).unwrap(), at);
-        let here = StatusCard { present: Some(Present::Here(50_124)), ..card(&id) };
-        assert_eq!(StatusCard::verify(&here.sign(&id).unwrap()).unwrap(), here, "elsewhere and here are told apart");
-        assert_eq!(
-            StatusCard { present: Some(Present::Here(0)), ..card(&id) }.sign(&id),
-            Err(CardError::Field("present port (0)"))
-        );
-        // Version 1: the same body without the present and line flags and the browsable byte, under the same prefix.
-        let v2 = StatusCard { line: None, ..card(&id) }.sign(&id).unwrap();
-        let mut body = v2[..v2.len() - 64 - 3].to_vec();
-        body[..4].copy_from_slice(b"PEc1");
-        let sig = id.sign_raw(&[SIGNING_PREFIX, &body].concat());
-        let v1 = [body, sig.to_vec()].concat();
-        assert_eq!(
-            StatusCard::verify(&v1).unwrap(),
-            StatusCard { line: None, ..card(&id) },
-            "a version 1 card has no present port and no domain"
-        );
-        // A version 2 card cut back to version 1's length (no present flag), with a port of 0, or with a flag no
-        // version names, isn't a card.
-        let mut cut = v2[..v2.len() - 64 - 3].to_vec();
-        cut[..4].copy_from_slice(b"PEc2");
-        let resigned = [cut.clone(), id.sign_raw(&[SIGNING_PREFIX, &cut].concat()).to_vec()].concat();
-        assert_eq!(StatusCard::verify(&resigned), Err(CardError::Malformed("too short")));
-        // The tail of a card with no line: present flag, port (2), line flag 0, browsable 0.
-        let bare = StatusCard { line: None, ..at.clone() };
-        let resign = |f: &dyn Fn(&mut Vec<u8>, usize)| {
-            let mut b = bare.sign(&id).unwrap();
-            let n = b.len() - 64;
-            f(&mut b, n);
-            let body = b[..n].to_vec();
-            [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat()
+        assert_eq!(at.invite("10.0.0.1:1".parse().unwrap()).tag, [9, 8, 7, 6], "the invite names the session");
+        // Older versions, cut from a v4 card with no present and no line: its tail is present 0, line 0, flags, tag.
+        let bare = StatusCard { line: None, browsable: true, tag: [9, 8, 7, 6], ..card(&id) };
+        let v4 = bare.sign(&id).unwrap();
+        let body = &v4[..v4.len() - 64];
+        let older = |magic: &[u8; 4], cut: usize| {
+            let mut b = body[..body.len() - cut].to_vec();
+            b[..4].copy_from_slice(magic);
+            StatusCard::verify(&signed(&id, &b))
         };
-        let zero = resign(&|b, n| b[n - 4..n - 2].copy_from_slice(&[0, 0]));
-        assert_eq!(StatusCard::verify(&zero), Err(CardError::Malformed("present port")));
-        let three = resign(&|b, n| b[n - 5] = 3);
-        assert_eq!(StatusCard::verify(&three), Err(CardError::Malformed("present flag")));
-        let two = resign(&|b, n| b[n - 2] = 2);
-        assert_eq!(StatusCard::verify(&two), Err(CardError::Malformed("line flag")));
-        let flags = resign(&|b, n| b[n - 1] = 4);
-        assert_eq!(StatusCard::verify(&flags), Err(CardError::Malformed("flags")));
-        // Private is the flags byte's bit 1, signed with the rest, beside browsable.
+        assert_eq!(older(b"PEc3", 4).unwrap(), StatusCard { tag: [0; 4], ..bare.clone() }, "v3: no tag");
+        assert_eq!(older(b"PEc2", 5).unwrap(), StatusCard { tag: [0; 4], browsable: false, ..bare.clone() }, "v2");
+        assert_eq!(older(b"PEc1", 7).unwrap(), StatusCard { tag: [0; 4], browsable: false, ..bare.clone() }, "v1");
+        assert_eq!(older(b"PEc2", 7), Err(CardError::Malformed("too short")), "v2 cut to v1's length");
+        // A v3 card naming a present port: read, the port dropped; a port of 0 isn't a card.
+        let mut v3 = body[..body.len() - 4].to_vec();
+        v3[..4].copy_from_slice(b"PEc3");
+        let flag = v3.len() - 3;
+        v3[flag] = 2;
+        v3.splice(flag + 1..flag + 1, [0xc3, 0x50]);
+        assert_eq!(StatusCard::verify(&signed(&id, &v3)).unwrap(), StatusCard { tag: [0; 4], ..bare.clone() });
+        v3[flag + 1..flag + 3].copy_from_slice(&[0, 0]);
+        assert_eq!(StatusCard::verify(&signed(&id, &v3)), Err(CardError::Malformed("present port")));
+        // A v4 tail: present flag, line flag, flags, tag (4).
+        let n = body.len();
+        let bad = |at: usize, v: u8| {
+            let mut b = body.to_vec();
+            b[at] = v;
+            StatusCard::verify(&signed(&id, &b))
+        };
+        assert_eq!(bad(n - 7, 3), Err(CardError::Malformed("present flag")));
+        assert_eq!(bad(n - 6, 2), Err(CardError::Malformed("line flag")));
+        assert_eq!(bad(n - 5, 4), Err(CardError::Malformed("flags")));
+        // Private is the flags byte's bit 1, signed with the rest, beside browsable; the line is signed too.
         let private = StatusCard { private: true, browsable: true, ..at.clone() };
         assert_eq!(StatusCard::verify(&private.sign(&id).unwrap()).unwrap(), private);
-        // The line is signed with the rest.
         let d = StatusCard { line: Some([9; 32]), ..at.clone() };
         assert_eq!(StatusCard::verify(&d.sign(&id).unwrap()).unwrap(), d);
     }
@@ -518,14 +515,15 @@ mod tests {
         let id = Identity::from_seed(&[1; 32]);
         let open = StatusCard { browsable: true, ..card(&id) };
         assert_eq!(StatusCard::verify(&open.sign(&id).unwrap()).unwrap(), open);
-        // Version 2: the v3 body without its last byte (browsable), under v2's magic.
-        let v3 = open.sign(&id).unwrap();
-        let mut body = v3[..v3.len() - 64 - 1].to_vec();
+        // Version 2: the v4 body without its flags byte and tag, under v2's magic.
+        let v4 = open.sign(&id).unwrap();
+        let mut body = v4[..v4.len() - 64 - 5].to_vec();
         body[..4].copy_from_slice(b"PEc2");
         let v2 = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
-        assert_eq!(StatusCard::verify(&v2).unwrap(), StatusCard { browsable: false, ..open.clone() });
+        assert_eq!(StatusCard::verify(&v2).unwrap(), StatusCard { browsable: false, tag: [0; 4], ..open.clone() });
         // Browsable, not joinable: nothing a join could use.
         let minimal = StatusCard {
+            tag: [0; 4],
             ticket: [0; 8],
             ticket_expiry_unix_s: 0,
             pin: None,

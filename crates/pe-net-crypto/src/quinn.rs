@@ -468,19 +468,45 @@ impl crypto::AeadKey for TokenAead {
     }
 }
 
+/// A session's routing tag on a socket several sessions share (transport.md 6.1, "One endpoint"): 4 public bytes,
+/// drawn when the session starts. A new connection names it in the first 4 bytes of the destination connection id
+/// its client picks ([`Cids::initial_dcid_for`]), so the socket's reader routes the client's Initials to that
+/// session before any handshake. Every id after that is one the receiving session issued itself, routed by exact
+/// lookup ([`Cids::with_claim`]).
+pub type Tag = [u8; 4];
+
+/// Claims a connection id for its session before quinn hands it out: true takes it, false (an id another session
+/// on the socket already holds) makes the generator draw again.
+pub type Claim = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 /// Connection ids from the crate's one randomness source. quinn-proto's own generators draw on
 /// `rand::rng()` (the thread's generator), so a seeded harness run would not repeat (transport.md 8).
 /// Install with `EndpointConfig::cid_generator(move || Box::new(Cids::new(rng)))`.
+///
+/// On a shared socket ([`Tag`]), [`Cids::with_claim`] registers each id in the socket's routing table as it is
+/// generated, synchronously, so before quinn sends it. The ids stay random: nothing in them names the session, so a
+/// migrated path stays unlinkable (RFC 9000 9.5).
 pub struct Cids {
     rng: &'static dyn Random,
+    claim: Option<Claim>,
 }
 
 impl Cids {
     /// Connection id length: 8 bytes, as quinn-proto's default.
     pub const LEN: usize = 8;
+    /// The client's first destination connection id's length: 20 bytes, as quinn-proto's default.
+    pub const INITIAL_LEN: usize = 20;
+    /// How many draws [`Cids::with_claim`]'s generator makes before it hands out an id its claim refused: two
+    /// sessions drawing the same 8 random bytes is about 2^-64 per pair, so this bounds a loop that can't happen.
+    const DRAWS: usize = 16;
 
     pub fn new(rng: &'static dyn Random) -> Self {
-        Self { rng }
+        Self { rng, claim: None }
+    }
+
+    /// As [`Cids::new`], with each generated id offered to `claim` first; an id it refuses is drawn again.
+    pub fn with_claim(rng: &'static dyn Random, claim: Claim) -> Self {
+        Self { rng, claim: Some(claim) }
     }
 
     /// The client's first destination connection id, from `rng`, 20 bytes as quinn-proto's default.
@@ -488,19 +514,54 @@ impl Cids {
     /// on the thread's generator too.
     pub fn initial_dcid(rng: &'static dyn Random) -> Arc<dyn Fn() -> ConnectionId + Send + Sync> {
         Arc::new(move || {
-            let mut b = [0u8; 20];
+            let mut b = [0u8; Self::INITIAL_LEN];
             let _ = rng.as_secure_random().fill(&mut b);
             ConnectionId::new(&b)
         })
+    }
+
+    /// [`Cids::initial_dcid`] for a dial to the session tagged `tag` on a shared socket: `tag` then 16 random bytes.
+    /// The client keeps this id on its Initials until the server answers (RFC 9000 7.2), so every retransmission
+    /// routes alike.
+    pub fn initial_dcid_for(rng: &'static dyn Random, tag: Tag) -> Arc<dyn Fn() -> ConnectionId + Send + Sync> {
+        Arc::new(move || {
+            let mut b = [0u8; Self::INITIAL_LEN];
+            let _ = rng.as_secure_random().fill(&mut b[4..]);
+            b[..4].copy_from_slice(&tag);
+            ConnectionId::new(&b)
+        })
+    }
+
+    /// The tag a client's first destination connection id names ([`Cids::initial_dcid_for`]): its first 4 bytes, for
+    /// an id of [`Cids::INITIAL_LEN`]; `None` for any other length (a Retry's, or a peer that isn't pe-net).
+    pub fn tag_of_initial(dcid: &[u8]) -> Option<Tag> {
+        (dcid.len() == Self::INITIAL_LEN).then(|| [dcid[0], dcid[1], dcid[2], dcid[3]])
+    }
+
+    fn draw(&self) -> [u8; Self::LEN] {
+        let mut b = [0u8; Self::LEN];
+        // On a failed read the id is all zeros: still valid, only less private (getrandom doesn't fail on
+        // the supported platforms).
+        let _ = self.rng.as_secure_random().fill(&mut b);
+        b
     }
 }
 
 impl quinn_proto::ConnectionIdGenerator for Cids {
     fn generate_cid(&mut self) -> ConnectionId {
-        let mut b = [0u8; Self::LEN];
-        // On a failed read the id is all zeros: still valid, only less private (getrandom doesn't fail on
-        // the supported platforms).
-        let _ = self.rng.as_secure_random().fill(&mut b);
+        let Some(claim) = &self.claim else { return ConnectionId::new(&self.draw()) };
+        let mut b = self.draw();
+        let mut taken = claim(&b);
+        for _ in 1..Self::DRAWS {
+            if taken {
+                break;
+            }
+            b = self.draw();
+            taken = claim(&b);
+        }
+        // Can't happen at 2^-64 a pair: a claim refusing every draw is broken, and an unclaimed id would misroute
+        // (@engine-architect on f4792cb13), so the suites catch it.
+        debug_assert!(taken, "a claim refused {} fresh connection ids", Self::DRAWS);
         ConnectionId::new(&b)
     }
 
@@ -519,6 +580,53 @@ mod tests {
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// (One endpoint, E1) A tagged first destination id is the tag then 16 random bytes, 20 in all, and reads back;
+    /// an id of another length names no tag.
+    #[test]
+    fn a_tagged_initial_dcid_names_its_tag_and_nothing_else_does() {
+        let rng: &'static dyn Random = &crate::random::OsRandom;
+        let make = Cids::initial_dcid_for(rng, [1, 2, 3, 4]);
+        let (a, b) = (make(), make());
+        assert_eq!((a.len(), &a[..4]), (Cids::INITIAL_LEN, &[1u8, 2, 3, 4][..]));
+        assert_ne!(a[4..], b[4..], "the rest is random");
+        assert_eq!(Cids::tag_of_initial(&a), Some([1, 2, 3, 4]));
+        assert_eq!(Cids::tag_of_initial(&a[..8]), None);
+        assert_eq!(Cids::tag_of_initial(&Cids::initial_dcid(rng)()).map(|t| t.len()), Some(4), "any 20-byte id");
+    }
+
+    /// (One endpoint, E1) A claiming generator offers each id to its claim before handing it out, and draws again
+    /// when the claim refuses (an id another session on the socket holds); without a claim, it never asks.
+    #[test]
+    fn a_claiming_generator_registers_each_id_and_draws_again_on_a_refusal() {
+        use quinn_proto::ConnectionIdGenerator;
+        use std::sync::Mutex;
+        let rng: &'static dyn Random = &crate::random::OsRandom;
+        let offered = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen = offered.clone();
+        // Refuses every first offer, takes the second.
+        let claim: Claim = Arc::new(move |id: &[u8]| {
+            let mut o = seen.lock().unwrap();
+            o.push(id.to_vec());
+            o.len().is_multiple_of(2)
+        });
+        let mut g = Cids::with_claim(rng, claim);
+        let id = g.generate_cid();
+        let o = offered.lock().unwrap().clone();
+        assert_eq!(o.len(), 2, "refused once, then taken");
+        assert_eq!(&id[..], &o[1][..], "the taken one is handed out");
+        assert_eq!((id.len(), g.cid_len()), (Cids::LEN, Cids::LEN));
+        // A claim that never takes one: the draws are bounded, and an id still comes out in a release build; a debug
+        // build stops on it (a broken claim).
+        let never: Claim = Arc::new(|_: &[u8]| false);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            Cids::with_claim(rng, never).generate_cid().len()
+        }));
+        assert_eq!(out.is_err(), cfg!(debug_assertions));
+        if let Ok(n) = out {
+            assert_eq!(n, Cids::LEN);
+        }
     }
 
     // RFC 9001 A.4: the Retry packet for the A.2 client's DCID; its last 16 bytes are the tag.
