@@ -667,6 +667,8 @@ Every cargo job here runs through `heavy.sh`, in my own worktree with its own ta
      replays from the floor with exactly the cut's entries. `finalize` compares the root, and `replay_from_last_agreed`
      is rung 1. `Tree` serves one inner level over the object and table leaves, with proofs. `import_at_cut` checks
      every proof before it patches. `Corrupt` is test_util's trait. `physics_image` is none, and the view is empty.
+     (History: F6's cut retirement removed the floor, `root_at_cut`, `finalize` and rung 1. KvSeamReplica keeps every
+     frame from genesis, and `root_of_set` gives a set's root.)
    - **The lockstep mock as S3's `Agreement`** (and `EntrySource`), signing with test_util's `TestKeys`. It keeps the
      unanimous rule on purpose, so P8 still bites.
    - **The node:** a copy of the driver loop, deleted when pe-replica's `drive` lands. It delivers, submits, ticks,

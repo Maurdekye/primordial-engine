@@ -60,7 +60,8 @@ pub enum Ev {
     SigRoot { frame: Frame, digest: Hash, root: Hash, floor: Frame },
     /// (M2 F6 H) The node's frame signatures report pair (`a` < `b`, node ids) in `state`.
     Pair { a: Node, b: Node, state: PairTrace },
-    /// pe-agree: a cut became final at this node. `cut` is the cut's hash; `root` its state hash.
+    /// A cut became final at this node. `cut` is the cut's hash; `root` its state hash. Since M2 F6 only the M0 mock
+    /// ([`crate::mock::LockstepNode`]) makes cuts; P1-P3 read it.
     Final { line: Line, height: Height, frame: Frame, cut: Hash, root: Hash },
     /// pe-agree: an entry is void, decided by the named final cut. `None` means it was decided some other way, which
     /// P4 forbids.
@@ -71,16 +72,12 @@ pub enum Ev {
     Fault { author: Node, reason: u16 },
     /// pe-agree: a frame at which the node did not apply local input or step. Must never happen (P8).
     Paused { frame: Frame },
-    /// Recorder: the replica's root after stepping to `frame`.
+    /// Recorder: the replica's root after stepping to `frame` (the M0 mock's; P2).
     ReplicaRoot { frame: Frame, root: Hash },
-    /// Recorder: the replica's floor moved to `frame`. That is the frame of the newest final cut whose entries this
-    /// node holds in full (`EntrySource::final_cut`). It can lag the line's `Final`: a non-voter can learn that a
-    /// cut is final before all its entries arrive (engine-architect).
+    /// Recorder: the replica's floor moved to `frame`: the frame of the newest final cut whose entries this node holds
+    /// in full. It can lag the line's `Final`: a non-voter can learn that a cut is final before all its entries arrive
+    /// (engine-architect). Since M2 F6 only the M0 mock emits it (P3).
     Floor { frame: Frame },
-    /// Recorder: the replica answered `Damaged` for the cut at `frame` (S3 v1.2): a frame the root needs, at or above
-    /// the floor, is no longer kept. The floor stays, and rung 2 is due. Once per cut. (Its calls, `root_at_cut` and
-    /// `finalize`, went with F6's cut retirement, 2026-12-17.)
-    Damaged { frame: Frame },
     /// Recorder: an `Advance` rolled back to `frame` (`Advance.rolled_back_to`) and replayed forward from it.
     RolledBack { frame: Frame },
     /// Recorder: the entry source broke its contract (P15, P15s); `rule` names the call that showed it. With the vote
