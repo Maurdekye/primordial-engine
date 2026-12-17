@@ -59,8 +59,8 @@ fn at_a_fork_every_member_serves_the_lower_id_branch() {
     }
 }
 
-/// The member filter's hold is undone by a later membership change (M2 F4b): `Held`, then `Served`. n = 3 with every
-/// vote held, so nothing above the hold becomes final. Member 0 kicks member 2 at s on one branch of a fork of its
+/// The member filter's hold is undone by a later membership change (M2 F4b): `Held`, then `Served`. n = 3. Member 0
+/// kicks member 2 at s on one branch of a fork of its
 /// chain. Node 1 takes that branch in, and holds member 2's entries above s (`Held`). Then node 1 is handed the other
 /// branch, whose id is lower: the kick is on the losing branch and has no effect, so every entry held for it is served
 /// after all (`Served`) and is in node 1's view.
@@ -71,10 +71,6 @@ fn a_kick_on_a_losing_branch_serves_the_kicked_members_entries_again() {
     for seed in [471u64, 472, 473] {
         let mut s = Sim::new(3, seed);
         s.run(1_000);
-        let hold = Frame((0..3).map(|i| s.final_frame(i).0).max().unwrap() + 1);
-        for i in 0..3 {
-            s.nodes[i].hold_votes_from(hold);
-        }
         // Its next entry is the kick; the twin, cloned before it, makes the other branch at the same seq.
         let twin = s.builders[0].clone();
         let at = s.clock.frame_at(HostTime(s.now)).unwrap();

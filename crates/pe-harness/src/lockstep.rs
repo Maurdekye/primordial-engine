@@ -22,8 +22,8 @@
 //! - **Wire:** a tag byte, then an entry (S1's encoding), a mark, a fetch or a frame signature. Marks and signatures
 //!   are signed by their author and must come from it. A fault blames the sender, except an equivocation, which the
 //!   two signed entries prove against their author. `receive` never panics; bad bytes are a [`Fault`] and an event.
-//! - **The vote's seam methods** (`wants_roots`, `vote`, `final_cut`, `final_entries` and the rest the seam commit
-//!   names) answer nothing until F6's removal commit deletes them.
+//! - **No vote:** F6 step 5 removed the vote's seam methods. `final_cut` stays, always `None`, until the cut piece
+//!   removes it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,8 +32,8 @@ use pe_seams::test_util::{TestKeys, TestSigner};
 use pe_seams::{
     AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry, EntryRef,
     EntrySource, Fault, FaultKind, FinalCut, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing,
-    PairState, PairView, PeerId, SelfTest, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier,
-    VoidReason, VoteResult, is_sig_frame,
+    PairState, PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
+    is_sig_frame,
 };
 
 /// The final frame lagging the clock by more than this makes the mock pause: the old 2 s window.
@@ -598,7 +598,7 @@ impl LockstepAgreement {
 }
 
 impl EntrySource for LockstepAgreement {
-    /// Nothing is final (M2 F6): goes with F6's removal commit.
+    /// Nothing is final (M2 F6): goes with the cut piece, after F6 step 5.
     fn final_cut(&self) -> Option<&FinalCut> {
         None
     }
@@ -710,25 +710,6 @@ impl Agreement for LockstepAgreement {
             self.paused = false;
         }
         std::mem::take(&mut self.outbox)
-    }
-
-    /// Goes with F6's removal commit: there is no vote.
-    fn wants_roots(&self) -> Vec<Cut> {
-        Vec::new()
-    }
-
-    /// Goes with F6's removal commit: there is no vote.
-    fn vote(&mut self, _cut: &CutRef, _root: Hash, _self_test: SelfTest) -> VoteResult {
-        VoteResult::NotVotable
-    }
-
-    fn hold_votes_from(&mut self, _frame: Frame) {}
-
-    fn release_votes_from(&mut self, _frame: Frame) {}
-
-    /// Goes with F6's removal commit: nothing is final.
-    fn final_entries(&self, _from: &CutRef, _to: &CutRef) -> Option<Vec<SignedEntry>> {
-        None
     }
 
     /// Signs my state at `point.frame` and sends it to the others (module doc). A frame off the interval is ignored;

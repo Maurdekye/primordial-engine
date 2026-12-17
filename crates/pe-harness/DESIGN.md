@@ -8,6 +8,11 @@ Plan: `docs/refound-plan.md` (b610464), sections 3.1, 3.2 and 4. Review: `<notes
 
 Marks: **[V]** verified in the repository or a named record; **[I]** my inference or design choice.
 
+> [!NOTE]
+> **M2 F6 (2026-12): the vote and epochs are gone.** This document is the M0-M1 design, kept as written.
+> Where it names the vote (`wants_roots`, `vote`, `hold_votes_from`, `VoteResult`, the events `Voted`, `QuorumLost`,
+> `LineDiverged`, `Merged` and the rest F6 step 5 removed), it is history. The vote-free properties are in 5.4.
+
 ## 0. In one page
 
 - pe-harness is a **library and a test suite.** It drives the sans-IO cores (pe-agree, pe-diverge, and pe-net's
@@ -311,6 +316,22 @@ Each property is a function of the trace. "Honest" means every node that the sce
 
 The checkers read a trace format. It is serialized, so WS-app's two-process QUIC run can write one per process.
 The same P1-P4 and P6 then judge the demo's CI run (plan M1), with no second copy of the logic.
+
+### 5.4 Without the vote (M2 F6 H)
+
+F6 judges settled frames and signature roots instead of final cuts (`props::defaults_settled`; plan
+`harness-eng/f6-h-plan.md`). Each has planted-violation tests, as in 6.2.
+
+| # | Property |
+|---|---|
+| P1s | At a signature frame two honest members both signed with one set digest, their roots are equal, and no honest pair is ever `Desynced` (in the pair events or in `pair_states` at the end) |
+| P2s | Every honest root signed with the served set's digest equals an offline replay of the served entries below its frame |
+| P3s | A node's settled frame only rises, and what it serves below it never changes, but for the rulings' one exemption |
+| P4s | Honest members that settled one frame serve one set below it |
+| P15s | The source's contract per member: every `Breach` (the horizon going back among them), and no frame signed inside the node's rollback window |
+| P16s | Roots only at signature frames |
+
+P15's row in 5.1 names `wants_roots`: that call is gone. `final_cut` follows in the cut piece.
 
 ## 6. Controls that bite
 

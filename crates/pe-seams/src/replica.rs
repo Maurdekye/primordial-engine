@@ -255,7 +255,7 @@ pub trait EntrySource {
     /// at any depth: one stamped below the final frame and first included by `cut` is in, at its stamp.
     /// It is a function of the cut and its ancestry only: for a cut whose parent is not final yet it applies the
     /// verdicts that parent will reach, and two cuts at one height each get their own answer. Nothing in it is
-    /// local state about cuts in flight. `cut` is a final cut or one from [`crate::Agreement::wants_roots`]; at or
+    /// local state about cuts in flight. `cut` is a final cut (or, under the vote, one from `Agreement::wants_roots`, removed in F6 step 5); at or
     /// above its frame the answer is [`EntrySource::entries_at`]'s. `None` when `frame` is below
     /// [`EntrySource::kept_from`].
     ///
@@ -481,7 +481,7 @@ pub enum Finalized {
 
 /// Why [`Replica::root_at_cut`] or [`Replica::replay_to`] has no root.
 ///
-/// There is no "missing entries" case: the d1 rule is S3's alone ([`crate::Agreement::wants_roots`] and
+/// There is no "missing entries" case: the d1 rule is S3's alone (`Agreement::wants_roots` and
 /// [`EntrySource::final_cut`] hand over only cuts whose entries the member holds). The replica cannot check it, since a
 /// cut may cover void entries that [`EntrySource::entries_at`] rightly leaves out (@coordinator-opus).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -904,8 +904,8 @@ pub trait Replica: Send {
     /// records and from the restored physics itself, replay to the cut with exactly its entries ([`EntrySource::entries_for_cut`]), and take my root
     /// there; then re-simulate on to the present with the source's entries, which becomes the live state whatever
     /// the root. Returns my root at the cut. Moves neither `Cv` nor the floor, and uses no network. The cut is one
-    /// this member holds in full: its [`EntrySource::final_cut`], or a cut it voted on from
-    /// [`crate::Agreement::wants_roots`], such as a root split's ("No cut without its entries" in [`crate::agree`]).
+    /// this member holds in full: its [`EntrySource::final_cut`], or under the vote a cut it voted on from
+    /// `Agreement::wants_roots` (removed in F6 step 5), such as a root split's ("No cut without its entries" in [`crate::agree`]).
     /// When `Cv`'s frame is below [`EntrySource::kept_from`], it answers [`RootError::NotKept`] before restoring
     /// anything: the live state is unchanged, and the ladder goes on to rung 2 (S3 v1.2). S3 may trim further while
     /// the replay runs. Below the floor, the replay is then abandoned as [`Replica::advance`] says, and this call, or
@@ -1098,19 +1098,6 @@ pub trait Replica: Send {
     /// unchanged while held (S2 v1.13).
     fn saved_at_cut(&self, _cut: &Cut) -> Option<Arc<dyn Any + Send + Sync>> {
         None
-    }
-
-    /// The frames from which this replica can't yet simulate as the author did, so this machine must not vote for a
-    /// cut at or past them: the `activate_at` of each script activation whose module it lacks, or whose live frames
-    /// past `activate_at` it stepped without the module, until it has re-run them with it (logic.md 6.2; a module that
-    /// arrived before `activate_at` never holds, and a commit not yet attested holds nothing); and after an import (a
-    /// repair's or a join's), the import's cut frame or the row's `activate_at` if later (divergence.md 4.2 and 4.5).
-    /// An import resets the list to what the imported state requires. Sorted and deduplicated. Level-triggered: the driver reconciles it with S3's
-    /// `hold_votes_from` and `release_votes_from` once a tick, after the advance and before any vote, so a partial
-    /// advance, a rollback that removes a commit, or a rebuilt replica never leaves a hold behind. Readiness changes
-    /// only whether this machine may vote: activation stays at the row's frame. Empty by default (@coordinator-opus; S2 v1.7).
-    fn vote_holds(&self) -> Vec<Frame> {
-        Vec::new()
     }
 
     /// (S2 v1.22; M2 F1, @fable-reviewer's design note 2.3) The frame signatures due, at most `max`, oldest first:

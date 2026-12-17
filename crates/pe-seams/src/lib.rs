@@ -36,7 +36,6 @@ pub mod frames;
 pub mod gov;
 pub mod ids;
 pub mod membership;
-pub mod package;
 pub mod replica;
 pub mod time;
 pub mod trace;
@@ -51,7 +50,7 @@ pub mod test_util;
 
 pub use agree::{
     AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, Fault, FaultKind, FinalCut, LEAVE, LatenessReport,
-    NotHeard, Outgoing, SelfTest, SubmitError, VoidReason, VoteResult, is_leave, quorum,
+    NotHeard, Outgoing, SelfTest, SubmitError, VoidReason, is_leave, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{

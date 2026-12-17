@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pe_seams::{
-    Advance, AgreeEvent, AgreeStats, Agreement, Cut, CutImport, CutRef, DomainId, Entry, EntryRef, EntrySource, Fault,
+    Advance, AgreeEvent, AgreeStats, Agreement, Cut, CutImport, DomainId, Entry, EntryRef, EntrySource, Fault,
     FinalCut, Finalized, Frame, FrameClock, FrameView, GroupSel, Hash, HostTime, ImportError, Lane, LineId, MemberKey,
-    Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica, RigTransform, RootError, SelfTest, Signature, SignedEntry,
-    SimRate, SubmitError, Tree, ViewCounters, VoteResult,
+    Outcome, Outgoing, PeerId, PhysicsImage, Pos, Replica, RigTransform, RootError, Signature, SignedEntry, SimRate,
+    SubmitError, Tree, ViewCounters,
 };
 
 /// Agreement with one member and no peers. Its entries are final as soon as they are held, so it never makes a cut
@@ -140,23 +140,6 @@ impl Agreement for SoloAgreement {
 
     fn tick(&mut self, _: HostTime, _: &dyn FrameClock) -> Vec<Outgoing> {
         Vec::new()
-    }
-
-    fn wants_roots(&self) -> Vec<Cut> {
-        Vec::new()
-    }
-
-    /// The stand-in makes no cuts, so nothing is votable.
-    fn vote(&mut self, _: &CutRef, _: Hash, _: SelfTest) -> VoteResult {
-        VoteResult::NotVotable
-    }
-
-    fn hold_votes_from(&mut self, _: Frame) {}
-
-    fn release_votes_from(&mut self, _: Frame) {}
-
-    fn final_entries(&self, _: &CutRef, _: &CutRef) -> Option<Vec<SignedEntry>> {
-        None
     }
 
     #[cfg(not(test))]

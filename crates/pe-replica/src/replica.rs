@@ -2006,7 +2006,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// merged again only when either changes.
     order_inputs: std::sync::Mutex<Option<(Arc<pe_seams::replica::OrderInputs>, Arc<pe_seams::replica::OrderInputs>)>>,
     /// Per module, the first live frame stepped with its row active and the module missing: the frames from there
-    /// are wrong here until stepped again with it ([`Replica::vote_holds`]). Dropped by a rollback to at or below the
+    /// are wrong here until stepped again with it (they hold the frame signatures: `module_holds` in
+    /// [`ReplicaImpl::sig_points`]). Dropped by a rollback to at or below the
     /// frame (the re-step records again if it's still missing) and by an import.
     missing_from: BTreeMap<Hash, Frame>,
 }
@@ -8423,8 +8424,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     // ---- roots at cuts ----------------------------------------------------------------------------------------------
 
-    // The d1 rule (a member votes and compares only at cuts whose entries it holds) is S3's alone: `wants_roots` and
-    // `final_cut` hand over only such cuts. The replica cannot check it itself: a cut may cover void entries (late, or
+    // The d1 rule (a member compares only at cuts whose entries it holds) is S3's alone: `final_cut` hands over only
+    // such cuts (and `wants_roots` did, under the vote). The replica cannot check it itself: a cut may cover void entries (late, or
     // stamped back), which `entries_at` rightly leaves out, so counting the entries it sees would refuse such a cut
     // for ever (@harness-eng, under S3's covered-only void rule). So it never answers `MissingEntries`.
 
@@ -9830,12 +9831,6 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn sig_counts(&self) -> SigCounts {
         ReplicaImpl::sig_counts(self)
-    }
-
-    /// F6 shim: empty. A module this machine lacks holds the frame signatures instead ([`ReplicaImpl::module_holds`] in
-    /// [`ReplicaImpl::sig_points`]). Goes with its last caller.
-    fn vote_holds(&self) -> Vec<Frame> {
-        Vec::new()
     }
 
     /// The modules its world names (S2 v1.18), from the world model.

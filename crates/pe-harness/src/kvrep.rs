@@ -230,7 +230,7 @@ impl KvSeamReplica {
     ///
     /// It does not check that every head appears in `entries_at`: a cut may cover a void entry (back-stamped, or
     /// stamped below the previous cut's frame), which the source rightly leaves out, so a replica cannot tell
-    /// "missing" from "void" there. The d1 rule is the agreement's, through `wants_roots` and `final_cut`.
+    /// "missing" from "void" there. The d1 rule is the agreement's, through `final_cut`.
     ///
     /// A frame no longer kept is never stepped empty (S3 v1.2). Below the floor only a replay from `Cv` meets one:
     /// `NotKept`, and rung 2 is next. At or above it the root cannot be taken: `Damaged`, and rung 2 is due at once.

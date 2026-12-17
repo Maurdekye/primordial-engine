@@ -1,31 +1,20 @@
-//! The member's agreement node: seam S3 ([`Agreement`]) and the replica's [`EntrySource`], over the consensus core
-//! ([`crate::core`]), the cut rules ([`crate::cuts`]) and the chains ([`pe_log::ChainLog`]).
+//! The member's agreement node: seam S3 ([`Agreement`]) and the replica's [`EntrySource`], over the chains
+//! ([`pe_log::ChainLog`]). Since M2 F6 there is no vote: frame signatures ([`crate::sigs`]) show where members' worlds
+//! part, and the vote's consensus core, cut rules, epochs and merges are gone (step 5 removed the last of their seam
+//! methods; the cut methods on [`EntrySource`] go in a later piece).
 //!
 //! - **Entries:** a member's own go to every member at once. They are not relayed (scale fix 5.1: a relay copies each
-//!   entry onto about n² links); [`NodeConfig::relay`] turns the old fast path back on. Entries a cut names, or that a
-//!   vote's heads or a gap show, that this member lacks are fetched by name from every member, and asked again after a
-//!   while.
-//! - **Voting:** the core says which proposal its rules allow; the node checks the cut (entries held and linked, the
-//!   frame above the parent's and at most its present plus the tolerance) and offers it through
-//!   [`Agreement::wants_roots`], unless a hold covers its frame. The driver answers with [`Agreement::vote`].
-//! - **Finality:** the core reports final blocks in chain order. The node reports each through
-//!   [`EntrySource::final_cut`] only once it holds every entry the cut newly includes and the chains before them, and
-//!   then gives each its verdict (pe-log's `judge`): back-stamped entries are void ([`AgreeEvent::Voided`], naming the
-//!   deciding cut); the rest are final at their stamps, however late they came (S3 v1.20, stamps alone).
-//! - **The log the replica reads:** per frame, the final entries and the predicted rest: every linked entry beyond the
-//!   final cut, at any stamp. One stamped below the final frame that no final cut includes yet is pending, and served
-//!   at its stamp like any other (S2 v1.15). Same-frame order, a function of the set alone: the seeded rank (D37), then
-//!   the author, chain and seq.
+//!   entry onto about n² links); [`NodeConfig::relay`] turns the old fast path back on. Entries a head announcement or
+//!   a gap shows that this member lacks are fetched by name, and asked again after a while.
+//! - **The log the replica reads:** per frame, every linked entry the member filter serves, at its stamp, however late
+//!   it came (S3 v1.20, stamps alone; a back-stamped one is void). Same-frame order, a function of the set alone: the
+//!   seeded rank (D37), then the author, chain and seq.
 //! - **The history horizon** (S2 v1.15): the lowest, over every present member's chains, of the stamp its contiguous
-//!   prefix reaches here.
-//! - **Retention:** final entries are kept from the later of the replica's `Cv` and the time cap (`keep_s` behind the
-//!   final frame), and below the replica's floor also within a byte limit.
-//!
-//! - **Self-test reports** (S3 v1.3): only signed verdicts count, relayed once; see [`crate::core`].
-//!
-//! Not yet: the idle pause, `Remove` and `Rechain` (docs/spec/agreement.md 8; `Leave` and `Admit` are built).
-//! Back-stamp verdicts read only the new segment (the node keeps each chain's highest final stamp), so pe-log may
-//! later prune final chains.
+//!   prefix reaches here. Frames below it are settled.
+//! - **Membership** (M2 F4b): `Admit`, `Leave` and kicks are folded by stamp into the present set.
+//! - **Retention** (the pe-log trim): each chain keeps in memory what lies above its floor, `keep_s` back from the
+//!   present; below it entries are read from the entry log on disk, and a fork stamped below the refork window moves
+//!   no prediction ([`REFORK_WINDOW_S`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -972,16 +961,11 @@ pub struct Node {
     pub(crate) h_at_present: bool,
     /// The current epoch's governance state (agreement.md 8): who may admit.
     gov: GovState,
-    /// The start record of the epoch this member is in, if it began at a reconfiguring cut: what a joiner admitted at
-    /// it starts from ([`Node::epoch_start`]).
-    start: Option<Vec<u8>>,
     /// The entry log on disk (P2-8): every frame `trim` drops from memory, for `entries_spilled`. `None` keeps no log
     /// there (the seam's default answer).
     spill: Option<std::cell::RefCell<Box<dyn crate::spill::SpillLog>>>,
     /// `entries_spilled` asks below `kept_from` with nothing to give (`AgreeStats::spill_misses`).
     spill_misses: std::cell::Cell<u64>,
-    /// A joiner's: the world's root at E, certified by the start it joined from.
-    start_root: Option<Hash>,
     /// Members that left in an earlier epoch: their stray messages and entries are dropped without a fault.
     former: Vec<MemberKey>,
     /// This member signed its own `Leave`: it signs nothing after it.
@@ -1615,10 +1599,8 @@ impl Node {
             linked_below_h: Vec::new(),
             #[cfg(test)]
             h_at_present: false,
-            start: None,
             spill: None,
             spill_misses: std::cell::Cell::new(0),
-            start_root: None,
             gov: cfg.genesis_gov.clone(),
             former: Vec::new(),
             left: false,
@@ -4977,18 +4959,6 @@ impl Node {
         })
     }
 
-    /// The start record of the epoch this member is in (agreement.md 8): what a member admitted at its reconfiguring
-    /// cut E starts from with [`Node::join`]. The inviter's app sends it to the joiner (app.md 4). `None` in epoch 0,
-    /// and if this member no longer held E's certified chain when E became final here.
-    pub fn epoch_start(&self) -> Option<&[u8]> {
-        self.start.as_deref()
-    }
-
-    /// A joiner's: the world's root at E that its start certified, which its import at E must match.
-    pub fn start_root(&self) -> Option<Hash> {
-        self.start_root
-    }
-
     /// The current epoch's governance state (agreement.md 8).
     pub fn gov(&self) -> &GovState {
         &self.gov
@@ -5392,10 +5362,6 @@ impl Agreement for Node {
     /// S3 v1.11: pe-app's inviter reads these, so the defaults (0, `None`) would leave every join unstarted.
     fn epoch(&self) -> u64 {
         Node::epoch(self)
-    }
-
-    fn epoch_start(&self) -> Option<Vec<u8>> {
-        Node::epoch_start(self).map(<[u8]>::to_vec)
     }
 
     fn submit(&mut self, entry: pe_seams::Entry) -> Result<SignedEntry, SubmitError> {
@@ -5833,10 +5799,6 @@ impl Agreement for Node {
 
     fn sig_events_dropped(&self) -> u64 {
         self.sigs.events_dropped()
-    }
-
-    fn awaited(&self, frame: Frame) -> Vec<MemberKey> {
-        self.cfg.members.iter().filter(|m| **m != self.me && self.member_horizon(m) < frame).copied().collect()
     }
 
     /// (M2 F6, fable's gap on the F6 plan) Settled once every present member's `Progress` names this member's chain

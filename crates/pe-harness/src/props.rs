@@ -889,7 +889,7 @@ mod bite {
     #[test]
     fn p15_bites_on_a_breach_of_an_honest_node_only() {
         let (mut t, r) = clean();
-        let breach = || Ev::Breach { rule: "wants_roots", detail: "cut 2/20 names 1 entries not held".into() };
+        let breach = || Ev::Breach { rule: "final_cut", detail: "cut 2/20 names 1 entries not held".into() };
         t.push(90, 4, breach());
         assert!(p15_source_contract(&t).is_empty(), "a faulty node's breach is not P15's business");
         t.push(90, 2, breach());
