@@ -1256,9 +1256,19 @@ impl WorldFacts for AdmitFacts<'_> {
 /// image bound there (pe-replica's `image_bound` takes their minimum, so each must clear before the ask is served): an
 /// entry it holds that its world lacks (`lacked_from`, the no-keeper serve guard: until its history fetch's swap, or
 /// for good once it gave that up), a change it couldn't apply (`unapplied`: a lost re-run or a late module), and a
-/// re-run under way (`RerunStatus::under_way`: its late entries, or a swap not yet final). With none, the bound's grid
-/// frame is under the joiner's `Admit`, or a hold RerunStatus doesn't show (a preview or a module's) stands.
-fn not_yet_term(bound: Frame, lacked_from: Option<Frame>, unapplied: Option<Frame>, rerun: bool) -> String {
+/// re-run under way (`RerunStatus::under_way`: its late entries, or a swap not yet final). A standing swap's replaced
+/// frames (`RerunStatus::replaced`, a span holding the bound) are named apart, as the swap-wait: back-to-back
+/// re-runs keep that line standing, and `under_way` with it, so the re-run term is said only when no such span covers
+/// the ask (tier 2 run 50099076951, where every donor's term read "a re-run is under way" for 60 s). With none, the
+/// bound's grid frame is under the joiner's `Admit`, or a hold RerunStatus doesn't show (a preview or a module's)
+/// stands.
+fn not_yet_term(
+    bound: Frame,
+    lacked_from: Option<Frame>,
+    unapplied: Option<Frame>,
+    replaced: Option<(Frame, Frame)>,
+    rerun: bool,
+) -> String {
     let mut terms = Vec::new();
     if let Some(f) = lacked_from.filter(|f| *f <= bound) {
         terms.push(format!("it lacks entries from frame {} (until its history fetch brings them in)", f.0));
@@ -1266,7 +1276,16 @@ fn not_yet_term(bound: Frame, lacked_from: Option<Frame>, unapplied: Option<Fram
     if let Some(f) = unapplied.filter(|f| *f <= bound) {
         terms.push(format!("its world lacks a change from frame {} (a lost re-run or a late module)", f.0));
     }
-    if rerun {
+    // Named by its low only: back-to-back swaps move the top every few frames, and the log says a term again only when
+    // it changes.
+    // Only a span that holds the bound: one ending below it leaves the frames above servable, so the `NotYet` came from
+    // another term (or the grid frame under the ask's least).
+    if let Some(low) = replaced.filter(|(low, high)| *low <= bound && bound <= *high).map(|(low, _)| low) {
+        terms.push(format!(
+            "a swap's replaced frames from {} cover the ask (back-to-back late-entry re-runs keep them standing)",
+            low.0
+        ));
+    } else if rerun {
         terms.push("a re-run is under way (its late entries, or a swap not yet final)".to_string());
     }
     if terms.is_empty() {
@@ -2730,7 +2749,7 @@ impl Sim {
         if let Some(d) = self.diverge.as_mut() {
             for a in askers {
                 if let Some((bound, least)) = d.d.image_ask(a) {
-                    let term = not_yet_term(bound, status.lacked_from, unapplied, status.under_way);
+                    let term = not_yet_term(bound, status.lacked_from, unapplied, status.replaced, status.under_way);
                     if self.not_yet_said.get(&a) != Some(&term) {
                         let least = least.map_or_else(|| "-".to_string(), |l| l.0.to_string());
                         crate::out!(
@@ -10308,6 +10327,9 @@ pub(crate) mod tests {
         final_frame: Option<Frame>,
         /// Roll-backs to a key above `reached` ([`SeenCounts`]).
         rollbacks_above_reached: u64,
+        /// Its SimStats' swaps, long swaps, stalled re-runs, oldest re-run (ms) and image asks told `NotYet`: the
+        /// swap-wait row's shape ([`late_c_ns`](join_refresh_run_with)).
+        swap_wait: (u64, u64, u64, u64, u64),
     }
 
     /// What [`join_refresh_run`] saw.
@@ -10606,13 +10628,14 @@ pub(crate) mod tests {
     /// as a build runs them (`crate::world::threaded`; @engine-architect: the row's tick budgets are judged on that
     /// wiring, which `cfg!(test)` would otherwise keep on the simulation thread).
     fn join_refresh_run(age_s: f64, with_d: bool, after_s: u64, held_lane: Option<Lane>) -> JoinSeen {
-        join_refresh_run_with(age_s, with_d, after_s, held_lane, false, None, false, false, false)
+        join_refresh_run_with(age_s, with_d, after_s, held_lane, false, None, false, false, false, None)
     }
 
     /// [`join_refresh_run`] with D running the backup kick (row 5): what D's backup saw, with the run's.
     fn join_refresh_run_backup(age_s: f64, after_s: u64) -> (JoinSeen, BackupSeen) {
         let backup = Arc::new(std::sync::Mutex::new(None));
-        let seen = join_refresh_run_with(age_s, true, after_s, None, false, Some(backup.clone()), false, false, false);
+        let seen =
+            join_refresh_run_with(age_s, true, after_s, None, false, Some(backup.clone()), false, false, false, None);
         let b = backup
             .lock()
             .expect("the backup")
@@ -10626,6 +10649,8 @@ pub(crate) mod tests {
     /// With `lossy`, every Action-lane message into B is lost 1 in 10 and duplicated 1 in 20 from its join until 15 s
     /// before `after_s` ends (the hostile-hole item's row (b)): holes in the founders' chains on B, which its fetches
     /// fill, many below its import and during its history fetch.
+    /// With `late_c_ns`, every message of C's reaches the others that late for the whole run: past W (D_cap, 1 s), each
+    /// of C's entries comes in below A's and D's time floor and starts a re-run, so their swaps come back to back.
     #[allow(clippy::too_many_arguments)]
     fn join_refresh_run_with(
         age_s: f64,
@@ -10637,6 +10662,7 @@ pub(crate) mod tests {
         bad_first_history: bool,
         probe_b: bool,
         lossy: bool,
+        late_c_ns: Option<i64>,
     ) -> JoinSeen {
         use pe_agree::Node;
         use pe_seams::test_util::TestKeys;
@@ -10660,6 +10686,11 @@ pub(crate) mod tests {
                         hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
                     }
                 }
+            }
+        }
+        if let Some(ns) = late_c_ns {
+            for to in [a, b, d] {
+                hub.delay.lock().expect("the delays").insert((c, to), ns);
             }
         }
         let damaged =
@@ -11063,6 +11094,10 @@ pub(crate) mod tests {
                 import_cancelled: c.import_cancelled,
                 job_open: sim.replica.rerun_status().job.is_some(),
                 rollbacks_above_reached: c.rollbacks_above_reached,
+                swap_wait: {
+                    let st = sim.stats();
+                    (st.swaps, st.swaps_long, st.rerun_stalls, st.rerun_age_max_ms, st.image_not_yets)
+                },
             }
         };
         seen.a = member(&sims[0]);
@@ -11390,7 +11425,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_wrong_first_history_image_is_fetched_again_from_the_next_holder() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, true, false, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, true, false, false, None);
         println!("wrong first history image, 30 s: {seen}");
         // Each holder asked, and every founder's swap window (L, T) then: a donor refuses only asks in (L, T)
         // (@engine-architect's ruling, vdw-physics' fffbdbefd).
@@ -11417,7 +11452,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_history_no_member_keeps_ends_as_a_desync_the_player_is_told_of() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, false, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, false, false, None);
         println!("no keeper row, 30 s: {seen}");
         assert!(seen.history.0 > 0, "B started no history fetch: the row doesn't test the case: {seen}");
         assert_eq!(seen.history.1, 0, "a fetch was done though no member keeps the history: {seen}");
@@ -11445,7 +11480,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_that_gave_up_history_serves_no_image_of_its_lacking_world() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, true, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, true, None, false, true, false, None);
         println!("no keeper, B asked for an image: {:?}", seen.b_probe);
         assert!(
             seen.history.0 > 0 && seen.history.1 == 0,
@@ -11464,7 +11499,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_whose_history_came_lacks_nothing_after_the_swap() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false, None);
         println!("history came, B lacked {:?}; asked for an image: {:?}", seen.b_lacked, seen.b_probe);
         assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
         assert!(seen.b_lacked.0.is_some(), "B's world lacked nothing before its history came: the row tests nothing");
@@ -11479,7 +11514,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_member_mid_history_fetch_tells_a_joiner_not_yet() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, true, false, None);
         println!("B mid-fetch, asked as a joiner (asks, offered, refused, not yet): {:?}", seen.b_mid_fetch);
         println!("after its swap: {:?}", seen.b_probe);
         assert!(seen.history.1 > 0, "B's history fetch never swapped in: the row tests nothing: {seen}");
@@ -11675,7 +11710,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
     fn a_joiner_over_lossy_links_notes_each_filled_entry_below_its_import_and_ends_in_step() {
-        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, false, true);
+        let seen = join_refresh_run_with(30.0, true, 60, None, false, None, false, false, true, None);
         println!("lossy join row: {seen}");
         assert_clean(&seen);
         assert!(seen.history.1 > 0, "B fetched no history: the row doesn't test the fetch: {seen}");
@@ -11740,6 +11775,49 @@ pub(crate) mod tests {
             assert!(seen.b_admits_sent >= 2, "B's own Admit sent {} times: {seen}", seen.b_admits_sent);
             assert_eq!(seen.pairs_in_step.0, seen.pairs_in_step.1, "every pair in step at the end: {seen}");
             assert_ticks(&seen);
+        }
+        /// (Tier 2 run 50099076951, @ticket:primordial-engine/join-a-donor-stuck-mid-re-run-answers-notyet-pas) Every
+        /// message of C's reaches the others 1.5 s late, past W (D_cap, 1 s), the whole run: each of C's entries comes
+        /// in below A's and D's time floor, so both run short re-runs back to back, and a swap's replaced line stands on
+        /// each from the late entries up to below the newest swap's T. B (unlinked to C, so asking A or D) asks for a
+        /// world at or above its `Admit`, inside that line on both, which neither may serve from its replaced
+        /// states. Before (B) of the ruling each answered `NotYet` (the swap-wait) until the joiner's limit, and the
+        /// join failed; with it, a donor serves the swapped-in copy's own states there, and B is in within `T_JOIN`.
+        #[test]
+        #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+        fn a_joiner_gets_in_through_donors_whose_back_to_back_swaps_cover_its_window() {
+            let seen =
+                join_refresh_run_with(0.0, true, 40, None, false, None, false, false, false, Some(1_500_000_000));
+            let hz = u64::from(RATE.hz());
+            let shape = |m: &JoinMember| {
+                let (swaps, long, stalls, age, not_yets) = m.swap_wait;
+                format!(
+                    "swaps {swaps} ({long} long), stalled re-runs {stalls}, oldest re-run {age} ms, not-yets {not_yets}"
+                )
+            };
+            println!(
+                "swap-wait join row: A {}; D {}; C {}; B failed {:?}
+{seen}",
+                shape(&seen.a),
+                shape(seen.d.as_ref().expect("D")),
+                shape(&seen.c),
+                seen.b_failed
+            );
+            // The row's shape: both donors swap back to back on short jobs, never stalled (a stall is the chase's case,
+            // not the replaced line's). Their re-runs from about 5 s in, well over one swap a second.
+            for (who, m) in [("A", &seen.a), ("D", seen.d.as_ref().expect("D"))] {
+                let (swaps, _, stalls, _, _) = m.swap_wait;
+                assert!(swaps >= 2 * (seen.last_frame / hz), "{who}'s swaps weren't back to back: {}", shape(m));
+                assert_eq!(stalls, 0, "{who} stalled a re-run: {}", shape(m));
+            }
+            assert_eq!(seen.b_failed, None, "B's join failed: {seen}");
+            let limit = crate::join::T_JOIN.as_secs() * hz;
+            assert!(
+                seen.joined_after.is_some_and(|f| f < limit),
+                "B wasn't in within T_JOIN ({limit} frames): {:?} frames after its Admit; {seen}",
+                seen.joined_after
+            );
+            assert!(seen.b_hands_missing.is_empty(), "a world without B's hands: {seen}");
         }
         /// The same with C's entries about three minutes older than B's base: the freeze at "a few minutes".
         #[test]
@@ -18441,7 +18519,7 @@ pub(crate) mod tests {
     #[test]
     fn a_not_yet_names_the_terms_that_hold_the_image_bound() {
         let t = |lacked: Option<u64>, unapplied: Option<u64>, rerun: bool| {
-            not_yet_term(Frame(900), lacked.map(Frame), unapplied.map(Frame), rerun)
+            not_yet_term(Frame(900), lacked.map(Frame), unapplied.map(Frame), None, rerun)
         };
         let all = t(Some(700), Some(600), true);
         assert!(all.contains("lacks entries from frame 700") && all.contains("lacks a change from frame 600"), "{all}");
@@ -18449,5 +18527,22 @@ pub(crate) mod tests {
         let above = t(Some(950), Some(901), false);
         assert!(above.contains("grid frame") && !above.contains("lacks"), "{above}");
         assert!(t(None, Some(901), true).starts_with("a re-run is under way"));
+        // (Tier 2 run 50099076951) A standing swap's replaced span holding the bound is the swap-wait, named by
+        // its low in place of the re-run term (back-to-back re-runs keep `under_way` true under it); one
+        // wholly above the bound, or ending below it, holds nothing there, and the re-run term stands.
+        let span = |a: u64, b: u64| not_yet_term(Frame(900), None, None, Some((Frame(a), Frame(b))), true);
+        let wait = span(795, 1010);
+        assert!(wait.starts_with("a swap's replaced frames from 795 cover the ask"), "{wait}");
+        assert!(!wait.contains("re-run is under way") && !wait.contains("grid frame"), "{wait}");
+        assert!(span(900, 1010).starts_with("a swap's replaced frames from 900"));
+        // The next swap moves only the top: the term, and so the log, stays as it was.
+        assert_eq!(span(795, 1010), span(795, 1070));
+        assert!(span(901, 1010).starts_with("a re-run is under way"));
+        // A span ending below the bound (@design-reviewer's Low 1) doesn't cover the ask: the frames above its top are
+        // servable.
+        assert!(span(795, 899).starts_with("a re-run is under way"), "{}", span(795, 899));
+        assert!(span(795, 900).starts_with("a swap's replaced frames from 795"));
+        let with_lack = not_yet_term(Frame(900), Some(Frame(700)), None, Some((Frame(795), Frame(1010))), true);
+        assert!(with_lack.contains("lacks entries from frame 700") && with_lack.contains("from 795"), "{with_lack}");
     }
 }
