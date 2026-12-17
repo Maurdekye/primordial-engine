@@ -793,13 +793,13 @@ pub struct RerunCounts {
     /// 600, and the frames a 2 ms budget allows, so a long history's fold spreads over ticks.
     pub fold_calls: u64,
     pub fold_frames_most: u64,
-    /// (S2 v1.33) Chains `note_lacked`'s by-chain read read again from the import's head because their fork count
-    /// (`EntrySource::forked_on`) grew at a seq the read had passed. Nonzero only on an author's fork, and possibly
-    /// then only inside the two windows pe-agree's fork cut-off doesn't cover (replica.md 6.1a).
+    /// (S2 v1.34) Chains whose by-chain read restarted at the import's head because the source's predicted path moved
+    /// below the read's cursor (its id there changed, or the path no longer reaches it: a fork's switch, a re-base's
+    /// relink), or because the import head isn't on this machine's path (once). Nonzero only on an author's fork or
+    /// around a re-base (replica.md 6.1a).
     pub lacked_rereads: u64,
-    /// Of those, the ones while a history fetch's job ran: a window the cut-off doesn't cover (agreement re-based down
-    /// to the fetch's base while the note still reads below the join's import). One outside a fetch or the 60 s after
-    /// a world was taken is worth a look.
+    /// Of those, the ones while a history fetch's job ran (agreement re-based down to the fetch's base while the note
+    /// still reads below the join's import). One outside a fetch or the 60 s after a world was taken is worth a look.
     pub lacked_rereads_fetch: u64,
     /// (The hostile-hole item) Entries `note_lacked`'s by-chain read put in the lacked set (each once), and those while
     /// a history fetch's job ran: an entry past a hole is noted by the fill's change report, never before.

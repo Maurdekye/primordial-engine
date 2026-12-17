@@ -1181,6 +1181,108 @@ fn an_entry_over_a_hole_never_filled_is_never_served_nor_listed_after_its_author
     }
 }
 
+/// (The hostile-hole item, part 2: the cheap pin closed) One equivocation at an author's next seq: the winner (the
+/// lower id) stamped now, the loser (the higher id) stamped at the author's last served stamp, so no back-stamp rule
+/// skips it. The loser is never served, and neither past read lists it: they list the predicted path only. n = 3
+/// (seed 702): member 2 goes idle and a twin of its chain signs both copies of its next seq, handed to node 0. Red on
+/// part 1 (7080fc237): both reads listed the loser at its old stamp.
+#[test]
+fn a_fork_s_losing_copy_stamped_at_the_chain_s_high_is_never_listed() {
+    use pe_seams::EntrySource;
+    let mut s = Sim::new(3, 702);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let k2 = s.keys.key(2);
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let tip = s.nodes[0].linked_seq(&chain);
+    let last = *s.submitted_at[2].last().expect("member 2 signed");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let twin = s.builders[2].clone();
+    let win = twin.clone().next(Class::Input, present, Bytes::from(vec![1u8; 8]));
+    let lose = (2u8..)
+        .map(|n| twin.clone().next(Class::Input, last, Bytes::from(vec![n; 8])))
+        .find(|c| c.id() > win.id())
+        .expect("a copy with the higher id");
+    assert!(win.id() < lose.id() && lose.entry.stamp == last && lose.entry.seq == tip + 1);
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![win.clone(), lose.clone()])));
+    s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 300);
+    let n = &s.nodes[0];
+    let served = n.entries_at(last).unwrap_or(&[]).iter().any(|x| x.id() == lose.id());
+    let heads: Vec<pe_seams::ChainHead> = (0..3)
+        .map(|m| {
+            let key = pe_log::ChainKey { author: s.keys.key(m), chain: s.builders[m].chain() };
+            let seq = if m == 2 { tip } else { n.linked_seq(&key) };
+            pe_seams::ChainHead { chain: key.chain, author: key.author, seq, entry: win.id() }
+        })
+        .collect();
+    let below = Frame(present.0 + 60);
+    let past = EntrySource::entries_past(n, &heads, below).expect("a past read");
+    let reads: Vec<pe_seams::ChainRead> = (heads.iter())
+        .map(|h| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+        .collect();
+    let from = EntrySource::entries_past_from(n, &reads, below).expect("a read from");
+    let listed = (
+        past.iter().any(|(c, q, f)| *c == chain.chain && *q == lose.entry.seq && *f == lose.entry.stamp),
+        from.iter().any(|(_, c, q, f)| *c == chain.chain && *q == lose.entry.seq && *f == lose.entry.stamp),
+    );
+    eprintln!("tip {tip}; winner at {present:?}, loser at {last:?}: served {served}, listed {listed:?}");
+    assert_eq!(n.linked_seq(&chain), tip + 1, "the winner linked");
+    assert!(!served, "the loser is never served");
+    assert_eq!(listed, (false, false), "neither read lists the loser");
+}
+
+/// (The hostile-hole item, part 2, @fable-reviewer's low) The walk's stop is judged on the path's entry: a fork's losing
+/// copy stamped below the read's bound, beside a winner stamped past it, doesn't carry the read past the fork's seq (a
+/// losing copy at each seq would carry it on, seq by seq). n = 3 (seed 703): member 2 goes idle; a twin of its chain
+/// signs its next seq stamped 40 frames ahead, 20 more past it, and a higher-id copy of that seq at member 2's last
+/// served stamp. A read past the old tip at the present reads that seq's two copies and stops. Red where the stop looks
+/// at every copy: it reads the next seq too (3).
+#[test]
+fn a_fork_s_losing_copy_below_the_bound_doesn_t_keep_the_read_walking() {
+    let mut s = Sim::new(3, 703);
+    s.run(1_000);
+    s.every_ms[2] = 0;
+    let t = s.now / MS;
+    s.run(t + 300);
+    let k2 = s.keys.key(2);
+    let chain = pe_log::ChainKey { author: k2, chain: s.builders[2].chain() };
+    let tip = s.nodes[0].linked_seq(&chain);
+    let last = *s.submitted_at[2].last().expect("member 2 signed");
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let twin = s.builders[2].clone();
+    let mut on = twin.clone();
+    let mut es = vec![on.next(Class::Input, Frame(present.0 + 40), Bytes::from(vec![1u8; 8]))];
+    es.extend((0..20).map(|i| on.next(Class::Input, Frame(present.0 + 41 + i), Bytes::from(vec![3u8; 8]))));
+    let win = es[0].clone();
+    let lose = (4u8..)
+        .map(|n| twin.clone().next(Class::Input, last, Bytes::from(vec![n; 8])))
+        .find(|c| c.id() > win.id())
+        .expect("a copy with the higher id");
+    es.push(lose.clone());
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(es)));
+    s.nodes[0].receive(k2, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 100);
+    let n = &s.nodes[0];
+    // Every chain named: member 2's from the old tip, the others' from their linked tips (nothing past them).
+    let reads: Vec<pe_seams::ChainRead> = (0..3)
+        .map(|m| {
+            let key = pe_log::ChainKey { author: s.keys.key(m), chain: s.builders[m].chain() };
+            let after = if m == 2 { tip } else { n.linked_seq(&key) };
+            pe_seams::ChainRead { chain: key.chain, author: key.author, after, holes: Vec::new() }
+        })
+        .collect();
+    let below = Frame(present.0 + 20);
+    let count = n.past_from_read_count(&reads, below);
+    eprintln!("tip {tip}, linked {}; read {count}", n.linked_seq(&chain));
+    assert_eq!(n.linked_seq(&chain), tip + 21, "the winner's branch linked");
+    assert_eq!(count, 2, "the read stops at the fork's seq");
+}
+
 /// (The hostile-hole item, @engine-architect's row (b) at the node) An entry past a hole that fills later: not listed
 /// while the hole is open (it isn't served yet), then served and listed once its chain links to it, by `entries_past`
 /// from the old tip and by `entries_past_from` from a read whose `after` stayed at it. n = 3 (seed 700): member 2 goes
@@ -2037,17 +2139,17 @@ fn a_served_entry_that_loses_a_fork_is_void_as_fork() {
     assert!(served(&s, low.id()) && !served(&s, high.id()), "the lower copy won");
     assert_eq!(reason, Some(pe_seams::agree::VoidReason::Fork));
     assert_eq!(voided.len(), 1, "reported once");
-    // (S2 v1.33) The branch change counts at its seq, for a by-chain reader that had passed it; nothing below or above.
-    let chain = low.entry.chain;
-    let seq = low.entry.seq;
-    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, seq - 1, seq), 1, "counted at its seq");
-    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, 0, seq - 1), 0, "not below it");
-    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, seq, seq + 100), 0, "not above it");
+    // (Part 2, @engine-architect's slot row) The refork moved the path at its seq: the path's id there is the winner
+    // now (its `path_high` slot cut and set again), so a by-chain reader whose cursor sits there reads the chain again.
+    let (chain, author, seq) = (low.entry.chain, low.entry.author, low.entry.seq);
+    let at = |s: &Sim, q: u64| pe_seams::EntrySource::path_id(&s.nodes[0], &chain, &author, q);
+    assert_eq!(at(&s, seq), pe_seams::PathAt::Entry(low.id()), "the winner is the path's entry");
+    assert_ne!(at(&s, seq), pe_seams::PathAt::Entry(high.id()), "no longer the loser");
 }
 
-/// (S2 v1.33, @fable-reviewer) Two copies at seq s arrive above a hole, the higher id first, then the hole fills: the
-/// lower copy links, though the prediction never went down the other, and `forked_on` counts the fork at s, so a
-/// by-chain reader that passed s with the first copy reads the chain again for the one that links.
+/// (S2 v1.33, @fable-reviewer; part 2) Two copies at seq s arrive above a hole, the higher id first, then the hole
+/// fills: the lower copy links. Above the hole the path doesn't reach s (`Beyond`); once it links, the path's entry at s
+/// is the lower copy, never the higher.
 #[test]
 fn two_copies_above_a_hole_count_as_a_fork_once_the_hole_fills() {
     let mut s = Sim::new(3, 714);
@@ -2067,19 +2169,20 @@ fn two_copies_above_a_hole_count_as_a_fork_once_the_hole_fills() {
     let (chain, seq) = (low.entry.chain, low.entry.seq);
     hand(&mut s, vec![high.clone()]);
     hand(&mut s, vec![low.clone()]);
-    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, 0, seq), 0, "above the hole: no fork known yet");
+    let author = low.entry.author;
+    let at = |s: &Sim| pe_seams::EntrySource::path_id(&s.nodes[0], &chain, &author, seq);
+    assert_eq!(at(&s), pe_seams::PathAt::Beyond, "above the hole: the path doesn't reach s");
     hand(&mut s, vec![hole]);
     let t = s.now / MS;
     s.run(t + 100);
-    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, seq - 1, seq), 1, "the fork, once the hole fills");
+    assert_eq!(at(&s), pe_seams::PathAt::Entry(low.id()), "the lower copy is the path's, once the hole fills");
     let served =
         |s: &Sim, id: EntryRef| s.nodes[0].entries_at(low.entry.stamp).unwrap_or(&[]).iter().any(|e| e.id() == id);
     assert!(served(&s, low.id()) && !served(&s, high.id()), "the lower copy links");
 }
 
-/// (S2 v1.33) A back-stamped entry voids at link (`voided_on`), but it is no branch change: `forked_on` stays 0, so a
-/// by-chain reader of the lacked note doesn't read the chain again for it (@fable-reviewer's finding: the guard once
-/// watched `voided_on`, which a branch change never raises and a back-stamp does).
+/// (S2 v1.33; part 2) A back-stamped entry voids at link (`voided_on`), but it is no branch change: it stays the path's
+/// entry at its seq, so a by-chain reader of the lacked note doesn't read the chain again for it.
 #[test]
 fn a_back_stamp_is_no_branch_change() {
     let mut s = Sim::new(3, 713);
@@ -2098,7 +2201,8 @@ fn a_back_stamp_is_no_branch_change() {
     let reason = pe_seams::EntrySource::void_reason(&s.nodes[0], &e2.id());
     assert_eq!(reason, Some(pe_seams::agree::VoidReason::BackStamped));
     assert_eq!(pe_seams::EntrySource::voided_on(&s.nodes[0], &chain, 0, e2.entry.seq), 1, "void at link");
-    assert_eq!(pe_seams::EntrySource::forked_on(&s.nodes[0], &chain, 0, e2.entry.seq + 10), 0, "no branch change");
+    let at = pe_seams::EntrySource::path_id(&s.nodes[0], &chain, &e2.entry.author, e2.entry.seq);
+    assert_eq!(at, pe_seams::PathAt::Entry(e2.id()), "no branch change: still the path's entry");
 }
 
 /// (The split-on-proof item, design 34 3.3 and @engine-architect's fifth row) A proof now removes its author, so no

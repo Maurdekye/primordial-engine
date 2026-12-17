@@ -9782,8 +9782,8 @@ pub(crate) mod tests {
         ) -> Option<Vec<(pe_seams::MemberKey, pe_seams::ChainId, u64, Frame)>> {
             self.inner.entries_past_from(reads, below)
         }
-        fn forked_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
-            self.inner.forked_on(chain, after, through)
+        fn path_id(&self, chain: &pe_seams::ChainId, author: &pe_seams::MemberKey, seq: u64) -> pe_seams::PathAt {
+            self.inner.path_id(chain, author, seq)
         }
     }
 

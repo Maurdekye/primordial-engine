@@ -623,6 +623,12 @@ pub struct Node {
     /// Set as entries link, seeded at a re-base, cut back where a refork moves the path. A served entry's slot is
     /// dropped when the trim prunes it (the floor's `pruned_high` answers there); a back-stamped entry is never pruned,
     /// so its slot stays as long as the entry, and judges it below the floor.
+    ///
+    /// (Part 2) The invariant the path-only reads rest on (@engine-architect, @fable-reviewer): a slot at seq s exists
+    /// only while its id is the predicted path's entry at s. So it answers "is this entry on the path" and "what is the
+    /// path's entry at s" in one lookup ([`Node::on_path`], [`Node::path_at`]); a stale slot would answer "unchanged"
+    /// after the path moved, which notes too little. A debug assert checks each answer against `on_linked_path`, and
+    /// the test Sim checks the whole map after every run (`check_path_slots`).
     path_high: BTreeMap<ChainKey, BTreeMap<u64, (pe_seams::EntryRef, Frame)>>,
     view_by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
     /// The membership fold (M2 F4b) over every membership entry of the unfiltered view (final and predicted), from
@@ -717,9 +723,6 @@ pub struct Node {
     /// (M2 F6 E, `EntrySource::voided_on`) Per chain, the seqs this node declared void and never serves (back-stamped),
     /// so the replica counts them as filled places in the chain, not holes. Few: one per bad entry.
     void_seqs: BTreeMap<pe_seams::ChainId, BTreeSet<u64>>,
-    /// (S2 v1.33) Per chain, the seqs at which a fork was found and its copies kept (`found_fork`, short of the
-    /// cut-off), with how many times ([`pe_seams::EntrySource::forked_on`]).
-    fork_seqs: BTreeMap<pe_seams::ChainId, BTreeMap<u64, u64>>,
     /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
     /// and arrival time: taken in first at the next tick, under its budget.
     ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
@@ -1492,7 +1495,6 @@ impl Node {
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
-            fork_seqs: BTreeMap::new(),
             ingest_queue: std::collections::VecDeque::new(),
             queued_seqs: BTreeMap::new(),
             receive_times: ReceiveTimes::default(),
@@ -2160,11 +2162,80 @@ impl Node {
         }
     }
 
-    /// The past reads' member filter (M2 F4b): the entries it serves. A back-stamped entry is left out by the walk
-    /// itself ([`back_stamped`]), judged on the stamps, so no record the trim drops is needed.
+    /// The past reads' filter: the member filter's served entries (M2 F4b) on the predicted path ([`Node::on_path`]:
+    /// a fork's losing copy is never listed, part 2). A back-stamped entry is left out by the walk itself
+    /// ([`back_stamped`]), judged on the stamps, so no record the trim drops is needed.
     fn past_keep(&self, e: &SignedEntry) -> bool {
         let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
-        self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
+        self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref()) && self.on_path(e)
+    }
+
+    /// (Tests) How many entries [`EntrySource::entries_past_from`] reads for `reads` and `below`: the walk's cost.
+    #[cfg(test)]
+    pub(crate) fn past_from_read_count(&self, reads: &[pe_seams::ChainRead], below: Frame) -> usize {
+        let (tip, path) = (|k: &ChainKey| self.linked_seq(k), |k: &ChainKey, s, id: &_| self.path_high_at(k, s, id));
+        past_from_counted(&self.log, reads, below, tip, path, |e| self.past_keep(e)).1
+    }
+
+    /// (Part 2) Whether `e` is its chain's entry on the predicted path: its `path_high` slot, in one lookup; with no
+    /// slot at its seq (below the base, or a slot the trim dropped), [`Node::on_linked_path`]'s walk.
+    fn on_path(&self, e: &SignedEntry) -> bool {
+        let key = ChainKey::of(e);
+        match self.path_high.get(&key).and_then(|m| m.get(&e.entry.seq)) {
+            Some((id, _)) => *id == e.id(),
+            None => self.on_linked_path(e),
+        }
+    }
+
+    /// (Part 2; S2 v1.34's [`EntrySource::path_id`]) What the predicted path holds at `seq` of chain `key`: its
+    /// `path_high` slot first (checked against `on_linked_path` in debug builds); else at or below the floor, pruned;
+    /// past the tip, beyond; else a walk back from the predicted head.
+    pub(crate) fn path_at(&self, key: &ChainKey, seq: u64) -> pe_seams::PathAt {
+        use pe_seams::PathAt;
+        if seq == 0 {
+            return PathAt::Start;
+        }
+        if let Some((id, _)) = self.path_high.get(key).and_then(|m| m.get(&seq)) {
+            debug_assert!(
+                self.log.get(key, id).is_none_or(|e| self.on_linked_path(e)),
+                "path_high's slot at seq {seq} is off the predicted path"
+            );
+            return PathAt::Entry(*id);
+        }
+        if seq <= self.log.floor(key) {
+            return PathAt::Pruned;
+        }
+        if self.linked_seq(key) < seq {
+            return PathAt::Beyond;
+        }
+        let Some(&(mut at, mut id)) = self.pred_head.get(key) else { return PathAt::Unknown };
+        loop {
+            if at == seq {
+                return PathAt::Entry(id);
+            }
+            let Some(e) = self.log.get(key, &id) else { return PathAt::Unknown };
+            let Some(p) = e.entry.prev else { return PathAt::Unknown };
+            (at, id) = (at - 1, p);
+        }
+    }
+
+    /// (Part 2, tests) The invariant `path_high` rests on: every entry the log holds above its chain's floor and base
+    /// head has a slot with its id exactly when `on_linked_path` says it is on the path. The first entry that breaks it.
+    #[cfg(test)]
+    pub(crate) fn check_path_slots(&self) -> Result<(), String> {
+        for key in self.log.keys() {
+            let base = self.base_seq(&key).max(self.log.floor(&key));
+            for (seq, es) in self.log.after_by_seq(&key, base) {
+                for e in es {
+                    let slot = self.path_high.get(&key).and_then(|m| m.get(&seq)).is_some_and(|(id, _)| *id == e.id());
+                    let on = self.on_linked_path(e);
+                    if slot != on {
+                        return Err(format!("chain {key:?} seq {seq}: slot {slot}, on the path {on}"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The seq this member's chain `key` links through, from the final cut's head on: the tip of the prefix
@@ -4218,10 +4289,6 @@ impl Node {
             }
             return;
         }
-        // (S2 v1.33) A second copy kept at `seq`, whether or not it moves the prediction: a by-chain reader that passed
-        // `seq` with the first copy (one above a hole, read before it linked) reads the chain again for the one that
-        // links (@fable-reviewer). Dropped copies, past the cut-off above, need no count.
-        *self.fork_seqs.entry(key.chain).or_default().entry(seq).or_default() += 1;
         self.refork(key, prev, seq);
     }
 
@@ -5330,11 +5397,8 @@ impl EntrySource for Node {
         self.void_seqs.get(chain).map_or(0, |s| s.range(after + 1..=through).count() as u64)
     }
 
-    fn forked_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
-        if through <= after {
-            return 0;
-        }
-        self.fork_seqs.get(chain).map_or(0, |s| s.range(after + 1..=through).map(|(_, n)| n).sum())
+    fn path_id(&self, chain: &pe_seams::ChainId, author: &MemberKey, seq: u64) -> pe_seams::PathAt {
+        self.path_at(&ChainKey { author: *author, chain: *chain }, seq)
     }
 }
 
@@ -5953,7 +6017,7 @@ pub(crate) fn past_by_chain_counted(
         let mut highs = BTreeMap::new();
         for (_, es) in log.after_by_seq(&key, from).take_while(|(s, _)| *s <= top) {
             read += es.len();
-            if es.iter().all(|e| e.entry.stamp >= below) {
+            if stamped_past(&key, &es, below, &path) {
                 break;
             }
             for e in es {
@@ -5967,6 +6031,23 @@ pub(crate) fn past_by_chain_counted(
     out.sort();
     out.dedup();
     (out, read)
+}
+
+/// The walks' stop at one seq (stamps never decrease along a chain): the path's entry there is stamped at or past
+/// `below`, judged by the copy whose path slot answers (`path`), or by every copy where none does (no slot: below the
+/// base, or a hand-built log). Otherwise a fork's losing copy stamped below `below` carries the read past its seq, and
+/// a hostile author signing one at each seq would carry every read on to the chain's tip until the trim drops them
+/// (@fable-reviewer's low).
+fn stamped_past(
+    key: &ChainKey,
+    es: &[&SignedEntry],
+    below: Frame,
+    path: &impl Fn(&ChainKey, u64, &pe_seams::EntryRef) -> Option<Frame>,
+) -> bool {
+    match es.iter().find(|e| path(key, e.entry.seq, &e.id()).is_some()) {
+        Some(on) => on.entry.stamp >= below,
+        None => es.iter().all(|e| e.entry.stamp >= below),
+    }
 }
 
 /// (S2 v1.33) [`past_by_chain`] from per-chain starts: for a chain in `reads`, its entries inside each hole range, then
@@ -6023,7 +6104,7 @@ pub(crate) fn past_from_counted(
             out.push((key.author, key.chain, floor, low));
         }
         for (_, es) in log.after_by_seq(&key, from).take_while(|(s, _)| *s <= top) {
-            let done = es.iter().all(|e| e.entry.stamp >= below);
+            let done = stamped_past(&key, &es, below, &path);
             groups.push(es);
             if done {
                 break;

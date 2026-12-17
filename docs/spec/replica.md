@@ -1540,10 +1540,10 @@ pe-agree's `an_entry_over_a_hole_never_filled_is_never_served_nor_listed_after_i
 b6d355354]. An honest transient hole (a lost packet) pinned the bound the same way until an import passed it. An entry
 past a hole that fills later is served from its stamp once linked, and that change's report reads it: the cursor never
 passed it, since the read stops at the tip [V, `an_entry_past_a_hole_is_listed_only_once_the_hole_fills`]. A fork's
-losing copy at or below the tip, stamped at or above the chain's high, is still noted until an import's head passes
-its seq, and nothing starts one: a donor lacking it answers `NotHeld`. That is cheap for an author: one equivocation at
-its next seq, the loser stamped at its last served stamp, which an idle author keeps old, pins every machine that
-imported after that entry. The known limit; the path-only reads (`on_linked_path`) are the next piece.
+losing copy is never listed since S2 v1.34 (path-only reads, below): before it, one stamped at or above the chain's
+high was noted until an import's head passed its seq, cheaply (one equivocation at an author's next seq, the loser at
+its last served stamp, pinned every machine that imported after that entry) [V, pe-agree's
+`a_fork_s_losing_copy_stamped_at_the_chain_s_high_is_never_listed`].
 `RerunCounts::lacked_noted` counts the entries the by-chain read notes, and `lacked_noted_fetch` those while a history
 fetch's job runs. A world taken's swap resets the reads to its image's heads, as an import does, so a fill stamped below
 its base that comes after it is noted from those heads by its change report [V,
@@ -1555,23 +1555,35 @@ no re-base has armed an excused span (`excused`) since the M2 switch (235e007e6)
 above no longer holds): a read that starts below the floor gets one stand-in at the floor's seq, at the lowest stamp the
 pruned entries can carry, so the lowest noted stamp is the frame scan's and the cursor passes them in one read.
 
-A fork at a seq the cursor passed can put the copy that links at a seq already read: after a change of branch, or as
-a second copy that arrived above a hole after its sibling was read, with the prediction never on the loser.
-`EntrySource::forked_on` counts pe-agree's forks by seq wherever it keeps a fork's copies (`found_fork`, short of the
-cut-off; a back-stamp, which `voided_on` counts, is no fork). When the count over (head, cursor] grows, the chain is
-read again from the import's head, counted in `RerunCounts::lacked_rereads`. After each read the count is taken in
-through the cursor, so a fork the read passed (above the cursor when it was counted) costs nothing later. pe-agree's fork cut-off (no
-change of branch for an entry stamped below the later of present − 60 s and its kept frame) covers most of it, but not
-all [V, code read 2026-12-16]: a join re-bases agreement's kept frame to j, while a history fetch re-bases it down to
-the fetch's base g with the replica's j still the join's until the swap, and a world taken doesn't re-base it at all.
-So the counter can be nonzero in those windows, and the guard is needed.
+Since S2 v1.34 (the hostile-hole item's part 2, 2026-12-17) both reads list only the predicted path's entries (pe-agree's
+`on_path`: a fork's losing copy is never listed, whatever its stamp), and the read's re-read trigger is the path's id at
+its cursor (@fable-reviewer's compare, with @engine-architect). A chain is hash-linked, so the path's entry at one seq
+pins the whole path below it: the replica keeps that id per chain (`lacked_ids`, from the import's heads), and before
+each read asks the source for the path's entry there (`EntrySource::path_id`). When it is another entry, or the path no
+longer reaches the cursor, the path moved below it, by whatever moved it (a fork's switch, a re-base's chunked relink,
+a re-admit, the refork cut-off case where a relink takes the other branch with no fork found): the chain's cursor
+restarts at the import's head (`after` may go down: `lacked` only gains), counted in `RerunCounts::lacked_rereads`.
+After each read the cursor takes the path's id at its new `after`, or unknown where the path has none there (not
+reached yet), and an unknown cursor never restarts. Where the source can't tell (below this machine's base), a cursor
+the read didn't move keeps the id it held, so a later answer naming another entry still restarts it [V, pe-replica's
+`an_unknown_answer_at_a_cursor_that_stayed_keeps_its_id`]: a switch to a shorter branch costs one
+restart, and an import head that isn't on this machine's path one, then none [V, pe-replica's
+`a_change_of_branch_below_the_read_reads_the_chain_again_and_notes_the_new_branch`,
+`a_fork_found_with_no_switch_costs_no_re_read`, `a_shorter_branch_or_a_head_off_my_path_restarts_the_cursor_once`].
+At or below the chain's floor the answer is "pruned", treated as unchanged: a pruned entry was linked and final, and a
+fork there is past the cut-off. pe-agree answers from `path_high` (one lookup), whose invariant, a slot at a seq only
+while its id is the path's entry there, is asserted against `on_linked_path` in debug builds and checked over the whole
+map after every run of pe-agree's test Sim. Each walk's stop (the first seq stamped at or past the bound) is judged on the path's entry there, so a fork's losing
+copy stamped below the bound doesn't carry a read past its seq, nor losing copies at each seq on to the chain's tip
+[V, pe-agree's
+`a_fork_s_losing_copy_below_the_bound_doesn_t_keep_the_read_walking`]. Two things path-only listing gives besides: a seq whose path entry the
+member filter holds is a hole of the read, so it is read again once it is served; and a back-stamped entry on the path
+is never found, so its seq stays a one-seq hole in the cursor, a cheap repeat read bounded by its author's budget.
 
 A hole's entry can't be pruned before the read reaches it [I, @engine-architect]: an entry that fills a hole links one
 stamped below j, and that link is itself a change below the import, so the note reads it then; the trim prunes only
-final entries, later. Known limits [I, @fable-reviewer], each needing a misbehaving author: a seq whose one copy is
-served and another held by the member filter counts as found, so a membership change that serves the held one later
-isn't read again (the frame scan would note it); and `fork_seqs` is keyed by chain id, so a forged chain under the
-same id costs the honest chain a re-read (cost only, as with `void_seqs`).
+final entries, later. Both limits named here before S2 v1.34 (a seq's held copy not read again; `fork_seqs` keyed by
+chain id) are gone with the path-only reads.
 
 The pe-replica and pe-agree rows this section names above are no longer in the tree [V, 2026-12-16]; pe-log's is. The
 note is covered now by pe-replica's `lacked_tests` (`a_joiner_linking_late_entries_below_its_import_reads_what_is_new_not_every_frame`,
