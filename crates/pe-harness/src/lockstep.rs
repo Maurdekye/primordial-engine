@@ -22,8 +22,8 @@
 //! - **Wire:** a tag byte, then an entry (S1's encoding), a mark, a fetch or a frame signature. Marks and signatures
 //!   are signed by their author and must come from it. A fault blames the sender, except an equivocation, which the
 //!   two signed entries prove against their author. `receive` never panics; bad bytes are a [`Fault`] and an event.
-//! - **No vote:** F6 step 5 removed the vote's seam methods. `final_cut` stays, always `None`, until the cut piece
-//!   removes it.
+//! - **No vote, no cuts:** F6 step 5 removed the vote's seam methods. The mock overrides none of S3's cut reads
+//!   (`final_cut`, `keep_final_from`): retention follows the signed frames ([`LockstepAgreement::trim_below_signed`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,8 +31,8 @@ use bytes::Bytes;
 use pe_seams::test_util::{TestKeys, TestSigner};
 use pe_seams::{
     AgreeEvent, AgreeStats, Agreement, CATCHING_UP_PERIODS, ChainHead, ChainId, Cut, CutRef, Entry, EntryRef,
-    EntrySource, Fault, FaultKind, FinalCut, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing,
-    PairState, PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
+    EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, HostTime, Lane, LineId, MemberKey, Outgoing, PairState,
+    PairView, PeerId, SigEvent, SigPoint, Signature, SignedEntry, Signer, SubmitError, Verifier, VoidReason,
     is_sig_frame,
 };
 
@@ -598,11 +598,6 @@ impl LockstepAgreement {
 }
 
 impl EntrySource for LockstepAgreement {
-    /// Nothing is final (M2 F6): goes with the cut piece, after F6 step 5.
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
-
     /// The reason `entry` was reported void for (`BackStamped`, once its frame settled); `None` otherwise. The mock
     /// keeps every reason for its whole session, so this answers below `kept_from` as well.
     fn void_reason(&self, entry: &EntryRef) -> Option<VoidReason> {
@@ -621,9 +616,6 @@ impl EntrySource for LockstepAgreement {
     fn kept_from(&self) -> Frame {
         Frame(if self.kept_from_lies { 0 } else { self.kept })
     }
-
-    /// Goes with F6's removal commit; retention follows the signed frames ([`LockstepAgreement::trim_below_signed`]).
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
 
     /// h: the settled frame (module doc). Every entry stamped below it that will be served here is held.
     fn horizon(&self) -> Option<Frame> {

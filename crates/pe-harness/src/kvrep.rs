@@ -3,11 +3,12 @@
 //!
 //! - **Entries:** an entry's payload is a list of [`Op`]s in the mock's codec ([`payload`]). A payload that does not
 //!   decode is refused as `Malformed`; nothing panics. Authors are the session's member keys, sorted.
-//! - **Frames:** `frame()` is the next frame to step. The state at the start of frame `f` is kept for every `f` from
-//!   the floor up, so `advance` re-simulates from the source's earliest changed frame, never below the floor.
-//! - **Cuts:** a cut at frame `f` covers the entries stamped below `f`. `root_at_cut` replays from the floor with
-//!   exactly the cut's entries and leaves the live state alone. `finalize` is the only call that moves the floor and
-//!   `Cv`. `replay_to` is rung 1: from `Cv`, to the cut with its entries, then on to the present.
+//! - **Frames:** `frame()` is the next frame to step. The state at the start of every frame from genesis up is kept,
+//!   so `advance` re-simulates from the source's earliest changed frame. Nothing trims it: with no final cut (M2 F6)
+//!   nothing moves a floor.
+//! - **Sets:** [`KvSeamReplica::root_of_set`] replays from genesis with exactly a set's entries (a [`Cut`]'s heads,
+//!   through `entries_for_cut`) and leaves the live state alone. S2's cut methods (`root_at_cut`, `finalize`,
+//!   `replay_to`) are shims until the cut retirement's slice 4 removes them from the trait.
 //! - **Frame signatures** (M2 F6 H): with a signature interval set ([`KvSeamReplica::with_sig_interval`]), the
 //!   replica signs its state at each signature frame below the source's horizon h (settled there) that it has
 //!   stepped: [`Replica::sig_points_due`] gives the frame, the set digest of the entries it applied below it and its
@@ -63,14 +64,9 @@ pub struct KvSeamReplica {
     members: Vec<MemberKey>,
     /// The live state; its `frame()` is the next frame to step.
     live: KvReplica,
-    /// The state at the start of each frame, from the floor up to the live frame.
+    /// The state at the start of each frame, from genesis up to the live frame.
     starts: BTreeMap<u64, KvReplica>,
-    floor: u64,
-    /// The last agreed cut's frame and its state.
-    cv: (u64, KvReplica),
     outcomes: BTreeMap<EntryRef, (Frame, Outcome)>,
-    /// Re-simulate from here at the next `advance` (set by `finalize`).
-    dirty_from: Option<u64>,
     view: Arc<FrameView>,
     /// S2 v1.1's budget, kept and unused (see `set_budget`).
     budget: std::time::Duration,
@@ -97,11 +93,8 @@ impl KvSeamReplica {
             domain: DomainId(0),
             members,
             starts: [(0, genesis.clone())].into(),
-            cv: (0, genesis.clone()),
             live: genesis,
-            floor: 0,
             outcomes: BTreeMap::new(),
-            dirty_from: None,
             view: Arc::new(Self::empty_view(0)),
             budget: std::time::Duration::MAX,
             phase: |_| Phase::First,
@@ -182,6 +175,17 @@ impl KvSeamReplica {
         &self.live
     }
 
+    /// The root at `set.at.frame` with exactly the set's entries (`entries_for_cut`), replayed from genesis; the live
+    /// state is left alone. `NotYetSimulated` above my present; `Damaged` when a frame the replay needs is no longer
+    /// kept (S3 v1.2: never stepped empty).
+    pub fn root_of_set(&self, set: &Cut, source: &dyn EntrySource) -> Result<Hash, RootError> {
+        if set.at.frame.0 > self.live.frame() {
+            return Err(RootError::NotYetSimulated);
+        }
+        let base = self.starts.get(&0).cloned().ok_or(RootError::NotKept)?;
+        Ok(Hash(self.replay_set(base, set, source)?.root_hash()))
+    }
+
     /// Steps `state` one frame with `entries`, in apply order (the one path every replay and advance takes),
     /// recording outcomes if asked.
     fn step(
@@ -226,22 +230,18 @@ impl KvSeamReplica {
         }
     }
 
-    /// The state at `to` from `base` (the state at the start of `from`), with exactly the cut's entries.
+    /// The state at `set.at.frame` from `base`, with exactly the set's entries.
     ///
-    /// It does not check that every head appears in `entries_at`: a cut may cover a void entry (back-stamped, or
-    /// stamped below the previous cut's frame), which the source rightly leaves out, so a replica cannot tell
-    /// "missing" from "void" there. The d1 rule is the agreement's, through `final_cut`.
+    /// It does not check that every head appears in `entries_at`: a set may cover a void entry (back-stamped), which
+    /// the source rightly leaves out, so a replica cannot tell "missing" from "void" there.
     ///
-    /// A frame no longer kept is never stepped empty (S3 v1.2). Below the floor only a replay from `Cv` meets one:
-    /// `NotKept`, and rung 2 is next. At or above it the root cannot be taken: `Damaged`, and rung 2 is due at once.
-    /// Every cut path (a root, `finalize`'s check and rung 1's replay to the cut) steps S3's answer for the cut,
-    /// `entries_for_cut` (S3 v1.4): exactly what the final log would hold at each frame were the cut final, from the
-    /// cut's own ancestry. Never `entries_at` filtered by the cut's heads: a pipelining S3 may hold entries there that
-    /// the cut voids (the pipelined-void defect).
-    fn replay_cut(&self, mut base: KvReplica, cut: &Cut, source: &dyn EntrySource) -> Result<KvReplica, RootError> {
-        while base.frame() < cut.at.frame.0 {
-            let Some(mine) = source.entries_for_cut(cut, Frame(base.frame())) else {
-                return Err(if base.frame() < self.floor { RootError::NotKept } else { RootError::Damaged });
+    /// A frame no longer kept is never stepped empty (S3 v1.2): the root cannot be taken, `Damaged`. Each frame steps
+    /// S3's set-exact answer, `entries_for_cut` (S3 v1.4), never `entries_at` filtered by the heads: a pipelining S3
+    /// may hold entries there that the set voids (the pipelined-void defect).
+    fn replay_set(&self, mut base: KvReplica, set: &Cut, source: &dyn EntrySource) -> Result<KvReplica, RootError> {
+        while base.frame() < set.at.frame.0 {
+            let Some(mine) = source.entries_for_cut(set, Frame(base.frame())) else {
+                return Err(RootError::Damaged);
             };
             self.step(&mut base, &mine, None);
         }
@@ -250,7 +250,6 @@ impl KvSeamReplica {
 
     fn resimulate_from(&mut self, from: u64, source: &mut dyn EntrySource) -> u64 {
         let to = self.live.frame();
-        let from = from.max(self.floor);
         let Some(start) = self.starts.get(&from).cloned() else { return 0 };
         self.starts.retain(|&f, _| f <= from);
         self.live = start;
@@ -286,24 +285,18 @@ impl Replica for KvSeamReplica {
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance {
         let mut adv = Advance::default();
         let changed = source.take_changed_from().map(|f| f.0);
-        let from = match (changed, self.dirty_from.take()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(c) = from
+        if let Some(c) = changed
             && c < self.live.frame()
         {
-            let back = c.max(self.floor);
-            adv.rolled_back_to = Some(Frame(back));
-            adv.changed_from = changed.map(Frame);
-            adv.resimulated = self.resimulate_from(back, source);
+            adv.rolled_back_to = Some(Frame(c));
+            adv.changed_from = Some(Frame(c));
+            adv.resimulated = self.resimulate_from(c, source);
         }
         let mut outcomes = std::mem::take(&mut self.outcomes);
         let mut stopped = false;
         while self.live.frame() < present.0 {
             let f = self.live.frame();
-            // S3 v1.2: never stepped empty. The stand-in steps only from its floor up here, and replays rung 1 within
-            // one call, so no trim lands in a running replay: a stop is the at-or-above-the-floor case.
+            // S3 v1.2: never stepped empty; the replica stops at the first frame no longer kept.
             let Some(entries) = source.entries_at(Frame(f)).map(<[SignedEntry]>::to_vec) else {
                 stopped = true;
                 break;
@@ -330,74 +323,25 @@ impl Replica for KvSeamReplica {
         KvSeamReplica::root_at(self, frame, source)
     }
 
+    /// Shim until the cut retirement's slice 4: [`KvSeamReplica::root_of_set`].
     fn root_at_cut(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        let f = cut.at.frame.0;
-        if f < self.floor {
-            return Err(RootError::NotKept);
-        }
-        if f > self.live.frame() {
-            return Err(RootError::NotYetSimulated);
-        }
-        let base = self.starts.get(&self.floor).cloned().ok_or(RootError::NotKept)?;
-        let state = self.replay_cut(base, cut, source)?;
-        Ok(Hash(state.root_hash()))
+        self.root_of_set(cut, source)
     }
 
+    /// Shim until slice 4: compares my root of the cut's set with the cut's root and moves nothing (no final cut is
+    /// ever made under M2 F6).
     fn finalize(&mut self, cut: &FinalCut, source: &mut dyn EntrySource) -> Finalized {
-        let mine = match self.root_at_cut(&cut.cut, source) {
-            Ok(h) => h,
-            // S3 v1.2: a frame from my floor up is no longer kept, and waiting will not change that: rung 2 at once.
-            Err(RootError::Damaged) => return Finalized::Damaged,
-            Err(_) => return Finalized::NotReady,
-        };
-        let f = cut.cut.at.frame.0;
-        let Some(base) = self.starts.get(&self.floor).cloned() else { return Finalized::NotReady };
-        let Ok(exact) = self.replay_cut(base, &cut.cut, source) else { return Finalized::NotReady };
-        // The cut's exact state becomes the floor; frames above it are re-simulated from it at the next advance.
-        self.floor = f;
-        self.starts.retain(|&k, _| k >= f);
-        self.starts.insert(f, exact.clone());
-        if f < self.live.frame() {
-            self.dirty_from = Some(self.dirty_from.map_or(f, |d| d.min(f)));
-        } else {
-            self.live = exact.clone();
+        match self.root_of_set(&cut.cut, source) {
+            Ok(mine) if mine == cut.root => Finalized::Agreed,
+            Ok(mine) => Finalized::Diverged { mine },
+            Err(RootError::Damaged) => Finalized::Damaged,
+            Err(_) => Finalized::NotReady,
         }
-        let verdict = if mine == cut.root {
-            self.cv = (f, exact);
-            Finalized::Agreed
-        } else {
-            Finalized::Diverged { mine }
-        };
-        // S3 v1.2: what this replica still needs, `Cv` for rung 1 and the floor for re-simulation.
-        source.keep_final_from(Frame(self.cv.0), Frame(self.floor));
-        verdict
     }
 
-    fn replay_to(&mut self, cut: &Cut, source: &mut dyn EntrySource) -> Result<Hash, RootError> {
-        let (cv_frame, cv) = self.cv.clone();
-        // S3 v1.2: below `kept_from` the entries from `Cv` on are gone; refused before anything is restored.
-        if cut.at.frame.0 < cv_frame || Frame(cv_frame) < source.kept_from() {
-            return Err(RootError::NotKept);
-        }
-        let at = self.replay_cut(cv, cut, source)?;
-        let root = Hash(at.root_hash());
-        // On to the present with the source's entries: the new live state, whatever the root.
-        let present = self.live.frame();
-        self.starts.insert(cut.at.frame.0, at.clone());
-        self.live = at;
-        let mut outcomes = std::mem::take(&mut self.outcomes);
-        while self.live.frame() < present {
-            // S3 v1.2: a frame no longer kept, past the cut, stops the replay; the root is taken already.
-            let Some(entries) = source.entries_at(Frame(self.live.frame())).map(<[SignedEntry]>::to_vec) else {
-                break;
-            };
-            let mut live = self.live.clone();
-            self.step(&mut live, &entries, Some(&mut outcomes));
-            self.live = live;
-            self.starts.insert(self.live.frame(), self.live.clone());
-        }
-        self.outcomes = outcomes;
-        Ok(root)
+    /// Shim until slice 4: there is no `Cv` to replay from.
+    fn replay_to(&mut self, _cut: &Cut, _source: &mut dyn EntrySource) -> Result<Hash, RootError> {
+        Err(RootError::NotKept)
     }
 
     /// (M2 F6 H.) Each signature frame above the last signed one, below the source's horizon (settled there, so no
