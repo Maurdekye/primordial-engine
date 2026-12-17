@@ -47,6 +47,9 @@ pub mod ids {
     pub const PLAYER: ComponentId = ComponentId(12);
     /// Registered only in worlds whose preset sets the world's limits as a row ([`register_limits`]).
     pub const LIMITS: ComponentId = ComponentId(13);
+    /// The rows a domain's settings root holds (`World settings`: [`LIMITS`], [`ACCESS`]). A domain has one root
+    /// with them; it isn't content (`World::content_roots`), and no insert brings one.
+    pub const SETTINGS: [ComponentId; 2] = [LIMITS, ACCESS];
     /// Registered only in worlds whose preset holds folders ([`register_folder`]; the home domain).
     pub const FOLDER: ComponentId = ComponentId(14);
     /// Registered only in worlds whose preset holds the starter set ([`register_folder`] registers it too).

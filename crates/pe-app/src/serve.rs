@@ -440,7 +440,7 @@ impl Serve {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pe_world::components::ids;
     use pe_world::preset::home::starter;
@@ -465,6 +465,29 @@ mod tests {
         let locked = *roots.iter().find(|r| snap.name(**r).as_deref() == Some(protected_name.as_str())).unwrap();
         let free = *roots.iter().find(|r| **r != locked).unwrap();
         (snap, locked, free, scenery)
+    }
+
+    /// A plane's snapshot at genesis: its settings root is a root like any other, with no scenery list.
+    pub(crate) fn plane() -> Arc<WorldSnapshot> {
+        let session = pe_world::preset::Session {
+            seed: 9,
+            origin: Pos::ORIGIN,
+            preset: pe_world::preset::Preset::Plane,
+            line: pe_seams::LineId(pe_seams::Hash(LINE)),
+            rate: pe_seams::SimRate::new(60).unwrap(),
+            gravity: [0.0, -9.81, 0.0],
+            agree: vec![],
+            members: vec![(SAM, pe_world::perm::ADMIN | pe_world::perm::EDIT)],
+        };
+        pe_world::preset::m1_session_with(&session, pe_world::BlobStore::default(), None)
+            .unwrap()
+            .snapshot(pe_seams::Frame(0))
+    }
+
+    /// The plane's settings root, found by its name.
+    pub(crate) fn settings_of(snap: &WorldSnapshot) -> ObjectId {
+        let name = pe_world::preset::plane_names::SETTINGS;
+        *snap.roots().iter().find(|r| snap.name(**r).as_deref() == Some(name)).expect("the settings root")
     }
 
     fn st() -> State {
@@ -545,6 +568,22 @@ mod tests {
         for o in [scenery[0], ObjectId::from_u128(0xdead_beef), ObjectId::NONE] {
             assert_eq!(answer(&snap, &st(), &c, true, SAM, &ask(o), "H").0, Body::Refused(Refused::Unknown), "{o:?}");
         }
+    }
+
+    /// (12-17, the coordinator's ruling) A domain's settings root is no object to browse or take: the plane's
+    /// `World settings` (its Limits and Access rows; no scenery list holds it there) isn't on the list, and a copy
+    /// asked for by its id is Unknown, as scenery is.
+    #[test]
+    fn the_settings_root_is_neither_listed_nor_copied() {
+        let snap = plane();
+        let settings = settings_of(&snap);
+        let c = ctx(&[]);
+        let Body::List { roots, .. } = answer(&snap, &st(), &c, true, SAM, &req(Ask::List), "Plane").0 else {
+            panic!("a list")
+        };
+        assert!(!roots.is_empty() && roots.iter().all(|e| e.id != settings.to_u128()), "{roots:?}");
+        let ask = req(Ask::Object(settings.to_u128()));
+        assert_eq!(answer(&snap, &st(), &c, true, SAM, &ask, "Plane").0, Body::Refused(Refused::Unknown));
     }
 
     /// A key removed for cause gets `Unavailable` for the list and others' objects, and its own protected object's

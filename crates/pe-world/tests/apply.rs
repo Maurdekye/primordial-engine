@@ -1141,6 +1141,19 @@ fn an_admin_changes_the_shape_limit_with_an_edit_and_no_one_else_may() {
         refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![one()]))).0).1,
         Reason::TooManyShapes { limit: 10, count: LIMIT as u32 + 2 }
     );
+    // (12-17) A second Limits row, even an admin's, is refused, as a second Access row is: the first in id order is
+    // the one read, so a second could override the settings root's.
+    let second = Op::Create {
+        new: 0,
+        parent: Target::Root,
+        index: None,
+        rows: vec![row(Transform::at(at(1.0))), row(Limits { max_shapes: 900 })],
+    };
+    assert_eq!(
+        refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![second]))).0),
+        (None, Reason::Invalid { field: None })
+    );
+    assert_eq!(f.w.shape_limit(), 10, "the settings root's limit still counts");
 }
 
 /// Who may join by address (M2, the user's C12): an admin's edit changes the world's `Access` row and every member

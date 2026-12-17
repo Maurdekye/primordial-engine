@@ -203,6 +203,30 @@ fn a_members_hand_is_never_content() {
     assert!(matches!(Content::from_world(&w, &[hand_root], origin()), Err(ContentError::MemberObject(_))));
 }
 
+/// (12-17, the coordinator's ruling) A domain's settings root (`World settings`, its Limits and Access rows) is never
+/// content: no list offers it and no copy takes it, in the plane as in a home.
+#[test]
+fn a_domains_settings_root_is_never_content() {
+    for preset in [Preset::Plane, Preset::Home] {
+        let s = Session {
+            seed: 6,
+            origin: origin(),
+            preset,
+            line: line(),
+            rate: pe_seams::SimRate::new(60).unwrap(),
+            gravity: [0.0, -9.81, 0.0],
+            agree: vec![],
+            members: vec![(MemberKey([7; 32]), perm::ADMIN | perm::EDIT)],
+        };
+        let w = m1_session_with(&s, BlobStore::default(), Some(&starter())).unwrap();
+        let settings = find(&w, plane_names::SETTINGS).expect("the settings root");
+        assert!(w.access().is_some() && w.store().roots().any(|r| r == settings), "{preset:?}");
+        let roots = w.content_roots(&[]);
+        assert!(!roots.contains(&settings), "{preset:?}");
+        assert!(!roots.is_empty(), "the rest is still content: {preset:?}");
+    }
+}
+
 #[test]
 fn large_content_splits_into_edits_that_each_fit_one_entry() {
     // Many copies of the starter box, each top-level.
