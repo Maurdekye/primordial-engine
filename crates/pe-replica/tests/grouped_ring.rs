@@ -10,8 +10,7 @@ use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Frame, HostTime, LineId, ObjectId, Pos, Replica,
-    SignedEntry,
+    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, Frame, HostTime, LineId, ObjectId, Pos, Replica, SignedEntry,
 };
 use pe_world::{BlobStore, Input, World, perm};
 
@@ -33,16 +32,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
@@ -119,7 +114,7 @@ fn a_grouped_ring_gives_every_root_an_all_whole_ring_gives_through_rollbacks() {
         if f > 0 && f.is_multiple_of(K) {
             assert_eq!(grouped.live_root(Frame(f)), whole.live_root(Frame(f)), "the live root at {f}");
             let cut = cut_at(&known, f / K, f);
-            let (g, w) = (grouped.root_at_cut(&cut, &mut s_grouped), whole.root_at_cut(&cut, &mut s_whole));
+            let (g, w) = (grouped.root_of_cut(&cut, &s_grouped), whole.root_of_cut(&cut, &s_whole));
             assert_eq!(g, w, "the root at the cut at {f}");
             rooted += usize::from(g.is_ok());
             if std::env::var_os("PE_RING_TRACE").is_some() {

@@ -13,8 +13,8 @@ use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId, ObjectId,
-    Offset, Pos, Replica, SignedEntry,
+    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LineId, ObjectId, Offset, Pos,
+    Replica, SignedEntry,
 };
 use pe_sim::Transform;
 use pe_world::components::Hand;
@@ -44,16 +44,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
@@ -157,12 +153,11 @@ fn a_cut_that_leaves_a_previewed_late_pose_out_roots_as_a_plain_replay() {
     assert_ne!(hand(&set), hand(&plain), "the preview moved the hand");
 
     let cut = cut_at(&on_time, 1, 40);
-    let mine = set.root_at_cut(&cut, &mut s_set).expect("set's root");
-    let theirs = plain.root_at_cut(&cut, &mut s_plain).expect("plain's root");
+    let mine = set.root_of_cut(&cut, &s_set).expect("set's root");
+    let theirs = plain.root_of_cut(&cut, &s_plain).expect("plain's root");
     assert_eq!(mine, theirs, "a cut without the late poses roots as a plain replay");
-    let fin = FinalCut { cut: cut.clone(), root: theirs, voters: vec![] };
-    assert!(matches!(set.finalize(&fin, &mut s_set), Finalized::Agreed));
-    assert!(matches!(plain.finalize(&fin, &mut s_plain), Finalized::Agreed));
+    assert_eq!(set.root_of_cut(&cut, &s_set), Ok(theirs));
+    assert_eq!(plain.root_of_cut(&cut, &s_plain), Ok(theirs));
 
     // The hold lets go, raised to the final cut's frame.
     s_set.held = None;
@@ -176,8 +171,8 @@ fn a_cut_that_leaves_a_previewed_late_pose_out_roots_as_a_plain_replay() {
     assert_eq!(hand(&set), hand(&plain));
     let all: Vec<SignedEntry> = on_time.iter().chain(&late).cloned().collect();
     let cut = cut_at(&all, 2, 48);
-    let mine: Hash = set.root_at_cut(&cut, &mut s_set).expect("set's root");
-    assert_eq!(mine, plain.root_at_cut(&cut, &mut s_plain).expect("plain's root"), "the cut with every entry");
+    let mine: Hash = set.root_of_cut(&cut, &s_set).expect("set's root");
+    assert_eq!(mine, plain.root_of_cut(&cut, &s_plain).expect("plain's root"), "the cut with every entry");
 }
 
 /// The common case: the hold lets go before finality passes it. `set` rolls back from below the preview's first frame
@@ -220,8 +215,8 @@ fn the_rollback_that_steps_the_previewed_poses_ends_the_preview() {
     }
     assert_eq!(set.previewed_poses().1, None, "the rollback ended the preview");
     let cut = cut_at(&all, 1, 40);
-    let mine = set.root_at_cut(&cut, &mut s_set).expect("set's root");
-    assert_eq!(mine, plain.root_at_cut(&cut, &mut s_plain).expect("plain's root"));
+    let mine = set.root_of_cut(&cut, &s_set).expect("set's root");
+    assert_eq!(mine, plain.root_of_cut(&cut, &s_plain).expect("plain's root"));
 }
 
 /// A closed hand's pose (its body is physical) at `p`, one frame and no hold, as pe-app sends them.

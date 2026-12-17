@@ -14,7 +14,7 @@ use pe_replica::mock::MockClock;
 use pe_replica::reach_probe::{self, Growth, ReachStats, Red};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, DomainId, EntrySource, FinalCut, Frame, HostTime, ObjectId, Pos, Replica, SignedEntry};
+use pe_seams::{Class, DomainId, EntrySource, Frame, HostTime, ObjectId, Pos, Replica, SignedEntry};
 use pe_world::{BlobStore, Input, World, perm};
 
 /// Agreement's stand-in: entries by frame, in a fixed order; nothing is trimmed.
@@ -35,16 +35,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
@@ -898,10 +894,9 @@ fn a_rollback_onto_a_floor_snapshot_that_lacks_a_live_entry_misses_no_body() {
     // My vote first, as a session's: the root of exactly the cut's set, from a re-step off the live history, which
     // the quorum agrees.
     let live18 = r.grid_root(Frame(18)).expect("live at 18");
-    let r18 = r.root_at_cut(&c18, &mut source).expect("my root at the cut's own set");
+    let r18 = r.root_of_cut(&c18, &source).expect("my root at the cut's own set");
     assert_ne!(r18, live18, "the cut's set isn't what the live history stepped");
-    let agreed = r.finalize(&FinalCut { cut: c18, root: r18, voters: vec![] }, &mut source);
-    assert_eq!(agreed, pe_seams::Finalized::Agreed, "the cut's own set gives the agreed root");
+    assert_eq!(r.root_of_cut(&c18, &source), Ok(r18), "the cut's own set gives the agreed root");
     for f in 25..=30 {
         r.advance(Frame(f), &mut source);
     }

@@ -14,8 +14,8 @@ use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime, LineId, ObjectId,
-    Pos, Replica, SignedEntry,
+    ChainHead, Class, Cut, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LineId, ObjectId, Pos, Replica,
+    SignedEntry,
 };
 use pe_world::preset::{Preset, Session, m1_session};
 use pe_world::{BlobStore, Input, MoveSample, World, perm};
@@ -48,16 +48,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
@@ -170,12 +166,11 @@ fn a_cut_that_leaves_a_previewed_late_move_out_roots_as_a_plain_replay() {
     assert_ne!(at(&set), at(&plain), "the preview moved the body");
 
     let cut = cut_at(&on_time, 1, 40);
-    let mine = set.root_at_cut(&cut, &mut s_set).expect("set's root");
-    let theirs = plain.root_at_cut(&cut, &mut s_plain).expect("plain's root");
+    let mine = set.root_of_cut(&cut, &s_set).expect("set's root");
+    let theirs = plain.root_of_cut(&cut, &s_plain).expect("plain's root");
     assert_eq!(mine, theirs, "a cut without the late moves roots as a plain replay");
-    let fin = FinalCut { cut: cut.clone(), root: theirs, voters: vec![] };
-    assert!(matches!(set.finalize(&fin, &mut s_set), Finalized::Agreed));
-    assert!(matches!(plain.finalize(&fin, &mut s_plain), Finalized::Agreed));
+    assert_eq!(set.root_of_cut(&cut, &s_set), Ok(theirs));
+    assert_eq!(plain.root_of_cut(&cut, &s_plain), Ok(theirs));
 
     s_set.held = None;
     s_set.changed = Some(Frame(40));
@@ -188,8 +183,8 @@ fn a_cut_that_leaves_a_previewed_late_move_out_roots_as_a_plain_replay() {
     assert_eq!(at(&set), at(&plain));
     let all: Vec<SignedEntry> = on_time.iter().chain(&late).cloned().collect();
     let cut = cut_at(&all, 2, 48);
-    let mine: Hash = set.root_at_cut(&cut, &mut s_set).expect("set's root");
-    assert_eq!(mine, plain.root_at_cut(&cut, &mut s_plain).expect("plain's root"), "the cut with every entry");
+    let mine: Hash = set.root_of_cut(&cut, &s_set).expect("set's root");
+    assert_eq!(mine, plain.root_of_cut(&cut, &s_plain).expect("plain's root"), "the cut with every entry");
 }
 
 /// The common case: the hold lets go before finality passes it. `set` rolls back from below the preview's first frame
@@ -248,9 +243,9 @@ fn the_rollback_that_steps_the_previewed_moves_ends_the_preview() {
     assert_eq!(set.previewed_poses().1, None, "the rollback ended the preview");
     assert_eq!(at(&set), at(&plain));
     let cut = cut_at(&all, 1, 40);
-    let mine = set.root_at_cut(&cut, &mut s_set).expect("set's root");
-    assert_eq!(mine, plain.root_at_cut(&cut, &mut s_plain).expect("plain's root"));
-    assert_eq!(mine, held.root_at_cut(&cut, &mut s_held).expect("held's root"));
+    let mine = set.root_of_cut(&cut, &s_set).expect("set's root");
+    assert_eq!(mine, plain.root_of_cut(&cut, &s_plain).expect("plain's root"));
+    assert_eq!(mine, held.root_of_cut(&cut, &s_held).expect("held's root"));
     let (s, h) = (set.scratch(), held.scratch());
     println!(
         "roots reused / frames re-stepped: previewed {} / {}, held {} / {}",

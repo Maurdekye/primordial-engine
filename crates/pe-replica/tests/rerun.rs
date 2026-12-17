@@ -14,7 +14,7 @@ use pe_replica::vector::Vector;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    Class, CutRef, DomainId, EntrySource, FinalCut, Frame, Hash, HostTime, LineId, ObjectId, Pos, Replica, SignedEntry,
+    Class, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LineId, ObjectId, Pos, Replica, SignedEntry,
 };
 use pe_world::components::{Body, body_kind};
 use pe_world::preset::{Preset, Session, m1_session};
@@ -54,16 +54,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }

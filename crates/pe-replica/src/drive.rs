@@ -6,18 +6,14 @@
 //! is built. Messages, local input, S3's `tick` and pe-diverge stay outside it, in pe-app and in the harness. One
 //! [`Driver::drive`] call, once per tick:
 //! 1. **advances** the replica to `present` (every frame below it is simulated, with the entries held so far);
-//! 2. **finalizes:** when S3's final cut changed, or was not ready last time, it goes to `finalize`; one below the
-//!    replica's last import ([`pe_seams::RerunStatus::below_import`], S2 v1.27) is skipped instead, as a height
-//!    `final_cut()` jumps over: below the import no history of the replica's is left to compare (glue item, fault 2);
-//! 3. **signs** (M2 F1): the replica's next frame signature due ([`Replica::sig_points_due`]) goes to S3's
+//! 2. **signs** (M2 F1): the replica's next frame signature due ([`Replica::sig_points_due`]) goes to S3's
 //!    `sign_frame`, at most [`SIGNS_PER_SECOND`] a second at the rate in force ([`Driver::set_rate`]), so a member
 //!    catching up never outruns the receivers' signature budget (@fable-reviewer's F1b Low and F1c M1).
 //!
 //! (M2 F6, step 5) The vote's two steps are gone with the vote: the holds (`Replica::vote_holds` against S3's
-//! `hold_votes_from` and `release_votes_from`) and the votes (`wants_roots`, `root_at_cut`, `vote`).
-//!
-//! The driver keeps which final cut it last finalized: loop state, not simulation state. Dropping it costs at most one
-//! repeated `finalize`, which the seam allows.
+//! `hold_votes_from` and `release_votes_from`) and the votes (`wants_roots`, `root_at_cut`, `vote`). (F6's cut
+//! retirement, slice 1) The finalize step went too: no source gives a final cut (`final_cut()` is `None` in every
+//! live one), so it never passed one.
 
 use pe_seams::{Advance, Agreement, CutRef, FinalCut, Finalized, Frame, Replica, SigPoint};
 
@@ -37,30 +33,22 @@ pub fn sign_gap(rate_hz: u32) -> u64 {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DriveReport {
     pub advance: Advance,
-    /// Each final cut passed to `finalize`, with what the replica found.
+    /// F6: always empty, since no final cut is passed any more (the cut retirement's slice 1). Goes with pe-app's
+    /// readers in slice 3, as do `passed` and `skipped`.
     pub finalized: Vec<(CutRef, Finalized)>,
-    /// (C) The final cut passed to `finalize`, with its root: S3's `final_cut()`, or the older one whose root the
-    /// replica still works on, passed again after S3's final cut moved on. Its verdict is compared against this cut's
-    /// own root, which `final_cut()` no longer gives.
     pub passed: Option<FinalCut>,
     /// (M2 F1) The frame signature passed to `sign_frame`, if one was due.
     pub signed: Option<SigPoint>,
-    /// Final cuts skipped, never passed to `finalize`: below the replica's last import (S2 v1.27, glue item, fault 2),
-    /// each named once. Like a height `final_cut()` jumps over, it gets no verdict.
     pub skipped: Vec<CutRef>,
 }
 
 /// The loop's memory between ticks.
 #[derive(Clone, Debug, Default)]
 pub struct Driver {
-    /// The final cut last finalized with a verdict (not `NotReady`).
-    finalized: Option<CutRef>,
     /// (M2 F1) The first present at which the next frame signature may be passed on.
     next_sign: Option<Frame>,
     /// (M2 F1) The rate in force ([`Self::set_rate`]); 60 Hz until set.
     rate_hz: Option<u32>,
-    /// (C) The final cut last passed that answered `NotReady`: passed again while the replica works on its root.
-    waiting: Option<FinalCut>,
 }
 
 impl Driver {
@@ -77,51 +65,6 @@ impl Driver {
     /// One tick's S2/S3 glue, in the order of this module's doc.
     pub fn drive(&mut self, replica: &mut dyn Replica, agree: &mut dyn Agreement, present: Frame) -> DriveReport {
         let mut report = DriveReport { advance: replica.advance(present, agree), ..DriveReport::default() };
-
-        // C (v0.1.3, the 5-minute absence; @fable-reviewer): while the replica works on its root at the final cut this
-        // driver last passed (`root_working`), that cut is passed again, though S3's final cut has moved on, so its
-        // verdict, agreed or diverged, comes out here for `on_final` and the cut log, in order, before the newer cut
-        // is asked. A far-behind member steps through the final cuts its work reaches, not a moving target.
-        //
-        // Fault 2 (glue item): a final cut below the replica's last import has no history of the replica's to compare
-        // (its `finalize` answers `Damaged` there), so it is skipped, as a height `final_cut()` jumps over: never passed,
-        // never waiting again, no verdict. What was imported is compared at the first final cut at or above it. Each
-        // candidate is tested before the target is chosen, so a skipped waiting cut costs no tick (@fable-reviewer).
-        let status = replica.rerun_status();
-        let below = |fc: &FinalCut| status.below_import.is_some_and(|b| fc.cut.at.frame < b);
-        let waiting = self.waiting.take();
-        if let Some(w) = waiting.as_ref().filter(|w| below(w)) {
-            report.skipped.push(w.cut.at);
-        }
-        let waiting = waiting.filter(|w| !below(w));
-        let newest = match agree.final_cut().cloned() {
-            Some(n) if below(&n) => {
-                if self.finalized != Some(n.cut.at) && !report.skipped.contains(&n.cut.at) {
-                    report.skipped.push(n.cut.at);
-                }
-                self.finalized = Some(n.cut.at);
-                None
-            }
-            n => n,
-        };
-        let target = match (waiting, newest) {
-            (Some(w), Some(n)) if w.cut.at.height < n.cut.at.height && status.root_working == Some(w.cut.at.frame) => {
-                Some(w)
-            }
-            (_, n) => n,
-        };
-        if let Some(fc) = target
-            && self.finalized != Some(fc.cut.at)
-        {
-            let verdict = replica.finalize(&fc, agree);
-            if verdict != Finalized::NotReady {
-                self.finalized = Some(fc.cut.at);
-            } else {
-                self.waiting = Some(fc.clone());
-            }
-            report.finalized.push((fc.cut.at, verdict));
-            report.passed = Some(fc);
-        }
 
         if self.next_sign.is_none_or(|n| present >= n)
             && let Some(point) = replica.sig_points_due(agree.horizon(), 1, agree).into_iter().next()

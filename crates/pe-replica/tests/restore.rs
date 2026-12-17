@@ -16,8 +16,8 @@ use pe_replica::world::{WorldModel, apply_order};
 use pe_replica::{KeptPolicy, PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, FinalCut, Finalized, Frame, Hash, HostTime,
-    LeafKey, LineId, ObjectId, Pos, Replica, RootError, SignedEntry,
+    ChainHead, Class, Cut, CutImport, CutRef, DomainId, EntrySource, Frame, Hash, HostTime, LeafKey, LineId, ObjectId,
+    Pos, Replica, RootError, SignedEntry,
 };
 use pe_world::components::{Body, body_kind};
 use pe_world::edit::{Actor, Op, Target, Transaction};
@@ -95,9 +95,6 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         if frame < self.gone || self.missing == Some(frame) {
             return None;
@@ -126,7 +123,6 @@ impl EntrySource for Source {
     fn kept_from(&self) -> Frame {
         self.kept
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         let withhold = self.withhold;
         self.changed.take().filter(|f| withhold.is_none_or(|w| *f < w))
@@ -658,8 +654,8 @@ fn finalized_pit_holding(
     for (height, f) in (K..=to).step_by(K as usize).enumerate() {
         live.advance(Frame(f), &mut s);
         let cut = cut_at(&s, height as u64 + 1, f);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        let root = live.root_of_cut(&cut, &s).expect("a root");
+        assert_eq!(live.root_of_cut(&cut, &s), Ok(root));
         roots.insert(f, root);
     }
     assert_eq!(live.faults(), 0);
@@ -794,13 +790,13 @@ fn drive(
         let out = live.advance(Frame(f), s);
         steps.push((f - 2, first.rolled_back_to, first.changed_from, Hash([0; 32]), live.view().frame));
         let cut = cut_at(s, height as u64 + 1, f);
-        let root = live.root_at_cut(&cut, s).expect("a root");
+        let root = live.root_of_cut(&cut, s).expect("a root");
         steps.push((f, out.rolled_back_to, out.changed_from, root, live.view().frame));
         let Some(lag) = lag else { continue };
-        voted.push_back(FinalCut { cut, root, voters: vec![] });
+        voted.push_back((cut, root));
         if voted.len() > lag {
-            let fc = voted.pop_front().expect("one");
-            assert_eq!(live.finalize(&fc, s), Finalized::Agreed);
+            let (cut, root) = voted.pop_front().expect("one");
+            assert_eq!(live.root_of_cut(&cut, s), Ok(root));
         }
     }
     // ... and stays where the last finalize left it once the drive stops finalizing.
@@ -817,7 +813,7 @@ fn keeping_history_below_the_floor_changes_no_root_view_or_rollback() {
     let run = |horizon| {
         let (mut live, mut s, late) = small_pit(200, 16, 10_000, horizon, Some(60));
         let steps = drive(&mut live, &mut s, 200, Some(0), late.map(|e| (64, e)));
-        (steps, live.faults(), live.vector().clone(), live.kept_cuts())
+        (steps, live.faults(), live.vector().clone())
     };
     let (none, some) = (run(None), run(Some(0)));
     assert!(none.0.iter().any(|s| s.1.is_some()), "the late push rolls back");
@@ -894,8 +890,8 @@ fn the_tail_told_to_the_source_never_goes_back_as_finality_returns() {
     assert!(!live.derived_states().is_empty());
     for (height, f) in (24..=192).step_by(K as usize).enumerate() {
         let cut = cut_at(&s, height as u64 + 3, f);
-        let root = live.root_at_cut(&cut, &mut s).expect("a root");
-        assert_eq!(live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s), Finalized::Agreed);
+        let root = live.root_of_cut(&cut, &s).expect("a root");
+        assert_eq!(live.root_of_cut(&cut, &s), Ok(root));
         live.advance(Frame(200), &mut s);
     }
     assert!(s.tails.windows(2).all(|w| w[0] <= w[1]), "the tails: {:?}", s.tails);
@@ -913,8 +909,8 @@ fn a_late_push_below_the_floor_is_re_run_to_the_oracle_s_state() {
     let mut live = live.with_reruns();
     drive(&mut live, &mut s, 160, Some(0), None);
     assert_eq!(live.floor_frame(), Frame(160));
-    // The base is the newest state at or below 60 (a ring tail key, a kept cut or the first state).
-    let newest = (live.ring_frames().into_iter().chain(live.kept_cuts()).chain(live.derived_states()))
+    // The base is the newest state at or below 60 (a ring tail key, a derived state or the first state).
+    let newest = (live.ring_frames().into_iter().chain(live.derived_states()))
         .filter(|f| f.0 <= 60)
         .max()
         .expect("a state at or below 60");
@@ -930,20 +926,9 @@ fn a_late_push_below_the_floor_is_re_run_to_the_oracle_s_state() {
     assert_eq!((counts.started, counts.done, counts.failed, counts.no_base), (1, 1, 0, 0), "{counts:?}");
     assert_eq!(done.base, newest, "the newest valid base at or below the push: {done:?}");
     // Piece 2 (L4 design 1.6): the job's base kind is counted once, as the kind of state it started from.
-    let kinds = [
-        counts.base_kept_grouped,
-        counts.base_kept_whole,
-        counts.base_swapped,
-        counts.base_derived,
-        counts.base_first,
-        counts.base_ring,
-        counts.base_unknown,
-    ];
+    let kinds = [counts.base_swapped, counts.base_derived, counts.base_first, counts.base_ring, counts.base_unknown];
     assert_eq!(kinds.iter().sum::<u64>(), 1, "{counts:?}");
     assert_eq!(counts.base_unknown, 0);
-    if live.kept_cuts().contains(&newest) {
-        assert_eq!(counts.base_kept_grouped + counts.base_kept_whole, 1, "a kept base: {counts:?}");
-    }
     assert_eq!(live.faults(), faults, "a re-run, not a protocol fault");
     let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
     oracle.advance(done.frame, &mut all);
@@ -3228,7 +3213,7 @@ fn a_push_landing_where_the_live_line_hasn_t_stepped_reaches_the_re_run_s_copy()
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
     let above = (present / 8) * 8 - 8;
     let cut = cut_at(&s, 1000, above);
-    assert_eq!(live.root_at_cut(&cut, &mut s), Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+    assert_eq!(live.root_of_cut(&cut, &s), Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
     let counts = live.reruns();
     assert_eq!((counts.stranded, counts.failed, counts.install_failed), (0, 0, 0), "{counts:?}");
     assert_eq!(live.faults(), faults);
@@ -3470,9 +3455,8 @@ fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() 
             height += 1;
             let cut = cut_at(&s, height, r);
             let root = oracle.grid_root(Frame(r)).expect("the oracle's root");
-            let fc = FinalCut { cut, root, voters: vec![] };
-            let verdict = live.finalize(&fc, &mut s);
-            println!("raised to {r}: present {present}, copy {:?}, finalize {verdict:?}", live.rerun_frame());
+            let verdict = live.root_of_cut(&cut, &s).map(|mine| mine == root);
+            println!("raised to {r}: present {present}, copy {:?}, agreed {verdict:?}", live.rerun_frame());
             continue;
         }
         live.advance(Frame(present), &mut s);
@@ -3485,7 +3469,7 @@ fn a_held_change_raised_to_the_final_cut_s_frame_still_reaches_a_running_copy() 
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the push");
     let above = (present / 8) * 8 - 8;
     let cut = cut_at(&s, height + 1, above);
-    assert_eq!(live.root_at_cut(&cut, &mut s), Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
+    assert_eq!(live.root_of_cut(&cut, &s), Ok(oracle.grid_root(Frame(above)).expect("the oracle's")));
     let counts = live.reruns();
     assert_eq!((counts.stranded, counts.failed, counts.install_failed), (0, 0, 0), "{counts:?}");
     assert_eq!(live.faults(), faults);
@@ -4000,7 +3984,7 @@ fn a_set_root_between_a_vote_and_its_finalize_changes_nothing() {
             seq: before.entry.seq,
             entry: before.id(),
         };
-        let root = live.root_at_cut(&c, &mut s).expect("the vote's root");
+        let root = live.root_of_cut(&c, &s).expect("the vote's root");
         if between {
             let k = Frame(live.floor_frame().0.div_ceil(K) * K + K);
             assert!(k.0 <= present, "{k:?} is stepped");
@@ -4022,7 +4006,9 @@ fn a_set_root_between_a_vote_and_its_finalize_changes_nothing() {
             };
             let _ = live.root_of_set(k, &heads, &s);
         }
-        let verdict = live.finalize(&FinalCut { cut: c, root, voters: vec![] }, &mut s);
+        // `finalize`'s verdict, from the root at the cut: Ok(None) agreed, Ok(Some(mine)) diverged, Err(true) damaged.
+        let verdict =
+            live.root_of_cut(&c, &s).map(|mine| (mine != root).then_some(mine)).map_err(|e| e == RootError::Damaged);
         live.advance(Frame(present + 8), &mut s);
         let outcomes: Vec<_> = s.entries.values().flatten().map(|e| live.outcome(&e.id())).collect();
         (verdict, live.floor_frame(), live.vector().clone(), outcomes, live.grid_root(Frame((present + 8) / 8 * 8)))
@@ -4716,12 +4702,12 @@ fn job_after_a_swap(above: u64) -> (pe_replica::rerun::MaskReport, Frame) {
                 height += 1;
                 let cut = cut_at(&s, height, g);
                 let root = oracle.grid_root(Frame(g)).expect("the oracle's root");
-                let verdict = live.finalize(&FinalCut { cut, root, voters: vec![] }, &mut s);
+                let verdict = live.root_of_cut(&cut, &s);
                 last = Some(verdict);
-                if verdict == Finalized::NotReady {
+                if verdict.is_err_and(|e| e != RootError::Damaged) {
                     break;
                 }
-                assert_eq!(verdict, Finalized::Agreed, "the cut at {g}");
+                assert_eq!(verdict, Ok(root), "the cut at {g}");
                 g += K;
             }
         }
@@ -7591,7 +7577,7 @@ impl Pair {
 
     /// The routed replica's root at `cut` is the never-deferred one's, and both have one.
     fn same_root(&mut self, cut: &Cut, what: &str) {
-        let want = self.inline.root_at_cut(cut, &mut self.s2);
+        let want = self.inline.root_of_cut(cut, &self.s2);
         let first = self.inline.first_difference_at(cut, &self.s2);
         let mine = self.routed.first_difference_at(cut, &self.s);
         println!(
@@ -7603,7 +7589,7 @@ impl Pair {
             self.routed.copy_line()
         );
         assert!(want.is_ok(), "{what}: the never-deferred root: {want:?}");
-        let got = self.routed.root_at_cut(cut, &mut self.s);
+        let got = self.routed.root_of_cut(cut, &self.s);
         let (exact, counts, status) = (self.routed.swap_exact(), self.routed.reruns(), self.routed.rerun_status());
         let frames = (self.routed.frame(), self.inline.frame());
         assert_eq!(got, want, "{what}: frames {frames:?}, exact {exact}, {counts:?}, {status:?}");
@@ -7912,7 +7898,7 @@ fn a_deferred_change_whose_job_fails_is_put_back_on_the_live_line() {
     oracle.advance(Frame(present + 2), &mut all);
     assert_eq!(live.vector(), oracle.vector(), "the live line holds the late push");
     let c64 = cut_at(&s, 8, 64);
-    assert_eq!(live.root_at_cut(&c64, &mut s).ok(), oracle.grid_root(Frame(64)), "rooted on the live line, not rung 2");
+    assert_eq!(live.root_of_cut(&c64, &s).ok(), oracle.grid_root(Frame(64)), "rooted on the live line, not rung 2");
 }
 
 /// (b) with P3 (@engine-architect's condition 4): a push below the floor (at 30, which the floor's cut left out) and a
@@ -7973,7 +7959,7 @@ fn a_swap_keeps_the_key_and_live_root_at_the_deferred_frame() {
     oracle.advance(Frame(56), &mut all);
     let want = oracle.grid_root(Frame(48));
     assert!(want.is_some(), "the oracle's live root at 48");
-    assert_eq!(p.routed.root_at_cut(&c48, &mut p.s).ok(), want, "the oracle's root at 48");
+    assert_eq!(p.routed.root_of_cut(&c48, &p.s).ok(), want, "the oracle's root at 48");
     assert_eq!(p.routed.faults(), faults);
 }
 
@@ -8276,8 +8262,8 @@ fn the_outcome_floor_changes_nothing_agreed() {
     assert_eq!(run.present, control.present);
     let k = run.present / K * K;
     let (cut, cut_c) = (cut_at(&run.s, 9_999, k), cut_at(&control.s, 9_999, k));
-    let root = run.live.root_at_cut(&cut, &mut run.s).expect("a root");
-    assert_eq!(Some(root), control.live.root_at_cut(&cut_c, &mut control.s).ok(), "the same root at {k}");
+    let root = run.live.root_of_cut(&cut, &run.s).expect("a root");
+    assert_eq!(Some(root), control.live.root_of_cut(&cut_c, &control.s).ok(), "the same root at {k}");
     let (view, view_c) = (run.live.view(), control.live.view());
     assert_eq!(view.objects, view_c.objects, "the same objects");
     assert_eq!((view.frame, view.final_frame), (view_c.frame, view_c.final_frame));

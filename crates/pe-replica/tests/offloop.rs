@@ -13,9 +13,7 @@ use pe_replica::offloop::OffLoop;
 use pe_replica::world::{WorldModel, apply_order};
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{
-    Class, DomainId, EntrySource, FinalCut, Frame, HostTime, MemberKey, ObjectId, Pos, Replica, SignedEntry,
-};
+use pe_seams::{Class, DomainId, EntrySource, Frame, HostTime, MemberKey, ObjectId, Pos, Replica, SignedEntry};
 use pe_sim::Transform;
 use pe_world::components::{Body, Shape, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
@@ -108,16 +106,12 @@ impl Source {
 }
 
 impl EntrySource for Source {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
     }
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
     }
