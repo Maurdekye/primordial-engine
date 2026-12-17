@@ -881,6 +881,9 @@ pub struct Sim {
     /// console's asks and beat the stall watch's [`crate::stall::SIM`]. A domain connected in the background beats
     /// [`crate::stall::AWAY`], which nothing watches.
     present: bool,
+    /// Whether [`Sim::tick`] has run: only then has this simulation beaten the stall watch, and only then does its
+    /// `Drop` turn the beat off.
+    ticked: bool,
     /// (B3) This member's body shows idle here: its `Away` went since it last stopped being present (or since its start,
     /// for a domain connected in the background), and agreement hasn't voided it.
     away_sent: bool,
@@ -1571,13 +1574,15 @@ impl Local {
 /// A simulation that ends stops its beat, as the loop's own end does ([`run`]): the process's
 /// [`crate::stall::SIM`] is shared, so a dropped simulation whose beat stayed on would read as stuck to whatever reads
 /// it next. Tests drop many (tier 2's macos-arm64 fps rows, 49902082178, read "isn't responding" from the last one).
-/// The beat isn't this simulation's alone: dropping one present simulation while another present one's loop is stuck
-/// would turn off the stuck one's beat, and that stall would go unreported. The product runs one present simulation,
-/// so this is at most a session-switch edge (@engine-architect's Low); an owner token stored at the beat's start
-/// would close it.
+/// Only a simulation that has ticked turns it off: one built and dropped unticked (a background connect whose join
+/// failed before `with_present`, still present by default) never beat, and turning off the running loop's beat would
+/// hide that loop's stall (@design-reviewer's Low). Two present simulations that both ticked share the beat, as
+/// before; the product never runs two (@engine-architect's Low).
 impl Drop for Sim {
     fn drop(&mut self) {
-        self.beat().off();
+        if self.ticked {
+            self.beat().off();
+        }
     }
 }
 
@@ -1676,6 +1681,7 @@ impl Sim {
             cut_log_pairs: std::collections::BTreeMap::new(),
             fault: crate::fault::armed(),
             present: true,
+            ticked: false,
             away_sent: false,
             away_entry: None,
             replay: None,
@@ -4390,6 +4396,7 @@ impl Sim {
     /// One tick at host time `now` (app.md 3): the frame it ticked and what the driver did, or `None` before frame 0.
     pub fn tick(&mut self, now: HostTime) -> Option<(Frame, DriveReport)> {
         // The stall watch's beat at each step (crate::stall): two relaxed stores, no other effect.
+        self.ticked = true;
         self.beat().enter(stall::sim_phase::INGEST);
         self.stats.ticks += 1;
         let Some(p) = self.clock.frame_at(now) else {
