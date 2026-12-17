@@ -1306,7 +1306,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   - A cut can be final on the line before this member holds its entries (`AgreeEvent::CutFinal` comes first);
     `EntrySource::final_cut` reports it only once they are held. A driver that reads `final_entries` must do it
     from `final_cut`, before `Replica::finalize` lets the trim pass.
-  - *Read out over ticks* (v0.1.3, the on-time ticks after a long return). Each final cut whose entries are held is
+  - *Read out over ticks* (v0.1.3, the on-time ticks after a long return; **M2 F6: gone with the final queue.** The F6
+    follow-up removed its leftover budget, `APPLY_PER_TICK`, `Node::set_apply_per_tick` and
+    `Node::max_applied_per_tick`, which nothing read. The rest of this item is the v0.1.4 record.) Each final cut whose entries are held is
     judged in one walk, then read out of the log, at most `APPLY_PER_TICK` (5,000) entries a tick for all of them. The
     final queue's cuts that can be judged are read out in order (each judged from the cut queued before it, with the
     chain highs the read-outs before it gather) and published together in the tick the last read-out completes, as one
@@ -2101,6 +2103,9 @@ every member reaches the same verdict at the same cut. pe-agree's `ready` module
   `NodeConfig::validate` refuses `N × R_ready` at or above `keep_s` less 30 s (`READY_FETCH_MARGIN_S`, [I]), so a
   member catching up from a grid cut finds the final log from it still kept. pe-app checks it before starting a
   node.
+  (**M2 F6 follow-up: removed, consensus v23.** `Ready` entries and the landing went with the vote (F6 step 5), so
+  nothing read `ready_every_s` or `ready_age`. Both left `NodeConfig` and the consensus hash, with
+  `READY_FETCH_MARGIN_S`, `NodeConfig::ready_every` and `ConfigError::ReadyAge`. This section is the v0.1.4 record.)
 - **The entry.** `Ready` (`ReadyPayload`, tag `pe.agree.ready/`) is a class Protocol entry in its signer's own
   chain: the package's id, `X` (line, height, frame) and the pair's digest at `X`, opaque to pe-agree. The driver
   never signs one by hand. It gives its pair's digest at each grid cut it reaches (`Agreement::ready_root`), and

@@ -86,8 +86,15 @@ pub static AWAY: Beat = Beat::new("a connected domain's simulation loop", SIM_PH
 fn now_ns() -> u64 {
     static BASE: OnceLock<Instant> = OnceLock::new();
     let base = *BASE.get_or_init(Instant::now);
-    u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1) + 1
+    u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX - EPOCH_NS - 1) + 1 + EPOCH_NS
 }
+
+/// Where the watch's clock starts: tests start it an hour in, so a beat can be aged ([`Beat::began_ago`]) in a process
+/// younger than the age.
+#[cfg(test)]
+const EPOCH_NS: u64 = 3_600_000_000_000;
+#[cfg(not(test))]
+const EPOCH_NS: u64 = 0;
 
 fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
@@ -135,6 +142,12 @@ impl Beat {
     /// The loop has ended, or paused on purpose: not watched until it enters a phase again.
     pub fn off(&self) {
         self.at.store(0, Relaxed);
+    }
+
+    /// (Tests) Its current phase began `ago` before now: a loop last beaten that long ago, without waiting.
+    #[cfg(test)]
+    pub(crate) fn began_ago(&self, ago: Duration) {
+        self.at.store(now_ns() - nanos(ago), Relaxed);
     }
 
     /// How long the loop has been in its current phase, if it is watched and that is [`STUCK_AFTER`] or more: read by

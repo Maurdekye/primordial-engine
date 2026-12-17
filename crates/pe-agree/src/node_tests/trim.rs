@@ -758,7 +758,6 @@ fn a_member_back_from_dark_links_across_a_back_stamped_seq_below_the_floor() {
 fn validate_refuses_a_keep_below_the_refork_window_and_its_margin() {
     let keys = TestKeys::new(3, 2);
     let mut c = NodeConfig::new(LineId::origin(), keys.sorted_keys(), genesis_cut());
-    c.ready_age = 1;
     c.keep_s = crate::node::REFORK_WINDOW_S + crate::node::REFORK_MARGIN_S - 0.5;
     assert!(matches!(c.validate(), Err(crate::node::ConfigError::KeepBelowRefork { .. })));
     c.keep_s = crate::node::REFORK_WINDOW_S + crate::node::REFORK_MARGIN_S;
