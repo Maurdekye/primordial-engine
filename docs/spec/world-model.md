@@ -465,8 +465,9 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   longer holds up, and the lamp hangs 3 m over the court) and then its content (further transactions on the same
   chain, built from this machine's own store and never sent, so they carry no inline bytes and the courtyard's one
   subtree is not held to an entry's 2 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
-  only: every root except the scenery (`home::scenery_ids`, a function of the line and seed) and members' hands and
-  bodies (`World::content_roots`). Ids re-derive in each session; a save and reopen keeps every object and row, and
+  only: every root except the scenery (`home::scenery_ids`, a function of the line and seed), members' hands and
+  bodies, and the domain's settings root, one holding a `Limits` or `Access` row (`World::content_roots`; in a home it
+  is scenery anyway, in the plane it isn't, and no player carries it off: @coordinator-opus's ruling 12-17). Ids re-derive in each session; a save and reopen keeps every object and row, and
   its placement to within rounding [V `crates/pe-world/tests/content.rs`].
 - **The courtyard** (`preset::courtyard`, v0.2.0; the user's accepted model, m8): a new home's content. One top-level
   `Courtyard` object holds 100 pieces, one object per piece named as in the model, at its place and turn, with one
@@ -1981,7 +1982,9 @@ pub enum Precondition {
     `SHAPES_CEILING` (2^22 - 4,096, Box3D's shape index); a world without one uses `MAX_SHAPES`. The plane carries
     it on a root of its own, `World settings`, the last object of its genesis, set to `MAX_SHAPES`. Changing it is an
     ordinary edit, so every member switches at that edit's frame. Only an admin member may change a `Limits` row
-    (`NoPermission` otherwise), and a value of 0 or past the ceiling is refused `Invalid`. The check reads the limit
+    (`NoPermission` otherwise), and a value of 0 or past the ceiling is refused `Invalid`. A second `Limits` row, even
+    an admin's, is refused `Invalid`, as a second `Access` row is: the first in id order is the one read, so a second
+    could override the settings root's (12-17). The check reads the limit
     after the edit, so one edit may raise it and add shapes. A limit lowered below the count removes nothing, and
     only edits that add shapes are refused.
 - **A copy's size** (@design-reviewer's Low 2 on pe-api, @coordinator-opus). `Copy` carries `size`,

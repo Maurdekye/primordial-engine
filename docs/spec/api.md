@@ -560,6 +560,10 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
   `invalid` with the op's index.
 - Every blob a row references travels in the edit (3.4); content with a blob too large for that isn't wired yet. The
   empty blob, like none, travels with nothing.
+- A domain's settings (its `World settings` root's `Limits` or `Access` row) never come in with content: content
+  carrying either is refused `invalid`, in words ("These are a domain's World settings: they stay with it and can't be
+  added here."), before the component check below (@coordinator-opus's ruling 12-17). The engine also refuses a second
+  row of either (world-model.md 7.1).
 - A row of a component the domain doesn't have refuses the insert `invalid`, naming it (a folder can't go into a
   domain without folders), except a starter object's `Starter` provenance row, which is left out there.
 - **Its size.** An insert can't be split, since it takes exactly one top, so a subtree over a change's caps is refused

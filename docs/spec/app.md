@@ -1773,8 +1773,9 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
   coordinator's ruling, option (b)). A removed player under a new key isn't blocked: keys are free. Nor is the key by
   a member that didn't see the kick (one that joined after it, or a home reopened): the world keeps a kick as a leave,
   not its reason, so each member knows only the kicks its own agreement reported.
-- **The list is what the My Domain page's tab shows** (4.1a): the content roots without the home's scenery, hands or
-  bodies, each with its name, glyph, place, whether it is protected (it or anything under it) and whether its copy can
+- **The list is what the My Domain page's tab shows** (4.1a): the content roots without the home's scenery, hands,
+  bodies or the domain's `World settings` root (12-17: a domain's settings are no object to take; a copy asked by its
+  id is `Unknown`), each with its name, glyph, place, whether it is protected (it or anything under it) and whether its copy can
   be placed, and nothing about the players there. Its flags come from each root's shape (its blob references and
   protection, `WorldSnapshot::content_shape`) without copying a blob, and a list is reused for a second, whatever the
   world did since: it is for display, and a copy is judged afresh.
