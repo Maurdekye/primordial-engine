@@ -31,14 +31,10 @@
 //! Only re-simulation waits. Agreement keeps every entry, so frames the replica steps for the first time already
 //! have them. Roots don't depend on it: a vote or finalize compares the live history's entries with the cut's frame by
 //! frame and re-steps from a keyframe where they differ (pe-replica's `walk` and `first_difference`). So machines can
-//! batch differently and still agree. A final cut that lands inside the window moves the replica's floor. Finalize
-//! rebases the live history on it when that history was stepped without a held pose. The held frame is therefore
-//! raised to the final cut's, never let below the floor, where the replica would count a protocol fault. Never while
-//! the replica's re-run of a late entry is under way ([`Coalesce::set_rerun`]): a copy that already read the held
-//! frame would hear only of the raised one and lack the pose for good, so the held frame goes as it is, and the
-//! replica routes it (the raise check, 2026-12-03).
+//! batch differently and still agree. (The raise of a held frame to a final cut's inside the window, and the re-run
+//! check that let it go as it was, went with the final cuts in F6's cut retirement, 2026-12-17: no source gives one.)
 
-use pe_seams::{Class, Cut, EntryRef, EntrySource, FinalCut, Frame, HostTime, MemberKey, ObjectId, SignedEntry};
+use pe_seams::{Class, Cut, EntryRef, EntrySource, Frame, HostTime, MemberKey, ObjectId, SignedEntry};
 use pe_world::input::Input;
 use std::time::Duration;
 
@@ -73,12 +69,6 @@ pub struct CoalesceStats {
     pub urgent: u64,
     /// Of `urgent`, changes older than `MARK_KEEP_S` (a late lane or a backlog): let go unread.
     pub deep: u64,
-    /// Held frames raised to the final cut's.
-    pub clamped: u64,
-    /// (S2 v1.15) Held frames below the final cut's let go where they are: an entry there that the final cut doesn't
-    /// include (pending) would be lost to a raise, since the floor's state lacks it; and every one while a re-run is
-    /// under way ([`Coalesce::set_rerun`]), whose copy the floor's state doesn't serve.
-    pub unclamped: u64,
     /// Held changes let go early by this member's own grasp edge ([`Coalesce::flush`]).
     pub flushed: u64,
     /// Changes that went at once because the held `Move`s would misplace a body past [`MOVE_MARK_M`] (mark (b));
@@ -98,8 +88,6 @@ pub struct Coalesce {
     held: Option<(Frame, HostTime)>,
     /// Let the held go at the next filter ([`Coalesce::flush`]).
     flush: bool,
-    /// The replica's re-run of a late entry is under way ([`Coalesce::set_rerun`]): no held frame is raised.
-    rerun: bool,
     pub stats: CoalesceStats,
     /// Mark (b): the misplacement the held `Move`s leave, summed since the last release, in full-stick frames (a
     /// full stick's change for one frame late is one), and the limit in the same units ([`MOVE_MARK_M`] at this
@@ -128,7 +116,6 @@ impl Coalesce {
             gap: 0,
             held: None,
             flush: false,
-            rerun: false,
             stats: CoalesceStats::default(),
             mark_err: 0.0,
             mark_limit: mark_limit(60),
@@ -148,13 +135,6 @@ impl Coalesce {
     /// ([`crate::sim::Budget::set_need_span`]).
     pub fn window(&self) -> Duration {
         self.window
-    }
-
-    /// Whether the replica's re-run of a late entry is under way (`RerunStatus::under_way`, S2 v1.21), set before each
-    /// filter. While it is, a held frame below the final cut's is let go as it is, never raised: the job's copy may
-    /// have read that frame already, and only a change at it reaches the copy.
-    pub fn set_rerun(&mut self, under_way: bool) {
-        self.rerun = under_way;
     }
 
     /// The host time of the tick whose advance comes next. A tick at the same time as the last, or before it, keeps
@@ -201,13 +181,10 @@ impl Coalesce {
         } else if let Some(f) = changed.filter(|f| *f < stepped) {
             // Pruned by frame, so the set doesn't depend on there being final cuts (@engine-architect): kept for
             // MARK_KEEP_S, well past where a late link's spans still reach a sample (a 100 ms link's entry stays inside
-            // the next spans for about 16 frames; @fable-reviewer), and never below the final cut, nor (M2 F6 D item 6)
-            // below the settled frame `h`: no entry stamped below it arrives, so no span reaches back there. The switch
-            // reports no final cut, so `h` is the bound there.
+            // the next spans for about 16 frames; @fable-reviewer), and never (M2 F6 D item 6) below the settled frame
+            // `h`: no entry stamped below it arrives, so no span reaches back there. No source reports a final cut any
+            // more (F6's cut retirement), so `h` is the bound.
             let mut keep = deep;
-            if let Some(c) = source.final_cut() {
-                keep = keep.max(c.cut.at.frame);
-            }
             if let Some(h) = source.horizon() {
                 keep = keep.max(h);
             }
@@ -251,43 +228,11 @@ impl Coalesce {
                 self.stats.flushed += 1;
             }
         }
-        let held = held.map(|f| match source.final_cut() {
-            // With a history below the floor (S2 v1.15, @diverge-eng's rule), raise only when the final cut includes
-            // every entry from `f` up to its frame: then the floor's state holds them all. Otherwise let go at the
-            // lowest frame with one it doesn't include, for the replica's re-run.
-            Some(c) if f < c.cut.at.frame && self.rerun => {
-                // No re-run runs without a horizon (@engine-architect): the replica routes `f` below its floor, never
-                // below its tail, which a running re-run holds below the late entry.
-                debug_assert!(source.horizon().is_some(), "a re-run under way with no history horizon");
-                self.stats.unclamped += 1;
-                f
-            }
-            Some(c) if f < c.cut.at.frame => match source.horizon().and_then(|_| not_included(source, &c.cut, f)) {
-                Some(g) => {
-                    self.stats.unclamped += 1;
-                    g
-                }
-                None => {
-                    self.stats.clamped += 1;
-                    c.cut.at.frame
-                }
-            },
-            _ => f,
-        });
         match (urgent, held) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
     }
-}
-
-/// The lowest frame in `from..cut`'s frame holding an entry `cut` doesn't include, or one no longer kept (nothing
-/// proves it included). `None` when the cut includes everything there.
-fn not_included(source: &dyn EntrySource, cut: &Cut, from: Frame) -> Option<Frame> {
-    (from.0..cut.at.frame.0).map(Frame).find(|&f| match source.entries_at(f) {
-        Some(v) => v.iter().any(|e| !cut.includes(&e.entry.chain, e.entry.seq)),
-        None => true,
-    })
 }
 
 /// Whether every entry stepped in `from..to` is a pose that changes no grip, no jump and no walk's start or stop.
@@ -448,9 +393,6 @@ pub struct Coalesced<'a> {
 }
 
 impl EntrySource for Coalesced<'_> {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.inner.final_cut()
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         self.inner.entries_at(frame)
     }
@@ -459,9 +401,6 @@ impl EntrySource for Coalesced<'_> {
     }
     fn kept_from(&self) -> Frame {
         self.inner.kept_from()
-    }
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-        self.inner.keep_final_from(cv, floor)
     }
     fn take_changed_from(&mut self) -> Option<Frame> {
         let changed = self.inner.take_changed_from();
@@ -519,31 +458,25 @@ impl EntrySource for Coalesced<'_> {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use pe_seams::agree::CutRef;
+    use pe_seams::Pos;
     use pe_seams::test_util::{EntryBuilder, TestKeys};
-    use pe_seams::{Hash, LineId, Pos};
     use pe_world::input::HandPose;
     use std::collections::BTreeMap;
 
-    /// Entries by frame and a final cut, with no change of its own (the filter is handed one).
+    /// Entries by frame, with no change of its own (the filter is handed one).
     #[derive(Default)]
     struct Src {
         frames: BTreeMap<u64, Vec<SignedEntry>>,
-        fin: Option<FinalCut>,
         horizon: Option<Frame>,
     }
 
     impl EntrySource for Src {
-        fn final_cut(&self) -> Option<&FinalCut> {
-            self.fin.as_ref()
-        }
         fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
             Some(self.frames.get(&frame.0).map_or(&[][..], |v| v.as_slice()))
         }
         fn kept_from(&self) -> Frame {
             Frame(0)
         }
-        fn keep_final_from(&mut self, _: Frame, _: Frame) {}
         fn take_changed_from(&mut self) -> Option<Frame> {
             None
         }
@@ -571,11 +504,6 @@ mod tests {
             src.frames.entry(f).or_default().push(b.next(Class::Input, Frame(f), hand(f >= engaged_from)));
         }
         src
-    }
-
-    fn final_at(frame: u64) -> FinalCut {
-        let at = CutRef { line: LineId::origin(), height: 1, frame: Frame(frame) };
-        FinalCut { cut: Cut { at, heads: Vec::new() }, root: Hash::of("pe-app.test", b"final"), voters: Vec::new() }
     }
 
     /// One tick at `ms` milliseconds of host time.
@@ -663,19 +591,7 @@ mod tests {
             assert_eq!(at(&mut c, ms, Some(53 + (ms as u64 - 110) / 10), 70, &src), None, "{ms} ms");
         }
         assert_eq!(at(&mut c, 210, Some(60), 70, &src), Some(Frame(53)));
-        assert_eq!(
-            c.stats,
-            CoalesceStats {
-                held: 13,
-                released: 2,
-                urgent: 0,
-                deep: 0,
-                clamped: 0,
-                unclamped: 0,
-                flushed: 0,
-                marked: 0
-            }
-        );
+        assert_eq!(c.stats, CoalesceStats { held: 13, released: 2, urgent: 0, deep: 0, flushed: 0, marked: 0 });
         // A change at or past the stepped frame is no rollback: dropped, and it lets nothing held go.
         assert_eq!(at(&mut c, 220, Some(68), 71, &src), None);
         assert_eq!(at(&mut c, 230, Some(71), 71, &src), None);
@@ -693,9 +609,6 @@ mod tests {
             reads: std::cell::Cell<u64>,
         }
         impl EntrySource for Counting {
-            fn final_cut(&self) -> Option<&FinalCut> {
-                self.inner.final_cut()
-            }
             fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
                 self.reads.set(self.reads.get() + 1);
                 self.inner.entries_at(frame)
@@ -703,7 +616,6 @@ mod tests {
             fn kept_from(&self) -> Frame {
                 Frame(0)
             }
-            fn keep_final_from(&mut self, _: Frame, _: Frame) {}
             fn take_changed_from(&mut self) -> Option<Frame> {
                 None
             }
@@ -796,82 +708,6 @@ mod tests {
         let mut mine = EntryBuilder::new(&keys, 0);
         src.frames.entry(90).or_default().push(mine.next(Class::Edit, Frame(90), Bytes::from_static(b"spawn")));
         assert_eq!(c.filter(Some(Frame(90)), Frame(93), &src), Some(Frame(90)));
-    }
-
-    #[test]
-    fn a_final_cut_inside_the_window_raises_the_held_frame_to_its_own() {
-        // @fable-reviewer point 3: the replica's floor follows the final cut, so a held frame below it
-        // would be a below-base report (a protocol fault there). It is let go at the cut's frame instead, where the
-        // finalize's rebase has re-stepped what lies below.
-        let keys = TestKeys::new(5, 2);
-        let mut src = poses(&keys, 0..100, u64::MAX);
-        let mut c = Coalesce::default();
-        assert_eq!(at(&mut c, 0, Some(40), 46, &src), None);
-        src.fin = Some(final_at(43));
-        assert_eq!(at(&mut c, 50, None, 47, &src), None);
-        assert_eq!(at(&mut c, 100, None, 48, &src), Some(Frame(43)), "the next tick (150 ms) is past the window");
-        assert_eq!(c.stats.clamped, 1);
-        // A source's own urgent change below the final cut passes as it is: the replica judges that one.
-        let edge = Src { fin: Some(final_at(43)), ..poses(&keys, 0..100, 42) };
-        assert_eq!(c.filter(Some(Frame(41)), Frame(48), &edge), Some(Frame(41)));
-    }
-
-    /// A final cut at `frame` that includes member 1's chain up to `seq`.
-    fn final_including(frame: u64, src: &Src, seq: u64) -> FinalCut {
-        let mut fc = final_at(frame);
-        let e = src.frames.values().flatten().find(|e| e.entry.seq == seq).expect("an entry at that seq");
-        fc.cut.heads =
-            vec![pe_seams::agree::ChainHead { author: e.entry.author, chain: e.entry.chain, seq, entry: e.id() }];
-        fc
-    }
-
-    #[test]
-    fn a_pending_pose_below_the_final_cut_is_let_go_where_it_is() {
-        // S2 v1.15 (@diverge-eng's rule): with a history horizon, a held change below the final cut's frame is raised
-        // to the cut's frame only when the cut includes every entry from it up; a pending one (stamped below the
-        // final frame, not in the cut) is let go at its own frame, or it would be lost.
-        let keys = TestKeys::new(5, 2);
-        let mut src = poses(&keys, 0..100, u64::MAX);
-        src.horizon = Some(Frame(10));
-        // Member 1's poses are seqs 1.. at frames 0..; the cut at 43 includes seqs up to 39 (frames 0..=38): the poses
-        // at 39..43 are pending.
-        src.fin = Some(final_including(43, &src, 39));
-        let mut c = Coalesce::default();
-        assert_eq!(at(&mut c, 0, Some(36), 46, &src), None);
-        assert_eq!(at(&mut c, 100, None, 48, &src), Some(Frame(39)), "let go at the first pending pose");
-        assert_eq!((c.stats.clamped, c.stats.unclamped), (0, 1));
-        // A cut that includes every pose below it: raised as before.
-        src.fin = Some(final_including(43, &src, 43));
-        assert_eq!(at(&mut c, 200, Some(36), 50, &src), None);
-        assert_eq!(at(&mut c, 300, None, 51, &src), Some(Frame(43)));
-        assert_eq!((c.stats.clamped, c.stats.unclamped), (1, 1));
-        // With no horizon (a source with no history below its floor): raised as before.
-        src.horizon = None;
-        src.fin = Some(final_including(43, &src, 39));
-        assert_eq!(at(&mut c, 400, Some(36), 52, &src), None);
-        assert_eq!(at(&mut c, 500, None, 53, &src), Some(Frame(43)));
-        assert_eq!((c.stats.clamped, c.stats.unclamped), (2, 1));
-    }
-
-    #[test]
-    fn while_a_re_run_is_under_way_a_held_pose_below_the_final_cut_is_let_go_where_it_is() {
-        // The raise check (2026-12-03): a re-run job's copy may have read the held frame already, and a raise to the
-        // final cut's frame would leave it without the pose for good. While the replica says a re-run is under way,
-        // the held frame goes as it is, even when the final cut includes every entry from it up.
-        let keys = TestKeys::new(5, 2);
-        let mut src = poses(&keys, 0..100, u64::MAX);
-        src.horizon = Some(Frame(10));
-        src.fin = Some(final_including(43, &src, 43));
-        let mut c = Coalesce::default();
-        c.set_rerun(true);
-        assert_eq!(at(&mut c, 0, Some(36), 46, &src), None);
-        assert_eq!(at(&mut c, 100, None, 48, &src), Some(Frame(36)), "let go at its own frame");
-        assert_eq!((c.stats.clamped, c.stats.unclamped), (0, 1));
-        // Once the re-run is over, the same case is raised as before.
-        c.set_rerun(false);
-        assert_eq!(at(&mut c, 200, Some(36), 50, &src), None);
-        assert_eq!(at(&mut c, 300, None, 51, &src), Some(Frame(43)));
-        assert_eq!((c.stats.clamped, c.stats.unclamped), (1, 1));
     }
 
     #[test]

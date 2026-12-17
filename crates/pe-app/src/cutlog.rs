@@ -1,14 +1,11 @@
 //! The cut log (`PE_CUT_LOG`; the pull-ahead plan's 1.2, for M1's two-machine acceptance: "the demo's script, with
 //! both machines' roots logged at every cut"). Off unless the variable names a file. Then [`crate::sim::Sim`] holds a
-//! [`CutLog`], and each final cut this machine finalizes writes one line. Off, a tick pays one branch on an empty
+//! [`CutLog`], and each frame signature this machine passes writes one line. Off, a tick pays one branch on an empty
 //! `Option`.
 //!
-//! The file starts with a `#` line, then has one `cut` line per finalize result, in the order the driver got them:
+//! The file starts with a `#` line, then has one `cut` line per frame signature, in the order the driver passed them:
 //!
 //! ```text
-//! cut t=<s> line=<16 hex> height=<n> frame=<n> root=<64 hex> result=agreed
-//! cut t=<s> line=<16 hex> height=<n> frame=<n> root=<64 hex> result=diverged mine=<64 hex>
-//! cut t=<s> line=<16 hex> height=<n> frame=<n> root=<64 hex> result=damaged
 //! cut t=<s> line=<16 hex> height=<frame> frame=<n> root=<64 hex> result=signed
 //! ```
 //!
@@ -16,12 +13,16 @@
 //! the root it signed at that signature frame (height is the frame). Two machines' lines at one frame carry equal
 //! roots when they are in step; agreement's pair states say whether they are.
 //!
+//! Until F6's cut retirement (2026-12-17) the log also had one `cut` line per finalize result (`result=agreed`,
+//! `result=diverged mine=<64 hex>`, `result=damaged`); their writer went with it, and [`parse`] still reads them in
+//! older logs. The fields, those lines' as they were:
+//!
 //! - `t` is host seconds since the log opened, as `--log`'s lines count. The `#` line gives the Unix time of the
 //!   opening, so a line's Unix time is that plus `t`, and two machines' logs line up to within their clocks' offset.
 //!   Lines match across machines by `line`, `height` and `frame`, not by `t`.
 //! - `line` is the first 8 bytes of the cut's line, `root` the root the cut is final with (S3's `final_cut`), both in
 //!   hex.
-//! - `result` is this machine's [`Finalized`]: `agreed` when its own root at the cut is `root`; `diverged`, with its
+//! - `result` is this machine's `Finalized`: `agreed` when its own root at the cut is `root`; `diverged`, with its
 //!   own root as `mine`; `damaged` when it holds no root of its own there. `NotReady` writes nothing: the driver asks
 //!   again on a later tick. Otherwise the driver finalizes each final cut once, so a cut has at most one line.
 //! - **The log holds the cuts this machine's driver finalized, not every final cut.** Each tick the driver finalizes
@@ -81,7 +82,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use pe_seams::{CutRef, Finalized, Hash, HostTime};
+use pe_seams::{Hash, HostTime};
 
 /// How often the log flushes, in host nanoseconds.
 const FLUSH_NS: i64 = 1_000_000_000;
@@ -133,12 +134,6 @@ impl CutLog {
         self.lines
     }
 
-    /// One finalize result at `now`: `cut`, the `root` it is final with, and what this machine found there. `NotReady`
-    /// writes nothing.
-    pub fn record(&mut self, now: HostTime, cut: &CutRef, root: &Hash, result: &Finalized) {
-        let _ = self.try_record(now, cut, root, result);
-    }
-
     /// (M2 F6) A frame signature this machine passed to agreement: its frame and the root it signed there.
     pub fn record_signed(&mut self, now: HostTime, line: pe_seams::LineId, frame: pe_seams::Frame, root: &Hash) {
         let _ = self.try_signed(now, line, frame, root);
@@ -154,22 +149,6 @@ impl CutLog {
         let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
         let line: String = line.0.0[..8].iter().map(|b| format!("{b:02x}")).collect();
         writeln!(self.out, "cut t={t:.3} line={line} height={} frame={} root={root} result=signed", frame.0, frame.0)?;
-        self.lines += 1;
-        self.unflushed = true;
-        self.poll(now);
-        Ok(())
-    }
-
-    fn try_record(&mut self, now: HostTime, cut: &CutRef, root: &Hash, result: &Finalized) -> std::io::Result<()> {
-        let tail = match result {
-            Finalized::Agreed => "result=agreed".to_string(),
-            Finalized::Diverged { mine } => format!("result=diverged mine={mine}"),
-            Finalized::Damaged => "result=damaged".to_string(),
-            Finalized::NotReady => return Ok(()),
-        };
-        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
-        let line: String = cut.line.0.0[..8].iter().map(|b| format!("{b:02x}")).collect();
-        writeln!(self.out, "cut t={t:.3} line={line} height={} frame={} root={root} {tail}", cut.height, cut.frame.0)?;
         self.lines += 1;
         self.unflushed = true;
         self.poll(now);
@@ -261,7 +240,7 @@ pub struct CutLine {
     pub height: u64,
     pub frame: u64,
     pub root: String,
-    /// `agreed`, `diverged` or `damaged`.
+    /// `signed`; in logs from before F6's cut retirement also `agreed`, `diverged` or `damaged`.
     pub result: String,
     /// A `diverged` line's own root.
     pub mine: Option<String>,
@@ -370,42 +349,26 @@ mod tests {
     use super::*;
     use pe_seams::{Frame, LineId};
 
-    fn cut(height: u64, frame: u64) -> CutRef {
-        CutRef { line: LineId(Hash([0xab; 32])), height, frame: Frame(frame) }
-    }
+    const LINE: LineId = LineId(Hash([0xab; 32]));
 
+    /// The finalize results' lines of a log from before F6's cut retirement still parse (their writer is gone).
     #[test]
-    fn each_result_writes_its_line_and_not_ready_writes_none() {
-        let buf = Shared::default();
-        // Opened a second before the first line: `t` counts from the opening.
-        let mut log = CutLog::to_writer(Box::new(buf.clone()), HostTime(4_000_000_000)).expect("a log");
-        let (root, mine) = (Hash([1; 32]), Hash([2; 32]));
-        log.record(HostTime(5_000_000_000), &cut(1, 6), &root, &Finalized::Agreed);
-        log.record(HostTime(5_100_000_000), &cut(2, 12), &root, &Finalized::NotReady);
-        log.record(HostTime(5_250_000_000), &cut(2, 12), &root, &Finalized::Diverged { mine });
-        log.record(HostTime(5_500_000_000), &cut(3, 18), &root, &Finalized::Damaged);
-        log.flush();
-        assert_eq!(log.lines(), 3);
-        let text = buf.text();
-        assert!(text.starts_with("# pe-app cut log, opened at Unix time "), "{text}");
+    fn older_logs_finalize_result_lines_still_parse() {
         let r = "01".repeat(32);
-        let lines: Vec<&str> = text.lines().skip(1).collect();
-        assert_eq!(
-            lines,
-            [
-                format!("cut t=1.000 line=abababababababab height=1 frame=6 root={r} result=agreed"),
-                format!(
-                    "cut t=1.250 line=abababababababab height=2 frame=12 root={r} result=diverged mine={}",
-                    "02".repeat(32)
-                ),
-                format!("cut t=1.500 line=abababababababab height=3 frame=18 root={r} result=damaged"),
-            ]
-        );
+        let mine = "02".repeat(32);
+        let text = [
+            "# pe-app cut log, opened at Unix time 1.000".to_string(),
+            format!("cut t=1.000 line=abababababababab height=1 frame=6 root={r} result=agreed"),
+            format!("cut t=1.250 line=abababababababab height=2 frame=12 root={r} result=diverged mine={mine}"),
+            format!("cut t=1.500 line=abababababababab height=3 frame=18 root={r} result=damaged"),
+        ]
+        .join("\n");
         let parsed = parse(&text);
         assert_eq!(parsed.len(), 3);
         assert_eq!((parsed[1].height, parsed[1].frame, parsed[1].result.as_str()), (2, 12, "diverged"));
-        assert_eq!(parsed[1].mine.as_deref(), Some("02".repeat(32).as_str()));
+        assert_eq!(parsed[1].mine.as_deref(), Some(mine.as_str()));
         assert_eq!(parsed[0].mine, None);
+        assert_eq!((parsed[2].height, parsed[2].result.as_str()), (3, "damaged"));
     }
 
     /// (S1, M2) The settled, pair and note lines, in the names s1check.py parses.
@@ -439,22 +402,22 @@ mod tests {
         let mut log = CutLog::to_writer(Box::new(buf.clone()), ms(0)).expect("a log");
         let root = Hash([1; 32]);
         // The first line flushes (nothing had), the next within the second doesn't, one a second later does.
-        log.record(ms(0), &cut(1, 6), &root, &Finalized::Agreed);
+        log.record_signed(ms(0), LINE, Frame(6), &root);
         assert_eq!(parse(&buf.text()).len(), 1);
-        log.record(ms(400), &cut(2, 12), &root, &Finalized::Agreed);
+        log.record_signed(ms(400), LINE, Frame(12), &root);
         assert_eq!(parse(&buf.text()).len(), 1, "buffered within the second");
-        log.record(ms(1000), &cut(3, 18), &root, &Finalized::Agreed);
+        log.record_signed(ms(1000), LINE, Frame(18), &root);
         assert_eq!(parse(&buf.text()).len(), 3);
         // With no cut after it (as in a split), a line still goes out a second after the last flush: the tick polls.
-        log.record(ms(1100), &cut(4, 24), &root, &Finalized::Agreed);
+        log.record_signed(ms(1100), LINE, Frame(24), &root);
         log.poll(ms(1900));
         assert_eq!(parse(&buf.text()).len(), 3, "buffered within the second");
         log.poll(ms(2000));
         assert_eq!(parse(&buf.text()).len(), 4, "the tick's poll flushed it");
         // A line after a quiet second goes out at once.
-        log.record(ms(3500), &cut(5, 30), &root, &Finalized::Agreed);
+        log.record_signed(ms(3500), LINE, Frame(30), &root);
         assert_eq!(parse(&buf.text()).len(), 5);
-        log.record(ms(3600), &cut(6, 36), &root, &Finalized::Agreed);
+        log.record_signed(ms(3600), LINE, Frame(36), &root);
         drop(log);
         assert_eq!(parse(&buf.text()).len(), 6, "dropped: flushed");
     }
@@ -463,7 +426,7 @@ mod tests {
     fn a_rollback_writes_its_line_beside_the_cuts() {
         let buf = Shared::default();
         let mut log = CutLog::to_writer(Box::new(buf.clone()), HostTime(0)).expect("a log");
-        log.record(HostTime(1_000_000_000), &cut(1, 6), &Hash([1; 32]), &Finalized::Agreed);
+        log.record_signed(HostTime(1_000_000_000), LINE, Frame(6), &Hash([1; 32]));
         let strings = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // A late entry at 42, restored from the keyframe at 40.
         let late = RollbackLine {

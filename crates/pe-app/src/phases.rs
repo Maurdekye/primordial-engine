@@ -83,9 +83,9 @@ pub fn nanos(d: Duration) -> u64 {
 }
 
 /// A replica that times `advance`, `root_at_cut` and `finalize` into `times` and passes every call through unchanged,
-/// the provided methods included, so the driver sees the replica it wraps. With `log`, each cut the driver finalizes
-/// is first recorded in `--check-replay`'s final log (crate::replay), while agreement still keeps the entries: the
-/// finalize moves the replica's `Cv`, below which agreement trims.
+/// the provided methods included, so the driver sees the replica it wraps. With `log`, each frame signature the driver
+/// signs is recorded in `--check-replay`'s log (crate::replay), while agreement still keeps the entries below it (the
+/// final cuts it once recorded at each finalize went in F6's cut retirement).
 pub struct Timed<'a> {
     pub inner: &'a mut dyn Replica,
     pub times: &'a mut PhaseTimes,
@@ -116,7 +116,6 @@ impl Replica for Timed<'_> {
         let a = match &mut self.coalesce {
             Some(coalesce) => {
                 let stepped = self.inner.frame();
-                coalesce.set_rerun(self.inner.rerun_status().under_way);
                 let mut source = crate::coalesce::Coalesced { inner: source, coalesce, stepped };
                 self.inner.advance(present, &mut source)
             }
@@ -154,13 +153,6 @@ impl Replica for Timed<'_> {
     }
 
     fn finalize(&mut self, cut: &FinalCut, source: &mut dyn EntrySource) -> Finalized {
-        if let Some(log) = &mut self.log {
-            log.record(cut, &*source);
-        }
-        #[cfg(test)]
-        if let Some(entries) = self.entries {
-            entries.lock().expect("the final entries").record(cut, &*source);
-        }
         let start = Instant::now();
         let f = self.inner.finalize(cut, source);
         self.times.finalize_ns += since(start);

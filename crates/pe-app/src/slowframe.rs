@@ -162,23 +162,19 @@ mod tests {
     /// re-simulated ones too: each advance's waits are its `resimulated` plus its `stepped`.
     #[test]
     fn a_slowed_replica_steps_to_the_same_roots() {
-        use pe_seams::{FinalCut, Frame, HostTime, Replica, SignedEntry};
+        use pe_seams::{Frame, HostTime, Replica, SignedEntry};
         /// No entries at any frame; `changed` reports a change once, as a late entry would, to make a rollback.
         #[derive(Default)]
         struct Source {
             changed: Option<Frame>,
         }
         impl pe_seams::EntrySource for Source {
-            fn final_cut(&self) -> Option<&FinalCut> {
-                None
-            }
             fn entries_at(&self, _frame: Frame) -> Option<&[SignedEntry]> {
                 Some(&[])
             }
             fn kept_from(&self) -> Frame {
                 Frame(0)
             }
-            fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
             fn take_changed_from(&mut self) -> Option<Frame> {
                 self.changed.take()
             }
@@ -230,12 +226,8 @@ mod tests {
             if at.0 > 0 && at.0.is_multiple_of(every) {
                 let cut =
                     pe_seams::Cut { at: pe_seams::CutRef { line, height: at.0 / every, frame: at }, heads: vec![] };
-                let mine = slowed.root_at_cut(&cut, &mut slowed_src).expect("the slowed replica's root");
-                assert_eq!(
-                    mine,
-                    plain.root_at_cut(&cut, &mut plain_src).expect("the plain replica's root"),
-                    "at {at:?}"
-                );
+                let mine = slowed.root_of_cut(&cut, &slowed_src).expect("the slowed replica's root");
+                assert_eq!(mine, plain.root_of_cut(&cut, &plain_src).expect("the plain replica's root"), "at {at:?}");
                 roots += 1;
             }
         }

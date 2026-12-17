@@ -5479,7 +5479,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (F6's cut retirement, test support; @engine-architect's amendment) My root at `cut`: `Damaged` past where a
     /// re-run stopped short, the imported root at an import's own cut, else [`Self::root_of_set`] at its frame with
-    /// its heads. The `root_at_cut` shim's body as it stood, so a row moved onto it asserts what it did before.
+    /// its heads. The `root_at_cut` shim's body as it stood, so a row moved onto it asserts what it did before. No
+    /// product path calls it, and none should: it is here for tests in this and other crates (hence `pub`, not
+    /// `cfg(test)`); a product root is `Replica::root_at` at a signature frame.
     #[doc(hidden)]
     pub fn root_of_cut(&mut self, cut: &Cut, source: &dyn EntrySource) -> Result<Hash, RootError> {
         if self.stopped_short_of(cut.at.frame) {
@@ -10378,7 +10380,8 @@ mod f6e_tests {
         assert_eq!(live.hold_done(), None, "answered once");
         eprintln!("hold timing: inline {inline_ns} ns, driver's part {driver_ns} ns");
         // An ask above the floor, where the young ring is dense, answers at once.
-        assert!(matches!(live.hold_at_async(Frame(750), None, &s), HoldAt::Held(..)));
+        let above = live.hold_at_async(Frame(750), None, &s);
+        assert!(matches!(above, HoldAt::Held(..)), "an ask above the floor answers at once: {above:?}");
         assert!(live.hold_job.is_none());
     }
 

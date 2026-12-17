@@ -27,12 +27,9 @@ pub struct SoloAgreement {
     /// Tests only: refuse this many of the next class Input entries, as agreement refuses one stamped too late.
     #[cfg(test)]
     pub(crate) refuse_inputs: Arc<std::sync::atomic::AtomicU32>,
-    /// Tests only: events the next [`Agreement::events`] returns, and the final cut it then reports (a split, and
-    /// the cut that ends it, without a second member).
+    /// Tests only: events the next [`Agreement::events`] returns (a split without a second member).
     #[cfg(test)]
     pub(crate) script: Arc<std::sync::Mutex<Script>>,
-    #[cfg(test)]
-    final_now: Option<FinalCut>,
     /// Tests only: what [`EntrySource::horizon`] answers (none by default, as a member alone has no settled frame).
     #[cfg(test)]
     pub(crate) horizon: Arc<std::sync::Mutex<Option<Frame>>>,
@@ -43,7 +40,6 @@ pub struct SoloAgreement {
 #[derive(Default)]
 pub(crate) struct Script {
     pub(crate) events: Vec<AgreeEvent>,
-    pub(crate) final_cut: Option<FinalCut>,
     /// (M2 F6) What [`Agreement::present`] and [`Agreement::pair_states`] answer: the present set and the pairs.
     pub(crate) present: Vec<MemberKey>,
     pub(crate) pairs: Vec<pe_seams::PairView>,
@@ -64,24 +60,12 @@ impl SoloAgreement {
             #[cfg(test)]
             script: Arc::default(),
             #[cfg(test)]
-            final_now: None,
-            #[cfg(test)]
             horizon: Arc::default(),
         }
     }
 }
 
 impl EntrySource for SoloAgreement {
-    #[cfg(not(test))]
-    fn final_cut(&self) -> Option<&FinalCut> {
-        None
-    }
-
-    #[cfg(test)]
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.final_now.as_ref()
-    }
-
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         Some(self.entries.get(&frame).map_or(&[], Vec::as_slice))
     }
@@ -90,8 +74,6 @@ impl EntrySource for SoloAgreement {
     fn kept_from(&self) -> Frame {
         Frame(0)
     }
-
-    fn keep_final_from(&mut self, _cv: Frame, _floor: Frame) {}
 
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed_from.take()
@@ -169,14 +151,10 @@ impl Agreement for SoloAgreement {
         Vec::new()
     }
 
-    /// Tests only: the scripted events, and the scripted final cut from now on.
+    /// Tests only: the scripted events.
     #[cfg(test)]
     fn events(&mut self) -> Vec<AgreeEvent> {
-        let mut s = self.script.lock().expect("the script");
-        if let Some(fc) = s.final_cut.take() {
-            self.final_now = Some(fc);
-        }
-        std::mem::take(&mut s.events)
+        std::mem::take(&mut self.script.lock().expect("the script").events)
     }
 }
 
