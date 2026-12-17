@@ -1747,8 +1747,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 F6 E) An ask [`Self::hold_at_async`] took while the set cursor hadn't passed its bound: re-asked by
     /// [`Self::poll_hold`] once it has.
     hold_wait: Option<(Frame, Option<Frame>)>,
-    /// (M2 F6 E) A pending ask's answer, for [`Self::hold_done`]: never `HoldAt::Pending`.
-    hold_answer: Option<HoldAt>,
+    /// (M2 F6 E) A pending ask's answer, for [`Self::hold_done`]: never `HoldAt::Pending`. With the physics epoch it
+    /// was answered in: after an import it no longer stands (`HoldAt::Stale`).
+    hold_answer: Option<(HoldAt, u64)>,
     /// (M2 F6 E, @engine-architect's ruling) The set cursor: the source's set vector at its frame (every entry the
     /// source holds stamped below it), folded forward each advance ([`Self::advance_set_cursor`]).
     set_cursor: Option<(Frame, Vector)>,
@@ -6176,16 +6177,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// an inline ask would have answered: `HoldAt::Held` (the state, held to serve, as [`Self::hold_at`] holds one),
     /// `HoldAt::NotYet` (an ask that waited for the set cursor, whose bound has since fallen below its `at_least`:
     /// design-reviewer's M1, carried rather than read as `NotHeld`), or `HoldAt::Nothing` (every base failed and no
-    /// cheaper candidate passed; the donor refuses `NotHeld`). A result from before an import (another physics epoch)
-    /// is discarded (`Nothing`).
+    /// cheaper candidate passed; the donor refuses `NotHeld`). A running job's result or a stored answer from before an
+    /// import (another physics epoch) is discarded: `HoldAt::Stale`, a `Held` included (its state may be the line the
+    /// import replaced), so the embedding holds again at each waiter's bounds rather than refuse it (F5 piece 4).
     pub fn hold_done(&mut self) -> Option<HoldAt> {
-        if let Some(answer) = self.hold_answer.take() {
-            return Some(answer);
+        if let Some((answer, epoch)) = self.hold_answer.take() {
+            return Some(if epoch == self.epoch { answer } else { HoldAt::Stale });
         }
         let job = self.hold_job.as_ref()?;
         if job.epoch != self.epoch {
             self.cancel_hold();
-            return Some(HoldAt::Nothing);
+            return Some(HoldAt::Stale);
         }
         {
             // A failed job's fallback is checked by `poll_hold`, which has the source; with none, nothing.
@@ -6242,7 +6244,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.hold_wait = None;
             match self.hold_at_async(at_or_below, at_least, source) {
                 HoldAt::Pending => {}
-                answer => self.hold_answer = Some(answer),
+                answer => self.hold_answer = Some((answer, self.epoch)),
             }
             return;
         }
@@ -6253,7 +6255,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         });
         if failed && let Some(job) = self.hold_job.take() {
             let found = job.fallback.into_iter().find_map(|(f, held, vector)| self.try_hold(f, held, vector, source));
-            self.hold_answer = Some(found.map_or(HoldAt::Nothing, |(f, root, heads)| HoldAt::Held(f, root, heads)));
+            let found = found.map_or(HoldAt::Nothing, |(f, root, heads)| HoldAt::Held(f, root, heads));
+            self.hold_answer = Some((found, self.epoch));
         }
     }
 
@@ -10366,7 +10369,8 @@ mod f6e_tests {
 
     /// M2 F6 E (@engine-architect's precision 1): when every base of the job fails, `hold_done` answers the first
     /// cheaper candidate that passed, held when the job started (the newest kept state below the ask); with none,
-    /// `Some(None)`, and the donor refuses `NotHeld` with no fresh ask. So does a job that started before an import.
+    /// `Some(None)`, and the donor refuses `NotHeld` with no fresh ask. A job that started before an import answers
+    /// `Stale` (F5 piece 4), and holds nothing.
     #[test]
     fn when_every_base_fails_the_fallback_answers_else_some_none() {
         let mut s = source();
@@ -10386,11 +10390,11 @@ mod f6e_tests {
         }
         assert_eq!(wait_hold(&mut live, &s), None, "every candidate failed");
         assert_eq!(live.hold_done(), None, "answered once");
-        // A job's answer from before an import (another physics epoch) is discarded likewise.
+        // A job's answer from before an import (another physics epoch) is discarded: `Stale`.
         live.hold_thread = Some((None, spawn_hold::<MockWorld>));
         assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
         live.epoch += 1;
-        assert_eq!(wait_hold(&mut live, &s), None, "discarded");
+        assert_eq!(live.hold_done(), Some(HoldAt::Stale), "discarded");
         assert!(live.held.values().all(|h| h.frame != Frame(96)));
     }
 
@@ -10451,6 +10455,47 @@ mod f6e_tests {
         assert_eq!(wait_hold(&mut threaded, &s), None, "nothing below at_least");
         assert_eq!(threaded.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
         assert!(wait_hold(&mut threaded, &s).is_some_and(|(f, ..)| f < Frame(90)), "without it, the fallback below 90");
+    }
+
+    /// (F5 piece 4) A hold job running across an import (another physics epoch) answers `Stale`, not `Nothing`: its
+    /// result says nothing of what the donor holds now. Red with the old `Nothing`.
+    #[test]
+    fn a_hold_job_running_across_an_import_answers_stale() {
+        let mut s = source();
+        let mut live = threaded_donor(&mut s);
+        live.hold_thread = Some((None, spawn_no_base));
+        assert_eq!(live.hold_at_async(Frame(96), Some(Frame(90)), &s), HoldAt::Pending);
+        assert!(live.hold_job.is_some(), "a job runs");
+        live.epoch += 1;
+        assert_eq!(live.hold_done(), Some(HoldAt::Stale));
+        assert!(live.hold_job.is_none() && live.hold_done().is_none(), "answered once, the job dropped");
+    }
+
+    /// (F5 piece 4) An answer `poll_hold` stored before an import (here a failed job's fallback, `Held`) answers
+    /// `Stale` after it: the state it names may be the line the import replaced. In the same epoch it stands. Red
+    /// without the stored answer's epoch.
+    #[test]
+    fn a_hold_answer_stored_before_an_import_answers_stale() {
+        let mut s = source();
+        for import in [false, true] {
+            let mut live = threaded_donor(&mut s);
+            live.hold_thread = Some((None, spawn_no_base));
+            assert_eq!(live.hold_at_async(Frame(96), None, &s), HoldAt::Pending);
+            for _ in 0..6000 {
+                live.poll_hold(&s);
+                if live.hold_answer.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(matches!(live.hold_answer, Some((HoldAt::Held(..), _))), "the fallback was stored");
+            if import {
+                live.epoch += 1;
+                assert_eq!(live.hold_done(), Some(HoldAt::Stale));
+            } else {
+                assert!(matches!(live.hold_done(), Some(HoldAt::Held(..))), "it stands in its own epoch");
+            }
+        }
     }
 
     #[test]

@@ -634,7 +634,11 @@ pub fn serve(
 pub enum HoldDone {
     Held(Frame),
     Nothing,
-    NotYet { retry_after_frames: u64 },
+    NotYet {
+        retry_after_frames: u64,
+    },
+    /// (F5 follow-ups piece 4) The job's answer no longer stands: the state changed under it (`HoldAt::Stale`).
+    Stale,
 }
 
 /// (M2 F6 E) What a donor does in a tick with the askers waiting on its pending hold ([`hold_step`]).
@@ -675,6 +679,10 @@ pub fn hold_step(
         None => return HoldStep::Wait(open.into_iter().map(|(k, _, _)| k).collect()),
         Some(HoldDone::Held(f)) => open.into_iter().partition(|(_, b, least)| *b >= f && least.is_none_or(|l| f >= l)),
         Some(HoldDone::Nothing | HoldDone::NotYet { .. }) => open.into_iter().partition(|(_, b, l)| covered(*b, *l)),
+        // (F5 follow-ups piece 4, @design-reviewer's LN2) The state changed under the job (an import): its answer says
+        // nothing of what is held now, so every waiter is held again at its own bounds, never refused for it. Bounded:
+        // a hold goes stale again only if another import changes the state under it (@engine-architect).
+        Some(HoldDone::Stale) => (Vec::new(), open),
     };
     fresh.sort_by_key(|(_, b, _)| *b);
     let keys: Vec<MemberKey> = settled.into_iter().map(|(k, _, _)| k).collect();
@@ -1331,6 +1339,28 @@ mod tests {
         assert_eq!(
             hold_step(Some(HoldDone::NotYet { retry_after_frames: 30 }), early, asks),
             done(vec![], vec![], vec![a, b], 30, vec![(c, Frame(2_460), Some(Frame(600)))])
+        );
+    }
+
+    /// (F5 follow-ups piece 4, @design-reviewer's LN2) A job the donor's import overtook answers `Stale`: every
+    /// waiter, covered by the job's bounds or not, is held again at its own bounds, lowest first, and none is refused
+    /// `NotHeld`. Red with `Stale` read as `Nothing`: the covered waiters are refused.
+    #[test]
+    fn a_hold_job_overtaken_by_an_import_holds_each_waiter_again() {
+        let (a, b, c) = (MemberKey(id(1).public()), MemberKey(id(2).public()), MemberKey(id(3).public()));
+        let asks = vec![(a, Frame(500), None), (c, Frame(2_460), Some(Frame(2_400))), (b, Frame(480), None)];
+        let want = HoldStep::Done {
+            serve: vec![],
+            refuse: vec![],
+            not_yet: vec![],
+            retry_after_frames: 0,
+            fresh: vec![(b, Frame(480), None), (a, Frame(500), None), (c, Frame(2_460), Some(Frame(2_400)))],
+        };
+        assert_eq!(hold_step(Some(HoldDone::Stale), (Frame(500), None), asks), want);
+        assert_eq!(
+            hold_step(Some(HoldDone::Stale), (Frame(500), None), vec![]),
+            HoldStep::Done { serve: vec![], refuse: vec![], not_yet: vec![], retry_after_frames: 0, fresh: vec![] },
+            "no waiter left: nothing to hold"
         );
     }
 

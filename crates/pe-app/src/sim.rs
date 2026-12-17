@@ -2641,7 +2641,8 @@ impl Sim {
                 self.hold_waiters = Some(askers);
                 self.hold_bounds = (at_or_below, at_least);
             }
-            pe_seams::HoldAt::Nothing => {
+            // `Stale` comes only from `hold_done`, never this inline `hold_at`.
+            pe_seams::HoldAt::Nothing | pe_seams::HoldAt::Stale => {
                 for a in askers {
                     self.answer_ask(a, None);
                 }
@@ -2674,6 +2675,7 @@ impl Sim {
                 None => crate::image::HoldDone::Nothing,
             },
             pe_seams::HoldAt::Nothing | pe_seams::HoldAt::Pending => crate::image::HoldDone::Nothing,
+            pe_seams::HoldAt::Stale => crate::image::HoldDone::Stale,
         });
         match crate::image::hold_step(step, self.hold_bounds, open) {
             HoldStep::Wait(w) => self.hold_waiters = Some(w),

@@ -1487,7 +1487,8 @@ impl Diverge {
                 replica.cancel_hold();
                 return None;
             }
-            HoldAt::Nothing | HoldAt::NotYet { .. } | HoldAt::Lacking { .. } => return None,
+            // `Stale` comes only from `hold_done`, never this inline `hold_at`.
+            HoldAt::Nothing | HoldAt::Stale | HoldAt::NotYet { .. } | HoldAt::Lacking { .. } => return None,
         };
         let records = {
             let tree = replica.tree(&root)?;
