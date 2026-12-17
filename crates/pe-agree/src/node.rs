@@ -616,6 +616,14 @@ pub struct Node {
     /// (M2 F6) Per chain, the highest stamp along it through `pred_head`: an entry linked below it is void
     /// `BackStamped`, judged as it links now that no cut judges it.
     pred_high: BTreeMap<ChainKey, Frame>,
+    /// (The hostile-hole item) Per chain, along its predicted path, each linked entry's id and the chain's highest stamp
+    /// through it (`pred_high` as it stood after that entry linked, void or served): the high the past reads judge a
+    /// back-stamp by ([`back_stamped`]) when its predecessor is on the path, in one lookup. A joiner's chain starts at
+    /// its held base head, below which its log holds nothing, so no walk back could answer there (@fable-reviewer).
+    /// Set as entries link, seeded at a re-base, cut back where a refork moves the path. A served entry's slot is
+    /// dropped when the trim prunes it (the floor's `pruned_high` answers there); a back-stamped entry is never pruned,
+    /// so its slot stays as long as the entry, and judges it below the floor.
+    path_high: BTreeMap<ChainKey, BTreeMap<u64, (pe_seams::EntryRef, Frame)>>,
     view_by_frame: BTreeMap<Frame, Vec<SignedEntry>>,
     /// The membership fold (M2 F4b) over every membership entry of the unfiltered view (final and predicted), from
     /// the line's start: what the member filter reads. Kept in step frame by frame in [`Node::rebuild_reporting`],
@@ -1289,6 +1297,7 @@ impl Node {
         let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
         self.pred_head.clear();
         self.pred_high.clear();
+        self.path_high.clear();
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
         // (to 0 for a chain the base doesn't name), so what links above it is taken in again, the head itself included.
         // Its high through the new floor is the base head's stamp, as the re-base's own `pred_high` below; with the
@@ -1305,6 +1314,7 @@ impl Node {
             let key = ChainKey { author: h.author, chain: h.chain };
             if let Some(e) = self.log.get(&key, &h.entry) {
                 self.pred_high.insert(key, e.entry.stamp);
+                self.path_high.entry(key).or_default().insert(h.seq, (h.entry, e.entry.stamp));
             }
         }
         self.started_at = base.frame;
@@ -1447,6 +1457,7 @@ impl Node {
             predicted: BTreeMap::new(),
             pred_head: BTreeMap::new(),
             pred_high: BTreeMap::new(),
+            path_high: BTreeMap::new(),
             view_by_frame: BTreeMap::new(),
             fold: pe_seams::Membership::at(cfg.genesis.at.frame, cfg.genesis_gov.roles()),
             gov_at: BTreeMap::new(),
@@ -2136,7 +2147,28 @@ impl Node {
         i.map(|i| self.final_heads.heads[i]).filter(|h| h.author == key.author).map_or(0, |h| h.seq)
     }
 
-    /// The seq this member's chain `key` links through, from the final cut's head on.
+    /// (The hostile-hole item) The chain's highest stamp through `id` at `seq` when that is the predicted path's entry
+    /// there ([`Node::path_high`]), else `None` (the past reads then try the floor, then walk the log).
+    fn path_high_at(&self, key: &ChainKey, seq: u64, id: &pe_seams::EntryRef) -> Option<Frame> {
+        self.path_high.get(key)?.get(&seq).filter(|(x, _)| x == id).map(|(_, h)| *h)
+    }
+
+    /// Cuts `path_high` back to `seq`: a refork moved the path above it.
+    fn cut_path_high(&mut self, key: &ChainKey, seq: u64) {
+        if let Some(m) = self.path_high.get_mut(key) {
+            m.split_off(&(seq + 1));
+        }
+    }
+
+    /// The past reads' member filter (M2 F4b): the entries it serves. A back-stamped entry is left out by the walk
+    /// itself ([`back_stamped`]), judged on the stamps, so no record the trim drops is needed.
+    fn past_keep(&self, e: &SignedEntry) -> bool {
+        let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
+        self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
+    }
+
+    /// The seq this member's chain `key` links through, from the final cut's head on: the tip of the prefix
+    /// [`EntrySource::entries_at`] serves along (the predicted path), so also where the past reads stop.
     pub(crate) fn linked_seq(&self, key: &ChainKey) -> u64 {
         if let Some((seq, _)) = self.pred_head.get(key) {
             return *seq;
@@ -3505,6 +3537,7 @@ impl Node {
         match held {
             None if let Some(p) = pruned_prev => {
                 self.pred_head.insert(key, (floor, p));
+                self.cut_path_high(&key, floor);
                 match self.log.pruned_high(&key) {
                     Some(high) => {
                         self.pred_high.insert(key, high);
@@ -3516,6 +3549,7 @@ impl Node {
             }
             Some(h) => {
                 self.pred_head.insert(key, h);
+                self.cut_path_high(&key, h.0);
                 // (M2 F6) The chain's highest stamp through the kept head again, walked to the floor (the trim).
                 match self.log.high_through(&key, h.1) {
                     Some(high) => {
@@ -3529,6 +3563,7 @@ impl Node {
             None => {
                 self.pred_head.remove(&key);
                 self.pred_high.remove(&key);
+                self.path_high.remove(&key);
             }
         }
         for f in touched {
@@ -3601,7 +3636,8 @@ impl Node {
             // (M2 F6) BackStamped, judged in chain order as it links (pe-log's rule): stamped below the chain's highest
             // stamp so far. Never served; the chain goes on past it.
             let high = self.pred_high.get(&key).copied();
-            if high.is_some_and(|h| e.entry.stamp < h) {
+            if let Some(h) = high.filter(|h| e.entry.stamp < *h) {
+                self.path_high.entry(key).or_default().insert(e.entry.seq, (id, h));
                 let reason = pe_seams::agree::VoidReason::BackStamped;
                 self.void_seqs.entry(key.chain).or_default().insert(e.entry.seq);
                 if self.void_reasons.insert(id, (e.entry.stamp, reason)).is_none() {
@@ -3614,7 +3650,9 @@ impl Node {
             }
             // A chain's served stamps never go down along its seqs: `past_by_chain`'s early stop rests on it.
             debug_assert!(high.is_none_or(|h| e.entry.stamp >= h), "a served stamp below its chain's high");
-            self.pred_high.insert(key, high.map_or(e.entry.stamp, |h| h.max(e.entry.stamp)));
+            let through = high.map_or(e.entry.stamp, |h| h.max(e.entry.stamp));
+            self.pred_high.insert(key, through);
+            self.path_high.entry(key).or_default().insert(e.entry.seq, (id, through));
             #[cfg(test)]
             if let Some(h) = self.horizon_high.get().filter(|h| e.entry.stamp < *h) {
                 self.linked_below_h.push((id, h));
@@ -3976,6 +4014,11 @@ impl Node {
                 || self.my_head.is_some_and(|(_, _, h)| h == id);
             if head || pe_seams::GovOp::of(e).is_some() || !self.log.prune(&key, &id) {
                 continue;
+            }
+            if let Some(m) = self.path_high.get_mut(&key)
+                && m.get(&e.entry.seq).is_some_and(|x| x.0 == id)
+            {
+                m.remove(&e.entry.seq);
             }
             self.by_ref.remove(&id);
             self.arrived.remove(&id);
@@ -5236,27 +5279,42 @@ impl EntrySource for Node {
     /// is what an import lacks of the entries this machine stepped before it; a held entry was never stepped, and one
     /// served later comes in as a late entry from its stamp, so listing it would only wait the import for a refresh it
     /// doesn't need.
+    ///
+    /// (The hostile-hole item) Up to each chain's linked tip ([`Self::linked_seq`]), less back-stamped entries
+    /// ([`back_stamped`]): what [`EntrySource::entries_at`] serves or served. An entry past a hole, or
+    /// one stamped below its chain's high, isn't served yet (past a hole that never fills: never), so this machine
+    /// never stepped it; once its chain links to it, it is served from its stamp as a late entry, and that change's
+    /// report reads it.
     fn entries_past(
         &self,
         heads: &[pe_seams::ChainHead],
         below: Frame,
     ) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
-        Some(past_by_chain(&self.log, heads, below, |e| {
-            let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
-            self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
-        }))
+        Some(past_by_chain(
+            &self.log,
+            heads,
+            below,
+            |k| self.linked_seq(k),
+            |k, s, id| self.path_high_at(k, s, id),
+            |e| self.past_keep(e),
+        ))
     }
 
-    /// (S2 v1.33) [`Self::entries_past`] from where the replica's last read stopped: [`past_from`].
+    /// (S2 v1.33) [`Self::entries_past`] from where the replica's last read stopped: [`past_from`], to the same linked
+    /// tip and with the same filter.
     fn entries_past_from(
         &self,
         reads: &[pe_seams::ChainRead],
         below: Frame,
     ) -> Option<Vec<(MemberKey, pe_seams::ChainId, u64, Frame)>> {
-        Some(past_from(&self.log, reads, below, |e| {
-            let place = (!(self.cfg.first_phase)(e)).then(|| pe_seams::gov_place(e));
-            self.fold.is_member_at_place(&e.entry.author, e.entry.stamp, place.as_ref())
-        }))
+        Some(past_from(
+            &self.log,
+            reads,
+            below,
+            |k| self.linked_seq(k),
+            |k, s, id| self.path_high_at(k, s, id),
+            |e| self.past_keep(e),
+        ))
     }
 
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final
@@ -5838,8 +5896,9 @@ struct RangeJob {
 }
 
 /// (S2 v1.29; the rung-2 item) Each chain's entries in `log` past `heads` (from a chain's start where `heads` doesn't
-/// name its id), read by seq ([`ChainLog::after_by_seq`]) so a fork or a hole past the head doesn't stop it, with a
-/// stamp below `below`, as (chain, seq, stamp), sorted (@shader-lang's read). A key whose chain id `heads` names under
+/// name its id) and up to its linked tip `tip` (the hostile-hole item: nothing past it is served yet), read by seq
+/// ([`ChainLog::after_by_seq`]) so a fork past the head doesn't stop it, with a stamp below `below`, as (chain, seq,
+/// stamp), sorted (@shader-lang's read). A key whose chain id `heads` names under
 /// another author is skipped, as a cut skips it (`cuts::build`: it can't link to the real chain's start, so no cut
 /// includes those entries), or a forger's entries would be noted as the honest chain's (@shader-lang's review of
 /// 0e35326cc). Only the entries `keep` passes: the member filter's served ones (M2 F4b).
@@ -5848,14 +5907,18 @@ struct RangeJob {
 /// or above `below`. It rests on one invariant: a chain's served stamps never go down along its seqs (a back-stamped
 /// entry is void and never served; `Node::repredict` asserts it as it records the chain's high stamp). So every served
 /// entry past that seq, on any branch, is stamped at or above `below`, and the read costs the answer, not the chain's
-/// whole tail. A back-stamped entry past that seq is no longer listed: it was never served.
+/// whole tail. A back-stamped entry past that seq is no longer listed: it was never served. Stopping at `tip` too
+/// leaves out only entries not served yet, so the donor's history ask, which shares this read, loses nothing this
+/// machine has stepped.
 pub(crate) fn past_by_chain(
     log: &ChainLog,
     heads: &[pe_seams::ChainHead],
     below: Frame,
+    tip: impl Fn(&ChainKey) -> u64,
+    path: impl Fn(&ChainKey, u64, &pe_seams::EntryRef) -> Option<Frame>,
     keep: impl Fn(&SignedEntry) -> bool,
 ) -> Vec<(pe_seams::ChainId, u64, Frame)> {
-    past_by_chain_counted(log, heads, below, keep).0
+    past_by_chain_counted(log, heads, below, tip, path, keep).0
 }
 
 /// [`past_by_chain`], with how many entries it read (tests: the read costs the answer).
@@ -5863,6 +5926,8 @@ pub(crate) fn past_by_chain_counted(
     log: &ChainLog,
     heads: &[pe_seams::ChainHead],
     below: Frame,
+    tip: impl Fn(&ChainKey) -> u64,
+    path: impl Fn(&ChainKey, u64, &pe_seams::EntryRef) -> Option<Frame>,
     keep: impl Fn(&SignedEntry) -> bool,
 ) -> (Vec<(pe_seams::ChainId, u64, Frame)>, usize) {
     let mut out = Vec::new();
@@ -5884,13 +5949,19 @@ pub(crate) fn past_by_chain_counted(
         {
             out.push((key.chain, from + 1, low));
         }
-        for (_, es) in log.after_by_seq(&key, from) {
+        let top = tip(&key);
+        let mut highs = BTreeMap::new();
+        for (_, es) in log.after_by_seq(&key, from).take_while(|(s, _)| *s <= top) {
             read += es.len();
             if es.iter().all(|e| e.entry.stamp >= below) {
                 break;
             }
-            let past = es.into_iter().filter(|e| e.entry.stamp < below && keep(e));
-            out.extend(past.map(|e| (key.chain, e.entry.seq, e.entry.stamp)));
+            for e in es {
+                let back = back_stamped(log, &key, e, &path, &mut highs);
+                if e.entry.stamp < below && !back && keep(e) {
+                    out.push((key.chain, e.entry.seq, e.entry.stamp));
+                }
+            }
         }
     }
     out.sort();
@@ -5902,14 +5973,18 @@ pub(crate) fn past_by_chain_counted(
 /// every seq past its `after`; any other chain from its start. A chain is a read's when its id and author both match;
 /// one whose id a read names under another author is skipped, as a named head does in [`past_by_chain`]. The same stop:
 /// a chain's walk past `after` ends at its first seq whose entries are all stamped at or past `below` (stamps rise with
-/// seq on a chain).
+/// seq on a chain). Nothing past the chain's linked tip `tip` is read, in a hole range or past `after` (the
+/// hostile-hole item): it isn't served yet, and the reader's `after` never passes it, so the read after it links finds
+/// it.
 pub(crate) fn past_from(
     log: &ChainLog,
     reads: &[pe_seams::ChainRead],
     below: Frame,
+    tip: impl Fn(&ChainKey) -> u64,
+    path: impl Fn(&ChainKey, u64, &pe_seams::EntryRef) -> Option<Frame>,
     keep: impl Fn(&SignedEntry) -> bool,
 ) -> Vec<(MemberKey, pe_seams::ChainId, u64, Frame)> {
-    past_from_counted(log, reads, below, keep).0
+    past_from_counted(log, reads, below, tip, path, keep).0
 }
 
 /// [`past_from`], with how many entries it read (tests: the read costs what's new, not the chain).
@@ -5917,6 +5992,8 @@ pub(crate) fn past_from_counted(
     log: &ChainLog,
     reads: &[pe_seams::ChainRead],
     below: Frame,
+    tip: impl Fn(&ChainKey) -> u64,
+    path: impl Fn(&ChainKey, u64, &pe_seams::EntryRef) -> Option<Frame>,
     keep: impl Fn(&SignedEntry) -> bool,
 ) -> (Vec<(MemberKey, pe_seams::ChainId, u64, Frame)>, usize) {
     let mut out = Vec::new();
@@ -5927,9 +6004,10 @@ pub(crate) fn past_from_counted(
             continue;
         }
         let mut groups: Vec<Vec<&SignedEntry>> = Vec::new();
+        let top = tip(&key);
         if let Some(r) = named {
             for &(from, to) in &r.holes {
-                let inside = log.after_by_seq(&key, from.saturating_sub(1)).take_while(|(s, _)| *s < to);
+                let inside = log.after_by_seq(&key, from.saturating_sub(1)).take_while(|(s, _)| *s < to && *s <= top);
                 groups.extend(inside.filter(|(s, _)| *s >= from).map(|(_, es)| es));
             }
         }
@@ -5944,22 +6022,75 @@ pub(crate) fn past_from_counted(
         {
             out.push((key.author, key.chain, floor, low));
         }
-        for (_, es) in log.after_by_seq(&key, from) {
+        for (_, es) in log.after_by_seq(&key, from).take_while(|(s, _)| *s <= top) {
             let done = es.iter().all(|e| e.entry.stamp >= below);
             groups.push(es);
             if done {
                 break;
             }
         }
+        let mut highs = BTreeMap::new();
         for es in groups {
             read += es.len();
-            let past = es.into_iter().filter(|e| e.entry.stamp < below && keep(e));
-            out.extend(past.map(|e| (key.author, key.chain, e.entry.seq, e.entry.stamp)));
+            for e in es {
+                let back = back_stamped(log, &key, e, &path, &mut highs);
+                if e.entry.stamp < below && !back && keep(e) {
+                    out.push((key.author, key.chain, e.entry.seq, e.entry.stamp));
+                }
+            }
         }
     }
     out.sort();
     out.dedup();
     (out, read)
+}
+
+/// (The hostile-hole item; @design-reviewer's rule, with @fable-reviewer and @engine-architect, 2026-12-17) Whether `e`
+/// is back-stamped: stamped below its chain's highest stamp through its predecessor, along its own links
+/// ([`ChainLog::high_through`]; where the predecessor is at or below the floor, the pruned entries' high,
+/// [`ChainLog::pruned_high`]). Such an entry is void wherever it links, so `entries_at` never serves it, and a copy that
+/// never links (a fork's loser) is judged the same way. Judged on the stamps, with no record the trim drops: a void's
+/// record (`void_reasons`) goes once the kept frame passes its stamp, while the entry stays at the tip. The predecessor's
+/// stamp alone isn't enough (seq n void at 5, then n + 1 at 6 below the high of 10). `highs` holds, for one read, each
+/// entry's high through itself. The entry's own slot on the node's path answers first (below). Otherwise the
+/// predecessor's high comes from, in turn: that cache; the node's predicted path
+/// (`path`, [`Node::path_high`]: one lookup, and the only answer on a joiner, whose log holds nothing below its base
+/// head, @fable-reviewer); the floor's pruned high where the predecessor is the floor entry itself (@design-reviewer's
+/// Low: not any entry at or below the floor); a walk back along the log, which starts from the pruned high, so an
+/// entry held below the floor with a held predecessor off the path is judged against later stamps (the read's
+/// stand-in item below the floor covers that range anyway). A high not known answers false: listed, the safe side,
+/// and the node, knowing no high either, serves it.
+fn back_stamped(
+    log: &ChainLog,
+    key: &ChainKey,
+    e: &SignedEntry,
+    path: &impl Fn(&ChainKey, u64, &pe_seams::EntryRef) -> Option<Frame>,
+    highs: &mut BTreeMap<pe_seams::EntryRef, Frame>,
+) -> bool {
+    // The node's slot for the entry itself, when it linked on the path: the high a back-stamp was judged against
+    // (above its stamp), or a served entry's high through itself (never above it). A void entry is in no frame's list,
+    // so the trim never prunes it: once its served neighbours are pruned it sits below the floor with its predecessor
+    // gone, and only this slot still judges it (@fable-reviewer and @engine-architect, 2026-12-17).
+    if let Some(h) = path(key, e.entry.seq, &e.id()) {
+        highs.insert(e.id(), h.max(e.entry.stamp));
+        return e.entry.stamp < h;
+    }
+    let before = e.entry.prev.and_then(|p| {
+        if let Some(h) = highs.get(&p) {
+            return Some(*h);
+        }
+        let seq = e.entry.seq.checked_sub(1)?;
+        let at_floor = seq == log.floor(key) && log.floor_id(key) == Some(p);
+        let h = path(key, seq, &p)
+            .or_else(|| if at_floor { log.pruned_high(key) } else { None })
+            .or_else(|| log.high_through(key, p));
+        if let Some(h) = h {
+            highs.insert(p, h);
+        }
+        h
+    });
+    highs.insert(e.id(), before.map_or(e.entry.stamp, |h| h.max(e.entry.stamp)));
+    before.is_some_and(|h| e.entry.stamp < h)
 }
 
 /// The member filter's judgement (M2 F4b): of frame `f`'s entries `v`, in order, those whose author is a member at

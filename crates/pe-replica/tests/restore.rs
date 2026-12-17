@@ -51,6 +51,8 @@ fn pit() -> World {
 #[derive(Default)]
 struct Source {
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
+    /// Reads by chain (`entries_past_from`, pe-agree's walk over these entries); off: a source that can't tell.
+    by_chain: bool,
     changed: Option<Frame>,
     /// The history horizon it gives (P2), and the tail the replica last asked it to keep entries from.
     horizon: Option<Frame>,
@@ -135,6 +137,45 @@ impl EntrySource for Source {
     fn keep_from(&mut self, tail: Frame) {
         self.tail = Some(tail);
         self.tails.push(tail);
+    }
+    fn entries_past_from(
+        &self,
+        reads: &[pe_seams::ChainRead],
+        below: Frame,
+    ) -> Option<Vec<(pe_seams::MemberKey, pe_seams::ChainId, u64, Frame)>> {
+        if !self.by_chain {
+            return None;
+        }
+        type BySeq<'a> = BTreeMap<u64, Vec<&'a SignedEntry>>;
+        let mut chains: BTreeMap<(pe_seams::ChainId, pe_seams::MemberKey), BySeq> = BTreeMap::new();
+        for e in self.entries.values().flatten() {
+            chains.entry((e.entry.chain, e.entry.author)).or_default().entry(e.entry.seq).or_default().push(e);
+        }
+        let mut out = Vec::new();
+        for ((chain, author), by_seq) in &chains {
+            let named = reads.iter().find(|r| r.chain == *chain && r.author == *author);
+            if named.is_none() && reads.iter().any(|r| r.chain == *chain) {
+                continue;
+            }
+            let mut groups = Vec::new();
+            for &(from, to) in named.map_or(&[][..], |r| &r.holes[..]) {
+                groups.extend(by_seq.range(from..to).map(|(_, es)| es));
+            }
+            for (_, es) in by_seq.range(named.map_or(0, |r| r.after) + 1..) {
+                groups.push(es);
+                if es.iter().all(|e| e.entry.stamp >= below) {
+                    break;
+                }
+            }
+            for es in groups {
+                out.extend(
+                    es.iter().filter(|e| e.entry.stamp < below).map(|e| (*author, *chain, e.entry.seq, e.entry.stamp)),
+                );
+            }
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
     }
     fn void_reason(&self, entry: &pe_seams::EntryRef) -> Option<pe_seams::agree::VoidReason> {
         self.voids.get(entry).copied()
@@ -8191,4 +8232,51 @@ fn the_outcome_floor_changes_nothing_agreed() {
     assert_eq!((u.from, u.to, u.repaired_at.frame), (Frame(g), floor, t), "{u:?}");
     let span = run.s.entries.range(Frame(g)..floor).map(|(_, es)| es.len() as u64).sum::<u64>();
     assert!(c.swap_below_outcomes_floor >= span, "{c:?}, {span} entries in the span");
+}
+
+/// (The hostile-hole item, row (b) after a world taken; @coordinator-opus's ruling and @fable-reviewer, 2026-12-17) A
+/// history job's swap is a world taken's install: it resets the lacked note's by-chain reads to the image's heads. An
+/// entry stamped below the swap's base that reaches this member after it (a fill: a desync take's base is bounded by
+/// the taker's live frame, not its settled frame, so an honest late entry can land below it) comes with its change
+/// report and is noted lacked, exactly it, read from the image's heads. The push at 42 is held back from this member
+/// and from the donor, whose image at 48 lacks it too; the source's settled frame is 0, below the base. Red with the
+/// swap's reset taken out (diverge/hole-swap-red): the read starts from no heads and notes every entry below the base.
+#[test]
+fn after_a_history_swap_a_fill_below_its_base_is_noted_from_the_image_s_heads() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(42));
+    let mut live = live.with_reruns().with_swaps(15);
+    s.by_chain = true;
+    drive(&mut live, &mut s, 160, Some(0), None);
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, Some(42));
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    assert_eq!(g, Frame(48), "the image at 48, above the source's settled frame (0) and the held push at 42");
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs), "the job is based");
+    let mut present = 160;
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "swapped: {:?}", live.reruns());
+    let status = |live: &ReplicaImpl<PeWorld>| pe_seams::Replica::rerun_status(live);
+    assert_eq!(status(&live).lacked_from, None, "nothing lacked before the fill");
+    let (noted, faults) = (live.reruns().lacked_noted, live.faults());
+    let push = late.expect("the push at 42");
+    s.add(push.clone());
+    s.changed = Some(Frame(42));
+    for _ in 0..4 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    println!(
+        "after the swap at base {g:?}: lacked from {:?}, {} noted, faults {}",
+        status(&live).lacked_from,
+        live.reruns().lacked_noted - noted,
+        live.faults() - faults
+    );
+    assert_eq!(live.faults(), faults, "a fill below the base is no fault");
+    assert_eq!(status(&live).lacked_from, Some(Frame(42)), "the fill is noted lacked at its stamp");
+    assert_eq!(live.reruns().lacked_noted - noted, 1, "exactly the fill, read from the image's heads");
 }

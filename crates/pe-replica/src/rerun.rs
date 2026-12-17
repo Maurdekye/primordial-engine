@@ -801,6 +801,10 @@ pub struct RerunCounts {
     /// to the fetch's base while the note still reads below the join's import). One outside a fetch or the 60 s after
     /// a world was taken is worth a look.
     pub lacked_rereads_fetch: u64,
+    /// (The hostile-hole item) Entries `note_lacked`'s by-chain read put in the lacked set (each once), and those while
+    /// a history fetch's job ran: an entry past a hole is noted by the fill's change report, never before.
+    pub lacked_noted: u64,
+    pub lacked_noted_fetch: u64,
     /// With masked jobs on, how each job's masked chase went, by reason (L4's default-on piece 1).
     pub mask: MaskCounts,
 }
