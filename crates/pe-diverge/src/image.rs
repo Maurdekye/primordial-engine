@@ -81,14 +81,21 @@ pub enum ImageEvent {
     Lost { donor: MemberKey, why: String },
 }
 
-/// The joiner's fetch: the donor asked, the line and the frame bound, its offer once it came, and whether its parts
-/// are being pulled (the ladder's `repair` is then this fetch's).
+/// The joiner's fetch on one line: the asks that stand, the donor asked last (or whose offer is in hand), its offer
+/// once it came, and whether its parts are being pulled (the ladder's `repair` is then this fetch's). After a decline
+/// of the donor in hand, `donor` still names it until the next ask or offer; nothing reads it with no offer in hand.
+///
+/// (The deferred-donor item, @engine-architect's suggestion) An ask stands until its donor offers, refuses, is declined
+/// ([`Diverge::refuse_offer`]) or the fetch ends, so a donor pe-app deferred and moved on from can still answer: its
+/// offer is taken like the last-asked donor's. One ask per donor, the newest bounds: the asks are bounded by the
+/// members asked. Accepting an offer, or a fetch ending (its import over, or a newer ask on another line), drops them
+/// all.
 #[derive(Clone, Debug)]
 pub(crate) struct Fetch {
     pub(crate) donor: MemberKey,
     pub(crate) line: LineId,
-    pub(crate) at_or_below: Frame,
-    pub(crate) at_least: Option<Frame>,
+    /// Each standing ask's bounds: at or below, at least.
+    pub(crate) asks: BTreeMap<MemberKey, (Frame, Option<Frame>)>,
     pub(crate) offer: Option<ImageAt>,
     pub(crate) importing: bool,
     /// (M2 A4) Accepted as a history fetch ([`Diverge::accept_history`]): the pull ends in a re-run job's base.
@@ -111,8 +118,9 @@ pub(crate) struct Images {
 impl Diverge {
     /// Joiner: ask `from` for its image at the newest frame it keeps at or below `at_or_below` on `line`, and at or
     /// above `at_least` when given (a join's own `Admit` stamp: an image below it would lack this member's membership
-    /// and hands, @engine-architect's fix (a); `None` for a history fetch). An offer outside the bounds is stale. A
-    /// fetch under way (an ask, an offer, or an import's pull) is dropped first: the newest ask is the one answered.
+    /// and hands, @engine-architect's fix (a); `None` for a history fetch). An offer outside the bounds is stale. The
+    /// asks already out on the same line stand beside it (a donor asked again gets these bounds, and its offer in hand,
+    /// if any, is dropped); an import's pull, or a fetch on another line, is dropped first.
     pub fn ask_image(
         &mut self,
         from: MemberKey,
@@ -122,9 +130,24 @@ impl Diverge {
         now: HostTime,
     ) {
         let _ = now;
-        self.drop_image_fetch();
-        let fetch = Fetch { donor: from, line, at_or_below, at_least, offer: None, importing: false, history: false };
-        self.images.joiner = Some(fetch);
+        match self.images.joiner.as_mut().filter(|f| f.line == line && !f.importing) {
+            Some(f) => {
+                if f.offer.is_some() && f.donor == from {
+                    f.offer = None;
+                }
+                // An offer in hand from another donor stays: pe-app hasn't read it yet, and takes or declines it.
+                if f.offer.is_none() {
+                    f.donor = from;
+                }
+                f.asks.insert(from, (at_or_below, at_least));
+            }
+            None => {
+                self.drop_image_fetch();
+                let asks = BTreeMap::from([(from, (at_or_below, at_least))]);
+                let fetch = Fetch { donor: from, line, asks, offer: None, importing: false, history: false };
+                self.images.joiner = Some(fetch);
+            }
+        }
         self.send(from, Msg::ImageAsk { at: Key::new(line, at_or_below), root: Hash::ZERO, at_least });
     }
 
@@ -142,6 +165,8 @@ impl Diverge {
         let Some(f) = self.images.joiner.as_mut().filter(|f| f.donor == donor && !f.importing) else { return };
         let Some(at) = f.offer.clone() else { return };
         f.importing = true;
+        // The other asks are over: an offer from any of them now is stale.
+        f.asks.clear();
         f.history = history;
         self.drop_ladder_work();
         let heads = at.heads.iter().map(|(h, _)| *h).collect();
@@ -190,9 +215,16 @@ impl Diverge {
         self.accept(donor, replica, now, true);
     }
 
-    /// Joiner: refuse `donor`'s offer (a check failed); the fetch forgets it, and pe-app asks the next donor.
+    /// Joiner: decline `donor` (its offer failed a check, or pe-app gave it up or lost its link): its offer in hand,
+    /// if any, and its standing ask are dropped, and the other asks stand (@engine-architect: every offer put in hand
+    /// ends in an accept or this, so none blocks a later one). Nothing during an import.
     pub fn refuse_offer(&mut self, donor: MemberKey) {
-        if self.images.joiner.as_ref().is_some_and(|f| f.donor == donor && f.offer.is_some() && !f.importing) {
+        let Some(f) = self.images.joiner.as_mut().filter(|f| !f.importing) else { return };
+        f.asks.remove(&donor);
+        if f.donor == donor {
+            f.offer = None;
+        }
+        if f.asks.is_empty() && f.offer.is_none() {
             self.images.joiner = None;
         }
     }
@@ -317,42 +349,48 @@ impl Diverge {
         }
     }
 
-    /// Joiner: an offer on the repair lane. Only the asked donor's, for the line asked, at or below the frame asked,
-    /// and only while no offer is in hand: anything else is stale.
+    /// Joiner: an offer on the repair lane. Only from a donor whose ask stands, for the line asked, within that ask's
+    /// bounds, and only while no offer is in hand and nothing is imported: anything else is stale. The first such
+    /// offer is the one in hand; a later one doesn't replace it (@engine-architect, @diverge-eng: the `Admit` floor
+    /// already makes any of them good enough, and a replacement would race pe-app's checks). Such a later offer's ask
+    /// is over (its donor won't send again; @diverge-eng's Low): pe-app asks that donor again if it needs it.
     pub(crate) fn on_image_at(&mut self, donor: MemberKey, msg: Msg) {
         let Msg::ImageAt { at: cut, root, sig, heads } = msg else { return };
-        let Some(f) = self.images.joiner.as_mut().filter(|f| {
-            f.donor == donor
-                && f.line == cut.line
-                && cut.frame <= f.at_or_below
-                && f.at_least.is_none_or(|l| cut.frame >= l)
-                && f.offer.is_none()
-                && !f.importing
-        }) else {
+        let fits = |f: &Fetch| {
+            f.asks.get(&donor).is_some_and(|(below, least)| cut.frame <= *below && least.is_none_or(|l| cut.frame >= l))
+        };
+        let Some(f) =
+            self.images.joiner.as_mut().filter(|f| f.line == cut.line && fits(f) && f.offer.is_none() && !f.importing)
+        else {
+            if let Some(f) = self.images.joiner.as_mut().filter(|f| f.line == cut.line && f.offer.is_some()) {
+                f.asks.remove(&donor);
+            }
             self.counters.stale_replies += 1;
             return;
         };
         let at = ImageAt { line: cut.line, frame: cut.frame, root, sig, heads };
+        f.donor = donor;
+        f.asks.remove(&donor);
         f.offer = Some(at.clone());
         self.images.events.push(ImageEvent::Offered { donor, at });
     }
 
-    /// Joiner: a refusal on the repair lane, for the ask out to that donor (no offer in hand yet).
+    /// Joiner: a refusal on the repair lane, for an ask that stands to that donor: that ask is over, the others stand.
     pub(crate) fn on_image_refused(&mut self, donor: MemberKey, line: LineId, why: ImageRefusal) {
-        let asked = self
-            .images
-            .joiner
-            .as_ref()
-            .is_some_and(|f| f.donor == donor && f.line == line && f.offer.is_none() && !f.importing);
-        if !asked {
+        let stands = |f: &Fetch| f.line == line && f.asks.contains_key(&donor) && !f.importing;
+        let Some(f) = self.images.joiner.as_mut().filter(|f| stands(f)) else {
             self.counters.stale_replies += 1;
             return;
+        };
+        f.asks.remove(&donor);
+        if f.asks.is_empty() && f.offer.is_none() {
+            self.images.joiner = None;
         }
-        self.images.joiner = None;
         self.images.events.push(ImageEvent::Refused { donor, why });
     }
 
-    /// The accepted image's pull ended: `Imported`, `ImportFailed` or `Lost`. Its repair is dropped by the caller.
+    /// The accepted image's pull ended: `Imported`, `ImportFailed` or `Lost`. Its repair is dropped by the caller. The
+    /// fetch ends with it (its other asks went at the accept): pe-app asks again if it needs another image.
     pub(crate) fn image_ended(&mut self, ev: impl FnOnce(MemberKey) -> ImageEvent) {
         let Some(f) = self.images.joiner.take() else { return };
         let ev = ev(f.donor);
