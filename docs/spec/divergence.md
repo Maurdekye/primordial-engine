@@ -164,7 +164,10 @@ or doesn't bring the pairs in step, leaves the episode standing (`TakeFailed`).
 **The pull** is always a whole image at a signed frame now: every leaf and the physics image, imported from empty,
 checked against the signed root, as a join's (4.5c). The rest of this section is the pull's machinery, written when
 rung 2 descended toward a final cut `C`. Read `C` as the signed frame and its root, and "voters" as the members asked.
-The descent that fetches only what differs comes back as the tree-walk diff, a follow-up within M2 [C].
+The descent that fetches only what differs was measured and not built (the tree-walk diff item, 2026-12-17: at 500
+balls a take is 1.57 MB of physics, always whole, and 0.69 MB of records; a base of mine at exactly g existed in 1 of 3
+takes). What it would have given the bundle, the leaves that differed, comes from a local compare instead: the
+bundle-only diff (6) [C].
 
 1. **Choose a source:** one of the voters of `C`, the members that hold its root. Prefer the lowest measured
    delay; on a timeout of `T_peer`, the next one. A source is trusted for nothing: every byte is checked against
@@ -585,13 +588,31 @@ player chooses.
 ## 6. The fault bundle
 
 Written once per episode when it decides (rung 0, with the replay evidence), and at a rung-2 cure (rung 2, naming its
-sources). A rung-1 cure writes none. Format version 7; the name is `fault-<line4>-<at>-r<rung>.pefault`.
+sources). A rung-1 cure writes none. Format version 8; the name is `fault-<line4>-<at>-r<rung>.pefault`.
 
 **Contents** (`FaultBundle`):
 - the engine build, platform and self-test line (filled by pe-app), and the session's line;
 - `at`, the signature frame the desync was found at (k); the members I was desynced with there; my root there and
   the first peer's; the last frame I was in step with it (j), if any;
-- the differing leaves and their records under each root, when known (the tree-walk diff; empty with a whole image);
+- rung 2's differing leaves (version 8, the bundle-only diff; `diff_kind`: unknown, named or sets differ), and
+  their records under each root (none filled yet). A take is fetched as history at the image's signed frame g. When
+  this machine accepts the offer it pins its own state at g (`Replica::keep_diff_base`, replica.md's history fetch):
+  the ring's key there, as its live line stepped it, with the entry set it stepped; a re-step through g replaces it.
+  Just before the take's job swaps in, the replica compares the pin with the job's checked base (the image's state at
+  g): different entry sets answer **sets differ** and name no leaf, since a late entry makes the states differ
+  wherever it acted (@fable-reviewer); equal sets are compared leaf by leaf by their hashes, descending the two
+  objects tries only where they differ (`Replica::differing_at`, S2 v1.35), and the leaves are **named**: the config,
+  each table, each domain's `physics_global` and each object that differs or that only one side has. No hold, no
+  re-step and no serve guard: nothing is served from it. It is **unknown** when no state of mine was kept at g as my
+  line stepped it (its key there lacked its rows or was a preview's, my line was already past the ring's dense keys
+  at the pull's start, or another job's swap replaced g), or the job ended without its swap. pe-app counts unknown
+  and sets-differ bundles in its per-member report (`bundles_differing_unknown`, `bundles_sets_differ`). The pin and
+  the compare run on the tick, once per take (at 500 balls at most 16 µs and 0.67 ms; replica.md's history fetch).
+  In pe-app's nine rung-2 takes (its fault rows) the pull started 4 to 10 frames past g; eight were named, and the slow-link
+  one is unknown, its key at g lacking rows a re-step left unwritten [V, release, 2026-12-17; pe-replica's `the_tree_compare_names_exactly_the_leaves_that_differ`,
+  `a_take_whose_image_holds_an_entry_my_state_lacked_says_the_sets_differ` and
+  `a_late_entry_below_a_pinned_frame_re_steps_it_and_the_diff_compares_the_line_as_it_stands`; pe-app's
+  injected-fault row: the injected ball is named];
 - the rung (0, 1 or 2), the members a world was taken from, in order, and the time taken;
 - **the replay evidence** (D7): the base's frame and my root there; my whole state there (`BaseState`: the base's
   frame and heads, root, domain, the world's rate, every record with its proof, and the physics image; its own format

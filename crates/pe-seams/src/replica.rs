@@ -802,6 +802,21 @@ pub enum ImportError {
 
 // ---- the trait -----------------------------------------------------------------------------------------------------
 
+/// (S2 v1.35, the bundle-only diff) [`Replica::differing_at`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffAt {
+    /// The leaves my state differs in, in key order: a record whose bytes differ, a leaf only one side has, and a
+    /// domain's physics whose `physics_global` differs. Empty when my state there is the image's.
+    Leaves(Vec<LeafKey>),
+    /// My entry set at the frame isn't the image's (its heads): a late entry, either way, makes the two states differ
+    /// where it acted, so no leaf is named and none is blamed (@fable-reviewer's set check).
+    SetsDiffer,
+    /// The take's history job hasn't swapped in yet: ask again later.
+    NotYet,
+    /// Unknown: no take's job is known at the frame, or my own state there wasn't kept as it stepped.
+    Gone,
+}
+
 /// (M2 F6 E) [`Replica::hold_at`]'s answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoldAt {
@@ -945,6 +960,31 @@ pub trait Replica: Send {
 
     /// The canonical physics transfer of a held root: rung 2's and a joiner's donor side.
     fn physics_image(&self, root: &Hash) -> Option<PhysicsImage>;
+
+    /// (S2 v1.35; divergence.md 6, the bundle-only diff) What my own state at the start of `frame` differed in from a
+    /// desync take's image there, for rung 2's fault bundle. The take is fetched as history
+    /// ([`Replica::rerun_from_signed`] at `frame`), and its pull pinned my state there ([`Replica::keep_diff_base`]):
+    /// just before its job swaps in, the replica compares the pinned state with the job's checked base (the image's
+    /// state): different entry sets answer [`DiffAt::SetsDiffer`], equal ones are compared leaf by leaf by their
+    /// hashes. No hold, no re-step, no serve guard: nothing is served from it and nothing depends on it but the bundle.
+    /// [`DiffAt::NotYet`] while that job runs and hasn't swapped; [`DiffAt::Leaves`] or [`DiffAt::SetsDiffer`] after
+    /// the swap, until the next history job starts; [`DiffAt::Gone`] when no such job is known, when no state of mine
+    /// was pinned at `frame` as my line stepped it (its key there a preview's, lacking rows a re-step left unwritten,
+    /// or a replaced line's; my line past the ring's keys there at the pull's start; another job's swap over it), or
+    /// when a tree couldn't be read. The default keeps none.
+    fn differing_at(&self, frame: Frame) -> DiffAt {
+        let _ = frame;
+        DiffAt::Gone
+    }
+
+    /// (S2 v1.35, the bundle-only diff) Pin my own state at `at`, a desync take's image frame, from its pull's start
+    /// until its history job ends, for [`Replica::differing_at`]: the keyframe my live line keeps there now (the
+    /// ring thins it long before a slow fetch's job swaps in), or the state at `at` as my line steps it, when it
+    /// trails. No hold, no re-step, no serve guard. `None` releases a pin no job has taken up (a pull that failed); a
+    /// pin is released anyway at its job's end and replaced by the next. The default keeps none.
+    fn keep_diff_base(&mut self, at: Option<Frame>) {
+        let _ = at;
+    }
 
     /// The roots this member is serving to a resync or a join, as a donor (S2 v1.9; F3, a slow member's resync from
     /// the newest final cut, @diverge-eng's slow-member design v2 S4). A whole-state fetch can outlast `T_keep`, past

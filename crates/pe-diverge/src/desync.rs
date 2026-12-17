@@ -113,6 +113,9 @@ pub(crate) struct Episode {
     /// a rung-2 cure's bundle names them too.
     named: Option<(Vec<MemberKey>, Desync)>,
     took_from: Vec<MemberKey>,
+    /// (The bundle-only diff) What the replica found of my state at the world taken's frame, when it answered
+    /// `Leaves` or `SetsDiffer`; `None` while unknown.
+    pub(crate) differing: Option<pe_seams::DiffAt>,
     /// Every pair this machine has compared, as last read: the groups of step 2 are found in it.
     view: Vec<PairView>,
     /// The self-check's outcome once it ran (passed), at most once an episode.
@@ -187,6 +190,7 @@ impl Diverge {
                 bundled: false,
                 named: None,
                 took_from: Vec::new(),
+                differing: None,
                 view: Vec::new(),
                 self_check: None,
                 waiting: None,
@@ -251,6 +255,15 @@ impl Diverge {
                     rung: 2,
                     sources: ep.took_from,
                     nanos_taken: taken,
+                    diff_kind: match &ep.differing {
+                        Some(pe_seams::DiffAt::Leaves(_)) => crate::DiffKind::Named,
+                        Some(pe_seams::DiffAt::SetsDiffer) => crate::DiffKind::SetsDiffer,
+                        _ => crate::DiffKind::Unknown,
+                    },
+                    differing: match ep.differing {
+                        Some(pe_seams::DiffAt::Leaves(leaves)) => leaves,
+                        _ => Vec::new(),
+                    },
                     ..FaultBundle::default()
                 });
             }
@@ -555,6 +568,7 @@ impl Diverge {
         let at_least = (!ep.not_kept).then_some(at);
         ep.step = Step::Taking { from: from.clone(), asked: now };
         ep.took_from = from.clone();
+        ep.differing = None;
         ep.cure = None;
         ep.waiting = None;
         ep.refused_takers.clear();

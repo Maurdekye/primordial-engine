@@ -2651,6 +2651,24 @@ The user's C5 (b): a member fetching history below its base never freezes. The i
   of present (`T_join`), then is fed as it stands, later links coming as changes; a frame the source answers `None`
   for at or above its kept start waits too, and one below it is a dropped feed (@world-chunks; @api-eng's e2e run,
   where the first feed came before the relink and failed).
+- **The bundle-only diff** (S2 v1.35; coordinator ruling 2026-12-17, the pin): when pe-diverge accepts a take's
+  offer at g it pins my state there (`Replica::keep_diff_base(Some(g))`): a copy-on-write clone of the ring's key at
+  exactly g, as my live line stepped it (none a preview saved, none with rows a re-step left unwritten, none of a
+  replaced line), with the entry set it stepped (its absolute heads). My line is then a few frames past g, inside the
+  ring's dense keys, which it thins long before a slow fetch's job swaps in. While my line trails g, it saves g as it
+  steps it; a re-step through g (a rollback for a late entry below it) replaces the pinned state, so the pin is the
+  line as it stands; another job's swap over g makes it unknown. Just before this job's swap installs, the replica
+  compares the pin with the job's checked base: if my entry set isn't the image's heads it answers `SetsDiffer` (a
+  late entry, either way, makes the states differ where it acted, so no leaf is blamed; @fable-reviewer), else the
+  two trees descended together where their hashes differ. It keeps the answer until the next history job starts
+  (`Replica::differing_at`: `NotYet` while the job runs, `Leaves` or `SetsDiffer` after its swap, `Gone` when no
+  pinned state or no such job). The pin is one world model save, no physics image (the tree's `physics_global` leaf is
+  a record), released at the job's end, by `keep_diff_base(None)` (a pull that failed) or by the next pin: at most
+  687 KB of records at 500 balls (282 KB at 200, 23 KB at 8), shared copy-on-write with the live line, so less while
+  little moves [V, release fault rows, 2026-12-17; the physics image, 1.57 MB at 500 balls, isn't held]. On the tick
+  the clone took at most 16 µs and the compare at most 0.67 ms at 500 balls, once per take [V, same runs]. Counts:
+  `RerunCounts::diff_pins`, `diff_pins_known`, `diff_unknown`, and on the tick `diff_pin_ns_max` and
+  `diff_compare_ns_max`. pe-diverge puts the answer in a take's rung-2 bundle (divergence.md 6).
 - **The swap, a new history based at the signed frame g:** as any swap at T near the present, plus what an import at
   g would set: the image's heads become the absolute base (`import_chain_heads`, so the copy's signature records and
   every later one build on them), `imported`/`import_at`/`import_root` name it, and nothing of the replaced line's

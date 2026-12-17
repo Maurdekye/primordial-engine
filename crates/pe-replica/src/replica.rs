@@ -1756,6 +1756,20 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 A4) How this replica starts a history fetch's job, set with `rerun_start`; and that job while it runs.
     history_seed: Option<HistorySeed<W>>,
     history: Option<HistoryRun<W::Saved>>,
+    /// (S2 v1.35, the bundle-only diff) The last history job's base frame g, and what its swap found of my own state
+    /// at g against its image there ([`ReplicaImpl::note_history_diff`]): the leaves they differ in, sets that differ,
+    /// or unknown (`Gone`). Kept until the next history job starts, for [`Replica::differing_at`].
+    history_diff: Option<(Frame, pe_seams::DiffAt)>,
+    /// (The bundle-only diff) The frame g of a take's image, pinned from its pull's start
+    /// ([`Replica::keep_diff_base`]) or its history job's, and my own live line's state there, for the swap's diff:
+    /// the ring's keyframe at g when pinned, and again each time my live line steps through g before the swap (a
+    /// rollback's re-step included), so it is the state at g the swap replaces. The state is `None` while unknown: no
+    /// keyframe at g when pinned and my line hasn't stepped g since, or the state there was a late pose's preview's
+    /// or lacked its rows (E3). The ring thins a key at g long before a slow fetch's job swaps in, so the swap can't
+    /// read it there. With it, the entry set that state stepped ([`MySet`]), for @fable-reviewer's set check. One
+    /// world model save (its records; the tree's `physics_global` leaf is among them, so no physics image is kept),
+    /// released at the job's end, at the pin's release, or by the next pin.
+    diff_pin: Option<(Frame, Option<Pinned<W::Saved>>)>,
     /// (M2 F6) The last recheck asked ([`ReplicaImpl::recheck`]), and whether the change pending or followed up is the
     /// recheck's alone (no late entry came with it): a recheck that finds no base then loses nothing.
     recheck: Option<RecheckRun>,
@@ -2270,6 +2284,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_start: None,
             history_seed: None,
             history: None,
+            history_diff: None,
+            diff_pin: None,
             rerun_thread: None,
             reaper: crate::rerun::Reaper::default(),
             hold_thread: None,
@@ -3138,6 +3154,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// otherwise. `None` when no history job ran.
     fn end_history(&mut self) -> Option<bool> {
         let h = self.history.take()?;
+        self.release_diff_pin(h.base);
         self.put_back_superseded(h.superseded, h.lost);
         let mismatch = h.cell.mismatch.load(Ordering::SeqCst);
         if mismatch {
@@ -3271,6 +3288,81 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.reruns.deferred_dropped += 1;
     }
 
+    /// (S2 v1.35, the bundle-only diff) Before a history job's swap replaces my line: my line's state at the job's base
+    /// g (`diff_pin`: the ring's key there when the take's pull started, or saved as my live line last stepped g)
+    /// against the image's state there (the job's checked base). Different entry sets answer `SetsDiffer`; equal ones
+    /// are compared leaf by leaf by their hashes ([`differing_trees`]). Never a held root, never a re-step; a state a
+    /// late pose's preview wrote, one whose rows a re-step left unwritten (E3), a replaced line's, or none known at g,
+    /// leaves it unknown. Once per job, on the tick at its swap: a descent of the two trees where their hashes differ,
+    /// so its cost follows the differing objects. Only the take's own job reaches it: the history job is the replica's
+    /// one re-run job while it runs, and `install` takes `history` at any swap (@fable-reviewer's question). A pin at
+    /// another frame (a newer take's pull) is left alone (@design-reviewer's low).
+    fn note_history_diff(&mut self) {
+        let Some(h) = &self.history else { return };
+        if self.history_diff.as_ref().is_some_and(|(g, _)| *g == h.base) {
+            return;
+        }
+        let g = h.base;
+        let base = h.cell.base.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.0.clone());
+        let mut image_heads = h.heads.clone();
+        image_heads.sort_unstable_by_key(|h| h.chain);
+        let mine = match self.diff_pin.as_ref() {
+            Some((at, _)) if *at == g => self.diff_pin.take().and_then(|(_, mine)| mine),
+            _ => None,
+        };
+        let clock = std::time::Instant::now();
+        let answer = match (mine, base) {
+            (Some((_, MySet::Holed)), Some(_)) => pe_seams::DiffAt::SetsDiffer,
+            (Some((_, MySet::Heads(heads))), Some(_)) if heads != image_heads => pe_seams::DiffAt::SetsDiffer,
+            (Some((mine, MySet::Heads(_))), Some(theirs)) => {
+                match differing_trees(&*self.world.tree(&mine), &*self.world.tree(&theirs)) {
+                    Some(leaves) => pe_seams::DiffAt::Leaves(leaves),
+                    None => pe_seams::DiffAt::Gone,
+                }
+            }
+            _ => pe_seams::DiffAt::Gone,
+        };
+        let ns = costs::since(clock);
+        self.reruns.diff_compare_ns_max = self.reruns.diff_compare_ns_max.max(ns);
+        self.reruns.diff_unknown += u64::from(answer == pe_seams::DiffAt::Gone);
+        self.history_diff = Some((g, answer));
+    }
+
+    /// (The bundle-only diff) Pin my line's state at `g` for a take's diff (`diff_pin`): the ring's keyframe there, if
+    /// it keeps one my line stepped; else unknown until my line steps g (when it trails it).
+    fn release_diff_pin(&mut self, g: Frame) {
+        if self.diff_pin.as_ref().is_some_and(|(p, _)| *p == g) {
+            self.diff_pin = None;
+        }
+    }
+
+    fn pin_diff_base(&mut self, g: Frame) {
+        let clock = std::time::Instant::now();
+        let mine = (self.ring.get(g))
+            .filter(|k| k.handed() && !self.replaced_at(g))
+            .map(|k| (k.world.clone(), self.my_set(&k.vector)));
+        // Known too while my line trails g: it saves g as it steps it (`advance`).
+        let known = mine.is_some() || self.frame < g;
+        self.diff_pin = Some((g, mine));
+        self.reruns.diff_pins += 1;
+        self.reruns.diff_pins_known += u64::from(known);
+        self.reruns.diff_pin_ns_max = self.reruns.diff_pin_ns_max.max(costs::since(clock));
+    }
+
+    /// The entry set a state with vector `v` stepped, as absolute heads in chain order ([`MySet`]).
+    fn my_set(&self, v: &Vector) -> MySet {
+        if !self.holes(v).is_empty() {
+            return MySet::Holed;
+        }
+        match self.absolute_heads(v) {
+            Some(mut heads) => {
+                heads.sort_unstable_by_key(|h| h.chain);
+                MySet::Heads(heads)
+            }
+            None => MySet::Unknown,
+        }
+    }
+
     /// P4's swap (the note's 3.2; engine-architect's local re-base): the job's copy's state at T, installed as the
     /// live state there, then the live line re-steps T..present on the next advance (at most the swap window).
     /// - The world save restored and the copy's transfer restored IN PLACE (pe-physics's `restore_transfer`, so the
@@ -3294,6 +3386,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let below = if self.swap_at_floor { t < self.floor_frame() } else { t <= self.floor_frame() };
         if below || t > self.frame {
             return Installed::Stale;
+        }
+        self.note_history_diff();
+        // (The bundle-only diff) Another job's swap replaced my line over g: the pinned state is the replaced line's.
+        if let Some((g, mine)) = self.diff_pin.as_mut()
+            && *g >= job_low
+            && *g < t
+        {
+            *mine = None;
         }
         if self.recheck_only && self.recheck.as_ref().is_some_and(|r| r.armed && !r.status.done) {
             let (mut compared, mut differs) = (false, false);
@@ -3402,6 +3502,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // heads are the base every absolute head builds on (the signature records below included), and nothing of the
         // replaced line's records or modules is left (@engine-architect's design ruling, base at g).
         let history = self.history.take();
+        self.diff_pin = None;
         if let Some(h) = &history {
             self.imported = Some((h.at, h.root));
             self.import_at = Some(h.base);
@@ -5885,6 +5986,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.reruns.started += 1;
         self.reruns.history_started += 1;
         let at = import_at;
+        self.history_diff = None;
+        if self.diff_pin.as_ref().is_none_or(|(at, _)| *at != g) {
+            self.pin_diff_base(g);
+        }
         self.history =
             Some(HistoryRun { base: g, superseded, lost, at, root, heads, cell, open: false, gap_top, waiting: None });
         Ok(root)
@@ -5894,6 +5999,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// line as it is, nothing counted. The late changes it had superseded go back pending (@engine-architect's M1).
     pub fn cancel_history(&mut self) {
         let Some(h) = self.history.take() else { return };
+        self.release_diff_pin(h.base);
         self.drop_rerun();
         self.swap_wait = None;
         self.followup_start = false;
@@ -7366,6 +7472,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let t = probe.then(std::time::Instant::now);
                 self.keyframe(next);
                 keyframe_ns += t.map_or(0, costs::since);
+            }
+            // (The bundle-only diff) My line's state at a running history job's base, as it now stands.
+            if self.diff_pin.as_ref().is_some_and(|(at, _)| *at == next) {
+                let mine = (self.set_from.is_none() && self.stale_rows.is_none())
+                    .then(|| (self.world.save(), self.my_set(&self.vector)));
+                if let Some((_, pinned)) = self.diff_pin.as_mut() {
+                    *pinned = mine;
+                }
             }
             if owed {
                 // A grouped key's base isn't in its bytes: at most one whole image per statics generation, which
@@ -9671,6 +9785,25 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         })
     }
 
+    /// (S2 v1.35) Pin my state at a take's image frame from its pull's start, or release the pin.
+    fn keep_diff_base(&mut self, at: Option<Frame>) {
+        match at {
+            Some(g) if self.diff_pin.as_ref().is_none_or(|(p, _)| *p != g) => self.pin_diff_base(g),
+            Some(_) => {}
+            None if self.history.is_none() => self.diff_pin = None,
+            None => {}
+        }
+    }
+
+    /// (S2 v1.35) The diff the last history job's swap took at its base ([`ReplicaImpl::note_history_diff`]).
+    fn differing_at(&self, frame: Frame) -> pe_seams::DiffAt {
+        match &self.history_diff {
+            Some((g, answer)) if *g == frame => answer.clone(),
+            _ if self.history.as_ref().is_some_and(|h| h.base == frame) => pe_seams::DiffAt::NotYet,
+            _ => pe_seams::DiffAt::Gone,
+        }
+    }
+
     /// The roots being served (S2 v1.9). Only recorded: the release after the next vote or finalize keeps them, and
     /// drops a root a later call left out, so a call never changes what is held by itself, nor any root or vote.
     fn set_served(&mut self, roots: &[Hash]) {
@@ -9987,6 +10120,152 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             self.first = Some((self.frame, key));
         }
+    }
+}
+
+/// (The bundle-only diff) The entry set a pinned state stepped: its absolute heads in chain order, `Holed` when it
+/// lacks an entry below a head (it names a set it doesn't hold, so it differs from any signed one), or `Unknown` when
+/// it counts from an import whose heads aren't mine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MySet {
+    Heads(Vec<ChainHead>),
+    Holed,
+    Unknown,
+}
+
+/// A pinned state for the bundle-only diff: the world model's save and the entry set it stepped.
+type Pinned<S> = (S, MySet);
+
+/// (S2 v1.35, the bundle-only diff) The leaves two trees of one world differ in, in key order: the config, each table,
+/// each domain's `physics_global`, and each object whose leaf hash differs or that only one side has. The objects tries
+/// are descended together where their nodes' hashes differ, so the cost follows the differing objects, not the world.
+/// `None` when either side's world node can't be read: unknown, never "no difference" (@fable-reviewer's low).
+pub(crate) fn differing_trees(mine: &dyn Tree, theirs: &dyn Tree) -> Option<Vec<pe_seams::LeafKey>> {
+    use pe_seams::{LeafKey, Node, TreePath};
+    let mut out = BTreeSet::new();
+    let (Some(Node::World { config: ca, domains: da, .. }), Some(Node::World { config: cb, domains: db, .. })) =
+        (mine.node(&TreePath::World), theirs.node(&TreePath::World))
+    else {
+        return None;
+    };
+    if ca != cb {
+        out.insert(LeafKey::Config);
+    }
+    if let (Some(Node::Tables(ta)), Some(Node::Tables(tb))) =
+        (mine.node(&TreePath::Tables), theirs.node(&TreePath::Tables))
+    {
+        for i in 0..ta.len().max(tb.len()) {
+            if ta.get(i) != tb.get(i)
+                && let Ok(i) = u8::try_from(i)
+            {
+                out.insert(LeafKey::Table(i));
+            }
+        }
+    }
+    let (da, db): (BTreeMap<_, _>, BTreeMap<_, _>) = (da.into_iter().collect(), db.into_iter().collect());
+    for d in da.keys().chain(db.keys()).copied().collect::<BTreeSet<DomainId>>() {
+        if da.get(&d) == db.get(&d) {
+            continue;
+        }
+        let domain = |t: &dyn Tree| match t.node(&TreePath::Domain(d)) {
+            Some(Node::Domain { objects, physics, .. }) => Some((objects, physics)),
+            _ => None,
+        };
+        let (a, b) = (domain(mine), domain(theirs));
+        if a.map(|x| x.1) != b.map(|x| x.1) {
+            out.insert(LeafKey::Physics(d));
+        }
+        if a.map(|x| x.0) != b.map(|x| x.0) {
+            objects_differing(mine, theirs, d, pe_seams::Nibbles::default(), &mut out);
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
+/// [`differing_trees`]' descent below `prefix` of domain `d`'s objects tries: where both sides have an inner node of
+/// one prefix, only the children whose hashes differ; elsewhere (a leaf, an empty subtree, or path compression that
+/// differs) every leaf under the prefix on each side, compared by id and leaf hash.
+fn objects_differing(
+    mine: &dyn Tree,
+    theirs: &dyn Tree,
+    d: DomainId,
+    prefix: pe_seams::Nibbles,
+    out: &mut BTreeSet<pe_seams::LeafKey>,
+) {
+    use pe_seams::{Node, TreePath};
+    let path = TreePath::Objects { domain: d, prefix: prefix.clone() };
+    match (mine.node(&path), theirs.node(&path)) {
+        (Some(Node::Inner { prefix: pa, children: ca }), Some(Node::Inner { prefix: pb, children: cb }))
+            if pa == pb =>
+        {
+            let (ca, cb): (BTreeMap<u8, Hash>, BTreeMap<u8, Hash>) =
+                (ca.into_iter().collect(), cb.into_iter().collect());
+            for n in ca.keys().chain(cb.keys()).copied().collect::<BTreeSet<u8>>() {
+                if ca.get(&n) != cb.get(&n)
+                    && let Some(p) = pa.child(n)
+                {
+                    objects_differing(mine, theirs, d, p, out);
+                }
+            }
+        }
+        _ => {
+            let (a, b) = (leaves_under(mine, d, prefix.clone()), leaves_under(theirs, d, prefix));
+            for id in a.keys().chain(b.keys()) {
+                if a.get(id) != b.get(id) {
+                    out.insert(pe_seams::LeafKey::Object(*id));
+                }
+            }
+        }
+    }
+}
+
+/// Every object leaf under `prefix` of domain `d`'s objects trie, by id, with its leaf hash.
+fn leaves_under(t: &dyn Tree, d: DomainId, prefix: pe_seams::Nibbles) -> BTreeMap<ObjectId, Hash> {
+    use pe_seams::{Node, TreePath};
+    let mut out = BTreeMap::new();
+    let mut stack = vec![prefix];
+    while let Some(p) = stack.pop() {
+        match t.node(&TreePath::Objects { domain: d, prefix: p }) {
+            Some(Node::Inner { prefix, children }) => {
+                stack.extend(children.iter().filter_map(|(n, _)| prefix.child(*n)))
+            }
+            Some(Node::Leaf { id, object_hash }) => {
+                out.insert(id, object_hash);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod differing_trees_tests {
+    use super::*;
+    use pe_world::components::Body;
+
+    /// (The bundle-only diff) The tree compare names exactly the leaves two states differ in: nothing for the same
+    /// state; one ball whose body changed (not the physics, nor its neighbours); and an object only one side has.
+    #[test]
+    fn the_tree_compare_names_exactly_the_leaves_that_differ() {
+        let d = DomainId(0);
+        let base = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+        let leaves = |a: &pe_world::World, b: &pe_world::World| differing_trees(&a.tree(d), &b.tree(d)).expect("read");
+        assert_eq!(leaves(&base, &base.clone()), Vec::new(), "a state against itself");
+        let (ball, body) = (base.store().iter::<Body>().last()).map(|(id, b)| (id, *b)).expect("a ball's body");
+        let mut moved = base.clone();
+        moved.insert(ball, Body { linear_damping: body.linear_damping + 0.5, ..body }).expect("the body changes");
+        assert_eq!(leaves(&base, &moved), vec![pe_seams::LeafKey::Object(ball)], "the changed ball alone");
+        assert_eq!(leaves(&moved, &base), vec![pe_seams::LeafKey::Object(ball)], "either way round");
+        let extra = ObjectId::from_u128(0xd1ff);
+        let mut more = base.clone();
+        more.create(
+            extra,
+            None,
+            MemberKey([7; 32]),
+            pe_seams::Version { entry: pe_seams::EntryRef(Hash::ZERO), op: 0 },
+        )
+        .expect("an object");
+        assert_eq!(leaves(&base, &more), vec![pe_seams::LeafKey::Object(extra)], "the object one side has");
     }
 }
 

@@ -321,6 +321,13 @@ pub struct SimStats {
     /// Fault bundles handed to the I/O thread, and those dropped because its queue was full or there is no writer.
     pub bundles: u64,
     pub bundles_dropped: u64,
+    /// (The bundle-only diff) Rung 2's bundles whose differing leaves are unknown: no state of this machine's was kept
+    /// at the image's frame as its line stepped it (pe-diverge's `FaultBundle::diff_kind`). Counted whether or not the
+    /// bundle is written.
+    pub bundles_differing_unknown: u64,
+    /// (The bundle-only diff) Rung 2's bundles whose entry set at the image's frame wasn't the image's, so no leaf is
+    /// named (`DiffKind::SetsDiffer`).
+    pub bundles_sets_differ: u64,
     /// (M2 F6) Worlds pe-diverge asked to take (a desync's step 2 or 3), fetched as history: started, and those whose
     /// fetch failed with every member asked.
     pub takes: u64,
@@ -9905,6 +9912,12 @@ pub(crate) mod tests {
         fn physics_image(&self, root: &pe_seams::Hash) -> Option<pe_seams::PhysicsImage> {
             self.inner.physics_image(root)
         }
+        fn differing_at(&self, frame: Frame) -> pe_seams::DiffAt {
+            self.inner.differing_at(frame)
+        }
+        fn keep_diff_base(&mut self, at: Option<Frame>) {
+            self.inner.keep_diff_base(at)
+        }
         fn set_served(&mut self, roots: &[pe_seams::Hash]) {
             self.inner.set_served(roots)
         }
@@ -12139,6 +12152,8 @@ pub(crate) mod tests {
         status_desync: Option<String>,
         /// Each bundle it wrote: its rung and its `build` line.
         bundles: Vec<(u8, String)>,
+        /// (The bundle-only diff) Each rung-2 bundle's differing leaves, `None` where unknown.
+        differing: Vec<Option<Vec<pe_seams::LeafKey>>>,
         /// (M2 F6) The signature frame of the first desync pe-diverge reported here (its `Desynced` event), if any.
         desync_at: Option<Frame>,
         /// In a [`FaultCase::hold`] run, who holds the held ball at the end, as this member's world says.
@@ -12368,11 +12383,14 @@ pub(crate) mod tests {
                 let cuts = CutLines(crate::cutlog::parse(&cut_log.text()));
                 let rollbacks = RollbackLines(crate::cutlog::parse_rollbacks(&cut_log.text()));
                 let dir = base.join(format!("member{i}"));
-                let mut bundles: Vec<(u8, String)> = (std::fs::read_dir(&dir).into_iter().flatten().flatten())
+                let decoded: Vec<pe_diverge::FaultBundle> = (std::fs::read_dir(&dir).into_iter().flatten().flatten())
                     .map(|e| std::fs::read(e.path()).expect("a bundle"))
                     .map(|bytes| pe_diverge::FaultBundle::decode(&bytes).expect("a bundle decodes"))
-                    .map(|b| (b.rung, b.build))
                     .collect();
+                let differing = (decoded.iter().filter(|b| b.rung == 2))
+                    .map(|b| (b.diff_kind == pe_diverge::DiffKind::Named).then(|| b.differing.clone()))
+                    .collect();
+                let mut bundles: Vec<(u8, String)> = decoded.into_iter().map(|b| (b.rung, b.build)).collect();
                 bundles.sort();
                 FaultSide {
                     me: keys.key(i),
@@ -12388,6 +12406,7 @@ pub(crate) mod tests {
                     pairs,
                     status_desync,
                     bundles,
+                    differing,
                     desync_at,
                     held,
                     cuts,
@@ -12480,6 +12499,10 @@ pub(crate) mod tests {
         let fault = crate::fault::Fault::new(Frame(121));
         let (sides, frames) = fault_run(&fault, None);
         a_fault_was_found_and_rung_2_restored_the_ball(&sides, &fault, frames);
+        // (The bundle-only diff) The take's pull pinned member 1's state at the image's frame a few frames after it, so
+        // its rung-2 bundle names the leaves: the injected ball alone.
+        let ball = pe_seams::LeafKey::Object(fault.ball().expect("it fired"));
+        assert_eq!(sides[1].differing, vec![Some(vec![ball])], "member 1's rung-2 bundle names the ball");
     }
 
     /// S3 v1.22 (@fable-reviewer's M2 on P2-3): no entry of a member is stamped below the highest frame it passed to
@@ -13438,6 +13461,18 @@ pub(crate) mod tests {
         assert!(!said(a, "INJECT"), "member 0 says nothing of it: {:?}", a.notices);
         assert!(!a.bundles.is_empty() && a.bundles.iter().all(|(_, build)| !build.contains("INJECTION")), "{a:?}");
         assert!(b.bundles.iter().any(|(rung, _)| *rung == 2), "member 1's rung-2 bundle: {:?}", b.bundles);
+        // (The bundle-only diff) Member 1's rung-2 bundle names the leaves its state differed in at the take's frame,
+        // the injected ball among them; or says they're unknown, and the per-member report counts it.
+        let ball = fault.ball().expect("it fired");
+        let unnamed = b.differing.iter().filter(|d| d.is_none()).count() as u64;
+        println!("member 1's rung-2 differing leaves (ball {ball:?}): {:?}", b.differing);
+        let (unknown, sets) = (b.stats.bundles_differing_unknown, b.stats.bundles_sets_differ);
+        assert_eq!(unknown + sets, unnamed, "unknowns and set differences counted: {:?}", b.stats);
+        assert!(
+            b.differing.iter().flatten().all(|l| l.contains(&pe_seams::LeafKey::Object(ball))),
+            "the injected ball is among the differing leaves: {:?}",
+            b.differing
+        );
         let bundled = format!("BY INJECTION: {} changed ball", fault.source());
         assert!(b.bundles.iter().all(|(_, build)| build.contains(&bundled)), "{bundled}: {b:?}");
         // Step 1's recheck, or a root's re-step, stepped the fault's frame again with the fault.

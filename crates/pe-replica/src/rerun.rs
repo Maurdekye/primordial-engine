@@ -805,6 +805,15 @@ pub struct RerunCounts {
     /// a history fetch's job ran: an entry past a hole is noted by the fill's change report, never before.
     pub lacked_noted: u64,
     pub lacked_noted_fetch: u64,
+    /// (The bundle-only diff) Pins of my state at a take's image frame (`keep_diff_base`), and those that found it
+    /// (a ring key at g my line stepped, or my line trailing g); a swap's diff and set check that came out unknown
+    /// anyway (a later swap replaced g, or its job saw no pinned state); and on the tick, the costliest pin's clone
+    /// and the costliest swap's compare (nanoseconds).
+    pub diff_pins: u64,
+    pub diff_pins_known: u64,
+    pub diff_unknown: u64,
+    pub diff_pin_ns_max: u64,
+    pub diff_compare_ns_max: u64,
     /// With masked jobs on, how each job's masked chase went, by reason (L4's default-on piece 1).
     pub mask: MaskCounts,
 }

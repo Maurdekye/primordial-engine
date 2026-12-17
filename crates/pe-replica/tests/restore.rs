@@ -2504,6 +2504,66 @@ fn a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the others' line from there, at {next}");
 }
 
+/// (S2 v1.35, the bundle-only diff) A take fetched as history, its image at g (the others' state with the push at 60),
+/// on a pit signing at every cut. This member's live line lacks the push (`late`: held back, then given with no change
+/// report, so it never rolls back for it) or holds it. Its state at g is pinned at the pull's start
+/// (`keep_diff_base`), while its line is a few frames past g; before the job swaps in, the diff isn't taken
+/// (`NotYet`); at the swap the replica compares the pinned state with the job's base. `restep`: the push arrives
+/// after the pin, with its change report, so the live line rolls back and steps through g again before the image
+/// comes, and the pin follows it. Returns the answer, and the replica's re-run counts.
+fn history_take_diff(late: bool, restep: bool) -> (pe_seams::DiffAt, pe_replica::rerun::RerunCounts) {
+    let (live, mut s, held) = small_pit_signing(400, 16, 10_000, Some(0), late.then_some(60), K);
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 76, (!restep).then_some(0), None);
+    let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, K);
+    oracle.advance(Frame(160), &mut all);
+    let c72 = cut_at(&all, 5000, 72);
+    let import = full_import(&mut oracle, &mut all, &c72);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    assert!(g > Frame(60) && g <= Frame(76), "the image is above the push, at or below my line: {g:?}");
+    assert_eq!(pe_seams::Replica::differing_at(&live, g), pe_seams::DiffAt::Gone, "no take yet");
+    pe_seams::Replica::keep_diff_base(&mut live, Some(g));
+    if let Some(e) = held {
+        s.add(e);
+    }
+    s.changed = restep.then_some(Frame(60));
+    let mut present = 76;
+    if restep {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    s.changed = None;
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs), "the job is based");
+    assert_eq!(pe_seams::Replica::differing_at(&live, g), pe_seams::DiffAt::NotYet, "not before the swap");
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "{:?}", live.reruns());
+    (pe_seams::Replica::differing_at(&live, g), live.reruns())
+}
+
+/// (The bundle-only diff) A take whose image holds an entry my state at its frame lacked: the bundle says the sets
+/// differ and names no leaf (@fable-reviewer's set check), where the tree compare alone would blame the pushed balls.
+/// With the push held by both, nothing differs. Red without the set check: the pushed objects named.
+#[test]
+fn a_take_whose_image_holds_an_entry_my_state_lacked_says_the_sets_differ() {
+    let (lacked, counts) = history_take_diff(true, false);
+    assert_eq!(lacked, pe_seams::DiffAt::SetsDiffer, "{counts:?}");
+    assert_eq!((counts.diff_pins, counts.diff_pins_known, counts.diff_unknown), (1, 1, 0), "{counts:?}");
+    let (same, _) = history_take_diff(false, false);
+    assert_eq!(same, pe_seams::DiffAt::Leaves(Vec::new()), "an image equal to my own state differs in nothing");
+}
+
+/// (The bundle-only diff, @design-reviewer's re-step condition) The push my line lacked arrives after the pull's pin,
+/// below g, and my line steps through g again with it: the pin takes the state as it now stands, so the swap finds my
+/// state at g equal to the image's. Red when the pin keeps the state from the pull's start: the sets differ.
+#[test]
+fn a_late_entry_below_a_pinned_frame_re_steps_it_and_the_diff_compares_the_line_as_it_stands() {
+    let (answer, counts) = history_take_diff(true, true);
+    assert_eq!(answer, pe_seams::DiffAt::Leaves(Vec::new()), "the re-stepped state is the image's: {counts:?}");
+}
+
 /// (M2 A4) A history fetch: the pushed pit's push at 60 reaches this member below anything it would re-run from, so
 /// its only way in is the others' image at a signed frame g below it (here the change report is taken away, as for an
 /// entry below the member's base). The image becomes a re-run job's base; the job steps g up with the push and swaps

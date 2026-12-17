@@ -145,6 +145,13 @@ impl Diverge {
         f.history = history;
         self.drop_ladder_work();
         let heads = at.heads.iter().map(|(h, _)| *h).collect();
+        // (The bundle-only diff) A desync take's image frame: my state there is pinned from now, while my line is
+        // still near it, for rung 2's bundle (`Diverge::diff_take`).
+        let taking = self.episode.as_ref().is_some_and(|ep| matches!(ep.step, crate::desync::Step::Taking { .. }));
+        if history && taking {
+            replica.keep_diff_base(Some(at.frame));
+            self.diff_pin = Some(at.frame);
+        }
         self.start_pull(Key::new(at.line, at.frame), heads, at.root, vec![donor], replica, now);
     }
 
