@@ -288,6 +288,12 @@ pub struct Diverge {
     pub(crate) me: MemberKey,
     /// The pull of a signed image under way ([`crate::image`]).
     repair: Option<Repair>,
+    /// (The bundle-only diff, divergence.md 6) A desync take's image frame, from its re-run job's start until the
+    /// replica answers the leaves my state differed in there ([`Diverge::diff_take`]).
+    take_diff: Option<Frame>,
+    /// (The bundle-only diff) The frame whose state a take's pull pinned on the replica ([`Replica::keep_diff_base`]),
+    /// released once neither the pull nor its diff is under way.
+    pub(crate) diff_pin: Option<Frame>,
     /// The session's present set ([`Diverge::set_members`]): asks from anyone else are refused, and pair states with
     /// anyone else are left out.
     pub(crate) members: Vec<MemberKey>,
@@ -343,6 +349,8 @@ impl Diverge {
             cfg,
             me,
             repair: None,
+            take_diff: None,
+            diff_pin: None,
             members: Vec::new(),
             line: None,
             servable: BTreeMap::new(),
@@ -443,6 +451,7 @@ impl Diverge {
         if matches!(self.repair.as_ref().map(|r| &r.phase), Some(Phase::Importing { .. })) {
             self.try_import(replica, source, now, clock);
         }
+        self.diff_take(replica);
         if self.repair.as_ref().is_some_and(|r| r.due) {
             self.ask(now);
         }
@@ -1366,6 +1375,10 @@ impl Diverge {
             Err(e) => Some(Err(e.clone())),
         };
         if let Some(end) = end {
+            let taking = self.episode.as_ref().is_some_and(|ep| matches!(ep.step, crate::desync::Step::Taking { .. }));
+            if history && taking && end.is_ok() {
+                self.take_diff = Some(frame);
+            }
             self.repair = None;
             if end.is_ok() {
                 self.drop_blob_cache();
@@ -1385,6 +1398,30 @@ impl Diverge {
             // A blob no imported row references, or a small simulation blob the source did not send and this machine
             // lacks: the source's fault, so the next one is asked (inline blobs phase 3b; @world-model).
             _ => self.source_fault(replica, source, now, clock),
+        }
+    }
+
+    /// (The bundle-only diff, divergence.md 6) The leaves my own state differed in from a desync take's image at its
+    /// frame, which the replica takes just before the take's job swaps in ([`Replica::differing_at`]). They go to the
+    /// episode for rung 2's bundle; when the replica answers `Gone` (no keyframe of mine kept there as it stepped, or
+    /// the job ended without its swap), they stay unknown. Asked once a tick while the episode stands; it costs
+    /// nothing here.
+    fn diff_take(&mut self, replica: &mut dyn Replica) {
+        if self.diff_pin.is_some() && self.take_diff.is_none() && self.repair.is_none() {
+            self.diff_pin = None;
+            replica.keep_diff_base(None);
+        }
+        let Some(frame) = self.take_diff else { return };
+        let answer = if self.episode.is_some() { replica.differing_at(frame) } else { pe_seams::DiffAt::Gone };
+        match answer {
+            pe_seams::DiffAt::NotYet => {}
+            pe_seams::DiffAt::Gone => self.take_diff = None,
+            answer @ (pe_seams::DiffAt::Leaves(_) | pe_seams::DiffAt::SetsDiffer) => {
+                self.take_diff = None;
+                if let Some(ep) = self.episode.as_mut() {
+                    ep.differing = Some(answer);
+                }
+            }
         }
     }
 

@@ -15,8 +15,24 @@ use crate::msg::{DecodeError, EncodeError, Reader, put_bytes, put_key, put_recor
 /// 2: `stuck` (4.3). 3: the state at `Cv` and the entries (6). 4: `cut_heads`. 5: `trusted_imports` (v0.1.3's joiner
 /// refresh). 6: `runner` and `modules` (script modules, divergence.md 6). 7 (M2 F6): keyed by the line and the desync's
 /// signature frame, with both roots, the peers and the last frame in step; the base's frame replaces `Cv`, and
-/// `stuck` and `trusted_imports` are gone with the stop rule and the refresh.
-pub const BUNDLE_VERSION: u8 = 7;
+/// `stuck` and `trusted_imports` are gone with the stop rule and the refresh. 8 (the bundle-only diff):
+/// `diff_kind`, and rung 2's differing leaves filled.
+pub const BUNDLE_VERSION: u8 = 8;
+
+/// (8, the bundle-only diff) What a rung-2 bundle knows of the leaves my state differed in from the world taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffKind {
+    /// Not known: no state of mine was kept at its frame as my line stepped it (its key there lacked its rows or was
+    /// a late pose's preview, or my line was past it before the pull started), or the take's job ended without its
+    /// swap. Every bundle but rung 2's.
+    #[default]
+    Unknown = 0,
+    /// `differing` names them (empty: my state there was the taken world's).
+    Named = 1,
+    /// My entry set there wasn't the taken world's: a late entry, either way, makes the states differ where it acted,
+    /// so no leaf is named.
+    SetsDiffer = 2,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultBundle {
@@ -33,7 +49,10 @@ pub struct FaultBundle {
     pub their_root: Hash,
     /// The last frame this machine was in step with the first peer (j), if any.
     pub last_in_step: Option<Frame>,
-    /// The differing leaves, when known (the tree-walk diff; empty with a whole image).
+    /// (8, the bundle-only diff) Rung 2's: what this machine found of its own state at the taken world's frame
+    /// against that world ([`pe_seams::Replica::differing_at`]); `differing` holds the leaves when they're
+    /// [`DiffKind::Named`]. Unknown in every other bundle.
+    pub diff_kind: DiffKind,
     pub differing: Vec<LeafKey>,
     /// Their records under my root and under the peer's, when known.
     pub mine: Vec<Record>,
@@ -67,6 +86,7 @@ impl Default for FaultBundle {
             my_root: Hash::ZERO,
             their_root: Hash::ZERO,
             last_in_step: None,
+            diff_kind: DiffKind::Unknown,
             differing: Vec::new(),
             mine: Vec::new(),
             theirs: Vec::new(),
@@ -100,6 +120,7 @@ impl FaultBundle {
         w.extend_from_slice(&self.my_root.0);
         w.extend_from_slice(&self.their_root.0);
         put_frame(&mut w, self.last_in_step);
+        w.push(self.diff_kind as u8);
         w.extend_from_slice(&(self.differing.len() as u32).to_le_bytes());
         for k in &self.differing {
             put_key(&mut w, k);
@@ -160,6 +181,12 @@ impl FaultBundle {
         let my_root = r.hash()?;
         let their_root = r.hash()?;
         let last_in_step = get_frame(&mut r)?;
+        let diff_kind = match r.u8()? {
+            0 => DiffKind::Unknown,
+            1 => DiffKind::Named,
+            2 => DiffKind::SetsDiffer,
+            _ => return Err(DecodeError::Tag),
+        };
         let n = bounded(&mut r, 1)?; // the smallest key, `Config`, is one byte
         let mut differing = Vec::with_capacity(n);
         for _ in 0..n {
@@ -215,6 +242,7 @@ impl FaultBundle {
             my_root,
             their_root,
             last_in_step,
+            diff_kind,
             differing,
             mine,
             theirs,
@@ -295,6 +323,7 @@ mod tests {
             my_root: Hash([4; 32]),
             their_root: Hash([3; 32]),
             last_in_step: Some(Frame(120)),
+            diff_kind: DiffKind::Named,
             differing: vec![LeafKey::Object(ObjectId::from_u128(5)), LeafKey::Table(1)],
             mine: vec![rec(&[1, 2])],
             theirs: vec![rec(&[3, 4])],

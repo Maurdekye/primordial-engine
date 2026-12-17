@@ -21,7 +21,7 @@ pub mod ladder;
 pub mod merge;
 pub mod msg;
 
-pub use bundle::FaultBundle;
+pub use bundle::{DiffKind, FaultBundle};
 pub use counters::Counters;
 pub use desync::{Desync, Standing};
 pub use evidence::BaseState;

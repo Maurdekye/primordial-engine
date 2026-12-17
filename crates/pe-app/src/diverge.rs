@@ -228,6 +228,10 @@ impl DivergeLoop {
                 }
                 Action::TakeWorld { from, at_least } => take = Some((from, at_least)),
                 Action::WriteBundle(mut b) => {
+                    stats.bundles_differing_unknown +=
+                        u64::from(b.rung == 2 && b.diff_kind == pe_diverge::DiffKind::Unknown);
+                    stats.bundles_sets_differ +=
+                        u64::from(b.rung == 2 && b.diff_kind == pe_diverge::DiffKind::SetsDiffer);
                     let startup = match self.startup() {
                         Ok(h) => format!("{h:?}"),
                         Err(e) => format!("failed: {e}"),

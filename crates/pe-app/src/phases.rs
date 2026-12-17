@@ -179,6 +179,14 @@ impl Replica for Timed<'_> {
         self.inner.physics_image(root)
     }
 
+    fn differing_at(&self, frame: Frame) -> pe_seams::DiffAt {
+        self.inner.differing_at(frame)
+    }
+
+    fn keep_diff_base(&mut self, at: Option<Frame>) {
+        self.inner.keep_diff_base(at)
+    }
+
     fn set_served(&mut self, roots: &[Hash]) {
         self.inner.set_served(roots)
     }
