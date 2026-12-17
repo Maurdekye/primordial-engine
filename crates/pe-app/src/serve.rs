@@ -680,8 +680,10 @@ pub(crate) mod tests {
         s.request(2, SAM, req(Ask::List));
         s.request(3, SAM, req(Ask::Object(free.to_u128())));
         s.request(4, SAM, req(Ask::List));
+        // Up to 10 s, a liveness bound and not a timing claim: the worker runs at lowered priority (it yields to a
+        // member in VR), and on a loaded Windows runner it waited past the 2 s this row had (hosted run 49987031319).
         let mut got = Vec::new();
-        for _ in 0..200 {
+        for _ in 0..1000 {
             got.extend(s.take_answers());
             if got.len() == 3 {
                 break;
