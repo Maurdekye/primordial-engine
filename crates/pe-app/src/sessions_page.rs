@@ -75,7 +75,12 @@ const TRAVEL: u32 = BASE + 0xb00;
 const FAV_BROWSE: u32 = BASE + 0xc00;
 const LAN_BROWSE: u32 = BASE + 0xd00;
 const REC_BROWSE: u32 = BASE + 0xe00;
-const LAST: u32 = BASE + 0xf00;
+/// (The Private item) The Private switch, an invited key's Remove (by its place in the list, at most
+/// `pe_world::components::MAX_INVITED`), and a recent player's Invite or Remove.
+const PRIVATE: u32 = BASE + 17;
+const INV_REMOVE: u32 = BASE + 0xf00;
+const REC_INVITE: u32 = BASE + 0x1000;
+const LAST: u32 = BASE + 0x1100;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
 /// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
@@ -84,6 +89,14 @@ pub const BROWSABLE_SAYS: &str = "Lets players who could join copy unprotected o
 /// @fable-reviewer's and @design-reviewer's L2).
 pub const BROWSABLE_SAYS_HOME: &str =
     "Lets players who could join copy unprotected objects without joining. Your home is your inventory.";
+/// (The Private item) What Private does, and, on a row of its own, how a first friend gets in (@fable-reviewer's 5:
+/// two players who have never been together have no key to invite).
+pub const PRIVATE_SAYS: &str = "Only invited players can find, join or browse it.";
+/// (The Private item) A recent player's row whose card came by the machine-wide ask (@fable-reviewer's Q3).
+pub const INVITED_SAYS: &str = "Private (you're invited)";
+pub const PRIVATE_FIRST: &str =
+    "Someone new: switch Private off, have them join, switch it on again. They stay invited.";
+
 /// (Q6) What the local switch does, under it: no rule obliges a member to serve (fable-reviewer).
 pub const ANSWERS_SAYS: &str =
     "Whether this machine lists and copies for players browsing while the domain is browsable.";
@@ -136,6 +149,8 @@ pub struct Ctx<'a> {
     /// with how many lines its log holds.
     pub answers: bool,
     pub served: (Vec<crate::serve::Served>, usize),
+    /// (The Private item) This domain's invited keys, as last read (shown "Player 1a2b": names aren't unique).
+    pub invited: Vec<MemberKey>,
 }
 
 /// (Q10) A domain's row figure: "4 s behind" (@fable-reviewer's text, ruled by @coordinator-opus), before the row's
@@ -171,6 +186,11 @@ pub enum Action {
     SetBrowsable(bool),
     /// (Q6) Whether this machine answers browse requests (its own setting, nobody else's).
     SetAnswers(bool),
+    /// (The Private item) Make this domain Private or not (an admin's edit).
+    SetPrivate(bool),
+    /// (The Private item) Put this key on the domain's invited list, or take it off (an admin's input).
+    Invite(MemberKey),
+    Uninvite(MemberKey),
     Favourite(Domain),
     AddFavourite(String),
     Forget(String),
@@ -192,6 +212,8 @@ pub struct SessionsPage {
     /// The rows as last shown, each with its slot, so a press names what the player saw.
     favourites: Vec<(u32, Domain)>,
     recent: Vec<(u32, Domain)>,
+    /// (The Private item) The invited keys the page last showed, by place (an invited row's Remove).
+    invited: Vec<MemberKey>,
     lan: Vec<(u32, Domain)>,
     /// (B7) The connected domains as last shown, each with its slot.
     connected: Vec<(u32, crate::session::Connected)>,
@@ -224,6 +246,7 @@ impl Default for SessionsPage {
             confirm: None,
             favourites: Vec::new(),
             recent: Vec::new(),
+            invited: Vec::new(),
             lan: Vec::new(),
             connected: Vec::new(),
             slots: std::collections::BTreeMap::new(),
@@ -286,6 +309,9 @@ pub fn player_detail(d: &Domain) -> String {
         parts.push(ping_bucket(ms).to_string());
     }
     parts.push(d.not_joinable.clone().unwrap_or_else(|| "joinable".into()));
+    if d.invited {
+        parts.push(INVITED_SAYS.into());
+    }
     parts.join(" · ")
 }
 
@@ -390,6 +416,22 @@ impl SessionsPage {
                 dim: false,
                 buttons: pick(BROWSE, u32::from(a.browsable), ["Off", "On"]),
             });
+            // (The Private item) Private, and its invited list under it, each with Remove.
+            here.push(Row {
+                text: format!("Private: {}", on_off(a.private)),
+                detail: said(&ctx.access_status.private, PRIVATE_SAYS),
+                dim: false,
+                buttons: pick(PRIVATE, u32::from(a.private), ["Off", "On"]),
+            });
+            here.push(Row { text: PRIVATE_FIRST.into(), detail: String::new(), dim: true, buttons: Vec::new() });
+            for (i, k) in ctx.invited.iter().enumerate().take(pe_world::components::MAX_INVITED) {
+                here.push(Row {
+                    text: format!("Invited: {}", crate::leave::capitalized(crate::leave::player(*k))),
+                    detail: String::new(),
+                    dim: !a.private,
+                    buttons: vec![Button { id: INV_REMOVE + i as u32, label: "Remove".into(), enabled: !ctx.busy }],
+                });
+            }
             // (Q6) This machine's own switch, and the copies taken from it (on this machine only).
             here.push(Row {
                 text: format!("This machine answers browsing: {}", on_off(ctx.answers)),
@@ -486,6 +528,7 @@ impl SessionsPage {
         }
         let listing = ctx.listing.cloned().unwrap_or_default();
         // The players you've been with (U3 a, 11-30): wherever each is now, joined through that player's machine.
+        self.invited = ctx.invited.clone();
         self.recent = (listing.recent.iter().take(MAX_ROWS))
             .map(|d| (self.slot("rec", &d.player.map_or_else(String::new, |k| format!("{:?}", k.0))), d.clone()))
             .collect();
@@ -501,7 +544,15 @@ impl SessionsPage {
                     let join = self.join_button(REC_JOIN + i, !ctx.busy && joinable, false, now);
                     let [a, b] = self.join_buttons(d, join, Self::connect_button(REC_CONNECT + i, joinable, ctx), ctx);
                     let save = Button { id: REC_SAVE + i, label: "Save".into(), enabled: d.at.is_some() };
-                    vec![a, b, Self::browse_button(REC_BROWSE + i, d), save]
+                    let mut buttons = vec![a, b, Self::browse_button(REC_BROWSE + i, d), save];
+                    // (The Private item) Invite this player to the present domain, or take the invite back.
+                    if ctx.access.is_some()
+                        && let Some(k) = d.player
+                    {
+                        let label = if ctx.invited.contains(&k) { "Remove" } else { "Invite" };
+                        buttons.push(Button { id: REC_INVITE + i, label: label.into(), enabled: !ctx.busy });
+                    }
+                    buttons
                 },
             })
             .collect();
@@ -612,6 +663,14 @@ impl SessionsPage {
             v if v == JOIN || v == JOIN + 1 => Some(Action::SetJoinable(v == JOIN + 1)),
             v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Lan } else { Reach::Anyone })),
             v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
+            v if v == PRIVATE || v == PRIVATE + 1 => Some(Action::SetPrivate(v == PRIVATE + 1)),
+            i if (INV_REMOVE..INV_REMOVE + SLOTS).contains(&i) => {
+                self.invited.get((i - INV_REMOVE) as usize).map(|k| Action::Uninvite(*k))
+            }
+            i if (REC_INVITE..REC_INVITE + SLOTS).contains(&i) => {
+                let k = self.recent.iter().find(|(s, _)| *s == i - REC_INVITE)?.1.player?;
+                Some(if self.invited.contains(&k) { Action::Uninvite(k) } else { Action::Invite(k) })
+            }
             v if v == ANSWER || v == ANSWER + 1 => Some(Action::SetAnswers(v == ANSWER + 1)),
             JOIN_TYPED => match crate::address::parse_target(&self.typed) {
                 Ok(a) if asked => Some(Action::Join(a, None)),
@@ -834,13 +893,19 @@ mod tests {
             favourite: false,
             player: None,
             tag: Some([1, 2, 3, 4]),
+            invited: false,
         }
     }
 
     fn ctx<'a>(l: &'a Listing) -> Ctx<'a> {
         Ctx {
             listing: Some(l),
-            access: Some(crate::address::AccessNow { reach: Reach::Lan, joinable: false, browsable: false }),
+            access: Some(crate::address::AccessNow {
+                reach: Reach::Lan,
+                joinable: false,
+                browsable: false,
+                private: false,
+            }),
             access_status: Default::default(),
             home: false,
             busy: false,
@@ -855,7 +920,49 @@ mod tests {
             here_line: None,
             answers: true,
             served: (Vec::new(), 0),
+            invited: Vec::new(),
         }
+    }
+
+    /// (The Private item) The Private row switches Private; under it each invited key is a row ("Player 1a2b") whose
+    /// Remove takes the invite back; a recent player's row offers Invite, or Remove once invited. Red with no Private
+    /// row.
+    #[test]
+    fn the_private_row_its_invited_list_and_a_recent_player_s_invite() {
+        let (sam, ana) = (MemberKey([0x1a; 32]), MemberKey([0x2b; 32]));
+        let l = Listing {
+            recent: vec![
+                Domain { player: Some(sam), key: Some(sam), ..domain("10.0.0.7:24642", true) },
+                Domain { player: Some(ana), key: Some(ana), ..domain("10.0.0.8:24642", true) },
+            ],
+            ..Listing::default()
+        };
+        let mut c = ctx(&l);
+        c.access = c.access.map(|a| crate::address::AccessNow { private: true, ..a });
+        c.invited = vec![sam];
+        let mut p = SessionsPage::default();
+        let s = p.spec(&c);
+        let rows: Vec<&Row> = s.sections.iter().flat_map(|x| &x.rows).collect();
+        let row = |t: &str| rows.iter().find(|r| r.text == t).copied().unwrap_or_else(|| panic!("{t}: {rows:?}"));
+        assert_eq!(row("Private: on").detail, PRIVATE_SAYS);
+        let off = row("Private: on").buttons.iter().find(|b| b.label == "Off").unwrap().id;
+        assert_eq!(p.press(off, 1_000), Some(Action::SetPrivate(false)));
+        let invited = row("Invited: Player 1a1a1a1a");
+        assert_eq!(p.press(invited.buttons[0].id, 1_000), Some(Action::Uninvite(sam)));
+        let button = |r: &Row, label: &str| r.buttons.iter().find(|b| b.label == label).map(|b| b.id);
+        let recent = &s.sections.iter().find(|x| x.heading == "Players you've been with").unwrap().rows;
+        assert_eq!(p.press(button(&recent[0], "Remove").expect("invited: Remove"), 1_000), Some(Action::Uninvite(sam)));
+        assert_eq!(
+            p.press(button(&recent[1], "Invite").expect("not invited: Invite"), 1_000),
+            Some(Action::Invite(ana))
+        );
+        // A recent player's card that came by the machine-wide ask says so.
+        let by_ask = Domain { invited: true, label: "Sam's home".into(), ..domain("10.0.0.7:24642", true) };
+        assert!(player_detail(&by_ask).ends_with(INVITED_SAYS), "{}", player_detail(&by_ask));
+        // No Access row (no domain to invite to): no Invite.
+        let s = p.spec(&Ctx { access: None, ..ctx(&l) });
+        let recent = &s.sections.iter().find(|x| x.heading == "Players you've been with").unwrap().rows;
+        assert!(recent.iter().all(|r| button(r, "Invite").is_none() && button(r, "Remove").is_none()));
     }
 
     fn ids(spec: &ListSpec) -> Vec<(u32, bool)> {
@@ -895,7 +1002,11 @@ mod tests {
         assert!(a.buttons[0].enabled && a.buttons[1].enabled && a.buttons[3].enabled, "Join, Connect and Save");
         assert!(!a.buttons[2].enabled, "Browse: its card doesn't say browsable");
         assert_eq!(b.detail, crate::browse::NOT_ANSWERING);
-        assert!(b.buttons.iter().all(|b| !b.enabled), "nothing to join, connect or save");
+        // (The Private item) Invite stays: an invite is by key, and the player needn't be answering.
+        assert!(
+            b.buttons.iter().filter(|b| b.label != "Invite").all(|b| !b.enabled),
+            "nothing to join, connect or save"
+        );
         for r in &rec.rows {
             assert!(!r.detail.contains("host") && !r.text.contains("host"), "{r:?}");
         }
@@ -1026,7 +1137,7 @@ mod tests {
         assert!(r.contains(&("Browsable: off".into(), BROWSABLE_SAYS.into())), "{r:?}");
         assert_eq!(p.press(NET + 1, 1_000), Some(Action::SetReach(Reach::Anyone)));
         assert_eq!(p.press(BROWSE + 1, 1_000), Some(Action::SetBrowsable(true)));
-        let open = crate::address::AccessNow { reach: Reach::Anyone, joinable: true, browsable: true };
+        let open = crate::address::AccessNow { reach: Reach::Anyone, joinable: true, browsable: true, private: false };
         let status =
             crate::address::AccessStatus { browsable: Some("Browsable: on (…)".into()), ..Default::default() };
         let on = p.spec(&Ctx { access: Some(open), access_status: status, home: true, ..ctx(&l) });
@@ -1357,6 +1468,7 @@ mod tests {
             favourite: false,
             player: None,
             tag: Some([1, 2, 3, 4]),
+            invited: false,
         };
         let l = Listing {
             lan: vec![row("Ana's domain", "10.0.0.3:24642", true), row("Sam's domain", "10.0.0.4:24642", false)],

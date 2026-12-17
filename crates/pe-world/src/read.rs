@@ -197,6 +197,16 @@ impl WorldSnapshot {
         self.world.browsable()
     }
 
+    /// Whether the domain is Private at this frame (the Private item, [`crate::components::Access`]).
+    pub fn private(&self) -> bool {
+        self.world.private()
+    }
+
+    /// The invited list at this frame (the Private item, [`crate::components::Invited`]), in the order keys were added.
+    pub fn invited(&self) -> Vec<pe_core::MemberKey> {
+        self.world.invited()
+    }
+
     /// How far joins and browsing reach at this frame (the network access level, [`crate::components::Access`]).
     pub fn reach(&self) -> crate::components::Reach {
         self.world.reach()

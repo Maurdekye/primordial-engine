@@ -107,6 +107,15 @@ pub enum Command {
     /// The status card queries are answered with, and the visibility whose sources it answers, or `None` for none
     /// (transport.md 6.8). A card over `status::MAX_CARD` is ignored: the app's encoder keeps within it.
     SetStatus(Option<(Vec<u8>, pe_net_crypto::status::Visibility)>),
+    /// (Private) The status card, and whether a status query may get it (`Core::set_status_listed`): a Private
+    /// domain's goes only by the authenticated ask.
+    SetStatusListed(Option<(Vec<u8>, pe_net_crypto::status::Visibility)>, bool),
+    /// (Private) Dial the machine-wide ask (`pe-here/1`) as `conn`, pinning `pin` (`Core::dial_here`).
+    DialHere {
+        conn: u64,
+        addr: std::net::SocketAddr,
+        pin: PeerId,
+    },
     /// (Q6) Offer the browse connection or stop (`Core::set_browsable`, transport.md 6.9).
     SetBrowsable(bool),
     /// (Q6) Dial a browse connection as `conn`, pinning `pin` (`Core::dial_browse`). Its news comes back as
@@ -669,6 +678,12 @@ fn run_on(
                 Command::SetTag { peer, tag } => core.note_tag(peer, tag),
                 Command::SetStatus(card) => {
                     let _ = core.set_status(card);
+                }
+                Command::SetStatusListed(card, listed) => {
+                    let _ = core.set_status_listed(card, listed);
+                }
+                Command::DialHere { conn, addr, pin } => {
+                    let _ = core.dial_here(now, conn, addr, pin);
                 }
                 Command::SetBrowsable(on) => core.set_browsable(now, on),
                 Command::DialBrowse { conn, addr, pin, tag } => {

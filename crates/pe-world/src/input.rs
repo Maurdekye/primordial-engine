@@ -65,6 +65,14 @@ pub enum Input {
     /// player `body` is shown idle, where it stands: standing still, looking ahead, its hands open at their rest
     /// places and letting go of what they hold. The author's next `Move`, `Hand` or `BodyHand` brings it back.
     Away { body: ObjectId },
+    /// An admin puts `key` on the domain's invited list (the Private item, [`crate::components::Invited`]), applied to
+    /// the list as it stands at this frame: a key already on it changes nothing and notes `NoEffect`, and a full list
+    /// refuses it (`Full`). Only an admin's applies (`NoPermission` otherwise); a world without an Access row refuses
+    /// it (`Invalid`).
+    Invite { key: MemberKey },
+    /// An admin takes `key` off the invited list, as it stands at this frame: a key not on it changes nothing and notes
+    /// `NoEffect`. It removes nobody from the domain: it stops that key's next join after it leaves.
+    Uninvite { key: MemberKey },
 }
 
 const TAG_HAND: u8 = 0;
@@ -80,6 +88,8 @@ const TAG_PUBLISH: u8 = 8;
 const TAG_HAND_FINGERS: u8 = 9;
 const TAG_BODY_HAND_FINGERS: u8 = 10;
 const TAG_AWAY: u8 = 11;
+const TAG_INVITE: u8 = 12;
+const TAG_UNINVITE: u8 = 13;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -220,6 +230,8 @@ impl R<'_> {
                 Input::Publish { object, component, field, value: self.take(n)?.to_vec() }
             }
             TAG_AWAY => Input::Away { body: self.id()? },
+            TAG_INVITE => Input::Invite { key: self.key()? },
+            TAG_UNINVITE => Input::Uninvite { key: self.key()? },
             _ => return None,
         })
     }
@@ -239,6 +251,7 @@ impl Input {
             | Input::Publish { object, .. } => vec![*object],
             Input::Grab { object, hand } => [Some(*object), *hand].into_iter().flatten().collect(),
             Input::Move { body, .. } | Input::Away { body } => vec![*body],
+            Input::Invite { .. } | Input::Uninvite { .. } => Vec::new(),
         }
     }
 
@@ -350,6 +363,10 @@ impl Input {
             Input::Away { body } => {
                 w.u8(TAG_AWAY);
                 w.id(*body);
+            }
+            Input::Invite { key } | Input::Uninvite { key } => {
+                w.u8(if matches!(self, Input::Invite { .. }) { TAG_INVITE } else { TAG_UNINVITE });
+                w.raw(&key.0);
             }
         }
         w.0
@@ -605,6 +622,8 @@ impl World {
                 self.publish(frame, index, e.author, object, component, field, value)
             }
             Input::Away { body } => self.away_input(frame, e.author, body, &mut fp),
+            Input::Invite { key } => self.invite_input(e.author, key, true, &mut notes, &mut fp),
+            Input::Uninvite { key } => self.invite_input(e.author, key, false, &mut notes, &mut fp),
         };
         match r {
             Ok(()) => (Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes, inverse: None }, fp),
@@ -859,6 +878,30 @@ impl World {
     /// The mode of `hand` (8.1), if it is a hand. pe-replica reads it each frame when it places hand bodies.
     pub fn hand_mode(&self, hand: ObjectId) -> Option<u8> {
         self.store.get::<Hand>(hand).map(|h| h.mode)
+    }
+
+    /// An admin's `Invite` (`add`) or `Uninvite` of `key`, on the invited list as it stands now.
+    fn invite_input(
+        &mut self,
+        author: MemberKey,
+        key: MemberKey,
+        add: bool,
+        notes: &mut Vec<Note>,
+        fp: &mut Footprint,
+    ) -> Result<(), Reason> {
+        if !self.permits(author, crate::perm::ADMIN) {
+            return Err(Reason::NoPermission);
+        }
+        // The all-zero key is world logic's, which no player signs, and the list's padding (@world-model's L3).
+        if key == MemberKey::LOGIC {
+            return Err(Reason::Invalid { field: None });
+        }
+        let changed = if add { self.add_invited([key])? } else { self.remove_invited(key) };
+        match self.settings_object().filter(|_| changed) {
+            Some(at) => fp.rows.push((at, crate::components::ids::INVITED)),
+            None => notes.push(Note::NoEffect { op: 0 }),
+        }
+        Ok(())
     }
 
     fn set_hand_mode(

@@ -800,6 +800,9 @@ its frame this way (seam S3).
     rules live in one place; all sessions share one reset key, so that reset is the one the issuing session would
     have sent. With no default session it is dropped.
   - **Status datagrams** (6.8) never reach a session: the mux answers them.
+  - **The reserved tag 0** is the one tag no session holds that a new connection may name: the machine-wide ask
+    (6.10), which goes to the default session, and only with the proof that its dialler knows this machine's key;
+    without it, it is dropped.
 - **A cap per session** (`L_ids`, 1,024 ids): past it a new connection's Initials to that tag are dropped and
   counted, and existing connections keep working, so a flood of Initials can't grow the table without bound.
 - **A Retry under load** (@design-reviewer's lockout M): a session holding half its cap or more answers a new
@@ -1257,6 +1260,45 @@ Built in `pe_net::browse` and the Core [V `pe-net/tests/browse.rs`].
 - **Reach:** a browse dials the card's or a typed address directly, as a join does; rendezvous (6.7) is the members'
   only. A member behind a NAT that blocks unsolicited QUIC can't be browsed, as it can't be joined.
 
+### 6.10 The machine-wide ask (the Private item)
+
+A domain can be **Private** (app.md 4.3; @ticket:primordial-engine/domain-setting-private-invite-only-an-invited-pl):
+only its invited players and its members find, join or browse it. Its card never answers a status query: not a
+broadcast, a tagless query, an also-here list or a query naming its tag, since a tag is 4 public bytes. An invited
+player's machine asks for it instead, over a connection that proves the asker's key. Built in `pe_net::browse` (the
+`pe-here/1` kinds), the mux and the Core [V `pe-net/tests/browse.rs`, `tests/thread.rs`].
+- **Unlisted cards:** the app sets a Private domain's card with `Core::set_status_listed(card, false)` (the thread's
+  `Command::SetStatusListed`). The Core keeps it for the browse reach (6.9), but the mux's table gets none, so no status
+  query is answered with it.
+- **The ask's connection:** its own ALPN, `pe-here/1`, on the browse connection's machinery (never a peer, limited by
+  address, lifetime ends). The client names the **reserved tag 0**, which no session draws, in a first destination id
+  that **proves it knows the machine's key** (@design-reviewer's M1; `Cids::initial_dcid_here`): tag 0, 8 random bytes
+  `r`, then the first 8 bytes of SHA-256("pe-here/1" ‖ key ‖ r). The mux hands such an Initial to the default
+  (present) session (6.1) and drops any other naming tag 0, so a prober with only an address hears nothing: before
+  the ask, a machine whose domains are all Private or Closed was silent, and it stays so. A Core on a mux checks the
+  proof again (after a Retry, on the original id the token carries) and accepts a proven connection with `pe-here/1`
+  alone, always, whatever its domain's settings; it offers that ALPN to no other connection, and a Core on a socket of
+  its own takes no ask.
+- **One ask per connection** (@engine-architect's M1 and M2): the answer, once acknowledged, closes the connection,
+  a second ask on it is a fault, and the client closes it too when the answer arrives. An ask's connection idles out
+  after `T_here_idle` (5 s).
+- **One request:** `Ask::Here` (request kind 2; its line is all zeros), answered with `Body::Here` (reply kind 4): at
+  most `L_here` (8) signed status cards, each at most `L_card`. Anything else on an ask's connection, and an
+  `Ask::Here` on a browse connection, is answered `Unavailable` by the Core, and the app hears nothing.
+- **The answer is the app's** (pe-app's `Presence::here_for`): the card of every domain on the machine whose own
+  settings admit the asker's TLS key from its address. A domain that isn't Private answers any key its network level
+  admits from that source; a Private one only its invited keys, its members and its admins (admins are always
+  admitted, @coordinator-opus). Every machine answers alike: the same empty list whether it has no Private domain or
+  one the key isn't invited to.
+- **Caps** (@engine-architect's), apart from the browse connections': `R_here_conns` (4) at once,
+  `R_here_src` (1) from one source address, and `R_here_min` (10) asks a minute from one source address, a refused
+  one counted. Past them a connection closes `Overloaded` ("busy"), unheard.
+- **Known limits:** the ask proves who is asking, so each machine asked learns that player is online. Anyone who knows
+  a player's key can test an address for that player's machine (the only exposure the proof leaves). The proof isn't
+  bound to a time, since no shared "now" is assumed: an on-path attacker who sees an ask can replay its first id and
+  complete a handshake (it already sees the address). A stale tag (someone once invited keeps a domain's 4 bytes)
+  still completes a QUIC handshake, though a join gets the refusal and a browse gets `Unavailable`.
+
 ## 7. Threads and the sans-IO core
 
 - **`pe_net::Core`** holds everything above the socket: quinn-proto's endpoint and connections, the lanes, the
@@ -1527,6 +1569,9 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `L_also` | 4 tags | A status reply's most also-here tags (6.8) |
 | `L_ids` | 1,024 | The most connection ids one session holds claimed on a machine's socket (6.1) |
 | `T_retry_hold` | 10 s | How long a Retry's source id stays routable, at most a quarter of `L_ids` at once (6.1) |
+| `L_here` | 8 cards | A `pe-here/1` answer's most cards (6.10) |
+| `R_here_conns` / `R_here_src` / `R_here_min` | 4 / 1 / 10 a minute | `pe-here/1` connections at once / from one source address / asks a minute from one source address (6.10) |
+| `T_here_idle` | 5 s | An ask's connection idles out after this (6.10) |
 
 ## 11. Open questions
 

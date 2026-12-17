@@ -424,6 +424,8 @@ fn machine_mux(spec: &Spec, presence: &crate::address::Presence) -> Result<(Arc<
         }
     };
     let (mux, _) = presence.mux(bind).map_err(Failed)?;
+    // (The Private item) The machine-wide ask is taken only from a dialler that proves it knows this machine's key.
+    mux.set_here_key(Some(pe_net_crypto::identity::Identity::from_seed(&spec.seed).public()));
     Ok((mux, warning))
 }
 
@@ -562,6 +564,15 @@ pub fn start_with(
                 display_delay_ms,
                 input_delay_frames: spec.input_delay,
                 home: content,
+                // (The Private item) The home's Private and invited list, set by world logic at genesis.
+                home_access: home.as_ref().map(|(_, _, s)| {
+                    let most = pe_world::components::MAX_INVITED;
+                    if s.invited.len() >= most {
+                        let n = s.invited.len();
+                        crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
+                    }
+                    pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
+                }),
             };
             let opened = ep
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
@@ -739,6 +750,9 @@ pub fn start_with(
     let Some(ports) = ports else { return Ok(running) };
     // (Q6) A home's `domain.toml` says whether it is browsable: carried into the world, and written back by the saver.
     let home_browsable = home.as_ref().map(|(_, _, s)| s.browsable);
+    // (The Private item) Its Private and invited list are the genesis's (world logic sets them), written back by the
+    // saver.
+    let home_private = home.as_ref().map(|(_, _, s)| (s.private, s.invited.clone()));
     // Set once the carry-over has ended; the saver writes the world's value back only from then on.
     let browsable_carried = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exclude = match (&home, home_line) {
@@ -764,7 +778,8 @@ pub fn start_with(
     }
     if let (Some((store, content, _)), Some(line)) = (home, home_line) {
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
-        match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content, browsable) {
+        let private = home_private.clone().unwrap_or((true, Vec::new()));
+        match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content, browsable, private) {
             Ok(s) => running.home = Some(s),
             Err(e) => {
                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
@@ -2410,7 +2425,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, the browse rows' 221-224, and the present port's 70-71 and 86-89): two tests running
+    /// 200-218, the browse rows' 221-224, the Private rows' 230-232, and the present port's 70-71 and 86-89): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2583,6 +2598,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
+    /// (The Private item, P2; the user's 2 b; @design-reviewer's H1 and M1) A home starts Private from its genesis, so
+    /// there is no moment it is open: the first read of its access already says Private, with its owner first on the
+    /// invited list. A key its `domain.toml` lists is invited too, and the saver writes the list back with the owner on it, so
+    /// the list lasts across openings. Switched off, the saver writes that back, and the home opens again not Private,
+    /// its list kept.
+    #[test]
+    fn a_home_is_private_from_its_genesis_and_keeps_its_invited_list_across_openings() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let mut spec = spec(232, free_port());
+        spec.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        let friend = MemberKey([0x5a; 32]);
+        let mut file = crate::home::Settings { invited: vec![friend], ..Default::default() };
+        std::fs::create_dir_all(store.dir()).unwrap();
+        store.save_settings(&file).unwrap();
+        let kept = kept();
+        let access_now = |r: &Running| r.access.as_ref().and_then(|a| a.read_now().ok());
+        let invited =
+            |r: &Running| r.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1.invited();
+        let first = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("My Domain");
+        let me = first.me.expect("the owner");
+        assert!(until(LIVENESS, || access_now(&first).is_some()), "its access reads");
+        assert_eq!(access_now(&first).map(|a| a.private), Some(true), "Private at the first read: no open window");
+        assert_eq!(invited(&first), [me, friend], "the owner, then the file's key");
+        first.stop(&AtomicBool::new(false));
+        file = store.read_settings().expect("domain.toml");
+        assert_eq!((file.private, file.invited.clone()), (true, vec![me, friend]), "the saver wrote the list back");
+        let second = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("My Domain again");
+        assert!(until(LIVENESS, || access_now(&second).is_some()), "its access reads");
+        assert_eq!(invited(&second), [me, friend], "the list lasts across openings");
+        set_private(&second, false);
+        let shared = second.ports.as_ref().expect("its ports").shared.clone();
+        // The saver's last save reads the newest published snapshot, which follows the change within a frame or so.
+        assert!(until(LIVENESS, || !shared.wait_newer(0, Duration::ZERO).1.private()), "published");
+        second.stop(&AtomicBool::new(false));
+        let file = store.read_settings().expect("domain.toml");
+        assert_eq!((file.private, file.invited.len()), (false, 2), "Private off written back, the list kept");
+        let third = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 3).expect("My Domain a third time");
+        assert!(until(LIVENESS, || access_now(&third).is_some()), "its access reads");
+        assert_eq!(access_now(&third).map(|a| a.private), Some(false), "it opens not Private");
+        assert_eq!(invited(&third), [me, friend], "its list kept");
+        third.stop(&AtomicBool::new(false));
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
     #[test]
     fn new_session_twice_rebinds_the_same_port_and_leaves_nothing_behind() {
         let _slot = crate::spawn::test_slot::checks_the_slot();
@@ -2738,6 +2799,93 @@ mod tests {
             crate::address::query(at_a, Duration::from_millis(300))
                 .is_ok_and(|f| f.card.players == 2 && f.card.not_joinable.is_none())
         }));
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// Sets A's Private through its access handle (one admin edit), pressing again while it is refused under load, and
+    /// waits until A's world says so.
+    fn set_private(a: &Running, on: bool) {
+        let access = a.access.as_ref().expect("A's access handle");
+        access.set_private(on);
+        assert!(
+            until(Duration::from_secs(60), || {
+                if access.status().private.is_some_and(|s| s.contains("refused")) {
+                    access.set_private(on);
+                }
+                access.read_now().is_ok_and(|n| n.private == on)
+            }),
+            "A's Private is {on}: {:?}",
+            access.status()
+        );
+    }
+
+    /// B's manager joins `at` by its address; the join's end: B's role and failure.
+    fn join_by_address(ask: &Asker, at: SocketAddr, key: MemberKey) -> (Option<Role>, Option<String>) {
+        assert!(ask.ask(Want::JoinAddress(at.into(), Some(key))));
+        assert!(
+            until(Duration::from_secs(60), || {
+                let v = ask.view();
+                v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+            }),
+            "B's join ended: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        (v.role, v.failure)
+    }
+
+    /// (The Private item) A Private domain, though joinable at LAN and VPN, shows a key that isn't invited nothing: its
+    /// card answers no status query and the machine-wide ask has nothing for that key, so the join fails without saying
+    /// why. The first-friend path: its admin switches Private off, B joins, and Private on again puts B on the invited
+    /// list (pe-world seeds the frame's members). B quits (a leave keeps the invite) and joins again while A stays
+    /// Private: B's machine gets the card by the ask, and is admitted. (The admission's own refusal, "you can't join
+    /// this domain now", has its rows in join.rs.) B's machine asks with the process's browsing identity, so B takes
+    /// that seed (the session rows run one at a time).
+    #[test]
+    fn a_private_domain_refuses_an_uninvited_join_and_a_friend_let_in_once_comes_back() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        crate::browsing::install([95; 32]);
+        let (a, a_key, at_a) = visible_opener(230, free_port());
+        let listed = |on: bool| {
+            assert!(
+                paced(Duration::from_secs(30), || crate::address::query(at_a, WAIT_CARD).is_ok() == on),
+                "A's card answers a status query: {}",
+                !on
+            )
+        };
+        set_private(&a, true);
+        listed(false);
+        let b_session = |seed| {
+            let (spec_b, kept_b) = (spec(seed, free_port()), kept());
+            let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+            Manager::spawn(spec_b, kept_b, b).expect("B's manager")
+        };
+        let m = b_session(95);
+        let ask = m.asker();
+        let (role, failure) = join_by_address(&ask, at_a, a_key);
+        assert!(matches!(role, Some(Role::Opener { .. })), "B is still in its own: {role:?}");
+        let failure = failure.expect("refused");
+        assert!(!failure.to_lowercase().contains("private"), "the refusal doesn't say why: {failure}");
+        ask.dismiss();
+        // The first friend: Private off, B joins, Private on again.
+        set_private(&a, false);
+        listed(true);
+        assert_eq!(join_by_address(&ask, at_a, a_key), (Some(Role::Joiner { opener: a_key }), None), "B joins");
+        set_private(&a, true);
+        m.quit();
+        // B has left: A's card answers only by the ask now, so read it from A's own presence, as B's key asks.
+        let b_key = MemberKey(pe_net_crypto::identity::Identity::from_seed(&[95; 32]).public());
+        let players = || {
+            let cards = a.presence.here_for(b_key, at_a);
+            cards.first().and_then(|c| pe_net_crypto::status::StatusCard::verify(c).ok()).map(|c| c.players)
+        };
+        assert!(until(LIVENESS, || players() == Some(1)), "B left: {:?}", players());
+        listed(false);
+        // B again, the same key: invited, so B's machine gets the card by the ask and is admitted while A is Private.
+        let m = b_session(95);
+        let ask = m.asker();
+        assert_eq!(join_by_address(&ask, at_a, a_key), (Some(Role::Joiner { opener: a_key }), None), "B is back");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
@@ -3100,6 +3248,40 @@ mod tests {
         assert_eq!(ask.view().failure, None);
     }
 
+    /// (The Private item, transport.md 6.10) A's domain goes Private: its card answers no status query any more, tagless
+    /// or naming its tag, so a typed address finds nothing. A machine whose key it admits (here A's own key, a member
+    /// and so invited, asking through the process's browsing endpoint) gets the card by the machine-wide ask, and a
+    /// join resolved with that key pinned falls back to it: the invite names A's session. Red with Private cards still
+    /// answered, or no ask.
+    #[test]
+    fn a_private_domain_answers_no_status_query_and_its_card_goes_by_the_ask() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        // The process's browsing endpoint asks with this seed's key, A's own.
+        crate::browsing::install([95; 32]);
+        let (a, a_key, at_a) = visible_opener(95, free_port());
+        let tag = crate::address::query(at_a, WAIT_CARD).expect("A's card while it isn't Private").card.tag;
+        let access = a.access.clone().expect("A's access handle");
+        access.set_private(true);
+        assert!(
+            paced(Duration::from_secs(60), || crate::address::query_for(at_a, None, WAIT_CARD).is_err()
+                && crate::address::query_for(at_a, Some(tag), WAIT_CARD).is_err()),
+            "a Private card answers no status query: {:?}",
+            access.status()
+        );
+        let mut got = None;
+        assert!(
+            paced(Duration::from_secs(30), || {
+                got = crate::address::resolve_in(at_a, Some(a_key), None).ok();
+                got.is_some()
+            }),
+            "a key the domain admits resolves a join by the ask"
+        );
+        let (invite, found) = got.expect("resolved");
+        assert_eq!((invite.tag, invite.addrs, found.card.private), (tag, vec![at_a], true));
+        assert!(crate::address::resolve_in(at_a, None, None).is_err(), "no key known: nothing to ask with");
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
     /// (One endpoint, E4) B travels to A's domain, then leaves its own: the session of A's domain on B's machine still
     /// answers at B's set port, its one socket, and a join asked there goes to it by its tag. A New session then
     /// registers on the same socket at once, with no port warning, and becomes the present one there.
@@ -3115,13 +3297,24 @@ mod tests {
         let present = kept_b.presence.tag().expect("B is present in A's domain");
         assert!(ask.ask(Want::Disconnect(home.id)));
         assert!(until(LIVENESS, || ask.view().connected.is_empty()), "{:?}", ask.view());
+        // The view says disconnected before the home's session has left the socket: until it has, a tagless query may
+        // still be answered by it. So wait for the present one alone (no other on its also-here list).
         assert!(
             paced(Duration::from_secs(20), || crate::address::query(at_b, WAIT_CARD)
-                .is_ok_and(|f| f.card.tag == present)),
-            "B's present session answers at the set port: {:?}",
-            crate::address::query(at_b, WAIT_CARD).map(|f| (f.card.label, f.card.tag))
+                .is_ok_and(|f| f.card.tag == present && f.also.is_empty())),
+            "B's present session answers at the set port, alone: {:?}",
+            crate::address::query(at_b, WAIT_CARD).map(|f| (f.card.label, f.card.tag, f.also))
         );
-        let (invite, found) = crate::address::resolve(at_b, None).expect("a join asked at the set port");
+        let mut got = None;
+        assert!(
+            paced(Duration::from_secs(10), || {
+                got = crate::address::resolve(at_b, None).ok();
+                got.as_ref().is_some_and(|(i, _)| i.tag == present)
+            }),
+            "a join asked at the set port goes to the present session: {:?}",
+            got.as_ref().map(|(i, f)| (i.tag, f.card.label.clone()))
+        );
+        let (invite, found) = got.expect("a join asked at the set port");
         assert_eq!((invite.addrs, invite.tag, MemberKey(found.card.key)), (vec![at_b], present, b_key));
         // A New session (it replaces the present one) is on the same socket at once, with no warning.
         assert!(ask.ask(Want::New));

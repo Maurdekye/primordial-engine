@@ -1224,3 +1224,139 @@ fn an_admin_opens_the_world_to_the_lan_with_an_edit_and_no_one_else_may() {
         (Some(Reach::Anyone), Some(Reach::Anyone), None)
     );
 }
+
+/// An input entry's apply at frame 1 (the Private item's `Invite` and `Uninvite`).
+fn input(w: &mut World, b: &mut EntryBuilder, i: &pe_world::input::Input) -> (Outcome, Footprint) {
+    let e = b.next(Class::Input, Frame(1), Bytes::from(i.encode()));
+    w.apply_input(Frame(1), &e)
+}
+
+/// A world whose admin is key 0, with a settings object (9 998) carrying the default `Access` row.
+fn with_settings() -> (Fx, ObjectId) {
+    let mut f = fx();
+    f.w.set_member(f.keys.key(0), perm::EDIT | perm::ADMIN);
+    let id = ObjectId::from_u128(9_998);
+    f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
+    f.w.set_access(id, pe_world::components::Access::default()).expect("its access row");
+    (f, id)
+}
+
+/// (The Private item; the user's 12-16 rulings) An admin's edit turns Private on, and its apply puts every member of
+/// that frame on the invited list (@engine-architect's 1). From then a key that isn't on it is refused by
+/// `admits_key`. Only an admin's `Invite` and `Uninvite` apply, each on the list as it stands (a repeat notes no
+/// effect); no edit writes the list itself, an admin's included; the list holds at most 64. Turning Private off keeps
+/// the list, and on again adds whoever joined meanwhile (the first-friend path).
+#[test]
+fn turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list() {
+    use bytemuck::Zeroable;
+    use pe_world::components::{Access, Invited, MAX_INVITED, ids};
+    use pe_world::input::Input;
+    let (mut f, id) = with_settings();
+    let (k0, k1, k2) = (f.keys.key(0), f.keys.key(1), f.keys.key(2));
+    assert!(!f.w.private() && f.w.admits_key(k2) && f.w.invited().is_empty(), "not Private: anyone");
+    let set = |a: Access| Op::SetRow { id: Target::Existing(id), row: row(a) };
+    let private = |on: u32| set(Access { private: on, ..Access::default() });
+    assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.b, &tx(vec![private(1)]))).0), (None, Reason::NoPermission));
+    let (on, fp) = apply(&mut f.w, &entry(&mut f.a, &tx(vec![private(1)])));
+    assert!(matches!(on, Outcome::Applied { .. }), "{on:?}");
+    assert!(fp.rows.contains(&(id, ids::INVITED)), "the seeding is in the edit's footprint: {:?}", fp.rows);
+    assert!(f.w.private());
+    let mut members = vec![k0, k1];
+    members.sort();
+    assert_eq!(f.w.invited(), members, "every member of the frame, in key order");
+    assert_eq!((f.w.admits_key(k0), f.w.admits_key(k1), f.w.admits_key(k2)), (true, true, false));
+    // A guest's invite is refused; an admin's applies, and a repeat notes no effect.
+    let invite = Input::Invite { key: k2 };
+    assert_eq!(refused(&input(&mut f.w, &mut f.b, &invite).0), (None, Reason::NoPermission));
+    let (ok, fp) = input(&mut f.w, &mut f.a, &invite);
+    assert!(matches!(ok, Outcome::Applied { .. }) && fp.rows == [(id, ids::INVITED)], "{ok:?} {fp:?}");
+    assert!(f.w.admits_key(k2));
+    assert_eq!(notes(&input(&mut f.w, &mut f.a, &invite).0), [Note::NoEffect { op: 0 }]);
+    // World logic's all-zero key is no player's, and the list's padding: refused (@world-model's L3).
+    let zero = Input::Invite { key: pe_core::MemberKey::LOGIC };
+    assert_eq!(refused(&input(&mut f.w, &mut f.a, &zero).0), (None, Reason::Invalid { field: None }));
+    // No edit writes the list, an admin's included: only its operations change it.
+    let mut whole = Invited::zeroed();
+    whole.count = 1;
+    whole.keys[0] = k0;
+    let write = Op::SetRow { id: Target::Existing(id), row: row(whole) };
+    assert_eq!(
+        refused(&apply(&mut f.w, &entry(&mut f.a, &tx(vec![write]))).0),
+        (None, Reason::Invalid { field: None })
+    );
+    // Taking a key off: a guest can't; an admin's applies once, then notes no effect. It removes nobody.
+    let uninvite = Input::Uninvite { key: k1 };
+    assert_eq!(refused(&input(&mut f.w, &mut f.b, &uninvite).0), (None, Reason::NoPermission));
+    assert!(matches!(input(&mut f.w, &mut f.a, &uninvite).0, Outcome::Applied { .. }));
+    assert_eq!(notes(&input(&mut f.w, &mut f.a, &uninvite).0), [Note::NoEffect { op: 0 }]);
+    assert!(!f.w.admits_key(k1) && f.w.permits(k1, 0), "off the list, still a member");
+    // Off: everyone again, the list kept. On again: the members of that frame are added back (k1 is still one).
+    assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![private(0)]))).0, Outcome::Applied { .. }));
+    assert!(f.w.admits_key(k1) && f.w.invited().len() == 2);
+    assert!(matches!(apply(&mut f.w, &entry(&mut f.a, &tx(vec![private(1)]))).0, Outcome::Applied { .. }));
+    assert!(f.w.admits_key(k1) && f.w.invited().len() == 3);
+    // At most 64: the 65th invite is refused and changes nothing.
+    for n in 3..MAX_INVITED as u128 {
+        let mut key = [0x55; 32];
+        key[..16].copy_from_slice(&n.to_le_bytes());
+        let key = pe_core::MemberKey(key);
+        assert!(matches!(input(&mut f.w, &mut f.a, &Input::Invite { key }).0, Outcome::Applied { .. }), "{n}");
+    }
+    assert_eq!(f.w.invited().len(), MAX_INVITED);
+    let over = Input::Invite { key: pe_core::MemberKey([0xee; 32]) };
+    assert_eq!(refused(&input(&mut f.w, &mut f.a, &over).0), (None, Reason::Full { limit: MAX_INVITED as u32 }));
+    assert_eq!(f.w.invited().len(), MAX_INVITED);
+}
+
+/// (The Private item; @design-reviewer's M1 on 53d06cdfe) A home's genesis sets Private and its saved list after its
+/// members are admitted, the members first: a saved list already full without the owner leaves the last saved keys
+/// off, and the home still opens with its owner on.
+#[test]
+fn a_home_s_saved_list_past_the_most_keeps_its_members_on_and_never_fails() {
+    use pe_world::components::MAX_INVITED;
+    let (mut f, _) = with_settings();
+    let (k0, k1) = (f.keys.key(0), f.keys.key(1));
+    let saved: Vec<pe_core::MemberKey> = (0..MAX_INVITED as u8).map(|n| pe_core::MemberKey([n + 1; 32])).collect();
+    f.w.set_home_access(true, &saved).expect("it opens");
+    let list = f.w.invited();
+    let mut members = [k0, k1];
+    members.sort();
+    assert_eq!((f.w.private(), list.len()), (true, MAX_INVITED));
+    assert_eq!(list[..2], members[..], "the members first");
+    assert_eq!(list[2..], saved[..MAX_INVITED - 2], "then the saved keys that fit");
+}
+
+/// (The Private item, @fable-reviewer's condition 1) Invites and removals are operations, each applied to the list as
+/// it stands at its place in the agreed order, so several admins acting at once lose nothing: two admins' invites of
+/// different players in one frame both stand, in either order; and a removal crossing another admin's unrelated
+/// invite leaves the removed key off and the invited one on.
+#[test]
+fn two_admins_invites_in_one_frame_both_stand_and_a_crossing_removal_stays_removed() {
+    use pe_world::input::Input;
+    let (mut f, id) = with_settings();
+    f.w.set_member(f.keys.key(1), perm::EDIT | perm::ADMIN);
+    f.w.insert(id, pe_world::components::Access { private: 1, ..Default::default() }).expect("Private");
+    let (k2, x, y) = (f.keys.key(2), pe_core::MemberKey([7; 32]), pe_core::MemberKey([8; 32]));
+    let mut sets = Vec::new();
+    for first_a in [true, false] {
+        let mut w = f.w.clone();
+        let (mut a, mut b) = (EntryBuilder::new(&f.keys, 0), EntryBuilder::new(&f.keys, 1));
+        let (ia, ib) = (Input::Invite { key: k2 }, Input::Invite { key: x });
+        if first_a {
+            assert!(matches!(input(&mut w, &mut a, &ia).0, Outcome::Applied { .. }));
+            assert!(matches!(input(&mut w, &mut b, &ib).0, Outcome::Applied { .. }));
+        } else {
+            assert!(matches!(input(&mut w, &mut b, &ib).0, Outcome::Applied { .. }));
+            assert!(matches!(input(&mut w, &mut a, &ia).0, Outcome::Applied { .. }));
+        }
+        // Admin A takes k2 off while admin B invites y, crossing.
+        assert!(matches!(input(&mut w, &mut a, &Input::Uninvite { key: k2 }).0, Outcome::Applied { .. }));
+        assert!(matches!(input(&mut w, &mut b, &Input::Invite { key: y }).0, Outcome::Applied { .. }));
+        let mut set = w.invited();
+        set.sort();
+        sets.push(set);
+    }
+    let mut want = vec![x, y];
+    want.sort();
+    assert_eq!(sets, [want.clone(), want], "x and y on, k2 off, in either order");
+}

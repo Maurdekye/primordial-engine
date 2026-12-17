@@ -14,6 +14,21 @@ use pe_seams::HostTime;
 
 /// The browse connection's ALPN. A server offers it only while its domain is browsable.
 pub const ALPN: &[u8] = b"pe-browse/1";
+/// (Private) The machine-wide ask's ALPN, "which domains here admit my key?" (transport.md 6.10): offered only to a
+/// connection whose Initial names the reserved tag 0 (`crate::mux::RESERVED`), always, whatever the domain's
+/// settings. Its one request is [`Ask::Here`], and its reply [`Body::Here`].
+pub const HERE_ALPN: &[u8] = b"pe-here/1";
+/// The most cards a [`Body::Here`] carries: a machine holds at most a few domains (pe-app's `MAX_DOMAINS`, 3).
+pub const MAX_HERE: usize = 8;
+/// A [`Body::Here`]'s byte bound: its count, then each card's length (u16) and bytes.
+pub const MAX_HERE_BYTES: usize = 1 + MAX_HERE * (2 + crate::status::MAX_CARD);
+/// `pe-here/1` connections a server holds at once, and from one source address; asks a minute from one source
+/// address (@engine-architect's caps on the Private design). They count apart from the browse connections'.
+pub const HERE_MAX_CONNS: usize = 4;
+pub const HERE_PER_SOURCE: usize = 1;
+pub const HERE_PER_MIN: usize = 10;
+/// An ask's connection idles out after this (@design-reviewer's L1): it carries one request, answered at once.
+pub const HERE_IDLE: Duration = Duration::from_secs(5);
 /// The browse protocol's version, the request's first byte.
 pub const VERSION: u8 = 1;
 /// The longest request, in bytes.
@@ -179,6 +194,11 @@ pub struct Limits {
     pub t_idle: Duration,
     pub t_life: Duration,
     pub t_hard: Duration,
+    /// (Private) The `pe-here/1` caps: connections at once, from one source address, and asks a minute from one.
+    pub here_max_conns: usize,
+    pub here_per_source: usize,
+    pub here_per_min: usize,
+    pub here_idle: Duration,
 }
 
 impl Default for Limits {
@@ -191,6 +211,10 @@ impl Default for Limits {
             t_idle: T_IDLE,
             t_life: T_LIFE,
             t_hard: T_HARD,
+            here_max_conns: HERE_MAX_CONNS,
+            here_per_source: HERE_PER_SOURCE,
+            here_per_min: HERE_PER_MIN,
+            here_idle: HERE_IDLE,
         }
     }
 }
@@ -202,6 +226,9 @@ pub enum Ask {
     List,
     /// A copy of one root (its `ObjectId`, as a u128).
     Object(u128),
+    /// (Private, `pe-here/1` only) The cards of the domains on this machine that admit the asker's key from its
+    /// address. The request's line is all zeros: it names no domain.
+    Here,
 }
 
 /// A request, client to server.
@@ -265,6 +292,9 @@ pub enum Body {
     /// `Content::encode` of the copy, which pe-net never decodes.
     Object(bytes::Bytes),
     Refused(Refused),
+    /// (Private) The answer to [`Ask::Here`]: signed status cards (pe-net-crypto's, opaque here), at most
+    /// [`MAX_HERE`], each at most `status::MAX_CARD` bytes. Empty when no domain here admits the asker.
+    Here(Vec<Vec<u8>>),
 }
 
 /// A reply, server to client.
@@ -367,6 +397,7 @@ impl Request {
                 b.push(1);
                 b.extend_from_slice(&o.to_le_bytes());
             }
+            Ask::Here => b.push(2),
         }
         Some(b)
     }
@@ -386,6 +417,7 @@ impl Request {
         let ask = match r.u8()? {
             0 => Ask::List,
             1 => Ask::Object(u128::from_le_bytes(r.arr()?)),
+            2 => Ask::Here,
             k => return Err(Fault::Kind(k)),
         };
         r.end()?;
@@ -396,6 +428,7 @@ impl Request {
 const K_LIST: u8 = 1;
 const K_OBJECT: u8 = 2;
 const K_REFUSED: u8 = 3;
+const K_HERE: u8 = 4;
 
 /// A reply's header, read before its body: the kind and the declared length, checked against the kind's bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +449,7 @@ impl Head {
             K_LIST => MAX_LIST_BYTES,
             K_OBJECT => MAX_COPY,
             K_REFUSED => 1,
+            K_HERE => MAX_HERE_BYTES,
             k => return Err(Fault::Kind(k)),
         };
         if len > max {
@@ -457,6 +491,17 @@ impl Reply {
                 (K_OBJECT, o.to_vec())
             }
             Body::Refused(r) => (K_REFUSED, vec![*r as u8]),
+            Body::Here(cards) => {
+                if cards.len() > MAX_HERE || cards.iter().any(|c| c.len() > crate::status::MAX_CARD) {
+                    return None;
+                }
+                let mut b = vec![cards.len() as u8];
+                for c in cards {
+                    b.extend_from_slice(&(c.len() as u16).to_le_bytes());
+                    b.extend_from_slice(c);
+                }
+                (K_HERE, b)
+            }
         };
         let mut b = Vec::with_capacity(HEAD + body.len());
         b.push(kind);
@@ -511,6 +556,23 @@ impl Reply {
                 let c = r.u8()?;
                 r.end()?;
                 Body::Refused(Refused::of(c).ok_or(Fault::Kind(c))?)
+            }
+            K_HERE => {
+                let mut r = Rd(b);
+                let n = usize::from(r.u8()?);
+                if n > MAX_HERE {
+                    return Err(Fault::Count(n));
+                }
+                let mut cards = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let len = usize::from(u16::from_le_bytes(r.arr()?));
+                    if len > crate::status::MAX_CARD {
+                        return Err(Fault::TooLong);
+                    }
+                    cards.push(r.take(len)?.to_vec());
+                }
+                r.end()?;
+                Body::Here(cards)
             }
             k => return Err(Fault::Kind(k)),
         };
@@ -663,6 +725,35 @@ mod tests {
         let mut b = no.encode().unwrap();
         *b.last_mut().unwrap() = 0;
         assert_eq!(Reply::decode(&b), Err(Fault::Kind(0)));
+    }
+
+    /// (Private) The ask and its answer round-trip, and their bounds hold both ways: at most `MAX_HERE` cards, each
+    /// at most a status card's bound.
+    #[test]
+    fn the_ask_and_its_cards_round_trip_within_their_bounds() {
+        let ask = Request { build: b"pe 0.2".to_vec(), line: [0; 32], id: 3, ask: Ask::Here };
+        assert_eq!(Request::decode(&ask.encode().unwrap()), Ok(ask));
+        for cards in [vec![], vec![vec![1u8; 10], vec![2u8; crate::status::MAX_CARD]]] {
+            let r = Reply { id: 3, body: Body::Here(cards) };
+            assert_eq!(Reply::decode(&r.encode().unwrap()), Ok(r));
+        }
+        let many = Reply { id: 3, body: Body::Here(vec![vec![1]; MAX_HERE + 1]) };
+        assert_eq!(many.encode(), None, "no more than MAX_HERE cards");
+        let big = Reply { id: 3, body: Body::Here(vec![vec![1; crate::status::MAX_CARD + 1]]) };
+        assert_eq!(big.encode(), None, "no card over a status card's bound");
+        // Decoding: a count over the cap, a card over its bound, a length past the end.
+        let h = |b: &[u8]| Head { kind: K_HERE, id: 3, len: b.len() };
+        let body = [(MAX_HERE + 1) as u8];
+        assert_eq!(Reply::body(h(&body), &body), Err(Fault::Count(MAX_HERE + 1)));
+        let mut body = vec![1u8];
+        body.extend_from_slice(&((crate::status::MAX_CARD + 1) as u16).to_le_bytes());
+        assert_eq!(Reply::body(h(&body), &body), Err(Fault::TooLong));
+        let body = [1u8, 5, 0, 1, 2];
+        assert_eq!(Reply::body(h(&body), &body), Err(Fault::Short));
+        let mut head = [0u8; HEAD];
+        head[0] = K_HERE;
+        head[5..9].copy_from_slice(&((MAX_HERE_BYTES + 1) as u32).to_le_bytes());
+        assert_eq!(Head::read(&head), Err(Fault::TooLong));
     }
 
     #[test]

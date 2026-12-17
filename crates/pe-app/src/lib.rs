@@ -46,6 +46,7 @@ pub mod handfeel;
 pub mod home;
 pub mod image;
 pub mod index;
+pub mod invite;
 pub mod join;
 pub mod kick;
 pub mod lag;

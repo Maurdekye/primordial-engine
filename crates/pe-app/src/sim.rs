@@ -1211,6 +1211,8 @@ impl WorldFacts for ReplicaFacts<'_> {
             visibility: s.visibility(),
             reach: s.reach(),
             browsable: s.browsable(),
+            private: s.private(),
+            invited: s.invited(),
             admins,
         })
     }
@@ -4675,6 +4677,23 @@ impl Sim {
                 Err(_) => self.stats.hook_entries_refused += 1,
             }
             hook.entry_written(written, now, &*self.agree);
+        }
+        // (The Private item) Invite and Remove asks (crate::invite), taken by the present session at this frame.
+        if !leaving && self.present {
+            let domain = self.replica.domain();
+            for (key, on) in crate::invite::take() {
+                let what = if on { "invite" } else { "remove the invite of" };
+                let sent = self
+                    .local
+                    .as_mut()
+                    .and_then(|l| crate::local::invite(&mut l.chain, &mut *self.agree, domain, stamp, key, on));
+                match sent {
+                    Some(_) => crate::out!("private: asked to {what} {}", crate::leave::player(key)),
+                    None => {
+                        crate::err!("private: couldn't {what} {}: the input wasn't taken", crate::leave::player(key))
+                    }
+                }
+            }
         }
         // A test harness's admin kick (crate::kick): the console's ask, taken at this frame.
         if !leaving
@@ -12618,6 +12637,7 @@ pub(crate) mod tests {
         let (a, b) = (keys.key(0), keys.key(1));
         let params = crate::genesis::Params {
             home: None,
+            home_access: None,
             nonce: [7; 32],
             build: b"pe test build".to_vec(),
             opener: a,
@@ -12663,6 +12683,7 @@ pub(crate) mod tests {
         let (a, b) = (keys.key(0), keys.key(1));
         let params = crate::genesis::Params {
             home: None,
+            home_access: None,
             nonce: [7; 32],
             build: b"pe test build".to_vec(),
             opener: a,

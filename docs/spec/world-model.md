@@ -3197,6 +3197,39 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   `an_away_body_comes_back_with_its_owner_s_next_pose_and_takes_no_grab_until_then`,
   `an_away_entry_is_its_owner_s_and_round_trips`,
   `a_late_move_from_before_away_never_previews_over_the_idle_body_and_a_first_move_after_away_takes_no_step`].
+- **`Input::Invite { key }` and `Input::Uninvite { key }`** (tags 12 and 13; the Private item,
+  @ticket:primordial-engine/domain-setting-private-invite-only-an-invited-pl, the user's rulings of 2026-12-16): an
+  admin puts a player's key on the domain's **invited list**, or takes it off. The list is engine component 18,
+  `Invited { count, keys[64] }`, on the object that carries the `Access` row (`World settings`), registered when the
+  world first has one; keys in the order they were added, no key twice, at most 64 [I], never the all-zero key (world
+  logic's, `Invalid`). A Private domain (app.md 4.3) admits a player who isn't a member only if its key is on it
+  (`World::admits_key`, the list's own test) or it is one of the domain's admins (pe-app's
+  `address::WorldAccess::admits_key`, @coordinator-opus 2026-12-17).
+  - **Operations, applied in order** (@fable-reviewer's condition 1): each input changes the list as it stands at its
+    place in the agreed order, so several admins acting at once lose nothing. Two admins' invites of different keys in
+    one frame both stand; a removal crossing an unrelated invite leaves the removed key off. **No edit writes the row**,
+    an admin's included (`Invalid`): a whole-row write would lose a crossing invite or bring back a key just removed.
+  - An `Invite` of a key already on the list notes `NoEffect`; one past 64 is refused `Full { limit: 64 }`; an
+    `Uninvite` of a key not on it notes `NoEffect`. Only an admin's applies (`NoPermission` otherwise); a world without
+    an Access row refuses an `Invite` `Invalid`. Phase 1. Neither names an object.
+  - **Turning Private on seeds the list**: the apply of an edit that changes `Access.private` from 0 to 1 adds every
+    member of that frame but world logic's key (in key order, the ones already on it kept), so every replica seeds the
+    same set and a join landing between the admin's composing and the frame isn't missed (@engine-architect's 1). The
+    edit's footprint names the row. Turning it off keeps the list.
+  - **Any removal of a member takes its key off** (@engine-architect's 4; @coordinator-opus, 2026-12-17): pe-replica's
+    apply of an admin's kick (`Remove{k, Admin}`), the game's split (`Split`) and a forged admin claim's removal of its
+    author, so it can't join a Private domain again until an admin invites it again. A member's own leave and a
+    `Departed` keep the invite. A kick of a key that has already left (its own `Leave` ordered first) is refused as
+    any kick of a non-member is, and keeps the invite: the admin takes it off with `Uninvite` (@world-model's L1 (b);
+    the Sessions and People pages' Remove sends `Uninvite` alone, since a kick is governance's).
+  - **A home's list is set at genesis** (`World::set_home_access`, pe-world `preset::m1_session_home`): world logic
+    sets `Access.private`, then, when Private, the admitted members first, then the list its `domain.toml` keeps, as
+    many as fit (keys past 64 are left off, never a failed opening), so a home is
+    never open before its setting and its invites last across openings (pe-app saves the list beside the home, since
+    the settings root is scenery) [V pe-world
+    `turning_private_on_invites_the_members_and_only_an_admin_s_invites_change_the_list`,
+    `two_admins_invites_in_one_frame_both_stand_and_a_crossing_removal_stays_removed`; pe-replica
+    `a_kick_takes_the_kicked_key_off_the_invited_list_and_a_leave_keeps_it`].
 - **The frame, as pe-replica's drive runs it** (@engine-architect, L3): each body's `Player` row into L1's
   `MoverInput` (`walk_axes` in pe-physics turns heading plus stick yaw into world axes with the fork's trig), then
   `move_player` in id order, then the hand targets from the returned pose times each hand's local transform, then the

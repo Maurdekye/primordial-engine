@@ -58,8 +58,10 @@ pub mod ids {
     pub const ACCESS: ComponentId = ComponentId(16);
     /// A sound source (3.2): registered in every world, like [`LIGHT`], so a sounding object can be carried anywhere.
     pub const SOUND: ComponentId = ComponentId(17);
+    /// Registered when a world first has an invited list ([`Invited`](super::Invited)): a Private domain's.
+    pub const INVITED: ComponentId = ComponentId(18);
     /// The highest engine component id: move it when adding one.
-    pub const LAST: ComponentId = SOUND;
+    pub const LAST: ComponentId = INVITED;
 }
 
 /// `"name": field, Kind, count;` or, with a unit (world-model.md 3.6), `"name": field, Kind, count, "unit";`.
@@ -810,8 +812,9 @@ impl Reach {
 ///   list this domain's objects and copy them out, within the reach. Each member's machine reads it from its own
 ///   replica and decides alone whether it answers a browse ([`World::browsable`](crate::World::browsable)).
 /// - `private` (0 or 1; the user's 12-16 ruling, "a new setting for domains, to be "private" / "invite only""): not
-///   listed or announced, reached by invited players only. Carried here so the row's layout moves once; what it does
-///   is the Private item's (@browser-eng), and nothing in this slice reads it.
+///   listed or announced; a player who isn't a member joins or browses it only if its key is on the [`Invited`] list
+///   (each member's machine decides alone, from its own replica: [`World::admits_key`](crate::World::admits_key)).
+///   When an edit turns it on, its apply puts every member of that frame on the list.
 ///
 /// Every preset starts at LAN and VPN, joinable, not browsable, not private (C10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -886,6 +889,158 @@ impl crate::World {
     pub fn browsable(&self) -> bool {
         self.access().is_some_and(|a| a.browsable == 1)
     }
+
+    /// Whether the domain is Private, invite only (the user's 12-16 ruling); not without an Access row.
+    pub fn private(&self) -> bool {
+        self.access().is_some_and(|a| a.private == 1)
+    }
+
+    /// The object carrying the world's [`Access`] row (the `World settings` root), which carries [`Invited`] too.
+    pub(crate) fn settings_object(&self) -> Option<pe_core::ObjectId> {
+        self.store.registry().get(ids::ACCESS)?;
+        self.store.iter::<Access>().map(|(id, _)| id).min()
+    }
+
+    /// The invited list's row, if the world has one.
+    fn invited_row(&self) -> Option<(pe_core::ObjectId, Invited)> {
+        self.store.registry().get(ids::INVITED)?;
+        let id = self.settings_object()?;
+        self.store.get::<Invited>(id).map(|r| (id, *r))
+    }
+
+    /// The invited list (the Private item), in the order its keys were added; empty without one.
+    pub fn invited(&self) -> Vec<MemberKey> {
+        self.invited_row().map_or_else(Vec::new, |(_, row)| row.keys().to_vec())
+    }
+
+    /// The invited list's own test at this frame: true when the domain isn't Private, else whether `key` is on
+    /// [`Invited`]. It isn't the whole admission rule: pe-app's (`address::WorldAccess::admits_key`) also admits the
+    /// domain's admins (@coordinator-opus, 2026-12-17), and never judges a current member by the list (taking a key off
+    /// stops its next rejoin, and removes nobody). Joinable, Browsable and the reach are separate tests.
+    pub fn admits_key(&self, key: MemberKey) -> bool {
+        !self.private() || self.invited().contains(&key)
+    }
+
+    /// Adds each of `keys` not on the invited list yet, in order, while there is room; whether any was added. The row
+    /// goes on the settings object, registered then if it wasn't. `Err(Full)` if one didn't fit (those before it are
+    /// added); `Err(Invalid)` without an Access row.
+    ///
+    /// Not an edit: the `Invite` input's and the seeding's apply, or trusted construction (a test).
+    pub fn add_invited(&mut self, keys: impl IntoIterator<Item = MemberKey>) -> Result<bool, pe_seams::Reason> {
+        let id = self.settings_object().ok_or(pe_seams::Reason::Invalid { field: None })?;
+        let mut row = self.invited_row().map_or_else(Invited::zeroed, |(_, r)| r);
+        let (mut added, mut full) = (false, false);
+        for k in keys {
+            if row.keys().contains(&k) {
+                continue;
+            }
+            if !row.push(k) {
+                full = true;
+                break;
+            }
+            added = true;
+        }
+        if added {
+            register_invited(&mut self.store);
+            self.store.insert(id, row).map_err(|_| pe_seams::Reason::Invalid { field: None })?;
+        }
+        if full { Err(pe_seams::Reason::Full { limit: MAX_INVITED as u32 }) } else { Ok(added) }
+    }
+
+    /// Where the invited list's row is, as a footprint names a written row; `None` without one.
+    pub fn invited_at(&self) -> Option<(pe_core::ObjectId, ComponentId)> {
+        self.invited_row().map(|(id, _)| (id, ids::INVITED))
+    }
+
+    /// (The Private item) A home's Private and invited list as its `domain.toml` keeps them, set by world logic at
+    /// genesis after its members are admitted (pe-app's genesis): `private` on the Access row, then on the list, when
+    /// Private, every member (the owner) first, as turning it on would, then `invited`. Not an edit: no window opens
+    /// between the home's start and its settings (@design-reviewer's M1), and the list lasts from one opening to the
+    /// next (H1). Keys past [`MAX_INVITED`] are left off, never a failed opening (@design-reviewer's M1 on 53d06cdfe):
+    /// members first, so the owner is always on.
+    pub fn set_home_access(&mut self, private: bool, invited: &[MemberKey]) -> Result<(), pe_seams::Reason> {
+        let id = self.settings_object().ok_or(pe_seams::Reason::Invalid { field: None })?;
+        let mut access = self.access().ok_or(pe_seams::Reason::Invalid { field: None })?;
+        access.private = u32::from(private);
+        self.store.insert(id, access).map_err(|_| pe_seams::Reason::Invalid { field: None })?;
+        let members: Vec<MemberKey> = if private { self.members.keys().copied().collect() } else { Vec::new() };
+        let keys = members.into_iter().chain(invited.iter().copied()).filter(|k| *k != MemberKey::LOGIC);
+        let list: Vec<MemberKey> = keys.collect();
+        match self.add_invited(list) {
+            Ok(_) | Err(pe_seams::Reason::Full { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes `key` off the invited list; whether it was on it.
+    pub fn remove_invited(&mut self, key: MemberKey) -> bool {
+        let Some((id, mut row)) = self.invited_row() else { return false };
+        row.remove(key) && self.store.insert(id, row).is_ok()
+    }
+}
+
+/// How many keys the invited list holds at most (the Private design, @fable-reviewer's "say 64") [I].
+pub const MAX_INVITED: usize = 64;
+
+/// A Private domain's invited list (the user's 12-16 rulings: an invite is an admin putting a player's key, picked
+/// from People or Recent, on the domain's invited list; no codes; it lasts until an admin removes it). On the object
+/// that carries [`Access`], kept apart from it so a change to the list never rewrites the other settings.
+///
+/// Changed only by operations applied in order, never by an edit's write of the row (@fable-reviewer's condition 1:
+/// several admins act at once, and a whole-row write would lose a crossing invite or bring back a key just removed):
+/// - an admin's `Invite` and `Uninvite` inputs ([`crate::input::Input`]), each applied to the row as it stands at its
+///   frame;
+/// - an edit that turns [`Access::private`] on: its apply adds every member of that frame (@engine-architect's 1);
+/// - a removal for cause (an admin's kick, or the game's split): pe-replica takes the key off at the removal's apply.
+///
+/// `keys[..count]` are the invited keys, in the order they were added, no key twice; the rest are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct Invited {
+    /// How many of `keys` are in use, at most [`MAX_INVITED`].
+    pub count: u32,
+    pub keys: [MemberKey; MAX_INVITED],
+}
+
+impl Invited {
+    /// The keys in use; none for a count past [`MAX_INVITED`] (a row only this module writes).
+    pub fn keys(&self) -> &[MemberKey] {
+        self.keys.get(..self.count as usize).unwrap_or(&[])
+    }
+
+    /// Adds `key` at the end; false if the list is full.
+    fn push(&mut self, key: MemberKey) -> bool {
+        let n = self.keys().len();
+        if n >= MAX_INVITED {
+            return false;
+        }
+        self.keys[n] = key;
+        self.count = n as u32 + 1;
+        true
+    }
+
+    /// Takes `key` out, keeping the others' order; false if it wasn't there.
+    fn remove(&mut self, key: MemberKey) -> bool {
+        let n = self.keys().len();
+        let Some(i) = self.keys().iter().position(|&k| k == key) else { return false };
+        self.keys.copy_within(i + 1..n, i);
+        self.keys[n - 1] = MemberKey::default();
+        self.count = n as u32 - 1;
+        true
+    }
+}
+
+impl Component for Invited {
+    const ID: ComponentId = ids::INVITED;
+    const NAME: &'static str = "Invited";
+    fn fields() -> Vec<FieldDesc> {
+        fields![Invited; "count": count, U32, 1; "keys": keys, MemberKey, MAX_INVITED as u32;]
+    }
+}
+
+/// Registers [`Invited`] in `store`'s registry.
+pub fn register_invited(store: &mut pe_sim::SimStore) {
+    store.register_engine(Invited::desc()).expect("the engine's Invited description");
 }
 
 /// A member's player body (world-model.md 8.2): world logic makes it at admission in a preset with bodies, then

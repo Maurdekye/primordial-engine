@@ -1568,10 +1568,55 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
     list the domain's objects and copy them out, within the network level, whether or not it is joinable. Each member's
     machine reads it from its own replica and decides alone whether it answers a browse (4.5).
 
-  A fourth field, **private** (0 or 1, the user's 12-16 ruling: "a new setting for domains, to be "private" / "invite
-  only""), is carried in the row and the card so their formats move once; what it does (not listed or announced,
-  reached by invited players only, a home starting Private) is the Private item's (@browser-eng), and nothing reads it
-  yet.
+  - **Private** (on or off; the user's rulings of 12-16, "a new setting for domains, to be "private" / "invite only"",
+    then "1 ok 2 b 3 a"; @ticket:primordial-engine/domain-setting-private-invite-only-an-invited-pl): a player who
+    isn't a member joins or browses the domain only if its key is on the domain's **invited list** (world-model.md 8.1,
+    `Invited`). An invite is an admin putting a player's key on it; there are no codes, and it lasts until an admin
+    takes it off. Joinable, Browsable and the network level still apply to an invited player. Each member's machine
+    reads the list from its own agreed replica and decides alone:
+    - **A join by address** of a key that isn't a member and isn't invited is refused first, before any other reason,
+      with "you can't join this domain now": nothing says the domain is private, closed, LAN only or full
+      (@engine-architect's 5). A current member's own links (mesh dials, reconnects, a rejoin) aren't judged by the list,
+      so taking a key off it removes nobody: it stops that key's next join after it leaves.
+    - **A join by an invite link** of such a key is refused the same way, first: a link is a code, and Private admits
+      keys. A reply code an admin pastes names the joiner's key, so it is that admin's own choice and isn't judged.
+    - **A browse** (4.5) by a key that isn't invited and isn't a member gets the one answer `Unavailable`, as for every
+      other reason.
+    - Turning Private on puts every member of that frame on the list; turning it off keeps the list. So a first friend
+      gets in by the owner switching Private off, the friend joining, and switching it back on: the friend stays
+      invited. Any removal of a member (a kick, a split, a forged admin claim) takes its key off; a leave keeps it.
+    - **A home starts Private** (the user's 2 b): `domain.toml` has `private = true` for a new home, and a file written
+      before the setting existed reads as Private too (@coordinator-opus, 2026-12-17; nothing recorded who played
+      there before, so only the owner is invited). The home's invited list lives in `domain.toml` too (`invited =
+      <hex key>,...`), since the `World settings` root is scenery the save never keeps. Both go into the home's genesis,
+      set by world logic after its members are admitted (pe-world `m1_session_home`), so the home is never open before
+      its setting and an invite lasts across openings (@design-reviewer's H1 and M1). The saver writes a change to
+      either back.
+    - **Its card goes only by the ask** (transport.md 6.10): a Private domain's card answers no status query (pe-net
+      gets it unlisted, `Command::SetStatusListed`), so a broadcast, a typed address or a tag finds nothing (the user's
+      3 a), and while it is the present domain no other card of the machine names its tag. Every machine answers the
+      machine-wide ask (`pe-here/1`, on the present session) from all its sessions' cards (`Presence::here_for`): a
+      domain that isn't Private to any key its level admits from that source, a Private one only to its invited keys,
+      its members and its admins, and the same empty list when none admits the asker. The ask's first id proves the
+      asker knows the machine's key, so a machine is silent to anyone who has only its address (transport.md 6.10).
+    - **Admins are always admitted** (@coordinator-opus, 2026-12-17): a Private domain admits an admin's join, browse
+      and ask as an invited key's, whether or not the admin is a member now.
+    - **Asking:** a join, connect or browse whose status query finds nothing, with the machine's key known (a Recent
+      row, a favourite with its key), asks the machine instead (`address::here_card`, through the process's browsing
+      endpoint, `Browsing::ask_here`) and joins by the card it gets. The Sessions page asks each Recent player whose
+      machine answers no status query once when the page opens and at most every 60 s after
+      (`browse::HERE_EVERY`), never a LAN broadcast's machines, and shows a card got that way as "Private (you're
+      invited)" (@fable-reviewer's Q3: when the invite is taken back, the row goes as if offline). Known limits: the
+      ask proves the asker's key, so a machine asked learns that player has the page open; an inviter who isn't among
+      the Recent rows is found only by typing their address with a known key.
+    - **The page:** a Private row beside Joinable, Browsable and Network ("Only invited players can find, join or
+      browse it."), with a line of its own on how a first friend gets in; under it each invited key as "Player 1a2b"
+      (names aren't unique) with Remove. Invite and Remove on the People page's rows and on the Recent rows, while the
+      present domain has an Access row: the present session writes `Invite` or `Uninvite` on its own chain at its next
+      frame (`crate::invite`), and the world applies it only from an admin. Remove takes the invite back; the player
+      stays until they leave (a kick is governance's).
+    - **Console:** `visibility private on|off`; `invite <key>` and `uninvite <key>`, the key named by at least 4 hex
+      digits that match exactly one key on the invited list or among the recent players.
 
   Every preset starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6, home and
   tower 2, the ball pit 2, its settings root added last so no ball's id moves). Any admin changes each with an ordinary

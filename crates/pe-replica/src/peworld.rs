@@ -198,22 +198,27 @@ impl PeWorld {
     /// claim), and nothing on a key with no row. (The silence tally whose members signed departures went with the vote
     /// in M2 F6.)
     fn leave(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
-        self.leave_of(entry.entry.author, entry)
+        self.leave_of(entry.entry.author, entry, false)
     }
 
-    /// `member` leaves at `entry` (its own `Leave`, or a `Remove` of it).
-    fn leave_of(&mut self, member: MemberKey, entry: &SignedEntry) -> (Outcome, Effects) {
+    /// `member` leaves at `entry` (its own `Leave`, or a `Remove` of it). A removal `for_cause` (an admin's kick, the
+    /// game's split, or a forged admin claim's author) also takes its key off the domain's invited list (the Private
+    /// item, @engine-architect's 4; @coordinator-opus, 2026-12-17: any removal of a member does, a voluntary leave or
+    /// departure doesn't), so it can't join a Private domain again until an admin invites it again.
+    fn leave_of(&mut self, member: MemberKey, entry: &SignedEntry, for_cause: bool) -> (Outcome, Effects) {
         let before = self.world.clone();
         let left = self.world.leave(member, entry.id());
         self.pause_recording();
         match left {
             Ok(report) => {
+                let uninvited = for_cause && self.world.remove_invited(member);
                 // The leaver's player body goes after its hands (world-model.md 8.2): the replica's player for it goes
                 // at the next frame's player sync, as a hand's body does at the hand sync.
                 let footprint = Footprint {
                     removed: report.hands.into_iter().chain(report.bodies).collect(),
                     reparented: report.moved.into_iter().map(|id| (id, true)).collect(),
                     touched: report.touched,
+                    rows: uninvited.then(|| self.world.invited_at()).flatten().into_iter().collect(),
                     ..Footprint::default()
                 };
                 let tables = table_writes(&before, &self.world);
@@ -267,7 +272,7 @@ impl PeWorld {
                     if key == author {
                         return (Outcome::Refused { op: None, reason: Reason::NoPermission }, Effects::default());
                     }
-                    self.leave_of(key, entry)
+                    self.leave_of(key, entry, true)
                 }
                 // A silence vote is S3's alone (agreement.md 8, "Silent members"): nothing in the world.
                 Some(pe_seams::Remove { reason: RemoveReason::Silent, .. }) => (applied(), Effects::default()),
@@ -286,7 +291,7 @@ impl PeWorld {
                         // A plain member's departure of another key: a forged admin claim, as its kick is.
                         self.forged_claim(entry)
                     } else if self.world.permits(key, 0) {
-                        self.leave_of(key, entry)
+                        self.leave_of(key, entry, false)
                     } else {
                         (applied(), Effects::default())
                     }
@@ -357,7 +362,7 @@ impl PeWorld {
     /// claimed action does nothing, as pe-seams' membership fold has it.
     fn forged_claim(&mut self, entry: &SignedEntry) -> (Outcome, Effects) {
         let author = entry.entry.author;
-        let (mut outcome, effects) = self.leave_of(author, entry);
+        let (mut outcome, effects) = self.leave_of(author, entry, true);
         if let Outcome::Applied { notes, .. } = &mut outcome {
             notes.push(pe_seams::Note::ForgedAdmin { author });
         }

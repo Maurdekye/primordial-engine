@@ -593,6 +593,8 @@ pub struct OpenParams {
     pub input_delay_frames: u8,
     /// The content a home starts from (preset `home`; crate::home).
     pub home: Option<Arc<pe_world::content::Content>>,
+    /// (The Private item) A home's Private and invited list, from its `domain.toml`.
+    pub home_access: Option<pe_world::preset::HomeAccess>,
 }
 
 /// A session, started: the pieces the simulation thread takes.
@@ -975,6 +977,7 @@ impl Endpoint {
             origin: pe_seams::Pos::ORIGIN,
             epoch_ns,
             home: p.home.clone(),
+            home_access: p.home_access.clone(),
         };
         // The clock first: genesis refuses a frame clock that doesn't run at the record's rate.
         self.command(Command::StartFirstMember { epoch_ns, rate: p.rate })?;
@@ -1025,6 +1028,7 @@ impl Endpoint {
             origin: pe_seams::Pos::ORIGIN,
             epoch_ns,
             home: p.home.clone(),
+            home_access: p.home_access.clone(),
         };
         let (genesis, replica, cfg) = Genesis::ball_pit(&params, frames.clone(), runner).map_err(NetError::Genesis)?;
         let members = genesis.keys();
@@ -1826,9 +1830,9 @@ pub struct MemberHook {
     split_retried: BTreeSet<MemberKey>,
     /// (Q6) The session's browse server (crate::serve), once the session gives it.
     serve: Option<std::sync::Arc<crate::serve::Serve>>,
-    /// (Q6) Whether pe-net offers the browse connection now, and the agreed world's browsable as last read.
+    /// (Q6) Whether pe-net offers the browse connection now, and the agreed world's browsable, Private and invited list as last read.
     browse_offered: bool,
-    browse_last: Option<bool>,
+    browse_last: Option<(bool, bool, Vec<MemberKey>)>,
     /// (Q6) Keys an admin kicked or the game split from (removed for cause), undone kicks taken out again.
     removed_for_cause: BTreeSet<MemberKey>,
 }
@@ -1927,18 +1931,22 @@ impl MemberHook {
         self.serve = Some(s);
     }
 
-    /// (Q6) Once a second: the browse server's view of the world, and pe-net's offer. `browsable` is the agreed
-    /// world's, `None` while there is none (the last one known stands).
-    fn browse_tick(&mut self, browsable: Option<bool>) {
+    /// (Q6) Once a second: the browse server's view of the world, and pe-net's offer. `access` is the agreed world's
+    /// browsable, Private and invited list, `None` while there is none (the last one known stands).
+    fn browse_tick(&mut self, access: Option<(bool, bool, Vec<MemberKey>)>, members: Vec<MemberKey>) {
         let Some(s) = self.serve.clone() else { return };
-        if browsable.is_some() {
-            self.browse_last = browsable;
+        let ready = access.is_some();
+        if access.is_some() {
+            self.browse_last = access;
         }
-        let on = self.browse_last == Some(true);
+        let (on, private, invited) = self.browse_last.clone().unwrap_or_default();
         s.set_state(crate::serve::State {
             browsable: on,
-            ready: browsable.is_some(),
+            ready,
             removed: self.removed_for_cause.clone(),
+            private,
+            invited: invited.into_iter().collect(),
+            members: members.into_iter().collect(),
         });
         let want = on && crate::serve::answers() && s.attached();
         if want != self.browse_offered {
@@ -1950,6 +1958,18 @@ impl MemberHook {
     /// (Q6) A browse connection's news: a request goes to the server (answered `Unavailable` without one), a close
     /// drops what it waits for.
     fn on_browse(&mut self, e: &BrowseEvent) {
+        // (Private) The machine-wide ask (pe-net offers it only on the reserved tag, so only here, on the present
+        // session): answered from every session's card on this machine at once, the same empty answer when none
+        // admits the asker.
+        if let BrowseEvent::Request { conn, key, from, request } = e
+            && request.ask == pe_net::browse::Ask::Here
+        {
+            let presence = self.inviter.as_ref().and_then(|i| i.address()).and_then(|o| o.presence().cloned());
+            let cards = presence.map(|p| p.here_for(*key, *from)).unwrap_or_default();
+            let reply = pe_net::browse::Reply { id: request.id, body: pe_net::browse::Body::Here(cards) };
+            self.command(Command::BrowseAnswer { conn: *conn, reply });
+            return;
+        }
         match (e, self.serve.clone()) {
             (BrowseEvent::Request { conn, key, request, .. }, Some(s)) => s.request(*conn, *key, request.clone()),
             (BrowseEvent::Request { conn, request, .. }, None) => {
@@ -2306,9 +2326,11 @@ impl NetHook for MemberHook {
                         // @design-reviewer's M1 and L2 on f4ac4171). Read only when the hello carries a live ticket.
                         // No agreed world (unknown): the last agreed visibility stands (the session-row flake).
                         if i.address().is_some_and(|a| a.takes_token(token, crate::net::unix_now()))
-                            && let Some(crate::address::WorldAccess { visibility, .. }) = world.access()
+                            && let Some(crate::address::WorldAccess { visibility, private, invited, .. }) =
+                                world.access()
                         {
                             i.note_visibility(visibility);
+                            i.note_private(private, invited);
                         }
                         i.on_join_request(peer, token, *from, &members, agree.epoch(), now)
                     })
@@ -2414,13 +2436,21 @@ impl NetHook for MemberHook {
         // Join by address (M2, crate::address): once a second, the world's visibility and admins, and pe-net's card.
         if let Some(i) = self.inviter.as_mut().filter(|i| i.address_due(now)) {
             let access = world.access();
-            let browsable = access.as_ref().map(|a| a.browsable);
+            // (The Private item) Who a Private domain admits to browsing: its invited keys and its admins
+            // (@coordinator-opus, 2026-12-17: admins are always admitted); members are judged apart.
+            let browsable = access.as_ref().map(|a| {
+                let mut k = a.invited.clone();
+                k.extend(a.admins.iter().copied());
+                (a.browsable, a.private, k)
+            });
             if let Some(card) = i.address_tick(now, access, agree.present(), agree.epoch()) {
                 let lan = i.address().and_then(crate::address::Opener::card_visibility);
-                self.command(Command::SetStatus(card.zip(lan)));
+                // (Private) A Private domain's card answers no status query: only the machine-wide ask gives it.
+                let listed = i.address().is_none_or(crate::address::Opener::listed);
+                self.command(Command::SetStatusListed(card.zip(lan), listed));
             }
             // After the card, whose network level bounds browsing (pe-net checks it).
-            self.browse_tick(browsable);
+            self.browse_tick(browsable, agree.present());
         }
     }
 
@@ -2758,6 +2788,7 @@ mod tests {
             display_delay_ms: 0,
             input_delay_frames: 0,
             home: None,
+            home_access: None,
         }
     }
 
@@ -3122,6 +3153,7 @@ mod tests {
         let frames: Arc<dyn FrameClock> = Arc::new(crate::clock::LocalClock::new(host(), RATE));
         let p = Params {
             home: None,
+            home_access: None,
             nonce: [7; 32],
             build: build_id().to_vec(),
             opener,
@@ -3192,6 +3224,7 @@ mod tests {
         let frames: Arc<dyn FrameClock> = Arc::new(crate::clock::LocalClock::new(host(), RATE));
         let p = Params {
             home: None,
+            home_access: None,
             nonce: [7; 32],
             build: build_id().to_vec(),
             opener: a,

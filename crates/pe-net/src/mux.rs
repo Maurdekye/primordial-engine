@@ -29,7 +29,9 @@
 //!   card alone. Every domain open on the machine answers under its own settings (the user's ruling of 2026-12-16
 //!   on one endpoint, option "a"), and a card is the same bytes whichever query brought it (@engine-architect's
 //!   conditions).
-//! - **Tag 0 is reserved** ([`RESERVED`]): no session draws it (the Private item's machine-wide ask).
+//! - **Tag 0 is reserved** ([`RESERVED`]): no session draws it. A new connection naming it is the machine-wide ask,
+//!   "which domains here admit my key?" (`crate::browse::HERE_ALPN`, transport.md 6.10), and goes to the default
+//!   session, which offers that ALPN alone on it; with no default session it is dropped.
 //! - **Waking:** a session's handle pushes an empty datagram on the session's own channel ([`MuxSession::waker`]);
 //!   the reader never routes an empty datagram, so a wake-up can't come from the network.
 //! - **No socket timeout** (udp.rs): the reader blocks with no deadline and is woken at [`Mux::stop`] by an empty
@@ -249,7 +251,12 @@ pub enum Route {
 /// Where `data` goes: a status datagram by its prefix; a QUIC packet by its destination connection id, through
 /// `lookup` (the claimed ids), else, for a client's Initial or 0-RTT packet, by the tag its first 4 bytes name if
 /// `holds` it (dropped otherwise), else to the default session.
-pub fn classify(data: &[u8], lookup: impl Fn(&[u8]) -> Option<Tag>, holds: impl Fn(Tag) -> bool) -> Route {
+pub fn classify(
+    data: &[u8],
+    lookup: impl Fn(&[u8]) -> Option<Tag>,
+    holds: impl Fn(Tag) -> bool,
+    proves: impl Fn(&[u8]) -> bool,
+) -> Route {
     let Some(&first) = data.first() else { return Route::Drop };
     if crate::status::is_status(data) {
         return Route::Status;
@@ -265,6 +272,11 @@ pub fn classify(data: &[u8], lookup: impl Fn(&[u8]) -> Option<Tag>, holds: impl 
         let new = matches!((first >> 4) & 0x3, 0 | 1);
         return match Cids::tag_of_initial(dcid).filter(|_| new) {
             Some(t) if holds(t) => Route::Initial(t),
+            // (Private) The reserved tag is the machine-wide ask (`pe-here/1`): the one tag no session holds that a
+            // new connection may name, and only with the proof that the dialler knows this machine's key
+            // (`Cids::here_proved`, @design-reviewer's M1); anything else naming it is dropped, so a prober with only an
+            // address hears nothing. The default (present) session takes it and offers that ALPN alone.
+            Some(RESERVED) if proves(dcid) => Route::Default,
             Some(_) => Route::Drop,
             None => Route::Default,
         };
@@ -285,6 +297,9 @@ struct Table {
     capped: AtomicU64,
     sessions: RwLock<HashMap<Tag, SyncSender<Datagram>>>,
     default: RwLock<Option<Tag>>,
+    /// (Private) This machine's identity key, which a machine-wide ask's first id proves it knows (`None`: no ask is
+    /// taken).
+    here_key: RwLock<Option<[u8; 32]>>,
     /// Each session's card and its level, in the order the sessions registered (oldest first), and the socket's one
     /// reply limiter.
     status: std::sync::Mutex<Status>,
@@ -330,6 +345,7 @@ impl Table {
             capped: AtomicU64::new(0),
             sessions: RwLock::new(HashMap::new()),
             default: RwLock::new(None),
+            here_key: RwLock::new(None),
             status: std::sync::Mutex::new(Status {
                 cards: Vec::new(),
                 limiter: Limiter::new(LimitParams::default()),
@@ -352,7 +368,8 @@ impl Table {
     }
 
     fn route(&self, data: &[u8]) -> Route {
-        classify(data, |d| self.lookup(d), |t| self.holds(t))
+        let key = *self.here_key.read().unwrap_or_else(|e| e.into_inner());
+        classify(data, |d| self.lookup(d), |t| self.holds(t), |d| key.is_some_and(|k| Cids::here_proved(d, &k)))
     }
 
     /// The channel `route` names; `None` for [`Route::Drop`], or a default or session that isn't there.
@@ -466,6 +483,11 @@ impl Mux {
         let ledger = Arc::new(Ledger::new(tag, self.table.clone()));
         let (socket, table, _reader) = (self.socket.clone(), self.table.clone(), self.reader.clone());
         MuxSession { tag, socket, table, rx: Some(rx), tx, reset, token, ledger, _reader }
+    }
+
+    /// (Private) This machine's identity key: a machine-wide ask is taken only with the proof that its dialler knows it.
+    pub fn set_here_key(&self, key: Option<[u8; 32]>) {
+        *self.table.here_key.write().unwrap_or_else(|e| e.into_inner()) = key;
     }
 
     /// The session that takes status datagrams and unknown ids: the present one (`None`: they are dropped).
@@ -681,7 +703,8 @@ mod tests {
     /// id to the default session; empty and truncated datagrams nowhere.
     #[test]
     fn each_datagram_is_routed_by_its_prefix_its_claimed_id_or_its_tag() {
-        let r = |p: &[u8]| classify(p, lookup, holds);
+        let key = [5u8; 32];
+        let r = |p: &[u8]| classify(p, lookup, holds, |d| Cids::here_proved(d, &key));
         let tagged = |t: Tag| {
             let mut d = [0x33u8; 20];
             d[..4].copy_from_slice(&t);
@@ -693,7 +716,12 @@ mod tests {
         assert_eq!(r(&long(0, &tagged(B))), Route::Initial(B), "an Initial naming B");
         assert_eq!(r(&long(1, &tagged(A))), Route::Initial(A), "0-RTT naming A");
         assert_eq!(r(&long(0, &tagged([9, 9, 9, 9]))), Route::Drop, "a tag nobody holds");
-        assert_eq!(r(&long(0, &tagged(RESERVED))), Route::Drop, "the reserved tag, until something holds it");
+        assert_eq!(r(&long(0, &tagged(RESERVED))), Route::Drop, "the reserved tag with no proof: silence");
+        let ask = Cids::initial_dcid_here(pe_net_crypto::random::os(), key)();
+        assert_eq!(r(&long(0, &ask)), Route::Default, "the ask with its proof, to the present session");
+        let other = Cids::initial_dcid_here(pe_net_crypto::random::os(), [6; 32])();
+        assert_eq!(r(&long(0, &other)), Route::Drop, "a proof for another key: silence");
+        assert_eq!(r(&long(2, &tagged(RESERVED))), Route::Default, "a Handshake doesn't name a tag either");
         assert_eq!(r(&long(2, &tagged(B))), Route::Default, "a Handshake doesn't name a tag");
         assert_eq!(r(&long(0, &[0x44; 8])), Route::Default, "a Retry'd Initial's 8-byte id, unclaimed");
         assert_eq!(r(&short(&[0x55; 8])), Route::Default, "an unknown short-header id");

@@ -87,6 +87,12 @@ pub struct State {
     pub ready: bool,
     /// Keys removed for cause (a kick or a split) that this replica holds.
     pub removed: BTreeSet<MemberKey>,
+    /// (The Private item) The agreed world is Private: only an invited key is answered.
+    pub private: bool,
+    /// The agreed world's invited list.
+    pub invited: BTreeSet<MemberKey>,
+    /// The session's members now: a member isn't judged by the list, as at a join (@engine-architect's L1).
+    pub members: BTreeSet<MemberKey>,
 }
 
 /// What a session's answers are built from, fixed for its life.
@@ -169,8 +175,16 @@ pub fn answer(
     if !st.browsable || !on || !st.ready || req.line != ctx.line || req.build != ctx.build {
         return no(Refused::Unavailable);
     }
+    // (The Private item) A Private domain answers an invited key only; anyone else gets the one answer, as for every
+    // other reason (Q6 condition 2: nothing is probed).
+    if st.private && !st.invited.contains(&key) && !st.members.contains(&key) {
+        return no(Refused::Unavailable);
+    }
     let removed = st.removed.contains(&key);
     match req.ask {
+        // (Private) The machine-wide ask is the hook's (`net::MemberHook::on_browse`); pe-net never sends it on a
+        // browse connection.
+        Ask::Here => no(Refused::Unavailable),
         Ask::List if removed => no(Refused::Unavailable),
         Ask::List => (Body::List { label: label.into(), roots: list(snap, &ctx.exclude) }, None),
         Ask::Object(o) => {
@@ -491,7 +505,14 @@ pub(crate) mod tests {
     }
 
     fn st() -> State {
-        State { browsable: true, ready: true, removed: BTreeSet::new() }
+        State {
+            browsable: true,
+            ready: true,
+            removed: BTreeSet::new(),
+            private: false,
+            invited: BTreeSet::new(),
+            members: BTreeSet::new(),
+        }
     }
 
     fn ctx(scenery: &[ObjectId]) -> Ctx {
@@ -518,7 +539,15 @@ pub(crate) mod tests {
             ("world not in", State { ready: false, ..st() }, true, req(Ask::List)),
             ("another line", st(), true, Request { line: [4; 32], ..req(Ask::List) }),
             ("another build", st(), true, Request { build: b"pe 0.1".to_vec(), ..req(Ask::List) }),
+            ("Private, not invited", State { private: true, invited: [OWNER].into(), ..st() }, true, req(Ask::List)),
         ];
+        // (The Private item) An invited key, or a member not on the list, is answered.
+        for s in [
+            State { private: true, invited: [SAM].into(), ..st() },
+            State { private: true, members: [SAM].into(), ..st() },
+        ] {
+            assert!(matches!(answer(&snap, &s, &c, true, SAM, &req(Ask::List), "Home").0, Body::List { .. }), "{s:?}");
+        }
         for (what, s, on, r) in cases {
             assert_eq!(answer(&snap, &s, &c, on, SAM, &r, "Home").0, un, "{what}: list");
             let r = Request { ask: Ask::Object(free.to_u128()), ..r };

@@ -37,6 +37,20 @@ pub const CARD_WAIT: Duration = Duration::from_secs(3);
 const SHOWN_FOR: Duration = Duration::from_secs(2);
 /// The worker's pass.
 const TICK: Duration = Duration::from_millis(50);
+/// (The Private item) How long the machine-wide ask waits for its answer, the handshake included.
+pub const HERE_WAIT: Duration = Duration::from_secs(5);
+
+/// (The Private item) The machine-wide ask's answer: the signed cards, or why there are none.
+type HereAnswer = Result<Vec<Vec<u8>>, String>;
+
+/// (The Private item) A machine-wide ask under way (`pe-here/1`).
+struct HereAsk {
+    id: u32,
+    started: Instant,
+    open: bool,
+    asked: bool,
+    reply: Sender<HereAnswer>,
+}
 
 /// What a browse tab shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +104,13 @@ enum Cmd {
         done: Done,
     },
     Close(u32),
+    /// (The Private item) Ask the machine at `addr`, pinning `pin`, which of its domains admit this machine's key.
+    Here {
+        id: u32,
+        addr: SocketAddr,
+        pin: MemberKey,
+        reply: Sender<HereAnswer>,
+    },
 }
 
 /// A request waiting for its turn on a browse.
@@ -161,6 +182,16 @@ impl Browsing {
         self.tabs.lock().unwrap_or_else(|e| e.into_inner()).push(tab);
         self.send(Cmd::Open { id, target, key });
         id
+    }
+
+    /// (The Private item, transport.md 6.10) Asks the machine at `addr`, whose key is `pin`, which of its domains admit
+    /// this machine's key: their signed cards (Private ones included), or why there are none. Blocks up to
+    /// [`HERE_WAIT`], so never on the frame thread.
+    pub fn ask_here(&self, addr: SocketAddr, pin: MemberKey) -> HereAnswer {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (reply, rx) = channel();
+        self.send(Cmd::Here { id, addr, pin, reply });
+        rx.recv_timeout(HERE_WAIT + Duration::from_secs(1)).unwrap_or_else(|_| Err(format!("{addr} didn't answer")))
     }
 
     /// The page shows browse `id` now: its list is refreshed while it does.
@@ -262,8 +293,11 @@ type Judged = (SocketAddr, MemberKey, [u8; 32], String, [u8; 4]);
 /// The card at `target`, judged for a browse: where to dial, its key, its line and its name.
 fn card_for(target: &crate::address::Target, key: Option<MemberKey>) -> Result<Judged, String> {
     let addr = target.lookup()?;
-    // (One endpoint) A LAN row of a machine's other domain names it by its tag.
-    let found = crate::address::query_for(addr, target.tag(), CARD_WAIT)?;
+    // (One endpoint) A LAN row of a machine's other domain names it by its tag. (The Private item) Nothing answering,
+    // a known key asks the machine which of its domains admit this one (a Private one's card goes only that way).
+    let found = crate::address::query_for(addr, target.tag(), CARD_WAIT).or_else(|e| {
+        key.ok_or(e.clone()).and_then(|k| crate::address::here_card(addr, k, target.tag()).map_err(|_| e))
+    })?;
     let card = found.card;
     let name = card.label.clone();
     if !card.browsable {
@@ -286,6 +320,7 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
     let (ready_tx, ready_rx) = channel::<Cmd>();
     let mut net: Option<NetHandle> = None;
     let mut conns: Vec<Conn> = Vec::new();
+    let mut asks: Vec<HereAsk> = Vec::new();
     let mut req_id = 1u32;
     loop {
         // Commands.
@@ -294,13 +329,16 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
             // lets go of its end (quit), which a sender held here would prevent.
             let c = match ready_rx.try_recv() {
                 Ok(c) => Ok(c),
-                Err(_) => rx.recv_timeout(if conns.is_empty() { TICK * 10 } else { TICK }),
+                Err(_) => rx.recv_timeout(if conns.is_empty() && asks.is_empty() { TICK * 10 } else { TICK }),
             };
             let c = match c {
                 Ok(c) => c,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     end(net.as_mut(), &mut conns, &tabs);
+                    for a in asks.drain(..) {
+                        let _ = a.reply.send(Err("browsing stopped".into()));
+                    }
                     if let Some(n) = net.take() {
                         let _ = n.stop();
                     }
@@ -355,6 +393,20 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
                     Some(c) => c.waiting.push_back(Pending::Object { root, name, done }),
                     None => done(Err(format!("{}: the browse ended", label_of(&tabs, id)))),
                 },
+                Cmd::Here { id, addr, pin, reply } => {
+                    if net.is_none() {
+                        match endpoint(seed) {
+                            Ok(n) => net = Some(n),
+                            Err(e) => {
+                                let _ = reply.send(Err(format!("couldn't ask {addr}: {e}")));
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(n) = net.as_mut() else { continue };
+                    n.command(Command::DialHere { conn: u64::from(id), addr, pin });
+                    asks.push(HereAsk { id, started: Instant::now(), open: false, asked: false, reply });
+                }
                 Cmd::Close(id) => {
                     if let Some(i) = conns.iter().position(|c| c.id == id) {
                         let c = conns.remove(i);
@@ -370,8 +422,28 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
         let Some(n) = net.as_mut() else { continue };
         while let Some(l) = n.poll_lifecycle() {
             let Lifecycle::Browse(e) = l else { continue };
-            on_event(e, &mut conns, &tabs);
+            if !on_here(&e, &mut asks) {
+                on_event(e, &mut conns, &tabs);
+            } else if let BrowseEvent::Reply { conn, .. } = e {
+                // (Private) Its one answer is in: close at once, so it holds none of the server's slots
+                // (@engine-architect's M2).
+                n.command(Command::CloseBrowse(conn));
+            }
         }
+        // (The Private item) The asks: once open, the one request; past their wait, an answer that says so.
+        let now = Instant::now();
+        asks.retain_mut(|a| {
+            if now.duration_since(a.started) >= HERE_WAIT {
+                n.command(Command::CloseBrowse(u64::from(a.id)));
+                let _ = a.reply.send(Err("no answer in time".into()));
+                return false;
+            }
+            if a.open && !a.asked {
+                let request = Request { build: crate::net::build_id().to_vec(), line: [0; 32], id: 1, ask: Ask::Here };
+                a.asked = n.command(Command::BrowseAsk { conn: u64::from(a.id), request });
+            }
+            true
+        });
         // Requests and timers.
         let now = Instant::now();
         let mut over = Vec::new();
@@ -432,6 +504,7 @@ fn run(seed: [u8; 32], tabs: Arc<Mutex<Vec<Tab>>>, rx: Receiver<Cmd>) {
         }
         // Nothing open: the endpoint stops (the next browse starts it again).
         if conns.is_empty()
+            && asks.is_empty()
             && let Some(n) = net.take()
         {
             let _ = n.stop();
@@ -457,6 +530,33 @@ fn end(mut net: Option<&mut NetHandle>, conns: &mut Vec<Conn>, tabs: &Mutex<Vec<
         tabs.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.id != c.id);
         fail(c, "browsing stopped");
     }
+}
+
+/// (The Private item) A machine-wide ask's news, if `e` is one's: open, its answer (then it closes), or its end.
+fn on_here(e: &BrowseEvent, asks: &mut Vec<HereAsk>) -> bool {
+    let id = match e {
+        BrowseEvent::Open { conn } | BrowseEvent::Reply { conn, .. } | BrowseEvent::Closed { conn, .. } => *conn,
+        BrowseEvent::Request { .. } => return false,
+    };
+    let Some(i) = asks.iter().position(|a| u64::from(a.id) == id) else { return false };
+    match e {
+        BrowseEvent::Open { .. } => asks[i].open = true,
+        BrowseEvent::Reply { reply, .. } => {
+            let a = asks.remove(i);
+            let answer = match &reply.body {
+                Body::Here(cards) => Ok(cards.clone()),
+                Body::Refused(r) => Err(format!("refused: {r:?}")),
+                _ => Err("answered with something else".into()),
+            };
+            let _ = a.reply.send(answer);
+        }
+        BrowseEvent::Closed { why, .. } => {
+            let a = asks.remove(i);
+            let _ = a.reply.send(Err(why.clone()));
+        }
+        BrowseEvent::Request { .. } => {}
+    }
+    true
 }
 
 /// One browse event from pe-net.
