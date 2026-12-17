@@ -282,6 +282,9 @@ the display layer's counters. A row whose system lands in a later milestone is a
 
 Each property is a function of the trace. "Honest" means every node that the scenario did not make faulty.
 
+Since M2 F6, P1-P5 run only over the M0 mock (`mock::LockstepNode`: randsched's M0 form and tests/runner.rs). They
+guard the harness's own machinery, not the live path, which 5.4's properties judge.
+
 | # | Property | Checked as | Source |
 |---|---|---|---|
 | P1 | **Agreement.** No two honest nodes finalize different cuts at one height on one line. All honest replicas have equal roots at every final cut | Compare each node's `Final{cut}` events by (line, height). Compare the replica's root at the cut's frame with the cut's state hash. A node whose replica the scenario corrupts on purpose is left out of the root comparison from the corruption until its repair is due (P12's bound), and is held to it from then on | plan 4.1; model |

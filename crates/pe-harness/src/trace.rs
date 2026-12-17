@@ -61,7 +61,7 @@ pub enum Ev {
     /// (M2 F6 H) The node's frame signatures report pair (`a` < `b`, node ids) in `state`.
     Pair { a: Node, b: Node, state: PairTrace },
     /// A cut became final at this node. `cut` is the cut's hash; `root` its state hash. Since M2 F6 only the M0 mock
-    /// ([`crate::mock::LockstepNode`]) makes cuts; P1-P3 read it.
+    /// ([`crate::mock::LockstepNode`]) makes cuts; P1-P5 read it.
     Final { line: Line, height: Height, frame: Frame, cut: Hash, root: Hash },
     /// pe-agree: an entry is void, decided by the named final cut. `None` means it was decided some other way, which
     /// P4 forbids.
@@ -72,7 +72,7 @@ pub enum Ev {
     Fault { author: Node, reason: u16 },
     /// pe-agree: a frame at which the node did not apply local input or step. Must never happen (P8).
     Paused { frame: Frame },
-    /// Recorder: the replica's root after stepping to `frame` (the M0 mock's; P2).
+    /// Recorder: the replica's root after stepping to `frame` (the M0 mock's; P1).
     ReplicaRoot { frame: Frame, root: Hash },
     /// Recorder: the replica's floor moved to `frame`: the frame of the newest final cut whose entries this node holds
     /// in full. It can lag the line's `Final`: a non-voter can learn that a cut is final before all its entries arrive
