@@ -1402,6 +1402,29 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     through the head its author last announced counts from the announcement's next-stamp frame instead, and a chain
     the author announced that isn't held at all counts from its admission; this member's own chains count from its
     own next-stamp frame (P2-3, below).
+  - *An unfilled hole* (M2's written limit; @coordinator-opus's rulings of 2026-12-16 and 12-17, with
+    @engine-architect and @fable-reviewer). An author that signs an entry over a hole on its own chain, stamped below
+    its announced next-stamp frame, and never fills the hole has broken its promise: every member holding that entry
+    raises `BrokenPromise` and from then on counts the author by its linked entries alone (its announcements no longer
+    lift its chains; node.rs `member_horizon`, the broken-promise filter). While the author goes on signing in order,
+    its linked head carries the horizon on (its in-order entries, if they reach the far seq, equivocate: a proof too);
+    once it goes idle, the horizon of every member holding the entry stays at its linked head [V, pe-agree
+    `an_entry_over_a_hole_never_filled_is_never_served_nor_listed_after_its_author_is_kicked`]. Nothing in agreement
+    bounds that hold, and no timer may, since there is no agreed now: machines would disagree about whose entries count.
+    The author's removal ends it. In pe-app that is the split on proof (app.md 4.1e): the game of any admin holding the
+    proof signs `Remove{X, Split}` at once, with no person acting [V, pe-app
+    `an_unfilled_hole_splits_its_author_off_and_the_others_settle_past_it`, three machines over loopback; red with the
+    split ignoring a broken promise, the settled frames stay at the hole]. When no member holding the proof is an
+    admin (version A's limit), it lasts until an admin kicks the author, and the settling line names the author to
+    the admins meanwhile (pe-app settling.rs, M2 F6 piece D). What waits is only what waits on the settled frame:
+    pe-api's settled outcomes, the news lines and the cut log's settled pair. Play and the world don't. A far entry
+    stamped at or above the author's announced next is no proof: the hole looks like honest loss, its seqs are asked
+    of every member and nobody answers for them. When the author's announcement names the far head, the horizon holds
+    at its linked head all the same, since a gap the author signed for is never given up [I, `member_horizon`]. There
+    is then no split: the hold lasts until the entries arrive or an admin kicks the author. The settling line names the
+    member holding the horizon whether or not it is proven (pe-agree's `horizon_holder`): "Changes aren't settling:
+    waiting on Player X.", and to admins, once the present is 5 s past it, "Kicking them lets it settle." [V, read
+    settling.rs].
   - *Head announcements* (`Wire::Heads`, v0.1.3 P2-3, design note 2.3 and 5; consensus v19). Every 250 ms, and at once
     to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
     L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its

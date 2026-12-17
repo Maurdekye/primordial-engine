@@ -1901,6 +1901,27 @@ impl Sim {
         self.agree.present().into_iter().filter(|m| Some(*m) != me).collect()
     }
 
+    /// (The unfilled-hole item) What a modified game of this member could send: an entry on its own chain `ahead`
+    /// seqs past the next one, stamped `stamp` and signed by `signer`, as pe-agree's wire bytes. The seqs between stay a
+    /// hole nobody fills. Nothing is submitted or kept here: this game's own chain goes on as it was.
+    #[cfg(test)]
+    pub(crate) fn entry_over_a_hole(&self, ahead: u64, stamp: Frame, signer: &dyn pe_seams::Signer) -> Vec<u8> {
+        let l = self.local.as_ref().expect("a local member");
+        let mut e = l.chain.entry(self.replica.domain(), stamp, Class::Input, vec![9; 8]);
+        e.seq += ahead;
+        e.nonce = None;
+        e.prev = Some(pe_seams::EntryRef(pe_seams::Hash([7; 32])));
+        pe_agree::codec::encode(&pe_agree::codec::Wire::Entries(vec![e.sign(signer)]))
+    }
+
+    /// (The unfilled-hole item) Hands agreement `bytes` as if `from` sent them on the action lane.
+    #[cfg(test)]
+    pub(crate) fn receive_as(&mut self, from: MemberKey, bytes: &[u8], now: HostTime) {
+        if let Err(f) = self.agree.receive(from, pe_seams::Lane::Action, bytes, now) {
+            panic!("agreement refused the bytes: {f:?}");
+        }
+    }
+
     /// (The split-on-proof item) Plants `e` in the next tick's batch of agreement's events, which every consumer then
     /// reads as agreement's own (the network hook, news, settling): a test's way to hand this machine a proof an honest
     /// game can't produce.

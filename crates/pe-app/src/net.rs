@@ -2931,6 +2931,141 @@ mod tests {
         assert!(run_until(&mut sims, &mut told, Duration::from_secs(10), &on), "both settle on alone: from {before:?}");
     }
 
+    /// (@ticket:primordial-engine/settlement-held-by-a-member-s-unfilled-hole-show, the coordinator's ruling (b)) A
+    /// member's game signs an entry far past its own chain's tip, stamped below its announced next, and never fills the
+    /// hole below it: what pe-agree's `an_entry_over_a_hole_never_filled_...` row crafts, here end to end at three
+    /// players over real UDP on loopback. A opens; B and C join by invite. C's modified game hands A and B only the far
+    /// entry, goes idle and never fills the hole. Each raises `BrokenPromise`; split on proof (crate::split, at 3 players) has an admin's
+    /// game sign `Remove{C, Split}`, so A and B read the stayers' split line, count each other alone, and settle on past
+    /// where the hole held them, without anyone kicking. Red with split on proof ignoring a broken promise: the split
+    /// never comes and the settled frames stay where the hole holds them.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release only, as a three-machine run (@coordinator-opus): run with --release"
+    )]
+    fn an_unfilled_hole_splits_its_author_off_and_the_others_settle_past_it() {
+        use crate::join::T_JOIN;
+        let host = crate::clock::shared();
+        let a = Endpoint::bind([21; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        let p = OpenParams {
+            epoch_lead: Duration::ZERO,
+            preset: pe_world::preset::Preset::BallPit { balls: 8 },
+            ..params()
+        };
+        let Opened { session: s, invite, replies: _replies, invite_now, .. } =
+            a.open_alone(&p, Duration::from_secs(600), T_JOIN, runner()).expect("A opens alone");
+        let me_a = s.me;
+        let mut sim_a = Sim::new(Box::new(s.node), s.replica, s.frames, Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me_a, crate::local::chain_nonce(), Arc::new(StillHands([-0.5, 1.0, -0.4])))
+            .with_transport(transport(s.handle), Some(Box::new(s.hook)))
+            .with_diverge(pe_diverge::Config::default(), None)
+            .expect("A's pe-diverge");
+        let mut told_a = Vec::new();
+        wait_for_first_cut(&mut sim_a, &host, &mut told_a);
+        /// A machine and its console lines.
+        type Seat<'a> = (&'a mut Sim, &'a mut Vec<String>);
+        // Ticks every machine given until `done`, or for at most `max`: whether `done` held.
+        fn run_all(
+            host: &crate::clock::HostClock,
+            sims: &mut [Seat<'_>],
+            max: Duration,
+            done: &dyn Fn(&[Seat<'_>]) -> bool,
+        ) -> bool {
+            let end = Instant::now() + max;
+            while Instant::now() < end {
+                for (sim, told) in sims.iter_mut() {
+                    let _ = sim.tick(host());
+                    told.extend(sim.take_notices());
+                }
+                if done(sims) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            false
+        }
+        // B joins on the first invite.
+        let mut b = Endpoint::bind([22; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
+        b.dial(&invite).unwrap();
+        let theirs = invite.clone();
+        let joiner = std::thread::spawn(move || b.join_at_cut(&theirs, RATE, Duration::from_secs(20), T_JOIN));
+        assert!(run_until(&mut sim_a, &host, &mut told_a, Duration::from_secs(30), |_| joiner.is_finished()));
+        let (mut sim_b, _, _) = joining_sim(joiner.join().unwrap().expect("B in"), me_a, &host);
+        let mut told_b = Vec::new();
+        // C joins on A's fresh invite, once B is in.
+        let fresh =
+            |first: &Invite| invite_now.lock().unwrap().as_ref().map(|p| p.invite.clone()).filter(|i| i.id != first.id);
+        let ok = run_all(
+            &host,
+            &mut [(&mut sim_a, &mut told_a), (&mut sim_b, &mut told_b)],
+            Duration::from_secs(60),
+            &|s| s.iter().all(|(m, _)| m.other_members().len() == 1) && fresh(&invite).is_some(),
+        );
+        assert!(ok, "A and B together, and a fresh invite: A {told_a:?}, B {told_b:?}");
+        let second = fresh(&invite).expect("a fresh invite");
+        let mut c = Endpoint::bind([23; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
+        c.dial(&second).unwrap();
+        let joiner = std::thread::spawn(move || c.join_at_cut(&second, RATE, Duration::from_secs(30), T_JOIN));
+        let ok = run_all(
+            &host,
+            &mut [(&mut sim_a, &mut told_a), (&mut sim_b, &mut told_b)],
+            Duration::from_secs(40),
+            &|_| joiner.is_finished(),
+        );
+        assert!(ok, "C's join didn't end: A {told_a:?}");
+        let (mut sim_c, _, _) = joining_sim(joiner.join().unwrap().expect("C in"), me_a, &host);
+        let mut told_c = Vec::new();
+        let ok = run_all(
+            &host,
+            &mut [(&mut sim_a, &mut told_a), (&mut sim_b, &mut told_b), (&mut sim_c, &mut told_c)],
+            Duration::from_secs(60),
+            &|s| s.iter().all(|(m, _)| m.other_members().len() == 2 && m.stats().settled.is_some_and(|h| h.0 > 0)),
+        );
+        assert!(ok, "the three never settled together: A {told_a:?}, B {told_b:?}, C {told_c:?}");
+        let me_c = sim_c.local_member().expect("C's member");
+        // Three seconds together first, so C's admission is well behind: a promise covers only entries stamped at or
+        // above it (agreement.md 3).
+        run_all(
+            &host,
+            &mut [(&mut sim_a, &mut told_a), (&mut sim_b, &mut told_b), (&mut sim_c, &mut told_c)],
+            Duration::from_secs(3),
+            &|_| false,
+        );
+        // C's modified game: one entry 40 seqs past its chain's tip, stamped half a second below its present (below
+        // any next-stamp frame it announced in the last quarter second, so a broken promise), handed to A and B alone.
+        // Then it goes idle, as pe-agree's row has its author do, and never fills the hole: past the proof only its
+        // linked entries count for it (agreement.md 3), so A's and B's settled frames hold there until it is removed.
+        let present = sim_c.published().expect("C's view").frame;
+        let stamp = pe_seams::Frame(present.0 - 30);
+        let far = sim_c.entry_over_a_hole(40, stamp, &pe_net_crypto::identity::Identity::from_seed(&[23; 32]));
+        let settled = |m: &Sim| m.stats().settled.expect("settled").0;
+        let held_at = settled(&sim_a).max(settled(&sim_b));
+        for sim in [&mut sim_a, &mut sim_b] {
+            sim.receive_as(me_c, &far, host());
+        }
+        let stayers = crate::split::split_stayers(me_c);
+        let ok = run_all(
+            &host,
+            &mut [(&mut sim_a, &mut told_a), (&mut sim_b, &mut told_b)],
+            Duration::from_secs(30),
+            &|s| s.iter().all(|(m, told)| m.other_members().len() == 1 && told.contains(&stayers)),
+        );
+        for (who, sim, told) in [("A", &sim_a, &told_a), ("B", &sim_b, &told_b)] {
+            println!("{who}: others {:?}, settled {:?}, told {told:?}", sim.other_members(), sim.stats().settled);
+        }
+        assert!(ok, "A and B split C off on its broken promise, each told the stayers' line");
+        // Settlement moves on, a second past where the hole held it, which the removed member no longer holds.
+        let ok = run_all(
+            &host,
+            &mut [(&mut sim_a, &mut told_a), (&mut sim_b, &mut told_b)],
+            Duration::from_secs(15),
+            &|s| s.iter().all(|(m, _)| m.stats().settled.is_some_and(|h| h.0 >= held_at + 60)),
+        );
+        let now: Vec<_> = [&sim_a, &sim_b].iter().map(|m| m.stats().settled).collect();
+        assert!(ok, "A and B settle on past {held_at} (the hole at {stamp:?}): {now:?}");
+    }
+
     fn a_welcome() -> (Welcome, MemberKey, MemberKey) {
         let (me, opener) = (MemberKey([2; 32]), MemberKey([1; 32]));
         let host = crate::clock::shared();
