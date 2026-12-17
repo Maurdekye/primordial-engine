@@ -774,8 +774,8 @@ impl EntrySource for SetSource<'_> {
     ) -> Option<Vec<(MemberKey, ChainId, u64, Frame)>> {
         self.0.entries_past_from(reads, below)
     }
-    fn forked_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
-        self.0.forked_on(chain, after, through)
+    fn path_id(&self, chain: &ChainId, author: &MemberKey, seq: u64) -> pe_seams::PathAt {
+        self.0.path_id(chain, author, seq)
     }
     fn held_from(&self) -> Option<Frame> {
         self.0.held_from()
@@ -1643,10 +1643,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (its heads to begin with) and the ranges at or below it that no read found yet. Every seq at or below a chain's
     /// `after`, outside its holes, has been read and is in `lacked` or held by the current line.
     lacked_read: BTreeMap<(MemberKey, ChainId), pe_seams::ChainRead>,
-    /// (S2 v1.33) Per chain, the source's count of branch changes past the import's head up to the read's `after` at
-    /// the last read (`EntrySource::forked_on`): when it grows, the chain is read again from the head
-    /// (`RerunCounts::lacked_rereads`). A branch change above `after` isn't counted: the read hasn't passed it.
-    lacked_forks: BTreeMap<(MemberKey, ChainId), u64>,
+    /// (S2 v1.34) Per chain, the source's predicted path's entry id at the read's `after` (the import's head to begin
+    /// with), or `None` where it isn't known. A chain is hash-linked, so when the path holds another entry there, or no
+    /// longer reaches it, the path moved below the cursor, and the chain is read again from the import's head
+    /// (`RerunCounts::lacked_rereads`). A move above `after` changes nothing here: the read hasn't passed it.
+    lacked_ids: BTreeMap<(MemberKey, ChainId), Option<pe_seams::EntryRef>>,
     /// (M2 F1) The root of the state my last import installed, the base its vectors count from: kept after the
     /// import's cut goes final (`imported` is cleared then), so an imported member keeps recording (M1).
     import_root: Option<Hash>,
@@ -2193,7 +2194,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             import_heads: BTreeMap::new(),
             import_chain_heads: Vec::new(),
             lacked_read: BTreeMap::new(),
-            lacked_forks: BTreeMap::new(),
+            lacked_ids: BTreeMap::new(),
             import_root: None,
             chain_authors: BTreeMap::new(),
             sig_counts: SigCounts::default(),
@@ -3950,26 +3951,37 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 ((h.author, h.chain), read)
             })
             .collect();
-        self.lacked_forks.clear();
+        self.lacked_ids = (self.import_chain_heads.iter()).map(|h| ((h.author, h.chain), Some(h.entry))).collect();
     }
 
     /// (S2 v1.33) `note_lacked`'s read by chain: every entry stamped below `j` past each chain's read so far, and in its
     /// holes, goes to `lacked`; each chain's `after` moves up to the highest seq found, and the seqs it passed over
-    /// that weren't found become holes, read again next time. A chain the source changed branch on at a seq the read
-    /// passed (its `forked_on` count grew: the new branch's entries sit at seqs already read) is read again whole from
-    /// the import's head, counted. False where the source can't tell: the caller reads frame by frame.
+    /// that weren't found become holes, read again next time. (Part 2, S2 v1.34) The read keeps the predicted path's id
+    /// at each cursor (`lacked_ids`). When the source's path holds another entry there, or no longer reaches it, the
+    /// path moved somewhere below (a chain is hash-linked), whatever moved it: the chain's cursor restarts at the
+    /// import's head (its `after` may go down: `lacked` only gains), counted. After each read the cursor takes the
+    /// path's id at its new `after`, unknown where the path has none, and an unknown cursor never restarts
+    /// (@fable-reviewer's two rules: one restart for a shorter branch, and none repeated for a head off my path). False
+    /// where the source can't tell: the caller reads frame by frame.
     fn read_lacked_by_chain(&mut self, j: Frame, source: &dyn EntrySource) -> bool {
+        use pe_seams::PathAt;
         let fetching = self.history.is_some();
         for (key, read) in &mut self.lacked_read {
-            let head = self.import_heads.get(&key.1).copied().unwrap_or(0);
-            let forks = source.forked_on(&key.1, head, read.after);
-            if forks > self.lacked_forks.get(key).copied().unwrap_or(0) {
-                self.lacked_forks.insert(*key, forks);
-                read.holes = vec![(head + 1, read.after + 1)];
+            let held = self.lacked_ids.get(key).copied().flatten();
+            let moved = match (held, source.path_id(&key.1, &key.0, read.after)) {
+                (Some(id), PathAt::Entry(now)) => id != now,
+                (Some(_), PathAt::Beyond) => true,
+                _ => false,
+            };
+            if moved {
+                read.after = self.import_heads.get(&key.1).copied().unwrap_or(0);
+                read.holes.clear();
                 self.reruns.lacked_rereads += 1;
                 self.reruns.lacked_rereads_fetch += u64::from(fetching);
             }
         }
+        let before: BTreeMap<(MemberKey, ChainId), u64> =
+            (self.lacked_read.iter()).map(|(k, r)| (*k, r.after)).collect();
         let reads: Vec<_> = self.lacked_read.values().cloned().collect();
         let Some(past) = source.entries_past_from(&reads, j) else {
             return false;
@@ -4012,12 +4024,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             read.holes = holes;
         }
-        // The read just returned every kept copy at each seq it passed, so the forks counted at or below each chain's
-        // `after` are taken in: the next check counts only a fork found later (@fable-reviewer). Without this, a fork
-        // counted above the read made the call after the read passed it re-read the whole tail for nothing.
+        // Each cursor takes the path's id at its `after` now: the entry there, or unknown where the path doesn't reach
+        // it, which never restarts until an entry is found. Where the source can't tell (`Unknown`: below my base,
+        // say), a cursor this read didn't move keeps the id it held, so a later answer naming another entry is still
+        // caught (@fable-reviewer's low).
         for (key, read) in &self.lacked_read {
-            let head = self.import_heads.get(&key.1).copied().unwrap_or(0);
-            self.lacked_forks.insert(*key, source.forked_on(&key.1, head, read.after));
+            let stayed = before.get(key) == Some(&read.after);
+            let id = match source.path_id(&key.1, &key.0, read.after) {
+                PathAt::Entry(id) => Some(id),
+                PathAt::Start | PathAt::Pruned => self.lacked_ids.get(key).copied().flatten(),
+                PathAt::Unknown if stayed => self.lacked_ids.get(key).copied().flatten(),
+                PathAt::Beyond | PathAt::Unknown => None,
+            };
+            self.lacked_ids.insert(*key, id);
         }
         true
     }
@@ -10960,8 +10979,10 @@ mod lacked_tests {
         entries: BTreeMap<Frame, Vec<SignedEntry>>,
         kept: Frame,
         by_chain: bool,
-        /// Per chain, the seqs at which a branch change happened (`forked_on`), as pe-agree's `refork` counts them.
-        forked: BTreeMap<ChainId, BTreeSet<u64>>,
+        /// (Part 2) The predicted path, where it isn't the one entry held at a seq: per (chain, seq), its entry. And per
+        /// chain, the path's tip (`Beyond` past it; the read lists nothing past it, as pe-agree's).
+        path: BTreeMap<(ChainId, u64), EntryRef>,
+        tip: BTreeMap<ChainId, u64>,
         spilled_reads: Cell<u64>,
         chain_reads: Cell<u64>,
         /// The trim: per chain, the highest seq pruned from the chain log and the lowest stamp the pruned ones can
@@ -10996,11 +11017,23 @@ mod lacked_tests {
         fn horizon(&self) -> Option<Frame> {
             Some(Frame(0))
         }
-        fn forked_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
-            if through <= after {
-                return 0;
+        fn path_id(&self, chain: &ChainId, _author: &MemberKey, seq: u64) -> pe_seams::PathAt {
+            use pe_seams::PathAt;
+            if seq == 0 {
+                return PathAt::Start;
             }
-            self.forked.get(chain).map_or(0, |s| s.range(after + 1..=through).count() as u64)
+            if self.tip.get(chain).is_some_and(|t| seq > *t) {
+                return PathAt::Beyond;
+            }
+            if let Some(id) = self.path.get(&(*chain, seq)) {
+                return PathAt::Entry(*id);
+            }
+            let at: Vec<&SignedEntry> =
+                self.entries.values().flatten().filter(|e| e.entry.chain == *chain && e.entry.seq == seq).collect();
+            match at.as_slice() {
+                [e] => PathAt::Entry(e.id()),
+                _ => PathAt::Unknown,
+            }
         }
         /// pe-agree's walk (`past_from`) over these entries: per chain by seq, the holes, then past `after` up to the
         /// first seq stamped at or past `below`.
@@ -11014,7 +11047,12 @@ mod lacked_tests {
             }
             let mut chains: BTreeMap<(ChainId, MemberKey), BTreeMap<u64, Vec<&SignedEntry>>> = BTreeMap::new();
             for e in self.entries.values().flatten() {
-                chains.entry((e.entry.chain, e.entry.author)).or_default().entry(e.entry.seq).or_default().push(e);
+                // Only the path's copy at a seq the path names, and nothing past the tip.
+                let off = self.path.get(&(e.entry.chain, e.entry.seq)).is_some_and(|id| *id != e.id())
+                    || self.tip.get(&e.entry.chain).is_some_and(|t| e.entry.seq > *t);
+                if !off {
+                    chains.entry((e.entry.chain, e.entry.author)).or_default().entry(e.entry.seq).or_default().push(e);
+                }
             }
             let mut out = Vec::new();
             for ((chain, author), by_seq) in &chains {
@@ -11136,8 +11174,10 @@ mod lacked_tests {
         assert!(most <= 4, "an entry above the gap isn't read again each call: at most {most} a call");
     }
 
-    /// A change of branch at a seq the read passed (`forked_on` grows): the chain is read again from the import's head,
-    /// counted, and the new branch's entry there is noted. pe-agree's row shows `refork` raises the count.
+    /// (Part 2) A change of branch at a seq the read passed: the path's id at the cursor changes (a chain is hash-linked),
+    /// whatever moved it, a fork's switch or a re-base's relink with no fork counted (the cut-off case). The chain is
+    /// read again from the import's head, once, counted, and the new branch's entry there is noted; the next call reads
+    /// nothing again. Red with the compare taken out: the new branch's entry is never noted.
     #[test]
     fn a_change_of_branch_below_the_read_reads_the_chain_again_and_notes_the_new_branch() {
         let keys = TestKeys::new(9, 3);
@@ -11154,11 +11194,106 @@ mod lacked_tests {
         let alt = (1..=10u64).map(|k| fork.next(Class::Edit, Frame(50 + k), Bytes::from_static(b"other"))).last();
         let alt = alt.expect("seq 10");
         assert_eq!((alt.entry.seq, alt.entry.chain), (10, b.chain()));
-        s.forked.entry(alt.entry.chain).or_default().insert(10);
+        // The path moves to the other branch at seq 10, so its entry at the cursor (seq 20) is another one too: the
+        // branch's own seq 20, a stand-in id here.
+        s.path.insert((alt.entry.chain, 10), alt.id());
+        s.path.insert((alt.entry.chain, 20), alt.id());
         s.add(alt.clone());
         assert!(live.note_lacked(alt.entry.stamp, &s));
         assert!(live.lacked.contains(&(alt.entry.chain, 10, alt.entry.stamp)), "the new branch's entry is noted");
         assert_eq!(live.reruns.lacked_rereads, 1);
+        assert!(live.note_lacked(alt.entry.stamp, &s));
+        assert_eq!(live.reruns.lacked_rereads, 1, "once: the cursor took the new path's id");
+    }
+
+    /// (Part 2) A fork found where the path stays (the new copy has the higher id): the path's id at the cursor is
+    /// unchanged, so no re-read, and the loser isn't listed.
+    #[test]
+    fn a_fork_found_with_no_switch_costs_no_re_read() {
+        let keys = TestKeys::new(9, 3);
+        let (b, es) = chain_of(&keys, 1, 100, 20);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(101), &s));
+        let mut fork = EntryBuilder::new(&keys, 1);
+        let other = (1..=10u64).map(|k| fork.next(Class::Edit, Frame(50 + k), Bytes::from_static(b"other"))).last();
+        let other = other.expect("seq 10");
+        s.path.insert((other.entry.chain, 10), es[9].id());
+        s.add(other.clone());
+        assert!(live.note_lacked(other.entry.stamp, &s));
+        assert_eq!(live.reruns.lacked_rereads, 0, "the path didn't move");
+        assert!(!live.lacked.contains(&(other.entry.chain, 10, other.entry.stamp)), "the loser isn't listed");
+    }
+
+    /// (Part 2, @fable-reviewer's low) A cursor whose path answer turns unknown (two copies at its seq and the source
+    /// can't tell) keeps the id it held while the read doesn't move it, so a later answer naming the other copy still
+    /// restarts the chain. Red where `Unknown` forgets the id (no restart).
+    #[test]
+    fn an_unknown_answer_at_a_cursor_that_stayed_keeps_its_id() {
+        let keys = TestKeys::new(9, 3);
+        let (b, es) = chain_of(&keys, 1, 100, 20);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(2_000), &s));
+        let read = live.lacked_read.get(&(es[0].entry.author, b.chain())).expect("the chain's read");
+        assert_eq!(read.after, 20);
+        let mut fork = EntryBuilder::new(&keys, 1);
+        let other = (1..=20u64).map(|k| fork.next(Class::Edit, Frame(50 + k), Bytes::from_static(b"other"))).last();
+        let other = other.expect("seq 20");
+        s.add(other.clone());
+        assert!(live.note_lacked(Frame(2_000), &s));
+        assert_eq!(live.reruns.lacked_rereads, 0, "unknown: no restart");
+        s.path.insert((b.chain(), 20), other.id());
+        assert!(live.note_lacked(Frame(2_000), &s));
+        assert_eq!(live.reruns.lacked_rereads, 1, "the other copy named at the cursor: one restart");
+    }
+
+    /// (Part 2, @fable-reviewer's rows) A switch to a branch shorter than the cursor: one restart at the import's
+    /// head, `after` ends on the new path's last entry, and the next call re-reads nothing. And an import head that
+    /// isn't my path's entry, with nothing past it: one restart, then none.
+    #[test]
+    fn a_shorter_branch_or_a_head_off_my_path_restarts_the_cursor_once() {
+        let keys = TestKeys::new(9, 3);
+        let (b, es) = chain_of(&keys, 1, 100, 20);
+        let mut live = imported(Frame(4_000), vec![head(&b, &es[0])]);
+        let mut s = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        for e in &es {
+            s.add(e.clone());
+        }
+        assert!(live.note_lacked(Frame(101), &s));
+        let mut fork = EntryBuilder::new(&keys, 1);
+        let alt: Vec<SignedEntry> =
+            (1..=12u64).map(|k| fork.next(Class::Edit, Frame(50 + k), Bytes::from_static(b"short"))).collect();
+        for e in &alt[9..] {
+            s.path.insert((e.entry.chain, e.entry.seq), e.id());
+            s.add(e.clone());
+        }
+        s.tip.insert(b.chain(), 12);
+        assert!(live.note_lacked(alt[9].entry.stamp, &s));
+        assert_eq!(live.reruns.lacked_rereads, 1, "one restart");
+        assert!(live.lacked.contains(&(alt[11].entry.chain, 12, alt[11].entry.stamp)), "the new path's entries noted");
+        let read = live.lacked_read.get(&(es[0].entry.author, b.chain())).expect("the chain's read");
+        assert_eq!(read.after, 12, "after ends on the new path's last entry");
+        assert!(live.note_lacked(alt[9].entry.stamp, &s));
+        assert_eq!(live.reruns.lacked_rereads, 1, "the next call re-reads nothing");
+        // A head off my path, with nothing past it.
+        let (c, cs) = chain_of(&keys, 2, 100, 1);
+        let mut joiner = imported(Frame(4_000), vec![head(&c, &cs[0])]);
+        let mut t = Source { kept: Frame(3_000), by_chain: true, ..Source::default() };
+        let mut mine = EntryBuilder::new(&keys, 2);
+        let my = mine.next(Class::Edit, Frame(100), Bytes::from_static(b"mine"));
+        t.path.insert((my.entry.chain, 1), my.id());
+        t.add(my.clone());
+        assert!(joiner.note_lacked(Frame(100), &t));
+        assert_eq!(joiner.reruns.lacked_rereads, 1, "one restart for the head off my path");
+        assert!(joiner.note_lacked(Frame(100), &t));
+        assert_eq!(joiner.reruns.lacked_rereads, 1, "then none");
     }
 
     /// (The trim) A read that starts below a chain's pruned floor gets one stand-in at the floor's seq, at the lowest
@@ -11191,10 +11326,11 @@ mod lacked_tests {
         assert_eq!(read.after, 300);
     }
 
-    /// Two copies at one seq above a hole (@fable-reviewer): the read passes the seq with the higher copy, the lower
-    /// arrives, the hole fills and the source counts the fork there (pe-agree's
-    /// `two_copies_above_a_hole_count_as_a_fork_once_the_hole_fills`): the chain is read again and the copy that links
-    /// is noted.
+    /// Two copies at one seq above a hole (@fable-reviewer; part 2): while the hole is open the path doesn't reach the
+    /// seq, so the read lists neither copy; once the hole fills, the copy that links (pe-agree's
+    /// `two_copies_above_a_hole_count_as_a_fork_once_the_hole_fills`) is the path's, and the read past its cursor notes
+    /// it, with no restart. (Both copies carry one stamp here, so the note can't tell them apart; pe-agree's rows check
+    /// that the loser is never listed.)
     #[test]
     fn a_second_copy_at_a_seq_the_read_passed_is_noted_once_the_fork_is_counted() {
         let keys = TestKeys::new(9, 2);
@@ -11209,16 +11345,19 @@ mod lacked_tests {
         // Seq 1 (the head) and seq 6's first copy: seqs 2..=5 a hole.
         s.add(es[0].clone());
         s.add(one.clone());
+        s.tip.insert(b.chain(), 1);
         assert!(live.note_lacked(one.entry.stamp, &s));
+        assert!(!live.lacked.contains(&(one.entry.chain, 6, one.entry.stamp)), "nothing past the hole");
         s.add(other.clone());
         for e in &es[1..5] {
             s.add(e.clone());
         }
-        s.forked.entry(b.chain()).or_default().insert(6);
+        s.tip.insert(b.chain(), 6);
+        s.path.insert((b.chain(), 6), other.id());
         assert!(live.note_lacked(Frame(101), &s));
         let key = (other.entry.chain, 6, other.entry.stamp);
-        assert!(live.lacked.contains(&key), "the second copy is noted");
-        assert_eq!(live.reruns.lacked_rereads, 1);
+        assert!(live.lacked.contains(&key), "the copy that links is noted");
+        assert_eq!(live.reruns.lacked_rereads, 0, "no restart: the path below the cursor didn't move");
     }
 
     /// A branch change above the read (at a seq it hasn't passed) reads nothing again: an author forking at the live
@@ -11233,7 +11372,11 @@ mod lacked_tests {
             s.add(e.clone());
         }
         assert!(live.note_lacked(Frame(101), &s));
-        s.forked.entry(b.chain()).or_default().insert(15);
+        let mut fork = EntryBuilder::new(&keys, 1);
+        let copy = (1..=15u64).map(|k| fork.next(Class::Edit, Frame(99 + k), Bytes::from_static(b"copy"))).last();
+        let copy = copy.expect("a second copy at seq 15");
+        s.path.insert((b.chain(), 15), es[14].id());
+        s.add(copy);
         for e in &es[10..] {
             s.add(e.clone());
         }
@@ -11261,7 +11404,11 @@ mod lacked_tests {
         for e in &es[..20] {
             s.add(e.clone());
         }
-        s.forked.entry(b.chain()).or_default().insert(15);
+        let mut fork = EntryBuilder::new(&keys, 1);
+        let copy = (1..=15u64).map(|k| fork.next(Class::Edit, Frame(99 + k), Bytes::from_static(b"copy"))).last();
+        let copy = copy.expect("a second copy at seq 15");
+        s.path.insert((b.chain(), 15), es[14].id());
+        s.add(copy);
         // An import whose cut holds through seq 10: the reads start again there.
         live.import_heads = [(b.chain(), 10)].into_iter().collect();
         live.import_chain_heads = vec![head(&b, &es[9])];

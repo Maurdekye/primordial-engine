@@ -355,14 +355,15 @@ pub trait EntrySource {
         let _ = (chain, after, through);
         0
     }
-    /// (S2 v1.33) How many times this source found a fork of chain `chain` at a seq in (`after`, `through`] and kept
-    /// its copies (the fork rule, agreement's design note 5.4), whether or not its prediction moved: the copy that
-    /// links may sit at a seq a by-chain read already passed with another copy, so
-    /// [`EntrySource::entries_past_from`]'s reader reads that chain again. A back-stamped entry doesn't count (it is no
-    /// second copy, and never served). The default counts none.
-    fn forked_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
-        let _ = (chain, after, through);
-        0
+    /// (S2 v1.34, the hostile-hole item's part 2) What this source's predicted path holds at `seq` of the chain
+    /// `chain` by `author` ([`PathAt`]). A chain is hash-linked, so the path's entry at one seq pins the whole path
+    /// below it: [`EntrySource::entries_past_from`]'s reader keeps the id at its cursor, and when the answer there
+    /// changes (or the path no longer reaches the cursor), the path moved somewhere below it, whatever moved it (a
+    /// fork's switch, a re-base's relink, the cut-off case), and it reads the chain again from the import's head. The
+    /// default can't tell.
+    fn path_id(&self, chain: &ChainId, author: &MemberKey, seq: u64) -> PathAt {
+        let _ = (chain, author, seq);
+        PathAt::Unknown
     }
     /// (S2 v1.15; v0.1.3 design note 2.3, the last resort.) The entries at `frame` below [`EntrySource::kept_from`],
     /// from the entry log kept on disk since the world's start: the set and order [`EntrySource::entries_at`] would
@@ -391,8 +392,9 @@ pub trait EntrySource {
     /// served: an entry past a hole isn't served yet, so this machine never stepped it, and once the chain links to
     /// it, it is served from its stamp as a late entry whose change report notes it; an entry voided as
     /// back-stamped is never served and isn't listed (the hostile-hole item: one over a hole its author never fills
-    /// would otherwise hold the replica's image bound below its stamp for good). Below the tip it includes a fork's
-    /// losing copy: noting too much costs a time with no image served, too little a wrong root. Two things it doesn't
+    /// would otherwise hold the replica's image bound below its stamp for good). Only the predicted path's entries
+    /// (since S2 v1.34): a fork's losing copy is never listed. Noting too much costs a time with no image served, too
+    /// little a wrong root. Two things it doesn't
     /// cover: an entry not yet taken in (in an author's admission queue, or not arrived), which its change report notes
     /// later; and, where the source pruned a chain's prefix from memory (pe-agree's trim), the entries it can't walk
     /// from the head: for those it answers one item at the chain's next seq, stamped at a lower bound of their stamps,
@@ -408,6 +410,7 @@ pub trait EntrySource {
     /// again (replica.md 6.1a). For each chain in `reads`: its entries at the seqs inside [`ChainRead::holes`], then
     /// every seq past [`ChainRead::after`]; for every chain not in `reads`, every seq from its start. All of them stamped
     /// below `below`, as (author, chain, seq, stamp), sorted, with the same walk, filter and limits as `entries_past`
+    /// (only the predicted path's entries, since S2 v1.34: a fork's losing copy is never listed)
     /// (a chain's walk stops at its first seq whose entries are all stamped at or past `below`, and nothing past its
     /// linked tip is read, in a hole range or past `after`, so `after` never passes an entry not served yet). A chain
     /// is a read's when both its id and its author match; a chain whose id a read names under another author is
@@ -574,6 +577,21 @@ pub enum TreePath {
     /// The node of a domain's objects trie that covers this prefix: the shallowest node whose own prefix starts with
     /// it, passing through path-compressed segments, or `Node::Empty` if no object id there starts with it.
     Objects { domain: DomainId, prefix: Nibbles },
+}
+
+/// (S2 v1.34) What a source's predicted path holds at one seq of a chain ([`EntrySource::path_id`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathAt {
+    /// The path's entry there.
+    Entry(EntryRef),
+    /// Seq 0: the chain's start, before any entry.
+    Start,
+    /// At or below the chain's floor (pruned, final): treated as unchanged.
+    Pruned,
+    /// Past the path's tip: the path no longer reaches it (a shorter branch, or a relink not that far yet).
+    Beyond,
+    /// The source can't tell (no path, or a link not held).
+    Unknown,
 }
 
 /// What a leaf is.

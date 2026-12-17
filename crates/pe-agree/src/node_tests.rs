@@ -192,6 +192,16 @@ struct Impair {
     spike: Option<(i64, i64, i64)>,
 }
 
+/// (The hostile-hole item, part 2) Every test that runs a Sim ends by checking `path_high`'s invariant on each node,
+/// unless it is already failing.
+impl Drop for Sim {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.check_path_slots();
+        }
+    }
+}
+
 impl Sim {
     fn new(n: u32, seed: u64) -> Sim {
         Sim::with(n, seed, |_| {})
@@ -702,6 +712,15 @@ impl Sim {
                     self.act(i);
                     self.cpu[i] += t0.elapsed().as_nanos() as u64;
                 }
+            }
+        }
+    }
+
+    /// (The hostile-hole item, part 2) `path_high`'s invariant on every node ([`Node::check_path_slots`]).
+    fn check_path_slots(&self) {
+        for (i, n) in self.nodes.iter().enumerate() {
+            if let Err(m) = n.check_path_slots() {
+                panic!("node {i}: path_high's invariant broken: {m}");
             }
         }
     }
