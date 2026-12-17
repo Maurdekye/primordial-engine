@@ -6032,6 +6032,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
         f < t && self.t_line_from.is_none_or(|low| f > low || low == Frame(u64::MAX))
     }
 
+    /// The frames [`Self::replaced_at`] holds, `a..=b` ([`RerunStatus::replaced`]): above the swaps' lowest late
+    /// entry (every frame with none noted) and below T. `None` with no swap standing, or when that leaves no frame.
+    fn replaced_span(&self) -> Option<(Frame, Frame)> {
+        let (t, _) = self.rerun_floor?;
+        let last = t.0.checked_sub(1)?;
+        let first = match self.t_line_from {
+            Some(low) if low != Frame(u64::MAX) => low.0.checked_add(1)?,
+            _ => 0,
+        };
+        (first <= last).then_some((Frame(first), Frame(last)))
+    }
+
     /// Whether [`Self::hold_at`]'s candidate at `f` passes the checks a served state must, and its heads then.
     fn hold_checked(
         &self,
@@ -9731,6 +9743,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 .min(),
             late_module: self.late_gone_modules().into_iter().min_by_key(|(_, f)| *f),
             lacked_from: self.lacked.iter().map(|(_, _, stamp)| *stamp).min(),
+            replaced: self.replaced_span(),
             root_slices: self.root_stats.slices,
             root_slice_frames: self.root_stats.frames,
             root_longest_slice_ns: self.root_stats.longest_ns,
@@ -10494,6 +10507,32 @@ mod f6e_tests {
                 assert_eq!(live.hold_done(), Some(HoldAt::Stale));
             } else {
                 assert!(matches!(live.hold_done(), Some(HoldAt::Held(..))), "it stands in its own epoch");
+            }
+        }
+    }
+
+    /// (@api-eng's swap-wait term) `RerunStatus::replaced` names exactly the frames `replaced_at` holds: none with no
+    /// swap standing; above the swaps' lowest late entry and below T; every frame below T with no late entry noted (or
+    /// the sentinel); none when the late entry is at or above T's frame less one.
+    #[test]
+    fn the_replaced_span_is_the_frames_replaced_at_holds() {
+        let mut live = replica();
+        let cases = [
+            (None, None, None),
+            (Some(256), Some(150), Some((151, 255))),
+            (Some(256), None, Some((0, 255))),
+            (Some(256), Some(u64::MAX), Some((0, 255))),
+            (Some(256), Some(255), None),
+            (Some(0), None, None),
+        ];
+        for (t, low, want) in cases {
+            live.rerun_floor = t.map(|t| (Frame(t), Hash([1; 32])));
+            live.t_line_from = low.map(Frame);
+            let span = live.rerun_status().replaced;
+            assert_eq!(span, want.map(|(a, b)| (Frame(a), Frame(b))), "T {t:?}, low {low:?}");
+            for f in 0..300 {
+                let inside = span.is_some_and(|(a, b)| (a.0..=b.0).contains(&f));
+                assert_eq!(live.replaced_at(Frame(f)), inside, "frame {f}, T {t:?}, low {low:?}");
             }
         }
     }

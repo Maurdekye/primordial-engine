@@ -1421,6 +1421,12 @@ pub struct RerunStatus {
     /// as at `unapplied_from`, but nothing else reads it (no repair, no self-check: a history fetch under way is no
     /// fault). `None` when the world lacks none, and in every implementation without imports.
     pub lacked_from: Option<Frame>,
+    /// (S2 v1.36) The frames a standing swap's replaced line covers, `a..=b` inclusive: the kept and held states there
+    /// are the line the re-runs replaced, so a donor serves none of them (pe-replica's `replaced_at`). The line stands
+    /// from a re-run's swap until the time floor passes the newest swap's T with no job left; back-to-back swaps keep
+    /// it standing, from the lowest late entry of all of them up to below the newest T. Log and diagnosis only
+    /// (@api-eng's swap-wait term). `None` when no swap's line stands, and in every implementation without re-runs.
+    pub replaced: Option<(Frame, Frame)>,
     /// (S2 v1.25) Roots at cuts worked on across calls (C, the 5-minute absence): the slices of re-step paused or
     /// resumed and the frames they stepped, the longest such slice (wall time, including its restores and saves, and
     /// frames), the works dropped (a lineage or epoch change, a replay, a cut no longer asked for), and the cut's frame

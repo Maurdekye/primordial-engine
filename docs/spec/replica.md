@@ -2641,6 +2641,8 @@ elsewhere.
   applies below the donor's import cut. The donor estimates the frames until the time floor reaches
   the first grid frame strictly above T, using the current on-loop window and a minimum wait of one frame.
   Outstanding jobs can delay release. A request without a lower bound still searches for an earlier state.
+  `RerunStatus::replaced` (S2 v1.36) names the frames the standing line covers, `a..=b`, for a donor's log
+  (@api-eng's swap-wait term); `None` while no swap's line stands.
 
 Rows: `a_far_re_step_runs_off_thread_and_holds_what_the_inline_path_holds`,
 `set_at_from_the_cursor_s_marks_is_the_full_fold_s_before_and_after_a_deep_change`,
