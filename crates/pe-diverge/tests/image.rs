@@ -590,3 +590,58 @@ fn an_ask_with_at_least_above_its_bound_is_refused_not_held() {
     assert!(donor.events.is_empty(), "{:?}", donor.events);
     assert_eq!(joiner.events, vec![ImageEvent::Refused { donor: donor.key, why: ImageRefusal::NotHeld }]);
 }
+
+/// The joiner's ask to `other`, a donor that never answers: its message is dropped here (it has no peer in a pair).
+fn ask_elsewhere(joiner: &mut Peer, other: MemberKey, now: HostTime) {
+    joiner.d.ask_image(other, LINE, Frame(ASK), None, now);
+    for o in joiner.d.tick(now, &CLOCK, &mut joiner.r, &mut joiner.s) {
+        assert_eq!(o.to, other, "only the ask to the other donor goes out");
+    }
+}
+
+/// (The deferred-donor item) The joiner asks the donor, then moves on and asks another donor (pe-app defers one that is
+/// silent or far behind). The first donor's ask still stands, so its offer, when its hold ends, is taken, and the
+/// import goes on from it. Red with an ask that drops the asks before it: the offer is stale.
+#[test]
+fn a_deferred_donor_s_offer_is_taken_after_another_donor_was_asked() {
+    let (mut donor, mut joiner) = pair();
+    let now = now_at(PRESENT);
+    joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+    deliver(&mut donor, &mut joiner, now);
+    assert!(donor.events.iter().any(|e| matches!(e, ImageEvent::Asked { .. })), "the ask surfaced: {:?}", donor.events);
+    ask_elsewhere(&mut joiner, MemberKey([0xcc; 32]), now);
+    let (frame, root, _) = serve(&mut donor).expect("held");
+    deliver(&mut donor, &mut joiner, now);
+    let offered = joiner.events.iter().any(|e| matches!(e, ImageEvent::Offered { donor: d, .. } if *d == donor.key));
+    assert!(offered, "the deferred donor's offer is taken: {:?}", joiner.events);
+    assert_eq!(joiner.d.counters().stale_replies, 0);
+    joiner.events.clear();
+    joiner.d.accept_offer(donor.key, &mut joiner.r, now);
+    deliver(&mut donor, &mut joiner, now);
+    assert_eq!(joiner.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
+}
+
+/// (The deferred-donor item, @engine-architect's gap) A donor pe-app declined (`refuse_offer`: given up, its link lost,
+/// or its offer failed a check) has no ask left: its offer is stale, and is never put in hand where it would block the
+/// other donor's. Its refusal is stale too.
+#[test]
+fn a_declined_donor_s_offer_is_stale_and_blocks_no_other() {
+    let (mut donor, mut joiner) = pair();
+    let now = now_at(PRESENT);
+    joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+    deliver(&mut donor, &mut joiner, now);
+    ask_elsewhere(&mut joiner, MemberKey([0xcc; 32]), now);
+    joiner.d.refuse_offer(donor.key);
+    serve(&mut donor).expect("held");
+    deliver(&mut donor, &mut joiner, now);
+    assert!(joiner.events.is_empty(), "nothing from the declined donor: {:?}", joiner.events);
+    assert_eq!(joiner.d.counters().stale_replies, 1, "its offer is stale");
+    // Asked again, the same donor is answered as any donor asked: its new ask stands.
+    let later = now.plus(Config::default().t_peer + Duration::from_millis(1));
+    joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, later);
+    deliver(&mut donor, &mut joiner, later);
+    serve(&mut donor).expect("held");
+    deliver(&mut donor, &mut joiner, later);
+    let offered = joiner.events.iter().any(|e| matches!(e, ImageEvent::Offered { donor: d, .. } if *d == donor.key));
+    assert!(offered, "asked again, its offer is taken: {:?}", joiner.events);
+}

@@ -32,7 +32,7 @@
 //!   signature covers the frame, the heads' digest and the root, and nothing would cover a separate table
 //!   (@fable-reviewer).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use pe_agree::sigs::{FrameSig, OfferRefused, offered};
@@ -209,6 +209,10 @@ pub struct Joiner {
     /// Donors deferred by a long `NotYet` ([`Joiner::not_yet`]), each with the frame it is due to be asked again (its
     /// estimate clamped to [`NOT_YET_WAIT`]): still askable, never given up on.
     deferred: Vec<(MemberKey, Frame)>,
+    /// (The deferred-donor item) The donors whose ask stands in pe-diverge (`Diverge::ask_image` keeps one per donor
+    /// until it offers, refuses or is declined): a deferred donor's offer is taken as the asked donor's would be, and a
+    /// donor given up is declined (`JoinerAct::Refuse`), so its offer never sits in pe-diverge's hand.
+    standing: BTreeSet<MemberKey>,
     asked: Option<MemberKey>,
     /// When the ask out now went (the joiner's present then), for [`ASK_LIMIT`].
     asked_at: Frame,
@@ -273,6 +277,7 @@ impl Joiner {
             floor,
             not_yet: BTreeMap::new(),
             deferred: Vec::new(),
+            standing: BTreeSet::new(),
             asked: None,
             asked_at: present,
             busy: BTreeMap::new(),
@@ -378,6 +383,7 @@ impl Joiner {
 
     /// Ask `from` (again).
     fn ask(&mut self, from: MemberKey, present: Frame) -> Vec<JoinerAct> {
+        self.standing.insert(from);
         self.asked = Some(from);
         self.asked_at = present;
         self.state = JoinerState::Asking;
@@ -397,9 +403,9 @@ impl Joiner {
             // Silent for ASK_LIMIT: deferred like a far-behind donor, never given up (a donor whose hold job runs long
             // on a loaded machine sends nothing until it ends; the session-row flake). Its next ask is ASK_LIMIT after
             // the last at the soonest: due now, in the same queue. pe-diverge keeps one standing ask per asker, so a
-            // re-ask while its hold is pending starts no second job; an answer that comes while another donor is asked
-            // is dropped as stale, and a later re-ask costs that donor a fresh hold. `T_join` from its first silence
-            // or `NotYet` gives it up. A join's only: a history fetch or a world taken (`fixed`) still passes a silent
+            // re-ask while its hold is pending starts no second job; its ask stands on the joiner's side too, so an
+            // offer that comes while another donor is asked is taken (the deferred-donor item). `T_join` from its first
+            // silence or `NotYet` gives it up. A join's only: a history fetch or a world taken (`fixed`) still passes a silent
             // holder over, since its caller has its own fallbacks (a desync's ladder, the history verdict).
             JoinerState::Asking
                 if self.fixed.is_some() && present.0 >= self.asked_at.0.saturating_add(self.frames(ASK_LIMIT)) =>
@@ -482,9 +488,8 @@ impl Joiner {
     /// asked.
     pub fn refuse_taken(&mut self, donor: MemberKey, why: String, present: Frame) -> Vec<JoinerAct> {
         self.taken = None;
-        let mut acts = vec![JoinerAct::Refuse { donor }];
-        acts.extend(self.give_up_on(donor, why, present));
-        acts
+        self.standing.insert(donor);
+        self.give_up_on(donor, why, present)
     }
 
     /// The offer taken, once its checks passed, until the import ends.
@@ -494,29 +499,67 @@ impl Joiner {
 
     fn give_up_on(&mut self, donor: MemberKey, why: String, present: Frame) -> Vec<JoinerAct> {
         self.refused.push((donor, why));
-        self.ask_next(present)
+        let mut acts = self.decline(donor);
+        acts.extend(self.ask_next(present));
+        acts
     }
 
-    /// pe-diverge's event `ev` ([`ImageEvent`]); events about a donor not asked now, and the donor side's, are
-    /// ignored.
+    /// Decline `donor` in pe-diverge if its ask stands (@engine-architect: every offer put in hand ends in an accept or
+    /// a decline, so none blocks a later one).
+    fn decline(&mut self, donor: MemberKey) -> Vec<JoinerAct> {
+        if self.standing.remove(&donor) { vec![JoinerAct::Refuse { donor }] } else { Vec::new() }
+    }
+
+    /// `donor` may hand its offer in now: the donor asked (or waited on), or one deferred, while no offer is taken.
+    fn takes_offer_from(&self, donor: MemberKey) -> bool {
+        matches!(self.state, JoinerState::Asking | JoinerState::Waiting { .. })
+            && (self.asked == Some(donor) || self.deferred.iter().any(|(k, _)| *k == donor))
+    }
+
+    /// pe-diverge's event `ev` ([`ImageEvent`]). An offer is taken from the donor asked or waited on, or from one
+    /// deferred, whose ask still stands (the deferred-donor item); any other offer is declined. Other events about a
+    /// donor not asked now, and the donor side's, are ignored.
     pub fn on_event(&mut self, ev: &ImageEvent, verifier: &dyn Verifier, present: Frame) -> Vec<JoinerAct> {
         match (ev, self.state) {
-            (ImageEvent::Offered { donor, at }, JoinerState::Asking) if self.asked == Some(*donor) => {
-                match check_offer(self.line, *donor, at, verifier) {
+            (ImageEvent::Offered { donor, at }, _) if self.takes_offer_from(*donor) => {
+                let donor = *donor;
+                self.standing.remove(&donor);
+                match check_offer(self.line, donor, at, verifier) {
                     Ok(c) => {
+                        // pe-diverge drops the other asks at the accept.
+                        self.standing.clear();
+                        self.deferred.retain(|(k, _)| *k != donor);
+                        self.asked = Some(donor);
                         self.taken = Some(c);
                         self.state = JoinerState::Importing;
-                        vec![JoinerAct::Accept { donor: *donor }]
+                        vec![JoinerAct::Accept { donor }]
                     }
                     Err(why) => {
-                        let mut acts = vec![JoinerAct::Refuse { donor: *donor }];
-                        acts.extend(self.give_up_on(*donor, format!("its offer failed the checks: {why:?}"), present));
-                        acts
+                        let why = format!("its offer failed the checks: {why:?}");
+                        if self.asked == Some(donor) {
+                            let mut acts = vec![JoinerAct::Refuse { donor }];
+                            acts.extend(self.give_up_on(donor, why, present));
+                            return acts;
+                        }
+                        // A deferred donor's: it is given up, and the ask out now goes on.
+                        self.deferred.retain(|(k, _)| *k != donor);
+                        self.refused.push((donor, why));
+                        vec![JoinerAct::Refuse { donor }]
                     }
                 }
             }
+            (ImageEvent::Offered { donor, .. }, _) => {
+                self.standing.remove(donor);
+                vec![JoinerAct::Refuse { donor: *donor }]
+            }
             (ImageEvent::Refused { donor, why }, JoinerState::Asking) if self.asked == Some(*donor) => {
+                self.standing.remove(donor);
                 self.not_yet(*donor, *why, present)
+            }
+            // pe-diverge ended that donor's ask: a deferred donor is asked again when due.
+            (ImageEvent::Refused { donor, .. }, _) => {
+                self.standing.remove(donor);
+                Vec::new()
             }
             (ImageEvent::Imported { donor, frame, root }, JoinerState::Importing) if self.asked == Some(*donor) => {
                 let Some(c) = self.taken.take() else { return Vec::new() };
@@ -559,7 +602,7 @@ impl Joiner {
             JoinerState::Asking | JoinerState::Waiting { .. } | JoinerState::Importing if self.asked == Some(key) => {
                 self.give_up_on(key, "its link dropped".into(), present)
             }
-            _ => Vec::new(),
+            _ => self.decline(key),
         }
     }
 }
@@ -768,7 +811,11 @@ mod tests {
         let at = offer(&a, vec![head(a.key(), 1, 4)]);
         let v = StrictVerifier;
         let other = ImageEvent::Offered { donor: b.key(), at: at.clone() };
-        assert_eq!(j.on_event(&other, &v, Frame(5_000)), vec![], "not the donor asked");
+        assert_eq!(
+            j.on_event(&other, &v, Frame(5_000)),
+            vec![JoinerAct::Refuse { donor: b.key() }],
+            "never asked: declined"
+        );
         let acts = j.on_event(&ImageEvent::Offered { donor: a.key(), at: at.clone() }, &v, Frame(5_000));
         assert_eq!((acts, j.state()), (vec![JoinerAct::Accept { donor: a.key() }], JoinerState::Importing));
         let done = ImageEvent::Imported { donor: a.key(), frame: at.frame, root: at.root };
@@ -809,7 +856,11 @@ mod tests {
         let wrong =
             ImageEvent::ImportFailed { donor: c.key(), error: ImportError::RootMismatch { got: Hash([1; 32]) } };
         assert_eq!(j.on_event(&wrong, &v, p), ask(d.key()));
-        assert_eq!(j.on_link_down(d.key(), p).len(), 1, "D's link dropped while asked: no one is left");
+        let acts = j.on_link_down(d.key(), p);
+        assert!(
+            matches!(&acts[..], [JoinerAct::Refuse { .. }, JoinerAct::Failed(_)]),
+            "D's link dropped while asked: declined, and no one is left: {acts:?}"
+        );
         assert_eq!(j.state(), JoinerState::Failed);
         let why: Vec<&str> = j.refused.iter().map(|(_, w)| w.as_str()).collect();
         assert_eq!(why.len(), 4, "{why:?}");
@@ -951,6 +1002,68 @@ mod tests {
         assert!(j.refused.is_empty(), "a deferral isn't a refusal: {:?}", j.refused);
     }
 
+    /// (The deferred-donor item) A donor deferred for its silence keeps its ask in pe-diverge, so its offer, when its
+    /// hold job ends, is taken while the next donor is asked; and one waited on (asked again later, `Waiting`) is taken
+    /// too (@engine-architect's Low 2 on 430fadd17). A deferred donor's offer that fails the checks is declined and
+    /// given up, and the ask out now goes on. Red with only the donor asked now taken: each offer is declined.
+    #[test]
+    fn a_deferred_donor_s_offer_is_taken_while_another_is_asked_or_it_is_waited_on() {
+        let (a, b) = (id(1), id(2));
+        let v = StrictVerifier;
+        let p = Frame(5_000);
+        let start = || Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p).0;
+        let ask =
+            |k: MemberKey, at: u64| vec![JoinerAct::Ask { from: k, at_or_below: Frame(at - 600), at_least: None }];
+        let from =
+            |k: &Identity, n: u8| ImageEvent::Offered { donor: k.key(), at: offer(k, vec![head(k.key(), n, 4)]) };
+        // A silent for 5 s: deferred, B asked. A's hold ends: its offer is taken, though B is the donor asked.
+        let mut j = start();
+        assert_eq!(j.tick(Frame(5_300)), ask(b.key(), 5_300));
+        assert_eq!(j.on_event(&from(&a, 1), &v, Frame(5_310)), vec![JoinerAct::Accept { donor: a.key() }]);
+        assert_eq!((j.asked(), j.state()), (Some(a.key()), JoinerState::Importing));
+        assert!(j.refused.is_empty(), "{:?}", j.refused);
+        // B silent too: the order used up, A is waited on (due at once) and asked again; B, deferred, offers: taken.
+        let mut j = start();
+        assert_eq!(j.tick(Frame(5_300)), ask(b.key(), 5_300));
+        assert_eq!(j.tick(Frame(5_600)), ask(a.key(), 5_600));
+        assert_eq!(j.on_event(&from(&b, 2), &v, Frame(5_610)), vec![JoinerAct::Accept { donor: b.key() }]);
+        // A far behind (NotYet past ASK_LIMIT) with B left: B asked, A deferred and waited on later; A's own offer
+        // while it is waited on (its earlier ask's hold ended) is taken.
+        let mut j = start();
+        let far = ImageEvent::Refused { donor: a.key(), why: ImageRefusal::NotYet { retry_after_us: 30_000_000 } };
+        assert_eq!(j.on_event(&far, &v, p), ask(b.key(), 5_000));
+        let far_b = ImageEvent::Refused { donor: b.key(), why: ImageRefusal::NotYet { retry_after_us: 30_000_000 } };
+        assert_eq!(j.on_event(&far_b, &v, Frame(5_010)), vec![]);
+        assert!(matches!((j.asked(), j.state()), (Some(k), JoinerState::Waiting { .. }) if k == a.key()));
+        assert_eq!(j.on_event(&from(&a, 1), &v, Frame(5_020)), vec![JoinerAct::Accept { donor: a.key() }]);
+        // A deferred donor's offer that fails the checks (B's image offered as A's): declined and given up, and B, the
+        // donor asked now, is still asked.
+        let mut j = start();
+        assert_eq!(j.tick(Frame(5_300)), ask(b.key(), 5_300));
+        let forged = ImageEvent::Offered { donor: a.key(), at: offer(&b, vec![head(b.key(), 2, 4)]) };
+        assert_eq!(j.on_event(&forged, &v, Frame(5_310)), vec![JoinerAct::Refuse { donor: a.key() }]);
+        assert_eq!((j.asked(), j.state(), j.refused.len()), (Some(b.key()), JoinerState::Asking, 1));
+        assert_eq!(j.on_event(&from(&a, 1), &v, Frame(5_320)), vec![JoinerAct::Refuse { donor: a.key() }], "given up");
+    }
+
+    /// (The deferred-donor item, @engine-architect's gap) A donor given up is declined in pe-diverge (`Refuse`), so its
+    /// standing ask can't put an offer in hand that blocks the next donor's: after `T_join` of silence, and when its
+    /// link drops while deferred. A donor whose ask pe-diverge already ended (a refusal) isn't declined again.
+    #[test]
+    fn a_donor_given_up_or_lost_while_deferred_is_declined() {
+        let (a, b) = (id(1), id(2));
+        let p = Frame(5_000);
+        let (mut j, _) = Joiner::start(line(), 60, vec![(a.key(), None), (b.key(), None)], p);
+        // A silent: deferred, B asked; A's link drops: declined, B still asked.
+        assert_eq!(j.tick(Frame(5_300)).len(), 1);
+        assert_eq!(j.on_link_down(a.key(), Frame(5_310)), vec![JoinerAct::Refuse { donor: a.key() }]);
+        assert_eq!((j.asked(), j.state()), (Some(b.key()), JoinerState::Asking));
+        assert_eq!(j.on_link_down(a.key(), Frame(5_320)), vec![], "declined once");
+        // B refuses NotHeld: pe-diverge ended its ask, so giving it up declines nothing, and the join fails.
+        let no = ImageEvent::Refused { donor: b.key(), why: ImageRefusal::NotHeld };
+        assert!(matches!(&j.on_event(&no, &StrictVerifier, Frame(5_330))[..], [JoinerAct::Failed(_)]));
+    }
+
     /// (The session-row flake) A donor silent for ASK_LIMIT (its hold job still running on a loaded machine) is
     /// deferred, not given up, and the next asked at once; once the order is used up it is asked again, no sooner than
     /// ASK_LIMIT after its last ask, and its image is taken.
@@ -1076,7 +1189,7 @@ mod tests {
             at += 300;
             assert_eq!(j.tick(Frame(at)), ask(c.key(), at), "{at}");
         }
-        assert!(matches!(&j.tick(Frame(at + 300))[..], [JoinerAct::Failed(_)]), "{at}");
+        assert!(matches!(&j.tick(Frame(at + 300))[..], [JoinerAct::Refuse { .. }, JoinerAct::Failed(_)]), "{at}");
         let why: Vec<&str> = j.refused.iter().map(|(_, w)| w.as_str()).collect();
         assert!(
             why[0].contains("busy") && why[1].contains("present") && why[2].contains("no answer for 30 s"),
@@ -1134,7 +1247,7 @@ mod tests {
         // And one that never answers is passed over 5 s after the ask, not at once.
         let (mut j, _) = Joiner::history(line(), 60, vec![a.key()], Frame(1_500), present);
         assert_eq!(j.tick(Frame(9_299)), vec![]);
-        assert!(matches!(&j.tick(Frame(9_300))[..], [JoinerAct::Failed(_)]));
+        assert!(matches!(&j.tick(Frame(9_300))[..], [JoinerAct::Refuse { .. }, JoinerAct::Failed(_)]));
     }
 
     /// The donor serves what it holds, with each head's nonce and its signature over the frame, the heads' digest
