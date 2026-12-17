@@ -1231,9 +1231,10 @@ impl Endpoint {
         // Another joiner holds A's join slot: ask again after each `JoinBusy`, backing off (crate::join::BUSY_BACKOFF).
         let (mut busy, mut ask_at) = (0usize, None::<Instant>);
         let admitted = 'wait: loop {
-            // Only a quit, after `JoinReady` (the manager refuses Cancel from here).
+            // Only a quit, after `JoinReady` (the manager refuses Cancel from here). The inviter may have written the
+            // `Admit` already: it is told, so it writes a departure, not a kick (F5 follow-ups, piece 1).
             if cancel.load(Ordering::Acquire) {
-                return self.fail(NetError::Cancelled);
+                return self.cancel_to(opener);
             }
             if Instant::now() >= start_by {
                 return self.fail(NetError::Timeout("the inviter's JoinAdmitted"));
@@ -1430,6 +1431,23 @@ impl Endpoint {
     /// Stop pe-net's thread (a session that didn't start).
     pub fn stop(self) -> io::Result<()> {
         self.handle.stop()
+    }
+
+    /// (F5 follow-ups, piece 1; @design-reviewer's Low on 19d2be5dd) A quit after `JoinReady`, before `JoinAdmitted`
+    /// came: the inviter may have written the `Admit`, and reading only the link's close it would end the join with an
+    /// admin's kick (`Remove{Admin}`). So it is sent `JoinCancelled`, which it reads as this player's leave (a
+    /// departure once admitted, @coordinator-opus' ruling (a) of 2026-12-10), and this machine waits up to
+    /// [`CANCEL_FLUSH`] for its refusal or the link's close before pe-net stops, so the message leaves first. A cancel
+    /// lost leaves the kick, as before.
+    fn cancel_to<T>(mut self, opener: MemberKey) -> Result<T, NetError> {
+        let bytes = AppMsg::JoinCancelled.encode().into();
+        if self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes }).is_ok() {
+            let by = Instant::now() + CANCEL_FLUSH;
+            while Instant::now() < by && self.watch_opener(opener).is_ok() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.fail(NetError::Cancelled)
     }
 
     /// A session that didn't start: close the connection and stop the thread, keeping the reason.
@@ -1837,6 +1855,11 @@ pub struct MemberHook {
 /// welcome arrives, and its inviter introduces it once its link is up, a round trip later. Under pe-net's `T_welcome`
 /// (10 s), so the refusal is this member's, "not admitted".
 pub const HOLD: Duration = Duration::from_secs(5);
+
+/// How long a joiner that quit in its handshake waits for the inviter to read its `JoinCancelled` (its refusal, or the
+/// link's close) before it stops [I]: this machine's own wait, so the message leaves; a loopback round trip takes
+/// milliseconds, and a quit should not hang.
+pub const CANCEL_FLUSH: Duration = Duration::from_secs(1);
 
 /// At most this many non-members' dials held for their introduction at once; past it, a fresh one is refused, "not
 /// admitted". Joins are one at a time (app.md 4), so a real joiner is one of very few.
@@ -3487,6 +3510,50 @@ mod tests {
         assert_eq!(hands, 2, "A's world holds B's hands: the Admit's world side");
         assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
         CutPair { host, sim, notices, cj, me_a, me_b }
+    }
+
+    /// (F5 follow-ups, piece 1) B's player quits right after `JoinReady` went, before `JoinAdmitted` came: B tells A
+    /// (`JoinCancelled`) and A's console says B cancelled, never that its connection closed. The quit lands as
+    /// `JoinReady` goes, so here A reads it before its `Admit`; that an admitted joiner's `JoinCancelled` is written as
+    /// its departure, not a kick, is join.rs's `Ends::Cancelled` row. B joins by the invite alone, as a player does. Red
+    /// with the quit only closing the link: A's console says B's connection closed.
+    #[test]
+    fn a_quit_in_the_handshake_after_join_ready_tells_the_inviter() {
+        use crate::join::{JOIN_CANCELLED, T_JOIN, couldnt_join};
+        let host = crate::clock::shared();
+        let a = Endpoint::bind([25; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
+        let mut b = Endpoint::bind([26; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
+        let p = OpenParams { epoch_lead: Duration::ZERO, ..params() };
+        let Opened { session: s, invite, .. } =
+            a.open_alone(&p, Duration::from_secs(600), T_JOIN, runner()).expect("A opens alone");
+        let (me_a, me_b) = (s.me, b.me());
+        let slot = Arc::new(FrameSlot::new());
+        let mut sim = Sim::new(Box::new(s.node), s.replica, s.frames, slot, Budget::new(RATE))
+            .with_local(me_a, crate::local::chain_nonce(), Arc::new(StillHands([-0.5, 1.0, -0.4])))
+            .with_transport(transport(s.handle), Some(Box::new(s.hook)))
+            .with_diverge(pe_diverge::Config::default(), None)
+            .expect("A's pe-diverge");
+        let mut notices = Vec::new();
+        wait_for_first_cut(&mut sim, &host, &mut notices);
+        b.dial(&invite).unwrap();
+        let theirs = invite.clone();
+        let joiner = std::thread::spawn(move || {
+            let quit = AtomicBool::new(false);
+            // The quit lands as `JoinReady` goes: the wait for `JoinAdmitted` reads it first.
+            let mut ready = || {
+                quit.store(true, Ordering::Release);
+                true
+            };
+            b.join_at_cut_with(&theirs, RATE, Duration::from_secs(20), T_JOIN, &quit, &mut ready, &NoBuilds)
+        });
+        let cancelled = couldnt_join(me_b, JOIN_CANCELLED);
+        let told = run_until(&mut sim, &host, &mut notices, Duration::from_secs(30), |_| joiner.is_finished());
+        assert!(told, "B's join didn't end: A's console {notices:?}");
+        assert!(matches!(joiner.join().unwrap(), Err(NetError::Cancelled)), "B's join ends as cancelled");
+        let read =
+            run_until(&mut sim, &host, &mut notices, Duration::from_secs(3), |_| false) || notices.contains(&cancelled);
+        assert!(read && notices.contains(&cancelled), "A's console says B cancelled: {notices:?}");
+        assert!(sim.other_members().is_empty(), "A is alone: B departed or was never admitted");
     }
 
     /// A joiner's builds, as a test sees them: each script's label is recorded, and every build answers `outcome`.
