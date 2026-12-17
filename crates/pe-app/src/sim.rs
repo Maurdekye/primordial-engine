@@ -1568,6 +1568,15 @@ impl Local {
     }
 }
 
+/// A simulation that ends stops its beat, as the loop's own end does ([`run`]): the process's
+/// [`crate::stall::SIM`] is shared, so a dropped simulation whose beat stayed on would read as stuck to whatever reads
+/// it next. Tests drop many (tier 2's macos-arm64 fps rows, 49902082178, read "isn't responding" from the last one).
+impl Drop for Sim {
+    fn drop(&mut self) {
+        self.beat().off();
+    }
+}
+
 impl Sim {
     /// `budget` is set on the replica at once.
     pub fn new(
@@ -5779,7 +5788,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
     if let Some(r) = sim.replaying.take() {
         let _ = r.join();
     }
-    sim.stats
+    std::mem::take(&mut sim.stats)
 }
 
 /// (S1, M2) A pair state's name in the cut log's `pair` line: `InStep`, `CatchingUp`, `Desynced` or `Unknown`.
@@ -16692,6 +16701,20 @@ pub(crate) mod tests {
         s.tick(clock.host_time_of(Frame(1)).plus_nanos(1));
         assert_eq!(s.stats().published, 1);
         assert_eq!(s.next_due(Some(p), clock.host_time_of(Frame(1))), clock.host_time_of(Frame(2)));
+    }
+
+    /// A present simulation that is dropped stops the stall watch's beat ([`Sim`]'s `Drop`). Without it, its last beat
+    /// stays, and once no other simulation in the process ticks for two seconds, the watch reads stuck (tier 2's
+    /// macos-arm64 fps rows read "This game isn't responding (2 s)" from the test that ran before them). Its last beat
+    /// is aged three seconds here rather than waited for; a test ticking alongside can only beat it fresh again.
+    #[test]
+    fn a_dropped_simulation_leaves_the_stall_watch_unstuck() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (mut s, _slot) = sim(clock.clone(), Budget::new(RATE));
+        s.tick(clock.host_time_of(Frame(1))).expect("ticked");
+        stall::SIM.began_ago(Duration::from_secs(3));
+        drop(s);
+        assert_eq!(stall::SIM.stuck(), None);
     }
 
     /// The phase timers ([`crate::phases`]): the steps' shares add up to no more than the ticks, the replica's calls
