@@ -6,20 +6,16 @@ use pe_harness::kv::{Op, Template};
 use pe_harness::kvrep::{KvSeamReplica, payload};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
-    ChainHead, Class, Cut, CutRef, EntrySource, FinalCut, Finalized, Frame, LineId, Outcome, Reason, Replica,
-    RootError, SignedEntry,
+    ChainHead, Class, Cut, CutRef, EntrySource, Frame, LineId, Outcome, Reason, Replica, RootError, SignedEntry,
 };
 
-/// Entries by frame, a changed-from mark, a final cut and a trim (S3 v1.2), set by the test.
+/// Entries by frame, a changed-from mark and a trim (S3 v1.2), set by the test.
 #[derive(Default)]
 struct Src {
     at: BTreeMap<u64, Vec<SignedEntry>>,
     changed: Option<Frame>,
-    fin: Option<FinalCut>,
     /// Frames below it are no longer kept.
     kept: u64,
-    /// The last `keep_final_from(cv, floor)` the replica sent.
-    asked: Option<(Frame, Frame)>,
 }
 
 impl Src {
@@ -31,9 +27,6 @@ impl Src {
 }
 
 impl EntrySource for Src {
-    fn final_cut(&self) -> Option<&FinalCut> {
-        self.fin.as_ref()
-    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         if frame.0 < self.kept {
             return None;
@@ -42,9 +35,6 @@ impl EntrySource for Src {
     }
     fn kept_from(&self) -> Frame {
         Frame(self.kept)
-    }
-    fn keep_final_from(&mut self, cv: Frame, floor: Frame) {
-        self.asked = Some((cv, floor));
     }
     fn take_changed_from(&mut self) -> Option<Frame> {
         self.changed.take()
@@ -61,7 +51,8 @@ fn set(v: i64) -> bytes::Bytes {
     payload(&[Op::Set { obj: 10, field: 0, value: v }])
 }
 
-fn cut_over(frame: u64, entries: &[&SignedEntry]) -> Cut {
+/// The set of `entries`, read at `frame`.
+fn set_of(frame: u64, entries: &[&SignedEntry]) -> Cut {
     let mut heads: Vec<ChainHead> = entries
         .iter()
         .map(|e| ChainHead { chain: e.entry.chain, author: e.entry.author, seq: e.entry.seq, entry: e.id() })
@@ -106,7 +97,7 @@ fn a_late_entry_rolls_back_and_ends_where_an_on_time_one_would() {
 }
 
 #[test]
-fn root_at_cut_uses_exactly_the_cut_and_leaves_the_live_state_alone() {
+fn root_of_set_uses_exactly_the_set_and_leaves_the_live_state_alone() {
     let (keys, mut r, mut src) = setup();
     let mut a = EntryBuilder::new(&keys, 0);
     let mut b = EntryBuilder::new(&keys, 1);
@@ -116,69 +107,27 @@ fn root_at_cut_uses_exactly_the_cut_and_leaves_the_live_state_alone() {
     src.put(eb.clone());
     r.advance(Frame(12), &mut src);
     let live = r.state().root_hash();
-    let only_a = r.root_at_cut(&cut_over(10, &[&ea]), &mut src).unwrap();
-    let both = r.root_at_cut(&cut_over(10, &[&ea, &eb]), &mut src).unwrap();
-    assert_ne!(only_a, both, "the cut without b's entry has another root");
+    let only_a = r.root_of_set(&set_of(10, &[&ea]), &src).unwrap();
+    let both = r.root_of_set(&set_of(10, &[&ea, &eb]), &src).unwrap();
+    assert_ne!(only_a, both, "the set without b's entry has another root");
     assert_eq!(r.state().root_hash(), live, "the live state is unchanged");
-    assert_eq!(r.root_at_cut(&cut_over(30, &[&ea]), &mut src), Err(RootError::NotYetSimulated));
+    assert_eq!(r.root_of_set(&set_of(30, &[&ea]), &src), Err(RootError::NotYetSimulated));
 }
 
 #[test]
-fn finalize_moves_the_floor_and_rollbacks_stop_there() {
+fn a_frame_no_longer_kept_is_damaged_never_a_wait() {
+    // S3 v1.2 round 3 (@chunks-reviewer's Medium): the time cap trims from genesis up after the live history stepped
+    // those frames, so nothing stops, but no root of a set reaching past the trim can be taken again.
     let (keys, mut r, mut src) = setup();
     let mut a = EntryBuilder::new(&keys, 0);
     let ea = a.next(Class::Edit, Frame(2), set(1));
     src.put(ea.clone());
     r.advance(Frame(15), &mut src);
-    let cut = cut_over(10, &[&ea]);
-    let root = r.root_at_cut(&cut, &mut src).unwrap();
-    assert_eq!(r.finalize(&FinalCut { cut: cut.clone(), root, voters: vec![] }, &mut src), Finalized::Agreed);
-    // S3 v1.2's "who asks": the replica tells the source its new Cv and floor from `finalize`.
-    assert_eq!(src.asked, Some((Frame(10), Frame(10))), "finalize did not call keep_final_from");
-    // An entry stamped below the floor changes nothing below it: the rollback stops at the floor.
-    let mut b = EntryBuilder::new(&keys, 1);
-    src.put(b.next(Class::Edit, Frame(4), set(99)));
-    let adv = r.advance(Frame(15), &mut src);
-    assert!(adv.rolled_back_to.is_none_or(|f| f >= Frame(10)), "{adv:?}");
-    assert_eq!(r.root_at_cut(&cut_over(5, &[&ea]), &mut src), Err(RootError::NotKept));
-}
-
-#[test]
-fn finalize_with_another_root_is_a_divergence() {
-    let (keys, mut r, mut src) = setup();
-    let mut a = EntryBuilder::new(&keys, 0);
-    let ea = a.next(Class::Edit, Frame(2), set(1));
-    src.put(ea.clone());
-    r.advance(Frame(15), &mut src);
-    let cut = cut_over(10, &[&ea]);
-    let mine = r.root_at_cut(&cut, &mut src).unwrap();
-    let theirs = pe_seams::Hash([9; 32]);
-    assert_eq!(
-        r.finalize(&FinalCut { cut: cut.clone(), root: theirs, voters: vec![] }, &mut src),
-        Finalized::Diverged { mine }
-    );
-    // Rung 1 from Cv (genesis) reproduces my root: the fault is not transient here.
-    assert_eq!(r.replay_to(&cut, &mut src), Ok(mine));
-}
-
-#[test]
-fn a_frame_no_longer_kept_from_the_floor_up_is_damaged_never_a_wait() {
-    // S3 v1.2 round 3 (@chunks-reviewer's Medium): the time cap trims from the floor (genesis) up after the live
-    // history stepped those frames, so nothing stops, but no root at a later cut can be taken again.
-    let (keys, mut r, mut src) = setup();
-    let mut a = EntryBuilder::new(&keys, 0);
-    let ea = a.next(Class::Edit, Frame(2), set(1));
-    src.put(ea.clone());
-    r.advance(Frame(15), &mut src);
-    let cut = cut_over(10, &[&ea]);
-    let root = r.root_at_cut(&cut, &mut src).unwrap();
+    let set10 = set_of(10, &[&ea]);
+    assert!(r.root_of_set(&set10, &src).is_ok());
     src.kept = 5;
-    assert_eq!(r.root_at_cut(&cut, &mut src), Err(RootError::Damaged));
-    let fc = FinalCut { cut: cut.clone(), root, voters: vec![] };
-    assert_eq!(r.finalize(&fc, &mut src), Finalized::Damaged, "a verdict, not NotReady for ever");
-    // Rung 1 from Cv (genesis, below the trim) is refused before anything is restored.
     let live = r.state().root_hash();
-    assert_eq!(r.replay_to(&cut, &mut src), Err(RootError::NotKept));
+    assert_eq!(r.root_of_set(&set10, &src), Err(RootError::Damaged), "a verdict, not a wait");
     assert_eq!(r.state().root_hash(), live);
 }
 
@@ -210,7 +159,7 @@ fn a_malformed_payload_is_refused_and_nothing_panics() {
 #[test]
 fn a_frame_applies_in_phase_order_on_every_path() {
     // Coordinator: phase first, then agreed order. The edit is first in agreed order, the input second;
-    // the input applies first, so the edit's value is the one left, live and in a root at the cut alike.
+    // the input applies first, so the edit's value is the one left, live and in a root of the set alike.
     let (keys, r, mut src) = setup();
     let mut r = r.with_phase(pe_harness::kvrep::inputs_first);
     let mut a = EntryBuilder::new(&keys, 0);
@@ -221,13 +170,13 @@ fn a_frame_applies_in_phase_order_on_every_path() {
     src.put(input.clone());
     r.advance(Frame(10), &mut src);
     assert_eq!(r.state().field(10, 0), Some(1), "the input applies before the edit");
-    // The root at a cut over both replays the frame the same way.
-    let cut = cut_over(5, &[&edit, &input]);
-    let root = r.root_at_cut(&cut, &mut src).unwrap();
+    // The root of the set of both replays the frame the same way.
+    let both = set_of(5, &[&edit, &input]);
+    let root = r.root_of_set(&both, &src).unwrap();
     let (_, mut agreed, mut src2) = setup();
     src2.put(input.clone());
     src2.put(edit.clone());
     agreed.advance(Frame(10), &mut src2);
     assert_eq!(agreed.state().field(10, 0), Some(1));
-    assert_eq!(root, agreed.root_at_cut(&cut, &mut src2).unwrap(), "same root as with the input first in agreed order");
+    assert_eq!(root, agreed.root_of_set(&both, &src2).unwrap(), "same root as with the input first in agreed order");
 }

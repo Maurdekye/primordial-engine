@@ -6,7 +6,7 @@
 //!   entry's frame (a reader has already told its verdict). `final_frame` never goes back. This is S5's reading as
 //!   built (engine-architect, after design-reviewer's Low 2): a reader applies a view's `changes`
 //!   before its `final_frame`, so a record may arrive in the same view as the `final_frame` that passes its entry
-//!   (pe-replica settles inside `finalize`, before it publishes), never in a later one.
+//!   (pe-replica settles inside `advance`, before it publishes), never in a later one.
 //! - **Complete:** every entry of the final log stamped below the last view's `final_frame` has a record, and its
 //!   newest is not `Dropped`.
 //! - **Dropped only outside the final order:** an entry whose newest record is stamped below that `final_frame` and
