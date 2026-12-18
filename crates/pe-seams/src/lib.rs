@@ -49,8 +49,8 @@ pub mod world_api;
 pub mod test_util;
 
 pub use agree::{
-    AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, Fault, FaultKind, LEAVE, LatenessReport, NotHeard,
-    Outgoing, SelfTest, SubmitError, VoidReason, is_leave, quorum,
+    AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault, FaultKind, LEAVE, LatenessReport,
+    NotHeard, Outgoing, SelfTest, StoreIo, SubmitError, VoidReason, is_leave, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{

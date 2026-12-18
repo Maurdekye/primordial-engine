@@ -5914,6 +5914,14 @@ impl Agreement for Node {
             index_entries: self.by_ref.len()
                 + self.arrived.len()
                 + self.by_seq.values().map(|m| m.len()).sum::<usize>(),
+            disk_io: self.disk_io(),
+        }
+    }
+
+    fn disk_io(&self) -> pe_seams::DiskIo {
+        pe_seams::DiskIo {
+            spill: self.spill.as_ref().map(|s| s.borrow().io()).unwrap_or_default(),
+            defer: self.defer_store.as_ref().map(|d| d.io()).unwrap_or_default(),
         }
     }
 

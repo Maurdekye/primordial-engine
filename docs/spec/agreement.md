@@ -1527,6 +1527,12 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     2-6 % of them with a few hand entries a frame [I] (96 KiB for 3,600 frames of 4 entries, 5.1 MB on disk [V],
     `tests/spill_std.rs`). A frame is read with one read per run, through a handle per segment kept open (about 4 us
     a frame in release on the development PC, the first read of a segment up to a few ms [V]).
+    Its file calls, and the deferred store's, run on the simulation thread and are timed (S3 v1.29,
+    `Agreement::disk_io` and `AgreeStats::disk_io`: per store and kind of call, the count, the time, the calls over
+    5 ms and the longest). pe-app's tick trace writes each tick's and each second's disk time (`disk_ms`), so a tick
+    held on the disk names itself. Agreement ticks of 0.12-1.9 s with no CPU were seen in release runs on the
+    development PC, and the spill's per-tick append is the strong suspect [I]; moving its writes off the simulation
+    thread is the follow-up (the agreement-tick stalls item).
   - *A trim per tick* (v0.1.3, the on-time ticks after a long return). A trim moves at most `TRIM_PER_TICK` (5,000)
     final entries out of memory a tick; the rest goes on the next ticks (`tick` resumes it). Until then `kept_from`
     never passes a frame still wholly in memory, so every read is served as before, from memory or the log, and

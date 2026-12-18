@@ -31,10 +31,15 @@
 //!   own entries with that second, in frames ([`crate::stamp`]): its own actions lag by it, so a rise shows here
 //!   (the friend test's host lag, @item:primordial-engine/friend-test-11-27-the-host-s-0-5-s-input-lag-at-j).
 //!   `swaps` and `swap_max_ms` are the re-run swaps installed that second and the longest one's time on the
-//!   simulation thread (the re-sim budget's swap trigger, replica.md 4.4).
+//!   simulation thread (the re-sim budget's swap trigger, replica.md 4.4). Last, `disk_ms`, `disk_max_ms` and
+//!   `disk_slow`: the time agreement's disk stores (the spill and the deferred entries' store) spent in file calls that
+//!   second, its worst tick's, and the calls over 5 ms (`Agreement::disk_io`; the agreement-tick stalls item).
 //! - `long`: one per tick longer than `PE_TICK_TRACE_MS` (default 50), with its every phase. `cpu_ms` against
 //!   `tick_ms` says whether the thread ran or waited: descheduled, or blocked on the console, a lock or the disk.
-//!   Windows counts thread time in clock ticks (about 15.6 ms), so `cpu_ms` is coarse below that.
+//!   Windows counts thread time in clock ticks (about 15.6 ms), so `cpu_ms` is coarse below that. Last on it, the
+//!   tick's file calls in agreement's disk stores: `disk_ms` in all, then by kind (`disk_write_ms`, `disk_create_ms`,
+//!   `disk_remove_ms`, `disk_read_ms`), and `disk_slow`, the calls over 5 ms. A tick blocked on the spill shows its
+//!   time there.
 //!
 //! Between two ticks the loop does its own work (the console's lines, the quit's shared state), then waits for the
 //! next frame. `loop_ms` is that work, after the tick it follows, and `late_ms` how long past the end of the wait the
@@ -45,7 +50,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use pe_seams::{Frame, HostTime};
+use pe_seams::{DiskIo, DiskOp, Frame, HostTime};
 
 use crate::phases::PhaseTimes;
 
@@ -106,6 +111,9 @@ pub struct Tick {
     /// microseconds (0 with none): the trace writes each second's count and longest (R3's trigger, replica.md 4.4).
     pub swaps: u64,
     pub swap_max_us: u64,
+    /// Agreement's disk stores' file calls so far (`Agreement::disk_io`): the trace writes each tick's and each
+    /// second's increase (the agreement-tick stalls item).
+    pub disk: DiskIo,
 }
 
 #[derive(Default)]
@@ -129,6 +137,9 @@ struct Second {
     lead_max: u64,
     swaps: u64,
     swap_max_us: u64,
+    disk_ns: u64,
+    disk_max_ns: u64,
+    disk_slow: u64,
     phases: PhaseTimes,
 }
 
@@ -213,7 +224,13 @@ impl TickTrace {
             .as_ref()
             .map_or((0, 0, 0, 0, 0), |l| (l.inputs, l.refused, l.thinned, l.published, l.out_of_reach));
         let swaps = self.last.as_ref().map_or(0, |l| l.swaps);
+        // The tick's file calls: the change in the stores' totals since the last tick (none before the first).
+        let disk_before = self.last.as_ref().map_or(t.disk, |l| l.disk);
+        let disk = io_delta(&disk_before, &t.disk);
         let s = &mut self.sums;
+        s.disk_ns += disk.ns();
+        s.disk_max_ns = s.disk_max_ns.max(disk.ns());
+        s.disk_slow += disk.over_5ms();
         s.swaps += t.swaps.saturating_sub(swaps);
         s.swap_max_us = s.swap_max_us.max(t.swap_max_us);
         s.inputs += t.inputs.saturating_sub(inputs);
@@ -252,7 +269,8 @@ impl TickTrace {
             writeln!(
                 self.out,
                 " rollback_to={} caught_up={} frame={} lag={lag} final={} final_lag={} budget={} cost_ms={} backlogged={} \
-                 received={received}",
+                 received={received} disk_ms={} disk_write_ms={} disk_create_ms={} disk_remove_ms={} disk_read_ms={} \
+                 disk_slow={}",
                 t.rolled_back_to.map_or("-".to_string(), |f| f.0.to_string()),
                 u8::from(t.caught_up),
                 t.frame.0,
@@ -261,6 +279,12 @@ impl TickTrace {
                 t.budget,
                 t.cost_ns.map_or("-".to_string(), ms),
                 u8::from(t.backlogged),
+                ms(disk.ns()),
+                ms(disk.spill.write.ns + disk.defer.write.ns),
+                ms(disk.spill.create.ns + disk.defer.create.ns),
+                ms(disk.spill.remove.ns + disk.defer.remove.ns),
+                ms(disk.spill.read.ns + disk.defer.read.ns),
+                disk.over_5ms(),
             )?;
             self.out.flush()?;
         }
@@ -298,7 +322,7 @@ impl TickTrace {
         writeln!(
             self.out,
             " out_of_reach={} others_input={} others_edit={} others_other={} pending={} others_late_max_ms={} lead_max={} swaps={} \
-             swap_max_ms={:.1}",
+             swap_max_ms={:.1} disk_ms={} disk_max_ms={} disk_slow={}",
             s.out_of_reach,
             s.others[0],
             s.others[1],
@@ -308,6 +332,9 @@ impl TickTrace {
             s.lead_max,
             s.swaps,
             s.swap_max_us as f64 / 1e3,
+            ms(s.disk_ns),
+            ms(s.disk_max_ns),
+            s.disk_slow,
         )?;
         self.out.flush()
     }
@@ -319,6 +346,24 @@ impl Drop for TickTrace {
         let _ = self.write_second();
         let _ = self.out.flush();
     }
+}
+
+/// The file calls between two readings of the stores' totals: counts, times and slow calls subtracted, and the later
+/// reading's longest call kept where its count rose (a running maximum can't be subtracted).
+fn io_delta(a: &DiskIo, b: &DiskIo) -> DiskIo {
+    let op = |a: &DiskOp, b: &DiskOp| DiskOp {
+        count: b.count.saturating_sub(a.count),
+        ns: b.ns.saturating_sub(a.ns),
+        over_5ms: b.over_5ms.saturating_sub(a.over_5ms),
+        max_ns: if b.count > a.count { b.max_ns } else { 0 },
+    };
+    let store = |a: &pe_seams::StoreIo, b: &pe_seams::StoreIo| pe_seams::StoreIo {
+        write: op(&a.write, &b.write),
+        create: op(&a.create, &b.create),
+        remove: op(&a.remove, &b.remove),
+        read: op(&a.read, &b.read),
+    };
+    DiskIo { spill: store(&a.spill, &b.spill), defer: store(&a.defer, &b.defer) }
 }
 
 /// How far the last final cut trails the present, in frames; `-` with none yet.
@@ -493,6 +538,7 @@ mod tests {
             lead: 0,
             swaps: 0,
             swap_max_us: 0,
+            disk: DiskIo::default(),
         }
     }
 
@@ -561,7 +607,7 @@ mod tests {
         assert!(secs[2].contains("inputs=0 refused=1 thinned=0 unpublished=0"), "{}", secs[2]);
         assert!(secs[0].contains(" out_of_reach=0 ") && secs[2].contains(" out_of_reach=60 "), "{}", secs[2]);
         // The swaps come last (none here).
-        let none = " swaps=0 swap_max_ms=0.0";
+        let none = " swaps=0 swap_max_ms=0.0 disk_ms=0.0 disk_max_ms=0.0 disk_slow=0";
         let s0 = " others_input=0 others_edit=0 others_other=0 pending=59 others_late_max_ms=- lead_max=0";
         assert!(secs[0].ends_with(&format!("{s0}{none}")), "{}", secs[0]);
         let s1 = " others_input=60 others_edit=0 others_other=0 pending=119 others_late_max_ms=5.0 lead_max=49";
@@ -605,6 +651,45 @@ mod tests {
         assert_eq!(longs.len(), 1, "{text}");
         assert!(longs[0].contains("p=70") && longs[0].contains("advance_ms=2000.0"), "{}", longs[0]);
         assert!(longs[0].contains("loop_ms=5.0 late_ms=30.0") && longs[0].contains("final_lag=10"), "{}", longs[0]);
+    }
+
+    /// (The agreement-tick stalls item.) A tick whose disk stores' totals rose by a held write writes it on its `long`
+    /// line, by kind, and its second's line carries the second's disk time and its worst tick, so a stall on the disk
+    /// names itself. The ticks around it add nothing.
+    #[test]
+    fn a_tick_held_on_the_disk_names_it_on_its_long_line() {
+        let exe = std::env::current_exe().expect("the test executable");
+        let path = exe.parent().expect("its folder").join(format!("pe-tick-trace-disk-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut t = TickTrace::create(&path, 50, 60).expect("a trace");
+        let phases = PhaseTimes::default();
+        let mut disk = DiskIo::default();
+        for f in 0..120u64 {
+            // A 20 us append each tick; at frame 70 one held for 1.9 s, and a 6 ms segment create.
+            disk.spill.write.add(if f == 70 { 1_900_000_000 } else { 20_000 });
+            if f == 70 {
+                disk.spill.create.add(6_000_000);
+            }
+            let long = f == 70;
+            let at = Tick { disk, ..tick(f, if long { 1906 } else { 1 }, f as i64 * 1000 / 60) };
+            t.record(&Before::take(&phases, 0), &phases, 0, at);
+        }
+        drop(t);
+        let text = std::fs::read_to_string(&path).expect("the trace");
+        let _ = std::fs::remove_file(&path);
+        let longs: Vec<&str> = text.lines().filter(|l| l.starts_with("long ")).collect();
+        let secs: Vec<&str> = text.lines().filter(|l| l.starts_with("sec ")).collect();
+        assert_eq!(longs.len(), 1, "{text}");
+        assert!(
+            longs[0].ends_with(
+                " disk_ms=1906.0 disk_write_ms=1900.0 disk_create_ms=6.0 disk_remove_ms=0.0 disk_read_ms=0.0 disk_slow=2"
+            ),
+            "{}",
+            longs[0]
+        );
+        // Second 0: 59 ticks of 20 us after the first (whose totals have no tick before them). Second 1: the stall.
+        assert!(secs[0].ends_with(" disk_ms=1.2 disk_max_ms=0.0 disk_slow=0"), "{}", secs[0]);
+        assert!(secs[1].ends_with(" disk_ms=1907.2 disk_max_ms=1906.0 disk_slow=2"), "{}", secs[1]);
     }
 
     /// The thread's CPU time moves while it works. It works until the reading moves, for up to 10 s of wall time, not

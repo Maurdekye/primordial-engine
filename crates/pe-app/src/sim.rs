@@ -5379,6 +5379,7 @@ impl Sim {
                 lead: self.lead.as_ref().map_or(0, |l| l.lead()),
                 swaps: self.stats.swaps,
                 swap_max_us,
+                disk: self.agree.disk_io(),
             };
             t.record(&before, &self.stats.phases, self.stats.received, at_end);
         }
