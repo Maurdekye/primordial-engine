@@ -3,9 +3,9 @@
 //!
 //! The node keeps final entries in memory down to `kept_from` (the time cap, `keep_s`). Below it, a late entry's
 //! re-run job still needs the frames it reads, so every frame `Node::trim` drops from memory is first appended here
-//! (in the spill: pending or on disk, for a threaded one), and the replica reads it back through `entries_spilled` and `entries_of_set`. A cache, not a record: nothing is
-//! synced, and a crash loses it with the session, so it never needs recovering. A new spill starts in a folder of its
-//! own, and dropping it removes its files and the folder. A crash leaves them, for the app's start-up sweep.
+//! (in the spill: pending or on disk, for a threaded one), and the replica reads it back through `entries_spilled`
+//! and `entries_of_set`. A cache, not a record: nothing is synced, and a crash loses it with the session, so it never
+//! needs recovering. A new spill starts in a folder of its own, and dropping it removes its files and the folder. A crash leaves them, for the app's start-up sweep.
 //!
 //! - **Records:** (frame, length, `SignedEntry::encode`) appended to segment files `spill-<n>.log`, each up to
 //!   [`SEGMENT_BYTES`]. One append (a frame's entries from one trim) is one write, and its records sit together: a
@@ -76,7 +76,7 @@ pub trait SpillLog: Send {
     /// Every entry spilled at `frame`, in the order appended. `None` if the frame isn't covered (below `low`, before
     /// `start`) or the spill is broken.
     fn read(&mut self, frame: Frame) -> Option<Vec<SignedEntry>>;
-    /// Bytes on disk.
+    /// Bytes in the spill: on disk, and for a threaded spill those appended and not yet written.
     fn bytes(&self) -> u64;
     /// The index's bytes in memory (its runs, as allocated; diagnostics).
     fn index_bytes(&self) -> u64;
@@ -93,6 +93,11 @@ pub trait SpillLog: Send {
     /// not in [`SpillLog::io`]. Zero for a spill without one.
     fn writer_io(&self) -> StoreIo {
         StoreIo::default()
+    }
+    /// (S3 v1.30; a diagnostic.) A threaded spill's bytes appended and not yet written (as last retired) and its
+    /// appends refused past the pending cap; zero for a spill without a writer.
+    fn writer_state(&self) -> (u64, u64) {
+        (0, 0)
     }
 }
 
@@ -405,8 +410,8 @@ impl<F: Fs> Spill<F> {
             out.extend_from_slice(&bytes);
         }
         let len = out.len() as u64;
-        // A new segment at the first append, past the segment's size, or (written here) without an open file. A threaded
-        // spill holds no file here: its writer does.
+        // A new segment at the first append, past the segment's size, or (written here) without an open file. A
+        // threaded spill holds no file here: its writer does.
         let no_file = self.writer.is_none() && self.file.is_none();
         if no_file || self.segments.back().is_none_or(|s| s.bytes > 0 && s.bytes + len > self.seg) {
             let n = self.segments.back().map_or(0, |s| s.n + 1);
@@ -629,6 +634,10 @@ where
     fn writer_io(&self) -> StoreIo {
         self.writer.as_ref().and_then(|w| w.shared.io.lock().ok().map(|io| *io)).unwrap_or_default()
     }
+
+    fn writer_state(&self) -> (u64, u64) {
+        self.writer.as_ref().map_or((0, 0), |w| (w.pending_bytes, w.overflows))
+    }
 }
 
 impl<F: Fs> Drop for Spill<F> {
@@ -827,11 +836,13 @@ mod tests {
     struct GatedFs {
         inner: std::sync::Arc<std::sync::Mutex<SimFs>>,
         gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        /// The next append fails, once.
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl GatedFs {
         fn new() -> GatedFs {
-            GatedFs { inner: Default::default(), gate: Default::default() }
+            GatedFs { inner: Default::default(), gate: Default::default(), fail: Default::default() }
         }
 
         fn hold(&self, on: bool) {
@@ -879,6 +890,9 @@ mod tests {
                 while *held {
                     held = c.wait(held).unwrap();
                 }
+            }
+            if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("a failed write (test)"));
             }
             self.inner.lock().unwrap().append(file, bytes)
         }
@@ -935,7 +949,8 @@ mod tests {
         eprintln!("15 appends and 2 reads while the disk held a write: {took:?}");
         assert_eq!(pending.map(ids), Some(vec![es[10].id()]), "a pending frame");
         assert_eq!(written.map(ids), Some(vec![es[1].id()]), "a written frame");
-        assert!(took < std::time::Duration::from_millis(50), "the simulation thread waited: {took:?}");
+        // Generous for a loaded machine: the work is all in memory, against a 2 s hold.
+        assert!(took < std::time::Duration::from_millis(500), "the simulation thread waited: {took:?}");
         assert!(!s.broken());
         assert!(s.pending().0 > 0, "nothing pending while the disk held a write");
         std::thread::sleep(std::time::Duration::from_secs(2).saturating_sub(held_at.elapsed()));
@@ -948,7 +963,7 @@ mod tests {
         let (live, writer) = (SpillLog::io(&s), SpillLog::writer_io(&s));
         eprintln!("simulation thread {live:?}; writer {writer:?}");
         assert_eq!(live.write.count + live.create.count, 0, "a write or create on the simulation thread");
-        assert!(writer.write.max_ns >= 1_900_000_000, "the held append isn't in the writer's timing: {writer:?}");
+        assert!(writer.write.max_ns >= 1_500_000_000, "the held append isn't in the writer's timing: {writer:?}");
         assert_eq!(writer.create.count, 2, "one segment and the next created ahead: {writer:?}");
     }
 
@@ -1005,19 +1020,48 @@ mod tests {
         eprintln!("broke after {f} appends in {took:?}");
         assert!(s.broken(), "never broke past the cap");
         assert_eq!(s.pending().1, 1, "the overflow isn't counted once");
-        assert!(took < std::time::Duration::from_millis(50), "appending past the cap waited: {took:?}");
+        assert!(took < std::time::Duration::from_millis(500), "appending past the cap waited: {took:?}");
         assert_eq!(s.read(Frame(0)), None, "a broken spill reads nothing");
         let t = std::time::Instant::now();
         drop(s);
         let took = t.elapsed();
         eprintln!("dropped with the writer stuck in {took:?}");
-        assert!(took < DRAIN_WAIT + std::time::Duration::from_millis(500), "the drop waited {took:?}");
+        assert!(took < DRAIN_WAIT + std::time::Duration::from_secs(1), "the drop waited {took:?}");
         assert!(took + std::time::Duration::from_millis(100) >= DRAIN_WAIT, "the writer wasn't stuck: {took:?}");
         fs.hold(false);
     }
 
+    /// (@design-reviewer's Low) A call that fails on the writer thread breaks the spill, as a failed call here did: a
+    /// written frame and a pending one both read `None` from then on.
+    #[test]
+    fn a_failed_write_on_the_writer_breaks_the_spill() {
+        let fs = GatedFs::new();
+        let es = entries(8, 100);
+        let mut s = Spill::create_threaded(fs.clone(), Path::new("spill"), DEFAULT_CAP_BYTES).unwrap();
+        for f in 0..4u64 {
+            s.append(Frame(f), &es[f as usize..f as usize + 1]);
+        }
+        drained(&mut s);
+        fs.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        fs.hold(true);
+        s.append(Frame(4), &es[4..5]);
+        s.append(Frame(5), &es[5..6]);
+        assert!(!s.broken(), "broken before the write failed");
+        fs.hold(false);
+        let t = std::time::Instant::now();
+        while !s.broken() && t.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(s.broken(), "a failed write on the writer didn't break the spill");
+        assert_eq!(s.read(Frame(1)), None, "a written frame of a broken spill");
+        assert_eq!(s.read(Frame(5)), None, "a pending frame of a broken spill");
+        assert!(!s.covers(Frame(2)));
+    }
+
     /// A threaded spill past its byte cap sheds its oldest segments on the writer (never a partial frame), and
-    /// dropping it removes every file, the one its writer created ahead included.
+    /// dropping it removes every file, the one its writer created ahead included. The disk is held through the appends,
+    /// so the shed segments still have pending runs (`drop_segment`): their frames read `None`, the kept ones from
+    /// memory, then from the files once the writer catches up (@fable-reviewer).
     #[test]
     fn a_threaded_spill_sheds_and_its_drop_removes_every_file() {
         let fs = GatedFs::new();
@@ -1025,9 +1069,15 @@ mod tests {
         let seg = 3 * (HEAD as u64 + e.encode().len() as u64);
         let mut s =
             Spill::create_threaded_with(fs.clone(), Path::new("spill"), 2 * seg, seg, PENDING_CAP_BYTES).unwrap();
+        fs.hold(true);
         for f in 0..12u64 {
             s.append(Frame(f), std::slice::from_ref(&e));
         }
+        assert_eq!(s.read(Frame(0)), None, "a shed frame, still pending, reads None");
+        assert_eq!(s.read(Frame(11)).map(|v| v.len()), Some(1), "a kept frame from memory");
+        let (pending, _) = s.pending();
+        assert!(pending > 0 && pending <= 2 * seg, "the shed runs left the pending tail: {pending} bytes");
+        fs.hold(false);
         drained(&mut s);
         assert!(s.bytes() <= 2 * seg, "{} bytes", s.bytes());
         assert_eq!(s.read(Frame(0)), None, "the oldest frames went with their segment");

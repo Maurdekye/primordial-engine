@@ -1536,7 +1536,17 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     from memory is in the spill, pending or on disk; a pending one is read from memory, a written one from its file
     on the simulation thread. Its writer's calls are timed apart (`DiskIo::spill_writer`). A writer behind by more
     than 64 MiB (`PENDING_CAP_BYTES`, about 15 minutes at the largest measured rate, far past a 2 s stall) breaks the
-    spill, never blocks it. The deferred store's calls stay on the simulation thread: it writes only in a flood.
+    spill, never blocks it; the trace's `sec` line writes the writer's time and longest call, what it hasn't written
+    (`spill_pending_kb`) and the appends refused past the cap (`spill_overflows`). That sizing is for the steady rate:
+    after a long return the trim can append up to `TRIM_PER_TICK` entries a tick, about 1 MB [I], so a disk held
+    through such a catch-up could fill the cap in about a second and break the spill for the session, where the
+    synchronous spill blocked the tick instead (@fable-reviewer; rare, it needs a backlog past 64 MiB). Known
+    residual: reads of written runs stay on the simulation thread (a late re-run's, in drive, or a range answer's),
+    so a cold segment's read can still stall a tick; `disk_read_ms` names it, and it is no fault of the writer. A
+    write that fails on the writer breaks the spill as a failed write here did: the frames trimmed after it were
+    already pruned from the chain log and aren't held, the same loss as every earlier frame of a broken spill, and
+    reads and `entries_held` answer `None` for them. The deferred store's calls stay on the simulation thread: it
+    writes only in a flood.
   - *A trim per tick* (v0.1.3, the on-time ticks after a long return). A trim moves at most `TRIM_PER_TICK` (5,000)
     final entries out of memory a tick; the rest goes on the next ticks (`tick` resumes it). Until then `kept_from`
     never passes a frame still wholly in memory, so every read is served as before, from memory or the log, and

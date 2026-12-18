@@ -513,8 +513,8 @@ pub struct AgreeStats {
     /// (The trim) Range asks below a floor still being answered from the spill: at most one per (asker, chain).
     pub range_jobs: usize,
     /// (S3 v1.30; a diagnostic, the agreement-tick stalls item.) The time this member's disk stores spent in their file
-    /// calls, all on the simulation thread: the spill (the entry log below `kept_from`) and the deferred entries'
-    /// store. All zero from a source with neither.
+    /// calls: the spill (the entry log below `kept_from`) and the deferred entries' store on the simulation thread, and
+    /// a threaded spill's writer thread apart. All zero from a source with neither.
     pub disk_io: DiskIo,
 }
 
@@ -569,6 +569,10 @@ pub struct DiskIo {
     /// A threaded spill's writer thread (the agreement-tick stalls item, step 2): its creates, appends and removes,
     /// off the simulation thread, so not in [`DiskIo::ns`].
     pub spill_writer: StoreIo,
+    /// A threaded spill's bytes appended and not yet written, as last retired, and its appends refused past its pending
+    /// cap (the spill broke there; a slow disk, told apart from a failed call).
+    pub spill_pending_bytes: u64,
+    pub spill_overflows: u64,
 }
 
 impl DiskIo {
@@ -683,8 +687,8 @@ pub trait Agreement: EntrySource + Send {
 
     fn stats(&self) -> AgreeStats;
 
-    /// (S3 v1.30; a diagnostic.) [`AgreeStats::disk_io`] alone, cheap enough to read every tick: the driver's tick trace
-    /// takes its change over a tick. Zero in a source without disk stores.
+    /// (S3 v1.30; a diagnostic.) [`AgreeStats::disk_io`] alone, cheap enough to read every tick: the driver's tick
+    /// trace takes its change over a tick. Zero in a source without disk stores.
     fn disk_io(&self) -> DiskIo {
         DiskIo::default()
     }
