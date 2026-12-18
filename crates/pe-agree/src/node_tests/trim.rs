@@ -1064,6 +1064,8 @@ fn a_made_up_branch_admitted_from_the_deferred_queue_never_takes_a_kept_govop_of
     );
     assert!(s.nodes[1].is_on_linked_path(&g), "the kept GovOp left its linked path");
     assert!(!s.nodes[1].holds_entry(&key, &x.id()), "the deferred made-up branch is still held beside G");
+    // It left the queue and was dropped at the kept place, not left waiting (@fable-reviewer).
+    assert_eq!(s.nodes[1].kept_place_copies(), 1, "X wasn't admitted and dropped at the kept place");
 }
 
 /// (@engine-architect's Low on the Medium's fix) A real fork at a kept GovOp's seq, a branch under G's own predecessor

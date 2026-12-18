@@ -1714,8 +1714,6 @@ impl Node {
         self.hold_with(e, from, at, false)
     }
 
-    /// [`Node::hold`], with `paid`: the sender's check budget was already taken for it (an entry from its unchecked
-    /// queue).
     /// (@neon-reviewer's High and Medium on the trim) Whether `e` arrives at a remembered place and is dropped there,
     /// counted, before any check; at intake and when the deferred queue admits it (`admit_deferred` inserts directly,
     /// so an entry that waited there would pass the intake's drop; @fable-reviewer and @neon-reviewer).
@@ -1750,6 +1748,8 @@ impl Node {
             || self.kept_places.get(key).is_some_and(|q| q.contains_key(&seq))
     }
 
+    /// [`Node::hold`], with `paid`: the sender's check budget was already taken for it (an entry from its unchecked
+    /// queue).
     fn hold_with(&mut self, e: SignedEntry, from: PeerId, at: HostTime, paid: bool) -> Result<bool, Fault> {
         let id = e.id();
         let author = e.entry.author;
@@ -4391,7 +4391,8 @@ impl Node {
         // (The trim; the coordinator's ruling) Past the refork cut-off the fork is raised and its pair forwarded once
         // (below), and the copies are dropped, never kept: a later re-base would otherwise relink through the lowest
         // id (`next_of`) and refork after all. (@neon-reviewer's High) Once: the place is remembered, and a branch
-        // taken in there again (one that waited in a queue past the check) is only dropped.
+        // taken in there again is only dropped. A second line: intake and the deferred queue's admission already drop
+        // such a branch (`drop_at_remembered_place`), so no caller reaches that arm today (@fable-reviewer).
         let past = self.past_refork_cutoff(&key, seq);
         let ids: Vec<EntryRef> = branches.iter().map(|b| b.id()).collect();
         let first = !past || self.past_forks.entry(key).or_default().insert(seq);
