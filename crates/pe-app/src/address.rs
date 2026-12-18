@@ -85,6 +85,14 @@ impl WorldAccess {
     pub fn admits_key(&self, key: MemberKey) -> bool {
         !self.private || self.invited.contains(&key) || self.admins.contains(&key)
     }
+
+    /// The keys outside the members that a Private domain admits: its invited keys and its admins, the set
+    /// [`Self::admits_key`] judges by. The browse server is given this one set (`serve::State::admitted`).
+    pub fn admitted(&self) -> Vec<MemberKey> {
+        let mut k = self.invited.clone();
+        k.extend(self.admins.iter().filter(|a| !self.invited.contains(a)));
+        k
+    }
 }
 
 /// [`AccessEdit`]'s last read and when.
@@ -170,7 +178,7 @@ struct PresentState {
 struct Here {
     card: Vec<u8>,
     level: CardVisibility,
-    /// While the domain is Private: the keys it admits (its invited list and its members).
+    /// While the domain is Private: the keys it admits (its invited list, its admins and its members).
     open_to: Option<Vec<MemberKey>>,
 }
 
@@ -230,7 +238,7 @@ impl Presence {
 
     /// (Private, transport.md 6.10) The answer to the machine-wide ask from `key` at `from`: the signed card of every
     /// domain on this machine whose own settings admit that key from that source (its level admits the source, and,
-    /// if it is Private, the key is invited or a member), Private ones included, oldest tag first, at most
+    /// if it is Private, the key is invited, an admin or a member), Private ones included, in tag order, at most
     /// `pe_net::browse::MAX_HERE`. The same empty answer whether nothing here is Private or nothing admits the key.
     pub fn here_for(&self, key: MemberKey, from: std::net::SocketAddr) -> Vec<Vec<u8>> {
         let h = self.here.lock().unwrap_or_else(|e| e.into_inner());
@@ -1705,6 +1713,19 @@ mod tests {
         assert!(private.listed());
     }
 
+    /// (@neon-reviewer's retro low on b48fbad45) The machine-wide ask's answer comes in tag order, whatever order the
+    /// domains were offered in (`here_for`'s doc).
+    #[test]
+    fn the_machine_wide_ask_answers_in_tag_order() {
+        let presence = Presence::default();
+        let lan: SocketAddr = "10.0.0.3:5".parse().unwrap();
+        for (tag, card) in [([9; 4], b"nine"), ([1; 4], b"one!"), ([5; 4], b"five")] {
+            presence.offer(tag, Some((card.to_vec(), CardVisibility::Lan)), None);
+        }
+        let got = presence.here_for(MemberKey([3; 32]), lan);
+        assert_eq!(got, [b"one!".to_vec(), b"five".to_vec(), b"nine".to_vec()]);
+    }
+
     /// (The Private item; @coordinator-opus, 2026-12-17) Admins are always admitted: a Private domain admits an
     /// invited key or an admin, whether or not it is a member now, and the machine-wide ask answers an admin too.
     #[test]
@@ -1719,6 +1740,13 @@ mod tests {
             admins: vec![boss],
         };
         assert!(a.admits_key(boss) && a.admits_key(friend) && !a.admits_key(stranger));
+        // The browse server judges by `admitted` (@neon-reviewer's retro low on b48fbad45): the same keys, the admin
+        // who isn't invited included, each once.
+        assert_eq!(a.admitted(), [friend, boss]);
+        for k in [boss, friend, stranger] {
+            assert_eq!(a.admitted().contains(&k), a.admits_key(k), "{k:?}");
+        }
+        assert_eq!(WorldAccess { admins: vec![friend, boss], ..a.clone() }.admitted(), [friend, boss]);
         let (mut o, me) = opener();
         let presence = Arc::new(Presence::default());
         o.set_presence(presence.clone(), [4, 4, 4, 4]);

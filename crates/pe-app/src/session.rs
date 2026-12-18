@@ -2049,9 +2049,10 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
     set_view(view, |v| v.connected = list);
 }
 
-/// (Q10) A figure as the Sessions page shows it: whole seconds, floored, while the indicator's rule shows it.
+/// (Q10) A figure as the Sessions page shows it: whole seconds, floored, while the indicator's rule shows it. Under
+/// 1 s it shows none, so no figure reads "0 s" (@neon-reviewer's retro low; @coordinator-opus's (a), 2026-12-18).
 fn behind_s(b: sim::Behind) -> Option<u32> {
-    b.shown_s.map(|s| s.floor() as u32)
+    b.shown_s.map(|s| s.floor() as u32).filter(|&n| n > 0)
 }
 
 /// (Q10) The present domain's status line's note on the domains connected in the background (`(label, behind)`):
@@ -2066,7 +2067,7 @@ fn away_note(away: &[(&str, sim::Behind)]) -> Option<String> {
     let behind: Vec<String> = away
         .iter()
         .filter(|(_, b)| b.slow && !b.cant_catch_up)
-        .map(|(label, b)| format!("{} s in {label}", b.shown_s.unwrap_or(0.0).floor()))
+        .filter_map(|(label, b)| behind_s(*b).map(|n| format!("{n} s in {label}")))
         .collect();
     let behind = match behind.as_slice() {
         [] => None,
@@ -3705,8 +3706,8 @@ mod tests {
         let _ = a.stop(&AtomicBool::new(false));
     }
 
-    /// (Q10) The note's words: whole seconds floored, two domains joined with "and", one that can't catch up first.
-    /// Red with the note stubbed.
+    /// (Q10) The note's words: whole seconds floored, two domains joined with "and", one that can't catch up first;
+    /// under 1 s, no figure and no mention (@neon-reviewer's retro low). Red with the note stubbed.
     #[test]
     fn the_note_says_how_far_behind_this_machine_runs_each_connected_domain() {
         let slow = |s: f64| sim::Behind { shown_s: Some(s), slow: true, cant_catch_up: false };
@@ -3723,6 +3724,10 @@ mod tests {
             Some("B fell too far behind: disconnect and connect again · Behind by 4 s in A")
         );
         assert_eq!((behind_s(slow(4.7)), behind_s(sim::Behind::default())), (Some(4), None));
+        // Under 1 s (shown from 0.5 s, and down to 0.05 s while the indicator waits to come down): never "0 s".
+        assert_eq!((behind_s(slow(0.5)), behind_s(slow(0.99)), behind_s(slow(1.0))), (None, None, Some(1)));
+        assert_eq!(away_note(&[("A", slow(0.7))]), None, "a recovering A under 1 s: no note");
+        assert_eq!(away_note(&[("A", slow(0.2)), ("B", slow(7.2))]).as_deref(), Some("Behind by 7 s in B"));
     }
 
     /// (Q10) B, present in its own domain and connected to A's, runs A's 4.7 s behind (forced, as the sim would report

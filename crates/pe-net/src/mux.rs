@@ -166,7 +166,14 @@ impl Ledger {
     /// Whether this session holds at least half its cap of ids: a new connection from an address not yet validated
     /// then gets a Retry, which keeps no state, so a flood of spoofed Initials can't fill the cap and lock joins out
     /// (@design-reviewer's lockout M on c29421cab).
+    /// Retry ids past their hold are released first, so a burst of spoofed Initials that has stopped stops counting
+    /// (@neon-reviewer's retro low on 92b115db5).
     pub fn under_load(&self) -> bool {
+        self.under_load_at(Instant::now())
+    }
+
+    fn under_load_at(&self, now: Instant) -> bool {
+        self.hold_retry_at(Vec::new(), now);
         let cap = self.table.cap.load(Ordering::Relaxed);
         let held = self.table.ids.read().unwrap_or_else(|e| e.into_inner()).count.get(&self.tag).copied();
         held.unwrap_or(0) * 2 >= cap
@@ -175,7 +182,10 @@ impl Ledger {
     /// A Retry's source ids, just drawn: kept routable for [`RETRY_HOLD`], since the client's next Initial is
     /// addressed to them, then released; at most a quarter of the cap at once, the oldest released first.
     pub fn hold_retry(&self, ids: Vec<[u8; Cids::LEN]>) {
-        let now = Instant::now();
+        self.hold_retry_at(ids, Instant::now())
+    }
+
+    fn hold_retry_at(&self, ids: Vec<[u8; Cids::LEN]>, now: Instant) {
         let most = (self.table.cap.load(Ordering::Relaxed) / 4).max(1);
         let mut r = self.retries.lock().unwrap_or_else(|e| e.into_inner());
         r.extend(ids.into_iter().map(|id| (now, id)));
@@ -186,7 +196,11 @@ impl Ledger {
             }
         }
         drop(r);
-        self.release(&gone);
+        // Nothing expired (the usual case, under a flood too): no write lock against the routing readers
+        // (@engine-architect's and @neon-reviewer's nit on e14b4ff69).
+        if !gone.is_empty() {
+            self.release(&gone);
+        }
     }
 
     /// These ids leave the table (their connection drained, or none came of them). Another session's are untouched.
@@ -828,5 +842,32 @@ mod tests {
         drop(b);
         assert_eq!(mux.default_tag(), None);
         assert!(mux.stop(), "the reader stops");
+    }
+
+    /// (@neon-reviewer's retro low on 92b115db5) A Retry's ids count toward the load while held, and once their hold
+    /// is past, the load check itself releases them: no further Retry is needed to clear a burst that has stopped.
+    #[test]
+    fn held_retry_ids_stop_counting_once_their_hold_is_past() {
+        let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &pe_net_crypto::random::OsRandom).unwrap();
+        mux.set_cap(8);
+        let s = mux.register(4);
+        let ids = s.ids();
+        // Two ids a connection holds, then a Retry's two (a quarter of the cap, the most held at once).
+        for i in 0..4u8 {
+            assert!((ids.claim)(&[i + 1; Cids::LEN]), "claim {i}");
+            if i == 1 {
+                let _held_by_a_connection = ids.ledger.take_fresh();
+                assert!(!ids.ledger.under_load(), "two of eight");
+            }
+        }
+        let now = Instant::now();
+        ids.ledger.hold_retry_at(ids.ledger.take_fresh(), now);
+        assert_eq!(mux.claimed(), 4, "the Retry ids stay routable while held");
+        assert!(ids.ledger.under_load_at(now + RETRY_HOLD / 2), "four of eight, two of them held");
+        assert_eq!(mux.claimed(), 4);
+        assert!(!ids.ledger.under_load_at(now + RETRY_HOLD), "their hold is past: released by the check itself");
+        assert_eq!(mux.claimed(), 2, "the connection's two stay");
+        drop((ids, s));
+        assert!(mux.stop());
     }
 }
