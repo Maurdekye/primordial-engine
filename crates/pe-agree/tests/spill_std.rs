@@ -100,3 +100,48 @@ fn timing_reading_spilled_frames_back() {
         s.index_bytes()
     );
 }
+
+/// (The agreement-tick stalls item, step 2; @fable-reviewer's required row) The threaded spill pe-app uses, on the real
+/// disk: segments roll over on its writer thread (the next created ahead), a frame reads back right after its append
+/// (from memory or the file) and every frame once the writer has caught up, past the cap the oldest segment's file
+/// goes, and dropping it removes every file and the folder, the one created ahead included.
+#[test]
+fn on_std_fs_a_threaded_spill_rolls_over_sheds_and_goes_with_the_spill() {
+    let d = fresh("threaded");
+    let es = entries(3, 200);
+    let rec: u64 = es.iter().map(|e| 12 + e.encode().len() as u64).sum();
+    let mut s =
+        Spill::create_threaded_with(StdFs, &d, 3 * 4 * rec, 4 * rec, pe_agree::spill::PENDING_CAP_BYTES).unwrap();
+    s.start(Frame(0));
+    let caught_up = |s: &Spill<StdFs>, n: u64| {
+        let t = std::time::Instant::now();
+        while s.writer_io().write.count < n && t.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(s.writer_io().write.count, n, "the writer didn't catch up");
+    };
+    for f in 0..6u64 {
+        s.append(Frame(f), &es);
+        assert_eq!(s.read(Frame(f)).map(|v| v.len()), Some(3), "frame {f} right after its append");
+    }
+    caught_up(&s, 6);
+    for f in 0..6u64 {
+        assert_eq!(s.read(Frame(f)).map(|v| v.len()), Some(3), "frame {f} from its file");
+    }
+    assert!(logs(&d).contains(&"spill-1.log".to_string()), "{:?}", logs(&d));
+    // Past the cap the oldest segment's file goes, and its frames read None.
+    for f in 6..14u64 {
+        s.append(Frame(f), &es);
+    }
+    caught_up(&s, 14);
+    let t = std::time::Instant::now();
+    while logs(&d).contains(&"spill-0.log".to_string()) && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(!logs(&d).contains(&"spill-0.log".to_string()), "{:?}", logs(&d));
+    assert_eq!(s.read(Frame(0)), None);
+    assert_eq!(s.read(Frame(13)).map(|v| v.len()), Some(3));
+    assert!(!s.broken());
+    drop(s);
+    assert!(!d.exists(), "the folder went with the spill: {:?}", logs(&d));
+}

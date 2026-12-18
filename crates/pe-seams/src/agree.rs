@@ -512,13 +512,13 @@ pub struct AgreeStats {
     pub range_capped: u64,
     /// (The trim) Range asks below a floor still being answered from the spill: at most one per (asker, chain).
     pub range_jobs: usize,
-    /// (S3 v1.29; a diagnostic, the agreement-tick stalls item.) The time this member's disk stores spent in their file
-    /// calls, all on the simulation thread: the spill (the entry log below `kept_from`) and the deferred entries'
-    /// store. All zero from a source with neither.
+    /// (S3 v1.30; a diagnostic, the agreement-tick stalls item.) The time this member's disk stores spent in their file
+    /// calls: the spill (the entry log below `kept_from`) and the deferred entries' store on the simulation thread, and
+    /// a threaded spill's writer thread apart. All zero from a source with neither.
     pub disk_io: DiskIo,
 }
 
-/// (S3 v1.29; a diagnostic.) One kind of file call's running totals: how many, their time, how many took over 5 ms,
+/// (S3 v1.30; a diagnostic.) One kind of file call's running totals: how many, their time, how many took over 5 ms,
 /// and the longest. Measured around the call with the monotonic clock, so a call the disk held (an antivirus scan of a
 /// new file, writes throttled while the system's dirty pages pile up) shows as its wall time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -539,7 +539,7 @@ impl DiskOp {
     }
 }
 
-/// (S3 v1.29.) One store's file calls by kind: appends, file creations, removals, and reads (an open for reading
+/// (S3 v1.30.) One store's file calls by kind: appends, file creations, removals, and reads (an open for reading
 /// counts with its read).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreIo {
@@ -561,15 +561,22 @@ impl StoreIo {
     }
 }
 
-/// (S3 v1.29.) [`Agreement::disk_io`]: the spill's and the deferred store's file calls.
+/// (S3 v1.30.) [`Agreement::disk_io`]: the spill's and the deferred store's file calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskIo {
     pub spill: StoreIo,
     pub defer: StoreIo,
+    /// A threaded spill's writer thread (the agreement-tick stalls item, step 2): its creates, appends and removes,
+    /// off the simulation thread, so not in [`DiskIo::ns`].
+    pub spill_writer: StoreIo,
+    /// A threaded spill's bytes appended and not yet written, as last retired, and its appends refused past its pending
+    /// cap (the spill broke there; a slow disk, told apart from a failed call).
+    pub spill_pending_bytes: u64,
+    pub spill_overflows: u64,
 }
 
 impl DiskIo {
-    /// Both stores' time in file calls, ns.
+    /// Both stores' time in file calls on the simulation thread, ns.
     pub fn ns(&self) -> u64 {
         self.spill.ns() + self.defer.ns()
     }
@@ -680,8 +687,8 @@ pub trait Agreement: EntrySource + Send {
 
     fn stats(&self) -> AgreeStats;
 
-    /// (S3 v1.29; a diagnostic.) [`AgreeStats::disk_io`] alone, cheap enough to read every tick: the driver's tick trace
-    /// takes its change over a tick. Zero in a source without disk stores.
+    /// (S3 v1.30; a diagnostic.) [`AgreeStats::disk_io`] alone, cheap enough to read every tick: the driver's tick
+    /// trace takes its change over a tick. Zero in a source without disk stores.
     fn disk_io(&self) -> DiskIo {
         DiskIo::default()
     }

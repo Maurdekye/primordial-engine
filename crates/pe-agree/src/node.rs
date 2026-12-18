@@ -5922,6 +5922,9 @@ impl Agreement for Node {
         pe_seams::DiskIo {
             spill: self.spill.as_ref().map(|s| s.borrow().io()).unwrap_or_default(),
             defer: self.defer_store.as_ref().map(|d| d.io()).unwrap_or_default(),
+            spill_writer: self.spill.as_ref().map(|s| s.borrow().writer_io()).unwrap_or_default(),
+            spill_pending_bytes: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().0),
+            spill_overflows: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().1),
         }
     }
 
