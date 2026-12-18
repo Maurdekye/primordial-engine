@@ -39,7 +39,9 @@
 //!   Windows counts thread time in clock ticks (about 15.6 ms), so `cpu_ms` is coarse below that. Last on it, the
 //!   tick's file calls in agreement's disk stores: `disk_ms` in all, then by kind (`disk_write_ms`, `disk_create_ms`,
 //!   `disk_remove_ms`, `disk_read_ms`), and `disk_slow`, the calls over 5 ms. A tick blocked on the spill shows its
-//!   time there.
+//!   time there. It is the change in the stores' totals over the whole tick, so it counts the replica's spill reads in
+//!   the drive phase (a late entry's re-run, through `entries_spilled`) as well as agreement's own appends and reads:
+//!   `disk_read_ms` beside a long `drive_ms` is the replica's, not agreement's.
 //!
 //! Between two ticks the loop does its own work (the console's lines, the quit's shared state), then waits for the
 //! next frame. `loop_ms` is that work, after the tick it follows, and `late_ms` how long past the end of the wait the
