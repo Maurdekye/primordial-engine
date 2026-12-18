@@ -1021,10 +1021,10 @@ fn until_pruned_past(s: &mut Sim, key: &pe_log::ChainKey, seq: u64) {
 
 /// (@neon-reviewer's Medium on the landed trim, cb1af1a86) An entry with a made-up predecessor at a kept GovOp's seq,
 /// taken in after the GovOp went to the spill and before the next seq did, never keeps the GovOp off its linked path.
-/// In [`kept_govop_window`], a twin of member 0's chain signs X at G's seq with a made-up predecessor, handed to member
-/// 1. When G's next seq is pruned, G is still on member 1's linked path and X is gone. Red before: X stayed beside G
-/// for good, and the walk from the head into the pruned next seq left G off its path (out of the fold at its next
-/// rebuild).
+/// In [`kept_govop_window`], a twin of member 0's chain signs X at G's seq with a made-up predecessor, handed to the
+/// second member. When G's next seq is pruned, G is still on that member's linked path and X is gone. Red before: X
+/// stayed beside G for good, and the walk from the head into the pruned next seq left G off its path (out of the fold
+/// at its next rebuild).
 #[test]
 fn a_made_up_branch_at_a_kept_govop_s_seq_never_takes_it_off_its_path() {
     let (mut s, g, twin, at, key) = kept_govop_window();
