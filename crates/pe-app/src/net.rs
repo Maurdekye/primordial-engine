@@ -386,7 +386,10 @@ fn with_spill(node: Node) -> Node {
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = root.join(format!("{}-{at}", std::process::id()));
     let spill = SpillLock::take(&dir).and_then(|lock| {
-        let spill = pe_agree::spill::Spill::create(pe_agree::store::StdFs, &dir, pe_agree::spill::DEFAULT_CAP_BYTES)?;
+        // Threaded (the agreement-tick stalls item): its creates, appends and removes run on a writer thread, so a disk
+        // that holds a write never holds the simulation thread.
+        let spill =
+            pe_agree::spill::Spill::create_threaded(pe_agree::store::StdFs, &dir, pe_agree::spill::DEFAULT_CAP_BYTES)?;
         Ok(spill.with_guard(Box::new(lock)))
     });
     match spill {

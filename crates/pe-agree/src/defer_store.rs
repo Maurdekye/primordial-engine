@@ -36,7 +36,7 @@ pub trait DeferStore: Send {
     fn broken(&self) -> bool;
     /// Segment files it couldn't remove (left for the session folder's sweep; the store goes on).
     fn leaked(&self) -> u64;
-    /// (S3 v1.29; a diagnostic.) The time in each kind of file call so far; zero from a store that keeps no files.
+    /// (S3 v1.30; a diagnostic.) The time in each kind of file call so far; zero from a store that keeps no files.
     fn io(&self) -> StoreIo {
         StoreIo::default()
     }
