@@ -576,6 +576,73 @@ playing, and the others go on without waiting (the user's slow-player rulings, o
 stalls far behind rebases on a newer signed image (S1, after the rekey; @item:primordial-engine/re-found-primordial-engine-above-the-determinism's
 A4 scope).
 
+**The jump to the present** [the user's ruling (b), 2026-12-18 13:03Z: the view skips forward at about 10 s behind,
+and a "catch up" button is always there; plan reviewed by @engine-architect and @fable-reviewer;
+@ticket:primordial-engine/slow-member-s-jump-to-the-present-a-machine-that]. Since F6 a slow member holds no one else,
+but nothing brought it back while it stayed slow: the M1 laptop's recording was 250 s behind. pe-app's
+`Sim::jump_check` runs each tick:
+
+- **When.** The live frame is `JUMP_LAG` (10 s) behind the present, counted again from the last jump, or the player
+  pressed "catch up" (`Sim::catch_up_now`). Never while leaving, while joining, beside a history fetch, a take, a
+  waiting take or another image fetch. A failed or empty one is tried again after `JUMP_RETRY` (5 s).
+- **What.** A signed image of the others' world (4.5c's fetch, `Joiner::take`), asked of the present members in turn,
+  at or below this member's settled frame `h` (below it every present member's entries are held here), and at least a
+  second above its live frame. It never goes backwards: with `h` lower there's nothing to gain yet (`jumps_nothing`).
+  `h` stands still while a present member is silent, so a slow member then gets `jumps_nothing` every 5 s and its lag
+  grows until that member speaks or is gone: inherent, since below `h` is all it may take.
+  The live line keeps stepping while the image is fetched, so the check is made again twice [@engine-architect's Low,
+  @design-reviewer's Medium]: an offer no longer a second above the live frame is declined, and pe-diverge imports
+  the parts only while the live frame is still below the image's frame (`accept_ahead`; else `ImageEvent::Overtaken`,
+  nothing imported). Either ends the jump with nothing gained (`jumps_nothing`), tried again after `JUMP_RETRY`.
+- **The heads check** (4.3's question 9, as for a take). An image whose heads leave out an entry held here below its
+  frame is refused: in practice this member's own newest entries, still on their way to the donor. The next member is
+  asked; with none left the jump fails and is tried again once the donor holds them. Nothing below the image's frame
+  is left out after the import, so nothing needs a refresh. A donor serves up to its own live frame, not its settled
+  one, so this is the backstop. It keeps refusing only while this member's entry lane is later than its ask's, or
+  while the donor defers its entries over budget (`jump_images_refused` shows it) [@fable-reviewer].
+- **The import.** As a join's (`accept_offer`, then `import_signed`), with no agreement re-base, since it is a member
+  already. The live line starts at the image's frame. The import cancels a re-run job with its pending change and
+  follow-up. A hold job or stored hold answer from before it answers `Stale`, and pe-diverge's ladder work (a recheck,
+  a take) ends (`drop_ladder_work`). The view skips forward once, with the notice "Caught up: skipped N s to where the
+  others are." N is measured from the live frame just before the import.
+- **A quit drops a jump in flight** (`Sim::leave`, with pe-diverge's `cancel_image_fetch`): no image goes in after
+  the `Leave`, and none is asked for after it.
+- **No package.** This member stamped its own actions at the present all along, so the others hold them already, and
+  nothing is merged or sent up as one package (the 11-21 ruling's package) [V, run 1's logs; rows below: nothing
+  voided on either member].
+- **No records for the skipped frames.** This member makes no outcome or event records below the image's frame: the
+  import's floors (`outcomes_floor`, `notes_from`) start there.
+- **Trust at n = 2.** With one other member, the image is that member's alone. Its signature and heads are checked,
+  and its state is trusted as a take's is. A donor that served a wrong state shows as a desync at the next final cut,
+  and the ladder runs as usual.
+- **Counters** (`SimStats`): `jump_asks`, `jumps`, `jumps_failed`, `jumps_nothing`, `jump_frames_max`,
+  `jump_images_refused`.
+- **Known limit** [V, a trial row with B's messages 1.5 s late to A]: a donor whose back-to-back late-entry re-runs
+  keep a swap's replaced frames standing answers "not yet" while they stand (15 s with no answer there), so the jump
+  waits, as a join or take would. The swap's line-age bound (the swap-loop follow-ups, item 2) would end it.
+
+Rows (pe-app, release; B ticks every third frame, so it runs at two thirds of real time):
+- `a_member_slower_than_real_time_jumps_to_the_present_and_stays_within_the_threshold`: two jumps in 75 s, each about
+  10 s skipped, and the lag stays within the threshold.
+- `the_catch_up_button_jumps_a_slow_member_to_the_present_below_the_threshold`: one jump at the press, about 6 s
+  behind.
+- `a_slow_member_that_leaves_while_behind_jumps_no_more_and_the_other_takes_its_leave`: a press just before the quit
+  is dropped at it, no jump after the `Leave`, and the quit settles.
+- `a_member_far_behind_past_the_keep_time_still_jumps_once_images_arrive`: at a quarter of real time, with A's images
+  held for 96 s, nine jumps fail; the tenth skips 78 s, from past pe-agree's 70 s keep time.
+- `a_grip_held_across_a_jump_stays_held_and_lets_go_after`: the claim survives the jump on both members, and the
+  release ends it.
+- `a_jump_whose_image_the_live_frame_passes_while_it_is_fetched_is_dropped`: A's physics image 3 s late, so B's live
+  frame passes the image's frame first: nothing imported, counted with nothing gained; a second press goes in.
+- `a_jump_refuses_an_image_that_lacks_the_slow_members_own_entries`: B's entry lane to A is held around the ask, so
+  A's image is refused and the jump fails, then goes in 5 s later.
+
+Each row also asserts nothing voided on either member, no take, no desync episode, that B's live frame never went
+back, and (but for the quit row) both pairs in step at the end, at a frame at or above B's last jump. pe-replica's import rows cover a running job and a hold at the import
+(`t_is_pinned_from_the_swap_and_unpinned_with_the_re_run`, `a_hold_job_running_across_an_import_answers_stale`,
+`a_hold_answer_stored_before_an_import_answers_stale`, `an_import_drops_the_swap_records_still_queued`): a slow
+member makes no re-run job of its own while behind, since others' entries reach it ahead of its live frame.
+
 ### 4.7 Lines
 
 Every message names its key, `Key { line, frame }` (repair-lane version 4), and a root is served only under the line

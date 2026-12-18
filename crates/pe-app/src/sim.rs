@@ -336,6 +336,16 @@ pub struct SimStats {
     /// signed image above its copy was taken as its base: started, and those whose fetch or re-run failed.
     pub catchups: u64,
     pub catchups_failed: u64,
+    /// (The slow member's jump) Jumps to the present asked for (by the lag or the player), those that went in, those
+    /// that failed, those with nothing to gain (not asked, as no image could be a second above the live frame yet, or
+    /// ended as the live frame caught up with the image while it was fetched), and the most frames one skipped.
+    pub jump_asks: u64,
+    pub jumps: u64,
+    pub jumps_failed: u64,
+    pub jumps_nothing: u64,
+    pub jump_frames_max: u64,
+    /// (The slow member's jump) Images refused for a jump because they left out an entry held here below their frame.
+    pub jump_images_refused: u64,
     /// (S1) Frame signatures two members signed differently below a newer frame they agree on
     /// (`crate::desync::Desync::late_mismatches`). Should be 0: S1's checker fails a run where it isn't.
     pub sig_late_mismatches: u64,
@@ -773,6 +783,11 @@ pub struct Sim {
     take_waiting: Option<crate::diverge::Take>,
     /// (M2 S1) No catch-up starts before this: a failed one's back-off ([`CATCHUP_RETRY`]).
     catchup_retry: Option<HostTime>,
+    /// (The slow member's jump) When the last one ended in, when a failed one may be tried again, and a jump asked
+    /// for by the player ([`Sim::catch_up_now`]).
+    jump_last: Option<HostTime>,
+    jump_retry: Option<HostTime>,
+    jump_wanted: bool,
     /// (S1 finding 3) A lost re-run's catch-up ([`Sim::catch_up_lost`]).
     lost_catchup: Option<LostCatchup>,
     published: Option<Arc<FrameView>>,
@@ -1137,6 +1152,18 @@ pub trait WorldFacts {
 /// (M2 S1) How long a failed catch-up ([`Sim::catch_up`]) waits before a still-stalled re-run tries another.
 const CATCHUP_RETRY: Duration = Duration::from_secs(10);
 
+/// (The slow member's jump; the user's ruling (b), 2026-12-18) How far behind the present this member's live frame
+/// may fall before its view skips forward to where the others are: about 10 s. It counts again from each jump.
+pub const JUMP_LAG: Duration = Duration::from_secs(10);
+
+/// (The slow member's jump) The wait before a jump that found no image, or nothing to gain, is tried again.
+const JUMP_RETRY: Duration = Duration::from_secs(5);
+
+/// (The slow member's jump; @engine-architect's Low, @design-reviewer's Medium) Why a jump ended with nothing gained
+/// once its fetch was under way: the live frame stepped to within a second of the offer's frame, or reached it while
+/// the parts came in. Counted with `jumps_nothing`, not as a failure, and tried again after `JUMP_RETRY`.
+const JUMP_OVERTAKEN: &str = "the live frame caught up with the image while it was fetched";
+
 /// (S1 finding 3) A late action's re-run the replica lost (`RerunStatus::lost`), and its catch-up from another
 /// player's copy of the world ([`Sim::catch_up_lost`]). It lasts while the replica's loss stands (a running job,
 /// pe-diverge's recheck included, leaves it standing) and, after a world taken is in, until that world's check ends.
@@ -1403,6 +1430,10 @@ struct ImageJoin {
     started: HostTime,
     step_at: HostTime,
     joiner: Option<crate::image::Joiner>,
+    /// (The slow member's jump) A jump to the present: the live frame before the import, moved up each tick while the
+    /// fetch runs. Its image is imported as a join's is, but only ahead of the live frame (`accept_ahead`), with no
+    /// agreement re-base: this member is in the session already.
+    jump: Option<Frame>,
 }
 
 /// (M2 F5 D) A history image's check after its re-run (@fable-reviewer): the first comparison of this member's frame
@@ -1674,6 +1705,9 @@ impl Sim {
             diverge: None,
             take_waiting: None,
             catchup_retry: None,
+            jump_last: None,
+            jump_retry: None,
+            jump_wanted: false,
             lost_catchup: None,
             published: None,
             rig_before: None,
@@ -1906,6 +1940,15 @@ impl Sim {
     pub fn leave(&mut self) {
         if self.leaving == Leaving::Staying && self.local.is_some() {
             self.leaving = Leaving::Asked;
+            // (The slow member's jump; @fable-reviewer) A jump in flight is dropped, so no image goes in after the
+            // `Leave`.
+            if self.image_join.as_ref().is_some_and(|r| r.jump.is_some()) {
+                if let Some(d) = self.diverge.as_mut() {
+                    d.d.cancel_image_fetch();
+                }
+                self.image_join = None;
+                self.stats.jumps_nothing += 1;
+            }
         }
     }
 
@@ -2447,8 +2490,14 @@ impl Sim {
         if self.diverge.is_none() {
             return Err("a join needs pe-diverge (with_diverge)".into());
         }
-        self.image_join =
-            Some(ImageJoin { inviter: Some(inviter), admit: Some(stamp), started: now, step_at: now, joiner: None });
+        self.image_join = Some(ImageJoin {
+            inviter: Some(inviter),
+            admit: Some(stamp),
+            started: now,
+            step_at: now,
+            joiner: None,
+            jump: None,
+        });
         // Nothing of this machine's goes in below its own `Admit`, whose stamp may lead its present (@neon-reviewer).
         self.stamp_floor = self.stamp_floor.max(stamp);
         self.joining = Some(inviter);
@@ -2514,12 +2563,49 @@ impl Sim {
         }
         // Only a world taken for pe-diverge checks its offer against the entries held here (@fable-reviewer's
         // condition): a first join holds none, and a history fetch's late entries below the image wait for its next
-        // fetch (`below`).
-        let taking = self.history_check.as_ref().is_some_and(|c| c.take.is_some());
+        // fetch (`below`). A jump to the present checks it too: its import starts the live line at the image's frame,
+        // so an entry held here below it that the image leaves out (this member's own, stamped near the present and
+        // still on its way to the donor) would be lacked for good. The image is refused and the next member asked;
+        // with none left the jump fails and is tried again after `JUMP_RETRY`, once the donor holds it.
+        let taking = self.history_check.as_ref().is_some_and(|c| c.take.is_some()) || run.jump.is_some();
+        // (The slow member's jump) Where the live line is before any import: this tick's import, if one went in, is
+        // already in `events`, and the replica's frame is then the image's.
+        let live = self.replica.frame();
+        let rate = u64::from(self.clock.rate_hz());
+        if let Some(from) = &mut run.jump
+            && !events.iter().any(|e| matches!(e, pe_diverge::ImageEvent::Imported { .. }))
+        {
+            *from = live;
+        }
+        // (The slow member's jump; @neon-reviewer's High) A jump ended with nothing gained here is over: the joiner is
+        // driven no further this tick (no link-down, tick or `T_join` act after it), so nothing it would still do,
+        // a second `Failed` read as a join's, or an ask of the next member, outlives the jump.
+        let mut aborted = false;
         if let Some(j) = &mut run.joiner {
             let verifier = &*self.image_verifier;
             for ev in &events {
+                // (The slow member's jump; never backwards, @engine-architect's Low, @design-reviewer's Medium) The
+                // live frame reached the image's frame while its parts came in: nothing was imported.
+                if run.jump.is_some() && matches!(ev, pe_diverge::ImageEvent::Overtaken { .. }) {
+                    acts.push(crate::image::JoinerAct::Failed(JUMP_OVERTAKEN.into()));
+                    aborted = true;
+                    break;
+                }
                 let mut step = j.on_event(ev, verifier, p);
+                // Likewise an offer no longer a second above the live frame, which stepped while the fetch waited:
+                // it is declined, and the jump ends with nothing gained.
+                let accepted = step.iter().find_map(|a| match a {
+                    crate::image::JoinerAct::Accept { donor } => Some(*donor),
+                    _ => None,
+                });
+                if let (Some(_), Some(donor), Some(c)) = (run.jump, accepted, j.taken())
+                    && c.frame.0 < live.0 + rate
+                {
+                    acts.push(crate::image::JoinerAct::Refuse { donor });
+                    acts.push(crate::image::JoinerAct::Failed(JUMP_OVERTAKEN.into()));
+                    aborted = true;
+                    break;
+                }
                 // (M2 F6, @fable-reviewer's question 9) An image whose heads leave out an entry this machine holds
                 // stamped below its frame would lack it for good: the job is fed only from the image's frame up, and a
                 // recheck re-runs only my own history from there. It is refused, and the next member asked.
@@ -2535,24 +2621,29 @@ impl Sim {
                         c.frame.0
                     );
                     step = j.refuse_taken(donor, why, p);
+                    if run.jump.is_some() {
+                        self.stats.jump_images_refused += 1;
+                    }
                 }
                 if !step.is_empty() {
                     run.step_at = now;
                 }
                 acts.extend(step);
             }
-            for k in downs {
-                let step = j.on_link_down(*k, p);
+            if !aborted {
+                for k in downs {
+                    let step = j.on_link_down(*k, p);
+                    if !step.is_empty() {
+                        run.step_at = now;
+                    }
+                    acts.extend(step);
+                }
+                let step = j.tick(p);
                 if !step.is_empty() {
                     run.step_at = now;
                 }
                 acts.extend(step);
             }
-            let step = j.tick(p);
-            if !step.is_empty() {
-                run.step_at = now;
-            }
-            acts.extend(step);
         }
         let t_join = crate::join::T_JOIN.as_secs_f64();
         // (A2; the user's C2 (a)) A slow import that is still alive isn't given up on: while an image imports,
@@ -2562,7 +2653,12 @@ impl Sim {
         if acts.is_empty() && !importing && now.secs_since(run.step_at) > t_join {
             acts.push(crate::image::JoinerAct::Failed(format!("the join took no step for {} s", t_join as u64)));
         }
+        let jump = run.jump.is_some();
         for act in acts {
+            // A jump's acts stop once it has ended (`jumped` or `jump_failed` cleared the run).
+            if jump && self.image_join.is_none() {
+                break;
+            }
             self.join_act(act, line, now);
         }
     }
@@ -2572,9 +2668,12 @@ impl Sim {
         use crate::image::JoinerAct;
         let me = self.local_member();
         let links = self.links_now();
-        let history = self.image_join.as_ref().is_some_and(|r| r.inviter.is_none());
+        let jump = self.image_join.as_ref().and_then(|r| r.jump);
+        let history = self.image_join.as_ref().is_some_and(|r| r.inviter.is_none()) && jump.is_none();
         let Some(d) = self.diverge.as_mut() else { return };
         match act {
+            JoinerAct::Rebase { frame, .. } if let Some(from) = jump => self.jumped(from, frame, now),
+            JoinerAct::Failed(why) if jump.is_some() => self.jump_failed(&why, now),
             JoinerAct::Ask { from, at_or_below, at_least } => {
                 // (Join alignment A1) A joiner's ask goes after its own `Admit`, so the donor's fold judges it and
                 // counts this machine present before it answers: no wait on the donor having received it some other
@@ -2591,6 +2690,7 @@ impl Sim {
             }
             // (A4; C5 (b)) A history image becomes a re-run job's base beside the live world; a join's is imported.
             JoinerAct::Accept { donor } if history => d.d.accept_history(donor, &mut *self.replica, now),
+            JoinerAct::Accept { donor } if jump.is_some() => d.d.accept_ahead(donor, &mut *self.replica, now),
             JoinerAct::Accept { donor } => d.d.accept_offer(donor, &mut *self.replica, now),
             JoinerAct::Refuse { donor } => d.d.refuse_offer(donor),
             JoinerAct::Rebase { frame, heads, nonces } if history => {
@@ -3007,7 +3107,8 @@ impl Sim {
         };
         let (j, acts) = crate::image::Joiner::take(line, rate, holders, at_least, grid, bound, p);
         let donor = j.asked().unwrap_or(from[0]);
-        self.image_join = Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j) });
+        self.image_join =
+            Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j), jump: None });
         let s = self.replica.rerun_status();
         self.history_check = Some(HistoryCheck {
             donor,
@@ -3261,6 +3362,109 @@ impl Sim {
         self.start_take(from, Some(Frame(copy + 1)), p, now, true);
     }
 
+    /// (The slow member's jump; the user's ruling (b), @engine-architect's and @fable-reviewer's amendments) A member
+    /// that can't simulate in real time keeps playing behind the present (F6), and nothing else brings it back while it
+    /// stays slow. Once its live frame is [`JUMP_LAG`] behind the present, counted again from its last jump, or when
+    /// the player asks ([`Sim::catch_up_now`]), it takes a signed image of the others' world, above its live frame by
+    /// at least a second and at or below the settled frame h (below h every present member's entries are held here),
+    /// and imports it as a join does: its view skips forward once to where the others are. Its own actions were stamped
+    /// at the present all along, so the others hold them already; nothing is sent as a package. One at a time, never
+    /// beside a history fetch, a take or a join; a failed one is tried again after [`JUMP_RETRY`].
+    fn jump_check(&mut self, p: Frame, now: HostTime) {
+        let rate = u64::from(self.clock.rate_hz());
+        let live = self.replica.frame();
+        let lag = p.0.saturating_sub(live.0);
+        let behind = lag >= JUMP_LAG.as_secs() * rate
+            && self.jump_last.is_none_or(|t| now.secs_since(t) >= JUMP_LAG.as_secs_f64());
+        if !(behind || self.jump_wanted) {
+            return;
+        }
+        // A member leaving doesn't jump: its `Leave` is out or going out, and nothing local comes after it.
+        if self.leaving != Leaving::Staying {
+            self.jump_wanted = false;
+            return;
+        }
+        // Not while the live line is held (a join, a failed join, a resync or a removal: `importing`), whose frame
+        // stands still while the present moves on (@neon-reviewer's Low 2).
+        if self.importing()
+            || self.image_join.is_some()
+            || self.history_check.is_some()
+            || self.take_waiting.is_some()
+            || self.diverge.as_ref().is_none_or(|d| d.d.taking())
+            || self.jump_retry.is_some_and(|t| now < t)
+        {
+            return;
+        }
+        self.jump_wanted = false;
+        let me = self.local_member();
+        let (down, quiet, closed) = (&self.down, &self.quiet, &self.closed);
+        let gone = |k: &MemberKey| down.contains(k) || quiet.contains(k) || closed.contains(k);
+        let holders: Vec<MemberKey> = self.agree.present().into_iter().filter(|k| Some(*k) != me && !gone(k)).collect();
+        // Never backwards (@engine-architect): the image is at least a second above the live frame, or there is
+        // nothing to gain yet.
+        let at_least = Frame(live.0 + rate);
+        let bound = self.settled_frame().filter(|h| *h >= at_least);
+        let Some(bound) = bound.filter(|_| !holders.is_empty()) else {
+            self.stats.jumps_nothing += 1;
+            self.jump_retry = Some(now.plus(JUMP_RETRY));
+            return;
+        };
+        let line = self.agree.line();
+        let (j, acts) = crate::image::Joiner::take(line, rate, holders, Some(at_least), self.cut_every, bound, p);
+        self.image_join = Some(ImageJoin {
+            inviter: None,
+            admit: None,
+            started: now,
+            step_at: now,
+            joiner: Some(j),
+            jump: Some(live),
+        });
+        self.stats.jump_asks += 1;
+        crate::out!("behind: {} s behind the present; taking the others' signed world to catch up", lag / rate.max(1));
+        for act in acts {
+            self.join_act(act, line, now);
+        }
+    }
+
+    /// (The slow member's jump) The player asks to catch up now: the next tick takes the others' world, whatever the lag.
+    pub fn catch_up_now(&mut self) {
+        self.jump_wanted = true;
+    }
+
+    /// (The slow member's jump) The image went in at `frame`, from the live frame `from`: the view skips there.
+    fn jumped(&mut self, from: Frame, frame: Frame, now: HostTime) {
+        self.image_join = None;
+        // A press while the jump was under way is answered by it (@neon-reviewer's Low 3).
+        self.jump_wanted = false;
+        self.stats.jumps += 1;
+        self.stats.jump_frames_max = self.stats.jump_frames_max.max(frame.0.saturating_sub(from.0));
+        self.jump_last = Some(now);
+        let rate = u64::from(self.clock.rate_hz()).max(1);
+        crate::out!(
+            "behind: caught up, {} s skipped to the others' world at frame {}",
+            frame.0.saturating_sub(from.0) / rate,
+            frame.0
+        );
+        self.notices.push(crate::join::caught_up(frame.0.saturating_sub(from.0) / rate));
+    }
+
+    /// (The slow member's jump) No member gave its world: the live line plays on, and the jump is tried again later.
+    fn jump_failed(&mut self, why: &str, now: HostTime) {
+        self.image_join = None;
+        // No ask of the jump's may outlive it in pe-diverge (@neon-reviewer's High).
+        if let Some(d) = self.diverge.as_mut() {
+            d.d.cancel_image_fetch();
+        }
+        self.jump_retry = Some(now.plus(JUMP_RETRY));
+        if why == JUMP_OVERTAKEN {
+            self.stats.jumps_nothing += 1;
+            crate::out!("behind: {why}; nothing to gain, playing on");
+            return;
+        }
+        self.stats.jumps_failed += 1;
+        crate::out!("behind: no member gave its world to catch up with ({why}); playing on behind");
+    }
+
     /// A world taken for pe-diverge ended: in (`ok`), or every member asked failed.
     fn took(&mut self, ok: bool, now: HostTime) {
         if !ok {
@@ -3281,7 +3485,8 @@ impl Sim {
         let line = self.agree.line();
         let (j, acts) = crate::image::Joiner::history(line, u64::from(self.clock.rate_hz()), holders, at, p);
         let donor = j.asked().unwrap_or(author);
-        self.image_join = Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j) });
+        self.image_join =
+            Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j), jump: None });
         let s = self.replica.rerun_status();
         self.history_check = Some(HistoryCheck {
             donor,
@@ -5108,6 +5313,7 @@ impl Sim {
         }
         self.catch_up(p, now);
         self.catch_up_lost(p, now);
+        self.jump_check(p, now);
         let images = Instant::now();
         self.drive_images(p, &downs, now);
         self.stats.phases.images_ns += u64::try_from(images.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -6175,7 +6381,8 @@ pub(crate) mod tests {
         let mut s = s.with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])));
         s.tick(clock.host_time_of(Frame(1))).expect("ticked");
         let now = clock.host_time_of(Frame(1));
-        s.image_join = Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: None });
+        s.image_join =
+            Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: None, jump: None });
         s.history_check = Some(HistoryCheck {
             donor: MemberKey([2; 32]),
             base: None,
@@ -14874,6 +15081,425 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(state(&va), state(&vb));
+    }
+
+    /// (The slow member's jump rows) Two members in a ball pit with pe-diverge on, A (index 0) and B (1), each with
+    /// its hand feed. B's budget is S2's floor (a 100 ms frame cost: at most two frames a tick), so B ticked every
+    /// `n`th frame runs at 2/n of real time.
+    struct SlowPair {
+        clock: Arc<dyn FrameClock>,
+        hub: Hub,
+        keys: pe_seams::test_util::TestKeys,
+        sims: Vec<Sim>,
+        slots: Vec<Arc<FrameSlot>>,
+        /// B's jumps as the driver saw them: the frame its live frame skipped forward by more than a second at, and
+        /// its lag just before.
+        jumps: Vec<(u64, u64)>,
+        /// The most B's live frame skipped at once, and its most lag after its first jump, in frames.
+        skipped: u64,
+        lag_max_after: u64,
+        /// B's ticks that left its live frame below where it was: a jump must never put it back.
+        backwards: u64,
+        /// The live frame B's last jump went in at.
+        jumped_to: Option<u64>,
+        /// Each member's transport events, for a row to push a link's change into.
+        nets: Vec<Arc<std::sync::Mutex<Vec<NetEvent>>>>,
+    }
+
+    impl SlowPair {
+        fn new(seed: u64, hands: [Arc<dyn pe_seams::HandFeed>; 2]) -> SlowPair {
+            use pe_agree::Node;
+            use pe_seams::Pos;
+            use pe_seams::agree::{Cut, CutRef};
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let keys = pe_seams::test_util::TestKeys::new(seed, 2);
+            let members = keys.sorted_keys();
+            let line = pe_world::preset::m1_line();
+            let hub = Hub::default();
+            let (mut sims, mut slots, mut nets) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, hands) in hands.into_iter().enumerate() {
+                let me = keys.key(i);
+                let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+                let config = crate::genesis::world_node(line, members.clone(), genesis);
+                let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+                let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+                let replica =
+                    crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+                let slot = Arc::new(FrameSlot::new());
+                let budget = if i == 1 {
+                    Budget::with_share(RATE, 0.0).with_fixed_cost(Duration::from_millis(100))
+                } else {
+                    Budget::new(RATE)
+                };
+                let port = Port::new(me, hub.clone());
+                nets.push(port.events.clone());
+                let sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
+                    .with_local(me, keys.nonce(i, 0), hands)
+                    .with_image_verifier(Arc::new(keys.clone()))
+                    .with_transport(Box::new(port), None)
+                    .with_linked(members.iter().copied().filter(|k| *k != me).collect())
+                    .with_diverge(pe_diverge::Config::default(), None)
+                    .expect("pe-diverge");
+                sims.push(sim);
+                slots.push(slot);
+            }
+            SlowPair {
+                clock,
+                hub,
+                keys,
+                sims,
+                slots,
+                jumps: Vec::new(),
+                skipped: 0,
+                lag_max_after: 0,
+                backwards: 0,
+                jumped_to: None,
+                nets,
+            }
+        }
+
+        /// The host time of frame `f`.
+        fn at(&self, f: u64) -> HostTime {
+            self.clock.host_time_of(Frame(f))
+        }
+
+        /// Ticks frames `frames`: `each` first, then A, then B on the frames `b_ticks` says.
+        fn drive(
+            &mut self,
+            frames: std::ops::RangeInclusive<u64>,
+            b_ticks: impl Fn(u64) -> bool,
+            mut each: impl FnMut(u64, &mut SlowPair),
+        ) {
+            let hz = u64::from(RATE.hz());
+            for f in frames {
+                each(f, self);
+                let now = self.at(f);
+                self.hub.now.store(now.0, Ordering::SeqCst);
+                self.sims[0].tick(now).expect("A ticked");
+                if b_ticks(f) {
+                    let before = self.sims[1].replica.frame();
+                    self.sims[1].tick(now).expect("B ticked");
+                    let after = self.sims[1].replica.frame();
+                    self.backwards += u64::from(after < before);
+                    if after.0 > before.0 + hz {
+                        self.skipped = self.skipped.max(after.0 - before.0);
+                        self.jumps.push((f, f.saturating_sub(before.0)));
+                        self.jumped_to = Some(after.0);
+                    }
+                    if !self.jumps.is_empty() {
+                        self.lag_max_after = self.lag_max_after.max(f.saturating_sub(after.0));
+                    }
+                }
+            }
+        }
+
+        /// The row's line: B's jump counts and what the driver saw.
+        fn say(&self, row: &str) {
+            let (a, b) = (self.sims[0].stats(), self.sims[1].stats());
+            println!(
+                "{row}: B's jumps {} (asked {}, failed {}, nothing {}), most skipped {} frames (seen {}), at (frame, lag \
+                 before) {:?}, lag after the first at most {} frames; desync episodes A {} B {}; voided A {}/{} B {}/{}",
+                b.jumps,
+                b.jump_asks,
+                b.jumps_failed,
+                b.jumps_nothing,
+                b.jump_frames_max,
+                self.skipped,
+                self.jumps,
+                self.lag_max_after,
+                a.desync_episodes,
+                b.desync_episodes,
+                a.voided_own,
+                a.voided_others,
+                b.voided_own,
+                b.voided_others
+            );
+        }
+
+        /// (@fable-reviewer's rows) No action of B's is lost to a jump: nothing voided on either member, A's
+        /// included; no world taken and no desync episode from B's signature gap; A, in real time, never jumped; and,
+        /// with `pairs`, both members' pairs in step at the end.
+        fn assert_clean(&self, row: &str, pairs: bool) {
+            let (a, b) = (self.sims[0].stats(), self.sims[1].stats());
+            assert_eq!((a.desync_episodes, b.desync_episodes), (0, 0), "{row}: nobody desynced");
+            assert_eq!(
+                (a.voided_own, a.voided_others, b.voided_own, b.voided_others),
+                (0, 0, 0, 0),
+                "{row}: nothing voided"
+            );
+            assert_eq!((a.takes, b.takes), (0, 0), "{row}: no world taken for a desync");
+            assert_eq!(a.jump_asks, 0, "{row}: A, in real time, never jumped");
+            assert_eq!(self.backwards, 0, "{row}: B's live frame never went back");
+            // (@fable-reviewer) In step at a frame at or above B's last jump: the verdict is about B's imported world.
+            if pairs {
+                let since = self.jumped_to.unwrap_or(0);
+                for (who, sim) in [("A", &self.sims[0]), ("B", &self.sims[1])] {
+                    for pair in sim.pair_states() {
+                        assert!(
+                            matches!(pair.state, pe_seams::PairState::InStep { at } if at.0 >= since),
+                            "{row}: {who}'s pair at the end, at or above B's last jump at {since}: {pair:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Both hands sweeping the pit for the whole run (`SweepHands`).
+    fn sweeping() -> Arc<dyn pe_seams::HandFeed> {
+        Arc::new(SweepHands::until(HostTime(i64::MAX)))
+    }
+
+    /// (The slow member's jump; the user's ruling (b)) A two-member session where B can't simulate in real time: B
+    /// ticks every third frame, so it runs at two thirds of real time and falls about 20 s behind a minute. Both sweep
+    /// their hands. Once B is `JUMP_LAG` behind it takes A's signed world above its live frame and imports it: its
+    /// live frame skips forward, and its lag is bounded by about the threshold for the rest of the run. Neither member
+    /// desyncs, and A holds every entry B made (its actions went out as made, stamped at the present).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 75 s of scripted time (run with --release)")]
+    fn a_member_slower_than_real_time_jumps_to_the_present_and_stays_within_the_threshold() {
+        let hz = u64::from(RATE.hz());
+        let mut pair = SlowPair::new(29, [sweeping(), sweeping()]);
+        pair.drive(1..=75 * hz, |f| f.is_multiple_of(3), |_, _| {});
+        pair.say("jump row");
+        let threshold = JUMP_LAG.as_secs() * hz;
+        let b = pair.sims[1].stats();
+        assert!(b.jumps >= 1, "B jumped to the present: {b:?}");
+        assert!(pair.jumps.first().is_some_and(|j| j.0 > threshold), "not before B was the threshold behind");
+        assert!(pair.skipped > hz, "B's live frame skipped forward by more than a second: {}", pair.skipped);
+        assert!(pair.lag_max_after <= threshold + 4 * hz, "B's lag stayed near the threshold: {}", pair.lag_max_after);
+        pair.assert_clean("jump row", true);
+    }
+
+    /// (The slow member's jump; @fable-reviewer's manual jump, the 11-20 ruling "jump to the present is always
+    /// available") The "catch up" button: B at two thirds of real time is about 6 s behind at 18 s, below the
+    /// threshold, when its player presses it ([`Sim::catch_up_now`]). The next tick takes A's world, and B's view
+    /// skips forward once; by the end of the run it hasn't fallen the threshold behind again, so it jumps once only.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 30 s of scripted time (run with --release)")]
+    fn the_catch_up_button_jumps_a_slow_member_to_the_present_below_the_threshold() {
+        let hz = u64::from(RATE.hz());
+        let press = 18 * hz;
+        let mut pair = SlowPair::new(31, [sweeping(), sweeping()]);
+        pair.drive(
+            1..=30 * hz,
+            |f| f.is_multiple_of(3),
+            |f, p| {
+                if f == press {
+                    p.sims[1].catch_up_now();
+                }
+            },
+        );
+        pair.say("button row");
+        let b = pair.sims[1].stats();
+        assert_eq!((b.jump_asks, b.jumps, b.jumps_failed), (1, 1, 0), "one jump, at the press: {b:?}");
+        let (at, lag) = pair.jumps[0];
+        assert!((press..press + 2 * hz).contains(&at), "it went in soon after the press: frame {at}");
+        assert!(lag < JUMP_LAG.as_secs() * hz && lag > 4 * hz, "B was behind, below the threshold: {lag} frames");
+        pair.assert_clean("button row", true);
+    }
+
+    /// (Never backwards at the import; @engine-architect's Low, @design-reviewer's Medium) B, at two thirds of real
+    /// time and about 2 s behind, presses "catch up" at 6 s, and A's physics image reaches B 3 s late, so B's live
+    /// frame passes the image's frame while its parts come in. The import is dropped (`ImageEvent::Overtaken`): no
+    /// jump, nothing failed, counted with nothing gained, and B's live frame never goes back. A second press at 14 s,
+    /// with the image on time, goes in.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 20 s of scripted time (run with --release)")]
+    fn a_jump_whose_image_the_live_frame_passes_while_it_is_fetched_is_dropped() {
+        let hz = u64::from(RATE.hz());
+        let mut pair = SlowPair::new(53, [sweeping(), sweeping()]);
+        let (a_key, b_key) = (pair.keys.key(0), pair.keys.key(1));
+        pair.hub.image_late.lock().expect("the image delays").insert((a_key, b_key), 3_000_000_000);
+        let every_third = |f: u64| f.is_multiple_of(3);
+        pair.drive(1..=14 * hz - 1, every_third, |f, p| {
+            if f == 6 * hz {
+                p.sims[1].catch_up_now();
+            }
+        });
+        pair.say("overtaken row, first press");
+        let b = pair.sims[1].stats();
+        assert_eq!((b.jump_asks, b.jumps, b.jumps_failed), (1, 0, 0), "asked once, nothing went in: {b:?}");
+        assert_eq!(b.jumps_nothing, 1, "the dropped import counts as nothing gained: {b:?}");
+        assert!(pair.jumps.is_empty(), "no skip: {:?}", pair.jumps);
+        pair.hub.image_late.lock().expect("the image delays").clear();
+        pair.drive(14 * hz..=20 * hz, every_third, |f, p| {
+            if f == 14 * hz {
+                p.sims[1].catch_up_now();
+            }
+        });
+        pair.say("overtaken row, second press");
+        let b = pair.sims[1].stats();
+        assert_eq!((b.jump_asks, b.jumps), (2, 1), "the second press went in: {b:?}");
+        pair.assert_clean("overtaken row", true);
+    }
+
+    /// (@neon-reviewer's High) A jump ended with nothing gained, and the donor's link dropping in the same tick: B
+    /// presses at 6 s, about 2 s behind, and A's answers to B are held until 8 s, so the offer comes when B's live
+    /// frame is within a second of its frame and is declined. A's link to B is reported down in that very tick. The
+    /// jump ends once, as nothing gained; the joiner's give-up on the dropped donor is never read as a failed join,
+    /// and B keeps playing (before the fix: a second `Failed`, taken as the join's, held B's live line for good).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 16 s of scripted time (run with --release)")]
+    fn a_declined_jump_offer_and_the_donor_s_link_dropping_in_one_tick_end_the_jump_once() {
+        let hz = u64::from(RATE.hz());
+        let mut pair = SlowPair::new(59, [sweeping(), sweeping()]);
+        let (a_key, b_key) = (pair.keys.key(0), pair.keys.key(1));
+        let (press, offer) = (6 * hz, 8 * hz);
+        let held = (pair.at(press).0, pair.at(offer).0);
+        pair.hub.hold.lock().expect("the holds").insert((a_key, b_key), held);
+        *pair.hub.hold_lane.lock().expect("the hold lane") = Some(Lane::Repair);
+        pair.drive(
+            1..=16 * hz,
+            |f| f.is_multiple_of(3),
+            |f, p| {
+                if f == press {
+                    p.sims[1].catch_up_now();
+                }
+                if f == offer {
+                    p.nets[1].lock().expect("the events").push(NetEvent::LinkDown { peer: a_key });
+                }
+                if f == offer + 30 {
+                    p.nets[1].lock().expect("the events").push(NetEvent::LinkUp { peer: a_key });
+                }
+            },
+        );
+        pair.say("declined-and-down row");
+        let b = pair.sims[1].stats();
+        assert_eq!(
+            (b.jump_asks, b.jumps, b.jumps_failed, b.jumps_nothing),
+            (1, 0, 0, 1),
+            "one jump, ended once: {b:?}"
+        );
+        assert!(pair.sims[1].join_failed.is_none(), "no failed join: {:?}", pair.sims[1].join_failed);
+        assert!(!pair.sims[1].importing(), "B's live line isn't held");
+        assert!(pair.sims[1].replica.frame().0 > 16 * hz / 2, "B kept playing: {:?}", pair.sims[1].replica.frame());
+        let _ = b_key;
+    }
+
+    /// (@fable-reviewer's carried row) B, at two thirds of real time, presses "catch up" and leaves on its next tick,
+    /// 8 s behind. The jump in flight is dropped at the quit: nothing goes in after the `Leave`. Its `Leave` goes out
+    /// stamped at the present (its own entries were, all along), and it asks for no jump after it, though its lag
+    /// passes the threshold while its quit settles. A takes the leave: B is no longer present there, and A voided
+    /// nothing of B's.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 40 s of scripted time (run with --release)")]
+    fn a_slow_member_that_leaves_while_behind_jumps_no_more_and_the_other_takes_its_leave() {
+        let hz = u64::from(RATE.hz());
+        let quit = 24 * hz;
+        let mut pair = SlowPair::new(37, [sweeping(), sweeping()]);
+        pair.drive(
+            1..=40 * hz,
+            |f| f.is_multiple_of(3),
+            |f, p| {
+                if f == quit - 3 {
+                    p.sims[1].catch_up_now();
+                }
+                if f == quit {
+                    p.sims[1].leave();
+                }
+            },
+        );
+        pair.say("quit row");
+        let b_key = pair.keys.key(1);
+        let b = pair.sims[1].stats();
+        println!(
+            "quit row: B's leave {:?}, A's present {:?}",
+            pair.sims[1].leave_status(),
+            pair.sims[0].agree.present()
+        );
+        assert_eq!((b.jump_asks, b.jumps, b.jumps_nothing), (1, 0, 1), "the press's jump dropped at the quit: {b:?}");
+        assert!(pair.jumps.is_empty(), "no skip after the quit: {:?}", pair.jumps);
+        assert!(!pair.sims[0].agree.present().contains(&b_key), "A took B's leave");
+        assert_eq!(pair.sims[1].leave_status(), LeaveStatus::Settled, "B's quit settled");
+        pair.assert_clean("quit row", false);
+    }
+
+    /// (@fable-reviewer's rows; the M1 laptop's recording was 250 s behind) B at a quarter of real time, with A's
+    /// repair lane to B (the images) held for the first 96 s: every image B asks for comes too late, so each jump
+    /// fails and is tried again every `JUMP_RETRY`, until B is past pe-agree's 70 s keep time behind. Once images
+    /// arrive the next jump goes in from there: B's view skips more than 70 s at once, and nothing is voided, taken or
+    /// desynced.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 110 s of scripted time (--release)")]
+    fn a_member_far_behind_past_the_keep_time_still_jumps_once_images_arrive() {
+        let hz = u64::from(RATE.hz());
+        let mut pair = SlowPair::new(41, [sweeping(), sweeping()]);
+        let (a_key, b_key) = (pair.keys.key(0), pair.keys.key(1));
+        let open = pair.at(96 * hz).0;
+        pair.hub.hold.lock().expect("the holds").insert((a_key, b_key), (0, open));
+        *pair.hub.hold_lane.lock().expect("the hold lane") = Some(Lane::Repair);
+        pair.drive(1..=110 * hz, |f| f.is_multiple_of(8), |_, _| {});
+        pair.say("far-behind row");
+        let b = pair.sims[1].stats();
+        assert!(b.jumps_failed >= 1, "the held images failed jumps: {b:?}");
+        assert!(b.jumps >= 1, "B jumped once they came: {b:?}");
+        let (at, lag) = pair.jumps[0];
+        assert!(at >= 96 * hz, "not before the images came: frame {at}");
+        assert!(lag > 70 * hz, "from more than 70 s behind: {lag} frames");
+        pair.assert_clean("far-behind row", true);
+    }
+
+    /// (@fable-reviewer's rows) A grip held across a jump: B closes its right hand on a ball while still in real time
+    /// and holds it there, then slows to two thirds of real time. After its jump B's world (A's image) still has the
+    /// ball claimed by B's hand, as A's has; when B opens the hand, the release ends the claim on both members.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 56 s of scripted time (run with --release)")]
+    fn a_grip_held_across_a_jump_stays_held_and_lets_go_after() {
+        let hz = u64::from(RATE.hz());
+        let (a_hand, b_hand) = (Puppet::default(), Puppet::default());
+        a_hand.set([0.0, 3.0, 0.0], false);
+        b_hand.set([0.0, 3.0, 0.0], false);
+        let mut pair = SlowPair::new(43, [Arc::new(a_hand), Arc::new(b_hand.clone())]);
+        let b_key = pair.keys.key(1);
+        let b_ticks = |f: u64| f <= 3 * hz || f.is_multiple_of(3);
+        pair.drive(1..=2 * hz, b_ticks, |_, _| {});
+        let v = pair.slots[1].newest().expect("B's view");
+        let ball = top_ball(&v);
+        let hand = v.objects.iter().find(|o| o.hand_of == Some((b_key, pe_seams::Hand::Right))).expect("B's hand").id;
+        let at = rig_at(&v, ball);
+        b_hand.set(at, false);
+        pair.drive(2 * hz + 1..=2 * hz + 5, b_ticks, |_, _| {});
+        b_hand.set(at, true);
+        pair.drive(2 * hz + 6..=44 * hz, b_ticks, |_, _| {});
+        let claim = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world").claim(ball);
+        pair.say("grip row");
+        assert!(pair.sims[1].stats().jumps >= 1, "B jumped while holding");
+        assert_eq!(pair.sims[1].stats().hands[1].grabs_applied, 1, "B's grab went in once");
+        for (who, s) in [("A", &pair.sims[0]), ("B", &pair.sims[1])] {
+            let c = claim(s).unwrap_or_else(|| panic!("{who}: the ball is held after B's jump"));
+            assert_eq!((c.member, c.hand), (b_key, hand), "{who}: by B's right hand");
+        }
+        // B, still at two thirds of real time after its jump, reaches its release's frame by 56 s.
+        b_hand.set(at, false);
+        pair.drive(44 * hz + 1..=56 * hz, b_ticks, |_, _| {});
+        assert_eq!(pair.sims[1].stats().hands[1].releases, 1, "B's open sent one release");
+        for (who, s) in [("A", &pair.sims[0]), ("B", &pair.sims[1])] {
+            assert_eq!(claim(s), None, "{who}: released");
+        }
+        pair.assert_clean("grip row", true);
+    }
+
+    /// (@engine-architect's row: the donor's image fails the heads check) B's entry stream to A is held from 29.5 s
+    /// to 33 s while its other lanes pass, so when B, at two thirds of real time, asks for A's world at about 30.5 s,
+    /// A's world near the present lacks B's newest entries, which B holds. An image that leaves out an entry B holds
+    /// below its frame is refused (the take's rule), and with no other member to ask the jump fails and is tried
+    /// again 5 s later, once A holds them, and goes in. Nothing B made is lost: none voided on either member, no take, no desync.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits for 45 s of scripted time (run with --release)")]
+    fn a_jump_refuses_an_image_that_lacks_the_slow_members_own_entries() {
+        let hz = u64::from(RATE.hz());
+        let mut pair = SlowPair::new(47, [sweeping(), sweeping()]);
+        let (a_key, b_key) = (pair.keys.key(0), pair.keys.key(1));
+        let held = (pair.at(59 * hz / 2).0, pair.at(33 * hz).0);
+        pair.hub.hold.lock().expect("the holds").insert((b_key, a_key), held);
+        *pair.hub.hold_lane.lock().expect("the hold lane") = Some(Lane::Action);
+        pair.drive(1..=45 * hz, |f| f.is_multiple_of(3), |_, _| {});
+        pair.say("heads row");
+        let b = pair.sims[1].stats();
+        assert!(b.jump_images_refused >= 1 && b.jumps_failed >= 1, "A's image lacking B's entries was refused: {b:?}");
+        assert!(b.jumps >= 1, "B jumped: {b:?}");
+        pair.assert_clean("heads row", true);
     }
 
     /// The re-sim frame budget's routing (replica.md 4.4, R2) in a two-member session: B's messages reach A 300 ms

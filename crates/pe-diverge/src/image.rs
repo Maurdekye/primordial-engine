@@ -79,6 +79,9 @@ pub enum ImageEvent {
     /// longer held the root, stayed busy, or sent parts that failed their proofs. The donor's fault, as a root
     /// mismatch is: ask the next one.
     Lost { donor: MemberKey, why: String },
+    /// Joiner side: an import accepted only ahead of the live frame ([`Diverge::accept_ahead`]) was dropped before it
+    /// went in: the live frame had reached the image's `frame`. Nobody's fault; nothing was imported.
+    Overtaken { donor: MemberKey, frame: Frame },
 }
 
 /// The joiner's fetch on one line: the asks that stand, the donor asked last (or whose offer is in hand), its offer
@@ -100,6 +103,9 @@ pub(crate) struct Fetch {
     pub(crate) importing: bool,
     /// (M2 A4) Accepted as a history fetch ([`Diverge::accept_history`]): the pull ends in a re-run job's base.
     pub(crate) history: bool,
+    /// (The slow member's jump) Accepted only ahead of the live frame ([`Diverge::accept_ahead`]): the import is
+    /// dropped as [`ImageEvent::Overtaken`] if the live frame reaches the image's frame first.
+    pub(crate) ahead: bool,
 }
 
 /// The image fetch's state ([`Diverge`]'s `images`).
@@ -144,7 +150,8 @@ impl Diverge {
             None => {
                 self.drop_image_fetch();
                 let asks = BTreeMap::from([(from, (at_or_below, at_least))]);
-                let fetch = Fetch { donor: from, line, asks, offer: None, importing: false, history: false };
+                let fetch =
+                    Fetch { donor: from, line, asks, offer: None, importing: false, history: false, ahead: false };
                 self.images.joiner = Some(fetch);
             }
         }
@@ -156,18 +163,27 @@ impl Diverge {
     /// [`ImageEvent::Lost`]. Only the offer in hand from `donor`; anything else is ignored. A joiner holds nothing the
     /// ladder could be working on, so whatever it had under way is dropped.
     pub fn accept_offer(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime) {
-        self.accept(donor, replica, now, false);
+        self.accept(donor, replica, now, false, false);
+    }
+
+    /// (The slow member's jump; @engine-architect's Low) Accept `donor`'s offer as [`Diverge::accept_offer`] does,
+    /// but import it only while the replica's live frame is still below the image's frame. A live frame that reached
+    /// it while the parts came in drops the import ([`ImageEvent::Overtaken`]), so a jump never puts the live line
+    /// back.
+    pub fn accept_ahead(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime) {
+        self.accept(donor, replica, now, false, true);
     }
 
     /// [`Diverge::accept_offer`] and [`Diverge::accept_history`]: the pull of `donor`'s offer, ending in an import or
     /// (`history`) a re-run job's base.
-    fn accept(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime, history: bool) {
+    fn accept(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime, history: bool, ahead: bool) {
         let Some(f) = self.images.joiner.as_mut().filter(|f| f.donor == donor && !f.importing) else { return };
         let Some(at) = f.offer.clone() else { return };
         f.importing = true;
         // The other asks are over: an offer from any of them now is stale.
         f.asks.clear();
         f.history = history;
+        f.ahead = ahead;
         self.drop_ladder_work();
         let heads = at.heads.iter().map(|(h, _)| *h).collect();
         // (The bundle-only diff) A desync take's image frame: my state there is pinned from now, while my line is
@@ -212,7 +228,13 @@ impl Diverge {
     /// [`ImageEvent::Lost`] that the pull failed. The live world stays the replica's while the parts are pulled, so
     /// pe-app keeps stepping it (no import freeze). Only the offer in hand from `donor`.
     pub fn accept_history(&mut self, donor: MemberKey, replica: &mut dyn Replica, now: HostTime) {
-        self.accept(donor, replica, now, true);
+        self.accept(donor, replica, now, true, false);
+    }
+
+    /// Joiner: end the image fetch under way, the pull of an accepted image with it (pe-app's slow-member jump, when
+    /// its player quits: no image goes in after the `Leave`). Nothing is reported.
+    pub fn cancel_image_fetch(&mut self) {
+        self.drop_image_fetch();
     }
 
     /// Joiner: decline `donor` (its offer failed a check, or pe-app gave it up or lost its link): its offer in hand,
@@ -396,6 +418,7 @@ impl Diverge {
         let ev = ev(f.donor);
         match &ev {
             ImageEvent::Imported { .. } => self.counters.images_imported += 1,
+            ImageEvent::Overtaken { .. } => {}
             _ => self.counters.image_failures += 1,
         }
         self.images.events.push(ev);
