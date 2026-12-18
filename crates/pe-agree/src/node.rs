@@ -566,6 +566,14 @@ pub struct Node {
     past_forks: BTreeMap<ChainKey, BTreeSet<u64>>,
     /// Branches dropped at such a place before any check (diagnostics).
     past_fork_copies: u64,
+    /// (@neon-reviewer's Medium on the trim) Entries that went to the spill but stay held (a GovOp, which the fold
+    /// needs, or a chain's head), by chain and seq: the only entry kept at that seq. Another arriving there (a made-up
+    /// predecessor makes it no fork) is dropped before any check, and one already held goes when the floor passes the
+    /// seq, so the kept entry stays alone at its seq and on its linked path ([`Node::on_linked_path`]). A place goes
+    /// when the floor passes it, and all at a re-base.
+    kept_places: BTreeMap<ChainKey, BTreeMap<u64, EntryRef>>,
+    /// Entries dropped at such a place (diagnostics).
+    kept_place_copies: u64,
     /// Tests: entries this member forwarded as a fork's branches.
     #[cfg(test)]
     pub(crate) forks_forwarded: u64,
@@ -1306,6 +1314,7 @@ impl Node {
         let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
         self.pred_head.clear();
         self.past_forks.clear();
+        self.kept_places.clear();
         self.pred_high.clear();
         self.path_high.clear();
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
@@ -1444,6 +1453,8 @@ impl Node {
             unchecked_shed: 0,
             past_forks: BTreeMap::new(),
             past_fork_copies: 0,
+            kept_places: BTreeMap::new(),
+            kept_place_copies: 0,
             #[cfg(test)]
             forks_forwarded: 0,
             #[cfg(test)]
@@ -1746,6 +1757,15 @@ impl Node {
         // Dropped before any check, so the forwarded pair coming back from the peers doesn't raise and forward it again.
         if self.past_forks.get(&key).is_some_and(|q| q.contains(&e.entry.seq)) && self.log.get(&key, &id).is_none() {
             self.past_fork_copies += 1;
+            self.wanted.remove(&id);
+            self.hinted.remove(&id);
+            return Ok(false);
+        }
+        // (@neon-reviewer's Medium on the trim) Another entry at the seq of one that went to the spill and stays held (a
+        // GovOp, a head): the seq is below `kept_from` and past the refork cut-off, so it would never be served, and
+        // beside the kept one it would take that one off its linked path once the next seq is pruned.
+        if self.kept_places.get(&key).and_then(|q| q.get(&e.entry.seq)).is_some_and(|k| *k != id) {
+            self.kept_place_copies += 1;
             self.wanted.remove(&id);
             self.hinted.remove(&id);
             return Ok(false);
@@ -3828,6 +3848,11 @@ impl Node {
         self.past_fork_copies
     }
 
+    /// Entries dropped before any check at the seq of a spilled entry that stays held (a GovOp, a head).
+    pub fn kept_place_copies(&self) -> u64 {
+        self.kept_place_copies
+    }
+
     /// How many trims a history pin stopped while the kept bytes were over the cap (ruling C's report).
     pub fn pinned_over_cap(&self) -> u64 {
         self.pinned_over_cap
@@ -4112,7 +4137,12 @@ impl Node {
             }
             let head = self.pred_head.get(&key).is_some_and(|(_, h)| *h == id)
                 || self.my_head.is_some_and(|(_, _, h)| h == id);
-            if head || pe_seams::GovOp::of(e).is_some() || !self.log.prune(&key, &id) {
+            if head || pe_seams::GovOp::of(e).is_some() {
+                // Spilled but held: the only entry kept at its seq from now on (`kept_places`).
+                self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
+                continue;
+            }
+            if !self.log.prune(&key, &id) {
                 continue;
             }
             if let Some(m) = self.path_high.get_mut(&key)
@@ -4136,6 +4166,31 @@ impl Node {
             q.retain(|seq| *seq > floor);
             !q.is_empty()
         });
+        // A kept entry's place the floor has passed: the floor check drops what arrives there from now on. Anything else
+        // still held there goes now (the backstop: nothing should have got in), so the kept entry is alone at its seq.
+        let mut passed: Vec<(ChainKey, u64, EntryRef)> = Vec::new();
+        for (key, q) in &self.kept_places {
+            let floor = self.log.floor(key);
+            passed.extend(q.range(..=floor).map(|(seq, id)| (*key, *seq, *id)));
+        }
+        for (key, seq, kept) in passed {
+            for other in self.log.ids_at(&key, seq).into_iter().filter(|o| *o != kept) {
+                self.log.remove(&key, &other);
+                self.by_ref.remove(&other);
+                self.arrived.remove(&other);
+                if let Some(m) = self.by_seq.get_mut(&key)
+                    && m.get(&seq) == Some(&other)
+                {
+                    m.remove(&seq);
+                }
+            }
+            if let Some(q) = self.kept_places.get_mut(&key) {
+                q.remove(&seq);
+                if q.is_empty() {
+                    self.kept_places.remove(&key);
+                }
+            }
+        }
     }
 
     /// Drop the range index's rows for final entries stamped below the kept frames (@design-reviewer's Low 2). Each

@@ -1023,7 +1023,9 @@ fn a_made_up_branch_at_a_kept_govop_s_seq_never_takes_it_off_its_path() {
         s.submitted[0].len()
     );
     assert!(s.nodes[1].chain_floor(&key) > g.entry.seq, "G's next seq wasn't pruned");
-    eprintln!("member 1 holds X: {}; dropped at the kept place: {}", s.nodes[1].holds_entry(&key, &x.id()), 0);
+    let dropped = s.nodes[1].kept_place_copies();
+    eprintln!("member 1 holds X: {}; dropped at the kept place: {dropped}", s.nodes[1].holds_entry(&key, &x.id()));
     assert!(s.nodes[1].is_on_linked_path(&g), "the kept GovOp left its linked path");
     assert!(!s.nodes[1].holds_entry(&key, &x.id()), "the made-up branch is still held beside G");
+    assert_eq!(dropped, 1, "X wasn't dropped at the kept place");
 }
