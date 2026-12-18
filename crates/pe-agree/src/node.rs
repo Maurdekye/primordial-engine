@@ -559,6 +559,13 @@ pub struct Node {
     /// (M2 F6) Per (member, chain): the entry its latest receipt named at a seq where this member held another one, asked
     /// for by id as another branch of a fork there; one at a time ([`Node::take_progress`]).
     receipt_wants: BTreeMap<(MemberKey, ChainKey), EntryRef>,
+    /// (@neon-reviewer's High on the trim) The places (chain, seq) of forks found past the refork cut-off, each raised
+    /// and forwarded once: a branch arriving there again is dropped before any check ([`Node::hold_with`]), so the
+    /// pair a member forwarded and dropped can't come back from its peers as new and go round again. A place goes
+    /// when the chain's floor passes it, and all at a re-base.
+    past_forks: BTreeMap<ChainKey, BTreeSet<u64>>,
+    /// Branches dropped at such a place before any check (diagnostics).
+    past_fork_copies: u64,
     /// Tests: entries this member forwarded as a fork's branches.
     #[cfg(test)]
     pub(crate) forks_forwarded: u64,
@@ -1298,6 +1305,7 @@ impl Node {
         // Each chain's seq linked before the re-base: it relinks through these before the present set may change.
         let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
         self.pred_head.clear();
+        self.past_forks.clear();
         self.pred_high.clear();
         self.path_high.clear();
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
@@ -1434,6 +1442,8 @@ impl Node {
             verify_budget: BTreeMap::new(),
             unchecked: BTreeMap::new(),
             unchecked_shed: 0,
+            past_forks: BTreeMap::new(),
+            past_fork_copies: 0,
             #[cfg(test)]
             forks_forwarded: 0,
             #[cfg(test)]
@@ -1727,6 +1737,15 @@ impl Node {
         // verify budget (`equivocation_below_floor`).
         if e.entry.seq <= self.log.floor(&key) {
             self.below_floor += 1;
+            self.wanted.remove(&id);
+            self.hinted.remove(&id);
+            return Ok(false);
+        }
+        // (@neon-reviewer's High on the trim) A branch at the place of a fork already found past the refork cut-off,
+        // other than the one the log keeps there: raised and forwarded once already, and past the cut-off never kept.
+        // Dropped before any check, so the forwarded pair coming back from the peers doesn't raise and forward it again.
+        if self.past_forks.get(&key).is_some_and(|q| q.contains(&e.entry.seq)) && self.log.get(&key, &id).is_none() {
+            self.past_fork_copies += 1;
             self.wanted.remove(&id);
             self.hinted.remove(&id);
             return Ok(false);
@@ -3803,6 +3822,12 @@ impl Node {
         self.merges_lapsed
     }
 
+    /// Branches dropped before any check at the place of a fork already found past the refork cut-off (the copies its
+    /// peers forwarded back).
+    pub fn past_fork_copies(&self) -> u64 {
+        self.past_fork_copies
+    }
+
     /// How many trims a history pin stopped while the kept bytes were over the cap (ruling C's report).
     pub fn pinned_over_cap(&self) -> u64 {
         self.pinned_over_cap
@@ -4051,6 +4076,12 @@ impl Node {
         self.cfg.keep_bytes = keep_bytes;
     }
 
+    /// Tests: whether `e` is on its chain's linked path ([`Node::on_linked_path`]).
+    #[cfg(test)]
+    pub(crate) fn is_on_linked_path(&self, e: &SignedEntry) -> bool {
+        self.on_linked_path(e)
+    }
+
     /// Tests: chain `key`'s floor in the log (the trim).
     #[cfg(test)]
     pub(crate) fn chain_floor(&self, key: &ChainKey) -> u64 {
@@ -4098,6 +4129,13 @@ impl Node {
             }
         }
         self.by_seq.retain(|_, m| !m.is_empty());
+        // A past-cutoff fork's place at or below its chain's floor: the floor check drops its copies from now on.
+        let log = &self.log;
+        self.past_forks.retain(|key, q| {
+            let floor = log.floor(key);
+            q.retain(|seq| *seq > floor);
+            !q.is_empty()
+        });
     }
 
     /// Drop the range index's rows for final entries stamped below the kept frames (@design-reviewer's Low 2). Each
@@ -4255,29 +4293,38 @@ impl Node {
         seq: u64,
         new: Option<EntryRef>,
     ) {
-        self.events.push(AgreeEvent::Equivocation { author, chain: key.chain, seq });
         let branches: Vec<SignedEntry> = self.log.next_at(&key, seq, prev).into_iter().cloned().collect();
         // (The trim; the coordinator's ruling) Past the refork cut-off the fork is raised and its pair forwarded once
         // (below), and the copies are dropped, never kept: a later re-base would otherwise relink through the lowest
-        // id (`next_of`) and refork after all.
+        // id (`next_of`) and refork after all. (@neon-reviewer's High) Once: the place is remembered, and a branch
+        // taken in there again (one that waited in a queue past the check) is only dropped.
         let past = self.past_refork_cutoff(&key, seq);
         let ids: Vec<EntryRef> = branches.iter().map(|b| b.id()).collect();
+        let first = !past || self.past_forks.entry(key).or_default().insert(seq);
+        if first {
+            self.events.push(AgreeEvent::Equivocation { author, chain: key.chain, seq });
+        }
         let send: Vec<SignedEntry> = match new {
             Some(id) if branches.len() > 2 => branches.into_iter().take(1).filter(|w| w.id() == id).collect(),
             _ => branches.into_iter().take(2).collect(),
         };
         #[cfg(test)]
-        {
+        if first {
             self.forks_forwarded += send.len() as u64;
         }
-        if !send.is_empty() {
+        if first && !send.is_empty() {
             self.send_all(Lane::Action, &Wire::Entries(send), &[]);
         }
         if past {
             let linked = self.linked_at(&key, seq).map(|(id, _)| id);
             for id in ids.into_iter().filter(|id| Some(*id) != linked) {
                 self.log.remove(&key, &id);
-                self.by_ref.remove(&id);
+                // A dropped branch no longer counts as held for its author.
+                if self.by_ref.remove(&id).is_some()
+                    && let Some(n) = self.pending_by_author.get_mut(&author)
+                {
+                    *n = n.saturating_sub(1);
+                }
                 self.arrived.remove(&id);
                 if self.by_seq.get(&key).and_then(|m| m.get(&seq)) == Some(&id)
                     && let Some(m) = self.by_seq.get_mut(&key)
