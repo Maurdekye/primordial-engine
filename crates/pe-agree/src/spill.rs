@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-use pe_seams::{Frame, SignedEntry};
+use pe_seams::{Frame, SignedEntry, StoreIo};
 
 use crate::store::Fs;
 
@@ -75,6 +75,10 @@ pub trait SpillLog: Send {
     /// (S2 v1.28) Whether `read` covers `frame` now: not broken, and at or above `low`. A frame the trim removes that
     /// no spill covers goes to the node's hold instead (the joiner refresh item).
     fn covers(&self, frame: Frame) -> bool;
+    /// (S3 v1.29; a diagnostic.) The time in each kind of file call so far; zero from a log that keeps no files.
+    fn io(&self) -> StoreIo {
+        StoreIo::default()
+    }
 }
 
 /// The spill over a file system `F` ([`crate::store::StdFs`], or `SimFs` in tests).
@@ -98,6 +102,13 @@ pub struct Spill<F: Fs> {
     broken: bool,
     /// Held while the spill lives and dropped before its files go (pe-app's lock on the folder).
     guard: Option<Box<dyn Send>>,
+    /// The time in each kind of file call ([`SpillLog::io`]; the agreement-tick stalls item).
+    io: StoreIo,
+}
+
+/// The nanoseconds since `t`: a file call's wall time, for [`StoreIo`].
+pub(crate) fn ns_since(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl<F: Fs> Spill<F> {
@@ -127,6 +138,7 @@ impl<F: Fs> Spill<F> {
             total: 0,
             broken: false,
             guard: None,
+            io: StoreIo::default(),
         })
     }
 
@@ -153,11 +165,17 @@ impl<F: Fs> Spill<F> {
         if self.file.is_none() || self.segments.back().is_none_or(|s| s.bytes > 0 && s.bytes + len > self.seg) {
             let n = self.segments.back().map_or(0, |s| s.n + 1);
             let path = self.path(n);
-            self.file = Some(self.fs.create_new(&path)?);
+            let t = std::time::Instant::now();
+            let file = self.fs.create_new(&path);
+            self.io.create.add(ns_since(t));
+            self.file = Some(file?);
             self.segments.push_back(Segment { n, bytes: 0, high: None });
         }
         let file = self.file.as_mut().expect("opened above");
-        self.fs.append(file, &out)?;
+        let t = std::time::Instant::now();
+        let wrote = self.fs.append(file, &out);
+        self.io.write.add(ns_since(t));
+        wrote?;
         let seg = self.segments.back_mut().expect("pushed above");
         let run = Run { seg: seg.n, at: seg.bytes as u32, bytes: len as u32, count: entries.len() as u32 };
         seg.bytes += len;
@@ -198,7 +216,10 @@ impl<F: Fs> Spill<F> {
                     self.more.clear();
                     self.low = None;
                     let path = self.path(old.n);
-                    self.fs.remove(&path)?;
+                    let t = std::time::Instant::now();
+                    let removed = self.fs.remove(&path);
+                    self.io.remove.add(ns_since(t));
+                    removed?;
                     continue;
                 };
                 while self.index.front().is_some_and(|(f, _)| *f < low) {
@@ -208,20 +229,31 @@ impl<F: Fs> Spill<F> {
                 self.more = self.more.split_off(&low);
             }
             let path = self.path(old.n);
-            self.fs.remove(&path)?;
+            let t = std::time::Instant::now();
+            let removed = self.fs.remove(&path);
+            self.io.remove.add(ns_since(t));
+            removed?;
         }
         Ok(())
     }
 
-    /// A run's records, each checked to be at `frame`; `None` on any failure.
-    fn read_run(&mut self, frame: Frame, run: Run) -> Option<Vec<SignedEntry>> {
+    /// A run's bytes, its segment opened for reading at its first read; `None` on a failed open or read.
+    fn read_bytes(&mut self, run: Run) -> Option<Vec<u8>> {
         if !self.readers.contains_key(&run.seg) {
             let path = self.path(run.seg);
             let r = self.fs.open_read(&path).ok()?;
             self.readers.insert(run.seg, r);
         }
         let r = self.readers.get_mut(&run.seg).expect("opened above");
-        let bytes = self.fs.read_from(r, run.at as u64, run.bytes as usize).ok()?;
+        self.fs.read_from(r, run.at as u64, run.bytes as usize).ok()
+    }
+
+    /// A run's records, each checked to be at `frame`; `None` on any failure.
+    fn read_run(&mut self, frame: Frame, run: Run) -> Option<Vec<SignedEntry>> {
+        let t = std::time::Instant::now();
+        let bytes = self.read_bytes(run);
+        self.io.read.add(ns_since(t));
+        let bytes = bytes?;
         if bytes.len() != run.bytes as usize {
             return None;
         }
@@ -307,6 +339,10 @@ where
     }
     fn covers(&self, frame: Frame) -> bool {
         !self.broken && self.low.is_some_and(|low| frame >= low)
+    }
+
+    fn io(&self) -> StoreIo {
+        self.io
     }
 }
 
@@ -410,6 +446,27 @@ mod tests {
         let low = (0..12).find(|f| s.read(Frame(*f)).is_some()).unwrap();
         assert!((low..12).all(|f| s.read(Frame(f)).is_some_and(|v| v.len() == 1)), "a partial frame from {low}");
         assert!(!s.broken());
+    }
+
+    /// (The agreement-tick stalls item.) Every file call is counted by kind: one write per append, a create per
+    /// segment, a remove per segment shed, a read per run read; the timed ones were all made on this thread.
+    #[test]
+    fn each_kind_of_file_call_is_counted_and_timed() {
+        let e = entries(1, 900).remove(0);
+        let seg = 3 * (HEAD as u64 + e.encode().len() as u64);
+        let mut s = Spill::create_with(SimFs::new(), Path::new("spill"), 2 * seg, seg).unwrap();
+        assert_eq!(SpillLog::io(&s), StoreIo::default(), "nothing called yet");
+        for f in 0..12u64 {
+            s.append(Frame(f), std::slice::from_ref(&e));
+        }
+        let _ = s.read(Frame(11));
+        let io = SpillLog::io(&s);
+        assert_eq!(io.write.count, 12, "{io:?}");
+        assert_eq!(io.create.count, 4, "three records a segment: {io:?}");
+        assert_eq!(io.remove.count, 2, "four segments at a cap of two: {io:?}");
+        assert_eq!(io.read.count, 1, "{io:?}");
+        assert!(io.write.max_ns <= io.write.ns && io.ns() >= io.write.ns, "{io:?}");
+        assert_eq!(io.over_5ms(), io.write.over_5ms + io.create.over_5ms + io.remove.over_5ms + io.read.over_5ms);
     }
 
     /// @fable-reviewer's M2 and @engine-architect's M1 on d8f524ae0: one write per append, one row in the index per

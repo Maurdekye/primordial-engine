@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use pe_seams::SignedEntry;
+use pe_seams::{SignedEntry, StoreIo};
 
+use crate::spill::ns_since;
 use crate::store::Fs;
 
 /// The most bytes all waiting entries may take on disk in one session, beside the entry log's own cap
@@ -35,6 +36,10 @@ pub trait DeferStore: Send {
     fn broken(&self) -> bool;
     /// Segment files it couldn't remove (left for the session folder's sweep; the store goes on).
     fn leaked(&self) -> u64;
+    /// (S3 v1.29; a diagnostic.) The time in each kind of file call so far; zero from a store that keeps no files.
+    fn io(&self) -> StoreIo {
+        StoreIo::default()
+    }
 }
 
 /// One segment file: its bytes and how many of its records still wait.
@@ -62,6 +67,8 @@ pub struct FsDeferStore<F: Fs> {
     /// Segments whose remove failed, and their bytes: tried once more at drop, and counted against the cap.
     leaked: Vec<u32>,
     leaked_bytes: u64,
+    /// The time in each kind of file call ([`DeferStore::io`]; the agreement-tick stalls item).
+    io: StoreIo,
 }
 
 impl<F: Fs> FsDeferStore<F> {
@@ -87,6 +94,7 @@ impl<F: Fs> FsDeferStore<F> {
             broken: false,
             leaked: Vec::new(),
             leaked_bytes: 0,
+            io: StoreIo::default(),
         }
     }
 
@@ -105,7 +113,10 @@ impl<F: Fs> FsDeferStore<F> {
             let n = self.next_seg;
             self.next_seg += 1;
             let path = self.path(n);
-            let f = self.fs.create_new(&path)?;
+            let t = std::time::Instant::now();
+            let f = self.fs.create_new(&path);
+            self.io.create.add(ns_since(t));
+            let f = f?;
             self.file = Some((n, f));
             self.segments.insert(n, Segment { bytes: 0, live: 0 });
             // The segment written before may already hold nothing that waits.
@@ -140,7 +151,11 @@ impl<F: Fs> FsDeferStore<F> {
         }
         self.segments.remove(&n);
         self.total -= bytes;
-        if self.fs.remove(&self.path(n)).is_err() {
+        let path = self.path(n);
+        let t = std::time::Instant::now();
+        let removed = self.fs.remove(&path);
+        self.io.remove.add(ns_since(t));
+        if removed.is_err() {
             self.leaked.push(n);
             self.leaked_bytes += bytes;
             if self.total + self.leaked_bytes >= self.cap {
@@ -180,7 +195,10 @@ where
             }
         };
         let file = &mut self.file.as_mut().expect("the writer").1;
-        if self.fs.append(file, &bytes).is_err() {
+        let t = std::time::Instant::now();
+        let wrote = self.fs.append(file, &bytes);
+        self.io.write.add(ns_since(t));
+        if wrote.is_err() {
             self.broken = true;
             return None;
         }
@@ -197,15 +215,17 @@ where
 
     fn take(&mut self, slot: u64) -> Option<SignedEntry> {
         let (n, at, len) = self.release(slot)?;
-        let read = (|| {
+        let t = std::time::Instant::now();
+        let bytes = (|| {
             if !self.readers.contains_key(&n) {
                 let r = self.fs.open_read(&self.path(n)).ok()?;
                 self.readers.insert(n, r);
             }
             let reader = self.readers.get_mut(&n)?;
-            let bytes = self.fs.read_from(reader, at, len as usize).ok()?;
-            SignedEntry::decode(&bytes).ok()
+            self.fs.read_from(reader, at, len as usize).ok()
         })();
+        self.io.read.add(ns_since(t));
+        let read = bytes.and_then(|b| SignedEntry::decode(&b).ok());
         if read.is_none() {
             self.broken = true;
         }
@@ -229,6 +249,10 @@ where
 
     fn leaked(&self) -> u64 {
         self.leaked.len() as u64
+    }
+
+    fn io(&self) -> StoreIo {
+        self.io
     }
 }
 
