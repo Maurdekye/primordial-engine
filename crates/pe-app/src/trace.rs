@@ -365,7 +365,11 @@ fn io_delta(a: &DiskIo, b: &DiskIo) -> DiskIo {
         remove: op(&a.remove, &b.remove),
         read: op(&a.read, &b.read),
     };
-    DiskIo { spill: store(&a.spill, &b.spill), defer: store(&a.defer, &b.defer) }
+    DiskIo {
+        spill: store(&a.spill, &b.spill),
+        defer: store(&a.defer, &b.defer),
+        spill_writer: store(&a.spill_writer, &b.spill_writer),
+    }
 }
 
 /// How far the last final cut trails the present, in frames; `-` with none yet.
