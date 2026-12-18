@@ -677,9 +677,12 @@ pub struct RerunCounts {
     /// Covered cuts whose head on some chain is below the floor's vector there: the floor's state holds an entry the
     /// cut leaves out, so no line here roots it, and it goes to rung 2 (`Damaged`; glue item, fault 3's guard).
     pub floor_past_cut: u64,
-    /// Times the live line was rolled back below a standing T (fix (i)'s mark set): none in normal flow since (ii)
-    /// keeps the swap's line through a re-base; a backstop firing in a session shows here.
+    /// Times the live line was rolled back below a standing T, onto a key outside every replaced interval: none in
+    /// normal flow, as every roll-back target is clamped at T and T's key is pinned; a backstop firing shows here.
     pub live_rebased: u64,
+    /// Roll-backs refused because every key from the floor's base to the target was in a standing swap's replaced
+    /// interval (each also a fault, its change kept as lost): none in normal flow (the roll-back ticket).
+    pub rollback_replaced: u64,
     /// The re-sim frame budget's R2 (replica.md 4.4): changes at or above the floor whose re-simulation was predicted
     /// over the inline budget, sent to a job instead of an inline rollback.
     pub deferred: u64,

@@ -814,13 +814,12 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     live line at and above T is the swap's, until something rolls it back below T: a cut below T made before the late
     entries came, going final after the swap, finds the live history different and re-bases the live line on its own
     state (`rebase_on_floor`), which lacks them; or the ring's trim drops T's keyframe as the live line moves on, and a
-    late entry just above T rolls back to the keyframe below it (@neon-reviewer). `roll_back` marks that
-    (`rerun_live_rebased`). When the floor next moves onto a held state at or above T, it re-bases the live line there
-    whether or not [T, at) shows a difference; before this, a floor at T moved onto T's held state with an empty range,
+    late entry just above T rolls back to the keyframe below it (@neon-reviewer). Fix (i) had `roll_back` mark that
+    (`rerun_live_rebased`), and the floor's next move onto a held state at or above T re-based the live line there
+    whether or not [T, at) showed a difference; before it, a floor at T moved onto T's held state with an empty range,
     the live keys above it were left stepped without the late entries, and the next cut rooted from them `Diverged` (the
-    copy's passed root was right). The mark clears on that re-base, when the floor reaches T, on the next swap and on
-    `cancel_rerun`. A debug assertion checks the unmarked case: a live key at T has the held state's vector. That mark
-    is now a backstop: the live line no longer goes below a standing T ((ii), 2026-12-05). T's key is pinned from the
+    copy's passed root was right). The live line no longer goes below a standing T ((ii), 2026-12-05), and that re-base
+    went later; the mark, which nothing read any more, went with the roll-back ticket (2026-12-18). T's key is pinned from the
     install on (`pin_floor`: the floor, `Cv`, and a standing T above the floor; a back-to-back swap moves the pin,
     `cancel_rerun` drops it), so the trim never drops it and a late entry just above T rolls back to T. And a re-base
     below T rolls nothing back: a difference below the floor changes nothing at or above T, whose line stepped what the
@@ -844,8 +843,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     (`rollback_floor`); `abandon_replay` runs after `replay_to` cancelled the re-run (`replay_to` went in F6's cut
     retirement, 2026-12-17). A debug build trips on a roll-back
     below a pinned T (`Ring::truncate_after`), the pin being a tripwire, not a lock, in release.
-    `RerunCounts::live_rebased` counts the mark, so the backstop firing in a session shows (a test hook,
-    `with_rebase_below_t`, keeps its rows). (F6's cut retirement, 2026-12-17: the excuse a finalize's re-base armed
+    `RerunCounts::live_rebased` counts a roll-back below a standing T, onto a key outside every replaced interval, so a
+    backstop firing in a session shows (the test hook `with_rebase_below_t`, which unpinned T, had no rows left and went
+    with the mark). (F6's cut retirement, 2026-12-17: the excuse a finalize's re-base armed
     for its own change report, `excused` and `RerunCounts::excuse_lapsed`, went with `finalize`; nothing had armed one
     since the M2 switch, 235e007e6.)
   - **A cut a running copy rooted** (C(1), 2026-12-03; the told row's member 1 at 4 ms, whose floor went to 3324 with no
@@ -2665,8 +2665,16 @@ elsewhere.
     until the pin leaves it). A key is excluded exactly as long as its interval stands (@design-reviewer's
     constraint), so no replaced key becomes a derived state, a base or the agreed state. The line's end (floor above
     the newest T, no job) leaves an interval a pin kept for a later floor move.
+  - **Roll-backs** (the roll-back ticket, @engine-architect's and @design-reviewer's reads, 2026-12-18): `roll_back`
+    restores the newest key at or before its target that lies outside every interval, never below the floor's base
+    key (the source may no longer hold the entries to step up from there). With none, it refuses: a fault,
+    `RerunCounts::rollback_replaced`, and the change from the target up kept as lost (`rerun_lost`), so final reads
+    hold there and the signatures go on to Desynced until a re-run from below it or a repair's import brings it; never
+    dropped silently. No path reaches the refusal [I]: T's key is pinned while the floor is below T, and at the
+    line's end the floor's base moves onto a key at or above T before T's pin goes. It is a guard; the unit row builds
+    the ring by hand.
   - **Unchanged:** the rest of the line keeps reading the newest T (`rerun_floor`): the rollback flag, the masked
-    job's old-line keys, the queue's `below`, the live re-base mark, the kept line, the passed states and the cut
+    job's old-line keys, the queue's `below`, the kept line, the passed states and the cut
     vectors.
   - **The fold's marks** go below the tail the source was told, at that report (as the set cursor's do): the base
     search reads them from the told tail up. Before, nothing trimmed them below it, and a line that never ended

@@ -1889,9 +1889,6 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// Test hook ([`Self::with_swap_at_the_floor`]): a swap may land on the floor again, as before fault 3's cure, so
     /// the guard's rows can make the floor's state wrong.
     swap_at_floor: bool,
-    /// Test hook ([`Self::with_rebase_below_t`]): a re-base below a standing T rolls the live line back to the floor
-    /// again, as before (ii), so fix (i)'s backstop keeps a row.
-    rebase_below_t: bool,
     /// The span `[floor, T)` a re-base below a standing T kept on the swap's line ((ii)): its live state differs from a
     /// cut made before the late entries though its stepped ids match one, so `finalize` counts it as a difference
     /// ([`Self::kept_line_from`]; a second such cut re-bases too), and a later floor move onto a frame there finds no
@@ -1918,11 +1915,6 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// A floor below the swap whose cut holds the late entries, and the copy's vector there (finalize_rerun): every
     /// covered cut is then held.
     rerun_held_floor: Option<(Frame, Vector)>,
-    /// The live line was rolled back below a standing swap's T (`roll_back` to a key below T: `rebase_on_floor` on a cut
-    /// below T that lacks the late entries, or a roll-back whose key at T the ring's trim dropped): its keys at and above
-    /// T are no longer the swap's, so the floor's next move onto a held state at or above T re-bases the live line there
-    /// (glue item, fault 1). Cleared by that re-base, the floor reaching T, the next swap and `cancel_rerun`.
-    rerun_live_rebased: bool,
     /// The last swap's frame and the lowest late entry the swaps since `Cv` installed: while `Cv` is below that frame
     /// and above that entry, its held state lacks an entry every later cut holds, so rung 1 can't replay from it. After
     /// a refused swap the frame is `u64::MAX`: until an import (`cancel_rerun` clears it).
@@ -2341,7 +2333,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_wanted: BTreeSet::new(),
             rerun_install: None,
             swap_at_floor: false,
-            rebase_below_t: false,
             kept_line: None,
             replaced: Vec::new(),
             swap_kept: SwapKept::default(),
@@ -2350,7 +2341,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_floor: None,
             rerun_passed: BTreeMap::new(),
             rerun_held_floor: None,
-            rerun_live_rebased: false,
             cv_lacks_late: None,
             rerun_low: Frame(u64::MAX),
             catchup: VecDeque::new(),
@@ -3691,7 +3681,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.swap_exact = (self.rerun_floor.is_none() || self.swap_exact) && job_low >= self.floor_frame();
         self.rerun_floor = Some((t, root));
         self.note_replaced(job_low, t);
-        self.rerun_live_rebased = false;
         // (ii): T's key is pinned from the install on, replacing an earlier T's pin.
         self.pin_floor(self.floor_frame());
         self.cut_vectors.clear();
@@ -3878,7 +3867,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.stranded_cuts.clear();
         self.stranded_alone.clear();
         self.rerun_held_floor = None;
-        self.rerun_live_rebased = false;
         self.cv_lacks_late = None;
         // T unpinned with the re-run; nothing else changes (a replay's rewind has already unpinned the floor).
         let floor = self.floor_frame();
@@ -4727,14 +4715,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
     #[doc(hidden)]
     pub fn with_swap_at_the_floor(mut self) -> Self {
         self.swap_at_floor = true;
-        self
-    }
-
-    /// Test hook: a re-base below a standing T rolls the live line back to the floor, as before (ii), so fix (i)'s
-    /// backstop (the re-base at the floor's move to T) still has a row.
-    #[doc(hidden)]
-    pub fn with_rebase_below_t(mut self) -> Self {
-        self.rebase_below_t = true;
         self
     }
 
@@ -6742,7 +6722,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_floor = None;
             self.kept_line = None;
             self.reset_swap_kept();
-            self.rerun_live_rebased = false;
             self.rerun_held_floor = None;
             self.rerun_late = false;
             self.rerun_passed.clear();
@@ -8577,11 +8556,34 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
-    /// Restore the newest keyframe at or before `to` as the live state, dropping what the live history held after it.
+    /// Restore the newest keyframe at or before `to` that isn't in a standing swap's replaced interval as the live
+    /// state, dropping what the live history held after it (the roll-back ticket, @engine-architect): a replaced key
+    /// lacks that swap's late entries, and the live line re-stepped from it would lack them for good, its keys above
+    /// the interval counting as current. Not below the floor's base key (@design-reviewer's A): the source may no
+    /// longer hold the entries to step up from there. No current key between them refuses the roll-back: counted as
+    /// a fault and `rollback_replaced`, and the change from `to` up is kept as lost (`rerun_lost`), so final reads
+    /// hold there and the signatures go on to Desynced until a re-run from below it or a repair's import brings it
+    /// (the twin-flood ruling: never dropped silently). [I] No path reaches it today (T's key is pinned while the floor
+    /// is below T, and the floor's base moves onto a key at or above T before T's pin goes); it is a guard.
     fn roll_back(&mut self, to: Frame) -> Option<Frame> {
+        let newest = self.ring.at_or_before(to)?.0;
+        let bound = self.ring.at_or_before(self.base_frame()).map_or(Frame(0), |(k, _)| k);
+        let current = self
+            .ring
+            .newest_at_or_before(to)
+            .map(|(k, _)| k)
+            .take_while(|k| *k >= bound)
+            .find(|k| !self.replaced_at(*k));
+        let Some(k) = current else {
+            debug_assert!(self.replaced_at(newest) || newest < bound);
+            self.faults += 1;
+            self.reruns.rollback_replaced += 1;
+            self.lose_rerun(to);
+            return None;
+        };
         let replaced_end = self.replaced_end();
         let ReplicaImpl { ring, world, physics, .. } = self;
-        let (k, key) = ring.at_or_before(to)?;
+        let key = ring.get(k)?;
         // Physics first: it refuses a bad image before writing anything, so a refusal leaves the world and the
         // physics at the same frame (@chunks-reviewer's L2 on 40f9cca4).
         if physics.restore_keyframe(&key.image).is_err() {
@@ -8603,10 +8605,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.copy_line.is_some_and(|(_, t)| k < t) {
             self.copy_line = None;
         }
-        // Back below a standing T, the live line runs from a key without the late entries (a re-base below T, or a
-        // roll-back whose key at T the trim dropped): marked for the floor's move to T (@neon-reviewer's M1).
+        // Back below a standing T (a backstop's count: every roll-back target is clamped at T, whose key is pinned).
         if self.rerun_floor.is_some_and(|(t, _)| k < t) {
-            self.rerun_live_rebased = true;
             self.reruns.live_rebased += 1;
         }
         self.stale_rows = stale;
@@ -9110,8 +9110,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // the key there: the pin goes on the newest key at or before it, the base a roll-back to the floor restores
         // (pinning the bare frame made such a roll-back trip `Ring::truncate_after`, @api-eng's e2e).
         let base = self.ring.at_or_before(floor).map(|(k, _)| k);
-        // Not under the hook that restores the old re-base, which rolls the live line back below T.
-        let t = self.rerun_floor.map(|(t, _)| t).filter(|t| *t > floor && !self.rebase_below_t);
+        let t = self.rerun_floor.map(|(t, _)| t).filter(|t| *t > floor);
         self.ring.pin([base, t].into_iter().flatten());
     }
 
@@ -10896,6 +10895,56 @@ mod f6e_tests {
         assert_eq!(live.replaced, vec![(key, Frame(240))], "the pinned interval outlives it");
         let k = live.ring.get(key).cloned().expect("the pinned key stays");
         assert!(!live.key_current(key, &k), "and is never current");
+    }
+
+    /// (The roll-back ticket, @engine-architect, @design-reviewer) A roll-back never restores a key in a standing
+    /// swap's replaced interval. Both steps build the ring by hand: no path reaches either [I]. First, the line ended
+    /// with the floor's base on a replaced key and no key in [T, f]: a late entry at f just above the floor is refused
+    /// (no current key from the base up), counted as a fault and `rollback_replaced`, and kept as lost from f, so reads
+    /// hold there (`unapplied_from`) until a re-run or a repair brings it. Then, with the floor's base below the
+    /// interval, the current key below it is taken and the replaced one skipped: the live line steps the late entry
+    /// in, its root at the present that of a replica fed every entry in time. Red before: the replaced key restored.
+    #[test]
+    fn a_roll_back_never_restores_a_replaced_key() {
+        let keys = TestKeys::new(7, 2);
+        let mut b = EntryBuilder::new(&keys, 1);
+        let mut s = source();
+        let mut live = replica();
+        live.advance(Frame(256), &mut s);
+        live.ring.drop_range(Frame(240), Frame(257));
+        let key = live.ring.frames().filter(|f| f.0 < 240).last().expect("a key below 240");
+        live.replaced = vec![(key, Frame(240))];
+        live.rerun_floor = Some((Frame(240), Hash([1; 32])));
+        live.move_floor_to(Frame(248));
+        assert_eq!((live.ring.pinned(), live.rerun_floor), (vec![key], None), "the line ended on the replaced base");
+        late_ball(&mut s, &mut b, 0, 249);
+        let faults = live.faults();
+        let out = live.advance(Frame(258), &mut s);
+        assert_eq!(out.rolled_back_to, None, "the replaced key {key:?} isn't restored");
+        assert_eq!(live.faults(), faults + 1, "a refused roll-back is a fault");
+        let st = live.rerun_status();
+        assert_eq!((st.lost, st.unapplied_from), (Some(Frame(249)), Some(Frame(249))), "kept as lost, reads hold");
+        let counts = live.reruns();
+        assert_eq!((counts.rollback_replaced, counts.live_rebased), (1, 0), "{counts:?}");
+        // The floor's base below the interval: the current key below it is taken.
+        let mut s = source();
+        let mut live = replica();
+        live.advance(Frame(256), &mut s);
+        live.ring.drop_range(Frame(240), Frame(257));
+        let below: Vec<Frame> = live.ring.frames().filter(|f| f.0 < 240).collect();
+        let (current, replaced) = (below[below.len() - 2], below[below.len() - 1]);
+        assert_eq!(live.floor_frame(), Frame(0), "the floor's base is the pit's");
+        live.replaced = vec![(replaced, Frame(240))];
+        late_ball(&mut s, &mut b, 1, 249);
+        let faults = live.faults();
+        let out = live.advance(Frame(258), &mut s);
+        assert_eq!(out.rolled_back_to, Some(current), "the replaced key {replaced:?} is skipped");
+        assert_eq!((live.faults(), live.reruns().rollback_replaced), (faults, 0));
+        let mut plain = replica();
+        plain.advance(Frame(258), &mut s);
+        let root = plain.grid_root(Frame(256));
+        assert!(root.is_some());
+        assert_eq!(live.grid_root(Frame(256)), root, "the live line holds the late entry");
     }
 
     /// A late ball stamped `at`, reported as a change.
