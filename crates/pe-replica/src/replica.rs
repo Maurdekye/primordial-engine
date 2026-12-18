@@ -2532,10 +2532,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // The covered cuts' set vectors above `f` may change.
         self.cut_vectors.retain(|c, _| c.frame <= f);
         // The fold's vectors above `f` no longer hold.
-        self.fold_marks.retain(|k, _| *k <= f);
-        if self.fold.as_ref().is_some_and(|(at, _)| *at > f) {
-            self.fold = self.fold_marks.iter().next_back().map(|(k, v)| (*k, v.clone()));
-        }
+        self.drop_fold_above(f);
         let Some(job) = self.rerun.as_mut() else {
             self.rerun_pending = Some(self.rerun_pending.map_or(f, |p| p.min(f)));
             return;
@@ -2852,7 +2849,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let installing = std::time::Instant::now();
             match self.rerun_install.map_or(Installed::Stale, |install| install(self, swap)) {
                 Installed::Done => {
-                    self.resims.swapped(installing.elapsed());
+                    self.resims.swapped(installing.elapsed(), self.reached.0.saturating_sub(self.frame.0));
                     self.reruns.swaps += 1;
                     self.start_followup();
                 }
@@ -3232,8 +3229,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// R2's preview counts ([`RerunCounts::kept_pose_over`]): a change at `f` kept inline only because a late pose's
-    /// preview stood, by whether every entry the live line lacks from `f` up is a hand pose, and whether it was predicted
-    /// over the inline budget.
+    /// preview stood, by whether every entry the live line lacks from `f` up is a hand pose, and whether the routing
+    /// would have deferred it (over the budget and over a swap's cost here, rule (a)).
     fn count_kept_under_preview(&mut self, f: Frame, over: bool, source: &dyn EntrySource) {
         let poses = (f.0..self.frame.0).map(Frame).all(|g| {
             let stepped = self.stepped.get(&g);
@@ -4839,6 +4836,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// test's, or figures measured elsewhere.
     pub fn seed_resim_costs(&mut self, restore: Duration, step: Duration) {
         self.resims.seed(restore, step);
+    }
+
+    /// (A test's) The re-sim predictor's means set to these and kept, whatever this machine measures after: a row whose
+    /// inline budget must decide the same way under any load (the swap loop's budget row).
+    #[doc(hidden)]
+    pub fn fix_resim_costs(&mut self, restore: Duration, step: Duration) {
+        self.resims.fix(restore, step);
+    }
+
+    /// What a swap costs here, as rule (a) reads it ([`crate::resim::Resims::swap_cost`]); `None` before the first.
+    pub fn swap_cost(&self) -> Option<Duration> {
+        self.resims.swap_cost()
+    }
+
+    /// (A test's) Fixes what a swap's install costs here, for the deferral's rule (a) ([`crate::resim::Resims::defers`]).
+    #[doc(hidden)]
+    pub fn fix_swap_cost(&mut self, took: Duration) {
+        self.resims.fix_swap(took);
     }
 
     /// What the re-runs did so far.
@@ -6946,6 +6961,195 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// The lowest frame a rollback may reach: the floor, or a standing swap's T above it.
     fn rollback_floor(&self) -> Frame {
         self.base_frame().max(self.rerun_floor.map_or(Frame(0), |(t, _)| t))
+    }
+
+    /// (The release swap loop, the shallow-deferral ticket reopened; @fable-reviewer's design, @engine-architect's (ii))
+    /// A late entry at `f`, at or above the floor but below a standing swap's T. The live keys there are the replaced
+    /// line's (successive swaps' intervals merge into one hull from the first late entry up), so no inline roll-back
+    /// can take it, and a re-run's swap would only stand T up again: one entry below the floor then turned every later
+    /// late entry into a re-run and a swap, for good (s1runs fz-natural: 5-8 swaps a second, 37-59 ms each).
+    ///
+    /// Instead the newest state the last copy saved at or below `f`, and at or below what any job, pending change or
+    /// follow-up waits to bring, whose vector is the set's there, becomes the live state at its frame k, as a swap
+    /// parked lower would install it: T drops to k, the replaced intervals are cut at k, and the jobs go (the live line
+    /// now steps every entry from k). The ordinary roll-back onto it follows ([`Self::roll_back`]), and the live line
+    /// re-steps from k with every entry. The floor passes k about a window later, and the line ends. `None`, and
+    /// nothing changed, when no state fits, a preview stands, a history fetch or a recheck runs, a change was lost, the
+    /// re-step from k is predicted to cost more than a swap here (rule (a), [`crate::resim::Resims::lowers`]), or the
+    /// copy's state doesn't restore: the caller re-runs it as before.
+    fn lower_base(&mut self, f: Frame, source: &dyn EntrySource) -> Option<Frame> {
+        self.rerun_floor.map(|(t, _)| t).filter(|t| f < *t)?;
+        let floor = self.base_frame();
+        if f < floor
+            || self.set_from.is_some()
+            || self.world.predicted_from().is_some()
+            || self.history.is_some()
+            || self.masked.is_some()
+            || self.rerun_lost.is_some()
+            || self.recheck.as_ref().is_some_and(|r| !r.status.done)
+        {
+            return None;
+        }
+        let job = (self.rerun.is_some() || self.rerun_pending.is_some()).then(|| self.job_low());
+        let low = [Some(f), job, self.rerun_pending, self.rerun_followup].into_iter().flatten().min()?;
+        // A job reaching below the floor needs no lowering: the copy's states there can't cover it.
+        if low < floor {
+            return None;
+        }
+        let fits = |k: Frame, v: &Vector| self.set_at(k, source).is_some_and(|set| set == *v);
+        let k = (self.rerun_states.range(floor..=low).rev()).find(|(k, st)| fits(**k, &st.vector)).map(|(k, _)| *k)?;
+        // (Rule (a)) The live line re-steps from k to where it had reached: about the change's lateness plus the gap to
+        // the copy's state, 36-54 frames in the rows and the timed join rows. Not when a swap costs less here: the
+        // change re-runs and swaps instead, the smaller hitch.
+        if !self.resims.lowers(self.reached.0.saturating_sub(k.0)) {
+            self.reruns.lowered_over_swap += 1;
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let st = self.rerun_states.get(&k)?;
+        let copy = PhysicsWorld::from_image_with(*self.physics.config(), &st.image, &st.registry).ok()?;
+        let transfer = copy.save_transfer().ok()?;
+        let (world, vector) = (st.world.clone(), st.vector.clone());
+        let image = self.physics.save_image().ok()?;
+        let backup = (self.world.save(), image);
+        self.world.restore(&world);
+        let put_back = |r: &mut ReplicaImpl<W>| {
+            r.world.restore(&backup.0);
+            r.faults += u64::from(r.physics.restore_image(&backup.1).is_err());
+        };
+        if self.physics.restore_transfer(&transfer).is_err() {
+            put_back(self);
+            return None;
+        }
+        // (@fable-reviewer's check) The restored state's root against the copy's own at k, where the copy took one
+        // (`rerun_passed`, at the cut grid), as the install checks T's: a mismatch puts the live state back, counted.
+        // A mismatch is a determinism break; `take_root_at`'s side effects stay then (the world's rows, `last_global`,
+        // the shadow note and a root-log record at k, @design-reviewer's Low 2) until the live line takes its next root.
+        // Only a passed root of the same set checks it: the copy that passed k may be older than the one that saved
+        // the state there (@fable-reviewer), as the swapped hold reads the same map. The refusal leaves the same
+        // side effects the install's own root refusal does.
+        let root = self.take_root_at(k);
+        match self.rerun_passed.get(&k).filter(|(v, _)| *v == vector) {
+            Some((_, copy)) if *copy != root => {
+                put_back(self);
+                self.reruns.lowered_mismatches += 1;
+                return None;
+            }
+            Some(_) => {}
+            None => self.reruns.lowered_unchecked += 1,
+        }
+        // Past this point the lowering goes through: the live state is the copy's at k.
+        // The jobs' changes are all at or above k: the live line steps them from here.
+        if job.is_some() {
+            self.drop_rerun();
+        }
+        self.swap_wait = None;
+        self.followup_start = false;
+        (self.rerun_pending, self.rerun_followup) = (None, None);
+        self.rerun_late = false;
+        self.rerun_roots.clear();
+        self.rerun_wanted.clear();
+        self.rerun_low = Frame(u64::MAX);
+        // (@fable-reviewer's must-fix) The fold's marks above `f` lack it, as at any change a re-run takes
+        // (`rerun_queue`): they go, and the fold winds back to the newest left, so `set_at` above `f` folds it in again.
+        // The copy's states above `f` lack it too: they go, so no later base search can take one; those in (k, f] are
+        // still the set's.
+        self.drop_fold_above(f);
+        self.rerun_states.retain(|g, _| *g <= f);
+        // (The bundle-only diff) My line's state at a pinned g at or above k is about to change, as at a swap over it.
+        if let Some((g, mine)) = self.diff_pin.as_mut()
+            && *g >= k
+        {
+            *mine = None;
+        }
+        // T drops to k: its pin goes, the intervals end at k, and the ring's keys above k (the replaced line's below
+        // T, the swap's line above it, which the re-step rewrites) go before k's own key is saved from the copy's
+        // state. Then the line's records at or above k go as at a swap below them.
+        let pins = self.ring.pinned();
+        self.ring.pin(pins.into_iter().filter(|p| *p <= k));
+        self.ring.truncate_after(k);
+        for (_, b) in &mut self.replaced {
+            *b = (*b).min(k);
+        }
+        self.replaced.retain(|(a, b)| a < b);
+        (self.frame, self.vector, self.stale_rows) = (k, vector, None);
+        // k's key from the copy's state, grouped on the newest key below k where the statics allow, as the install's
+        // `keyframe(T)` after its restore is: a key below k is the live line's or an older line's, and grouping only
+        // shares what is equal (@engine-architect).
+        self.keyframe(k);
+        self.rerun_floor = Some((k, root));
+        self.pin_floor(self.floor_frame());
+        self.kept_line = self.kept_line.map(|(from, end)| (from, end.min(k))).filter(|(from, end)| from < end);
+        self.rerun_passed.retain(|g, _| *g < k);
+        self.cut_vectors.clear();
+        self.cut_vectors_t.clear();
+        // The signature records above k were taken from the copy's line or the live line's, both lacking `f`: they go,
+        // and the re-step from k records each again as it passes (@engine-architect; signing may take a frame that
+        // isn't settled yet, so a stale record must not wait there for it).
+        self.sig_heads.retain(|g, _| *g < k);
+        // At k itself the live root, transfer and signature record are the line's being replaced: they become the
+        // copy's state's, as the install's T's are (the re-step records only the frames it steps into).
+        self.live.remove(&k);
+        self.live_transfers.remove(&k);
+        if k.0.is_multiple_of(self.config.cut_every.max(1)) {
+            self.live.insert(k, root);
+        }
+        if k.0.is_multiple_of(self.sig_interval()) {
+            self.record_sig_heads(k, Some(root));
+        }
+        self.reruns.lowered += 1;
+        self.reruns.lowered_frames_max = self.reruns.lowered_frames_max.max(self.reached.0.saturating_sub(k.0));
+        // The roll-back onto k does the rest: the live history after k goes, and its observers are told. With T now k,
+        // it isn't counted as one below a standing T (`live_rebased`). Should k's key be missing (`keyframe` failed,
+        // a fault it counted), it lands on an older current key j, whose state the live line then holds and re-steps
+        // from; or, with none, it refuses and leaves the state as it is, the copy's at k: then the history after k goes
+        // here. Either way the lowering stands (@fable-reviewer's point 2: no `None` past the point of no return).
+        // k's key is current (outside every interval, at or above the floor's base), so a roll-back onto it lands
+        // there. Without it (`keyframe` failed, a fault it counted) the roll-back isn't tried: its refusal would count
+        // a lost change while the state is right (@fable-reviewer).
+        let back = match self.ring.get(k).is_some().then(|| self.roll_back(k)).flatten() {
+            Some(j) => j,
+            None => {
+                // What `roll_back` does after its restore, the state being the copy's at k already (@design-reviewer's
+                // Low 1); no preview stands (checked above) and no job is left to rewind.
+                self.body_targets.clear();
+                (self.frame, self.stale_rows) = (k, None);
+                if self.deferred.is_some_and(|d| k <= d) {
+                    self.deferred = None;
+                }
+                if self.copy_line.is_some_and(|(_, t)| k < t) {
+                    self.copy_line = None;
+                }
+                self.ring.truncate_after(k);
+                self.forget_after(k);
+                if let Some(active) = self.reach_restore() {
+                    let (reached, start, states, end) =
+                        (self.reached, self.shadow_start(), self.observed_states(), self.replaced_end());
+                    if let Some(o) = self.reach.as_deref_mut() {
+                        o.rolled_back(k, reached, active, start, end);
+                        o.restored(k, states);
+                    }
+                }
+                k
+            }
+        };
+        if back != k {
+            self.reruns.lowered_off_key += 1;
+        }
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.reruns.lowered_ns_max = self.reruns.lowered_ns_max.max(took);
+        self.resims.lowered(Duration::from_nanos(took));
+        Some(back)
+    }
+
+    /// A change at `f`: the fold's marks above it no longer hold (each is a set below its frame that left the entry
+    /// out), so they go and the fold winds back to the newest left. One place for every path that takes a change in
+    /// (a re-run's queue, a lowering), so the next one can't miss it (@fable-reviewer).
+    fn drop_fold_above(&mut self, f: Frame) {
+        self.fold_marks.retain(|k, _| *k <= f);
+        if self.fold.as_ref().is_some_and(|(at, _)| *at > f) {
+            self.fold = self.fold_marks.iter().next_back().map(|(k, v)| (*k, v.clone()));
+        }
     }
 
     /// The lowest frame the replica re-simulates from: the floor, or my last import's cut frame above it.
@@ -9516,6 +9720,15 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.resims.set_budget(budget);
     }
 
+    fn fix_routing_costs(&mut self, resim: Option<(Duration, Duration)>, swap: Option<Duration>) {
+        if let Some((restore, step)) = resim {
+            self.resims.fix(restore, step);
+        }
+        if let Some(swap) = swap {
+            self.resims.fix_swap(swap);
+        }
+    }
+
     fn resim_report(&mut self) -> pe_seams::ResimReport {
         let mut report = self.resims.report(self.frame, self.rerun_thread.is_some());
         let c = &self.reruns;
@@ -9529,6 +9742,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             kept_other_over: c.kept_other_over,
             kept_other_within: c.kept_other_within,
             below_swap_frames: c.below_swap_frames,
+            kept_by_swap_cost: c.kept_by_swap_cost,
+            swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         };
         report
     }
@@ -9574,6 +9789,17 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
             self.drop_history_above(f, true);
             let rerun = self.rerun_start.is_some() && self.horizon.is_some() && f >= self.tail();
+            // (The release swap loop) Below a standing T but at or above the floor: onto the copy's own state, T
+            // dropping to it, rather than another re-run and swap.
+            let restore = std::time::Instant::now();
+            let lowered = self.lower_base(f, &*source);
+            if let Some(k) = lowered {
+                let awake = self.awake_count();
+                self.resims.rolled_back(k, self.reached, restore.elapsed(), awake);
+                out.rolled_back_to = Some(k);
+                out.changed_from = Some(f);
+                self.note_rollback_depth(k);
+            }
             let below = f < self.base_frame() || self.rerun_floor.is_some_and(|(t, _)| f < t);
             // Below my last import no history of mine is left to re-run from: row B's refresh instead.
             let below_import = self.import_at.is_some_and(|j| f < j);
@@ -9589,8 +9815,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 && self.resims.budget().is_some()
                 && self.world.predicted_from().is_none()
                 && f < self.frame;
-            let over = !self.resims.fits_inline(deep);
-            let defer = routable && self.set_from.is_none() && over;
+            // (The release swap loop, rule (a)) Over the budget and over what a swap costs here.
+            let over = self.resims.defers(deep);
+            if routable && self.set_from.is_none() && lowered.is_none() && !over && !self.resims.fits_inline(deep) {
+                self.reruns.kept_by_swap_cost += 1;
+            }
+            // A lowered base is never deferred: deferring it would stand a swap's line up again.
+            let defer = routable && self.set_from.is_none() && over && lowered.is_none();
             if routable && self.set_from.is_some() {
                 self.count_kept_under_preview(f, over, &*source);
             }
@@ -10015,6 +10246,8 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             swapped_hold_frames_max: self.swapped_frames_max,
             swapped_hold_ns_max: self.swapped_ns_max,
             swapped_hold_no_entries: self.swapped_checks.no_entries.load(Ordering::Relaxed),
+            lowered: self.reruns.lowered,
+            lowered_ns_max: self.reruns.lowered_ns_max,
             root_slices: self.root_stats.slices,
             root_slice_frames: self.root_stats.frames,
             root_longest_slice_ns: self.root_stats.longest_ns,
@@ -10945,6 +11178,52 @@ mod f6e_tests {
         let root = plain.grid_root(Frame(256));
         assert!(root.is_some());
         assert_eq!(live.grid_root(Frame(256)), root, "the live line holds the late entry");
+    }
+
+    /// (The release swap loop; @engine-architect's and @design-reviewer's ask) A lowering at `f` drops the fold's marks
+    /// and the copy's states above `f`, which lack its entry, and winds the fold back, so `set_at` above `f` folds it in
+    /// again. Planted on the swapping donor: a mark, the fold's cursor and a copy state just above `f`, each with the
+    /// set below `f`. Red (`lower_base`'s fold and copy-state lines removed): the mark stays, and `set_at` there answers
+    /// the set without `f`.
+    #[test]
+    fn a_lowering_drops_the_fold_marks_and_copy_states_above_its_change() {
+        let (mut live, mut s, mut b) = swapping_donor();
+        let (t, _) = live.rerun_floor.expect("a swap's line stands");
+        // The donor's copy saved its states on a 60-frame grid below the floor, and its job is under way: with no job
+        // left and a state of the set planted just above the floor, a late entry there lowers onto it.
+        live.drop_rerun();
+        (live.rerun_pending, live.rerun_followup) = (None, None);
+        let floor = live.base_frame();
+        let k = Frame(floor.0 + 2);
+        let f = k.0 + 1;
+        let m = Frame(f + 3);
+        assert!(m < t, "room below T: {k:?}, {t:?}");
+        let src = live.rerun_states.values().next_back().expect("a copy state");
+        let at_k = RerunState {
+            world: src.world.clone(),
+            image: src.image.clone(),
+            vector: live.set_at(k, &s).expect("the set at k"),
+            registry: src.registry.clone(),
+        };
+        live.rerun_states.insert(k, at_k);
+        late_ball(&mut s, &mut b, 800, f);
+        let without = live.set_at(Frame(f), &s).expect("the set below f");
+        live.fold_marks.insert(m, without.clone());
+        live.fold = Some((m, without.clone()));
+        let st = live.rerun_states.get(&k).expect("k's state");
+        let planted = RerunState {
+            world: st.world.clone(),
+            image: st.image.clone(),
+            vector: without.clone(),
+            registry: st.registry.clone(),
+        };
+        live.rerun_states.insert(m, planted);
+        assert_eq!(live.lower_base(Frame(f), &s), Some(k), "lowered onto the copy's state at {k:?}");
+        assert!(live.fold_marks.range(Frame(f + 1)..).next().is_none(), "no fold mark above f");
+        assert!(live.fold.as_ref().is_none_or(|(at, _)| at.0 <= f), "the fold wound back to f or below");
+        assert!(live.rerun_states.range(Frame(f + 1)..).next().is_none(), "no copy state above f");
+        assert_ne!(live.set_at(m, &s), Some(without), "the set at {m:?} holds the entry at {f}");
+        assert_eq!(live.rerun_floor.map(|(t, _)| t), Some(k), "T dropped to {k:?}");
     }
 
     /// A late ball stamped `at`, reported as a change.

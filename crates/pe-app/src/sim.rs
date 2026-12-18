@@ -400,6 +400,10 @@ pub struct SimStats {
     pub rerun_fold_fallbacks: u64,
     /// Cuts stranded about 4 s with the run still short (`RerunStatus::stranded_alone`): to look at if nonzero.
     pub rerun_stranded_alone: u64,
+    /// (The release swap loop) Late entries below a standing swap's T rolled back onto the last copy's own state, T
+    /// dropping to it (`RerunStatus::lowered`), and the longest such lowering on the simulation thread, in ms.
+    pub rerun_lowered: u64,
+    pub rerun_lowered_ms_max: u64,
     /// (S2 v1.37) Join asks served inside a standing swap's replaced span, re-stepped from a swapped-in copy's state
     /// (`RerunStatus::swapped_holds`), and the copy-root mismatches among their self-checks: each a determinism break
     /// between a copy and a re-step of one set, to report.
@@ -418,6 +422,10 @@ pub struct SimStats {
     pub swaps: u64,
     pub swap_us_max: u64,
     pub swaps_long: u64,
+    /// (Rule (a)) Late changes over the inline budget kept inline because a swap costs more here, and the swap cost in
+    /// force in microseconds (0 before the first swap).
+    pub kept_by_swap_cost: u64,
+    pub swap_cost_us: u64,
     /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
     /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
     /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
@@ -4138,6 +4146,8 @@ impl Sim {
         (self.stats.rerun_stalls, self.stats.rerun_capped) = (reruns.stalls, reruns.capped);
         (self.stats.rerun_stranded, self.stats.rerun_fold_fallbacks) = (reruns.stranded, reruns.fold_fallbacks);
         self.stats.rerun_stranded_alone = reruns.stranded_alone;
+        (self.stats.rerun_lowered, self.stats.rerun_lowered_ms_max) =
+            (reruns.lowered, reruns.lowered_ns_max / 1_000_000);
         (self.stats.swapped_holds, self.stats.swapped_hold_mismatches) =
             (reruns.swapped_holds, reruns.swapped_hold_mismatches);
         (self.stats.swapped_hold_live_bases, self.stats.swapped_hold_frames_max) =
@@ -4393,10 +4403,26 @@ impl Sim {
         self
     }
 
-    /// The routing on with a fixed budget (a test's: zero sends every rollback whose cost is known to a job).
+    /// The routing on with a fixed budget (a test's). Zero puts every rollback whose cost is known over the budget; a
+    /// swap measured cheaper than its predicted re-sim still keeps it inline (rule (a)), so a row that wants every one
+    /// routed also fixes the swap cost at zero ([`Sim::with_fixed_routing_costs`]).
     pub fn with_inline_budget_of(mut self, budget: Duration) -> Sim {
         self.inline_budget = true;
         self.inline_fixed = Some(budget);
+        self
+    }
+
+    /// The routing as every session sets it up (session.rs): on, at half a frame period. One place, so a row that runs
+    /// the session's routing can't drift from it (@fable-reviewer: the swap loop got past every row because sessions
+    /// ran with the routing on and the rows with it off).
+    pub fn with_session_routing(self) -> Sim {
+        self.with_inline_budget(true)
+    }
+
+    /// (A test's) The routing's costs fixed on the replica ([`pe_seams::Replica::fix_routing_costs`]).
+    #[doc(hidden)]
+    pub fn with_fixed_routing_costs(mut self, resim: Option<(Duration, Duration)>, swap: Option<Duration>) -> Sim {
+        self.replica.fix_routing_costs(resim, swap);
         self
     }
 
@@ -5329,6 +5355,8 @@ impl Sim {
         }
         // Drained every tick, display or not: the swaps' times go to the stats too (R3's trigger).
         let resims = self.replica.resim_report();
+        self.stats.kept_by_swap_cost = resims.routing.kept_by_swap_cost;
+        self.stats.swap_cost_us = resims.routing.swap_cost_ns / 1_000;
         let mut swap_max_us = 0;
         for took in &resims.swaps {
             let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
@@ -10022,6 +10050,13 @@ pub(crate) mod tests {
         fn set_inline_budget(&mut self, budget: Option<std::time::Duration>) {
             self.inner.set_inline_budget(budget)
         }
+        fn fix_routing_costs(
+            &mut self,
+            resim: Option<(std::time::Duration, std::time::Duration)>,
+            swap: Option<std::time::Duration>,
+        ) {
+            self.inner.fix_routing_costs(resim, swap)
+        }
 
         fn resim_report(&mut self) -> pe_seams::ResimReport {
             self.inner.resim_report()
@@ -10515,8 +10550,8 @@ pub(crate) mod tests {
                      failures {}, images imported {} (failed {}); \
                      replica faults {}, roll-backs above reached {}, refresh misses {}, lacked re-reads {} ({} during a \
                      history fetch), entries noted lacked {} ({} during a history fetch); re-runs started {}, done {}, \
-                     missed {}, failed {}, no base {}, feed gone {}, cancelled by an import {}, open at \
-                     the end {}; agreement faults {:?}",
+                     missed {}, failed {}, no base {}, feed gone {}, lowered {} (longest {:.1} ms, {} frames), \
+                     cancelled by an import {}, open at the end {}; agreement faults {:?}",
                     m.final_frame.map(|f| f.0),
                     d.desyncs,
                     d.episodes,
@@ -10540,6 +10575,9 @@ pub(crate) mod tests {
                     r.failed,
                     r.no_base,
                     r.feed_gone,
+                    r.lowered,
+                    r.lowered_ns_max as f64 / 1e6,
+                    r.lowered_frames_max,
                     m.import_cancelled,
                     m.job_open,
                     m.agree_faults
@@ -10634,6 +10672,43 @@ pub(crate) mod tests {
         let t = Instant::now();
         sim.tick(now);
         t.elapsed()
+    }
+
+    thread_local! {
+        /// (Rule (a), @coordinator-opus's ruling) The join rows' members on the session's routing with fixed costs: a 5 ms
+        /// restore, 1 ms a frame and a 30 ms swap, so they decide the same way under any load. Set by the timed rows,
+        /// which then test what sessions do: on the routing's default (off) every lowering re-stepped ~50 frames inline,
+        /// a few ticks over a frame under the full suite's load.
+        static JOIN_SESSION_ROUTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Sets [`JOIN_SESSION_ROUTING`] while it lives, and clears it when it goes, a panic included, so a later join row on
+    /// the same thread runs on its own routing (@fable-reviewer).
+    struct JoinSessionRouting;
+
+    impl JoinSessionRouting {
+        fn on() -> JoinSessionRouting {
+            JOIN_SESSION_ROUTING.with(|r| r.set(true));
+            JoinSessionRouting
+        }
+    }
+
+    impl Drop for JoinSessionRouting {
+        fn drop(&mut self) {
+            JOIN_SESSION_ROUTING.with(|r| r.set(false));
+        }
+    }
+
+    /// The session's routing with the join rows' fixed costs, when [`JOIN_SESSION_ROUTING`] is set.
+    fn join_routing(sim: Sim) -> Sim {
+        if JOIN_SESSION_ROUTING.with(|r| r.get()) {
+            sim.with_session_routing().with_fixed_routing_costs(
+                Some((Duration::from_millis(5), Duration::from_millis(1))),
+                Some(Duration::from_millis(30)),
+            )
+        } else {
+            sim
+        }
     }
 
     /// (M2 F5 D on the switch; F6's row 5, the freeze @coordinator-opus asked measured, ruling A 2026-12-09) A and a
@@ -10768,6 +10843,7 @@ pub(crate) mod tests {
                 .with_event_log(log.clone())
                 .with_diverge(pe_diverge::Config::default(), None)
                 .expect("pe-diverge");
+            let sim = join_routing(sim);
             sims.push((sim, counts, log));
         }
         let mut seen = JoinSeen { planted_mismatches: u64::from(bad_first_history), ..JoinSeen::default() };
@@ -11058,6 +11134,7 @@ pub(crate) mod tests {
                     .with_event_log(log.clone())
                     .with_diverge(pe_diverge::Config::default(), None)
                     .expect("B's pe-diverge");
+                sim = join_routing(sim);
                 seen.e = stamp;
                 sim.join_from_image(a, stamp, now).expect("B's join starts");
                 end = Some(f + after_s * hz);
@@ -11765,7 +11842,9 @@ pub(crate) mod tests {
         #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
         fn a_slow_member_s_entries_30_s_older_than_the_joiner_s_base_reach_it_by_a_history_fetch() {
             // Long enough for the relink to drain (@engine-architect): B's h then ends within 2 s, and its pairs, which
-            // sign nothing above a hole while the gap fills, are in step again.
+            // sign nothing above a hole while the gap fills, are in step again. On the session's routing with fixed
+            // costs ([`JOIN_SESSION_ROUTING`]): the timing bounds below are the session's.
+            let _routing = JoinSessionRouting::on();
             let seen = join_refresh_run(30.0, true, 60, None);
             println!(
                 "history fetch row, 30 s: {seen}; B's indicator while its history job ran {:?}",
@@ -11871,6 +11950,8 @@ pub(crate) mod tests {
         #[test]
         #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
         fn a_slow_member_s_action_lane_held_45_s_drains_and_the_joiner_s_history_fetch_completes() {
+            // On the session's routing with fixed costs ([`JOIN_SESSION_ROUTING`]), as the 30 s row.
+            let _routing = JoinSessionRouting::on();
             let seen = join_refresh_run(40.0, true, 90, Some(Lane::Action));
             println!("history fetch row, Action lane held 45 s: {seen}");
             assert_clean(&seen);
@@ -14843,7 +14924,8 @@ pub(crate) mod tests {
                     .with_transport(Box::new(Port::new(me, hub.clone())), None)
                     .with_stamp_lead(None);
                 if routed && i == 0 {
-                    sim = sim.with_inline_budget_of(Duration::ZERO);
+                    sim =
+                        sim.with_inline_budget_of(Duration::ZERO).with_fixed_routing_costs(None, Some(Duration::ZERO));
                 }
                 sims.push((sim, slot));
             }
@@ -14906,6 +14988,86 @@ pub(crate) mod tests {
         assert_eq!(state(&ra), state(&ia), "routed and inline end at the same world");
     }
 
+    /// (The release swap loop, rule (a); s1runs fz-natural3-20261218T150728Z: 1,902 of A's late changes deferred over
+    /// the budget, each ending in a swap) The routing as sessions set it up ([`Sim::with_session_routing`]), with A's
+    /// costs fixed so it decides the same way under any load: a 5 ms restore and 1 ms a frame, so a roll-back of 4
+    /// frames or more predicts over the 8.3 ms budget, and a swap costing 30 ms. B's messages reach A 100 ms late and B's
+    /// closed hands sweep the balls, so A's late changes are over the budget but cheaper inline than a swap: A defers
+    /// none and swaps none, and both members end at the same world. Red on b44cf0237 (the budget alone decides): A
+    /// defers them, and swaps.
+    #[test]
+    fn under_the_session_s_routing_late_changes_cheaper_than_a_swap_roll_back_inline() {
+        use pe_agree::Node;
+        use pe_seams::Pos;
+        use pe_seams::agree::{Cut, CutRef};
+        use pe_seams::test_util::TestKeys;
+        const FRAMES: u64 = 240;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let still = clock.host_time_of(Frame(150));
+        let keys = TestKeys::new(11, 2);
+        let members = keys.sorted_keys();
+        let line = pe_world::preset::m1_line();
+        let hub = Hub::default();
+        let (a, b) = (keys.key(0), keys.key(1));
+        {
+            let mut d = hub.delay.lock().expect("the delays");
+            d.insert((b, a), 100_000_000);
+            d.insert((a, b), 25_000_000);
+        }
+        let mut sims = Vec::new();
+        for i in 0..2 {
+            let me = keys.key(i);
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let config = crate::genesis::world_node(line, members.clone(), genesis);
+            let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            let replica =
+                crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            let slot = Arc::new(FrameSlot::new());
+            let hands: Arc<dyn pe_seams::HandFeed> =
+                if i == 0 { Arc::new(StillHands([-0.5, 1.0, -0.4])) } else { Arc::new(SweepHands::until(still)) };
+            let budget = Budget::with_share(RATE, 0.0).with_fixed_cost(Duration::from_millis(1));
+            let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), budget)
+                .with_local(me, keys.nonce(i, 0), hands)
+                .with_transport(Box::new(Port::new(me, hub.clone())), None)
+                .with_stamp_lead(None);
+            if i == 0 {
+                sim = sim.with_session_routing().with_fixed_routing_costs(
+                    Some((Duration::from_millis(5), Duration::from_millis(1))),
+                    Some(Duration::from_millis(30)),
+                );
+            }
+            sims.push((sim, slot));
+        }
+        let (mut resimulated, mut deep) = (0u64, 0u64);
+        let mut f = 0;
+        let views = |sims: &[(Sim, Arc<FrameSlot>)]| {
+            (sims[0].1.newest().expect("A's view"), sims[1].1.newest().expect("B's view"))
+        };
+        while f < FRAMES || (views(&sims).0.frame != views(&sims).1.frame && f < FRAMES + 60) {
+            f += 1;
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            let (_, report) = sims[0].0.tick(now).expect("ticked");
+            sims[1].0.tick(now);
+            resimulated += report.advance.resimulated;
+            deep += u64::from(report.advance.changed_from.is_some_and(|c| f.saturating_sub(c.0) >= 4));
+        }
+        let routing = sims[0].0.replica.resim_report().routing;
+        println!("A re-stepped {resimulated} frames; {deep} late changes 4 or more frames behind; {routing:?}");
+        assert_eq!((routing.deferred, routing.swaps), (0, 0), "none deferred, none swapped: {routing:?}");
+        assert!(deep >= 20, "A's late changes were over the budget, and rolled back inline: {deep}, {routing:?}");
+        let (va, vb) = views(&sims);
+        assert_eq!(va.frame, vb.frame);
+        let state = |v: &FrameView| {
+            v.objects
+                .iter()
+                .map(|o| (o.id, o.pos, o.rotation, o.linear_velocity, o.angular_velocity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(state(&va), state(&vb));
+    }
+
     /// (A), the re-run threading fix: the routing row's two members paced at 60 Hz of wall time, A with every rollback
     /// routed to a job and each job on a thread of its own, as a build runs it (`crate::world::ball_pit_threaded`), not
     /// on the simulation thread where pe-app's lockstep rows keep it. A's jobs run on their threads; their swaps go in;
@@ -14960,7 +15122,7 @@ pub(crate) mod tests {
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_stamp_lead(None);
             if i == 0 {
-                sim = sim.with_inline_budget_of(Duration::ZERO);
+                sim = sim.with_inline_budget_of(Duration::ZERO).with_fixed_routing_costs(None, Some(Duration::ZERO));
             }
             sims.push((sim, slot));
         }
@@ -15072,7 +15234,7 @@ pub(crate) mod tests {
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_stamp_lead(None);
             if i == 0 {
-                sim = sim.with_inline_budget_of(Duration::ZERO);
+                sim = sim.with_inline_budget_of(Duration::ZERO).with_fixed_routing_costs(None, Some(Duration::ZERO));
             }
             sims.push((sim, slot));
         }

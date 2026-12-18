@@ -229,6 +229,14 @@ impl Replica for Timed<'_> {
         self.inner.set_inline_budget(budget)
     }
 
+    fn fix_routing_costs(
+        &mut self,
+        resim: Option<(std::time::Duration, std::time::Duration)>,
+        swap: Option<std::time::Duration>,
+    ) {
+        self.inner.fix_routing_costs(resim, swap)
+    }
+
     fn resim_report(&mut self) -> pe_seams::ResimReport {
         self.inner.resim_report()
     }

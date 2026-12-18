@@ -71,7 +71,28 @@ pub struct Resims {
     swaps: VecDeque<Duration>,
     swaps_total: u64,
     swap_ns_max: u64,
+    /// The newest [`SWAP_COSTS`] installs, never drained by a report: each one's time on the driver's thread, the
+    /// frames the live line then re-stepped from T to the present (the deferral's other side, [`Self::defers`]), and
+    /// the present it was taken at ([`SWAP_COST_AGE`]).
+    swap_costs: VecDeque<(u64, u64, Frame)>,
+    /// What a lowering's rebuild (the copy's physics from its image, the transfer and its restore) takes here, before
+    /// any frame is re-stepped (@design-reviewer: the same order as a swap's install).
+    lower_rebuild: Mean,
+    /// A test's fixed swap cost ([`Self::fix_swap`]), in place of the measured one.
+    fixed_swap: Option<Duration>,
+    /// A test's fixed means ([`Self::fix`]): measurements no longer move them, so a row's budget decides the same way
+    /// under any load.
+    fixed: bool,
 }
+
+/// The swap installs [`Resims::swap_cost`] reads: the newest 16, about the last few seconds of a deferral stream.
+pub const SWAP_COSTS: usize = 16;
+
+/// How long a measured swap cost counts, in frames of the present (a minute at 60 Hz): an older one goes, so the
+/// budget alone decides again, and the next change over it defers and measures a swap anew. A cost measured high (a
+/// burst of expensive swaps, or a world since trimmed) would otherwise keep every cheaper change inline for good, with
+/// no swap left to update it (@design-reviewer's Low).
+pub const SWAP_COST_AGE: u64 = 3_600;
 
 /// Keeps the newest [`KEPT`]: the oldest goes first (@engine-architect's nit: a ring, not a shift).
 fn push<T>(v: &mut VecDeque<T>, x: T) {
@@ -97,9 +118,14 @@ impl Resims {
         self.step.0.get_or_insert(step.as_nanos() as f64);
     }
 
-    /// A re-run job's swap installed, taking `took` on the driver's thread.
-    pub fn swapped(&mut self, took: Duration) {
+    /// A re-run job's swap installed, taking `took` on the driver's thread, with `behind` frames from its T to where the
+    /// live line had reached, which the live line re-steps after it.
+    pub fn swapped(&mut self, took: Duration, behind: u64) {
         push(&mut self.swaps, took);
+        if self.swap_costs.len() >= SWAP_COSTS {
+            self.swap_costs.pop_front();
+        }
+        self.swap_costs.push_back((u64::try_from(took.as_nanos()).unwrap_or(u64::MAX), behind, self.present));
         self.swaps_total += 1;
         self.swap_ns_max = self.swap_ns_max.max(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
     }
@@ -125,16 +151,93 @@ impl Resims {
         }
     }
 
+    /// What a swap costs the driver's thread here: its install plus the catch-up re-step from T to the present, at the
+    /// step mean (@fable-reviewer: the live line pays both in the swap's tick). The 90th percentile of the newest
+    /// [`SWAP_COSTS`] (with 16, the second largest), or a test's fixed figure; `None` before the first swap. A high
+    /// percentile, not the mean or the max: the comparison in [`Self::defers`] then errs toward inline, as the user's
+    /// default (no budget) does, and neither one cheap swap nor one pathological one moves it (@engine-architect,
+    /// @fable-reviewer). With fewer than 10 swaps the 90th percentile is the largest, so one high install sets it
+    /// until there are 10 (@fable-reviewer). Only swaps measured within [`SWAP_COST_AGE`] of the present count.
+    pub fn swap_cost(&self) -> Option<Duration> {
+        if let Some(fixed) = self.fixed_swap {
+            return Some(fixed);
+        }
+        let step = self.step.0.unwrap_or(0.0).max(0.0);
+        let fresh = |at: &Frame| self.present.0.saturating_sub(at.0) <= SWAP_COST_AGE;
+        let mut v: Vec<u64> = (self.swap_costs.iter().filter(|(_, _, at)| fresh(at)))
+            .map(|(took, behind, _)| took.saturating_add((step * *behind as f64) as u64))
+            .collect();
+        v.sort_unstable();
+        let i = (v.len() * 9).div_ceil(10).checked_sub(1)?;
+        v.get(i).map(|ns| Duration::from_nanos(*ns))
+    }
+
+    /// (R2, the release swap loop's rule (a), @coordinator-opus's ruling) Whether a late change `frames` deep goes to a
+    /// re-run job rather than rolling back inline: only when its predicted inline cost exceeds both the budget and
+    /// what a swap costs here ([`Self::swap_cost`]). Both land on the driver's thread in one tick, so a deferral never
+    /// trades a smaller hitch for a larger one. Before the first swap is measured the budget alone decides, so the
+    /// first over-budget change defers and its install is measured. The cost can go stale as the world grows while
+    /// everything stays inline; a change deep enough to defer swaps and measures it again.
+    pub fn defers(&self, frames: u64) -> bool {
+        if self.fits_inline(frames) {
+            return false;
+        }
+        match (self.swap_cost(), self.predict(frames)) {
+            (Some(swap), Some(predicted)) => predicted > swap,
+            _ => true,
+        }
+    }
+
+    /// (Rule (a) on a lowering below T; @coordinator-opus's ruling with @fable-reviewer's points) Whether a lowering goes
+    /// ahead: the routing's own test ([`Self::defers`]) on its whole cost, the rebuild (its running mean here; it costs
+    /// more than an ordinary restore) plus re-stepping `frames` frames inline. With no budget (the routing off) or
+    /// costs unknown, always, as every other roll-back is inline then; within the budget, yes; over it, only when a
+    /// swap costs more here, and not before one is measured. Otherwise the change re-runs and swaps, as one above T
+    /// would be deferred. Before the first lowering is measured the rebuild counts 0, so a machine's first lowering is
+    /// judged on its re-step alone (~30 ms under on the laptop; once a session; @engine-architect, @design-reviewer).
+    /// A measured rebuild includes the roll-back's own key restore, which `predict` counts again: the gate errs by
+    /// about one restore toward the swap.
+    pub fn lowers(&self, frames: u64) -> bool {
+        let rebuild = Duration::from_nanos(self.lower_rebuild.ns().unwrap_or(0));
+        let (Some(budget), Some(predicted)) = (self.budget, self.predict(frames)) else { return true };
+        let predicted = predicted + rebuild;
+        if predicted <= budget {
+            return true;
+        }
+        self.swap_cost().is_some_and(|swap| predicted <= swap)
+    }
+
+    /// A lowering's rebuild took `took` on the driver's thread ([`Self::lowers`] adds it to the re-step's prediction).
+    /// A test's fixed costs ([`Self::fix`]) keep it out, as they keep the other means (@fable-reviewer).
+    pub fn lowered(&mut self, took: Duration) {
+        if !self.fixed {
+            self.lower_rebuild.add(took.as_nanos() as f64);
+        }
+    }
+
+    /// (A test's) The swap cost set to this and fixed: [`Self::swap_cost`] answers it whatever was measured.
+    pub fn fix_swap(&mut self, took: Duration) {
+        self.fixed_swap = Some(took);
+    }
+
     /// A late change at `frame`, reported in an advance to `present`.
     pub fn late(&mut self, frame: Frame, present: Frame) {
         self.present = self.present.max(present);
         push(&mut self.late, LateChange { frame, behind: present.0.saturating_sub(frame.0) });
     }
 
+    /// (A test's) The means set to these and fixed: no measurement moves them after.
+    pub fn fix(&mut self, restore: Duration, step: Duration) {
+        (self.restore.0, self.step.0) = (Some(restore.as_nanos() as f64), Some(step.as_nanos() as f64));
+        self.fixed = true;
+    }
+
     /// The live line restored the keyframe at `k` in `restore`, going back from `target`, the frame it had reached;
     /// `objects` are the restored state's awake bodies. An open rollback ends unfinished.
     pub fn rolled_back(&mut self, k: Frame, target: Frame, restore: Duration, objects: u32) {
-        self.restore.add(restore.as_nanos() as f64);
+        if !self.fixed {
+            self.restore.add(restore.as_nanos() as f64);
+        }
         self.end_open(false);
         let ns = u64::try_from(restore.as_nanos()).unwrap_or(u64::MAX);
         self.open = Some(Open { from: k, target, frames: 0, ns, objects, yields: Vec::new() });
@@ -142,7 +245,9 @@ impl Resims {
 
     /// One frame re-stepped on the live line in `took`, with `objects` awake bodies after it.
     pub fn restepped(&mut self, took: Duration, objects: u32) {
-        self.step.add(took.as_nanos() as f64);
+        if !self.fixed {
+            self.step.add(took.as_nanos() as f64);
+        }
         if let Some(o) = &mut self.open {
             o.frames += 1;
             o.ns = o.ns.saturating_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX));
@@ -271,6 +376,78 @@ mod tests {
         assert!(r.fits_inline(100), "no budget: inline");
         r.set_budget(Some(8 * MS));
         assert!(r.fits_inline(3) && !r.fits_inline(4));
+    }
+
+    /// (The release swap loop, rule (a)) A change over the budget defers only while its predicted inline cost exceeds
+    /// what a swap costs here: install plus the catch-up re-step at the step mean, p90 of the newest 16. Before the
+    /// first swap, the budget alone decides. Red (`defers` as the budget alone): the shallow change still defers.
+    #[test]
+    fn a_change_over_the_budget_defers_only_when_inline_costs_more_than_a_swap() {
+        let mut r = Resims::default();
+        r.fix(5 * MS, MS);
+        r.set_budget(Some(8 * MS));
+        assert!(!r.defers(3), "within the budget: inline");
+        assert_eq!(r.swap_cost(), None);
+        assert!(r.defers(6), "no swap measured yet: the budget alone decides");
+        // A 15 ms install, then 5 frames re-stepped from T: 20 ms.
+        r.swapped(15 * MS, 5);
+        assert_eq!(r.swap_cost(), Some(20 * MS));
+        assert!(!r.defers(6), "11 ms inline against a 20 ms swap: inline");
+        assert!(!r.defers(15), "20 ms inline against a 20 ms swap: inline");
+        assert!(r.defers(16), "21 ms inline against a 20 ms swap: deferred");
+        assert!(!r.defers(3), "within the budget, whatever a swap costs");
+    }
+
+    /// The swap cost is a high percentile of the newest 16, so it follows what swaps cost now (@design-reviewer: a
+    /// change mid-run moves the threshold), and neither one cheap install nor one pathological one sets it.
+    /// (Rule (a) on the lowering) `lowers`' outcomes: no budget or unknown costs, yes; within the budget, yes; over it,
+    /// no before a swap is measured, and then yes only when the rebuild and re-step cost no more than a swap.
+    #[test]
+    fn a_lowering_goes_ahead_as_the_routing_would_keep_its_whole_cost_inline() {
+        let mut r = Resims::default();
+        assert!(r.lowers(500), "costs unknown");
+        r.rolled_back(Frame(10), Frame(20), 5 * MS, 3);
+        r.restepped(MS, 3);
+        assert!(r.lowers(500), "no budget: the routing off");
+        r.set_budget(Some(8 * MS));
+        assert!(r.lowers(3), "8 ms within the 8 ms budget");
+        assert!(!r.lowers(10), "over the budget, no swap measured");
+        r.swapped(20 * MS, 0);
+        assert!(r.lowers(15) && !r.lowers(16), "20 ms against a 20 ms swap; 21 ms against it");
+        r.lowered(4 * MS);
+        assert!(r.lowers(11) && !r.lowers(12), "the rebuild's 4 ms counts");
+        r.fix(5 * MS, MS);
+        r.lowered(100 * MS);
+        assert!(r.lowers(11), "fixed costs keep a measured rebuild out");
+    }
+
+    #[test]
+    fn the_swap_cost_is_the_90th_percentile_of_the_newest_16_and_follows_a_change() {
+        let mut r = Resims::default();
+        r.fix(5 * MS, MS);
+        r.set_budget(Some(8 * MS));
+        for _ in 0..15 {
+            r.swapped(10 * MS, 0);
+        }
+        r.swapped(200 * MS, 0);
+        assert_eq!(r.swap_cost(), Some(10 * MS), "one pathological install doesn't set it");
+        assert!(r.defers(30), "35 ms inline against a 10 ms swap: deferred");
+        for _ in 0..16 {
+            r.swapped(40 * MS, 0);
+        }
+        assert_eq!(r.swap_cost(), Some(40 * MS), "the newest 16 only");
+        assert!(!r.defers(30), "35 ms inline against a 40 ms swap: inline");
+        r.swapped(MS, 0);
+        assert_eq!(r.swap_cost(), Some(40 * MS), "one cheap install doesn't move it");
+        // (@design-reviewer's Low) No swap for longer than the age: the measured cost goes, the budget alone decides,
+        // and the next change over it defers and is measured anew.
+        r.late(Frame(SWAP_COST_AGE + 10), Frame(SWAP_COST_AGE + 20));
+        assert_eq!(r.swap_cost(), None, "the costs aged out");
+        assert!(r.defers(30) && r.defers(6), "the budget alone decides again");
+        r.swapped(40 * MS, 0);
+        assert!(!r.defers(30), "measured again");
+        r.fix_swap(5 * MS);
+        assert!(r.defers(6), "a test's fixed figure answers");
     }
 
     #[test]

@@ -1086,6 +1086,18 @@ pub trait Replica: Send {
         let _ = budget;
     }
 
+    /// (A test's) The routing's costs fixed, whatever this machine measures after: the re-sim predictor's restore and
+    /// step means if given, and what a swap costs here if given (the deferral's rule (a)). A row whose routing must
+    /// decide the same way under any load. A replica without the routing ignores it.
+    #[doc(hidden)]
+    fn fix_routing_costs(
+        &mut self,
+        resim: Option<(std::time::Duration, std::time::Duration)>,
+        swap: Option<std::time::Duration>,
+    ) {
+        let _ = (resim, swap);
+    }
+
     /// (S2 v1.32; the re-sim frame budget, replica.md 4.4) What this machine's re-simulations did since the last call,
     /// for a debug display: those that ended, those under way, and the late changes reported. This machine's own
     /// figures, taken with its clock, never world state. Empty by default.
@@ -1288,7 +1300,8 @@ pub struct ResimReport {
 /// The re-sim frame budget's routing totals since the replica started ([`ResimReport::routing`]): the late changes sent
 /// to a re-run job instead of an inline rollback, and those kept inline only because a late pose's preview stood, by
 /// what the live line lacked (hand poses only, or any other entry) and whether the rollback was predicted over the
-/// inline budget or within it. A display tells "not needed" (within) from "refused" (over) by them.
+/// inline budget or within it. A display tells "not needed" (within) from "refused" (over) by them. "Over" means the
+/// routing would have deferred it: over the budget and over what a swap costs here (rule (a)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResimRouting {
     pub deferred: u64,
@@ -1303,6 +1316,10 @@ pub struct ResimRouting {
     /// Frames re-stepped inline by rollbacks for changes below a standing swap's frame, which roll the live line back
     /// to it (not routed; the routing's known limit).
     pub below_swap_frames: u64,
+    /// (Rule (a)) Late changes over the budget kept inline because a swap costs more here, and the swap cost in force
+    /// (install plus catch-up, the 90th percentile of the newest 16, in nanoseconds; 0 with none measured).
+    pub kept_by_swap_cost: u64,
+    pub swap_cost_ns: u64,
 }
 
 /// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy
@@ -1444,6 +1461,11 @@ pub struct RerunStatus {
     pub swapped_hold_frames_max: u64,
     pub swapped_hold_ns_max: u64,
     pub swapped_hold_no_entries: u64,
+    /// (The release swap loop) Late entries below a standing swap's T, at or above the floor, rolled back onto the last
+    /// copy's own state there with T dropping to it, instead of another re-run and swap; and the longest such lowering
+    /// on the live thread (the copy's physics rebuilt, its transfer restored, the roll-back), in nanoseconds.
+    pub lowered: u64,
+    pub lowered_ns_max: u64,
     /// (S2 v1.25) Roots at cuts worked on across calls (C, the 5-minute absence): the slices of re-step paused or
     /// resumed and the frames they stepped, the longest such slice (wall time, including its restores and saves, and
     /// frames), the works dropped (a lineage or epoch change, a replay, a cut no longer asked for), and the cut's frame

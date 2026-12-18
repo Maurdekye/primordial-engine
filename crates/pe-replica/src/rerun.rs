@@ -683,6 +683,21 @@ pub struct RerunCounts {
     /// Roll-backs refused because every key from the floor's base to the target was in a standing swap's replaced
     /// interval (each also a fault, its change kept as lost): none in normal flow (the roll-back ticket).
     pub rollback_replaced: u64,
+    /// Late entries below a standing swap's T, at or above the floor, rolled back onto the last copy's own state there,
+    /// T dropping to it, instead of another re-run and swap (the release swap loop).
+    pub lowered: u64,
+    /// The longest lowering on the live thread, in nanoseconds, and the most frames one left the live line to re-step
+    /// (from its copy state's frame to where the live line had reached).
+    pub lowered_ns_max: u64,
+    pub lowered_frames_max: u64,
+    /// Lowerings refused because the restored state's root wasn't the copy's at k; those with no copy root at k to
+    /// check against; and those whose roll-back didn't land on k's key (k's key wasn't saved: an older key, or none).
+    pub lowered_mismatches: u64,
+    pub lowered_unchecked: u64,
+    pub lowered_off_key: u64,
+    /// (Rule (a) on the lowering) Lowerings not taken because their re-step was predicted to cost more than a swap here:
+    /// the change re-ran instead.
+    pub lowered_over_swap: u64,
     /// The re-sim frame budget's R2 (replica.md 4.4): changes at or above the floor whose re-simulation was predicted
     /// over the inline budget, sent to a job instead of an inline rollback.
     pub deferred: u64,
@@ -696,12 +711,14 @@ pub struct RerunCounts {
     pub deferred_dropped: u64,
     /// R2's preview counts (@fable-reviewer's condition, @coordinator-opus's ruling (A)): changes that stayed inline
     /// only because a late pose's preview stood (routing refuses under one), by what the live line lacked (hand poses
-    /// only, or any other entry among them) and whether the rollback was predicted over the inline budget (it would
-    /// have gone to a job) or within it (inline anyway).
+    /// only, or any other entry among them) and whether the routing would have sent it to a job (over: over the budget
+    /// and over what a swap costs here, rule (a)) or not (within: inline anyway).
     pub kept_pose_over: u64,
     pub kept_pose_within: u64,
     pub kept_other_over: u64,
     pub kept_other_within: u64,
+    /// (Rule (a)) Late changes over the inline budget kept inline because a swap costs more here.
+    pub kept_by_swap_cost: u64,
     /// R2's known limit: frames re-stepped inline by rollbacks for changes below a standing swap's T, which roll the
     /// live line back to T (P3's path, not routed).
     pub below_swap_frames: u64,
