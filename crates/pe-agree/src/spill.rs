@@ -5,7 +5,8 @@
 //! re-run job still needs the frames it reads, so every frame `Node::trim` drops from memory is first appended here
 //! (in the spill: pending or on disk, for a threaded one), and the replica reads it back through `entries_spilled`
 //! and `entries_of_set`. A cache, not a record: nothing is synced, and a crash loses it with the session, so it never
-//! needs recovering. A new spill starts in a folder of its own, and dropping it removes its files and the folder. A crash leaves them, for the app's start-up sweep.
+//! needs recovering. A new spill starts in a folder of its own, and dropping it removes its files and the folder. A
+//! crash leaves them, for the app's start-up sweep.
 //!
 //! - **Records:** (frame, length, `SignedEntry::encode`) appended to segment files `spill-<n>.log`, each up to
 //!   [`SEGMENT_BYTES`]. One append (a frame's entries from one trim) is one write, and its records sit together: a

@@ -35,7 +35,7 @@
 //!   `disk_slow`: the time agreement's disk stores (the spill and the deferred entries' store) spent in file calls that
 //!   second, its worst tick's, and the calls over 5 ms (`Agreement::disk_io`; the agreement-tick stalls item). Then a
 //!   threaded spill's writer thread, off the simulation thread: `disk_writer_ms` and `disk_writer_max_ms`, its time
-//!   that second and its longest create, append or remove; `spill_pending_kb`, what it hasn't written yet; and
+//!   that second and its worst tick's (a held write shows in the second it ends); `spill_pending_kb`, what it hasn't written yet; and
 //!   `spill_overflows`, appends refused past its pending cap (the spill broke on a slow disk, not a failed call).
 //! - `long`: one per tick longer than `PE_TICK_TRACE_MS` (default 50), with its every phase. `cpu_ms` against
 //!   `tick_ms` says whether the thread ran or waited: descheduled, or blocked on the console, a lock or the disk.
@@ -240,7 +240,9 @@ impl TickTrace {
         s.disk_slow += disk.over_5ms();
         let w = &disk.spill_writer;
         s.disk_writer_ns += w.ns();
-        s.disk_writer_max_ns = s.disk_writer_max_ns.max(w.write.max_ns.max(w.create.max_ns).max(w.remove.max_ns));
+        // The writer's running longest call can't be taken apart by second: its worst tick's time instead, as
+        // `disk_max_ms` (@engine-architect).
+        s.disk_writer_max_ns = s.disk_writer_max_ns.max(w.ns());
         s.swaps += t.swaps.saturating_sub(swaps);
         s.swap_max_us = s.swap_max_us.max(t.swap_max_us);
         s.inputs += t.inputs.saturating_sub(inputs);
@@ -712,6 +714,42 @@ mod tests {
         let rest = " disk_writer_ms=0.0 disk_writer_max_ms=0.0 spill_pending_kb=0 spill_overflows=0";
         assert!(secs[0].ends_with(&format!(" disk_ms=1.2 disk_max_ms=0.0 disk_slow=0{rest}")), "{}", secs[0]);
         assert!(secs[1].ends_with(&format!(" disk_ms=1907.2 disk_max_ms=1906.0 disk_slow=2{rest}")), "{}", secs[1]);
+    }
+
+    /// (@engine-architect's fold on step 2) A threaded spill's writer: each second's line carries that second's writer
+    /// time and its worst tick's, which drop again once a held write is past, and the pending bytes and overflows as
+    /// they stand at the second's end.
+    #[test]
+    fn a_second_carries_its_own_writer_time_not_the_session_s() {
+        let exe = std::env::current_exe().expect("the test executable");
+        let path = exe.parent().expect("its folder").join(format!("pe-tick-trace-writer-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut t = TickTrace::create(&path, 50, 60).expect("a trace");
+        let phases = PhaseTimes::default();
+        let mut disk = DiskIo::default();
+        for f in 0..180u64 {
+            // The writer appends 100 us a tick; at frame 70 one write held 2 s. 2 KB pending, 3 KB in the last second,
+            // and an overflow from frame 150.
+            disk.spill_writer.write.add(if f == 70 { 2_000_000_000 } else { 100_000 });
+            disk.spill_pending_bytes = if f < 120 { 2048 } else { 3072 };
+            disk.spill_overflows = u64::from(f >= 150);
+            let at = Tick { disk, ..tick(f, 1, f as i64 * 1000 / 60) };
+            t.record(&Before::take(&phases, 0), &phases, 0, at);
+        }
+        drop(t);
+        let text = std::fs::read_to_string(&path).expect("the trace");
+        let _ = std::fs::remove_file(&path);
+        let secs: Vec<&str> = text.lines().filter(|l| l.starts_with("sec ")).collect();
+        assert_eq!(secs.len(), 3, "{text}");
+        // Second 0 has 59 ticks after the first, whose totals have no tick before them.
+        let want = [
+            " disk_writer_ms=5.9 disk_writer_max_ms=0.1 spill_pending_kb=2 spill_overflows=0",
+            " disk_writer_ms=2005.9 disk_writer_max_ms=2000.0 spill_pending_kb=2 spill_overflows=0",
+            " disk_writer_ms=6.0 disk_writer_max_ms=0.1 spill_pending_kb=3 spill_overflows=1",
+        ];
+        for (line, w) in secs.iter().zip(want) {
+            assert!(line.ends_with(w), "{line}");
+        }
     }
 
     /// The thread's CPU time moves while it works. It works until the reading moves, for up to 10 s of wall time, not

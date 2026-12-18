@@ -1536,7 +1536,7 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     from memory is in the spill, pending or on disk; a pending one is read from memory, a written one from its file
     on the simulation thread. Its writer's calls are timed apart (`DiskIo::spill_writer`). A writer behind by more
     than 64 MiB (`PENDING_CAP_BYTES`, about 15 minutes at the largest measured rate, far past a 2 s stall) breaks the
-    spill, never blocks it; the trace's `sec` line writes the writer's time and longest call, what it hasn't written
+    spill, never blocks it; the trace's `sec` line writes the writer's time that second and its worst tick's, what it hasn't written
     (`spill_pending_kb`) and the appends refused past the cap (`spill_overflows`). That sizing is for the steady rate:
     after a long return the trim can append up to `TRIM_PER_TICK` entries a tick, about 1 MB [I], so a disk held
     through such a catch-up could fill the cap in about a second and break the spill for the session, where the
