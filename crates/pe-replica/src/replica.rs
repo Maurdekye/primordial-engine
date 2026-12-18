@@ -1897,9 +1897,12 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// ([`Self::kept_line_from`]; a second such cut re-bases too), and a later floor move onto a frame there finds no
     /// live key by design. It ends with the re-run.
     kept_line: Option<(Frame, Frame)>,
-    /// (M2 F6 E) The lowest late entry of the swaps whose T stands: the replaced line's ring keys above it and below T
-    /// lack it, and go when T is released ([`Self::move_floor_to`]), whatever the floor did meanwhile.
-    t_line_from: Option<Frame>,
+    /// (M2 F6 E; intervals, the shallow-deferral ticket) The frames whose kept states are a standing swap's replaced
+    /// line's, one half-open interval `[low + 1, T)` per swap (from 0 with no late entry noted), sorted and merged: the
+    /// ring keys there lack that swap's late entries. Each goes with its keys once the floor is past its T and no job
+    /// reaches below it ([`Self::prune_replaced`]), whatever the floor did meanwhile; the frames between them are the
+    /// live line's, stepped after one swap and at or below the next one's late entry.
+    replaced: Vec<(Frame, Frame)>,
     /// (A): the swap's records a kept re-base's span replaced, until a cut holding the left-out entries restores them.
     swap_kept: SwapKept,
     /// (A): the lowest frame whose step records a restore corrected since the last advance's report
@@ -2340,7 +2343,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             swap_at_floor: false,
             rebase_below_t: false,
             kept_line: None,
-            t_line_from: None,
+            replaced: Vec::new(),
             swap_kept: SwapKept::default(),
             kept_corrected: None,
             swap_within: None,
@@ -2462,9 +2465,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// re-run starts there (@fable-reviewer). Derived states are made above the floor too, from keys the age policy
     /// thins in a stall. None above a late entry while its re-run is under way, before the swap: the live line's
     /// keyframe there lacks it, so it is no base for anything that follows, and a derived state is valid by its birth
-    /// (the valid tail's feed gap). Nor below the swap's T while it stands: the old line's keys there stay in the ring
-    /// until T's release drops them ([`Self::move_floor_to`]), and the age trim can hand them over first; they lack
-    /// the late entries too (@fable-reviewer's Low). The rules are [`Self::key_current`]'s.
+    /// (the valid tail's feed gap). Nor in a standing swap's replaced interval: the old line's keys there stay in the
+    /// ring until the interval is pruned ([`Self::prune_replaced`]), and the age trim can hand them over first; they
+    /// lack the late entries too (@fable-reviewer's Low). The rules are [`Self::key_current`]'s.
     fn derive(&mut self, dropped: Vec<(Frame, Key<W::Saved>)>) {
         if self.horizon.is_none() {
             return;
@@ -2492,12 +2495,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// Whether the live line's key at `k` still holds what the set has below `k`, by what happened since it was saved:
     /// the rules a derived state is born under ([`Self::derive`]), and the settled state's for a ring key
     /// ([`Self::settled_key`]). Not under my own predicted code (C4) or a late pose's preview (`set`); not above a
-    /// late entry whose re-run hasn't swapped in, nor below a standing swap's T (the old line's keys).
+    /// late entry whose re-run hasn't swapped in, nor in a standing swap's replaced interval (the old line's keys).
     fn key_current(&self, k: Frame, key: &Key<W::Saved>) -> bool {
-        !(self.preview_at_or_below(k)
-            || key.set
-            || (self.rerun_late && k > self.rerun_low)
-            || self.rerun_floor.is_some_and(|(t, _)| k < t))
+        !(self.preview_at_or_below(k) || key.set || (self.rerun_late && k > self.rerun_low) || self.replaced_at(k))
     }
 
     /// The kept policy's window, from the present, and its byte cap, applied to the derived states; the one at the
@@ -3690,6 +3690,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // the covered cuts' vectors at T1 go with it: `rerun_root` folds each cut's set again, to T.
         self.swap_exact = (self.rerun_floor.is_none() || self.swap_exact) && job_low >= self.floor_frame();
         self.rerun_floor = Some((t, root));
+        self.note_replaced(job_low, t);
         self.rerun_live_rebased = false;
         // (ii): T's key is pinned from the install on, replacing an earlier T's pin.
         self.pin_floor(self.floor_frame());
@@ -3838,7 +3839,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.reruns.note_peak = self.reruns.note_peak.max(left);
         self.counters.corrections += 1;
         self.swapped = Some((low, t));
-        self.t_line_from = Some(self.t_line_from.map_or(low, |f| f.min(low)));
         self.rerun_low = Frame(u64::MAX);
         Installed::Done
     }
@@ -3870,7 +3870,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.cut_vectors.clear();
         self.rerun_wanted.clear();
         self.rerun_floor = None;
-        self.t_line_from = None;
+        self.replaced.clear();
         self.kept_line = None;
         self.reset_swap_kept();
         self.rerun_passed.clear();
@@ -4784,11 +4784,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.rerun_floor.map(|(f, _)| f)
     }
 
-    /// (M2 F6 E, a test's probe) The lowest late entry of the swaps whose T stands: kept states above it and below
-    /// [`Self::rerun_floor`] are the replaced line's, never served.
+    /// (M2 F6 E, a test's probe) The lowest late entry of the replaced intervals standing (`u64::MAX` for one with none
+    /// noted): the hull's low. Kept states in the intervals ([`Self::replaced_intervals`]) are the replaced line's,
+    /// never served; those between them are the live line's.
     #[doc(hidden)]
     pub fn t_line_from(&self) -> Option<Frame> {
-        self.t_line_from
+        let (a, _) = *self.replaced.first()?;
+        Some(a.0.checked_sub(1).map_or(Frame(u64::MAX), Frame))
+    }
+
+    /// (A test's probe) The replaced intervals, `[low + 1, T)` each ([`Self::replaced_at`]).
+    #[doc(hidden)]
+    pub fn replaced_intervals(&self) -> Vec<(Frame, Frame)> {
+        self.replaced.clone()
+    }
+
+    /// (A test's probe) The fold's marks and the set cursor's marks held now.
+    #[doc(hidden)]
+    pub fn mark_counts(&self) -> (usize, usize) {
+        (self.fold_marks.len(), self.set_marks.len())
     }
 
     /// A measurement's hook (R3's split, @engine-architect): the parts of a root at the live frame, timed one by one, as
@@ -5130,10 +5144,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // (M2 F6 E) Between a standing swap's late entry and its T the ring's keys are the replaced line's: no root of
         // the live line can be had from them.
-        if let (Some((t, _)), Some(low)) = (self.rerun_floor, self.t_line_from)
-            && frame > low
-            && frame < t
-        {
+        if self.replaced_at(frame) {
             return None;
         }
         let key = self.ring.get(frame)?.clone();
@@ -6116,10 +6127,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // (M2 F6 E, @engine-architect) Served near the ask: where no kept state is at the newest grid frame at or below
         // the bound (the ring thins with age, and derived states are one per slot), that frame re-stepped with the
-        // source's set there from the newest kept state below it, rather than a state far below the ask. A bound in a
-        // standing swap's replaced span takes the newest grid frame at or below its late entry instead.
-        let top = if self.replaced_at(bound) { self.t_line_from.map(|low| low.min(bound)) } else { Some(bound) };
-        let g = top.map(|top| Frame(top.0 / every * every));
+        // source's set there from the newest kept state below it, rather than a state far below the ask. That grid frame
+        // is the newest one outside every replaced interval: one that falls in an interval walks down below its late
+        // entry, and on (@fable-reviewer's Low on intervals v1).
+        let mut g = Some(Frame(bound.0 / every * every));
+        while let Some((a, _)) = g.and_then(|x| self.replaced_interval(x)) {
+            g = a.0.checked_sub(1).map(|t| Frame(t / every * every));
+        }
         let mut near = None;
         if let Some(g) = g
             && !self.replaced_at(g)
@@ -6164,26 +6178,73 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 .any(|(k, key)| fits(k, &key.vector))
     }
 
-    /// (M2 F6 E, @engine-architect's ruling on row 2) Whether the kept and held states at `f` are a standing swap's
-    /// replaced line's: above the swaps' lowest late entry (`t_line_from`, a late entry stamped there changes no state
-    /// at or below it) and below T. Those go when T is released ([`Self::move_floor_to`]), so they are never served;
-    /// a state at or below the late entry, or at or above T, is the live line's. With no late entry noted, every frame
-    /// below T (as before the ruling).
+    /// (M2 F6 E, @engine-architect's ruling on row 2; intervals, the shallow-deferral ticket) Whether the kept and held
+    /// states at `f` are a standing swap's replaced line's: `f` lies in one swap's `[low + 1, T)` (a late entry stamped
+    /// `low` changes no state at or below it; every frame below T with no late entry noted). Those go with their
+    /// interval ([`Self::prune_replaced`]), so they are never served; a state between two intervals was stepped by the
+    /// live line after the earlier swap and is at or below the later one's late entry, and one at or above T is the
+    /// live line's.
     fn replaced_at(&self, f: Frame) -> bool {
-        let Some((t, _)) = self.rerun_floor else { return false };
-        f < t && self.t_line_from.is_none_or(|low| f > low || low == Frame(u64::MAX))
+        self.replaced_interval(f).is_some()
     }
 
-    /// The frames [`Self::replaced_at`] holds, `a..=b` ([`RerunStatus::replaced`]): above the swaps' lowest late
-    /// entry (every frame with none noted) and below T. `None` with no swap standing, or when that leaves no frame.
+    /// The replaced interval `[a, b)` holding `f`, if any.
+    fn replaced_interval(&self, f: Frame) -> Option<(Frame, Frame)> {
+        let i = self.replaced.partition_point(|(_, b)| *b <= f);
+        self.replaced.get(i).copied().filter(|(a, _)| *a <= f)
+    }
+
+    /// The frames the replaced intervals span, `a..=b` ([`RerunStatus::replaced`]): from the lowest interval's first
+    /// frame to the newest one's last. The hull, not each interval: a frame between two of them may be served. `None`
+    /// with none standing.
     fn replaced_span(&self) -> Option<(Frame, Frame)> {
-        let (t, _) = self.rerun_floor?;
-        let last = t.0.checked_sub(1)?;
-        let first = match self.t_line_from {
-            Some(low) if low != Frame(u64::MAX) => low.0.checked_add(1)?,
-            _ => 0,
-        };
-        (first <= last).then_some((Frame(first), Frame(last)))
+        let (a, _) = *self.replaced.first()?;
+        let (_, b) = *self.replaced.last()?;
+        Some((a, Frame(b.0.checked_sub(1)?)))
+    }
+
+    /// A swap installed with its late entries from `low` (`u64::MAX`: none noted) and its frame `t`: its replaced
+    /// interval `[low + 1, t)` goes in. An earlier interval above `t` (a back-to-back swap parked lower) is cut at `t`:
+    /// the install dropped the ring's keys above it, and the live line's keys there are made from now on.
+    fn note_replaced(&mut self, low: Frame, t: Frame) {
+        for (_, b) in &mut self.replaced {
+            *b = (*b).min(t);
+        }
+        let a = if low == Frame(u64::MAX) { Frame(0) } else { Frame(low.0.saturating_add(1)) };
+        self.replaced.push((a, t));
+        self.replaced.retain(|(a, b)| a < b);
+        self.replaced.sort_unstable();
+        let mut merged: Vec<(Frame, Frame)> = Vec::with_capacity(self.replaced.len());
+        for (a, b) in self.replaced.drain(..) {
+            match merged.last_mut() {
+                Some((_, end)) if a <= *end => *end = (*end).max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        self.replaced = merged;
+    }
+
+    /// The floor moved to `at`: each replaced interval whose T is below it, with no job reaching below that T (none
+    /// running, pending or following up from under it), goes with the ring's keys in it. No on-loop rollback reaches
+    /// it then, and no job needs its keys, so none of them is served, derived or taken as the settled state after
+    /// this (@design-reviewer's constraint: a key is excluded exactly as long as its interval stands). Nor while the
+    /// ring pins a key in it (the floor's base, `pin_floor`, when the newest key at or below the floor is a replaced
+    /// one): `drop_range` keeps pinned keys, so the interval stays until the pin has left it (@engine-architect's
+    /// Medium), and the key is never current meanwhile.
+    fn prune_replaced(&mut self, at: Frame) {
+        let running = self.rerun.is_some().then(|| self.job_low());
+        let lows = [running, self.rerun_pending, self.rerun_followup];
+        let needed = |t: Frame| lows.iter().flatten().any(|low| *low < t);
+        let pinned = self.ring.pinned();
+        let mut kept = Vec::with_capacity(self.replaced.len());
+        for (a, b) in std::mem::take(&mut self.replaced) {
+            if b < at && !needed(b) && !pinned.iter().any(|p| (a..b).contains(p)) {
+                self.ring.drop_range(a, b);
+            } else {
+                kept.push((a, b));
+            }
+        }
+        self.replaced = kept;
     }
 
     /// Whether [`Self::hold_at`]'s candidate at `f` passes the checks a served state must, and its heads then.
@@ -6646,7 +6707,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.lineage += 1;
-        let old = self.time_floor;
         self.time_floor = at;
         self.ring.settle_through(at);
         self.pin_floor(at);
@@ -6660,19 +6720,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.imported.is_some_and(|i| i.0.frame < at) {
             self.imported = None;
         }
+        // (Intervals, the shallow-deferral ticket) Each replaced interval goes with its keys once the floor is past its
+        // T and no job reaches below that T, while later swaps keep the line standing: a line that never ends (a
+        // deferring member's) holds only the intervals the floor hasn't passed. The keys between them were the live
+        // line's all along.
+        self.prune_replaced(at);
         // (M2 F6 E, @engine-architect) The swap's line ends once the floor is strictly above T with no job left (none
         // running, pending or following up): no on-loop rollback reaches T then, and no job needs its pin. The replaced
-        // line's keys below T go, from above the lowest late entry of the swaps (`t_line_from`), not only from the
-        // last floor: the time floor moved under T many times, and a replaced key left below it would pass the derive
-        // and settled-state rules once T is gone. T's pin, the kept line and the copy's passed states go with them.
+        // line's keys below T went with their intervals just above (each interval's T is at or below T, so none is
+        // left but one a pin keeps): the time floor moved under T many times, and a replaced key left below it would
+        // pass the derive and settled-state rules once T is gone. T's pin, the kept line and the copy's passed states
+        // go with them.
         if let Some((t, _)) = self.rerun_floor
             && at > t
             && self.rerun.is_none()
             && self.rerun_pending.is_none()
             && self.rerun_followup.is_none()
         {
-            let from = self.t_line_from.take().map_or(old, |f| Frame(f.0.saturating_add(1)).min(old));
-            self.ring.drop_range(from, t);
+            // An interval a pin kept (`prune_replaced`) outlives the line: `replaced_at` reads only the intervals, and a
+            // later floor move takes it once the pin has left it (@design-reviewer's and @fable-reviewer's Low).
             self.rerun_floor = None;
             self.kept_line = None;
             self.reset_swap_kept();
@@ -9670,6 +9736,13 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             source.keep_from(tail);
             // L2: a swapped copy's states below the tail serve no history any more.
             self.rerun_states.retain(|f, _| *f >= tail);
+            // (The shallow-deferral ticket) Nor do the fold's marks below the tail the source was just told: the base
+            // search reads them from the told tail up, the fold restarts at the mark at the tail, and `set_at` reads from
+            // the tail. Trimmed here, at the report, never against a tail computed later (@fable-reviewer): a change
+            // arriving in between has bases down to the told tail, and a mark the fold passed isn't made again.
+            if self.fold_marks.first_key_value().is_some_and(|(k, _)| *k < tail) {
+                self.fold_marks = self.fold_marks.split_off(&tail);
+            }
         }
         self.rerun_tick(present, &*source);
         // The re-run counts as this advance left them, its job's start, report or end included (@neon-reviewer).
@@ -10721,30 +10794,108 @@ mod f6e_tests {
         }
     }
 
-    /// (@api-eng's swap-wait term) `RerunStatus::replaced` names exactly the frames `replaced_at` holds: none with no
-    /// swap standing; above the swaps' lowest late entry and below T; every frame below T with no late entry noted (or
-    /// the sentinel); none when the late entry is at or above T's frame less one.
+    /// (@api-eng's swap-wait term; intervals, the shallow-deferral ticket) `replaced_at` holds exactly each swap's
+    /// `[low + 1, T)` (every frame below T with no late entry noted), merged where they overlap or touch, an earlier
+    /// interval cut at a later swap's lower T; `RerunStatus::replaced` names their hull, and the probe `t_line_from` the
+    /// lowest late entry (the sentinel with none noted).
     #[test]
-    fn the_replaced_span_is_the_frames_replaced_at_holds() {
-        let mut live = replica();
-        let cases = [
-            (None, None, None),
-            (Some(256), Some(150), Some((151, 255))),
-            (Some(256), None, Some((0, 255))),
-            (Some(256), Some(u64::MAX), Some((0, 255))),
-            (Some(256), Some(255), None),
-            (Some(0), None, None),
+    fn the_replaced_intervals_are_the_frames_replaced_at_holds() {
+        type Case = (&'static [(u64, u64)], &'static [(u64, u64)], Option<(u64, u64)>, Option<u64>);
+        let cases: [Case; 8] = [
+            (&[], &[], None, None),
+            (&[(150, 256)], &[(151, 256)], Some((151, 255)), Some(150)),
+            (&[(u64::MAX, 256)], &[(0, 256)], Some((0, 255)), Some(u64::MAX)),
+            (&[(255, 256)], &[], None, None),
+            // Two swaps, the second's late entry above the first's T: the frames between are the live line's.
+            (&[(150, 200), (220, 256)], &[(151, 200), (221, 256)], Some((151, 255)), Some(150)),
+            // The second's late entry below the first's T: one interval.
+            (&[(150, 200), (180, 260)], &[(151, 260)], Some((151, 259)), Some(150)),
+            // Touching: [151, 200) and [200, 240).
+            (&[(150, 200), (199, 240)], &[(151, 240)], Some((151, 239)), Some(150)),
+            // A back-to-back swap parked lower: the first is cut at the second's T.
+            (&[(150, 256), (220, 230)], &[(151, 230)], Some((151, 229)), Some(150)),
         ];
-        for (t, low, want) in cases {
-            live.rerun_floor = t.map(|t| (Frame(t), Hash([1; 32])));
-            live.t_line_from = low.map(Frame);
-            let span = live.rerun_status().replaced;
-            assert_eq!(span, want.map(|(a, b)| (Frame(a), Frame(b))), "T {t:?}, low {low:?}");
+        for (swaps, want, span, low) in cases {
+            let mut live = replica();
+            for &(low, t) in swaps {
+                live.rerun_floor = Some((Frame(t), Hash([1; 32])));
+                live.note_replaced(Frame(low), Frame(t));
+            }
+            let got: Vec<(u64, u64)> = live.replaced_intervals().iter().map(|(a, b)| (a.0, b.0)).collect();
+            assert_eq!(got, want, "{swaps:?}");
+            assert_eq!(live.rerun_status().replaced, span.map(|(a, b)| (Frame(a), Frame(b))), "{swaps:?}");
+            assert_eq!(live.t_line_from(), low.map(Frame), "{swaps:?}");
             for f in 0..300 {
-                let inside = span.is_some_and(|(a, b)| (a.0..=b.0).contains(&f));
-                assert_eq!(live.replaced_at(Frame(f)), inside, "frame {f}, T {t:?}, low {low:?}");
+                let inside = want.iter().any(|(a, b)| (*a..*b).contains(&f));
+                assert_eq!(live.replaced_at(Frame(f)), inside, "frame {f}, {swaps:?}");
             }
         }
+    }
+
+    /// (Intervals, the shallow-deferral ticket) A floor move prunes each interval whose T it passed, unless a job
+    /// reaches below that T, and with it exactly the ring's keys inside it (@design-reviewer's constraint): the keys
+    /// between intervals, and those of an interval still standing, stay.
+    #[test]
+    fn an_interval_goes_with_exactly_its_keys_once_the_floor_passes_it_and_no_job_reaches_below() {
+        let mut s = source();
+        let mut live = replica();
+        live.advance(Frame(256), &mut s);
+        let before: Vec<Frame> = live.ring.frames().collect();
+        let pinned = live.ring.pinned();
+        let gone = |a: u64, b: u64| move |f: &Frame| (a..b).contains(&f.0);
+        assert!(before.iter().any(gone(151, 180)), "the row drops a key: {before:?}");
+        assert!(before.iter().any(gone(200, 230)) && before.iter().any(gone(180, 200)), "{before:?}");
+        live.rerun_floor = Some((Frame(230), Hash([1; 32])));
+        live.replaced = vec![(Frame(151), Frame(180)), (Frame(200), Frame(230))];
+        // A pending change at 185 reaches below the second interval's T, not below the first's.
+        live.rerun_pending = Some(Frame(185));
+        live.prune_replaced(Frame(190));
+        assert_eq!(live.replaced, vec![(Frame(200), Frame(230))], "the first goes, the second's T is above the floor");
+        let after: Vec<Frame> = live.ring.frames().collect();
+        let want: Vec<Frame> = before.iter().copied().filter(|f| !gone(151, 180)(f) || pinned.contains(f)).collect();
+        assert_eq!(after, want, "exactly the first interval's keys go");
+        // The floor past 230, but the pending change at 185 reaches below it: it stands.
+        live.prune_replaced(Frame(240));
+        assert_eq!(live.replaced, vec![(Frame(200), Frame(230))], "a job below its T keeps it");
+        live.rerun_pending = Some(Frame(231));
+        live.prune_replaced(Frame(240));
+        assert!(live.replaced.is_empty());
+        let last: Vec<Frame> = live.ring.frames().collect();
+        let want: Vec<Frame> = want.into_iter().filter(|f| !gone(200, 230)(f) || pinned.contains(f)).collect();
+        assert_eq!(last, want, "then its keys go, and those between the two stay");
+        assert!(!live.replaced_at(Frame(210)) && !live.replaced_at(Frame(160)));
+        // (@engine-architect's Medium) An interval whose key is pinned (the floor's base when the newest key at or
+        // below the floor is a replaced one) stays through the floor's move, its key never current, until the pin
+        // leaves it. Red before: the interval went, the pinned key stayed in the ring and counted as current.
+        // No job reaches below it now (the pending change at 231 above would keep it on its own).
+        live.rerun_pending = None;
+        let key = *last.iter().rev().find(|f| f.0 < 250 && !pinned.contains(f)).expect("a key below 250");
+        let end = Frame(key.0 + 1);
+        live.replaced = vec![(key, end)];
+        live.rerun_floor = Some((end, Hash([1; 32])));
+        live.ring.pin([key]);
+        live.prune_replaced(Frame(256));
+        assert_eq!(live.replaced, vec![(key, end)], "a pinned key keeps its interval");
+        let k = live.ring.get(key).cloned().expect("the pinned key stays");
+        assert!(!live.key_current(key, &k), "and is never current");
+        live.ring.pin(pinned.clone());
+        live.prune_replaced(Frame(256));
+        assert!(live.replaced.is_empty() && live.ring.get(key).is_none(), "the pin gone, both go");
+        // (@design-reviewer's and @fable-reviewer's Low) The line's end leaves such an interval standing: the floor
+        // moves to 248 with no ring key in [240, 248], so the floor's base pin lands on a key inside [key, 240), the
+        // swap's T (240) is passed and no job runs. Red before: a debug assert, and in release the interval cleared.
+        live.ring.pin([]);
+        live.ring.drop_range(Frame(240), Frame(257));
+        let key = *live.ring.frames().collect::<Vec<_>>().iter().rev().find(|f| f.0 < 240).expect("a key below 240");
+        live.replaced = vec![(key, Frame(240))];
+        live.rerun_floor = Some((Frame(240), Hash([1; 32])));
+        assert_eq!(live.floor_frame(), Frame(0), "the floor is still the pit's");
+        live.move_floor_to(Frame(248));
+        assert_eq!(live.ring.pinned(), vec![key], "the floor's base is the replaced key");
+        assert_eq!(live.rerun_floor, None, "the line ended");
+        assert_eq!(live.replaced, vec![(key, Frame(240))], "the pinned interval outlives it");
+        let k = live.ring.get(key).cloned().expect("the pinned key stays");
+        assert!(!live.key_current(key, &k), "and is never current");
     }
 
     /// A late ball stamped `at`, reported as a change.
@@ -10929,7 +11080,7 @@ mod f6e_tests {
         live.imported = Some((cut, Hash([0; 32])));
         for swap in [None, Some((Frame(256), Hash([1; 32])))] {
             live.rerun_floor = swap;
-            live.t_line_from = swap.map(|_| Frame(150));
+            live.replaced = swap.map(|(t, _)| vec![(Frame(151), t)]).unwrap_or_default();
             for least in [Frame(149), Frame(160)] {
                 assert_eq!(live.hold_within(Frame(224), Some(least), &s), HoldAt::Nothing, "{swap:?} {least:?}");
             }

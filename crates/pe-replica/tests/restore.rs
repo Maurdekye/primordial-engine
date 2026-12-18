@@ -8341,3 +8341,215 @@ fn after_a_history_swap_a_fill_below_its_base_is_noted_from_the_image_s_heads() 
     assert_eq!(status(&live).lacked_from, Some(Frame(42)), "the fill is noted lacked at its stamp");
     assert_eq!(live.reruns().lacked_noted - noted, 1, "exactly the fill, read from the image's heads");
 }
+
+// ---- Replaced intervals (the shallow-deferral ticket): a line that never ends ----
+
+/// What [`long_line`] saw.
+#[derive(Debug)]
+struct LongLine {
+    /// The largest lag of the tail told to the source behind the horizon given it, after the first `HORIZON` frames.
+    tail_lag_max: u64,
+    /// The last tail told, and the horizon then.
+    tail: u64,
+    horizon: u64,
+    /// The fold's and the set cursor's marks at the half-way sample and at the end.
+    marks_half: (usize, usize),
+    marks_end: (usize, usize),
+    /// The most replaced intervals standing at once.
+    intervals_max: usize,
+    swaps: u64,
+    /// The agreed state's frame at the end.
+    agreed: u64,
+    /// Holds at grid frames between intervals checked equal to the oracle's, and forks at the agreed state checked
+    /// stepping to the oracle's roots (every 600 frames).
+    served: u64,
+    forks: u64,
+    /// The deep pushes at the end, the recent one first: the faults, horizon violations and jobs started after each.
+    deep: Vec<(u64, u64, u64)>,
+}
+
+/// The horizon's lag behind the present in [`long_line`]: 20 s (pe-agree's keep_s is 70 s; shorter keeps the row quick).
+const HORIZON: u64 = 1_200;
+
+/// A line that never ends, as a deferring member has: `frames` frames of the pushed pit, about half of the pushes
+/// arriving late, by `late(stamp)` frames (`None`: on time), each deferred to a job and swapped in when `defer` (a 1 ns
+/// inline budget), rolled back inline when not (the control). The floor trails the present by 60 frames (W), the horizon
+/// by [`HORIZON`], the kept policy is `KeptPolicy::at`'s (a slot every 600 frames), and a cut is rooted every K frames 30
+/// behind. Every `K` frames between intervals a hold at that grid frame is checked against `oracle` (every entry in
+/// order). At the end a push `HORIZON / 2` old and one `3 * HORIZON` old arrive.
+fn long_line(frames: u64, defer: bool, late: impl Fn(u64) -> Option<u64>) -> LongLine {
+    let end = frames;
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(60)));
+    let (live, mut s, _) = small_pit(end + 1_064, 600, 36_000, Some(0), None);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(15);
+    let (mut oracle, mut all, _) = small_pit(end + 1_064, 600, 36_000, None, None);
+    let (near, far) = ((end - HORIZON / 2) / 6 * 6, (end - 3 * HORIZON) / 6 * 6);
+    let mut arrive: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
+    let mut deep = Vec::new();
+    let stamps: Vec<u64> = s.entries.keys().map(|f| f.0).filter(|f| *f > 200 && *f < end).collect();
+    for f in stamps {
+        if f == near || f == far {
+            // The oracle is the in-order history of what arrives before them.
+            all.entries.remove(&Frame(f));
+            deep.extend(s.entries.remove(&Frame(f)).expect("a push"));
+        } else if let Some(by) = late(f) {
+            arrive.entry(f + by).or_default().extend(s.entries.remove(&Frame(f)).expect("a push"));
+        }
+    }
+    let (mut height, mut present) = (0, 0);
+    let step = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: u64, height: &mut u64| {
+        s.horizon = Some(Frame(present.saturating_sub(HORIZON)));
+        live.advance(Frame(present), s);
+        if present.is_multiple_of(K) && present >= 30 + K {
+            *height += 1;
+            let _ = live.root_of_cut(&cut_at(s, *height, (present - 30) / K * K), s);
+        }
+    };
+    while present < 200 {
+        present += 1;
+        step(&mut live, &mut s, present, &mut height);
+    }
+    live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    if defer {
+        live.set_inline_budget(Some(Duration::from_nanos(1)));
+    }
+    let mut out = LongLine {
+        tail_lag_max: 0,
+        tail: 0,
+        horizon: 0,
+        marks_half: (0, 0),
+        marks_end: (0, 0),
+        intervals_max: 0,
+        swaps: 0,
+        agreed: 0,
+        served: 0,
+        forks: 0,
+        deep: Vec::new(),
+    };
+    while present < end {
+        present += 1;
+        for e in arrive.remove(&present).unwrap_or_default() {
+            s.add(e);
+        }
+        step(&mut live, &mut s, present, &mut height);
+        let horizon = present.saturating_sub(HORIZON);
+        let tail = s.tail.map_or(0, |t| t.0);
+        if present > 2 * HORIZON {
+            out.tail_lag_max = out.tail_lag_max.max(horizon.saturating_sub(tail));
+        }
+        let intervals = live.replaced_intervals();
+        out.intervals_max = out.intervals_max.max(intervals.len());
+        if present == end / 2 {
+            out.marks_half = live.mark_counts();
+        }
+        // The agreed state through the run, not only at its end (@fable-reviewer): the ring's surviving keys move
+        // through the lattice's phases over time, and a stale key counted current would show here.
+        if present.is_multiple_of(600) && present >= 2 * HORIZON {
+            oracle.advance(Frame(present), &mut all);
+            agreed_steps_as_the_oracle(&live, &mut s, &mut oracle);
+            out.forks += 1;
+        }
+        // A hold at a grid frame between two intervals is served, and it is the in-order history's state.
+        if defer && present.is_multiple_of(8 * K) && intervals.len() >= 2 {
+            let g = (intervals[0].1.0.div_ceil(K) * K..intervals[1].0.0).step_by(K as usize).next();
+            // Every entry stamped below it has arrived (lateness is at most 11 frames).
+            if let Some(g) = g.filter(|g| *g >= live.floor_frame().0 && g + 12 <= present) {
+                oracle.advance(Frame(present), &mut all);
+                let want = oracle.hold_at(Frame(g), &all);
+                if let (Some((f, root, _)), Some((wf, wroot, _))) = (live.hold_at(Frame(g), &s), want) {
+                    let inside = live.replaced_intervals().iter().any(|(a, b)| *a <= f && f < *b);
+                    assert!(!inside, "a served state is outside every interval: {f:?}");
+                    if f == wf {
+                        assert_eq!(root, wroot, "the state at {f:?} between {intervals:?}");
+                        out.served += 1;
+                    }
+                }
+            }
+        }
+    }
+    out.marks_end = live.mark_counts();
+    out.swaps = live.reruns().swaps;
+    out.tail = s.tail.map_or(0, |t| t.0);
+    out.horizon = present.saturating_sub(HORIZON);
+    oracle.advance(Frame(present), &mut all);
+    out.agreed = agreed_steps_as_the_oracle(&live, &mut s, &mut oracle);
+    for e in [deep[1].clone(), deep[0].clone()] {
+        let (faults, violations, started) =
+            (live.faults(), live.rerun_status().horizon_violations, live.reruns().started);
+        s.add(e);
+        for _ in 0..600 {
+            present += 1;
+            step(&mut live, &mut s, present, &mut height);
+        }
+        out.deep.push((
+            live.faults() - faults,
+            live.rerun_status().horizon_violations - violations,
+            live.reruns().started - started,
+        ));
+    }
+    println!("LONGLINE {} {:?}", std::thread::current().name().unwrap_or("?"), out);
+    out
+}
+
+/// The agreed state is the in-order history's: a fork there steps to `oracle`'s roots for 64 frames. Its frame.
+fn agreed_steps_as_the_oracle(live: &ReplicaImpl<PeWorld>, s: &mut Source, oracle: &mut ReplicaImpl<PeWorld>) -> u64 {
+    let (agreed, _) = live.agreed_state().expect("an agreed state");
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.on_loop_cap = u64::MAX;
+    config.cut_every = K;
+    let mut fork = live.fork_at_agreed(config, s).expect("a fork at the agreed state");
+    let to = agreed.0 + 64;
+    fork.advance(Frame(to), s);
+    for f in (agreed.0.div_ceil(K) * K..=to).step_by(K as usize).map(Frame) {
+        assert_eq!(fork.grid_root(f), oracle.grid_root(f), "the fork's root at {f:?}, from the agreed {agreed:?}");
+    }
+    assert_eq!(fork.faults(), 0);
+    agreed.0
+}
+
+/// What a deferring member's never-ending line must look like (@engine-architect's and @fable-reviewer's acceptance):
+/// its tail follows the horizon within a kept slot of the inline control's, its marks stay flat, few intervals stand,
+/// its agreed state is recent and the in-order history's, and the deep pushes go as the control's: the one past the
+/// horizon lost (a fault and a horizon violation, no job), the one within re-run. Red before the intervals: the tail
+/// stuck at the first deferral's frame, the fold's marks grew by about 12 a second, and the old agreed state stayed.
+fn a_never_ending_line_keeps_up(late: impl Fn(u64) -> Option<u64> + Copy) {
+    let frames = 6 * HORIZON;
+    let control = long_line(frames, false, late);
+    let line = long_line(frames, true, late);
+    assert!(line.swaps > frames / 30, "the line kept swapping: {line:?}");
+    assert!(line.tail_lag_max <= 600 + 2 * K, "the tail follows the horizon: {line:?}, control {control:?}");
+    assert!(line.tail + 600 >= control.tail, "within a slot of the control's: {line:?}, control {control:?}");
+    for (half, end, what) in
+        [(line.marks_half.0, line.marks_end.0, "fold"), (line.marks_half.1, line.marks_end.1, "set")]
+    {
+        assert!(end <= half + half / 4 + 16, "the {what} marks stay flat: {line:?}");
+    }
+    assert!(line.intervals_max <= 16, "{line:?}");
+    assert!(line.agreed + 600 + 2 * K >= control.agreed, "the agreed state keeps up: {line:?}, control {control:?}");
+    assert_eq!(line.deep[1], control.deep[1], "the push past the horizon goes as the control's: {line:?}");
+    assert_eq!(line.deep[1], (1, 1, 0), "lost: a fault, a horizon violation, no job: {line:?}");
+    assert_eq!(line.deep[0].0, 0, "the recent push is re-run without a fault: {line:?}");
+    assert!(line.deep[0].2 >= 1, "a job started for it: {line:?}");
+    assert!(line.served >= 20, "holds between intervals were checked against the oracle: {line:?}");
+    assert!(line.forks >= 6, "the agreed state was forked through the run: {line:?}");
+}
+
+/// The lattice: every other push (one per 12 frames) 7 frames late, as the long-line diag had it. Every key then sits at
+/// an interval's edge or inside one (@fable-reviewer): an off-by-one at either edge flips the result.
+#[test]
+fn a_never_ending_line_on_the_lattice_keeps_up_with_the_control() {
+    a_never_ending_line_keeps_up(|f| ((f / 6) % 2 == 0).then_some(7));
+}
+
+/// Spread: about half of the pushes late, by 2 to 11 frames ((C)'s range), chosen by a hash of the stamp, off the
+/// 12-frame lattice. Not quite a never-ending line: a run of on-time pushes longer than W lets the line end now and then
+/// (@fable-reviewer), so before the intervals its tail lagged only a little past the bound (623); its red is the fold's
+/// marks (620 -> 1,283).
+#[test]
+fn a_never_ending_line_with_spread_lateness_keeps_up_with_the_control() {
+    a_never_ending_line_keeps_up(|f| {
+        let h = f.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        (h % 2 == 0).then_some(2 + (h / 2) % 10)
+    });
+}

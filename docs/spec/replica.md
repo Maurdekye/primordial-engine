@@ -589,8 +589,8 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **The tail:** the newest valid kept state at or below min(h, floor) (a derived one, or the first state), held at or below a re-run waiting for its base, a follow-up, the running job's feed and a held-over
     entry of mine whose re-run hasn't started, and never below the tail already told to the source. Valid: equal to the
     fold's mark at its frame where the fold has one; otherwise the state's birth flag. A derived state is never made
-    above a held-over entry of mine whose re-run hasn't started, nor from the old line's keys below a swap's T; a
-    change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut that left out a
+    above a held-over entry of mine whose re-run hasn't started, nor from the old line's keys in a standing swap's
+    replaced interval (14.3, "Replaced intervals"); a change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut that left out a
     backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
     within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`).
   - **Derived states:** a keyframe the trim lets go becomes one, at most one per `KeptPolicy` slot, unless a kept
@@ -2644,7 +2644,33 @@ elsewhere.
   the first grid frame strictly above T, using the current on-loop window and a minimum wait of one frame.
   Outstanding jobs can delay release. A request without a lower bound still searches for an earlier state.
   `RerunStatus::replaced` (S2 v1.36) names the frames the standing line covers, `a..=b`, for a donor's log
-  (@api-eng's swap-wait term); `None` while no swap's line stands.
+  (@api-eng's swap-wait term); `None` while no swap's line stands. It is the hull of the replaced intervals below.
+- **Replaced intervals** (the shallow-deferral ticket; @engine-architect's and @fable-reviewer's reads, 2026-12-17).
+  Each swap replaces the frames `[L + 1, T)`, from its lowest late entry L (from 0 with none noted) to its frame T. The
+  ring's keys there are the old line's, which lack its late entries; the replica keeps one such interval per swap,
+  merged where they overlap or touch, and cuts an earlier one at a later swap's lower T. A member whose late entries
+  keep coming (deferred over the re-sim budget, each one swapping) keeps its line standing for good, but its
+  late entries all lie above the standing T. So the real replaced frames are short separate runs: about 7 of every 10
+  frames in the (C) diag. One hull from the first late entry to the newest T covered the whole session (35,788 frames
+  after 10 min [V, the long-line diag]); the tail stuck far behind the horizon, so every member's `keep_from` and its
+  agreed state stayed minutes old. A frame between two intervals was stepped by the live line after the earlier
+  swap and is at or below the later one's late entry, so it lacks nothing.
+  - **Readers:** the hold's candidates and its near-ask grid frame (the newest grid frame at or below the bound
+    outside every interval), the swapped hold, the bundle-only diff's pin, `grid_root`, and `key_current` (the derived
+    states' births and the agreed state's kept keys) refuse a frame inside an interval only. A key at or below a late
+    entry was refused below T before; it is current now, as the entry changes no state at or below its own frame.
+  - **Pruning:** an interval goes, with exactly the ring's keys in it, once the time floor is strictly above its T,
+    no job reaches below that T (none running, pending or following up from under it) and the ring pins no key in it
+    (the floor's base can be a passed interval's key once a middle swap's T key has thinned away; the interval stays
+    until the pin leaves it). A key is excluded exactly as long as its interval stands (@design-reviewer's
+    constraint), so no replaced key becomes a derived state, a base or the agreed state. The line's end (floor above
+    the newest T, no job) leaves an interval a pin kept for a later floor move.
+  - **Unchanged:** the rest of the line keeps reading the newest T (`rerun_floor`): the rollback flag, the masked
+    job's old-line keys, the queue's `below`, the live re-base mark, the kept line, the passed states and the cut
+    vectors.
+  - **The fold's marks** go below the tail the source was told, at that report (as the set cursor's do): the base
+    search reads them from the told tail up. Before, nothing trimmed them below it, and a line that never ended
+    held 7,470 after 10 min.
 - **A swapped hold** (S2 v1.37; the stuck-donor join, tier 2 run 50099076951; coordinator's ruling (B), @fable-reviewer's
   conditions). Back-to-back swaps keep a line standing for as long as late entries keep coming below the floor, so a
   join ask whose window lies in its span would wait for good. When the ask's grid frame g is in the span, it is
