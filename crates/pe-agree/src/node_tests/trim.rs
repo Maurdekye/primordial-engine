@@ -959,25 +959,30 @@ fn a_past_cutoff_fork_is_raised_and_forwarded_once_per_member() {
         assert_eq!(fwd, 2, "node {i} forwarded the pair more than once");
     }
     // The pair did come back: the honest members dropped the returning branch at the remembered place, before any
-    // check. (Node 2, whose key the twin signs with, holds both branches as its own chain and keeps offering B: about
-    // 100 copies a peer in the 10 s [V]. A hostile author can send copies anyway; each now costs a lookup, not a verify.)
+    // check. (Node 2, whose key the twin signs with, holds B as its chain's head; before remembered places stopped the
+    // by-id ask for it (`take_progress`, @fable-reviewer) nodes 0 and 1 asked for B on each of its Progress reports and
+    // dropped it, about 100 copies each in the 10 s [V]. Now a copy or two.)
     let dropped: Vec<u64> = s.nodes.iter().map(|n| n.past_fork_copies()).collect();
     eprintln!("returning branches dropped per node: {dropped:?}");
     assert!(dropped[0] >= 1 && dropped[1] >= 1, "no branch came back");
+    // (@fable-reviewer) A copy that waited in the author's deferred queue, admitted after the place was remembered, is
+    // dropped there too (the queue inserts without the intake), and raises nothing.
+    let eq0 = equivocations(&s, 0, k2);
+    s.nodes[0].defer_for_test(bv.clone(), k1, HostTime(s.now));
+    let t = s.now / MS + 500;
+    s.run(t);
+    assert_eq!(s.nodes[0].past_fork_copies(), dropped[0] + 1, "the deferred copy wasn't dropped at the place");
+    assert_eq!(equivocations(&s, 0, k2), eq0, "the deferred copy raised the fork again");
 }
 
 fn equivocations(s: &Sim, i: usize, who: MemberKey) -> usize {
     s.events[i].iter().filter(|e| matches!(e, AgreeEvent::Equivocation { author, .. } if *author == who)).count()
 }
 
-/// (@neon-reviewer's Medium on the landed trim, cb1af1a86) An entry with a made-up predecessor at a kept GovOp's seq,
-/// taken in after the GovOp went to the spill and before the next seq did, never keeps the GovOp off its linked path.
-/// n = 3 (seed 9191, keep_s 1 s, an entry a frame): member 0 kicks member 2 (G). A twin of member
-/// 0's chain signs X at G's seq with a made-up predecessor, handed to member 1 once G is below its kept frame. When
-/// G's next seq is pruned, G is still on member 1's linked path and X is gone. Red before: X stayed beside G for good,
-/// and the walk from the head into the pruned next seq left G off its path (out of the fold at its next rebuild).
-#[test]
-fn a_made_up_branch_at_a_kept_govop_s_seq_never_takes_it_off_its_path() {
+/// The kept-GovOp window of the trim's Medium (n = 3, seed 9191, keep_s 1 s, an entry a frame): member 0 kicks member 2
+/// (G), and the run stops once G is below member 1's kept frame and G's next seq isn't pruned yet. With it, a twin of
+/// member 0's chain from just before G, and G's chain key.
+fn kept_govop_window() -> (Sim, SignedEntry, pe_seams::test_util::EntryBuilder, Frame, pe_log::ChainKey) {
     use pe_seams::{EntrySource, Remove, RemoveReason};
     let mut s = Sim::with(3, 9191, |c| c.keep_s = 1.0);
     s.clock = Clock(60);
@@ -1001,6 +1006,28 @@ fn a_made_up_branch_at_a_kept_govop_s_seq_never_takes_it_off_its_path() {
     }
     assert!(s.nodes[1].kept_from() > g.entry.stamp, "G isn't below member 1's kept frame");
     assert!(s.nodes[1].chain_floor(&key) < g.entry.seq, "G's next seq is already pruned: no window");
+    (s, g, twin, at, key)
+}
+
+/// Run until chain `key`'s seq past `seq` is pruned at member 1.
+fn until_pruned_past(s: &mut Sim, key: &pe_log::ChainKey, seq: u64) {
+    let start = s.now / MS;
+    while s.nodes[1].chain_floor(key) <= seq && s.now / MS < start + 8_000 {
+        let next = s.now / MS + 50;
+        s.run(next);
+    }
+    assert!(s.nodes[1].chain_floor(key) > seq, "the next seq wasn't pruned");
+}
+
+/// (@neon-reviewer's Medium on the landed trim, cb1af1a86) An entry with a made-up predecessor at a kept GovOp's seq,
+/// taken in after the GovOp went to the spill and before the next seq did, never keeps the GovOp off its linked path.
+/// In [`kept_govop_window`], a twin of member 0's chain signs X at G's seq with a made-up predecessor, handed to member
+/// 1. When G's next seq is pruned, G is still on member 1's linked path and X is gone. Red before: X stayed beside G
+/// for good, and the walk from the head into the pruned next seq left G off its path (out of the fold at its next
+/// rebuild).
+#[test]
+fn a_made_up_branch_at_a_kept_govop_s_seq_never_takes_it_off_its_path() {
+    let (mut s, g, twin, at, key) = kept_govop_window();
     let mut t = twin.clone();
     let mut u = t.next_unsigned(Class::Input, at, Bytes::from(vec![9u8; 8]));
     assert_eq!(u.seq, g.entry.seq);
@@ -1008,24 +1035,63 @@ fn a_made_up_branch_at_a_kept_govop_s_seq_never_takes_it_off_its_path() {
     let x = t.sign(u);
     let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![x.clone()])));
     let _ = s.nodes[1].receive(s.keys.key(0), Lane::Action, &bytes, HostTime(s.now));
-    // Until G's next seq is pruned at member 1.
-    let start = s.now / MS;
-    while s.nodes[1].chain_floor(&key) <= g.entry.seq && s.now / MS < start + 8_000 {
-        let next = s.now / MS + 50;
-        s.run(next);
-    }
-    eprintln!(
-        "G seq {} stamp {:?}; member 1 floor {} kept_from {:?}; member 0 submitted {} entries",
-        g.entry.seq,
-        g.entry.stamp,
-        s.nodes[1].chain_floor(&key),
-        s.nodes[1].kept_from(),
-        s.submitted[0].len()
-    );
-    assert!(s.nodes[1].chain_floor(&key) > g.entry.seq, "G's next seq wasn't pruned");
+    until_pruned_past(&mut s, &key, g.entry.seq);
     let dropped = s.nodes[1].kept_place_copies();
     eprintln!("member 1 holds X: {}; dropped at the kept place: {dropped}", s.nodes[1].holds_entry(&key, &x.id()));
     assert!(s.nodes[1].is_on_linked_path(&g), "the kept GovOp left its linked path");
     assert!(!s.nodes[1].holds_entry(&key, &x.id()), "the made-up branch is still held beside G");
     assert_eq!(dropped, 1, "X wasn't dropped at the kept place");
+}
+
+/// (@fable-reviewer's and @neon-reviewer's path on the Medium's fix) The same made-up branch X, but one that waited in
+/// its author's deferred queue (over its budget when it arrived) and is admitted after G went to the spill: the queue
+/// inserts without the intake's checks. It is dropped at admission, G stays on its path, and the floor-pass backstop
+/// would remove it as well. Red with both taken out: X beside G, G off its path.
+#[test]
+fn a_made_up_branch_admitted_from_the_deferred_queue_never_takes_a_kept_govop_off_its_path() {
+    let (mut s, g, twin, at, key) = kept_govop_window();
+    let mut t = twin.clone();
+    let mut u = t.next_unsigned(Class::Input, at, Bytes::from(vec![6u8; 8]));
+    u.prev = Some(EntryRef(pe_seams::Hash([5; 32])));
+    let x = t.sign(u);
+    let k0 = s.keys.key(0);
+    s.nodes[1].defer_for_test(x.clone(), k0, HostTime(s.now));
+    until_pruned_past(&mut s, &key, g.entry.seq);
+    eprintln!(
+        "member 1 holds X: {}; dropped at the kept place: {}",
+        s.nodes[1].holds_entry(&key, &x.id()),
+        s.nodes[1].kept_place_copies()
+    );
+    assert!(s.nodes[1].is_on_linked_path(&g), "the kept GovOp left its linked path");
+    assert!(!s.nodes[1].holds_entry(&key, &x.id()), "the deferred made-up branch is still held beside G");
+}
+
+/// (@engine-architect's Low on the Medium's fix) A real fork at a kept GovOp's seq, a branch under G's own predecessor
+/// arriving after G went to the spill, is still raised on the member that receives it, and dropped; G stays on its path.
+/// (Raised once by the fork rule; each peer's forwarded pair arriving after the floor passed the seq may raise it once
+/// more, as below-the-floor proof.) Red before (at the Medium's fix, 05a4b0ba2): the kept place dropped it unraised, so members' equivocation
+/// notices differed by when the branch reached them.
+#[test]
+fn a_real_fork_at_a_kept_govop_s_seq_is_raised_once_and_dropped() {
+    let (mut s, g, twin, at, key) = kept_govop_window();
+    let mut t = twin.clone();
+    let u = t.next_unsigned(Class::Input, at, Bytes::from(vec![8u8; 8]));
+    assert_eq!((u.seq, u.prev), (g.entry.seq, g.entry.prev));
+    let y = t.sign(u);
+    let k0 = s.keys.key(0);
+    let before = equivocations(&s, 1, k0);
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![y.clone()])));
+    let _ = s.nodes[1].receive(k0, Lane::Action, &bytes, HostTime(s.now));
+    until_pruned_past(&mut s, &key, g.entry.seq);
+    // The branch again, as a peer's forward would bring it: dropped, not raised again.
+    let _ = s.nodes[1].receive(k0, Lane::Action, &bytes, HostTime(s.now));
+    let t2 = s.now / MS + 200;
+    s.run(t2);
+    let raised = equivocations(&s, 1, k0) - before;
+    eprintln!("member 1 raised {raised}; holds Y: {}", s.nodes[1].holds_entry(&key, &y.id()));
+    // Raised on arrival (the fork rule); a peer's forwarded pair arriving after the floor passed the seq is its own
+    // proof and is raised again there (`equivocation_below_floor`, not forwarded), at most once per peer's forward.
+    assert!((1..=3).contains(&raised), "the real fork at the kept place was raised {raised} times");
+    assert!(!s.nodes[1].holds_entry(&key, &y.id()), "the branch is still held beside G");
+    assert!(s.nodes[1].is_on_linked_path(&g), "the kept GovOp left its linked path");
 }

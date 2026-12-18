@@ -567,8 +567,9 @@ pub struct Node {
     /// Branches dropped at such a place before any check (diagnostics).
     past_fork_copies: u64,
     /// (@neon-reviewer's Medium on the trim) Entries that went to the spill but stay held (a GovOp, which the fold
-    /// needs, or a chain's head), by chain and seq: the only entry kept at that seq. Another arriving there (a made-up
-    /// predecessor makes it no fork) is dropped before any check, and one already held goes when the floor passes the
+    /// needs, or a chain's head), by chain and seq: the only entry kept at that seq. Another arriving there with a
+    /// made-up predecessor (no fork) is dropped before any check (one under the kept entry's own predecessor is a real
+    /// fork, raised once past the cut-off and dropped), and one already held goes when the floor passes the
     /// seq, so the kept entry stays alone at its seq and on its linked path ([`Node::on_linked_path`]). A place goes
     /// when the floor passes it, and all at a re-base.
     kept_places: BTreeMap<ChainKey, BTreeMap<u64, EntryRef>>,
@@ -1715,6 +1716,40 @@ impl Node {
 
     /// [`Node::hold`], with `paid`: the sender's check budget was already taken for it (an entry from its unchecked
     /// queue).
+    /// (@neon-reviewer's High and Medium on the trim) Whether `e` arrives at a remembered place and is dropped there,
+    /// counted, before any check; at intake and when the deferred queue admits it (`admit_deferred` inserts directly,
+    /// so an entry that waited there would pass the intake's drop; @fable-reviewer and @neon-reviewer).
+    /// - A fork already found past the refork cut-off at its (chain, seq): raised and forwarded once already, and past
+    ///   the cut-off never kept, so a branch there the log doesn't hold (the forwarded pair coming back) goes.
+    /// - The seq of an entry that went to the spill and stays held (a GovOp, a head): the seq is below `kept_from` and
+    ///   past the cut-off, so another entry there would never be served, and beside the kept one it would take that one
+    ///   off its linked path once the next seq is pruned. A branch under the kept entry's own predecessor is a real
+    ///   fork, not dropped here: the fork rule raises it once past the cut-off and drops it (`found_fork`,
+    ///   `past_forks`), so every member that receives it raises it, whenever it arrives (@engine-architect's Low).
+    fn drop_at_remembered_place(&mut self, key: &ChainKey, e: &SignedEntry) -> bool {
+        let (id, seq) = (e.id(), e.entry.seq);
+        if self.past_forks.get(key).is_some_and(|q| q.contains(&seq)) && self.log.get(key, &id).is_none() {
+            self.past_fork_copies += 1;
+            return true;
+        }
+        let Some(kept) = self.kept_places.get(key).and_then(|q| q.get(&seq)).copied() else { return false };
+        let real_fork = self
+            .log
+            .get(key, &kept)
+            .is_some_and(|k| k.entry.prev == e.entry.prev && self.fork_prev_known(key, e.entry.prev, seq));
+        if kept != id && !real_fork {
+            self.kept_place_copies += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Whether chain `key`'s `seq` is a remembered place ([`Node::drop_at_remembered_place`]): nothing there is asked for.
+    fn remembered_place(&self, key: &ChainKey, seq: u64) -> bool {
+        self.past_forks.get(key).is_some_and(|q| q.contains(&seq))
+            || self.kept_places.get(key).is_some_and(|q| q.contains_key(&seq))
+    }
+
     fn hold_with(&mut self, e: SignedEntry, from: PeerId, at: HostTime, paid: bool) -> Result<bool, Fault> {
         let id = e.id();
         let author = e.entry.author;
@@ -1752,20 +1787,8 @@ impl Node {
             self.hinted.remove(&id);
             return Ok(false);
         }
-        // (@neon-reviewer's High on the trim) A branch at the place of a fork already found past the refork cut-off,
-        // other than the one the log keeps there: raised and forwarded once already, and past the cut-off never kept.
-        // Dropped before any check, so the forwarded pair coming back from the peers doesn't raise and forward it again.
-        if self.past_forks.get(&key).is_some_and(|q| q.contains(&e.entry.seq)) && self.log.get(&key, &id).is_none() {
-            self.past_fork_copies += 1;
-            self.wanted.remove(&id);
-            self.hinted.remove(&id);
-            return Ok(false);
-        }
-        // (@neon-reviewer's Medium on the trim) Another entry at the seq of one that went to the spill and stays held (a
-        // GovOp, a head): the seq is below `kept_from` and past the refork cut-off, so it would never be served, and
-        // beside the kept one it would take that one off its linked path once the next seq is pruned.
-        if self.kept_places.get(&key).and_then(|q| q.get(&e.entry.seq)).is_some_and(|k| *k != id) {
-            self.kept_place_copies += 1;
+        // (@neon-reviewer's High and Medium on the trim) A branch at a remembered place: dropped before any check.
+        if self.drop_at_remembered_place(&key, &e) {
             self.wanted.remove(&id);
             self.hinted.remove(&id);
             return Ok(false);
@@ -2089,6 +2112,10 @@ impl Node {
                     self.shed(ChainKey { author: a, chain: k.0 }, k.1);
                     continue;
                 };
+                // A place remembered since it began to wait: dropped as at intake.
+                if self.drop_at_remembered_place(&ChainKey::of(&e), &e) {
+                    continue;
+                }
                 // Inserted as of its arrival, not now: this member's own deferral is no lateness of the author's
                 // (coordinator; a slow member pays its own excess).
                 if let Ok(true) = self.insert_checked(e.clone(), from, arrived, verified)
@@ -4101,6 +4128,12 @@ impl Node {
         self.cfg.keep_bytes = keep_bytes;
     }
 
+    /// Tests: put a checked entry in its author's deferred queue, as an arrival over the author's budget waits there.
+    #[cfg(test)]
+    pub(crate) fn defer_for_test(&mut self, e: SignedEntry, from: PeerId, at: HostTime) {
+        let _ = self.defer(e, from, at);
+    }
+
     /// Tests: whether `e` is on its chain's linked path ([`Node::on_linked_path`]).
     #[cfg(test)]
     pub(crate) fn is_on_linked_path(&self, e: &SignedEntry) -> bool {
@@ -4134,6 +4167,11 @@ impl Node {
                 self.log.remove(&key, &other);
                 self.by_ref.remove(&other);
                 self.arrived.remove(&other);
+                if let Some(m) = self.by_seq.get_mut(&key)
+                    && m.get(&e.entry.seq) == Some(&other)
+                {
+                    m.remove(&e.entry.seq);
+                }
             }
             let head = self.pred_head.get(&key).is_some_and(|(_, h)| *h == id)
                 || self.my_head.is_some_and(|(_, _, h)| h == id);
@@ -4167,7 +4205,8 @@ impl Node {
             !q.is_empty()
         });
         // A kept entry's place the floor has passed: the floor check drops what arrives there from now on. Anything else
-        // still held there goes now (the backstop: nothing should have got in), so the kept entry is alone at its seq.
+        // still held there goes now (the backstop, behind the drops at intake and at the deferred queue's admission), so
+        // the kept entry is alone at its seq.
         let mut passed: Vec<(ChainKey, u64, EntryRef)> = Vec::new();
         for (key, q) in &self.kept_places {
             let floor = self.log.floor(key);
@@ -4936,8 +4975,10 @@ impl Node {
             // reveals, is found as well.
             // (@engine-architect's L1 on 74a96fdf8) A receipt can name an id that doesn't exist, and `wanted` never
             // expires: at most one such ask is out per (member, chain), the newest replacing the one before.
+            // Never at a remembered place (@fable-reviewer): what arrives there is dropped, so the ask would repeat.
             if self.by_seq.get(&key).and_then(|m| m.get(&h.seq)).is_some_and(|held| *held != h.entry)
                 && !self.by_ref.contains_key(&h.entry)
+                && !self.remembered_place(&key, h.seq)
             {
                 if let Some(old) = self.receipt_wants.insert((from, key), h.entry)
                     && old != h.entry
