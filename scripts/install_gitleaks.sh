@@ -71,8 +71,12 @@ if [ "$got" != "$want" ]; then
   exit 1
 fi
 mkdir -p "$tmp/x"
-if [ "$ext" = zip ]; then
+if [ "$ext" = zip ] && command -v unzip >/dev/null 2>&1; then
   unzip -q "$tmp/$asset" "$exe" -d "$tmp/x"
+elif [ "$ext" = zip ]; then
+  # GitHub's windows-2025 image from 2026-12-07 has no unzip in Git Bash; Python's zipfile takes the one member.
+  # The binary's pinned SHA-256 is still checked below, so this fails closed like unzip.
+  python -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])' "$tmp/$asset" "$exe" "$tmp/x"
 else
   tar -xzf "$tmp/$asset" -C "$tmp/x" "$exe"
 fi
