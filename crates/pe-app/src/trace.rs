@@ -35,8 +35,9 @@
 //!   `disk_slow`: the time agreement's disk stores (the spill and the deferred entries' store) spent in file calls that
 //!   second, its worst tick's, and the calls over 5 ms (`Agreement::disk_io`; the agreement-tick stalls item). Then a
 //!   threaded spill's writer thread, off the simulation thread: `disk_writer_ms` and `disk_writer_max_ms`, its time
-//!   that second and its worst tick's (a held write shows in the second it ends); `spill_pending_kb`, what it hasn't written yet; and
-//!   `spill_overflows`, appends refused past its pending cap (the spill broke on a slow disk, not a failed call).
+//!   that second and its worst tick's (a held write shows in the second it ends); `spill_pending_kb`, what it hasn't
+//!   written yet; and `spill_overflows`, appends refused past its pending cap (the spill broke on a slow disk, not a
+//!   failed call).
 //! - `long`: one per tick longer than `PE_TICK_TRACE_MS` (default 50), with its every phase. `cpu_ms` against
 //!   `tick_ms` says whether the thread ran or waited: descheduled, or blocked on the console, a lock or the disk.
 //!   Windows counts thread time in clock ticks (about 15.6 ms), so `cpu_ms` is coarse below that. Last on it, the
