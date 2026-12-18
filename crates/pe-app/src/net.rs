@@ -1955,20 +1955,21 @@ impl MemberHook {
     }
 
     /// (Q6) Once a second: the browse server's view of the world, and pe-net's offer. `access` is the agreed world's
-    /// browsable, Private and invited list, `None` while there is none (the last one known stands).
+    /// browsable, Private, and the keys a Private world admits (its invited keys and its admins,
+    /// `WorldAccess::admitted`), `None` while there is none (the last one known stands).
     fn browse_tick(&mut self, access: Option<(bool, bool, Vec<MemberKey>)>, members: Vec<MemberKey>) {
         let Some(s) = self.serve.clone() else { return };
         let ready = access.is_some();
         if access.is_some() {
             self.browse_last = access;
         }
-        let (on, private, invited) = self.browse_last.clone().unwrap_or_default();
+        let (on, private, admitted) = self.browse_last.clone().unwrap_or_default();
         s.set_state(crate::serve::State {
             browsable: on,
             ready,
             removed: self.removed_for_cause.clone(),
             private,
-            invited: invited.into_iter().collect(),
+            admitted: admitted.into_iter().collect(),
             members: members.into_iter().collect(),
         });
         let want = on && crate::serve::answers() && s.attached();
@@ -2461,11 +2462,7 @@ impl NetHook for MemberHook {
             let access = world.access();
             // (The Private item) Who a Private domain admits to browsing: its invited keys and its admins
             // (@coordinator-opus, 2026-12-17: admins are always admitted); members are judged apart.
-            let browsable = access.as_ref().map(|a| {
-                let mut k = a.invited.clone();
-                k.extend(a.admins.iter().copied());
-                (a.browsable, a.private, k)
-            });
+            let browsable = access.as_ref().map(|a| (a.browsable, a.private, a.admitted()));
             if let Some(card) = i.address_tick(now, access, agree.present(), agree.epoch()) {
                 let lan = i.address().and_then(crate::address::Opener::card_visibility);
                 // (Private) A Private domain's card answers no status query: only the machine-wide ask gives it.
