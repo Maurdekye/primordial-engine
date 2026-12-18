@@ -1111,8 +1111,8 @@ live thread too.
   readout: a summary, the rollbacks, MSPT, the state and the drift. Each part is off by default and switched in
   Settings or with the console's `resim <part> on|off`. It changes nothing the simulation does.
 - **The routing** (R2) [V `restore.rs`'s rows, pe-app's `rollbacks_routed_to_the_job_...`]: with re-runs and swaps on
-  and a budget set, a change at `f` at or above the floor whose rollback is predicted over the budget goes to a re-run
-  job, as one below the floor does: the live line doesn't roll back, and lacks the late entries from `f` until the
+  and a budget set, a change at `f` at or above the floor whose rollback is predicted over the budget, and over what a
+  swap costs here (rule (a), below), goes to a re-run job, as one below the floor does: the live line doesn't roll back, and lacks the late entries from `f` until the
   swap. Until then the marker (`deferred`, the lowest such `f`) sends a cut whose entries differ from the live line's
   at or above it to the job: `Pending` with no inline re-step, finalize `NotReady`, then final from the swap, never
   `Diverged`. A cut the live line stepped exactly, or that differs only below it, is the live line's. A roll-back that
@@ -1122,8 +1122,35 @@ live thread too.
   under my own predicted code, or while a late pose's preview stands (its state only a roll-back takes off the live
   line; ruling (A), 2026-12-09). Those kept inline under a preview are counted by what the live line lacked (hand poses
   only, or other entries) and by budget (over, within), and shown on the display beside the routed count, so a session
-  tells "not needed" from "refused". pe-app sets the budget, half a frame period, in sessions only; its tests keep every
-  rollback inline, as the prediction is the machine's own measured costs.
+  tells "not needed" from "refused" ("over" there means the routing would have deferred it). pe-app sets the budget, half
+  a frame period, in sessions only, through one constructor (`Sim::with_session_routing`); its tests keep every
+  rollback inline unless a row turns the routing on, as the prediction is the machine's own measured costs.
+- **Rule (a): defer only when inline costs more than a swap** (the release swap loop, 2026-12-18; @coordinator-opus's
+  ruling with @engine-architect's, @design-reviewer's and @fable-reviewer's conditions) [V `resim.rs`'s rows,
+  `restore.rs`'s `defer_rule` rows, pe-app's `under_the_session_s_routing_...`]. Both a deferral and an inline rollback
+  cost the driver's thread in one tick: the inline one its restore and re-step, the deferral its swap's install and
+  the catch-up re-step from T to where the live line had reached. So a change over the budget defers only when its
+  predicted inline cost also exceeds what a swap costs here: per swap, the install's time plus its catch-up frames at
+  the step mean; over swaps, the 90th percentile of the newest 16 (the second largest; the largest below 10), so the
+  comparison errs toward inline, as the default (no budget) does, and one cheap or pathological swap doesn't move it.
+  Before the first swap the budget alone decides, so the first over-budget change defers and its swap is measured. A
+  swap's cost counts for 3,600 frames of the present: older ones go, the budget alone decides again, and the next
+  change over it is measured anew, so a cost measured high (a burst of expensive swaps, a world since trimmed) doesn't
+  keep cheaper changes inline for good; one measured low corrects itself, as more changes defer and their swaps are
+  measured. While everything stays inline, the age-out brings about one re-measure swap a minute.
+  The lowering below T (14.3) goes by the same test (`Resims::lowers`): its whole cost, the rebuild (its own running
+  mean here; it costs more than an ordinary restore) plus re-stepping from k to where the live line had reached
+  (36-54 frames in the rows: mostly the change's own lateness), against the budget and a swap's cost. With the routing
+  off it always goes ahead, as every other roll-back is inline then; refused, the change re-runs and swaps as before
+  the swap loop's fix, counted (`lowered_over_swap`). [V `restore.rs`'s
+  `a_stream_of_late_pushes_below_a_standing_t_ends_its_line_within_two_seconds`: 10 s of pushes 10-15 frames late
+  against a T 4 frames behind, a 20 ms swap; the line ends within 2 s; with no lowering it swaps 6-10 times a second to
+  the end.] The limit, per event: a member steadily later than what costs less inline than a swap here keeps a line
+  standing while that lasts (tail and agreed state held, previews off), above T by deferral and below it by re-run; a
+  bound on how long a line may stand is a follow-up, after a measurement. The changes kept inline by it, and the swap cost in force, are counted (`kept_by_swap_cost`,
+  `swap_cost_ns`; pe-app's stats `kept_by_swap_cost`, `swap_cost_us`). Without it (s1runs
+  fz-natural3-20261218T150728Z) a 6-frame re-step at ~1,500 shapes predicted over the half-frame budget, so most late
+  hand poses deferred, each into a 20-40 ms swap: 944 of the laptop's late changes and 1,902 of the PC's.
 - **The swap of such a job is that roll-back done elsewhere** ((b), @engine-architect, @fable-reviewer) [V
   `restore.rs`'s rows against a never-deferring replica]. The job records the ids it applies at each frame, and the
   swap carries them. At the install, after C3, `d` is the first frame from the floor (or the job's base, if higher) up
@@ -2673,6 +2700,21 @@ elsewhere.
     dropped silently. No path reaches the refusal [I]: T's key is pinned while the floor is below T, and at the
     line's end the floor's base moves onto a key at or above T before T's pin goes. It is a guard; the unit row builds
     the ring by hand.
+  - **Lowered base** (the release swap loop, 2026-12-18; @engine-architect's find in s1runs fz-natural, @fable-reviewer's
+    design). One entry arriving below the floor (a load spike) starts a re-run whose swap's line stands with T a few
+    frames behind the present. Every later late entry stamped below that T took the re-run path too, and each new
+    interval overlapped the last, so they merged into one hull from the first late entry up: no current key was left
+    below T, every late entry became a re-run and a swap (5-8 a second, 37-59 ms each on the live thread, in release),
+    and the line, the tail and the agreed state stood still for the rest of the session. Now a late entry at `f`, at or
+    above the floor and below T, takes the newest state the last copy saved (`rerun_states`) at or below `f` and at or
+    below what any job, pending change or follow-up waits to bring, whose vector is the set's there, and installs it
+    as the live state at its frame k, as a swap parked lower would: T drops to k (its pin moves), every interval is cut
+    at k, the ring's keys above k go and k's key is saved from the copy's state, and the jobs go (the live line now
+    steps every entry from k). The ordinary roll-back onto k follows and is reported as one (`changed_from` = `f`),
+    and the change is never deferred (R2), which would stand the line up again. The floor passes k within a window and
+    the line ends. With no such state (none saved there, or none whose vector fits), a preview standing, a history
+    fetch, a masked job or a recheck running, or a lost change, the entry is re-run as before. Counted:
+    `RerunCounts::lowered`.
   - **Unchanged:** the rest of the line keeps reading the newest T (`rerun_floor`): the rollback flag, the masked
     job's old-line keys, the queue's `below`, the kept line, the passed states and the cut
     vectors.

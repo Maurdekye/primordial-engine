@@ -7539,6 +7539,7 @@ impl Pair {
         inline.advance(Frame(100), &mut s2);
         routed.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
         routed.set_inline_budget(Some(Duration::from_millis(1)));
+        routed.fix_swap_cost(Duration::ZERO);
         Pair { routed, s, inline, s2, held: taken, present: 100 }
     }
 
@@ -7640,11 +7641,12 @@ fn dense_pit(policy: pe_replica::ring::Policy) -> (ReplicaImpl<PeWorld>, Source,
     (live, s, late)
 }
 
-/// @fable-reviewer's third row: after a swap at T0, a change reported below T0 (the routing's known limit: the live
-/// line rolls back to T0 only, and the job brings it), then that job's swap. A cut that leaves the change out has the
-/// never-deferred root, and so does one that holds it.
+/// (Rule (a) on the lowering) After a swap at T0, a change reported below T0, on a replica where a swap costs nothing
+/// (the pair's routed replica fixes it at 0): the lowering's rebuild and re-step would be the larger hitch, so it isn't
+/// taken (`RerunCounts::lowered_over_swap`), and the change re-runs and swaps, as before the release swap loop's fix.
+/// Red (the lowering ungated): it lowers, and no second swap comes.
 #[test]
-fn a_change_below_a_standing_swap_then_its_swap_roots_cuts_as_without_deferral() {
+fn a_change_below_a_standing_swap_re_runs_when_a_swap_costs_less_than_the_lowering() {
     let mut p = Pair::new(&[60, 90]);
     let faults = p.routed.faults();
     let below = p.held.get(&90).cloned().expect("held");
@@ -7654,7 +7656,50 @@ fn a_change_below_a_standing_swap_then_its_swap_roots_cuts_as_without_deferral()
     assert!(t0.0 > 90, "the first swap's T {t0:?} is above the second push");
     p.arrive(90);
     p.advance_to(p.present + 2);
-    let t = p.run_to_swap(2);
+    let counts = p.routed.reruns();
+    assert_eq!(counts.lowered, 0, "not lowered: {counts:?}");
+    assert!(counts.lowered_over_swap >= 1, "the lowering refused for its cost: {counts:?}");
+    let t1 = p.run_to_swap(2);
+    assert!(t1 > Frame(90), "the second swap brought the change: T {t1:?}");
+    // (@fable-reviewer) Either way a cut that leaves the change out has the never-deferred root, and so does one that
+    // holds it: the re-run path's equivalence, which the cut row checked before it became the lowering's.
+    let at = (90 / K + 1) * K;
+    p.advance_to(t1.0.max(at) + 8);
+    p.same_root(&p.cut_leaving_out(at, &[&below]), "leaving the change below T0 out");
+    p.same_root(&p.cut_leaving_out(at, &[]), "holding it");
+    p.advance_to(p.present + K + 8);
+    p.same_root(&p.cut_leaving_out(at + K, &[&below]), "above, leaving it out");
+    assert_eq!(p.routed.faults(), faults);
+}
+
+/// @fable-reviewer's third row: after a swap at T0, a change reported below T0. Before the release swap loop's fix
+/// the live line rolled back to T0 only and a second job's swap brought it; now, at or above the floor, the live line
+/// goes onto the first copy's own state at or below it, T dropping there, and steps it inline (`RerunCounts::lowered`).
+/// Either way a cut that leaves the change out has the never-deferred root, and so does one that holds it.
+#[test]
+fn a_change_below_a_standing_swap_then_its_swap_roots_cuts_as_without_deferral() {
+    let mut p = Pair::new(&[60, 90]);
+    let faults = p.routed.faults();
+    let below = p.held.get(&90).cloned().expect("held");
+    p.arrive(60);
+    p.advance_to(102);
+    let t0 = p.run_to_swap(1);
+    assert!(t0.0 > 90, "the first swap's T {t0:?} is above the second push");
+    // Rule (a) on the lowering: a swap here costs more than its re-step (the pair's routed replica fixes it at 0 so its
+    // budget alone defers; a second's cost lets the lowering through).
+    p.routed.fix_swap_cost(Duration::from_secs(1));
+    p.arrive(90);
+    p.advance_to(p.present + 2);
+    let counts = p.routed.reruns();
+    assert_eq!((counts.lowered, counts.swaps), (1, 1), "lowered onto the copy's state, no second swap: {counts:?}");
+    let t = p.routed.rerun_floor().expect("T dropped, the line stands");
+    assert!(t.0 <= 90, "T {t:?} at or below the change");
+    // (@fable-reviewer) Straight after the lowering, a hold at the first grid frame above the change is served and is
+    // the never-deferred replica's: the fold's marks above 90 (the first job's) went with it.
+    let g = Frame((90 / K + 1) * K);
+    let (routed, inline) = (p.routed.hold_at(g, &p.s), p.inline.hold_at(g, &p.s2));
+    let ((f, root, _), (wf, wroot, _)) = (routed.expect("held after the lowering"), inline.expect("held inline"));
+    assert_eq!((f, root), (wf, wroot), "the state held at {g:?}");
     // The unmarked case of (b)'s equivalence (@engine-architect): the ids from the floor to T are the never-deferred
     // replica's, and so are the live roots wherever both have one.
     for g in 40..t.0 {
@@ -7663,12 +7708,14 @@ fn a_change_below_a_standing_swap_then_its_swap_roots_cuts_as_without_deferral()
             assert_eq!(a, b, "the live root at {g}");
         }
     }
-    let at = (t.0 / K) * K - K;
-    p.advance_to(t.0 + 8);
+    // The cuts are above the change (at 90), so that leaving it out is a cut a member could make; with T lowered to
+    // the copy's state at or below it, that is the first grid frame above 90, and the next one.
+    let at = (90 / K + 1) * K;
+    p.advance_to(at + 8);
     p.same_root(&p.cut_leaving_out(at, &[&below]), "leaving the change below T0 out");
     p.same_root(&p.cut_leaving_out(at, &[]), "holding it");
-    p.advance_to(t.0 + 24);
-    p.same_root(&p.cut_leaving_out((t.0 / K + 1) * K, &[&below]), "above T, leaving it out");
+    p.advance_to(at + K + 16);
+    p.same_root(&p.cut_leaving_out(at + K, &[&below]), "above T, leaving it out");
     assert_eq!(p.routed.faults(), faults);
 }
 
@@ -7681,6 +7728,7 @@ fn a_change_within_the_inline_budget_rolls_back_as_before() {
     live.advance(Frame(100), &mut s);
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
     live.set_inline_budget(Some(Duration::from_millis(100)));
+    live.fix_swap_cost(Duration::ZERO);
     let _ = live.resim_report();
     s.add(late.expect("held back"));
     let out = live.advance(Frame(102), &mut s);
@@ -7724,6 +7772,7 @@ fn a_deep_change_above_the_floor_goes_to_the_job_and_its_cuts_wait_for_the_swap(
     live.advance(Frame(100), &mut s);
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
     live.set_inline_budget(Some(Duration::from_millis(1)));
+    live.fix_swap_cost(Duration::ZERO);
     let faults = live.faults();
     s.add(late.expect("held back"));
     let out = live.advance(Frame(102), &mut s);
@@ -7767,6 +7816,7 @@ fn a_standing_swap_serves_states_at_or_below_its_late_entry_and_refuses_only_up_
     live.advance(Frame(100), &mut s);
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
     live.set_inline_budget(Some(Duration::from_millis(1)));
+    live.fix_swap_cost(Duration::ZERO);
     s.add(late.expect("held back"));
     let mut present = 100;
     while live.reruns().swaps == 0 && present < 400 {
@@ -7864,6 +7914,7 @@ fn a_deferred_change_the_floor_passes_before_its_swap_roots_from_the_swap() {
     live.advance(Frame(100), &mut s);
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
     live.set_inline_budget(Some(Duration::from_millis(1)));
+    live.fix_swap_cost(Duration::ZERO);
     let faults = live.faults();
     s.add(late.expect("held back"));
     live.advance(Frame(102), &mut s);
@@ -7897,6 +7948,7 @@ fn a_deferred_change_whose_job_fails_is_put_back_on_the_live_line() {
     live.advance(Frame(100), &mut s);
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
     live.set_inline_budget(Some(Duration::from_millis(1)));
+    live.fix_swap_cost(Duration::ZERO);
     s.add(late.expect("held back"));
     let mut present = 100;
     let mut back = None;
@@ -8059,6 +8111,7 @@ fn an_inline_rollback_below_a_deferred_change_drops_its_job() {
     live.advance(Frame(120), &mut s);
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
     live.set_inline_budget(Some(Duration::from_millis(1)));
+    live.fix_swap_cost(Duration::ZERO);
     s.add(held.expect("held back"));
     live.advance(Frame(122), &mut s);
     assert_eq!(live.reruns().deferred, 1);
@@ -8413,6 +8466,7 @@ fn long_line(frames: u64, defer: bool, late: impl Fn(u64) -> Option<u64>) -> Lon
     live.seed_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
     if defer {
         live.set_inline_budget(Some(Duration::from_nanos(1)));
+        live.fix_swap_cost(Duration::ZERO);
     }
     let mut out = LongLine {
         tail_lag_max: 0,
@@ -8552,4 +8606,373 @@ fn a_never_ending_line_with_spread_lateness_keeps_up_with_the_control() {
         let h = f.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
         (h % 2 == 0).then_some(2 + (h / 2) % 10)
     });
+}
+
+// ---- The release swap loop (the shallow-deferral ticket, reopened 2026-12-18) ----
+
+/// What [`swap_loop`] saw, one entry per 60 frames after the trigger push arrived.
+#[derive(Debug, Default)]
+struct SwapLoop {
+    /// Swaps installed in each 60 frames.
+    swaps: Vec<u64>,
+    /// Whether a swap's line stood (`RerunStatus::replaced`) at any frame of each 60.
+    standing: Vec<bool>,
+    /// Roll-backs refused for want of a current key (`RerunCounts::rollback_replaced`), and faults, over the run.
+    refused: u64,
+    faults: u64,
+    /// At the end: the tail told to the source, and the agreed state's frame (@fable-reviewer: a line that never ends
+    /// holds both back).
+    tail: u64,
+    agreed: u64,
+    /// Late entries rolled back onto the copy's own state below T (`RerunCounts::lowered`), and the grid frames near
+    /// the end whose live root was checked equal to the in-order history's.
+    lowered: u64,
+    roots: u64,
+    /// Signature points whose root was checked equal to the in-order history's, and roll-backs counted below a
+    /// standing T (`RerunCounts::live_rebased`).
+    signed: u64,
+    rebased: u64,
+    /// Holds through the run checked equal to the in-order history's.
+    held: u64,
+}
+
+/// The release loop's shape (s1runs fz-natural-20261218T124340Z, main d7af15e7b): every push arrives late, by 8 to 52
+/// frames, all above the floor, which trails the present by 60 frames (D_cap; nothing gives D_on). In the app the
+/// other member's hand inputs come every frame a few frames late, against a T 3-11 frames behind the present; here
+/// the pushes come every 6 frames, so a wider lateness keeps several stamped below a swap's T still in flight when it
+/// installs. With `trigger`, one push at about frame 1,000 arrives 90 frames late, below the floor: a re-run, whose
+/// swap's line stands with T near the present. `budget` is the inline re-sim budget (`None`: every roll-back fits).
+fn swap_loop(budget: Option<Duration>, trigger: bool) -> SwapLoop {
+    const END: u64 = 3_000;
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(60)));
+    let (live, mut s, _) = small_pit(END + 1_064, 600, 36_000, Some(0), None);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(15);
+    let (mut oracle, mut all, _) = small_pit(END + 1_064, 600, 36_000, None, None);
+    let late = |f: u64| Some(8 + (f.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % 45);
+    let stamps: Vec<u64> = s.entries.keys().map(|f| f.0).filter(|f| *f > 200 && *f < END).collect();
+    // Two pushes below the floor, the second long after the first's line ended (@fable-reviewer: a base search after
+    // a lowering reads the fold's marks again).
+    let at = |from: u64| *stamps.iter().find(|f| **f >= from).expect("a push at the trigger");
+    let (trigger_on, trigger, second) = (trigger, at(1_000), at(2_000));
+    let mut arrive: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
+    for f in stamps {
+        if let Some(by) = if (f == trigger || f == second) && trigger_on { Some(90) } else { late(f) } {
+            arrive.entry(f + by).or_default().extend(s.entries.remove(&Frame(f)).expect("a push"));
+        }
+    }
+    let (mut height, mut present) = (0, 0);
+    let step = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: u64, height: &mut u64| {
+        s.horizon = Some(Frame(present.saturating_sub(HORIZON)));
+        live.advance(Frame(present), s);
+        if present.is_multiple_of(K) && present >= 30 + K {
+            *height += 1;
+            let _ = live.root_of_cut(&cut_at(s, *height, (present - 30) / K * K), s);
+        }
+    };
+    while present < 200 {
+        present += 1;
+        step(&mut live, &mut s, present, &mut height);
+    }
+    // Fixed costs, so the budget row decides the same way under any load.
+    live.fix_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.set_inline_budget(budget);
+    // Rule (a) here: a swap costs 100 ms, more than any of these lowerings' re-steps (5 ms and 1 ms a frame), so each
+    // lowering goes ahead; the budget row's deferrals are those predicted over 100 ms.
+    live.fix_swap_cost(Duration::from_millis(100));
+    let mut out = SwapLoop::default();
+    let arrived = trigger + 90;
+    let (mut swaps, mut standing) = (0, false);
+    while present < END {
+        present += 1;
+        for e in arrive.remove(&present).unwrap_or_default() {
+            s.add(e);
+        }
+        step(&mut live, &mut s, present, &mut height);
+        if present == arrived {
+            swaps = live.reruns().swaps;
+        }
+        if present > arrived {
+            standing |= live.rerun_status().replaced.is_some();
+            // A hold at a grid frame every push below which has arrived (lateness is at most 52 frames, and 90 for
+            // the two below the floor) is the in-order history's state where it is served (@fable-reviewer).
+            if (present - arrived).is_multiple_of(30) {
+                let g = Frame((present - 100) / K * K);
+                oracle.advance(Frame(present), &mut all);
+                if let (Some((f, root, _)), Some((wf, wroot, _))) = (live.hold_at(g, &s), oracle.hold_at(g, &all))
+                    && f == wf
+                {
+                    assert_eq!(root, wroot, "the state held at {f:?} for {g:?}");
+                    out.held += 1;
+                }
+            }
+            if (present - arrived).is_multiple_of(60) {
+                let now = live.reruns().swaps;
+                out.swaps.push(now - swaps);
+                out.standing.push(standing);
+                (swaps, standing) = (now, false);
+            }
+        }
+    }
+    (out.refused, out.faults) = (live.reruns().rollback_replaced, live.faults());
+    out.tail = s.tail.map_or(0, |t| t.0);
+    out.lowered = live.reruns().lowered;
+    // The live line holds every entry: once every push has arrived (the last is at most 52 frames late), its roots from
+    // the floor up (where it keeps them), and the agreed state's fork, are the in-order history's.
+    while present < END + 120 {
+        present += 1;
+        for e in arrive.remove(&present).unwrap_or_default() {
+            s.add(e);
+        }
+        step(&mut live, &mut s, present, &mut height);
+    }
+    assert!(arrive.is_empty(), "every push arrived");
+    oracle.advance(Frame(present), &mut all);
+    for g in (live.floor_frame().0..present).filter(|g| g.is_multiple_of(K)).map(Frame) {
+        if let Some(root) = live.grid_root(g) {
+            assert_eq!(Some(root), oracle.grid_root(g), "the live root at {g:?}: {out:?}");
+            out.roots += 1;
+        }
+    }
+    assert!(out.roots >= 4, "live roots compared: {out:?}");
+    // And so are the roots it signs (@engine-architect): no signature record of the copy's line, which lacks the late
+    // entry, outlives the lowering.
+    let want: BTreeMap<Frame, Hash> =
+        oracle.sig_points(Frame(present - 2), None, 1_000, &all).into_iter().map(|p| (p.frame, p.root)).collect();
+    for p in live.sig_points(Frame(present - 2), None, 1_000, &s) {
+        if let Some(root) = want.get(&p.frame) {
+            assert_eq!(p.root, *root, "the root signed at {:?}: {out:?}", p.frame);
+            out.signed += 1;
+        }
+    }
+    assert!(out.signed >= 2, "signature roots compared: {out:?}");
+    out.rebased = live.reruns().live_rebased;
+    out.agreed = agreed_steps_as_the_oracle(&live, &mut s, &mut oracle);
+    println!("SWAPLOOP {budget:?} {trigger_on} {out:?}");
+    out
+}
+
+/// The loop's acceptance (@engine-architect, @fable-reviewer, @coordinator-opus): the push below the floor starts a
+/// line (with no such push, no line: the control), and it ends; the swaps stop, with no refusal or fault, and the tail
+/// and the agreed state keep up with the control's. Red on main d7af15e7b: every later late push below T re-ran and
+/// swapped, so the line stood to the end (fz-natural: A swapped in 270 of 274 s, 5-8 a second, 37 ms each).
+fn a_line_one_late_push_starts_ends(budget: Option<Duration>) {
+    let control = swap_loop(budget, false);
+    assert_eq!(control.swaps.iter().sum::<u64>(), 0, "no push below the floor, no line: {control:?}");
+    let out = swap_loop(budget, true);
+    assert!(out.swaps.iter().take(3).sum::<u64>() >= 1, "the push below the floor started a line: {out:?}");
+    let n = out.swaps.len();
+    assert!(n >= 25, "{out:?}");
+    assert_eq!(out.swaps[n - 10..].iter().sum::<u64>(), 0, "the swaps stopped: {out:?}");
+    assert!(out.standing[n - 10..].iter().all(|s| !s), "the line ended: {out:?}");
+    assert_eq!((out.refused, out.faults), (0, 0), "{out:?}");
+    assert_eq!(out.rebased, 0, "a lowering isn't a roll-back below a standing T: {out:?}");
+    assert!(out.lowered >= 2, "both pushes below the floor started lines that went onto a copy's state: {out:?}");
+    assert!(out.held >= 20, "holds through the run were checked against the oracle: {out:?}");
+    assert!(out.tail + 600 + 2 * K >= control.tail, "the tail keeps up: {out:?}, control {control:?}");
+    assert!(out.agreed + 600 + 2 * K >= control.agreed, "the agreed state keeps up: {out:?}, control {control:?}");
+}
+
+/// What [`defer_rule`] saw.
+#[derive(Debug, Default)]
+struct DeferRule {
+    deferred: u64,
+    swaps: u64,
+    /// Whether a swap's line stood at the end, and grid roots checked equal to the in-order history's.
+    standing: bool,
+    roots: u64,
+    /// The swap cost rule (a) read at the end.
+    swap_cost: Option<Duration>,
+}
+
+/// (The release swap loop, rule (a); s1runs fz-natural3-20261218T150728Z: 944 of the laptop's 2,400 late changes
+/// deferred over the budget, each ending in a 20-40 ms swap) Every push arrives 6 frames late, against a 5 ms restore
+/// and 1 ms a frame (11 ms predicted) and an 8 ms budget: each is over the budget. `swap` fixes what a swap costs
+/// here; `deep`: one push at about frame 1,000 arrives 30 frames late (35 ms predicted), still above the floor.
+fn defer_rule(swap: Option<Duration>, deep: bool) -> DeferRule {
+    const END: u64 = 2_000;
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(60)));
+    let (live, mut s, _) = small_pit(END + 1_064, 600, 36_000, Some(0), None);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(15);
+    let (mut oracle, mut all, _) = small_pit(END + 1_064, 600, 36_000, None, None);
+    let stamps: Vec<u64> = s.entries.keys().map(|f| f.0).filter(|f| *f > 200 && *f < END).collect();
+    let deep_at = *stamps.iter().find(|f| **f >= 1_000).expect("a push");
+    let mut arrive: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
+    for f in stamps {
+        let by = if deep && f == deep_at { 30 } else { 6 };
+        arrive.entry(f + by).or_default().extend(s.entries.remove(&Frame(f)).expect("a push"));
+    }
+    let (mut height, mut present) = (0, 0);
+    let step = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: u64, height: &mut u64| {
+        s.horizon = Some(Frame(present.saturating_sub(HORIZON)));
+        live.advance(Frame(present), s);
+        if present.is_multiple_of(K) && present >= 30 + K {
+            *height += 1;
+            let _ = live.root_of_cut(&cut_at(s, *height, (present - 30) / K * K), s);
+        }
+    };
+    while present < 200 {
+        present += 1;
+        step(&mut live, &mut s, present, &mut height);
+    }
+    live.fix_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    if let Some(swap) = swap {
+        live.fix_swap_cost(swap);
+    }
+    live.set_inline_budget(Some(Duration::from_millis(8)));
+    while present < END + 120 {
+        present += 1;
+        for e in arrive.remove(&present).unwrap_or_default() {
+            s.add(e);
+        }
+        step(&mut live, &mut s, present, &mut height);
+    }
+    assert!(arrive.is_empty(), "every push arrived");
+    let mut out = DeferRule {
+        deferred: live.reruns().deferred,
+        swaps: live.reruns().swaps,
+        standing: live.rerun_status().replaced.is_some(),
+        swap_cost: live.swap_cost(),
+        ..DeferRule::default()
+    };
+    oracle.advance(Frame(present), &mut all);
+    for g in (live.floor_frame().0..present).filter(|g| g.is_multiple_of(K)).map(Frame) {
+        if let Some(root) = live.grid_root(g) {
+            assert_eq!(Some(root), oracle.grid_root(g), "the live root at {g:?}: {out:?}");
+            out.roots += 1;
+        }
+    }
+    assert!(out.roots >= 4, "live roots compared: {out:?}");
+    println!("DEFERRULE {swap:?} {deep} {out:?}");
+    out
+}
+
+/// Rule (a): with a swap costing 20 ms here, a 6-frame change over the 8 ms budget (11 ms predicted) rolls back inline:
+/// no deferral, no swap, no line. Red on b44cf0237 (the budget alone decides): every push defers and swaps.
+#[test]
+fn a_shallow_change_over_the_budget_rolls_back_inline_when_a_swap_costs_more() {
+    let out = defer_rule(Some(Duration::from_millis(20)), false);
+    assert_eq!((out.deferred, out.swaps, out.standing), (0, 0, false), "{out:?}");
+}
+
+/// Rule (a): a change deep enough to cost more inline than a swap (35 ms against 20) still defers, and swaps; the
+/// shallow ones around it stay inline.
+#[test]
+fn a_deep_change_over_the_budget_still_defers_when_inline_costs_more_than_a_swap() {
+    let out = defer_rule(Some(Duration::from_millis(20)), true);
+    assert!(out.deferred >= 1 && out.swaps >= 1, "the deep push deferred and swapped: {out:?}");
+    assert!(out.deferred <= 2, "the shallow pushes around it stayed inline: {out:?}");
+}
+
+/// Rule (a), the warm-up: with no swap measured and none fixed, the budget alone decides, so the first over-budget
+/// change defers and its swap is measured. In this small pit a swap (install plus its catch-up at 1 ms a frame) costs
+/// less than the 11 ms inline prediction, so deferrals go on: the rule follows what a swap costs on the machine.
+#[test]
+fn before_a_swap_is_measured_the_budget_alone_decides() {
+    let out = defer_rule(None, false);
+    assert!(out.deferred >= 1 && out.swaps >= 1, "the first over-budget push deferred: {out:?}");
+    assert!(out.swap_cost.is_some(), "its swap was measured, and the rule reads it: {out:?}");
+}
+
+/// (@engine-architect's proof row for rule (a) on the lowering; @coordinator-opus's ruling) A standing T, and a swap
+/// costing less than a lowering's rebuild and re-step: swaps park within 4 frames of the present, and every push arrives
+/// 10 to 15 frames late, so after a swap many land a few frames below its T, for 10 s after one push below the floor
+/// started the line. With the session's 8 ms budget, a 5 ms restore and 1 ms a frame (10-15 frames: 15-20 ms), and a
+/// 20 ms swap, the pushes above T roll back inline (rule (a)), and those below it are either lowered or re-run. At the
+/// end the live roots from the floor up are the in-order history's (@fable-reviewer). Swaps per 60 frames after the trigger, whether a line stood in each, and the
+/// lowerings refused for their cost.
+fn below_t_stream() -> (Vec<u64>, Vec<bool>, u64, u64) {
+    const END: u64 = 1_800;
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(60)));
+    let (live, mut s, _) = small_pit(END + 1_064, 600, 36_000, Some(0), None);
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(4);
+    let (mut oracle, mut all, _) = small_pit(END + 1_064, 600, 36_000, None, None);
+    let stamps: Vec<u64> = s.entries.keys().map(|f| f.0).filter(|f| *f > 200 && *f < END).collect();
+    let trigger = *stamps.iter().find(|f| **f >= 1_000).expect("a push at the trigger");
+    let late = |f: u64| 10 + (f.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % 6;
+    let mut arrive: BTreeMap<u64, Vec<SignedEntry>> = BTreeMap::new();
+    for f in stamps {
+        let by = if f == trigger { 90 } else { late(f) };
+        arrive.entry(f + by).or_default().extend(s.entries.remove(&Frame(f)).expect("a push"));
+    }
+    let (mut height, mut present) = (0, 0);
+    let step = |live: &mut ReplicaImpl<PeWorld>, s: &mut Source, present: u64, height: &mut u64| {
+        s.horizon = Some(Frame(present.saturating_sub(HORIZON)));
+        live.advance(Frame(present), s);
+        if present.is_multiple_of(K) && present >= 30 + K {
+            *height += 1;
+            let _ = live.root_of_cut(&cut_at(s, *height, (present - 30) / K * K), s);
+        }
+    };
+    while present < 200 {
+        present += 1;
+        step(&mut live, &mut s, present, &mut height);
+    }
+    live.fix_resim_costs(Duration::from_millis(5), Duration::from_millis(1));
+    live.fix_swap_cost(Duration::from_millis(20));
+    live.set_inline_budget(Some(Duration::from_millis(8)));
+    let arrived = trigger + 90;
+    let (mut swaps, mut standing, mut per, mut stood) = (0, false, Vec::new(), Vec::new());
+    while present < END + 120 {
+        present += 1;
+        for e in arrive.remove(&present).unwrap_or_default() {
+            s.add(e);
+        }
+        step(&mut live, &mut s, present, &mut height);
+        if present == arrived {
+            swaps = live.reruns().swaps;
+        }
+        if present > arrived {
+            standing |= live.rerun_status().replaced.is_some();
+            if (present - arrived).is_multiple_of(60) {
+                let now = live.reruns().swaps;
+                per.push(now - swaps);
+                stood.push(standing);
+                (swaps, standing) = (now, false);
+            }
+        }
+    }
+    assert!(arrive.is_empty(), "every push arrived");
+    oracle.advance(Frame(present), &mut all);
+    let mut roots = 0;
+    for g in (live.floor_frame().0..present).filter(|g| g.is_multiple_of(K)).map(Frame) {
+        if let Some(root) = live.grid_root(g) {
+            assert_eq!(Some(root), oracle.grid_root(g), "the live root at {g:?}");
+            roots += 1;
+        }
+    }
+    assert!(roots >= 4, "live roots compared: {roots}");
+    assert_eq!(live.faults(), 0);
+    let c = live.reruns();
+    println!(
+        "BELOWT swaps/60 {per:?} stood {stood:?} lowered {} over_swap {} deferred {}",
+        c.lowered, c.lowered_over_swap, c.deferred
+    );
+    (per, stood, c.lowered, c.lowered_over_swap)
+}
+
+/// The proof: after the push below the floor, the line ends and the swaps stop within 2 s (120 frames), and stay
+/// stopped for the rest of the 10 s stream of pushes 6 to 14 frames late.
+#[test]
+fn a_stream_of_late_pushes_below_a_standing_t_ends_its_line_within_two_seconds() {
+    let (per, stood, _, _) = below_t_stream();
+    assert!(per.len() >= 10, "{per:?}");
+    assert_eq!(per[2..].iter().sum::<u64>(), 0, "the swaps stopped within 2 s: {per:?}");
+    assert!(stood[2..].iter().all(|s| !s), "the line ended within 2 s: {stood:?}");
+}
+
+/// Every roll-back fits the budget.
+#[test]
+fn a_line_one_late_push_starts_ends_and_its_swaps_stop() {
+    a_line_one_late_push_starts_ends(None);
+}
+
+/// The inline budget set (a 5 ms restore and 1 ms a frame: 70 ms fits a roll-back of about 65 frames, so every late push
+/// rolls back inline in the control, but not one from below the floor; @engine-architect's point 2): the roll-back that
+/// ends the line must not be deferred into a swap that starts it again.
+#[test]
+fn a_line_one_late_push_starts_ends_under_the_inline_budget() {
+    a_line_one_late_push_starts_ends(Some(Duration::from_millis(70)));
 }
