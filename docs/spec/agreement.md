@@ -117,11 +117,25 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     or they would void the chain's real entry at that seq, and differently by `keep_s` (@design-reviewer's and
     @engine-architect's High on the delta). When a seq's linked entry goes to the spill, every other branch
     at that seq leaves memory, a kept membership entry's included: final below `kept_from`, it is past the cut-off
-    and never served, and the on-path membership entry is then alone at its seq (@neon-reviewer's High 4).
+    and never served, and the on-path membership entry is then alone at its seq (@neon-reviewer's High 4). It stays
+    alone: such a spilled entry that stays held (a membership entry, or a chain's head) marks its seq as kept, and
+    another entry arriving at that seq later with a made-up predecessor (no fork, so the fork rule never removes it) is
+    dropped before any check, at intake and when the deferred queue admits it (an entry over its author's budget waits
+    there and is inserted without the intake). A branch under the kept entry's own predecessor is a real fork: it goes
+    through the checks, and past the cut-off the fork rule raises it once and drops it. Once the floor passes the seq,
+    anything else still held there goes too (the backstop). Nothing is asked for by id at such a seq. Without
+    it such an entry stayed beside the membership entry, and once the next seq was pruned the walk from the head left
+    the membership entry off its linked path, out of the fold (@neon-reviewer's Medium on the landed trim).
   - **The refork window** (the design note's 5.4, draft 4l). No refork for a fork whose seq's linked entry is stamped
     below the later of (present less `REFORK_WINDOW_S`, 60 s, a protocol constant) and this member's kept frame. A
     copy past it is raised as `Equivocation`, its pair forwarded once by the member that found the fork, and dropped,
-    never kept (a later re-base would otherwise relink through the lowest id). `NodeConfig::validate` refuses
+    never kept (a later re-base would otherwise relink through the lowest id). Once per member: the place (chain, seq)
+    is remembered until the floor passes it (or a re-base), and a branch arriving there again, the forwarded pair
+    coming back from the peers or one that waited in the deferred queue, is dropped before any check and never asked
+    for by id. Below the floor a message carrying both copies is its own proof and is raised again where it arrives
+    (not forwarded), at most once per peer's forward. Without the memory each returning copy was taken in as
+    new, raised and forwarded again, a storm across honest members that never ended at a silent chain's head
+    (@neon-reviewer's High on the landed trim: 2,631 equivocations in 10 s at n = 3 [V]). `NodeConfig::validate` refuses
     `keep_s` below the window plus 5 s. It caps how deep a cheater can force everyone to re-run; main had no cap.
     Two members' cut-offs differ by their presents, and for a joiner (its kept frame is its base) until the window
     has passed since; a copy on such a boundary may split them, and the ladder cures it. That boundary is a stated
