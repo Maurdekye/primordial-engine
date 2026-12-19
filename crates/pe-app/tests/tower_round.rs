@@ -4,8 +4,8 @@
 //!
 //! - Pressing the start button makes the presser the cannon player on the deck, seats the other two on the copied
 //!   tower, and the cannon fires where its player looks.
-//! - Both tower players walking off into the void: the cannon wins; one stepping down onto the base and holding it
-//!   5 s: the tower wins. Either way the result shows, everyone goes back to the lobby, and the round's tower and
+//! - Both tower players walking off into the void: the cannon wins; one coming down onto the base (the tower taken
+//!   away under them) and holding it 5 s: the tower wins. Either way the result shows, everyone goes back to the lobby, and the round's tower and
 //!   balls are removed.
 
 use std::collections::BTreeMap;
@@ -256,6 +256,23 @@ impl Game {
             .count()
     }
 
+    /// The round's tower: the copy of its template on the base, the parent of every live tower piece.
+    fn tower_copy(&self) -> ObjectId {
+        let w = self.w();
+        let piece = w
+            .store()
+            .iter::<Shape>()
+            .map(|(id, _)| id)
+            .find(|&id| {
+                w.store()
+                    .get::<pe_world::components::Body>(id)
+                    .is_some_and(|b| b.kind == pe_world::components::body_kind::DYNAMIC)
+                    && !w.inert(id)
+            })
+            .expect("a live tower piece");
+        w.store().parent(piece).expect("the tower's frame")
+    }
+
     /// Member 0 presses the start button: its hand goes to the cap open (arming it), then grips.
     fn press_start(&mut self) {
         let f = self.frame + 1;
@@ -350,7 +367,9 @@ fn a_round_the_cannon_wins_when_every_tower_player_falls() {
     });
 }
 
-/// A tower player who steps down onto the base and stays there 5 s wins for the tower.
+/// A tower player who comes down onto the base and stays there 5 s wins for the tower. The tower spans the base, so
+/// nobody can step down beside it: here the tower is taken away under the seated players (a member's edit deletes the
+/// round's copy, as if the cannon had cleared it), and they drop onto the base.
 #[test]
 fn a_round_the_tower_wins_when_a_player_holds_the_base() {
     big_stack(|| {
@@ -358,20 +377,11 @@ fn a_round_the_tower_wins_when_a_player_holds_the_base() {
         g.press_start();
         assert_eq!(g.field("phase"), 1);
         g.advance_to(g.frame + 30);
-        // Member 1 creeps toward -Z off the tower's top edge (0.6 m from the centre) and stops as soon as it starts to
-        // drop, so it lands on the base's margin (half extent 1.05 m) rather than carrying on into the void.
-        let start = g.frame + 1;
-        g.walk(1, start, [0, 20], 0, 250);
-        let mut stopped = false;
-        for _ in 0..250 {
-            g.advance_to(g.frame + 1);
-            if g.feet(1)[1] < 1.8 - 0.1 {
-                g.walk(1, g.frame + 1, [0, 0], 0, 250);
-                stopped = true;
-                break;
-            }
-        }
-        assert!(stopped, "member 1 reached the tower's edge");
+        let copy = g.tower_copy();
+        let f = g.frame + 1;
+        g.edit(0, f, tx(vec![Op::Delete { id: pe_world::edit::Target::Existing(copy) }]));
+        g.advance_to(f + 1);
+        assert_eq!(g.copies(), 0, "the tower is gone");
         let mut ended = None;
         for _ in 0..(8 * RATE) {
             g.advance_to(g.frame + 1);
