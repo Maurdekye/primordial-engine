@@ -584,7 +584,8 @@ but nothing brought it back while it stayed slow: the M1 laptop's recording was 
 
 - **When.** The live frame is `JUMP_LAG` (10 s) behind the present, counted again from the last jump, or the player
   pressed "catch up" (`Sim::catch_up_now`; the Sessions page's button, app.md 4.1f, which answers every press).
-  Never while leaving, while joining, beside a history fetch, a take, a waiting take or another image fetch. A failed or empty one is tried again after `JUMP_RETRY` (5 s).
+  Never while leaving, while joining, beside a history fetch, a take, a waiting take or another image fetch. A failed
+  or empty one is tried again after `JUMP_RETRY` (5 s).
 - **What.** A signed image of the others' world (4.5c's fetch, `Joiner::take`), asked of the present members in turn,
   at or below this member's settled frame `h` (below it every present member's entries are held here), and at least a
   second above its live frame. It never goes backwards: with `h` lower there's nothing to gain yet (`jumps_nothing`).
