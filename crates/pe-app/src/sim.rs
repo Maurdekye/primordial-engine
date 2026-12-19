@@ -788,6 +788,8 @@ pub struct Sim {
     jump_last: Option<HostTime>,
     jump_retry: Option<HostTime>,
     jump_wanted: bool,
+    /// The player pressed "catch up" and hasn't been answered yet: the jump's outcome is told, whatever it is.
+    jump_pressed: bool,
     /// (S1 finding 3) A lost re-run's catch-up ([`Sim::catch_up_lost`]).
     lost_catchup: Option<LostCatchup>,
     published: Option<Arc<FrameView>>,
@@ -1708,6 +1710,7 @@ impl Sim {
             jump_last: None,
             jump_retry: None,
             jump_wanted: false,
+            jump_pressed: false,
             lost_catchup: None,
             published: None,
             rig_before: None,
@@ -1949,6 +1952,7 @@ impl Sim {
                 self.image_join = None;
                 self.stats.jumps_nothing += 1;
             }
+            self.jump_pressed = false;
         }
     }
 
@@ -3382,6 +3386,7 @@ impl Sim {
         // A member leaving doesn't jump: its `Leave` is out or going out, and nothing local comes after it.
         if self.leaving != Leaving::Staying {
             self.jump_wanted = false;
+            self.jump_pressed = false;
             return;
         }
         // Not while the live line is held (a join, a failed join, a resync or a removal: `importing`), whose frame
@@ -3407,6 +3412,16 @@ impl Sim {
         let Some(bound) = bound.filter(|_| !holders.is_empty()) else {
             self.stats.jumps_nothing += 1;
             self.jump_retry = Some(now.plus(JUMP_RETRY));
+            if std::mem::take(&mut self.jump_pressed) {
+                let nothing = if holders.is_empty() {
+                    crate::join::CatchUpNothing::NoOne
+                } else if lag < rate {
+                    crate::join::CatchUpNothing::WithThem
+                } else {
+                    crate::join::CatchUpNothing::NotSettled
+                };
+                self.notices.push(crate::join::catch_up_nothing(nothing));
+            }
             return;
         };
         let line = self.agree.line();
@@ -3429,6 +3444,7 @@ impl Sim {
     /// (The slow member's jump) The player asks to catch up now: the next tick takes the others' world, whatever the lag.
     pub fn catch_up_now(&mut self) {
         self.jump_wanted = true;
+        self.jump_pressed = true;
     }
 
     /// (The slow member's jump) The image went in at `frame`, from the live frame `from`: the view skips there.
@@ -3446,6 +3462,7 @@ impl Sim {
             frame.0
         );
         self.notices.push(crate::join::caught_up(frame.0.saturating_sub(from.0) / rate));
+        self.jump_pressed = false;
     }
 
     /// (The slow member's jump) No member gave its world: the live line plays on, and the jump is tried again later.
@@ -3456,13 +3473,20 @@ impl Sim {
             d.d.cancel_image_fetch();
         }
         self.jump_retry = Some(now.plus(JUMP_RETRY));
+        let pressed = std::mem::take(&mut self.jump_pressed);
         if why == JUMP_OVERTAKEN {
             self.stats.jumps_nothing += 1;
             crate::out!("behind: {why}; nothing to gain, playing on");
+            if pressed {
+                self.notices.push(crate::join::catch_up_nothing(crate::join::CatchUpNothing::NotSettled));
+            }
             return;
         }
         self.stats.jumps_failed += 1;
         crate::out!("behind: no member gave its world to catch up with ({why}); playing on behind");
+        if pressed {
+            self.notices.push(crate::join::catch_up_failed());
+        }
     }
 
     /// A world taken for pe-diverge ended: in (`ok`), or every member asked failed.
@@ -5863,6 +5887,8 @@ struct Shared {
     importing: AtomicBool,
     /// (Q10) How far behind, as of the latest tick.
     behind: std::sync::Mutex<Behind>,
+    /// (The slow member's jump) The player pressed "catch up": taken at the loop's next pass.
+    catch_up: AtomicBool,
 }
 
 /// How a graceful quit ended (app.md 4).
@@ -5894,6 +5920,12 @@ impl SimThread {
     /// (Q10) How far behind it runs its domain, as of its latest tick.
     pub fn behind(&self) -> Behind {
         *self.shared.behind.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// (The slow member's jump) The player pressed "catch up" ([`Sim::catch_up_now`]), at the loop's next pass.
+    pub fn catch_up_now(&self) {
+        self.shared.catch_up.store(true, Ordering::Release);
+        self.join.thread().unpark();
     }
 
     /// (B2) Hands the loop `p`, which it takes at the start of its next pass, and waits until it has: `Err` only if it
@@ -6040,6 +6072,9 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
     while !stop.load(Ordering::Acquire) {
         if shared.leave.load(Ordering::Acquire) {
             sim.leave();
+        }
+        if shared.catch_up.swap(false, Ordering::AcqRel) {
+            sim.catch_up_now();
         }
         // (B2) Travel: another presentation, taken here, before the tick, so no tick sees half of each.
         let handed = shared.swap.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -6794,6 +6829,31 @@ pub(crate) mod tests {
         choice.press(other);
         s.watch_desync_choice(now, false);
         assert_eq!(s.take_notices(), vec!["Nothing to take now: the worlds' state changed.".to_string()]);
+    }
+
+    /// (The slow member's jump; @design-reviewer's Low 2) A press of "catch up" with no one else here takes nothing
+    /// and says so, once; with no press, nothing is said.
+    #[test]
+    fn a_catch_up_press_with_no_one_to_take_from_says_so() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let agree = SoloAgreement::new(LineId::origin());
+        let replica = EmptyReplica::new(clock.clone(), Frame(0));
+        let mut s =
+            Sim::new(Box::new(agree), Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+                .with_local(crate::world::DEV_MEMBER, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+                .with_diverge(pe_diverge::Config::default(), None)
+                .expect("pe-diverge");
+        let nothing = crate::join::catch_up_nothing(crate::join::CatchUpNothing::NoOne);
+        let mut said = Vec::new();
+        for f in 1..=30 {
+            if f == 10 {
+                s.catch_up_now();
+            }
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+            said.extend(s.take_notices());
+        }
+        assert_eq!(said.iter().filter(|l| **l == nothing).count(), 1, "{said:?}");
+        assert_eq!(s.stats().jump_asks, 0);
     }
 
     /// A health-only republish is a publication with nothing new: the last publication's records and corrections
@@ -15293,6 +15353,8 @@ pub(crate) mod tests {
         pair.say("button row");
         let b = pair.sims[1].stats();
         assert_eq!((b.jump_asks, b.jumps, b.jumps_failed), (1, 1, 0), "one jump, at the press: {b:?}");
+        let said = pair.sims[1].take_notices();
+        assert!(said.iter().any(|l| l.starts_with("Caught up: skipped ")), "the press is answered: {said:?}");
         let (at, lag) = pair.jumps[0];
         assert!((press..press + 2 * hz).contains(&at), "it went in soon after the press: frame {at}");
         assert!(lag < JUMP_LAG.as_secs() * hz && lag > 4 * hz, "B was behind, below the threshold: {lag} frames");
@@ -15322,6 +15384,13 @@ pub(crate) mod tests {
         assert_eq!((b.jump_asks, b.jumps, b.jumps_failed), (1, 0, 0), "asked once, nothing went in: {b:?}");
         assert_eq!(b.jumps_nothing, 1, "the dropped import counts as nothing gained: {b:?}");
         assert!(pair.jumps.is_empty(), "no skip: {:?}", pair.jumps);
+        let nothing = crate::join::catch_up_nothing(crate::join::CatchUpNothing::NotSettled);
+        let said = pair.sims[1].take_notices();
+        assert_eq!(
+            said.iter().filter(|l| **l == nothing).count(),
+            1,
+            "the press with nothing gained says so: {said:?}"
+        );
         pair.hub.image_late.lock().expect("the image delays").clear();
         pair.drive(14 * hz..=20 * hz, every_third, |f, p| {
             if f == 14 * hz {
@@ -15331,6 +15400,8 @@ pub(crate) mod tests {
         pair.say("overtaken row, second press");
         let b = pair.sims[1].stats();
         assert_eq!((b.jump_asks, b.jumps), (2, 1), "the second press went in: {b:?}");
+        let said = pair.sims[1].take_notices();
+        assert!(said.iter().any(|l| l.starts_with("Caught up: skipped ")), "{said:?}");
         pair.assert_clean("overtaken row", true);
     }
 

@@ -1303,6 +1303,9 @@ pub enum Want {
     Travel(u32),
     /// (B6) The connect with this id joined: its thread left the session in the connect's slot for the manager.
     Joined(u32),
+    /// (The slow member's jump) The player pressed "catch up": the present session takes the others' world now
+    /// ([`sim::SimThread::catch_up_now`]). Its outcome is told as a notice.
+    CatchUp,
 }
 
 /// How a session ended ([`Want::Ended`]).
@@ -1626,6 +1629,12 @@ fn manage(
             // Nothing is under way between wants: a stray Cancel only clears the flag.
             Want::Cancel => {
                 cancel.store(false, Ordering::Release);
+                continue;
+            }
+            Want::CatchUp => {
+                if let Some(sim) = current.as_ref().and_then(|r| r.sim.as_ref()) {
+                    sim.catch_up_now();
+                }
                 continue;
             }
             Want::Quit => break,

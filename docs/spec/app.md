@@ -1511,6 +1511,29 @@ with its 2-player delta; version A, an admin's game signs. (crates/pe-app/src/sp
   an admin, the default.
 - **The evidence** (which proof, the chain, the place) goes to the log only. Nobody is named as having done anything.
 
+### 4.1f Catch up (the slow member's jump)
+
+The user's ruling (b), 2026-12-18: a slow machine's view skips forward to where the others are at about 10 s behind,
+and "a catch up button is always there" (divergence.md, the jump to the present).
+
+- **Where:** the Sessions page's own row for this domain, beside New session (a member that started it) or Leave this
+  domain (one that joined), in every session the manager runs, behind or not. That row already says "N s behind"
+  while the indicator's rule shows it. The world alone (`--alone`) has no one to catch up with and offers none. It is
+  a UI affordance, as the ruling asked, not a world object.
+- **The press:** the menu asks the manager (`Want::CatchUp`), which hands it to the present session's simulation
+  (`SimThread::catch_up_now`, then `Sim::catch_up_now` at the loop's next pass), and the page says "Catching up…". The
+  jump asks the present members in turn, as the automatic one does; nobody decides for anyone else.
+- **Every press is answered** (@design-reviewer's Low 2), by a notice once its outcome is known:
+  - it went in: "Caught up: skipped N s to where the others are." (`join::caught_up`);
+  - no one else here: "Nothing to catch up to: no one else is here.";
+  - less than a second behind: "Nothing to catch up to: you're already with the others.";
+  - behind, but the world the others have given this machine doesn't reach a second past its own yet (a quiet
+    member, entries on their way, or an image the live frame passed while it came in): "Can't catch up yet: the
+    others' world hasn't come in past yours. Press again in a moment.";
+  - no member gave its world: "Couldn't catch up: no one could give their world just now. You're still playing; press
+    again in a moment."
+  A press while a jump is under way is answered by that jump; a press while leaving is dropped with the leave.
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second

@@ -88,6 +88,15 @@ pub enum Role {
 /// The button that takes a member that joined a domain out of it, into a session of its own.
 pub const LEAVE_DOMAIN: &str = "Leave this domain";
 
+/// (The slow member's jump; the user's ruling (b), 2026-12-18: "a catch up button is always there") In a session the
+/// manager runs, the Sessions page offers Catch up beside the session's own button, behind or not: a press that has
+/// nothing to take says so ([`crate::join::catch_up_nothing`]). The world alone has no one to catch up with.
+fn catch_up(b: &mut Vec<Button>, managed: bool) {
+    if managed {
+        b.push(Button::new(id::CATCH_UP, "Catch up"));
+    }
+}
+
 /// The dash's line for who may join this domain (the user's bug, 11-29: a closed session must show): the level, and
 /// what it means for a player who wants to come in.
 pub fn who_may_join_line(v: Option<pe_world::components::Visibility>) -> String {
@@ -145,6 +154,10 @@ pub trait MenuHost: Send {
     /// (Join alignment A7; the user's C3 (b)) Ask to join again where this machine was just removed from, as a new
     /// join: `false` with no offer standing.
     fn rejoin(&mut self) -> bool {
+        false
+    }
+    /// (The slow member's jump) The player pressed "catch up": `false` with no session manager.
+    fn catch_up(&mut self) -> bool {
         false
     }
     /// My Domain's page now (crate::mydomain), `None` to show the plain page instead.
@@ -249,6 +262,8 @@ pub mod id {
     pub const AHEAD: u32 = 16;
     /// In-game sessions: removed from a session this machine joined, ask to join it again (A7, the user's C3 (b)).
     pub const REJOIN: u32 = 17;
+    /// In-game sessions: take the others' world now (the slow member's jump, the user's ruling (b): always there).
+    pub const CATCH_UP: u32 = 18;
     /// Settings: the re-sim debug display's parts, in `resimview::Part::ALL`'s order (crate::resimview), past the
     /// sections and the mic.
     pub const RESIM: u32 = 50;
@@ -431,6 +446,7 @@ fn button_name(b: u32) -> String {
         id::QUIT => "Quit".into(),
         id::CLOSE => "Close menu".into(),
         id::CANCEL => "Cancel".into(),
+        id::CATCH_UP => "Catch up".into(),
         id::DISMISS => "OK".into(),
         id::REJOIN => "Ask to join again".into(),
         id::CLEAR => "Clear".into(),
@@ -847,6 +863,7 @@ impl Menu {
             // one that started it starts another.
             Role::Opener => {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
+                catch_up(&mut b, view.is_some());
                 if self.host.in_builtins() {
                     lines.push(crate::mydomain::BUILTINS_NOTE.into());
                 }
@@ -854,6 +871,7 @@ impl Menu {
             }
             Role::Joiner => {
                 b.push(Button::new(id::LEAVE, LEAVE_DOMAIN));
+                catch_up(&mut b, view.is_some());
                 lines.push(who_may_join_line(self.host.access().map(|(a, _)| a.visibility())));
             }
             Role::Alone => {
@@ -963,6 +981,7 @@ impl Menu {
                 Some(String::new())
             }
             id::REJOIN => Some(if self.host.rejoin() { "Asking to join again…".into() } else { String::new() }),
+            id::CATCH_UP => Some(if self.host.catch_up() { "Catching up…".into() } else { String::new() }),
             id::QUIT if confirmed => {
                 self.leaving = true;
                 self.host.quit();
@@ -1585,6 +1604,9 @@ impl MenuHost for AppHost {
     fn rejoin(&mut self) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.rejoin())
     }
+    fn catch_up(&mut self) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::CatchUp))
+    }
 
     fn quit(&mut self) {
         self.quit.request_from_app("the menu's Quit");
@@ -2079,6 +2101,10 @@ mod tests {
             self.view.lock().unwrap().failure = None;
             self.inner.log.0.lock().unwrap().push("dismiss".into());
         }
+        fn catch_up(&mut self) -> bool {
+            self.inner.log.0.lock().unwrap().push("catch up".into());
+            true
+        }
     }
 
     /// A host with voice: `FakeHost` with a settings store (crate::settings).
@@ -2506,6 +2532,24 @@ mod tests {
         assert_eq!(calls(&log), ["cancel true", "quit"]);
     }
 
+    /// (The slow member's jump; the user's ruling (b)) In a session the manager runs, Catch up is always on the
+    /// Sessions page, behind or not, for either role; a press asks the manager and the page says it's under way. The
+    /// world alone and a menu with no manager offer none.
+    #[test]
+    fn catch_up_is_always_on_the_sessions_page_in_a_session() {
+        let (mut m, log, view) = in_game(Err("x".into()));
+        assert_eq!(ids(&m), [id::NEW_SESSION, id::CATCH_UP]);
+        m.press(id::CATCH_UP);
+        assert_eq!(calls(&log), ["catch up"]);
+        assert!(m.spec(1_000).lines.iter().any(|l| l == "Catching up…"), "{:?}", m.spec(1_000).lines);
+        view.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
+        assert!(ids(&m).contains(&id::CATCH_UP));
+        view.lock().unwrap().role = Some(crate::session::Role::Alone);
+        assert!(!ids(&m).contains(&id::CATCH_UP), "no one to catch up with");
+        let (m, _) = opener(Err("x".into()), false);
+        assert!(!m.spec(1_000).buttons.iter().any(|b| b.id == id::CATCH_UP), "no manager, no session to catch up in");
+    }
+
     /// A failure stays on the menu until OK (D3); the joined role offers Leave; D8's warning sits beside the invite.
     #[test]
     fn a_failure_stays_until_ok_and_the_role_follows_the_manager() {
@@ -2518,7 +2562,7 @@ mod tests {
         assert_eq!(calls(&log), ["dismiss"]);
         assert!(!m.spec(1_000).buttons.iter().any(|b| b.id == id::DISMISS));
         view.lock().unwrap().role = Some(crate::session::Role::Joiner { opener: pe_seams::MemberKey([1; 32]) });
-        assert_eq!(ids(&m), [id::LEAVE]);
+        assert_eq!(ids(&m), [id::LEAVE, id::CATCH_UP]);
         let leave: Vec<u32> = m.page_of(Section::Leave, 1_000).buttons.iter().map(|b| b.id).collect();
         assert_eq!(leave, [id::LEAVE, id::QUIT], "the Leave page follows the manager too");
         view.lock().unwrap().role = Some(crate::session::Role::Opener {

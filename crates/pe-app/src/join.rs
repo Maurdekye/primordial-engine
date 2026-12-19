@@ -1590,6 +1590,35 @@ pub fn caught_up(secs: u64) -> String {
     format!("Caught up: skipped {secs} s to where the others are.")
 }
 
+/// (The slow member's jump) Why a press of "catch up" had nothing to take ([`catch_up_nothing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUpNothing {
+    /// No other member is here to take a world from.
+    NoOne,
+    /// This machine is less than a second behind: it is with the others already.
+    WithThem,
+    /// It is behind, but the world every member has given it doesn't reach a second past its own yet (a member is
+    /// quiet, or its entries are on their way).
+    NotSettled,
+}
+
+/// (The slow member's jump) The player's notice when their press of "catch up" had nothing to take: never silent
+/// (@design-reviewer's Low 2).
+pub fn catch_up_nothing(why: CatchUpNothing) -> String {
+    match why {
+        CatchUpNothing::NoOne => "Nothing to catch up to: no one else is here.".into(),
+        CatchUpNothing::WithThem => "Nothing to catch up to: you're already with the others.".into(),
+        CatchUpNothing::NotSettled => {
+            "Can't catch up yet: the others' world hasn't come in past yours. Press again in a moment.".into()
+        }
+    }
+}
+
+/// (The slow member's jump) The player's notice when their press of "catch up" found no member to give its world.
+pub fn catch_up_failed() -> String {
+    "Couldn't catch up: no one could give their world just now. You're still playing; press again in a moment.".into()
+}
+
 /// The joiner's console while its held start waits for the build service to load the world's scripts (app.md 4).
 pub fn loading_scripts_here() -> String {
     "Joining: loading this world's scripts before stepping…".into()
