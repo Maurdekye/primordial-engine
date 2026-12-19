@@ -1533,6 +1533,9 @@ and "a catch up button is always there" (divergence.md, the jump to the present)
   - no member gave its world: "Couldn't catch up: no one could give their world just now. You're still playing; press
     again in a moment."
   A press while a jump is under way is answered by that jump; a press while leaving is dropped with the leave.
+  A press made while a pe-diverge take, a history check or the 5 s retry after a jump with nothing to gain is under
+  way waits for it to end before it is looked at, and the page shows "Catching up…" for that whole time, which for a
+  take can be long.
 
 ### 4.2 The spawn panel (friend test, S4)
 
