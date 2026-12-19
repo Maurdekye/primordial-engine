@@ -1585,6 +1585,11 @@ pub fn imported_here() -> String {
     "Joined: catching up to the present.".into()
 }
 
+/// (The slow member's jump) The player's notice once a slow machine's view skipped forward to where the others are.
+pub fn caught_up(secs: u64) -> String {
+    format!("Caught up: skipped {secs} s to where the others are.")
+}
+
 /// The joiner's console while its held start waits for the build service to load the world's scripts (app.md 4).
 pub fn loading_scripts_here() -> String {
     "Joining: loading this world's scripts before stepping…".into()

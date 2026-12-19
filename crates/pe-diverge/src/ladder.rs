@@ -1347,9 +1347,16 @@ impl Diverge {
         clock: &dyn FrameClock,
     ) {
         let history = self.imaging_history();
+        let ahead = self.images.joiner.as_ref().is_some_and(|f| f.importing && f.ahead);
         let Some(rep) = &mut self.repair else { return };
         let Phase::Importing { import } = &rep.phase else { return };
         let (frame, target, has_image) = (rep.at.frame, rep.target, rep.image.is_some());
+        // (The slow member's jump) An import accepted only ahead of the live frame is dropped once the live frame has
+        // reached the image's: it would put the live line back.
+        if ahead && replica.frame() >= frame {
+            self.repair = None;
+            return self.image_ended(|donor| crate::image::ImageEvent::Overtaken { donor, frame });
+        }
         let result = if history {
             // M2 A4: a history fetch's image becomes a re-run job's base; its root is checked on the job's thread, so
             // `Ok` here means the job is based (`Imported`), and the live world stays the replica's.

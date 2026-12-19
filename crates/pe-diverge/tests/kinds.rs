@@ -470,7 +470,10 @@ impl Net {
                     }
                 }
                 ImageEvent::Offered { donor, .. } => p.d.accept_history(*donor, &mut p.r, now),
-                ImageEvent::Refused { .. } | ImageEvent::ImportFailed { .. } | ImageEvent::Lost { .. } => {
+                ImageEvent::Refused { .. }
+                | ImageEvent::ImportFailed { .. }
+                | ImageEvent::Lost { .. }
+                | ImageEvent::Overtaken { .. } => {
                     p.ask_next(now);
                 }
                 ImageEvent::Imported { .. } => {}
