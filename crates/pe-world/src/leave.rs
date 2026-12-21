@@ -18,10 +18,12 @@ pub struct LeaveReport {
     /// Objects whose claim by the leaver ended. Nothing else about them changes: an object keeps its velocity.
     pub released: Vec<ObjectId>,
     /// Children of a hand, moved to the hand's parent (a root, for M1's root hands), keeping their world pose and
-    /// the hand's child order; and children of the leaver's player body, moved to the roots.
+    /// the hand's child order; and what edits put under the leaver's body's drawn shape, moved to the roots keeping
+    /// their world pose.
     pub moved: Vec<ObjectId>,
     /// The leaver's player bodies (8.2), removed outright after its hands, with their Move packs: each body and then
-    /// the rest of its subtree (its drawn shape), as `SimStore::subtree` lists them.
+    /// the rest of its subtree (its drawn shape, once what edits put under it has moved out), as `SimStore::subtree`
+    /// lists them.
     pub bodies: Vec<ObjectId>,
     /// Objects still live whose `Node` record the leave wrote (L4 (b)), in id order: the moved children, their new
     /// parents and the removed hands' and bodies' parents and neighbours, as pe-sim's node log lists them.
@@ -34,8 +36,8 @@ impl World {
     /// permission bits; every step below is infallible, so pe-replica treats any other `Err` as a bug. In order:
     /// 1. each hand the member owns: its children move to the hand's parent, keeping world pose and order, then the
     ///    hand is removed outright, with its hand pack; a deleted hand of the member's leaves no tombstone behind;
-    ///    then its player body, if the preset gave it one (8.2): its children become roots keeping their world pose,
-    ///    and the body is removed outright with its Move pack;
+    ///    then its player body, if the preset gave it one (8.2): what edits put under its drawn shape becomes roots
+    ///    keeping their world pose, and the body is removed outright with its drawn shape and its Move pack;
     /// 2. every claim by the member ends, as a release does (7.2: no cooldown);
     /// 3. the member's input rows go: its cooldowns, its push window and its published per-player values (7.4), so a
     ///    later readmission starts clean;
@@ -90,15 +92,29 @@ impl World {
             t.body_packs.remove(&h);
             t.fingers.remove(&h);
         }
-        // Then its player body (8.2), with its whole subtree: what is left under it is logic's (its drawn shape),
-        // since no edit puts anything directly under a body, and its hands' children became roots above. It goes
-        // with its Move pack.
+        // Then its player body (8.2) with its drawn shape: a body's children are all logic's, since no edit puts
+        // anything directly under a body, and its hands went above. What an edit put under one of those children
+        // (under the drawn shape, one level below the body) is its editor's, not logic's: it becomes a root keeping
+        // its world pose, as a hand's child does, with its subtree, its claims and its rows (pe-review-astra's area 02
+        // §1; @coordinator-opus's ruling (a)). The body goes with its Move pack.
         let bodies: Vec<ObjectId> = if w.store.registry().get(ids::PLAYER).is_some() {
             w.store.iter::<Player>().filter(|(_, p)| p.owner == member).map(|(b, _)| b).collect()
         } else {
             Vec::new()
         };
         for &b in &bodies {
+            let logic: Vec<ObjectId> = w.store.children(b).collect();
+            for d in logic {
+                let kids: Vec<ObjectId> = w.store.children(d).collect();
+                for c in kids {
+                    // Infallible as a hand's child's move is: keeping the world pose, else the local transform.
+                    let moved =
+                        w.store.set_parent_keep_world(c, None, None).or_else(|_| w.store.set_parent(c, None, None));
+                    debug_assert!(moved.is_ok(), "a drawn shape's child always becomes a root: {moved:?}");
+                    w.touch(c, v, true);
+                    report.moved.push(c);
+                }
+            }
             report.bodies.extend(w.store.subtree(b));
             let gone = w.store.destroy(b);
             debug_assert!(gone.is_ok(), "the body is live: {gone:?}");

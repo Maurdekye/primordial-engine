@@ -3249,8 +3249,14 @@ its input; pe-physics moves it (L1's `move_player`, @vdw-physics); pe-replica's 
   (`pick_grab`) measures through `world_transform`, which composes the body. A push names no hand: its `at` is a
   world point checked against the object's bound. A throw's velocity is the sender's world velocity (`Throw`
   carries it), so it already includes the body's; pe-world adds nothing.
-- **Leave** (2.4): a body's hand's children become roots keeping their world pose; then the leaver's body goes,
-  with its drawn shape and its Move pack. `LeaveReport::bodies` names each body, then the rest of its subtree. A rejoin makes a new body (the id includes the frame).
+- **Leave** (2.4): a body's hand's children become roots keeping their world pose. What an edit put under the drawn
+  shape (one level below the body, which `not_into_body` allows) is its editor's, not logic's: it becomes a root too,
+  keeping its world pose, its subtree, its claims and its rows (pe-review-astra's area 02 §1; @coordinator-opus's
+  ruling (a), 2026-12-21), and `LeaveReport::moved` lists it. This takes a body's logic children to have no logic
+  children of their own: an avatar that gives them some must change the leave with it. Then the leaver's body goes,
+  with its drawn shape and its Move pack. `LeaveReport::bodies` names each body, then the rest of its subtree. A rejoin
+  makes a new body (the id includes the frame) [V pe-world
+  `a_leave_keeps_what_others_put_under_the_body_s_drawn_shape`].
 - **In the root** (6.2): pending `BodyHand` and `Move` packs sit in the hand-packs table under 17-byte keys (the id
   and the tag byte 1 or 2), in key order, and in the older state hash only when there are any. A player body's
   ground (8.1's `Supports`) sits there too, under the body's id and tag 3, its value the ground's id (`u128`) and the

@@ -563,6 +563,112 @@ fn a_body_s_drawn_shape_is_logic_s_and_no_edit_puts_anything_under_a_body() {
     assert!(w.store().exists(kid) && w.store().parent(kid).is_none(), "the hand's child is a root");
 }
 
+/// pe-review-astra's area 02 §1 (@coordinator-opus's ruling (a)): an edit may put an object under a body's drawn
+/// shape, one level below the body, and such an object is its editor's, not logic's. So the body's leave rescues it
+/// as it rescues a hand's children: B's props under A's capsule (made there, copied there and reparented there),
+/// under A's hand and at the root all stay, at their world poses and with B's claims, and a second world given the
+/// same entries and the same leave ends at the same root.
+#[test]
+fn a_leave_keeps_what_others_put_under_the_body_s_drawn_shape() {
+    use pe_world::components::{Body, Shape, body_kind, shape_kind};
+    use pe_world::edit::{Op, Row, Target};
+    let keys = keys();
+    let (k0, k1) = (keys.key(0), keys.key(1));
+    let start = plane();
+    let body = start.body_of(k0).unwrap();
+    let shape = body_shape(&start, body);
+    let hand = hands_of(&start, k0)[0];
+    let row = |c: pe_sim::ComponentId, bytes: &[u8]| Row { component: c, instance: 0, bytes: bytes.to_vec() };
+    let prop = |x: f64| {
+        let t = pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.2, 0.0])).unwrap());
+        let body = Body { kind: body_kind::DYNAMIC, grabbable: 1, ..Body::default() };
+        let shape = Shape { kind: shape_kind::BOX, density: 300.0, size: [0.1; 3], ..Shape::default() };
+        vec![
+            row(pe_sim::ComponentId::TRANSFORM, bytemuck::bytes_of(&t)),
+            row(pe_world::components::ids::BODY, bytemuck::bytes_of(&body)),
+            row(pe_world::components::ids::SHAPE, bytemuck::bytes_of(&shape)),
+        ]
+    };
+    let create = |new: u32, parent: Target, x: f64| Op::Create { new, parent, index: None, rows: prop(x) };
+    // B's entries, kept so a second world can be given the same ones.
+    let mut b1 = EntryBuilder::new(&keys, 1);
+    let mut entries: Vec<(u64, Class, SignedEntry)> = Vec::new();
+    let tx = |ops: Vec<Op>| {
+        pe_world::edit::Transaction {
+            inline: vec![],
+            actor: pe_world::edit::Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs: vec![],
+        }
+        .encode()
+    };
+    let mut w = start.clone();
+    let mut apply =
+        |w: &mut World, entries: &mut Vec<(u64, Class, SignedEntry)>, f: u64, class: Class, bytes: Vec<u8>| {
+            let e: SignedEntry = b1.next(class, Frame(f), Bytes::from(bytes));
+            let o = if class == Class::Edit { w.apply_edit(Frame(f), &e).0 } else { w.apply_input(Frame(f), &e).0 };
+            assert!(applied(&o), "frame {f}: {o:?}");
+            entries.push((f, class, e));
+        };
+    let roots = |w: &World| -> Vec<ObjectId> { w.store().roots().collect() };
+    let before = roots(&w);
+    let ops = vec![
+        create(0, Target::Existing(shape), 0.0),
+        create(1, Target::Existing(hand), 0.5),
+        create(2, Target::Root, 1.0),
+        create(3, Target::Root, 1.5),
+    ];
+    apply(&mut w, &mut entries, 1, Class::Edit, tx(ops));
+    let made_at_root: Vec<ObjectId> = roots(&w).into_iter().filter(|r| !before.contains(r)).collect();
+    assert_eq!(made_at_root.len(), 2, "two props at the root");
+    let made = w.store().children(shape).next().expect("the prop made under the capsule");
+    let on_hand = w.store().children(hand).next().expect("the prop under the hand");
+    let (root_prop, moving) = (made_at_root[0], made_at_root[1]);
+    let copy =
+        Op::Copy { source: Target::Existing(root_prop), new: 0, parent: Target::Existing(shape), index: None, size: 1 };
+    apply(&mut w, &mut entries, 2, Class::Edit, tx(vec![copy]));
+    let reparent =
+        Op::Reparent { id: Target::Existing(moving), parent: Target::Existing(shape), index: None, keep_world: true };
+    apply(&mut w, &mut entries, 3, Class::Edit, tx(vec![reparent]));
+    let under: Vec<ObjectId> = w.store().children(shape).collect();
+    assert_eq!(under.len(), 3, "made, copied and reparented under the capsule: {under:?}");
+    assert!(under.contains(&made) && under.contains(&moving));
+    let props: Vec<ObjectId> = under.iter().copied().chain([on_hand, root_prop]).collect();
+    for (i, &p) in props.iter().enumerate() {
+        apply(&mut w, &mut entries, 4 + i as u64, Class::Input, Input::Grab { object: p, hand: None }.encode());
+    }
+    let posed = |w: &World| -> Vec<_> { props.iter().map(|&p| w.store().world_transform(p)).collect() };
+    let poses = posed(&w);
+    assert!(poses.iter().all(Option::is_some), "{poses:?}");
+    let claims = |w: &World| -> Vec<(ObjectId, MemberKey)> {
+        w.claims().filter(|(o, _)| props.contains(o)).map(|(o, c)| (o, c.member)).collect()
+    };
+    assert_eq!(claims(&w).len(), props.len(), "B holds every prop");
+    assert!(claims(&w).iter().all(|(_, m)| *m == k1));
+    let leave = EntryRef(Hash([0x3e; 32]));
+    let report = w.leave(k0, leave).expect("a member");
+    assert_eq!(report.bodies, [body, shape], "only the body and its drawn shape go");
+    for &p in &props {
+        assert!(w.store().exists(p), "{p:?} is still there");
+        assert!(report.moved.contains(&p) || p == root_prop, "{p:?} is in the report's moved list: {report:?}");
+    }
+    for &p in &under {
+        assert_eq!(w.store().parent(p), None, "a prop from under the capsule is a root");
+    }
+    assert_eq!(posed(&w), poses, "every prop keeps its world pose");
+    assert_eq!(claims(&w).len(), props.len(), "and B's claims");
+    // A second world given the same entries and the same leave ends at the same root.
+    let mut w2 = start.clone();
+    for (f, class, e) in &entries {
+        let o = if *class == Class::Edit { w2.apply_edit(Frame(*f), e).0 } else { w2.apply_input(Frame(*f), e).0 };
+        assert!(applied(&o), "{o:?}");
+    }
+    w2.leave(k0, leave).expect("a member");
+    assert_eq!(w2.root_hash(D), w.root_hash(D));
+}
+
 /// A dynamic 240 kg platform under nobody, made in genesis (an engine-made object).
 fn platform(w: &mut World, id: u128) -> ObjectId {
     use pe_world::components::{Body, Shape, body_kind, shape_kind};
