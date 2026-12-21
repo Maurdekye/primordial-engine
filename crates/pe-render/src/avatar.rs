@@ -265,7 +265,7 @@ mod tests {
         // Its height: the ear tips at about 1.81 m (the avatar's notes).
         let top = fox.vertices.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
         assert!((1.75..1.87).contains(&top), "top {top}");
-        // The clips, as @avatar-modeler authored them (anim/CLIPS.md).
+        // The clips, as authored for Fox 02 (the blob is converted from its animated GLB).
         let names: Vec<_> = fox.clips.iter().map(|(c, l)| (c.name.as_str(), c.duration, *l)).collect();
         assert_eq!(
             names,

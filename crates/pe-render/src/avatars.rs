@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use glam::DQuat;
+use glam::{DQuat, DVec3};
 use pe_seams::{FrameView, Hand, HostTime, MemberKey, ObjectId, Pos};
 
 use crate::avatar::AvatarAsset;
@@ -49,6 +49,11 @@ pub fn hand_marker(member: &MemberKey) -> (pe_seams::Shape, pe_seams::Appearance
     (pe_seams::Shape::Sphere { radius: HAND_MARKER_RADIUS }, look)
 }
 
+/// The own fox (in a headset) draws nothing nearer than this to the eye, metres, but its forearms and hands: the
+/// camera is in its head, and looking down puts the eye in its collar (12-21 point 1c) [I, tuning]. A hand brought to
+/// the eyes stays whole. Shadows keep all of it.
+pub const OWN_NEAR_CLIP: f32 = 0.25;
+
 /// The palette for a member: a deterministic choice from their key, until a chooser exists (the same on every
 /// machine, so everyone sees a player in the same colours).
 pub fn palette_of(member: &MemberKey, palettes: u32) -> u32 {
@@ -56,10 +61,50 @@ pub fn palette_of(member: &MemberKey, palettes: u32) -> u32 {
     u32::from_le_bytes([k[0], k[1], k[2], k[3]]) % palettes.max(1)
 }
 
-/// The players' display memory: one driver per member, and where their feet were last frame.
+/// The time constant a remote empty hand follows its place by the body with, seconds [I, tuning]. The simulated hand
+/// stalls and catches up as its entries arrive in lumps, which showed as jitter against the walking body (12-21 point
+/// 15); this evens it out, at the price of a waving hand trailing by its speed times this.
+pub const HAND_EASE: f64 = 0.03;
+
+/// A remote hand's place, in metres from the drawn feet, kept between display frames.
+#[derive(Clone, Copy, Debug)]
+struct HandEase {
+    from_feet: DVec3,
+    /// While it holds something: what is left of the step from where it was when the hold began. It decays with
+    /// [`HAND_EASE`]; the rest of the hand's place is the held object's, exactly.
+    left: DVec3,
+    holds: bool,
+}
+
+impl HandEase {
+    /// The hand's place `dt` seconds after `last` (`None`: it wasn't drawn last frame), given the place it goes to.
+    fn next(last: Option<HandEase>, to: DVec3, holds: bool, dt: f64) -> HandEase {
+        let Some(last) = last else { return HandEase { from_feet: to, left: DVec3::ZERO, holds } };
+        let keep = (-dt.max(0.0) / HAND_EASE).exp();
+        if holds {
+            let left = if last.holds { last.left } else { last.from_feet - to } * keep;
+            HandEase { from_feet: to + left, left, holds }
+        } else {
+            HandEase { from_feet: to + (last.from_feet - to) * keep, left: DVec3::ZERO, holds }
+        }
+    }
+}
+
+/// One player's display memory.
+#[derive(Clone, Debug)]
+struct Player {
+    driver: FoxDriver,
+    /// The drawn feet last frame, and its time, s.
+    feet: Pos,
+    time: f64,
+    /// Left then right; another player's only.
+    hands: [Option<HandEase>; 2],
+}
+
+/// The players' display memory, by member.
 pub struct Avatars {
     rig: Option<FoxRig>,
-    drivers: BTreeMap<MemberKey, (FoxDriver, Pos)>,
+    drivers: BTreeMap<MemberKey, Player>,
     /// Members seen this frame, to forget the rest.
     seen: Vec<MemberKey>,
     /// Keep the hand spheres of players drawn as the fox (a debug view).
@@ -185,6 +230,15 @@ impl Avatars {
                     Err(_) => head,
                 }
             };
+            let player = self.drivers.entry(h.member).or_insert_with(|| Player {
+                driver: FoxDriver::default(),
+                feet: feet.pos,
+                time,
+                hands: [None, None],
+            });
+            let dt = time - player.time;
+            player.time = time;
+            let eased = std::mem::take(&mut player.hands);
             let mut hands = [None, None];
             let mut grips = [None, None];
             let mut bends = [None, None];
@@ -193,14 +247,43 @@ impl Avatars {
                     && m == h.member
                     && let Some(p) = drawn(o.id)
                 {
-                    hands[matches!(hand, Hand::Right) as usize] = Some(placed(feet.pos, &p));
-                    grips[matches!(hand, Hand::Right) as usize] = o.grip;
-                    bends[matches!(hand, Hand::Right) as usize] = o.fingers;
+                    // A remote hand goes to the view's offset from the view's feet, applied to the drawn feet, as the
+                    // head does: drawn on its own, the display layer extrapolates it apart from the capsule, and it
+                    // jittered against the body while the player moved (12-21 point 15). It follows that place with
+                    // HAND_EASE and keeps its drawn orientation. A hand that holds something is placed from the drawn
+                    // object instead, as the view has the two, so they never part. The own hands are this machine's,
+                    // late-latched: as drawn.
+                    let side = matches!(hand, Hand::Right) as usize;
+                    let p = if h.own {
+                        p
+                    } else {
+                        let held = view.objects.iter().find(|x| x.held_by.as_ref().is_some_and(|b| b.hand == o.id));
+                        let in_hold = held.and_then(|x| {
+                            let (at, now) = (WorldPose::of(x), drawn(x.id)?);
+                            let turn = (now.rot * at.rot.inverse()).normalize();
+                            let hand = WorldPose::of(o);
+                            Some(
+                                now.moved(turn * offset_vec(hand.pos - at.pos)).with_rot((turn * hand.rot).normalize()),
+                            )
+                        });
+                        let (to, rot) = match in_hold {
+                            Some(q) => (offset_vec(q.pos - feet.pos), q.rot),
+                            None => (offset_vec(o.pos - view_feet), p.rot),
+                        };
+                        let ease = HandEase::next(eased[side], to, in_hold.is_some(), dt);
+                        player.hands[side] = Some(ease);
+                        match feet.pos.checked_add(pe_seams::Offset(ease.from_feet.to_array())) {
+                            Ok(pos) => WorldPose { pos, rot },
+                            Err(_) => p,
+                        }
+                    };
+                    hands[side] = Some(placed(feet.pos, &p));
+                    grips[side] = o.grip;
+                    bends[side] = o.fingers;
                 }
             }
-            let (driver, last) = self.drivers.entry(h.member).or_insert_with(|| (FoxDriver::default(), feet.pos));
-            let moved = offset_vec(feet.pos - *last);
-            *last = feet.pos;
+            let moved = offset_vec(feet.pos - player.feet);
+            player.feet = feet.pos;
             let input = FoxInput {
                 time,
                 feet: [0.0; 3],
@@ -223,11 +306,12 @@ impl Avatars {
                 palms: if h.own { self.own_palms } else { [None, None] },
             };
             let mut pose = FoxPose::default();
-            driver.pose(fox, rig, &input, &mut pose);
+            player.driver.pose(fox, rig, &input, &mut pose);
             scene.avatars.push(AvatarItem {
                 origin: feet.pos,
                 pose,
                 palette: palette_of(&h.member, fox.palettes.len() as u32),
+                near_clip: if h.own { OWN_NEAR_CLIP } else { 0.0 },
             });
             self.seen.push(h.member);
             replaced.push(h.member);
@@ -263,6 +347,7 @@ impl Avatars {
 mod tests {
     use super::*;
     use crate::display::{DrawnHead, DrawnObject};
+    use glam::DVec3;
     use pe_seams::{
         DomainId, Frame, HeadView, ObjectClass, Offset, RigTransform, Shape, ViewCounters, ViewFlags, ViewObject,
     };
@@ -455,6 +540,99 @@ mod tests {
         assert!(scene.front.iter().any(|i| i.id == ObjectId::from_u128(2)), "the desktop's own hand stays");
     }
 
+    /// An empty remote hand stands at the view's hand-from-feet offset from the drawn feet (12-21 point 15), as the
+    /// head does: the display layer extrapolates the hand and the capsule each its own way, so placing the hand where
+    /// it is drawn made it jitter against the body while the player moved. The drawn capsule moved off its view pose by
+    /// a few centimetres, the hand not: the fox's wrist keeps its place relative to its feet.
+    #[test]
+    fn a_remote_hand_keeps_its_view_offset_from_the_feet_while_the_body_is_extrapolated() {
+        let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let wrist_from_feet = |shift: [f64; 3]| {
+            let (mut view, mut frame) = world(own, other);
+            view.objects.iter_mut().for_each(|o| o.held_by = None);
+            let capsule = frame.objects.iter_mut().find(|d| d.id == ObjectId::from_u128(3)).unwrap();
+            capsule.pose.pos = capsule.pose.pos.checked_add(Offset(shift)).unwrap();
+            let mut scene = Scene::displayed(&view, &frame);
+            Avatars::default().apply(&mut scene, &view, &frame, OwnFox::Hidden);
+            let fox = &scene.avatars[0];
+            let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
+            fox.pose.root.point(fox.pose.model[rig.arms[1][2]].t)
+        };
+        let still = wrist_from_feet([0.0; 3]);
+        for shift in [[0.06, 0.0, 0.0], [0.0, 0.0, -0.05], [-0.04, 0.02, 0.03]] {
+            let moved = wrist_from_feet(shift);
+            let gap = (0..3).map(|i| (moved[i] - still[i]).abs()).fold(0.0f32, f32::max);
+            assert!(gap < 1e-3, "body drawn {shift:?} off its view pose: the wrist moved {gap} m against the feet");
+        }
+    }
+
+    /// The other player's right wrist joint against the drawn feet, over `frames` display frames 1/90 s apart. `at(k)`
+    /// sets up frame `k`'s view and drawn poses.
+    fn wrists(frames: u32, mut set: impl FnMut(u32, &mut FrameView, &mut DisplayFrame)) -> Vec<DVec3> {
+        let rig = FoxRig::of(AvatarAsset::fox()).unwrap();
+        let mut a = Avatars::default();
+        (0..frames)
+            .map(|k| {
+                let (mut view, mut frame) = world(MemberKey([1; 32]), MemberKey([2; 32]));
+                frame.t_draw = HostTime(1_000_000_000 + i64::from(k) * 1_000_000_000 / 90);
+                set(k, &mut view, &mut frame);
+                let mut scene = Scene::displayed(&view, &frame);
+                a.apply(&mut scene, &view, &frame, OwnFox::Hidden);
+                let fox = &scene.avatars[0];
+                DVec3::from_array(fox.pose.root.point(fox.pose.model[rig.arms[1][2]].t).map(f64::from))
+            })
+            .collect()
+    }
+
+    /// Moves object `id` by `by`, in the view and as drawn.
+    fn shift(view: &mut FrameView, frame: &mut DisplayFrame, id: u128, by: [f64; 3]) {
+        let id = ObjectId::from_u128(id);
+        let o = view.objects.iter_mut().find(|o| o.id == id).unwrap();
+        o.pos = o.pos.checked_add(Offset(by)).unwrap();
+        let d = frame.objects.iter_mut().find(|d| d.id == id).unwrap();
+        d.pose.pos = d.pose.pos.checked_add(Offset(by)).unwrap();
+    }
+
+    /// An empty remote hand that jumps in the view (a correction, or entries that arrive in lumps) eases there: no
+    /// frame shows the whole jump, and it arrives. A hand waving on a still body moves every display frame, though its
+    /// view comes only every third.
+    #[test]
+    fn an_empty_remote_hand_eases_to_its_place_and_moves_every_frame() {
+        let w = wrists(40, |k, v, f| {
+            v.objects.iter_mut().for_each(|o| o.held_by = None);
+            shift(v, f, 4, [0.0, if k >= 10 { 0.1 } else { 0.0 }, 0.0]);
+        });
+        let step = (1..w.len()).map(|k| (w[k] - w[k - 1]).length()).fold(0.0, f64::max);
+        assert!(step < 0.05, "a 10 cm jump: {step} m in one frame");
+        let moved = (w[39] - w[9]).length();
+        assert!((moved - 0.1).abs() < 0.01, "it arrives: {moved}");
+        let w = wrists(30, |k, v, f| {
+            v.objects.iter_mut().for_each(|o| o.held_by = None);
+            shift(v, f, 4, [0.0, f64::from(k / 3) * 0.02, 0.0]);
+        });
+        for k in 4..30 {
+            assert!(w[k].y - w[k - 1].y > 1e-3, "frame {k}: the hand stood still");
+        }
+    }
+
+    /// A remote hand that holds something stays on it however the object is drawn (extrapolated ahead of its view, or
+    /// blended from a correction): the wrist keeps its place by the object.
+    #[test]
+    fn a_remote_hand_never_leaves_what_it_holds() {
+        // The ball (object 5) in the other player's right hand (object 4), drawn off its view pose by a new amount
+        // each frame.
+        let off = |k: u32| DVec3::new(0.03 * (f64::from(k) * 0.9).sin(), 0.04 * (f64::from(k) * 0.7).cos(), 0.0);
+        let w = wrists(30, |k, v, f| {
+            shift(v, f, 5, [-0.75, 0.6, -1.35]);
+            let d = f.objects.iter_mut().find(|d| d.id == ObjectId::from_u128(5)).unwrap();
+            d.pose.pos = d.pose.pos.checked_add(Offset(off(k).to_array())).unwrap();
+        });
+        for k in 1..30 {
+            let slip = ((w[k] - off(k as u32)) - (w[0] - off(0))).length();
+            assert!(slip < 2e-3, "frame {k}: the wrist slipped {slip} m from the held ball");
+        }
+    }
+
     /// The ids of the hand spheres drawn, own (in `front`) and others' (in `items`).
     fn hands_drawn(scene: &Scene) -> Vec<u128> {
         let hands = [2u128, 4];
@@ -600,7 +778,10 @@ mod tests {
             return;
         };
         let (own, other) = (MemberKey([1; 32]), MemberKey([2; 32]));
-        let (view, frame) = world(own, other);
+        let (mut view, frame) = world(own, other);
+        // The other's sphere at the size a hand's marker has, so it shows around the paw.
+        view.objects.iter_mut().find(|o| o.id == ObjectId::from_u128(4)).unwrap().shape =
+            Some(Shape::Sphere { radius: HAND_MARKER_RADIUS });
         let eyes = WorldPose { pos: at([0.0, 1.6, 0.0]), rot: DQuat::IDENTITY };
         let size = [512u32, 288];
         let cam = Camera::placed(eyes, Fov::symmetric(1.0, size[0] as f32 / size[1] as f32), DepthRange::DESKTOP);
@@ -674,8 +855,9 @@ mod tests {
         };
         let (origin, agreed) = pose_of(&frame);
         let (_, mut apart) = world(own, other);
-        // The capsule and the hand drawn 0.5 m up (extrapolated along the jump), the head sphere left behind.
-        for d in apart.objects.iter_mut().filter(|d| [3u128, 4].map(ObjectId::from_u128).contains(&d.id)) {
+        // The capsule, the hand and the ball it holds drawn 0.5 m up (extrapolated along the jump), the head sphere left
+        // behind.
+        for d in apart.objects.iter_mut().filter(|d| [3u128, 4, 5].map(ObjectId::from_u128).contains(&d.id)) {
             d.pose.pos = d.pose.pos.checked_add(Offset([0.0, 0.5, 0.0])).unwrap();
         }
         let (lifted, posed) = pose_of(&apart);

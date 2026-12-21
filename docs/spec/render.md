@@ -755,7 +755,9 @@ the buttons do and where the panels sit (app.md 4.1).
   from the front and within the quad (`hit_quad`); `button_at` maps the hit to a button.
 - **Placement helpers:** `place_in_front` (ahead of the head along its level forward, upright, facing it),
   `place_beside` (a side panel, turned toward the head), and `wrist_place` (the back of the left wrist, from the
-  grip pose: 3.5 cm out along its +Y, 9 cm toward the wrist along its +Z).
+  grip pose: 9 cm toward the wrist along its +Y, 3.5 cm out of the hand's back along its -X, facing out, its text
+  toward the fingers and its top on the little finger's side, as a watch reads; until v0.2.1 it took the grip's axes
+  wrongly and floated beside the little finger).
 - **The `Ui` seam:** a caller's UI gets `UiInput` each drawn frame (the head or the camera in the world, the rig's
   scale, every pointer's ray with its held select and clicks since the last frame, a toggle, the left wrist's pose
   while tracked, and whether to draw rays) and returns its overlays and which pointers' presses it took. pe-app's VR
@@ -839,12 +841,28 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   - head: the spine leans so the head joint lands under the head, and the neck and head turn to the drawn head's
     orientation. A remote head is placed at the view's own head-over-feet offset from the drawn feet: the display
     layer extrapolates the head sphere and the capsule each its own way, and in a jump they part by tens of
-    centimetres, which the IK would fold the spine to reach;
+    centimetres, which the IK would fold the spine to reach. A head lower than the fox's crouches it (v0.2.1, the
+    12-21 test: "it doesnt take into account head height"): the hips drop by the difference, up to 70 % of the leg,
+    and each leg bends with two-bone IK to keep its foot where the clip put it, knees forward. In the
+    air too, so a low head's hips don't spring up at a take-off and drop at the landing;
+  - size (v0.2.1) [the user: "less scale up + slightly longer arms"]: the fox is drawn 1.06 times its modelled
+    size (`fox::FOX_SCALE`; eyes at 1.70 m, ear tips 1.92 m), and each arm bone 1.15 times its length
+    (`fox::ARM_LENGTH`, a scale along the bone; the hand takes the inverse and keeps its size), a reach of 0.63 m
+    from shoulder to grip. The walk and run play at the scaled stride;
   - arms: two-bone IK to each drawn hand, the elbow toward a fixed pole (down, back and out), the fingers along the
-    hand's forward and the palm facing as the drawn hand's (OpenXR's grip pose: out of the left palm is +X, out of
-    the right -X; the desktop hand and other players' hands are read the same way). The own tracked hand's palm
-    comes from its joints instead (`fox::palm_in_hand`), since its pose may be the palm joint's (xr.md 5.6), whose
-    axes differ.
+    grip pose's -Y and the palm facing as the drawn hand's. OpenXR's grip pose: -Z through the closed hand from the
+    little finger to the thumb, +X out of the left palm and into the right, so the fingers run along -Y
+    (`fox::FINGERS_IN_GRIP`; v0.2.1: before it the fingers were taken along -Z, and a paw on a held controller
+    pointed up its handle). The desktop hand and other players' hands are read the same way (xr.md 5.1). The own
+    tracked hand's palm comes from its joints instead (`fox::palm_in_hand`). A hand beyond 1.3 times the arm's reach
+    starts to let go of the arm, and past 1.8 times the arm keeps the clips' pose (`fox::REACH_DROP_FROM`, `_TO`): a
+    desktop hand hovering on a wall metres away isn't reached for with a locked-out arm. An empty remote
+    hand follows the view's hand-from-feet offset from the drawn feet, with a time constant of 30 ms
+    (`avatars::HAND_EASE`), keeping its drawn orientation: drawn where the display layer put it, it jittered against
+    the body while the player moved, as the simulated hand stalls and catches up with its entries (v0.2.1). The price:
+    a fast-waving empty hand trails by its speed times the view's age plus 30 ms, about 7 cm on average at a 2 m/s
+    peak [I, a model]. A remote hand that holds something is placed from the drawn object, as the view has the two, so
+    they never part;
   - fingers [the user: "make the paw follow the fingers"]: each finger joint bends toward the palm,
     about an axis across the digit's first bone and the palm, by the angle the local hand gives. A tracked hand's
     joints give each joint's bend from the bone before it (`fox::fingers_from_joints`); a controller's grip (its
@@ -874,8 +892,10 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   keeps them all, as a debug view. The group tint (8.4) colours objects only, so a fox keeps its palette while the
   view is on.
 - **Who sees what:** other players see your fox. In VR you see your own fox without its head, since the camera is in
-  it. On the desktop your own body stays hidden (first person, 8.3). A player's palette is a hash of their member key
-  over the seven palettes.
+  it, and nothing of it within 25 cm of the eye (`avatars::OWN_NEAR_CLIP`, a discard in skin.wgsl; shadows keep it
+  all): looking down put the eye in the fox's collar, which covered the view (v0.2.1). Its forearms and hands are
+  exempt, so a hand brought to the eyes stays whole. On the desktop your own body stays hidden (first person, 8.3). A
+  player's palette is a hash of their member key over the seven palettes.
 - **Why display-only fits the IK ruling** (deterministic IK, @coordinator-opus's brief): nothing in the game depends
   on a limb yet. No limb is solid or hittable, no script reads a bone, and the capsule stays the only collider. The
   fox is posed from the display layer's drawn poses (extrapolated and corrected) on this machine's display clock, so
@@ -899,7 +919,8 @@ B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the
 - **Push (deliberate, review L3):** holding Shift drives the hand along the ray, 10 cm past the surface it hovers
   over, at about 1 m/s, and moving the cursor then sweeps it through what it touches. The hand is a physical body in
   the simulation, as tracked hands are; only Shift or a grab puts it into contact.
-- **Orientation:** the hand faces along the ray. Q and E roll it (for the "rotation" a hand entry carries).
+- **Orientation:** a grip pose with OpenXR's axes, as a controller's (xr.md 5.1): the fingers (-Y) along the ray and,
+  unrolled, the palm facing down. Q and E roll it about the ray (for the "rotation" a hand entry carries).
 - **Camera and walking (friend-test locomotion, L4b):** right-drag looks. In a world with a body for the local player
   (an `OWN_BODY` object in the view), W A S D, Space and the look go to the simulation: once a display frame
   `desktop_move` samples a `MoveInput` (the stick from W A S D, diagonals no faster, `stick_yaw` 0; the look's yaw

@@ -371,12 +371,14 @@ Every display frame, while input is focused, pe-xr samples both hands and publis
   `f32`. For a controller it is the grip action space's pose. For a tracked hand it is the grip action space's pose
   too when `XR_EXT_hand_interaction` binds the grip pose to the tracked hand (the joints then give only the curl);
   without that extension it is the PALM joint's pose, the joint nearest the grip point, turned to the grip pose's
-  axes (`grip_from_palm`), and the same whenever the grip space isn't valid for a frame. The palm joint's axes
-  differ from the grip's by a quarter turn, not a little: -Z runs along the fingers in both, but the palm joint's
-  palm faces -Y, where the grip's faces +X on the left hand and -X on the right. Unturned, a tracked hand on this
-  path was sent rolled a quarter turn, its entries, held objects and fox's wrist with it [found in the paw's review,
-  @engine-architect]. That roll is corrected; a pitch of up to tens of degrees (the grip's -Z follows the pointing
-  index, the palm joint's the open hand's fingers) and centimetres of origin remain [I] until 10.4 measures them. A
+  axes (`grip_from_palm`), and the same whenever the grip space isn't valid for a frame. OpenXR's grip pose has -Z
+  through the closed hand from the little finger to the thumb and +X out of the left palm and into the right, so
+  its fingers run along -Y. The palm joint has the fingers along -Z and the back of the hand along +Y, so its axes
+  differ from the grip's by a turn of 120 degrees about a diagonal (v0.2.1, the 12-21 test; an earlier reading took
+  the grip's -Z along the fingers, which left every controller's paw pointing up its handle). Every hand source
+  gives a grip pose with these axes, the desktop hand's too (render.md 9), so a receiver reads the fingers along -Y
+  whatever sent it. A pitch of up to tens of degrees (a closed hand's knuckles against an open hand's fingers) and
+  centimetres of origin remain on the palm path [I] until 10.4 measures them. A
   change of source, or of path within a tracked hand (`Reading::palm`), bumps `discontinuity`, so the switch itself
   never reads as motion, but an object held by a tracked hand on a runtime without the extension
   sits a little differently than one held by a controller. That offset is accepted for M1 [R coordinator,

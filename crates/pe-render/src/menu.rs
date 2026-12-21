@@ -408,11 +408,16 @@ pub fn place_beside(main: &WorldPose, across: f64, turn_deg: f64) -> WorldPose {
     WorldPose { pos: main.moved(main.rot * DVec3::new(across, 0.0, 0.0)).pos, rot }
 }
 
-/// The wrist button's pose from the left hand's grip pose (xr.md 5.7): on the back of the wrist,
-/// the grip's +Y side and toward the wrist along its +Z, its face out along the grip's +Y.
+/// The wrist button's pose from the left hand's grip pose (xr.md 5.7): on the back of the wrist, as a watch. OpenXR's
+/// grip pose has the wrist along +Y and the back of the left hand along -X (xr.md 5.1), so it sits 9 cm along +Y and
+/// 3.5 cm out along -X, its face along -X. It reads with the forearm across the chest: its text runs toward the
+/// fingers (-Y), its top is on the little finger's side (+Z).
 pub fn wrist_place(grip: &WorldPose, scale: f64) -> WorldPose {
-    let rot = grip.rot * DQuat::from_rotation_x(-std::f64::consts::FRAC_PI_2);
-    WorldPose { pos: grip.moved(grip.rot * DVec3::new(0.0, 0.035, 0.09) * scale).pos, rot }
+    let rot = DQuat::from_mat3(&glam::DMat3::from_cols(DVec3::NEG_Y, DVec3::Z, DVec3::NEG_X));
+    WorldPose {
+        pos: grip.moved(grip.rot * DVec3::new(-0.035, 0.09, 0.0) * scale).pos,
+        rot: (grip.rot * rot).normalize(),
+    }
 }
 
 /// What a UI gets each drawn frame.

@@ -57,16 +57,17 @@ fn rig_pose(p: &xr::Posef) -> RigPose {
     }
 }
 
-/// The palm joint's pose turned to the grip pose's axes (spec 5.6). The palm joint (XR_EXT_hand_tracking) has -Z
-/// along the fingers and +Y out of the back of the hand; the grip pose has -Z along the fingers too, but +X out of
-/// the left palm and into the right. So the grip's frame is the palm joint's turned a quarter about its Z: by -90
-/// degrees on the left (its +X to the palm's -Y) and +90 on the right (its -X to the palm's -Y). Without it a
-/// tracked hand on this path is sent rolled a quarter turn: its entries, a held object and its fox's wrist.
+/// The palm joint's pose turned to the grip pose's axes (spec 5.1). The palm joint (XR_EXT_hand_tracking) has -Z
+/// along the fingers and +Y out of the back of the hand, so its +X is toward the thumb on the left hand and the
+/// little finger on the right. OpenXR's grip pose has -Z through the closed hand from the little finger to the thumb
+/// and +X out of the left palm (into the right), so its fingers run along -Y (12-21 point 8; an earlier reading took
+/// the grip's -Z along the fingers, and every paw drawn from a controller pointed up its handle). In the palm
+/// joint's axes the grip's are, on the left, X = -Y, Y = +Z, Z = -X, and on the right X = +Y, Y = +Z, Z = +X: each
+/// a turn by 120 degrees about a diagonal.
 pub fn grip_from_palm(hand: Hand, palm: RigPose) -> RigPose {
-    let h = std::f32::consts::FRAC_1_SQRT_2;
     let turn = match hand {
-        Hand::Left => [0.0, 0.0, -h, h],
-        Hand::Right => [0.0, 0.0, h, h],
+        Hand::Left => [0.5, -0.5, -0.5, 0.5],
+        Hand::Right => [0.5, 0.5, 0.5, 0.5],
     };
     RigPose { position: palm.position, orientation: crate::math::qnormalize(crate::math::qmul(palm.orientation, turn)) }
 }
@@ -925,8 +926,10 @@ mod tests {
         a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-5)
     }
 
-    /// The palm joint turned to the grip's axes: out of the palm (the palm joint's -Y) is the grip's +X on the left
-    /// and -X on the right, the fingers (-Z) stay, and the position is kept; for any palm orientation.
+    /// The palm joint turned to the grip's axes (OpenXR's grip pose; 12-21 point 8). The palm joint has the fingers
+    /// along -Z and the back of the hand along +Y, so +X is toward the thumb on the left hand and the little finger on
+    /// the right. The grip has -Z through the closed hand from the little finger to the thumb, +X out of the left palm
+    /// and into the right, so the fingers along -Y. The position is kept; for any palm orientation.
     #[test]
     fn the_palm_joint_is_turned_to_the_grips_axes() {
         let s = 0.3f32.sin();
@@ -936,10 +939,12 @@ mod tests {
             let out = turn(q, [0.0, -1.0, 0.0]);
             let fingers = turn(q, [0.0, 0.0, -1.0]);
             for (hand, x) in [(Hand::Left, 1.0), (Hand::Right, -1.0)] {
+                let thumb = turn(q, [x, 0.0, 0.0]);
                 let g = grip_from_palm(hand, palm);
                 assert_eq!(g.position, palm.position);
                 assert!(near(turn(g.orientation, [x, 0.0, 0.0]), out), "{hand:?}: out of the palm");
-                assert!(near(turn(g.orientation, [0.0, 0.0, -1.0]), fingers), "{hand:?}: the fingers");
+                assert!(near(turn(g.orientation, [0.0, -1.0, 0.0]), fingers), "{hand:?}: the fingers");
+                assert!(near(turn(g.orientation, [0.0, 0.0, -1.0]), thumb), "{hand:?}: little finger to thumb");
             }
         }
     }
