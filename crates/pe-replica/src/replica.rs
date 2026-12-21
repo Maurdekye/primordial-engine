@@ -692,6 +692,16 @@ impl Hole {
     }
 }
 
+/// Whether two lists of heads name the same heads, in any order (an import's retry may list them otherwise).
+fn same_heads(a: &[ChainHead], b: &[ChainHead]) -> bool {
+    let sorted = |h: &[ChainHead]| {
+        let mut v = h.to_vec();
+        v.sort_unstable();
+        v
+    };
+    a.len() == b.len() && sorted(a) == sorted(b)
+}
+
 /// (M2 F1) The set digest of `heads` ([`pe_seams::set_digest`]).
 fn digest_of(heads: &[ChainHead]) -> Hash {
     set_digest(heads.iter().map(|h| (h.chain, h.seq, h.entry)))
@@ -5733,7 +5743,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// signed frame is below the signer's time floor, so a repair's always is below mine): the live line is the
     /// import's state at `c`, the time floor is `c`, and `advance` steps on from there, publishing again once it
     /// passes the newest frame it had reached, as after a rollback (the cut path's replay goes with F6). The same
-    /// import again answers its root.
+    /// import again (its cut, root and heads) answers its root. One at the same cut and root with other heads (the same
+    /// state reached by another entry set: a protocol entry that writes nothing, say) is imported afresh, so the heads
+    /// every later signature and lacked read build on are its own (the full review's core finding 4: a repair's cut
+    /// always has the fixed signed height, so two at one frame had equal cuts, and the second kept the first's heads).
     pub fn import_signed(
         &mut self,
         c: Frame,
@@ -5744,7 +5757,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         import.cut.at.frame = c;
         import.target_root = root;
         let cut = import.cut.clone();
-        if self.imported.is_some_and(|i| i.0 == cut.at && i.1 == root) {
+        if self.imported.is_some_and(|i| i.0 == cut.at && i.1 == root)
+            && same_heads(&self.import_chain_heads, &cut.heads)
+        {
             return Ok(root);
         }
         let patched = self.world.import(&self.world.empty(), &import)?;

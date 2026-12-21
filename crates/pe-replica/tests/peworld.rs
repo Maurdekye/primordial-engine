@@ -1124,6 +1124,48 @@ fn a_joiner_imports_the_real_world_through_pe_world_s_tree() {
     assert_eq!(joiner.faults(), 0);
 }
 
+/// (The full review's core finding 4) A second import at the same cut and root with other heads (the same state from
+/// another entry set) is imported afresh: the heads every later signature builds on are its own, not the first's. An
+/// exact retry of it still answers its root and keeps them. Red on main: the second answered from the first and kept
+/// the first's heads.
+#[test]
+fn a_second_import_at_one_cut_and_root_with_other_heads_takes_its_heads() {
+    let entries = scene_and_a_drop_at_40();
+    let (mut host, mut hs) = reference_of(genesis(), &entries, 32);
+    let c32 = cut_at(&entries, 4, 32);
+    let import = full_import(&mut host, &mut hs, &c32);
+    let mut s = Source::default();
+    entries.iter().cloned().for_each(|e| s.add(e));
+    s.take_changed_from();
+    let mut joiner = joiner_of(&host);
+    let root = import.target_root;
+    assert_eq!(joiner.import_signed(Frame(32), root, import.clone(), &s), Ok(root), "the first import");
+    let sorted = |mut h: Vec<ChainHead>| {
+        h.sort_unstable();
+        h
+    };
+    let heads_at = |j: &ReplicaImpl<PeWorld>| j.heads_of_kept(Frame(32)).map(|(f, h)| (f, sorted(h)));
+    assert_eq!(heads_at(&joiner), Some((Frame(32), sorted(import.cut.heads.clone()))), "the first's heads");
+    // The same state from another set: one more chain's head (a protocol entry that writes nothing, say).
+    let mut other = import.clone();
+    let extra = ChainHead {
+        chain: pe_seams::ChainId(Hash([0x5a; 32])),
+        author: other.cut.heads[0].author,
+        seq: 3,
+        entry: pe_seams::EntryRef(Hash([0x5b; 32])),
+    };
+    other.cut.heads.push(extra);
+    assert_eq!(joiner.import_signed(Frame(32), root, other.clone(), &s), Ok(root), "the second import");
+    let second = sorted(other.cut.heads.clone());
+    assert_eq!(heads_at(&joiner), Some((Frame(32), second.clone())), "the second's heads, not the first's");
+    // An exact retry of the second, its heads listed in another order: its root, its heads kept.
+    let mut retry = other.clone();
+    retry.cut.heads.reverse();
+    assert_eq!(joiner.import_signed(Frame(32), root, retry, &s), Ok(root), "the retry");
+    assert_eq!(heads_at(&joiner), Some((Frame(32), second)));
+    assert_eq!(joiner.faults(), 0);
+}
+
 /// Non-default gravity and origin, imported through PeWorld by a default joiner (@coordinator-opus,
 /// item 6): the config record sets the joiner's world's settings, and the replica builds the new physics world from
 /// them. When an entry then arrives late, the joiner rolls back into that physics world and re-simulates with the
