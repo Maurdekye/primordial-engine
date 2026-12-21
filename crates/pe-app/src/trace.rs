@@ -3,7 +3,7 @@
 //! holds a [`TickTrace`], and each tick records its phases, what the replica stepped and the thread's CPU time. Off, a
 //! tick pays one branch on an empty `Option`.
 //!
-//! The file starts with a `#` line, then has two kinds of line, each a word and `key=value` pairs, times in ms:
+//! The file starts with a `#` line, then has three kinds of line, each a word and `key=value` pairs, times in ms:
 //! - `sec`: one per second of the frame clock, for that second's ticks: sums, the worst tick, and the state at its end.
 //!   Its `inputs`, `refused`, `thinned` and `unpublished` count, in that second, the hand entries agreement took
 //!   from this member, those it refused, the frames whose pose-only entries step 2 thinned while backlogged (F3 S1),
@@ -38,7 +38,11 @@
 //!   that second and its worst tick's (a held write shows in the second it ends); `spill_pending_kb`, what it hasn't
 //!   written yet; and `spill_overflows`, appends refused past its pending cap (the spill broke on a slow disk, not a
 //!   failed call).
-//! - `long`: one per tick longer than `PE_TICK_TRACE_MS` (default 50), with its every phase. `cpu_ms` against
+//! - `dropped`: `s=<second> long=<n>`, just before the `sec` line of a second that left `long` lines out: how many.
+//! - `long`: one per tick longer than `PE_TICK_TRACE_MS` (default 50; the friend kit sets 12), with its every phase.
+//!   Those under [`LONG_MS`] are at most [`LONG_LINES_PER_S`] a frame-clock second; one of [`LONG_MS`] or more is
+//!   always written, and a threshold of 0 writes every tick. Lines are buffered and written at each `sec` line, so a
+//!   process that crashes, is killed or exits at once loses up to its last second of them. `cpu_ms` against
 //!   `tick_ms` says whether the thread ran or waited: descheduled, or blocked on the console, a lock or the disk.
 //!   Windows counts thread time in clock ticks (about 15.6 ms), so `cpu_ms` is coarse below that. Last on it, the
 //!   tick's file calls in agreement's disk stores: `disk_ms` in all, then by kind (`disk_write_ms`, `disk_create_ms`,
@@ -60,8 +64,14 @@ use pe_seams::{DiskIo, DiskOp, Frame, HostTime};
 
 use crate::phases::PhaseTimes;
 
-/// The default threshold of a `long` line, in milliseconds.
+/// The default threshold of a `long` line, in milliseconds. A tick this long always gets its line, whatever
+/// [`LONG_LINES_PER_S`] has left.
 pub const LONG_MS: u64 = 50;
+
+/// The most `long` lines under [`LONG_MS`] written in one frame-clock second; the rest are counted in a `dropped` line
+/// before the second's `sec` line, so a low threshold (the kit's 12 ms) can't flood the file (@design-reviewer's Low 2
+/// on fix F). Longer ticks are few in a second by their length, and a threshold of 0 asks for every tick.
+pub const LONG_LINES_PER_S: u64 = 10;
 
 /// What a tick's record is measured against: the counters at its start.
 pub struct Before {
@@ -149,6 +159,9 @@ struct Second {
     disk_writer_ns: u64,
     disk_writer_max_ns: u64,
     phases: PhaseTimes,
+    /// `long` lines under [`LONG_MS`] written this second, and those over [`LONG_LINES_PER_S`] left out.
+    long_written: u64,
+    long_dropped: u64,
 }
 
 /// The trace file and the second being summed.
@@ -178,7 +191,9 @@ impl TickTrace {
     /// A new trace in a new file at `path` (an existing one is refused, as `--log` refuses one).
     pub fn create(path: &Path, long_ms: u64, rate_hz: u32) -> std::io::Result<TickTrace> {
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut out = BufWriter::new(file);
+        // Big enough for a second's lines, so the file is written once a second at the `sec` line's flush and never
+        // mid-second on the simulation thread.
+        let mut out = BufWriter::with_capacity(64 * 1024, file);
         let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         writeln!(
             out,
@@ -266,7 +281,13 @@ impl TickTrace {
         s.backlogged += u64::from(t.backlogged);
         s.received += received;
         add(&mut s.phases, &d);
-        if t.tick_ns.max(loop_ns).max(late_ns) > self.long_ns {
+        let worst = t.tick_ns.max(loop_ns).max(late_ns);
+        let long = worst > self.long_ns;
+        let capped = self.long_ns > 0 && worst < LONG_MS * 1_000_000;
+        if long && capped && s.long_written >= LONG_LINES_PER_S {
+            s.long_dropped += 1;
+        } else if long {
+            s.long_written += u64::from(capped);
             let at = (t.now.0.saturating_sub(first.0)) as f64 / 1e9;
             write!(
                 self.out,
@@ -299,7 +320,6 @@ impl TickTrace {
                 ms(disk.spill.read.ns + disk.defer.read.ns),
                 disk.over_5ms(),
             )?;
-            self.out.flush()?;
         }
         self.last = Some(t);
         Ok(())
@@ -308,6 +328,9 @@ impl TickTrace {
     fn write_second(&mut self) -> std::io::Result<()> {
         let (Some(sec), Some(t)) = (self.second, self.last.as_ref()) else { return Ok(()) };
         let s = std::mem::take(&mut self.sums);
+        if s.long_dropped > 0 {
+            writeln!(self.out, "dropped s={sec} long={}", s.long_dropped)?;
+        }
         write!(
             self.out,
             "sec s={sec} ticks={} tick_ms={} tick_max_ms={} cpu_ms={} loop_max_ms={} late_max_ms={} lag_max={} final_lag={} budget={} \
@@ -638,6 +661,45 @@ mod tests {
         assert!(secs[1].ends_with(&format!("{s1}{none}")), "{}", secs[1]);
         let s2 = " others_input=0 others_edit=1 others_other=0 pending=179 others_late_max_ms=30.0 lead_max=0";
         assert!(secs[2].ends_with(&format!("{s2}{none}")), "{}", secs[2]);
+    }
+
+    /// (Fix F, @design-reviewer's Low 2) At most `LONG_LINES_PER_S` `long` lines under `LONG_MS` a second; the rest are
+    /// counted on a `dropped` line just before that second's `sec` line, and a second with none has no such line. A
+    /// tick of `LONG_MS` or more gets its line though the second's are used up.
+    #[test]
+    fn long_lines_are_capped_per_second_and_the_rest_counted() {
+        let exe = std::env::current_exe().expect("the test executable");
+        let path = exe.parent().expect("its folder").join(format!("pe-tick-trace-cap-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut t = TickTrace::create(&path, 12, 60).expect("a trace");
+        let phases = PhaseTimes::default();
+        // Second 0: every tick 20 ms but one of 200 ms late in it. Second 1: three 20 ms ticks, the rest 1 ms. Second
+        // 2's first tick closes second 1.
+        for f in 0..121u64 {
+            let ms = match f {
+                50 => 200,
+                0..63 => 20,
+                _ => 1,
+            };
+            t.record(&Before::take(&phases, 0), &phases, 0, tick(f, ms, f as i64 * 1000 / 60));
+        }
+        drop(t);
+        let text = std::fs::read_to_string(&path).expect("the trace");
+        let _ = std::fs::remove_file(&path);
+        let kinds: Vec<&str> =
+            text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split(' ').next().unwrap_or("")).collect();
+        let longs = |sec: u64| text.lines().filter(|l| l.starts_with(&format!("long t={sec}."))).count();
+        let capped = LONG_LINES_PER_S as usize;
+        assert_eq!(longs(0), capped + 1, "{text}");
+        let stall = text.lines().find(|l| l.starts_with("long ") && l.contains(" p=50 ")).expect("the 200 ms tick");
+        assert!(stall.contains(" tick_ms=200.0 "), "{stall}");
+        assert_eq!(longs(1), 3, "{text}");
+        let dropped: Vec<&str> = text.lines().filter(|l| l.starts_with("dropped ")).collect();
+        assert_eq!(dropped, ["dropped s=0 long=49"], "{text}");
+        // In second 0: its long lines, then the dropped line, then its sec line.
+        let at = kinds.iter().position(|k| *k == "dropped").expect("the dropped line");
+        assert_eq!(kinds[at + 1], "sec", "{kinds:?}");
+        assert!(kinds[..at].iter().all(|k| *k == "long") && at == capped + 1, "{kinds:?}");
     }
 
     /// A `sec` line per frame-clock second, and a `long` line for each tick over the threshold with its phases and

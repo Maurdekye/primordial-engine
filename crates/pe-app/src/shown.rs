@@ -13,8 +13,9 @@
 //!
 //! Without an XR session nothing is recorded and the shown present is the present.
 //!
-//! **Optional, off by default** (the user, 2026-12-09: "lets make it optional and turn it off for now, i want to see if
-//! the delay is a problem for gameplay"; @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio).
+//! **Optional, on by default** (the user, 2026-12-21: "also enable the vr sim-ahead by defsult", after the 2026-12-09
+//! trial with it off: "lets make it optional and turn it off for now, i want to see if the delay is a problem for
+//! gameplay"; @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio).
 //! [`simulate_ahead`] is the switch: the dash's Settings page, the console's `ahead on|off` and `--simulate-ahead`
 //! set it. Off, VR draws by render.md 7's Present rule: the sink records no lead, so the shown present is the present,
 //! as on the desktop, and the world is drawn at the engine's present while the head and hands keep the runtime's
@@ -28,9 +29,10 @@ use std::time::Duration;
 
 use pe_seams::HostTime;
 
-/// The switch for B: whether VR simulates ahead to the moment the headset shows. Off by default (the user, 2026-12-09).
+/// The switch for B: whether VR simulates ahead to the moment the headset shows. On by default (the user, 2026-12-21;
+/// off from 2026-12-09 as their trial).
 pub fn simulate_ahead() -> &'static AtomicBool {
-    static ON: AtomicBool = AtomicBool::new(false);
+    static ON: AtomicBool = AtomicBool::new(true);
     &ON
 }
 

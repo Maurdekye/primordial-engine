@@ -567,7 +567,10 @@ metrics: the outage probe (6.5) opens quinn's send gate during an outage, but ne
 ### 4.4 A link that cannot carry its share
 
 - **LinkStats** per peer: state (6.5), `srtt`, `min_rtt`, the budget in bytes per second, loss rate, the bytes
-  queued per lane, and the age of the oldest unacknowledged Protocol and Action messages.
+  queued per lane, the age of the oldest unacknowledged Protocol and Action messages, the Repair bytes read from the
+  peer so far (`repair_in`, a message not yet whole among them), those that have left this machine's queues for it
+  (`repair_out`), both from 0 on each new connection, and those the peer hasn't acknowledged whole (`repair_owed`). They
+  tell a pull and its donor that a large reply, which arrives only whole, is on its way (divergence.md 4.2).
 - **`LinkSaturated`** fires when the oldest unacknowledged Action message is older than `T_saturated`; `LinkOk`
   fires when that clears.
 - **pe-net only reports.** It removes and demotes nobody, so what to do with a slow member is pe-agree's and

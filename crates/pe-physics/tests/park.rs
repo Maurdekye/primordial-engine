@@ -135,6 +135,16 @@ fn pile(p: usize) -> Vec<ObjectId> {
     (0..PER_PILE).map(|n| oid(p, n)).collect()
 }
 
+/// One body of each of `pile`'s groups in the keyframe, so a reach seeded with these takes the whole pile only by
+/// closing over its groups. (One body no longer reaches a stirred pile: its resting parts split off into groups of
+/// their own, and what couples them again between the keyframe and now is the caller's to add, as the replica does.)
+fn one_per_group(grouped: &Keyframe, pile: usize) -> Vec<ObjectId> {
+    let Keyframe::Grouped(image) = grouped else { panic!("a grouped keyframe") };
+    let seeds: Vec<_> = image.groups.keys().copied().filter(|&k| k >= oid(0, 0) && pile_of(k) == pile).collect();
+    assert!(!seeds.is_empty() && seeds.len() < PER_PILE, "some of the pile's groups hold several bodies");
+    seeds
+}
+
 /// Parking every body and putting it back, with no step between or after twenty masked steps (whose step counter is
 /// then set back), leaves the world as it was: the same hash, and the same future for 300 frames.
 #[test]
@@ -272,8 +282,8 @@ fn a_reach_replayed_in_place_ends_as_the_full_replay() {
     assert_eq!(pw.physics_hash().unwrap(), full.0, "the hash");
 }
 
-/// The reach is closed in place: given one body of pile 0, restore_in_place grows it to that body's groups at the
-/// keyframe and now, and the replay still ends as the full replay.
+/// The reach is closed in place: given one body of each of pile 0's groups, restore_in_place grows it to those bodies'
+/// groups at the keyframe and now, all of pile 0, and the replay still ends as the full replay.
 #[test]
 fn a_reach_given_one_body_is_closed_over_its_groups() {
     let config = PhysicsConfig::engine();
@@ -292,9 +302,10 @@ fn a_reach_given_one_body_is_closed_over_its_groups() {
             pw.push(oid(0, 7), Push::Impulse([2.0, 5.0, 0.0])).unwrap();
         }
     };
-    let now = pw.group_of(&[oid(0, 7)], false).unwrap().0;
+    let seeds = one_per_group(&grouped, 0);
+    let now = pw.group_of(&seeds, false).unwrap().0;
     pw.restore_image(&key).unwrap();
-    let then = pw.group_of(&[oid(0, 7)], false).unwrap().0;
+    let then = pw.group_of(&seeds, false).unwrap().0;
     for f in 200..260 {
         late(&mut pw, f);
         step(&mut pw, f, &[0, 1]);
@@ -302,10 +313,10 @@ fn a_reach_given_one_body_is_closed_over_its_groups() {
     let full = pw.physics_hash().unwrap();
 
     pw.restore_image(&live).unwrap();
-    let InPlace::Restored { reach, parked, .. } = pw.restore_in_place(&grouped, &[oid(0, 7)], 1.0).unwrap() else {
+    let InPlace::Restored { reach, parked, .. } = pw.restore_in_place(&grouped, &seeds, 1.0).unwrap() else {
         panic!("a grouped keyframe under a share of 1 restores");
     };
-    assert!(reach.len() > 1, "the reach grew: {}", reach.len());
+    assert_eq!(reach, pile(0), "the reach grew from {} seeds to the pile", seeds.len());
     assert!(then.iter().chain(&now).all(|id| reach.contains(id)), "it holds both groups");
     assert!(reach.iter().all(|&id| pile_of(id) == 0), "and nothing of pile 1");
     assert_eq!(parked, 2 * PER_PILE - reach.len(), "the rest is parked");
@@ -347,11 +358,12 @@ fn a_reach_replayed_in_place_from_a_grouped_keyframe_ends_as_the_full_replay() {
         let full = (pw.physics_hash().unwrap(), pw.group_digests().unwrap());
 
         pw.restore_image(&live).unwrap();
-        let InPlace::Restored { reach, parked, .. } = pw.restore_in_place(&grouped, &[oid(0, 7)], 0.5).unwrap() else {
-            panic!("until {until}: pile 0 alone isn't too large");
+        let seeds = one_per_group(&grouped, 0);
+        let InPlace::Restored { reach, parked, .. } = pw.restore_in_place(&grouped, &seeds, 1.0).unwrap() else {
+            panic!("until {until}: a grouped keyframe under a share of 1 restores");
         };
         assert!(reach.iter().all(|&id| pile_of(id) == 0), "until {until}: nothing of pile 1 in the reach");
-        assert!(reach.contains(&oid(0, 7)) && reach.len() > 1, "until {until}: the reach grew from its seed");
+        assert_eq!(reach, pile(0), "until {until}: the reach grew from {} seeds to the pile", seeds.len());
         assert_eq!(parked, 2 * PER_PILE - reach.len(), "until {until}: the rest is parked");
         for f in 200..until {
             late(&mut pw, f);
@@ -400,8 +412,9 @@ fn a_masked_replays_unparked_digests_with_the_replaced_rows_compose_the_full_has
         full_parts.push((shared, groups, pw.shared_records().unwrap()));
     }
     pw.restore_image(&live).unwrap();
-    let InPlace::Restored { reach, .. } = pw.restore_in_place(&grouped, &[oid(0, 7)], 0.5).unwrap() else {
-        panic!("pile 0 alone isn't too large");
+    let seeds = one_per_group(&grouped, 0);
+    let InPlace::Restored { reach, .. } = pw.restore_in_place(&grouped, &seeds, 1.0).unwrap() else {
+        panic!("a grouped keyframe under a share of 1 restores");
     };
     assert!(pw.group_digests().is_err(), "the whole digests refuse a parked world");
     let mut differ = 0;
@@ -493,7 +506,7 @@ fn a_reach_too_large_at_the_keyframe_changes_nothing() {
     }
     let before = pw.physics_hash().unwrap();
     let grouped = Keyframe::Grouped(image);
-    let both = [oid(0, 7), oid(1, 7)];
+    let both = [one_per_group(&grouped, 0), one_per_group(&grouped, 1)].concat();
     let got = pw.restore_in_place(&grouped, &both, 0.5).unwrap();
     let InPlace::TooLarge { awake: a, awake_reached, reach } = got else { panic!("both piles: {got:?}") };
     assert_eq!(a, awake);
@@ -540,7 +553,8 @@ fn a_joiner_is_unparked_alone_and_the_grown_reach_replays_from_a_common_step() {
 
     // In place: pile 0's reach from K, piles 1 and 2 parked, stepped to the joiner's frame.
     pw.restore_image(&live).unwrap();
-    let InPlace::Restored { reach, parked, .. } = pw.restore_in_place(&grouped, &[oid(0, 7)], 1.0).unwrap() else {
+    let seeds = one_per_group(&grouped, 0);
+    let InPlace::Restored { reach, parked, .. } = pw.restore_in_place(&grouped, &seeds, 1.0).unwrap() else {
         panic!("a grouped keyframe under a share of 1 restores");
     };
     assert!(reach.iter().all(|&id| pile_of(id) == 0) && parked == 2 * PER_PILE, "piles 1 and 2 parked");
@@ -549,7 +563,7 @@ fn a_joiner_is_unparked_alone_and_the_grown_reach_replays_from_a_common_step() {
         step(&mut pw, f, &[0]);
     }
     // The joiner: its group can't be restored while parked, and half of a parked island can't be put back.
-    let grown: Vec<ObjectId> = reach.iter().copied().chain([oid(1, 7)]).collect();
+    let grown = [&reach[..], &one_per_group(&grouped, 1)[..]].concat();
     assert!(pw.restore_reach(&grouped, &grown, 1.0).is_err(), "a parked joiner isn't replaced");
     assert_eq!(pw.parked(), Some(2 * PER_PILE), "nothing parked or unparked");
     assert!(reach.iter().all(|&id| pw.has_body(id)), "and no reached body removed");
@@ -650,8 +664,9 @@ fn a_parked_world_saves_its_reach_and_re_steps_from_it_alike() {
             pw.push(oid(0, 7), Push::Impulse([2.0, 5.0, 0.0])).unwrap();
         }
     };
-    let InPlace::Restored { reach, .. } = pw.restore_in_place(&grouped, &[oid(0, 7)], 0.5).unwrap() else {
-        panic!("pile 0 alone isn't too large");
+    let seeds = one_per_group(&grouped, 0);
+    let InPlace::Restored { reach, .. } = pw.restore_in_place(&grouped, &seeds, 1.0).unwrap() else {
+        panic!("a grouped keyframe under a share of 1 restores");
     };
     let reach: Vec<ObjectId> = reach.into_iter().collect();
     for f in 200..215 {

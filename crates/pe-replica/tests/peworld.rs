@@ -5038,3 +5038,39 @@ fn a_kick_takes_the_kicked_key_off_the_invited_list_and_a_leave_keeps_it() {
         assert_eq!((w.admits_key(kb), w.admits_key(ka)), (want.contains(&kb), true));
     }
 }
+
+/// Resting bodies fall asleep in the replica over the real world (the 12-21 two-player test, point 13: resting
+/// objects stayed awake), both alone and while late inputs roll the replica back every few frames. Two small boxes,
+/// dropped apart, so each is an island of its own; the hand input moves an open hand far away (no body).
+#[test]
+fn resting_boxes_fall_asleep_alone_and_under_steady_rollbacks() {
+    for rollbacks in [false, true] {
+        let keys = keys();
+        let mut b = EntryBuilder::new(&keys, 0);
+        let drop = |x: f64| {
+            let rows = vec![row(Transform::at(pos(x, 0.3, 0.0))), row(dynamic()), row(cuboid([0.1; 3]))];
+            tx(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }])
+        };
+        let mut s = Source::default();
+        s.add(b.next(Class::Edit, Frame(2), Bytes::from(drop(-3.0).encode())));
+        s.add(b.next(Class::Edit, Frame(3), Bytes::from(drop(-1.0).encode())));
+        let mut r = replica();
+        let (mut f, mut rolled) = (0, 0);
+        while f < 600 {
+            f += 6;
+            let adv = r.advance(Frame(f), &mut s);
+            rolled += usize::from(adv.rolled_back_to.is_some());
+            if rollbacks && f >= 12 {
+                s.add(input(&mut b, f - 4, &hand_to(&[5.0], 0)));
+            }
+        }
+        assert_eq!(r.faults(), 0);
+        assert!(!rollbacks || rolled > 50, "the late inputs rolled the replica back ({rolled})");
+        let boxes: Vec<ObjectId> = r.world().world().physical().into_iter().filter(|&id| id != oid(1)).collect();
+        assert_eq!(boxes.len(), 2, "two boxes");
+        for id in boxes {
+            let awake = r.physics().is_awake(id).expect("a body");
+            assert!(!awake, "rollbacks {rollbacks}: box {id:?} still awake at frame {f}");
+        }
+    }
+}

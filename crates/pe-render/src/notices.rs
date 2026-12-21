@@ -25,6 +25,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ab_glyph::{Font, PxScale, ScaleFont, point};
 use glam::{DQuat, DVec3};
@@ -41,7 +42,7 @@ use crate::scene::{Overlay, OverlayImage};
 /// A line pe-app keeps up while a state lasts, such as "Joining: catching up…" while a joiner simulates on to the
 /// present: set from the simulation thread, read by the render thread each frame ([`crate::present::Presenter::set_status`]).
 #[derive(Debug, Default)]
-pub struct StatusLine(Mutex<(Option<String>, Option<String>)>);
+pub struct StatusLine(Mutex<(Option<String>, Option<String>)>, Mutex<Option<(String, Instant)>>);
 
 impl StatusLine {
     /// Put `text` up, or take the line down with `None`.
@@ -55,9 +56,20 @@ impl StatusLine {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).1 = text;
     }
 
+    /// A line that shows for `life` and then goes by itself, in place of [`StatusLine::set`]'s but not of the
+    /// override's: something the player should know once, such as why the window opened instead of VR.
+    pub fn note(&self, text: impl Into<String>, life: Duration) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.into(), Instant::now() + life));
+    }
+
     pub fn get(&self) -> Option<String> {
         let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.1.clone().or_else(|| g.0.clone())
+        let note = || {
+            let mut note = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            note.take_if(|(_, until)| Instant::now() >= *until);
+            note.as_ref().map(|(text, _)| text.clone())
+        };
+        g.1.clone().or_else(note).or_else(|| g.0.clone())
     }
 }
 
@@ -1230,5 +1242,19 @@ mod tests {
         assert_eq!(texts(&mut n, t(1600)), ["Resyncing…"]);
         n.observe(&view(170, Some(168), vec![]), t(1800));
         assert_eq!(texts(&mut n, t(1800)), ["Out of reach."], "agreed again: the status goes, the refusal is told");
+    }
+
+    /// A note shows over the status for its time, under an override, and then goes by itself.
+    #[test]
+    fn a_note_shows_for_its_time_and_then_the_status_again() {
+        let line = StatusLine::default();
+        line.set(Some("Joining".into()));
+        line.note("No VR here", Duration::from_secs(3600));
+        assert_eq!(line.get().as_deref(), Some("No VR here"));
+        line.set_override(Some("Leaving".into()));
+        assert_eq!(line.get().as_deref(), Some("Leaving"));
+        line.set_override(None);
+        line.note("No VR here", Duration::ZERO);
+        assert_eq!(line.get().as_deref(), Some("Joining"), "its time is over");
     }
 }

@@ -34,6 +34,7 @@ pub mod effects;
 pub mod fox;
 pub mod gnomon;
 pub mod gpu;
+pub mod graph_frame;
 pub mod groups;
 pub mod hands;
 pub mod labels;

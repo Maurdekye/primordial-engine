@@ -2468,6 +2468,49 @@ fn a_script_activated_after_a_cut_a_replay_left_to_its_vote_reads_that_cut_s_row
     assert_eq!((r.faults(), plain.faults()), (0, 0));
 }
 
+/// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the
+/// line roots no cut while the world has no script, writes the rows of the last cut it passed before the script first
+/// reads them, and roots every cut from the script's start on, as a line that rooted every cut does. All on time, so no
+/// re-step is involved. The script moves the ball by its `BodyState` vertical speed. Red with no catch-up: it reads the
+/// rows of frame 0 and the ball goes elsewhere.
+#[test]
+fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_rows() {
+    let keys = keys();
+    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+    let mut world = floor_and_ball();
+    world.set_member(keys.key(1), perm::EDIT);
+    let input = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 0.5, 0.0], at: None };
+    let mut s = Source::default();
+    s.add(b.next(Class::Input, Frame(20), Bytes::from(input.encode())));
+    s.add(commit(&mut a, 25));
+    s.add(edit(&mut b, 27, vec![Op::AttestBuild { script: asset(), version: v1(), module: MODULE }]));
+    s.add(edit(&mut a, 29, tag_ball()));
+    let run = |skip: bool, s: &mut Source| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.on_loop_cap = u64::MAX;
+        config.cut_every = K;
+        config.skip_unsigned_roots = skip;
+        let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+            .expect("a replica")
+            .with_runner(Box::new(Mover { holds: MODULE, reads_state: true }));
+        r.advance(Frame(56), s);
+        r
+    };
+    let (every, only) = (run(false, &mut s), run(true, &mut s));
+    let active = every.world().world().modules()[&asset()].activate_at;
+    assert!((Frame(25)..Frame(32)).contains(&active), "the script runs between the cuts at 24 and 32: {active:?}");
+    let rooted = |r: &ReplicaImpl<PeWorld>| -> Vec<u64> {
+        (K..=56).step_by(K as usize).filter(|&f| r.live_root(Frame(f)).is_some()).collect()
+    };
+    assert_eq!(rooted(&every), [8, 16, 24, 32, 40, 48, 56]);
+    assert_eq!(rooted(&only), [32, 40, 48, 56], "none before the script, every one from its start");
+    for f in rooted(&only) {
+        assert_eq!(only.live_root(Frame(f)), every.live_root(Frame(f)), "the root at {f}");
+    }
+    assert!((ball_x(&only) - ball_x(&every)).abs() < 1e-12 && ball_x(&every) > 0.2, "moved by the script alike");
+    assert_eq!((every.faults(), only.faults()), (0, 0));
+}
+
 /// A mover whose module arrives when `have` is set: a late build or attestation on this machine.
 struct LateMover {
     have: Arc<std::sync::atomic::AtomicBool>,

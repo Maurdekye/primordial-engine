@@ -275,7 +275,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   depth cue) [R @coordinator-opus, option A]. Nothing in the simulation changes: this is the renderer's choice alone.
 - **Debug markers** (the user: "a debug mode that renders billboarded sprites or simple geometry overtop of objects
   that have no rendered component to them, to see where they are, toggleable on or of"; `markers.rs`): a local view
-  switch, off by default, from the console's `markers on|off` and the Settings page's "Debug markers" button. While on,
+  switch, off by default, from the console's `markers on|off` and the Debug views page's "Debug markers" button. While on,
   each object of the view that draws nothing gets an 8 cm glowing cube at its drawn pose, coloured by kind: a collider
   (a shape without an appearance) magenta, a light yellow, anything else placed (a group, a spawn point, a script's
   holder, a sound: replica.md's marker-only entries) cyan. Hands and players' bodies get none: their avatar stands for
@@ -321,11 +321,12 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   rate, and interpolation is never counted as a correction.
 - **The drawn time `t_draw`** for a display frame is a setting [X8, with @xr-eng]:
   - **VR's rule follows the simulate-ahead switch** (the user, 2026-12-09: "lets make it optional and turn it off
-    for now, i want to see if the delay is a problem for gameplay";
-    @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio; app.md 3.3): Shown while it is on,
-    Present at two simulation frames while it is off, **off by default**. The VR sink reads the switch each drawn
-    frame and sets the display layer's rule (`DisplayLayer::set_drawn_time`); `--drawn-time` fixes the rule instead.
-  - **Shown (VR's default from 2026-11-19 to 2026-12-09; now with simulate-ahead on)** [R user "B";
+    for now, i want to see if the delay is a problem for gameplay"; 2026-12-21: "also enable the vr sim-ahead by
+    defsult"; @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio; app.md 3.3): Shown while it
+    is on, Present at two simulation frames while it is off, **on by default** (off by default 2026-12-09 to 12-21).
+    The VR sink reads the switch each drawn frame and sets the display layer's rule (`DisplayLayer::set_drawn_time`);
+    `--drawn-time` fixes the rule instead.
+  - **Shown (VR's default from 2026-11-19 to 2026-12-09 and again from 2026-12-21: simulate-ahead on)** [R user "B";
     @item:primordial-engine/vr-run-the-local-simulation-at-the-moment-the-he; app.md 3.3]: `t_draw` is the runtime's
     predicted display time less the session's delay (0 by default), the moment the head and hands are drawn at. pe-app
     runs the local simulation that far ahead, plus a period and the publication's margin, so `t_draw` lies between two
@@ -786,7 +787,7 @@ The user asked (2026-11-30) for a debug view that colour-codes groups of related
 re-solve step 4 hashes and restores: an island, awake or asleep, or a non-static body with no island (pe-physics
 `live_groups`, the same grouping `group_digests` hashes). A replay's reach is made of several groups, closed over
 couplings, so the tint is not the replay set. Display only, off by default; the console's
-`groups on|off`, the desktop window's G and the Settings page's "Physics groups" button switch it
+`groups on|off`, the desktop window's G and the Debug views page's "Physics groups" button switch it
 (`pe_render::groups`).
 
 - **Where the groups come from:** while the view is on, pe-app's simulation thread reads the live physics groups

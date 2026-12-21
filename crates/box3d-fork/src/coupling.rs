@@ -9,8 +9,10 @@
 //! The pending links exist because Box3D splits islands lazily. An island can keep bodies that no link joins any more,
 //! and it sleeps and splits only as a whole, so those bodies' futures stay coupled until a split puts them in
 //! different islands [V, spike w2: a write-back of the contact-closed group diverged]. So a link that goes while its
-//! bodies share an island ends at the split that separates them, or when one of them is destroyed. A late end only
-//! makes the reach bigger, never wrong.
+//! bodies share an island ends at the split that separates them, or when one of them leaves the island (destroyed,
+//! disabled or turned static). A body that leaves may have been all that joined its neighbours, which still share the
+//! island: they get pending links of their own (`join_neighbours`). A late end only makes the reach bigger, never
+//! wrong.
 //!
 //! Pairs are counted, so a pair begins with its first link and ends with its last. Static bodies are left out: they
 //! never couple two groups. Pairs are `(lower body id, higher body id)`.
@@ -363,8 +365,7 @@ pub(crate) fn coupling_end(world: &mut World, a: i32, b: i32) {
     }
 }
 
-/// After an island split (or any change of island membership): the pending links whose bodies no longer share an
-/// island go.
+/// After an island split: the pending links whose bodies no longer share an island go.
 pub(crate) fn coupling_islands_changed(world: &mut World) {
     let Some(mut log) = world.couplings.take() else { return };
     let island = |b: i32| world.bodies[b as usize].island_id;
@@ -380,32 +381,63 @@ pub(crate) fn coupling_islands_changed(world: &mut World) {
     world.couplings = Some(log);
 }
 
-/// A body was destroyed (after its contacts, joints and island membership went): its pending links go.
-pub(crate) fn coupling_body_destroyed(world: &mut World, body: i32) {
+/// A body was destroyed or disabled (after its contacts, joints and island membership went): its pending links go,
+/// and what they joined stays joined ([`join_neighbours`]).
+pub(crate) fn coupling_body_left(world: &mut World, body: i32) {
     let Some(log) = world.couplings.as_mut() else { return };
     let mut kept = Vec::with_capacity(log.pending.len());
+    let mut neighbours = Vec::new();
     for p in std::mem::take(&mut log.pending) {
         if p.0 == body || p.1 == body {
             unlink(log, p);
+            neighbours.push(if p.0 == body { p.1 } else { p.0 });
         } else {
             kept.push(p);
         }
     }
     log.pending = kept;
-    debug_assert!(!log.links.keys().any(|&(a, b)| a == body || b == body), "a destroyed body kept a coupling");
+    debug_assert!(!log.links.keys().any(|&(a, b)| a == body || b == body), "a body that left kept a coupling");
+    join_neighbours(world, neighbours);
+}
+
+/// The bodies a body that left was linked to: those that still share an island get pending links in a chain, since the
+/// links that joined them may all have gone through it. Without these the log took them for uncoupled, and a reach
+/// over one missed the other until a split. (A chain, not a star: a body gains at most two links from each that
+/// leaves, so clearing a whole pile body by body doesn't gather the pile's links on one of them.)
+fn join_neighbours(world: &mut World, mut neighbours: Vec<i32>) {
+    neighbours.sort_unstable();
+    neighbours.dedup();
+    let mut last: BTreeMap<i32, i32> = BTreeMap::new();
+    for b in neighbours {
+        let island = world.bodies[b as usize].island_id;
+        if island == NULL_INDEX {
+            continue;
+        }
+        let Some(a) = last.insert(island, b) else { continue };
+        if let Some(p) = pair(world, a, b) {
+            coupling_begin(world, a, b);
+            if let Some(log) = world.couplings.as_mut() {
+                log.pending.push(p);
+            }
+        }
+    }
 }
 
 /// After a body's type changed (static or not): every pair of it ends, and its links are registered again under the
 /// new type. Box3D's set-type destroys and remakes its links meanwhile, under either type, so the counts are redone.
+/// What its old links joined stays joined ([`join_neighbours`]).
 pub(crate) fn coupling_type_changed(world: &mut World, body: i32) {
     let Some(log) = world.couplings.as_mut() else { return };
     changed(log);
     log.pending.retain(|&(a, b)| a != body && b != body);
     let gone: Vec<(i32, i32)> = log.links.keys().copied().filter(|&(a, b)| a == body || b == body).collect();
+    let mut neighbours = Vec::with_capacity(gone.len());
     for p in gone {
         log.links.remove(&p);
         log.ended.push(p);
+        neighbours.push(if p.0 == body { p.1 } else { p.0 });
     }
+    join_neighbours(world, neighbours);
     seed_couplings(world, &[body]);
 }
 

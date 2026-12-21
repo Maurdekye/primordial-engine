@@ -87,7 +87,7 @@ fn goldens_match() {
     let q = |sleep_step, hash, hits, qh| Golden { sleep_step, hash, query: Some((hits, qh)) };
     let (engine, c) = if box3d_rust::core::is_double_precision() {
         (
-            [g(300, 0x09ED_F4A4), g(292, 0x16D9_4910), q(242, 0x890A_1D32, 59, 0x5B44_29DC), g(221, 0x9884_84F7)],
+            [g(299, 0x004B_EA2F), g(291, 0xA21C_A762), q(242, 0x92E8_FC29, 59, 0x5B44_29DC), g(221, 0x9884_84F7)],
             [g(263, 0xA542_3F98), g(272, 0xC8E5_F3D6), q(242, 0x4895_85E6, 59, 0x5B44_29DC), g(218, 0xD378_CF04)],
         )
     } else {

@@ -209,8 +209,8 @@ bundle-only diff (6) [C].
      `T_join` behind the newest cut, so the replay after it runs that far in the foreground, a hitch deeper than
      `W_fg` (step 5; @design-reviewer's N1 on 8e3d7086). A source keeps a root it is serving past `T_keep` (F3, S2 v1.9 `Replica::set_served`): a root a
      peer has asked for stays servable, and is named to the replica so its snapshot isn't released, while that peer
-     asks again within `T_join_peer`, for at most `T_join` from its first request. A join's or a resync's fetch can
-     so outlast `T_keep`. Proofs built by the requester from the nodes it already checked are M2 (@coordinator-opus).
+     asks again or a reply to it moves, within the donor's limits below ("A source that is alive is waited for"). A
+     join's or a resync's fetch can so outlast `T_keep`. Proofs built by the requester from the nodes it already checked are M2 (@coordinator-opus).
    - **With no root of mine at `C`** (S2 v1.2 `Finalized::Damaged`, gone in F6's cut retirement, 2026-12-17, or
      `RootError::Damaged`: a frame from my floor up to `C` is no longer kept, which only S3's time cap does, for a
      member more than `T_diverge` plus `T_keep` behind):
@@ -273,9 +273,9 @@ bundle-only diff (6) [C].
      - *A link too slow to resync* is named: after `SLOW_OVERTAKES` (3) overtaken repairs in a row that kept no new
        blob, `link_too_slow` is counted and noted once. The player's message is pe-app's, later [C, 5].
      - **Limits** [C, 6; I times]:
-       - Pieces aren't kept across attempts, so an oversize record must come whole within `T_join`: a 42 MB tombstones
-         table needs about 14 Mbit/s.
-       - A join's carried bytes must fit in `T_join`: about 3 MB at 1 Mbit/s.
+       - Pieces aren't kept across attempts, so an oversize record must come whole within `T_serve`: a 42 MB
+         tombstones table needs about 1.2 Mbit/s.
+       - A join's carried bytes must fit in `T_serve`: about 37 MB at 1 Mbit/s.
        - One record's blobs must fit one reply's names: at most `MAX_ITEMS` (4,096) and `MAX_NAMED` (256 MiB). A
          record past either can't be served: the source notes the refused reply, and the requester's rung fails
          at every source (@design-reviewer's L1 on 8e3d7086). No table's rows reference simulation blobs today
@@ -283,7 +283,7 @@ bundle-only diff (6) [C].
        - One repair's or join's carried blobs must total at most `R_max` (about 273 meshes at the 960 KiB cap): past
          that, every source's reply is refused as its fault, and the rung fails, blaming its sources (at n = 2, the
          one source). That's the trade for bounding a lying source (@design-reviewer), and well inside
-         what `T_join` carries on most links (256 MiB in 25 s is about 86 Mbit/s).
+         what `T_serve` carries on most links (256 MiB in 5 min is about 7 Mbit/s).
        - Skipping blobs the requester already holds is not done: it needs an S2 call to ask the replica, so a repair
          pulls them again [C].
        - A source exports a record's blobs, or an oversize record, once per peer and key, so a tombstones table
@@ -322,6 +322,30 @@ bundle-only diff (6) [C].
   after it served the nodes and records now holds the repair up to `T_join_peer` per attempt, not `T_peer`. At
   `n = 2` there is no other source, so nothing is lost; at `n > 2` it slows the switch to another source, though
   only after this one answered the earlier phases, so it was alive (@design-reviewer's note on F1).
+- **A source that is alive is waited for** [C, the user's C2 (a): a slow import that is still alive isn't given up
+  on; v0.2.1, the 12-21 two-player test's point 7]. pe-net delivers a reply only whole and never loses one, so a reply
+  that hasn't come from a live source is still on its way, behind that machine's own entries on a busy link. Asking
+  again would only queue a second copy behind the first. What counts as a sign of life differs on the two sides:
+  - *The puller* leaves its source `T_join_peer` (5 s) after the source's last sign of life: its last answer, more
+    bytes of a reply arriving (pe-net's `LinkStats::repair_in`, transport.md 4.4), or any message of its on any lane
+    (`Diverge::heard`). It leaves it anyway `T_join` (25 s) after the last answer or the last byte of one: a source
+    that is alive but sends nothing of what was asked. While bytes keep arriving only the outer limit ends
+    the pull.
+  - *The donor* closes a peer's serve `T_join_peer` after its last movement: the peer's last request, or the last
+    change in what this machine still owes it (`repair_out`, `repair_owed`). While a reply is owed that is `T_join`
+    instead, because the peer can't ask for the next part before this one is in. The peer's other messages don't count:
+    a member that plays but asks for nothing needs no serve.
+  - *The outer limits.* A donor ends a serve `T_serve` (5 min) after its first request, whatever moves: that is what
+    stops a peer that asks for ever from holding a state. At 1 Mbit/s it is about 37 MB. A puller leaves a source
+    `T_serve` + `T_join` after it first asked it, whatever arrives, so that an honest donor's last reply can still land:
+    `repair_in` counts all the source sends on the Repair lane, its own requests too, so bytes alone don't show
+    that it is answering.
+
+  A pull that gives its source up says in the log what it was waiting for and how long each clock ran, and a donor logs
+  the size of each physics image it serves. Before, a join whose only donor's physics image took more than 5 s failed
+  ("no source served the image"), which is how the friend's two VR joins ended [V, their counters: 15 requests, 15
+  replies, the last one stale]; and a donor closed every serve 25 s after its first request, however steadily the pull
+  moved. The cost: with other donors left, a live one that never serves holds a pull 25 s instead of 5 s.
 - **Record replies wait `T_join_peer` too** [C]. A reply carries up to `reply_budget` of records
   with the blobs their rows reference, and pe-net delivers a stream only whole: a 960 KiB simulation blob alone
   takes about 8 s at 1 Mbit/s, past `T_peer`. Under `T_join_peer`, a reply with such a blob arrives in time from
@@ -537,14 +561,14 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   512 bytes. The served root is then servable to the asker as an open serve from the ask (4.5a).
 - **The pull** (`Diverge::accept_offer`): after pe-app's checks the joiner pulls the image as rung 2 pulls a `Damaged`
   cut's whole state (4.5), keyed by the signed-frame key `CutRef { line, height: u64::MAX, frame }` instead of a cut,
-  from the donor alone, waiting `T_join_peer` on it as a join does, and imports it with
+  from the donor alone, waiting on it as 4.2 says (a donor that is alive is waited for), and imports it with
   `Replica::import_signed(frame, root, ..)`: `import_at_cut`'s import at the signed frame, checked against the signed
   root (`import_at_cut` itself went in F6's cut retirement, 2026-12-17).
   It is planned: no divergence, evidence, bundle, event or stop-rule count, and only `images_offered`,
   `image_refused`, `images_imported` and `image_failures` count it (7).
 - **How it ends** (`Diverge::image_events`): `Imported { frame, root }`; `ImportFailed` with `RootMismatch` (the image
   isn't the signed one: the donor's fault, never re-descended, since the joiner holds nothing to trust) or a local
-  error; or `Lost`: the donor's parts stopped coming (silent past `T_join_peer`, `NotHeld`, busy past `n_busy_max`, or
+  error; or `Lost`: the donor's parts stopped coming (silent past 4.2's waits, `NotHeld`, busy past `n_busy_max`, or
   parts that failed their proofs, a physics image's check included), the donor's fault too; a line switch or a root
   key on another line ends the pull as `Lost` as well. pe-app asks the next donor after either donor's fault. A
   `PhysicsCheck` after every proof passed can also be the joiner's own: if every donor ends that way, pe-app says the
@@ -2280,8 +2304,9 @@ mid-session never moves a bound that is already running [design-reviewer].
 | `W_fg` | Deepest replay run in the foreground | 2 s: the old speculation window, `2 * hz` frames at any rate [V `spikes/session-sim/src/r18.rs:108`] |
 | `T_module` | How long a rung-2 repair waits for a module it lacks before it restarts and counts `ModuleMissing` (4.2) | Over the `n` modules a repair lacks: `W_fg + ΣS / R_thin + n T_build`, with `R_thin` = 1 KB/s and `T_build` = 20 s; 211 s for the 6.4k-line benchmark guest alone, 23 s for the lamp. From the rows' source lengths (R-L1, logic.md 4.1a), by `pe_replica::module_wait` (4.2) [C; sizes V, times I] |
 | `T_peer` | Wait for a repair source's node reply before trying the next (record replies and the physics image wait `T_join_peer`, 4.2) | 1 s [C]: a round trip on an internet path with jitter; 250 ms failed every repair at about 240 ms of RTT (K4 R4') |
-| `T_join_peer` | A join's wait for its source (4.5), and the least time before a donor serves one peer the same physics image again | 5 s [V: the two-process demo joined with it, @engine-architect] |
-| `T_join` | A join's deadline from its start: until then its sources are asked again in turn (4.5) | 25 s, inside pe-app's 30 s `T_join` step (app.md 4) |
+| `T_join_peer` | A join's wait for its source since that source's last sign of life (4.2, 4.5), and the least time before a donor serves one peer the same physics image again | 5 s [V: the two-process demo joined with it, @engine-architect] |
+| `T_join` | The longest a pull waits on a live source with nothing of its reply arriving (4.2), and the longest a source holds a peer's serve open while the reply it owes stands still | 25 s, inside pe-app's 30 s `T_join` step (app.md 4) |
+| `T_serve` | The longest a source holds a peer's serve open in all, from its first request (4.2) | 5 min [I] |
 | `N_descend` | Descents per rung-2 attempt | 3 |
 | `R_max` | Longest record a reply may name for pulling in pieces; a longer claim is refused (4.2, step 3) | 256 MiB, pe-world's `tree::MAX_RECORD_BYTES` (main 9f08c826; a test keeps them equal) [C] |
 | `PIECE` | One piece of a record pulled in pieces | 64 KiB (`R_max` is 4,096 pieces, one request's `MAX_ITEMS`) |

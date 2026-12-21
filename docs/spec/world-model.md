@@ -769,8 +769,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - **Since CCD part 1** (main b476a3d2), pe-physics maps the flag to the fork's swept flag and no longer sets Box3D's
     own `is_bullet` [V by @vdw-physics, `pe-physics/src/world.rs`]. replica.md 9.2 holds the solver's side.
 - **`BodyState` is derived and hash-only** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
-  it; pe-replica writes it at cut frames and on export, so between cuts it is stale, and a keyframe whose
-  `BodyState` is a few frames old restores correctly. No reader treats it as physics truth: WorldApi's `query`, the
+  it; pe-replica writes it at the cut frames it roots (a session's signature frames, replica.md 5.3) and on export, so
+  between them it is stale, and a keyframe with an older `BodyState` restores correctly. No reader treats it as physics truth: WorldApi's `query`, the
   inspector and logic read poses and velocities from the replica's frame view (S5), never from `BodyState`.
 - **Edit versions are not a component** (@chunks-reviewer's F6). Every column keeps, beside each row, that row's
   version (7.3): the `EntryRef` of the last edit that wrote it and the op's index, 36 bytes padded to 40, in a

@@ -464,10 +464,11 @@ then arrive above the cuts' frames, are never void as late, and cost the receive
 
 ### 3.3 The shown present (B): the simulation at the moment the headset shows
 
-**Optional, off by default** (the user, 2026-12-09 12:52Z: "lets make it optional and turn it off for now, i want to
+**Optional, on by default** (the user, 2026-12-21 20:56Z: "also enable the vr sim-ahead by defsult"; it was off by
+default from 2026-12-09 12:52Z as the user's trial: "lets make it optional and turn it off for now, i want to
 see if the delay is a problem for gameplay";
 @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio).
-- **The switch** (`crate::shown::simulate_ahead`) is local: the dash's Settings page ("Simulate ahead (VR)"), the
+- **The switch** (`crate::shown::simulate_ahead`) is local: the dash's Debug views page (Settings; "Simulate ahead (VR)"), the
   console's `ahead on|off` and `--simulate-ahead on|off` set it. It is not in the genesis record or the consensus hash,
   so members may differ (mixed leads already agree, `mixed_display_leads_agree_on_the_race_and_the_world`).
 - **Off:** the VR sink draws by Present at two simulation frames (render.md 7) and records no lead, so the shown
@@ -568,7 +569,8 @@ ruling for drawing the world.
    GPU context, window or XR thread: the main thread waits in 100 ms slices until `--seconds` passes or the console
    asks to quit, then runs the quit itself, as in VR. No hands move, since the desktop hand has no window to feed it.
    Nothing draws, so there is no capture queue: view_capture answers `capture_unavailable` at once (api.md 8).
-   `--vr` and `--headless` exclude each other.
+   `--vr` and `--headless` exclude each other, as do `--vr-auto` (`--vr` that doesn't wait for a missing
+   runtime, below) and `--headless`.
 
 **Joining from a cut** (draft 7; it replaces the M1 interim's two-member genesis once
 @item:primordial-engine/pe-agree-join-admit-by-a-pure-governance-fold-pe lands; agreement.md 8, "In pe-agree,
@@ -954,13 +956,17 @@ with @fable-reviewer's refinements, and):
      (`refused`), the frames step 2 thinned while backlogged (`thinned`, F3 S1) and the ticks that published no view
      (`unpublished`)), and a `long`
      line for each tick over `PE_TICK_TRACE_MS` milliseconds
-     (default 50), with every phase of it. Each line also gives the thread's CPU time beside its wall time, to tell a
-     tick that worked from one that waited (descheduled, or blocked on a lock or the disk). Between ticks, `loop_ms`
-     is the loop's own work after a tick (the console's lines, the quit's shared state), where a blocked console
-     write (a selection in a QuickEdit console) shows, and `late_ms` how long past the end of its wait the next tick
-     started, where a thread woken late shows (@design-reviewer's L1 on 108458b9); either one over the threshold
-     also writes a `long` line. Off, a tick pays one branch. Windows counts thread time in clock ticks (about
-     15.6 ms), so CPU time is coarse for short ticks.
+     (default 50), with every phase of it. At most 10 `long` lines under 50 ms are written a second; a `dropped` line
+     just before that second's `sec` line counts the rest. A tick of 50 ms or more always gets its line, and a
+     threshold of 0 writes every tick. The lines are buffered and written once a second, with the `sec` line, so a
+     process that crashes, is killed or exits at once (a second Ctrl+C) loses up to its last second of them. Each line
+     also gives the thread's CPU time beside its wall time, to tell a tick that worked from one that waited
+     (descheduled, or blocked on a lock or the disk). Between ticks, `loop_ms` is the loop's own work after a tick
+     (the console's lines, the quit's shared state), where a blocked console write (a selection in a QuickEdit
+     console) shows, and `late_ms` how long past the end of its wait the next tick started, where a thread woken late
+     shows (@design-reviewer's L1 on 108458b9); either one over the threshold also writes a `long` line. Off, a tick
+     pays one branch. Windows counts thread time in clock ticks (about 15.6 ms), so CPU time is coarse for short
+     ticks.
    - **The cut log** (`PE_CUT_LOG=<file>`, `crate::cutlog`; the pull-ahead plan's 1.2, for the M1 acceptance "the
      demo's script, with both machines' roots logged at every cut"). Off unless the variable names a file, and then
      the simulation thread writes a new one, never overwriting. A `#` line gives the Unix time it opened, then each
@@ -1206,7 +1212,12 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
 - **A joiner waiting** reads the console from its start, so `quit` (and Ctrl-C, or SIGTERM) end it while it waits
   to be let in. A joiner started for VR has no XR session until it is in (the join comes first, main.rs), so the
   headset shows the runtime's own screen meanwhile. When VR then doesn't start, or its session ends, it tries again
-  every 5 s for 3 minutes, a console line each time, before the desktop (@coordinator-opus).
+  every 5 s for 3 minutes, a console line each time, before the desktop (@coordinator-opus). When no OpenXR runtime is
+  registered at all, a joiner started with `--vr-auto` goes to the desktop at once, and its window and the log say so
+  and how to start in VR (@coordinator-opus, after the 12-21 two-player test). One started with `--vr`, or whose VR ran
+  and ended, keeps trying: WiVRn registers itself only while a headset is connected, so the kit's Linux launcher passes
+  `--vr` where WiVRn is installed and `--vr-auto` elsewhere. Voices play centred until the first view is drawn, so a
+  player waiting for VR hears the others.
 - **The panel** (plain, the coordinator's working default): the title, one button per row, then status lines.
   - Every member's status says who may join, "Who may join: LAN and VPN (join at this machine's address)", any
     member's address being the domain's (since 11-29: Invite a friend, Join a session and Paste reply went with the
@@ -1263,13 +1274,16 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   the wrist button in VR while the left wrist is tracked, and at the top of the window. It shows with or without the
   menu. With `PE_XR_LOG=1` (the kit sets it), the VR sink also logs every 5 s pe-render's CPU time per frame
   (reading back the GPU timer, preparing, recording, `queue.submit`), the GPU time, the views the simulation
-  published, the frames they re-simulated, and the overlay textures made and written. A line for the run comes at
-  the end, beside pe-xr's frame phases (xr.md 10.4).
+  published, the frames they re-simulated, and the overlay textures made and written, then the display layer's
+  corrections, extrapolation misses, frames drawn past the newest view and jumps out of view in that window. A line
+  for the run comes at the end, beside pe-xr's frame phases and over-budget frames (xr.md 10.4). The kit also sets
+  `PE_TICK_TRACE_MS=12`, so the tick trace has `long` lines for ticks that can cost a 90-120 Hz headset a frame (at
+  most 10 a second under 50 ms, the rest counted; every one of 50 ms or more).
 - **The lag readout** (v0.1.1, crate::lag; the user's ask, @ticket:primordial-engine/v0-1-1-lag-indicator-with-mspt-tps-ticks-behind-i):
   under the frame-rate count, one line per value, value first, each in a traffic-light text colour (green, yellow,
   red; pe-render's `Tone`, distinct from the inspector's purple and the agents' teal). A red line ends in " !", so it
   reads without the colour. Display only: the simulation thread samples it at each tick's end and writes it once a
-  second; the label reads it each drawn frame. On by default; the Settings page's "Lag readout" button and the
+  second; the label reads it each drawn frame. On by default; the Debug views page's "Lag readout" button (4.1b) and the
   console's `lag on|off` switch it, and off leaves the count alone.
 
   | Line | What it is | Green | Yellow | Red |
@@ -1290,6 +1304,14 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   coordinator's C3; 4's "Pairs out of sync", with the same rule for who sees a pair): "1a1a/3c3c catching up, last in
   step 2400" in yellow, "1a1a/3c3c desynced at 2520 (9f3a/07c1) !" in red, at most 6 one by one and then a count,
   and then "N pairs in step" in green. Fresh figures only: a stalled simulation shows no rows.
+- **The re-simulation graphs** (crate::resimview): debug graphs under the readout, each part off by default and
+  switched on the Debug views page (4.1b) or in the console. Every graph has one column per tick, the last 240, so
+  the same column is the same tick in all of them. The rollback graphs show the deepest rollback that ended in each tick and the
+  time of the longest, and leave the column empty when none did. In the MSPT graph a tick is green within the budget
+  and red over it; one that re-stepped a rollback on the simulation thread, whether or not it ended there, is dark pink
+  within it and bright pink over it. A white line is the mean over the last second. Each graph sits in its own frame
+  (pe-render's `graph_frame`): its caption above it, wrapped and never cut, its scale to a round top down the left
+  side, and ticks ago along the bottom, with the time the graph spans once it is full.
 
 ### 4.1a My Domain, the home domain (M2; design domain-eng d1)
 
@@ -1384,8 +1406,17 @@ so.
   has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
   the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
   names the player who was shown. The list is read only while People shows.
-- **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value.
+- **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value,
+  and Debug views, which opens a page of its own for the debug switches (the lag readout, group tint, debug markers,
+  simulate ahead and the re-simulation graphs), with Back to Settings. Opening another section closes it. A page too
+  tall for the room above the dial is shrunk to fit it, plain pages and custom ones alike, so none covers the dial.
 - A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
+- **Voice level.** At 100 % a voice plays at the level it was decoded at, before distance: voices skip the sounds'
+  master gain and only join them under one limiter near full scale (docs/steam-audio-trial.md).
+- **Automatic gain** (`voice.auto_gain`, on by default) brings the mic's speech to about -18 dBFS before the encoder,
+  slowly and by at most 20 dB either way, and holds a sudden shout under full scale (pe-voice's capture.rs). It never
+  rises while another player's voice is playing, which a headset's speakers may leak into the mic. `voice.mic_gain_db`
+  moves the level it aims at.
 
 ### 4.1c The outline others see of an open dash (M2, the Gnomon's slice 2)
 

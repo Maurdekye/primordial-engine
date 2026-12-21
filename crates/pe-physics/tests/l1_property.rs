@@ -476,7 +476,7 @@ fn split_apart_island(w: &box3d_rust::world::World) -> Option<usize> {
         if i.island_id == -1
             || i.constraint_remove_count == 0
             || i.bodies.len() < 2
-            || !i.bodies.iter().all(|&b| sleepy(b))
+            || !i.bodies.iter().any(|&b| sleepy(b))
         {
             return false;
         }
@@ -528,7 +528,7 @@ fn drive_two_boxes(pw: &mut PhysicsWorld, _f: u64) {
 
 #[test]
 fn red_control_islands() {
-    // An island with a pending removal whose bodies are apart splits when they all turn sleepy, and its parts sleep and
+    // An island with a pending removal whose bodies are apart splits when one of them turns sleepy, and its parts sleep and
     // wake on their own. Cleared, it stays whole: it sleeps, and later wakes, as one. The nudge comes on the frame
     // before the split.
     let mut probe = two_boxes();

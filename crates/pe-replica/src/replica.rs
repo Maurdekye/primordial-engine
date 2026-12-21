@@ -145,6 +145,14 @@ pub struct ReplicaConfig {
     /// finalize, which roots the cut from the keyframe there (E3, re-solve step 2; diverge-eng/resolve-e3-design.md).
     /// The same roots either way. On by default; tests turn it off to compare.
     pub skip_replay_roots: bool,
+    /// Whether an unscripted world's live line takes no root at a cut frame that isn't a signature frame
+    /// ([`pe_seams::sig_interval`]), first-time steps included. Since the vote's retirement (M2 F6) only signature
+    /// frames' roots are signed or compared, and a skipped row write changes no later root (E3), so the others were
+    /// taken for nothing: on the 12-21 session's PC, 142 s of a 1,341 s run, about 10.6 ms at every sixth frame. The
+    /// same signatures either way. Off by default, for the rows that compare a live history's roots at every cut; every
+    /// session turns it on (pe-app's `genesis::replica_config`). It doesn't apply with [`Self::masked_jobs`]: a masked
+    /// chase takes P0 and its rows from a rooted cut.
+    pub skip_unsigned_roots: bool,
     /// Re-solve step 4's masked jobs (L4): a re-run job re-steps only the groups a change can reach. Off in the binary
     /// until growth and the laptop runs say otherwise (@engine-architect); on, the live loop keeps each applied entry's
     /// identity, outcome and touched bodies over the job horizon ([`ENTRY_LOG_BYTES`]) for the jobs' seeds.
@@ -244,6 +252,7 @@ impl ReplicaConfig {
             local: None,
             reuse_live: true,
             skip_replay_roots: true,
+            skip_unsigned_roots: false,
             masked_jobs: false,
             masked_check: false,
             job_costs: false,
@@ -334,6 +343,16 @@ impl<S> Key<S> {
     /// One rule for the keys over [K, P0] and the tail keys a change dropped (@engine-architect's M2).
     fn handed(&self) -> bool {
         !self.set && self.stale.is_none()
+    }
+
+    /// Whether this key, saved at `k`, is a settled state, a base or a fork's start with
+    /// [`ReplicaConfig::skip_unsigned_roots`]: a cut's state (no preview's) whose rows are written, or are its own
+    /// frame's to write from its own physics ([`CopyFrom::build`], a re-step's start, a fork's root). A key stale from
+    /// an earlier cut isn't: a script added before its next cut would read that cut's rows, which its physics is past.
+    /// Little is lost: the ring keeps the key at that cut as long as this one ([`Ring::depend`]), at most a cut
+    /// interval older. (A derived state's slot goes to the first key it gets, here a cut's.)
+    fn rows_ready(&self, k: Frame) -> bool {
+        !self.set && self.stale.is_none_or(|c| c == k)
     }
 }
 
@@ -3022,14 +3041,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // source dropped: a source needn't drop a prefix.
         let feedable = |k: Frame| source.entries_at(k).is_some() || source.entries_spilled(k).is_some();
         let mut gone = false;
-        let base = self.candidate_frames(f).into_iter().find(|&k| {
+        let mut usable = |k: Frame| {
             if k < fed_from || !self.fold_marks.get(&k).is_some_and(|set| self.valid_base(k, set)) {
                 return false;
             }
             let fed = feedable(k);
             gone |= !fed;
             fed
-        });
+        };
+        let candidates = self.candidate_frames(f);
+        let mut base = candidates.iter().copied().find(|&k| usable(k));
+        // With `skip_unsigned_roots` a ring key off the cut grid lacks the rows of a cut below it, which a script added
+        // to the copy before its next cut would read: the key at that cut, at most an interval older and kept as long,
+        // is the base instead (@design-reviewer's Low). Off the grid still, when that one isn't a base.
+        if self.config.skip_unsigned_roots
+            && let Some(k) = base
+            && self.base_kind(k) == Some(BaseKind::Ring)
+            && let Some(c) = self.ring.get(k).and_then(|key| key.stale).filter(|&c| c != k)
+            && self.ring.get(c).is_some_and(|key| key.rows_ready(c))
+            && candidates.contains(&c)
+            && usable(c)
+        {
+            base = Some(c);
+        }
         let (Some(k), Some(start)) = (base, self.rerun_start) else {
             self.dropped_tail.clear();
             if self.recheck_only {
@@ -3323,9 +3357,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     fn pin_diff_base(&mut self, g: Frame) {
         let clock = std::time::Instant::now();
-        let mine = (self.ring.get(g))
-            .filter(|k| k.handed() && !self.replaced_at(g))
-            .map(|k| (k.world.clone(), self.my_set(&k.vector)));
+        let key = self.ring.get(g).filter(|k| !k.set && !self.replaced_at(g));
+        let mine = key.map(|k| (k.stale.is_none().then(|| k.world.clone()), self.my_set(&k.vector)));
+        // With `skip_unsigned_roots` nearly every key's rows are an older cut's: this one's are written here, once a take.
+        let mine = match mine {
+            Some((Some(world), set)) => Some((world, set)),
+            Some((None, set)) if self.config.skip_unsigned_roots => self.key_state(g).map(|(_, world)| (world, set)),
+            _ => None,
+        };
         // Known too while my line trails g: it saves g as it steps it (`advance`).
         let known = mine.is_some() || self.frame < g;
         self.diff_pin = Some((g, mine));
@@ -3380,11 +3419,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         {
             *mine = None;
         }
-        if self.recheck_only && self.recheck.as_ref().is_some_and(|r| r.armed && !r.status.done) {
+        // The live line's own root at T, for a recheck alone to compare: read now, before the copy's state goes in.
+        let recheck_alone = self.recheck_only && self.recheck.as_ref().is_some_and(|r| r.armed && !r.status.done);
+        let live_t = if recheck_alone { self.live_root_or_key(t) } else { None };
+        if recheck_alone {
             let (mut compared, mut differs) = (false, false);
-            if let Some(old) = self.live.get(&t) {
+            if let Some(old) = live_t {
                 compared = true;
-                differs |= *old != swap.root;
+                differs |= old != swap.root;
             }
             for (f, _, root) in &swap.passed {
                 let old = self.sig_heads.get(f).and_then(|s| s.root).or_else(|| self.sig_signed.get(f).map(|x| x.1));
@@ -3526,7 +3568,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let alone = self.recheck_only;
         let late = self.recheck.as_ref().and_then(|r| r.late).filter(|_| !alone);
         let compares = |f: Frame| alone || late.is_some_and(|l| f < l);
-        let mut changed = rechecking && alone && self.live.get(&t).is_some_and(|old| *old != root);
+        let mut changed = rechecking && alone && live_t.is_some_and(|old| old != root);
         // (M2 F1) The copy's state at each signature frame it passed: its heads, and its root there (rules 2 and 3).
         for (f, v, root) in &swap.passed {
             // The root the live line recorded there, or the one this member signed (a live step records no root; the
@@ -5137,6 +5179,30 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if frame > self.frame || !self.ring.is_owed(frame) {
             return None;
         }
+        self.key_root(frame)
+    }
+
+    /// The live line's root at cut frame `frame`: the one it took, or, where [`ReplicaConfig::skip_unsigned_roots`] left
+    /// it out, the root of the keyframe saved there, unless a preview wrote that one. For a recheck, which compares its
+    /// copy's root at T with the live line's.
+    fn live_root_or_key(&mut self, frame: Frame) -> Option<Hash> {
+        if let Some(&root) = self.live.get(&frame) {
+            return Some(root);
+        }
+        let skipped = self.config.skip_unsigned_roots
+            && frame <= self.frame
+            && self.is_cut_frame(frame)
+            && self.ring.get(frame).is_some_and(|k| !k.set);
+        skipped.then(|| self.key_root(frame)).flatten()
+    }
+
+    /// The root of the ring's keyframe at `frame`, taken from it and re-stepping nothing; the live state goes back.
+    fn key_root(&mut self, frame: Frame) -> Option<Hash> {
+        self.key_state(frame).map(|(root, _)| root)
+    }
+
+    /// [`Self::key_root`], with the world saved as that root was taken: its rows are the keyframe's own physics'.
+    fn key_state(&mut self, frame: Frame) -> Option<(Hash, W::Saved)> {
         // (M2 F6 E) Between a standing swap's late entry and its T the ring's keys are the replaced line's: no root of
         // the live line can be had from them.
         if self.replaced_at(frame) {
@@ -5149,7 +5215,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.world.restore(&key.world);
         let restored = self.physics.restore_keyframe(&key.image).is_ok();
         self.frame = frame;
-        let root = restored.then(|| self.take_root());
+        let root = restored.then(|| self.take_root()).map(|root| (root, self.world.save()));
         // Below a standing swap's T the ring's keys are the replaced line's, kept for the cuts that lack the late
         // entries, while the root log there is the copy's (spliced at the swap): the root still serves such a cut, but
         // its record would put the old line's leaves and digests into the new line's log, where a later job's
@@ -6756,7 +6822,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// honest entry arrives below h; a change above a derived state drops it ([`Self::drop_history_above`]), and none
     /// is derived above a late entry before its re-run swaps in, or under my own predicted code; a ring key passes
     /// the same rules now ([`Self::key_current`]) and from the source's tail up. A key whose rows a re-step left to a
-    /// vote (`stale`) is skipped for an older one. `None` when no kept state qualifies: the first state is above that
+    /// vote (`stale`) is skipped for an older one; with [`ReplicaConfig::skip_unsigned_roots`], one stale at its own
+    /// cut frame isn't ([`Key::rows_ready`]), so its world's `BodyState` rows may be an older cut's, which no reader
+    /// takes for the physics (replica.md 2.3). `None` when no kept state qualifies: the first state is above that
     /// frame (an import's, before h reaches it).
     ///
     /// Unlike [`Self::fork_at_agreed`], it isn't checked against the source's set at its frame: the call has no source,
@@ -6778,14 +6846,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The kept states at or below `at` that hold their set and their rows, newest first: ring keys from the source's
     /// tail up that pass [`Self::key_current`], derived states and the first state (the settled state's rules, and
-    /// the bases [`Self::state_of_set`] re-steps from below the floor).
+    /// the bases [`Self::state_of_set`] re-steps from below the floor). With [`ReplicaConfig::skip_unsigned_roots`] a
+    /// key at a cut the line left unrooted counts too ([`Key::rows_ready`]): the only fresh rows are a signature
+    /// frame's, so the settled state would otherwise trail by seconds, and a donor's bases by more
+    /// (@design-reviewer).
     fn kept_keys(&self, at: Frame) -> Vec<(Frame, &Key<W::Saved>)> {
         let tail = self.tail();
+        let own = self.config.skip_unsigned_roots;
+        let ready = |f: Frame, key: &Key<W::Saved>| if own { key.rows_ready(f) } else { key.handed() };
         let ring = (self.ring.newest_at_or_before(at))
             .take_while(|(f, _)| *f >= tail)
-            .filter(|(f, key)| key.handed() && self.key_current(*f, key));
-        let derived = self.derived.range(..=at).rev().filter(|(_, key)| key.handed()).map(|(f, key)| (*f, key));
-        let first = self.first.as_ref().filter(|(f, key)| *f <= at && key.handed()).map(|(f, key)| (*f, key));
+            .filter(|(f, key)| ready(*f, key) && self.key_current(*f, key));
+        let derived = self.derived.range(..=at).rev().map(|(f, key)| (*f, key)).filter(|(f, key)| ready(*f, key));
+        let first = self.first.as_ref().map(|(f, key)| (*f, key)).filter(|(f, key)| *f <= at && ready(*f, key));
         let mut keys: Vec<(Frame, &Key<W::Saved>)> = ring.chain(derived).chain(first).collect();
         keys.sort_by_key(|(f, _)| std::cmp::Reverse(*f));
         keys
@@ -7715,7 +7788,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && !self.world.scripted()
             && self.is_cut_frame(next)
             && !next.0.is_multiple_of(self.sig_interval());
-        if owed {
+        // (12-21 points 12 and 14) Nor at any other cut that isn't a signature frame, with `skip_unsigned_roots`: no one
+        // asks for a root there since the vote's retirement (M2 F6). Its rows go unwritten as E3's do, and its keyframe
+        // isn't owed: nothing will root it. A history job's base keeps its cut's root and rows, which the bundle-only
+        // diff compares.
+        let pinned = |at: Frame| at >= next && at.0 < next.0.saturating_add(self.config.cut_every);
+        let unsigned = live
+            && !owed
+            && self.config.skip_unsigned_roots
+            && !self.config.masked_jobs
+            && !self.world.scripted()
+            && self.is_cut_frame(next)
+            && !next.0.is_multiple_of(self.sig_interval())
+            && !self.diff_pin.as_ref().is_some_and(|(at, _)| pinned(*at));
+        if owed || unsigned {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
         }
@@ -7739,7 +7825,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.stale_rows = Some(next);
             self.masked.as_deref_mut().expect("masked").unrooted += 1;
         }
-        let root = (self.is_cut_frame(next) && !owed && !unrooted).then(|| {
+        let root = (self.is_cut_frame(next) && !owed && !unsigned && !unrooted).then(|| {
             let t = probe.then(std::time::Instant::now);
             let root = self.take_root();
             root_ns = t.map_or(0, costs::since);
@@ -9194,7 +9280,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.stale_rows = stale;
         self.vector = vector;
         // (M2 F6 E) A start below the floor is a kept state there (`kept_keys`), its set checked after the re-step.
-        let _ = start;
+        // One stale at its own frame (`Key::rows_ready`) writes its rows now, as a re-run's copy does: the ring may no
+        // longer keep a key there for a script added on the way to catch up from.
+        if matches!(start, Start::Derived(_)) && self.stale_rows == Some(k) {
+            match self.physics_rows() {
+                Ok((rows, _, global)) => {
+                    self.world.write_physics(&rows, global);
+                    self.stale_rows = None;
+                }
+                Err(_) => self.faults += 1,
+            }
+        }
         Ok(())
     }
 

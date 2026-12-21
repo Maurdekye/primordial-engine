@@ -539,7 +539,7 @@ pub fn destroy_body(world: &mut World, body_id: BodyId) {
     body.local_index = NULL_INDEX;
     body.id = NULL_INDEX;
 
-    crate::coupling::coupling_body_destroyed(world, body_index);
+    crate::coupling::coupling_body_left(world, body_index);
     world.validate_solver_sets();
     world.locked = false;
 }

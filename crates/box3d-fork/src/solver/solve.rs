@@ -582,9 +582,10 @@ pub fn solve(world: &mut World, context: &StepContext) {
     // overlap FinalizeBodies); the serial port runs it here, at the point
     // where C enqueues it. (b3SplitIslandTask)
     if world.canonical_contact_order {
-        // Re-solve spike: every awake island that waits on a split and whose bodies are all sleepy is split now, not
-        // only the world's one sleepiest, so no island's sleep waits on another island's. Derived from body sleep
-        // times alone (no new image state).
+        // Re-solve spike: every awake island that waits on a split and holds a sleepy body is split now, not only the
+        // world's one sleepiest, so no island's sleep waits on another island's. Derived from its bodies' sleep times
+        // alone (no new image state). Upstream's candidate test, any sleepy body (b3FinalizeBodies): waiting for all
+        // of them kept a pile that touched once one awake group while any member moved (the 12-21 test, v0.2.1).
         world.split_island_id = NULL_INDEX;
         let awake: Vec<i32> =
             world.solver_sets[AWAKE_SET as usize].island_sims.iter().map(|s| s.island_id).collect();
@@ -592,7 +593,7 @@ pub fn solve(world: &mut World, context: &StepContext) {
             let island = &world.islands[island_id as usize];
             let ready = island.constraint_remove_count > 0
                 && island.bodies.len() > 1
-                && island.bodies.iter().all(|&b| world.bodies[b as usize].sleep_time >= crate::constants::TIME_TO_SLEEP);
+                && island.bodies.iter().any(|&b| world.bodies[b as usize].sleep_time >= crate::constants::TIME_TO_SLEEP);
             if ready {
                 split_island(world, island_id);
             }
