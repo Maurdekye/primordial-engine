@@ -181,7 +181,23 @@ preset worlds that sprout from it with some preset content". The design, agreed 
   never changes.
 - **Engine components are registered by the first branch from the origin** (a preset, or an empty world), not by
   the origin, since the origin can never change while engine components may. A newer engine that changes an engine
-  component gives it a new id (3.2); a line keeps the descriptions it was made with, and an upgrade is an edit.
+  component gives it a new id (3.2), and a line keeps the descriptions it was made with. A later engine never upgrades
+  a line in place: the line's entries ran under the older rules, and the newer engine can't step them again.
+- **A save opened by a later engine** (release compatibility, A9: @provenance-eng, @engine-architect; design, not built)
+  takes two steps, so no two openings ever sign entries on one line:
+  - **The conversion** turns the saved state into this engine's form: a pure function of the save's bytes. Its record
+    is unsigned, and its id is a hash of the parent line, the parent frame, the old root, the new root, the content
+    version it converted to and the rules versions of the crates that compute outcomes. Anyone who holds the save can
+    compute it again, so two admins who convert apart get the same record, and two engines that convert differently
+    never do. It grants nothing: permissions come from the old state. It isn't a line, and no entry is signed on it.
+  - **The opening** is a branch, like any other: a signed entry that names the conversion's record as its parent (the
+    saved state itself when nothing was converted), and whose hash is the new line's id. **Opening a save is always a
+    branch**, converted or not, or two people who open one save would sign different entries on one line. Two openings
+    made apart are two lines with a common parent, which is what a merge needs; to play together, one opens and the
+    other joins.
+  - **The parent frame is the frame the old root is signed at.** A saved state with no signed root (one kept between
+    final cuts and signed by nobody) has no root anyone vouched for: it gets no conversion record, and opens as unvouched
+    content, on a line that names no parent state.
 - **Old records stay readable for ever** (file 20, 5): every payload format carries a version tag, and a decoder
   keeps every version it ever accepted [I].
 - **What a world is called** is a label on a line, which its admins set; labels need not be unique.
@@ -846,7 +862,13 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   - engine components are registered by a line's first branch from the origin, under their reserved ids (2.3);
   - a script's components are registered by the edit that commits the script, at that frame;
   - the registry is a world table (section 5.4), hashed, and rolled back with everything else;
-  - a component id never changes its description. A changed schema gets a new id, and a migration is an edit.
+  - a component id never changes its description. A changed schema gets a new id. For a script's component, the
+    migration is an edit (7.9); for an engine component, it is the conversion of a save (2.3).
+  - **An engine id's description is frozen from the first release that saves it** (A9): a new layout takes a new id,
+    a retired id is never given to anything else, and an enumerated value (a shape's, a body's or a sound's kind, a
+    generator's number) is only ever added at the end. A component no save holds may still change: `BodyState`, `Hand`,
+    `Player` and the settings rows `Limits`, `Access` and `Invited` live only as long as a session, whose members run
+    one build. They are frozen too once whole worlds are saved. `Node` is pe-sim's own and content leaves it out (2.5).
 - **Component ids are derived too** (@chunks-reviewer's F7). `ComponentId` widens to 128 bits. Engine components keep
   small fixed values below 2^32. A script's component gets `u128::from_le_bytes(BLAKE3("pe.component" ‖ V ‖ name ‖
   schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, which has no id in it, so the
