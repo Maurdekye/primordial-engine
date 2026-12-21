@@ -628,6 +628,108 @@ fn a_player_walking_into_another_stops_at_it() {
     assert!((b[0] - 1.0).abs() < 1.0e-3 && b[2].abs() < 1.0e-3, "the other player moved to {b:?}");
 }
 
+/// A cannonball (99 kg, 25 m/s, the tower game's) flying into a standing player at chest height knocks it back, the
+/// player's velocity jumping by the inelastic exchange (capped), and the ball takes the opposite impulse: the 12-21
+/// test found the ball passing through the player and the player never pushed.
+#[test]
+fn a_heavy_ball_flying_into_a_standing_player_knocks_it_back() {
+    let mut pw = world_at([0.0, 0.0, 0.0]);
+    let r = 0.15f32;
+    let volume = 4.0 / 3.0 * std::f32::consts::PI * r * r * r;
+    let mut desc = BodyDesc::new(BodyKind::Dynamic, [-2.0, 1.0, 0.0])
+        .with_shape(ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: r }).with_density(99.0 / volume))
+        .with_velocity([25.0, 0.0, 0.0], [0.0; 3]);
+    desc.bullet = true;
+    pw.add_body(id(101), &desc).unwrap();
+    let (mut fastest, mut slowest_ball) = (0.0f32, 25.0f32);
+    for k in 0..90 {
+        frame(&mut pw, MoverInput::default());
+        let p = pw.player(id(ME)).unwrap();
+        fastest = fastest.max(p.velocity[0]);
+        slowest_ball = slowest_ball.min(pw.velocity(id(101)).unwrap().0[0]);
+        // The ball lands under the player and is ground for a moment (a heavy body is), so the feet may ride up on it.
+        assert!(p.velocity[1] <= 0.0, "frame {k}: a level knock gave the player {:?}", p.velocity);
+    }
+    let p = feet(&pw);
+    // 75 kg and 99 kg meeting at 25 m/s leave together at about 14 m/s, under the 15 m/s cap. The ball pushes on while
+    // walking's ground acceleration (40 m/s²) stops the player, a few metres on.
+    assert!(fastest > 10.0 && fastest <= 15.0 + 1.0e-3, "the player's fastest: {fastest} m/s");
+    assert!(p[0] > 1.5 && p[0] < 12.0, "the player was knocked to {p:?}");
+    assert!(p[1].abs() < 0.05 && pw.player(id(ME)).unwrap().grounded, "it ends on the floor: {p:?}");
+    assert!(slowest_ball < 18.0, "the ball took no reaction: its slowest {slowest_ball} m/s");
+}
+
+/// A heavy ball rolling along the floor meets the capsule's rounded foot, so its touch points partly up. The push is
+/// still level: the player stays on its feet, and its legs stop it within a few metres (@engine-architect's review).
+#[test]
+fn a_heavy_ball_rolling_into_a_player_leaves_it_on_its_feet() {
+    let mut pw = world_at([0.0, 0.0, 0.0]);
+    let r = 0.15f32;
+    let volume = 4.0 / 3.0 * std::f32::consts::PI * r * r * r;
+    let desc = BodyDesc::new(BodyKind::Dynamic, [-2.0, f64::from(r), 0.0])
+        .with_shape(ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: r }).with_density(99.0 / volume))
+        .with_velocity([10.0, 0.0, 0.0], [0.0; 3]);
+    pw.add_body(id(101), &desc).unwrap();
+    let mut fastest = 0.0f32;
+    for k in 0..60 {
+        frame(&mut pw, MoverInput::default());
+        let p = pw.player(id(ME)).unwrap();
+        fastest = fastest.max(p.velocity[0]);
+        assert!(p.grounded && p.velocity[1] <= 0.0, "frame {k}: the ball lifted the player ({:?})", p.velocity);
+    }
+    assert!(fastest > 1.0, "the ball gave the player {fastest} m/s");
+    assert!(feet(&pw)[1].abs() < 0.05, "the player ended at {:?}", feet(&pw));
+}
+
+/// How often a head-on cannonball knocks, over 24 starts across one frame's travel (25 m/s at the tests' rate): the
+/// knock looks once a move, so a ball first seen past the capsule's axis is missed (`PhysicsWorld::knock`'s known
+/// limit). At most a tenth may miss.
+#[test]
+fn a_cannonball_knocks_from_nearly_every_start() {
+    const STARTS: u32 = 24;
+    let r = 0.15f32;
+    let volume = 4.0 / 3.0 * std::f32::consts::PI * r * r * r;
+    let mut missed = Vec::new();
+    for k in 0..STARTS {
+        let mut pw = world_at([0.0, 0.0, 0.0]);
+        let x = -2.0 - f64::from(25.0 * DT) * f64::from(k) / f64::from(STARTS);
+        let mut desc = BodyDesc::new(BodyKind::Dynamic, [x, 1.0, 0.0])
+            .with_shape(ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: r }).with_density(99.0 / volume))
+            .with_velocity([25.0, 0.0, 0.0], [0.0; 3]);
+        desc.bullet = true;
+        pw.add_body(id(101), &desc).unwrap();
+        let mut fastest = 0.0f32;
+        for _ in 0..30 {
+            frame(&mut pw, MoverInput::default());
+            fastest = fastest.max(pw.player(id(ME)).unwrap().velocity[0]);
+        }
+        if fastest < 5.0 {
+            missed.push((k, fastest));
+        }
+    }
+    println!("missed {} of {STARTS} starts: {missed:?}", missed.len());
+    assert!(missed.len() * 10 <= STARTS as usize, "missed {missed:?}");
+}
+
+/// A heavy crate sliding into a standing player shoves it along (a moving solid body knocks), while the crate at rest
+/// that it walks into stays a wall ([`a_heavy_crate_blocks_the_player_and_holds_it_up`]).
+#[test]
+fn a_heavy_crate_sliding_into_a_player_knocks_it_and_slows() {
+    let mut pw = world_at([0.0, 0.0, 0.0]);
+    let half = [0.4f32, 0.4, 0.4];
+    let desc = BodyDesc::new(BodyKind::Dynamic, [-1.5, 0.4, 0.0])
+        .with_shape(ShapeDesc::new(Geometry::Box { half_extents: half }).with_density(100.0 / 0.512))
+        .with_velocity([6.0, 0.0, 0.0], [0.0; 3]);
+    pw.add_body(id(101), &desc).unwrap();
+    let mut fastest = 0.0f32;
+    for _ in 0..40 {
+        frame(&mut pw, MoverInput::default());
+        fastest = fastest.max(pw.player(id(ME)).unwrap().velocity[0]);
+    }
+    assert!(fastest > 1.0, "the crate's push gave the player {fastest} m/s");
+    assert!(feet(&pw)[0] > 0.2, "the player stayed at {:?}", feet(&pw));
+}
+
 /// Players are walls only to each other's moves: no solver pair forms, so a heavy ball (never shoved) dropped onto a
 /// player falls through it to the floor, as before.
 #[test]

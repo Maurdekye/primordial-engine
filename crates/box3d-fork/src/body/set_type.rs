@@ -266,7 +266,7 @@ pub fn body_disable(world: &mut World, body_id: BodyId) {
     }
 
     remove_body_from_island(world, body_index);
-    crate::coupling::coupling_islands_changed(world);
+    crate::coupling::coupling_body_left(world, body_index);
     transfer_body(world, DISABLED_SET, set_index, body_index);
 
     // C calls b3ValidateConnectivity here; that helper is not ported yet.

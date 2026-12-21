@@ -67,7 +67,7 @@ fn posed(hide_head: bool) -> FoxPose {
 fn scene(eye: [f64; 3], pose: FoxPose, palette: u32) -> Scene {
     let mut s = Scene::default();
     s.environment.ambient = [0.5; 3];
-    s.avatars.push(AvatarItem { origin: at([eye[0], eye[1] - 0.9, eye[2] - 4.0]), pose, palette });
+    s.avatars.push(AvatarItem { origin: at([eye[0], eye[1] - 0.9, eye[2] - 4.0]), pose, palette, near_clip: 0.0 });
     s
 }
 
@@ -117,7 +117,7 @@ fn a_fist_draws_closed() {
     let shot = |r: &mut Renderer, grip: f32| {
         let mut s = Scene::default();
         s.environment.ambient = [0.5; 3];
-        s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: posed_with(grip), palette: 0 });
+        s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: posed_with(grip), palette: 0, near_clip: 0.0 });
         r.capture(&s, cam, SIZE).expect("capture").wait(&r.context().device, Duration::from_secs(60)).expect("readback")
     };
     let (open, fist) = (shot(&mut r, 0.0), shot(&mut r, 1.0));
@@ -176,7 +176,7 @@ fn the_fox_casts_a_shadow() {
     floor(&mut bare);
     let mut with = Scene::default();
     floor(&mut with);
-    with.avatars.push(AvatarItem { origin: at([2.5, 0.0, 0.0]), pose: posed(false), palette: 0 });
+    with.avatars.push(AvatarItem { origin: at([2.5, 0.0, 0.0]), pose: posed(false), palette: 0, near_clip: 0.0 });
     let (a, b) = (shot(&mut r, &bare), shot(&mut r, &with));
     let darker = a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(x, y)| (x[0] as i32 - y[0] as i32) > 8).count();
     let lighter = a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(x, y)| (y[0] as i32 - x[0] as i32) > 8).count();
@@ -210,4 +210,79 @@ fn a_megametre_out_the_fox_is_the_same_picture() {
     let far = capture(&mut r, &scene(far_eye, posed(false), 0), far_eye);
     // Only the anchor-relative offset reaches the GPU: f32 at a megametre would be off by a decimetre.
     assert!(largest_difference(&near, &far) <= 2, "differs by {}", largest_difference(&near, &far));
+}
+
+/// The own fox in a headset (12-21 point 1c): with the eye at its neck looking down, its collar and clasp, a few
+/// centimetres to 25 cm away, block the view. Drawn with a near clip, they are gone, and the body farther than that
+/// (the legs, the torso and the cloak's lining) is still drawn.
+#[test]
+fn the_own_fox_draws_nothing_near_the_eye() {
+    let Some(mut r) = renderer() else { return };
+    let cam = Camera::placed(
+        WorldPose { pos: at([0.0, 1.62, -0.06]), rot: DQuat::from_rotation_x(-1.2) },
+        Fov::symmetric(1.4, SIZE[0] as f32 / SIZE[1] as f32),
+        DepthRange::VR,
+    );
+    let shot = |r: &mut Renderer, s: &Scene| {
+        r.capture(s, cam, SIZE).expect("capture").wait(&r.context().device, Duration::from_secs(60)).expect("readback")
+    };
+    let empty = shot(&mut r, &Scene::default());
+    let with = |near_clip: f32| {
+        let mut s = Scene::default();
+        s.environment.ambient = [0.5; 3];
+        s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: posed(true), palette: 0, near_clip });
+        s
+    };
+    // The mantle's blue and the clasp's gold in palette 0; the lining is tan and the fur dark.
+    let collar = |img: &Image| {
+        let blue_or_gold = |p: &&[u8]| {
+            let [r, g, b] = [p[0] as i32, p[1] as i32, p[2] as i32];
+            (b > r + 50 && b > g + 40) || r > b + 70
+        };
+        img.rgba.chunks(4).filter(blue_or_gold).count()
+    };
+    let (whole, clipped) = (shot(&mut r, &with(0.0)), shot(&mut r, &with(0.25)));
+    let all = (SIZE[0] * SIZE[1]) as usize;
+    let (before, after, body) = (collar(&whole), collar(&clipped), covered(&clipped, &empty, 2));
+    eprintln!("of {all} px: collar {before} unclipped, {after} clipped; body {body} clipped");
+    assert!(before > all / 10, "unclipped, the collar is in the view: {before} of {all} px");
+    assert!(after * 50 < before, "clipped, the collar is gone: {after} px left of {before}");
+    assert!(body > all / 20, "clipped, the body farther away is still drawn: {body} of {all} px");
+}
+
+/// The near clip leaves the own hands alone: a paw 15 cm from the eye is drawn whole, not dissolved (the user's
+/// verisimilitude rule).
+#[test]
+fn the_own_hand_is_drawn_close_to_the_eye() {
+    let Some(mut r) = renderer() else { return };
+    let eye = [0.0, 1.7, 0.0];
+    let fox = AvatarAsset::fox();
+    let rig = FoxRig::of(fox).expect("the rig");
+    let mut pose = FoxPose::default();
+    // The left hand upright ahead of the eye, its fingers up and its palm to the eye (the grip's -Y to +Y, +X to +Z).
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let input = FoxInput {
+        time: 1.0,
+        feet: [0.0; 3],
+        moved: [0.0; 3],
+        velocity: [0.0; 3],
+        head: Some(([0.0, 1.7, 0.0], ID)),
+        hands: [Some(([0.0, 1.7, -0.15], [half, 0.0, half, 0.0])), None],
+        hide_head: true,
+        fingers: [None, None],
+        palms: [None, None],
+    };
+    FoxDriver::default().pose(fox, &rig, &input, &mut pose);
+    let mut shot = |near_clip: Option<f32>| {
+        let mut s = Scene::default();
+        s.environment.ambient = [0.5; 3];
+        if let Some(near_clip) = near_clip {
+            s.avatars.push(AvatarItem { origin: at([0.0; 3]), pose: pose.clone(), palette: 0, near_clip });
+        }
+        capture(&mut r, &s, eye)
+    };
+    let (empty, clipped) = (shot(None), shot(Some(0.25)));
+    let left = covered(&clipped, &empty, 2);
+    let all = (SIZE[0] * SIZE[1]) as usize;
+    assert!(left > all / 20, "the near clip took the paw: {left} of {all} px left");
 }

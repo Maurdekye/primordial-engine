@@ -793,6 +793,8 @@ pub(crate) fn replica_config(node: &NodeConfig, rate: SimRate, clock: Arc<dyn Fr
     config.sig_every = node.sig_every;
     config.physics = config.physics.with_workers(physics_workers());
     config.skip_replay_roots = skip_replay_roots();
+    // Only signature frames' roots are used (M2 F6), so a session's live line takes no other.
+    config.skip_unsigned_roots = skip_replay_roots();
     // A merge restores at a final cut up to the merge window back (S7 row 4b): the replica keeps final cuts that far.
     config.kept.window = (node.merge_window_s.max(0.0) * f64::from(rate.hz())).ceil() as u64;
     config
@@ -816,9 +818,10 @@ pub fn physics_workers() -> i32 {
     PHYSICS_WORKERS.load(Ordering::Relaxed)
 }
 
-/// Whether replicas opened from now on leave a re-step's grid roots to the cuts' votes (pe-replica's
-/// `ReplicaConfig::skip_replay_roots`, E3): on unless main reads `PE_SKIP_REPLAY_ROOTS=0`, a switch for trouble and for
-/// measuring E3 against its absence. Local: it changes no root.
+/// Whether replicas opened from now on skip the cut roots nobody signs: a re-step's (pe-replica's
+/// `ReplicaConfig::skip_replay_roots`, E3) and the live line's (`ReplicaConfig::skip_unsigned_roots`). On unless main
+/// reads `PE_SKIP_REPLAY_ROOTS=0`, a switch for trouble and for measuring them against their absence. Local: it changes
+/// no root.
 static SKIP_REPLAY_ROOTS: AtomicBool = AtomicBool::new(true);
 
 /// Set [`skip_replay_roots`].
@@ -1125,6 +1128,8 @@ mod tests {
         let rate = SimRate::new(72).expect("72 Hz is a supported rate");
         assert_eq!(node.cut_every(72), 7, "0.1 s at 72 Hz is 7.2 frames");
         assert_eq!(replica_config(&node, rate, clock()).cut_every, node.cut_every(72));
+        // And a session's live line takes only the roots its members sign (replica.md 5.3).
+        assert!(replica_config(&node, rate, clock()).skip_unsigned_roots);
         let rounded_up = ReplicaConfig::new(rate, Duration::from_secs_f64(node.cut_interval_s), clock()).cut_every;
         assert_eq!(rounded_up, 8, "the rule replica_config replaces");
     }

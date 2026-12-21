@@ -8,8 +8,8 @@
 //!   foot doesn't slide (up to a cap); jump plays takeoff, air and landing from the body's vertical velocity.
 //! - **Head, spine, arms:** pe-anim's aim and two-bone IK. The spine leans so the head joint lands under the drawn head;
 //!   the neck and head turn to its orientation; each arm reaches the drawn hand, the elbow toward a fixed pole (down,
-//!   back and out), and the hand turns its fingers along the hand's forward and its palm to the drawn hand's palm
-//!   (OpenXR's grip pose: the palm faces +X on the left hand, -X on the right).
+//!   back and out), and the hand turns its fingers along the grip pose's -Y ([`FINGERS_IN_GRIP`]) and its palm to the
+//!   drawn hand's palm (OpenXR's grip pose: the palm faces +X on the left hand, -X on the right).
 //! - **Fingers** (the own paw only, [`FoxInput::fingers`]): each finger joint bends toward the palm by the angle a
 //!   tracked hand's joints give ([`fingers_from_joints`]), or by a controller's grip ([`fingers_from_grip`]). Only the
 //!   bend is followed, not the spread; the thumb's metacarpal is not driven, and the thumb bends straight toward the
@@ -26,7 +26,7 @@ use pe_anim::math::{
 };
 use pe_anim::{Layer, Pose, blend};
 
-/// The walk and run clips' ground speeds, m/s (anim/CLIPS.md): full stick is 5.0 m/s (pe-physics PLAYER max_walk).
+/// The walk and run clips' ground speeds, m/s, as authored: full stick is 5.0 m/s (pe-physics PLAYER max_walk).
 pub const WALK_SPEED: f32 = 1.1;
 pub const RUN_SPEED: f32 = 5.0;
 /// The speeds across which walk gives way to run, m/s: walk looks hurried past about 1.6 times its rate [I, tuning].
@@ -48,8 +48,25 @@ pub const STILL_LANDS: f64 = 0.25;
 /// The fastest ground speed a sample may give, m/s: past it the feet's move was a correction or a snap, not a step,
 /// and the sample is skipped (the legs would flail for half a second).
 pub const MAX_GROUND_SPEED: f32 = 2.0 * RUN_SPEED;
-/// Where the wrist sits behind the drawn hand's centre, along its forward, m [I, tuning with @xr-eng].
+/// Where the wrist sits behind the drawn hand's centre, along its fingers, m [I, tuning with @xr-eng].
 pub const WRIST_BACK: f32 = 0.08;
+/// The fingers' direction in a hand's pose: OpenXR's grip pose has -Z through the closed hand from the little finger
+/// to the thumb and +X out of the left palm (into the right), so the fingers run along -Y on both hands (12-21 point
+/// 8). Every hand source gives a grip pose (xr.md 5.1; the desktop hand too).
+pub const FINGERS_IN_GRIP: Vec3 = [0.0, -1.0, 0.0];
+/// The fox is drawn this many times its modelled size: its eyes at 1.70 m (the user's ruling on 12-21 point 6,
+/// "less scale up + slightly longer arms").
+pub const FOX_SCALE: f32 = 1.06;
+/// Each arm bone (upper arm, forearm) is drawn this many times its modelled length, along the bone: with
+/// [`FOX_SCALE`], a reach of 0.63 m from shoulder to grip, an adult's (12-21 point 6).
+pub const ARM_LENGTH: f32 = 1.15;
+/// The most the hips drop to bring the head down (a crouch), as a fraction of the leg's length (12-21 point 1a).
+pub const MAX_CROUCH: f32 = 0.7;
+/// A hand target beyond this many times the arm's reach (shoulder to wrist) starts to let go of the arm, and past
+/// [`REACH_DROP_TO`] the arm keeps the clips' pose: a desktop hand hovering on a wall metres away isn't reached for
+/// (12-21 point 1b) [I, tuning].
+pub const REACH_DROP_FROM: f32 = 1.3;
+pub const REACH_DROP_TO: f32 = 1.8;
 /// The eyes' midpoint from the head joint in the rest pose, in the drawn head's frame (x right, y up, -z forward), m
 /// [V, Fox 02's bind pose: the eyes' vertices centred at (±0.0438, 1.5996, 0.0512), the head joint at (0, 1.5596, 0),
 /// the asset facing +z].
@@ -89,6 +106,9 @@ pub struct FoxRig {
     pub digits: [[[usize; 3]; 5]; 2],
     /// Left then right: the index and little fingers' proximal joints, for the palm ([`palm_normal`]).
     pub palm: [[usize; 2]; 2],
+    pub hips: usize,
+    /// Left then right: upper leg, lower leg, foot.
+    pub legs: [[usize; 3]; 2],
 }
 
 impl FoxRig {
@@ -113,6 +133,7 @@ impl FoxRig {
             Some(out)
         };
         let palm = |s: &str| Some([j(&format!("{s}IndexProximal"))?, j(&format!("{s}LittleProximal"))?]);
+        let leg = |s: &str| Some([j(&format!("{s}UpperLeg"))?, j(&format!("{s}LowerLeg"))?, j(&format!("{s}Foot"))?]);
         Some(FoxRig {
             spine: [j("spine")?, j("chest")?, j("upperChest")?],
             neck: j("neck")?,
@@ -121,6 +142,8 @@ impl FoxRig {
             clips: [c("idle")?, c("walk")?, c("jump_start")?, c("jump_air")?, c("jump_land")?, c("run")?],
             digits: [digits("left")?, digits("right")?],
             palm: [palm("left")?, palm("right")?],
+            hips: j("hips")?,
+            legs: [leg("left")?, leg("right")?],
         })
     }
 }
@@ -204,9 +227,9 @@ pub fn fingers_from_joints(side: usize, joints: &crate::HandJoints) -> Option<Fi
     Some(f)
 }
 
-/// Which way a tracked hand's palm faces in the frame of `hand` (its pose, in the joints' frame, as a rotation): a
-/// tracked hand's pose is the grip's or the palm joint's (xr.md 5.6), whose axes differ, so the joints say. `None`
-/// without the palm's joints.
+/// Which way a tracked hand's palm faces in the frame of `hand` (its pose, in the joints' frame, as a rotation). Its
+/// pose has the grip's axes, given by the runtime or turned from the palm joint's (xr.md 5.1), but the two can differ
+/// by tens of degrees, so the joints say. `None` without the palm's joints.
 pub fn palm_in_hand(side: usize, joints: &crate::HandJoints, hand: Quat) -> Option<Vec3> {
     let p = |i: usize| joints.0[i].valid.then_some(joints.0[i].position);
     let palm = palm_normal(side, p(7)?, p(22)?, p(12)?, p(1)?)?;
@@ -387,7 +410,7 @@ impl FoxDriver {
         // The model faces +Z; the engine's yaw 0 faces -Z: a half turn, then the yaw.
         let root_r =
             qmul(from_axis_angle([0.0, 1.0, 0.0], yaw), from_axis_angle([0.0, 1.0, 0.0], std::f32::consts::PI));
-        out.root = Transform { t: input.feet, r: root_r, s: [1.0; 3] };
+        out.root = Transform { t: input.feet, r: root_r, s: [FOX_SCALE; 3] };
 
         // Clips.
         let clip = |i: usize| &fox.clips[rig.clips[i]].0;
@@ -402,7 +425,8 @@ impl FoxDriver {
         let idle = sample(0, idle_t, true);
         // Cycles per second at this speed, each clip's own (a planted foot moves back at the clip's speed), blended
         // as the clips are: the feet slide only as far as the blend mixes two strides.
-        let cycles = |speed: f32, i: usize| self.speed / speed / clip(i).duration;
+        // The clips' ground speeds scale with the fox (a longer stride).
+        let cycles = |speed: f32, i: usize| self.speed / (speed * FOX_SCALE) / clip(i).duration;
         let rate = cycles(WALK_SPEED, 1) * (1.0 - run_w) + cycles(RUN_SPEED, 5) * run_w;
         self.phase = (self.phase + rate * dt).fract();
         let walk = sample(1, f64::from(self.phase * clip(1).duration), true);
@@ -449,6 +473,12 @@ impl FoxDriver {
         if input.hide_head {
             pose.0[rig.head].s = [0.0; 3];
         }
+        // Longer arms (12-21 point 6): each arm bone is scaled along its length (the bone's +Y), which carries its
+        // child out along it; the hand takes the inverse, so the hand and fingers keep their size.
+        for [upper, _, wrist, _] in rig.arms {
+            pose.0[upper].s = [1.0, ARM_LENGTH, 1.0];
+            pose.0[wrist].s = [1.0, 1.0 / ARM_LENGTH, 1.0];
+        }
         let skel = &fox.skeleton;
         let model = &mut out.model;
         skel.model(&pose, model);
@@ -459,6 +489,24 @@ impl FoxDriver {
         if let Some(head) = input.head.map(local) {
             // The head joint's target: the eyes' midpoint, less the eyes' offset in the head's frame.
             let target = sub(head.0, rotate(head.1, EYES_FROM_HEAD));
+            // A head lower than the fox's crouches it (12-21 point 1a): the hips drop by the difference, up to
+            // MAX_CROUCH of the leg, and each leg bends to keep its foot where the clip put it (knees forward, the
+            // model's +Z). In the air too, where the clip's feet are the jump's: a low head's hips stay down through
+            // a jump instead of springing up at the take-off and dropping at the landing.
+            let [l_up, l_low, l_foot] = rig.legs[0];
+            let leg_len = len(sub(model[l_low].t, model[l_up].t)) + len(sub(model[l_foot].t, model[l_low].t));
+            let drop = (model[rig.head].t[1] - target[1]).clamp(0.0, MAX_CROUCH * leg_len);
+            if drop > 1e-4 {
+                let feet = rig.legs.map(|[_, _, f]| (model[f].t, model[f].r));
+                pose.0[rig.hips].t[1] -= drop;
+                skel.model(&pose, model);
+                for (side, [up, low, foot]) in rig.legs.into_iter().enumerate() {
+                    let out_x = if side == 0 { 1.0 } else { -1.0 };
+                    let pole = normalize_or([0.1 * out_x, 0.0, 1.0], [0.0, 0.0, 1.0]);
+                    two_bone_apply(skel, &mut pose, model, [up, low, foot], feet[side].0, pole);
+                    set_model_rotation(skel, &mut pose, model, foot, feet[side].1);
+                }
+            }
             for (k, &j) in rig.spine.iter().enumerate() {
                 let w = [0.35, 0.35, 0.3][k];
                 let q = aim(model[j].t, sub(model[rig.head].t, model[j].t), target, w);
@@ -475,15 +523,28 @@ impl FoxDriver {
         for (side, hand) in input.hands.iter().enumerate() {
             let Some(hand) = hand.map(local) else { continue };
             let [upper, lower, wrist, finger] = rig.arms[side];
-            let fwd = rotate(hand.1, [0.0, 0.0, -1.0]);
+            let fwd = rotate(hand.1, FINGERS_IN_GRIP);
             let target = sub(hand.0, scale(fwd, WRIST_BACK));
+            // A hand far out of reach (a desktop hand on a wall metres away, 12-21 point 1b) lets go of the arm: from
+            // REACH_DROP_FROM to REACH_DROP_TO times the arm's reach the IK fades out, and past it the arm keeps the
+            // clips' pose.
+            let reach = len(sub(model[lower].t, model[upper].t)) + len(sub(model[wrist].t, model[lower].t));
+            let held =
+                1.0 - smoothstep(REACH_DROP_FROM * reach, REACH_DROP_TO * reach, len(sub(target, model[upper].t)));
+            if held <= 0.0 {
+                if let Some(f) = &input.fingers[side] {
+                    pose_fingers(skel, &mut pose, model, rig, side, f);
+                }
+                continue;
+            }
+            let before = [upper, lower, wrist].map(|j| pose.0[j].r);
             // The elbow: down, back (the model faces +Z) and out (+X is the fox's left).
             let out_x = if side == 0 { 1.0 } else { -1.0 };
             let pole = normalize_or([0.3 * out_x, -1.0, -0.6], [0.0, -1.0, 0.0]);
             two_bone_apply(skel, &mut pose, model, [upper, lower, wrist], target, pole);
             let q = aim(model[wrist].t, sub(model[finger].t, model[wrist].t), add(model[wrist].t, fwd), 1.0);
             rotate_joint(skel, &mut pose, model, wrist, q);
-            // The palm turned about the forward to face as the drawn hand's (OpenXR's grip: +X out of the left palm,
+            // The palm turned about the fingers to face as the drawn hand's (OpenXR's grip: +X out of the left palm,
             // -X out of the right).
             let [index, little] = rig.palm[side];
             let along = sub(model[finger].t, model[wrist].t);
@@ -493,6 +554,12 @@ impl FoxDriver {
             {
                 let axis = normalize_or(along, fwd);
                 rotate_joint(skel, &mut pose, model, wrist, from_axis_angle(axis, turn));
+            }
+            if held < 1.0 {
+                for (k, j) in [upper, lower, wrist].into_iter().enumerate() {
+                    pose.0[j].r = nlerp(before[k], pose.0[j].r, held);
+                }
+                skel.model(&pose, model);
             }
             if let Some(f) = &input.fingers[side] {
                 pose_fingers(skel, &mut pose, model, rig, side, f);
@@ -576,9 +643,10 @@ mod tests {
         let lh = world(&p, rig.arms[0][2]);
         let rh = world(&p, rig.arms[1][2]);
         assert!(lh[0] < 0.0 && rh[0] > 0.0, "left {lh:?}, right {rh:?}");
-        // The wrists reach their targets, WRIST_BACK behind the drawn hands.
-        assert!(len(sub(lh, [-0.25, 1.1, -0.35 + WRIST_BACK])) < 0.01, "{lh:?}");
-        assert!(len(sub(rh, [0.25, 1.1, -0.35 + WRIST_BACK])) < 0.01, "{rh:?}");
+        // The wrists reach their targets, WRIST_BACK behind the drawn hands along the fingers: the grip's -Y, down for
+        // an unturned grip.
+        assert!(len(sub(lh, [-0.25, 1.1 + WRIST_BACK, -0.35])) < 0.01, "{lh:?}");
+        assert!(len(sub(rh, [0.25, 1.1 + WRIST_BACK, -0.35])) < 0.01, "{rh:?}");
         // The head joint sits under the drawn eyes (the spine leans what it can).
         let target = sub(head.0, EYES_FROM_HEAD);
         assert!(len(sub(head_j, target)) < 0.05, "head joint {head_j:?} against {target:?}");
@@ -752,7 +820,7 @@ mod tests {
             assert!(tips(&fist, side) > tips(&open, side) + 0.05, "side {side}");
         }
         // The palm faces as the drawn hand's (OpenXR's grip: +X out of the left palm, -X out of the right), turned
-        // about the hand's forward or not.
+        // about the hand's -Z or not.
         for roll in [0.0f32, 1.2, -2.0] {
             let r = from_axis_angle([0.0, 0.0, -1.0], roll);
             let p = pose([Some(([-0.25, 1.1, -0.35], r)), Some(([0.25, 1.1, -0.35], r))], [None, None]);
@@ -774,17 +842,211 @@ mod tests {
             let back = rotate(q, palm_in_hand(side, &j, q).unwrap());
             assert!(near3(back, [0.0, -1.0, 0.0], 1e-4), "{back:?}");
         }
-        // Told so, the fox's palms face down (-Y) with the hands' poses unturned.
+        // Told so, the fox's palms face forward (-Z) with the hands' poses unturned, their fingers down (-Y).
         let mut p = FoxPose::default();
-        let down = Some([0.0, -1.0, 0.0]);
-        let i = FoxInput { head: Some(head), hands: level, palms: [down, down], ..input(1.0) };
+        let ahead = Some([0.0, 0.0, -1.0]);
+        let i = FoxInput { head: Some(head), hands: level, palms: [ahead, ahead], ..input(1.0) };
         FoxDriver::default().pose(fox, &rig, &i, &mut p);
         for side in [0, 1] {
             let w = |j: usize| world(&p, j);
             let [index, little] = rig.palm[side];
             let [_, _, wrist, middle] = rig.arms[side];
             let palm = palm_normal(side, w(index), w(little), w(middle), w(wrist)).unwrap();
-            assert!(dot(palm, [0.0, -1.0, 0.0]) > 0.9, "side {side}: palm {palm:?}");
+            assert!(dot(palm, [0.0, 0.0, -1.0]) > 0.9, "side {side}: palm {palm:?}");
+        }
+    }
+
+    /// OpenXR's grip pose (12-21 point 8): -Z runs through the closed hand from the little finger to the thumb, +X is
+    /// out of the left palm and into the right, so the fingers run along -Y on both hands. The paw's fingers follow
+    /// the grip's -Y, and the wrist sits WRIST_BACK behind the grip point along them, for any turn of the hand.
+    #[test]
+    fn the_paw_points_its_fingers_along_the_grips_minus_y() {
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let head = ([0.0, 1.6, 0.0], pe_anim::math::QUAT_ID);
+        // Fingers forward (-Y to -Z: a quarter turn about +X), then rolled about the fingers, or pitched up a little.
+        let forward = from_axis_angle([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2);
+        for turn in [
+            forward,
+            qmul(from_axis_angle([0.0, 0.0, -1.0], 0.8), forward),
+            qmul(from_axis_angle([1.0, 0.0, 0.0], 0.4), forward),
+        ] {
+            let hands = [Some(([-0.2, 1.15, -0.3], turn)), Some(([0.2, 1.15, -0.3], turn))];
+            let mut p = FoxPose::default();
+            FoxDriver::default().pose(fox, &rig, &FoxInput { head: Some(head), hands, ..input(1.0) }, &mut p);
+            let fingers = rotate(turn, [0.0, -1.0, 0.0]);
+            for side in [0, 1] {
+                let [_, _, wrist, middle] = rig.arms[side];
+                let along = normalize_or(sub(world(&p, middle), world(&p, wrist)), [0.0; 3]);
+                assert!(dot(along, fingers) > 0.95, "side {side}: fingers {along:?} against the grip's -Y {fingers:?}");
+                let want = sub(hands[side].unwrap().0, scale(fingers, WRIST_BACK));
+                assert!(len(sub(world(&p, wrist), want)) < 0.01, "side {side}: wrist {:?}", world(&p, wrist));
+            }
+        }
+    }
+
+    /// A hand far out of reach (a desktop hand on a wall metres away, 12-21 point 1b) doesn't lock the arm out toward
+    /// it: past [`REACH_DROP_TO`] times the arm's reach the arm keeps the clips' pose; within reach it follows the hand.
+    #[test]
+    fn a_hand_far_out_of_reach_leaves_the_arm_relaxed() {
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let head = ([0.0, 1.6, 0.0], pe_anim::math::QUAT_ID);
+        let forward = from_axis_angle([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2);
+        let pose = |hand: Option<Placed>| {
+            let mut p = FoxPose::default();
+            FoxDriver::default().pose(
+                fox,
+                &rig,
+                &FoxInput { head: Some(head), hands: [None, hand], ..input(1.0) },
+                &mut p,
+            );
+            p
+        };
+        let [_, _, wrist, _] = rig.arms[1];
+        let relaxed = world(&pose(None), wrist);
+        // Three metres ahead at chest height: the arm stays as the clips pose it.
+        let far = world(&pose(Some(([0.2, 1.3, -3.0], forward))), wrist);
+        assert!(len(sub(far, relaxed)) < 0.02, "far: wrist {far:?}, relaxed {relaxed:?}");
+        // Within reach: the wrist lands at its target.
+        let near = world(&pose(Some(([0.2, 1.15, -0.3], forward))), wrist);
+        let want = [0.2, 1.15, -0.3 + WRIST_BACK];
+        assert!(len(sub(near, want)) < 0.01, "near: wrist {near:?}");
+    }
+
+    /// The joint's position in the bind pose (from its inverse bind: a rotation and a translation).
+    fn bind_position(fox: &AvatarAsset, j: usize) -> Vec3 {
+        let m = fox.skeleton.inverse_bind()[j];
+        let t = [m[3][0], m[3][1], m[3][2]];
+        // The inverse of [R | t] puts the joint at -R^T t (the columns of R are m[0..3]).
+        [
+            -dot([m[0][0], m[0][1], m[0][2]], t),
+            -dot([m[1][0], m[1][1], m[1][2]], t),
+            -dot([m[2][0], m[2][1], m[2][2]], t),
+        ]
+    }
+
+    /// The user's ruling on 12-21 point 6 ("less scale up + slightly longer arms"): the fox is drawn 1.06 times its
+    /// modelled size, its eyes at 1.70 m, and each arm bone is 1.15 times its modelled length, so a hand 0.63 m from
+    /// the shoulder (an adult's reach) is reached.
+    #[test]
+    fn the_fox_is_scaled_up_with_longer_arms() {
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let mut p = FoxPose::default();
+        FoxDriver::default().pose(fox, &rig, &input(1.0), &mut p);
+        assert!(p.root.s.iter().all(|s| (s - 1.06).abs() < 1e-6), "scale {:?}", p.root.s);
+        for side in [0, 1] {
+            let [upper, lower, wrist, _] = rig.arms[side];
+            let bind = len(sub(bind_position(fox, lower), bind_position(fox, upper)))
+                + len(sub(bind_position(fox, wrist), bind_position(fox, lower)));
+            let now = len(sub(p.model[lower].t, p.model[upper].t)) + len(sub(p.model[wrist].t, p.model[lower].t));
+            assert!((now / bind - 1.15).abs() < 0.005, "side {side}: arm {now} against {bind} modelled");
+        }
+        // A hand held 0.63 m out from the right shoulder, fingers forward: the wrist reaches its target.
+        let head = ([0.0, 1.70, 0.0], pe_anim::math::QUAT_ID);
+        let forward = from_axis_angle([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2);
+        let mut p = FoxPose::default();
+        let mut d = FoxDriver::default();
+        let shoulder = {
+            d.pose(fox, &rig, &FoxInput { head: Some(head), ..input(1.0) }, &mut p);
+            world(&p, rig.arms[1][0])
+        };
+        let hand = add(shoulder, [0.0, -0.1, -0.62]);
+        d.pose(fox, &rig, &FoxInput { head: Some(head), hands: [None, Some((hand, forward))], ..input(1.0) }, &mut p);
+        let want = sub(hand, [0.0, 0.0, -WRIST_BACK * 1.06]);
+        let got = world(&p, rig.arms[1][2]);
+        assert!(len(sub(got, want)) < 0.01, "wrist {got:?} against {want:?}");
+    }
+
+    /// A head lower than the fox's (crouching, or sitting as the friend did on 12-21: eyes at 1.12 m) lowers the hips
+    /// and bends the knees, the feet staying where they were, instead of folding the fox forward at the waist on
+    /// straight legs (12-21 point 1a).
+    #[test]
+    fn a_low_head_crouches_the_fox_with_its_feet_planted() {
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let (lf, rf) = (fox.skeleton.find("leftFoot").unwrap(), fox.skeleton.find("rightFoot").unwrap());
+        let hips = fox.skeleton.find("hips").unwrap();
+        let at = |eye: f32| {
+            let mut p = FoxPose::default();
+            let head = ([0.0, eye, 0.0], pe_anim::math::QUAT_ID);
+            FoxDriver::default().pose(fox, &rig, &FoxInput { head: Some(head), ..input(1.0) }, &mut p);
+            p
+        };
+        let standing = at(1.70);
+        for eye in [1.45, 1.12] {
+            let p = at(eye);
+            for f in [lf, rf] {
+                let gap = len(sub(world(&p, f), world(&standing, f)));
+                assert!(gap < 0.03, "eyes at {eye}: a foot moved {gap} m");
+            }
+            let target = eye - 1.06 * EYES_FROM_HEAD[1];
+            let head = world(&p, rig.head);
+            assert!((head[1] - target).abs() < 0.04, "eyes at {eye}: head joint at {head:?}, target height {target}");
+            let up = normalize_or(sub(head, world(&p, hips)), [0.0; 3]);
+            assert!(up[1] > 0.8, "eyes at {eye}: the trunk leans {:?} (folded at the waist)", up);
+        }
+    }
+
+    /// The low head again, through a jump at 60 Hz: the hips keep their height under the head at the take-off and the
+    /// landing, instead of springing up half a metre in one frame and dropping back in another.
+    #[test]
+    fn a_low_head_keeps_the_hips_down_through_a_jump() {
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let hips = fox.skeleton.find("hips").unwrap();
+        let mut d = FoxDriver::default();
+        let mut p = FoxPose::default();
+        let mut last: Option<f32> = None;
+        for k in 0..110 {
+            // Standing, up at 5.2 m/s under gravity, then on the ground again.
+            let vy = if (10..74).contains(&k) { 5.2 - 9.81 * (k - 10) as f32 / 60.0 } else { 0.0 };
+            let i = FoxInput {
+                velocity: [0.0, vy, 0.0],
+                head: Some(([0.0, 1.12, 0.0], pe_anim::math::QUAT_ID)),
+                ..input(1.0 + k as f64 / 60.0)
+            };
+            d.pose(fox, &rig, &i, &mut p);
+            // Over the feet: the body's own rise is the root's.
+            let y = world(&p, hips)[1];
+            if let Some(l) = last {
+                assert!((y - l).abs() < 0.12, "frame {k} ({:?}): the hips moved {} m in a frame", d.air, y - l);
+            }
+            last = Some(y);
+        }
+        assert_eq!(d.air, Air::Ground, "it jumped and landed");
+    }
+
+    /// The wrist button (`menu::wrist_place`) sits on the back of the fox's left wrist, facing out of it.
+    #[test]
+    fn the_wrist_button_sits_on_the_back_of_the_foxs_left_wrist() {
+        use glam::{DQuat, DVec3};
+        let fox = AvatarAsset::fox();
+        let rig = FoxRig::of(fox).unwrap();
+        let head = ([0.0, 1.7, 0.0], pe_anim::math::QUAT_ID);
+        // The hand ahead of the chest, its fingers forward, rolled or not.
+        let forward = from_axis_angle([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2);
+        for turn in [forward, qmul(from_axis_angle([0.0, 0.0, -1.0], 0.9), forward)] {
+            let grip = [-0.2, 1.2, -0.3];
+            let mut p = FoxPose::default();
+            let i = FoxInput { head: Some(head), hands: [Some((grip, turn)), None], ..input(1.0) };
+            FoxDriver::default().pose(fox, &rig, &i, &mut p);
+            let pose = crate::pose::WorldPose {
+                pos: pe_seams::Pos::ORIGIN.checked_add(pe_seams::Offset(grip.map(f64::from))).unwrap(),
+                rot: DQuat::from_array(turn.map(f64::from)),
+            };
+            let button = crate::menu::wrist_place(&pose, 1.0);
+            let at = crate::pose::offset_vec(button.pos - pe_seams::Pos::ORIGIN).as_vec3().to_array();
+            let [_, _, wrist, middle] = rig.arms[0];
+            let gap = sub(at, world(&p, wrist));
+            assert!(len(gap) < 0.06, "the button is {} m from the wrist joint", len(gap));
+            let [index, little] = rig.palm[0];
+            let w = |j: usize| world(&p, j);
+            let palm = palm_normal(0, w(index), w(little), w(middle), w(wrist)).unwrap();
+            let face = (button.rot * DVec3::Z).as_vec3().to_array();
+            assert!(dot(face, palm) < -0.9, "it faces {face:?}, the palm {palm:?}");
+            assert!(dot(gap, palm) < 0.0, "on the back of the wrist, not in the palm");
         }
     }
 
@@ -809,15 +1071,17 @@ mod tests {
         let rig = FoxRig::of(fox).unwrap();
         let mut d = FoxDriver::default();
         let mut p = FoxPose::default();
-        // 1.1 m/s for a second at 60 Hz: about one walk cycle once the speed has settled.
+        // The clips' ground speeds times the fox's scale (1.06, a longer stride): a walk cycle takes a second at 1.17
+        // m/s, once the speed has settled, at 60 Hz.
+        let (walk, run) = (1.1f32 * 1.06, 5.0f32 * 1.06);
         for k in 0..120 {
-            let i = FoxInput { moved: [0.0, 0.0, -1.1 / 60.0], velocity: [0.0, 0.0, -1.1], ..input(k as f64 / 60.0) };
+            let i = FoxInput { moved: [0.0, 0.0, -walk / 60.0], velocity: [0.0, 0.0, -walk], ..input(k as f64 / 60.0) };
             d.pose(fox, &rig, &i, &mut p);
         }
-        assert!((d.speed - 1.1).abs() < 0.02, "speed {}", d.speed);
+        assert!((d.speed - walk).abs() < 0.02, "speed {}", d.speed);
         let phase = d.phase;
         for k in 120..180 {
-            let i = FoxInput { moved: [0.0, 0.0, -1.1 / 60.0], velocity: [0.0, 0.0, -1.1], ..input(k as f64 / 60.0) };
+            let i = FoxInput { moved: [0.0, 0.0, -walk / 60.0], velocity: [0.0, 0.0, -walk], ..input(k as f64 / 60.0) };
             d.pose(fox, &rig, &i, &mut p);
         }
         assert!(
@@ -825,14 +1089,14 @@ mod tests {
             "one cycle a second: {phase} -> {}",
             d.phase
         );
-        // At full stick, 5 m/s: the run, one cycle per 0.6 s.
+        // At 5.3 m/s: the run, one cycle per 0.6 s.
         for k in 180..300 {
-            let i = FoxInput { moved: [0.0, 0.0, -5.0 / 60.0], velocity: [0.0, 0.0, -5.0], ..input(k as f64 / 60.0) };
+            let i = FoxInput { moved: [0.0, 0.0, -run / 60.0], velocity: [0.0, 0.0, -run], ..input(k as f64 / 60.0) };
             d.pose(fox, &rig, &i, &mut p);
         }
         let phase = d.phase;
         for k in 300..336 {
-            let i = FoxInput { moved: [0.0, 0.0, -5.0 / 60.0], velocity: [0.0, 0.0, -5.0], ..input(k as f64 / 60.0) };
+            let i = FoxInput { moved: [0.0, 0.0, -run / 60.0], velocity: [0.0, 0.0, -run], ..input(k as f64 / 60.0) };
             d.pose(fox, &rig, &i, &mut p);
         }
         let step = (d.phase - phase).abs();

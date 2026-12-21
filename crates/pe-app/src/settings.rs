@@ -85,6 +85,8 @@ const KEYS: &[(&str, Kind)] = &[
     ("sound.volume", Kind::Int { default: 100, min: 0, max: 200 }),
     // Microphone gain before the encoder, in dB.
     ("voice.mic_gain_db", Kind::Int { default: 0, min: -20, max: 20 }),
+    // Automatic gain control on the mic: a quiet speaker is brought up to a common level, a loud one down.
+    ("voice.auto_gain", Kind::Bool(true)),
     ("voice.noise_suppression", Kind::Bool(true)),
     // Exact device names (cpal's); empty means the system default.
     ("voice.input_device", Kind::Text),

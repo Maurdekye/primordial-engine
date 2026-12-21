@@ -235,6 +235,9 @@ mod broad_phase_tests;
 mod compound_tests;
 
 #[cfg(test)]
+mod coupling_tests;
+
+#[cfg(test)]
 mod contact_tests;
 
 #[cfg(test)]

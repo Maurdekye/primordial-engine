@@ -78,6 +78,14 @@ pub struct LinkStats {
     pub queued: [u64; 5],
     /// The age of the oldest unacknowledged Protocol and Action messages, in nanoseconds.
     pub oldest_unacked_ns: [u64; 2],
+    /// Repair-lane bytes read from the peer on this connection so far, those of a message not yet whole among them: a
+    /// large reply arrives as one message, and this says it is on its way. Counts from 0 again on a new connection.
+    pub repair_in: u64,
+    /// Repair-lane bytes that have left this machine's queues for the peer on this connection so far. At most a send
+    /// window of them is unacknowledged, so on a slow link this rises as the peer gets them.
+    pub repair_out: u64,
+    /// Repair-lane bytes given for the peer, by message, that it hasn't acknowledged whole yet.
+    pub repair_owed: u64,
 }
 
 /// What pe-net reports.

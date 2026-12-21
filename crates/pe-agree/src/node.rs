@@ -723,10 +723,12 @@ pub struct Node {
     /// starting table at its base, and every key a linked `Admit` names, on any branch, whatever its effect. Grows
     /// only (memory only: the member filter decides what is served). Others' messages are dropped quietly.
     kept: BTreeSet<MemberKey>,
-    /// Keys reported kicked (`AgreeEvent::Kicked`): one coming back is reported as the kick undone.
-    kicked_reported: BTreeMap<MemberKey, pe_seams::RemoveReason>,
-    /// (M2 F6) The keys reported `Left`, so a closing that loses its effect is reported `Left { undone }`.
-    left_reported: BTreeSet<MemberKey>,
+    /// Keys reported kicked (`AgreeEvent::Kicked`), with the kick's place: one back in without a newer `Admit` is
+    /// reported as the kick undone.
+    kicked_reported: BTreeMap<MemberKey, (pe_seams::GovPlace, pe_seams::RemoveReason)>,
+    /// (M2 F6) The keys reported `Left`, with the closing's place, so a closing that loses its effect is reported
+    /// `Left { undone }`.
+    left_reported: BTreeMap<MemberKey, pe_seams::GovPlace>,
     /// (M2 F6) While `rebase` folds again: the present set follows the fold without events; `rebase` reports the
     /// change across the re-base once at its end.
     quiet_present: bool,
@@ -1174,12 +1176,24 @@ impl Node {
         // not at all before it has a present.
         let cap = self.present.map(|p| Frame(p.0.saturating_add(self.tolerance_frames())));
         let counted = |next: Frame| cap.map(|c| next.min(c));
+        // (Stamp-ahead item) A head stamped far ahead (held back, or imported) counts at most up to this member's
+        // present plus the frame tolerance, as an announcement does: its stamp enters no arithmetic here.
+        let head = |key: &ChainKey| {
+            let fin = self.final_high.get(key).copied();
+            let linked = self.pred_head.get(key).and_then(|(_, id)| self.log.get(key, id)).map(|e| e.entry.stamp);
+            fin.max(linked).map(|h| h.min(self.stamp_cap()))
+        };
+        let opened = self.opened_at(m);
+        // (The 12-21 test's point 2) A key admitted again plays on a new chain, its Node's own, and its chain from
+        // before stays in the log. Once this member holds the new one, the old one counts as any departed author's: the
+        // process that wrote it is gone, and no announcement names it, so it would hold h at the admission for good.
+        let plays_since = keys.iter().any(|k| k.author == *m && head(k).is_some_and(|h| h >= opened));
+        let named = |c: ChainId| ann.is_some_and(|(_, cs, _)| cs.iter().any(|n| n.chain == c));
         for &key in keys.iter().filter(|k| k.author == *m) {
-            let fin = self.final_high.get(&key).copied();
-            let linked = self.pred_head.get(&key).and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp);
-            // (Stamp-ahead item) A head stamped far ahead (held back, or imported) counts at most up to this member's
-            // present plus the frame tolerance, as an announcement does: its stamp enters no arithmetic here.
-            let Some(h) = fin.max(linked).map(|h| h.min(self.stamp_cap())) else { continue };
+            let Some(h) = head(&key) else { continue };
+            if plays_since && h < opened && !named(key.chain) {
+                continue;
+            }
             any = true;
             // Nothing of its author stamped below its admission frame has effect, on any chain (S3 v1.20), so an
             // old chain of a key admitted again holds the horizon no lower than that (@fable-reviewer's Low).
@@ -1511,7 +1525,7 @@ impl Node {
             present_changes: 0,
             kept: cfg.members.iter().copied().collect(),
             kicked_reported: BTreeMap::new(),
-            left_reported: BTreeSet::new(),
+            left_reported: BTreeMap::new(),
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
@@ -3291,12 +3305,23 @@ impl Node {
         for k in now.iter().filter(|k| !old.contains(k)) {
             self.folded_out.remove(k);
             let at = last_of(&self.fold, k).map_or(Frame(0), |(p, _)| p.0);
-            if let Some(reason) = self.kicked_reported.remove(k) {
+            let admit = admit_of(&self.fold, k);
+            // (The 12-21 test's point 2) An `Admit` placed after the closing told of admits the key again: news of its
+            // own, the closing stands. Without one, the closing lost its effect.
+            let again = |closed: &pe_seams::GovPlace| admit.is_some_and(|a| a > *closed);
+            let kicked = self.kicked_reported.remove(k).filter(|(p, _)| !again(p));
+            let left = self.left_reported.remove(k).filter(|p| !again(p));
+            if let Some((_, reason)) = kicked {
                 self.events.push(AgreeEvent::Kicked { member: *k, at, undone: true, reason });
-            } else if self.left_reported.remove(k) {
+            } else if left.is_some() {
                 self.events.push(AgreeEvent::Left { member: *k, at, undone: true });
             } else {
-                let by = admit_of(&self.fold, k).map_or(*k, |p| p.2);
+                // Its silence counts from now, not from what it did in an earlier membership.
+                if let Some(p) = self.present {
+                    self.acting.insert(*k, p);
+                    self.heard_new.insert(*k, p);
+                }
+                let by = admit.map_or(*k, |p| p.2);
                 self.events.push(AgreeEvent::Joined { member: *k, at, undone: false, by, full: false });
             }
         }
@@ -3307,12 +3332,12 @@ impl Node {
             self.folded_out.insert(*k, (at, self.now));
             closing.push((*k, self.closing_places(k, last.map(|(p, _)| p))));
             match last {
-                Some((_, pe_seams::GovOp::Kick { reason, .. })) => {
-                    self.kicked_reported.insert(*k, reason);
+                Some((place, pe_seams::GovOp::Kick { reason, .. })) => {
+                    self.kicked_reported.insert(*k, (place, reason));
                     self.events.push(AgreeEvent::Kicked { member: *k, at, undone: false, reason });
                 }
-                Some((_, pe_seams::GovOp::Leave | pe_seams::GovOp::Departed { .. })) => {
-                    self.left_reported.insert(*k);
+                Some((place, pe_seams::GovOp::Leave | pe_seams::GovOp::Departed { .. })) => {
+                    self.left_reported.insert(*k, place);
                     self.events.push(AgreeEvent::Left { member: *k, at, undone: false });
                 }
                 // Its newest action admits it, yet it is out: the opening lost its effect (a late kick of the admin

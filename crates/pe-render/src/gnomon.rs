@@ -675,7 +675,14 @@ impl Gnomon {
     }
 
     fn place_page(&mut self) {
+        // The plain page is shrunk to fit the same room as a custom one (12-21 point 3: Settings ran down over the
+        // dial, which then lost its clicks to the page).
         self.page.scale = self.scale;
+        let tall = self.page.size()[1];
+        let room = self.page_room();
+        if tall > room {
+            self.page.scale = self.scale * room / tall;
+        }
         let h = self.page_size()[1];
         let up = self.arrangement.height * self.scale - PAGE_GAP * self.scale - h / 2.0;
         self.page_pose = WorldPose {
@@ -1061,6 +1068,40 @@ mod tests {
             let at = g.node_point(n.id).unwrap();
             let hit = g.hit(eye, offset_vec(at - eye).normalize()).map(|h| h.0);
             assert!(matches!(hit, Some(Part::Dial(_))), "{:?}: {hit:?}", n.place);
+        }
+    }
+
+    /// (12-21 point 3) A plain page too tall for the gnomon (Settings with every debug switch) is shrunk like a custom
+    /// one: it stays above the foot, keeps its shape, its buttons are still hit where they are drawn, and every dial
+    /// node is the dial's. Red before: the page hung over the dial.
+    #[test]
+    fn a_plain_page_too_tall_for_the_gnomon_is_shrunk_to_stay_above_the_foot() {
+        for a in [Arrangement::VR, Arrangement::WINDOW] {
+            let mut g = Gnomon::new(dial(), page(), Gnomon::anchor_at(&head(), Gnomon::default_rel(&a), 1.0), 1.0, a);
+            let tall = PanelSpec {
+                buttons: (0..14).map(|i| Button::new(100 + i, format!("Switch {i}"))).collect(),
+                lines: vec!["a line".into(); 3],
+                ..page()
+            };
+            let natural = MenuPanel::dashboard(tall.clone(), g.page.pose, 1.0).size();
+            g.set_page(tall);
+            let o = g.overlays((None, None), (None, false), Grip::Plain);
+            let room = a.height - 2.0 * PAGE_GAP;
+            assert!(natural[1] > room, "the test page is too tall: {natural:?}");
+            assert!((f64::from(o[2].size[1]) - room).abs() < 1e-6, "{:?}", o[2].size);
+            let shape = f64::from(o[2].size[0]) / f64::from(o[2].size[1]);
+            assert!((shape - natural[0] / natural[1]).abs() < 1e-6, "its shape kept");
+            let bottom = (o[2].pose.pos - g.anchor.pos).0[1] - f64::from(o[2].size[1]) / 2.0;
+            assert!(bottom >= PAGE_GAP - 1e-6, "its bottom stays above the foot: {bottom}");
+            let eye = head().pos;
+            for n in &g.dial.nodes {
+                let at = g.node_point(n.id).unwrap();
+                let hit = g.hit(eye, offset_vec(at - eye).normalize()).map(|h| h.0);
+                assert!(matches!(hit, Some(Part::Dial(_))), "{:?}: {hit:?}", n.place);
+            }
+            let at = g.button_point(113).expect("the last switch");
+            let hit = g.hit(eye, offset_vec(at - eye).normalize()).map(|h| h.0);
+            assert_eq!(hit, Some(Part::Page(Some(113))), "the last switch is hit where it is drawn");
         }
     }
 

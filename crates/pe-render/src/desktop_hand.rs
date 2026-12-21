@@ -16,7 +16,8 @@
 //!   held when the grab closes, the strike arms on the grab's frame: the draw starts with the grab. Generic: it knows nothing of cues, only the held solid's longest axis ([`long_axis`]), so a cue
 //!   strikes a ball as a VR hand would, through ordinary Hand inputs. A cue's own aim and power belong to its scripts
 //!   once per-player fields exist (logic.md 7).
-//! - **Orientation:** the hand faces along the ray; Q and E roll it.
+//! - **Orientation:** a grip pose as a controller's (OpenXR's axes): the fingers (-Y) along the ray, the palm facing
+//!   down; Q and E roll it about the ray.
 //! - **Hit tests** use each drawn object's own shape (a sphere, a box, a capsule; a mesh by its bounding sphere), on
 //!   the CPU, against the last drawn poses: the render thread never asks the simulation. A ray hits a solid only
 //!   where it enters it from outside: a solid the camera is inside (the pit's floor box, a wall, a ball the eye
@@ -254,6 +255,18 @@ fn capsule_entry(o: DVec3, d: DVec3, r: f64, hh: f64) -> Option<f64> {
     best
 }
 
+/// The right hand's grip pose (OpenXR's axes, as a controller's: 12-21 point 8) with its fingers along `dir` (-Y)
+/// and, unrolled, its palm (-X) facing down: +X is the world's up across the ray, Z = X x Y. Rolled (Q / E) about its
+/// Y, which is the ray. A ray straight up or down takes the world's -Z for +X's part.
+fn grip_along(dir: DVec3) -> DQuat {
+    let y = -dir;
+    let x = (DVec3::Y - y * DVec3::Y.dot(y))
+        .try_normalize()
+        .unwrap_or_else(|| (DVec3::NEG_Z - y * DVec3::NEG_Z.dot(y)).normalize());
+    let z = x.cross(y);
+    DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z)).normalize()
+}
+
 /// The nearest entry along the ray, as a distance from its origin: never 0, since a solid the origin is inside is
 /// not hit.
 pub fn first_hit(origin: Pos, dir: DVec3, targets: &[Target]) -> Option<f64> {
@@ -354,8 +367,7 @@ impl DesktopHand {
         }
         self.roll += input.roll * s.roll_rate * dt;
         let (origin, dir, offset) = self.strike_step(input, dir, dt);
-        let face = DQuat::from_rotation_arc(DVec3::NEG_Z, dir);
-        let rot = (face * DQuat::from_rotation_z(self.roll)).normalize();
+        let rot = (grip_along(dir) * DQuat::from_rotation_y(self.roll)).normalize();
         let pose = WorldPose { pos: origin, rot }.moved(dir * self.depth + offset);
         if let Some((t, p)) = self.last
             && input.at > t
@@ -502,6 +514,32 @@ mod tests {
         let (_, i) = h.update(&input(16, false, false), &far, &RIG);
         assert_eq!(i.discontinuity, 1);
         assert!(!i.closed && i.source == HandSource::Desktop);
+    }
+
+    /// The hand's pose is a grip pose (OpenXR's axes, 12-21 point 8), as a controller's is: the fingers (-Y) run
+    /// along the ray, the right palm (-X) faces down while unrolled, and Q / E roll it about the ray.
+    #[test]
+    fn the_hand_is_a_grip_pose_with_its_fingers_along_the_ray() {
+        for dir in [DVec3::NEG_Z, DVec3::new(0.6, -0.3, -0.7).normalize(), DVec3::new(-0.2, 0.5, -0.8).normalize()] {
+            let mut h = DesktopHand::new(DesktopHandSettings::default());
+            let at0 = PointerInput::plain(HostTime::from_millis(0), Pos::ORIGIN, dir, false, false, 0.0, 0.0);
+            let (p, i) = h.update(&at0, &[], &RIG);
+            assert!((p.rot * DVec3::NEG_Y).dot(dir) > 0.999, "{dir}: fingers {}", p.rot * DVec3::NEG_Y);
+            let palm = p.rot * DVec3::NEG_X;
+            assert!(palm.dot(dir).abs() < 1e-6 && palm.y < -0.4, "{dir}: palm {palm}");
+            let q = i.pose.orientation;
+            assert!(
+                (DQuat::from_xyzw(q[0] as f64, q[1] as f64, q[2] as f64, q[3] as f64) * DVec3::NEG_Y).dot(dir) > 0.999
+            );
+            // Rolled for a second: still along the ray, the palm turned about it.
+            let rolled = PointerInput {
+                roll: 1.0,
+                ..PointerInput::plain(HostTime::from_millis(1000), Pos::ORIGIN, dir, false, false, 0.0, 0.0)
+            };
+            let (r, _) = h.update(&rolled, &[], &RIG);
+            assert!((r.rot * DVec3::NEG_Y).dot(dir) > 0.999);
+            assert!((r.rot * DVec3::NEG_X).dot(palm) < 0.999, "rolled");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! kept cut costs on the M1 ball pit (the canonical transfer, plus the world bytes it doesn't share with the previous
 //! kept cut, since a world save is copy-on-write), and how long a copy takes to replay one spacing of final entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -711,6 +711,9 @@ thread_local! {
     static PIT_DELETES_AT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((60, 102)) };
     /// `ReplicaConfig::outcomes_window` for the next [`small_pit_with`] built on this thread (`None`: the default).
     static PIT_OUTCOMES_WINDOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// `ReplicaConfig::skip_unsigned_roots` for each [`small_pit_with`] built on this thread while set, as a session
+    /// has it ([`with_unsigned_skipped`]).
+    static PIT_SKIP_UNSIGNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The small pit with every option: L4's masked jobs and keyframe threshold, M2 F1's signatures.
@@ -754,6 +757,7 @@ fn small_pit_with(
     if let Some(window) = PIT_OUTCOMES_WINDOW.with(std::cell::Cell::get) {
         config.outcomes_window = window;
     }
+    config.skip_unsigned_roots = PIT_SKIP_UNSIGNED.with(std::cell::Cell::get);
     // The set fold's 2 ms budget is wall time: in a loaded debug run a fold can spread over one more tick and start a
     // job later (a dry-run row once ended its job at 196 against 200). Rows here compare runs and frames, so the pits
     // fold with no budget; `a_long_fold_spreads_over_ticks_within_its_budget` sets its own.
@@ -2489,6 +2493,165 @@ fn a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_
     assert_eq!(live.grid_root(Frame(next)), oracle.grid_root(Frame(next)), "the others' line from there, at {next}");
 }
 
+/// `f` with every pit built inside it rooting only its signature frames ([`PIT_SKIP_UNSIGNED`]).
+fn with_unsigned_skipped<T>(f: impl FnOnce() -> T) -> T {
+    PIT_SKIP_UNSIGNED.with(|c| c.set(true));
+    let out = f();
+    PIT_SKIP_UNSIGNED.with(|c| c.set(false));
+    out
+}
+
+/// (12-21 points 12 and 14; `ReplicaConfig::skip_unsigned_roots`) A session's live line takes a root only at its
+/// signature frames, though it steps every cut frame, and it signs what a line that roots every cut signs: the same
+/// frames, digests and roots, across an ordinary rollback (the push at 60 arrives at 74) and a re-run's swap (the
+/// second run's push arrives below the floor, at 64 by then), and ends in the same state. The re-run starts at the cut
+/// at 56, not at the nearer key at 60, which holds no cut's rows. Red with the skip off: a root at every cut frame.
+#[test]
+fn a_line_rooting_only_its_signature_frames_signs_what_one_rooting_every_cut_signs() {
+    const SIG: u64 = 5 * K;
+    const TO: u64 = 16 * SIG;
+    // What a run signed, the cut frames it rooted when it first passed them, and its state at the end.
+    let run = |cap: u64| {
+        PIT_ON_LOOP_CAP.with(|c| c.set(Some(cap)));
+        let (live, mut s, held) = small_pit_signing(TO, 16, 10_000, Some(0), Some(60), SIG);
+        PIT_ON_LOOP_CAP.with(|c| c.set(None));
+        let mut live = live.with_reruns().with_swaps(15);
+        let (mut signed, mut rooted, mut held) = (BTreeMap::new(), BTreeSet::new(), held);
+        for f in 1..=TO {
+            if f == 74 {
+                s.add(held.take().expect("held back"));
+            }
+            live.advance(Frame(f), &mut s);
+            if f % K == 0 && live.live_root(Frame(f)).is_some() {
+                rooted.insert(f);
+            }
+            for q in pe_seams::Replica::sig_points_due(&mut live, None, 64, &s) {
+                signed.insert(q.frame, (q.digest, q.root));
+            }
+        }
+        let end =
+            (live.physics().physics_hash().expect("a hash"), live.live_root(Frame(TO)).expect("a signature frame"));
+        (signed, rooted, end, live.reruns().swaps, live.faults(), live.last_rerun().map(|r| r.base))
+    };
+    for (cap, swaps) in [(60, 0), (K, 1)] {
+        let every = run(cap);
+        let only = with_unsigned_skipped(|| run(cap));
+        assert_eq!((every.3, only.3), (swaps, swaps), "cap {cap}: the push came in by a rollback, or by a swap");
+        assert_eq!(every.1, (K..=TO).step_by(K as usize).collect::<BTreeSet<u64>>(), "cap {cap}: a root at every cut");
+        assert_eq!(only.1, (SIG..=TO).step_by(SIG as usize).collect::<BTreeSet<u64>>(), "cap {cap}: the signed ones");
+        assert!(only.0.len() > 10, "cap {cap}: {} frames signed", only.0.len());
+        assert_eq!(only.0, every.0, "cap {cap}: the same frames, digests and roots signed");
+        assert_eq!(only.2, every.2, "cap {cap}: the same state at the end");
+        assert_eq!((every.4, only.4), (0, 0), "cap {cap}: no fault");
+        if swaps == 1 {
+            assert_eq!((every.5, only.5), (Some(Frame(60)), Some(Frame(56))), "the re-runs' bases");
+        }
+    }
+}
+
+/// (`ReplicaConfig::skip_unsigned_roots`, @design-reviewer's High) The settled state (who may join, the API's settled
+/// reads), a donor's hold and a fork's start stay as near as on a line that roots every cut, though this line's only
+/// fresh rows are a signature frame's, 240 frames apart: at most a cut interval older. The settled frame is 14 frames
+/// back, where the ring keeps every keyframe, then stands until it is 60 back, where the ring has thinned them. The held
+/// state's root and the fork's roots are a replica's that roots every cut. Red when only keys with fresh rows count: the
+/// settled state is the last signature frame's.
+#[test]
+fn a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near() {
+    const SIG: u64 = 30 * K;
+    const TO: u64 = 700;
+    let (mut oracle, mut all, _) = small_pit_signing(TO, 16, 10_000, None, None, SIG);
+    oracle.advance(Frame(TO), &mut all);
+    let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+    config.on_loop_cap = u64::MAX;
+    config.cut_every = K;
+    // Per present: the settled state's frame, and a hold's frame and root 60 frames back.
+    let mut run = || {
+        PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+        // A derived state every 600 frames, as in a session: the ring alone keeps states this near.
+        let (live, mut s, _) = small_pit_signing(TO, 600, 10_000, Some(0), None, SIG);
+        PIT_ON_LOOP_CAP.with(|c| c.set(None));
+        let mut live = live.with_reruns().with_swaps(8);
+        let mut out = Vec::new();
+        for f in (2..=600u64).step_by(2) {
+            s.horizon = Some(Frame(f.saturating_sub(14).min(386.max(f.saturating_sub(60)))));
+            live.advance(Frame(f), &mut s);
+            if f < 200 || f % 50 != 0 {
+                continue;
+            }
+            let (settled, _) = live.agreed_state().expect("a settled state");
+            let (g, root, _) = live.hold_at(Frame(f - 60), &s).expect("a held state");
+            // Off the cut grid (a line that roots every cut may hold there) the oracle has no root to compare.
+            if g.0.is_multiple_of(K) {
+                assert_eq!(Some(root), oracle.grid_root(g), "the held root at {g:?}, present {f}");
+            }
+            let mut fork = live.fork_at_agreed(config.clone(), &s).expect("a fork");
+            assert_eq!((fork.frame(), fork.faults()), (settled, 0));
+            fork.advance(Frame(f + 40), &mut s);
+            for c in (settled.0.div_ceil(K) * K..=f + 40).step_by(K as usize).map(Frame) {
+                assert_eq!(fork.grid_root(c), oracle.grid_root(c), "the fork's root at {c:?}, from {settled:?}");
+            }
+            out.push((f, settled, g));
+        }
+        assert_eq!(live.faults(), 0);
+        out
+    };
+    let every = run();
+    let only = with_unsigned_skipped(&mut run);
+    assert!(every.len() > 5 && only.iter().all(|(_, _, g)| g.0.is_multiple_of(K)), "{every:?}, {only:?}");
+    for ((f, settled, g), (_, near, held)) in every.iter().zip(&only) {
+        assert!(
+            near.0 + K >= settled.0 && held.0 + K >= g.0,
+            "at {f}: {near:?} and {held:?}, of {settled:?} and {g:?}"
+        );
+    }
+}
+
+/// (`ReplicaConfig::skip_unsigned_roots`) A recheck alone still sees that my line is wrong when only its root at T can
+/// tell. The pushed pit signs at 160 and 320; my line stepped one chain's pushes from 168 on, which the source then
+/// drops, so the copy agrees with it at 160, the one signed frame passed, and differs from 168 up. My line took no root
+/// at T, so the recheck takes it from my keyframe there. Red when it compares only the root taken: `Twin`, no change.
+#[test]
+fn a_recheck_compares_the_root_at_its_swap_though_the_line_took_none_there() {
+    let dropped = |s: &mut Source| {
+        let chain = s.entries.range(Frame(168)..).next().expect("a push above 168").1[0].entry.chain;
+        for es in s.entries.range_mut(Frame(168)..).map(|(_, es)| es) {
+            es.retain(|e| e.entry.chain != chain);
+        }
+    };
+    PIT_ON_LOOP_CAP.with(|c| c.set(Some(12)));
+    let (live, mut s, _) = with_unsigned_skipped(|| small_pit_signing(400, 16, 10_000, Some(0), None, 160));
+    PIT_ON_LOOP_CAP.with(|c| c.set(None));
+    let mut live = live.with_reruns().with_swaps(8);
+    let mut present = 0;
+    while present < 204 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    dropped(&mut s);
+    live.recheck(Frame(160), &s).expect("a base at or below 160");
+    while pe_seams::Replica::rerun_status(&live).recheck.is_some_and(|r| !r.done) && present < 300 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+    }
+    let r = pe_seams::Replica::rerun_status(&live).recheck.expect("the recheck");
+    assert!(r.done && r.changed && !r.failed, "my state from 168 up was wrong: {r:?}, {:?}", live.reruns());
+    let t = live.rerun_floor().expect("its swap");
+    assert!(t > Frame(160) && t < Frame(320), "T passes no other signature frame: {t:?}");
+}
+
+/// (`ReplicaConfig::skip_unsigned_roots`) A take's diff still names what differs, though the line rooted no cut near the
+/// image's frame, so its keyframe there holds an older cut's rows: the pin writes that keyframe's own. An image equal to
+/// my state differs in nothing, and one holding a push I lacked says the sets differ. Red without the pin's rows: the
+/// diff is unknown.
+#[test]
+fn a_take_s_diff_is_known_though_the_line_roots_only_signature_frames() {
+    let (same, counts) = with_unsigned_skipped(|| history_take_diff_signing(false, false, 100 * K));
+    assert_eq!(same, pe_seams::DiffAt::Leaves(Vec::new()), "{counts:?}");
+    assert_eq!((counts.diff_pins, counts.diff_pins_known, counts.diff_unknown), (1, 1, 0), "{counts:?}");
+    let (lacked, _) = with_unsigned_skipped(|| history_take_diff_signing(true, false, 100 * K));
+    assert_eq!(lacked, pe_seams::DiffAt::SetsDiffer);
+}
+
 /// (S2 v1.35, the bundle-only diff) A take fetched as history, its image at g (the others' state with the push at 60),
 /// on a pit signing at every cut. This member's live line lacks the push (`late`: held back, then given with no change
 /// report, so it never rolls back for it) or holds it. Its state at g is pinned at the pull's start
@@ -2497,7 +2660,12 @@ fn a_swap_whose_installed_root_isn_t_the_copy_s_is_refused_and_the_live_line_is_
 /// after the pin, with its change report, so the live line rolls back and steps through g again before the image
 /// comes, and the pin follows it. Returns the answer, and the replica's re-run counts.
 fn history_take_diff(late: bool, restep: bool) -> (pe_seams::DiffAt, pe_replica::rerun::RerunCounts) {
-    let (live, mut s, held) = small_pit_signing(400, 16, 10_000, Some(0), late.then_some(60), K);
+    history_take_diff_signing(late, restep, K)
+}
+
+/// [`history_take_diff`], this member's pit signing every `sig` frames.
+fn history_take_diff_signing(late: bool, restep: bool, sig: u64) -> (pe_seams::DiffAt, pe_replica::rerun::RerunCounts) {
+    let (live, mut s, held) = small_pit_signing(400, 16, 10_000, Some(0), late.then_some(60), sig);
     let mut live = live.with_reruns().with_swaps(15);
     drive(&mut live, &mut s, 76, (!restep).then_some(0), None);
     let (mut oracle, mut all, _) = small_pit_signing(400, 16, 10_000, None, None, K);

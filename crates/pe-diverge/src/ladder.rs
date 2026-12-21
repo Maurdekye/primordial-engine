@@ -21,8 +21,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use pe_seams::{
     ChainHead, Cut, CutImport, CutRef, DivergeEvent, DomainId, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash,
-    HoldAt, HostTime, ImportError, Lane, LeafKey, LineId, MemberKey, Nibbles, Node, Outgoing, PeerId, PhysicsImage,
-    Record, Replica, Rung, Tree, TreePath,
+    HoldAt, HostTime, ImportError, Lane, LeafKey, LineId, LinkStats, MemberKey, Nibbles, Node, Outgoing, PeerId,
+    PhysicsImage, Record, Replica, Rung, Tree, TreePath,
 };
 
 use crate::bundle::FaultBundle;
@@ -38,12 +38,17 @@ pub struct Config {
     /// Wait for a source before trying the next. It must outlast a round trip on an internet path with jitter: 250
     /// ms timed out every request at about 240 ms of RTT (K4 R4'; coordinator).
     pub t_peer: Duration,
-    /// An image pull's wait for its source (divergence.md 4.5): a whole-state reply, the physics image among them,
-    /// can be megabytes, and arrives only whole. Also the least time before a donor serves one peer the same image
-    /// again, and how long a donor holds a serve its asker went quiet on.
+    /// An image pull's wait for its source (divergence.md 4.5) from the last sign of life from it: any message of its
+    /// ([`Diverge::heard`]) or more of a reply on its way ([`Diverge::link_progress`]). A whole-state reply, the
+    /// physics image among them, can be megabytes, and arrives only whole. Also the least time before a donor serves
+    /// one peer the same image again, and how long a donor holds a serve its asker went quiet on.
     pub t_join_peer: Duration,
-    /// The longest a donor holds a serve open from its first request (4.5a).
+    /// The longest a pull waits on a source that is alive with nothing of its reply arriving, and the longest a donor
+    /// holds a serve open while a reply it owes stands still (4.5a).
     pub t_join: Duration,
+    /// The longest a donor holds a serve open in all, from its first request: what stops a peer that asks for ever. A
+    /// pull leaves a source `t_join` past that, whatever arrives.
+    pub t_serve: Duration,
     /// Step 1 (M2 F6): the longest a recheck may run before the ladder goes on without it, and how long after a
     /// recheck that changed my state the ladder waits for the pairs to compare in step again before step 2 or 3.
     pub t_recheck: Duration,
@@ -79,6 +84,7 @@ impl Default for Config {
             t_peer: Duration::from_secs(1),
             t_join_peer: Duration::from_secs(5),
             t_join: Duration::from_secs(25),
+            t_serve: Duration::from_secs(300),
             t_recheck: Duration::from_secs(30),
             t_settle: Duration::from_secs(10),
             t_pairs: Duration::from_secs(4),
@@ -143,6 +149,19 @@ enum Phase {
     },
 }
 
+impl Phase {
+    /// What is awaited, for the log.
+    fn name(&self) -> &'static str {
+        match self {
+            Phase::Nodes { .. } => "the tree",
+            Phase::Records { .. } => "the records",
+            Phase::Parts { .. } => "blobs or pieces",
+            Phase::Physics => "the physics image",
+            Phase::Importing { .. } => "the import",
+        }
+    }
+}
+
 /// The pull request in flight in [`Phase::Parts`].
 enum Pull {
     None,
@@ -205,7 +224,14 @@ struct Repair {
     retry_at: HostTime,
     /// `Busy` answers in a row from this source.
     busy: u32,
+    /// When the pull first asked this source.
+    asked_at: HostTime,
+    /// When the source last answered or was asked, or more of its reply arrived.
     sent_at: HostTime,
+    /// When any message of the source's last came in, on any lane ([`Diverge::heard`]).
+    heard_at: HostTime,
+    /// The source's `repair_in` as `sent_at` last counted it ([`Diverge::link_progress`]).
+    arrived: Option<u64>,
     phase: Phase,
     /// My tree at the key passed its full rehash: hashes can be compared. If not, every leaf is fetched.
     trusted: bool,
@@ -273,6 +299,22 @@ enum Serve {
     Busy(u64),
 }
 
+/// One root's open serve to one peer (divergence.md 4.5a).
+#[derive(Clone, Copy, Debug)]
+struct Open {
+    first: HostTime,
+    /// When the peer last asked, or a reply owed to it last moved ([`Diverge::link_progress`]).
+    moved: HostTime,
+    /// The link's `repair_out` and `repair_owed` as last seen.
+    link: Option<(u64, u64)>,
+}
+
+impl Open {
+    fn owed(&self) -> bool {
+        self.link.is_some_and(|(_, owed)| owed > 0)
+    }
+}
+
 /// The open serves one peer may hold (divergence.md 4.2's fetch time): the newest, and the one it may still be finishing.
 const SERVES_PER_PEER: usize = 2;
 
@@ -306,10 +348,9 @@ pub struct Diverge {
     ask_buckets: BTreeMap<MemberKey, Bucket>,
     /// When each peer was last served each root's physics image.
     physics_served: BTreeMap<(MemberKey, Hash), HostTime>,
-    /// Roots this machine is serving a peer, with when it first and last served that peer that root (divergence.md
-    /// 4.5a): named to the replica ([`Replica::set_served`]) so their state stays held while a pull runs, for at most
-    /// `t_join` from the first serve and `t_join_peer` from the last.
-    serving: BTreeMap<(MemberKey, Hash), (HostTime, HostTime)>,
+    /// Roots this machine is serving a peer (divergence.md 4.5a): named to the replica ([`Replica::set_served`]) so
+    /// their state stays held while a pull runs, within [`Diverge::name_served`]'s bounds.
+    serving: BTreeMap<(MemberKey, Hash), Open>,
     /// What [`Replica::set_served`] was last told.
     served_named: Vec<Hash>,
     /// Per peer, the last export for its blob pulls (`false`) and its piece pulls (`true`).
@@ -458,13 +499,70 @@ impl Diverge {
         // A whole image is waited for as long as its source's re-serve window (`t_join_peer`): a requester that gave
         // up sooner would ask again inside the window (F1 of the M1 redo; 4.1). Record replies wait as long: up to
         // `reply_budget` of records and their blobs, which pe-net delivers only whole.
-        let wait = self.cfg.t_join_peer;
-        let silent = |r: &Repair| !r.due && !matches!(r.phase, Phase::Importing { .. }) && now > r.sent_at.plus(wait);
-        if self.repair.as_ref().is_some_and(silent) {
+        // (The 12-21 test's point 7) pe-net loses no reply, so one that hasn't come from a source that is alive is on its
+        // way, behind the source's own entries on a busy link: it is waited for while more of it arrives, and up to
+        // `t_join` when nothing does. Asking again would only queue a second copy behind the first. And whatever
+        // arrives, at most until an honest donor has closed the serve, plus `t_join` for its last reply: the bytes
+        // counted are all the source sends on the lane, its own requests too (@diverge-eng).
+        let (wait, whole) = (self.cfg.t_join_peer, self.cfg.t_join);
+        let most = self.cfg.t_serve + whole;
+        let silent = |r: &Repair| {
+            let waiting = !r.due && !matches!(r.phase, Phase::Importing { .. });
+            let quiet = now > r.sent_at.max(r.heard_at).plus(wait) || now > r.sent_at.plus(whole);
+            waiting && (quiet || now > r.asked_at.plus(most))
+        };
+        if let Some(r) = self.repair.as_ref().filter(|r| silent(r)) {
+            let quiet = |t: HostTime| now.0.saturating_sub(t.0) / 1_000_000;
+            self.notes.push(format!(
+                "an image's source was left while {} was awaited: {} ms since it was first asked, {} ms since its last \
+                 answer or more of one, {} ms since any message of its",
+                r.phase.name(),
+                quiet(r.asked_at),
+                quiet(r.sent_at),
+                quiet(r.heard_at.max(r.sent_at)),
+            ));
             self.source_fault(replica, source, now, clock);
         }
         self.step_episode(replica, source, now, clock);
         std::mem::take(&mut self.out)
+    }
+
+    /// A message of `from`'s arrived, on any lane: it is alive. A pull from it then waits for a reply still on its way
+    /// (`t_join_peer`).
+    pub fn heard(&mut self, from: PeerId, now: HostTime) {
+        if let Some(r) = self.repair.as_mut().filter(|r| r.sources[r.src] == from) {
+            r.heard_at = now;
+        }
+    }
+
+    /// The members whose link's repair traffic matters now ([`Diverge::link_progress`]): the source of the pull under
+    /// way, and those this machine serves.
+    pub fn link_peers(&self) -> Vec<MemberKey> {
+        let mut v: Vec<MemberKey> = self.serving.keys().map(|k| k.0).collect();
+        v.extend(self.repair.as_ref().map(|r| r.sources[r.src]));
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// `peer`'s link as pe-net reports it, each tick. More of a reply arriving (`LinkStats::repair_in`) restarts the
+    /// pull's wait. A reply this machine owes the peer (`repair_owed`) keeps its serves open while it moves
+    /// (`repair_out`), since the peer can't ask for the next part before this one is in.
+    pub fn link_progress(&mut self, peer: MemberKey, link: &LinkStats, now: HostTime) {
+        if let Some(r) = self.repair.as_mut().filter(|r| r.sources[r.src] == peer) {
+            // Less than counted is a new connection's: it carries the reply again from its start.
+            if r.arrived.is_some_and(|a| a != link.repair_in) {
+                r.sent_at = now;
+            }
+            r.arrived = Some(link.repair_in);
+        }
+        let seen = (link.repair_out, link.repair_owed);
+        for (_, open) in self.serving.iter_mut().filter(|((k, _), _)| *k == peer) {
+            if open.link.is_some_and(|l| l != seen) {
+                open.moved = now;
+            }
+            open.link = Some(seen);
+        }
     }
 
     /// A message on the repair lane.
@@ -489,11 +587,14 @@ impl Diverge {
     }
 
     /// Names the roots under an open serve to the replica (S2 v1.9 `set_served`, level-triggered), after dropping
-    /// serves past their bounds: `t_join_peer` since the peer last asked, `t_join` since it first did. Told again only
-    /// when the list changes.
+    /// serves past their bounds: `t_join_peer` since the peer last asked or a reply to it last moved, `t_join` since
+    /// then while a reply is owed, and `t_serve` in all. Told again only when the list changes.
     pub(crate) fn name_served(&mut self, replica: &mut dyn Replica, now: HostTime) {
-        let (idle, whole) = (self.cfg.t_join_peer, self.cfg.t_join);
-        self.serving.retain(|_, (first, last)| now <= last.plus(idle) && now <= first.plus(whole));
+        let (idle, stuck, most) = (self.cfg.t_join_peer, self.cfg.t_join, self.cfg.t_serve);
+        self.serving.retain(|_, s| {
+            let still = if s.owed() { stuck } else { idle };
+            now <= s.moved.plus(still) && now <= s.first.plus(most)
+        });
         let serving = &self.serving;
         self.exports.retain(|k, e| serving.contains_key(&(k.0, e.root)));
         // An image served at a signed frame is servable only while a serve names it (@neon-reviewer's 2): nothing else
@@ -652,6 +753,7 @@ impl Diverge {
                     Some(image) => {
                         // Counted as served only when it is: a `Busy` while replaying is asked again soon.
                         self.physics_served.insert((from, root), now);
+                        self.notes.push(format!("served a physics image of {} bytes", image.bytes.len()));
                         self.serve(from, Msg::PhysicsReply { at: cut, root, image });
                     }
                     None => self.not_held(from, cut, root),
@@ -700,9 +802,10 @@ impl Diverge {
 
     /// Opens, or refreshes, a serve of `root` to `peer` at `now`. At most `SERVES_PER_PEER` open serves per peer, its
     /// newest (@design-reviewer's L1 on fe61d5f1): a fetch only moves to a newer cut, so an honest peer loses nothing,
-    /// and a flooding one can't pin a snapshot per final cut for `t_join`.
+    /// and a flooding one can't pin a snapshot per final cut for `t_serve`.
     pub(crate) fn open_serve(&mut self, peer: MemberKey, root: Hash, now: HostTime) {
-        self.serving.entry((peer, root)).and_modify(|t| t.1 = now).or_insert((now, now));
+        let open = Open { first: now, moved: now, link: None };
+        self.serving.entry((peer, root)).and_modify(|s| s.moved = now).or_insert(open);
         loop {
             let mine: Vec<Hash> = self.serving.keys().filter(|k| k.0 == peer).map(|k| k.1).collect();
             if mine.len() <= SERVES_PER_PEER {
@@ -836,7 +939,10 @@ impl Diverge {
             due: false,
             retry_at: now,
             busy: 0,
+            asked_at: now,
             sent_at: now,
+            heard_at: now,
+            arrived: None,
             phase: Phase::Physics,
             trusted,
             leaves: Vec::new(),
@@ -970,6 +1076,8 @@ impl Diverge {
         let Some(rep) = &mut self.repair else { return };
         if !stick {
             rep.src += 1;
+            rep.asked_at = now;
+            rep.arrived = None;
         }
         if rep.src >= rep.sources.len() {
             let at = rep.at.frame;

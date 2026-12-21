@@ -1103,6 +1103,6 @@ fn canonical_rich_sweep_without_exhaustion_matches_the_reference() {
     }
     assert!(swept_queries > 0);
     // Captured with the canonical sweep and the world-wide budget.
-    let expected = blake3::Hash::from_hex("665819e45ea13a62fa06b8e7819ed12878e8a1547e1c106b97e9acc8b416adfd").unwrap();
+    let expected = blake3::Hash::from_hex("f8971e0a284086de464e62f4d1a37483a4bfff6db6d3b3122300c6713d6331ae").unwrap();
     assert_eq!(trace.finalize(), expected);
 }

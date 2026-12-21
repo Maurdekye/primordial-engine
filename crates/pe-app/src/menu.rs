@@ -264,6 +264,10 @@ pub mod id {
     pub const REJOIN: u32 = 17;
     /// In-game sessions: take the others' world now (the slow member's jump, the user's ruling (b): always there).
     pub const CATCH_UP: u32 = 18;
+    /// Settings: open the Debug views page (the debug switches, off the Settings page so it fits; 12-21 point 3).
+    pub const DEBUG: u32 = 19;
+    /// The Debug views page: back to Settings.
+    pub const SETTINGS_BACK: u32 = 32;
     /// Settings: the re-sim debug display's parts, in `resimview::Part::ALL`'s order (crate::resimview), past the
     /// sections and the mic.
     pub const RESIM: u32 = 50;
@@ -285,6 +289,8 @@ pub struct Menu {
     dash: Option<Gnomon>,
     /// The open section.
     section: Section,
+    /// Settings shows its Debug views page (the debug switches) instead of its own.
+    debug_page: bool,
     /// Where the player last put the dash, from their head ([`Gnomon::rel_of`]); `None`: the arrangement's default.
     rel: Option<DVec3>,
     /// A pointer holding the gnomon's tip, and how far along its ray it took it.
@@ -406,12 +412,12 @@ pub const CONFIRM_S: u64 = 10;
 pub const JOIN_FIRST_INGAME: &str = "Joining leaves this session: the world stands still\n\
     for a few seconds, then you're in theirs. VR stays on.\n\
     Press Join again to go.";
-/// The Settings page's switch for the lag readout, saying what it is now.
+/// The Debug views page's switch for the lag readout, saying what it is now.
 fn lag_label() -> &'static str {
     if crate::lag::shown().load(std::sync::atomic::Ordering::Relaxed) { "Lag readout: on" } else { "Lag readout: off" }
 }
 
-/// The Settings page's switch for the group-tint debug view, saying what it is now.
+/// The Debug views page's switch for the group-tint debug view, saying what it is now.
 fn groups_label() -> &'static str {
     if pe_render::groups::shown().load(std::sync::atomic::Ordering::Relaxed) {
         "Physics groups: on"
@@ -420,7 +426,7 @@ fn groups_label() -> &'static str {
     }
 }
 
-/// The Settings page's switch for VR's simulate-ahead (crate::shown), saying what it is now.
+/// The Debug views page's switch for VR's simulate-ahead (crate::shown), saying what it is now.
 fn ahead_label() -> &'static str {
     if crate::shown::simulate_ahead().load(std::sync::atomic::Ordering::Relaxed) {
         "Simulate ahead (VR): on"
@@ -429,7 +435,7 @@ fn ahead_label() -> &'static str {
     }
 }
 
-/// The Settings page's switch for the debug markers (render.md 6), saying what it is now.
+/// The Debug views page's switch for the debug markers (render.md 6), saying what it is now.
 fn markers_label() -> &'static str {
     if pe_render::markers::shown().load(std::sync::atomic::Ordering::Relaxed) {
         "Debug markers: on"
@@ -457,6 +463,8 @@ fn button_name(b: u32) -> String {
         id::AHEAD => "Simulate ahead".into(),
         id::VOICE_DOWN => "Voices quieter".into(),
         id::VOICE_UP => "Voices louder".into(),
+        id::DEBUG => "Debug views".into(),
+        id::SETTINGS_BACK => "Back to Settings".into(),
         b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
             crate::resimview::Part::ALL[(b - id::RESIM) as usize].name().into()
         }
@@ -478,6 +486,7 @@ impl Menu {
             open: true,
             dash: None,
             section: Section::Sessions,
+            debug_page: false,
             rel: None,
             drag: None,
             wrist: None,
@@ -753,21 +762,30 @@ impl Menu {
                     buttons.push(Button { id: id::VOICE_UP, label: "Voices louder".into(), enabled: v < 200 });
                     lines.push(format!("Voice volume: {v}%"));
                 }
-                buttons.extend([
-                    Button::new(id::LAG, lag_label()),
-                    Button::new(id::GROUPS, groups_label()),
-                    Button::new(id::MARKERS, markers_label()),
-                    Button::new(id::AHEAD, ahead_label()),
-                ]);
-                buttons.extend(crate::resimview::Part::ALL.iter().enumerate().map(|(i, p)| {
-                    let state = if crate::resimview::shown(*p) { "on" } else { "off" };
-                    Button::new(id::RESIM + i as u32, format!("{}: {state}", p.name()))
-                }));
-                lines.push("Settings will be here: comfort, controls, graphics".into());
+                if self.debug_page {
+                    // (12-21 point 3) The debug switches have a page of their own, so Settings fits above the dial.
+                    buttons.clear();
+                    lines.clear();
+                    buttons.extend([
+                        Button::new(id::LAG, lag_label()),
+                        Button::new(id::GROUPS, groups_label()),
+                        Button::new(id::MARKERS, markers_label()),
+                        Button::new(id::AHEAD, ahead_label()),
+                    ]);
+                    buttons.extend(crate::resimview::Part::ALL.iter().enumerate().map(|(i, p)| {
+                        let state = if crate::resimview::shown(*p) { "on" } else { "off" };
+                        Button::new(id::RESIM + i as u32, format!("{}: {state}", p.name()))
+                    }));
+                    buttons.push(Button::new(id::SETTINGS_BACK, "Back to Settings"));
+                } else {
+                    buttons.push(Button::new(id::DEBUG, "Debug views"));
+                    lines.push("Settings will be here: comfort, controls, graphics".into());
+                }
                 PanelSpec { left: false, title: None, buttons, lines }
             }
         };
-        spec.title = Some(s.name().into());
+        spec.title =
+            Some(if s == Section::Settings && self.debug_page { "Debug views".into() } else { s.name().into() });
         self.confirming(&mut spec.buttons, now_unix);
         if self.leaving {
             spec.buttons.iter_mut().for_each(|x| x.enabled = false);
@@ -1050,8 +1068,14 @@ impl Menu {
                 let part = crate::resimview::Part::ALL[(b - id::RESIM) as usize];
                 Some(crate::resimview::set_shown(part, !crate::resimview::shown(part)))
             }
+            id::DEBUG | id::SETTINGS_BACK => {
+                self.debug_page = b == id::DEBUG;
+                self.message = None;
+                None
+            }
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
+                self.debug_page = false;
                 self.message = None;
                 self.people_page.clear();
                 None
@@ -1991,12 +2015,42 @@ mod tests {
         l.0.lock().unwrap().iter().filter(|c| !c.starts_with("menu: ")).cloned().collect()
     }
 
+    /// (12-21 point 3) Settings keeps voice and a Debug views button; the debug switches have their own page, with a
+    /// way back, so each page fits above the dial. Leaving the section closes the Debug views page. Red before: every
+    /// switch was on Settings.
+    #[test]
+    fn the_debug_switches_have_their_own_page() {
+        let (mut m, _) = opener(Ok(String::new()), true);
+        let ids = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons.iter().map(|b| b.id).collect::<Vec<_>>();
+        let main = ids(&m);
+        assert!(main.contains(&id::DEBUG), "{main:?}");
+        for d in [id::LAG, id::GROUPS, id::MARKERS, id::AHEAD, id::RESIM] {
+            assert!(!main.contains(&d), "{d} isn't on Settings: {main:?}");
+        }
+        m.press(Section::Settings.node());
+        m.press(id::DEBUG);
+        assert_eq!(m.page(1_000).title.as_deref(), Some("Debug views"));
+        let debug = ids(&m);
+        let resim = (0..crate::resimview::Part::ALL.len() as u32).map(|i| id::RESIM + i);
+        for d in [id::LAG, id::GROUPS, id::MARKERS, id::AHEAD].into_iter().chain(resim) {
+            assert!(debug.contains(&d), "{d} is on Debug views: {debug:?}");
+        }
+        assert_eq!(debug.last(), Some(&id::SETTINGS_BACK));
+        m.press(id::SETTINGS_BACK);
+        assert_eq!(ids(&m), main);
+        m.press(id::DEBUG);
+        m.press(Section::People.node());
+        m.press(Section::Settings.node());
+        assert_eq!(ids(&m), main, "a section change closes Debug views");
+    }
+
     /// The Settings page's switch for the lag readout (crate::lag): each press flips it, and its label and the
     /// message say what it is now. (The only test that touches the process's switch; it leaves it as it found it.)
     #[test]
     fn the_settings_page_switches_the_lag_readout() {
         use std::sync::atomic::Ordering;
         let (mut m, _) = opener(Ok(String::new()), true);
+        m.press(id::DEBUG);
         let was = crate::lag::shown().load(Ordering::Relaxed);
         let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[0].label.clone();
         assert_eq!(label(&m), if was { "Lag readout: on" } else { "Lag readout: off" });
@@ -2013,6 +2067,7 @@ mod tests {
     fn the_settings_page_switches_the_group_tint() {
         use std::sync::atomic::Ordering;
         let (mut m, _) = opener(Ok(String::new()), true);
+        m.press(id::DEBUG);
         let shown = || pe_render::groups::shown().load(Ordering::Relaxed);
         let was = shown();
         let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[1].label.clone();
@@ -2030,6 +2085,7 @@ mod tests {
     fn the_settings_page_switches_the_debug_markers() {
         use std::sync::atomic::Ordering;
         let (mut m, _) = opener(Ok(String::new()), true);
+        m.press(id::DEBUG);
         let shown = || pe_render::markers::shown().load(Ordering::Relaxed);
         assert!(!shown(), "off by default");
         let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[2].label.clone();
@@ -2042,23 +2098,24 @@ mod tests {
         assert!(!shown());
     }
 
-    /// And VR's simulate-ahead (crate::shown, the user's option of 2026-12-09): off by default, on and off from
-    /// Settings. (The only test that touches the process's switch; it leaves it off.)
+    /// And VR's simulate-ahead (crate::shown): on by default (the user, 2026-12-21, after the 2026-12-09 off-by-default
+    /// trial), off and on again from Settings. (The only test that touches the process's switch; it leaves it on.)
     #[test]
-    fn the_settings_page_switches_simulate_ahead_off_by_default() {
+    fn the_settings_page_switches_simulate_ahead_on_by_default() {
         use std::sync::atomic::Ordering;
         let (mut m, _) = opener(Ok(String::new()), true);
+        m.press(id::DEBUG);
         let on = || crate::shown::simulate_ahead().load(Ordering::Relaxed);
-        assert!(!on(), "off by default");
+        assert!(on(), "on by default");
         let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[3].label.clone();
-        assert_eq!(label(&m), "Simulate ahead (VR): off");
-        m.press(id::AHEAD);
-        assert!(on());
         assert_eq!(label(&m), "Simulate ahead (VR): on");
-        assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead on")), "{:?}", m.message);
         m.press(id::AHEAD);
         assert!(!on());
+        assert_eq!(label(&m), "Simulate ahead (VR): off");
         assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead off")), "{:?}", m.message);
+        m.press(id::AHEAD);
+        assert!(on());
+        assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead on")), "{:?}", m.message);
     }
 
     /// The menu's log lines.

@@ -17,7 +17,7 @@ use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     ChainHead, ChainId, Class, DomainId, EntrySource, Frame, FrameClock, Hash, HostTime, ImportError, LineId,
-    MemberKey, ObjectId, Pos, Replica, SignedEntry,
+    LinkStats, MemberKey, ObjectId, Pos, Replica, SignedEntry,
 };
 use pe_world::components::{Body, body_kind};
 use pe_world::preset::{Preset, Session, m1_session};
@@ -441,6 +441,175 @@ fn a_donor_that_stops_serving_partway_is_lost_after_t_join_peer() {
     }
     assert_eq!(joiner.d.counters().image_failures, 1);
     assert_eq!(joiner.d.counters().rung_failures, 0, "planned: no rung failure");
+}
+
+/// A joiner whose accepted pull waits on a donor that answers nothing.
+fn waiting_on_the_donor() -> (Peer, Peer, HostTime) {
+    let (mut donor, mut joiner) = pair();
+    let now = now_at(PRESENT);
+    joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+    deliver(&mut donor, &mut joiner, now);
+    serve(&mut donor).expect("held");
+    deliver(&mut donor, &mut joiner, now);
+    joiner.events.clear();
+    joiner.d.accept_offer(donor.key, &mut joiner.r, now);
+    donor.silent = true;
+    deliver(&mut donor, &mut joiner, now);
+    assert_eq!(joiner.d.link_peers(), vec![donor.key], "the pull's source");
+    (donor, joiner, now)
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// (The 12-21 test's point 7) A donor whose other messages keep arriving is alive, so its reply is on its way: the pull
+/// waits past `t_join_peer`, and gives it up only once nothing of the reply came for `t_join`, saying what it waited
+/// for.
+#[test]
+fn a_pull_waits_t_join_for_a_donor_that_is_alive() {
+    let (mut donor, mut joiner, now) = waiting_on_the_donor();
+    let whole = Config::default().t_join;
+    let mut t = now;
+    while t.plus(SECOND) <= now.plus(whole) {
+        t = t.plus(SECOND);
+        joiner.d.heard(donor.key, t);
+        deliver(&mut donor, &mut joiner, t);
+        assert!(joiner.events.is_empty(), "waiting at {t:?}: {:?}", joiner.events);
+    }
+    let _ = joiner.d.notes();
+    let t = now.plus(whole + Duration::from_millis(1));
+    joiner.d.heard(donor.key, t);
+    deliver(&mut donor, &mut joiner, t);
+    assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
+    let notes = joiner.d.notes();
+    assert!(notes.iter().any(|n| n.contains("while the tree was awaited")), "{notes:?}");
+}
+
+/// (Point 7) A reply arrives only whole, and more of it arriving is progress: the pull waits as long as that goes on,
+/// past `t_join` too, then `t_join_peer` from the last of it. Another member's traffic is no sign of the donor.
+#[test]
+fn a_pull_waits_while_more_of_the_reply_arrives() {
+    let (mut donor, mut joiner, now) = waiting_on_the_donor();
+    let mut t = now;
+    for i in 0..60u64 {
+        t = t.plus(SECOND);
+        joiner.d.link_progress(donor.key, &arrived(1_000 * i), t);
+        deliver(&mut donor, &mut joiner, t);
+        assert!(joiner.events.is_empty(), "waiting at {t:?}: {:?}", joiner.events);
+    }
+    let other = MemberKey([77; 32]);
+    let last = t.plus(Config::default().t_join_peer);
+    joiner.d.link_progress(donor.key, &arrived(59_000), last);
+    joiner.d.heard(other, last);
+    joiner.d.link_progress(other, &arrived(9_999), last);
+    deliver(&mut donor, &mut joiner, last);
+    assert!(joiner.events.is_empty(), "{:?}", joiner.events);
+    deliver(&mut donor, &mut joiner, last.plus(Duration::from_millis(1)));
+    assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
+}
+
+/// (Point 7, @diverge-eng's Medium) The bytes a link counts are all the source sends on the lane, its own requests
+/// among them, so a source that never answers can keep them coming. The pull leaves it `t_serve` + `t_join` after it
+/// first asked it: an honest donor has closed the serve by then, and its last reply has had time to land.
+#[test]
+fn a_pull_ends_at_its_outer_limit_however_many_bytes_arrive() {
+    let (mut donor, mut joiner, now) = waiting_on_the_donor();
+    let cfg = Config::default();
+    let most = now.plus(cfg.t_serve + cfg.t_join);
+    let (mut t, mut bytes) = (now, 0);
+    while t < most {
+        t = t.plus(SECOND);
+        bytes += 1_000;
+        joiner.d.link_progress(donor.key, &arrived(bytes), t);
+        deliver(&mut donor, &mut joiner, t);
+        assert!(joiner.events.is_empty(), "waiting at {t:?}: {:?}", joiner.events);
+    }
+    let t = t.plus(SECOND);
+    joiner.d.link_progress(donor.key, &arrived(bytes + 1_000), t);
+    deliver(&mut donor, &mut joiner, t);
+    assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
+}
+
+/// (Point 7, the donor's half; @engine-architect and @diverge-eng) A pull over a slow link, each reply 12 s on its way
+/// and moving all along, takes over 40 s and completes: the donor keeps the serve open while what it owes moves. Red
+/// before twice over: `t_join_peer` (5 s) after the joiner's last ask, and `t_join` (25 s) after its first. A donor that
+/// owes nothing for as long lets the serve go, and the pull ends on its `NotHeld`.
+#[test]
+fn a_slow_pull_that_keeps_moving_completes() {
+    for moving in [true, false] {
+        let (mut donor, mut joiner) = pair();
+        let now = now_at(PRESENT);
+        joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+        deliver(&mut donor, &mut joiner, now);
+        let (frame, root, _) = serve(&mut donor).expect("held");
+        deliver(&mut donor, &mut joiner, now);
+        joiner.events.clear();
+        joiner.d.accept_offer(donor.key, &mut joiner.r, now);
+        let (mut t, mut bytes, mut rounds) = (now, 0u64, 0);
+        while joiner.events.is_empty() && rounds < 100 {
+            rounds += 1;
+            for o in joiner.d.tick(t, &CLOCK, &mut joiner.r, &mut joiner.s) {
+                let _ = donor.d.receive(joiner.key, &o.bytes, &mut donor.r, &mut donor.s, t, &CLOCK);
+            }
+            let replies = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
+            for _ in 0..12 {
+                t = t.plus(SECOND);
+                bytes += 1_000;
+                let owed = if moving { 50_000 } else { 0 };
+                let out = if moving { bytes } else { 0 };
+                let link = LinkStats { repair_out: out, repair_owed: owed, ..LinkStats::default() };
+                donor.d.link_progress(joiner.key, &link, t);
+                let _ = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
+                joiner.d.link_progress(donor.key, &arrived(bytes), t);
+                assert!(joiner.d.tick(t, &CLOCK, &mut joiner.r, &mut joiner.s).is_empty(), "nothing to ask yet");
+            }
+            donor.d.link_progress(joiner.key, &LinkStats { repair_out: bytes, ..LinkStats::default() }, t);
+            for o in replies {
+                let _ = joiner.d.receive(donor.key, &o.bytes, &mut joiner.r, &mut joiner.s, t, &CLOCK);
+            }
+            joiner.events.extend(joiner.d.image_events());
+        }
+        let took = t.secs_since(now);
+        println!("slow pull, moving {moving}: {rounds} rounds, {took} s, {:?}", joiner.events);
+        if moving {
+            assert_eq!(joiner.events, vec![ImageEvent::Imported { donor: donor.key, frame, root }]);
+            assert!(took >= 40.0, "the row needs a pull past `t_join`: {took} s");
+        } else {
+            assert!(matches!(joiner.events.as_slice(), [ImageEvent::Lost { .. }]), "{:?}", joiner.events);
+        }
+    }
+}
+
+/// (Point 7, a serve's bounds) A reply owed that stands still ends the serve `t_join` after it last moved; and a serve
+/// that never stops moving, a peer that asks for ever, ends `t_serve` after its first request.
+#[test]
+fn a_serve_ends_when_its_reply_stands_still_and_at_t_serve_in_all() {
+    let cfg = Config::default();
+    for (moves, bound) in [(false, cfg.t_join), (true, cfg.t_serve)] {
+        let (mut donor, mut joiner) = pair();
+        let now = now_at(PRESENT);
+        joiner.d.ask_image(donor.key, LINE, Frame(ASK), None, now);
+        deliver(&mut donor, &mut joiner, now);
+        serve(&mut donor).expect("held");
+        deliver(&mut donor, &mut joiner, now);
+        joiner.d.accept_offer(donor.key, &mut joiner.r, now);
+        deliver_once(&mut donor, &mut joiner, now);
+        let (mut t, mut n, mut last) = (now, 0u64, now);
+        while !donor.d.link_peers().is_empty() && n < 1_000 {
+            last = t;
+            let out = if moves { n } else { 0 };
+            let link = LinkStats { repair_out: out, repair_owed: 9_000, ..LinkStats::default() };
+            donor.d.link_progress(joiner.key, &link, t);
+            t = t.plus(SECOND);
+            n += 1;
+            let _ = donor.d.tick(t, &CLOCK, &mut donor.r, &mut donor.s);
+        }
+        assert_eq!(last, now.plus(bound), "moves {moves}: open to the bound and no longer");
+    }
+}
+
+/// A link that has brought `bytes` of a reply so far.
+fn arrived(bytes: u64) -> LinkStats {
+    LinkStats { repair_in: bytes, ..LinkStats::default() }
 }
 
 /// @fable-reviewer's 1: a present member's flood of asks surfaces once (each answer costs the donor a re-step on its

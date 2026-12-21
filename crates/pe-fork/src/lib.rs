@@ -110,6 +110,8 @@ impl Fork {
     ) -> Option<Fork> {
         let mut config = config;
         config.on_loop_cap = KEEP;
+        // A test compares the fork's root at any cut frame ([`Fork::root_at`]), a session's only at signature frames.
+        config.skip_unsigned_roots = false;
         let mut replica = live.fork_at_agreed(config, source)?;
         if let Some(runner) = runner {
             replica = replica.with_runner(runner);

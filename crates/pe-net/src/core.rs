@@ -359,6 +359,10 @@ struct Conn {
     superseded: bool,
     /// Incoming streams being read, with the bound their first byte sets.
     inbound: HashMap<StreamId, (Vec<u8>, usize)>,
+    /// Bytes read from the peer's Repair streams, unfinished ones among them (`LinkStats::repair_in`).
+    repair_in: u64,
+    /// Repair stream bytes quinn has taken (`LinkStats::repair_out`).
+    repair_out: u64,
     /// Outgoing stream bytes quinn hasn't taken yet, and the stream's priority (`open_stream`): under 2 a low lane
     /// (Repair 1, Bulk 0), which shares half the peer's stream credit; under 1 Bulk, which the delay guard holds too.
     outbound: VecDeque<(StreamId, Bytes, i32)>,
@@ -2616,6 +2620,8 @@ impl Conn {
             open_recv: false,
             superseded: false,
             inbound: HashMap::new(),
+            repair_in: 0,
+            repair_out: 0,
             outbound: VecDeque::new(),
             unopened: VecDeque::new(),
             in_flight: BTreeMap::new(),
@@ -2830,6 +2836,9 @@ fn flush_streams(c: &mut Conn, low: bool, silent: bool) {
         match s.write(rest) {
             Ok(n) => {
                 let _ = rest.split_to(n);
+                if *priority == 4 - Lane::Repair as i32 {
+                    c.repair_out += n as u64;
+                }
             }
             Err(_) => {
                 i += 1;
@@ -2873,6 +2882,9 @@ fn read_stream(c: &mut Conn, id: StreamId) -> Option<Result<Vec<u8>, String>> {
                 if buf.len() > *limit {
                     done = Some(Err("a stream over its bound".into()));
                     break;
+                }
+                if buf.first() == Some(&(Lane::Repair as u8)) {
+                    c.repair_in += ch.bytes.len() as u64;
                 }
             }
             Ok(None) => {
@@ -2925,6 +2937,9 @@ impl Transport for Core {
         let s = c.q.stats();
         let srtt = s.path.rtt.as_nanos() as u64;
         let (queued, oldest) = c.link.queued(self.now);
+        let repair = |b: &&Bytes| b.first() == Some(&(Lane::Repair as u8));
+        let streams = c.in_flight.values().chain(c.unopened.iter().map(|(_, b)| b));
+        let on_streams: u64 = streams.filter(repair).map(|b| b.len() as u64).sum();
         LinkStats {
             state: c.state,
             srtt_ns: srtt,
@@ -2933,6 +2948,9 @@ impl Transport for Core {
             loss: if s.path.sent_packets == 0 { 0.0 } else { s.path.lost_packets as f32 / s.path.sent_packets as f32 },
             queued,
             oldest_unacked_ns: oldest.map(|d| d.as_nanos() as u64),
+            repair_in: c.repair_in,
+            repair_out: c.repair_out,
+            repair_owed: queued[Lane::Repair as usize] + on_streams,
         }
     }
 

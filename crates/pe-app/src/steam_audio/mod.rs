@@ -240,12 +240,13 @@ impl Drop for AudioTrial {
         emit(
             &mut self.log,
             &format!(
-                "steam audio: seconds={:.3} callbacks={} frames_min={} frames_max={} late_gaps={} callback_overruns={} \
+                "steam audio: seconds={:.3} callbacks={} no_view_callbacks={} frames_min={} frames_max={} late_gaps={} callback_overruns={} \
                  errors={} reported_xruns={} pre_mute_peak={:.6} invalid_samples={} limited_samples={} \
                  hits_received={received} hits_queued={queued} queue_drops={full} gate_or_cap_drops={} \
                  voice_rejects={} voices_stolen={} peak_voices={} onset_samples_dropped={}",
                 report.seconds,
                 m.callbacks,
+                m.no_view_callbacks,
                 if m.frames_max > 0 { m.frames_min } else { 0 },
                 m.frames_max,
                 m.late,
@@ -296,6 +297,8 @@ struct Metrics {
     onset: Histogram,
     backend: Histogram,
     callbacks: u64,
+    /// Callbacks before the first view: voices only, and in none of the other counters.
+    no_view_callbacks: u64,
     frames_min: usize,
     frames_max: usize,
     late: u64,
@@ -337,16 +340,21 @@ impl Callback {
         if let Ok(listener) = self.listener.try_lock() {
             self.listener_pose = *listener;
         }
-        let Some(listener) = self.listener_pose else { return };
+        // `None` until the first view draws (VR still starting, or being retried): voices play centred until then, and
+        // the run's clock and counters wait for it.
+        let listener = self.listener_pose;
         let frames = output.len() / self.channels;
         if frames == 0 {
             return;
         }
-        if self.clock.is_none() {
-            self.mix.place_synthetic(listener.pos, self.synthetic_count);
-        }
-        let recording = start.duration_since(*self.clock.get_or_insert(start)) >= WARMUP;
+        let recording = listener.is_some_and(|listener| {
+            if self.clock.is_none() {
+                self.mix.place_synthetic(listener.pos, self.synthetic_count);
+            }
+            start.duration_since(*self.clock.get_or_insert(start)) >= WARMUP
+        });
         let stats = self.metrics.as_mut().expect("callback still owns its metrics");
+        stats.no_view_callbacks += u64::from(listener.is_none());
         if recording {
             stats.callbacks += 1;
             if stats.frames_max == 0 {
@@ -368,10 +376,14 @@ impl Callback {
         for frame in output.chunks_exact_mut(self.channels) {
             if self.cursor == BLOCK {
                 let dsp_start = Instant::now();
-                for hit in self.impacts.try_iter().take(MAX_ADMITS_PER_BLOCK) {
-                    self.mix.admit(hit, listener.pos);
+                if let Some(listener) = listener {
+                    for hit in self.impacts.try_iter().take(MAX_ADMITS_PER_BLOCK) {
+                        self.mix.admit(hit, listener.pos);
+                    }
+                    self.mix.render(listener);
+                } else {
+                    self.mix.render_unplaced();
                 }
-                self.mix.render(listener);
                 if recording {
                     let dsp_us = micros(dsp_start.elapsed());
                     let active_voices = self.mix.active_voices();
@@ -387,12 +399,13 @@ impl Callback {
                 self.cursor = 0;
             }
             for (channel, out) in frame.iter_mut().take(2).enumerate() {
-                let value = self.mix.stereo[self.cursor + BLOCK * channel];
-                if !value.is_finite() {
+                let at = self.cursor + BLOCK * channel;
+                let (sounds, speech) = (self.mix.stereo[at], self.mix.speech[at]);
+                if !(sounds.is_finite() && speech.is_finite()) {
                     stats.invalid_samples += u64::from(recording);
                     continue;
                 }
-                let (sample, limited) = output_sample(value);
+                let (sample, limited) = output_sample(sounds, speech);
                 if recording {
                     stats.peak = stats.peak.max(sample.abs());
                     stats.limited_samples += u64::from(limited);

@@ -24,7 +24,7 @@ use pe_xr::backend::{Backend, DepthInfo};
 use pe_xr::binding::{self, XrTargets};
 use pe_xr::guard::Guard;
 use pe_xr::hands::GraspConfig;
-use pe_xr::loader::Discovery;
+use pe_xr::loader::{Discovery, LoadError};
 use pe_xr::locomotion::MoveRing;
 use pe_xr::open::{self, NotOpened};
 use pe_xr::ring::HandRing;
@@ -77,7 +77,9 @@ pub struct VrSink {
 /// [`RenderLog::WINDOW_S`] with `PE_XR_LOG=1` (the kit sets it), beside pe-xr's frame phases, and one for the run at
 /// the end (the friend's VR stall on NVIDIA 620.73, @ticket:primordial-engine/pe-app-on-linux-wivrn-55-ms-per-frame-stall-afte).
 /// The simulation runs on its own thread, so its share here is what reached the frame: the views it published since
-/// the last frame and the frames they re-simulated after rollbacks. The tick trace has its time per second.
+/// the last frame and the frames they re-simulated after rollbacks. The tick trace has its time per second. Each
+/// window's line ends with the display layer's corrections, extrapolation misses, frames drawn past the newest view and
+/// jumps out of view in that window, which the end report gives only for the whole run (the 12-21 test's point 14).
 struct RenderLog {
     on: bool,
     since: Option<Instant>,
@@ -89,6 +91,10 @@ struct RenderLog {
     /// The newest view's `frames_resimulated` at the last drawn frame: a replica's counters are totals since it
     /// started, so a frame's share is the difference (@shader-reviewer's Medium on 14f12b0b).
     resimulated_total: Option<u64>,
+    /// The display layer's counters at the last drawn frame (cumulative), and the window's share of four of them:
+    /// corrections, extrapolation misses, drawn past newest, jumps out of view.
+    display_last: Option<pe_render::display::DisplayCounters>,
+    display_window: [u64; 4],
 }
 
 impl RenderLog {
@@ -106,15 +112,33 @@ impl RenderLog {
             uploads: [0; 2],
             writes: [0; 2],
             resimulated_total: None,
+            display_last: None,
+            display_window: [0; 4],
         }
     }
 
     /// One drawn frame: `views` published since the last, the newest with the replica's total of frames re-simulated
     /// (`None` without a new view). A total below the last (a replica made again at a rejoin) counts from zero.
-    fn frame(&mut self, st: &pe_render::scene::FrameStats, views: usize, total: Option<u64>) -> Option<String> {
+    fn frame(
+        &mut self,
+        st: &pe_render::scene::FrameStats,
+        views: usize,
+        total: Option<u64>,
+        display: &pe_render::display::DisplayCounters,
+    ) -> Option<String> {
         if !self.on {
             return None;
         }
+        let four = |c: &pe_render::display::DisplayCounters| {
+            [c.corrections, c.extrapolation_misses, c.drawn_past_newest, c.jumps_out_of_view]
+        };
+        let now4 = four(display);
+        // Cumulative, but a mode change can start them over (the own hands' window): a smaller value counts from zero.
+        let last4 = self.display_last.as_ref().map_or([0; 4], four);
+        for k in 0..4 {
+            self.display_window[k] += if now4[k] >= last4[k] { now4[k] - last4[k] } else { now4[k] };
+        }
+        self.display_last = Some(*display);
         let resimulated = match (total, self.resimulated_total) {
             (Some(t), Some(prev)) if t >= prev => t - prev,
             (Some(t), Some(_)) => t,
@@ -144,7 +168,13 @@ impl RenderLog {
         if now.duration_since(since).as_secs_f64() < Self::WINDOW_S {
             return None;
         }
-        let line = Self::line("over", &self.window, self.uploads[0], self.writes[0]);
+        let [corrections, misses, past, jumps] = self.display_window;
+        let line = format!(
+            "{}; display: corrections {corrections}, extrapolation misses {misses}, drawn past newest {past}, \
+             jumps out of view {jumps}",
+            Self::line("over", &self.window, self.uploads[0], self.writes[0])
+        );
+        self.display_window = [0; 4];
         self.window = Default::default();
         (self.uploads[0], self.writes[0]) = (0, 0);
         self.since = Some(now);
@@ -492,7 +522,8 @@ impl FrameSink for VrSink {
         };
         let stats = self.renderer.render_stereo(&presented.scene, cameras, &target);
         let total = batch.views.last().map(|v| v.counters.frames_resimulated);
-        if let Some(line) = self.render_log.frame(&stats, batch.views.len(), total) {
+        let display = self.presenter.display().counters();
+        if let Some(line) = self.render_log.frame(&stats, batch.views.len(), total, &display) {
             crate::out!("{line}");
         }
         #[cfg(feature = "steam-audio-trial")]
@@ -726,6 +757,16 @@ pub enum NotStarted {
     Thread(std::io::Error),
 }
 
+impl NotStarted {
+    /// Whether VR is worth trying again without the player asking for it: a registered runtime may only not be ready yet
+    /// (the headset asleep, SteamVR starting). With none registered there is usually no VR on this machine. WiVRn is the
+    /// exception: it registers itself only while a headset is connected, so the kit's launcher passes `--vr`, which keeps
+    /// trying, where WiVRn is installed.
+    pub fn may_start_later(&self) -> bool {
+        !matches!(self, Self::NotOpened(NotOpened::Runtime(LoadError::NoRuntimeRegistered(_))))
+    }
+}
+
 impl fmt::Display for NotStarted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -741,8 +782,9 @@ impl fmt::Display for NotStarted {
 /// simulation thread.
 /// What the headset's sink draws with: the presenter, the renderer's settings, where effects go, and
 /// `view_capture`'s queue when an agent may capture (api.md 8).
-/// VR's simulate-ahead (B, [`crate::shown::simulate_ahead`]; the user's option of 2026-12-09, off by default): the
-/// session's display delay and the world's rate, from which each setting of the switch gets its drawn-time rule.
+/// VR's simulate-ahead (B, [`crate::shown::simulate_ahead`]; the user's option of 2026-12-09, on by default since
+/// 2026-12-21): the session's display delay and the world's rate, from which each setting of the switch gets its
+/// drawn-time rule.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ahead {
     pub delay: std::time::Duration,
@@ -839,12 +881,39 @@ mod tests {
         let mut log = RenderLog::new(true);
         let st = pe_render::scene::FrameStats::default();
         for total in [Some(10), Some(25), None, Some(25), Some(4)] {
-            let _ = log.frame(&st, 1, total);
+            let _ = log.frame(&st, 1, total, &pe_render::display::DisplayCounters::default());
         }
         // Shares: 0 (no earlier total), 15, 0, 0, 4.
         let s = log.run[7].summary();
         assert_eq!((s.count, s.max), (5, 15.0));
         assert!((s.mean - 19.0 / 5.0).abs() < 1e-9, "{s:?}");
+    }
+    /// (12-21 point 14) Each window's line ends with the display layer's counters for that window: the change in the
+    /// cumulative counters since the last frame, a smaller value (counters started over) counting from zero.
+    #[test]
+    fn the_render_log_window_line_carries_the_windows_display_counters() {
+        let mut log = RenderLog::new(true);
+        let st = pe_render::scene::FrameStats::default();
+        let c = |corrections, misses, past, jumps| pe_render::display::DisplayCounters {
+            corrections,
+            extrapolation_misses: misses,
+            drawn_past_newest: past,
+            jumps_out_of_view: jumps,
+            ..Default::default()
+        };
+        assert_eq!(log.frame(&st, 1, None, &c(3, 1, 0, 0)), None);
+        assert_eq!(log.frame(&st, 1, None, &c(7, 1, 5, 1)), None);
+        // Started over (a mode change): 2 corrections count from zero.
+        assert_eq!(log.frame(&st, 1, None, &c(2, 1, 5, 1)), None);
+        log.since = Some(Instant::now() - std::time::Duration::from_secs(6));
+        let line = log.frame(&st, 1, None, &c(4, 3, 9, 1)).expect("the window's line");
+        let want = "; display: corrections 11, extrapolation misses 3, drawn past newest 9, jumps out of view 1";
+        assert!(line.ends_with(want), "{line}");
+        // The next window starts from nothing.
+        log.since = Some(Instant::now() - std::time::Duration::from_secs(6));
+        let line = log.frame(&st, 1, None, &c(4, 3, 9, 1)).expect("the next window's line");
+        let want = "corrections 0, extrapolation misses 0, drawn past newest 0, jumps out of view 0";
+        assert!(line.ends_with(want), "{line}");
     }
     use std::sync::atomic::AtomicU32;
 
@@ -1107,6 +1176,18 @@ mod tests {
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("VR started without a runtime"),
         }
+    }
+
+    /// The 12-21 test's friend had no OpenXR runtime and sat through retries that couldn't work; the retry stays for
+    /// every state that can still change (the joiner's headset off or asleep).
+    #[test]
+    fn vr_is_worth_retrying_unless_no_runtime_is_registered() {
+        let later = |e: NotOpened| NotStarted::NotOpened(e).may_start_later();
+        assert!(!later(NotOpened::Runtime(LoadError::NoRuntimeRegistered("no active_runtime.json".into()))));
+        assert!(later(NotOpened::HeadsetAbsent));
+        assert!(later(NotOpened::Runtime(LoadError::NegotiationFailed("starting".into()))));
+        assert!(later(NotOpened::Runtime(LoadError::LibraryLoad { path: "a".into(), why: "busy".into() })));
+        assert!(NotStarted::Thread(std::io::Error::other("no thread")).may_start_later());
     }
 
     /// A capture is served from the frame that ended, once, and only when that frame was drawn: `render` notes the

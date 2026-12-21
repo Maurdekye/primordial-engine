@@ -1,15 +1,19 @@
 //! The re-sim debug display (@ticket:primordial-engine/re-simulation-frame-budget-a-long-re-simulation-o; the user's
 //! requirements of 2026-11-30; replica.md 4.4): under the frame-rate label and the lag readout ([`crate::fps`]), in the
-//! window and on the wrist. Five parts, each switched on its own in Settings or with the console's
+//! window and on the wrist. Five parts, each switched on its own on Settings' Debug views page or with the console's
 //! `resim <part> on|off`, all off by default:
 //!
 //! - **Summary:** the last second's rollbacks: how many, their depth in frames and their time (average, least, most),
 //!   and the share re-stepped on the simulation thread against a thread of their own; and the predictor's costs.
-//! - **Rollbacks:** two graphs, one column per rollback, newest at the right. Above, its depth in frames; below, its
-//!   time. Pink ran on the simulation thread, violet on a thread of its own; white pips mark each point where the
-//!   present moved on before it was done (the tick's budget spent), so the gaps between them show the time.
+//! - **Rollbacks:** two graphs, one column per tick like the others (12-21 point 19), newest at the right: above, the
+//!   depth in frames of the deepest rollback that ended in that tick; below, the time of the longest. A tick that ended
+//!   none is empty. Pink ran on the simulation thread, violet on a thread of its own; white pips mark each point where
+//!   the present moved on before it was done (the tick's budget spent), so the gaps between them show the time.
 //! - **MSPT:** one column per tick, the tick's milliseconds per frame advanced, with a yellow line at the tick budget,
-//!   1000 / the world's rate (8.3 ms at 120 Hz). Red columns are over it.
+//!   1000 / the world's rate (8.3 ms at 120 Hz). Green is a tick within it, red one over it. A tick that re-stepped a
+//!   rollback on the simulation thread, whether the rollback ended in it or goes on, is dark pink within the budget and
+//!   bright pink over it (12-21 point 14), so what the time went on shows. A white line is the mean of up to a second's
+//!   ticks before each column.
 //! - **Rollback state:** one column per tick; each re-simulation under way is a dark pixel at how many frames behind the
 //!   present it is (dark pink on the simulation thread, dark violet on its own), brighter with more awake bodies (a
 //!   rough measure of its cost), so a re-simulation draws a line down to the floor. Each late change reported is a
@@ -17,6 +21,10 @@
 //! - **Player drift:** one column per tick; each player is a pixel at how far their newest stamp received is ahead of
 //!   (above) or behind (below) mine, in frames, mine on the middle line. There is no agreed "now": these are this
 //!   machine's view. The legend names each player's colour.
+//!
+//! Each graph sits in its own frame (pe-render's `graph_frame`; 12-21 points 17, 18 and 20): its caption directly above
+//! it, wrapped rather than cut, its scale down the left side (0, half and the top, in its unit) with faint rules, and
+//! ticks ago along the bottom, the oldest with the time the shown ticks span. The summary stays on its own above them.
 //!
 //! The simulation thread feeds it each tick ([`ResimSink`]) from S2's `resim_report` (v1.32); the UI draws the images
 //! at most every [`REDRAW_MS`], and only while a part is on.
@@ -26,12 +34,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use glam::DVec3;
+use pe_render::graph_frame::{Framed, GraphFrame, round_top, side_scale};
 use pe_render::menu::{MenuPanel, PanelSpec};
 use pe_render::pose::WorldPose;
 use pe_render::scene::{Overlay, OverlayImage};
 use pe_seams::{HostTime, MemberKey, Resim, ResimReport, ResimRunning};
 
-/// Columns kept and drawn: one per rollback, or one per tick.
+/// Columns kept and drawn: one per tick, in every graph (12-21 point 19).
 pub const WIDTH: usize = 240;
 /// Each graph's height, pixels.
 pub const HEIGHT: usize = 60;
@@ -62,7 +71,7 @@ impl Part {
         }
     }
 
-    /// Its name on the Settings page and in what the console says.
+    /// Its name on the Debug views page and in what the console says.
     pub fn name(self) -> &'static str {
         match self {
             Part::Summary => "Re-sim figures",
@@ -138,8 +147,17 @@ pub fn on_command_in(flags: &Flags, line: &str) -> Option<Result<String, String>
 /// One tick's column.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Tick {
+    /// When it ran, by this machine's clock (the graphs' time span along the bottom).
+    at: HostTime,
     /// The tick's milliseconds per frame the shown world advanced (at least one).
     mspt: f64,
+    /// Of the rollbacks that ended in this tick, the deepest and the longest (the depth graph's column and the time
+    /// graph's; 12-21 point 19).
+    deepest: Option<Resim>,
+    longest: Option<Resim>,
+    /// This tick re-stepped a rollback on the simulation thread: one ended in it, or is still going after it (12-21
+    /// point 14).
+    restep: bool,
     running: Vec<ResimRunning>,
     /// Each late change's frames behind the present.
     late: Vec<u64>,
@@ -169,10 +187,12 @@ pub struct Board {
     writes: u64,
     now: HostTime,
     rate_hz: u32,
-    rollbacks: VecDeque<Resim>,
     /// The last second's, for the summary.
     recent: VecDeque<(HostTime, Resim)>,
     ticks: VecDeque<Tick>,
+    /// The time the shown ticks span, once there are [`WIDTH`] of them, and when it was measured: at most once a second,
+    /// so the frames' text isn't drawn again at every redraw while ticks slip.
+    span: Option<(HostTime, f64)>,
     /// Players in the order first seen; a player's colour is its index's.
     players: Vec<MemberKey>,
     me: Option<MemberKey>,
@@ -202,9 +222,17 @@ impl Board {
         while self.swaps.front().is_some_and(|(at, _)| t.now.secs_since(*at) > 60.0) {
             self.swaps.pop_front();
         }
+        let (mut deepest, mut longest): (Option<Resim>, Option<Resim>) = (None, None);
+        let mut restep = r.running.iter().any(|e| !e.on_thread);
         for e in r.ended {
             self.recent.push_back((t.now, e.clone()));
-            push(&mut self.rollbacks, e);
+            restep |= !e.on_thread;
+            if longest.as_ref().is_none_or(|l| e.took > l.took) {
+                longest = Some(e.clone());
+            }
+            if deepest.as_ref().is_none_or(|d| e.frames > d.frames) {
+                deepest = Some(e);
+            }
         }
         while self.recent.front().is_some_and(|(at, _)| t.now.secs_since(*at) > 1.0) {
             self.recent.pop_front();
@@ -225,7 +253,10 @@ impl Board {
         }
         let mspt = t.tick_ns as f64 / 1e6 / advanced.max(1) as f64;
         let late = r.late.iter().map(|l| l.behind).collect();
-        push(&mut self.ticks, Tick { mspt, running: r.running, late, drift });
+        push(&mut self.ticks, Tick { at: t.now, mspt, deepest, longest, restep, running: r.running, late, drift });
+        if self.ticks.len() == WIDTH && self.span.is_none_or(|(at, _)| t.now.secs_since(at) >= 1.0) {
+            self.span = Some((t.now, t.now.secs_since(self.ticks[0].at).max(0.0)));
+        }
     }
 
     /// The summary's lines (the last second).
@@ -269,54 +300,100 @@ impl Board {
         lines
     }
 
-    /// Each shown graph's legend lines, and its image, in the order drawn.
+    /// Each shown graph's frame (its caption and scales), and its image, in the order drawn.
     /// `on` is each part's switch, in [`Part::ALL`]'s order.
-    pub fn graphs(&self, on: [bool; 5]) -> Vec<(Vec<String>, OverlayImage)> {
+    pub fn graphs(&self, on: [bool; 5]) -> Vec<(GraphFrame, OverlayImage)> {
         let shown = |p: Part| on[p as usize];
+        let along = self.along();
+        let framed = |caption: Vec<String>, side: Vec<(f64, String)>| GraphFrame {
+            caption,
+            side,
+            along: along.clone(),
+            aspect: HEIGHT as f64 / WIDTH as f64,
+        };
         let mut out = Vec::new();
         if shown(Part::Rollbacks) {
-            let most = self.rollbacks.iter().map(|r| r.frames).max().unwrap_or(0).max(8);
             out.push((
-                vec![
-                    format!("Rollback depth, frames (top {most}): pink main thread, violet second thread"),
-                    "White pips: the present moved on before it was done".into(),
-                ],
-                draw_rollbacks(&self.rollbacks, Measure::Frames),
+                framed(
+                    vec![
+                        "Rollback depth, frames: the deepest that ended in each tick.".into(),
+                        "Pink: simulation thread. Violet: second thread. White pips: the present moved on before it was \
+                         done."
+                            .into(),
+                    ],
+                    side_scale(rollback_top(&self.ticks, Measure::Frames)),
+                ),
+                draw_rollbacks(&self.ticks, Measure::Frames),
             ));
-            let most = self.rollbacks.iter().map(|r| r.took.as_secs_f64() * 1e3).fold(1.0, f64::max);
             out.push((
-                vec![format!("Rollback time, ms (top {most:.1})")],
-                draw_rollbacks(&self.rollbacks, Measure::Time),
+                framed(
+                    vec!["Rollback time, ms: the longest that ended in each tick.".into()],
+                    side_scale(rollback_top(&self.ticks, Measure::Time)),
+                ),
+                draw_rollbacks(&self.ticks, Measure::Time),
             ));
         }
         if shown(Part::Mspt) {
             let budget = 1000.0 / f64::from(self.rate_hz.max(1));
             out.push((
-                vec![format!("MSPT per tick; yellow line: the tick budget, {budget:.1} ms; red: over it")],
+                framed(
+                    vec![
+                        format!("MSPT, ms per frame. Yellow line: the budget, {budget:.1} ms. White: the last second's mean."),
+                        "Green: within the budget. Red: over it. Pink: a tick that re-stepped a rollback on the \
+                         simulation thread, bright when over."
+                            .into(),
+                    ],
+                    side_scale(mspt_top(&self.ticks, self.rate_hz)),
+                ),
                 draw_mspt(&self.ticks, self.rate_hz),
             ));
         }
         if shown(Part::State) {
-            let most = state_top(&self.ticks);
             out.push((
-                vec![
-                    format!("Rollback state, frames behind the present (top {most})"),
-                    "Dark pink main thread, dark violet second thread, brighter with more bodies; cyan: a late stamp"
-                        .into(),
-                ],
+                framed(
+                    vec![
+                        "Rollback state: each one under way, by its frames behind the present.".into(),
+                        "Dark pink: simulation thread. Dark violet: second thread. Brighter: more bodies. Cyan: a late \
+                         stamp."
+                            .into(),
+                    ],
+                    side_scale(state_top(&self.ticks)),
+                ),
                 draw_state(&self.ticks),
             ));
         }
         if shown(Part::Drift) {
-            let most = drift_top(&self.ticks);
-            let mut legend = vec![format!("Player drift from me, frames (top +{most}, bottom -{most})")];
-            for (i, k) in self.players.iter().enumerate() {
-                let who = if Some(*k) == self.me { "you".to_string() } else { short(k) };
-                legend.push(format!("{}: {who}", PLAYER_COLOURS[i % PLAYER_COLOURS.len()].0));
-            }
-            out.push((legend, draw_drift(&self.ticks)));
+            let top = drift_top(&self.ticks);
+            // One item with no space inside a name, so a name never wraps apart from its colour.
+            let names: Vec<String> = self
+                .players
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let who = if Some(*k) == self.me { "you".to_string() } else { short(k) };
+                    format!("{}={who}", PLAYER_COLOURS[i % PLAYER_COLOURS.len()].0)
+                })
+                .collect();
+            let caption = vec!["Player drift, frames: ahead of me is up, behind down.".into(), names.join(" ")];
+            let side = vec![(0.0, format!("-{top}")), (0.5, "0".into()), (1.0, format!("+{top}"))];
+            out.push((framed(caption, side), draw_drift(&self.ticks)));
         }
         out
+    }
+
+    /// The labels along every graph's bottom: ticks ago, and once the graph is full, the time its oldest tick ran before
+    /// its newest.
+    fn along(&self) -> Vec<(f64, String)> {
+        let oldest = match self.span {
+            Some((_, s)) => format!("-{WIDTH} ({s:.1} s)"),
+            None => format!("-{WIDTH}"),
+        };
+        vec![
+            (0.0, oldest),
+            (0.5, format!("-{} ticks", WIDTH / 2)),
+            (0.75, format!("-{}", WIDTH / 4)),
+            (1.0, "now".into()),
+        ]
     }
 
     /// A count of the simulation's writes: the UI redraws when it moved.
@@ -398,27 +475,41 @@ impl Drop for ResimSink {
 /// The gap between the stacked parts, as a share of the text panel's width.
 const GAP: f64 = 0.02;
 
-/// What the UI keeps between frames ([`crate::fps::FpsUi`]): the text panel (the summary and each graph's legend),
-/// and the graphs' images, redrawn when the board moved and [`REDRAW_MS`] passed.
+/// What the UI keeps between frames ([`crate::fps::FpsUi`]): the summary's text panel, and each graph with its frame
+/// (its caption above it and its scales; 12-21 points 17, 18 and 20), redrawn when the board moved and [`REDRAW_MS`]
+/// passed. A frame's image is made again only when its text changes.
 pub struct Display {
     board: Arc<ResimBoard>,
     text: Option<MenuPanel>,
     images: Vec<Arc<OverlayImage>>,
     lines: Vec<String>,
+    frames: Vec<(GraphFrame, Framed)>,
     drawn: Option<(u64, HostTime, [bool; 5])>,
 }
 
 impl Display {
     pub fn new(board: Arc<ResimBoard>) -> Display {
-        Display { board, text: None, images: Vec::new(), lines: Vec::new(), drawn: None }
+        Display { board, text: None, images: Vec::new(), lines: Vec::new(), frames: Vec::new(), drawn: None }
     }
 
     /// The overlays for this frame, stacked under the frame-rate label, whose pose, scale and height are given:
-    /// nothing while every part is off.
+    /// nothing while every part is off. The summary first, then each graph in its frame, its caption directly above it.
     pub fn overlays(&mut self, now: HostTime, label: &WorldPose, scale: f64, label_height: f64) -> Vec<Overlay> {
-        let on = Part::ALL.map(shown);
+        self.overlays_for(Part::ALL.map(shown), now, label, scale, label_height)
+    }
+
+    /// [`Display::overlays`] with the parts `on` given (tests leave the process's switches alone).
+    fn overlays_for(
+        &mut self,
+        on: [bool; 5],
+        now: HostTime,
+        label: &WorldPose,
+        scale: f64,
+        label_height: f64,
+    ) -> Vec<Overlay> {
         if !on.iter().any(|x| *x) {
             (self.text, self.drawn) = (None, None);
+            self.frames.clear();
             return Vec::new();
         }
         let writes = self.board.with(Board::writes);
@@ -426,33 +517,49 @@ impl Display {
             .drawn
             .is_none_or(|(w, at, was)| was != on || (w != writes && now.secs_since(at) * 1e3 >= REDRAW_MS as f64));
         if due {
-            let (mut lines, graphs) = self.board.with(|b| {
+            let (lines, graphs) = self.board.with(|b| {
                 let lines = if on[Part::Summary as usize] { b.summary() } else { Vec::new() };
                 (lines, b.graphs(on))
             });
             self.images.clear();
-            for (legend, image) in graphs {
-                lines.extend(legend);
+            let mut frames = Vec::with_capacity(graphs.len());
+            for (spec, image) in graphs {
+                let kept = self.frames.iter().position(|(s, _)| *s == spec).map(|k| self.frames.swap_remove(k));
+                frames.push(kept.unwrap_or_else(|| {
+                    let f = pe_render::graph_frame::frame(&spec);
+                    (spec, f)
+                }));
                 self.images.push(Arc::new(image));
             }
+            self.frames = frames;
             self.lines = lines;
             self.drawn = Some((writes, now, on));
         }
         let down = |pose: &WorldPose, by: f64| pose.moved(pose.rot * DVec3::new(0.0, -by, 0.0));
-        let spec = PanelSpec { lines: self.lines.clone(), ..Default::default() };
         let mut out = Vec::new();
+        let spec = PanelSpec { lines: self.lines.clone(), ..Default::default() };
         let p = self.text.get_or_insert_with(|| MenuPanel::new(spec.clone(), *label, scale));
         (p.spec, p.scale) = (spec, scale);
         let [w, h] = p.size();
-        let mut y = label_height / 2.0 + GAP * w + h / 2.0;
-        p.pose = down(label, y);
-        out.push(p.overlay(None, None));
-        y += h / 2.0;
-        let gh = w * HEIGHT as f64 / WIDTH as f64;
-        for image in &self.images {
-            y += GAP * w + gh / 2.0;
-            out.push(Overlay { image: image.clone(), pose: down(label, y), size: [w as f32, gh as f32] });
-            y += gh / 2.0;
+        let mut y = label_height / 2.0;
+        if !self.lines.is_empty() {
+            y += GAP * w + h / 2.0;
+            p.pose = down(label, y);
+            out.push(p.overlay(None, None));
+            y += h / 2.0;
+        }
+        for ((_, f), image) in self.frames.iter().zip(&self.images) {
+            let fh = w * f64::from(f.image.height) / f64::from(f.image.width);
+            y += GAP * w + fh / 2.0;
+            let at = down(label, y);
+            out.push(Overlay { image: f.image.clone(), pose: at, size: [w as f32, fh as f32] });
+            // The graph over its plot, a hair in front so it draws over the frame's rules.
+            let [l, t, r, b] = f.plot;
+            let (cx, cy) = (((l + r) / 2.0 - 0.5) * w, (0.5 - (t + b) / 2.0) * fh);
+            let pose = at.moved(at.rot * DVec3::new(cx, cy, 0.0005 * scale));
+            let size = [((r - l) * w) as f32, ((b - t) * fh) as f32];
+            out.push(Overlay { image: image.clone(), pose, size });
+            y += fh / 2.0;
         }
         out
     }
@@ -463,11 +570,14 @@ impl Display {
 type Rgb = [u8; 3];
 const BACKGROUND: [u8; 4] = [12, 12, 16, 200];
 const MAIN: Rgb = [235, 95, 160];
+/// A tick within the budget that re-stepped a rollback on the simulation thread; one over it is [`MAIN`].
+const RESTEP_WITHIN: Rgb = [150, 60, 105];
 const THREAD: Rgb = [155, 105, 240];
 const PIP: Rgb = [255, 255, 255];
 const UNDER: Rgb = [90, 200, 110];
 const OVER: Rgb = [235, 70, 60];
 const LINE: Rgb = [240, 210, 60];
+const MEAN: Rgb = [245, 245, 245];
 const DARK_MAIN: Rgb = [110, 25, 65];
 const DARK_THREAD: Rgb = [65, 35, 120];
 const LATE: Rgb = [90, 240, 255];
@@ -526,48 +636,100 @@ enum Measure {
     Time,
 }
 
-fn draw_rollbacks(rollbacks: &VecDeque<Resim>, m: Measure) -> OverlayImage {
-    let value = |frames: u64, took: std::time::Duration| match m {
+/// A rollback's value in a graph's measure.
+fn rollback_value(frames: u64, took: std::time::Duration, m: Measure) -> f64 {
+    match m {
         Measure::Frames => frames as f64,
         Measure::Time => took.as_secs_f64() * 1e3,
+    }
+}
+
+/// A tick's rollback in a graph's measure: its deepest, or its longest.
+fn rollback_of(t: &Tick, m: Measure) -> Option<&Resim> {
+    match m {
+        Measure::Frames => t.deepest.as_ref(),
+        Measure::Time => t.longest.as_ref(),
+    }
+}
+
+/// The rollback graph's top: round, over the deepest (or longest) shown, at least 8 frames or 1 ms.
+fn rollback_top(ticks: &VecDeque<Tick>, m: Measure) -> f64 {
+    let floor = match m {
+        Measure::Frames => 8.0,
+        Measure::Time => 1.0,
     };
-    let top = match m {
-        Measure::Frames => rollbacks.iter().map(|r| r.frames as f64).fold(8.0, f64::max),
-        Measure::Time => rollbacks.iter().map(|r| r.took.as_secs_f64() * 1e3).fold(1.0, f64::max),
-    };
+    round_top(
+        ticks
+            .iter()
+            .filter_map(|t| rollback_of(t, m))
+            .map(|r| rollback_value(r.frames, r.took, m))
+            .fold(floor, f64::max),
+    )
+}
+
+/// One column per tick (12-21 point 19): the deepest (or longest) rollback that ended in it, coloured by its thread, with a pip at
+/// each point the present moved on before it was done; an empty column for a tick that ended none.
+fn draw_rollbacks(ticks: &VecDeque<Tick>, m: Measure) -> OverlayImage {
+    let top = rollback_top(ticks, m);
     let mut c = Canvas::new();
-    let x0 = first_x(rollbacks.len());
-    for (i, r) in rollbacks.iter().enumerate() {
+    let x0 = first_x(ticks.len());
+    for (i, t) in ticks.iter().enumerate() {
+        let Some(r) = rollback_of(t, m) else { continue };
         let x = x0 + i;
         let colour = if r.on_thread { THREAD } else { MAIN };
-        c.bar(x, px(value(r.frames, r.took), top), colour);
+        c.bar(x, px(rollback_value(r.frames, r.took, m), top), colour);
         for (frames, took) in &r.yields {
-            let y = px(value(*frames, *took), top);
+            let y = px(rollback_value(*frames, *took, m), top);
             c.set(x, y.saturating_sub(1), PIP);
         }
     }
     c.0
 }
 
+/// The MSPT graph's top: round, over one and a half budgets and the tallest column.
+fn mspt_top(ticks: &VecDeque<Tick>, rate_hz: u32) -> f64 {
+    let budget = 1000.0 / f64::from(rate_hz.max(1));
+    round_top(ticks.iter().map(|t| t.mspt).fold(budget * 1.5, f64::max))
+}
+
+/// One column per tick: green within the budget, red over it, or for a tick that re-stepped a rollback on the simulation
+/// thread (12-21 point 14), dark pink within it and bright pink over it; the yellow budget line; and a white line at the
+/// mean MSPT of the ticks in the second before each column (fewer at the start).
 fn draw_mspt(ticks: &VecDeque<Tick>, rate_hz: u32) -> OverlayImage {
     let budget = 1000.0 / f64::from(rate_hz.max(1));
-    let top = ticks.iter().map(|t| t.mspt).fold(budget * 1.5, f64::max);
+    let top = mspt_top(ticks, rate_hz);
     let mut c = Canvas::new();
     let x0 = first_x(ticks.len());
     for (i, t) in ticks.iter().enumerate() {
-        c.bar(x0 + i, px(t.mspt, top), if t.mspt > budget { OVER } else { UNDER });
+        let colour = match (t.restep, t.mspt > budget) {
+            (true, true) => MAIN,
+            (true, false) => RESTEP_WITHIN,
+            (false, true) => OVER,
+            (false, false) => UNDER,
+        };
+        c.bar(x0 + i, px(t.mspt, top), colour);
     }
     let line = px(budget, top).saturating_sub(1);
     for x in 0..WIDTH {
         c.set(x, line, LINE);
     }
+    let (mut from, mut sum) = (0, 0.0);
+    for (i, t) in ticks.iter().enumerate() {
+        sum += t.mspt;
+        while t.at.secs_since(ticks[from].at) > 1.0 {
+            sum -= ticks[from].mspt;
+            from += 1;
+        }
+        let mean = sum / (i + 1 - from) as f64;
+        c.set(x0 + i, px(mean, top).saturating_sub(1), MEAN);
+    }
     c.0
 }
 
-fn state_top(ticks: &VecDeque<Tick>) -> u64 {
+fn state_top(ticks: &VecDeque<Tick>) -> f64 {
     let running = ticks.iter().flat_map(|t| t.running.iter().map(|r| r.behind));
     let late = ticks.iter().flat_map(|t| t.late.iter().copied());
-    running.chain(late).max().unwrap_or(0).max(8)
+    round_top(running.chain(late).max().unwrap_or(0).max(8) as f64)
 }
 
 /// Dark at no bodies, its full colour at a thousand or more (on a log scale).
@@ -578,7 +740,7 @@ fn brightened(dark: Rgb, objects: u32) -> Rgb {
 }
 
 fn draw_state(ticks: &VecDeque<Tick>) -> OverlayImage {
-    let top = state_top(ticks) as f64;
+    let top = state_top(ticks);
     let mut c = Canvas::new();
     let x0 = first_x(ticks.len());
     for (i, t) in ticks.iter().enumerate() {
@@ -593,12 +755,12 @@ fn draw_state(ticks: &VecDeque<Tick>) -> OverlayImage {
     c.0
 }
 
-fn drift_top(ticks: &VecDeque<Tick>) -> i64 {
-    ticks.iter().flat_map(|t| t.drift.iter().map(|d| d.1.abs())).max().unwrap_or(0).max(8)
+fn drift_top(ticks: &VecDeque<Tick>) -> f64 {
+    round_top(ticks.iter().flat_map(|t| t.drift.iter().map(|d| d.1.abs())).max().unwrap_or(0).max(8) as f64)
 }
 
 fn draw_drift(ticks: &VecDeque<Tick>) -> OverlayImage {
-    let top = drift_top(ticks) as f64;
+    let top = drift_top(ticks);
     let mid = HEIGHT / 2;
     let mut c = Canvas::new();
     for x in 0..WIDTH {
@@ -708,30 +870,86 @@ mod tests {
         assert_eq!(b.summary()[0], "Rollbacks last second: none");
     }
 
+    /// (12-21 point 19) One column per tick, as the other graphs: a tick's deepest finished rollback (its longest, in
+    /// the time graph), coloured by its thread with a pip at each yield, and an empty column for a tick that finished none. Red before: one column per
+    /// rollback, so a quiet tick took no column.
     #[test]
-    fn a_rollback_is_one_column_coloured_by_its_thread_with_a_pip_at_each_yield() {
-        let rollbacks: VecDeque<Resim> =
-            [resim(8, 10, false, vec![(4, Duration::from_millis(5))]), resim(4, 5, true, vec![])].into();
-        let img = draw_rollbacks(&rollbacks, Measure::Frames);
-        let (main_x, thread_x) = (WIDTH - 2, WIDTH - 1);
+    fn a_rollback_is_its_tick_s_column_coloured_by_its_thread_with_a_pip_at_each_yield() {
+        let mut b = Board::default();
+        let ended = vec![resim(2, 20, true, vec![]), resim(8, 10, false, vec![(4, Duration::from_millis(5))])];
+        b.tick(
+            ResimTick {
+                now: at(0),
+                rate_hz: 60,
+                report: ResimReport { ended, ..Default::default() },
+                ..Default::default()
+            },
+            1,
+        );
+        b.tick(ResimTick { now: at(16), rate_hz: 60, ..Default::default() }, 1);
+        let ended = vec![resim(4, 5, true, vec![])];
+        b.tick(
+            ResimTick {
+                now: at(33),
+                rate_hz: 60,
+                report: ResimReport { ended, ..Default::default() },
+                ..Default::default()
+            },
+            1,
+        );
+        let img = draw_rollbacks(&b.ticks, Measure::Frames);
+        let (main_x, quiet_x, thread_x) = (WIDTH - 3, WIDTH - 2, WIDTH - 1);
+        assert_eq!(pixel(&img, quiet_x, 0)[..], BACKGROUND, "the quiet tick has its own empty column");
         assert_eq!(pixel(&img, main_x, 0)[..3], MAIN);
         assert_eq!(pixel(&img, main_x, HEIGHT - 1)[..3], MAIN, "the deepest reaches the top");
         assert_eq!(pixel(&img, main_x, HEIGHT / 2 - 1)[..3], PIP, "half way, where the present moved on");
         assert_eq!(pixel(&img, thread_x, HEIGHT / 2 - 1)[..3], THREAD);
         assert_eq!(pixel(&img, thread_x, HEIGHT / 2)[..], BACKGROUND, "half the height");
         assert_eq!(pixel(&img, 0, 0)[..], BACKGROUND, "no older columns");
+        let time = draw_rollbacks(&b.ticks, Measure::Time);
+        assert_eq!(pixel(&time, main_x, HEIGHT - 1)[..3], THREAD, "the time graph's column is the longest, 20 ms");
     }
 
+    /// Green within the budget, red over it; (12-21 point 14) a tick that re-stepped a rollback on the simulation thread
+    /// is pink, bright over the budget; and a white line marks the mean of the second before.
     #[test]
-    fn mspt_columns_are_red_over_the_budget_line() {
-        let ticks: VecDeque<Tick> =
-            [Tick { mspt: 4.0, ..Tick::default() }, Tick { mspt: 12.0, ..Tick::default() }].into();
+    fn mspt_columns_show_the_budget_and_which_ticks_re_stepped() {
+        let ticks: VecDeque<Tick> = [
+            Tick { at: at(0), mspt: 4.0, ..Tick::default() },
+            Tick { at: at(8), mspt: 12.0, ..Tick::default() },
+            Tick { at: at(16), mspt: 12.0, restep: true, ..Tick::default() },
+            Tick { at: at(24), mspt: 4.0, restep: true, ..Tick::default() },
+            Tick { at: at(32), mspt: 4.0, ..Tick::default() },
+        ]
+        .into();
         let img = draw_mspt(&ticks, 120);
-        assert_eq!(pixel(&img, WIDTH - 2, 0)[..3], UNDER);
-        assert_eq!(pixel(&img, WIDTH - 1, 0)[..3], OVER);
-        // The top is 1.5 budgets (12.5 ms): the line at 8.3 ms, two thirds up.
-        let line = px(1000.0 / 120.0, 12.5) - 1;
-        assert_eq!(pixel(&img, 0, line)[..3], LINE);
+        assert_eq!(pixel(&img, WIDTH - 5, 0)[..3], UNDER);
+        assert_eq!(pixel(&img, WIDTH - 4, 0)[..3], OVER);
+        assert_eq!(pixel(&img, WIDTH - 3, 0)[..3], MAIN, "re-stepped, over the budget");
+        assert_eq!(pixel(&img, WIDTH - 2, 0)[..3], RESTEP_WITHIN, "re-stepped, within it");
+        // The top is 20 ms: the next round number over 1.5 budgets (12.5 ms).
+        assert_eq!(pixel(&img, WIDTH - 1, px(7.2, 20.0) - 1)[..3], MEAN, "the mean of the five");
+        assert_eq!(pixel(&img, 0, px(1000.0 / 120.0, 20.0) - 1)[..3], LINE);
+    }
+
+    /// (12-21 point 14) A rollback spread over several ticks marks every one of them, not only the one it ended in; one
+    /// on a thread of its own marks none.
+    #[test]
+    fn every_tick_of_a_rollback_on_the_simulation_thread_is_marked() {
+        let mut b = Board::default();
+        let running = |on_thread| vec![ResimRunning { on_thread, behind: 8, objects: 0 }];
+        for (k, report) in [
+            ResimReport { running: running(false), ..Default::default() },
+            ResimReport { ended: vec![resim(8, 10, false, vec![])], ..Default::default() },
+            ResimReport { running: running(true), ..Default::default() },
+            ResimReport { ended: vec![resim(8, 10, true, vec![])], ..Default::default() },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            b.tick(ResimTick { now: at(k as i64 * 16), rate_hz: 60, report, ..Default::default() }, 1);
+        }
+        assert_eq!(b.ticks.iter().map(|t| t.restep).collect::<Vec<_>>(), [true, true, false, false]);
     }
 
     #[test]
@@ -763,7 +981,46 @@ mod tests {
         assert_eq!(pixel(&img, x, HEIGHT / 2)[..3], PLAYER_COLOURS[0].1);
         assert_eq!(pixel(&img, x, HEIGHT - 1)[..3], PLAYER_COLOURS[1].1, "8 ahead: the top");
         assert_eq!(pixel(&img, x, 0)[..3], PLAYER_COLOURS[2].1, "8 behind: the bottom");
-        let legend = b.graphs([false, false, false, false, true]).into_iter().last().unwrap().0;
-        assert_eq!(legend[1..], ["red: you".to_string(), "green: 020202".into(), "blue: 030303".into()]);
+        let frame = b.graphs([false, false, false, false, true]).into_iter().last().unwrap().0;
+        assert_eq!(frame.caption[1], "red=you green=020202 blue=030303");
+        assert_eq!(frame.side.last().unwrap().1, "+8");
+    }
+
+    /// (12-21 points 17 and 20) Each graph comes with its own frame: its caption and its scales (a round top,
+    /// and ticks ago along the bottom, the oldest with the time it spans once the graph is full); and the display draws each frame directly
+    /// before its graph, the graph inside the frame. Red before: one text block of every caption above bare graphs.
+    #[test]
+    fn each_graph_has_its_caption_and_scales_and_sits_in_its_frame() {
+        let mut b = Board::default();
+        let tick = |b: &mut Board, k: i64| {
+            b.tick(ResimTick { now: at(k * 25), rate_hz: 60, tick_ns: 4_000_000, ..Default::default() }, 1);
+        };
+        (0..61).for_each(|k| tick(&mut b, k));
+        assert_eq!(b.along()[0].1, "-240", "no time while the graph isn't full");
+        (61..240).for_each(|k| tick(&mut b, k));
+        let graphs = b.graphs([false, true, true, true, true]);
+        assert_eq!(graphs.len(), 5);
+        for (f, _) in &graphs {
+            assert!(!f.caption.is_empty() && f.side.len() == 3, "{f:?}");
+            assert_eq!(f.along.first().unwrap().1, "-240 (6.0 s)");
+            for pair in pe_render::graph_frame::along_spans(f).windows(2) {
+                assert!(pair[0][1] + 6 <= pair[1][0], "the bottom's labels run into each other: {pair:?}");
+            }
+            assert_eq!(f.along.last().unwrap().1, "now");
+        }
+        assert_eq!(graphs[0].0.side[2].1, "8");
+        assert_eq!(graphs[2].0.side[2].1, "40", "MSPT's top: round, over 1.5 budgets at 60 Hz (25 ms)");
+        assert!(graphs[2].0.caption[0].starts_with("MSPT"));
+        let mut d = Display::new(Arc::new(ResimBoard(Mutex::new(b))));
+        let label = WorldPose { pos: pe_seams::Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let o = d.overlays_for([false, false, true, true, false], at(10_000), &label, 1.0, 0.02);
+        assert_eq!(o.len(), 4, "a frame then its graph, twice; no summary panel without the summary");
+        for pair in o.chunks(2) {
+            let (frame, graph) = (&pair[0], &pair[1]);
+            assert!(graph.size[0] < frame.size[0] && graph.size[1] < frame.size[1], "inside its frame");
+            let dy = (graph.pose.pos - frame.pose.pos).0[1];
+            assert!(dy.abs() < f64::from(frame.size[1]) / 2.0, "within its frame's height: {dy}");
+        }
+        assert!((o[2].pose.pos - o[1].pose.pos).0[1] < 0.0, "the second frame below the first graph");
     }
 }

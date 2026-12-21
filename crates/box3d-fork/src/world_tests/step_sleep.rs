@@ -397,3 +397,59 @@ fn enable_sleep_noop_unlock() {
     assert!(!body_is_sleep_enabled(&world, body_id));
     assert!(!world.locked);
 }
+
+/// Under the canonical rules (re-solve step 4), an island owing a split splits once ANY of its bodies has rested for
+/// `TIME_TO_SLEEP`, as upstream's split candidate does, so its resting part sleeps while another part keeps moving.
+/// The rule was "every body rested", and a pile that touched once stayed one awake group while any member moved
+/// (the 12-21 two-player test, points 4, 5 and 13).
+#[test]
+fn canonical_an_island_splits_off_its_resting_part_while_another_part_keeps_moving() {
+    use crate::body::{body_set_linear_velocity, is_body_awake};
+    use crate::math_functions::Vec3;
+
+    let mut world = World::new(&default_world_def());
+    world.canonical_contact_order = true;
+
+    let mut ground_def = default_body_def();
+    ground_def.type_ = BodyType::Static;
+    ground_def.position = Pos { x: 0.0 as _, y: -0.5 as _, z: 0.0 as _ };
+    let ground = create_body(&mut world, &ground_def);
+    let gs = create_hull_shape(&mut world, ground, &default_shape_def(), &make_box_hull(200.0, 0.5, 200.0).base);
+    world.shapes[(gs.index1 - 1) as usize].canonical_key = (1, 1);
+
+    // Two cubes side by side, overlapping slightly so they touch and share an island.
+    let cube = make_cube_hull(0.5);
+    let mut cube_shape = default_shape_def();
+    cube_shape.density = 1.0;
+    let mut ids = Vec::new();
+    let mut indices = Vec::new();
+    for (i, x) in [0.0f32, 0.98].into_iter().enumerate() {
+        let mut def = default_body_def();
+        def.type_ = BodyType::Dynamic;
+        def.position = Pos { x: x as _, y: 0.5 as _, z: 0.0 as _ };
+        let id = create_body(&mut world, &def);
+        let s = create_hull_shape(&mut world, id, &cube_shape, &cube.base);
+        world.shapes[(s.index1 - 1) as usize].canonical_key = (2 + i as u128, 1);
+        ids.push(id);
+        indices.push(crate::body::get_body_full_id(&world, id));
+    }
+    world.step(1.0 / 60.0, 4);
+    let island = world.bodies[indices[0] as usize].island_id;
+    assert_ne!(island, NULL_INDEX);
+    assert_eq!(island, world.bodies[indices[1] as usize].island_id, "the touching cubes share an island");
+
+    // The second cube slides away and never stops: the contact ends (a split is owed) and the island keeps a mover.
+    let (mut split, mut rested_asleep) = (false, false);
+    for _ in 0..240 {
+        body_set_linear_velocity(&mut world, ids[1], Vec3 { x: 2.0, y: 0.0, z: 0.0 });
+        world.step(1.0 / 60.0, 4);
+        split |= world.bodies[indices[0] as usize].island_id != world.bodies[indices[1] as usize].island_id;
+        if !is_body_awake(&world, indices[0]) {
+            rested_asleep = true;
+            break;
+        }
+    }
+    assert!(split, "the island never split while one of its bodies kept moving");
+    assert!(rested_asleep, "the resting cube never fell asleep while the other kept moving");
+    assert!(is_body_awake(&world, indices[1]), "the moving cube is awake");
+}

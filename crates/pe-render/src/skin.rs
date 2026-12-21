@@ -25,6 +25,9 @@ pub struct AvatarItem {
     pub pose: FoxPose,
     /// Which palette (the asset's order); an index past the last wraps.
     pub palette: u32,
+    /// Draw nothing of this fox nearer than this to the eye, metres (0: all of it). The own fox in a headset: the
+    /// camera is in its head, and looking down puts the eye in its collar (12-21 point 1c). Shadows keep it all.
+    pub near_clip: f32,
 }
 
 #[repr(C)]
@@ -32,7 +35,9 @@ pub struct AvatarItem {
 struct AvatarSlot {
     first_joint: u32,
     first_color: u32,
-    _pad: [u32; 2],
+    /// The near clip, metres (skin.wgsl reads its bits).
+    near_clip: f32,
+    _pad: u32,
 }
 
 /// The skinned pipelines' shader source, single-view or multiview, after the lighting core.
@@ -96,6 +101,20 @@ pub(crate) struct SkinGpu {
     /// Scratch, kept between frames.
     matrices: Vec<pe_anim::Mat4>,
     slots_scratch: Vec<AvatarSlot>,
+}
+
+/// Per vertex: whether the forearms, hands and fingers move it more than the rest of the body does. The own fox's
+/// near clip leaves these drawn, so a hand brought to the eyes doesn't dissolve.
+fn forearm_or_hand(asset: &AvatarAsset) -> Vec<bool> {
+    let skel = &asset.skeleton;
+    let roots = ["leftLowerArm", "rightLowerArm"].map(|n| skel.find(n));
+    let arm: Vec<bool> = (0..skel.len())
+        .map(|j| std::iter::successors(Some(j), |&k| skel.parent(k)).any(|k| roots.contains(&Some(k))))
+        .collect();
+    let share = |v: &crate::avatar::SkinVertex| -> f32 {
+        v.joints.iter().zip(&v.weights).filter(|(j, _)| arm[**j as usize]).map(|(_, w)| w).sum()
+    };
+    asset.vertices.iter().map(|v| share(v) > 0.5).collect()
 }
 
 impl SkinGpu {
@@ -168,8 +187,12 @@ impl SkinGpu {
             })
             .collect();
         let colors = init_buffer(device, "skin colours", bytemuck::cast_slice(&flat), wgpu::BufferUsages::STORAGE);
-        let vb =
-            init_buffer(device, "skin vertices", bytemuck::cast_slice(&asset.vertices), wgpu::BufferUsages::VERTEX);
+        // The slot's second byte marks the vertices the near clip leaves alone (skin.wgsl).
+        let mut vertices = asset.vertices.clone();
+        for (v, keep) in vertices.iter_mut().zip(forearm_or_hand(asset)) {
+            v.slot[1] = u8::from(keep);
+        }
+        let vb = init_buffer(device, "skin vertices", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX);
         // u16 indices padded to a 4-byte multiple (a buffer's size must be).
         let mut idx = asset.indices.clone();
         if idx.len() % 2 == 1 {
@@ -246,7 +269,8 @@ impl SkinGpu {
             self.slots_scratch.push(AvatarSlot {
                 first_joint: self.matrices.len() as u32,
                 first_color: (a.palette % palettes) * self.slots,
-                _pad: [0; 2],
+                near_clip: if a.near_clip.is_finite() { a.near_clip.max(0.0) } else { 0.0 },
+                _pad: 0,
             });
             for (m, ib) in a.pose.model.iter().zip(&self.inverse_bind) {
                 self.matrices.push(mat4_mul(&root.mul(m).to_mat4(), ib));

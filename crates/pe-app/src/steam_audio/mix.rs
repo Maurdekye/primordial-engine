@@ -24,6 +24,11 @@ const DIRECT_DISTANCE_BIAS_SQ: f32 = 0.9 * 0.9;
 pub(super) const MASTER_GAIN: f32 = 0.5;
 const LIMIT_KNEE: f32 = 0.30;
 const OUTPUT_CEILING: f32 = 0.42;
+/// Voices join after the sounds' master stage above, at the level they were decoded at, so 100 % is the speaker's own
+/// level and 200 % twice it (the 12-21 two-player test: too quiet even at 200 %). The sum is only limited near full
+/// scale; sounds alone never reach this knee.
+const VOICE_KNEE: f32 = 0.70;
+const VOICE_CEILING: f32 = 0.95;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Material {
@@ -85,6 +90,8 @@ pub(super) struct Mixer {
     encoded: [f32; BLOCK * BED_CHANNELS],
     bed: [f32; BLOCK * BED_CHANNELS],
     pub stereo: [f32; BLOCK * 2],
+    /// The voices' own block, laid out as `stereo`: they skip the sounds' master stage ([`output_sample`]).
+    pub speech: [f32; BLOCK * 2],
     pub onsets: Vec<Instant>,
     pub stolen: u64,
     pub rejected: u64,
@@ -113,6 +120,7 @@ impl Mixer {
             encoded: [0.0; BLOCK * BED_CHANNELS],
             bed: [0.0; BLOCK * BED_CHANNELS],
             stereo: [0.0; BLOCK * 2],
+            speech: [0.0; BLOCK * 2],
             onsets: Vec::with_capacity(voice_cap),
             stolen: 0,
             rejected: 0,
@@ -172,8 +180,19 @@ impl Mixer {
         self.sources.len()
     }
 
+    /// A block before any view has drawn: voices only, centred ([`VoiceBus::render_unplaced`]).
+    pub fn render_unplaced(&mut self) {
+        self.stereo.fill(0.0);
+        self.speech.fill(0.0);
+        self.onsets.clear();
+        if let Some(voice) = &mut self.voice {
+            voice.render_unplaced(&mut self.speech);
+        }
+    }
+
     pub fn render(&mut self, listener: WorldPose) {
         self.stereo.fill(0.0);
+        self.speech.fill(0.0);
         self.bed.fill(0.0);
         self.sources.clear();
         self.onsets.clear();
@@ -233,7 +252,7 @@ impl Mixer {
         self.sdk.decode(orientation, &mut self.bed, &mut self.wet);
         add(&mut self.stereo, &self.wet);
         if let Some(voice) = &mut self.voice {
-            voice.render(&self.sdk, listener, &mut self.stereo);
+            voice.render(&self.sdk, listener, &mut self.speech);
         }
         if let Some(world) = &mut self.world {
             world.render(&mut self.stereo);
@@ -299,17 +318,24 @@ fn source(id: u64, index: usize, at: Pos, listener: Pos, synthetic: bool) -> Sou
     Source { id, index, relative, distance_sq, direct_rank: distance_sq, encoder: None, synthetic }
 }
 
-/// Apply bus gain and a soft knee to a finite sample before device conversion.
-pub(super) fn output_sample(raw: f32) -> (f32, bool) {
-    let gained = raw * MASTER_GAIN;
-    let limited = gained.abs() > LIMIT_KNEE;
+/// The device's sample from a finite one of the sounds (`Mixer::stereo`) and of the voices (`Mixer::speech`): the sounds
+/// under their bus gain and soft knee, the voices on top at their own level, and whether either was limited.
+pub(super) fn output_sample(sounds: f32, speech: f32) -> (f32, bool) {
+    let (sounds, sounds_limited) = soft_limit(sounds * MASTER_GAIN, LIMIT_KNEE, OUTPUT_CEILING);
+    let (output, limited) = soft_limit(sounds + speech, VOICE_KNEE, VOICE_CEILING);
+    (output, limited || sounds_limited)
+}
+
+/// `x` untouched up to `knee`, bent smoothly towards `ceiling` beyond it.
+fn soft_limit(x: f32, knee: f32, ceiling: f32) -> (f32, bool) {
+    let limited = x.abs() > knee;
     let output = if limited {
-        let range = OUTPUT_CEILING - LIMIT_KNEE;
-        (LIMIT_KNEE + range * ((gained.abs() - LIMIT_KNEE) / range).tanh()).copysign(gained)
+        let range = ceiling - knee;
+        (knee + range * ((x.abs() - knee) / range).tanh()).copysign(x)
     } else {
-        gained
+        x
     };
-    (output.clamp(-OUTPUT_CEILING, OUTPUT_CEILING), limited)
+    (output.clamp(-ceiling, ceiling), limited)
 }
 
 fn ipl(v: Direction) -> Vec3 {
@@ -348,12 +374,23 @@ mod tests {
 
     #[test]
     fn output_gain_preserves_small_signals_and_soft_limits_loud_ones() {
-        assert_eq!(output_sample(0.0), (0.0, false));
-        assert_eq!(output_sample(0.2), (0.1, false));
-        let (loud, limited) = output_sample(0.8);
+        assert_eq!(output_sample(0.0, 0.0), (0.0, false));
+        assert_eq!(output_sample(0.2, 0.0), (0.1, false));
+        let (loud, limited) = output_sample(0.8, 0.0);
         assert!(limited && loud > LIMIT_KNEE && loud < OUTPUT_CEILING);
-        assert_eq!(output_sample(-0.8), (-loud, true));
-        assert!(output_sample(10.0).0 <= OUTPUT_CEILING);
+        assert_eq!(output_sample(-0.8, 0.0), (-loud, true));
+        assert!(output_sample(10.0, 0.0).0 <= OUTPUT_CEILING);
+    }
+
+    /// Point 9 of the 12-21 two-player test: a voice at 100 % plays at the level it was decoded at, and louder sounds
+    /// around it neither halve it nor push the output past full scale.
+    #[test]
+    fn a_voice_plays_at_its_own_level_beside_the_sounds() {
+        assert_eq!(output_sample(0.0, 0.5), (0.5, false));
+        assert_eq!(output_sample(0.2, -0.5), (-0.4, false));
+        let (both, limited) = output_sample(10.0, 0.9);
+        assert!(limited && both > 0.9 && both <= VOICE_CEILING, "{both}");
+        assert!(output_sample(-10.0, -10.0).0 >= -VOICE_CEILING);
     }
 
     #[test]
@@ -382,7 +419,7 @@ mod tests {
             mix.render(listener);
             for raw in mix.stereo {
                 assert!(raw.is_finite());
-                let (sample, limited) = output_sample(raw);
+                let (sample, limited) = output_sample(raw, 0.0);
                 raw_peak = raw_peak.max(raw.abs());
                 peak = peak.max(sample.abs());
                 limited_samples += usize::from(limited);
