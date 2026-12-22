@@ -2070,7 +2070,9 @@ mod tests {
                 assert_eq!(homes[0].buttons[0].label, "Enter");
                 assert_eq!(p.press(homes[0].buttons[0].id, 1000), Some(Action::EnterHome));
                 c.busy = true;
-                assert!(!p.visible(&c).sections[0].rows[0].buttons[0].enabled);
+                // Recovery controls precede the selected domain while busy.
+                assert!(ids(&p.visible(&c)).contains(&(ENTER_HOME, false)));
+                assert_eq!(p.press(ENTER_HOME, 1001), None);
                 c.busy = false;
             }
         }
