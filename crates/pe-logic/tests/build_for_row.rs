@@ -270,6 +270,37 @@ fn a_clean_rebuild_deletes_only_what_the_service_wrote() {
     assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep me");
 }
 
+/// A build stopped half-way through writing or deleting its `script` folder (the game killed, a file still held by a
+/// dying compiler) leaves one without its `Cargo.toml`. The next build cleans it up; before, every later build was
+/// refused until someone deleted the folder. A folder the service didn't make is still never touched.
+#[test]
+fn a_half_deleted_script_folder_is_cleaned_up_and_a_strangers_never() {
+    let root = scratch("half-deleted");
+    let archive = pack(&lamp_dir()).unwrap();
+    let build = |work: &Path| build_archive(&tc(), &archive, &engine_sdk(), work, &root.join("t"), true);
+    let work = root.join("w");
+    let module = build(&work).unwrap_or_else(|e| panic!("{e}"));
+    let toml = work.join("script/Cargo.toml");
+    for cut_off in [false, true] {
+        std::fs::remove_file(&toml).unwrap();
+        if cut_off {
+            std::fs::write(&toml, "").unwrap();
+        }
+        assert!(work.join("script/src/lib.rs").is_file(), "the rest of the folder is still there");
+        assert!(build(&work).unwrap_or_else(|e| panic!("cut off {cut_off}: {e}")) == module, "the same module");
+    }
+    // Someone else's crate in the service's own folder, and a script folder in a work folder that isn't the service's.
+    std::fs::write(&toml, "[package]\nname = \"mine\"\n").unwrap();
+    let other = root.join("not-the-services");
+    std::fs::create_dir_all(other.join("script/src")).unwrap();
+    std::fs::write(other.join("script/src/lib.rs"), "mine").unwrap();
+    for w in [&work, &other] {
+        let e = build(w).expect_err("not the service's");
+        assert!(matches!(&e, BuildError::Io(why) if why.contains("not deleting it")), "{e}");
+        assert!(w.join("script/src/lib.rs").is_file(), "{} was left alone", w.display());
+    }
+}
+
 /// A file of the script's own `src` that this machine cannot read while rustc runs (an antivirus scanner holding a
 /// freshly unpacked file, here an exclusive handle) is this machine's trouble, `Local`, retried; never `Refused`,
 /// which would split a member over a passing lock (@shader-reviewer's probe on v11-r1).

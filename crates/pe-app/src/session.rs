@@ -937,7 +937,8 @@ pub fn start_with(
         }
         running.access = Some(access);
         if !matches!(running.role, Role::Joiner { .. }) {
-            running.tower = crate::tower::Installer::start(ports.shared.clone(), ports.api(), me);
+            let builds = if running.builder.is_some() { Ok(()) } else { Err(crate::tower::Failure::no_builds()) };
+            running.tower = Some(crate::tower::Installer::start(ports.shared.clone(), ports.api(), me, builds));
         }
     }
     if let (Some(opts), Some(me)) = (&spec.mcp, me) {
@@ -1195,6 +1196,11 @@ impl Running {
         self.sim.as_ref().map(SimThread::behind).unwrap_or_default()
     }
 
+    /// How far the tower game's install is, on the machine that opened a tower world ([`crate::tower::Install`]).
+    pub fn install(&self) -> Option<crate::tower::Install> {
+        self.tower.as_ref().and_then(crate::tower::Installer::state)
+    }
+
     /// Whether its replica still imports: a joiner's world isn't in yet (B2).
     fn importing(&self) -> bool {
         self.sim.as_ref().is_some_and(SimThread::importing)
@@ -1296,8 +1302,8 @@ impl Running {
     }
 
     /// Stops the session (design d3 section 2, M1), in the shutdown's order, each step bounded: pe-api's ports close
-    /// first, then the spawn worker and the Index's reader, MCP and its agent, the attester with any build in flight killed, then the graceful
-    /// leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
+    /// first and any build in flight is killed, then the tower's installer, the spawn worker and the Index's reader, MCP
+    /// and its agent, the attester, then the graceful leave when others share the world. `cut_short` (Cancel or Quit during the stop) ends the leave's wait at once.
     /// The simulation thread's end stops pe-net (closing every connection and the socket) and pe-diverge's writer.
     pub fn stop(mut self, cut_short: &AtomicBool) -> StopReport {
         let mut report = StopReport::default();
@@ -1315,6 +1321,15 @@ impl Running {
         }
         if let Some(p) = &self.ports {
             p.close();
+        }
+        // The builds in flight are killed before anything that may be waiting for one is waited for.
+        let kill = || {
+            if let Some(b) = self.builder.take() {
+                b.cancel();
+            }
+        };
+        if !crate::tower::stop(self.tower.take(), kill, SPAWN_STOP) {
+            report.left_behind.push("pe-tower");
         }
         if let Some(d) = self.my_domain.take() {
             crate::mydomain::uninstall_if(&d);
@@ -1345,20 +1360,12 @@ impl Running {
                 report.left_behind.push("pe-archive");
             }
         }
-        if let Some(t) = self.tower.take()
-            && !t.stop(SPAWN_STOP)
-        {
-            report.left_behind.push("pe-tower");
-        }
         if let Some(m) = self.mcp.take() {
             match m.stop_within(MCP_STOP) {
                 Some(Ok(exited)) => crate::out!("mcp: stopped; the agent {exited:?}"),
                 Some(Err(e)) => crate::err!("mcp: {e}"),
                 None => report.left_behind.push("mcp"),
             }
-        }
-        if let Some(b) = self.builder.take() {
-            b.cancel();
         }
         if let Some(a) = self.attester.take()
             && !a.stop_within(ATTESTER_STOP)
@@ -1538,6 +1545,9 @@ pub struct View {
     /// (Q10) How far behind this machine runs the present domain, in whole seconds, while the indicator's rule shows it
     /// (the Sessions page's row: "4 s behind").
     pub behind_s: Option<u32>,
+    /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
+    /// other world, and for a joiner.
+    pub install: Option<crate::tower::Install>,
     /// (B7) The present domain's line, if networked: a Sessions page row whose card names it is where the player is.
     pub line: Option<LineId>,
 }
@@ -2371,12 +2381,16 @@ fn away_note(away: &[(&str, sim::Behind)]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-/// (Q10) The present domain's figure into the view, and the note on the connected ones where the present domain's
-/// status line reads it.
+/// (Q10) The present domain's figure and its tower game's install into the view, and the note on the connected ones
+/// where the present domain's status line reads it.
 fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away: &[(u32, Running)]) {
     let present = current.and_then(|r| behind_s(r.behind()));
     if view.lock().unwrap_or_else(|e| e.into_inner()).behind_s != present {
         set_view(view, |v| v.behind_s = present);
+    }
+    let install = current.and_then(Running::install);
+    if view.lock().unwrap_or_else(|e| e.into_inner()).install != install {
+        set_view(view, |v| v.install = install);
     }
     let note = away_note(&away.iter().map(|(_, r)| (r.label.as_str(), r.behind())).collect::<Vec<_>>());
     let mut notes = kept.away_notes.lock().unwrap_or_else(|e| e.into_inner());

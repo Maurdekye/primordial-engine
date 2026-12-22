@@ -1,6 +1,6 @@
 //! The build service's machine side (logic.md 6.2 steps 3-4, 6.2a, 6.2b; M1's n = 2 path, @coordinator-opus; split with @engine-architect, design; api.md 7.1 with @api-eng).
 //!
-//! - **[`Builder`]** is the machine's one build service. It builds a source archive with pe-logic, loads the module
+//! - **[`Builder`]** is a session's build service, with a folder of its own to build in ([`Slot`]). It builds a source archive with pe-logic, loads the module
 //!   with the runner's engine and settings, and describes it through the runner's [`ModuleInbox`]: its metered hash and
 //!   its components under V's ids, as the runner would bind them. It keeps each result by V, the archive's hash, so a
 //!   check, the author's commit and the attestation build a version once (api.md 7.1). One build runs at a time, in
@@ -62,8 +62,9 @@ pub struct BuildConfig {
     pub toolchain: Toolchain,
     /// pe-sdk's source folder: [`sdk`] in pe-app.
     pub sdk: PathBuf,
-    /// The service's own folder ([`build_dir`]). `work` under it is the work folder, so keep this folder's path short:
-    /// logic.md 4.1a's paths are at most 128 bytes below it. `target` is the cargo target folder, kept between builds.
+    /// The machine's own folder ([`build_dir`]): saved modules and bug bundles, shared by its build services, and a
+    /// folder for each service's builds ([`Slot`]). A build's work folder is two below it, so keep this folder's path
+    /// short: logic.md 4.1a's paths are at most 128 bytes below the work folder.
     pub dir: PathBuf,
     /// The author's time margin on an API build ([`Builds`]): `AUTHOR_MAX_BUILD`, other than in tests.
     pub margin: Duration,
@@ -73,14 +74,6 @@ impl BuildConfig {
     /// A configuration with the author's margin, `pe_logic::build::AUTHOR_MAX_BUILD`.
     pub fn new(toolchain: Toolchain, sdk: PathBuf, dir: PathBuf) -> BuildConfig {
         BuildConfig { toolchain, sdk, dir, margin: AUTHOR_MAX_BUILD }
-    }
-
-    fn work(&self) -> PathBuf {
-        self.dir.join("work")
-    }
-
-    fn target(&self) -> PathBuf {
-        self.dir.join("target")
     }
 
     /// Where bug bundles go (logic.md 6.2b): local only, for the user to hand to whoever chases the gap.
@@ -94,9 +87,48 @@ impl BuildConfig {
     }
 }
 
+/// One build service's own folder: `<n>` in [`BuildConfig::dir`], the lowest number no other service holds, so two
+/// sessions of one process (the home in the background and another domain), or two copies of the game with one identity,
+/// never build in one folder. `work` in it is the work folder, and `target` the cargo target folder, kept for the next
+/// service that takes the number, so its first build finds pe-sdk compiled.
+///
+/// The hold is the OS's lock on the file `lock` in it, which goes with the process that held it.
+struct Slot {
+    dir: PathBuf,
+    n: u32,
+    _lock: std::fs::File,
+}
+
+/// The most build services on one machine's folder at once: well over the domains one process is in
+/// (`session::MAX_DOMAINS`), one joining, and those of a second copy of the game.
+const SLOTS: u32 = 16;
+
+impl Slot {
+    fn take(dir: &Path) -> io::Result<Slot> {
+        for n in 0..SLOTS {
+            let slot = dir.join(n.to_string());
+            std::fs::create_dir_all(&slot)?;
+            let lock = std::fs::File::options().create(true).truncate(false).write(true).open(slot.join("lock"))?;
+            match lock.try_lock() {
+                Ok(()) => return Ok(Slot { dir: slot, n, _lock: lock }),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Err(io::Error::other(format!("{SLOTS} build services already use {}", dir.display())))
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.join("work")
+    }
+
+    fn target(&self) -> PathBuf {
+        self.dir.join("target")
+    }
+}
+
 /// The build folder of the machine whose identity seed is the file `identity`: `<its name>.b` beside it, so two
-/// instances on one PC, each with its own `--identity`, never share a work folder (@engine-architect's Low 1 on
-/// ed51a6ac).
+/// instances on one PC, each with its own `--identity`, share nothing (@engine-architect's Low 1 on ed51a6ac).
 pub fn build_dir(identity: &Path) -> PathBuf {
     let mut name = identity.file_name().map_or_else(|| "identity".into(), |n| n.to_os_string());
     name.push(".b");
@@ -426,6 +458,8 @@ impl Gate {
 /// The build service (module doc).
 pub struct Builder {
     config: BuildConfig,
+    /// Its own folder to build in, held for as long as it lives.
+    slot: Slot,
     inbox: ModuleInbox,
     ids: (Hash, Hash),
     /// Each version built, by V ([`Cache`]).
@@ -494,9 +528,11 @@ impl Builder {
     /// A builder that loads and describes modules with `inbox`'s runner, which decides their hashes.
     pub fn new(config: BuildConfig, inbox: ModuleInbox) -> Result<Builder, BuildError> {
         let ids = toolchain_and_sdk(&config.toolchain, &config.sdk)?;
+        let slot = Slot::take(&config.dir).map_err(|e| BuildError::Io(format!("{}: {e}", config.dir.display())))?;
         let kill = pe_logic::build::BuildKill::new();
         let manifests = Mutex::new(Vec::new());
-        Ok(Builder { config, inbox, ids, built: Mutex::new(Cache::default()), gate: Gate::default(), kill, manifests })
+        let built = Mutex::new(Cache::default());
+        Ok(Builder { config, slot, inbox, ids, built, gate: Gate::default(), kill, manifests })
     }
 
     /// Kills every build in flight, cargo's whole process tree with it, and every build asked for from now on, so the
@@ -596,8 +632,8 @@ impl Builder {
                 &c.toolchain,
                 archive,
                 &c.sdk,
-                &c.work(),
-                &c.target(),
+                &self.slot.work(),
+                &self.slot.target(),
                 true,
                 inbox.engine(),
                 inbox.settings(),
@@ -657,8 +693,8 @@ impl Builder {
             return;
         }
         let dir = self.config.saved();
-        // Per process, so two apps sharing a build folder never write one temporary file (@shader-reviewer).
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        // Per service, so two of them, in one process or two, never write one temporary file (@shader-reviewer).
+        let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), self.slot.n));
         let written = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&tmp, &b.script.metered))
             .and_then(|()| std::fs::rename(&tmp, &path));
@@ -689,7 +725,7 @@ impl Builder {
                 author_module,
                 &failed,
                 &c.sdk,
-                &c.target(),
+                &self.slot.target(),
             )
             .map_err(|e| e.to_string())
         });
@@ -706,7 +742,8 @@ impl Builder {
         let out = self
             .kill
             .hold(|| {
-                pe_logic::build::build_archive_reporting(&c.toolchain, archive, &c.sdk, &c.work(), &c.target(), true)
+                let (work, target) = (self.slot.work(), self.slot.target());
+                pe_logic::build::build_archive_reporting(&c.toolchain, archive, &c.sdk, &work, &target, true)
             })
             .map_err(BuildFail::Build)?;
         let build_ms = millis(started.elapsed());
@@ -751,7 +788,8 @@ impl Builds for Builder {
     }
 
     /// An author's build (api.md 7.1): after the attester's builds and the API builds before it, and refused past the
-    /// author's time margin, cached or not. rustc's warnings about the script's own source come back with it.
+    /// author's time margin, cached or not. The margin is for scripts people write: the game's own ([`ships_with_us`])
+    /// has none, or a slow PC could never play it. rustc's warnings about the script's own source come back with it.
     fn build(&self, archive: &[u8], deadline: Instant) -> Result<pe_api::builds::Built, BuildRefused> {
         pe_logic::build::check_archive(archive).map_err(|e| BuildFail::Build(e).refused())?;
         let v = version_of(archive);
@@ -775,7 +813,7 @@ impl Builds for Builder {
                 built.map_err(BuildFail::refused)?
             }
         };
-        if u128::from(b.build_ms) > self.config.margin.as_millis() {
+        if u128::from(b.build_ms) > self.config.margin.as_millis() && !ships_with_us(&v) {
             return Err(BuildRefused::Margin { which: Margin::Time, measured: u64::from(b.build_ms) });
         }
         // The author's own check that the module will bind once committed, so one that would never run is refused with
@@ -885,6 +923,12 @@ fn components_differ(cached: bool) -> Failed {
 
 fn version_of(archive: &[u8]) -> Hash {
     Hash(BlobRef::of(archive).hash)
+}
+
+/// Whether version `v` is a script that comes with the game: the tower game's, exactly as this build carries it.
+fn ships_with_us(v: &Hash) -> bool {
+    static TOWER: OnceLock<Hash> = OnceLock::new();
+    *v == *TOWER.get_or_init(|| version_of(&crate::tower::archive()))
 }
 
 fn millis(d: Duration) -> u32 {
@@ -1677,6 +1721,23 @@ mod tests {
             }
             other => panic!("the author's way: {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two build services over one machine's folder never build in the same one, and a number is taken again, with what
+    /// it has compiled, once its service is gone.
+    #[test]
+    fn two_build_services_never_share_a_folder() {
+        let dir = std::env::temp_dir().join(format!("pe-app-slots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = Slot::take(&dir).expect("a folder");
+        let second = Slot::take(&dir).expect("another");
+        assert_eq!((first.dir.clone(), second.dir.clone()), (dir.join("0"), dir.join("1")));
+        std::fs::create_dir_all(first.target()).expect("a target");
+        drop(first);
+        let third = Slot::take(&dir).expect("the first one's");
+        assert!(third.dir == dir.join("0") && third.target().is_dir(), "{}", third.dir.display());
+        drop((second, third));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

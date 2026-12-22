@@ -1392,6 +1392,11 @@ the user's rulings, 11-27; @coordinator-opus).
   broken, and they are never written, from a joined domain either: moving, keeping and adding objects are refused,
   while taking a copy out still works. Leave, New session and a failed join open the safe courtyard again, and a
   relaunch keeps the option. It excludes `--alone`, `--join` and `--preset`.
+- **The tower game's install** (crate::tower): the machine that opens a tower world compiles the game's script and
+  attaches it, which takes seconds, and until then the game's buttons do nothing. `session::View::install` says how far
+  it is, on that machine only: preparing, ready, or failed, with the reason in a player's words and whether opening the
+  world again or unpacking the game again helps. A missing build service fails it at once. A session that ends kills
+  its builds before it waits for the installer, so leaving never waits a compile out.
 - **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
   (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player

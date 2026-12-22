@@ -796,7 +796,9 @@ and builds an archive with `build::build_archive`: it checks it with the same `s
 fresh folder beside the template's `Cargo.toml`, and builds there [V `tests/archive.rs`: the lamp packs canonically
 and builds to the same bytes unpacked at two depths; a `.txt`, an upper-case name, a hyphen and a non-UTF-8 file are
 refused; a non-canonical archive is refused before anything is written; a work folder the service did not write is
-never deleted].
+never deleted]. The service marks its work folder before it first writes there, so an unpacked script it was stopped
+half-way through writing or deleting is cleaned up by the next build instead of refusing every later one [V
+`tests/build_for_row.rs`, `a_half_deleted_script_folder...`].
 
 ### 4.2 The build
 
@@ -1274,7 +1276,9 @@ author can stop finality, and the outcome is identical on every machine.
    differently, so a source sitting at 1 GiB can pass on one machine and fail on another [I]. **There is no
    wall-time cap:** a slow build lags (6.2 step 3). **The author's margins** keep honest scripts far from both: the
    editor refuses to commit a script whose own build took over 15 s or peaked over 512 MiB on the author's machine,
-   and says why. They protect honest authors only. Measured on this desktop, clean builds with the service's flags,
+   and says why. They protect honest authors only. The scripts that ship with the game (the tower's) have no time
+   margin: the player who opens that world didn't write them, and a slow machine must still get its game.
+   Measured on this desktop, clean builds with the service's flags,
    n=3, median [min-max] [V shared machine, idle priority, `spikes/out/iter-bench/build-budget/`,
    `scripts/iter_bench_build_budget.py`]:
 

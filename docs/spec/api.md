@@ -918,7 +918,9 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
 ### 7.1 The build port and the machine lane
 
 Agreed with @vdw-physics and @engine-architect. pe-api doesn't depend on pe-logic, so
-it never links the compiler or the runtime; pe-app gives it a handle to the machine's one build service.
+it never links the compiler or the runtime; pe-app gives it a handle to the session's build service. Each session's
+service builds in a folder of its own under `<identity>.b` (`0`, `1`, ..., held by the OS's lock on its `lock` file), so
+two sessions at once, or two copies of the game, never build in one folder; the modules it saves are shared.
 
 ```rust
 pub trait Builds: Send + Sync {
@@ -976,7 +978,7 @@ pub enum BuildRefused {
   an author queued behind others' attesting builds is not refused at 15 s. The service times the build itself today, so the 15 s
   margin applies now; the 512 MiB margin applies once pe-logic reports the peak of the build's process tree (a job
   object on Windows, `RUSAGE_CHILDREN` on Unix; @iter-bench's), and until then `peak_bytes` is `None` and no memory
-  margin is applied (@vdw-physics).
+  margin is applied (@vdw-physics). The scripts that ship with the game have no time margin (logic.md 6.2a item 5).
 - **Diagnostics** are rustc's JSON messages with paths remapped to `/script/...`, once pe-logic returns them
   (@iter-bench: `BuildError::Rustc { text, diagnostics }`). Until then a failure is one `rustc`
   diagnostic holding the text.

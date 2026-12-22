@@ -477,6 +477,21 @@ fn src_files(dir: &Path) -> Vec<PathBuf> {
 /// The first line of the `Cargo.toml` [`build_archive`] writes; it deletes a work folder only if its manifest starts so.
 const TEMPLATE_MARK: &str = "# Written by pe-logic's build service from logic.md 4.1a's template; not the author's.";
 
+/// The file [`build_archive`] leaves in its work folder before it first writes or deletes `script` there. With it, a
+/// `script` without its `Cargo.toml` is one the service was stopped in the middle of writing or deleting, and it is
+/// deleted like any other of its own.
+const WORK_MARK: &str = "pe-build-work";
+
+/// Whether `work_dir/script` is the build service's to delete: its `Cargo.toml` is the service's, or it has none (or an
+/// empty one, cut off as it was written) and [`WORK_MARK`] says the folder is the service's work folder.
+fn is_ours(work_dir: &Path) -> bool {
+    let marked = || work_dir.join(WORK_MARK).is_file();
+    match std::fs::read_to_string(work_dir.join("script").join("Cargo.toml")) {
+        Ok(t) => t.starts_with(TEMPLATE_MARK) || (t.is_empty() && marked()),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound && marked(),
+    }
+}
+
 /// The canonical source archive of the script crate in `crate_dir` (logic.md 4.1a): every file under its `src`,
 /// packed by pe-world's [`pe_world::script::pack_source`]. Its `Cargo.toml` is not in it: [`build_archive`] writes
 /// one from the template. A file under `src` that the archive cannot carry is refused, not skipped (a file not
@@ -524,8 +539,9 @@ pub fn pack(crate_dir: &Path) -> Result<Vec<u8>, BuildError> {
 /// written from the template (package `script`, edition 2024, the engine's pe-sdk at `sdk` the only dependency), and
 /// builds that with [`build`]. So no path of the author's machine and no manifest of the author's enters the module.
 ///
-/// `work_dir` is the service's own: `work_dir/script` is deleted first, but only if it is missing or its
-/// `Cargo.toml` is one this function wrote. Keep `work_dir` short: 4.1a's paths are at most 128 bytes below it.
+/// `work_dir` is the service's own: `work_dir/script` is deleted first, but only if this function wrote it: its
+/// `Cargo.toml` says so, or it has none and the work folder's own mark is there (a build stopped half-way through
+/// writing or deleting it). Keep `work_dir` short: 4.1a's paths are at most 128 bytes below it.
 /// [`build_archive_reporting`] also returns the warnings.
 pub fn build_archive(
     tc: &Toolchain,
@@ -584,14 +600,16 @@ pub fn build_archive_reporting(
         }
     }
     let io = |e: std::io::Error| BuildError::Io(format!("{}: {e}", dir.display()));
-    if dir.exists() {
-        let ours = std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|t| t.starts_with(TEMPLATE_MARK));
-        if !ours {
-            return Err(BuildError::Io(format!(
-                "{} exists and was not written by the build service; not deleting it",
-                dir.display()
-            )));
-        }
+    let there = dir.exists();
+    if there && !is_ours(work_dir) {
+        return Err(BuildError::Io(format!(
+            "{} exists and was not written by the build service; not deleting it",
+            dir.display()
+        )));
+    }
+    std::fs::create_dir_all(work_dir).map_err(io)?;
+    std::fs::write(work_dir.join(WORK_MARK), "This folder is the script build service's own.\n").map_err(io)?;
+    if there {
         std::fs::remove_dir_all(&dir).map_err(io)?;
     }
     for (path, body) in &files {
