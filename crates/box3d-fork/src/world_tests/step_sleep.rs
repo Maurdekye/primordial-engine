@@ -453,3 +453,73 @@ fn canonical_an_island_splits_off_its_resting_part_while_another_part_keeps_movi
     assert!(rested_asleep, "the resting cube never fell asleep while the other kept moving");
     assert!(is_body_awake(&world, indices[1]), "the moving cube is awake");
 }
+
+/// Under the canonical rules a contact's colour is content, so destroying a fixed body that two sleeping cubes touch
+/// may not let the order of its contact list choose their colours: all its contacts (and joints) go before anything
+/// wakes. Waking at the first one gave the other cube's contact with the wall the first static colour, and its contact
+/// with the ground the second.
+#[test]
+fn canonical_a_destroyed_wall_s_contacts_are_gone_before_what_it_touched_wakes() {
+    use crate::body::{destroy_body, is_body_awake};
+    use crate::constraint_graph::OVERFLOW_INDEX;
+    use crate::joint::create_spherical_joint;
+    use crate::math_functions::Vec3;
+    use crate::types::default_spherical_joint_def;
+
+    let at = |x: f32, y: f32, z: f32| Pos { x: x as _, y: y as _, z: z as _ };
+    // The wall's key comes first, so its contacts would be coloured before the ground's.
+    let add = |world: &mut World, type_: BodyType, p: Pos, half: [f32; 3], key: u128| {
+        let mut def = default_body_def();
+        def.type_ = type_;
+        def.position = p;
+        let id = create_body(world, &def);
+        let s = create_hull_shape(world, id, &default_shape_def(), &make_box_hull(half[0], half[1], half[2]).base);
+        world.shapes[(s.index1 - 1) as usize].canonical_key = (key, 1);
+        (id, s.index1 - 1)
+    };
+    // Whether the contact between two shapes touches, and its colour.
+    let between = |world: &World, a: i32, b: i32| {
+        let c = world.contacts.iter().find(|c| {
+            c.contact_id != NULL_INDEX && [(a, b), (b, a)].contains(&(c.shape_id_a, c.shape_id_b))
+        });
+        c.map(|c| ((c.flags & contact_flags::TOUCHING) != 0, c.color_index))
+    };
+    for joined in [false, true] {
+        let mut world = World::new(&default_world_def());
+        world.canonical_contact_order = true;
+        let (_, ground) = add(&mut world, BodyType::Static, at(0.0, -0.5, 0.0), [20.0, 0.5, 20.0], 9);
+        let (wall_id, wall) = add(&mut world, BodyType::Static, at(0.5, 0.5, 0.6), [1.2, 0.4, 0.1], 1);
+        let cubes = [(0.0, 2), (1.0, 3)]
+            .map(|(x, key)| add(&mut world, BodyType::Dynamic, at(x, 0.5, 0.0), [0.5; 3], key));
+        if joined {
+            let mut def = default_spherical_joint_def();
+            def.base.body_id_a = wall_id;
+            def.base.body_id_b = cubes[0].0;
+            def.base.local_frame_a.p = Vec3::new(-0.5, 0.0, -0.1);
+            def.base.local_frame_b.p = Vec3::new(0.0, 0.0, 0.5);
+            def.base.collide_connected = true;
+            let j = create_spherical_joint(&mut world, &def);
+            world.joints[(j.index1 - 1) as usize].canonical_key = 1;
+        }
+        let indices = cubes.map(|(id, _)| crate::body::get_body_full_id(&world, id));
+        for _ in 0..600 {
+            world.step(1.0 / 60.0, 4);
+            if indices.iter().all(|&b| !is_body_awake(&world, b)) {
+                break;
+            }
+        }
+        assert!(indices.iter().all(|&b| !is_body_awake(&world, b)), "the cubes sleep (joined {joined})");
+        for (_, cube) in cubes {
+            for other in [wall, ground] {
+                assert_eq!(between(&world, cube, other), Some((true, NULL_INDEX)), "touching, asleep (joined {joined})");
+            }
+        }
+
+        destroy_body(&mut world, wall_id);
+        assert!(indices.iter().all(|&b| is_body_awake(&world, b)), "the cubes woke (joined {joined})");
+        for (_, cube) in cubes {
+            let first = Some((true, OVERFLOW_INDEX - 1));
+            assert_eq!(between(&world, cube, ground), first, "the first static colour is the ground's (joined {joined})");
+        }
+    }
+}
