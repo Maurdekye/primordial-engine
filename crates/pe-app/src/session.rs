@@ -2508,7 +2508,7 @@ fn tell_install(status: &pe_render::notices::StatusLine, view: &Mutex<View>, now
 }
 
 /// What the world says while the player is in a home that isn't being saved. The Inventory page has why.
-const HOME_UNSAVED: &str = "Changes here aren't being saved. To see why, open the menu, then Inventory.";
+const HOME_UNSAVED: &str = "Changes here aren't being saved. The menu says why, under Inventory.";
 
 /// How long the world says that the tower game couldn't start.
 const INSTALL_FAILED: Duration = Duration::from_secs(20);

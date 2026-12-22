@@ -17,7 +17,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use pe_render::menu::{MenuPanel, PanelSpec, Tone, Ui, UiInput, UiOutput, wrist_place};
 use pe_render::notices::StatusLine;
 use pe_render::pose::WorldPose;
@@ -25,6 +25,7 @@ use pe_render::scene::Overlay;
 use pe_seams::HostTime;
 use std::time::Instant;
 
+use crate::sessions_page::wrapped;
 use crate::stall::{FRAME, frame_phase};
 
 /// How often the count is renewed.
@@ -39,7 +40,10 @@ const WINDOW_AHEAD: f64 = 0.5;
 const WINDOW_UP: f64 = 0.22;
 const WINDOW_SCALE: f64 = 0.4;
 /// A warning's lines in the headset are at most this long: a panel's row fits them.
-const WARNING_CHARS: usize = 34;
+const WARNING_CHARS: usize = 36;
+/// A warning's size against a main panel's: its capitals are about 1 degree high. At the stuck label's size they hardly read
+/// in the engine's own frame at a headset's 1440x1600.
+const WARNING_SCALE: f64 = 0.65;
 
 /// How often the window writes its frame-timing line, s.
 pub const TIMING_PERIOD_S: f64 = 5.0;
@@ -199,15 +203,17 @@ impl FpsUi {
         let room = input.draw_rays && !menu_open && !(stuck && input.wrist.is_none());
         let warnings = if room { self.status.warnings() } else { Vec::new() };
         let lines: Vec<String> =
-            warnings.iter().flat_map(|w| crate::sessions_page::wrapped(w, WARNING_CHARS)).collect();
+            warnings.iter().flat_map(|w| w.split_inclusive(". ")).flat_map(|s| wrapped(s, WARNING_CHARS)).collect();
         if lines.is_empty() {
             self.warning = None;
             return None;
         }
-        let (pose, scale) = Self::ahead(input);
+        // It faces the eyes, and its text is light: red on the see-through panel hardly reads against a day sky.
+        let up = DQuat::from_rotation_x((WINDOW_UP / WINDOW_AHEAD).atan());
+        let ahead = Self::ahead(input).0;
+        let (pose, scale) = (ahead.with_rot(ahead.rot * up), WARNING_SCALE * input.scale);
         let spec = PanelSpec { lines, ..Default::default() };
         let p = self.warning.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
-        p.tones = vec![Tone::Bad; spec.lines.len()];
         (p.spec, p.pose, p.scale) = (spec, pose, scale);
         Some(p.overlay(None, None))
     }
@@ -273,7 +279,6 @@ impl FpsUi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::DQuat;
     use pe_seams::{Offset, Pos};
 
     fn ms(t: i64) -> HostTime {
@@ -418,6 +423,10 @@ mod tests {
         assert!(p.spec.lines.iter().all(|l| l.chars().count() <= WARNING_CHARS), "{:?}", p.spec.lines);
         let up = (p.pose.pos - input(None, true, HostTime(0)).head.pos).0[1];
         assert!((up - WINDOW_UP).abs() < 1e-6, "at the edge, not in the way: {up}");
+        assert_eq!(p.spec.lines.len(), 2, "each sentence on a line of its own");
+        let front = p.pose.rot * DVec3::Z;
+        let back = pe_render::pose::offset_vec(input(None, true, HostTime(0)).head.pos - p.pose.pos).normalize();
+        assert!(front.dot(back) > 0.999, "it faces the eyes: {front:?}");
         assert_eq!(shown(&mut ui, false), (0, None), "the window's line says it");
         open.store(true, Ordering::Relaxed);
         assert_eq!(shown(&mut ui, true), (0, None));
