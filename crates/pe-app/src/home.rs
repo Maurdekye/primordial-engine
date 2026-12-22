@@ -28,7 +28,7 @@ use pe_world::preset::courtyard::{COURT_FLOOR_Y, V0_2_0_TOP, court_y, courtyard,
 use pe_world::preset::home::has_ground;
 
 /// The settings key saying the home has been given the courtyard (v0.2.0), once.
-const COURTYARD_KEY: &str = "courtyard";
+pub(crate) const COURTYARD_KEY: &str = "courtyard";
 /// How near the origin a courtyard's court floor must be to count as placed before the origin moved (it was exactly
 /// 0 then; now it is 3.9 m below).
 const OLD_COURT_TOLERANCE: f64 = 0.01;
@@ -215,6 +215,18 @@ pub struct Loaded {
     pub note: String,
 }
 
+/// Which content [`Store::load`] opens and [`Store::peek`] shows ([`Store::pick`]).
+enum Pick {
+    /// `content.bin` decodes.
+    Current(Content),
+    /// An older save, `content.bin` being damaged (why) or missing (`None`).
+    Older { name: String, content: Content, damaged: Option<String> },
+    /// No content file and no older save: the first run.
+    New,
+    /// `content.bin` is damaged (why) and no older save decodes.
+    Over(String),
+}
+
 /// The home's folder on disk.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -260,45 +272,42 @@ impl Store {
             }
             Err(e) => return Err(e),
         };
-        let path = self.content_path();
-        let first = match fs::read(&path) {
-            Ok(b) => Some(Content::decode(&b).map_err(|e| format!("{e:?}"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let (mut content, mut note) = match first {
-            None => {
+        // The same pick as `peek`, so what the map shows is what opens (pe-review-astra's area 07, 1). A damaged file
+        // is copied aside, never renamed: the replacement then goes over it atomically, so a stop or a failed write in
+        // between leaves the damaged file where it was and the next open picks the same save again.
+        let (mut content, mut note) = match self.pick()? {
+            Pick::Current(c) => (c, "opened".to_string()),
+            Pick::New => {
                 let c = courtyard();
                 self.save(&c)?;
                 (c, "new home: the courtyard".to_string())
             }
-            Some(Ok(c)) => (c, "opened".to_string()),
-            Some(Err(why)) => {
-                let kept = self.dir.join(format!("{CONTENT}.damaged-{}", unix_s()));
-                fs::rename(&path, &kept)?;
-                match self.fallback() {
-                    Some((name, c)) => {
-                        self.write_current(&c)?;
-                        (
-                            c,
-                            format!(
-                                "{CONTENT} didn't open ({why}); opened the save before it ({name}); kept the damaged file as {}",
-                                kept.display()
-                            ),
-                        )
-                    }
-                    None => {
-                        let c = courtyard();
-                        self.write_current(&c)?;
-                        (
-                            c,
-                            format!(
-                                "{CONTENT} didn't open ({why}) and no older save did; started over in the courtyard; kept the damaged file as {}",
-                                kept.display()
-                            ),
-                        )
-                    }
-                }
+            Pick::Older { name, content: c, damaged: None } => {
+                self.write_current(&c)?;
+                (c, format!("{CONTENT} was missing; opened the save before it ({name})"))
+            }
+            Pick::Older { name, content: c, damaged: Some(why) } => {
+                let kept = self.keep_damaged()?;
+                self.write_current(&c)?;
+                (
+                    c,
+                    format!(
+                        "{CONTENT} didn't open ({why}); opened the save before it ({name}); kept the damaged file as {}",
+                        kept.display()
+                    ),
+                )
+            }
+            Pick::Over(why) => {
+                let kept = self.keep_damaged()?;
+                let c = courtyard();
+                self.write_current(&c)?;
+                (
+                    c,
+                    format!(
+                        "{CONTENT} didn't open ({why}) and no older save did; started over in the courtyard; kept the damaged file as {}",
+                        kept.display()
+                    ),
+                )
             }
         };
         // The courtyard (v0.2.0) comes to a home once: a new home starts in it, and one saved before it gets it added,
@@ -355,6 +364,44 @@ impl Store {
         Ok(Loaded { content, settings, note })
     }
 
+    /// Which content the home opens, reading only: `content.bin` if it decodes, else the newest older save that does
+    /// ([`Store::fallback`]), whether `content.bin` is damaged or missing, else a new courtyard (no file at all) or a
+    /// start over (only a damaged one). [`Store::load`] and [`Store::peek`] both go by it.
+    fn pick(&self) -> io::Result<Pick> {
+        let damaged = match fs::read(self.content_path()) {
+            Ok(b) => match Content::decode(&b) {
+                Ok(c) => return Ok(Pick::Current(c)),
+                Err(e) => Some(format!("{e:?}")),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(match (self.fallback(), damaged) {
+            (Some((name, content)), damaged) => Pick::Older { name, content, damaged },
+            (None, None) => Pick::New,
+            (None, Some(why)) => Pick::Over(why),
+        })
+    }
+
+    /// Copies the damaged `content.bin` aside as `content.bin.damaged-<unix s>`, whole and flushed; the file itself
+    /// stays until its replacement is written over it. A copy with the same bytes, kept by a recovery that then
+    /// failed, is used again, so retries (as on a full disk) don't pile up copies.
+    fn keep_damaged(&self) -> io::Result<PathBuf> {
+        let bytes = fs::read(self.content_path())?;
+        let prefix = format!("{CONTENT}.damaged-");
+        for e in fs::read_dir(&self.dir)?.filter_map(Result::ok) {
+            if e.file_name().to_string_lossy().starts_with(&prefix)
+                && e.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
+                && fs::read(e.path()).is_ok_and(|b| b == bytes)
+            {
+                return Ok(e.path());
+            }
+        }
+        let kept = self.dir.join(format!("{prefix}{}", unix_s()));
+        atomic_write(&kept, &bytes)?;
+        Ok(kept)
+    }
+
     /// The newest older save that decodes, by file name: `content.bin.1` to `.5`, then the one the last home session
     /// opened from ([`OPENED`]).
     fn fallback(&self) -> Option<(String, Content)> {
@@ -368,12 +415,14 @@ impl Store {
     /// The saved home without writing anything (the page's read; @shader-reviewer's M2): `content.bin` if it
     /// decodes, else the newest older save that does, else an empty home. With the file's modification time, so a
     /// caller can keep it until the file changes (`None` with no file).
-    pub fn peek(&self) -> (Option<std::time::SystemTime>, Content) {
-        let path = self.content_path();
-        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let c = fs::read(&path).ok().and_then(|b| Content::decode(&b).ok());
-        let c = c.or_else(|| self.fallback().map(|(_, c)| c)).unwrap_or_default();
-        (mtime, c)
+    /// An error when the file is there but can't be read (another program holds it): what the home holds isn't known.
+    pub fn peek(&self) -> io::Result<(Option<std::time::SystemTime>, Content)> {
+        let mtime = self.modified();
+        let c = match self.pick()? {
+            Pick::Current(c) | Pick::Older { content: c, .. } => c,
+            Pick::New | Pick::Over(_) => Content::default(),
+        };
+        Ok((mtime, c))
     }
 
     /// The current file's modification time, if there is one.
@@ -441,12 +490,17 @@ impl Store {
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    {
+    let write = || {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-    }
-    fs::rename(&tmp, path)
+        drop(f);
+        fs::rename(&tmp, path)
+    };
+    // A write that fails leaves no part of a file behind.
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 // ---- saving a running home -----------------------------------------------------------------------------------
@@ -949,7 +1003,7 @@ mod tests {
             fs::write(dir.join(format!("{CONTENT}.{k}")), b"damaged").unwrap();
         }
         fs::write(dir.join(CONTENT), b"damaged").unwrap();
-        assert_eq!(store.peek().1, opened, "peek falls back to it too, writing nothing");
+        assert_eq!(store.peek().unwrap().1, opened, "peek falls back to it too, writing nothing");
         assert!(fs::read(dir.join(CONTENT)).unwrap() == b"damaged", "peek wrote nothing");
         let l = store.load().unwrap();
         assert_eq!(l.content, opened);
@@ -984,6 +1038,61 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().starts_with("content.bin.damaged-"));
         assert!(damaged);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// (pe-review-astra's area 07, 1) With `content.bin` missing and a good older save, the home opens that save, as
+    /// the map's read shows it, and writes it back as the current file: a recovery, not a first run.
+    #[test]
+    fn a_missing_file_with_an_older_save_opens_that_save_as_the_map_shows_it() {
+        let dir = temp("missing");
+        let store = given(dir.clone());
+        let starter = pe_world::preset::home::starter();
+        store.save(&starter).unwrap();
+        let mut later = starter.clone();
+        later.items.truncate(1);
+        store.save(&later).unwrap();
+        fs::remove_file(dir.join(CONTENT)).unwrap();
+        assert_eq!(store.peek().unwrap().1, starter, "the map shows the save before");
+        assert!(!dir.join(CONTENT).exists(), "peek wrote nothing");
+        let l = store.load().unwrap();
+        assert_eq!(l.content, starter, "and the home opens it, not a courtyard");
+        assert!(l.note.contains("was missing") && l.note.contains("content.bin.1"), "{}", l.note);
+        assert_eq!(Content::decode(&fs::read(dir.join(CONTENT)).unwrap()).unwrap(), starter, "written back");
+        assert_eq!(store.peek().unwrap().1, store.load().unwrap().content, "and both still agree");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// (pe-review-astra's area 07, 1) A write that fails while recovering from a damaged file leaves the damaged file
+    /// in place, so the map and the next open still pick the same older save; once writing works, it opens.
+    #[test]
+    fn a_failed_write_while_recovering_leaves_the_damaged_file_and_the_same_pick() {
+        let dir = temp("recover-fails");
+        let store = given(dir.clone());
+        let starter = pe_world::preset::home::starter();
+        store.save(&starter).unwrap();
+        store.save(&starter).unwrap();
+        fs::write(dir.join(CONTENT), b"not content").unwrap();
+        // atomic_write's temporary file can't be made where a folder of that name stands.
+        let blocker = dir.join(CONTENT).with_extension(format!("tmp-{}", std::process::id()));
+        fs::create_dir_all(&blocker).unwrap();
+        assert!(store.load().is_err(), "the write failed");
+        assert_eq!(fs::read(dir.join(CONTENT)).unwrap(), b"not content", "the damaged file is still there");
+        assert_eq!(store.peek().unwrap().1, starter, "the map still shows the older save");
+        fs::remove_dir_all(&blocker).unwrap();
+        // The failed try left its copy of the damaged file. As if it had run at another second, that copy is used again.
+        let copy = (fs::read_dir(&dir).unwrap().filter_map(Result::ok))
+            .find(|e| e.file_name().to_string_lossy().starts_with("content.bin.damaged-"))
+            .expect("the failed try's copy");
+        fs::rename(copy.path(), dir.join(format!("{CONTENT}.damaged-7"))).unwrap();
+        let l = store.load().unwrap();
+        assert_eq!(l.content, starter, "{}", l.note);
+        assert!(l.note.contains("didn't open") && l.note.contains("damaged-7"), "{}", l.note);
+        let left: Vec<String> = (fs::read_dir(&dir).unwrap().filter_map(Result::ok))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("damaged") || n.contains("tmp"))
+            .collect();
+        assert_eq!(left, [format!("{CONTENT}.damaged-7")], "one copy, and no part of a file");
         let _ = fs::remove_dir_all(dir);
     }
 

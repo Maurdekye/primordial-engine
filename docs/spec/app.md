@@ -1335,7 +1335,16 @@ the user's rulings, 11-27; @coordinator-opus).
   opened from is also written once, as `content.bin.opened`, and never rotated, since 5 changed saves are only
   minutes of play: at worst a session's changes are lost, never the home (@shader-reviewer). A file that doesn't
   decode opens the newest older save that does (`.1` to `.5`, then `.opened`), and is kept beside it as
-  `content.bin.damaged-<unix seconds>`.
+  `content.bin.damaged-<unix seconds>`. A missing `content.bin` with an older save that decodes is a recovery too, not
+  a first run: that save opens and is written back. The damaged file is copied aside (flushed; once, however often the
+  recovery is tried), not renamed, so its replacement goes over it atomically and a stop or a failed write leaves it
+  where it was. Opening the home and My Domain's map (which reads without writing) make the same pick, so the map
+  shows what opens. An offline Move or Take out on the
+  map carries the object as the map showed it when it was picked (name, glyph, place), and is refused if another is at
+  its place in the list by then, as after another instance saved the home; the page drops such a selection too. The
+  player's own moves don't count as a change. While the file is there but can't be read, the map keeps what it last
+  showed and says so. The pick checks
+  decoding only: a save that decodes but can't be recreated fails at the session's start, as a current file does.
 - **Everyone's changes count:** the home is saved as it stands, so whatever another player in it leaves, moves or
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World

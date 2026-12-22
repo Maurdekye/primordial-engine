@@ -254,6 +254,47 @@ pub fn move_offline(content: &mut Content, top: u32, at: [f64; 2]) -> bool {
     content.move_top(top, at[0], at[1])
 }
 
+/// The icon the player picked, as the map showed it then. A saved object's key is only its place in the list, so a
+/// home saved by another instance since can hold another object there (@engine-architect, @design-reviewer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picked {
+    pub item: MapItem,
+    /// Where the player's own moves of it have asked it to go since it was last seen: being there isn't a change.
+    asked: Vec<[f64; 2]>,
+}
+
+impl Picked {
+    pub fn new(item: MapItem) -> Picked {
+        Picked { item, asked: Vec::new() }
+    }
+
+    /// Whether `now` is the picked object: its key, and for a saved one its name, glyph and place too (x, z; a home
+    /// lowered at its open keeps those). Two alike at one place are the same to the player.
+    fn is(&self, now: &MapItem) -> bool {
+        let p = &self.item;
+        now.key == p.key
+            && (!matches!(p.key, Key::Saved(_))
+                || (now.name == p.name && now.glyph == p.glyph && (now.at == p.at || self.asked.contains(&now.at))))
+    }
+
+    /// The picked object in the saved home `content`, if it is still the one the map showed.
+    fn found_in(&self, content: &Content) -> Option<u32> {
+        let i = offline_items(content).into_iter().find(|i| self.is(i))?;
+        match i.key {
+            Key::Saved(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The map shows it as `now`: one of its own moves landed, if it is at a place they asked for.
+    fn seen(&mut self, now: &MapItem) {
+        if let Some(k) = self.asked.iter().position(|a| *a == now.at) {
+            self.asked.drain(..=k);
+        }
+        self.item = now.clone();
+    }
+}
+
 // ---- the screen (crate::menu's My Domain section) --------------------------------------------------------------
 
 /// The page's buttons (crate::menu's ids for them; below `page_map::ICON_BASE`).
@@ -303,9 +344,9 @@ pub enum Act {
     /// Go to the built-ins, a sandbox that never saves.
     EnterBuiltins,
     /// Put this icon's object at x, z.
-    Move(Key, [f64; 2]),
+    Move(Picked, [f64; 2]),
     /// Insert this saved top-level item into the domain this machine is in (C8).
-    TakeOut(u32),
+    TakeOut(Picked),
     /// Copy the held object into the saved home (C9).
     Keep,
     /// Insert this built-in into the domain this machine is in (in the home, that adds it to the home).
@@ -335,7 +376,7 @@ pub enum Tab {
 
 /// The page's state: its selection, and the page the Gnomon draws.
 pub struct Screen {
-    selected: Option<Key>,
+    selected: Option<Picked>,
     tab: Tab,
     page: std::sync::Arc<std::sync::Mutex<pe_render::page_map::MapPage>>,
 }
@@ -365,7 +406,7 @@ impl Screen {
     }
 
     pub fn selected(&self) -> Option<Key> {
-        self.selected
+        self.selected.as_ref().map(|p| p.item.key)
     }
 
     pub fn tab(&self) -> Tab {
@@ -419,7 +460,8 @@ impl Screen {
         }
     }
 
-    /// What the page shows for `p`, the selection dropped if its object is gone.
+    /// What the page shows for `p`, the selection dropped if its object is gone, or if another is in its place in the
+    /// saved home's list ([`Picked`]).
     pub fn content(&mut self, p: &Page) -> pe_render::page_map::MapContent {
         use pe_render::menu::Button;
         // A connected domain's tab whose domain went: back to My Domain.
@@ -436,8 +478,10 @@ impl Screen {
         }
         let tab_label = self.tab_label(p);
         let items = self.items(p);
-        if self.selected.is_some_and(|k| !items.iter().any(|i| i.key == k)) {
-            self.selected = None;
+        match self.selected.as_mut().map(|s| (items.iter().find(|i| s.is(i)), s)) {
+            Some((Some(now), s)) => s.seen(now),
+            Some((None, _)) => self.selected = None,
+            None => {}
         }
         let picked = self.selected.is_some();
         let away_label = match self.tab {
@@ -447,7 +491,7 @@ impl Screen {
         let ready = |id| p.away.iter().any(|a| a.id == id && a.ready);
         // (Q6) The browse this tab shows, and the selected root's name if its list marks it too large to place.
         let browse = self.browse_id().and_then(|id| p.browse.iter().find(|b| b.id == id));
-        let too_large = match (browse, self.selected) {
+        let too_large = match (browse, self.selected()) {
             (Some(b), Some(Key::Browsed(_, r))) if b.unplaceable.contains(&r) => {
                 items.iter().find(|i| i.key == Key::Browsed(b.id, r)).map(|i| i.name.clone())
             }
@@ -524,7 +568,7 @@ impl Screen {
                 })
                 .collect(),
             catalogue: self.tab == Tab::Builtins,
-            selected: self.selected.and_then(|k| items.iter().position(|i| i.key == k)),
+            selected: self.selected().and_then(|k| items.iter().position(|i| i.key == k)),
             buttons,
         }
     }
@@ -550,12 +594,12 @@ impl Screen {
                 None
             }
             PageHit::Button(b) if b >= ICON_BASE => {
-                let k = self.items(p).get((b - ICON_BASE) as usize)?.key;
-                self.selected = if self.selected == Some(k) { None } else { Some(k) };
+                let item = self.items(p).get((b - ICON_BASE) as usize)?.clone();
+                self.selected = (self.selected() != Some(item.key)).then(|| Picked::new(item));
                 None
             }
             PageHit::Point(_) if builtins || away => None,
-            PageHit::Button(bid::TAKE_OUT) if away => match self.selected? {
+            PageHit::Button(bid::TAKE_OUT) if away => match self.selected()? {
                 Key::Away(id, o) => Some(Act::TakeOutFrom(id, o)),
                 // (Q6) Not on a root the list marks too large to place, nor while a take-out is under way.
                 Key::Browsed(id, r) => {
@@ -567,20 +611,25 @@ impl Screen {
             },
             PageHit::Button(_) if away => None,
             PageHit::Point(uv) => {
-                let k = self.selected?;
-                Some(Act::Move(k, from_uv([uv[0] as f32, uv[1] as f32])))
+                let at = from_uv([uv[0] as f32, uv[1] as f32]);
+                let picked = self.selected.as_mut()?;
+                let act = Act::Move(picked.clone(), at);
+                if matches!(picked.item.key, Key::Saved(_)) {
+                    picked.asked.push(at);
+                }
+                Some(act)
             }
             PageHit::Button(bid::ENTER) if builtins => (!p.in_builtins).then_some(Act::EnterBuiltins),
             PageHit::Button(bid::ENTER) => (!p.here).then_some(Act::Enter),
             PageHit::Button(bid::TAKE_OUT) if p.here => None,
-            PageHit::Button(bid::TAKE_OUT) => match self.selected? {
-                Key::Saved(i) if !builtins => Some(Act::TakeOut(i)),
+            PageHit::Button(bid::TAKE_OUT) => match self.selected()? {
+                Key::Saved(_) if !builtins => self.selected.clone().map(Act::TakeOut),
                 Key::Builtin(i) if builtins => Some(Act::TakeOutBuiltin(i)),
                 _ => None,
             },
             PageHit::Button(bid::CLEAR) if p.here || p.spawned => Some(Act::Clear),
             PageHit::Button(bid::KEEP) if !builtins && !p.here && p.holding.is_some() => Some(Act::Keep),
-            PageHit::Button(bid::ADD) if builtins => match self.selected? {
+            PageHit::Button(bid::ADD) if builtins => match self.selected()? {
                 Key::Builtin(i) => Some(Act::AddBuiltin(i)),
                 _ => None,
             },
@@ -590,6 +639,9 @@ impl Screen {
 }
 
 // ---- the session's service (crate::session installs it; crate::menu's AppHost reads it) -------------------------
+
+/// Why a picked saved object isn't moved or taken out: the home was saved meanwhile, and another is in its place.
+const CHANGED: &str = "That object isn't where the map showed it any more; look again";
 
 /// How often the page re-reads the world or the saved home.
 const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
@@ -612,6 +664,8 @@ pub struct Service {
     cache: std::sync::Mutex<Option<(std::time::Instant, Vec<MapItem>)>>,
     /// The saved home as last read, with its file's modification time: read again only when the file changes.
     saved: std::sync::Mutex<Option<(Option<std::time::SystemTime>, Content)>>,
+    /// Why the saved home couldn't be read at the last try, if it couldn't.
+    unreadable: std::sync::Mutex<Option<String>>,
     /// What [`Page::status`] says.
     status: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// (T1) The connected domains (the session manager's list).
@@ -671,6 +725,7 @@ impl Service {
             me,
             cache: std::sync::Mutex::new(None),
             saved: std::sync::Mutex::new(None),
+            unreadable: std::sync::Mutex::new(None),
             status: std::sync::Arc::default(),
             away: AwayWorlds::default(),
             warning: std::sync::Mutex::new(None),
@@ -773,13 +828,20 @@ impl Service {
     }
 
     /// The saved home, read without writing ([`crate::home::Store::peek`]) and kept until its file changes, so the
-    /// page's refresh costs a stat, not a decode (@shader-reviewer's M2).
+    /// page's refresh costs a stat, not a decode (@shader-reviewer's M2). A read that fails isn't kept: the last one
+    /// that worked shows meanwhile, the page says so, and the next refresh tries again, or
+    /// finds the kept file back (@design-reviewer).
     fn saved(&self) -> Content {
         let mut c = self.saved.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.store.modified();
+        let mut why = None;
         if !c.as_ref().is_some_and(|(at, _)| at.is_some() && *at == now) {
-            *c = Some(self.store.peek());
+            match self.store.peek() {
+                Ok(read) => *c = Some(read),
+                Err(e) => why = Some(format!("My Domain couldn't be read just now: {e}")),
+            }
         }
+        *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = why;
         c.as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
     }
 
@@ -847,6 +909,7 @@ impl Service {
                     None
                 }
             })
+            .or_else(|| self.unreadable.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .or_else(|| self.warning.lock().unwrap_or_else(|e| e.into_inner()).clone());
         Page {
             here: self.here,
@@ -920,22 +983,29 @@ impl Service {
                     Err("Clear: this session takes no changes".into())
                 }
             }
-            Act::Move(Key::Live(id), at) if self.here => {
-                Ok(queue("Move".into(), move_tx(id, at, ground_of(&self.snapshot()))))
-            }
-            Act::Move(Key::Saved(i), at) if !self.here => self.write("Moving", move |store| {
-                let mut s = store.load().map_err(|e| format!("My Domain couldn't be read: {e}"))?.content;
-                if !move_offline(&mut s, i, at) {
-                    return Err("That object has no place to move".into());
-                }
-                store.save(&s).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
-                Ok("Moved in My Domain".into())
-            }),
-            Act::Move(..) => Err("That object isn't on this map any more".into()),
-            Act::TakeOut(i) if !self.here => {
+            Act::Move(picked, at) => match picked.item.key {
+                Key::Live(id) if self.here => Ok(queue("Move".into(), move_tx(id, at, ground_of(&self.snapshot())))),
+                Key::Saved(_) if !self.here => self.write("Moving", move |store| {
+                    let mut s = store.load().map_err(|e| format!("My Domain couldn't be read: {e}"))?.content;
+                    // The object must still be the one the player picked (pe-review-astra's area 07, 1), or the move
+                    // would land on another.
+                    let i = picked.found_in(&s).ok_or(CHANGED)?;
+                    if !move_offline(&mut s, i, at) {
+                        return Err("That object has no place to move".into());
+                    }
+                    store.save(&s).map_err(|e| format!("My Domain wasn't saved: {e}"))?;
+                    Ok("Moved in My Domain".into())
+                }),
+                _ => Err("That object isn't on this map any more".into()),
+            },
+            Act::TakeOut(picked) if !self.here => {
                 let snap = self.snapshot();
                 let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
                 let saved = self.saved();
+                let Some(i) = picked.found_in(&saved) else {
+                    self.say(CHANGED.into());
+                    return CHANGED.into();
+                };
                 // (T3) A protected object kept before protections were checked, or someone else's, isn't copied out.
                 let refused = saved.subtree(i, snap.registry()).and_then(|one| {
                     let name = offline_items(&one).first().map_or_else(|| "That object".into(), |i| i.name.clone());
@@ -1244,9 +1314,26 @@ mod tests {
         assert_eq!(s.hit(&away, PageHit::Button(ICON_BASE + 1)), None);
         assert_eq!(s.selected(), Some(items[1].key));
         assert!(on(&s.content(&away), bid::TAKE_OUT));
-        assert_eq!(s.hit(&away, PageHit::Point([0.5, 0.5])), Some(Act::Move(items[1].key, [0.0, 0.0])));
-        let Key::Saved(i) = items[1].key else { panic!("a saved item") };
-        assert_eq!(s.hit(&away, PageHit::Button(bid::TAKE_OUT)), Some(Act::TakeOut(i)));
+        assert_eq!(
+            s.hit(&away, PageHit::Point([0.5, 0.5])),
+            Some(Act::Move(Picked::new(items[1].clone()), [0.0, 0.0]))
+        );
+        // The player's own move isn't another object in its place: before the map shows it, and once it does.
+        let Some(Act::TakeOut(p)) = s.hit(&away, PageHit::Button(bid::TAKE_OUT)) else { panic!("take out") };
+        let mut moved = away.clone();
+        moved.items[1].at = [0.0, 0.0];
+        assert!(p.is(&away.items[1]) && p.is(&moved.items[1]));
+        s.content(&moved);
+        assert_eq!(s.selected(), Some(items[1].key), "still picked, at its new place");
+        // Another object at that place in the list, or this one put elsewhere by someone else: no longer picked.
+        for change in [|i: &mut MapItem| i.name = "Another".into(), |i: &mut MapItem| i.at = [7.0, 7.0]] {
+            let mut s = Screen::default();
+            s.hit(&away, PageHit::Button(ICON_BASE + 1));
+            let mut other = away.clone();
+            change(&mut other.items[1]);
+            s.content(&other);
+            assert_eq!(s.selected(), None);
+        }
         assert_eq!(s.hit(&away, PageHit::Button(bid::KEEP)), None, "nothing held");
         assert_eq!(s.hit(&away, PageHit::Button(bid::CLEAR)), None);
         let plane = Page { spawned: true, ..away.clone() };
@@ -1460,10 +1547,8 @@ mod tests {
         let as_ana = service(ana);
         let page = as_ana.page();
         let name = offline_items(&home)[top as usize].name.clone();
-        let Key::Saved(t) = page.items.iter().find(|i| i.name == name).expect("the protected object").key else {
-            panic!("a saved object")
-        };
-        let line = as_ana.act(Act::TakeOut(t), None);
+        let t = Picked::new(page.items.iter().find(|i| i.name == name).expect("the protected object").clone());
+        let line = as_ana.act(Act::TakeOut(t.clone()), None);
         assert!(line.contains("is protected by") && line.contains("take out"), "{line}");
         let line = service(sam).act(Act::TakeOut(t), None);
         assert!(!line.contains("protected"), "its owner's Take out goes on: {line}");
@@ -1626,14 +1711,93 @@ mod tests {
         assert_eq!(copy.at[1], KEPT_ROW_Z);
         store.save(&starter()).unwrap();
         s.forget(); // the page above cached the one-object home for REFRESH
-        let Key::Saved(t) = s.page().items[1].key else { panic!("a saved object") };
-        let line = s.act(Act::Move(Key::Saved(t), [3.0, -5.0]), None);
+        let line = s.act(Act::Move(Picked::new(s.page().items[1].clone()), [3.0, -5.0]), None);
         assert_eq!(line, "Moving…");
         s.finish();
         assert_eq!(s.page().status.as_deref(), Some("Moved in My Domain"));
         assert_eq!(offline_items(&store.load().unwrap().content)[1].at, [3.0, -5.0]);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(s.page().items[1].at, [3.0, -5.0], "the page sees the written file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (pe-review-astra's area 07, 1) With the home's `content.bin` missing, the map shows the newest older save and
+    /// an offline move goes to the object picked there, not into a new courtyard; an object that isn't where the map
+    /// showed it is refused, not moved.
+    #[test]
+    fn with_the_current_file_missing_an_offline_move_lands_on_the_object_the_map_showed() {
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::home::Store::at(dir.clone());
+        let mut settings = crate::home::Settings::default();
+        settings.set(crate::home::COURTYARD_KEY, "1");
+        std::fs::create_dir_all(&dir).unwrap();
+        store.save_settings(&settings).unwrap();
+        store.save(&starter()).unwrap();
+        store.save(&Content::default()).unwrap();
+        std::fs::remove_file(dir.join(crate::home::CONTENT)).unwrap();
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let facts = crate::api::Facts {
+            world_name: "Plane".into(),
+            line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: None,
+        };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let s = Service::new(false, store.clone(), ports.shared.clone(), Vec::new(), None);
+        let items = s.page().items;
+        assert_eq!(items.len(), starter().tops().count(), "the map shows the older save");
+        let picked = Picked::new(items[1].clone());
+        assert_eq!(s.act(Act::Move(picked.clone(), [3.0, -5.0]), None), "Moving…");
+        s.finish();
+        assert_eq!(s.page().status.as_deref(), Some("Moved in My Domain"));
+        let now = offline_items(&store.load().unwrap().content);
+        assert_eq!(now.len(), starter().tops().count(), "no courtyard was made");
+        let moved = now.iter().find(|i| i.name == picked.item.name).expect("the picked object");
+        assert_eq!(moved.at, [3.0, -5.0], "the picked object moved: {now:?}");
+        // Another instance saves the home, so that another object is at the picked one's place in the list, between the
+        // pick and the tap: the move and the take-out are refused, and the file stays as it was.
+        let mut other = Content::default();
+        let whole = starter();
+        for t in whole.tops().collect::<Vec<_>>().into_iter().rev() {
+            other.append(&whole.subtree(t, s.snapshot().registry()).expect("a top-level object"));
+        }
+        s.forget();
+        let shown = s.page().items;
+        store.save(&other).unwrap();
+        let bytes = std::fs::read(dir.join(crate::home::CONTENT)).unwrap();
+        let (i, now) = (shown.iter().zip(offline_items(&other)).enumerate())
+            .find(|(_, (a, b))| a.key == b.key && a.name != b.name)
+            .map(|(i, (_, b))| (i, b))
+            .expect("another object at the same place in the list");
+        let stale = Picked::new(shown[i].clone());
+        assert_ne!(stale.item.name, now.name);
+        assert_eq!(s.act(Act::Move(stale.clone(), [1.0, 1.0]), None), "Moving…");
+        s.finish();
+        assert_eq!(s.page().status.as_deref(), Some(CHANGED));
+        assert_eq!(s.act(Act::TakeOut(stale), None), CHANGED);
+        assert_eq!(std::fs::read(dir.join(crate::home::CONTENT)).unwrap(), bytes, "nothing written");
+        // A home that can't be read just now (here, a folder in the file's place): the page keeps what it last showed
+        // and says so, until the same file is back or another can be read.
+        s.forget();
+        let before = s.page().items;
+        *s.status.lock().unwrap() = None;
+        std::fs::rename(dir.join(crate::home::CONTENT), dir.join("aside")).unwrap();
+        std::fs::create_dir(dir.join(crate::home::CONTENT)).unwrap();
+        s.forget();
+        let p = s.page();
+        assert_eq!(p.items, before, "not an empty home");
+        assert!(p.status.is_some_and(|l| l.contains("couldn't be read")));
+        std::fs::remove_dir(dir.join(crate::home::CONTENT)).unwrap();
+        std::fs::rename(dir.join("aside"), dir.join(crate::home::CONTENT)).unwrap();
+        s.forget();
+        let p = s.page();
+        assert_eq!((p.items, p.status), (before, None), "the same file is back");
+        std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
+        s.forget();
+        let p = s.page();
+        assert_eq!((p.items, p.status), (offline_items(&starter()), None), "read again");
         let _ = std::fs::remove_dir_all(dir);
     }
 
