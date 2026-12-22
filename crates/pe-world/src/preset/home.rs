@@ -182,9 +182,9 @@ fn scenery(blobs: &BlobStore, origin: Pos, top: f64, ground: f64) -> Transaction
     }
 }
 
-/// The built-ins: the content of the built-ins domain (module doc). Each object is top-level, physical and grabbable: the box,
-/// sphere and capsule of the plane's templates, its stack of boxes, and its three heavy objects, in one row along
-/// [`STARTER_ROW_Z`], each resting on the floor.
+/// The built-ins: the content of the built-ins domain (module doc). Each object is top-level, physical and grabbable:
+/// the box, sphere and capsule of the plane's templates, its stack of boxes, its three heavy objects and the
+/// artifacts ([`ARTIFACTS`]), in one row along [`STARTER_ROW_Z`], each resting on the floor.
 pub fn starter() -> Content {
     use plane_names as n;
     let mut b = Builder::default();
@@ -230,10 +230,32 @@ pub fn starter() -> Content {
         b.top(&rows, label);
         x += f64::from(half[0]) + STARTER_STEP;
     }
+    // The artifacts, from the row's near end outwards: a box each, which pe-app knows by its name.
+    let mut x = -2.0 * STARTER_STEP;
+    for (label, half, rgb) in ARTIFACTS {
+        x -= STARTER_STEP;
+        let rows = [
+            row(Transform::local([x, f64::from(half[1]), STARTER_ROW_Z])),
+            colour(rgb),
+            dynamic_body(),
+            template_shape(shape_kind::BOX, half),
+            starter_row(label),
+        ];
+        b.top(&rows, label);
+    }
     // The pool table, on a spot of its own ahead of the row (@domain-eng).
     super::pool::pool_table(&mut b, POOL_TABLE_AT, &[starter_row(super::pool::names::ROOT)]);
     b.finish()
 }
+
+/// The inspector's name: pe-app takes any object of this name as one (its `index` module).
+pub const INDEX: &str = "Index";
+/// The file browser's, likewise (pe-app's `archive`). A placeholder.
+pub const ARCHIVE: &str = "Archive";
+/// The built-in artifacts: name, box half extents in metres, and linear RGB. The Index is a gold rod 16 cm long, the
+/// Archive a lapis slab like a closed book, standing on its edge.
+pub const ARTIFACTS: [(&str, [f32; 3], [f32; 3]); 2] =
+    [(INDEX, [0.015, 0.015, 0.08], [0.85, 0.62, 0.18]), (ARCHIVE, [0.09, 0.12, 0.02], [0.10, 0.18, 0.55])];
 
 /// Where the starter pool table stands: its floor point, relative to the origin, long axis along x.
 pub const POOL_TABLE_AT: [f64; 3] = [0.0, 0.0, -4.0];

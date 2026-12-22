@@ -598,6 +598,21 @@ pub struct ObjectView {
     /// for this object): so a reader of the object sees it where it looks (M1 redo F5, @fable-reviewer). Empty, and left out, while every attached script runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts_not_running: Vec<ScriptNotRunning>,
+    /// The fields among `components` that a script's pure link drives (logic.md 3.7): an edit of one is refused. Empty,
+    /// and left out, when none is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub driven: Vec<DrivenField>,
+}
+
+/// A field a script's pure link keeps equal to its function of other fields.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DrivenField {
+    /// The component: a bare name for the engine's, `Name@a:<hex>` for the script's own.
+    pub component: String,
+    pub field: String,
+    /// The script, `a:<hex>`, and the link's name in it.
+    pub script: String,
+    pub link: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

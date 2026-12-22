@@ -179,6 +179,10 @@ pub trait Fs {
     fn sync_dir(&mut self, dir: &Path) -> io::Result<()>;
     /// 16 bytes no peer can predict, for a new segment's salt.
     fn salt(&mut self) -> [u8; 16];
+    /// The bytes this process may still write on `dir`'s drive. An error where the file system can't say.
+    fn free(&mut self, _dir: &Path) -> io::Result<u64> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 /// The real file system.
@@ -294,6 +298,40 @@ impl Fs for StdFs {
             half.copy_from_slice(&h.finish().to_le_bytes());
         }
         out
+    }
+
+    #[cfg(windows)]
+    fn free(&mut self, dir: &Path) -> io::Result<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, all_free: *mut u64) -> i32;
+        }
+        let dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        // SAFETY: `dir` ends in a null and outlives the call; `free` is the one value written (null skips the others).
+        let ok = unsafe { GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(free) }
+    }
+
+    #[cfg(unix)]
+    fn free(&mut self, dir: &Path) -> io::Result<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        let mut v = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `dir` ends in a null and outlives the call, and `v` is read only once the call has filled it.
+        let v = unsafe {
+            if libc::statvfs(dir.as_ptr(), v.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            v.assume_init()
+        };
+        #[allow(clippy::unnecessary_cast)] // the fields' widths differ by platform
+        let (blocks, unit, size) = (v.f_bavail as u64, v.f_frsize as u64, v.f_bsize as u64);
+        // Some file systems leave the unit at 0 and give the block size alone.
+        match if unit == 0 { size } else { unit } {
+            0 => Err(io::Error::from(io::ErrorKind::Unsupported)),
+            unit => Ok(blocks.saturating_mul(unit)),
+        }
     }
 }
 
@@ -881,6 +919,9 @@ pub struct SimFs {
     pub crash_at: Option<usize>,
     /// Fail an append with "disk full" once the total bytes would pass this.
     pub capacity: Option<u64>,
+    /// The drive's size, for [`Fs::free`]: what the files don't take is free. `None`: it can't say. Shared with whoever
+    /// holds it, so a row can fill or empty the drive as it runs.
+    pub drive: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Fail the next fsync, once.
     pub fail_next_sync: bool,
     /// Refuse every remove, as Windows does for a file open elsewhere.
@@ -1105,6 +1146,12 @@ impl Fs for SimFs {
         let mut s = [0x11u8; 16];
         s[..8].copy_from_slice(&self.salts.to_le_bytes());
         s
+    }
+
+    fn free(&mut self, _dir: &Path) -> io::Result<u64> {
+        self.step()?;
+        let drive = self.drive.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+        Ok(drive.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(self.total()))
     }
 }
 

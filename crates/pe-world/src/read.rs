@@ -358,6 +358,16 @@ impl WorldSnapshot {
         Some(decode_row(desc, row))
     }
 
+    /// An object's row of a component as the store holds it, for comparing it with one an edit would write.
+    pub fn raw_row(&self, id: ObjectId, component: ComponentId) -> Option<&[u8]> {
+        self.store.get_raw(component, id)
+    }
+
+    /// A field's per-player mode on an object, its own or its component's (logic.md 7.4); `None`: everyone shares it.
+    pub fn field_mode(&self, id: ObjectId, component: ComponentId, field: u16) -> Option<crate::per_player::ModeRow> {
+        self.world.per_player().mode_of(id, component, field)
+    }
+
     /// A row's instance tag (world-model.md 7.6), which a `RemoveRow` names; `None` if the object has no such row.
     pub fn row_tag(&self, id: ObjectId, component: &str) -> Option<u128> {
         let desc = self.component(component)?;
@@ -388,6 +398,12 @@ impl WorldSnapshot {
             return None;
         }
         Some(decode_row(desc, bytes))
+    }
+
+    /// (The domain browsing services) `id`'s `Shape` row, if it has one: what pe-app's domain index sizes an object
+    /// by and the menu's globe draws.
+    pub fn shape(&self, id: ObjectId) -> Option<crate::components::Shape> {
+        self.store.get::<crate::components::Shape>(id).copied()
     }
 
     /// The object's world transform, or `None` if it has no `Transform` or its composed position leaves the range.

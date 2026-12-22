@@ -369,6 +369,8 @@ pub fn plane_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos) -> World
     w.set_origin(origin);
     w.m1_marker = Some(m1_line());
     w.line = line;
+    // Meshes and hulls are built here (6.6, config item 8): an imported object is a physics object.
+    w.set_blob_shapes(true);
     // The plane gives each member a player body (8.2).
     crate::components::register_player(&mut w.store);
     // The world's limits as a row on their own `World settings` root, so an edit can change them mid-session (7.1).

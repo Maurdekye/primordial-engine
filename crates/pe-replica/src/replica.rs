@@ -2591,6 +2591,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
         valid.max(self.reported_tail.unwrap_or(Frame(0))).min(floor)
     }
 
+    /// (M3 A8 1f, @diverge-eng's rule) The lowest frame a re-run that waits, runs or has a follow-up waiting still
+    /// reads ([`EntrySource::rerun_reads_from`]): the tail, since a waiting change's job starts from the newest valid
+    /// state at or below it, and the running job's feed, which a history job starts below the tail. `None` with no
+    /// re-run. A module that may still come isn't one: without the entries it takes the late module's lost path.
+    fn rerun_reads_low(&self) -> Option<Frame> {
+        let fed = self.rerun.as_ref().map(|_| self.rerun_fed);
+        let reads = [fed, self.rerun_pending, self.rerun_followup].into_iter().flatten().min()?;
+        Some(reads.min(self.tail()))
+    }
+
+    /// The lowest frame below the tail still read: a re-run's ([`Self::rerun_reads_low`]), or the first recorded one below
+    /// the settled frame that [`Self::settle_at`] hasn't come to yet. After a long absence h jumps over all of it, the tail
+    /// with it, and the records settle over many advances: the source's log on disk let go of them meanwhile, so what was
+    /// dropped there was never told of, and each read counted as a miss (the 30-minute absence).
+    fn log_reads_low(&self) -> Option<Frame> {
+        let settled = self.records_settled();
+        let unsettled = self.recorded.first_key_value().map(|(f, _)| *f).filter(|f| *f < settled);
+        [self.rerun_reads_low(), unsettled].into_iter().flatten().min()
+    }
+
     /// Whether a kept state at `k` with `vector` can be the tail: equal to the fold's mark there (the held set's
     /// vector), where the fold has one; otherwise `flag`, its validity since it was made (a derived state's always,
     /// as a change below one drops it; a kept final cut's from its birth, [`Self::move_floor`], until a change below
@@ -10497,6 +10517,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.trim_entry_log(tail);
         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
         self.derive(dropped);
+        source.rerun_reads_from(self.log_reads_low());
         if self.horizon.is_some() {
             let tail = self.tail();
             debug_assert!(
@@ -11205,6 +11226,7 @@ mod f6e_tests {
     use crate::world::BodyKind;
     use pe_seams::Class;
     use pe_seams::test_util::{EntryBuilder, TestKeys};
+    use std::cell::Cell;
 
     #[derive(Default)]
     struct Source {
@@ -11215,6 +11237,11 @@ mod f6e_tests {
         kept: Frame,
         /// A frame whose entries are gone, not even on disk (a hole in what the source keeps).
         hole: Option<Frame>,
+        /// Below this its log on disk was let go of, and how often a frame there was asked for.
+        log: Frame,
+        misses: Cell<u64>,
+        /// What it was last told is still read: the tail, and a frame below it.
+        told: (Option<Frame>, Option<Frame>),
     }
 
     impl EntrySource for Source {
@@ -11223,8 +11250,18 @@ mod f6e_tests {
                 .then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
         }
         fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+            if frame < self.log {
+                self.misses.set(self.misses.get() + 1);
+                return None;
+            }
             (frame < self.kept && Some(frame) != self.hole)
                 .then(|| self.entries.get(&frame).cloned().unwrap_or_default())
+        }
+        fn keep_from(&mut self, tail: Frame) {
+            self.told.0 = Some(tail);
+        }
+        fn rerun_reads_from(&mut self, from: Option<Frame>) {
+            self.told.1 = from;
         }
         fn kept_from(&self) -> Frame {
             self.kept
@@ -12470,6 +12507,45 @@ mod f6e_tests {
         assert_eq!(shown.last(), Some(&Frame(10_990)), "h within a few advances: {shown:?}");
         let told_at = told_at.expect("the entry the source dropped is told");
         assert!(told_at.is_none_or(|f| f <= Frame(9_010)), "told before the final frame passed it: {told_at:?}");
+    }
+
+    /// (M3 A8 1f; the 30-minute absence) As above, with a source that lets go of its log on disk below what it is told is
+    /// still read, after each advance: the frames still to settle stay, so none is asked for in vain, and an entry the source
+    /// dropped is told of. Red with only a re-run's frames told: the tail jumps with h, the log goes, and nothing is told.
+    #[test]
+    fn a_jump_of_h_keeps_the_log_for_the_records_still_to_settle() {
+        let mut s = long_source(0);
+        let keys = TestKeys::new(7, 1);
+        let mut a = EntryBuilder::new(&keys, 0);
+        for (n, f) in (10..11_000).step_by(40).enumerate() {
+            let ball = MockOp::Spawn {
+                id: ObjectId::from_u128(5000 + n as u128),
+                kind: BodyKind::Dynamic,
+                shape: ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
+                pos: [n as f64 * 0.01, 2.0, 0.0],
+            };
+            s.entries.entry(Frame(f)).or_default().push(a.next(Class::Edit, Frame(f), Bytes::from(encode(&[ball]))));
+        }
+        let mut live = replica();
+        live.config.on_loop_cap = 60;
+        for p in (100..=11_000).step_by(100) {
+            live.advance(Frame(p), &mut s);
+        }
+        assert_eq!(s.told.1, None, "nothing is read below the tail while h stands");
+        let gone = s.entries.get_mut(&Frame(9_010)).and_then(Vec::pop).expect("an entry at 9010");
+        (s.horizon, s.kept) = (Some(Frame(10_990)), Frame(10_900));
+        let (mut told, mut tails) = (false, Vec::new());
+        for p in 11_001..=11_006 {
+            live.advance(Frame(p), &mut s);
+            tails.push(s.told.0.expect("a tail"));
+            s.log = s.told.1.into_iter().chain(s.told.0).min().expect("a tail").min(s.kept);
+            let dropped = |r: &StepRecord| r.entry == gone.id() && matches!(r.outcome, Outcome::Dropped { .. });
+            told |= live.view().changes.iter().any(dropped);
+        }
+        assert!(tails[0] > Frame(9_010), "the row needs the tail to pass the entry at once: {tails:?}");
+        assert_eq!(s.misses.get(), 0, "asked for frames the log let go of");
+        assert!(told, "the entry the source dropped is told of");
+        assert_eq!(s.told.1, None, "all settled: nothing is read below the tail any more");
     }
 
     /// M2 F6 E (row 5's 180 s profile, the set cursor 2 ms a tick in a drain): while the live line lacks a late entry,

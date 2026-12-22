@@ -161,11 +161,11 @@ impl World {
     fn frame(&mut self, f: u64, held: &[ObjectId], acts: bool) -> StageReport {
         self.store.set_frame(Frame(f));
         let side = StageActs { held: held.iter().copied().collect(), shape_limit: 1000, ..StageActs::default() };
-        let guard = |o: ObjectId| held.contains(&o);
+        let held = held.to_vec();
         let none = BTreeSet::new();
         let mut ctx = StageCtx::new(self.line, 60, Stage::PrePhysics, &none);
-        ctx.guard = Some(&guard);
-        ctx.validate = Some(&|_, _, _| Ok(()));
+        ctx.guard = Some(Arc::new(move |o| held.contains(&o)));
+        ctx.validate = Some(Arc::new(|_, _, _| Ok(())));
         ctx.acts = acts.then_some(&side);
         self.logic.run_stage(&mut self.store, &mut ctx)
     }

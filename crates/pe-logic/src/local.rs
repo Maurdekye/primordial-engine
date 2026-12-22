@@ -14,7 +14,7 @@ use pe_core::{MemberKey, ObjectId, Pos};
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 
 use super::{
-    BindError, Checks, Cmd, EngineComponent, FrameOrder, Gather, Loaded, RunSettings, ScriptKey, StageReport, Validate,
+    BindError, Checks, Cmd, EngineComponent, FrameOrder, Gather, Loaded, RowCheck, RunSettings, ScriptKey, StageReport,
     bound_objects, call_system, nodes_of,
 };
 use pe_world::MemberList;
@@ -125,7 +125,7 @@ pub struct PassCtx<'a> {
     /// The members in the same state, in key order.
     pub members: Vec<MemberKey>,
     /// The world's checks for an engine row (as a shared stage's). Without it no engine field is written.
-    pub validate: Option<Validate<'a>>,
+    pub validate: Option<RowCheck<'a>>,
 }
 
 /// What a pass did.
@@ -249,8 +249,14 @@ impl LocalLogic {
             let members = Arc::new(members);
             let call =
                 Arc::new(Call { me: ctx.me, elapsed, shared: state.clone(), per_player: ctx.per_player.clone() });
-            let checks =
-                Checks { validate: None, guard: None, per_player: None, members: Some(&members), local: Some(&call) };
+            let checks = Checks {
+                validate: None,
+                guard: None,
+                per_player: None,
+                members: Some(&members),
+                local: Some(&call),
+                calls: None,
+            };
             let ran = call_system(
                 script,
                 &plan,
@@ -402,7 +408,7 @@ impl Own {
         object: ObjectId,
         new: &[u8],
         engine: bool,
-        validate: Option<Validate<'_>>,
+        validate: Option<RowCheck<'_>>,
     ) -> Took {
         let mut out = Took::default();
         let desc = self.store.registry().get(c).expect("bound at bind").clone();

@@ -316,6 +316,13 @@ pub trait EntrySource {
     fn keep_from(&mut self, tail: Frame) {
         let _ = tail;
     }
+    /// (S2 v1.38; M3 A8 1f) The lowest frame still read that may lie below the tail: a late entry's re-run's, while one
+    /// waits, runs or has a follow-up waiting (a history job reads up from a fetched image below the tail), and that of a
+    /// settled record not yet told final, after h jumped. `None` with none. Told each advance, before
+    /// [`EntrySource::keep_from`]. A source with a log on disk keeps it from here. A source that wraps another forwards it. The default keeps nothing extra.
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        let _ = from;
+    }
     /// S3's verdict on an entry a final cut it has reported voided: [`crate::AgreeEvent::Voided`]'s reason. The
     /// replica's [`Outcome::Dropped`] record copies it, so every honest member gives one entry the same reason (S2
     /// v1.5; @design-reviewer's Medium on f13cd045). `None` for an entry no final cut has voided (yet). (S2 v1.15)
@@ -1218,6 +1225,32 @@ pub struct OrderInputs {
     pub pins: Vec<OrderPin>,
     /// Active scripts it isn't running (no module, or no bind): left out of the order, so a preview can't check them.
     pub not_running: Vec<[u8; 32]>,
+    /// The fields the bound scripts' pure links drive (logic.md 3.7), oldest script first, then in manifest order: of two
+    /// links on one field of one object, the later one's value stands.
+    pub drives: Vec<Drive>,
+}
+
+impl OrderInputs {
+    /// The link that drives field `field` (its index in the description) of `component` on an object that carries the
+    /// components `has` says it does.
+    pub fn driver(&self, component: u128, field: u32, has: impl Fn(u128) -> bool) -> Option<&Drive> {
+        (self.drives.iter().rev())
+            .filter(|d| d.component == component && d.fields.as_ref().is_none_or(|l| l.contains(&field)))
+            .find(|d| d.needs.iter().all(|&c| has(c)))
+    }
+}
+
+/// Fields of one component a pure link drives, on every object that carries what the link needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    pub asset: [u8; 32],
+    /// The link's name in its script.
+    pub link: String,
+    /// What an object carries for the link to run on it: the script's tag and every component of its own row.
+    pub needs: Vec<u128>,
+    pub component: u128,
+    /// The fields, by index in the component's description; `None`: all of them.
+    pub fields: Option<Vec<u32>>,
 }
 
 /// One of the world's cycle pin rows in [`OrderInputs`] (pe-world `cycle_pins`, logic.md 3.5).

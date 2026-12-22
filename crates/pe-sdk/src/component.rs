@@ -14,6 +14,9 @@ pub trait Field: Copy {
     fn decode(_: &[u8]) -> Option<Self> {
         None
     }
+    /// Its bytes as a row has them, into exactly the space they fill.
+    #[doc(hidden)]
+    fn encode(&self, out: &mut [u8]);
     /// The colour space, for a type that holds a colour ([`LinearRgb`], [`LinearRgba`]).
     const COLOR: Option<ColorSpace> = None;
 }
@@ -27,11 +30,17 @@ impl Field for LinearRgb {
     fn decode(bytes: &[u8]) -> Option<Self> {
         Some(Self(<[f32; 3]>::decode(bytes)?))
     }
+    fn encode(&self, out: &mut [u8]) {
+        self.0.encode(out);
+    }
 }
 
 impl Field for LinearRgba {
     fn decode(bytes: &[u8]) -> Option<Self> {
         Some(Self(<[f32; 4]>::decode(bytes)?))
+    }
+    fn encode(&self, out: &mut [u8]) {
+        self.0.encode(out);
     }
     const KIND: FieldKind = FieldKind::F32;
     const COUNT: u32 = 4;
@@ -44,6 +53,9 @@ impl<S: Saved> Field for OffsetFrom<S> {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let [x, y, z] = <[f32; 3]>::decode(bytes)?;
         Some(crate::space::Offset::new(x, y, z).into())
+    }
+    fn encode(&self, out: &mut [u8]) {
+        self.get().to_array().encode(out);
     }
     const KIND: FieldKind = FieldKind::F32;
     const COUNT: u32 = 3;
@@ -65,12 +77,13 @@ pub struct MemberKey(pub [u8; 32]);
 pub struct Hash(pub [u8; 32]);
 
 macro_rules! scalar {
-    ($($t:ty => $k:ident : $decode:expr),* $(,)?) => {
+    ($($t:ty => $k:ident : $decode:expr, $encode:expr);* $(;)?) => {
         $(
             impl Field for $t {
                 const KIND: FieldKind = FieldKind::$k;
                 const COUNT: u32 = 1;
                 fn decode(bytes: &[u8]) -> Option<Self> { ($decode)(bytes) }
+                fn encode(&self, out: &mut [u8]) { out.copy_from_slice(&($encode)(*self)) }
             }
             impl<const N: usize> Field for [$t; N] {
                 const KIND: FieldKind = FieldKind::$k;
@@ -83,36 +96,46 @@ macro_rules! scalar {
                     }
                     Some(values)
                 }
+                fn encode(&self, out: &mut [u8]) {
+                    for (value, out) in self.iter().zip(out.chunks_exact_mut(<$t as Field>::KIND.size() as usize)) {
+                        value.encode(out);
+                    }
+                }
             }
         )*
     };
 }
 
 scalar!(
-    u8 => U8: |b: &[u8]| Some(u8::from_le_bytes(b.try_into().ok()?)),
-    u16 => U16: |b: &[u8]| Some(u16::from_le_bytes(b.try_into().ok()?)),
-    u32 => U32: |b: &[u8]| Some(u32::from_le_bytes(b.try_into().ok()?)),
-    u64 => U64: |b: &[u8]| Some(u64::from_le_bytes(b.try_into().ok()?)),
-    i8 => I8: |b: &[u8]| Some(i8::from_le_bytes(b.try_into().ok()?)),
-    i16 => I16: |b: &[u8]| Some(i16::from_le_bytes(b.try_into().ok()?)),
-    i32 => I32: |b: &[u8]| Some(i32::from_le_bytes(b.try_into().ok()?)),
-    i64 => I64: |b: &[u8]| Some(i64::from_le_bytes(b.try_into().ok()?)),
+    u8 => U8: |b: &[u8]| Some(u8::from_le_bytes(b.try_into().ok()?)), u8::to_le_bytes;
+    u16 => U16: |b: &[u8]| Some(u16::from_le_bytes(b.try_into().ok()?)), u16::to_le_bytes;
+    u32 => U32: |b: &[u8]| Some(u32::from_le_bytes(b.try_into().ok()?)), u32::to_le_bytes;
+    u64 => U64: |b: &[u8]| Some(u64::from_le_bytes(b.try_into().ok()?)), u64::to_le_bytes;
+    i8 => I8: |b: &[u8]| Some(i8::from_le_bytes(b.try_into().ok()?)), i8::to_le_bytes;
+    i16 => I16: |b: &[u8]| Some(i16::from_le_bytes(b.try_into().ok()?)), i16::to_le_bytes;
+    i32 => I32: |b: &[u8]| Some(i32::from_le_bytes(b.try_into().ok()?)), i32::to_le_bytes;
+    i64 => I64: |b: &[u8]| Some(i64::from_le_bytes(b.try_into().ok()?)), i64::to_le_bytes;
     f32 => F32: |b: &[u8]| {
         let v = f32::from_le_bytes(b.try_into().ok()?);
         v.is_finite().then_some(v)
-    },
+    }, f32::to_le_bytes;
     f64 => F64: |b: &[u8]| {
         let v = f64::from_le_bytes(b.try_into().ok()?);
         v.is_finite().then_some(v)
-    },
-    bool => Bool: |b: &[u8]| match b { [0] => Some(false), [1] => Some(true), _ => None },
-    ObjectId => ObjectId: |b: &[u8]| Some(ObjectId(b.try_into().ok()?)),
+    }, f64::to_le_bytes;
+    bool => Bool: |b: &[u8]| match b { [0] => Some(false), [1] => Some(true), _ => None }, |v: bool| [v as u8];
+    ObjectId => ObjectId: |b: &[u8]| Some(ObjectId(b.try_into().ok()?)), |v: ObjectId| v.0;
     Pos => Pos: |b: &[u8]| Pos::from_root_row(
         <[i64; 3]>::decode(b.get(..24)?)?,
         <[f64; 3]>::decode(b.get(24..)?)?,
-    ).ok(),
-    MemberKey => MemberKey: |b: &[u8]| Some(MemberKey(b.try_into().ok()?)),
-    Hash => Hash: |b: &[u8]| Some(Hash(b.try_into().ok()?)),
+    ).ok(), |v: Pos| {
+        let ((chunk, local), mut row) = (v.to_root_row(), [0; 48]);
+        chunk.encode(&mut row[..24]);
+        local.encode(&mut row[24..]);
+        row
+    };
+    MemberKey => MemberKey: |b: &[u8]| Some(MemberKey(b.try_into().ok()?)), |v: MemberKey| v.0;
+    Hash => Hash: |b: &[u8]| Some(Hash(b.try_into().ok()?)), |v: Hash| v.0;
 );
 
 /// One field of a component, for the manifest.

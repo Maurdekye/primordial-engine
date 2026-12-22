@@ -251,6 +251,10 @@ pub enum Lifecycle {
     /// addresses its welcome didn't name (6.7, "Joiners let in together"). Raised for every such record, also when a
     /// connection to `peer` is already there.
     Introduced { by: PeerId, peer: PeerId, addrs: Vec<SocketAddr> },
+    /// My dial with an invite's token reached `peer`, its key the pinned one, at `addr`: an address I can find it at
+    /// again. Never raised for a link the peer dialled, nor for a dial to an address another machine saw it at (an
+    /// introduction, a redial), since its router may have opened that port only for a while.
+    Reached { peer: PeerId, addr: SocketAddr },
     /// (Q6) A browse connection's news (6.9).
     Browse(BrowseEvent),
 }
@@ -2228,6 +2232,10 @@ impl Core {
         c.member = member;
         c.confirmed_at = Some(now);
         c.validated = Some(c.q.remote_address());
+        // Raised even if this connection loses the contest below: the address answered as `peer` all the same.
+        if matches!(c.role, Role::Dialler { .. }) && !c.hello.token.is_empty() {
+            self.lifecycle.push_back(Lifecycle::Reached { peer, addr: c.q.remote_address() });
+        }
         let client = |c: &Conn| if c.q.side().is_client() { key(&me) } else { key(&peer) };
         let mine = client(c);
         let my_tag = dup_tag(&c.q);
@@ -2470,15 +2478,17 @@ impl Core {
                     }
                     return;
                 }
-                // One set of dials per key: a key I'm connected to or already dialling is skipped (two members may
-                // both introduce the same pair, so it isn't a fault). At most `MAX_RDV_DIALS` dials wait at once.
-                if key == me || self.live(&key) || self.dialling(&key) || self.presence.is_removed(&key) {
+                // A key I'm connected to is skipped (two members may both introduce the same pair, so it isn't a fault),
+                // and so is an address I'm already dialling it at. Not the others: a joiner is always dialling what its
+                // welcome lists, which may be only the member's addresses at home, and the introduction names the one
+                // that works. At most `MAX_RDV_DIALS` dials wait at once.
+                if key == me || self.live(&key) || self.presence.is_removed(&key) {
                     return;
                 }
                 let room = MAX_RDV_DIALS.saturating_sub(self.pending_dials());
-                for a in addrs.into_iter().take(room) {
-                    self.dials.push((now, a, key, Vec::new()));
-                }
+                let new: Vec<SocketAddr> =
+                    addrs.into_iter().filter(|a| !self.dialling_at(&key, *a)).take(room).collect();
+                self.dials.extend(new.into_iter().map(|a| (now, a, key, Vec::new())));
                 self.dirty = true;
             }
             lane @ 0..=4 => {
@@ -2581,6 +2591,17 @@ impl Core {
                 .conns
                 .values()
                 .any(|c| !c.closed && c.peer.is_none() && matches!(&c.role, Role::Dialler { pin } if pin == key))
+    }
+
+    /// A dial to `key` at `addr` is queued or under way.
+    fn dialling_at(&self, key: &PeerId, addr: SocketAddr) -> bool {
+        self.dials.iter().any(|d| d.2 == *key && d.1 == addr)
+            || self.conns.values().any(|c| {
+                !c.closed
+                    && c.peer.is_none()
+                    && matches!(&c.role, Role::Dialler { pin } if pin == key)
+                    && c.q.remote_address() == addr
+            })
     }
 
     /// Dials that have no invite or reply behind them (the mesh and rendezvous), queued or under way.

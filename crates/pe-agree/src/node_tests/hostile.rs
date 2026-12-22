@@ -2214,7 +2214,7 @@ fn a_back_stamp_is_no_branch_change() {
 ///
 /// No row for a restart (@fable-reviewer): a new process starts with no chain head and a chain nonce of its own, each
 /// session has a fresh line its announcements are signed over, and a restarted game whose old membership is still
-/// open is refused at the join (pe-app's `BACK_AFTER_DROP`), so it only comes back behind a new `Admit`: the rejoin
+/// open is refused at the join (pe-app's `STILL_COUNTED`), so it only comes back behind a new `Admit`: the rejoin
 /// here. The highest next-stamp frame a node announced (`announced_next`) lives in memory only: if restarting in place
 /// (`Rechain`) is ever built, it must be saved and restored, or a restarted honest game can stamp below a promise it
 /// made before the restart and be split off. No row for a rate change or a deep re-run either: the remembered frame

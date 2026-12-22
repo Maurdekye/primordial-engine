@@ -123,6 +123,8 @@ impl World {
             nodes.extend(run::nodes_of(d.key, d.born, &d.manifest, &d.ids));
             names.extend(d.manifest.systems.iter().map(|s| (d.key, s.name.clone())));
         }
+        let scripts: Vec<run::CallScript<'_>> = decls.iter().map(|d| (d.key, &*d.manifest)).collect();
+        run::join_calls(&scripts, &mut nodes);
         let refs: Vec<(ScriptKey, &str)> = names.iter().map(|(k, n)| (*k, n.as_str())).collect();
         let (nodes, physics, order) = run::world_order(nodes, &refs, physics, pins);
         let physics_reads = physics.reads.difference(&physics.writes).copied().collect();

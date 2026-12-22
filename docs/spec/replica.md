@@ -115,8 +115,8 @@ Rules for shapes, as built [V `peworld.rs`]:
 - **A sphere or capsule under non-uniform scale, or an unknown kind, cannot be built,** and the object has no body.
   pe-world's shape kinds are box, sphere, capsule, mesh and hull; there is no plane [V `components.rs`].
 - **Meshes and hulls are built from their blobs** (CCD part 2 D; world-model.md 3.2), and only in a world whose
-  blob-shapes setting is on (world-model.md 6.6, config item 8: set when the world is founded, off in every preset;
-  @coordinator-opus). Off, a mesh or a hull can't be built (`SwitchOff`): it is still drawn, and nothing
+  blob-shapes setting is on (world-model.md 6.6, config item 8: set when the world is founded, on in the home and
+  plane presets; @coordinator-opus). Off, a mesh or a hull can't be built (`SwitchOff`): it is still drawn, and nothing
   collides with it. On [V tests/peworld.rs, "meshes and hulls built from their blobs"]:
   - **A mesh sits at its body's origin, unturned (v1):** where its place, composed down the chain from the body, is
     exactly the body's (the `f32` position all ±0, the rotation's x, y and z all ±0 with w ±1). Anywhere else the
@@ -602,7 +602,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     above a held-over entry of mine whose re-run hasn't started, nor from the old line's keys in a standing swap's
     replaced interval (14.3, "Replaced intervals"); a change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut that left out a
     backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
-    within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`).
+    within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`), and, while a re-run waits or runs, the lowest frame
+    it still reads (`rerun_reads_from`, S2 v1.38): the tail or the running job's feed, whichever is lower. A history job's
+    feed starts below the tail.
   - **Derived states:** a keyframe the trim lets go becomes one, at most one per `KeptPolicy` slot, unless a kept
     final cut holds the slot (a certified state replaces a derived one in its slot) or the keyframe lacks a grid
     frame's rows (E3's `stale`, whose source keyframe may be gone by a re-run). They are made above the floor too, from

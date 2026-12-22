@@ -3903,6 +3903,8 @@ mod admission;
 mod delivery;
 // v0.1.3, the 40 s dark member's B2: the outage allowance is the author's.
 mod outage;
+// A member's own chain after a re-base (M3 A8).
+mod own_chain;
 // Forks settled by entry id (M2 F4b, the design note's 5.4).
 mod forks;
 // v0.1.3 (the on-time ticks after a 5-min return, (i)): a trim bounded per tick serves every frame as before.
@@ -3911,6 +3913,8 @@ mod staged;
 mod sliced;
 // The trim (pe-log's in-memory chains): linked entries leave memory once on disk.
 mod trim;
+// M3 A8 1f: what the log on disk is kept for.
+mod log_floor;
 
 /// The old full read, for the rows below: every entry past the head stamped below `below`, the whole tail scanned.
 fn past_by_chain_full(

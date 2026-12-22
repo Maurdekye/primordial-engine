@@ -65,6 +65,8 @@ const SESSION_T_JOIN: Duration = Duration::from_secs(T_JOIN.as_secs() + 60);
 pub const SPAWN_STOP: Duration = Duration::from_secs(6);
 /// The Index's reader's bound in the stop: one read, which pe-api refuses once its ports are closed.
 pub const INDEX_STOP: Duration = Duration::from_secs(2);
+/// The Archive's worker's: it may be in a long read or a collider's work, which then ends by itself.
+pub const ARCHIVE_STOP: Duration = Duration::from_secs(2);
 pub const MCP_STOP: Duration = Duration::from_secs(3);
 pub const ATTESTER_STOP: Duration = Duration::from_secs(3);
 /// After the leave's own bound (5-15 s, `crate::leave`), for the simulation thread to end.
@@ -324,6 +326,7 @@ pub struct Running {
     spawner: Option<Arc<crate::spawn::Spawner>>,
     /// The Index's reader for this session's world (pe_app::index).
     index: Option<Arc<crate::index::Index>>,
+    archive: Option<Arc<crate::archive::Archive>>,
     /// My Domain's page for this session (crate::mydomain).
     my_domain: Option<Arc<crate::mydomain::Service>>,
     /// My Domain's saver, while this session is this machine's home (crate::home).
@@ -688,7 +691,7 @@ pub fn start_with(
             if let (Err(_), Some(b)) = (&joined, &builder) {
                 b.cancel();
             }
-            let mut cj = joined.map_err(|e| join_failure(e, MemberKey(invite.key)))?;
+            let mut cj = joined.map_err(join_failure)?;
             present(&mut cj.hook, at);
             if kept.voice.is_some() {
                 voice_end = cj.handle.voice().map_err(|e| Failed(format!("the voice end did not start: {e}")))?;
@@ -727,7 +730,7 @@ pub fn start_with(
             (sim, Role::Joiner { opener: MemberKey(invite.key) }, true, Some(invite_now))
         }
     };
-    let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?.with_local_scripts(&inbox);
+    let sim = decorate(sim, kept, ordinal, rate)?.with_local_scripts(&inbox);
     let me = sim.local_member();
     let label = match &home {
         Some(h) => h.settings.label.clone(),
@@ -787,6 +790,7 @@ pub fn start_with(
         builder: None,
         spawner: None,
         index: None,
+        archive: None,
         my_domain: None,
         home: None,
         home_refused,
@@ -882,7 +886,14 @@ pub fn start_with(
     };
     if let Some(me) = me {
         running.spawner = crate::spawn::Spawner::start(ports.api(), me);
+        if let (Some(d), Some(s)) = (&running.my_domain, &running.spawner) {
+            d.use_spawner(s.clone());
+        }
         running.index = crate::index::Index::start(ports.api(), me);
+        if let Some(d) = &running.my_domain {
+            let folders = crate::folders::shared(spec.identity.parent().unwrap_or(std::path::Path::new(".")));
+            running.archive = crate::archive::Archive::start(ports.api(), me, d.clone(), folders, Vec::new());
+        }
         let access = crate::address::make_access(ports.api(), me);
         if !matches!(running.role, Role::Joiner { .. }) {
             // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
@@ -952,14 +963,14 @@ struct Retry {
 /// `Admit`. Without them the menu read it as [`counted_still`]'s case.
 const PLAYER_LEFT: &str = "a player there left";
 
-/// What a failed join says, in the menu and in a headless run's log: `through`, the member it was joined through.
-fn join_failure(e: net::NetError, through: MemberKey) -> Failed {
+/// What a failed join says, in the menu and in a headless run's log.
+fn join_failure(e: net::NetError) -> Failed {
     match e {
         net::NetError::Cancelled => Failed("the join was cancelled".into()),
         e if e.to_string().contains(PLAYER_LEFT) => {
             Failed(format!("couldn't join the session: {PLAYER_LEFT} meanwhile: join again"))
         }
-        e if still_counted(&e.to_string()) => Failed(counted_still(through)),
+        e if still_counted(&e.to_string()) => Failed(counted_still()),
         e => Failed(format!("couldn't join the session: {e}")),
     }
 }
@@ -995,20 +1006,21 @@ fn after_redial_wait(got: Result<Want, std::sync::mpsc::RecvTimeoutError>, stopp
 const STILL_COUNTED_MARK: &str = "still counts you as a player";
 
 /// A join refused because the opener still counts this machine as a player (design d3, M2), since it left moments
-/// ago or the invite is from before it left: a welcome that names this machine, a welcome whose members aren't the
+/// ago, its game closed without leaving (a restarted game can't pick up its old place yet, agreement.md 8), or the
+/// invite is from before it left: a welcome that names this machine, a welcome whose members aren't the
 /// invite's pin, or the opener's own refusal of an invite whose players changed (join.rs, `NotAdmitted`).
 fn still_counted(refusal: &str) -> bool {
     refusal.contains("a member already")
         || refusal.contains("the invite pins")
         || refusal.contains("the players changed since the invite was made")
+        || refusal.contains(STILL_COUNTED_MARK)
 }
 
 /// What the menu says for [`still_counted`] (design d3, M2): the session, not the member it was joined through, still
-/// counts this player (no member is the session's host; the user, 11-30).
-fn counted_still(_through: MemberKey) -> String {
-    "That session still counts you as a player (you left it moments ago). Wait a few seconds and join again; if it \
-     happens again, one of you presses New session and the other joins them by address."
-        .to_string()
+/// counts this player (no member is the session's host; the user, 11-30). This game can't tell whether the player left
+/// or its game closed, so the line says what is true of each (@coordinator-opus's ruling, M3 A8 1h).
+fn counted_still() -> String {
+    crate::join::STILL_COUNTED.to_string()
 }
 
 /// pe-diverge (app.md 3, step 5), with fault bundles beside the identity file.
@@ -1020,7 +1032,7 @@ fn diverge(sim: Sim, identity: &std::path::Path) -> Result<Sim, Failed> {
 /// The options every session's simulation takes from the process: the shown present, the status line, the lag readout,
 /// the hand feel, the moves, the link note, the slowdown, the coalescing window, and this session's tick trace and cut
 /// log (D5: one file per session).
-fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) -> Result<Sim, Failed> {
+fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate) -> Result<Sim, Failed> {
     // The last session's note about a link isn't this one's.
     *kept.link_notes.lock().unwrap_or_else(|e| e.into_inner()) = None;
     kept.dash_poses.clear();
@@ -1030,7 +1042,7 @@ fn decorate(sim: Sim, kept: &Kept, ordinal: u32, rate: SimRate, opener: bool) ->
         .with_status(kept.status.clone())
         .with_hand_feel(crate::handfeel::console())
         .with_moves(kept.moves.clone())
-        .with_link_notes(kept.link_notes.clone(), opener)
+        .with_link_notes(kept.link_notes.clone())
         .with_dash_poses(kept.dash_poses.clone())
         .with_desync_choice(kept.desync_choice.clone())
         .with_mesh_store(kept.meshes.clone())
@@ -1209,6 +1221,9 @@ impl Running {
         if let Some(l) = &self.index {
             crate::index::put(l);
         }
+        if let Some(a) = &self.archive {
+            crate::archive::put(a);
+        }
         if let Some(a) = &self.access {
             crate::address::put_access(a);
         }
@@ -1227,6 +1242,9 @@ impl Running {
         }
         if let Some(l) = &self.index {
             let _ = crate::index::uninstall_if(l);
+        }
+        if let Some(a) = &self.archive {
+            let _ = crate::archive::uninstall_if(a);
         }
         if let Some(a) = &self.access {
             crate::address::uninstall_access_if(a);
@@ -1278,6 +1296,12 @@ impl Running {
             let _ = crate::index::uninstall_if(&l);
             if !l.stop(INDEX_STOP) {
                 report.left_behind.push("pe-index");
+            }
+        }
+        if let Some(a) = self.archive.take() {
+            let _ = crate::archive::uninstall_if(&a);
+            if !a.stop(ARCHIVE_STOP) {
+                report.left_behind.push("pe-archive");
             }
         }
         if let Some(t) = self.tower.take()
@@ -2957,6 +2981,7 @@ mod tests {
         m.quit();
         assert!(crate::spawn::installed().is_none(), "no spawner once the run ended");
         assert!(crate::index::installed().is_none(), "no Index reader once the run ended");
+        assert!(crate::archive::installed().is_none(), "no Archive worker once the run ended");
         // The port is free again: every session's network thread ended.
         assert!(std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_ok());
     }
@@ -5377,8 +5402,7 @@ mod tests {
     /// its welcome and its `Admit` dials again, at most ADDRESS_REDIALS times; any other failure doesn't.
     #[test]
     fn a_join_by_address_refused_as_the_players_changed_dials_again_a_few_times() {
-        let opener = MemberKey([3; 32]);
-        let changed = format!("Couldn't join: {}", counted_still(opener));
+        let changed = format!("Couldn't join: {}", counted_still());
         assert!(changed.contains(STILL_COUNTED_MARK), "the mark is in counted_still's line");
         assert!(still_counted(&format!("refused: NotAdmitted: not admitted: {}", crate::join::PLAYERS_CHANGED)));
         let again = |f: Option<&str>, changed| dial_again_by_address(f, Redials { changed, busy: 0 }).is_some();
@@ -5391,19 +5415,27 @@ mod tests {
         // A member its welcome named left meanwhile: refused, named, and it dials again.
         let after_welcome =
             |why: &str| net::NetError::Refused(format!("the inviter's link closed: NotAdmitted: {why}"));
-        let said = join_failure(after_welcome(&format!("not admitted: {}", crate::join::PLAYERS_CHANGED)), opener).0;
+        let said = join_failure(after_welcome(&format!("not admitted: {}", crate::join::PLAYERS_CHANGED))).0;
         assert_eq!(said, "couldn't join the session: a player there left meanwhile: join again");
         assert!(again(Some(&format!("Couldn't join: {said}")), 0), "it dials again");
+        // A member whose game closed: the session welcomes its key, so its own game stops the join, and the line is
+        // true for it and for a player who just left. The inviter's own refusal reads the same.
+        let refused = format!("NotAdmitted: not admitted: {}", crate::join::STILL_COUNTED);
+        for e in [net::NetError::Welcome("this machine is a member already".into()), net::NetError::Refused(refused)] {
+            assert_eq!(
+                join_failure(e).0,
+                "That session still counts you as a player. If you just left, wait a few seconds and join again. If \
+                 you still see this, or your game closed or crashed, you can't come back to this session yet: to play \
+                 together again, one of you starts a new session."
+            );
+        }
         // Any other refusal after the welcome dials again as a closed link did, and says why.
-        let said =
-            join_failure(after_welcome("not admitted: this machine no longer held the epoch's certified cut"), opener)
-                .0;
+        let said = join_failure(after_welcome("not admitted: this machine no longer held the epoch's certified cut")).0;
         assert!(said.contains("certified cut") && again(Some(&format!("Couldn't join: {said}")), 0), "{said}");
         assert!(!again(Some("Couldn't join: refused: NotAdmitted: not admitted: full"), 0));
         assert!(!again(None, 0), "joined");
         // As many as can are joining: asked again after 1, 2, 4 and 8 s, then the player is told.
-        let busy =
-            join_failure(net::NetError::Refused(format!("NotAdmitted: not admitted: {}", crate::join::BUSY)), opener).0;
+        let busy = join_failure(net::NetError::Refused(format!("NotAdmitted: not admitted: {}", crate::join::BUSY))).0;
         let mut tried = Redials::default();
         let mut waits = Vec::new();
         while let Some((wait, now)) = dial_again_by_address(Some(&busy), tried) {

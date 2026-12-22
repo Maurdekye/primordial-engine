@@ -1,10 +1,10 @@
 //! The manifest, decoded and checked (docs/spec/logic.md 3.2). The encoding is pe-sdk's [`pe_sdk::manifest`].
 
-/// A binding's access, a system's stage and its context, as a manifest gives them.
-pub use pe_sdk::layout::{Access, Context, Stage};
+/// A binding's access, a field's or value's kind, a system's stage and its context, as a manifest gives them.
+pub use pe_sdk::layout::{Access, Context, FieldKind, Stage};
 use pe_sdk::layout::{
-    BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_DRAWS, FLAG_MEMBERS, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC,
-    MAX_BOUND, MAX_VALUE_BYTES, MAX_VALUES, split_field_byte,
+    BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_DRAWS, FLAG_MEMBERS, FLAG_PHYSICS, MANIFEST_MAGIC, MAX_BOUND,
+    MAX_VALUE_BYTES, MAX_VALUES, split_field_byte,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -179,3 +179,18 @@ fn content_never_drops_a_settings_row_by_itself() {
     access.1 ^= 1;
     assert_eq!(Content::decode(&with_table(&c.encode(), &t)).as_ref(), Ok(&c));
 }
+
+/// One object as v0.3.0's file browser saved it to a `.peobject` file: an import, its body and three hulls. It opens for
+/// good, in a home and so with its hulls checked. The counts are the file's own.
+#[test]
+fn an_object_file_v0_3_0_saved_still_opens() {
+    let bytes = include_bytes!("data/object-v0.3.0.peobject");
+    let c = Content::decode(bytes).expect("content format 2 is read for good");
+    assert_eq!(
+        (c.items.len(), c.tops().count(), c.blobs.len()),
+        (3, 1, 6),
+        "every part is there, with its hull and its name"
+    );
+    let line = pe_world::preset::genesis_line(b"a home's record");
+    home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
+}

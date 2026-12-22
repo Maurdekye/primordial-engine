@@ -56,7 +56,7 @@ pub struct ScriptRow {
 pub const MODULE_NOT_HELD: &str = "its module isn't held on this machine";
 
 /// The world's checks for an engine row a script wrote (`World::script_row_checker`): an `Err` faults the call.
-pub type RowCheck<'a> = dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + 'a;
+pub type RowCheck = pe_world::script::StageCheck;
 
 /// What the world gives a logic stage besides the store: pe-world's hooks (`World::logic_stage`).
 pub struct StageWorld<'a> {
@@ -65,10 +65,10 @@ pub struct StageWorld<'a> {
     pub line: LineId,
     pub rate_hz: u32,
     /// True for an object a script may not destroy now: a held one.
-    pub guard: &'a dyn Fn(ObjectId) -> bool,
+    pub guard: &'a pe_world::script::StageGuard,
     /// The assets the world's state marks faulted (logic.md 3.6): they do not run.
     pub faulted: &'a BTreeSet<AssetId>,
-    pub check: &'a RowCheck<'a>,
+    pub check: &'a RowCheck,
     /// The world's side of the physical commands (pe-world `StageActs`; world-model.md 7.9). None: a script that gives
     /// one faults.
     pub acts: Option<&'a pe_world::acts::StageActs>,
@@ -253,8 +253,8 @@ fn run_fixture_stage(
     store: &mut SimStore,
     faulted: &BTreeSet<AssetId>,
 ) -> StageOutcome {
-    let guard = |_: ObjectId| false;
-    let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+    let guard: pe_world::script::StageGuard = std::sync::Arc::new(|_| false);
+    let check: RowCheck = std::sync::Arc::new(|_, _, _| Ok(()));
     let frame = store.frame();
     let no_pins = std::sync::Arc::<pe_world::cycle_pins::Pins>::default();
     let world = StageWorld {

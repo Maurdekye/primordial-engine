@@ -438,8 +438,8 @@ which fixes the origin's role deliberately.
     mover steps 0.3 m), `Ledges` (0.5 to 1.5 m), `Halfpipe` (radius 2.5 m), `Basin` (a round bowl 16 m across),
     `Walls` (a corner, one at 45°, a doorway, a corridor half under a 2 m ceiling), `Beams and gaps` (beams 1, 0.5 and
     0.25 m wide, gaps of 1-3 m, a winding path) and `Rough ground` (half-buried spheres and tilted slabs). Every piece
-    is a static box or sphere: meshes and hulls are off in this preset (config item 8), so curves are arcs of
-    overlapping box segments. The layout is a constant built from `+ - * /` and `sqrt` only, never from `sin` or
+    is a static box or sphere (the course is older than the plane's meshes and hulls, config item 8), so curves are
+    arcs of overlapping box segments. The layout is a constant built from `+ - * /` and `sqrt` only, never from `sin` or
     `cos`, so every machine builds the same root. It keeps clear the ground at the spawn row (x ±7 m, z -10..4 m;
     `course::SPAWN_CLEAR`) and ahead of it for the spawn grid (x -4.5..7 m, z -30..-3 m; `course::GRID_CLEAR`)
     [V `crates/pe-world/tests/plane.rs`; walked on the mover, `crates/pe-replica/tests/players.rs`].
@@ -483,6 +483,8 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   home's loader takes them off before it writes anything. Only engine components are carried: script rows are left out and
   counted (`skipped_rows`) until modules travel with content. `Pos` fields inside rows and object references are copied
   unchanged, as `Copy` does.
+  One object inside another is copied on its own too, with its subtree, standing where it stood: out of content
+  (`Content::subtree_of`) or a world (`Content::object_from_world`), but never a part of a member's body or hand.
 - **The home domain** (`preset::home`, the genesis record's preset `home` v1; the user's rulings, 11-27): the player's
   local "My Domain", an ordinary world built at frame 0 from its scenery (a static floor 32 m square, a lamp and the
   `World settings` root with its limits: one transaction by world logic, as the plane's; when the content brings its
@@ -597,7 +599,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     @fable-reviewer, built in the bullet work's part 2 after M1, with hulls, which can't be built today either
     (replica.md 2.1)]; @coordinator-opus's decisions, after @fable-reviewer):
     - **only in a world that builds them:** meshes and hulls are built only where the world's blob-shapes setting
-      (6.6, config item 8) is on. It is set when the world is founded and is off in every preset but the home;
+      (6.6, config item 8) is on. It is set when the world is founded, and is on in the home and plane presets;
       off, a mesh or hull shape is `Unbuildable::Shape`, as before blobs (@coordinator-opus, after @vdw-physics and
       @fable-reviewer);
     - **it sits at its body's origin, unturned (v1):** Box3D's mesh shape has no local transform, only a per-axis
@@ -1726,7 +1728,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   8. the **blob-shapes** setting: a byte 0 or 1, anything else refused, as the marker's is. It gates both meshes
      and hulls, the shapes built from simulation blobs (3.2): on, pe-replica builds them; off, each is
      `Unbuildable::Shape`. Set when the world is founded (`World::set_blob_shapes`, a trusted genesis call like
-     gravity's), never by an edit in v1, and off in every preset until the ruled criteria hold: a two-machine run
+     gravity's), never by an edit in v1, and off in a preset until the ruled criteria hold for it: a two-machine run
      with a mesh body, a join and a repair included; an absent blob handled as its own local reason; and the join
      transfer within the join limits (@coordinator-opus point 4, after @vdw-physics and
      @fable-reviewer). **On in the home preset since v0.2.0** (@coordinator-opus, 2026-12-01; evidence reviewed by
@@ -1734,7 +1736,11 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
      joining at frame 894 and repairing (rung 2, 40 ms) after a fault injected at 4200, every cut after it matched,
      no blob or build fault [V, a release run's logs, 2026-12-01]; (2) a piece naming a blob the machine lacks is
      counted apart as absent (`absent_blobs`), not as a fault, while the rest build; (3) a joiner's physics
-     transfer is 90 KB, far under the 64 MiB bulk cap [V `crates/pe-replica/tests/courtyard.rs`]. Import decodes it
+     transfer is 90 KB, far under the 64 MiB bulk cap [V `crates/pe-replica/tests/courtyard.rs`]. **On in the plane
+     preset too** (M3 A3), so that an imported object is a physics object there: two pe-app processes on one PC, the
+     first importing a 12-part torus before the second joined, went out of step at frame 3600 after an injected fault
+     and were back in step by 3720, with the torus at the same place on both, no blob or build fault, and no blob
+     fetched: the hulls ride in the entry (3.4) [V, a release run's logs, 2026-12-22]. Import decodes it
      exactly, like every item: config bytes without it are refused, with no default. When world saves exist,
      "absent means off" is the intended default for a save from before it. **Open point:** before saves exist,
      decide whether the byte stays as a world's real choice or goes once meshes are always on; an item, once
@@ -1761,7 +1767,7 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   setting (item 8), the player kind (item 9) and 8.1's input settings (the push and speed limits among them); physics settings that a world
   may choose (CCD switches, solver settings) join the config the same way, appended, while those fixed by the
   engine build are not world state. **In M1 a world chooses none beyond the rate, gravity, the origin and the
-  blob-shapes setting, off except in homes (item 8)** (@vdw-physics); the player kind (item 9) came after. The Box3D
+  blob-shapes setting, on in homes and on the plane (item 8)** (@vdw-physics); the player kind (item 9) came after. The Box3D
   solver constants, CCD, sleep and contact recycling are fixed by the build (`PhysicsConfig::engine()`); sub-steps
   follow from the rate (ceil(240 / hz)); worker count, capacity and event thresholds don't change results (worker
   count [V]: pe-physics tests/api.rs runs `with_workers(2)`, `(3)` and a worker sweep against one result, and
@@ -2299,7 +2305,9 @@ again. They are not themselves hashed: the state they produce is.
 The user (V1): "simple protections can exist for objects the same way resonite functions". With
 @api-eng (its O7) [I]:
 
-- A `Protection` row names an owner (`MemberKey`). It protects its object and the object's subtree.
+- A `Protection` row names an owner (`MemberKey`). It protects its object and the object's subtree. Where one lies
+  inside another (the outer added later), the nearest at or above an object decides for that object, in a running
+  world and in saved content alike.
 - **Who may protect an object** (@coordinator-opus's ruling U5, filling a gap in V1 that
   @chunks-reviewer found): only the object's creator, meaning the author of its creating entry, or the member who
   imported it, may add a `Protection` to it, and only with themselves as owner. An agent acting for that member

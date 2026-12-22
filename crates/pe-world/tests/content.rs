@@ -35,8 +35,13 @@ fn the_starter_set_is_top_level_physical_objects_in_one_row() {
     let n = plane_names::BOX;
     assert_eq!(names[0], n, "{names:?}");
     assert!(names.contains(&plane_names::STACK.to_string()), "{names:?}");
-    assert_eq!(names.len(), 8, "box, sphere, capsule, stack, the three heavy objects and the pool table: {names:?}");
-    assert_eq!(names[7], pe_world::preset::pool::names::ROOT, "{names:?}");
+    assert_eq!(
+        names.len(),
+        10,
+        "box, sphere, capsule, stack, three heavy objects, two artifacts, pool table: {names:?}"
+    );
+    assert!(home::ARTIFACTS.iter().all(|a| names.iter().any(|n| n == a.0)), "{names:?}");
+    assert_eq!(names[9], pe_world::preset::pool::names::ROOT, "{names:?}");
     // Every body is dynamic and grabbable (physics on by default).
     use pe_world::components::ids::{BODY, SHAPE};
     for it in &c.items {
@@ -212,6 +217,16 @@ fn a_members_hand_is_never_content() {
         .expect("the member's hands");
     assert!(!w.content_roots(&[]).contains(&hand_root));
     assert!(matches!(Content::from_world(&w, &[hand_root], origin()), Err(ContentError::MemberObject(_))));
+    // Nor is a part of a hand or a body, copied on its own.
+    let store = w.store();
+    let member = |x: pe_seams::ObjectId| store.has::<Hand>(x) || store.has::<pe_world::components::Player>(x);
+    let parts: Vec<_> =
+        (store.subtree(hand_root).into_iter()).filter(|&x| !member(x) && store.parent(x).is_some_and(member)).collect();
+    assert!(!parts.is_empty(), "a hand's or a body's drawn shape");
+    for x in parts {
+        let one = Content::object_from_world(&w, x, origin());
+        assert!(matches!(one, Err(ContentError::MemberObject(_))), "{one:?}");
+    }
 }
 
 /// (12-17, the coordinator's ruling) A domain's settings root (`World settings`, its Limits and Access rows) is never
@@ -293,4 +308,83 @@ fn an_item_whose_parent_is_before_the_latest_top_is_refused() {
     child.parent = Some(0);
     bad.items.push(child);
     assert_eq!(Content::decode(&bad.encode()), Err(ContentError::Malformed("parent")));
+}
+
+/// (The domain browsing services, phase 1b; @coordinator-opus's ruling (a)) One object inside a folder is copied on its
+/// own: `subtree_of` gives it and its subtree as content of its own, standing where it stood (its transform composed
+/// down from its top-level ancestor's, rotation included); a top-level item's is `subtree`'s.
+#[test]
+fn one_item_inside_another_is_copied_on_its_own_where_it_stood() {
+    use pe_world::components::Folder;
+    use pe_world::content::Builder;
+    use pe_world::edit::Row;
+    let row = |c: ComponentId, b: &[u8]| Row { component: c, instance: 0, bytes: b.to_vec() };
+    let quarter = [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2];
+    let shelf = Transform::local([5.0, 0.0, 0.0]).with_rot(quarter).with_scale([2.0; 3]);
+    let mut b = Builder::default();
+    b.top(&[row(ComponentId::TRANSFORM, bytemuck::bytes_of(&Transform::local([0.0; 3])))], "Lantern");
+    let tools = b.top(
+        &[
+            row(ComponentId::TRANSFORM, bytemuck::bytes_of(&shelf)),
+            row(pe_world::components::ids::FOLDER, bytemuck::bytes_of(&Folder::default())),
+        ],
+        "Tools",
+    );
+    let compass = b.child(
+        tools,
+        &[row(ComponentId::TRANSFORM, bytemuck::bytes_of(&Transform::local([1.0, 0.0, 0.0])))],
+        "Compass",
+    );
+    b.child(compass, &[row(ComponentId::TRANSFORM, bytemuck::bytes_of(&Transform::local([0.0, 0.1, 0.0])))], "Needle");
+    let map = b.child(tools, &[], "Map");
+    // A second part of the compass, after its sibling: decoding allows it, though a saved world never writes it.
+    b.child(compass, &[], "Lid");
+    let c = b.finish();
+    assert_eq!(Content::decode(&c.encode()).as_ref(), Ok(&c));
+    let registry = home(&starter()).world.store().registry().clone();
+    // Its placement: a quarter turn about y takes local +x to -z, and the folder's scale doubles the offset.
+    let p = c.placement(compass).unwrap();
+    assert!(near(p.pos, [5.0, 0.0, -2.0]), "{:?}", p.pos);
+    assert_eq!((p.chunk, p.scale), ([0; 3], [2.0; 3]));
+    let one = c.subtree_of(compass, &registry).unwrap();
+    let names: Vec<String> = one.items.iter().map(|it| name_of(&one, it)).collect();
+    assert_eq!(names, ["Compass", "Needle", "Lid"], "it and its subtree, not its sibling");
+    assert_eq!(one.items.iter().map(|it| it.parent).collect::<Vec<_>>(), [None, Some(0), Some(0)]);
+    assert_eq!(c.subtree_of(map, &registry).unwrap().items.len(), 1);
+    let top = one.item_view(0).unwrap();
+    assert_eq!(top.transform, p, "standing where it stood");
+    assert_eq!(one.item_view(1).unwrap().transform, Transform::local([0.0, 0.1, 0.0]), "its child keeps its own");
+    assert_eq!(c.subtree_of(tools, &registry), c.subtree(tools, &registry));
+    assert_eq!(c.subtree_of(99, &registry), None);
+}
+
+/// (The domain browsing services, phase 1b) An object that isn't a root is copied out of a world at its world pose:
+/// `from_world` still refuses it, `object_from_world` takes it, relative to the origin, with its subtree.
+#[test]
+fn an_object_under_another_is_copied_out_of_a_world_at_its_world_pose() {
+    let h = home(&starter());
+    let w = &h.world;
+    let (part, root) = w
+        .content_roots(&h.scenery)
+        .into_iter()
+        .find_map(|r| w.store().children(r).next().map(|c| (c, r)))
+        .expect("a starter object with a part");
+    assert!(matches!(Content::from_world(w, &[part], origin()), Err(ContentError::NotRoot(_))));
+    let one = Content::object_from_world(w, part, origin()).unwrap();
+    assert_eq!(one.items[0].parent, None);
+    assert_eq!(one.items.len(), w.store().subtree(part).len());
+    let wt = w.store().world_transform(part).unwrap();
+    let t = one.item_view(0).unwrap().transform;
+    assert!(near(t.pos, (wt.pos - origin()).0) && t.chunk == [0; 3], "{t:?} {wt:?}");
+    assert_eq!((t.rot, t.scale), (wt.rot, wt.scale));
+    // A root's copy is `from_world`'s.
+    assert_eq!(
+        Content::object_from_world(w, root, origin()).unwrap(),
+        Content::from_world(w, &[root], origin()).unwrap()
+    );
+}
+
+/// Equal to within f32 rotation's rounding.
+fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
 }

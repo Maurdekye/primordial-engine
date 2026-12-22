@@ -40,7 +40,7 @@ fn refusal(code: RefusalCode, op: Option<u32>, message: impl Into<String>) -> Re
     }
 }
 
-fn brief(snap: &WorldSnapshot, id: pe_core::ObjectId) -> Option<ObjectBrief> {
+pub(crate) fn brief(snap: &WorldSnapshot, id: pe_core::ObjectId) -> Option<ObjectBrief> {
     snap.info(id).map(|i| ObjectBrief { id: id.into(), name: i.name.unwrap_or_default() })
 }
 

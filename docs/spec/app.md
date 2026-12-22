@@ -746,9 +746,10 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   `a_join_into_a_live_session_goes_within_the_grace_and_says_nothing` and
   `a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back`, three members with real nodes].
 
-  A's console then says "<player> couldn't join. This session can't confirm changes any more: start a new one." If
-  the cut becomes final after all, it says "<player> joined after all; changes are confirmed again." [V: pe-app's
-  `a_join_held_past_t_join_fails_and_joins_after_all_once_the_cut_is_final`.] A join that fails before its `Admit`
+  A join that fails after its `Admit` ends with the joiner's removal, which A writes: a kick, or a departure where the
+  joiner cancelled. After a kick A's console says "<player> couldn't finish joining and was removed; they can try
+  again.", after a cancel "<player> couldn't join: they cancelled the join." Everyone else plays on throughout: since
+  M2 F6 no vote waits for the joiner (crate::join's `fail_as`, `join_failed`). A join that fails before its `Admit`
   (B's link closes after the welcome, a step takes `T_join`, or the checks above) costs nothing: A closes B's link,
   sets its clock members back, says why ("<player> couldn't join: <why>."), and may take another reply. Nothing else
   undoes a failed join in M1: removing a member that never started comes with `Remove`. The fetch's time is set by
@@ -1028,52 +1029,42 @@ with @fable-reviewer's refinements, and):
      cut's frame trails the present at the end of each tick once a cut is final (not while a joiner imports), in
      frames: about how long an action taken then takes to become final.
    - When the wait ends, the console says "left the session.", or, if the bound passed first, "Left before
-     <player> confirmed it. <player> can keep playing, but their changes won't be shared from now on." At 3 players or
-     more the others confirm it without the leaver while they still make the quorum (sim-rules 1.9): then "Left before
-     <players> confirmed it. <Players> go on and confirm it without you.", with "once <player> is back" added while too
-     many of them are only dropped (the leaver's own view, as for the remaining members below).
+     <player>'s game had received it. They may see you as disconnected." (with several others, "Left before the games
+     of <players> had all received it."). Nobody has to confirm a `Leave` (M2 F6): it takes effect at its stamp on
+     each machine that receives it, and the leaver waits only to see it delivered.
 3. **The remaining member** keeps its link to the leaver after the epoch switch until the leaver disconnects or 30 s
    pass, since the leaver's `leave_settled` depends on its `Wire::EpochFinal`, sent each second while its old core is
    kept (@design-reviewer's (a)). Nothing in pe-app or pe-net drops a peer on an epoch change, and the confirmations
    keep the link from idling out [I]. When a member's link drops, its console says at once, in player words, what
    happened, with no wait for the idle close:
-   - the member had already left (E final here): "<player> left the session.";
-   - this machine holds the member's signed `Leave`, but E isn't final here: "<player> left before the session could
-     confirm it. You can keep playing, but changes from now on won't be shared, and this world ends when you quit."
-     That is the 2-player case; at 3 or more, while the rest still make the quorum without it, they confirm the
-     `Leave` themselves, and the console says "<player> left the session." (the rule below). Once every other member
+   - the member had already left, or this machine holds its signed `Leave`: "<player> left the session." Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
    - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
      Only once pe-net has lost the link for good (`Lost`: the peer refused a redial, or the link closed
-     with a close, such as the other machine's New session) does the console say "<player>'s connection closed, and
-     this session can't go on: press New session, and they can join you by address." (on a member that joined, "press
-     Leave this domain"; since 11-30 no member is the session's host, and invites are gone). At n = 2 nobody can come
-     back into the session then: the member is still in it, every cut needs its vote, so no `Admit` can be final, and a
-     restarted process can't rechain yet (agreement.md 8).
-     **At 3 players or more** (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess, from
-     @engine-architect's sim-rules 1.9-1.10), the lost member is back only if its redial still reaches this machine
-     or it is heard again by relay (since M2 F6 it holds no join; see "A lost link is the transport's state" below),
-     and the rest go on confirming while they still make the quorum
-     (`quorum(n)`: 2 of 3, 3 of 4, 4 of 5 or 6, 5 of 7). Each machine judges it from its own links: the members out
-     for good are those whose link was lost and those whose link dropped with their `Leave` in hand. Up to 1 may be
-     out at 3 to 5 players and up to 2 at 6 or 7: "<player>'s connection closed. The rest of you play on." Where the members whose link merely dropped, or that this machine shows as
-     not responding, would also take the rest below the quorum, it says "play on once <player> is back" instead
-     (@engine-architect).
-     One more lost link and the 2-player message above applies. A member that comes back anyway is refused, told "this
-     session can't take you back after a drop: one of you presses New session, and the other joins them by address"
-     (@coordinator-opus;
-     @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi;
-     @ticket:primordial-engine/pe-net-pe-app-redial-a-member-s-link-after-an-ou).
+     with a close, such as the other machine's New session) does the console say "<player>'s connection closed. You can
+     keep playing. If their game closed, they can't come back to this session yet." The menu's note says the same in
+     short lines.
+     **Everyone who stays plays on, at any player count** (M2 F6: nothing waits for a vote), so no line sends a player
+     off to another session, and the menu's buttons and status lines stay as they are. The lost member is back if its
+     redial still reaches this machine or it is heard again by relay (see "A lost link is the transport's state"
+     below).
+     **A member whose game closed can't come back yet:** its key is still a member's, and a restarted process can't
+     pick up its old place (agreement.md 8). The session welcomes its key as a
+     member's, its own game stops the join there, and the menu says the line of "Rejoining a session just left" (4.1).
+     No line tells an admin to remove the player and invite them again: players have no Kick (the console's is
+     for test harnesses, `--arm-kick`), and People's "Remove" only takes a player off a Private world's invited list
+     (@coordinator-opus's ruling on 1h of @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen;
+     it replaces the vote-era texts of
+     @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess and
+     @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi).
 
    Before that, when a member's link goes quiet (pe-net's `LinkDegraded`, nothing heard for `T_degraded`, 1 s), the
    console says the same "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect." (it may come
    back on the same connection within `T_idle`, or on a redialled one), and "<player>'s connection is back." if it comes back, on the same
    connection or a redialled one (transport.md 6.5). The link's close in between adds nothing. The menu shows the
-   latest of these under its status (4.1), and once a link is lost and the session can't go on, the opener's New
-   session comes first. A lost link's note stays (only another lost link's note replaces it, and at 3 players or more
-   it follows the others' links: play on, waiting for a dropped member, or can't go on), and the console says nothing
+   latest of these under its status (4.1). A lost link's note stays (only another lost link's note replaces it), and the console says nothing
    more about that member's link, unless the other side's redial still reaches this one: then it is back, and the note
    comes down.
 
@@ -1093,10 +1084,10 @@ with @fable-reviewer's refinements, and):
    (@ticket:primordial-engine/pe-app-after-a-dead-link-outlasts-t-redial-90-s-a, @engine-architect's design read
    2026-12-12): after `Lost` the member has no direct path to this one, so it isn't asked for a join's image or a
    history, but whether it is still with us is `last_heard`'s, as above. A member already said to have dropped is
-   said closed at once; one still heard (by relay) only once it is also unheard for `DROP_GRACE`, and it counts as
-   out for the rest's line only once said closed. Heard again after that, it is "back", though its link stays lost
-   (pe-net redials only a silent link, for as long as the peer is a member; `Lost` is a close or a refusal,
-   transport.md 6.5). The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
+    said closed at once; one still heard (by relay) only once it is also unheard for `DROP_GRACE`. Heard again after
+    that, it is "back", though its link stays lost (pe-net redials only a silent link, for as long as the peer is a
+    member; `Lost` is a close or a refusal, transport.md 6.5).
+    The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
    membership entry applied, with no settled frame awaited (pe-agree's `refresh_present`), and a join ends once the
    joiner is in it, so an unheard member holds no join (v0.1.3's join guard, "A join waits for a silent member" above, went with the switch). "Not
    responding" is judged for every present member not said to have dropped or closed, linked or relayed, so a member
@@ -1112,11 +1103,8 @@ with @fable-reviewer's refinements, and):
    under the bound it was shown at, so a bound that rises meanwhile can't take it down. Seconds are whole, floored.
    - The status line says "Player 1a2b isn't responding (12 s)" ("Player 1a2b and player 3c4d aren't responding",
      giving the longest), after this machine's own state ("Behind by …", "Resyncing …", the re-run's "Late actions …")
-     and " · ". From 30 s it says what's true. At n = 2: "— you can keep playing; your changes reach them when
-     they're back, or press New session and they can join you by address" (Leave this domain on a member that
-     joined). At n >= 3: "— start a new session to carry on without them" (until the closed-news ticket it also said
-     nobody could join until they were back, v0.1.3's join guard; since M2 F6 a member not responding holds no join,
-     @coordinator-opus's ruling 2026-12-12).
+     and " · ". From 30 s it adds, at any player count, "— you can keep playing; your changes reach them when
+     they're back" ("when each is back" for several). It never says to start another session or to remove anyone.
    - The console and the in-world notices say "Player 1a2b isn't responding." when it starts and "Player 1a2b is
      responding again, after 12 s." when it ends. A member whose link drops or closes gets the link's lines above
      instead.
@@ -1126,6 +1114,19 @@ with @fable-reviewer's refinements, and):
      with the left wrist untracked, the label then shows ahead of the head, as in the window. When the
      simulation resumes after 2 s or more, the console and the notices say "This game was stuck for 14 s; catching
      up." A frozen frame loop or process shows nothing until it resumes; the stall watch logs it.
+
+   **The entry log on this PC's disk** (M3 A8 1f, crate::log_notes; agreement.md 5): what a silent player missed is kept
+   until they're back, however long, so that their work can merge. The console and the in-world notices say:
+   - To admins, at 1 GB kept for one absence and at each doubling: "Your game and player 1a2b's haven't kept up with
+     each other for a while. This PC is keeping what happened since, so they can merge: 2.1 GB so far." (Players have no
+     control yet that ends it; freeing disk space is what they can do.)
+   - To anyone whose PC is down to 5 GB free and lets the oldest absence go: "This PC is low on disk space, so it
+     deleted what it was keeping for player 1a2b. Your games may no longer be able to merge." Other players' PCs may
+     still keep it.
+   - Before this PC's own work that no other player has received goes the same way, at 6 GB free and at least a minute
+     ahead: "This PC is low on disk space. Free some now, or what you did that hasn't reached any other player can no
+     longer merge into their game." If it goes: "This PC ran low on disk space, so what you did that hadn't reached any
+     other player can no longer merge into their game."
 
    **Pairs out of sync** (M2 F2, crate::desync; @fable-reviewer's design note "frame signatures replace the vote",
    4.1; the coordinator's rulings C1-C4): every member signs its state at each signature frame, and each machine
@@ -1200,8 +1201,10 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
     isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
     welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The
-    menu says "That session still counts you as a player (you left it moments ago). Wait a few seconds and join again;
-    if it happens again, one of you presses New session and the other joins them by address."
+    menu says "That session still counts you as a player. If you just left, wait a few seconds and join again. If you
+    still see this, or your game closed or crashed, you can't come back to this session yet: to play together again,
+    one of you starts a new session." One line covers them, since the game can't tell which happened (a `Leave` that
+    never arrived counts too: nothing sends it again). The page breaks it into lines that fit.
   - **The console** has `new`, `join <invite>` and `cancel`, the same requests as the menu's.
   - **`--join`** (D9): headless, the join comes first, and a failure ends the run with exit code 2, as the scripts
     expect. In VR or a window, the run opens a session of its own and then joins in-game, so the display starts at
@@ -1626,6 +1629,43 @@ and "a catch up button is always there" (divergence.md, the jump to the present)
   way waits for it to end before it is looked at, and the page shows "Catching up…" for that whole time, which for a
   take can be long.
 
+### 4.1g What the menu browses: a domain's list, its globe and taking things out
+
+@ticket:primordial-engine/domain-browsing-services-for-the-new-menu-search (the user, 12-19: "domains definitely need a
+searchable list of the objects in them"; "you can manipulate the armilliary's globe to reorient the spherical slice
+youre viewing in the world, refocusing on individual objects and grabbing them out of it"). These are services: the
+new menu (@astra-63's) draws them.
+
+- **A view** (`mydomain::index::View`, from `Service::view(domain)`) is one revision of a browsable domain: the home
+  (the running world while you're in it, else the saved one), the built-ins, a connected domain or a browsed one. It
+  never changes once built, and the same one is handed out while it still shows what the domain holds. The menu keeps
+  the one it drew, so what is clicked is what was drawn. `view` may be called every frame: a domain is read and
+  listed on a thread of its own, at most every 250 ms and never sooner than ten times what the last read took, and
+  the last list is handed out meanwhile. A domain asked for the first time is an empty list whose note says it is
+  being read. A saved home that can't be read just now keeps its last list, and the note says so.
+- **What it lists** (@coordinator-opus's ruling, 12-21): the domain's top-level objects and everything inside its
+  folders, at any depth, never the parts of another object. Each entry has its name, its folders, its kind, its place,
+  the sphere that holds its shapes, and whether it can be taken out, else why not. Scenery, hands and bodies stay out.
+  At most 16,384 entries; `cut` counts the rest.
+- **Search** ignores case, and every word must match the name, a folder it sits in or the start of its kind's word. The
+  exact name comes first, then names that start with the query, then words that do, then names that hold it, then
+  matches by folder or kind only.
+- **Taking out** (`Service::take_out(view, entry, head)`) finds the entry in the domain as it is now and checks it
+  again. The saved home and the built-ins name an object by its place in the file, so a pick is refused once the saved
+  home changed ("My Domain changed since this list was shown"); elsewhere the object must still be there. One object can
+  be taken out of a folder: its copy leaves the folder behind. Someone else's protection on a folder covers what it holds, except an
+  object in it with a protection of its own: the nearest one decides, as in a running world. `Service::add` copies a
+  built-in into the home the same way.
+- **The globe** (`View::slice(focus, radius, selected)`): the shapes that reach into the sphere, nearest first, at most
+  512, each a box, a sphere, a capsule or a mesh's bounding box, in the domain's axes, metres from the focus. Each names
+  the entry a pick on it means. The ground is drawn and never picked: scenery, and the courtyard's pieces
+  (the courtyard is still on the list). An object with no shape is a marker, and the selected one is always there.
+  `slice::focus_on(entry)` gives the focus and the radius that frame it.
+- **A browsed domain** shows its top-level objects by name, as markers on the ground, until its list carries shapes
+  (@ticket:primordial-engine/shapes-in-the-browse-list-browsed-domains-carry-a).
+- **Everything is read here:** this machine's own replica, its saved home, or a list already fetched. Nothing asks
+  another machine, and nothing assumes a host or a shared now.
+
 ### 4.2 The spawn panel (friend test, S4)
 
 On the plane (`--preset plane`; @item:primordial-engine/friend-test-flat-plane-genesis-preset-with-templ), a second
@@ -1661,6 +1701,48 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
 - **Only on the plane:** the worker looks for `/Spawned` once at start. Without it (the ball pit) the panel isn't
   shown, and `spawn` says that spawning needs the plane. [V, headless on the plane: four spawns, `Cleared 2`, then
   `Nothing to clear`; in the pit, the refusal.]
+
+### 4.2a The Archive: the file browser and `.obj` import (M3 A3)
+
+An artifact (the user's artifacts principle; @coordinator-opus's D1 to D5): a small slab named `Archive` (a placeholder
+name), one of the built-ins, as the Index is, so it is taken out or added to My Domain like any of them (crate::archive).
+
+- **Its panel** shows beside the hand that holds it, only on this machine. The other hand's trigger clicks it, or the
+  mouse in the window. It starts with the folders the player allowed, then their home folder and drives (`/` on Linux)
+  to look for others, and lists folders and the files something in the game can use, 8 to a page, saying how many
+  others it left out. Hidden files and folders are never listed.
+- **Allowed folders** (crate::folders; the user's want and answer, 2026-12-03 and 2026-12-21): files are listed and
+  opened only inside a folder the player allowed. A Gnosarium folder in their Documents is allowed from the start, and
+  made the first time it is used. Anywhere else the browser shows folder names alone, with "Allow this folder"; an
+  allowed one has "Stop allowing this folder". The check is on the resolved path, so a link can't lead out, and a
+  file whose link does isn't listed. The game's
+  own data folder, which holds the identity key, is never listed, opened or allowed. The list is `folders.toml` beside
+  the identity file: it stays on this PC. Every connected session shares the one list, so a folder taken back in one is
+  closed in all.
+- **An `.obj` opens a card** with its size, triangles and parts. An `.obj` has no units: it is read as metres, the card
+  offers m, cm, mm and in, and a size that looks wrong shows a guess, never applied by itself. The collider is Parts
+  (up to 16 convex hulls of up to 64 points, parry3d's V-HACD), One hull, or Exact, the triangles themselves on a body
+  that never moves. Each hull is built by the engine's own physics before it is written, so a part too thin to build
+  is left out here, and the result line says how many were.
+- **Import** works the collider out once, on this machine, and inserts one object in front of the player, as Take out
+  does, in the home or any domain they may edit. If they travel or leave before it is ready, nothing is inserted
+  anywhere, and the panel says so. It is an ordinary physics object. Its hulls ride inside the change
+  (world-model.md 3.4), so every member has them without a fetch, and it is drawn as those hulls until the visual mesh
+  lands (`look::MeshStore` gives the renderer a hull's surface). A domain whose blob-shapes setting is off
+  (world-model.md 6.6) keeps the object but builds no body for it.
+- **Save an object** (the user's answer, 2026-12-21): on the first screen or in an allowed folder; the player then points
+  at an object and clicks it. The whole top-level object is written as a new `.peobject` file there, or in the Gnosarium
+  folder, never over another file. The bytes are pe-world's content (world-model.md 2.5), as in the home's save, so its
+  scripts aren't kept yet. Picking such a file puts a copy in front of the player in any domain they may edit. One
+  another version of the game saved, which this one can't read, is refused with that reason and never changed; it is a saved format like the home's,
+  so later versions keep opening it (world-model.md 3.2). Someone
+  else's protected object is refused both ways. Objects on the plane can't be saved yet: they sit in `/Spawned`, and a
+  copy is made of a top-level object alone.
+- **Every other file** goes to the first import sink that takes its extension (crate::files): the sink gets the opened
+  file and its name, never a path. No sink is installed yet.
+- **Off the render thread:** a worker (`pe-archive`) lists folders, reads files and works out colliders; the panel is
+  what it last published, and a click on a panel that has changed since is dropped. A session's stop waits 2 s for it.
+- **Not in reach of agents or other players:** nothing in pe-api lists or reads this PC's files.
 
 ### 4.3 Join by address (M2)
 
@@ -1853,7 +1935,9 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
 - **Players you've been with** (the domain browser's minimum for the v0.1.2 kit, so two players never get stranded in
   separate domains; the user's U3 (a), 2026-11-30; `crate::recent`): every player this machine has been in a session
   with, kept on this machine in `recent.toml` beside the identity (at most 32, the most recently seen first, each with
-  up to 4 addresses its machine advertised). A session's hook notes each member whose addresses it learns (its
+  up to 4 addresses its machine advertised, and the one this machine last joined it at if that isn't among them, asked
+  first: a player with a forwarded port usually advertises only addresses at home. Never the address a player's own
+  dial came from, whose port its router may have opened only for a while). A session's hook notes each member whose addresses it learns (its
   welcome's members, a joiner's hello, a joiner another member let in), never this machine; the browser's thread
   writes the file. Each row names the player and says the domain its machine answers for now, its players, ping and
   "joinable", or "not answering" (offline, or in a domain that takes no joins, which answers nobody). Only a card
@@ -1927,7 +2011,7 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
     world from saved content (a fork, a timeline, a kept read-only copy) carries the source's id.
   - **domains.toml** in the data folder, beside `recent.toml` (`crate::domains`): at most 32 domains, the most recently
     admitted first, each with its label, when this machine was last admitted, its last line, and its people: at most 8
-    members seen while this machine was in it, each with up to 4 addresses. A domain goes in when this machine opens its
+    members seen while this machine was in it, each with its addresses as Players you've been with keeps them. A domain goes in when this machine opens its
     own save of it (the home) or a welcome admits it; a world opened here that isn't saved (the built-ins, a preset)
     goes in only once someone else has been in it. When full, one that isn't saved here and has no people goes first,
     else the oldest; its people are the members the session's hook learns, on the same paths as Players you've been
@@ -2211,28 +2295,22 @@ user's word. The defaults are unchanged.
 - It is `hand-mode`, not `hands`: the scripted hands (T1) own `hands <routine|file|stop>`. A VR control for the user
   to switch alone waits until the headset test is planned (the ruling's option (b)).
 
-**Finality at n = 2.** The quorum of two members is both (q = 2): a cut is final only when both have voted for it.
-So finality follows the slower machine, and while either machine stalls or its link is down, nothing new becomes
-final on either, though both keep simulating their predictions.
-- **A stall shorter than pe-net's idle timeout** ends when both vote again, within the view timeout reached by then
-  (it grows by half after each view that timed out on a member's own timer, up to 10 s; a view another member's
-  timeout ended at once doesn't grow it, so at n = 2 it grows about every second timed-out view, agreement.md 7). In M1 `t_idle` is 30 s, a stated setting, so that a
-  Wi-Fi blip or a Tailscale path switch does not end the session (@coordinator-opus). The entries a
-  member made meanwhile reach the other when the link is back. Its hand entries are paced while it is backlogged
-  (section 3, step 2), and its edits are delayed, never lost, and final once a cut covers them. An entry stamped
-  below a cut that was already final when it arrived is void as late; at n = 2 that is rare, since no cut becomes
-  final while one member is cut off.
-- **A longer outage is redialled** (M2, transport.md 6.5). pe-net closes a link silent for more than `t_idle`, and
-  then both members dial each other again, at most 4 s apart for 5 min and 15 s after that, for as long as each is a member (transport.md 6.5). The hook
-  welcomes a member's new connection, and agreement goes on over it as after a short outage: each node kept its chain
-  and votes, and asks again for what was lost with the old connection (agreement.md 4, "Catching up after an
-  outage"). If the link closed with a close, it ends the session for that pair, as a process
-  that ended does, and going on takes a new session with a new invite. Tested on loopback (net.rs
-  `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark): both links close and
-  are redialled, finality resumes 1.4 s after the path's return and every entry is final 2.7 s after it.
-- **pe-agree has no return or restart** (agreement.md 8; `Leave` and `Admit` are built). Once either process ends
-  without leaving, the other never finalizes again. Restarting the ended process does not help: its key is still a
-  member, so it can't be admitted again (an `Admit` of a member is void as `NoChange`). Start a new session.
+**While a member is away** (rewritten for M2 F6, which removed the vote; the same at any player count). Nobody's play
+waits for anybody. Each machine simulates on, and an entry takes effect at its stamp on every machine that receives it,
+however late it comes (agreement.md, "No entry is late"), as far back as the entry log on disk reaches.
+- **What waits for a silent member** is only what needs the settled frame: the settling line
+  (agreement.md, piece D), the settled frame signatures, pe-api's settled outcomes, a "Catch up" past that member's
+  last settled point, and the news lines, for 2 s at most.
+- **A stall shorter than pe-net's idle timeout** (`t_idle`, 30 s, so that a Wi-Fi blip or a Tailscale path switch
+  doesn't close the link; @coordinator-opus) ends when the link is heard again, and what each side did meanwhile
+  reaches the other then. Hand entries are paced while a member is backlogged (section 3, step 2); edits are delayed,
+  never lost.
+- **A longer outage is redialled** (M2, transport.md 6.5): both members dial each other again for as long as each is a
+  member, and catch up over the new connection (agreement.md 4, "Catching up after an outage"). Tested on loopback
+  (net.rs `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark).
+- **A game that closed without leaving can't come back yet** (agreement.md 8). Its key is still a member's, so it can't
+  be admitted again (an `Admit` of a member is void as `NoChange`). Whoever stays plays on; to play with that player
+  again takes a new session (section 4, step 3).
 
 ## 7. Tests for M1
 

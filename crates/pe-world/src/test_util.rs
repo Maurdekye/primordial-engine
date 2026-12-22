@@ -337,3 +337,52 @@ pub fn set_record_limit(bytes: usize) {
 pub fn make_local(w: &mut World, asset: crate::script::AssetId) {
     Arc::make_mut(&mut w.modules).get_mut(&asset).expect("a script").local = true;
 }
+
+/// A saved home to browse (pe-app's `mydomain::index`): a box at the root ("Garden lantern", item 0), a folder "Tools"
+/// (1) holding a sphere ("Brass compass", 2) and a folder "Seed bag" (3) with a capsule in it ("Blue iris", 4), and a
+/// group of two parts ("Reading chair", 5: "Seat", "Back").
+pub fn shelves() -> crate::content::Content {
+    use crate::components::shape_kind::{BOX, CAPSULE, SPHERE};
+    let mut b = crate::content::Builder::default();
+    b.top(&[place(1.0, 0.0, 2.0), shape(BOX, [0.5; 3])], "Garden lantern");
+    let tools = b.top(&[place(5.0, 0.0, 0.0), folder()], "Tools");
+    b.child(tools, &[place(1.0, 0.5, 0.0), shape(SPHERE, [0.1, 0.0, 0.0])], "Brass compass");
+    let bag = b.child(tools, &[place(0.0, 0.0, 1.0), folder()], "Seed bag");
+    b.child(bag, &[place(0.0, 0.0, 1.0), shape(CAPSULE, [0.05, 0.2, 0.0])], "Blue iris");
+    let chair = b.top(&[place(-3.0, 0.0, 0.0)], "Reading chair");
+    b.child(chair, &[place(0.0, 0.5, 0.0), shape(BOX, [0.3, 0.05, 0.3])], "Seat");
+    b.child(chair, &[place(0.0, 1.0, -0.3), shape(BOX, [0.3, 0.5, 0.05])], "Back");
+    b.finish()
+}
+
+/// A big saved home, for measuring: `loose` boxes at the root and `folders` folders of `each` spheres.
+pub fn big_home(loose: u32, folders: u32, each: u32) -> crate::content::Content {
+    use crate::components::shape_kind::{BOX, SPHERE};
+    let mut b = crate::content::Builder::default();
+    for i in 0..loose {
+        b.top(&[place(f64::from(i % 100), 0.0, f64::from(i / 100)), shape(BOX, [0.2; 3])], "Garden lantern");
+    }
+    for f in 0..folders {
+        let id = b.top(&[place(f64::from(f), 0.0, -5.0), folder()], "Tools");
+        for k in 0..each {
+            b.child(id, &[place(0.0, f64::from(k) * 0.1, 0.0), shape(SPHERE, [0.1, 0.0, 0.0])], "Brass compass");
+        }
+    }
+    b.finish()
+}
+
+fn row<T: pe_sim::Component>(v: T) -> crate::edit::Row {
+    crate::edit::Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
+}
+
+fn place(x: f64, y: f64, z: f64) -> crate::edit::Row {
+    row(Transform::local([x, y, z]))
+}
+
+fn shape(kind: u32, size: [f32; 3]) -> crate::edit::Row {
+    row(crate::components::Shape { kind, size, density: 300.0, ..Default::default() })
+}
+
+fn folder() -> crate::edit::Row {
+    row(crate::components::Folder::default())
+}

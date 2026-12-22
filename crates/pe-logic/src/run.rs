@@ -24,7 +24,7 @@ use pe_core::rng::{Rng, mix64};
 use pe_core::{Frame, Hash, LineId, ObjectId, Pos};
 use pe_sdk::layout::{
     Access, BATCH_ALIGN, BatchHeader, CMD_LEN_AT, COMMAND_HEADER, COPY_LEN, ColorSpace, Command, DRAW_LEN, FieldKind,
-    HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VELOCITY_LEN,
+    HEADER_BYTES, NEAR_BYTES, PLACE_LEN, Stage, VALUES_BYTES, VELOCITY_LEN,
 };
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::MemberList;
@@ -39,8 +39,10 @@ use crate::manifest::{self, Manifest};
 use crate::pose;
 use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
 
+mod call;
 mod link;
 
+pub use call::{CALL_FUEL, CallScript, MAX_CHAIN, circle, join_calls};
 pub use link::LINK_FUEL;
 
 /// A script asset's key: its stable asset id, the same for every version (the `modules` table's row, 6.1), never a
@@ -335,7 +337,13 @@ pub struct EngineComponent<'a> {
 
 /// The world's edit checks for one engine row a script wrote (logic.md 3.3; world-model.md 7.9): the component, the
 /// object and the bytes; `Err` names the refused field or the reason, and faults the call.
-pub type Validate<'a> = &'a dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String>;
+pub type RowCheck<'a> = &'a dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String>;
+
+/// [`RowCheck`], shared: a method's rows are checked from inside its caller's call (3.8), which no borrow reaches.
+pub type Validate = Arc<dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + Send + Sync>;
+
+/// Whether a script may not move or destroy an object now, shared as [`Validate`] is.
+pub type Guard = Arc<dyn Fn(ObjectId) -> bool + Send + Sync>;
 
 /// The components `manifest`'s systems use (bind or read) that its components don't list, as the refusal the author
 /// reads, or `None` if every one is listed. A script lists every component its systems use, the engine's too (3.2):
@@ -411,15 +419,10 @@ fn unbuilt(manifest: &Manifest, local: bool) -> Option<String> {
     manifest.systems.iter().find_map(|s| {
         let what = match s.context {
             manifest::Context::Link if local => "run a local script's pure links",
-            manifest::Context::Link if s.through.iter().any(Option::is_some) => {
-                "read a link's input through a reference"
-            }
             manifest::Context::Link => return None,
             manifest::Context::Frame if local => return None,
             manifest::Context::Frame => "run per-frame systems",
-            manifest::Context::Method => "run methods",
-            manifest::Context::Step if !s.calls.is_empty() => "call another script's methods",
-            manifest::Context::Step => return None,
+            manifest::Context::Method | manifest::Context::Step => return None,
         };
         Some(format!("{}: this engine can't {what} yet", s.name))
     })
@@ -493,6 +496,9 @@ struct Bound {
     id: ComponentId,
     access: Access,
     size: usize,
+    /// For a link's input read through a reference: the binding that holds the object's id, and the id's offset in its
+    /// row. None for the bound object's own row.
+    through: Option<(usize, usize)>,
     /// A write binding's fields not marked `mut`, as (name, offset, length): a call that changes one faults (3.5).
     kept: Vec<(String, usize, usize)>,
 }
@@ -505,8 +511,11 @@ struct Bound {
 struct Plan {
     index: u32,
     name: String,
-    /// None for a pure link, which the order places, and for a per-frame system (7.5).
+    /// None for a pure link, which the order places, a per-frame system (7.5), and a method, which its callers run.
     stage: Option<Stage>,
+    method: bool,
+    /// The methods it may call (3.8).
+    calls: Arc<[call::Target]>,
     /// A pure link's layout; the batch's below is a step system's.
     link: Option<link::LinkPlan>,
     creates: bool,
@@ -734,6 +743,16 @@ struct Resident {
     bytes: usize,
 }
 
+/// What one pure link drives ([`Loaded::drives`]).
+pub struct Drive<'a> {
+    pub link: &'a str,
+    /// The components an object needs for the link to run there, the script's tag among them.
+    pub needs: Vec<ComponentId>,
+    pub component: ComponentId,
+    /// The fields of `component` the link writes; `None`: all.
+    pub fields: Option<Vec<u32>>,
+}
+
 /// A script bound to a world: its module, its manifest resolved against the world's components, and its live
 /// instance.
 pub struct Loaded {
@@ -880,16 +899,32 @@ impl Loaded {
             })
             .collect();
         let sizes: Vec<usize> = used.iter().map(|&k| manifest.components[k].size as usize).collect();
-        let (rows, ids_at, at, cmd_at, cmd_cap) = layout(cap, &sizes)
+        // A method's values are at the area's end (`VALUES_BYTES`), past what every batch uses.
+        let has_method = manifest.systems.iter().any(|s| s.context == manifest::Context::Method);
+        let rows_cap = cap.saturating_sub(if has_method { VALUES_BYTES } else { 0 });
+        let (rows, ids_at, at, cmd_at, cmd_cap) = layout(rows_cap, &sizes)
             .ok_or_else(|| BindError("one row of every bound component does not fit the batch area".into()))?;
         let column_of =
             |id: ComponentId| at[used.iter().position(|&k| ids[k] == id).expect("bound components are used")];
         let mut plans = Vec::new();
         for (index, s) in manifest.systems.iter().enumerate() {
             let mut bound = Vec::new();
-            for ((name, access), grain) in s.bound.iter().zip(&s.grain) {
+            // A manifest built by hand, or by an older decoder's caller, may leave `through` short: own rows.
+            let through = s.through.iter().copied().chain(std::iter::repeat(None));
+            for (((name, access), grain), through) in s.bound.iter().zip(&s.grain).zip(through) {
                 let (id, size) = resolve(&s.name, name)?;
-                if bound.iter().any(|b: &Bound| b.id == id) {
+                let through = match through {
+                    None => None,
+                    Some((of, field)) => {
+                        let holder =
+                            s.bound.get(of).and_then(|(n, _)| manifest.components.iter().find(|c| c.name == *n));
+                        let f = holder.and_then(|c| c.fields.get(field)).ok_or_else(|| {
+                            BindError(format!("system {}: {name} goes through a field that isn't there", s.name))
+                        })?;
+                        Some((of, f.offset as usize))
+                    }
+                };
+                if bound.iter().any(|b: &Bound| b.id == id && b.through == through) {
                     return Err(BindError(format!("system {}: {name} is bound twice", s.name)));
                 }
                 if *access == Access::Write
@@ -905,9 +940,10 @@ impl Loaded {
                         .collect(),
                     _ => Vec::new(),
                 };
-                bound.push(Bound { id, access: *access, size, kept });
+                bound.push(Bound { id, access: *access, size, through, kept });
             }
-            if bound.is_empty() {
+            // A method may need nothing of its object but the tag.
+            if bound.is_empty() && s.context != manifest::Context::Method {
                 return Err(BindError(format!("system {} binds no component", s.name)));
             }
             let reads_other = s.reads_other.iter().map(|n| resolve(&s.name, n)).collect::<Result<Vec<_>, _>>()?;
@@ -924,6 +960,8 @@ impl Loaded {
                 index: index as u32,
                 name: s.name.clone(),
                 stage: s.stage,
+                method: s.context == manifest::Context::Method,
+                calls: call::Target::of(&manifest, s).map_err(BindError)?,
                 link,
                 creates: s.creates,
                 physics: s.physics,
@@ -979,14 +1017,31 @@ impl Loaded {
 
     /// The components a system's bound objects carry: the tag is bound implicitly, so only objects carrying it run
     /// the script (3.2); it is joined, never copied in. `pe.Pose` is computed, not stored: an object has one when it
-    /// has a `Transform`.
+    /// has a `Transform`. A row read through a reference is another object's.
     fn join(&self, plan: &Plan) -> Vec<ComponentId> {
+        let own = plan.bound.iter().filter(|b| b.through.is_none());
         let mut join: Vec<ComponentId> =
-            plan.bound.iter().map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
+            own.map(|b| if b.id == pose::ID { ComponentId::TRANSFORM } else { b.id }).collect();
         join.push(self.tag);
         join.sort();
         join.dedup();
         join
+    }
+
+    /// What its pure links drive (3.7), in manifest order.
+    pub fn drives(&self) -> Vec<Drive<'_>> {
+        let links = self.plans.iter().zip(&self.manifest.systems).filter(|(p, _)| p.link.is_some());
+        links
+            .flat_map(|(p, s)| {
+                (p.bound.iter().zip(&s.grain)).filter(|(b, _)| b.access == Access::Write).map(|(b, g)| {
+                    let fields = match &g.writes {
+                        manifest::Fields::All => None,
+                        manifest::Fields::List(l) => Some(l.clone()),
+                    };
+                    Drive { link: p.name.as_str(), needs: self.join(p), component: b.id, fields }
+                })
+            })
+            .collect()
     }
 
     /// Sets the frame the script's asset first activated (world-model.md 6.6's `born`), its age in the order (3.5).
@@ -1097,7 +1152,7 @@ pub struct StageReport {
 pub struct Touch {
     pub script: ScriptKey,
     /// Some system with bound objects this stage declares a non-empty `reads_other`, so it may read any object, or reads
-    /// the member list, which no object holds.
+    /// the member list, which no object holds, or calls methods, which run on any object (3.8).
     pub reads_other: bool,
     /// Sorted, deduplicated: every system's bound objects, skipped systems' included (the script is faulted, or
     /// faulted earlier this frame), and every object its commands named or changed: creates, destroy targets, what
@@ -1125,9 +1180,9 @@ impl Gather {
         if objects.is_empty() {
             return;
         }
-        self.reads_other |= !plan.reads_other.is_empty() || plan.members;
+        self.reads_other |= !plan.reads_other.is_empty() || plan.members || !plan.calls.is_empty();
         self.touched.extend(objects.iter().copied());
-        if plan.bound.iter().any(|b| b.id == pose::ID) {
+        if plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none()) {
             for &o in objects {
                 self.ancestors(store, o);
             }
@@ -1142,6 +1197,13 @@ impl Gather {
             self.reads.insert(p);
             at = p;
         }
+    }
+
+    /// What the methods a system called touched and read, as its own.
+    fn absorb(&mut self, o: Gather) {
+        self.reads_other |= o.reads_other;
+        self.touched.extend(o.touched);
+        self.reads.extend(o.reads);
     }
 
     fn finish(self, script: ScriptKey) -> Option<Touch> {
@@ -1196,14 +1258,14 @@ pub struct StageCtx<'a> {
     /// Scripts marked faulted in the world's state (3.6): they do not run.
     pub faulted: &'a BTreeSet<ScriptKey>,
     /// True for an object a script may not destroy now: held, or locked (3.3). None: no object is.
-    pub guard: Option<&'a dyn Fn(ObjectId) -> bool>,
+    pub guard: Option<Guard>,
     /// The world's destroy (tombstones and the like). None: `SimStore::destroy`. **Its effects must live in the
     /// store:** the runner undoes a refused destroy, and every command of a call that faults, by restoring the store
     /// (3.3, 3.6), and cannot undo anything kept elsewhere.
     pub destroy: Option<&'a mut WorldDestroy>,
     /// The world's edit checks for engine rows a script wrote (3.3). None: a call that writes an engine row faults
     /// (fail closed).
-    pub validate: Option<Validate<'a>>,
+    pub validate: Option<Validate>,
     /// The world's side of the physical commands, copy, set_velocity and place_player (world-model.md 7.9). None: a
     /// call that gives one faults (fail closed).
     pub acts: Option<&'a StageActs>,
@@ -1271,6 +1333,45 @@ struct StoreServices {
     members: Option<Arc<MemberList>>,
     /// The local pass this call is part of (7.5): none for a shared script's.
     local: Option<Arc<local::Call>>,
+    /// For a system that calls methods, or a method (3.8): its `get` reads what the methods wrote, too.
+    caller: Option<call::Caller>,
+}
+
+/// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4).
+fn read_row(
+    store: &SimStore,
+    per_player: Option<&dyn PerPlayer>,
+    c: ComponentId,
+    object: ObjectId,
+    dst: &mut [u8],
+    fuel: &mut i64,
+) -> Result<bool, Fault> {
+    if c == pose::ID {
+        if store.get_raw(ComponentId::TRANSFORM, object).is_none() {
+            return Ok(false);
+        }
+        charge_ancestors(store, object, fuel)?;
+        dst.copy_from_slice(&pose::row(store, object)?);
+        return Ok(true);
+    }
+    let Some(row) = store.get_raw(c, object) else { return Ok(false) };
+    dst.copy_from_slice(row);
+    if let (Some(w), Some(desc)) = (per_player, store.registry().get(c))
+        && w.any(c)
+    {
+        feed::substitute(desc, object, dst, w);
+    }
+    Ok(true)
+}
+
+/// What composing a pose costs: a step per ancestor.
+fn charge_ancestors(store: &SimStore, object: ObjectId, fuel: &mut i64) -> Result<(), Fault> {
+    let mut ancestor = store.parent(object);
+    while let Some(id) = ancestor {
+        charge(fuel, 32, "get pose ancestor")?;
+        ancestor = store.parent(id);
+    }
+    Ok(())
 }
 
 fn object_of(bytes: [u8; 16]) -> ObjectId {
@@ -1299,27 +1400,25 @@ impl Services for StoreServices {
         if dst.len() != size {
             return Ok(false);
         }
-        if c == pose::ID {
-            if self.store.get_raw(ComponentId::TRANSFORM, object).is_none() {
-                return Ok(false);
-            }
-            let mut ancestor = self.store.parent(object);
-            while let Some(id) = ancestor {
-                charge(fuel, 32, "get pose ancestor")?;
-                ancestor = self.store.parent(id);
-            }
-            dst.copy_from_slice(&pose::row(&self.store, object)?);
-            return Ok(true);
+        match &self.caller {
+            Some(m) => m.calls.get(c, object, dst, fuel),
+            None => read_row(&self.store, self.per_player.as_deref(), c, object, dst, fuel),
         }
-        let Some(row) = self.store.get_raw(c, object) else { return Ok(false) };
-        dst.copy_from_slice(row);
-        // A per-player field reads as its plain read here too (7.4).
-        if let (Some(w), Some(desc)) = (self.per_player.as_deref(), self.store.registry().get(c))
-            && w.any(c)
-        {
-            feed::substitute(desc, object, dst, w);
+    }
+
+    fn call(
+        &mut self,
+        slot: u32,
+        object: [u8; 16],
+        args: &[u8],
+        results: &mut [u8],
+        fuel: &mut i64,
+        depth: u32,
+    ) -> Result<i32, Fault> {
+        match &self.caller {
+            Some(m) => m.call(slot, object_of(object), args, results, fuel, depth),
+            None => Err(Fault::Other("call: the system declares no calls".into())),
         }
-        Ok(true)
     }
 
     fn query_near(
@@ -1577,10 +1676,38 @@ impl Logic {
                 names.push((l.key, l.plans[pi].name.as_str()));
             }
         }
+        let scripts: Vec<CallScript<'_>> = running().map(|l| (l.key, &l.manifest)).collect();
+        join_calls(&scripts, &mut nodes);
         let mut o = FrameOrder::compute(nodes, &at, &names, physics, pins);
         o.of = of;
         self.generation += 1;
         self.order = Some(o);
+    }
+
+    /// Lends a call of `plan`, a system of script `key`, the scripts it can reach (3.8): they are out of the runner
+    /// until [`Logic::insert`] puts each back. None when it calls nothing.
+    fn lend(
+        &mut self,
+        key: ScriptKey,
+        plan: &Plan,
+        objects: &[ObjectId],
+        store: &SimStore,
+        ctx: &StageCtx<'_>,
+    ) -> Option<call::Calls> {
+        if plan.calls.is_empty() || objects.is_empty() {
+            return None;
+        }
+        let mut lent = BTreeMap::new();
+        let mut todo: Vec<ScriptKey> = plan.calls.iter().map(|t| t.script).collect();
+        while let Some(k) = todo.pop() {
+            // Its own script isn't lent: it can't be entered while it runs.
+            if let Some(l) = (k != key).then(|| self.remove(k)).flatten() {
+                todo.extend(l.plans.iter().filter(|p| p.method).flat_map(|p| p.calls.iter().map(|t| t.script)));
+                lent.insert(k, l);
+            }
+        }
+        let stopped = ctx.faulted.union(&self.faulted_now).copied().collect();
+        Some(call::Calls::new(key, plan, objects, store, lent, stopped, ctx, self.settings))
     }
 
     /// The calls of this stage, in order: (script index, plan index).
@@ -1594,7 +1721,8 @@ impl Logic {
                 list.iter()
                     .filter_map(|(key, pi)| index(key).map(|si| (si, *pi)))
                     .filter(|&(si, pi)| {
-                        self.scripts[si].plans.get(pi).is_some_and(|p| p.stage.is_none_or(|s| s == stage))
+                        (self.scripts[si].plans.get(pi))
+                            .is_some_and(|p| !p.method && p.stage.is_none_or(|s| s == stage))
                     })
                     .collect()
             }
@@ -1602,7 +1730,7 @@ impl Logic {
                 .flat_map(|si| {
                     let plans = &self.scripts[si].plans;
                     (0..plans.len())
-                        .filter(move |&pi| plans[pi].stage.unwrap_or(Stage::PrePhysics) == stage)
+                        .filter(move |&pi| !plans[pi].method && plans[pi].stage.unwrap_or(Stage::PrePhysics) == stage)
                         .map(move |pi| (si, pi))
                 })
                 .collect(),
@@ -1642,8 +1770,10 @@ impl Logic {
         // either, so it does at both. These joins are not a call's host work.
         for (si, script) in self.scripts.iter().enumerate().filter(|(_, l)| ctx.faulted.contains(&l.key)) {
             let gather = gathers.entry(si).or_default();
-            for plan in script.plans.iter().filter(|p| p.stage.is_none_or(|s| s == stage)) {
-                gather.bind(plan, &bound_objects(store, &script.join(plan), &mut 0), store);
+            for plan in script.plans.iter().filter(|p| !p.method && p.stage.is_none_or(|s| s == stage)) {
+                let objects = bound_objects(store, &script.join(plan), &mut 0);
+                gather.bind(plan, &objects, store);
+                link::follow(plan, &objects, store, ctx.per_player.as_ref(), gather);
             }
         }
         for (si, pi) in self.calls(stage) {
@@ -1663,52 +1793,84 @@ impl Logic {
                 let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
                 if !skipped
                     && plan.link.is_some()
-                    && let Some(objects) = link::settled(script, pi, store, ctx.per_player.as_ref())
+                    && let Some((objects, followed)) = link::settled(script, pi, store, ctx.per_player.as_ref())
                 {
-                    gather.bind(&plan, &objects, store);
+                    gather.bind(&plan, objects, store);
+                    gather.reads.extend(followed);
                     continue;
                 }
                 let mut no_steps = 0;
                 let steps = if skipped { &mut no_steps } else { &mut report.join_steps };
                 let objects = bound_objects(store, &script.join(&plan), steps);
                 gather.bind(&plan, &objects, store);
+                let followed = link::follow(&plan, &objects, store, ctx.per_player.as_ref(), gather);
                 if skipped {
                     continue;
                 }
+                // Lending takes the scripts it can reach out of the list, so this one is found again by its key.
+                let calls = self.lend(key, &plan, &objects, store, ctx);
+                let at = self.scripts.binary_search_by_key(&key, |l| l.key).expect("a script isn't lent to itself");
+                let script = &mut self.scripts[at];
                 let checks = Checks {
-                    validate: ctx.validate,
-                    guard: ctx.guard,
+                    validate: ctx.validate.as_deref().map(|v| v as RowCheck<'_>),
+                    guard: ctx.guard.as_deref().map(|g| g as &dyn Fn(ObjectId) -> bool),
                     per_player: ctx.per_player.as_ref(),
                     members: ctx.members.as_ref(),
                     local: None,
+                    calls: calls.as_ref(),
                 };
-                let outcome = if plan.link.is_some() {
-                    link::call(script, &plan, pi, &objects, store, checks, &mut report)
+                let mut outcome = if plan.link.is_some() {
+                    link::call(script, &plan, pi, &objects, store, checks, &mut report, followed)
                 } else {
                     call_system(script, &plan, &objects, store, rate_hz, settings, checks, &mut report, gather)
                 };
+                let mut gave = Vec::new();
+                if let Some(calls) = calls {
+                    let s = calls.settle();
+                    for l in s.scripts {
+                        self.insert(l);
+                    }
+                    report.calls += s.ran;
+                    report.fp_resets += s.fp_resets;
+                    gather.absorb(s.gather);
+                    gave = s.gave;
+                    // A method that trapped stops its script, whatever became of the caller.
+                    for (script, system, fault) in s.faults {
+                        self.faulted_now.insert(script);
+                        report.faults.push(FaultReport { script, system, frame, fault });
+                    }
+                    // Its methods' rows, then its own: no row is in both (a call that would write one is `BUSY`).
+                    if let Ok((rows, _, held)) = &mut outcome {
+                        rows.splice(0..0, s.rows);
+                        held.extend(s.held);
+                    }
+                }
+                let script = &mut self.scripts[si];
                 let fault = match outcome {
-                    Ok((rows, cmds, held)) if rows.is_empty() && cmds.is_empty() => {
+                    Ok((rows, cmds, held)) if rows.is_empty() && cmds.is_empty() && gave.is_empty() => {
                         report.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
                         None
                     }
                     Ok((rows, cmds, held)) => {
                         // A fault while applying discards the whole call too (3.6): the store and the spawn counts go
-                        // back to the copy-on-write snapshot, and the call reports nothing it did.
+                        // back to the copy-on-write snapshot, and the call reports nothing it did. It is the script
+                        // whose command couldn't be applied that stops: a method's, or this one.
                         let snapshot = store.clone();
-                        let creates = cmds.iter().any(|c| matches!(c, Cmd::Create { .. } | Cmd::Copy { .. }));
+                        let creates = (gave.iter().flat_map(|g| &g.cmds).chain(&cmds))
+                            .any(|c| matches!(c, Cmd::Create { .. } | Cmd::Copy { .. }));
                         let spawns = creates.then(|| self.spawns.clone());
                         let mut part = StageReport::default();
                         part.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
                         let tag = (script.tag, script.tag_size);
                         let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part, gather: &mut *gather };
-                        // A command can rewrite a row this call bound: a destroy moves what it orphans, `place_player`
+                        // A command, its methods' too, can rewrite a row this call bound: a destroy moves what it orphans, `place_player`
                         // the body. The area holds the row from before that, so the next system copies it in again.
-                        if cmds.iter().any(|c| !matches!(c, Cmd::Emit { .. })) {
+                        let mut given = gave.iter().flat_map(|g| &g.cmds).chain(&cmds);
+                        if given.any(|c| !matches!(c, Cmd::Emit { .. })) {
                             script.resident.clear();
                             script.resident_ids.clear();
                         }
-                        match a.apply(key, &plan, store, ctx, rows, cmds) {
+                        match a.apply(key, &plan, store, ctx, rows, gave, cmds) {
                             Ok(()) => {
                                 report.absorb(part);
                                 None
@@ -1722,13 +1884,15 @@ impl Logic {
                             }
                         }
                     }
-                    Err(f) => Some(f),
+                    Err(f) => Some((key, plan.name.clone(), f)),
                 };
-                if let Some(fault) = fault {
+                if let Some((by, system, fault)) = fault {
                     script.resident.clear();
                     script.resident_ids.clear();
-                    report.faults.push(FaultReport { script: key, system: plan.name.clone(), frame, fault });
-                    self.faulted_now.insert(key);
+                    // Not again if a method of that script trapped in this same call.
+                    if self.faulted_now.insert(by) {
+                        report.faults.push(FaultReport { script: by, system, frame, fault });
+                    }
                 }
             }
         }
@@ -1744,7 +1908,7 @@ type Rows = Vec<(ComponentId, ObjectId, Vec<u8>)>;
 /// The world's checks on a call's written rows.
 #[derive(Clone, Copy)]
 struct Checks<'a> {
-    validate: Option<Validate<'a>>,
+    validate: Option<RowCheck<'a>>,
     /// Held objects: a `Transform` write on one is refused, not a fault (D3, @coordinator-opus): scripts can't see
     /// holds, so a fault would let any player kill a script by grabbing.
     guard: Option<&'a dyn Fn(ObjectId) -> bool>,
@@ -1754,6 +1918,55 @@ struct Checks<'a> {
     members: Option<&'a Arc<MemberList>>,
     /// A local script's call (7.5): its rows come back unchecked, since the pass checks each field it keeps.
     local: Option<&'a Arc<local::Call>>,
+    /// The scripts whose methods a system that calls any can reach (3.8).
+    calls: Option<&'a call::Calls>,
+}
+
+/// What a call left in one row it may write.
+enum Written {
+    Same,
+    /// A held object's pose is the holder's: the write is dropped and reported.
+    Held,
+    New,
+}
+
+/// Checks the row `new` a call wrote over `old` through binding `b`, for a script whose engine components are `engine`
+/// (3.3).
+fn check_row(
+    engine: &[ComponentId],
+    b: &Bound,
+    desc: &ComponentDesc,
+    object: ObjectId,
+    old: &[u8],
+    new: &[u8],
+    checks: Checks<'_>,
+) -> Result<Written, Fault> {
+    if new == old {
+        return Ok(Written::Same);
+    }
+    if b.id == ComponentId::TRANSFORM && checks.guard.is_some_and(|g| g(object)) {
+        return Ok(Written::Held);
+    }
+    let bad = |field: String| Fault::InvalidRow { component: desc.name().into(), field };
+    // A field the binding doesn't mark `mut` must come back as it went in (3.5's grain).
+    if let Some((name, _, _)) = b.kept.iter().find(|&&(_, at, len)| new[at..at + len] != old[at..at + len]) {
+        return Err(bad(name.clone()));
+    }
+    if checks.local.is_some() {
+        return Ok(Written::New);
+    }
+    if let Some(field) = desc.invalid_field(new) {
+        return Err(bad(field.into()));
+    }
+    // An engine row passes the world's edit checks too, as an edit's would; a refusal faults the call and nothing is
+    // clamped (coordinator). Fail closed: with no world check, an engine row is refused, never written unchecked
+    // (shader-reviewer).
+    if engine.contains(&b.id) {
+        let check =
+            (checks.validate).ok_or_else(|| bad("no world check (StageCtx::validate) for an engine row".into()))?;
+        check(b.id, object, new).map_err(bad)?;
+    }
+    Ok(Written::New)
 }
 
 /// Run every batch of one system call over its bound objects (from [`Loaded::join`]). Returns the changed rows,
@@ -1771,7 +1984,7 @@ fn call_system(
     report: &mut StageReport,
     gather: &mut Gather,
 ) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
-    let (validate, per_player) = (checks.validate, checks.per_player);
+    let per_player = checks.per_player;
     let mut held = Vec::new();
     if objects.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
@@ -1789,7 +2002,7 @@ fn call_system(
     let base = script.manifest.batch_addr as usize;
     let frame = store.frame();
     let system_key = fold_key(&script.key, plan.index);
-    let near = Arc::new(Mutex::new(NearSnapshot::default()));
+    let near = checks.calls.map_or_else(Arc::default, call::Calls::near);
     // The bound components with per-player fields somewhere: their columns are never skipped on copy-in, since the
     // area holds plain reads there, not the store's bytes (7.4).
     let per_column: Vec<bool> = plan.bound.iter().map(|b| per_player.is_some_and(|w| w.any(b.id))).collect();
@@ -1804,6 +2017,7 @@ fn call_system(
         system_key,
         members: checks.members.filter(|_| plan.members).cloned(),
         local: checks.local.cloned(),
+        caller: checks.calls.map(|calls| call::Caller { calls: calls.clone(), targets: Arc::clone(&plan.calls) }),
     };
     let mut rows: Rows = Vec::new();
     let mut cmds = Vec::new();
@@ -1948,49 +2162,18 @@ fn call_system(
             }
             for k in changed {
                 let new = &area[at + b.size * k..][..b.size];
-                if new == old_row(k) {
-                    continue;
+                match check_row(&script.engine, b, desc, chunk[k], old_row(k), new, checks)? {
+                    Written::Same => {}
+                    // The area no longer equals the store there, so this batch leaves nothing resident.
+                    Written::Held => {
+                        held.push(chunk[k]);
+                        skipped = true;
+                    }
+                    Written::New => rows.push((b.id, chunk[k], new.to_vec())),
                 }
-                // A held object's pose is the holder's: the write is dropped and reported, and the area no longer
-                // equals the store there, so this batch leaves nothing resident.
-                if b.id == ComponentId::TRANSFORM && checks.guard.is_some_and(|g| g(chunk[k])) {
-                    held.push(chunk[k]);
-                    skipped = true;
-                    continue;
-                }
-                // A field the binding doesn't mark `mut` must come back as it went in (3.5's grain).
-                let old = old_row(k);
-                if let Some((name, _, _)) = b.kept.iter().find(|&&(_, at, len)| new[at..at + len] != old[at..at + len])
-                {
-                    return Err(Fault::InvalidRow { component: desc.name().into(), field: name.clone() });
-                }
-                if checks.local.is_some() {
-                    rows.push((b.id, chunk[k], new.to_vec()));
-                    continue;
-                }
-                if let Some(field) = desc.invalid_field(new) {
-                    return Err(Fault::InvalidRow { component: desc.name().into(), field: field.into() });
-                }
-                // An engine row passes the world's edit checks too, as an edit's would; a refusal faults the call
-                // and nothing is clamped (coordinator).
-                // Fail closed: with no world check, an engine row is refused, never written unchecked (shader-reviewer).
-                if script.engine.contains(&b.id) {
-                    let check = validate.ok_or_else(|| Fault::InvalidRow {
-                        component: desc.name().into(),
-                        field: "no world check (StageCtx::validate) for an engine row".into(),
-                    })?;
-                    check(b.id, chunk[k], new)
-                        .map_err(|r| Fault::InvalidRow { component: desc.name().into(), field: r })?;
-                }
-                rows.push((b.id, chunk[k], new.to_vec()));
             }
         }
-        let len = u32::from_le_bytes(area[CMD_LEN_AT..CMD_LEN_AT + 4].try_into().unwrap());
-        if len > plan.cmd_cap || !len.is_multiple_of(8) {
-            return Err(Fault::BadCommand(format!("command length {len} of {}", plan.cmd_cap)));
-        }
-        let buf = &area[plan.cmd_at as usize..][..len as usize];
-        parse_commands(script, plan, store, chunk, buf, rate_hz, &mut cmds, gather)?;
+        parse_commands(script, plan, store, chunk, given_commands(plan, area)?, rate_hz, &mut cmds, gather)?;
 
         // The write columns, compared row by row above, now equal the store for these ids once the call's rows are
         // written (all or none of them). The read columns are not trusted: nothing stops a script from writing
@@ -2066,6 +2249,15 @@ fn bound_objects(store: &SimStore, bound: &[ComponentId], steps: &mut u64) -> Ve
         *steps += j as u64;
     }
     out
+}
+
+/// The command records a run of `plan` left in the area.
+fn given_commands<'a>(plan: &Plan, area: &'a [u8]) -> Result<&'a [u8], Fault> {
+    let len = u32::from_le_bytes(area[CMD_LEN_AT..CMD_LEN_AT + 4].try_into().unwrap());
+    if len > plan.cmd_cap || !len.is_multiple_of(8) {
+        return Err(Fault::BadCommand(format!("command length {len} of {}", plan.cmd_cap)));
+    }
+    Ok(&area[plan.cmd_at as usize..][..len as usize])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2257,7 +2449,7 @@ fn no_world() -> Fault {
 /// Applying one call's rows and commands.
 struct Apply<'r> {
     spawns: &'r mut BTreeMap<ObjectId, u32>,
-    /// The script's tag and its row size.
+    /// The tag of the script whose commands these are, and its row size.
     tag: (ComponentId, usize),
     report: &'r mut StageReport,
     /// What the commands touched and read: kept if the call faults (the report part is not).
@@ -2265,7 +2457,9 @@ struct Apply<'r> {
 }
 
 impl Apply<'_> {
-    /// Write a call's rows, then apply its commands in order.
+    /// Write a call's rows, then apply the commands of the methods it called and its own, in order. A fault comes with
+    /// the script and the system or method whose it is.
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
         key: ScriptKey,
@@ -2273,13 +2467,33 @@ impl Apply<'_> {
         store: &mut SimStore,
         ctx: &mut StageCtx<'_>,
         rows: Rows,
+        gave: Vec<call::Gave>,
+        cmds: Vec<Cmd>,
+    ) -> Result<(), (ScriptKey, String, Fault)> {
+        let own = |f| (key, plan.name.clone(), f);
+        for (c, id, row) in rows {
+            store.insert_raw(c, id, &row).map_err(|e| own(Fault::Other(format!("write-back: {e}"))))?;
+            self.report.written.push((c, id));
+        }
+        let tag = self.tag;
+        for call::Gave { script, method, tag, cmds } in gave {
+            self.tag = tag;
+            self.commands(script, &method, store, ctx, cmds).map_err(|f| (script, method, f))?;
+        }
+        self.tag = tag;
+        self.commands(key, &plan.name, store, ctx, cmds).map_err(own)
+    }
+
+    /// Apply the commands that `system` of script `key` gave.
+    fn commands(
+        &mut self,
+        key: ScriptKey,
+        system: &str,
+        store: &mut SimStore,
+        ctx: &mut StageCtx<'_>,
         cmds: Vec<Cmd>,
     ) -> Result<(), Fault> {
         let frame = store.frame();
-        for (c, id, row) in rows {
-            store.insert_raw(c, id, &row).map_err(|e| Fault::Other(format!("write-back: {e}")))?;
-            self.report.written.push((c, id));
-        }
         for cmd in cmds {
             match cmd {
                 Cmd::Create { spawner, component, row } => {
@@ -2296,7 +2510,7 @@ impl Apply<'_> {
                 }
                 Cmd::Destroy(id) => self.destroy(store, ctx, id),
                 Cmd::Emit { index, object, bytes } => {
-                    let e = Event { script: key, system: plan.name.clone(), index, object, bytes };
+                    let e = Event { script: key, system: system.into(), index, object, bytes };
                     self.report.events.push(e);
                 }
                 Cmd::Copy { spawner, source, at, rot, linear, angular } => {
@@ -2387,7 +2601,7 @@ impl Apply<'_> {
         let removed: Vec<ObjectId> = subtree.iter().copied().filter(|x| !kept.contains(x)).collect();
         // The guard covers what would be removed; an orphan keeps its place and its holder (world-model.md 9.2a,
         // @design-reviewer).
-        if let Some(guard) = ctx.guard
+        if let Some(guard) = &ctx.guard
             && let Some(&g) = removed.iter().find(|&&x| guard(x))
         {
             self.report.refused.push((id, Refused::Guarded(g)));

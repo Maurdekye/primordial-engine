@@ -81,6 +81,8 @@ struct Source {
     pruned_below: Frame,
     /// The first frame it keeps (S3 v1.2): 0 unless a test trims.
     kept: Frame,
+    /// What a re-run still reads, as last told (`rerun_reads_from`).
+    rerun_reads: Option<Frame>,
     /// Below this it has no entries at all, whatever it promised (`keep_from`): a source that broke its promise, as
     /// pe-agree's time cap on kept entries (keep_s) does for a member dark longer than it. 0 unless a test drops.
     gone: Frame,
@@ -178,6 +180,9 @@ impl EntrySource for Source {
             |e: &&SignedEntry| heads.iter().find(|h| h.chain == e.entry.chain).is_none_or(|h| e.entry.seq > h.seq);
         let below = self.entries.range(..below).flat_map(|(_, es)| es);
         self.lists_past.then(|| below.filter(past).map(|e| (e.entry.chain, e.entry.seq, e.entry.stamp)).collect())
+    }
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        self.rerun_reads = from;
     }
     fn entries_past_from(
         &self,
@@ -2830,6 +2835,39 @@ fn history_fetched(
     // history's base: every one recorded.
     assert_eq!(live.sig_counts().unrecorded, before, "{:?}", live.sig_counts());
     (live, s, oracle, all, g, present, held)
+}
+
+/// (S2 v1.38; M3 A8 1f, @diverge-eng's High) A history job reads up from its image, below the tail the source was told:
+/// the source hears that lower frame while the job runs, and that nothing reads any more once it has swapped in. Red
+/// when only the tail is told.
+#[test]
+fn a_history_job_says_what_it_reads_below_the_tail() {
+    let (live, mut s, late) = small_pit(400, 16, 10_000, Some(0), Some(60));
+    let mut live = live.with_reruns().with_swaps(15);
+    drive(&mut live, &mut s, 160, Some(0), None);
+    s.horizon = Some(Frame(150));
+    live.advance(Frame(162), &mut s);
+    assert_eq!(s.rerun_reads, None, "no re-run");
+    s.add(late.expect("held back"));
+    s.changed = None;
+    let (mut oracle, mut all, _) = small_pit(400, 16, 10_000, None, None);
+    oracle.advance(Frame(160), &mut all);
+    let c48 = cut_at(&all, 5000, 48);
+    let import = full_import(&mut oracle, &mut all, &c48);
+    let (g, theirs) = (import.cut.at.frame, import.target_root);
+    let tail = s.tail.expect("told");
+    assert!(g < tail, "the row needs the tail above the image: {tail:?}, {g:?}");
+    assert_eq!(live.rerun_from_signed(g, theirs, import, &s), Ok(theirs), "the job is based");
+    let (mut present, mut told) = (162, Vec::new());
+    while live.reruns().history_swaps == 0 && present < 400 {
+        present += 2;
+        live.advance(Frame(present), &mut s);
+        told.extend(s.rerun_reads);
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "{:?}", live.reruns());
+    assert!(told.first().is_some_and(|f| *f >= g && *f < tail), "told {told:?}, the image at {g:?}, the tail {tail:?}");
+    live.advance(Frame(present + 2), &mut s);
+    assert_eq!(s.rerun_reads, None, "the job is done");
 }
 
 #[test]

@@ -446,6 +446,9 @@ impl EntrySource for Coalesced<'_> {
     fn keep_from(&mut self, tail: Frame) {
         self.inner.keep_from(tail)
     }
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        self.inner.rerun_reads_from(from)
+    }
     fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
         self.inner.entries_spilled(frame)
     }

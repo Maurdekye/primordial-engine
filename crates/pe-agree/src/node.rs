@@ -31,6 +31,9 @@ use crate::codec::{self, MAX_FETCH, Wire};
 use crate::core::{self, Timing};
 use crate::mutants::Mutation;
 
+/// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
+pub(crate) mod log_keep;
+
 /// The NoSignatureCheck mutation's verifier.
 struct AcceptAll;
 
@@ -724,6 +727,8 @@ pub struct Node {
     horizon_high: std::cell::Cell<Option<Frame>>,
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
+    /// (M3 A8 1f) What the log on disk is kept for.
+    log_keep: log_keep::LogKeep,
     changed_from: Option<Frame>,
     /// (M3 A8, 1c-1) The lowest frame whose membership entries changed since [`EntrySource::take_members_from`] was read.
     members_from: Option<Frame>,
@@ -1250,8 +1255,8 @@ impl Node {
         let mut low: Option<Frame> = None;
         let keys = self.log.keys();
         if *m == self.me {
-            // This member's own entries are all here, and it stamps none below its next-stamp frame (P2-3).
-            return self.own_next();
+            // It stamps none below its next-stamp frame (P2-3), and holds its own but for a gap a re-base left.
+            return self.own_held_through();
         }
         let mut any = false;
         let admitted = Some(self.opened_at(m));
@@ -1346,6 +1351,32 @@ impl Node {
 }
 
 impl Node {
+    /// (M3 A8, own-chain) The chains this member signed on since it became a member, each with its last signed entry.
+    fn own_signed(&self) -> impl Iterator<Item = (ChainKey, u64, EntryRef)> + '_ {
+        self.my_head.iter().copied()
+    }
+
+    /// (M3 A8, own-chain) This member's own horizon: its next-stamp frame, but no higher than where one of its own
+    /// chains stops linking short of what it signed. A re-base below entries that have left memory leaves such a gap:
+    /// were it passed, a re-run would be given those frames as whole and build a world without what this player did.
+    /// Only a gap holds it, or a tail the link budget parked: a twin's branch that won a fork of its chain doesn't.
+    fn own_held_through(&self) -> Frame {
+        let floor = self.opened_at(&self.me);
+        let short = self.own_signed().filter_map(|(key, signed, _)| {
+            let linked = self.linked_seq(&key);
+            if linked >= signed {
+                return None;
+            }
+            let (next, head) = (linked.saturating_add(1), self.pred_head.get(&key).map(|(_, id)| *id));
+            if !self.log.ids_at(&key, next).is_empty() && self.log.next_at(&key, next, head).is_empty() {
+                return None;
+            }
+            let at = head.and_then(|id| self.log.get(&key, &id)).map(|e| e.entry.stamp);
+            Some(at.map_or(floor, |h| h.max(floor)))
+        });
+        short.fold(self.own_next(), Frame::min)
+    }
+
     pub fn new(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
         Node::build(cfg, signer, verifier, now)
     }
@@ -1379,18 +1410,25 @@ impl Node {
         node
     }
 
-    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at
-    /// `Membership::at(base.frame, base.table)` and takes the membership entries at or above it that it holds, the log
-    /// takes `base.heads` as its starting heads, and h counts from `base.frame`. Used at the join and at every re-base
-    /// (a history fetch to an earlier frame, a refresh). `base.table` is read from the imported world after its root
-    /// matched, never from a donor's offer. A re-base below the old base relies on the spill covering from this node's
-    /// start (its first trim runs while it awaits its base, at genesis), so a gap relinked below `kept_from` reads back
-    /// from it; the row `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it.
+    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at `Membership::at(base.frame,
+    /// base.table)` and takes the membership entries at or above it that it holds, the log takes `base.heads` as its
+    /// starting heads, and h counts from `base.frame`. Used at the join and at every re-base (a history fetch to an
+    /// earlier frame, a refresh). `base.table` is read from the imported world after its root matched, never from a
+    /// donor's offer. The log on disk covers from the base again, also where it had let go of the frames there (M3 A8
+    /// 1f), so a gap relinked below `kept_from` reads back from it; the row
+    /// `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it. It keeps them until the
+    /// replica next says what its re-run reads (`rerun_reads_from`).
+    ///
+    /// (M3 A8, own-log) A chain the log on disk holds from the base on stays linked as it is
+    /// ([`Node::links_on_disk`]), and then so does the frame memory serves from: below it the log answers.
     pub fn rebase(&mut self, base: JoinBase) {
         let line = self.cfg.line;
         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
         heads.sort_by_key(|h| h.chain);
         let cut = Cut { at: CutRef { line, height: 0, frame: base.frame }, heads };
+        let on_disk = self.links_on_disk(&cut);
+        self.write_out(base.frame);
+        self.note_holes(&cut, &on_disk);
         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
         members.sort();
         members.dedup();
@@ -1417,18 +1455,36 @@ impl Node {
         // still out of reach, so an entry is never both held back and in effect.
         self.held_ahead.clear();
         // Each chain's seq linked before the re-base: it relinks through these before the present set may change.
-        let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
+        // One that hasn't since an earlier re-base owes that one's seq still (M3 A8, own-chain).
+        let mut targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
+        for (k, seq) in self.relinking.iter().flat_map(|r| &r.short) {
+            let t = targets.entry(*k).or_insert(*seq);
+            *t = (*t).max(*seq);
+        }
         self.pred_head.clear();
         self.past_forks.clear();
-        self.kept_places.clear();
+        self.kept_places.retain(|k, _| on_disk.contains_key(k));
         self.pred_high.clear();
-        self.path_high.clear();
+        self.path_high.retain(|k, _| on_disk.contains_key(k));
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
         // (to 0 for a chain the base doesn't name), so what links above it is taken in again, the head itself included.
         // Its high through the new floor is the base head's stamp, as the re-base's own `pred_high` below; with the
         // head not held, none: the joiner's rule for a head below its base, which main already has (@engine-architect's
         // M1 and condition 3: the pruned high above it no longer counts, and no new judgement is made here).
         for key in self.log.keys() {
+            if let Some(link) = on_disk.get(&key) {
+                // Linked through its floor, and on from there as `repredict` takes it up below.
+                self.pred_head.insert(key, link.floor);
+                self.cut_path_high(&key, link.floor.0);
+                if let Some(high) = self.log.pruned_high(&key) {
+                    self.pred_high.insert(key, high);
+                }
+                if let Some((seq, at)) = link.first {
+                    // So that nothing of it reads as stamped below the base ([`EntrySource::entries_past`]).
+                    self.log.note_pruned(&key, seq, at);
+                }
+                continue;
+            }
             let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
             let at = head.map_or(0, |h| h.seq);
             let held = head.and_then(|h| self.log.get(&key, &h.entry));
@@ -1437,14 +1493,20 @@ impl Node {
         }
         for h in &cut.heads {
             let key = ChainKey { author: h.author, chain: h.chain };
-            if let Some(e) = self.log.get(&key, &h.entry) {
+            if let Some(e) = self.log.get(&key, &h.entry).filter(|_| !on_disk.contains_key(&key)) {
                 self.pred_high.insert(key, e.entry.stamp);
                 self.path_high.entry(key).or_default().insert(h.seq, (h.entry, e.entry.stamp));
             }
         }
         self.started_at = base.frame;
-        self.kept_from = base.frame;
+        if on_disk.is_empty() {
+            self.kept_from = base.frame;
+        }
         self.base = Some(base.frame);
+        if let Some(spill) = &self.spill {
+            spill.borrow_mut().cover_from(base.frame);
+        }
+        self.log_keep.rerun = Some(base.frame);
         // (Row 5's history fetch) The world starts again at the base: h, never back otherwise, is taken again from
         // what links from here. During a relink it sits at the lowest point a short chain has relinked to, so a history
         // job reading frames below h reads complete frames, and the replica signs none in the gap.
@@ -1456,6 +1518,15 @@ impl Node {
         self.rebases += 1;
         self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
         self.quiet_present = true;
+        // (M3 A8, own-log) The membership entries those chains keep below their floors: folded where they were, since
+        // linking passes them no more.
+        for (f, v) in known.range(base.frame..) {
+            let below = |e: &&SignedEntry| on_disk.get(&ChainKey::of(e)).is_some_and(|l| e.entry.seq <= l.floor.0);
+            let v: Vec<SignedEntry> = v.iter().filter(below).cloned().collect();
+            if !v.is_empty() {
+                self.fold_frame(*f, &v);
+            }
+        }
         for key in self.log.keys() {
             self.repredict(key);
         }
@@ -1604,6 +1675,7 @@ impl Node {
             held_at: BTreeMap::new(),
             horizon_high: std::cell::Cell::new(None),
             keep_tail: None,
+            log_keep: Default::default(),
             changed_from: None,
             members_from: None,
             kept_from: start,
@@ -2548,7 +2620,13 @@ impl Node {
             .iter()
             .filter(|m| **m != self.me && **m != author)
             .map(|m| {
-                let holds = self.vote_heads.get(&(*m, author)).is_some_and(|(c, s)| *c == chain && *s >= seq);
+                // This member's own chains by the receipts, which keep every chain ([`Node::note_vote_head`] skips them).
+                let holds = if author == self.me {
+                    let key = ChainKey { author, chain };
+                    self.receipts.get(m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq)
+                } else {
+                    self.vote_heads.get(&(*m, author)).is_some_and(|(c, s)| *c == chain && *s >= seq)
+                };
                 (!holds, self.link_rank(m), *m)
             })
             .collect();
@@ -2559,14 +2637,17 @@ impl Node {
     /// Who a range ask for `key` from `next` goes to on try `tries` ((A')): the author alone while its link is
     /// healthy and something beyond the gap came; else (and on a retry) the author and `ASK_PEERS` holders, the next
     /// ones on each retry.
+    ///
+    /// (M3 A8, own-chain) A gap in this member's own chain is asked of the holders alone, from the first try.
     fn ask_targets(&self, key: ChainKey, next: u64, tries: u32, vote_only: bool) -> Vec<MemberKey> {
+        let own = key.author == self.me;
         // A hole only votes claim asks peers too only while the author is also quiet here: a reachable author's own
         // answer comes from its own-chain serving bucket, while peers serve a requester at one author's rate across
         // every chain it asks them for (@design-reviewer), which after a blackout of everyone drained backlogs too
         // slowly for the leader's cap wait.
         let quiet = self.silent_ns(&key.author) > RELAY_QUIET_NS;
-        let mut to = vec![key.author];
-        if tries > 0 || (vote_only && quiet) || self.degraded(&key.author) {
+        let mut to = if own { Vec::new() } else { vec![key.author] };
+        if own || tries > 0 || (vote_only && quiet) || self.degraded(&key.author) {
             let peers = self.holders_by_link(key.author, key.chain, next);
             if !peers.is_empty() {
                 let k = peers.len();
@@ -2791,9 +2872,8 @@ impl Node {
         let keys: std::collections::BTreeSet<ChainKey> =
             self.seen_high.keys().chain(self.vote_high.keys()).copied().chain(announced).collect();
         for key in &keys {
-            if key.author == self.me {
-                continue;
-            }
+            // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
+            // back in a new process holds its old chain only as far as its base names it. In play they have none.
             let checked = self.seen_high.get(key).copied().unwrap_or(0);
             let high = self.range_high(key);
             let next = self.linked_seq(key) + 1;
@@ -2874,7 +2954,9 @@ impl Node {
         }
         for (key, next, count, tries, vote_only) in asks {
             // A gap that needed asking for: this author's link to this member drops entries ((A'), scale fix 5.1).
-            self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
+            if key.author != self.me {
+                self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
+            }
             self.gap_since.remove(&key);
             self.range_asked.insert(key, (next, now, tries));
             // The lowest hole, then every other hole above it in the same round (v0.1.3 P2-3): under loss a chain's
@@ -4214,6 +4296,7 @@ impl Node {
             self.prune_by_seq();
             self.void_reasons.retain(|_, (stamp, _)| *stamp >= to);
         }
+        self.release_log(present);
     }
 
     /// A range answer to `to`, asked from `from_seq`.
@@ -4383,6 +4466,13 @@ impl Node {
     pub(crate) fn set_keep_for_test(&mut self, keep_s: f64, keep_bytes: usize) {
         self.cfg.keep_s = keep_s;
         self.cfg.keep_bytes = keep_bytes;
+    }
+
+    /// Tests: this member's `keep_s` and `merge_window_s` (what the log on disk is kept for).
+    #[cfg(test)]
+    pub(crate) fn set_log_for_test(&mut self, keep_s: f64, merge_window_s: f64) {
+        self.cfg.keep_s = keep_s;
+        self.cfg.merge_window_s = merge_window_s;
     }
 
     /// Tests: put a checked entry in its author's deferred queue, as an arrival over the author's budget waits there.
@@ -5445,6 +5535,14 @@ impl Node {
         self.shed_entries
     }
 
+    /// Tests: the log on disk lets go of every whole segment below `below`, as at the free-space floor.
+    #[cfg(test)]
+    pub(crate) fn let_go_for_test(&mut self, below: Frame) {
+        if let Some(s) = &self.spill {
+            s.borrow_mut().let_go(below);
+        }
+    }
+
     /// The spill's bytes on disk, and whether it broke (diagnostics; `None` without one).
     pub fn spill_state(&self) -> Option<(u64, bool)> {
         self.spill.as_ref().map(|s| {
@@ -5733,7 +5831,13 @@ impl EntrySource for Node {
     /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
     fn keep_from(&mut self, tail: Frame) {
         self.keep_tail = Some(self.keep_tail.map_or(tail, |t| t.max(tail)));
+        self.log_keep.tail = Some(tail);
         self.trim();
+    }
+
+    /// (S2 v1.38; M3 A8 1f) What a re-run still reads: the log on disk is kept from there (`node/log_keep.rs`).
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        self.log_keep.rerun = from;
     }
 
     /// The network arrival, also for an entry that then waited in its author's queue: such an entry first reaches
@@ -6393,6 +6497,10 @@ impl Agreement for Node {
         }
     }
 
+    fn log_notes(&mut self) -> Vec<pe_seams::LogNote> {
+        std::mem::take(&mut self.log_keep.notes)
+    }
+
     fn disk_io(&self) -> pe_seams::DiskIo {
         pe_seams::DiskIo {
             spill: self.spill.as_ref().map(|s| s.borrow().io()).unwrap_or_default(),
@@ -6400,6 +6508,8 @@ impl Agreement for Node {
             spill_writer: self.spill.as_ref().map(|s| s.borrow().writer_io()).unwrap_or_default(),
             spill_pending_bytes: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().0),
             spill_overflows: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().1),
+            spill_bytes: self.spill.as_ref().map_or(0, |s| s.borrow().bytes()),
+            spill_free: self.spill.as_ref().and_then(|s| s.borrow().free()),
         }
     }
 
