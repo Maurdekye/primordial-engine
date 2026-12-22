@@ -1,0 +1,783 @@
+//! Remembered domains (the user's 2026-12-19 ruling, "friends domain in domains"; plan in the remembered-domains
+//! ticket): every domain this machine has been admitted to, by its lasting id (`genesis::Genesis::domain`, the same
+//! on every session, fork and timeline of one world), kept in `domains.toml` beside `recent.toml`, with the people
+//! this machine saw in it. The Domains list shows each one, and the poller ([`crate::browse`]) asks its people's
+//! machines whether one of its sessions is open: a session counts for a remembered domain only if its card is signed
+//! by one of those people (an id is a name, not a proof: @engine-architect's rule).
+//!
+//! - **Who goes in:** a domain when this machine is admitted to a session of it (it opens a saved one, its home, or a
+//!   welcome lets it in), and each member a session's hook learns there ([`note`]), never this machine itself. A world
+//!   this machine opens that isn't saved (the built-ins, a preset) goes in only once someone else has been in it
+//!   ([`How::Fresh`]): alone, it could never be opened again. Someone an admin kicked, or whom the game split from, is
+//!   no longer one of its people ([`removed`]). Membership changes while this machine is away aren't learned; the next
+//!   admission refreshes the people.
+//! - **At most [`MAX_DOMAINS`]**, the most recently admitted first; past it one that isn't saved here and has no people
+//!   goes first, else the oldest, and [`Domains::forget`] drops one. Each keeps at most [`MAX_PEOPLE`] people, the most recently seen first, each with at most
+//!   [`crate::recent::MAX_ADDRS`] addresses.
+//! - **The file** is written whole to a temporary file and renamed, as `recent.toml` is, by the browser's thread
+//!   ([`save_if_changed`]). Lines it doesn't know are skipped.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use pe_seams::MemberKey;
+
+use crate::recent::{MAX_ADDRS, hex32, unhex32};
+
+/// The file's name in the data folder.
+pub const FILE: &str = "domains.toml";
+/// The most domains kept.
+pub const MAX_DOMAINS: usize = 32;
+/// The most people kept for one domain.
+pub const MAX_PEOPLE: usize = 8;
+/// The longest label kept, in bytes (a card's bound).
+pub const MAX_LABEL: usize = pe_net_crypto::status::MAX_LABEL;
+
+/// A domain's lasting id.
+pub type DomainId = [u8; 16];
+
+/// Someone this machine saw in a domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Person {
+    pub key: MemberKey,
+    /// The addresses its machine last advertised, newest first.
+    pub addrs: Vec<SocketAddr>,
+    /// When this machine last saw it in a session of the domain (Unix seconds).
+    pub seen_unix: u64,
+}
+
+/// One remembered domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Domain {
+    pub id: DomainId,
+    /// Its label when this machine was last in it.
+    pub label: String,
+    /// When this machine was last admitted to a session of it (Unix seconds).
+    pub admitted_unix: u64,
+    /// The line of the session it was last in (a timeline's own; display only).
+    pub line: Option<[u8; 32]>,
+    /// Its content is this machine's own save (its home): never among the first to go.
+    pub saved: bool,
+    /// Its people, the most recently seen first.
+    pub people: Vec<Person>,
+}
+
+/// How this machine came to be in a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// It opened its own saved world (its home).
+    Saved,
+    /// It opened a world that starts here and isn't saved (the built-ins, a preset).
+    Fresh,
+    /// A welcome let it in.
+    Welcomed,
+}
+
+/// The remembered domains, the most recently admitted first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Domains {
+    pub list: Vec<Domain>,
+}
+
+fn hex16(k: &DomainId) -> String {
+    k.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex16(s: &str) -> Option<DomainId> {
+    let b = s.as_bytes();
+    if b.len() != 32 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// A label as a TOML basic string (quotes and backslashes escaped, control characters dropped).
+fn quoted(s: &str) -> String {
+    let mut q = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => q.push_str("\\\""),
+            '\\' => q.push_str("\\\\"),
+            c if c.is_control() => {}
+            c => q.push(c),
+        }
+    }
+    q.push('"');
+    q
+}
+
+/// A basic string's text, if `v` is exactly one.
+fn unquoted(v: &str) -> Option<String> {
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut it = inner.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => out.push(it.next()?),
+            '"' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+fn bounded(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].chars().filter(|c| !c.is_control()).collect()
+}
+
+impl Domains {
+    /// The file's text: a `[[domain]]` table each, its people as `[[domain.person]]` tables after it.
+    pub fn to_text(&self) -> String {
+        let mut t = String::from(
+            "# Primordial Engine: domains you've been in, and who you saw there (the game writes this file).\n",
+        );
+        for d in &self.list {
+            t.push_str("\n[[domain]]\n");
+            t.push_str(&format!("id = \"{}\"\n", hex16(&d.id)));
+            t.push_str(&format!("label = {}\n", quoted(&d.label)));
+            t.push_str(&format!("admitted = {}\n", d.admitted_unix));
+            if d.saved {
+                t.push_str("saved = true\n");
+            }
+            if let Some(l) = &d.line {
+                t.push_str(&format!("line = \"{}\"\n", hex32(l)));
+            }
+            for p in &d.people {
+                t.push_str("[[domain.person]]\n");
+                t.push_str(&format!("key = \"{}\"\n", hex32(&p.key.0)));
+                let addrs: Vec<String> = p.addrs.iter().map(SocketAddr::to_string).collect();
+                t.push_str(&format!("addresses = \"{}\"\n", addrs.join(" ")));
+                t.push_str(&format!("seen = {}\n", p.seen_unix));
+            }
+        }
+        t
+    }
+
+    /// The domains a file's text holds. A domain without an id is dropped, and a person without a key or an address;
+    /// at most [`MAX_DOMAINS`], each with at most [`MAX_PEOPLE`].
+    pub fn from_text(text: &str) -> Domains {
+        enum At {
+            Nothing,
+            Domain,
+            Person,
+        }
+        let mut list: Vec<Domain> = Vec::new();
+        let mut cur: Option<(Option<DomainId>, Domain)> = None;
+        let mut person: Option<(Option<MemberKey>, Vec<SocketAddr>, u64)> = None;
+        let mut at = At::Nothing;
+        let empty = || Domain {
+            id: [0; 16],
+            label: String::new(),
+            admitted_unix: 0,
+            line: None,
+            saved: false,
+            people: Vec::new(),
+        };
+        fn end_person(person: &mut Option<(Option<MemberKey>, Vec<SocketAddr>, u64)>, d: Option<&mut Domain>) {
+            if let (Some((Some(key), addrs, seen_unix)), Some(d)) = (person.take(), d)
+                && !addrs.is_empty()
+                && d.people.len() < MAX_PEOPLE
+                && !d.people.iter().any(|p| p.key == key)
+            {
+                d.people.push(Person { key, addrs, seen_unix });
+            }
+        }
+        let end_domain = |cur: &mut Option<(Option<DomainId>, Domain)>, list: &mut Vec<Domain>| {
+            if let Some((Some(id), mut d)) = cur.take()
+                && !list.iter().any(|x| x.id == id)
+            {
+                d.id = id;
+                list.push(d);
+            }
+        };
+        for line in text.lines().map(str::trim) {
+            match line {
+                "[[domain]]" => {
+                    end_person(&mut person, cur.as_mut().map(|c| &mut c.1));
+                    end_domain(&mut cur, &mut list);
+                    cur = Some((None, empty()));
+                    at = At::Domain;
+                    continue;
+                }
+                "[[domain.person]]" => {
+                    end_person(&mut person, cur.as_mut().map(|c| &mut c.1));
+                    person = cur.is_some().then(|| (None, Vec::new(), 0));
+                    at = if cur.is_some() { At::Person } else { At::Nothing };
+                    continue;
+                }
+                l if l.starts_with('[') => {
+                    end_person(&mut person, cur.as_mut().map(|c| &mut c.1));
+                    end_domain(&mut cur, &mut list);
+                    at = At::Nothing;
+                    continue;
+                }
+                _ => {}
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            let text = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+            match at {
+                At::Domain => {
+                    let Some(c) = cur.as_mut() else { continue };
+                    match (k, text) {
+                        ("id", Some(t)) => c.0 = unhex16(t),
+                        ("label", Some(_)) => {
+                            c.1.label = unquoted(v).map(|l| bounded(&l, MAX_LABEL)).unwrap_or_default()
+                        }
+                        ("saved", None) => c.1.saved = v == "true",
+                        ("admitted", None) => c.1.admitted_unix = v.parse().unwrap_or(0),
+                        ("line", Some(t)) => c.1.line = unhex32(t),
+                        _ => {}
+                    }
+                }
+                At::Person => {
+                    let Some(p) = person.as_mut() else { continue };
+                    match (k, text) {
+                        ("key", Some(t)) => p.0 = unhex32(t).map(MemberKey),
+                        ("addresses", Some(t)) => {
+                            p.1 = t.split_whitespace().filter_map(|a| a.parse().ok()).take(MAX_ADDRS).collect();
+                        }
+                        ("seen", None) => p.2 = v.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                At::Nothing => {}
+            }
+        }
+        end_person(&mut person, cur.as_mut().map(|c| &mut c.1));
+        end_domain(&mut cur, &mut list);
+        list.truncate(MAX_DOMAINS);
+        Domains { list }
+    }
+
+    /// The domains in `dir`'s file; none if there is no file.
+    pub fn load(dir: &Path) -> io::Result<Domains> {
+        match std::fs::read_to_string(dir.join(FILE)) {
+            Ok(t) => Ok(Domains::from_text(&t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Domains::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write them to `dir`'s file: a temporary file, then a rename over the old one.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(&tmp, dir.join(FILE))
+    }
+
+    /// The domain with this id, if remembered.
+    pub fn get(&self, id: &DomainId) -> Option<&Domain> {
+        self.list.iter().find(|d| d.id == *id)
+    }
+
+    /// This machine was admitted to a session of `id` (labelled `label`, on `line`) at `now_unix`: it goes first,
+    /// keeping its people; `saved`: it is this machine's own save. Past [`MAX_DOMAINS`] the oldest other one that isn't
+    /// saved and has no people goes (nothing could ask for it), else the oldest. Whether anything changed.
+    pub fn admitted(&mut self, id: DomainId, label: &str, line: Option<[u8; 32]>, saved: bool, now_unix: u64) -> bool {
+        let label = bounded(label, MAX_LABEL);
+        let at = self.list.iter().position(|d| d.id == id);
+        let mut d = match at {
+            Some(i) => self.list.remove(i),
+            None => Domain { id, label: String::new(), admitted_unix: 0, line: None, saved, people: Vec::new() },
+        };
+        let changed =
+            at != Some(0) || d.label != label || d.line != line || d.admitted_unix != now_unix || (saved && !d.saved);
+        (d.label, d.line, d.admitted_unix) = (label, line, now_unix);
+        d.saved |= saved;
+        self.list.insert(0, d);
+        if self.list.len() > MAX_DOMAINS {
+            let empty = self.list.iter().skip(1).rposition(|d| !d.saved && d.people.is_empty());
+            self.list.remove(empty.map_or(self.list.len() - 1, |i| i + 1));
+        }
+        changed
+    }
+
+    /// `key` was in a session of `id` with this machine at `now_unix`, at `addrs` (as its machine advertised them): it
+    /// goes first among that domain's people, with these addresses if any were given. A new person with no address
+    /// isn't kept (nothing could ask it), nor anyone in a domain not remembered. Past [`MAX_PEOPLE`] the one seen
+    /// longest ago goes. Whether anything changed.
+    pub fn note(&mut self, id: &DomainId, key: MemberKey, addrs: &[SocketAddr], now_unix: u64) -> bool {
+        let Some(d) = self.list.iter_mut().find(|d| d.id == *id) else { return false };
+        let addrs: Vec<SocketAddr> = addrs.iter().copied().take(MAX_ADDRS).collect();
+        let at = d.people.iter().position(|p| p.key == key);
+        let mut p = match at {
+            Some(i) => d.people.remove(i),
+            None if addrs.is_empty() => return false,
+            None => Person { key, addrs: Vec::new(), seen_unix: 0 },
+        };
+        let changed = at != Some(0) || (!addrs.is_empty() && p.addrs != addrs) || p.seen_unix != now_unix;
+        if !addrs.is_empty() {
+            p.addrs = addrs;
+        }
+        p.seen_unix = now_unix;
+        d.people.insert(0, p);
+        d.people.truncate(MAX_PEOPLE);
+        changed
+    }
+
+    /// `key` was removed from `id` for cause (an admin's kick, the game's split): it is no longer one of its people, so
+    /// its cards don't stand for the domain, until it is noted there again. Whether anything changed.
+    pub fn removed(&mut self, id: &DomainId, key: MemberKey) -> bool {
+        let Some(d) = self.list.iter_mut().find(|d| d.id == *id) else { return false };
+        let n = d.people.len();
+        d.people.retain(|p| p.key != key);
+        d.people.len() != n
+    }
+
+    /// Drop `id` (the Domains list's Forget). Whether it was there.
+    pub fn forget(&mut self, id: &DomainId) -> bool {
+        let n = self.list.len();
+        self.list.retain(|d| d.id != *id);
+        self.list.len() != n
+    }
+
+    /// Whether `key` is one of `id`'s people: the only signer whose card may stand for a session of that remembered
+    /// domain (@engine-architect's rule).
+    pub fn vouches(&self, id: &DomainId, key: MemberKey) -> bool {
+        self.get(id).is_some_and(|d| d.people.iter().any(|p| p.key == key))
+    }
+}
+
+/// The remembered domains as the browser keeps them, and whether they changed since the file was last written.
+#[derive(Default)]
+pub struct Store {
+    pub domains: Domains,
+    changed: bool,
+    me: Option<MemberKey>,
+}
+
+impl Store {
+    /// The domains in `dir`'s file, for this machine `me` (never kept among a domain's people).
+    pub fn load(dir: &Path, me: Option<MemberKey>) -> Store {
+        let domains = Domains::load(dir).unwrap_or_else(|e| {
+            crate::err!("domains: couldn't read {}: {e}; starting with none remembered", dir.join(FILE).display());
+            Domains::default()
+        });
+        Store { domains, changed: false, me }
+    }
+
+    /// [`Domains::admitted`].
+    pub fn admitted(&mut self, id: DomainId, label: &str, line: Option<[u8; 32]>, saved: bool, now_unix: u64) {
+        self.changed |= self.domains.admitted(id, label, line, saved, now_unix);
+    }
+
+    /// [`Domains::note`], unless `key` is this machine's.
+    pub fn note(&mut self, id: &DomainId, key: MemberKey, addrs: &[SocketAddr], now_unix: u64) {
+        if Some(key) != self.me {
+            self.changed |= self.domains.note(id, key, addrs, now_unix);
+        }
+    }
+
+    /// Take in what sessions noted before this store was installed: each domain as admitted then, and its people.
+    fn take_in(&mut self, early: Domains) {
+        for d in early.list.into_iter().rev() {
+            self.admitted(d.id, &d.label, d.line, d.saved, d.admitted_unix);
+            for p in d.people.iter().rev() {
+                self.note(&d.id, p.key, &p.addrs, p.seen_unix);
+            }
+        }
+    }
+
+    /// [`Domains::forget`].
+    pub fn forget(&mut self, id: &DomainId) {
+        self.changed |= self.domains.forget(id);
+    }
+}
+
+/// Write `store`'s file if anything changed since the last write; a failed write is said and tried again later. The
+/// store is locked only to copy it: the simulation thread notes into it, and never waits for the disk.
+pub fn save_if_changed(store: &Mutex<Store>, dir: &Path) {
+    let domains = {
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        if !std::mem::take(&mut s.changed) {
+            return;
+        }
+        s.domains.clone()
+    };
+    if let Err(e) = domains.save(dir) {
+        crate::err!("domains: couldn't write {}: {e}", dir.join(FILE).display());
+        store.lock().unwrap_or_else(|e| e.into_inner()).changed = true;
+    }
+}
+
+/// Where sessions note: the browser's store while one runs. Until then `early` holds what they said, and the browser's
+/// start takes it in: the first session (the home, or a joined invite) starts before the browser does. `fresh`: the
+/// worlds opened here that aren't saved and that nobody else has been in yet.
+struct Kept {
+    store: Option<Arc<Mutex<Store>>>,
+    early: Domains,
+    fresh: Domains,
+}
+
+impl Kept {
+    const fn new() -> Kept {
+        Kept { store: None, early: Domains { list: Vec::new() }, fresh: Domains { list: Vec::new() } }
+    }
+
+    fn install(&mut self, store: Arc<Mutex<Store>>) {
+        let early = std::mem::take(&mut self.early);
+        store.lock().unwrap_or_else(|e| e.into_inner()).take_in(early);
+        self.store = Some(store);
+    }
+
+    fn admitted(&mut self, id: DomainId, label: &str, line: Option<[u8; 32]>, how: How, now_unix: u64) {
+        let saved = how == How::Saved;
+        if how == How::Fresh {
+            self.fresh.admitted(id, label, line, saved, now_unix);
+            return;
+        }
+        match &self.store {
+            Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).admitted(id, label, line, saved, now_unix),
+            None => {
+                self.early.admitted(id, label, line, saved, now_unix);
+            }
+        }
+    }
+
+    fn note(&mut self, id: &DomainId, key: MemberKey, addrs: &[SocketAddr], now_unix: u64) {
+        let me = self.store.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).me);
+        if me == Some(key) {
+            return;
+        }
+        // Someone else is in a world opened here that isn't saved: remembered from now on.
+        if !addrs.is_empty()
+            && let Some(i) = self.fresh.list.iter().position(|d| d.id == *id)
+        {
+            let d = self.fresh.list.remove(i);
+            self.admitted(d.id, &d.label, d.line, How::Welcomed, d.admitted_unix);
+        }
+        match &self.store {
+            Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).note(id, key, addrs, now_unix),
+            None => {
+                self.early.note(id, key, addrs, now_unix);
+            }
+        }
+    }
+
+    fn removed(&mut self, id: &DomainId, key: MemberKey) {
+        match &self.store {
+            Some(s) => {
+                let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+                s.changed |= s.domains.removed(id, key);
+            }
+            None => {
+                self.early.removed(id, key);
+            }
+        }
+    }
+}
+
+static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
+
+fn kept() -> std::sync::MutexGuard<'static, Kept> {
+    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sessions note into `store` from now on (the browser's start), which takes in what they noted before.
+pub fn install(store: Arc<Mutex<Store>>) {
+    kept().install(store);
+}
+
+/// No store from now on, if `store` is the one installed (the browser's end).
+pub fn uninstall_if(store: &Arc<Mutex<Store>>) {
+    let mut k = kept();
+    if k.store.as_ref().is_some_and(|x| Arc::ptr_eq(x, store)) {
+        k.store = None;
+    }
+}
+
+/// This machine is in a session of `id`, having come in by `how`. Memory only.
+pub fn admitted(id: DomainId, label: &str, line: Option<[u8; 32]>, how: How) {
+    kept().admitted(id, label, line, how, crate::net::unix_now());
+}
+
+/// `key` was removed from the session of `id` this machine is in for cause ([`Domains::removed`]). Memory only.
+pub fn removed(id: &DomainId, key: MemberKey) {
+    kept().removed(id, key);
+}
+
+/// A session of `id`'s hook learned `key`'s addresses: one of its people now. Memory only (the simulation thread calls
+/// it).
+pub fn note(id: &DomainId, key: MemberKey, addrs: &[SocketAddr]) {
+    kept().note(id, key, addrs, crate::net::unix_now());
+}
+
+/// The domains this machine is in now (a session of each runs here), with how many of its sessions: the Domains
+/// list's "joined now".
+static JOINED: Mutex<BTreeMap<DomainId, usize>> = Mutex::new(BTreeMap::new());
+
+/// While held, a session of this domain runs on this machine ([`joined`]); dropped with the session.
+#[derive(Debug)]
+pub struct Joined(DomainId);
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        let mut j = JOINED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = j.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                j.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// A session of `id` runs on this machine until the guard drops.
+pub fn joined(id: DomainId) -> Joined {
+    *JOINED.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default() += 1;
+    Joined(id)
+}
+
+/// The domains a session of which runs on this machine now.
+pub fn joined_now() -> BTreeSet<DomainId> {
+    JOINED.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn person(k: u8, a: &str, seen: u64) -> Person {
+        Person { key: MemberKey([k; 32]), addrs: vec![at(a)], seen_unix: seen }
+    }
+
+    #[test]
+    fn remembered_domains_round_trip_through_their_file_text() {
+        let d = Domains {
+            list: vec![
+                Domain {
+                    id: [1; 16],
+                    label: "Sam's \"place\" \\ home".into(),
+                    admitted_unix: 9,
+                    line: Some([5; 32]),
+                    saved: false,
+                    people: vec![
+                        Person {
+                            key: MemberKey([7; 32]),
+                            addrs: vec![at("192.168.1.20:24642"), at("[fd7a::1]:24642")],
+                            seen_unix: 9,
+                        },
+                        person(8, "198.51.100.3:24642", 3),
+                    ],
+                },
+                Domain { id: [2; 16], label: String::new(), admitted_unix: 4, line: None, saved: true, people: vec![] },
+            ],
+        };
+        let text = d.to_text();
+        assert_eq!(Domains::from_text(&text), d);
+        assert!(!text.contains("host") && !text.contains("server"), "{text}");
+    }
+
+    #[test]
+    fn a_file_with_strange_lines_keeps_what_it_can() {
+        let (id, k) = ("01".repeat(16), "07".repeat(32));
+        let text = format!(
+            "junk\n[[domain.person]]\nkey = \"{k}\"\naddresses = \"10.0.0.9:9\"\n\
+             [[domain]]\nlabel = \"no id\"\n\
+             [[domain]]\nid = \"{id}\"\nlabel = \"A\"\nadmitted = soon\ncolour = \"red\"\n\
+             [[domain.person]]\naddresses = \"10.0.0.1:1\"\n\
+             [[domain.person]]\nkey = \"{k}\"\naddresses = \"x 10.0.0.2:2\"\n\
+             [[domain.person]]\nkey = \"{k}\"\naddresses = \"10.0.0.3:3\"\n\
+             [[domain]]\nid = \"{id}\"\nlabel = \"again\"\n[other]\nid = \"{id}\"\n"
+        );
+        let d = Domains::from_text(&text);
+        let want = Domain {
+            id: [1; 16],
+            label: "A".into(),
+            admitted_unix: 0,
+            line: None,
+            saved: false,
+            people: vec![Person { key: MemberKey([7; 32]), addrs: vec![at("10.0.0.2:2")], seen_unix: 0 }],
+        };
+        assert_eq!(d.list, vec![want], "no id dropped, no key dropped, a person and a domain kept once");
+    }
+
+    #[test]
+    fn an_admitted_domain_goes_first_keeps_its_people_and_the_oldest_goes() {
+        let mut d = Domains::default();
+        for i in 0..MAX_DOMAINS as u8 + 2 {
+            assert!(d.admitted([i; 16], &format!("D{i}"), None, false, u64::from(i)));
+        }
+        assert_eq!(d.list.len(), MAX_DOMAINS);
+        assert_eq!(d.list[0].id, [MAX_DOMAINS as u8 + 1; 16], "the newest first");
+        assert!(d.get(&[0; 16]).is_none() && d.get(&[1; 16]).is_none(), "the oldest went");
+        assert!(d.note(&[5; 16], MemberKey([1; 32]), &[at("10.0.0.1:1")], 50));
+        assert!(d.admitted([5; 16], "D5 renamed", Some([3; 32]), false, 60));
+        assert_eq!(d.list[0].label, "D5 renamed");
+        assert_eq!(d.list[0].people.len(), 1, "readmitted, it keeps its people");
+        assert!(!d.admitted([5; 16], "D5 renamed", Some([3; 32]), false, 60), "the same again changes nothing");
+        assert!(d.forget(&[5; 16]) && !d.forget(&[5; 16]));
+        assert!(d.get(&[5; 16]).is_none());
+        let long = "é".repeat(MAX_LABEL);
+        d.admitted([9; 16], &long, None, false, 70);
+        assert!(d.list[0].label.len() <= MAX_LABEL, "a label is bounded on a character boundary");
+    }
+
+    #[test]
+    fn a_domain_keeps_its_eight_most_recently_seen_people_and_vouches_for_them_only() {
+        let mut d = Domains::default();
+        let id = [1; 16];
+        assert!(!d.note(&id, MemberKey([1; 32]), &[at("10.0.0.1:1")], 1), "not remembered: nobody kept");
+        d.admitted(id, "A", None, false, 1);
+        assert!(!d.note(&id, MemberKey([1; 32]), &[], 1), "a new person with no address isn't kept");
+        for i in 0..MAX_PEOPLE as u8 + 2 {
+            assert!(d.note(&id, MemberKey([i; 32]), &[at(&format!("10.0.0.{i}:24642"))], u64::from(i)));
+        }
+        let people = &d.get(&id).unwrap().people;
+        assert_eq!(people.len(), MAX_PEOPLE);
+        assert_eq!(people[0].key, MemberKey([MAX_PEOPLE as u8 + 1; 32]), "the most recently seen first");
+        assert!(d.vouches(&id, MemberKey([5; 32])));
+        assert!(!d.vouches(&id, MemberKey([0; 32])) && !d.vouches(&id, MemberKey([1; 32])), "the longest unseen went");
+        assert!(!d.vouches(&[2; 16], MemberKey([5; 32])), "another domain's people aren't this one's");
+        // Seen again with no address: it goes first and keeps its addresses.
+        assert!(d.note(&id, MemberKey([5; 32]), &[], 100));
+        let p = &d.get(&id).unwrap().people[0];
+        assert_eq!((p.key, p.addrs.clone()), (MemberKey([5; 32]), vec![at("10.0.0.5:24642")]));
+    }
+
+    /// (@engine-architect's High on b0d1fed41) A world opened here that isn't saved is remembered only once someone else
+    /// has been in it, so visits to the built-ins never push a friend's domain out. Red with it remembered at once.
+    #[test]
+    fn an_unsaved_world_is_remembered_only_once_someone_else_has_been_in_it() {
+        let friend = [0xf0; 16];
+        let me = MemberKey([9; 32]);
+        let store = Arc::new(Mutex::new(Store { me: Some(me), ..Store::default() }));
+        let mut kept = Kept::new();
+        kept.install(store.clone());
+        kept.admitted(friend, "Sam's domain", None, How::Welcomed, 1);
+        kept.note(&friend, MemberKey([5; 32]), &[at("10.0.0.5:1")], 1);
+        for i in 0..MAX_DOMAINS as u8 {
+            kept.admitted([i; 16], "Ana's domain", None, How::Fresh, 10 + u64::from(i));
+        }
+        let ids = || store.lock().unwrap().domains.list.iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(ids(), [friend], "32 visits to the built-ins leave only the friend's domain");
+        kept.note(&[3; 16], me, &[at("10.0.0.9:1")], 98);
+        assert_eq!(ids(), [friend], "this machine itself is nobody else");
+        kept.note(&[3; 16], MemberKey([6; 32]), &[at("192.0.2.6:1")], 99);
+        assert_eq!(ids(), [[3; 16], friend], "one someone else came into is remembered");
+        assert!(store.lock().unwrap().domains.vouches(&[3; 16], MemberKey([6; 32])));
+    }
+
+    /// Full, a domain that isn't saved here and has no people goes first; else the oldest. Never the one just admitted.
+    #[test]
+    fn a_full_list_drops_an_empty_domain_before_one_with_people() {
+        let mut d = Domains::default();
+        for i in 0..MAX_DOMAINS as u8 {
+            d.admitted([i; 16], "D", None, i == 1, u64::from(i));
+            if i != 1 && i != 7 {
+                d.note(&[i; 16], MemberKey([i; 32]), &[at("10.0.0.1:1")], u64::from(i));
+            }
+        }
+        d.admitted([90; 16], "new", None, false, 90);
+        assert!(d.get(&[7; 16]).is_none() && d.get(&[0; 16]).is_some(), "the empty one, not the oldest");
+        assert!(d.get(&[1; 16]).is_some(), "the home, empty too, stays");
+        d.note(&[90; 16], MemberKey([1; 32]), &[at("10.0.0.1:1")], 90);
+        d.admitted([91; 16], "newer", None, false, 91);
+        assert!(d.get(&[0; 16]).is_none() && d.list[0].id == [91; 16], "then the oldest, never the new one");
+        assert_eq!(d.list.len(), MAX_DOMAINS);
+    }
+
+    /// (@engine-architect's Medium 1) Someone removed for cause no longer vouches for the domain, until noted again.
+    #[test]
+    fn a_person_removed_for_cause_no_longer_vouches() {
+        let (id, sam) = ([1; 16], MemberKey([5; 32]));
+        let mut kept = Kept::new();
+        kept.admitted(id, "A", None, How::Welcomed, 1);
+        kept.note(&id, sam, &[at("10.0.0.5:1")], 1);
+        kept.removed(&id, sam);
+        assert!(!kept.early.vouches(&id, sam), "before the browser starts");
+        kept.note(&id, sam, &[at("10.0.0.5:1")], 2);
+        let store = Arc::new(Mutex::new(Store::default()));
+        kept.install(store.clone());
+        assert!(store.lock().unwrap().domains.vouches(&id, sam), "let in again");
+        store.lock().unwrap().changed = false;
+        kept.removed(&id, sam);
+        let s = store.lock().unwrap();
+        assert!(!s.domains.vouches(&id, sam) && s.changed, "and after, and the file is written again");
+        assert!(s.domains.get(&id).is_some(), "the domain itself stays");
+    }
+
+    /// The first session opens before the browser starts: what it noted by then is in the store once the browser
+    /// installs it, beside what the file held, and later notes go straight in. Red with nothing held: the home a
+    /// player opens the game into would never be remembered, nor anyone who joined it.
+    #[test]
+    fn what_sessions_noted_before_the_browser_started_is_kept() {
+        let at = |n: u8| -> Vec<SocketAddr> { vec![format!("10.0.0.{n}:1").parse().unwrap()] };
+        let (home, old) = ([1; 16], [2; 16]);
+        let me = MemberKey([9; 32]);
+        let mut kept = Kept::new();
+        kept.admitted(home, "Home", Some([3; 32]), How::Saved, 50);
+        kept.note(&home, MemberKey([5; 32]), &at(5), 51);
+        kept.note(&home, me, &at(9), 52);
+        let mut store = Store { me: Some(me), ..Store::default() };
+        store.domains.admitted(old, "Old", None, false, 10);
+        store.domains.admitted(home, "Home", None, false, 5);
+        store.domains.note(&home, MemberKey([4; 32]), &at(4), 6);
+        let store = Arc::new(Mutex::new(store));
+        kept.install(store.clone());
+        kept.note(&home, MemberKey([6; 32]), &at(6), 60);
+        let s = store.lock().unwrap();
+        assert_eq!(s.domains.list.iter().map(|d| (d.id, d.admitted_unix)).collect::<Vec<_>>(), [(home, 50), (old, 10)]);
+        let people: Vec<u8> = s.domains.get(&home).unwrap().people.iter().map(|p| p.key.0[0]).collect();
+        assert_eq!(people, [6, 5, 4], "later, early and the file's own; never this machine (9)");
+        assert!(s.changed, "so the browser writes it");
+        assert!(kept.early.list.is_empty());
+    }
+
+    /// A domain is joined while any of its sessions' guards is held here.
+    #[test]
+    fn a_domain_is_joined_while_one_of_its_sessions_runs() {
+        let id = [0xd1; 16];
+        let a = joined(id);
+        let b = joined(id);
+        assert!(joined_now().contains(&id));
+        drop(a);
+        assert!(joined_now().contains(&id), "one session still runs");
+        drop(b);
+        assert!(!joined_now().contains(&id));
+    }
+
+    #[test]
+    fn the_store_never_keeps_this_machine_and_writes_only_after_a_change() {
+        let dir = std::env::temp_dir().join(format!("pe-app-domains-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let me = MemberKey([9; 32]);
+        let s = Mutex::new(Store::load(&dir, Some(me)));
+        save_if_changed(&s, &dir);
+        assert!(!dir.join(FILE).exists(), "nothing changed, nothing written");
+        s.lock().unwrap().admitted([1; 16], "A", None, false, 1);
+        s.lock().unwrap().note(&[1; 16], me, &[at("10.0.0.9:24642")], 1);
+        s.lock().unwrap().note(&[1; 16], MemberKey([2; 32]), &[at("10.0.0.2:24642")], 2);
+        save_if_changed(&s, &dir);
+        let back = Domains::load(&dir).unwrap();
+        assert_eq!(back.list.len(), 1);
+        assert_eq!(back.list[0].people.iter().map(|p| p.key).collect::<Vec<_>>(), [MemberKey([2; 32])], "not me");
+        // A write that fails (a folder stands where the temporary file goes) is tried again.
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        s.lock().unwrap().note(&[1; 16], MemberKey([3; 32]), &[at("10.0.0.3:24642")], 3);
+        save_if_changed(&s, &dir);
+        std::fs::remove_dir_all(&tmp).unwrap();
+        save_if_changed(&s, &dir);
+        assert_eq!(Domains::load(&dir).unwrap().list[0].people.len(), 2, "written once it can be");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

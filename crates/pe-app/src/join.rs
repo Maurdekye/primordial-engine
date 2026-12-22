@@ -670,9 +670,9 @@ impl Inviter {
     }
 
     /// Answer status queries and take joins by address (M2), signing the card with this machine's identity `seed`
-    /// and naming the domain `label`.
-    pub fn with_address(mut self, seed: [u8; 32], label: String) -> Inviter {
-        self.address = Some(crate::address::Opener::new(seed, self.me, self.line, label));
+    /// and naming the domain `label` and its lasting id `domain` (the genesis record's).
+    pub fn with_address(mut self, seed: [u8; 32], label: String, domain: [u8; 16]) -> Inviter {
+        self.address = Some(crate::address::Opener::new(seed, self.me, self.line, label).with_domain(domain));
         self
     }
 
@@ -1974,7 +1974,7 @@ mod tests {
     #[test]
     fn a_private_domain_refuses_an_invite_link_from_a_key_that_isn_t_invited() {
         let (inv, _) = inviter();
-        let mut inv = inv.with_address([9; 32], "Home".into());
+        let mut inv = inv.with_address([9; 32], "Home".into(), [7; 16]);
         inv.note_private(true, vec![A]);
         assert!(inv.on_join_request(B, &[4; 8], None, &[A], 0, T0));
         assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(crate::address::NOT_NOW))]);
@@ -2070,7 +2070,7 @@ mod tests {
         let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
         let with_card = |v: Visibility, members: &[MemberKey]| {
             let (inv, _) = inviter();
-            let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
+            let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into(), [7; 16]);
             let card = inv
                 .address_tick(
                     T0,
@@ -2558,7 +2558,7 @@ mod tests {
         let seed = [7; 32];
         let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
         let (inv, _) = inviter();
-        let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
+        let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into(), [7; 16]);
         inv.set_admins(Some(&[me]), &[me], T0);
         let card = inv
             .address_tick(
@@ -2602,7 +2602,7 @@ mod tests {
         let (inv, _) = inviter();
         let seed = [7; 32];
         let me = MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public());
-        let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into());
+        let mut inv = Inviter { me, ..inv }.with_address(seed, "A's domain".into(), [7; 16]);
         assert_eq!(inv.address_tick(T0, None, vec![me], 0), None, "no card while never read");
         assert_eq!(inv.address().unwrap().known(), crate::address::WorldAccess::default());
     }

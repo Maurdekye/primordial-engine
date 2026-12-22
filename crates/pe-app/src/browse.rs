@@ -23,9 +23,18 @@
 //!   another session as the present one is followed with a query naming that session's tag, and if the same key
 //!   answers, the row shows that card instead, while it answered within the last two rounds. A follow's answer is
 //!   matched by its query's nonce, so it never takes another query's answer from the same address.
+//! - **Remembered domains** ([`crate::domains`]; the user's 2026-12-19 and 12-20 rulings): [`Listing::domains`] has one
+//!   [`DomainRow`] per domain id, with independent flags (saved locally, joined now, read-only, open via a friend) and
+//!   every live session of it a friend's machine answered for (several are timelines; none is picked). The people of
+//!   remembered domains are asked as recent players are, each key once, the most recently admitted domain's first, at
+//!   most [`MAX_ASKS`] addresses a round (past that, each answering person's own address keeps its place every round,
+//!   so its rows stay, and the rest take turns), and their machines' also-here domains are followed.
+//!   An id is a name, not a proof (@engine-architect): a session is listed under a remembered domain only if its card
+//!   is signed by one of that domain's people; any other card naming the id is an unremembered row of its own. The
+//!   machine-wide ask goes to at most [`HERE_PER_WINDOW`] silent people per [`HERE_EVERY`]. No LAN-only rows.
 //! - **Off the render thread:** the page reads [`Browser::listing`], a copy, and redraws only when its `version` moved.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -46,6 +55,12 @@ pub const ROUND: Duration = Duration::from_secs(3);
 /// (The Private item) A recent player whose machine answers no status query is asked by the machine-wide ask once when
 /// the page opens, and again at most this often while it stays open (@fable-reviewer's Q2).
 pub const HERE_EVERY: Duration = Duration::from_secs(60);
+/// (Remembered domains) The most addresses of people (remembered domains' people and recent players) asked in one round;
+/// past it they take turns ([`turns`]), starting again from the most recent when the page opens.
+pub const MAX_ASKS: usize = 64;
+/// (Remembered domains) The most machine-wide asks sent within one [`HERE_EVERY`], in turns ([`turns`]), the most recent
+/// people first (@engine-architect: today's one per silent player had no cap).
+pub const HERE_PER_WINDOW: usize = 8;
 /// A LAN domain not heard for this long leaves the list.
 pub const LAN_GONE: Duration = Duration::from_secs(10);
 /// The most LAN domains listed.
@@ -236,6 +251,46 @@ pub struct Row {
     /// (The Private item) A recent player's card that came by the machine-wide ask, not a status query: its domain
     /// admits this machine ("Private (you're invited)").
     pub invited: bool,
+    /// (Remembered domains) The lasting id of the world its card is a session of (`StatusCard::domain`).
+    pub domain: Option<crate::domains::DomainId>,
+}
+
+/// (Remembered domains) One live session of a domain, as a friend's machine answered for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSession {
+    /// The machine that answered, whose signed card it is: for a remembered row, one of the domain's people.
+    pub via: MemberKey,
+    /// What its card says: its line (a timeline's own), where and by which tag to join it, players, ping, joinable,
+    /// browsable, and whether it came by the machine-wide ask (Private, this machine invited).
+    pub row: Row,
+}
+
+/// (Remembered domains) One domain of the Domains list: independent flags, never a category (the user's 12-20 ruling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainRow {
+    pub id: crate::domains::DomainId,
+    pub label: String,
+    /// This machine was admitted to it (or it is the home): its sessions are only those its people's machines sign.
+    /// `false`: a domain a friend has open that this machine was never admitted to, or a session naming a remembered
+    /// id signed by someone who isn't one of its people.
+    pub remembered: bool,
+    /// When this machine was last admitted to it (Unix seconds).
+    pub admitted_unix: Option<u64>,
+    /// Its content is saved on this machine: today, only the home.
+    pub saved_locally: bool,
+    /// A session of it runs on this machine now.
+    pub joined_now: bool,
+    /// This machine is in a read-only temporary copy of it. Nothing supplies that state yet: always `false`.
+    pub read_only: bool,
+    /// Its live sessions a friend's machine answered for, one per line, joinable first.
+    pub sessions: Vec<LiveSession>,
+}
+
+impl DomainRow {
+    /// A friend's machine has a session of it open.
+    pub fn open_via_friend(&self) -> bool {
+        !self.sessions.is_empty()
+    }
 }
 
 /// What the page shows. `version` moves whenever anything in it changes.
@@ -245,6 +300,9 @@ pub struct Listing {
     /// Each recent player, the most recently seen first ([`crate::recent`]).
     pub recent: Vec<Row>,
     pub lan: Vec<Row>,
+    /// (Remembered domains) The Domains list: the remembered domains (the home among them), the most recently admitted
+    /// first, then the unremembered ones friends have open, by label.
+    pub domains: Vec<DomainRow>,
     pub version: u64,
 }
 
@@ -253,6 +311,8 @@ pub struct Browser {
     dir: PathBuf,
     favourites: Arc<Mutex<Favourites>>,
     recent: Arc<Mutex<crate::recent::Store>>,
+    /// (Remembered domains) The domains this machine was admitted to, and their people (crate::domains).
+    domains: Arc<Mutex<crate::domains::Store>>,
     listing: Arc<Mutex<Listing>>,
     open: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -270,13 +330,15 @@ impl Browser {
         let favourites = Arc::new(Mutex::new(favs));
         let recent = Arc::new(Mutex::new(crate::recent::Store::load(&dir, me)));
         crate::recent::install(recent.clone(), dir.clone());
+        let domains = Arc::new(Mutex::new(crate::domains::Store::load(&dir, me)));
+        crate::domains::install(domains.clone());
         let listing = Arc::new(Mutex::new(Listing::default()));
         let (open, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (f, r, l, o, s) = (favourites.clone(), recent.clone(), listing.clone(), open.clone(), stop.clone());
-        let d = dir.clone();
+        let (d, m) = (dir.clone(), domains.clone());
         let thread =
-            std::thread::Builder::new().name("pe-browse".into()).spawn(move || poll(&f, &r, &l, &o, &s, me, &d))?;
-        Ok(Browser { dir, favourites, recent, listing, open, stop, thread: Some(thread) })
+            std::thread::Builder::new().name("pe-browse".into()).spawn(move || poll(&f, &r, &m, &l, &o, &s, me, &d))?;
+        Ok(Browser { dir, favourites, recent, domains, listing, open, stop, thread: Some(thread) })
     }
 
     /// The page opened or closed: the poller runs only while it is open.
@@ -292,6 +354,16 @@ impl Browser {
     /// The recent players as kept.
     pub fn recent(&self) -> crate::recent::Recent {
         self.recent.lock().unwrap_or_else(|e| e.into_inner()).recent.clone()
+    }
+
+    /// (Remembered domains) The remembered domains as kept.
+    pub fn domains(&self) -> crate::domains::Domains {
+        self.domains.lock().unwrap_or_else(|e| e.into_inner()).domains.clone()
+    }
+
+    /// (Remembered domains) Forget a remembered domain (the Domains list's Forget); written by the poller's thread.
+    pub fn forget_domain(&self, id: &crate::domains::DomainId) {
+        self.domains.lock().unwrap_or_else(|e| e.into_inner()).forget(id);
     }
 
     /// The favourites as saved.
@@ -339,11 +411,13 @@ impl Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         crate::recent::uninstall_if(&self.recent);
+        crate::domains::uninstall_if(&self.domains);
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.recent.lock().unwrap_or_else(|e| e.into_inner()).save_if_changed(&self.dir);
+        crate::recent::save_if_changed(&self.recent, &self.dir);
+        crate::domains::save_if_changed(&self.domains, &self.dir);
     }
 }
 
@@ -375,6 +449,7 @@ fn fill(row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_uni
     row.line = card.line;
     row.browsable = card.browsable;
     row.tag = Some(card.tag);
+    row.domain = card.domain;
 }
 
 fn random8() -> [u8; 8] {
@@ -384,9 +459,11 @@ fn random8() -> [u8; 8] {
 }
 
 /// The poller's thread (module doc).
+#[allow(clippy::too_many_arguments)]
 fn poll(
     favourites: &Mutex<Favourites>,
     recent: &Mutex<crate::recent::Store>,
+    domains: &Mutex<crate::domains::Store>,
     listing: &Mutex<Listing>,
     open: &AtomicBool,
     stop: &AtomicBool,
@@ -434,8 +511,17 @@ fn poll(
     // Kept for the round after the one it was sent in, as the asker's own wait is (@neon-reviewer's Low on d17c3953e).
     // A follow is for a row's present domain (`Follow`), or for one of a LAN machine's also-here domains (`Also`).
     let mut follows: BTreeMap<Nonce, (Origin, MemberKey, u64, Follow)> = BTreeMap::new();
+    // (Remembered domains) Every card a person's machine answered with (directly, by a follow, or for one of its
+    // also-here domains), by key and tag, with the round it came in; the address each person last answered at, and
+    // when; the round each person's address was last asked in since the page opened; and when each machine-wide ask in
+    // the last HERE_EVERY went.
+    let mut live: BTreeMap<(MemberKey, Tag), (Row, u64)> = BTreeMap::new();
+    let mut answers_at: BTreeMap<MemberKey, (SocketAddr, u64)> = BTreeMap::new();
+    let mut asked_in: BTreeMap<(SocketAddr, MemberKey), u64> = BTreeMap::new();
+    let mut here_sent: Vec<Instant> = Vec::new();
     while !stop.load(Ordering::Acquire) {
-        recent.lock().unwrap_or_else(|e| e.into_inner()).save_if_changed(dir);
+        crate::recent::save_if_changed(recent, dir);
+        crate::domains::save_if_changed(domains, dir);
         if !open.load(Ordering::Acquire) {
             was_open = false;
             std::thread::sleep(Duration::from_millis(100));
@@ -444,16 +530,39 @@ fn poll(
         // (The Private item) A page just opened asks each recent player again.
         if !was_open {
             asked_here.clear();
+            asked_in.clear();
             was_open = true;
         }
         round += 1;
         let saved = favourites.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let players = recent.lock().unwrap_or_else(|e| e.into_inner()).recent.list.clone();
+        let remembered = domains.lock().unwrap_or_else(|e| e.into_inner()).domains.clone();
+        let (joined, home) = (crate::domains::joined_now(), home_domain(dir));
+        // The Domains list from the live cards (those of this round and the last) and the machine-wide ask's.
+        let rows = |live: &BTreeMap<(MemberKey, Tag), (Row, u64)>, invited: &BTreeMap<MemberKey, Row>| {
+            let now: Vec<(MemberKey, Row)> = (live.iter())
+                .filter(|(_, (_, r))| round.saturating_sub(*r) < 2)
+                .map(|((k, _), (row, _))| (*k, row.clone()))
+                .chain(invited.iter().map(|(k, r)| (*k, r.clone())))
+                .collect();
+            domain_rows(&remembered, &now, &joined, home.clone())
+        };
         asked_for.clear();
         follows.retain(|_, (_, _, sent, _)| round.saturating_sub(*sent) < 2);
+        live.retain(|_, (_, r)| round.saturating_sub(*r) < 2);
+        // (Remembered domains) The people asked: remembered domains' people, the most recent domain's first, then the
+        // recent players, each key once; at most MAX_ASKS of their addresses this round, in turns.
+        let people = people_to_ask(&remembered, &players, me);
+        let addrs: Vec<(SocketAddr, MemberKey)> =
+            people.iter().flat_map(|(k, a)| a.iter().map(move |x| (*x, *k))).collect();
+        let answering =
+            |(a, k): &(SocketAddr, MemberKey)| answers_at.get(k).is_some_and(|(x, r)| x == a && round - r <= 2);
+        let this_round = turns(&addrs, MAX_ASKS, answering, |x| asked_in.get(x).copied());
+        asked_in.retain(|x, _| addrs.contains(x));
+        asked_in.extend(this_round.iter().map(|x| (*x, round)));
         let wanted = (saved.list.iter())
             .filter_map(|f| parse_address(&f.address).ok().map(|a| (a, Asked::Favourite(f.address.clone()))))
-            .chain(players.iter().flat_map(|p| p.addrs.iter().map(move |a| (*a, Asked::Player(p.key)))));
+            .chain(this_round.into_iter().map(|(a, k)| (a, Asked::Player(k))));
         for (a, who) in wanted {
             let asks = asked_for.entry(a).or_default();
             if asks.is_empty() {
@@ -481,12 +590,20 @@ fn poll(
             }
         }
         if crate::browsing::installed().is_some() {
-            for p in &players {
-                let silent = heard.get(&p.key).is_none_or(|(_, r)| round.saturating_sub(*r) >= 2);
-                let due = asked_here.get(&p.key).is_none_or(|at| at.elapsed() >= HERE_EVERY);
-                let Some(&at) = p.addrs.first().filter(|_| silent && due && me != Some(p.key)) else { continue };
-                asked_here.insert(p.key, Instant::now());
-                let (tx, key) = (here_tx.clone(), p.key);
+            // (Remembered domains) At most HERE_PER_WINDOW asks within one HERE_EVERY, in turns: a person whose Private
+            // domain is listed keeps being asked, so the row goes when it closes.
+            here_sent.retain(|t| t.elapsed() < HERE_EVERY);
+            let due = |k: &MemberKey| {
+                heard.get(k).is_none_or(|(_, r)| round.saturating_sub(*r) >= 2)
+                    && asked_here.get(k).is_none_or(|at| at.elapsed() >= HERE_EVERY)
+            };
+            let due: Vec<MemberKey> = people.iter().map(|(k, _)| *k).filter(due).collect();
+            let budget = HERE_PER_WINDOW.saturating_sub(here_sent.len());
+            for key in turns(&due, budget, |k| invited.contains_key(k), |k| asked_here.get(k).copied()) {
+                let Some(&at) = people.iter().find(|(k, _)| *k == key).and_then(|(_, a)| a.first()) else { continue };
+                asked_here.insert(key, Instant::now());
+                here_sent.push(Instant::now());
+                let tx = here_tx.clone();
                 let _ = std::thread::Builder::new().name("pe-browse-here".into()).spawn(move || {
                     let _ = tx.send((key, at, crate::address::here_card(at, key, None)));
                 });
@@ -525,6 +642,38 @@ fn poll(
                     let named = if follow.is_some() { None } else { card.present };
                     if let Some(t) = named {
                         ask_tag(t, Follow::Present);
+                    }
+                    // (Remembered domains) A person's own machine: its card is live, and its other domains that answer
+                    // this machine (its also-here list) are asked for by their tags. An also-here answer is live only:
+                    // the person's own row keeps the card it answered with. A follow's answer may come in the round after,
+                    // which needn't ask this address again: the person is known by where it last answered, too.
+                    let person = answers_at.get(&key).is_some_and(|(x, r)| *x == asked && round - r < 2)
+                        || (asked_for.get(&asked).into_iter().flatten())
+                            .any(|w| matches!(w, Asked::Player(k) if *k == key));
+                    if person {
+                        let mut row = Row { address: at.to_string(), player: Some(key), ..Row::empty() };
+                        fill(&mut row, &card, at, answer.rtt, now_unix);
+                        live.insert((key, card.tag), (row, round));
+                        if follow.is_none() {
+                            answers_at.insert(key, (asked, round));
+                            for t in answer.also.iter().copied().filter(|t| Some(*t) != named) {
+                                ask_tag(t, Follow::Also);
+                            }
+                        }
+                    }
+                    if follow == Some(Follow::Also) {
+                        publish(
+                            listing,
+                            &saved,
+                            &fav,
+                            &players,
+                            &heard,
+                            &invited,
+                            &mut lan,
+                            round,
+                            rows(&live, &invited),
+                        );
+                        continue;
                     }
                     let keeps = |r: Option<&(Row, u64)>| {
                         named
@@ -575,9 +724,9 @@ fn poll(
                 }
                 Origin::Lan(_) => {}
             }
-            publish(listing, &saved, &fav, &players, &heard, &invited, &mut lan, round);
+            publish(listing, &saved, &fav, &players, &heard, &invited, &mut lan, round, rows(&live, &invited));
         }
-        publish(listing, &saved, &fav, &players, &heard, &invited, &mut lan, round);
+        publish(listing, &saved, &fav, &players, &heard, &invited, &mut lan, round, rows(&live, &invited));
     }
 }
 
@@ -636,6 +785,7 @@ impl Row {
             player: None,
             tag: None,
             invited: false,
+            domain: None,
         }
     }
 }
@@ -681,6 +831,7 @@ fn publish(
     invited: &BTreeMap<MemberKey, Row>,
     lan: &mut BTreeMap<(MemberKey, Tag), (Row, Instant)>,
     round: u64,
+    domains: Vec<DomainRow>,
 ) {
     lan.retain(|_, (_, at)| at.elapsed() < LAN_GONE);
     let favourites: Vec<Row> = saved.list.iter().map(|f| favourite_row(f, fav.get(&f.address), round)).collect();
@@ -697,12 +848,126 @@ fn publish(
         (a.not_joinable.is_some(), &a.label, &a.address).cmp(&(b.not_joinable.is_some(), &b.label, &b.address))
     });
     let mut l = listing.lock().unwrap_or_else(|e| e.into_inner());
-    if l.favourites != favourites || l.recent != recent || l.lan != lan_rows {
+    if l.favourites != favourites || l.recent != recent || l.lan != lan_rows || l.domains != domains {
         l.favourites = favourites;
         l.recent = recent;
         l.lan = lan_rows;
+        l.domains = domains;
         l.version += 1;
     }
+}
+
+/// (Remembered domains) Whose machines are asked, in order: the remembered domains' people, the most recently admitted
+/// domain's first, then the recent players; each key once (never this machine's), with every address known for it.
+fn people_to_ask(
+    domains: &crate::domains::Domains,
+    players: &[crate::recent::Player],
+    me: Option<MemberKey>,
+) -> Vec<(MemberKey, Vec<SocketAddr>)> {
+    let mut out: Vec<(MemberKey, Vec<SocketAddr>)> = Vec::new();
+    let people = domains.list.iter().flat_map(|d| d.people.iter().map(|p| (p.key, &p.addrs)));
+    for (k, addrs) in people.chain(players.iter().map(|p| (p.key, &p.addrs))) {
+        if me == Some(k) {
+            continue;
+        }
+        match out.iter_mut().find(|(x, _)| *x == k) {
+            Some((_, a)) => a.extend(addrs.iter().filter(|x| !a.contains(x)).copied().collect::<Vec<_>>()),
+            None => out.push((k, addrs.clone())),
+        }
+    }
+    out
+}
+
+/// Whose turn it is: at most `most` of `all` (all of them, in order, when there are no more). The `kept` ones go first,
+/// for at most three quarters of the places, so the rest always move on; then whoever was asked longest ago (`last`;
+/// never asked first), in `all`'s order.
+fn turns<T: Copy, L: Ord>(all: &[T], most: usize, kept: impl Fn(&T) -> bool, last: impl Fn(&T) -> Option<L>) -> Vec<T> {
+    if all.len() <= most {
+        return all.to_vec();
+    }
+    let (mut out, mut rest): (Vec<T>, Vec<T>) = all.iter().copied().partition(|x| kept(x));
+    out.sort_by_key(&last);
+    rest.extend(out.split_off(out.len().min(most * 3 / 4)));
+    rest.sort_by_key(&last);
+    rest.truncate(most - out.len());
+    out.extend(rest);
+    out
+}
+
+/// (Remembered domains) The home's lasting id and label, from its `domain.toml` in the data folder `dir`, if it has an
+/// id yet (read only: the home's own load makes one).
+fn home_domain(dir: &Path) -> Option<(crate::domains::DomainId, String)> {
+    let path = crate::home::DIR.iter().fold(dir.to_path_buf(), |p, d| p.join(d)).join(crate::home::SETTINGS);
+    let s = crate::home::Settings::decode(&std::fs::read_to_string(path).ok()?);
+    s.domain.map(|d| (d, s.label))
+}
+
+/// (Remembered domains) The Domains list (module doc): each remembered domain (the home among them, first if never
+/// admitted), with every live session one of its people's machines signed, one per line; then a row per other id the
+/// live cards name (a friend's domain never admitted to, or a session of a remembered id that none of its people
+/// signed a card for), by label. A card naming no id (an older build's) isn't listed.
+fn domain_rows(
+    remembered: &crate::domains::Domains,
+    live: &[(MemberKey, Row)],
+    joined: &BTreeSet<crate::domains::DomainId>,
+    home: Option<(crate::domains::DomainId, String)>,
+) -> Vec<DomainRow> {
+    let home_id = home.as_ref().map(|(id, _)| *id);
+    let row = |id, label: &str, remembered: bool, admitted_unix| DomainRow {
+        id,
+        label: label.to_owned(),
+        remembered,
+        admitted_unix,
+        saved_locally: remembered && home_id == Some(id),
+        joined_now: remembered && joined.contains(&id),
+        read_only: false,
+        sessions: Vec::new(),
+    };
+    let mut rows: Vec<DomainRow> =
+        remembered.list.iter().map(|d| row(d.id, &d.label, true, Some(d.admitted_unix))).collect();
+    if let Some((id, label)) = &home
+        && remembered.get(id).is_none()
+    {
+        rows.insert(0, row(*id, label, true, None));
+    }
+    let mut others: Vec<DomainRow> = Vec::new();
+    for (via, r) in live {
+        let Some(id) = r.domain else { continue };
+        let session = LiveSession { via: *via, row: r.clone() };
+        let target = if remembered.vouches(&id, *via) {
+            rows.iter_mut().find(|d| d.id == id)
+        } else {
+            if !others.iter().any(|d| d.id == id) {
+                others.push(row(id, &r.label, false, None));
+            }
+            others.iter_mut().find(|d| d.id == id)
+        };
+        let Some(d) = target else { continue };
+        // One session per line (a timeline's own): the joinable answer, else the lower ping, stands.
+        let rank = |r: &Row| (r.not_joinable.is_some(), r.ping_ms.unwrap_or(u32::MAX));
+        let better = |a: &Row, b: &Row| rank(a) < rank(b);
+        match d.sessions.iter_mut().find(|s| s.row.line == r.line) {
+            Some(s) if better(r, &s.row) => *s = session,
+            Some(_) => {}
+            None => d.sessions.push(session),
+        }
+    }
+    // One session, one row (@engine-architect's Medium 2): a card nobody of the domain signed adds nothing when one of
+    // its people signed one for the same session (a member who came while this machine was away, or past the people
+    // kept). After every card is placed, so their order doesn't matter.
+    for o in &mut others {
+        let Some(d) = rows.iter().find(|d| d.id == o.id) else { continue };
+        o.sessions.retain(|s| s.row.line.is_none() || !d.sessions.iter().any(|x| x.row.line == s.row.line));
+    }
+    others.retain(|o| !o.sessions.is_empty());
+    others.sort_by(|a, b| (&a.label, a.id).cmp(&(&b.label, b.id)));
+    for d in rows.iter_mut().chain(others.iter_mut()) {
+        d.sessions.sort_by(|a, b| {
+            (a.row.not_joinable.is_some(), a.row.line).cmp(&(b.row.not_joinable.is_some(), b.row.line))
+        });
+    }
+    rows.extend(others);
+    rows
 }
 
 /// A favourite's row: its latest answer if it came within the last two rounds, else "no answer".
@@ -794,6 +1059,7 @@ mod tests {
             player: None,
             tag: None,
             invited: false,
+            domain: None,
         };
         let r = favourite_row(&f, Some(&(answered.clone(), 4)), 5);
         assert!(r.key_changed);
@@ -848,6 +1114,7 @@ mod tests {
             player: None,
             tag: None,
             invited: false,
+            domain: None,
         };
         assert!(favourite_row(&saved, Some(&(answered_b, 1)), 1).key_changed);
         let _ = std::fs::remove_dir_all(&dir);
@@ -886,6 +1153,7 @@ mod tests {
             line: None,
             browsable: false,
             private: false,
+            domain: None,
         };
         Some((c.sign(&id).unwrap(), CardVisibility::Lan))
     }
@@ -1004,5 +1272,142 @@ mod tests {
         let b = broadcasts();
         assert_eq!(b[0], SocketAddr::new(Ipv4Addr::BROADCAST.into(), PORT));
         assert!(b.iter().all(|a| a.port() == PORT));
+    }
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn k(n: u8) -> MemberKey {
+        MemberKey([n; 32])
+    }
+
+    /// Remembered domains with their people: `(id byte, [(person byte, address)])`, the most recent first.
+    fn remembered(list: &[(u8, &[(u8, &str)])]) -> crate::domains::Domains {
+        let mut d = crate::domains::Domains::default();
+        for (id, people) in list.iter().rev() {
+            d.admitted([*id; 16], &format!("D{id}"), None, false, u64::from(*id));
+            for (p, a) in people.iter().rev() {
+                d.note(&[*id; 16], k(*p), &[sa(a)], 1);
+            }
+        }
+        d
+    }
+
+    /// (Remembered domains) The people asked: remembered domains' people, the most recent domain's first, then the
+    /// recent players; each key once with every address known for it, never this machine.
+    #[test]
+    fn people_are_asked_most_recent_domain_first_each_once() {
+        let d = remembered(&[
+            (2, &[(5, "10.0.0.5:1"), (9, "10.0.0.9:1")]),
+            (1, &[(6, "192.0.2.6:1"), (5, "192.0.2.55:1")]),
+        ]);
+        let players = vec![
+            crate::recent::Player { key: k(7), addrs: vec![sa("10.0.0.7:1")], seen_unix: 1 },
+            crate::recent::Player { key: k(6), addrs: vec![sa("192.0.2.66:1")], seen_unix: 1 },
+        ];
+        let people = people_to_ask(&d, &players, Some(k(9)));
+        let keys: Vec<MemberKey> = people.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, [k(5), k(6), k(7)], "domain 2's people, domain 1's, then recent players; not me (9)");
+        assert_eq!(people[0].1, [sa("10.0.0.5:1"), sa("192.0.2.55:1")], "every address known for a key");
+        assert_eq!(people[1].1, [sa("192.0.2.6:1"), sa("192.0.2.66:1")]);
+    }
+
+    /// (Remembered domains) Past the most asked at once, everyone gets a turn, longest-waiting first; the kept ones
+    /// (people answering now) are asked every round, but never take more than three quarters of the places.
+    #[test]
+    fn past_the_bound_people_take_turns_and_those_answering_are_asked_every_round() {
+        let all: Vec<u32> = (0..200).collect();
+        assert_eq!(turns(&all[..64], 64, |_| true, |_| Some(1)), all[..64].to_vec(), "no more than the bound: all");
+        let mut last: BTreeMap<u32, u64> = BTreeMap::new();
+        let answering = |x: &u32| *x == 7 || *x == 150;
+        for round in 1..=4u64 {
+            let now = turns(&all, MAX_ASKS, answering, |x| last.get(x).copied());
+            assert_eq!(now.len(), MAX_ASKS);
+            assert!(now.contains(&7) && now.contains(&150), "round {round}: the answering ones keep their places");
+            if round == 1 {
+                assert_eq!(now.iter().filter(|x| **x < 64).count(), 63, "the most recent first");
+            }
+            last.extend(now.iter().map(|x| (*x, round)));
+        }
+        assert_eq!(last.len(), 200, "everyone asked within ceil(198 / 62) = 4 rounds");
+        let many = turns(&all, MAX_ASKS, |x| *x < 100, |x| (*x < 100).then_some(1));
+        assert_eq!(many.iter().filter(|x| **x >= 100).count(), 16, "a quarter is left for the rest");
+        // The machine-wide ask's budget: 20 silent people, 8 a window: nobody waits past the third.
+        let (people, mut asked) = ((0..20u32).collect::<Vec<_>>(), BTreeMap::new());
+        for window in 1..=3u64 {
+            let now = turns(&people, HERE_PER_WINDOW, |_| false, |x| asked.get(x).copied());
+            assert_eq!(now.len(), HERE_PER_WINDOW);
+            asked.extend(now.into_iter().map(|x| (x, window)));
+        }
+        assert_eq!(asked.len(), 20);
+        assert!(turns(&people, 0, |_| true, |_| Some(1)).is_empty(), "no budget left this window");
+    }
+
+    fn live(via: u8, id: Option<u8>, line: u8, joinable: bool, ping: u32) -> (MemberKey, Row) {
+        let row = Row {
+            label: format!("L{via}"),
+            line: Some([line; 32]),
+            domain: id.map(|i| [i; 16]),
+            not_joinable: (!joinable).then(|| "full".into()),
+            ping_ms: Some(ping),
+            key: Some(k(via)),
+            ..Row::empty()
+        };
+        (k(via), row)
+    }
+
+    /// (Remembered domains) The Domains list: a session counts for a remembered domain only if one of its people
+    /// signed its card (@engine-architect's rule), per timeline; any other card naming an id is an unremembered row;
+    /// one session per line, the joinable or nearer answer standing; the home is saved locally (and listed even if
+    /// never admitted); joined now from the running sessions; read-only never set; a card naming no id isn't listed.
+    #[test]
+    fn the_domains_list_takes_a_session_only_from_the_domain_s_people() {
+        let d = remembered(&[(2, &[(5, "10.0.0.5:1")]), (1, &[(6, "192.0.2.6:1")])]);
+        let cards = vec![
+            live(5, Some(2), 20, true, 40),  // domain 2's person: its session, line 20
+            live(5, Some(2), 21, false, 10), // another timeline of domain 2, full
+            live(6, Some(2), 23, true, 5),   // domain 1's person naming domain 2: not one of its people
+            live(6, Some(1), 10, false, 30), // domain 1's person, line 10, full ...
+            live(6, Some(1), 10, true, 90),  // ... and the same line joinable: this one stands
+            (k(6), Row { ping_ms: None, ..live(6, Some(1), 10, true, 0).1 }), // ... and never timed: no better
+            live(7, Some(3), 30, true, 9),   // a friend's domain never admitted to
+            live(7, None, 40, true, 9),      // an older build's card: no id, not listed
+        ];
+        let joined: BTreeSet<_> = [[1; 16]].into();
+        let rows = domain_rows(&d, &cards, &joined, Some(([1; 16], "Home".into())));
+        let ids: Vec<(u8, bool)> = rows.iter().map(|r| (r.id[0], r.remembered)).collect();
+        assert_eq!(
+            ids,
+            [(2, true), (1, true), (2, false), (3, false)],
+            "remembered by recency, then the others by label"
+        );
+        let lines = |r: &DomainRow| r.sessions.iter().map(|s| (s.via.0[0], s.row.line.unwrap()[0])).collect::<Vec<_>>();
+        assert_eq!(lines(&rows[0]), [(5, 20), (5, 21)], "both of domain 2's timelines by its person, joinable first");
+        assert_eq!(lines(&rows[2]), [(6, 23)], "the card nobody of domain 2 signed is a row of its own");
+        assert_eq!(lines(&rows[1]), [(6, 10)]);
+        assert_eq!(rows[1].sessions[0].row.not_joinable, None, "the joinable answer for line 10 stands");
+        assert_eq!(rows[1].sessions[0].row.ping_ms, Some(90), "over one with no ping measured");
+        assert!(rows[1].saved_locally && rows[1].joined_now && rows[1].open_via_friend());
+        assert!(!rows[0].saved_locally && !rows[0].joined_now && rows[0].open_via_friend());
+        assert!(!rows[2].saved_locally && !rows[2].joined_now, "an unremembered row has no local flags");
+        assert_eq!((rows[3].label.as_str(), rows[3].admitted_unix), ("L7", None));
+        assert!(rows.iter().all(|r| !r.read_only));
+        // One session of domain 2 answered for by its person (5) and by someone not known there (6): one row, whichever
+        // card came first. Another timeline that only 6 answers for keeps a row of its own.
+        for cards in [
+            vec![live(6, Some(2), 20, true, 1), live(5, Some(2), 20, true, 40)],
+            vec![live(5, Some(2), 20, true, 40), live(6, Some(2), 20, true, 1), live(6, Some(2), 22, true, 1)],
+        ] {
+            let rows = domain_rows(&d, &cards, &BTreeSet::new(), None);
+            assert_eq!(lines(rows.iter().find(|r| r.remembered && r.id == [2; 16]).unwrap()), [(5, 20)]);
+            let own: Vec<_> = rows.iter().filter(|r| !r.remembered).flat_map(lines).collect();
+            assert_eq!(own, if cards.len() == 2 { vec![] } else { vec![(6, 22)] });
+        }
+        // The home is listed even if never admitted, first; with no live card a remembered row is not open.
+        let rows = domain_rows(&d, &[], &BTreeSet::new(), Some(([8; 16], "Home".into())));
+        assert_eq!(rows.iter().map(|r| r.id[0]).collect::<Vec<_>>(), [8, 2, 1]);
+        assert!(rows[0].saved_locally && rows[0].remembered && !rows[0].open_via_friend());
+        assert!(rows.iter().all(|r| r.sessions.is_empty()));
     }
 }

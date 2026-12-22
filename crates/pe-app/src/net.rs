@@ -598,6 +598,9 @@ pub struct OpenParams {
     pub home: Option<Arc<pe_world::content::Content>>,
     /// (The Private item) A home's Private and invited list, from its `domain.toml`.
     pub home_access: Option<pe_world::preset::HomeAccess>,
+    /// (Remembered domains) The world's lasting id: a saved domain's own (a home's `domain.toml`); `None` for a world
+    /// that starts here, which gets a fresh one (`genesis::fresh_domain`).
+    pub domain: Option<[u8; 16]>,
 }
 
 /// A session, started: the pieces the simulation thread takes.
@@ -968,6 +971,10 @@ impl Endpoint {
         let epoch_ns = (self.host)().plus(p.epoch_lead).0;
         let params = Params {
             nonce: fresh_nonce().map_err(NetError::Genesis)?,
+            domain: match p.domain {
+                Some(d) => d,
+                None => crate::genesis::fresh_domain().map_err(NetError::Genesis)?,
+            },
             build: build_id().to_vec(),
             opener: self.me,
             joiner: Some(them),
@@ -1019,6 +1026,10 @@ impl Endpoint {
         await_rate(&frames, p.rate)?;
         let params = Params {
             nonce: fresh_nonce().map_err(NetError::Genesis)?,
+            domain: match p.domain {
+                Some(d) => d,
+                None => crate::genesis::fresh_domain().map_err(NetError::Genesis)?,
+            },
             build: build_id().to_vec(),
             opener: self.me,
             joiner: None,
@@ -1056,10 +1067,14 @@ impl Endpoint {
         // Join by address (M2): the card names the domain; @domain-eng's session label replaces this default.
         let label = domain_label(&genesis);
         let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
+        // (Remembered domains) This machine opened a session of this domain: remembered from now on if it is a saved
+        // one, else once someone else is in it.
+        let how = if p.domain.is_some() { crate::domains::How::Saved } else { crate::domains::How::Fresh };
+        session.hook.set_domain(genesis.domain, &label, line, how);
         session.hook.inviter = Some(
             Inviter::new(me, line, invite.clone(), taken, t_join)
                 .with_start_grant(admin)
-                .with_address(seed, label)
+                .with_address(seed, label, genesis.domain)
                 .with_invite_slot(invite_now.clone()),
         );
         Ok(Opened { session, invite, replies, genesis, invite_now })
@@ -1336,9 +1351,11 @@ impl Endpoint {
         let (replies, taken) = mpsc::channel();
         let invite_now: crate::join::InviteNow = Arc::new(std::sync::Mutex::new(None));
         // Its admin grant is unknown until the imported world says (M2 F5 piece A): no `Admit` on a guess.
+        // (Remembered domains) A welcome let this machine in: the domain is remembered, with its members.
+        hook.set_domain(record.domain, &domain_label(&record), record.line(), crate::domains::How::Welcomed);
         hook.inviter = Some(
             Inviter::new(self.me, record.line(), invite, taken, t_join)
-                .with_address(self.seed, domain_label(&record))
+                .with_address(self.seed, domain_label(&record), record.domain)
                 .with_invite_slot(invite_now.clone()),
         );
         Ok(CutJoin {
@@ -1856,6 +1873,11 @@ pub struct MemberHook {
     browse_last: Option<(bool, bool, Vec<MemberKey>)>,
     /// (Q6) Keys an admin kicked or the game split from (removed for cause), undone kicks taken out again.
     removed_for_cause: BTreeSet<MemberKey>,
+    /// (Remembered domains) The lasting id of the world this session is of (its genesis record's), once set
+    /// ([`MemberHook::set_domain`]): the people this hook learns are noted as that domain's (crate::domains).
+    domain: Option<crate::domains::DomainId>,
+    /// (Remembered domains) Held while this session runs: the Domains list shows its domain as joined now.
+    joined: Option<crate::domains::Joined>,
 }
 
 /// How long a member holds a non-member's dial for its introduction: a joiner dials the welcome's members as the
@@ -1948,6 +1970,36 @@ impl MemberHook {
             browse_offered: false,
             browse_last: None,
             removed_for_cause: BTreeSet::new(),
+            domain: None,
+            joined: None,
+        }
+    }
+
+    /// (Remembered domains) This machine is admitted to this session of domain `id` (its genesis record's), labelled
+    /// `label`, on `line`, by `how`: the domain is remembered (a world opened here that isn't saved, once someone else
+    /// is in it), with the members this hook knows already, and every member it
+    /// learns from now on is noted as one of its people (crate::domains; memory only, the browser writes the file).
+    pub fn set_domain(
+        &mut self,
+        id: crate::domains::DomainId,
+        label: &str,
+        line: pe_seams::LineId,
+        how: crate::domains::How,
+    ) {
+        self.domain = Some(id);
+        self.joined = Some(crate::domains::joined(id));
+        crate::domains::admitted(id, label, Some(line.0.0), how);
+        for (k, a) in self.book.iter().filter(|(k, _)| **k != self.me) {
+            crate::domains::note(&id, *k, a);
+        }
+    }
+
+    /// `key` is in this session, at `addrs`: a recent player (crate::recent), and one of the domain's people once the
+    /// domain is set.
+    fn note_member(&self, key: MemberKey, addrs: &[SocketAddr]) {
+        crate::recent::note(key, addrs);
+        if let Some(id) = &self.domain {
+            crate::domains::note(id, key, addrs);
         }
     }
 
@@ -2048,7 +2100,7 @@ impl MemberHook {
     fn admit_joiner(&mut self, peer: MemberKey, addrs: Vec<SocketAddr>, members: &[MemberKey]) {
         crate::out!("net: {} was let in by another member: taking its link", short(&peer));
         if !addrs.is_empty() {
-            crate::recent::note(peer, &addrs);
+            self.note_member(peer, &addrs);
             self.book.insert(peer, addrs);
         }
         self.pending.entry(peer).or_insert(self.now);
@@ -2126,7 +2178,7 @@ impl MemberHook {
             if let Some((_, addrs)) = self.held.remove(&peer) {
                 crate::out!("net: {} is a member now: taking its held link", short(&peer));
                 if !addrs.is_empty() {
-                    crate::recent::note(peer, &addrs);
+                    self.note_member(peer, &addrs);
                     self.book.insert(peer, addrs);
                 }
                 let welcome = self.welcome_for(&members);
@@ -2240,7 +2292,7 @@ impl MemberHook {
         for a in acts {
             match a {
                 Act::TakeReply(reply) => {
-                    crate::recent::note(MemberKey(reply.key), &reply.addrs);
+                    self.note_member(MemberKey(reply.key), &reply.addrs);
                     self.book.insert(MemberKey(reply.key), reply.addrs.clone());
                     self.command(Command::TakeReply(reply));
                 }
@@ -2276,6 +2328,10 @@ impl NetHook for MemberHook {
                     self.removed_for_cause.remove(member);
                 } else {
                     self.removed_for_cause.insert(*member);
+                    // (Remembered domains) Its cards no longer stand for this domain.
+                    if let Some(id) = &self.domain {
+                        crate::domains::removed(id, *member);
+                    }
                 }
             }
         }
@@ -2367,7 +2423,7 @@ impl NetHook for MemberHook {
                     // addresses come with its reply (@engine-architect's L2 on e7dff1eb).
                     let started = self.inviter.as_ref().and_then(|i| i.join_of(peer)).is_some();
                     if let Some(h) = hello.as_ref().filter(|_| started) {
-                        crate::recent::note(peer, &h.addrs);
+                        self.note_member(peer, &h.addrs);
                         self.book.insert(peer, h.addrs.clone());
                     }
                     self.act(&members);
@@ -2812,6 +2868,7 @@ mod tests {
             input_delay_frames: 0,
             home: None,
             home_access: None,
+            domain: None,
         }
     }
 
@@ -3178,6 +3235,7 @@ mod tests {
             home: None,
             home_access: None,
             nonce: [7; 32],
+            domain: [6; 16],
             build: build_id().to_vec(),
             opener,
             joiner: Some(me),
@@ -3249,6 +3307,7 @@ mod tests {
             home: None,
             home_access: None,
             nonce: [7; 32],
+            domain: [6; 16],
             build: build_id().to_vec(),
             opener: a,
             joiner: None,
@@ -3313,6 +3372,21 @@ mod tests {
         hook.tick_joiners(vec![(b.me, other), (other, b.me)], &node);
         assert_eq!(hook.unjudged, vec![(b.me, other, hook.now)]);
         assert!(hook.introduced.is_empty());
+    }
+
+    /// (Remembered domains) A session's hook, once given its domain, holds it and shows it as joined now while the
+    /// session runs; the guard goes with the hook. (Its notes go to the process-wide store the browser installs, which
+    /// parallel tests share, so this row asserts only on its own id.)
+    #[test]
+    fn a_hook_given_its_domain_shows_it_joined_while_it_lives() {
+        let (_d, _b, mut hook, _node) = awaiting_donor(true);
+        let id = [0xe7; 16];
+        assert!(!crate::domains::joined_now().contains(&id));
+        hook.set_domain(id, "Sam's home", pe_seams::LineId(pe_seams::Hash([7; 32])), crate::domains::How::Welcomed);
+        assert_eq!(hook.domain, Some(id));
+        assert!(crate::domains::joined_now().contains(&id), "joined now while the session runs");
+        drop(hook);
+        assert!(!crate::domains::joined_now().contains(&id), "and not once it has ended");
     }
 
     /// D's early dial was refused. B now welcomes D, but both sides need to welcome to open the link.
@@ -3504,10 +3578,11 @@ mod tests {
         let a = Endpoint::bind([21; 32], loopback(), Vec::new(), true, host.clone(), None).unwrap();
         let mut b = Endpoint::bind([22; 32], loopback(), Vec::new(), false, host.clone(), None).unwrap();
         let p = OpenParams { epoch_lead: Duration::ZERO, preset, ..params() };
-        let Opened { session: s, invite, replies, .. } =
+        let Opened { session: s, invite, replies, genesis, .. } =
             a.open_alone(&p, Duration::from_secs(600), t_join, runner()).expect("A opens alone");
         let (me_a, me_b) = (s.me, b.me());
         let line = s.node.config().line;
+        assert_eq!(s.hook.domain, Some(genesis.domain), "A remembers the domain it opened");
         assert_eq!(invite.pin, Some(Pin { epoch: 0, members: members_hash(line, 0, &[me_a]).0 }), "epoch 0, A alone");
         assert_eq!((s.members.clone(), s.linked.clone()), (vec![me_a], Vec::new()));
         let slot = Arc::new(FrameSlot::new());
@@ -3537,6 +3612,8 @@ mod tests {
         let _ = both;
         assert_eq!(cj.me, me_b);
         assert!(cj.admitted.0 > 0, "the Admit's stamp");
+        assert_eq!(cj.hook.domain, Some(genesis.domain), "B remembers the same domain once let in");
+        assert!(cj.hook.book.contains_key(&me_a), "with A as one of its people");
         assert!(notices.contains(&joining(me_b)), "A's console says B is joining: {notices:?}");
         let v = slot.newest().expect("a view");
         let hands = v.objects.iter().filter(|o| o.hand_of.is_some_and(|h| h.0 == me_b)).count();

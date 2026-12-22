@@ -39,6 +39,7 @@ pub mod dash_pose;
 pub mod desync;
 pub mod desync_choice;
 pub mod diverge;
+pub mod domains;
 pub mod fault;
 pub mod fps;
 pub mod genesis;

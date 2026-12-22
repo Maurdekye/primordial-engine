@@ -6,7 +6,7 @@
 //!
 //! - **Who goes in:** every member whose addresses a session's hook learns (its welcome's members, a joiner's hello, a
 //!   joiner another member let in), never this machine itself. [`note`] runs on the simulation thread, so it only
-//!   changes memory; the browser's thread writes the file ([`Store::save_if_changed`]).
+//!   changes memory; the browser's thread writes the file ([`save_if_changed`]).
 //! - **At most [`MAX_RECENT`]**, the most recently seen first; past it the oldest goes. Each keeps at most
 //!   [`MAX_ADDRS`] addresses, as its machine advertised them (its LAN and VPN addresses on the session's port).
 //! - **The file** is written whole to a temporary file and renamed, as `favourites.toml` is. Lines it doesn't know are
@@ -172,16 +172,21 @@ impl Store {
             self.changed |= self.recent.note(key, addrs, now_unix);
         }
     }
+}
 
-    /// Write the file if anything changed since the last write; a failed write is said and tried again later.
-    pub fn save_if_changed(&mut self, dir: &Path) {
-        if !self.changed {
+/// Write `store`'s file if anything changed since the last write; a failed write is said and tried again later. The
+/// store is locked only to copy it: the simulation thread notes into it, and never waits for the disk.
+pub fn save_if_changed(store: &Mutex<Store>, dir: &Path) {
+    let recent = {
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        if !std::mem::take(&mut s.changed) {
             return;
         }
-        match self.recent.save(dir) {
-            Ok(()) => self.changed = false,
-            Err(e) => crate::err!("recent: couldn't write {}: {e}", dir.join(FILE).display()),
-        }
+        s.recent.clone()
+    };
+    if let Err(e) = recent.save(dir) {
+        crate::err!("recent: couldn't write {}: {e}", dir.join(FILE).display());
+        store.lock().unwrap_or_else(|e| e.into_inner()).changed = true;
     }
 }
 
@@ -267,13 +272,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pe-app-recent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let me = MemberKey([9; 32]);
-        let mut s = Store::load(&dir, Some(me));
-        s.note(me, &[at("10.0.0.9:24642")], 1);
-        s.save_if_changed(&dir);
+        let s = Mutex::new(Store::load(&dir, Some(me)));
+        s.lock().unwrap().note(me, &[at("10.0.0.9:24642")], 1);
+        save_if_changed(&s, &dir);
         assert!(!dir.join(FILE).exists(), "this machine isn't a recent player, so nothing was written");
-        s.note(MemberKey([2; 32]), &[at("10.0.0.2:24642")], 2);
-        s.save_if_changed(&dir);
+        s.lock().unwrap().note(MemberKey([2; 32]), &[at("10.0.0.2:24642")], 2);
+        save_if_changed(&s, &dir);
         assert_eq!(Recent::load(&dir).unwrap().list.len(), 1);
+        // A write that fails (a folder stands where the temporary file goes) is tried again.
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        s.lock().unwrap().note(MemberKey([3; 32]), &[at("10.0.0.3:24642")], 3);
+        save_if_changed(&s, &dir);
+        std::fs::remove_dir_all(&tmp).unwrap();
+        save_if_changed(&s, &dir);
+        assert_eq!(Recent::load(&dir).unwrap().list.len(), 2, "written once it can be");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

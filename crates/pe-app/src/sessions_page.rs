@@ -894,6 +894,7 @@ mod tests {
             player: None,
             tag: Some([1, 2, 3, 4]),
             invited: false,
+            domain: None,
         }
     }
 
@@ -1252,6 +1253,7 @@ mod tests {
             favourites: vec![Domain { favourite: true, ..domain("10.0.0.1:24642", true) }],
             lan: vec![domain("10.0.0.2:24642", false), domain("10.0.0.3:24642", true)],
             recent: vec![Domain { player: Some(sam), key: Some(sam), ..domain("10.0.0.7:24642", true) }],
+            domains: Vec::new(),
             version: 1,
         };
         let mut p = SessionsPage { typed: "10.0.0.9".into(), ..Default::default() };
@@ -1410,6 +1412,7 @@ mod tests {
             favourites: vec![domain("10.0.0.1:1", true)],
             lan: vec![domain("10.0.0.2:1", true)],
             recent: vec![Domain { player: Some(MemberKey([7; 32])), ..domain("10.0.0.7:1", true) }],
+            domains: Vec::new(),
             version: 1,
         };
         let mut p = SessionsPage::default();
@@ -1469,6 +1472,7 @@ mod tests {
             player: None,
             tag: Some([1, 2, 3, 4]),
             invited: false,
+            domain: None,
         };
         let l = Listing {
             lan: vec![row("Ana's domain", "10.0.0.3:24642", true), row("Sam's domain", "10.0.0.4:24642", false)],

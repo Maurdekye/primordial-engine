@@ -29,20 +29,28 @@
 //!   browsable and the network level are three settings) answers with a card that carries nothing a join could use:
 //!   no pin, players, admins or present port, a zero ticket, and "not joinable".
 //!
+//! - **The domain id** (version 5, remembered domains): the lasting id of the world the session is of
+//!   ([`StatusCard::domain`]), the same on every member's card and on every session (fork, timeline) of that world, so
+//!   an asker can tell which remembered domain a card is for. It is a name, not a proof: a remembered domain's row
+//!   takes a card only when its signer is one of that domain's people (pe-app's browse).
+//!
 //! Layout (integers big-endian; a string is a length byte and its UTF-8):
 //! `"PEc3"`, key (32), issued (u64 unix s), ticket (8), ticket expiry (u64 unix s), pin flag (u8) [epoch (u64),
 //! members (32)], visibility (u8), players (u16), most players (u16, 0 = no limit), joinable flag (u8)
 //! [why (string)], build (string), label (string), admins (u8, then each a string), present flag (u8: 0 none,
 //! 1 elsewhere, 2 here) [port (u16), never 0], line flag (u8) [line id (32)], flags (u8: bit 0 browsable, bit 1
-//! private; any other bit is malformed), signature (64) over [`SIGNING_PREFIX`] and everything before it.
+//! private; any other bit is malformed), tag (4), domain flag (u8) [domain id (16)], signature (64) over
+//! [`SIGNING_PREFIX`] and everything before it. Version 4 (`"PEc4"`) is the same without the domain flag.
 //! Version 2 (`"PEc2"`) is the same without the flags byte, and version 1 (`"PEc1"`) without the present and line
 //! flags too; both are still read, as cards that aren't browsable, so an older build's domain shows as another build
 //! instead of as a bad card.
 
 use crate::identity::{Identity, Invite, PeerId, Pin};
 
-/// The card's first bytes (format version 4, one endpoint: the session's tag, and the present one's).
-pub const MAGIC: [u8; 4] = *b"PEc4";
+/// The card's first bytes (format version 5, remembered domains: the domain id).
+pub const MAGIC: [u8; 4] = *b"PEc5";
+/// Version 4's first bytes (one endpoint: the session's tag, and the present one's): read, never written.
+pub const MAGIC_V4: [u8; 4] = *b"PEc4";
 /// Version 3's first bytes (browsable): read, never written.
 pub const MAGIC_V3: [u8; 4] = *b"PEc3";
 /// Version 2's first bytes (the present port and the line): read, never written.
@@ -159,6 +167,9 @@ pub struct StatusCard {
     /// in its first packet, so the machine's mux routes it to this domain. All zeros in a version 1 to 3 card, which
     /// a dial can't use (pe-net drops a tag no session holds).
     pub tag: Tag,
+    /// (Version 5, remembered domains) The lasting id of the world this session is of: its forks and timelines carry
+    /// the same one. A name, not a proof (module doc). `None` in a version 1 to 4 card.
+    pub domain: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +261,13 @@ impl StatusCard {
         }
         b.push(u8::from(self.browsable) | (u8::from(self.private) << 1));
         b.extend_from_slice(&self.tag);
+        match &self.domain {
+            Some(d) => {
+                b.push(1);
+                b.extend_from_slice(d);
+            }
+            None => b.push(0),
+        }
         let sig = identity.sign_raw(&[SIGNING_PREFIX, &b].concat());
         b.extend_from_slice(&sig);
         Ok(b)
@@ -261,7 +279,8 @@ impl StatusCard {
         let (body, sig) = bytes.split_at(n);
         let mut r = Reader(body);
         let version = match r.take(4)? {
-            m if m == MAGIC => 4,
+            m if m == MAGIC => 5,
+            m if m == MAGIC_V4 => 4,
             m if m == MAGIC_V3 => 3,
             m if m == MAGIC_V2 => 2,
             m if m == MAGIC_V1 => 1,
@@ -299,7 +318,7 @@ impl StatusCard {
         let admins = (0..n_admins).map(|_| r.string(MAX_NAME)).collect::<Result<_, _>>()?;
         let present = match (version, if v2 { r.u8()? } else { 0 }) {
             (_, 0) => None,
-            (4, 1) => Some(r.array()?),
+            (4 | 5, 1) => Some(r.array()?),
             // Versions 2 and 3 named a port (1 elsewhere, 2 here): read and dropped, since one port carries every
             // session now.
             (2 | 3, 1 | 2) => {
@@ -318,6 +337,11 @@ impl StatusCard {
         }
         let (browsable, private) = (flags & 1 != 0, flags & 2 != 0);
         let tag = if version >= 4 { r.array()? } else { [0; 4] };
+        let domain = match if version >= 5 { r.u8()? } else { 0 } {
+            0 => None,
+            1 => Some(r.array()?),
+            _ => return Err(CardError::Malformed("domain flag")),
+        };
         if !r.0.is_empty() {
             return Err(CardError::Malformed("bytes left over"));
         }
@@ -339,6 +363,7 @@ impl StatusCard {
             browsable,
             private,
             tag,
+            domain,
         })
     }
 
@@ -420,6 +445,7 @@ mod tests {
             line: Some([5; 32]),
             browsable: false,
             private: false,
+            domain: Some([3; 16]),
         }
     }
 
@@ -466,18 +492,20 @@ mod tests {
         let id = Identity::from_seed(&[1; 32]);
         let at = StatusCard { present: Some([1, 2, 3, 4]), tag: [9, 8, 7, 6], ..card(&id) };
         let bytes = at.sign(&id).unwrap();
-        assert_eq!(&bytes[..4], b"PEc4");
+        assert_eq!(&bytes[..4], b"PEc5");
         assert_eq!(StatusCard::verify(&bytes).unwrap(), at);
         assert_eq!(at.invite("10.0.0.1:1".parse().unwrap()).tag, [9, 8, 7, 6], "the invite names the session");
-        // Older versions, cut from a v4 card with no present and no line: its tail is present 0, line 0, flags, tag.
-        let bare = StatusCard { line: None, browsable: true, tag: [9, 8, 7, 6], ..card(&id) };
-        let v4 = bare.sign(&id).unwrap();
-        let body = &v4[..v4.len() - 64];
+        // Older versions, cut from a v5 card with no present, line or domain: its tail is present 0, line 0, flags,
+        // tag, domain 0.
+        let bare = StatusCard { line: None, browsable: true, tag: [9, 8, 7, 6], domain: None, ..card(&id) };
+        let v5 = bare.sign(&id).unwrap();
+        let body = &v5[..v5.len() - 64 - 1];
         let older = |magic: &[u8; 4], cut: usize| {
             let mut b = body[..body.len() - cut].to_vec();
             b[..4].copy_from_slice(magic);
             StatusCard::verify(&signed(&id, &b))
         };
+        assert_eq!(older(b"PEc4", 0).unwrap(), bare.clone(), "v4: no domain");
         assert_eq!(older(b"PEc3", 4).unwrap(), StatusCard { tag: [0; 4], ..bare.clone() }, "v3: no tag");
         assert_eq!(older(b"PEc2", 5).unwrap(), StatusCard { tag: [0; 4], browsable: false, ..bare.clone() }, "v2");
         assert_eq!(older(b"PEc1", 7).unwrap(), StatusCard { tag: [0; 4], browsable: false, ..bare.clone() }, "v1");
@@ -491,8 +519,9 @@ mod tests {
         assert_eq!(StatusCard::verify(&signed(&id, &v3)).unwrap(), StatusCard { tag: [0; 4], ..bare.clone() });
         v3[flag + 1..flag + 3].copy_from_slice(&[0, 0]);
         assert_eq!(StatusCard::verify(&signed(&id, &v3)), Err(CardError::Malformed("present port")));
-        // A v4 tail: present flag, line flag, flags, tag (4).
-        let n = body.len();
+        // A v5 tail: present flag, line flag, flags, tag (4), domain flag.
+        let body = &v5[..v5.len() - 64];
+        let n = body.len() - 1;
         let bad = |at: usize, v: u8| {
             let mut b = body.to_vec();
             b[at] = v;
@@ -501,6 +530,10 @@ mod tests {
         assert_eq!(bad(n - 7, 3), Err(CardError::Malformed("present flag")));
         assert_eq!(bad(n - 6, 2), Err(CardError::Malformed("line flag")));
         assert_eq!(bad(n - 5, 4), Err(CardError::Malformed("flags")));
+        assert_eq!(bad(n, 2), Err(CardError::Malformed("domain flag")));
+        // The domain id is signed with the rest, and round-trips.
+        let named = StatusCard { domain: Some([0xab; 16]), ..at.clone() };
+        assert_eq!(StatusCard::verify(&named.sign(&id).unwrap()).unwrap(), named);
         // Private is the flags byte's bit 1, signed with the rest, beside browsable; the line is signed too.
         let private = StatusCard { private: true, browsable: true, ..at.clone() };
         assert_eq!(StatusCard::verify(&private.sign(&id).unwrap()).unwrap(), private);
@@ -515,12 +548,15 @@ mod tests {
         let id = Identity::from_seed(&[1; 32]);
         let open = StatusCard { browsable: true, ..card(&id) };
         assert_eq!(StatusCard::verify(&open.sign(&id).unwrap()).unwrap(), open);
-        // Version 2: the v4 body without its flags byte and tag, under v2's magic.
-        let v4 = open.sign(&id).unwrap();
-        let mut body = v4[..v4.len() - 64 - 5].to_vec();
+        // Version 2: the v5 body without its flags byte, tag and domain (flag and id), under v2's magic.
+        let v5 = open.sign(&id).unwrap();
+        let mut body = v5[..v5.len() - 64 - 5 - 17].to_vec();
         body[..4].copy_from_slice(b"PEc2");
         let v2 = [body.clone(), id.sign_raw(&[SIGNING_PREFIX, &body].concat()).to_vec()].concat();
-        assert_eq!(StatusCard::verify(&v2).unwrap(), StatusCard { browsable: false, tag: [0; 4], ..open.clone() });
+        assert_eq!(
+            StatusCard::verify(&v2).unwrap(),
+            StatusCard { browsable: false, tag: [0; 4], domain: None, ..open.clone() }
+        );
         // Browsable, not joinable: nothing a join could use.
         let minimal = StatusCard {
             tag: [0; 4],

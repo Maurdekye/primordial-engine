@@ -295,6 +295,8 @@ pub struct Opener {
     me: MemberKey,
     line: LineId,
     label: String,
+    /// (Remembered domains) The world's lasting id, which the card carries (`StatusCard::domain`).
+    domain: Option<[u8; 16]>,
     build: String,
     /// The current ticket and when it was issued, then the one before it.
     tickets: Vec<([u8; 8], u64)>,
@@ -331,6 +333,7 @@ impl Opener {
             me,
             line,
             label,
+            domain: None,
             build,
             tickets: Vec::new(),
             last: None,
@@ -347,6 +350,12 @@ impl Opener {
             cards: 0,
             cleared: 0,
         }
+    }
+
+    /// (Remembered domains) The card names the world's lasting id `domain` (the session's genesis record's).
+    pub fn with_domain(mut self, domain: [u8; 16]) -> Opener {
+        self.domain = Some(domain);
+        self
     }
 
     /// This session has `tag` on the machine's mux, whose player's presence is `presence` (module doc, "Present at").
@@ -535,6 +544,7 @@ impl Opener {
             admins,
             present,
             line: Some(self.line.0.0),
+            domain: self.domain,
             browsable: facts.browsable,
             // (The Private item) Display only, like `browsable`: a Private card goes only by the ask.
             private: self.private,
@@ -1789,6 +1799,19 @@ mod tests {
         // (One endpoint, @design-reviewer's M2 on a7c55f9df) A card naming no tag can't be dialled, said at once.
         let untagged = StatusCard { tag: [0; 4], ..c };
         assert!(not_joinable(&untagged, 1_000).is_some_and(|w| w.contains("another version")));
+    }
+
+    /// (Remembered domains) The card names the world's lasting id the session was given (its genesis record's), and
+    /// none before one is given.
+    #[test]
+    fn the_card_names_the_domain_s_lasting_id() {
+        let (o, me) = opener();
+        let mut named = o.with_domain([4; 16]);
+        let c = StatusCard::verify(&named.tick(s(0), 1_000, facts(Visibility::Lan, vec![me])).flatten().unwrap());
+        assert_eq!(c.unwrap().domain, Some([4; 16]));
+        let (mut bare, me) = opener();
+        let c = StatusCard::verify(&bare.tick(s(0), 1_000, facts(Visibility::Lan, vec![me])).flatten().unwrap());
+        assert_eq!(c.unwrap().domain, None);
     }
 
     #[test]

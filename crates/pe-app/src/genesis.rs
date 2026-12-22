@@ -57,8 +57,8 @@ use pe_world::{BlobStore, World, perm};
 
 use crate::fault::FaultWorld;
 
-/// The record's format: a change to its fields or their encoding bumps it.
-pub const FORMAT: u16 = 3;
+/// The record's format: a change to its fields or their encoding bumps it. Format 4: the domain id.
+pub const FORMAT: u16 = 4;
 /// The largest delay a record may carry, ms: a second, far past any headset's lead [I].
 pub const MAX_DISPLAY_DELAY_MS: u32 = 1_000;
 /// The largest per-world input delay, in frames (the user's cap, 2026-11-29: "no higher than 5 frames").
@@ -128,6 +128,11 @@ pub struct Genesis {
     pub format: u16,
     /// Fresh from the OS for each session ([`fresh_nonce`]).
     pub nonce: [u8; 32],
+    /// (Remembered domains; format 4) The lasting id of the world this session is of: a saved domain's own (a
+    /// home's `domain.toml`), kept by its forks and timelines, or fresh for a world that starts here ([`fresh_domain`]).
+    /// The line covers it, so no member can be told another. A name, not a proof: anyone can write a record naming
+    /// any id; only who signs a card for it says whose session it is (browse.rs).
+    pub domain: [u8; 16],
     /// The engine build id: the same bytes as pe-net's `Hello::build`.
     pub build: Vec<u8>,
     /// Sorted by key: the opener alone, or in the interim one opener and one joiner.
@@ -170,6 +175,8 @@ pub struct Genesis {
 pub struct Params {
     /// [`fresh_nonce`], once per session.
     pub nonce: [u8; 32],
+    /// The world's lasting id ([`Genesis::domain`]).
+    pub domain: [u8; 16],
     pub build: Vec<u8>,
     pub opener: MemberKey,
     /// The interim's second member, named at genesis; `None` opens the world alone (app.md 4, "Joining from a cut").
@@ -309,6 +316,7 @@ impl Genesis {
         let mut genesis = Genesis {
             format: FORMAT,
             nonce: params.nonce,
+            domain: params.domain,
             build: params.build.clone(),
             members,
             agree: consensus_hash(),
@@ -568,6 +576,7 @@ impl Genesis {
             return Err(GenesisError::Format { record: format, mine: FORMAT });
         }
         let nonce = r.array()?;
+        let domain = r.array()?;
         let build_len = r.u16()? as usize;
         let build = r.bytes(build_len, MAX_BUILD, "build id too long")?.to_vec();
         let count = r.u8()? as usize;
@@ -621,6 +630,7 @@ impl Genesis {
         Ok(Genesis {
             format,
             nonce,
+            domain,
             build,
             members,
             agree,
@@ -673,6 +683,7 @@ impl Genesis {
         let mut b = Vec::new();
         b.extend_from_slice(&self.format.to_le_bytes());
         b.extend_from_slice(&self.nonce);
+        b.extend_from_slice(&self.domain);
         b.extend_from_slice(&(self.build.len() as u16).to_le_bytes());
         b.extend_from_slice(&self.build);
         b.push(self.members.len() as u8);
@@ -879,6 +890,15 @@ fn world_first_phase(e: &pe_seams::SignedEntry) -> bool {
     pe_world::input_phase(e) == 0
 }
 
+/// (Remembered domains) A fresh domain id from the operating system's randomness, for a world that starts here: a new
+/// save (a home's first `domain.toml`, or one written before ids) or a session of a preset. A fork or a timeline of a
+/// saved world keeps the world's id instead.
+pub fn fresh_domain() -> Result<[u8; 16], GenesisError> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| GenesisError::World("no randomness from the OS".into()))?;
+    Ok(id)
+}
+
 /// A fresh session nonce from the operating system's randomness (getrandom, the source pe-net-crypto uses).
 pub fn fresh_nonce() -> Result<[u8; 32], GenesisError> {
     let mut nonce = [0; 32];
@@ -973,6 +993,7 @@ mod tests {
     fn params() -> Params {
         Params {
             nonce: [5; 32],
+            domain: [6; 16],
             build: BUILD.to_vec(),
             opener: A,
             joiner: Some(B),
@@ -1117,6 +1138,11 @@ mod tests {
         let mut other = g.clone();
         other.nonce[0] ^= 1;
         assert_ne!(other.line(), g.line(), "and the nonce, so two sessions never share a line");
+        // (Remembered domains) And the domain id, so no member can be told another; it round-trips with the record.
+        let mut other = g.clone();
+        other.domain[0] ^= 1;
+        assert_ne!(other.line(), g.line(), "and the domain id");
+        assert_eq!(Genesis::decode(&g.encode()).map(|d| d.domain), Ok(params().domain));
     }
 
     /// At 72 Hz, pe-agree's 0.1 s grid is 7 frames (7.2, rounded), where `ReplicaConfig::new`'s rounding up gives 8.

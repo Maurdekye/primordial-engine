@@ -1859,6 +1859,42 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
 - **favourites.toml** in the data folder, beside the identity file: one `[[favourite]]` table each with `address` (as
   typed), `label`, and `key` (64 hex, the card's key when it was saved). Written whole to a temporary file and renamed;
   read back leniently (a line or table it doesn't know is skipped). At most 64.
+- **Remembered domains** (@ticket:primordial-engine/remembered-domains-every-domain-you-were-admitte; the user's rulings
+  of 2026-12-19 and 12-20, @coordinator-opus's of 12-21): the Domains list is one list, one row per domain, with
+  independent flags, never a category: saved locally, joined now (with read-only), open via a friend.
+  - **A domain's lasting id** names the world, not a session: 16 bytes made when the world first starts (the home's
+    `domain.toml`, `domain = <32 hex>`, made on the first load that finds none; a session of a preset gets a fresh one).
+    Every session, fork and timeline of the world carries it in its genesis record (format 4), which the line covers,
+    and in its status card (version 5, `StatusCard::domain`). The line stays per session. Any later path that opens a
+    world from saved content (a fork, a timeline, a kept read-only copy) carries the source's id.
+  - **domains.toml** in the data folder, beside `recent.toml` (`crate::domains`): at most 32 domains, the most recently
+    admitted first, each with its label, when this machine was last admitted, its last line, and its people: at most 8
+    members seen while this machine was in it, each with up to 4 addresses. A domain goes in when this machine opens its
+    own save of it (the home) or a welcome admits it; a world opened here that isn't saved (the built-ins, a preset)
+    goes in only once someone else has been in it. When full, one that isn't saved here and has no people goes first,
+    else the oldest; its people are the members the session's hook learns, on the same paths as Players you've been
+    with, never this machine. Membership changes while this machine is away aren't learned. Someone an admin kicked, or
+    whom the game split from, stops being one of its people until seen there again. The first session opens before the
+    browser starts, so what it notes is held until the browser takes it in. Written whole and renamed, by the browser's
+    thread.
+  - **Who is asked:** the remembered domains' people (the most recently admitted domain's first), then the players
+    you've been with, each key once with every address known for it; at most 64 of their addresses a round (3 s). Past
+    64, the address each answering person answers at is asked every round (for at most 48 of the places), so its rows
+    stay, and the others take turns, longest waiting first, from the most recent again when the page opens. A person's
+    other domains on its machine's also-here list are asked for by their tags. The machine-wide ask (Private, 4.3) goes
+    to at most 8 silent people per 60 s, in turns the same way, the ones whose Private domain is listed kept. No
+    LAN-only rows.
+  - **An id is a name, not a proof** (@engine-architect): anyone who has seen a card knows the id and can write a record
+    claiming it. A live session is listed under a remembered domain only if its card is signed by one of that domain's
+    people, timeline by timeline; any other card naming the id adds nothing to a session they signed for, and else shows
+    as a row of its own (`remembered: false`), as does a domain a friend has open that this machine was never admitted
+    to.
+  - **The rows** (`browse::Listing::domains`, `DomainRow`): the remembered domains (the home first if it was never
+    admitted), then the unremembered ones by label. `saved_locally`: today only the home. `joined_now`: a session of it
+    runs here. `read_only`: this machine is in a read-only temporary copy of it; nothing supplies that state yet, so it
+    is always false. `sessions`: each live session a friend's machine answered for, one per line (the joinable or nearer
+    answer stands), joinable first; several are timelines, and none is picked. A card naming no id (an older build's)
+    isn't listed.
 - **Cost on the frame thread** (@shader-reviewer's M1 on f4ac4171): the page's image is made once per content, hover and
   press (pe-render's cache, kept across frames since the page is shared with the Gnomon), and only the first is drawn
   on the frame thread: any other is drawn on a thread of its own while the page keeps showing the image it showed, with

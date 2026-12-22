@@ -573,6 +573,8 @@ pub fn start_with(
                     }
                     pe_world::preset::HomeAccess { private: s.private, invited: s.invited.clone() }
                 }),
+                // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
+                domain: home.as_ref().and_then(|(_, _, s)| s.domain),
             };
             let opened = ep
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)

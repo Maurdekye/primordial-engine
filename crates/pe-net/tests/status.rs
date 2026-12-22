@@ -127,6 +127,7 @@ fn the_largest_signed_card_is_taken() {
         line: Some([0xff; 32]),
         browsable: true,
         private: false,
+        domain: Some([0xff; 16]),
     };
     let bytes = card.sign(&id).unwrap();
     assert!(core(1).set_status(Some((bytes, Visibility::Internet))));

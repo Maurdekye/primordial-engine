@@ -72,6 +72,10 @@ pub struct Settings {
     /// save never keeps (@design-reviewer's H1): an invite lasts until an admin removes it, across openings. Written as
     /// `invited = <hex key>,<hex key>`; a key it can't read is skipped.
     pub invited: Vec<pe_seams::MemberKey>,
+    /// (Remembered domains) The home's lasting domain id, which every session of it carries in its genesis record and
+    /// cards: made on the first load that finds none (a new home, or one saved before ids) and kept from then on.
+    /// Written as `domain = <32 hex>`.
+    pub domain: Option<[u8; 16]>,
     /// Lines this build doesn't read, kept in order.
     pub other: Vec<(String, String)>,
 }
@@ -83,6 +87,7 @@ impl Default for Settings {
             browsable: false,
             private: true,
             invited: Vec::new(),
+            domain: None,
             other: Vec::new(),
         }
     }
@@ -114,6 +119,9 @@ impl Settings {
             let keys: Vec<String> = self.invited.iter().map(|k| crate::recent::hex32(&k.0)).collect();
             s.push_str(&format!("invited = {}\n", keys.join(",")));
         }
+        if let Some(d) = &self.domain {
+            s.push_str(&format!("domain = {}\n", d.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        }
         for (k, v) in &self.other {
             s.push_str(&format!("{k} = {v}\n"));
         }
@@ -134,6 +142,7 @@ impl Settings {
                     }
                 }
                 "browsable" => s.browsable = v == "true",
+                "domain" => s.domain = unhex16(v),
                 "private" => s.private = v != "false",
                 "invited" => {
                     s.invited = v
@@ -150,6 +159,19 @@ impl Settings {
         }
         s
     }
+}
+
+/// 32 hex digits as 16 bytes; `None` for anything else.
+fn unhex16(v: &str) -> Option<[u8; 16]> {
+    let b = v.as_bytes();
+    if b.len() != 32 || !v.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 fn quote(s: &str) -> String {
@@ -317,6 +339,18 @@ impl Store {
         if settings.get(COURTYARD_KEY).is_none() {
             settings.set(COURTYARD_KEY, "1");
             self.save_settings(&settings)?;
+        }
+        // (Remembered domains) A home without a lasting id (new, or saved before ids) gets one now, kept from then on.
+        if settings.domain.is_none() {
+            settings.domain = Some(crate::genesis::fresh_domain().map_err(|e| io::Error::other(e.to_string()))?);
+            // The home still opens when it can't be written: this id then lasts for this session only.
+            if let Err(e) = self.save_settings(&settings) {
+                let at = self.dir.join(SETTINGS);
+                crate::err!(
+                    "home: couldn't write the domain's lasting id to {}: {e}; the next load makes another",
+                    at.display()
+                );
+            }
         }
         Ok(Loaded { content, settings, note })
     }
@@ -658,12 +692,36 @@ mod tests {
         assert_eq!(l.content, courtyard(), "a new home starts in the courtyard (v0.2.0), with no built-ins in it");
         let mut want = Settings::default();
         want.set(COURTYARD_KEY, "1");
+        assert!(l.settings.domain.is_some(), "a new home gets its lasting domain id");
+        want.domain = l.settings.domain;
         assert_eq!(l.settings, want);
         assert!(l.note.starts_with("new home"), "{}", l.note);
         assert!(dir.join(CONTENT).exists() && dir.join(SETTINGS).exists());
         let again = store.load().unwrap();
         assert_eq!((again.content, again.note.as_str()), (l.content, "opened"));
+        assert_eq!(again.settings.domain, l.settings.domain, "and keeps it");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// (Remembered domains) A home saved before domain ids gets one on its first load, written back, and keeps it on
+    /// every load after; another home gets another.
+    #[test]
+    fn a_home_saved_before_ids_gets_a_lasting_domain_id_once() {
+        let dir = temp("domain-id");
+        let store = given(dir.clone());
+        assert_eq!(Settings::decode(&fs::read_to_string(dir.join(SETTINGS)).unwrap()).domain, None, "saved before ids");
+        let first = store.load().unwrap().settings.domain.expect("an id on first load");
+        let written = Settings::decode(&fs::read_to_string(dir.join(SETTINGS)).unwrap()).domain;
+        assert_eq!(written, Some(first), "written back");
+        assert_eq!(store.load().unwrap().settings.domain, Some(first), "kept");
+        let other = temp("domain-id-2");
+        assert_ne!(Store::at(other.clone()).load().unwrap().settings.domain, Some(first), "another home, another id");
+        // Settings that can't be written (a folder stands where the temporary file goes): the home opens all the same.
+        let stuck = temp("domain-id-3");
+        let store = given(stuck.clone());
+        fs::create_dir_all(stuck.join(SETTINGS).with_extension(format!("tmp-{}", std::process::id()))).unwrap();
+        assert!(store.load().expect("the home opens").settings.domain.is_some(), "with an id for this session");
+        let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(other), fs::remove_dir_all(stuck));
     }
 
     /// A home already given the courtyard (its settings say so), so a load leaves content without the courtyard's
@@ -950,6 +1008,7 @@ mod tests {
             browsable: true,
             private: false,
             invited: keys.clone(),
+            domain: Some([0x5a; 16]),
             other: Vec::new(),
         };
         s.set("visibility", "\"lan\"");
@@ -957,6 +1016,9 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.get("visibility"), Some("\"lan\""));
         assert_eq!(Settings::decode("label = \nbrowsable = maybe\n= x\n"), Settings::default());
+        // (Remembered domains) A domain id that isn't 32 hex digits reads as none, so the next load makes one.
+        assert_eq!(Settings::decode("domain = 5a5a\n").domain, None);
+        assert_eq!(Settings::decode(&format!("domain = {}\n", "zz".repeat(16))).domain, None);
         // (The Private item) A file from before Private reads as Private with no list; a key it can't read is skipped.
         let old = Settings::decode("label = \"Robin\"\nbrowsable = false\n");
         assert_eq!((old.private, old.invited.len()), (true, 0));
