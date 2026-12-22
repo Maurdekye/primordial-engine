@@ -1,0 +1,30 @@
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index f2884efd77319b8d1aaa118ba235f50512c2a6c4..bacb601eda2732ae0d0965aaac5d85c8e370b95e 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -1781,6 +1781,25 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn only_the_local_starter_has_start_over_on_the_current_row() {
++        let mut p = SessionsPage::default();
++        let listing = Listing::default();
++        for w in Shipped::ALL {
++            let mut c = Ctx { label: w.name(), shipped: Some(w), ..ctx(&listing) };
++            let page = p.visible(&c);
++            assert_eq!(p.directory.iter().filter(|b| b.label == w.name()).count(), 1);
++            let start =
++                page.sections[0].rows.iter().flat_map(|r| &r.buttons).find(|b| b.label == "Start over").unwrap().id;
++            assert_eq!(p.press(start, 1000), None);
++            assert_eq!(p.press(start, 1001), Some(Action::Open(w)));
++            c.shipped = None;
++            let visitor = p.visible(&c);
++            assert!(!visitor.sections[0].rows.iter().flat_map(|r| &r.buttons).any(|b| b.label == "Start over"));
++            assert_eq!(p.directory.iter().filter(|b| b.label == w.name()).count(), 2);
++        }
++    }
++
+     #[test]
+     fn the_shipped_world_stays_selected_when_a_connection_arrives() {
+         let mut p = SessionsPage::default();

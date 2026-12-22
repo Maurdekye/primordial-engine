@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "1fc6a52348855288cbd3944e43cd4616bcdac1d4",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "only_the_local_starter_has_start_over_on_the_current_row"
+   ],
+   "fails": [
+    "only_the_local_starter_has_start_over_on_the_current_row"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

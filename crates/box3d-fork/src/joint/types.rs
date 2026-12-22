@@ -25,6 +25,8 @@ pub enum JointType {
     Spherical = 6,
     Weld = 7,
     Wheel = 8,
+    /// Primordial Engine fork: not in upstream's enumeration.
+    Leg = 9,
 }
 
 /// A joint edge connects bodies and joints in a joint graph. (b3JointEdge)
@@ -165,6 +167,24 @@ pub struct MotorJoint {
     pub frame_b: Transform,
     pub delta_center: Vec3,
     pub angular_mass: Matrix3,
+
+    /// Primordial Engine fork: how frame A moves on body A during the step, if it does
+    /// ([`crate::joint::motor_joint_set_carry`]). For the step only: in no image, recording or hash.
+    pub carry: Option<FrameCarry>,
+}
+
+/// Primordial Engine fork: the motion of a motor joint's frame A on body A during a step, as if the frame were on a
+/// third, kinematic body that moves relative to A (a hand on a player's body): around a pivot that moves at `velocity`,
+/// turning at `spin`. In world axes at the start of the step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameCarry {
+    /// Frame A's origin from the pivot.
+    pub arm: Vec3,
+    pub velocity: Vec3,
+    pub spin: Vec3,
+    /// How far the pivot has come and the frame has turned since the step's start; the solver advances them.
+    pub shift: Vec3,
+    pub turn: Quat,
 }
 
 impl Default for MotorJoint {
@@ -192,6 +212,80 @@ impl Default for MotorJoint {
             frame_b: TRANSFORM_IDENTITY,
             delta_center: VEC3_ZERO,
             angular_mass: MAT3_ZERO,
+            carry: None,
+        }
+    }
+}
+
+/// A character's legs: stands body B's feet on body A and drives them across it (Primordial Engine fork, leg.rs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegJoint {
+    /// The velocity of the feet over the ground to drive to, in world space.
+    pub drive_velocity: Vec3,
+    pub max_drive_force: f32,
+    /// With `enable_footing`, the drive is also capped at `footing` times the ride's push.
+    pub footing: f32,
+    pub enable_footing: bool,
+
+    pub max_push_force: f32,
+    /// The most impulse a lift pushes with in a step, N s, in place of the push's force: a jump takes the same whatever
+    /// the step's length.
+    pub max_lift_impulse: f32,
+    pub max_pull_force: f32,
+    /// How fast a height error closes, as a share of itself, 1/s.
+    pub ride_rate: f32,
+    pub max_rise_speed: f32,
+    pub max_drop_speed: f32,
+    /// The deceleration a rise plans to stop with, m/s²: what stops the body without a pull, its gravity.
+    pub rise_brake: f32,
+    /// A speed off the ground to drive to instead of holding the height; 0 for none.
+    pub lift_speed: f32,
+
+    /// The accumulated impulses: across (along `axis_x` and `axis_z`), and the ride's two, neither negative.
+    pub drive_impulse: Vec2,
+    pub push_impulse: f32,
+    pub pull_impulse: f32,
+
+    pub index_a: i32,
+    pub index_b: i32,
+    pub anchor_a: Vec3,
+    pub anchor_b: Vec3,
+    pub delta_center: Vec3,
+    pub axis_x: Vec3,
+    pub normal: Vec3,
+    pub axis_z: Vec3,
+    /// The ground's speed along the normal at the start of the step, under the feet: a lift goes no faster than its
+    /// speed above this.
+    pub ground_speed: f32,
+}
+
+impl Default for LegJoint {
+    fn default() -> Self {
+        LegJoint {
+            drive_velocity: VEC3_ZERO,
+            max_drive_force: 0.0,
+            footing: 0.0,
+            enable_footing: false,
+            max_push_force: 0.0,
+            max_lift_impulse: 0.0,
+            max_pull_force: 0.0,
+            ride_rate: 0.0,
+            max_rise_speed: 0.0,
+            max_drop_speed: 0.0,
+            rise_brake: 0.0,
+            lift_speed: 0.0,
+            drive_impulse: VEC2_ZERO,
+            push_impulse: 0.0,
+            pull_impulse: 0.0,
+            index_a: NULL_INDEX,
+            index_b: NULL_INDEX,
+            anchor_a: VEC3_ZERO,
+            anchor_b: VEC3_ZERO,
+            delta_center: VEC3_ZERO,
+            axis_x: VEC3_ZERO,
+            normal: VEC3_ZERO,
+            axis_z: VEC3_ZERO,
+            ground_speed: 0.0,
         }
     }
 }
@@ -578,6 +672,7 @@ impl Default for WheelJoint {
 pub enum JointUnion {
     Distance(DistanceJoint),
     Filter,
+    Leg(LegJoint),
     Motor(MotorJoint),
     Parallel(ParallelJoint),
     Revolute(RevoluteJoint),
@@ -593,6 +688,7 @@ impl JointUnion {
         match joint_type {
             JointType::Distance => JointUnion::Distance(DistanceJoint::default()),
             JointType::Filter => JointUnion::Filter,
+            JointType::Leg => JointUnion::Leg(LegJoint::default()),
             JointType::Motor => JointUnion::Motor(MotorJoint::default()),
             JointType::Parallel => JointUnion::Parallel(ParallelJoint::default()),
             JointType::Prismatic => JointUnion::Prismatic(PrismaticJoint::default()),
@@ -698,6 +794,20 @@ impl JointSim {
         match &mut self.union_ {
             JointUnion::Motor(joint) => joint,
             _ => unreachable!("joint union is not a motor joint"),
+        }
+    }
+
+    pub fn leg(&self) -> &LegJoint {
+        match &self.union_ {
+            JointUnion::Leg(joint) => joint,
+            _ => unreachable!("joint union is not a leg joint"),
+        }
+    }
+
+    pub fn leg_mut(&mut self) -> &mut LegJoint {
+        match &mut self.union_ {
+            JointUnion::Leg(joint) => joint,
+            _ => unreachable!("joint union is not a leg joint"),
         }
     }
 
@@ -810,6 +920,15 @@ impl MotorJoint {
     }
 }
 
+impl LegJoint {
+    /// Zero the accumulated impulses (what warm starting carries between steps).
+    pub(crate) fn reset_impulses(&mut self) {
+        self.drive_impulse = crate::math_functions::VEC2_ZERO;
+        self.push_impulse = 0.0;
+        self.pull_impulse = 0.0;
+    }
+}
+
 impl ParallelJoint {
     /// Zero the accumulated impulses (what warm starting carries between steps).
     pub(crate) fn reset_impulses(&mut self) {
@@ -882,6 +1001,7 @@ impl JointSim {
         match &mut self.union_ {
             JointUnion::Distance(j) => j.reset_impulses(),
             JointUnion::Filter => {}
+            JointUnion::Leg(j) => j.reset_impulses(),
             JointUnion::Motor(j) => j.reset_impulses(),
             JointUnion::Parallel(j) => j.reset_impulses(),
             JointUnion::Revolute(j) => j.reset_impulses(),

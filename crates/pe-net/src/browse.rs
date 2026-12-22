@@ -253,6 +253,8 @@ pub enum Refused {
     TooLarge = 4,
     /// A rate limit.
     Busy = 5,
+    /// It names a file, whose bytes only the domain's members fetch.
+    Files = 6,
 }
 
 impl Refused {
@@ -263,6 +265,7 @@ impl Refused {
             3 => Self::Unknown,
             4 => Self::TooLarge,
             5 => Self::Busy,
+            6 => Self::Files,
             _ => return None,
         })
     }
@@ -280,6 +283,9 @@ pub struct Entry {
     pub protected: bool,
     /// Its copy is within [`MAX_COPY`] and every blob within insert's bound, so a take-out can place it.
     pub placeable: bool,
+    /// It, or something under it, names a file (a picture, a sound), so it is never placeable: only members fetch the
+    /// file's bytes.
+    pub files: bool,
 }
 
 /// A reply's body.
@@ -477,7 +483,7 @@ impl Reply {
                     b.extend_from_slice(&e.at_cm[0].to_le_bytes());
                     b.extend_from_slice(&e.at_cm[1].to_le_bytes());
                     b.push(e.glyph);
-                    b.push(u8::from(e.protected) | (u8::from(e.placeable) << 1));
+                    b.push(u8::from(e.protected) | (u8::from(e.placeable) << 1) | (u8::from(e.files) << 2));
                 }
                 if b.len() > MAX_LIST_BYTES {
                     return None;
@@ -542,10 +548,11 @@ impl Reply {
                     let at_cm = [i32::from_le_bytes(r.arr()?), i32::from_le_bytes(r.arr()?)];
                     let glyph = r.u8()?;
                     let flags = r.u8()?;
-                    if flags & !3 != 0 {
+                    if flags & !7 != 0 {
                         return Err(Fault::Flags(flags));
                     }
-                    roots.push(Entry { id, name, at_cm, glyph, protected: flags & 1 != 0, placeable: flags & 2 != 0 });
+                    let [protected, placeable, files] = [1, 2, 4].map(|f| flags & f != 0);
+                    roots.push(Entry { id, name, at_cm, glyph, protected, placeable, files });
                 }
                 r.end()?;
                 Body::List { label, roots }
@@ -678,7 +685,8 @@ mod tests {
             at_cm: [150, -200],
             glyph: 3,
             protected: i.is_multiple_of(2),
-            placeable: true,
+            placeable: !i.is_multiple_of(3),
+            files: i.is_multiple_of(3),
         }
     }
 
@@ -720,8 +728,8 @@ mod tests {
         assert_eq!(big.encode(), None);
         // Unknown flags and codes are faults.
         let mut b = list.encode().unwrap();
-        *b.last_mut().unwrap() = 4;
-        assert_eq!(Reply::decode(&b), Err(Fault::Flags(4)));
+        *b.last_mut().unwrap() = 8;
+        assert_eq!(Reply::decode(&b), Err(Fault::Flags(8)));
         let mut b = no.encode().unwrap();
         *b.last_mut().unwrap() = 0;
         assert_eq!(Reply::decode(&b), Err(Fault::Kind(0)));

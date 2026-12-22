@@ -59,6 +59,12 @@ impl EntrySource for Witness {
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
     }
+    fn take_members_from(&mut self) -> Option<Frame> {
+        Some(Frame(3))
+    }
+    fn member_changes(&self) -> Option<std::collections::BTreeSet<(ChainId, u64)>> {
+        Some([(self.entry.entry.chain, 80)].into())
+    }
     fn horizon(&self) -> Option<Frame> {
         Some(Frame(9))
     }
@@ -139,6 +145,7 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     );
     check("arrived_at", wrapped.arrived_at(&e) == w.arrived_at(&e));
     check("held_from", wrapped.held_from() == w.held_from());
+    check("member_changes", wrapped.member_changes() == w.member_changes());
     let chain = heads[0].chain;
     check("voided_on", wrapped.voided_on(&chain, 2, 5) == w.voided_on(&chain, 2, 5));
     check("held_on", wrapped.held_on(&chain, 2, 5) == w.held_on(&chain, 2, 5));
@@ -159,6 +166,11 @@ mod tests {
         let mut s = Coalesced { inner: &mut w, coalesce: &mut c, stepped: Frame(6) };
         assert_eq!(differences(&s), vec!["held_from"], "every other read forwarded");
         assert_eq!(s.held_from(), None, "the coalescer holds nothing");
+        assert_eq!(
+            (s.take_changed_from(), s.take_members_from()),
+            (None, Some(Frame(3))),
+            "who is a member, passed on"
+        );
         s.keep_from(Frame(2));
         assert_eq!(w.kept_tail, Some(Frame(2)));
     }

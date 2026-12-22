@@ -31,13 +31,14 @@ use crate::order::{At, Order, Physics, PinUse, Why};
 use crate::run::{self, CyclePin, Field, PinField, ScriptKey, WHOLE};
 
 /// One script as the order sees it: its key, its age (`born`), its manifest and its components' ids (one per
-/// manifest component, as bound).
+/// manifest component, as bound). A `stopped` one has no place in the order; a new version of it takes one.
 #[derive(Clone, Debug)]
 pub struct Decl {
     pub key: ScriptKey,
     pub born: u64,
     pub manifest: Arc<Manifest>,
     pub ids: Vec<ComponentId>,
+    pub stopped: bool,
 }
 
 /// A system by its script and name; `None` is the physics step.
@@ -122,6 +123,8 @@ impl World {
             nodes.extend(run::nodes_of(d.key, d.born, &d.manifest, &d.ids));
             names.extend(d.manifest.systems.iter().map(|s| (d.key, s.name.clone())));
         }
+        let scripts: Vec<run::CallScript<'_>> = decls.iter().map(|d| (d.key, &*d.manifest)).collect();
+        run::join_calls(&scripts, &mut nodes);
         let refs: Vec<(ScriptKey, &str)> = names.iter().map(|(k, n)| (*k, n.as_str())).collect();
         let (nodes, physics, order) = run::world_order(nodes, &refs, physics, pins);
         let physics_reads = physics.reads.difference(&physics.writes).copied().collect();
@@ -221,8 +224,9 @@ pub fn preview(
     physics: &Physics<Field>,
     pins: &[CyclePin],
 ) -> Preview {
-    let old: Vec<&Decl> = world.iter().collect();
-    let mut new: Vec<&Decl> = world.iter().filter(|d| Some(d.key) != replaces && d.key != candidate.key).collect();
+    let old: Vec<&Decl> = world.iter().filter(|d| !d.stopped).collect();
+    let mut new: Vec<&Decl> =
+        old.iter().copied().filter(|d| Some(d.key) != replaces && d.key != candidate.key).collect();
     new.push(candidate);
     let running = world.iter().find(|d| replaces == Some(d.key));
     let (moved, at) = rekeyed(pins, running, candidate);

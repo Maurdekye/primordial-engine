@@ -712,6 +712,10 @@ impl SweptPass {
         }
         found.sort_unstable();
         found.dedup();
+        if world.park.is_some() {
+            // Primordial Engine fork (the step mask): a resting parked shape is still in the trees (`crate::park`): no candidate, but a would-link below.
+            found.retain(|&s| !crate::park::is_parked(world, world.shapes[s as usize].body_id));
+        }
         if world.canonical_contact_order {
             found.sort_by_key(|&s| crate::contact::collide::canonical_shape_key(world, s));
         }

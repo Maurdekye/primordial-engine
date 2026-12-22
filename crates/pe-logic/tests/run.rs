@@ -150,11 +150,12 @@ impl World {
     fn frame_guarded(&mut self, f: u64, held: &[ObjectId]) -> (StageReport, StageReport) {
         self.store.set_frame(Frame(f));
         let none = BTreeSet::new();
-        let guard = |o: ObjectId| held.contains(&o);
+        let held = held.to_vec();
+        let guard: run::Guard = Arc::new(move |o| held.contains(&o));
         let mut out = Vec::new();
         for stage in [Stage::PrePhysics, Stage::PostPhysics] {
             let mut ctx = StageCtx::new(self.line, 60, stage, &none);
-            ctx.guard = Some(&guard);
+            ctx.guard = Some(Arc::clone(&guard));
             out.push(self.logic.run_stage(&mut self.store, &mut ctx));
         }
         let post = out.pop().unwrap();
@@ -162,13 +163,13 @@ impl World {
     }
 
     /// One frame with the world's edit check on engine rows.
-    fn frame_checked(&mut self, f: u64, check: run::Validate<'_>) -> (StageReport, StageReport) {
+    fn frame_checked(&mut self, f: u64, check: run::Validate) -> (StageReport, StageReport) {
         self.store.set_frame(Frame(f));
         let none = BTreeSet::new();
         let mut out = Vec::new();
         for stage in [Stage::PrePhysics, Stage::PostPhysics] {
             let mut ctx = StageCtx::new(self.line, 60, stage, &none);
-            ctx.validate = Some(check);
+            ctx.validate = Some(Arc::clone(&check));
             out.push(self.logic.run_stage(&mut self.store, &mut ctx));
         }
         let post = out.pop().unwrap();
@@ -749,8 +750,7 @@ fn a_script_writes_an_engine_component_only_where_it_is_attached() {
         w.store.insert_raw(LIGHT, lamp, &light(1.0)).unwrap();
         let other = w.untagged(2, &[]);
         w.store.insert_raw(LIGHT, other, &light(1.0)).unwrap();
-        let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
-        let (_, post) = w.frame_checked(1, &ok);
+        let (_, post) = w.frame_checked(1, Arc::new(|_, _, _| Ok(())));
         assert!(post.faults.is_empty(), "{post:?}");
         assert_eq!(post.written, vec![(LIGHT, lamp)]);
         assert_eq!(intensity(w.store.get_raw(LIGHT, lamp).unwrap()), 2.0);
@@ -769,7 +769,7 @@ fn an_engine_row_the_world_refuses_faults_the_call() {
         let check = |c: ComponentId, _: ObjectId, row: &[u8]| {
             if c == LIGHT && intensity(row) > 1.5 { Err("intensity".to_string()) } else { Ok(()) }
         };
-        let (_, post) = w.frame_checked(1, &check);
+        let (_, post) = w.frame_checked(1, Arc::new(check));
         assert_eq!(post.faults.len(), 1, "{post:?}");
         assert_eq!(post.faults[0].fault, Fault::InvalidRow { component: "Light".into(), field: "intensity".into() });
         assert_eq!(intensity(w.store.get_raw(LIGHT, lamp).unwrap()), 1.0);
@@ -1015,8 +1015,9 @@ fn touch(touched: &[ObjectId], reads: &[ObjectId]) -> Vec<Touch> {
 fn the_touch_is_the_bound_objects_and_every_command_target() {
     big_stack(|| {
         let mut w = World::new(RunSettings::default());
-        // Bound by `count` and `double`: more than one batch.
-        let n = 5000u128;
+        // Bound by `count` and `double`: more than one batch, and with the rest below the 4,096 objects that a world's
+        // scripts may have (4.4), so that `spawn` still makes its own.
+        let n = 4000u128;
         let counters: Vec<ObjectId> =
             (1..=n).map(|k| w.object(k, &[("Counter", counter(0, 1)), ("Doubled", le(&[0], &[8]))])).collect();
         // Not attached to the script: never touched.
@@ -1048,7 +1049,7 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
         assert!(matches!(post.refused.as_slice(), [(x, Refused::Guarded(g))] if *x == h && *g == h));
         // `reap` binds c1 (born this frame, reaped at frame 3); `trouble` binds t1 and t2.
         assert_eq!(post.touches, touch(&[c1, t1, t2, v, u, h], &[r, h2]));
-        // Bytes per frame at 5,000 bound objects (re-solve step 4's record).
+        // Bytes per frame at 4,000 bound objects (re-solve step 4's record).
         let bytes: usize =
             (pre.touches.iter().chain(&post.touches)).map(|t| 16 * (t.touched.len() + t.reads.len())).sum();
         eprintln!("touch record: {bytes} bytes for frame 1 ({} objects)", n);
@@ -1115,5 +1116,24 @@ fn a_system_that_declares_reads_other_flags_its_script() {
         let (pre, post) = w.frame(2);
         assert_eq!(pre.touches, touch(&[a], &[]));
         assert_eq!(post.touches, [Touch { script: KEY, reads_other: true, touched: vec![n], reads: vec![] }]);
+    });
+}
+
+/// Once the objects scripts made pass half of what the world may hold, another script's objects can decide whether this
+/// one's create goes ahead, so a script that makes any reads beyond what it is bound to (3.5a).
+#[test]
+fn near_the_worlds_limit_a_script_that_makes_objects_reads_the_world() {
+    big_stack(|| {
+        let half = pe_world::script::MAX_SCRIPT_OBJECTS / 2;
+        for (tagged, reads) in [(half - 1, false), (half, true)] {
+            let mut w = World::new(RunSettings::default());
+            w.object(1, &[("Spawner", le(&[1, 0], &[4, 4]))]);
+            for n in 1..tagged {
+                w.object(1_000 + u128::from(n), &[]);
+            }
+            let (pre, _) = w.frame(1);
+            assert_eq!(pre.created.len(), 1);
+            assert_eq!(pre.touches[0].reads_other, reads, "with {tagged} objects");
+        }
     });
 }

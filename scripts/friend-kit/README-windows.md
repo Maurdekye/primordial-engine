@@ -31,14 +31,42 @@ In PowerShell, in this folder:
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ```
 
-It opens a session of your own on the flat plane, in VR, with the menu open. There are no invite codes any more:
+It starts in your home, in VR. The left controller's menu button opens the menu; in the window, it's **Tab**. The test
+course and the tower game open from the menu, on the page that lists domains: press **Open** beside one, then press it
+again. Each starts fresh every time, and nothing you do there is saved. Your home is saved first, and is as you left it
+when you go back.
+
+**To play with a friend,** open the test course first. There are no invite codes any more:
 the friend joins by this PC's **address**. Over Tailscale that's this PC's tailnet IP (`tailscale ip -4` prints it;
 it starts `100.`), and the port is 24642. You'll see "<player> is joining by your address…" and then "<player> joined
-the session." in this window and in VR. The spawn panel beside the menu makes boxes, spheres, capsules and stacks.
+the session." in this window and in VR. In the test course, the spawn panel
+beside the menu makes boxes, spheres, capsules and stacks.
 
-Who may join is on the menu's **Sessions** page: a new domain starts at **LAN and VPN** (Tailscale counts), and this
-PC keeps your last choice for every domain it opens. **Closed** means nobody can join. Anyone who can reach this PC's
-address on the network it allows can join, and every player who joins is an admin.
+To have a friend in your home, go there, switch **Private** off (menu, **Domains**, **Access**), let them join, and switch
+it on again. They stay invited. Your home
+takes only players on your own networks (Tailscale counts), unless you set **Network** to Anyone there.
+
+> **New domains are open to anyone on the internet.** The test course, the tower game and any other domain you open can
+> be joined by anyone who can reach this PC's address, without asking you. A visitor has the same rights as you there.
+> They can:
+>
+> - add, change and delete anything that isn't protected
+> - add scripts, which your PC compiles and runs
+> - hear you while your microphone is on (it starts on)
+> - see your name: your Steam name, else your PC's account name, else the PC's own name
+> - change who may join, so they can open the domain again after you've closed it
+> - remove you from the domain, while the menu has no button yet for you to remove them
+>
+> **To change it,** open the menu, then **Domains**, then **Access**. **Network: LAN and VPN** takes only players on your
+> own networks (Tailscale counts), and **Joinable: Off** lets nobody in. Both apply to new visitors only: someone who is
+> already in stays. This PC keeps your last choice for the domains you open later. **Mic** in the menu turns your
+> microphone off.
+>
+> **Your home is different.** It starts Private, so only players you invite can join it, and it stays at LAN and VPN
+> unless you choose Anyone while you're in it. A player you've let into it can change both too; Private is then kept as
+> they left it, the network level only for that visit.
+>
+> Worlds made by other players can contain flashing lights. If you're sensitive to them, enter unknown domains with care.
 
 The left controller's menu button opens and closes the menu. **Quit** in the menu asks once more before it quits, or
 type `quit` in this window. After **New session** or **Join** in the menu, the program restarts itself, and this
@@ -46,6 +74,14 @@ window stays until the last run ends.
 
 Other ways: `-Window` (the desktop window, no VR), `-Headless` (no window, a check), `-Join <address>` (join
 someone else's session at that address, an IP or a name). Any other pe-app option passes through.
+
+The same menu page restarts the game in VR or on the desktop, picks the VR program (SteamVR, Virtual Desktop and so
+on) for the next start, sets the game's sound, and opens the logs folder.
+
+**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under Settings (Configuration in
+the new menu), then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
+identity file, for programs on this machine only. Other players can name objects in ways your agent might read as
+instructions, so turn it on only while you use it.
 
 ## Known limits
 

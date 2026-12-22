@@ -49,6 +49,7 @@ fn main() {
     add(4, [0.15, 0.4, -3.6], Shape::Capsule { radius: 0.15, half_height: 0.25 }, [0.25, 0.7, 0.3, 1.0], 0.0, 0.5);
     add(5, [-0.1, 0.15, -2.3], Shape::Box { half_extents: [0.15, 0.15, 0.15] }, [0.9, 0.75, 0.3, 1.0], 1.0, 0.25);
     s.lights.push(pe_render::scene::LightItem {
+        id: ObjectId::NONE,
         pose: WorldPose { pos: at([0.8, 0.8, -2.0]), rot: DQuat::IDENTITY },
         light: Light { kind: LightKind::Point, color: [1.0, 0.6, 0.3], intensity: 1.2, range: 4.0 },
     });
