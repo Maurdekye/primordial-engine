@@ -861,8 +861,12 @@ median, 95th percentile and maximum. The steps are the time outside the frame (e
 `xrWaitFrame`, `xrBeginFrame`, the input reads, the image acquire, `xrWaitSwapchainImage`, the views and hands at
 the display time, the sink's drawing, the release, `xrEndFrame` and the sink's after-frame work. At teardown a line
 gives the run's mean and maximum per step, with how many frames each took 5 ms or more. A slow frame then shows
-which call waited (the friend's 55 ms frames on Linux/WiVRn, 2026-11-26). It is off by default and changes nothing
-the session does.
+which call waited (the friend's 55 ms frames on Linux/WiVRn, 2026-11-26). A frame that takes 1.5 display periods or
+more, counting the gap before it (a refresh the runtime showed without a new image), also gets a line of its own,
+`frame over budget:`, with each step's time and its Unix time, at most 10 a second, and each window's line ends with
+how many frames were over budget and how many got a line. With the tick trace's Unix time, a hitch can be matched to
+the simulation tick it overlapped (the 12-21 test's point 14). It is off by default and changes nothing the session
+does.
 
 From plan M1:
 - the frame time per period, at the rate Virtual Desktop gives, with 500 balls and one remote hand at 60 ms one-way

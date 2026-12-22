@@ -458,7 +458,12 @@ impl<B: Backend> XrSession<B> {
         progress.times.add(Phase::Outside, self.phases.outside(start));
         match self.frame(sink, &mut progress) {
             Ok(()) => {
+                let period = u64::try_from(self.counters.last_display_period_ns).unwrap_or(0);
+                self.phases.set_period(Duration::from_nanos(period));
                 if let Some(line) = self.phases.frame(progress.times, start, Instant::now()) {
+                    diag::emit(&line);
+                }
+                if let Some(line) = self.phases.take_over_line() {
                     diag::emit(&line);
                 }
                 self.last_good = Some(self.backend.now());

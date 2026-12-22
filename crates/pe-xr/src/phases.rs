@@ -1,7 +1,10 @@
 //! Frame-phase timing for the diagnostic log (spec 10.3): how long each step of a display frame took on the CPU, so a
 //! frame that runs long shows where it waited. The session times each step of `XrSession::frame` and, with
 //! `PE_XR_LOG=1`, writes one line every [`WINDOW`] with each step's median, 95th percentile and maximum, and one line
-//! for the whole run at teardown. It never changes what the session does.
+//! for the whole run at teardown. A frame over budget (at least [`OVER_BUDGET`] display periods, so a refresh was
+//! missed) also gets a line of its own with each step's time and its Unix time, up to [`OVER_LINES_PER_S`] a second,
+//! so a hitch can be matched against the tick trace (the 12-21 test's point 14, @engine-architect). It never changes
+//! what the session does.
 
 use std::time::{Duration, Instant};
 
@@ -72,6 +75,12 @@ pub const WINDOW: Duration = Duration::from_secs(5);
 /// A step at or over this counts as slow in the run's line.
 pub const SLOW: Duration = Duration::from_millis(5);
 
+/// A frame at or over this many display periods is over budget: the runtime showed a refresh without a new image.
+pub const OVER_BUDGET: f64 = 1.5;
+
+/// The most over-budget frames given a line of their own each second; the window's line counts them all.
+pub const OVER_LINES_PER_S: u32 = 10;
+
 /// One frame's times, filled as the frame runs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameTimes {
@@ -112,6 +121,16 @@ pub struct Phases {
     run_frames: u64,
     /// When the last frame ended, for [`Phase::Outside`].
     last_end: Option<Instant>,
+    /// The runtime's display period ([`Phases::set_period`]); no frame is over budget without one.
+    period: Option<Duration>,
+    /// The last over-budget frame's line, until [`Phases::take_over_line`] takes it.
+    over_line: Option<String>,
+    /// The window's over-budget frames, and how many of them got a line.
+    window_over: u64,
+    window_over_logged: u64,
+    /// The second the over-budget lines are being counted in, and how many it gave.
+    over_second: Option<Instant>,
+    over_in_second: u32,
 }
 
 impl Phases {
@@ -124,7 +143,23 @@ impl Phases {
             run_total: RunPhase::default(),
             run_frames: 0,
             last_end: None,
+            period: None,
+            over_line: None,
+            window_over: 0,
+            window_over_logged: 0,
+            over_second: None,
+            over_in_second: 0,
         }
+    }
+
+    /// The runtime's predicted display period (`xrWaitFrame`'s); zero leaves it unknown.
+    pub fn set_period(&mut self, period: Duration) {
+        self.period = (!period.is_zero()).then_some(period);
+    }
+
+    /// The line of the last frame that ran over budget, if it got one and nothing has taken it yet.
+    pub fn take_over_line(&mut self) -> Option<String> {
+        self.over_line.take()
     }
 
     pub fn on(&self) -> bool {
@@ -152,12 +187,36 @@ impl Phases {
         self.run_total.max = self.run_total.max.max(t.total);
         self.run_total.slow += u64::from(t.total >= SLOW);
         self.run_frames += 1;
+        // The gap before the frame counts too: a hitch outside `XrSession::frame` delays the next `xrWaitFrame` and
+        // misses a refresh as surely as one inside it (@design-reviewer's Low 1 on fix F).
+        let span = t.total + t.d[Phase::Outside as usize];
+        if let Some(period) = self.period
+            && span.as_secs_f64() >= OVER_BUDGET * period.as_secs_f64()
+        {
+            self.window_over += 1;
+            let second = *self.over_second.get_or_insert(start);
+            if start.saturating_duration_since(second) >= Duration::from_secs(1) {
+                self.over_second = Some(start);
+                self.over_in_second = 0;
+            }
+            if self.over_in_second < OVER_LINES_PER_S {
+                self.over_in_second += 1;
+                self.window_over_logged += 1;
+                self.over_line = Some(over_line(&t, span, period));
+            }
+        }
         self.window.push(t);
         let since = *self.window_start.get_or_insert(start);
         if end.saturating_duration_since(since) < WINDOW {
             return None;
         }
-        let line = window_line(&self.window, end.saturating_duration_since(since));
+        let line = format!(
+            "{}, over budget {} ({} logged)",
+            window_line(&self.window, end.saturating_duration_since(since)),
+            self.window_over,
+            self.window_over_logged
+        );
+        (self.window_over, self.window_over_logged) = (0, 0);
         self.window.clear();
         self.window_start = Some(end);
         Some(line)
@@ -192,6 +251,20 @@ fn spread(mut v: Vec<Duration>) -> (f64, f64, f64) {
     (at(0.5), at(0.95), ms(v[v.len() - 1]))
 }
 
+/// An over-budget frame's line: its time with the gap before it, the period, its Unix time and each step's time.
+fn over_line(t: &FrameTimes, span: Duration, period: Duration) -> String {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let parts: Vec<String> = Phase::ALL.iter().map(|p| format!("{} {:.2}", p.name(), ms(t.d[*p as usize]))).collect();
+    format!(
+        "frame over budget: {:.2} ms with the gap before it, against a {:.2} ms display period, at Unix time \
+         {:.3}; ms: {}",
+        ms(span),
+        ms(period),
+        unix.as_secs_f64(),
+        parts.join(", ")
+    )
+}
+
 fn window_line(frames: &[FrameTimes], span: Duration) -> String {
     let one = |name: &str, v: Vec<Duration>| {
         let (p50, p95, max) = spread(v);
@@ -224,6 +297,79 @@ mod tests {
         t.add(Phase::Render, Duration::from_millis(50));
         assert_eq!(p.frame(t, base, at(base, 6000)), None);
         assert_eq!(p.run_line(), None);
+    }
+
+    /// One frame of `total_ms` starting at `start_ms`, with `render_ms` of it in the render.
+    fn one(p: &mut Phases, base: Instant, start_ms: u64, total_ms: u64, render_ms: u64) -> Option<String> {
+        let mut t = FrameTimes::default();
+        t.add(Phase::Render, Duration::from_millis(render_ms));
+        p.frame(t, at(base, start_ms), at(base, start_ms + total_ms))
+    }
+
+    /// (12-21 point 14) A frame of 1.5 display periods or more gets a line of its own, with each step and its Unix
+    /// time; one under it gets none, and neither does any frame before the period is known.
+    #[test]
+    fn a_frame_over_budget_gets_its_own_line_with_each_step() {
+        let mut p = Phases::new(true);
+        let base = Instant::now();
+        one(&mut p, base, 0, 30, 25);
+        assert_eq!(p.take_over_line(), None, "no period known yet");
+        p.set_period(Duration::from_micros(8_333));
+        one(&mut p, base, 40, 12, 3);
+        assert_eq!(p.take_over_line(), None, "12 ms is under 1.5 periods of 8.3 ms");
+        one(&mut p, base, 60, 30, 25);
+        let l = p.take_over_line().expect("30 ms is over budget");
+        let head = "frame over budget: 30.00 ms with the gap before it, against a 8.33 ms display period, at Unix \
+                    time ";
+        assert!(l.starts_with(head), "{l}");
+        assert!(l.contains("; ms: outside 0.00, wait 0.00, "), "{l}");
+        assert!(l.contains("render 25.00"), "{l}");
+        assert_eq!(p.take_over_line(), None, "taken once");
+    }
+
+    /// (@design-reviewer's Low 1) A gap outside the frame that misses a refresh makes the frame over budget, though
+    /// the frame itself was short; the line shows the gap as `outside`.
+    #[test]
+    fn a_gap_outside_the_frame_that_misses_a_refresh_is_over_budget_too() {
+        let mut p = Phases::new(true);
+        p.set_period(Duration::from_micros(8_333));
+        let base = Instant::now();
+        let mut t = FrameTimes::default();
+        t.add(Phase::Outside, Duration::from_millis(20));
+        t.add(Phase::Render, Duration::from_millis(3));
+        p.frame(t, at(base, 20), at(base, 25));
+        let l = p.take_over_line().expect("20 ms outside and 5 ms inside is over budget");
+        assert!(l.starts_with("frame over budget: 25.00 ms with the gap before it, "), "{l}");
+        assert!(l.contains("; ms: outside 20.00, "), "{l}");
+    }
+
+    /// At most `OVER_LINES_PER_S` lines a second; the window's line counts every over-budget frame and how many got
+    /// one.
+    #[test]
+    fn over_budget_lines_are_capped_per_second_and_the_window_counts_them_all() {
+        let mut p = Phases::new(true);
+        p.set_period(Duration::from_micros(8_333));
+        let base = Instant::now();
+        let (mut lines, mut windows) = (0, Vec::new());
+        // 30 over-budget frames of 20 ms in the first 0.6 s, then 8 ms frames to the window's end and past it.
+        let mut t0 = 0;
+        for _ in 0..30 {
+            if let Some(w) = one(&mut p, base, t0, 20, 15) {
+                windows.push(w);
+            }
+            lines += usize::from(p.take_over_line().is_some());
+            t0 += 20;
+        }
+        while t0 < 5_100 {
+            if let Some(w) = one(&mut p, base, t0, 8, 2) {
+                windows.push(w);
+            }
+            lines += usize::from(p.take_over_line().is_some());
+            t0 += 8;
+        }
+        assert_eq!(lines, OVER_LINES_PER_S as usize, "capped in the first second");
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert!(windows[0].ends_with(", over budget 30 (10 logged)"), "{}", windows[0]);
     }
 
     #[test]

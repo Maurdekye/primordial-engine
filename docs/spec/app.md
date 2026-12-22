@@ -464,7 +464,8 @@ then arrive above the cuts' frames, are never void as late, and cost the receive
 
 ### 3.3 The shown present (B): the simulation at the moment the headset shows
 
-**Optional, off by default** (the user, 2026-12-09 12:52Z: "lets make it optional and turn it off for now, i want to
+**Optional, on by default** (the user, 2026-12-21 20:56Z: "also enable the vr sim-ahead by defsult"; it was off by
+default from 2026-12-09 12:52Z as the user's trial: "lets make it optional and turn it off for now, i want to
 see if the delay is a problem for gameplay";
 @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio).
 - **The switch** (`crate::shown::simulate_ahead`) is local: the dash's Settings page ("Simulate ahead (VR)"), the
@@ -954,13 +955,17 @@ with @fable-reviewer's refinements, and):
      (`refused`), the frames step 2 thinned while backlogged (`thinned`, F3 S1) and the ticks that published no view
      (`unpublished`)), and a `long`
      line for each tick over `PE_TICK_TRACE_MS` milliseconds
-     (default 50), with every phase of it. Each line also gives the thread's CPU time beside its wall time, to tell a
-     tick that worked from one that waited (descheduled, or blocked on a lock or the disk). Between ticks, `loop_ms`
-     is the loop's own work after a tick (the console's lines, the quit's shared state), where a blocked console
-     write (a selection in a QuickEdit console) shows, and `late_ms` how long past the end of its wait the next tick
-     started, where a thread woken late shows (@design-reviewer's L1 on 108458b9); either one over the threshold
-     also writes a `long` line. Off, a tick pays one branch. Windows counts thread time in clock ticks (about
-     15.6 ms), so CPU time is coarse for short ticks.
+     (default 50), with every phase of it. At most 10 `long` lines under 50 ms are written a second; a `dropped` line
+     just before that second's `sec` line counts the rest. A tick of 50 ms or more always gets its line, and a
+     threshold of 0 writes every tick. The lines are buffered and written once a second, with the `sec` line, so a
+     process that crashes, is killed or exits at once (a second Ctrl+C) loses up to its last second of them. Each line
+     also gives the thread's CPU time beside its wall time, to tell a tick that worked from one that waited
+     (descheduled, or blocked on a lock or the disk). Between ticks, `loop_ms` is the loop's own work after a tick
+     (the console's lines, the quit's shared state), where a blocked console write (a selection in a QuickEdit
+     console) shows, and `late_ms` how long past the end of its wait the next tick started, where a thread woken late
+     shows (@design-reviewer's L1 on 108458b9); either one over the threshold also writes a `long` line. Off, a tick
+     pays one branch. Windows counts thread time in clock ticks (about 15.6 ms), so CPU time is coarse for short
+     ticks.
    - **The cut log** (`PE_CUT_LOG=<file>`, `crate::cutlog`; the pull-ahead plan's 1.2, for the M1 acceptance "the
      demo's script, with both machines' roots logged at every cut"). Off unless the variable names a file, and then
      the simulation thread writes a new one, never overwriting. A `#` line gives the Unix time it opened, then each
@@ -1263,8 +1268,11 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   the wrist button in VR while the left wrist is tracked, and at the top of the window. It shows with or without the
   menu. With `PE_XR_LOG=1` (the kit sets it), the VR sink also logs every 5 s pe-render's CPU time per frame
   (reading back the GPU timer, preparing, recording, `queue.submit`), the GPU time, the views the simulation
-  published, the frames they re-simulated, and the overlay textures made and written. A line for the run comes at
-  the end, beside pe-xr's frame phases (xr.md 10.4).
+  published, the frames they re-simulated, and the overlay textures made and written, then the display layer's
+  corrections, extrapolation misses, frames drawn past the newest view and jumps out of view in that window. A line
+  for the run comes at the end, beside pe-xr's frame phases and over-budget frames (xr.md 10.4). The kit also sets
+  `PE_TICK_TRACE_MS=12`, so the tick trace has `long` lines for ticks that can cost a 90-120 Hz headset a frame (at
+  most 10 a second under 50 ms, the rest counted; every one of 50 ms or more).
 - **The lag readout** (v0.1.1, crate::lag; the user's ask, @ticket:primordial-engine/v0-1-1-lag-indicator-with-mspt-tps-ticks-behind-i):
   under the frame-rate count, one line per value, value first, each in a traffic-light text colour (green, yellow,
   red; pe-render's `Tone`, distinct from the inspector's purple and the agents' teal). A red line ends in " !", so it

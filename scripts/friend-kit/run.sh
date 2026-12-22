@@ -94,6 +94,8 @@ report > "$logs/system.txt" 2>&1
 cat "$logs/system.txt"
 
 export PE_XR_LOG=1 PE_CUT_LOG="$logs/cuts.txt" PE_TICK_TRACE="$logs/trace.txt"
+# A tick trace line for every tick over 12 ms, which can cost a 90-120 Hz headset a frame (12-21 point 14).
+export PE_TICK_TRACE_MS="${PE_TICK_TRACE_MS:-12}"
 # This player's own head and stick each frame, for tuning the Move coalescing on a real walk (the user's request).
 [ "${PE_RECORD_MOVES:-}" = 1 ] && export PE_MOVE_LOG="$logs/moves.txt"
 # A Steam Audio trial kit carries libphonon.so; a build without the trial feature ignores these.

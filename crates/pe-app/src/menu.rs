@@ -2042,23 +2042,23 @@ mod tests {
         assert!(!shown());
     }
 
-    /// And VR's simulate-ahead (crate::shown, the user's option of 2026-12-09): off by default, on and off from
-    /// Settings. (The only test that touches the process's switch; it leaves it off.)
+    /// And VR's simulate-ahead (crate::shown): on by default (the user, 2026-12-21, after the 2026-12-09 off-by-default
+    /// trial), off and on again from Settings. (The only test that touches the process's switch; it leaves it on.)
     #[test]
-    fn the_settings_page_switches_simulate_ahead_off_by_default() {
+    fn the_settings_page_switches_simulate_ahead_on_by_default() {
         use std::sync::atomic::Ordering;
         let (mut m, _) = opener(Ok(String::new()), true);
         let on = || crate::shown::simulate_ahead().load(Ordering::Relaxed);
-        assert!(!on(), "off by default");
+        assert!(on(), "on by default");
         let label = |m: &Menu| m.page_of(Section::Settings, 1_000).buttons[3].label.clone();
-        assert_eq!(label(&m), "Simulate ahead (VR): off");
-        m.press(id::AHEAD);
-        assert!(on());
         assert_eq!(label(&m), "Simulate ahead (VR): on");
-        assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead on")), "{:?}", m.message);
         m.press(id::AHEAD);
         assert!(!on());
+        assert_eq!(label(&m), "Simulate ahead (VR): off");
         assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead off")), "{:?}", m.message);
+        m.press(id::AHEAD);
+        assert!(on());
+        assert!(m.message.as_deref().is_some_and(|s| s.starts_with("Simulate ahead on")), "{:?}", m.message);
     }
 
     /// The menu's log lines.

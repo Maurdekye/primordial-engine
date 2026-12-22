@@ -28,7 +28,7 @@
 //! `L_max` (render.md 7; @shader-reviewer's nit on 197fc122). Every run ends by printing the
 //! presenter's counters (`display:`), and a VR run the measured display lead too.
 //!
-//! `--simulate-ahead on|off` sets VR's simulate-ahead at start (pe_app::shown, B; off by default, the user 2026-12-09):
+//! `--simulate-ahead on|off` sets VR's simulate-ahead at start (pe_app::shown, B; on by default, the user 2026-12-21):
 //! on, VR draws Shown and the simulation runs to the moment the headset shows; off, VR draws Present at two simulation
 //! frames. The dash's Settings page and the console's `ahead on|off` switch it while running. `--drawn-time` overrides
 //! both, and then the switch changes nothing.
@@ -618,7 +618,8 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 }
                 continue;
             }
-            // `ahead on|off`: VR's simulate-ahead (pe_app::shown, the user's 2026-12-09 option, off by default).
+            // `ahead on|off`: VR's simulate-ahead (pe_app::shown, the user's 2026-12-09 option, on by default since
+            // 2026-12-21).
             if let Some(said) = pe_app::shown::on_command(line) {
                 match said {
                     Ok(said) => pe_app::out!("{said}"),
