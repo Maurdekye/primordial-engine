@@ -2015,7 +2015,7 @@ harness, without scripts [V `crates/pe-replica/src/mock.rs`].
     leaves); `root_with(&leaves)`, `root()` with the given objects' leaves (a masked copy's unreached objects take the
     replaced history's); `leaves_of(&saved)`, every object's leaf in a snapshot; and `copy_objects_from(&saved, &ids)`,
     which makes `ids`' objects the snapshot's and changes nothing else (the unreached objects at the handover at P0).
-- **For the view and pe-api:** `view_objects()`, and `view_mark()`, `view_changed(&mark)` and `view_some(&ids)` to build
+- **For the view and pe-api:** `view_objects()`, and `view_mark(again)`, `view_changed(&mark)` and `view_some(&ids)` to build
   only what changed (7), and `snapshot(final_frame)` and `snapshot_of(&saved,
   final_frame)`, the read-only snapshots behind `world_snapshot` and `agreed_snapshot` (8).
 - **For scripts** (8.2): `scripted()`, whether the world has module rows; `set_local(member)`, the local member, whose

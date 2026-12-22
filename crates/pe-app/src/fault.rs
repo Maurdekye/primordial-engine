@@ -405,8 +405,8 @@ impl WorldModel for FaultWorld {
     fn view_objects(&self) -> Vec<ViewObject> {
         self.inner.view_objects()
     }
-    fn view_mark(&self) -> Option<ViewMark> {
-        self.inner.view_mark()
+    fn view_mark(&self, again: Option<&[ObjectId]>) -> Option<ViewMark> {
+        self.inner.view_mark(again)
     }
     fn view_changed(&self, mark: &ViewMark) -> Option<Vec<ObjectId>> {
         self.inner.view_changed(mark)

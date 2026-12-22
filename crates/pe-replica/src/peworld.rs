@@ -1077,11 +1077,15 @@ impl WorldModel for PeWorld {
         self.view_each(ids)
     }
 
-    fn view_mark(&self) -> Option<ViewMark> {
+    fn view_mark(&self, again: Option<&[ObjectId]>) -> Option<ViewMark> {
         let held = self.world.claims().map(|(object, _)| object).collect();
         let s = self.world.store();
         let unread = |id: &ObjectId| s.get::<Name>(*id).is_some_and(|n| self.world.blobs().get(&n.text).is_none());
-        let unread = s.iter::<File>().map(|(id, _)| id).filter(unread).collect();
+        // Stored bytes stay, so a file that isn't in `again` is still read. It holds every file unread at the last mark.
+        let unread = match again {
+            Some(again) => again.iter().copied().filter(|id| s.has::<File>(*id)).filter(unread).collect(),
+            None => s.iter::<File>().map(|(id, _)| id).filter(unread).collect(),
+        };
         Some(Box::new(Marked { rows: s.keep_rows(&NOT_DRAWN), held, unread }))
     }
 

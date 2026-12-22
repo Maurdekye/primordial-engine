@@ -10217,7 +10217,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let again = self.built_again();
         let whole = again.is_none();
         // Before anything is built: a file's name that comes in between is then built again by the next publication.
-        let mark = if self.config.keep_view { self.world.view_mark() } else { None };
+        let mark = if self.config.keep_view { self.world.view_mark(again.as_deref()) } else { None };
         let anew = (self.config.check_kept_view && !whole).then(|| self.whole_list(&rows).0);
         let (objects, dressed) = match again {
             None => self.whole_list(&rows),

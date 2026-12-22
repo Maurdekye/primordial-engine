@@ -634,8 +634,10 @@ pub trait WorldModel: Send {
 
     /// Its state now, to find later what the view must draw anew ([`Self::view_changed`]): cheap to take and to hold.
     /// `None`, the default, keeps nothing, so every view is built whole. The replica takes it before it builds the view,
-    /// so what this machine fetches in between counts as changed the next time.
-    fn view_mark(&self) -> Option<ViewMark> {
+    /// so what this machine fetches in between counts as changed the next time. `again` holds at least what
+    /// [`Self::view_changed`] gives now for the last mark, so the new one needn't look at any other object; `None` if
+    /// that isn't known.
+    fn view_mark(&self, _again: Option<&[ObjectId]>) -> Option<ViewMark> {
         None
     }
     /// Every object whose entry in [`Self::view_objects`] may differ from the one at `mark`, or is only in one of the
