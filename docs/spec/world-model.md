@@ -1657,7 +1657,9 @@ schema hash ‖ instance ‖ row version ‖ canonical row bytes)`
   write sets (a row put or dropped, a version set, a row handed out mutably, a whole column handed out marks every
   object in it, a destroyed subtree), and a restore from a pe-sim `Snapshot` marks everything. `World::object_hash`
   uses a leaf that is not stale and computes the others; `World::refresh_tree_cache` (pe-replica's call, at cuts)
-  stores the stale ones. Marks are per object, not per block. The trie's inner nodes are rebuilt for each root, not
+  stores the stale ones. Marks are per object, not per block. A session's own line may go for hours without a refresh
+  (replica.md, a signature frame's root off the step), so past twice the live objects and stored hashes, and 1,024 more,
+  the marks of objects that are gone and have no stored hash are forgotten. The trie's inner nodes are rebuilt for each root, not
   cached: measured on a 507-object pit, a root takes 4.7 ms from scratch and 0.34 ms with every leaf cached, most
   of it the trie [V `root_cost`, release, rough]. Caching inner nodes is left until a measurement asks for it.
   pe-world's `write_physics` overwrites only the `BodyState` rows whose bytes changed when the bodies are the
