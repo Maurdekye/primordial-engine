@@ -1643,8 +1643,9 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     lowest frame anything may still read or be asked for, the lowest of:
     1. the present less `merge_window_s` and 60 s: an image may be that old when it is chosen, and is pulled and
        imported before the entries above it are asked for;
-    2. the replica's tail (`keep_from`), and what a late entry's re-run still reads (`rerun_reads_from`, S2 v1.38): a
-       history job reads up from a fetched image below the tail, so the tail alone would let its log go;
+    2. the replica's tail (`keep_from`), and what is still read below it (`rerun_reads_from`, S2 v1.38): a history job reads
+       up from a fetched image below the tail, and after a long absence the records still to be told final are read a few a
+       tick while the tail has jumped ahead. The tail alone would let their log go;
     3. each present member's horizon here. A silent member stays present, so its whole absence stays, with no limit (the
        user's rule), until it is back, leaves or is kicked;
     4. per present member and other author's chain, the first entry the member may lack: the one past its receipt (its
