@@ -1446,7 +1446,13 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     `a_late_entry_from_before_a_kick_is_taken_alike_with_the_key_back_or_gone`]. The horizon never goes back. A chain
     held through the head its author last announced counts from the announcement's next-stamp frame instead, and a
     chain the author announced that isn't held at all counts from its admission; this member's own chains count from
-    its own next-stamp frame (P2-3, below).
+    its own next-stamp frame (P2-3, below), except across a gap (M3 A8). A re-base below entries that have left memory
+    leaves one in the member's own chain, and its horizon stays where that chain stops linking until the gap fills: were
+    it passed, a re-run would read those frames as whole and build a world without what this player did. The gap is
+    asked of the other members, best holders first, and never given up. If nobody holds it, the member's settled frame
+    stays there, it signs no frame above, and it reports the stalled relink after 30 s (row
+    `a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame`). Its own chains from before its
+    current admission don't hold it: no announcement names them any more.
   - *An unfilled hole* (M2's written limit; @coordinator-opus's rulings of 2026-12-16 and 12-17, with
     @engine-architect and @fable-reviewer). An author that signs an entry over a hole on its own chain, stamped below
     its announced next-stamp frame, and never fills the hole has broken its promise: every member holding that entry

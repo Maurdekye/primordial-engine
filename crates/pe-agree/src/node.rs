@@ -1255,8 +1255,8 @@ impl Node {
         let mut low: Option<Frame> = None;
         let keys = self.log.keys();
         if *m == self.me {
-            // This member's own entries are all here, and it stamps none below its next-stamp frame (P2-3).
-            return self.own_next();
+            // It stamps none below its next-stamp frame (P2-3), and holds its own but for a gap a re-base left.
+            return self.own_held_through();
         }
         let mut any = false;
         let admitted = Some(self.opened_at(m));
@@ -1351,6 +1351,32 @@ impl Node {
 }
 
 impl Node {
+    /// (M3 A8, own-chain) The chains this member signed on since it became a member, each with its last signed seq.
+    fn own_signed(&self) -> impl Iterator<Item = (ChainKey, u64)> + '_ {
+        self.my_head.iter().map(|(k, seq, _)| (*k, *seq))
+    }
+
+    /// (M3 A8, own-chain) This member's own horizon: its next-stamp frame, but no higher than where one of its own
+    /// chains stops linking short of what it signed. A re-base below entries that have left memory leaves such a gap:
+    /// were it passed, a re-run would be given those frames as whole and build a world without what this player did.
+    /// Only a gap holds it, or a tail the link budget parked: a twin's branch that won a fork of its chain doesn't.
+    fn own_held_through(&self) -> Frame {
+        let floor = self.opened_at(&self.me);
+        let short = self.own_signed().filter_map(|(key, signed)| {
+            let linked = self.linked_seq(&key);
+            if linked >= signed {
+                return None;
+            }
+            let (next, head) = (linked.saturating_add(1), self.pred_head.get(&key).map(|(_, id)| *id));
+            if !self.log.ids_at(&key, next).is_empty() && self.log.next_at(&key, next, head).is_empty() {
+                return None;
+            }
+            let at = head.and_then(|id| self.log.get(&key, &id)).map(|e| e.entry.stamp);
+            Some(at.map_or(floor, |h| h.max(floor)))
+        });
+        short.fold(self.own_next(), Frame::min)
+    }
+
     pub fn new(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
         Node::build(cfg, signer, verifier, now)
     }
@@ -1423,7 +1449,12 @@ impl Node {
         // still out of reach, so an entry is never both held back and in effect.
         self.held_ahead.clear();
         // Each chain's seq linked before the re-base: it relinks through these before the present set may change.
-        let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
+        // One that hasn't since an earlier re-base owes that one's seq still (M3 A8, own-chain).
+        let mut targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
+        for (k, seq) in self.relinking.iter().flat_map(|r| &r.short) {
+            let t = targets.entry(*k).or_insert(*seq);
+            *t = (*t).max(*seq);
+        }
         self.pred_head.clear();
         self.past_forks.clear();
         self.kept_places.clear();
@@ -2559,7 +2590,13 @@ impl Node {
             .iter()
             .filter(|m| **m != self.me && **m != author)
             .map(|m| {
-                let holds = self.vote_heads.get(&(*m, author)).is_some_and(|(c, s)| *c == chain && *s >= seq);
+                // This member's own chains by the receipts, which keep every chain ([`Node::note_vote_head`] skips them).
+                let holds = if author == self.me {
+                    let key = ChainKey { author, chain };
+                    self.receipts.get(m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq)
+                } else {
+                    self.vote_heads.get(&(*m, author)).is_some_and(|(c, s)| *c == chain && *s >= seq)
+                };
                 (!holds, self.link_rank(m), *m)
             })
             .collect();
@@ -2570,14 +2607,17 @@ impl Node {
     /// Who a range ask for `key` from `next` goes to on try `tries` ((A')): the author alone while its link is
     /// healthy and something beyond the gap came; else (and on a retry) the author and `ASK_PEERS` holders, the next
     /// ones on each retry.
+    ///
+    /// (M3 A8, own-chain) A gap in this member's own chain is asked of the holders alone, from the first try.
     fn ask_targets(&self, key: ChainKey, next: u64, tries: u32, vote_only: bool) -> Vec<MemberKey> {
+        let own = key.author == self.me;
         // A hole only votes claim asks peers too only while the author is also quiet here: a reachable author's own
         // answer comes from its own-chain serving bucket, while peers serve a requester at one author's rate across
         // every chain it asks them for (@design-reviewer), which after a blackout of everyone drained backlogs too
         // slowly for the leader's cap wait.
         let quiet = self.silent_ns(&key.author) > RELAY_QUIET_NS;
-        let mut to = vec![key.author];
-        if tries > 0 || (vote_only && quiet) || self.degraded(&key.author) {
+        let mut to = if own { Vec::new() } else { vec![key.author] };
+        if own || tries > 0 || (vote_only && quiet) || self.degraded(&key.author) {
             let peers = self.holders_by_link(key.author, key.chain, next);
             if !peers.is_empty() {
                 let k = peers.len();
@@ -2802,9 +2842,8 @@ impl Node {
         let keys: std::collections::BTreeSet<ChainKey> =
             self.seen_high.keys().chain(self.vote_high.keys()).copied().chain(announced).collect();
         for key in &keys {
-            if key.author == self.me {
-                continue;
-            }
+            // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
+            // back in a new process holds its old chain only as far as its base names it. In play they have none.
             let checked = self.seen_high.get(key).copied().unwrap_or(0);
             let high = self.range_high(key);
             let next = self.linked_seq(key) + 1;
@@ -2885,7 +2924,9 @@ impl Node {
         }
         for (key, next, count, tries, vote_only) in asks {
             // A gap that needed asking for: this author's link to this member drops entries ((A'), scale fix 5.1).
-            self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
+            if key.author != self.me {
+                self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
+            }
             self.gap_since.remove(&key);
             self.range_asked.insert(key, (next, now, tries));
             // The lowest hole, then every other hole above it in the same round (v0.1.3 P2-3): under loss a chain's
