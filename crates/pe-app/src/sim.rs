@@ -12110,8 +12110,8 @@ pub(crate) mod tests {
             "B's pairs end catching up, not desynced: {:?}",
             seen.b_out_pairs
         );
-        let told =
-            seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(crate::join::NO_HISTORY_KEEPER));
+        let why = crate::leave::capitalized(crate::join::NO_HISTORY_KEEPER.to_string());
+        let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(&why));
         assert!(told, "B's player wasn't told why its world parts: {:?}", seen.b_notices);
         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
     }
@@ -14382,8 +14382,8 @@ pub(crate) mod tests {
         assert_eq!(b.failed_take, Some(None), "the first take failed, and no desync reason was set");
         assert_eq!(b.stats.takes_failed, 1, "one failed take: {:?}", b.diverge);
         assert!(b.diverge.takes_failed >= 1, "pe-diverge heard it failed: {:?}", b.diverge);
-        let keeper = crate::join::NO_HISTORY_KEEPER;
-        assert!(!b.notices.iter().any(|n| n.contains(keeper)), "no missing-history notice: {:?}", b.notices);
+        let keeper = crate::leave::capitalized(crate::join::NO_HISTORY_KEEPER.to_string());
+        assert!(!b.notices.iter().any(|n| n.contains(&keeper)), "no missing-history notice: {:?}", b.notices);
     }
 
     /// The same with member 0's hand holding a ball through the desync and the repair, lifting it as it goes: the
