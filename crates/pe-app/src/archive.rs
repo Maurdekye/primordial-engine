@@ -1356,6 +1356,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let mut c = pe_world::test_util::shelves();
         let protection = pe_world::components::Protection::ID;
         c.items[1].rows.push((protection, vec![2; 32]));
+        c.items[1].rows.sort_by_key(|r| r.0);
         let put = |at: &Path, file: &str, bytes: &[u8]| {
             std::fs::create_dir_all(at).unwrap();
             std::fs::write(at.join(file), bytes).unwrap();

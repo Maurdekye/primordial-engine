@@ -786,7 +786,8 @@ mod tests {
             let mut last = head(caught, 0);
             let mut places = Vec::new();
             for k in 0..600u32 {
-                let sway = 0.004 * (k as f32 * 0.05).sin();
+                // Every swing the same samples: with others, a peak a hair farther out moves the place by nanometres.
+                let sway = 0.004 * ((k % 126) as f32 * 0.05).sin();
                 last = steadied(head(sway, k), Some(&last));
                 assert_eq!(last.jumps, k, "the presses as they came");
                 places.push(last.head_pos[0]);
