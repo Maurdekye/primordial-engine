@@ -2243,7 +2243,7 @@ impl MemberHook {
     /// tag. With no tag known for it (this member never had a link to its old game), a join's token says so; a hello
     /// without one is taken for a reconnect, which does no harm: agreement counts the new game's word only once the
     /// return is folded. A redial of a return under way here goes on with it, whatever pe-net has made of its tag.
-    fn from_new_game(&self, peer: MemberKey, game: pe_seams::PeerGame, token: &[u8]) -> bool {
+    fn is_from_new_game(&self, peer: MemberKey, game: pe_seams::PeerGame, token: &[u8]) -> bool {
         use pe_seams::PeerGame;
         match game {
             PeerGame::Other => true,
@@ -2658,7 +2658,7 @@ impl NetHook for MemberHook {
                 } else if members.contains(&peer)
                     && peer != DEV_MEMBER
                     && peer != self.me
-                    && self.from_new_game(peer, *game, token)
+                    && self.is_from_new_game(peer, *game, token)
                     && let Some(h) = hello.clone()
                 {
                     self.on_new_game(peer, h, *from, &*agree, world);
