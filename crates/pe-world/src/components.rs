@@ -241,8 +241,8 @@ impl Component for Body {
     }
 }
 
-/// Derived and hash-only (3.2): the simulated state of a bound body, written by pe-replica at cut frames. No reader
-/// treats it as physics truth.
+/// Derived (3.2): the simulated state of a bound body, written by pe-replica at cut frames, its digest only where a root
+/// is taken. A script reads it as of the last cut, but never its digest; no other reader treats it as physics truth.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct BodyState {

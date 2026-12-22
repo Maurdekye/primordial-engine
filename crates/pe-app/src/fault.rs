@@ -434,6 +434,12 @@ impl WorldModel for FaultWorld {
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
         self.inner.write_physics(rows, global)
     }
+    fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
+        self.inner.write_motion(rows, at)
+    }
+    fn motion_at(&self) -> Option<Frame> {
+        self.inner.motion_at()
+    }
     fn root(&self) -> Hash {
         self.inner.root()
     }

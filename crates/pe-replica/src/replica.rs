@@ -139,11 +139,12 @@ pub struct ReplicaConfig {
     /// from its own root (5.4). Off, every root is re-stepped from a keyframe and every snapshot's physics hashed again:
     /// the same roots and transfers, at more cost. On by default; tests turn it off to compare.
     pub reuse_live: bool,
-    /// Whether a re-step of an unscripted world skips the root at a cut frame and leaves it to the cut's vote or
+    /// Whether a re-step skips the root at a cut frame and leaves it to the cut's vote or
     /// finalize, which roots the cut from the keyframe there (E3, re-solve step 2; diverge-eng/resolve-e3-design.md).
-    /// The same roots either way. On by default; tests turn it off to compare.
+    /// The same roots either way. On by default; tests turn it off to compare. In a world with scripts such a cut still
+    /// gets what a script reads of each body ([`ReplicaImpl::write_motion`]), as with `skip_unsigned_roots`.
     pub skip_replay_roots: bool,
-    /// Whether an unscripted world's live line takes no root at a cut frame that isn't a signature frame
+    /// Whether the live line takes no root at a cut frame that isn't a signature frame
     /// ([`pe_seams::sig_interval`]), first-time steps included. Since the vote's retirement (M2 F6) only signature
     /// frames' roots are signed or compared, and a skipped row write changes no later root (E3), so the others were
     /// taken for nothing: on the 12-21 session's PC, 142 s of a 1,341 s run, about 10.6 ms at every sixth frame. The
@@ -1277,15 +1278,27 @@ impl<W: WorldModel> CopyFrom<W> {
 /// world model has no `Body` for them, so no row either; `physics_global` still covers them).
 fn body_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId, BodyStateRow)>, PhysicsError> {
     let digests = physics.body_digests()?;
-    let mut rows = Vec::with_capacity(digests.len());
-    let own = |id: ObjectId| hands::is_hand(hands, id) || physics.is_player(id);
-    for (id, digest) in digests.into_iter().filter(|(id, _)| !own(*id)) {
-        let (linear, angular) = physics.velocity(id)?;
-        let awake = physics.is_awake(id)?;
-        let sleep_time = sleep_time_of(physics, id);
-        rows.push((id, BodyStateRow { linear, angular, awake, sleep_time, digest: digest.0 }));
-    }
-    Ok(rows)
+    let digests = digests.into_iter().filter(|(id, _)| has_row(physics, hands, *id));
+    digests.map(|(id, digest)| Ok((id, body_row(physics, id, digest.0)?))).collect()
+}
+
+/// [`body_rows`] with no digests: what a script reads of each body ([`WorldModel::write_motion`]).
+fn motion_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId, BodyStateRow)>, PhysicsError> {
+    physics
+        .objects()
+        .filter(|id| has_row(physics, hands, *id))
+        .map(|id| Ok((id, body_row(physics, id, [0; 32])?)))
+        .collect()
+}
+
+/// Whether a bound body has a `BodyState` row ([`body_rows`]).
+fn has_row(physics: &PhysicsWorld, hands: &[HandRow], id: ObjectId) -> bool {
+    !(hands::is_hand(hands, id) || physics.is_player(id))
+}
+
+fn body_row(physics: &PhysicsWorld, id: ObjectId, digest: [u8; 32]) -> Result<BodyStateRow, PhysicsError> {
+    let (linear, angular) = physics.velocity(id)?;
+    Ok(BodyStateRow { linear, angular, awake: physics.is_awake(id)?, sleep_time: sleep_time_of(physics, id), digest })
 }
 
 /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
@@ -5333,7 +5346,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.world.predicted_from()
     }
 
-    /// The live root at a cut-grid frame, if it has been taken and is still kept. A re-step of an unscripted world
+    /// The live root at a cut-grid frame, if it has been taken and is still kept. A re-step
     /// leaves it to the cut's vote (E3, `ReplicaConfig::skip_replay_roots`); [`Self::grid_root`] takes it then.
     pub fn live_root(&self, frame: Frame) -> Option<Hash> {
         self.live.get(&frame).copied()
@@ -7895,7 +7908,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // E3: a scripted world's scripts may read `BodyState` rows. Where a re-step left the newest grid frame's rows
         // unwritten (the world was unscripted then; a code commit can make it scripted since), write them now, as an
         // in-order history has them, before any script runs (@design-reviewer's M1 on 096fc0f2).
-        if self.stale_rows.is_some() && self.world.scripted() {
+        // A world scripted at that cut already has them (`write_motion`).
+        if self.stale_rows.is_some() && self.stale_rows != self.world.motion_at() && self.world.scripted() {
             self.catch_up_rows();
         }
         self.stage_scripts.clear();
@@ -8172,11 +8186,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let next = Frame(f.0 + 1);
         self.vector.fold_frame(f, heads);
         self.frame = next;
-        // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step of an unscripted world takes no root on the
+        // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step takes no root on the
         // grid. A later rewind would likely replace it, and only a vote or finalize asks for it (`my_root`), which then
         // roots the cut from the keyframe saved here, kept until then (`Ring::owe`). A root's row write is a function
         // of the rows it is given, so a skipped one changes no later root. Scripts may read those `BodyState` rows
-        // between cuts, so a scripted world keeps the root, as does a rung-1 replay, whose root at its cut is the point.
+        // between cuts, all but the digests, so a scripted world gets that much of them (`write_motion`, below).
         // (M2 F1c) Not at a signature frame: its record needs its own state's root, and the live root and the owed
         // keyframe can both be gone before the floor reaches it when finality trails (a slow member's link: the floor
         // 2.5 s behind, the 16 live roots and the ring's thinned keyframes newer), so the frame would go unsigned. One
@@ -8184,7 +8198,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let owed = live
             && resimulated
             && self.config.skip_replay_roots
-            && !self.world.scripted()
             && self.is_cut_frame(next)
             && !next.0.is_multiple_of(self.sig_interval());
         // (12-21 points 12 and 14) Nor at any other cut that isn't a signature frame, with `skip_unsigned_roots`: no one
@@ -8196,13 +8209,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
             && !owed
             && self.config.skip_unsigned_roots
             && !self.config.masked_jobs
-            && !self.world.scripted()
             && self.is_cut_frame(next)
             && !next.0.is_multiple_of(self.sig_interval())
             && !self.diff_pin.as_ref().is_some_and(|(at, _)| pinned(*at));
         if owed || unsigned {
             self.stale_rows = Some(next);
             self.shadow_owe(next);
+            if self.world.scripted() {
+                self.write_motion(next);
+            }
         }
         // M2 F6, step 4's fix 1 (@engine-architect): a masked chase roots only signature frames, where the replaced
         // history always took a root and wrote its record (above: a re-step's E3 skip spares them). A cut between has
@@ -8680,10 +8695,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         #[cfg(test)]
         let rows = if fault { Err(PhysicsError::InvalidValue("a test's failed read")) } else { rows };
         let Ok((rows, global)) = rows else {
-            self.faults += 1;
-            self.unreadable.count += 1;
-            self.unreadable.first = Some(self.unreadable.first.map_or(frame, |f| f.min(frame)));
-            self.unreadable.last = Some(self.unreadable.last.map_or(frame, |f| f.max(frame)));
+            self.note_unreadable(frame);
             self.taken = None;
             self.stale_rows = Some(frame);
             // A masked copy's chase can't vouch for a frame it couldn't root: the job runs whole, as for a refused
@@ -8749,6 +8761,32 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.taken = Some(Taken { frame: self.frame, root, global });
         self.stale_rows = None;
         Some(root)
+    }
+
+    /// At cut `at` of a world with scripts, with no root taken there: what a script reads of each body (its speed, sleep
+    /// timer and awake flag, and that it has a row at all), as the root's own row write has them, without the digests. So
+    /// a script reads the same on a machine that roots the cut, on one that doesn't, and in every re-step, and the cut
+    /// hashes nothing. A failed physics read is a fault, as under a root; the rows stay an older cut's then, and the next
+    /// logic stage writes them from the keyframe saved here ([`Self::catch_up_rows`]).
+    fn write_motion(&mut self, at: Frame) {
+        #[cfg(test)]
+        if self.read_fault == Some(at) {
+            self.read_fault = None;
+            self.note_unreadable(at);
+            return;
+        }
+        match motion_rows(&self.physics, &self.world.hands()) {
+            Ok(rows) => self.world.write_motion(&rows, at),
+            Err(_) => self.note_unreadable(at),
+        }
+    }
+
+    /// The physics couldn't be read at cut `at`: a fault ([`Self::unreadable_roots`]).
+    fn note_unreadable(&mut self, at: Frame) {
+        self.faults += 1;
+        self.unreadable.count += 1;
+        self.unreadable.first = Some(self.unreadable.first.map_or(at, |f| f.min(at)));
+        self.unreadable.last = Some(self.unreadable.last.map_or(at, |f| f.max(at)));
     }
 
     /// Write grid frame `stale_rows`'s `BodyState` rows and `physics_global` into the world model, from the keyframe

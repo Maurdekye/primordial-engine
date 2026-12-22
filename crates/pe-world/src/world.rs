@@ -162,6 +162,9 @@ pub struct World {
     pub(crate) player_kind: crate::player::PlayerKind,
     /// The domain's `physics_global` record, from the last `write_physics` (replica.md 3.4).
     pub(crate) physics_global: Hash,
+    /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
+    /// state: no root, save or import takes it. A clone carries it, so a save restored later knows what its rows hold.
+    pub(crate) motion_at: Option<Frame>,
     /// The input tables (8.1): cooldowns, pending hand packs, push windows.
     pub(crate) inputs: Arc<InputTables>,
     pub(crate) input_settings: InputSettings,
@@ -245,6 +248,7 @@ impl World {
             blob_shapes: false,
             player_kind: crate::player::PlayerKind::Walked,
             physics_global: Hash::ZERO,
+            motion_at: None,
             inputs: Arc::new(InputTables::default()),
             input_settings: InputSettings::default(),
             m1_marker: None,

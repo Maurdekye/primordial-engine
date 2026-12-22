@@ -795,10 +795,12 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     step in one fixed order, so rollback and replay give the same roots on every machine.
   - **Since CCD part 1** (main b476a3d2), pe-physics maps the flag to the fork's swept flag and no longer sets Box3D's
     own `is_bullet` [V by @vdw-physics, `pe-physics/src/world.rs`]. replica.md 9.2 holds the solver's side.
-- **`BodyState` is derived and hash-only** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
+- **`BodyState` is derived** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
   it; pe-replica writes it at the cut frames it roots (a session's signature frames, replica.md 5.3) and on export, so
-  between them it is stale, and a keyframe with an older `BodyState` restores correctly. No reader treats it as physics truth: WorldApi's `query`, the
-  inspector and logic read poses and velocities from the replica's frame view (S5), never from `BodyState`.
+  between them it is stale, and a keyframe with an older `BodyState` restores correctly. In a world with scripts it writes
+  all but the digests at every cut frame (`World::write_motion`): a script that binds the row reads a body's speeds, sleep
+  timer and awake flag as of the last cut, the same on every machine. No other reader treats it as physics truth:
+  WorldApi's `query` and the inspector read poses and velocities from the replica's frame view (S5), never from `BodyState`.
 - **Edit versions are not a component** (@chunks-reviewer's F6). Every column keeps, beside each row, that row's
   version (7.3): the `EntryRef` of the last edit that wrote it and the op's index, 36 bytes padded to 40, in a
   parallel array of the column's blocks. An object's structural version and its object version (7.3) are fields of

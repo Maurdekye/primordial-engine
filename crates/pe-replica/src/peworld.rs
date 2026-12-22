@@ -570,6 +570,19 @@ fn applied() -> Outcome {
     Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes: Vec::new(), inverse: None }
 }
 
+/// The replica's body rows as the world model's components.
+fn body_states(rows: &[(ObjectId, BodyStateRow)]) -> Vec<(ObjectId, BodyState)> {
+    let state = |r: &BodyStateRow| BodyState {
+        linear: r.linear,
+        angular: r.angular,
+        sleep_time: r.sleep_time,
+        awake: u8::from(r.awake),
+        _pad: [0; 3],
+        digest: r.digest,
+    };
+    rows.iter().map(|(id, r)| (*id, state(r))).collect()
+}
+
 /// pe-world's object-keyed table rows as the replica's records, each with the object its key names. `None` if a row
 /// names none (pe-world lists only rows of tables keyed by an object, so that would be a model error).
 fn row_recs(rows: Vec<pe_world::tree::TableRow>) -> Option<Vec<crate::world::TableRowRec>> {
@@ -1058,25 +1071,19 @@ impl WorldModel for PeWorld {
     }
 
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
-        let rows: Vec<(ObjectId, BodyState)> = rows
-            .iter()
-            .map(|&(id, r)| {
-                let state = BodyState {
-                    linear: r.linear,
-                    angular: r.angular,
-                    sleep_time: r.sleep_time,
-                    awake: u8::from(r.awake),
-                    _pad: [0; 3],
-                    digest: r.digest,
-                };
-                (id, state)
-            })
-            .collect();
-        self.world.write_physics(&rows, global);
+        self.world.write_physics(&body_states(rows), global);
         // The last write before a cut's root (the replica's take_root): store the leaf hash of every object written
         // since the last cut, so this root and later ones rehash only what changed (world-model.md 6.4;
         // @chunks-reviewer's Low on 5e7effd2). Roots are the same either way.
         self.cut_leaves = Some(self.world.refresh_tree_cache());
+    }
+
+    fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
+        self.world.write_motion(&body_states(rows), at);
+    }
+
+    fn motion_at(&self) -> Option<Frame> {
+        self.world.motion_at()
     }
 
     fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {

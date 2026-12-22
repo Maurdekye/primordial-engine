@@ -665,6 +665,15 @@ pub trait WorldModel: Send {
     /// every `BodyState` row: a body missing from `rows` has none afterwards. The root of a `save()` taken right after
     /// it, once restored, is the root taken then (rung 1 checks `Cv` that way).
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash);
+    /// At cut `at` of a world with scripts, where no root is taken: [`WorldModel::write_physics`]'s rows but for their
+    /// digests, which stay as they were, as `physics_global` does. What a script reads of a body is written, and the same
+    /// bodies have a row. A `save()` carries that it was done ([`WorldModel::motion_at`]). A model without scripts, the
+    /// default, needs none.
+    fn write_motion(&mut self, _rows: &[(ObjectId, BodyStateRow)], _at: Frame) {}
+    /// The cut of the last [`WorldModel::write_motion`] on this state's history.
+    fn motion_at(&self) -> Option<Frame> {
+        None
+    }
 
     // state
 
