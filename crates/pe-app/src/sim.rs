@@ -11116,6 +11116,20 @@ pub(crate) mod tests {
         fn first_unvouched(&self) -> Option<Frame> {
             pe_seams::Replica::first_unvouched(&self.inner)
         }
+        // (M3 A8, 1c-4) Without these the defaults answered: no member in this wrapper told of a merge, so a joiner
+        // fetched the history instead of waiting for the merged world, and a reported kick held nothing back.
+        fn live_line(&self, source: &dyn pe_seams::EntrySource) -> Option<pe_seams::LiveLine> {
+            self.inner.live_line(source)
+        }
+        fn hold_members_from(&mut self, from: Option<Frame>) {
+            self.inner.hold_members_from(from)
+        }
+        fn physical_players(&self) -> bool {
+            self.inner.physical_players()
+        }
+        fn own_feet(&self) -> pe_seams::OwnFeet {
+            self.inner.own_feet()
+        }
         fn rerun_from_signed(
             &mut self,
             frame: Frame,
@@ -12858,6 +12872,8 @@ pub(crate) mod tests {
                 Budget::new(RATE),
             )
             .with_local(me, self.keys.nonce(i, 0), hands)
+            // A founder takes worlds too, signed with the test keys.
+            .with_image_verifier(Arc::new(self.keys.clone()))
             .with_transport(Box::new(Port::new(me, self.hub.clone())), hook)
             .with_linked(self.members.iter().copied().filter(|k| *k != me).collect())
             .with_diverge(pe_diverge::Config::default(), None)
