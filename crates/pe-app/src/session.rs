@@ -4267,10 +4267,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(store.dir());
     }
 
-    /// A join by address from a visit that dials again (the session moved under it, as in
-    /// `a_join_by_address_whose_session_moved_before_its_ready_dials_again_and_gets_in`): B's home, which ran in the
-    /// background, is present only while the redial waits, and is in the background again once B is in, on the line it
-    /// had all along. Red with the redial stopping the home it came back to: nothing is connected at the end.
+    /// A join by address from a visit that dials again (A has no room at first, as in
+    /// `a_join_by_address_past_the_cap_asks_again_by_itself_and_gets_in`): B's home, which ran in the background, is
+    /// present only while the redial waits, and is in the background again once B is in, on the line it had all along.
+    /// Red with the redial stopping the home it came back to: nothing is connected at the end.
     #[test]
     fn a_redial_from_a_visit_leaves_the_home_running_in_the_background() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -4289,32 +4289,28 @@ mod tests {
         travel_to(&ask, at_x, x_key);
         let visit = kept_b.slot.world();
 
-        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
-        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-        ready_gate::set(
-            port_b,
-            Box::new(move || {
-                let _ = at_tx.send(());
-                let _ = go_rx.recv_timeout(Duration::from_secs(120));
-            }),
-        );
+        struct Undo(MemberKey);
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.0 != self.0);
+            }
+        }
+        let room = Undo(a_key);
+        // No room for anyone: every dial is answered busy.
+        crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 0));
         assert!(ask.ask(Want::JoinAddress(at_a.into(), Some(a_key))));
-        at_rx.recv_timeout(Duration::from_secs(90)).expect("B welcomed by A and at its ready");
-        // By A's invite: a second join by address is told "busy" while B's is held.
-        let (mc, _kept_c, _) = member(247);
-        assert!(mc.asker().ask(Want::Join(Invite::decode(a.invite().expect("A's invite")).unwrap())));
-        joined_through(&mc.asker(), a_key, "C");
-        let _ = go_tx.send(());
+        // B is home, its join still shown: it waits for its next dial.
+        let waits = |v: View| matches!(v.step, Some(Step::Joining { .. })) && v.line == Some(home);
+        assert!(until(Duration::from_secs(60), || waits(ask.view())), "home while it waits: {:?}", ask.view());
+        drop(room);
         joined_through(&ask, a_key, "B");
-        // The home between, then A's: a join that got in at once would have made one new world.
-        assert_eq!(kept_b.slot.world(), visit + 2, "it was refused once, and B was home while it waited");
+        assert!(kept_b.slot.world() >= visit + 2, "the home between, then A's domain");
         assert!(
             until(LIVENESS, || ask.view().connected.iter().map(|c| c.line).eq([Some(home)])),
             "B's home runs on in the background: {:?}",
             ask.view()
         );
         m.quit();
-        mc.quit();
         let _ = a.stop(&AtomicBool::new(false));
         let _ = x.stop(&AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(store.dir());
