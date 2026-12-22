@@ -329,6 +329,7 @@ machine, or anything outside the domain.
 | `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
 | `pe.member(list, index, dst) -> i32` | The key at `index` of the members present (list 0), joined (1) or left (2) since the last step, in key order; 0 past the list's end (7.5) | The system declares `members`, or the call faults |
 | `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
+| `pe.room() -> i32` | How many more objects the script could make as the call began (4.4) | 0 for a system that doesn't declare `creates` |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
 | `pe.rand(object, stream) -> i64` | 64 bits for (frame, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
 | `pe.log(ptr, len)` | A diagnostic line for the author's tools only; never affects state | Dropped outside `code.test` and the author's machine |
@@ -532,7 +533,9 @@ world state.
   another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list
   reads no other object. A script that gives a `copy` sets it too: a source with shapes is checked against the world's
   shape limit, which counts every shape in the world (world-model.md 7.9), so its outcome depends on objects no list
-  bounds.
+  bounds. So does a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what
+  the world may hold: other scripts' objects can then decide what it gets. Below half, one re-solve is taken not to reach
+  the limit [I]. When step 4 goes live, a replay in which that count passes half must be made full.
 - **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
   built: per-player fields read by a shared script (7.1), and a shared script's reads of a player's tracking. When
   they land, they set the flag, or are listed in `reads`.
@@ -894,6 +897,8 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
 | scripts in a domain | 256 (`MAX_SCRIPTS`) | as the commit applies |
 | a script's memory | 1 MiB (`MAX_SCRIPT_MEMORY`) | when it is built, and as it runs |
 | a script's compiled module | 1 MiB (`MAX_MODULE_BYTES`) | when it is built |
+| new objects a script makes in one step | 1,024 (`MAX_MADE_PER_STEP`) | as the create or copy applies |
+| objects scripts may bring the world to | 4,096 (`MAX_SCRIPT_OBJECTS`) | as the create or copy applies |
 
 - **The number of scripts** is the assets with a current version, local scripts included, plus the new ones waiting to
   activate. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
@@ -908,7 +913,19 @@ has free, and all of them refuse the same scripts. The numbers are v0.3.0's star
 - **The compiled module's** limit is on the bytes the build gives, before metering. Our largest script is about 60 KB
   [V], and 189 KB of ordinary game logic compiled to 264 KB [V `docs/iteration-benchmark.md`]. [V both build limits:
   pe-logic `tests/build_for_row.rs`, `a_modules_size_and_memory...`, `a_script_that_takes_too_much...`]
-- **After a merge** the number is judged as the world's other counts are (divergence.md 9.3): a returning script past the
+- **The objects scripts make.** A copy is one for each object in it; what a method makes counts for the method's script.
+  - *What the world holds* is counted from the store as the step begins: every object with a script's tag, once for each
+    tag, plus what all scripts have made in the step. So it is the same on every machine, whichever modules each holds. A
+    destroyed object's place is free from the next step.
+  - *Past a limit* a create or a copy does nothing, whole: it isn't a fault, and the script runs on. **`ctx.room()`** says
+    how many more it could make as the system began to run, so it can ask first. The author is told once for each version
+    of the script, on the console, with the limit and what to do.
+  - *People aren't limited.* What a player places, copies or imports is never refused for this. An object a player attached
+    a script to does take a place, since it carries the script's tag.
+  - Why these numbers: a ball pit of 1,000 fits in one step and four of them in the world; the tower game's towers have
+    about 30 pieces each. An object that makes another of itself each step stops at 4,096 in under a second, instead of
+    never. [V all of it: pe-logic `tests/made.rs`, `tests/acts.rs`, `a_copy_without_room...`]
+- **After a merge** the number of scripts is judged as the world's other counts are (divergence.md 9.3): a returning script past the
   limit is refused with the reason, in the agreed order, so every machine refuses the same ones and the report names each
   commit. A script the others' line let in stays, so the merged world can hold more than 256, by fewer than 256 more; it
   then takes no new ones. [V pe-world `tests/putback.rs`, `a_merge_refuses_the_same_scripts...`]

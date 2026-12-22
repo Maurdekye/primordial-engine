@@ -50,6 +50,17 @@ pub const MAX_SCRIPT_MEMORY: usize = 1 << 20;
 /// docs/iteration-benchmark.md].
 pub const MAX_MODULE_BYTES: usize = 1 << 20;
 
+/// The most objects one script may make in one step, in both its stages together: each create is one, and a copy is one
+/// for every object in it. Past it a create or a copy does nothing, and the script goes on ([`MAX_SCRIPT_OBJECTS`] too).
+/// Enough to fill a ball pit of 1,000 in one step.
+pub const MAX_MADE_PER_STEP: u32 = 1_024;
+
+/// The most objects scripts may bring a world to: those that carried a script's tag when the step began, plus those any
+/// script made in it, so what a script destroys gives its place back at the next step. A script gives its tag to all it
+/// makes; an object a person attached a script to counts too, but only scripts are ever refused. Four pits of 1,000 balls,
+/// or a hundred of the tower game's towers.
+pub const MAX_SCRIPT_OBJECTS: u32 = 4_096;
+
 /// Script component ids start here: everything below is engine space (3.2).
 pub const SCRIPT_ID_FLOOR: u128 = 1 << 32;
 

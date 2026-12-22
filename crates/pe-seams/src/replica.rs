@@ -1225,6 +1225,9 @@ pub struct ScriptNotes {
     /// step, rollback re-steps included, and dropped once the world no longer marks it (a rollback undid it, or the
     /// script left).
     pub faults: std::collections::BTreeMap<[u8; 32], String>,
+    /// Each script that was refused a create or a copy for want of room, with the first reason (logic.md 4.4): it still
+    /// runs. From any step, and kept until the script gets another version, so its author can be told once.
+    pub no_room: std::collections::BTreeMap<[u8; 32], String>,
     /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
     pub cycles: Vec<CycleNote>,
     /// What its last live step's order was computed from, for the commit's order preview (logic.md 3.5).

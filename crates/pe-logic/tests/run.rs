@@ -1117,3 +1117,22 @@ fn a_system_that_declares_reads_other_flags_its_script() {
         assert_eq!(post.touches, [Touch { script: KEY, reads_other: true, touched: vec![n], reads: vec![] }]);
     });
 }
+
+/// Once the objects scripts made pass half of what the world may hold, another script's objects can decide whether this
+/// one's create goes ahead, so a script that makes any reads beyond what it is bound to (3.5a).
+#[test]
+fn near_the_worlds_limit_a_script_that_makes_objects_reads_the_world() {
+    big_stack(|| {
+        let half = pe_world::script::MAX_SCRIPT_OBJECTS / 2;
+        for (tagged, reads) in [(half - 1, false), (half, true)] {
+            let mut w = World::new(RunSettings::default());
+            w.object(1, &[("Spawner", le(&[1, 0], &[4, 4]))]);
+            for n in 1..tagged {
+                w.object(1_000 + u128::from(n), &[]);
+            }
+            let (pre, _) = w.frame(1);
+            assert_eq!(pre.created.len(), 1);
+            assert_eq!(pre.touches[0].reads_other, reads, "with {tagged} objects");
+        }
+    });
+}

@@ -41,7 +41,8 @@ pub use runtime::Settings;
 ///   before; what this engine can't run yet is refused at bind.
 /// - 4: pure links run (logic.md 3.7).
 /// - 5: methods run (logic.md 3.8).
-pub const RESULT_VERSION: u32 = 5;
+/// - 6: a script makes a limited number of objects (logic.md 4.4), and can ask how many more.
+pub const RESULT_VERSION: u32 = 6;
 
 /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
 /// Cargo.lock.

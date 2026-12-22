@@ -97,6 +97,10 @@ pub trait Services: Send {
     fn elapsed(&self) -> Option<f32> {
         None
     }
+    /// How many more objects the script could make as the system call began (4.4).
+    fn room(&self) -> u32 {
+        0
+    }
     /// [`Services::get`] with each per-player field as a shared script reads it, for a local script.
     fn get_published(&mut self, _: u32, _: [u8; 16], _: &mut [u8], _: &mut i64) -> Result<bool, Fault> {
         Err(not_local("get_published"))
@@ -233,6 +237,7 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     l.func_wrap(abi::IMPORT_MODULE, "elapsed", |c: Caller<'_, HostState>| {
         Ok(c.data().services.elapsed().ok_or_else(|| HostFault(not_local("elapsed")))?)
     })?;
+    l.func_wrap(abi::IMPORT_MODULE, "room", |c: Caller<'_, HostState>| c.data().services.room() as i32)?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "query_near",
@@ -408,6 +413,11 @@ impl Script {
     /// machine whose own differs never runs the module (6.2 step 3, a build fault).
     pub fn module_hash(&self) -> pe_core::Hash {
         pe_core::Hash::of("pe.logic.module", &self.metered)
+    }
+
+    /// Whether the module asks how many more objects it could make.
+    pub(crate) fn asks_room(&self) -> bool {
+        self.pre.module().imports().any(|i| i.name() == "room")
     }
 
     /// Whether the module imports a function only a local script has ([`abi::LOCAL_IMPORTS`]).

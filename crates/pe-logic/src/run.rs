@@ -29,6 +29,7 @@ use pe_sdk::layout::{
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, Registry, SimStore};
 use pe_world::MemberList;
 use pe_world::acts::{ActError, Launch, StageActs, pos_from_row};
+use pe_world::script::{MAX_MADE_PER_STEP, MAX_SCRIPT_OBJECTS};
 
 use crate::feed::{self, PerPlayer};
 /// Local scripts (7.5), run apart from the shared ones over the same calls.
@@ -523,6 +524,8 @@ struct Plan {
     emits: usize,
     bound: Vec<Bound>,
     reads_other: Vec<(ComponentId, usize)>,
+    /// It may ask how many more objects it could make, which every object in the world decides (4.4).
+    asks_room: bool,
     members: bool,
     draws: bool,
     rows: usize,
@@ -968,6 +971,7 @@ impl Loaded {
                 emits: s.emits.len(),
                 bound,
                 reads_other,
+                asks_room: s.creates && script.asks_room(),
                 members: s.members,
                 draws: s.draws,
                 rows,
@@ -1117,6 +1121,9 @@ pub struct StageReport {
     /// or the world refused (the object stays), a copy, velocity or place the world refused (world-model.md 7.9), and
     /// a `Transform` write on a held object (the holder's pose wins; the row keeps its value).
     pub refused: Vec<(ObjectId, Refused)>,
+    /// The scripts a create or a copy was refused to for want of room, each with its first reason this stage: for the
+    /// author.
+    pub no_room: BTreeMap<ScriptKey, NoRoom>,
     /// Every object the copies made, in order (world-model.md 7.9).
     pub copied: Vec<ObjectId>,
     /// Velocities given, in order: each `set_velocity`, and each copied object with its copy's launch.
@@ -1180,7 +1187,7 @@ impl Gather {
         if objects.is_empty() {
             return;
         }
-        self.reads_other |= !plan.reads_other.is_empty() || plan.members || !plan.calls.is_empty();
+        self.reads_other |= !plan.reads_other.is_empty() || plan.members || !plan.calls.is_empty() || plan.asks_room;
         self.touched.extend(objects.iter().copied());
         if plan.bound.iter().any(|b| b.id == pose::ID && b.through.is_none()) {
             for &o in objects {
@@ -1224,6 +1231,9 @@ impl StageReport {
         self.removed.extend(part.removed);
         self.orphaned.extend(part.orphaned);
         self.refused.extend(part.refused);
+        for (key, why) in part.no_room {
+            self.no_room.entry(key).or_insert(why);
+        }
         self.copied.extend(part.copied);
         self.launched.extend(part.launched);
         self.placed.extend(part.placed);
@@ -1244,6 +1254,81 @@ pub enum Refused {
     /// The world refused a copy, a velocity or a place (pe-world `ActError::Refused`): gone, held, live, or past a
     /// limit.
     Command(String),
+    /// A create or a copy past what scripts may make (4.4), with the object that asked for it.
+    NoRoom(NoRoom),
+}
+
+/// Which of the limits on what scripts make was in the way (4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoRoom {
+    /// The script made all it may in this step ([`MAX_MADE_PER_STEP`]).
+    Step,
+    /// The world holds all that scripts may bring it to ([`MAX_SCRIPT_OBJECTS`]).
+    World,
+}
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoRoom::Step => write!(
+                f,
+                "it tried to make more than {MAX_MADE_PER_STEP} objects in one step, the most a script may; the rest \
+                 weren't made. Spread them over several steps (ctx.room() says how many more fit)"
+            ),
+            NoRoom::World => write!(
+                f,
+                "scripts may bring the world to {MAX_SCRIPT_OBJECTS} objects and it is full, so what it tried to make \
+                 wasn't made. Destroy some first (ctx.room() says how many more fit)"
+            ),
+        }
+    }
+}
+
+/// What scripts made in the frame under way, against the limits (4.4). Counted from the store and the frame's commands
+/// alone, so it is the same on every machine, whichever scripts' modules it holds.
+#[derive(Clone, Debug, Default)]
+struct Made {
+    /// The objects with a script's tag as the frame began, one for each tag. A stopped script's count, and so do those of
+    /// one whose module this machine lacks.
+    held: u32,
+    /// What all scripts made since. Not what they destroyed: its place is free from the next frame, so making and
+    /// destroying in turns does no more work in a frame than making alone.
+    all: u32,
+    by_script: BTreeMap<ScriptKey, u32>,
+}
+
+impl Made {
+    fn at_start(store: &SimStore) -> Made {
+        let tags = store.registry().iter().filter(|d| d.name() == pe_world::script::TAG_NAME);
+        let held = tags.map(|d| store.count(d.id())).sum::<usize>();
+        Made { held: u32::try_from(held).unwrap_or(u32::MAX), ..Made::default() }
+    }
+
+    fn total(&self) -> u32 {
+        self.held.saturating_add(self.all)
+    }
+
+    /// Whether script `key` may make `n` more.
+    fn check(&self, key: ScriptKey, n: u32) -> Result<(), NoRoom> {
+        let mine = self.by_script.get(&key).copied().unwrap_or(0);
+        if mine.saturating_add(n) > MAX_MADE_PER_STEP {
+            Err(NoRoom::Step)
+        } else if self.total().saturating_add(n) > MAX_SCRIPT_OBJECTS {
+            Err(NoRoom::World)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn room(&self, key: ScriptKey) -> u32 {
+        let mine = self.by_script.get(&key).copied().unwrap_or(0);
+        MAX_MADE_PER_STEP.saturating_sub(mine).min(MAX_SCRIPT_OBJECTS.saturating_sub(self.total()))
+    }
+
+    fn add(&mut self, key: ScriptKey, n: u32) {
+        *self.by_script.entry(key).or_insert(0) += n;
+        self.all += n;
+    }
 }
 
 /// The world's own destroy of an object and its subtree.
@@ -1335,6 +1420,8 @@ struct StoreServices {
     local: Option<Arc<local::Call>>,
     /// For a system that calls methods, or a method (3.8): its `get` reads what the methods wrote, too.
     caller: Option<call::Caller>,
+    /// How many more objects the script could make as the call began; 0 if the system makes none (4.4).
+    room: u32,
 }
 
 /// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4).
@@ -1527,6 +1614,10 @@ impl Services for StoreServices {
         self.local.as_ref().map(|l| l.me.0)
     }
 
+    fn room(&self) -> u32 {
+        self.room
+    }
+
     fn elapsed(&self) -> Option<f32> {
         self.local.as_ref().map(|l| l.elapsed)
     }
@@ -1603,6 +1694,8 @@ pub struct Logic {
     frame: Option<Frame>,
     /// Objects created per spawner this frame (pe-core `ObjectId::spawned`'s `n`).
     spawns: BTreeMap<ObjectId, u32>,
+    /// What the scripts made this frame, against the limits.
+    made: Made,
     /// Scripts that faulted this frame: they run no more systems until the next frame's check of `faulted`.
     faulted_now: BTreeSet<ScriptKey>,
     /// The order in force ([`Rule::FieldGraph`]): computed at a frame's `pre_physics`, when the bound scripts changed.
@@ -1619,6 +1712,7 @@ impl Logic {
             settings,
             frame: None,
             spawns: BTreeMap::new(),
+            made: Made::default(),
             faulted_now: BTreeSet::new(),
             order: None,
             generation: 0,
@@ -1707,7 +1801,7 @@ impl Logic {
             }
         }
         let stopped = ctx.faulted.union(&self.faulted_now).copied().collect();
-        Some(call::Calls::new(key, plan, objects, store, lent, stopped, ctx, self.settings))
+        Some(call::Calls::new(key, plan, objects, store, lent, stopped, ctx, self.settings, self.made.clone()))
     }
 
     /// The calls of this stage, in order: (script index, plan index).
@@ -1748,6 +1842,7 @@ impl Logic {
                 s.reset();
             }
             self.spawns.clear();
+            self.made = Made::at_start(store);
             self.faulted_now.clear();
             self.frame = Some(frame);
             if self.settings.order == Rule::FieldGraph {
@@ -1818,6 +1913,7 @@ impl Logic {
                     members: ctx.members.as_ref(),
                     local: None,
                     calls: calls.as_ref(),
+                    room: if plan.creates { self.made.room(key) } else { 0 },
                 };
                 let mut outcome = if plan.link.is_some() {
                     link::call(script, &plan, pi, &objects, store, checks, &mut report, followed)
@@ -1858,11 +1954,12 @@ impl Logic {
                         let snapshot = store.clone();
                         let creates = (gave.iter().flat_map(|g| &g.cmds).chain(&cmds))
                             .any(|c| matches!(c, Cmd::Create { .. } | Cmd::Copy { .. }));
-                        let spawns = creates.then(|| self.spawns.clone());
+                        let before = creates.then(|| (self.spawns.clone(), self.made.clone()));
                         let mut part = StageReport::default();
                         part.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
                         let tag = (script.tag, script.tag_size);
-                        let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part, gather: &mut *gather };
+                        let (spawns, made) = (&mut self.spawns, &mut self.made);
+                        let mut a = Apply { spawns, made, tag, report: &mut part, gather: &mut *gather };
                         // A command, its methods' too, can rewrite a row this call bound: a destroy moves what it orphans, `place_player`
                         // the body. The area holds the row from before that, so the next system copies it in again.
                         let mut given = gave.iter().flat_map(|g| &g.cmds).chain(&cmds);
@@ -1877,8 +1974,8 @@ impl Logic {
                             }
                             Err(f) => {
                                 *store = snapshot;
-                                if let Some(s) = spawns {
-                                    self.spawns = s;
+                                if let Some(b) = before {
+                                    (self.spawns, self.made) = b;
                                 }
                                 Some(f)
                             }
@@ -1920,6 +2017,8 @@ struct Checks<'a> {
     local: Option<&'a Arc<local::Call>>,
     /// The scripts whose methods a system that calls any can reach (3.8).
     calls: Option<&'a call::Calls>,
+    /// How many more objects the script could make as the call began (4.4).
+    room: u32,
 }
 
 /// What a call left in one row it may write.
@@ -2018,6 +2117,7 @@ fn call_system(
         members: checks.members.filter(|_| plan.members).cloned(),
         local: checks.local.cloned(),
         caller: checks.calls.map(|calls| call::Caller { calls: calls.clone(), targets: Arc::clone(&plan.calls) }),
+        room: checks.room,
     };
     let mut rows: Rows = Vec::new();
     let mut cmds = Vec::new();
@@ -2449,6 +2549,7 @@ fn no_world() -> Fault {
 /// Applying one call's rows and commands.
 struct Apply<'r> {
     spawns: &'r mut BTreeMap<ObjectId, u32>,
+    made: &'r mut Made,
     /// The tag of the script whose commands these are, and its row size.
     tag: (ComponentId, usize),
     report: &'r mut StageReport,
@@ -2497,6 +2598,9 @@ impl Apply<'_> {
         for cmd in cmds {
             match cmd {
                 Cmd::Create { spawner, component, row } => {
+                    if !self.has_room(key, spawner, 1) {
+                        continue;
+                    }
                     let n = self.spawns.entry(spawner).or_insert(0);
                     let id = ObjectId::spawned(ctx.line, spawner, frame, *n);
                     *n += 1;
@@ -2507,6 +2611,7 @@ impl Apply<'_> {
                     store.insert_raw(self.tag.0, id, &vec![0; self.tag.1]).map_err(other)?;
                     store.insert_raw(component, id, &row).map_err(other)?;
                     self.report.created.push((id, spawner));
+                    self.made.add(key, 1);
                 }
                 Cmd::Destroy(id) => self.destroy(store, ctx, id),
                 Cmd::Emit { index, object, bytes } => {
@@ -2520,8 +2625,14 @@ impl Apply<'_> {
                     // It reads the source's subtree (its rows, what it may not carry) and ancestors (its world pose and
                     // scale, whether it is a template's), whether or not it goes ahead.
                     if store.exists(source) {
-                        self.gather.reads.extend(store.subtree(source));
+                        let subtree = store.subtree(source);
+                        let size = subtree.len();
+                        self.gather.reads.extend(subtree);
                         self.gather.ancestors(store, source);
+                        // Refused before it draws its ids.
+                        if !self.has_room(key, spawner, u32::try_from(size).unwrap_or(u32::MAX)) {
+                            continue;
+                        }
                     }
                     let (spawns, gather, line) = (&mut *self.spawns, &mut *self.gather, ctx.line);
                     // Each id is touched as it is drawn: a copy refused for a taken id was so by its state.
@@ -2534,6 +2645,7 @@ impl Apply<'_> {
                     };
                     match acts.copy(store, source, at, rot, &mut next) {
                         Ok(ids) => {
+                            self.made.add(key, ids.len() as u32);
                             for id in ids {
                                 let other = |e: pe_core::Error| Fault::Other(format!("copy: {e}"));
                                 store.insert_raw(self.tag.0, id, &vec![0; self.tag.1]).map_err(other)?;
@@ -2562,6 +2674,18 @@ impl Apply<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether script `key` may make `n` more objects (4.4). If not, the command does nothing, which is reported, and the
+    /// call goes on.
+    fn has_room(&mut self, key: ScriptKey, spawner: ObjectId, n: u32) -> bool {
+        // Near the world's limit, what other scripts made decides this one's outcome, so a re-solve may not leave it out
+        // (3.5a). Far below it, nothing they do in the frames of one re-solve is taken to reach it.
+        self.gather.reads_other |= self.made.total().saturating_add(n) > MAX_SCRIPT_OBJECTS / 2;
+        let Err(why) = self.made.check(key, n) else { return true };
+        self.report.refused.push((spawner, Refused::NoRoom(why)));
+        self.report.no_room.entry(key).or_insert(why);
+        false
     }
 
     /// A physical command the world did not take: a refusal is reported and the call goes on; a fault ends it.
