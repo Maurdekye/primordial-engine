@@ -1,0 +1,192 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "3c4d5df185bb862007b14b78f9d466f84f445ca8",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "content",
+    "--",
+    "a_song_taken_out_of_a_folder"
+   ],
+   "fails": [
+    "a_song_taken_out_of_a_folder_keeps_its_chunks_and_its_place"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "3c4d5df185bb862007b14b78f9d466f84f445ca8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--features",
+    "aac",
+    "--lib",
+    "--",
+    "a_clip_plays_again"
+   ],
+   "fails": [
+    "a_clip_plays_again_after_its_end"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "3c4d5df185bb862007b14b78f9d466f84f445ca8",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--test",
+    "hostile"
+   ],
+   "fails": [
+    "no_desktop"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "7ed11ea9ad7cda101937e689abe6e9cbb8c74221",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "a_folder_in_use"
+   ],
+   "fails": [
+    "a_folder_in_use_for_a_moment_is_deleted"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "825b0c9c17e058ab2d8bf3ceec74a0b191da3d90",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_saved_domain_in_an_allowed_folder"
+   ],
+   "fails": [
+    "a_saved_domain_in_an_allowed_folder_lists_its_objects_and_gives_copies"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "8b0df0e17094fa9a07d6d4bfe2ce27999bc894b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8b0df0e17094fa9a07d6d4bfe2ce27999bc894b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--config",
+    "target.x86_64-unknown-linux-gnu.rustflags=[\"-Ctarget-feature=+crt-static\"]"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "8b0df0e17094fa9a07d6d4bfe2ce27999bc894b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-api",
+    "-p",
+    "pe-blobs"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8b0df0e17094fa9a07d6d4bfe2ce27999bc894b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-api",
+    "-p",
+    "pe-blobs"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "8b0df0e17094fa9a07d6d4bfe2ce27999bc894b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "8b0df0e17094fa9a07d6d4bfe2ce27999bc894b7",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic"
+   ],
+   "patch": null
+  }
+ ]
+}

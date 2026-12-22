@@ -114,6 +114,8 @@ pub fn who_may_join_line(v: Option<pe_world::components::Visibility>) -> String 
 pub enum Relaunch {
     /// A new session of its own.
     NewSession,
+    /// The game again, in the headset (`true`) or at the window: always a restart, since the display is made once.
+    Display(bool),
 }
 
 /// What the menu's buttons act through: pe-app's, or a test's.
@@ -188,6 +190,10 @@ pub trait MenuHost: Send {
     fn join_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
     }
+    /// Leave this session for a world that comes with the game ([`crate::shipped`]); `false` with no manager.
+    fn open_shipped(&mut self, _w: crate::shipped::Shipped) -> bool {
+        false
+    }
     /// (B7) Connect to it in the background, staying where the player is; `false` with no manager.
     fn connect_address(&mut self, _addr: crate::address::Target, _pinned: Option<pe_seams::MemberKey>) -> bool {
         false
@@ -196,13 +202,17 @@ pub trait MenuHost: Send {
     fn disconnect(&mut self, _id: u32) -> bool {
         false
     }
-    /// (B7) Be present in the connected domain with this id; `false` with no manager.
-    fn travel(&mut self, _id: u32) -> bool {
+    /// (B7, E2) Be present in the connected domain with this id, once it is ready; `false` with no manager.
+    fn enter(&mut self, _id: u32) -> bool {
         false
     }
     /// This session's world's access settings now (joinable, the network level, browsable) and each one's last
     /// change's result; `None` without an Access row.
     fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
+        None
+    }
+    /// The home's own network level, while the player is in the home (crate::address::HomeReach).
+    fn own_reach(&self) -> Option<pe_world::components::Reach> {
         None
     }
     /// Whether players may join (an admin's edit, crate::address::AccessEdit).
@@ -224,6 +234,15 @@ pub trait MenuHost: Send {
     /// The local settings store (crate::settings), while voice runs: the mic switch, People and the voice volume
     /// read and write it. `None`: voice isn't in this build or didn't start.
     fn settings(&self) -> Option<crate::settings::Settings> {
+        None
+    }
+    /// The setting that hides a person's pictures, sounds and files (crate::hidden), for People.
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
+        None
+    }
+    /// How the game starts and what of it can be changed (crate::launch): the headset or the desktop, the VR program, the
+    /// game's sound, the logs folder and agent access. `None`: nothing of it to change here.
+    fn launch(&self) -> Option<crate::launch::Launch> {
         None
     }
     /// The dashes' poses for others (crate::dash_pose): the menu sets this player's open dash and draws the blank
@@ -278,6 +297,18 @@ pub mod id {
     pub const SECTION: u32 = 40;
     pub const MIC: u32 = 49;
     pub const WRIST: u32 = 100;
+    /// How the game starts (crate::launch): restart on the other display, the game's sound, the logs folder and agent
+    /// access.
+    pub const RESTART: u32 = 110;
+    pub const SOUND_DOWN: u32 = 111;
+    pub const SOUND_UP: u32 = 112;
+    pub const SOUND_SWITCH: u32 = 113;
+    pub const LOGS: u32 = 114;
+    pub const AGENTS: u32 = 115;
+    /// Settings: open the page with these controls.
+    pub const START: u32 = 116;
+    /// The VR program: the system's default, then one for each on this PC (`launch::MAX_PROGRAMS`).
+    pub const RUNTIME: u32 = 120;
 }
 
 /// The menu: whether it is open, its panels, and its last message.
@@ -291,6 +322,8 @@ pub struct Menu {
     section: Section,
     /// Settings shows its Debug views page (the debug switches) instead of its own.
     debug_page: bool,
+    /// Settings shows its Start and sound page (crate::launch) instead of its own.
+    start_page: bool,
     /// Where the player last put the dash, from their head ([`Gnomon::rel_of`]); `None`: the arrangement's default.
     rel: Option<DVec3>,
     /// A pointer holding the gnomon's tip, and how far along its ray it took it.
@@ -324,11 +357,15 @@ pub struct Menu {
     people_page: crate::people_page::PeoplePage,
     /// The other players in the shown frame, for People ([`others_in`]).
     others: Vec<pe_seams::MemberKey>,
+    /// Whose pictures, sounds and files are in that frame, for People ([`crate::hidden::media_of`]).
+    media: Vec<pe_seams::MemberKey>,
     /// The other players' heads and hands in the latest frame with a view ([`seen_in`]), which their dashes'
     /// outlines must stand near (crate::dash_pose); kept when a frame has no view, so an outline doesn't flicker.
     seen: Vec<(pe_seams::MemberKey, pe_seams::Pos)>,
     /// Take their world being held (crate::desync_choice): the button, when the hold began, and whether it fired.
     take_hold: Option<(u32, pe_seams::HostTime, bool)>,
+    /// (E2) An Enter's fog was closing in at the last frame: the dash closes as it begins.
+    fog_closing: bool,
 }
 
 /// Where `view` shows the other players: each one's head (`heads`, not `own`) and hands (not `OWN_HAND`). Every
@@ -464,6 +501,14 @@ fn button_name(b: u32) -> String {
         id::VOICE_DOWN => "Voices quieter".into(),
         id::VOICE_UP => "Voices louder".into(),
         id::DEBUG => "Debug views".into(),
+        id::START => "Start and sound".into(),
+        id::RESTART => "Restart on the other display".into(),
+        id::SOUND_DOWN => "Game sound quieter".into(),
+        id::SOUND_UP => "Game sound louder".into(),
+        id::SOUND_SWITCH => "Game sound".into(),
+        id::LOGS => "Open the logs folder".into(),
+        id::AGENTS => "Agent access".into(),
+        b if crate::launch::is_runtime(b) => format!("VR program {}", b - id::RUNTIME),
         id::SETTINGS_BACK => "Back to Settings".into(),
         b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
             crate::resimview::Part::ALL[(b - id::RESIM) as usize].name().into()
@@ -487,6 +532,7 @@ impl Menu {
             dash: None,
             section: Section::Sessions,
             debug_page: false,
+            start_page: false,
             rel: None,
             drag: None,
             wrist: None,
@@ -503,8 +549,10 @@ impl Menu {
             keyboard: false,
             people_page: Default::default(),
             others: Vec::new(),
+            media: Vec::new(),
             seen: Vec::new(),
             take_hold: None,
+            fog_closing: false,
         }
     }
 
@@ -551,11 +599,13 @@ impl Menu {
                 let connected = view.as_ref().map(|v| v.connected.clone()).unwrap_or_default();
                 let behind_s = view.as_ref().and_then(|v| v.behind_s);
                 let here_line = view.as_ref().and_then(|v| v.line);
+                let install = view.as_ref().and_then(|v| v.install.clone());
                 let ctx = crate::sessions_page::Ctx {
                     listing: Some(&listing),
                     access,
                     access_status,
                     home: self.host.in_home(),
+                    own_reach: self.host.own_reach(),
                     busy: self.leaving || view.as_ref().is_some_and(|v| v.step.is_some()),
                     failure: view.and_then(|v| v.failure),
                     session_buttons: plain.buttons,
@@ -566,6 +616,7 @@ impl Menu {
                     connected,
                     behind_s,
                     here_line: here_line.map(|l| l.0.0),
+                    install,
                     answers: crate::serve::answers(),
                     served: crate::serve::log().newest(crate::sessions_page::SERVED_ROWS),
                     invited: self.host.invited(),
@@ -579,6 +630,7 @@ impl Menu {
                 // (The Private item) Invite and Remove while the domain has an Access row.
                 let invited = self.host.access().map(|_| self.host.invited());
                 self.people_page.set_invited(invited);
+                self.people_page.set_media(self.host.hidden().map(|h| (h, self.media.clone())));
                 Some(self.people_page.view(&self.others, settings.as_ref()))
             }
             Section::MyDomain => {
@@ -649,11 +701,25 @@ impl Menu {
                 }
                 None => "Browsing needs the in-game sessions".into(),
             },
-            Action::Travel(id) => {
-                if self.host.travel(id) {
-                    "Travelling…".into()
+            Action::Enter(id) => {
+                if self.host.enter(id) {
+                    "Entering…".into()
                 } else {
-                    "Travelling needs the in-game sessions".into()
+                    "Entering needs the in-game sessions".into()
+                }
+            }
+            Action::Open(w) => {
+                if self.host.open_shipped(w) {
+                    format!("Opening the {}…", w.name().to_lowercase())
+                } else {
+                    "Opening another world needs the in-game sessions".into()
+                }
+            }
+            Action::StayHere => {
+                if self.host.cancel() {
+                    "You're staying here".into()
+                } else {
+                    String::new()
                 }
             }
             Action::Disconnect(id) => {
@@ -777,21 +843,35 @@ impl Menu {
                         Button::new(id::RESIM + i as u32, format!("{}: {state}", p.name()))
                     }));
                     buttons.push(Button::new(id::SETTINGS_BACK, "Back to Settings"));
+                } else if let Some(l) = self.host.launch().filter(|_| self.start_page) {
+                    buttons.clear();
+                    lines.clear();
+                    for g in [l.display(), l.sound(), l.system()] {
+                        lines.extend(g.lines);
+                        buttons.extend(g.buttons);
+                    }
+                    buttons.push(Button::new(id::SETTINGS_BACK, "Back to Settings"));
                 } else {
+                    if self.host.launch().is_some() {
+                        buttons.push(Button::new(id::START, "Start and sound"));
+                    }
                     buttons.push(Button::new(id::DEBUG, "Debug views"));
                     lines.push("Settings will be here: comfort, controls, graphics".into());
                 }
                 PanelSpec { left: false, title: None, buttons, lines }
             }
         };
-        spec.title =
-            Some(if s == Section::Settings && self.debug_page { "Debug views".into() } else { s.name().into() });
+        spec.title = Some(match s {
+            Section::Settings if self.debug_page => "Debug views".into(),
+            Section::Settings if self.start_page => "Start and sound".into(),
+            _ => s.name().into(),
+        });
         self.confirming(&mut spec.buttons, now_unix);
         if self.leaving {
             spec.buttons.iter_mut().for_each(|x| x.enabled = false);
         }
         if let Some(m) = &self.message {
-            spec.lines.extend(m.lines().map(String::from));
+            spec.lines.extend(m.lines().map(crate::player_name::dress));
         }
         spec
     }
@@ -802,7 +882,11 @@ impl Menu {
             && now_unix <= until
             && let Some(x) = b.iter_mut().find(|x| x.id == c)
         {
-            x.label = if c == id::QUIT { "Press again to quit".into() } else { "Press again to join".into() };
+            x.label = match c {
+                id::QUIT => "Press again to quit".into(),
+                id::RESTART => "Press again to restart".into(),
+                _ => "Press again to join".into(),
+            };
         }
     }
 
@@ -844,7 +928,9 @@ impl Menu {
             lines.push(step.line(std::time::Instant::now()));
             let cancellable = matches!(
                 step,
-                crate::session::Step::Leaving { .. } | crate::session::Step::Joining { ready: false, .. }
+                crate::session::Step::Leaving { .. }
+                    | crate::session::Step::Joining { ready: false, .. }
+                    | crate::session::Step::Entering { closing: true, .. }
             );
             if cancellable {
                 b.push(Button::new(id::CANCEL, "Cancel"));
@@ -858,13 +944,13 @@ impl Menu {
                 }
             }
             if let Some(m) = &self.message {
-                lines.extend(m.lines().map(String::from));
+                lines.extend(m.lines().map(crate::player_name::dress));
             }
             return PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines };
         }
         // The last swap's failure stays until it is dismissed (D3).
         if let Some(f) = view.as_ref().and_then(|v| v.failure.as_ref()) {
-            lines.extend(f.lines().map(String::from));
+            lines.extend(f.lines().map(crate::player_name::dress));
             if view.as_ref().is_some_and(|v| v.rejoin.is_some()) {
                 b.push(Button::new(id::REJOIN, "Ask to join again"));
             }
@@ -896,17 +982,8 @@ impl Menu {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
             }
         }
-        // A member's link (@coordinator-opus): the note under the status. Once a link closed and the session can't go
-        // on (always at n = 2; at 3 or more once the rest no longer make the quorum), the button that starts another
-        // comes first, and the status lines go (@xr-eng's Low), on every member alike.
+        // A member's link (@coordinator-opus): the note under the status. The world plays on, so nothing else changes.
         if let Some(note) = self.host.link_note() {
-            if note.ends {
-                lines.clear();
-                if let Some(i) = b.iter().position(|x| x.id == id::NEW_SESSION) {
-                    let new = b.remove(i);
-                    b.insert(0, new);
-                }
-            }
             lines.extend(note.lines);
         }
         self.confirming(&mut b, now_unix);
@@ -916,7 +993,7 @@ impl Menu {
             }
         }
         if let Some(m) = &self.message {
-            lines.extend(m.lines().map(String::from));
+            lines.extend(m.lines().map(crate::player_name::dress));
         }
         PanelSpec { left: false, title: Some(Section::Sessions.name().into()), buttons: b, lines }
     }
@@ -1068,14 +1145,31 @@ impl Menu {
                 let part = crate::resimview::Part::ALL[(b - id::RESIM) as usize];
                 Some(crate::resimview::set_shown(part, !crate::resimview::shown(part)))
             }
-            id::DEBUG | id::SETTINGS_BACK => {
+            id::RESTART => self.host.launch().map(|l| {
+                let to = !l.headset();
+                let place = if to { "in VR" } else { "on the desktop" };
+                if confirmed {
+                    self.leaving = true;
+                    self.host.relaunch(Relaunch::Display(to));
+                    format!("Restarting {place}…")
+                } else {
+                    self.confirm = Some((b, now + CONFIRM_S));
+                    format!("Restart the game {place}? You leave this domain.")
+                }
+            }),
+            b if (id::SOUND_DOWN..=id::AGENTS).contains(&b) || crate::launch::is_runtime(b) => {
+                self.host.launch().and_then(|l| l.press(b))
+            }
+            id::DEBUG | id::START | id::SETTINGS_BACK => {
                 self.debug_page = b == id::DEBUG;
+                self.start_page = b == id::START;
                 self.message = None;
                 None
             }
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
                 self.debug_page = false;
+                self.start_page = false;
                 self.message = None;
                 self.people_page.clear();
                 None
@@ -1155,9 +1249,20 @@ impl Menu {
 
 impl Ui for Menu {
     fn frame(&mut self, input: &UiInput) -> UiOutput {
+        if let Some(l) = self.host.launch() {
+            l.drew();
+        }
         if input.toggled {
             self.toggle();
         }
+        // (E2) The dash closes as an Enter's fog begins to: fog doesn't hide it (render.md 6). Opened again, it offers
+        // Cancel.
+        let step = self.host.sessions().and_then(|v| v.step);
+        let closing = matches!(step, Some(crate::session::Step::Entering { closing: true, .. }));
+        if closing && !std::mem::replace(&mut self.fog_closing, closing) && self.open {
+            self.toggle();
+        }
+        self.fog_closing = closing;
         let now = self.host.unix_now();
         let mut out = UiOutput::default();
         self.keyboard = input.keyboard;
@@ -1170,6 +1275,7 @@ impl Ui for Menu {
             && let Some(view) = &input.view
         {
             self.others = others_in(view);
+            self.media = crate::hidden::media_of(view);
         }
         let poses = self.host.dash_poses();
         if poses.is_some()
@@ -1437,6 +1543,10 @@ pub struct AppHost {
     browser: Option<std::sync::Arc<crate::browse::Browser>>,
     /// The local settings store while voice runs (crate::settings).
     settings: Option<crate::settings::Settings>,
+    /// Whose pictures, sounds and files this player hides (crate::hidden).
+    hidden: Option<crate::hidden::Hidden>,
+    /// How the game starts (crate::launch).
+    launch: Option<crate::launch::Launch>,
     /// The dashes' poses for others (crate::dash_pose).
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync (crate::desync_choice).
@@ -1452,6 +1562,8 @@ impl AppHost {
             notes: None,
             browser: None,
             settings: None,
+            hidden: None,
+            launch: None,
             dash_poses: None,
             desync_choice: None,
         }
@@ -1481,6 +1593,18 @@ impl AppHost {
     /// The mic switch, People and the voice volume use `settings`, the store voice reads (crate::settings).
     pub fn with_settings(mut self, settings: crate::settings::Settings) -> AppHost {
         self.settings = Some(settings);
+        self
+    }
+
+    /// People hides a person's pictures, sounds and files through `hidden`, which what draws and plays them reads.
+    pub fn with_hidden(mut self, hidden: crate::hidden::Hidden) -> AppHost {
+        self.hidden = Some(hidden);
+        self
+    }
+
+    /// Settings has the start controls, on `launch`.
+    pub fn with_launch(mut self, launch: crate::launch::Launch) -> AppHost {
+        self.launch = Some(launch);
         self
     }
 
@@ -1529,16 +1653,13 @@ impl MenuHost for AppHost {
     }
 
     fn relaunch(&mut self, r: Relaunch) {
-        if let Some(asker) = &self.sessions {
-            let want = match r {
-                Relaunch::NewSession => crate::session::Want::New,
-            };
-            if !asker.ask(want) {
+        if let (Some(asker), Relaunch::NewSession) = (&self.sessions, &r) {
+            if !asker.ask(crate::session::Want::New) {
                 crate::err!("menu: the session manager has ended");
             }
             return;
         }
-        ask_relaunch(&r);
+        ask_relaunch(&r, self.launch.as_ref().is_none_or(|l| !l.agents_off()));
         self.quit.request_from_app("the menu: restarting");
     }
 
@@ -1554,6 +1675,14 @@ impl MenuHost for AppHost {
         self.settings.clone()
     }
 
+    fn hidden(&self) -> Option<crate::hidden::Hidden> {
+        self.hidden.clone()
+    }
+
+    fn launch(&self) -> Option<crate::launch::Launch> {
+        self.launch.clone()
+    }
+
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
         self.dash_poses.clone()
     }
@@ -1566,6 +1695,10 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAddress(addr, pinned)))
     }
 
+    fn open_shipped(&mut self, w: crate::shipped::Shipped) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Shipped(w)))
+    }
+
     fn connect_address(&mut self, addr: crate::address::Target, pinned: Option<pe_seams::MemberKey>) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Connect(addr, pinned)))
     }
@@ -1574,13 +1707,17 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Disconnect(id)))
     }
 
-    fn travel(&mut self, id: u32) -> bool {
-        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Travel(id)))
+    fn enter(&mut self, id: u32) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Enter(id)))
     }
 
     fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {
         let a = crate::address::access()?;
         a.cached().map(|now| (now, a.status()))
+    }
+
+    fn own_reach(&self) -> Option<pe_world::components::Reach> {
+        crate::address::access()?.own_reach()
     }
 
     fn set_joinable(&mut self, on: bool) {
@@ -1699,17 +1836,19 @@ static RELAUNCH: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(N
 pub const RELAUNCHED: &str = "PE_RELAUNCHED";
 pub const RELAUNCH_PORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Remember to start pe-app again as `r` asks, once this run has ended.
-pub fn ask_relaunch(r: &Relaunch) {
+/// Remember to start pe-app again as `r` asks, once this run has ended; without its agent options unless `agents`.
+pub fn ask_relaunch(r: &Relaunch, agents: bool) {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let args = relaunch_args(std::env::args().skip(1), r, stamp);
+    let args = relaunch_args(std::env::args().skip(1), r, agents, stamp);
     *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(args);
 }
 
 /// This run's arguments for the next: the session flags (`--open`, `--alone`, `--join <address>`) replaced by `r`'s,
 /// and `--log`'s file renamed with `-r<stamp>` (a log is never overwritten). The rest is kept. Everything from
-/// `--agent` on is the agent's command (@api-eng's 1), so it is copied through as it was, after the session flags.
-pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u64) -> Vec<String> {
+/// `--agent` on is the agent's command (@api-eng's 1), so it is copied through as it was, after the session flags. A
+/// change of display replaces the display's flags too, by `--vr-auto` or `--window`. Without `agents` (the player turned
+/// agent access off, crate::launch) the options that let agents in are left out, the agent's command with them.
+pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, agents: bool, stamp: u64) -> Vec<String> {
     let mut out = Vec::new();
     let mut agent = Vec::new();
     let mut it = args;
@@ -1718,8 +1857,16 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u6
             "--agent" => {
                 agent.push(a);
                 agent.extend(it.by_ref());
+                if !agents {
+                    agent.clear();
+                }
             }
             "--open" | "--alone" => {}
+            "--mcp-http" | "--mcp-pipe" if !agents => {}
+            "--agent-name" if !agents => {
+                it.next();
+            }
+            "--vr" | "--vr-auto" | "--window" if matches!(r, Relaunch::Display(_)) => {}
             "--join" => {
                 it.next();
             }
@@ -1734,6 +1881,10 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u6
     }
     match r {
         Relaunch::NewSession => out.push("--open".into()),
+        Relaunch::Display(vr) => {
+            out.push(if *vr { "--vr-auto" } else { "--window" }.into());
+            out.push("--open".into());
+        }
     }
     out.extend(agent);
     out
@@ -1969,6 +2120,7 @@ mod tests {
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,
+                own_reach: Some(pe_world::components::Reach::Lan),
                 busy: false,
                 failure: None,
                 session_buttons: plain.buttons,
@@ -1979,6 +2131,7 @@ mod tests {
                 connect_room: true,
                 behind_s: None,
                 here_line: None,
+                install: None,
                 answers: true,
                 served: (Vec::new(), 0),
                 invited: Vec::new(),
@@ -2042,6 +2195,59 @@ mod tests {
         m.press(Section::People.node());
         m.press(Section::Settings.node());
         assert_eq!(ids(&m), main, "a section change closes Debug views");
+    }
+
+    /// Restart asks first, then ends this run for one on the other display: the display's options change, the rest of the
+    /// line stays. A host with nothing to change shows no page for it.
+    #[test]
+    fn restart_asks_first_and_starts_on_the_other_display() {
+        struct Starts(std::sync::mpsc::Sender<Relaunch>, crate::launch::Launch);
+        impl MenuHost for Starts {
+            fn paste_in(&mut self, _: &str) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn relaunch(&mut self, r: Relaunch) {
+                let _ = self.0.send(r);
+            }
+            fn quit(&mut self) {}
+            fn log(&mut self, _: &str) {}
+            fn unix_now(&self) -> u64 {
+                1_000
+            }
+            fn launch(&self) -> Option<crate::launch::Launch> {
+                Some(self.1.clone())
+            }
+        }
+        let launch = crate::launch::Launch::new(crate::launch::Started {
+            settings: crate::settings::Settings::in_memory(),
+            dir: None,
+            programs: Vec::new(),
+            default: None,
+            named: None,
+            agents: true,
+            access: Default::default(),
+            sound: true,
+        });
+        launch.set_headset(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Menu::new(Role::Opener, Box::new(Starts(tx, launch)));
+        m.press(Section::Settings.node());
+        m.press(id::START);
+        let restart = |m: &Menu| m.page(1_000).buttons.iter().find(|b| b.id == id::RESTART).unwrap().label.clone();
+        assert_eq!(restart(&m), "Restart on the desktop");
+        m.press(id::RESTART);
+        assert_eq!(restart(&m), "Press again to restart");
+        assert!(rx.try_recv().is_err(), "it asks first");
+        m.press(id::RESTART);
+        assert_eq!(rx.try_recv(), Ok(Relaunch::Display(false)));
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let was = args(&["--vr", "--listen", "127.0.0.1:1", "--join", "192.0.2.1"]);
+        let line = relaunch_args(was.into_iter(), &Relaunch::Display(false), true, 7);
+        assert_eq!(line, args(&["--listen", "127.0.0.1:1", "--window", "--open"]));
+        let back = relaunch_args(line.into_iter(), &Relaunch::Display(true), true, 7);
+        assert_eq!(back, args(&["--listen", "127.0.0.1:1", "--vr-auto", "--open"]));
+        let (m, _) = opener(Ok(String::new()), true);
+        assert!(m.page_of(Section::Settings, 1_000).buttons.iter().all(|b| b.id != id::START));
     }
 
     /// The Settings page's switch for the lag readout (crate::lag): each press flips it, and its label and the
@@ -2284,6 +2490,7 @@ mod tests {
             pos: Pos::ORIGIN,
             rotation: [0.0, 0.0, 0.0, 1.0],
             own,
+            away: false,
         };
         let mut v = pe_seams::view::FrameView {
             objects: vec![hand(1, me, true), hand(2, b, false), hand(3, b, false)],
@@ -2309,6 +2516,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.05,
             hand_of: Some((of, Hand::Left)),
             body_of: None,
@@ -2390,6 +2598,7 @@ mod tests {
             pos: head.pos,
             rotation: [q.x, q.y, q.z, q.w],
             own: false,
+            away: false,
         }
     }
 
@@ -2582,6 +2791,21 @@ mod tests {
         assert!(m.spec(1_000).lines[0].contains("up to 15 s"), "{:?}", m.spec(1_000).lines);
         view.lock().unwrap().step = Some(crate::session::Step::Opening { since });
         assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
+        // (E2) An Enter can be called off while its fog closes in, not once the domains change.
+        let entering = |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing });
+        view.lock().unwrap().step = entering(true);
+        assert_eq!(ids(&m), [id::CANCEL, id::QUIT, id::CLOSE]);
+        view.lock().unwrap().step = entering(false);
+        assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
+        // The dash, open since the launch, closes as the fog begins to close, once: opened again, it stays.
+        m.frame(&input(None, 0, false, false));
+        assert!(m.open);
+        view.lock().unwrap().step = entering(true);
+        m.frame(&input(None, 0, false, false));
+        assert!(!m.open, "fog doesn't hide the dash, so it closes");
+        m.frame(&input(None, 0, true, false));
+        m.frame(&input(None, 0, false, false));
+        assert!(m.open, "opened in the fog, for its Cancel");
         // Quit still asks first, and its button says so.
         m.press(id::QUIT);
         assert_eq!(m.spec(1_000).buttons[0].label, "Press again to quit");
@@ -2635,14 +2859,24 @@ mod tests {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let was = args(&["--vr", "--preset", "plane", "--join", "192.168.1.20", "--log", "/l/run.log", "--alone"]);
         assert_eq!(
-            relaunch_args(was.clone().into_iter(), &Relaunch::NewSession, 7),
+            relaunch_args(was.clone().into_iter(), &Relaunch::NewSession, true, 7),
             args(&["--vr", "--preset", "plane", "--log", "/l/run-r7.log", "--open"])
         );
         // The agent's command is its own (@api-eng's 1): copied through, after the session flags.
         let with_agent = args(&["--vr", "--join", "10.0.0.2", "--agent", "python", "x.py", "--log", "a", "--open"]);
         assert_eq!(
-            relaunch_args(with_agent.into_iter(), &Relaunch::NewSession, 7),
+            relaunch_args(with_agent.into_iter(), &Relaunch::NewSession, true, 7),
             args(&["--vr", "--open", "--agent", "python", "x.py", "--log", "a", "--open"])
+        );
+        // Access the player turned off stays off (@design-reviewer): no option lets an agent in again.
+        let served = args(&["--mcp-http", "--vr", "--mcp-pipe", "--agent-name", "a", "--agent", "python", "x.py"]);
+        assert_eq!(
+            relaunch_args(served.clone().into_iter(), &Relaunch::Display(false), false, 7),
+            args(&["--window", "--open"])
+        );
+        assert_eq!(
+            relaunch_args(served.into_iter(), &Relaunch::Display(false), true, 7),
+            args(&["--mcp-http", "--mcp-pipe", "--agent-name", "a", "--window", "--open", "--agent", "python", "x.py"])
         );
         assert_eq!(renamed("trace", 9), "trace-r9");
         assert_eq!(renamed("/a/b/cuts.txt", 9), "/a/b/cuts-r9.txt");
@@ -2652,36 +2886,27 @@ mod tests {
     }
 
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi (@coordinator-opus): a
-    /// member's link note shows under the status; once the link closed and the session can't go on, the opener's
-    /// status lines go and the note stays. A joiner's buttons stay as they are. At 3 players or more a closed link
-    /// whose rest play on changes nothing but the note
-    /// (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess).
+    /// member's link note shows under the status. Whether the link dropped or closed, the world plays on, so the
+    /// buttons and the status lines stay as they were, for the opener and a joiner alike.
     #[test]
-    fn a_link_note_shows_and_a_closed_link_puts_new_session_first() {
-        let note = |ends| crate::leave::LinkNote { lines: vec![format!("note {ends}")], gone: ends, ends };
+    fn a_link_note_shows_under_the_status_and_changes_nothing_else() {
+        let m = pe_seams::MemberKey([0xab; 32]);
         let host = |n| FakeHost {
             log: Log::default(),
             paste: Err("x".into()),
             now: 1_000,
             spawns: false,
-            note: Some(n),
+            note: n,
             builtins: false,
         };
-        let role = Role::Opener;
-        let ids = |s: &PanelSpec| s.buttons.iter().map(|b| b.id).collect::<Vec<u32>>();
-        let dropped = Menu::new(role, Box::new(host(note(false)))).spec(1_000);
-        assert_eq!(ids(&dropped), [id::NEW_SESSION], "dropped: as before");
-        assert_eq!(dropped.lines, [who_may_join_line(None), "note false".into()]);
-        let gone = Menu::new(role, Box::new(host(note(true)))).spec(1_000);
-        assert_eq!(ids(&gone), [id::NEW_SESSION], "closed: New session first");
-        assert_eq!(gone.lines, ["note true"], "the status lines go");
-        let joiner = Menu::new(Role::Joiner, Box::new(host(note(true)))).spec(1_000);
-        assert_eq!(ids(&joiner), [id::LEAVE]);
-        assert_eq!(joiner.lines.last().map(String::as_str), Some("note true"));
-        let on = crate::leave::LinkNote { lines: vec!["the rest play on".into()], gone: true, ends: false };
-        let plays_on = Menu::new(role, Box::new(host(on))).spec(1_000);
-        assert_eq!(ids(&plays_on), [id::NEW_SESSION]);
-        assert_eq!(plays_on.lines, [who_may_join_line(None), "the rest play on".into()], "the status lines stay");
+        for role in [|| Role::Opener, || Role::Joiner] {
+            let plain = Menu::new(role(), Box::new(host(None))).spec(1_000);
+            for note in [crate::leave::LinkNote::dropped(m), crate::leave::LinkNote::gone(m)] {
+                let shown = Menu::new(role(), Box::new(host(Some(note.clone())))).spec(1_000);
+                assert_eq!(shown.buttons, plain.buttons, "{note:?}");
+                assert_eq!(shown.lines, [plain.lines.clone(), note.lines].concat());
+            }
+        }
     }
 
     /// In the built-ins sandbox the Sessions page names it, so a guest knows nothing there is kept (@gnosarium-ux;

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index e18b3f24333a83e0d9d87ced4ffb2c8947031ffc..86fc0ef193928ab9271d33ce0b6e28bc16eac4db 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -652,7 +652,7 @@ pub fn build_archive_reporting(
+ /// 2 s. Without that, the next build would fail as this machine's own trouble.
+ fn remove_tree(dir: &Path) -> std::io::Result<()> {
+     // Access denied, in use by another process, and a folder not empty yet.
+-    const HELD: [i32; 3] = [5, 32, 145];
++    const HELD: [i32; 0] = [];
+     let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+     loop {
+         match std::fs::remove_dir_all(dir) {

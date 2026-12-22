@@ -16,10 +16,10 @@
 //!   (`Want::Connect`). It asks nothing first, since nothing is left. It is off while a swap runs, and once the
 //!   player is in [`crate::session::MAX_DOMAINS`] domains.
 //! - **Connected** (B7): while the player is connected to domains besides the present one, a section after "This
-//!   domain" lists each, with Travel (`Want::Travel`, once its world is in) and Disconnect, which asks first
-//!   (`Want::Disconnect`).
+//!   domain" lists each, with Enter (`Want::Enter`: one still coming in is entered once it is ready, and offers Stay
+//!   here until then) and Disconnect, which asks first (`Want::Disconnect`).
 //! - **Domains you're in already** (B7, by the line their card names, `StatusCard::line`): a row for the present domain
-//!   says "You're here" and offers nothing; a row for a connected one offers Travel there in place of Join, and no
+//!   says "You're here" and offers nothing; a row for a connected one offers Enter there in place of Join, and no
 //!   Connect.
 //! - **A favourite whose key changed** shows it, and its Join reads "Join anyway": the second press takes the new key
 //!   and joins.
@@ -38,6 +38,7 @@ use pe_seams::MemberKey;
 use pe_world::components::Reach;
 
 use crate::browse::{Listing, Row as Domain};
+use crate::shipped::Shipped;
 
 /// The page's first id.
 pub const BASE: u32 = 0x2_0000;
@@ -69,8 +70,8 @@ const LAN_CONNECT: u32 = BASE + 0x800;
 const REC_CONNECT: u32 = BASE + 0x900;
 /// A connected domain's Disconnect, by its slot.
 const DISCONNECT: u32 = BASE + 0xa00;
-/// A connected domain's Travel, by its slot (in its row, or in a row for the same domain).
-const TRAVEL: u32 = BASE + 0xb00;
+/// A connected domain's Enter, or Stay here, by its slot (in its row, or in a row for the same domain).
+const ENTER: u32 = BASE + 0xb00;
 /// (Q6) Browse a row's domain without joining it, by its slot.
 const FAV_BROWSE: u32 = BASE + 0xc00;
 const LAN_BROWSE: u32 = BASE + 0xd00;
@@ -80,7 +81,9 @@ const REC_BROWSE: u32 = BASE + 0xe00;
 const PRIVATE: u32 = BASE + 17;
 const INV_REMOVE: u32 = BASE + 0xf00;
 const REC_INVITE: u32 = BASE + 0x1000;
-const LAST: u32 = BASE + 0x1100;
+/// A shipped world's Open, by its place in [`Shipped::ALL`].
+const OPEN: u32 = BASE + 0x1100;
+const LAST: u32 = BASE + 0x1200;
 /// The rows each list shows at most.
 pub const MAX_ROWS: usize = 6;
 /// (Q6) What the Browsable switch does, under it (the coordinator's words for the user's 12-16 ruling).
@@ -100,6 +103,25 @@ pub const PRIVATE_FIRST: &str =
 /// (Q6) What the local switch does, under it: no rule obliges a member to serve (fable-reviewer).
 pub const ANSWERS_SAYS: &str =
     "Whether this machine lists and copies for players browsing while the domain is browsable.";
+/// The most characters a line under the page's rows takes before the page cuts it with an ellipsis (pe-render's
+/// page_list: 20 px text over a 1120 px page).
+const LINE_CHARS: usize = 100;
+
+/// `text` in lines of at most `max` characters, broken between words (a longer word gets a line of its own).
+fn wrapped(text: &str, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if l.chars().count() + 1 + word.chars().count() <= max => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
 /// (Q6) The served-copy lines the page shows at most.
 pub const SERVED_ROWS: usize = 3;
 
@@ -127,6 +149,8 @@ pub struct Ctx<'a> {
     pub access_status: crate::address::AccessStatus,
     /// This session is the player's home (the Browsable row says it is their inventory).
     pub home: bool,
+    /// The home's own network level, which it opens at next time; another admin's change here doesn't move it.
+    pub own_reach: Option<Reach>,
     /// A swap under way (no joins then), and the last failure.
     pub busy: bool,
     pub failure: Option<String>,
@@ -145,6 +169,8 @@ pub struct Ctx<'a> {
     pub behind_s: Option<u32>,
     /// (B7) The present domain's line, which a row's card may name.
     pub here_line: Option<[u8; 32]>,
+    /// How far the present domain's tower game is, on the machine that opened it (crate::session::View::install).
+    pub install: Option<crate::tower::Install>,
     /// (Q6) Whether this machine answers browse requests (crate::serve::answers), and the newest copies taken from it
     /// with how many lines its log holds.
     pub answers: bool,
@@ -173,8 +199,12 @@ pub enum Action {
     Connect(crate::address::Target, Option<MemberKey>),
     /// (B7) Leave the connected domain with this id.
     Disconnect(u32),
-    /// (B7) Be present in the connected domain with this id.
-    Travel(u32),
+    /// (B7, E2) Be present in the connected domain with this id, once it is ready.
+    Enter(u32),
+    /// Leave this domain for a world that comes with the game.
+    Open(Shipped),
+    /// (E2) Call off the Enter that waits for its domain.
+    StayHere,
     /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
     /// one if one is known; the name is what the page called it.
     Browse(crate::address::Target, Option<MemberKey>, String),
@@ -301,6 +331,10 @@ pub fn player_detail(d: &Domain) -> String {
     if d.at.is_none() || d.label.is_empty() {
         return d.not_joinable.clone().unwrap_or_else(|| crate::browse::NOT_ANSWERING.into());
     }
+    // Its card doesn't say where the player is, and nobody may join it: the row offers Browse alone.
+    if d.browse_only() {
+        return format!("{} can be browsed, not joined", d.label);
+    }
     let mut parts = vec![format!("in {}", d.label)];
     if let Some((n, max)) = d.players {
         parts.push(if max > 0 { format!("{n} of {max} players") } else { format!("{n} players") });
@@ -358,22 +392,44 @@ impl SessionsPage {
         Button { id, label: "Connect".into(), enabled: joinable && ctx.connect_room && !ctx.busy }
     }
 
+    /// (B7, E2) A connected domain's Enter, off during a swap; Stay here while it waits for the domain to be ready.
+    fn enter_button(slot: u32, c: &crate::session::Connected, ctx: &Ctx) -> Button {
+        let label = if c.entering { "Stay here" } else { "Enter" };
+        Button { id: ENTER + slot, label: label.into(), enabled: !ctx.busy }
+    }
+
     /// (B7) A row's Join and Connect, or, for a domain the player is in already (the line its card names), what
-    /// stands in for them: "You're here" for the present one; Travel (its connected row's) and "Connected" for a
+    /// stands in for them: "You're here" for the present one; Enter (its connected row's) and "Connected" for a
     /// connected one.
     fn join_buttons(&self, d: &Domain, join: Button, connect: Button, ctx: &Ctx) -> [Button; 2] {
         let off = |id: u32, label: &str| Button { id, label: label.into(), enabled: false };
         match d.line {
             Some(l) if ctx.here_line == Some(l) => [off(join.id, "You're here"), off(connect.id, "Connect")],
             Some(l) => match self.connected.iter().find(|(_, c)| c.line.is_some_and(|x| x.0.0 == l)) {
-                Some((i, c)) => {
-                    let travel = Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy };
-                    [travel, off(connect.id, "Connected")]
-                }
+                Some((i, c)) => [Self::enter_button(*i, c, ctx), off(connect.id, "Connected")],
                 None => [join, connect],
             },
             None => [join, connect],
         }
+    }
+
+    /// The worlds that come with the game ([`crate::shipped`]), always there, each with Open, which asks first.
+    fn shipped_rows(&self, ctx: &Ctx) -> Vec<Row> {
+        let row = |(i, w): (usize, Shipped)| {
+            let id = OPEN + i as u32;
+            let asked = self.confirm.is_some_and(|(c, until)| c == id && ctx.now_unix <= until);
+            let label = if asked { "Press again" } else { "Open" };
+            Row {
+                text: w.name().into(),
+                detail: match (w, ctx.install.as_ref().and_then(crate::tower::Install::line)) {
+                    (Shipped::TowerGame, Some(line)) => line,
+                    _ => w.says().into(),
+                },
+                dim: false,
+                buttons: vec![Button { id, label: label.into(), enabled: !ctx.busy }],
+            }
+        };
+        Shipped::ALL.into_iter().enumerate().map(row).collect()
     }
 
     /// What the page shows now.
@@ -404,11 +460,21 @@ impl SessionsPage {
                 dim: false,
                 buttons: pick(JOIN, u32::from(a.joinable), ["Off", "On"]),
             });
+            // While the home's own level differs (another admin changed it here), the row says so and the level here can
+            // be pressed too, to keep it as the home's own (@design-reviewer).
+            let own = ctx.own_reach.filter(|o| ctx.home && *o != a.reach);
+            let mut levels = pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]);
+            if own.is_some() {
+                levels.iter_mut().for_each(|b| b.enabled = !ctx.busy);
+            }
             here.push(Row {
-                text: format!("Network: {}", a.reach.label()),
+                text: match own {
+                    Some(o) => format!("Network: {} now, {} next time", a.reach.label(), o.label()),
+                    None => format!("Network: {}", a.reach.label()),
+                },
                 detail: said(&ctx.access_status.reach, "How far joining and browsing reach"),
                 dim: false,
-                buttons: pick(NET, u32::from(a.reach == Reach::Anyone), ["LAN and VPN", "Anyone"]),
+                buttons: levels,
             });
             here.push(Row {
                 text: format!("Browsable: {}", on_off(a.browsable)),
@@ -504,17 +570,21 @@ impl SessionsPage {
                     let asked = self.confirm.is_some_and(|(id, until)| id == DISCONNECT + i && now <= until);
                     Row {
                         text: c.label.clone(),
-                        detail: if c.ready {
+                        detail: if c.ready && c.entering {
+                            with_behind(c.behind_s, "It's catching up: you'll enter it soon".into())
+                        } else if c.ready {
                             with_behind(
                                 c.behind_s,
                                 "Connected in the background: it goes on without you while you're here".into(),
                             )
+                        } else if c.entering {
+                            "Connecting: you'll enter it once its world is in".into()
                         } else {
                             "Connecting: its world is still coming in".into()
                         },
                         dim: false,
                         buttons: vec![
-                            Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy },
+                            Self::enter_button(i, c, ctx),
                             Button {
                                 id: DISCONNECT + i,
                                 label: if asked { "Press again" } else { "Disconnect" }.into(),
@@ -615,6 +685,11 @@ impl SessionsPage {
             rows: lan_rows,
             empty: "Looking for domains on this network…".into(),
         });
+        sections.push(Section {
+            heading: "Comes with the game".into(),
+            rows: self.shipped_rows(ctx),
+            empty: String::new(),
+        });
         // Syntax only, since this runs every frame: a lookup here took 5.3 s a frame in the live v0.1.1 test.
         let valid = crate::address::parse_target(&self.typed).is_ok();
         let field = Field {
@@ -632,14 +707,16 @@ impl SessionsPage {
             id: ctx.keyboard.then_some(FIELD),
             focused: self.focused && ctx.keyboard,
         };
-        let mut lines = Vec::new();
+        let lines = self.message.iter().cloned().collect();
+        let spec =
+            ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None };
+        let mut spec = crate::player_name::dress_list(spec);
+        // Broken into lines with its names already in: a break inside "player 1a2b3c4d" would leave the key, and a long
+        // name would make a line too long.
         if let Some(f) = &ctx.failure {
-            lines.push(f.clone());
+            spec.lines.splice(0..0, wrapped(&crate::player_name::dress(f), LINE_CHARS));
         }
-        if let Some(m) = &self.message {
-            lines.push(m.clone());
-        }
-        ListSpec { title: "Sessions".into(), sections, field: Some(field), keypad: false, lines, fill: None }
+        spec
     }
 
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
@@ -725,9 +802,9 @@ impl SessionsPage {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_CONNECT)?.1.clone();
                 Some(Action::Connect(d.at?.into(), d.key))
             }
-            i if (TRAVEL..TRAVEL + SLOTS).contains(&i) => {
-                let c = self.connected.iter().find(|(s, _)| *s == i - TRAVEL)?.1.clone();
-                c.ready.then_some(Action::Travel(c.id))
+            i if (ENTER..ENTER + SLOTS).contains(&i) => {
+                let c = &self.connected.iter().find(|(s, _)| *s == i - ENTER)?.1;
+                Some(if c.entering { Action::StayHere } else { Action::Enter(c.id) })
             }
             i if (DISCONNECT..DISCONNECT + SLOTS).contains(&i) => {
                 let c = self.connected.iter().find(|(s, _)| *s == i - DISCONNECT)?.1.clone();
@@ -779,6 +856,18 @@ impl SessionsPage {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_SAVE)?.1.clone();
                 let at = d.at?;
                 Some(Action::Favourite(Domain { address: at.to_string(), ..d }))
+            }
+            i if (OPEN..LAST).contains(&i) => {
+                let w = *Shipped::ALL.get((i - OPEN) as usize)?;
+                if asked {
+                    return Some(Action::Open(w));
+                }
+                self.confirm = Some((id, now_unix + 10));
+                self.message = Some(format!(
+                    "Press again to open the {}: you leave this domain, and nothing in the new one is saved",
+                    w.name().to_lowercase()
+                ));
+                None
             }
             _ => None,
         }
@@ -909,6 +998,7 @@ mod tests {
             }),
             access_status: Default::default(),
             home: false,
+            own_reach: None,
             busy: false,
             failure: None,
             session_buttons: vec![Button::new(crate::menu::id::NEW_SESSION, "New session")],
@@ -919,10 +1009,28 @@ mod tests {
             connect_room: true,
             behind_s: None,
             here_line: None,
+            install: None,
             answers: true,
             served: (Vec::new(), 0),
             invited: Vec::new(),
         }
+    }
+
+    /// A failed join's reason shows whole: the page cuts a line that is too long, and the way on comes last (M3 A8, 1h).
+    #[test]
+    fn a_long_failure_is_broken_into_lines_that_fit() {
+        let l = Listing::default();
+        let why = format!("Couldn't join: {}and that is all.", "it says a lot, ".repeat(9));
+        let s = SessionsPage::default().spec(&Ctx { failure: Some(why.clone()), ..ctx(&l) });
+        assert!(s.lines.len() > 1 && s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
+        assert_eq!(s.lines.join(" "), why, "nothing lost");
+        // A player it names by key goes by name, also where the key form would have been broken over two lines.
+        crate::player_name::note([(pe_seams::MemberKey([0x5e; 32]), "Wilhelmina")], false);
+        let start = "nine char ".repeat(9);
+        let why = format!("{start}so player 5e5e5e5e left");
+        let s = SessionsPage::default().spec(&Ctx { failure: Some(why), ..ctx(&l) });
+        assert!(s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
+        assert_eq!(s.lines.join(" "), format!("{start}so Wilhelmina left"));
     }
 
     /// (The Private item) The Private row switches Private; under it each invited key is a row ("Player 1a2b") whose
@@ -960,6 +1068,19 @@ mod tests {
         // A recent player's card that came by the machine-wide ask says so.
         let by_ask = Domain { invited: true, label: "Sam's home".into(), ..domain("10.0.0.7:24642", true) };
         assert!(player_detail(&by_ask).ends_with(INVITED_SAYS), "{}", player_detail(&by_ask));
+        // A domain that can only be browsed isn't where the player is said to be; a full one is, and says so.
+        let why = |w: &str| Some(w.to_string());
+        let shut = Domain {
+            players: Some((0, 0)),
+            browsable: true,
+            not_joinable: why(crate::address::NOT_OPEN),
+            invited: false,
+            ..by_ask.clone()
+        };
+        assert_eq!(player_detail(&shut), format!("{} can be browsed, not joined", shut.label));
+        let full = Domain { players: Some((8, 8)), not_joinable: why(crate::address::FULL), ..shut };
+        let says = player_detail(&full);
+        assert!(says.starts_with("in ") && says.contains(crate::address::FULL), "{says}");
         // No Access row (no domain to invite to): no Invite.
         let s = p.spec(&Ctx { access: None, ..ctx(&l) });
         let recent = &s.sections.iter().find(|x| x.heading == "Players you've been with").unwrap().rows;
@@ -1151,6 +1272,17 @@ mod tests {
         assert!(r.contains(&("Joinable: on".into(), "Players can join at this machine's address".into())), "{r:?}");
         let home = p.spec(&Ctx { access: Some(open), home: true, ..ctx(&l) });
         assert!(rows(&home).iter().any(|(_, d)| d == BROWSABLE_SAYS_HOME), "the home says it is the inventory");
+        // Another admin changed the network level of a home: the row says both, and the level here can be kept.
+        let lan = crate::address::AccessNow { reach: Reach::Lan, ..open };
+        let held = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Anyone), ..ctx(&l) });
+        assert!(
+            rows(&held).iter().any(|(t, _)| t == "Network: LAN and VPN now, Anyone next time"),
+            "{:?}",
+            rows(&held)
+        );
+        assert!(ids(&held).contains(&(NET, true)) && ids(&held).contains(&(NET + 1, true)));
+        let same = p.spec(&Ctx { access: Some(lan), home: true, own_reach: Some(Reach::Lan), ..ctx(&l) });
+        assert!(ids(&same).contains(&(NET, false)) && ids(&same).contains(&(NET + 1, true)));
         assert_eq!(p.press(BROWSE, 1_000), Some(Action::SetBrowsable(false)));
         assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Lan)));
         let none = p.spec(&Ctx { access: None, ..ctx(&l) });
@@ -1286,6 +1418,38 @@ mod tests {
         }
     }
 
+    /// The worlds that come with the game are listed with nothing else known (offline, no favourites), each with an Open
+    /// that asks first and then names its own world; never during a swap. Red with the rows left off, or with the
+    /// second press opening the other one.
+    #[test]
+    fn the_worlds_that_come_with_the_game_are_always_listed_and_open_after_asking() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let c = Ctx { listing: None, ..ctx(&l) };
+        let rows = |s: &ListSpec| s.sections.iter().find(|x| x.heading == "Comes with the game").unwrap().rows.clone();
+        let shown = rows(&p.spec(&c));
+        assert_eq!(shown.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Test course", "Tower game"]);
+        for (w, r) in Shipped::ALL.into_iter().zip(&shown) {
+            let open = &r.buttons[0];
+            assert_eq!((open.label.as_str(), open.enabled), ("Open", true));
+            assert!(owns(open.id));
+            assert_eq!(p.press(open.id, 1_000), None, "asks first");
+            let asked = rows(&p.spec(&c));
+            let again = asked.iter().filter(|r| r.buttons[0].label == "Press again").map(|r| r.text.as_str());
+            assert_eq!(again.collect::<Vec<_>>(), [w.name()]);
+            assert_eq!(p.press(open.id, 1_001), Some(Action::Open(w)));
+        }
+        let failed = crate::tower::Failure {
+            reason: "its script didn't compile on this PC".into(),
+            help: crate::tower::Help::OpenAgain,
+        };
+        let c = Ctx { install: Some(crate::tower::Install::Failed(failed)), ..c };
+        let told = rows(&p.spec(&c));
+        assert!(told[1].detail.contains("didn't compile") && told[1].buttons[0].enabled, "and it can be opened again");
+        assert_eq!(told[0].detail, Shipped::TestCourse.says());
+        assert!(rows(&p.spec(&Ctx { busy: true, ..c })).iter().all(|r| !r.buttons[0].enabled), "not during a swap");
+    }
+
     /// (Q10) How far behind this machine runs a domain shows on its row while the indicator's rule shows it: "4 s
     /// behind" before the connected row's detail, and on This domain's first row for the present one. Red with the
     /// figure left off the page.
@@ -1299,6 +1463,7 @@ mod tests {
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready: true,
             joining: false,
+            entering: false,
             behind_s,
             port: None,
             line: None,
@@ -1325,6 +1490,7 @@ mod tests {
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready: true,
             joining: false,
+            entering: false,
             behind_s: None,
             port: None,
             line: None,
@@ -1355,16 +1521,17 @@ mod tests {
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready,
             joining: false,
+            entering: false,
             behind_s: None,
             port: None,
             line: Some(pe_seams::LineId(pe_seams::Hash([line; 32]))),
         }
     }
 
-    /// (B7, with B2's travel) Each connected domain offers Travel once its world is in, and one press travels there;
-    /// one still coming in says so, with Travel off.
+    /// (B7, E2) Each connected domain offers Enter, at one press. One still coming in says so, and once its Enter was
+    /// pressed, that this machine will enter it, with Stay here in Enter's place.
     #[test]
-    fn a_connected_domain_offers_travel_once_its_world_is_in() {
+    fn a_connected_domain_offers_enter_and_one_still_coming_in_stay_here() {
         let l = Listing::default();
         let mut p = SessionsPage::default();
         let c = Ctx {
@@ -1374,21 +1541,28 @@ mod tests {
         let s = p.spec(&c);
         let rows = &s.sections[1].rows;
         let (ana, sam) = (&rows[0].buttons[0], &rows[1].buttons[0]);
-        assert_eq!(
-            (ana.label.as_str(), ana.enabled, sam.label.as_str(), sam.enabled),
-            ("Travel", true, "Travel", false)
-        );
+        assert_eq!((ana.label.as_str(), ana.enabled, sam.label.as_str(), sam.enabled), ("Enter", true, "Enter", true));
         assert!(rows[1].detail.starts_with("Connecting"), "{}", rows[1].detail);
-        assert_eq!(p.press(ana.id, 1_000), Some(Action::Travel(4)), "one press");
-        assert_eq!(p.press(sam.id, 1_000), None, "not while its world is coming in");
+        assert_eq!(p.press(ana.id, 1_000), Some(Action::Enter(4)), "one press");
+        assert_eq!(p.press(sam.id, 1_000), Some(Action::Enter(6)), "it is entered once its world is in");
+        let mut c = c;
+        c.connected[1].entering = true;
+        let row = p.spec(&c).sections[1].rows[1].clone();
+        assert!(row.detail.contains("you'll enter it"), "{}", row.detail);
+        assert_eq!(row.buttons[0].label, "Stay here");
+        assert_eq!(p.press(row.buttons[0].id, 1_000), Some(Action::StayHere));
+        // Its world is in and it has yet to reach its present: the row says why nothing happens yet.
+        c.connected[1].ready = true;
+        let row = p.spec(&c).sections[1].rows[1].clone();
+        assert!(row.detail.contains("catching up") && row.buttons[0].label == "Stay here", "{row:?}");
         assert!(!p.spec(&Ctx { busy: true, ..c }).sections[1].rows[0].buttons[0].enabled, "not during a swap");
     }
 
     /// (B7) A row whose card names the present domain's line says "You're here" and offers nothing to join; one whose
-    /// card names a connected domain's line offers Travel there in place of Join, and no Connect; others are as they
+    /// card names a connected domain's line offers Enter there in place of Join, and no Connect; others are as they
     /// were.
     #[test]
-    fn rows_for_domains_you_re_in_already_offer_travel_or_nothing() {
+    fn rows_for_domains_you_re_in_already_offer_enter_or_nothing() {
         let row = |addr: &str, line: u8| Domain { line: Some([line; 32]), ..domain(addr, true) };
         let l = Listing {
             lan: vec![row("10.0.0.1:24642", 1), row("10.0.0.2:24642", 2), row("10.0.0.3:24642", 3)],
@@ -1401,9 +1575,9 @@ mod tests {
         let lan = &s.sections.iter().find(|s| s.heading == "On this network").unwrap().rows;
         let labels = |r: &Row| r.buttons.iter().map(|b| (b.label.clone(), b.enabled)).collect::<Vec<_>>();
         assert_eq!(labels(&lan[0])[..2], [("You're here".into(), false), ("Connect".into(), false)]);
-        assert_eq!(labels(&lan[1])[..2], [("Travel".into(), true), ("Connected".into(), false)]);
+        assert_eq!(labels(&lan[1])[..2], [("Enter".into(), true), ("Connected".into(), false)]);
         assert_eq!(labels(&lan[2])[..2], [("Join".into(), true), ("Connect".into(), true)]);
-        assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Travel(6)), "Travel to Sam's domain");
+        assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Enter(6)), "Enter Sam's domain");
     }
 
     #[test]

@@ -1,0 +1,49 @@
+diff --git a/crates/pe-app/src/clip.rs b/crates/pe-app/src/clip.rs
+index 2714ad967c98132f5aacf09ba5d17a78d17ba08b..743767f7aebf59fd7eed57b2f006f1dad38bff5b 100644
+--- a/crates/pe-app/src/clip.rs
++++ b/crates/pe-app/src/clip.rs
+@@ -343,7 +343,8 @@ impl Clip {
+         let secs = (to as f64 / f64::from(self.rate) - PREROLL).max(0.0);
+         let time = Time::try_from_secs_f64(secs).ok_or(Unheard::Unreadable)?;
+         // From its end it is opened anew: symphonia's MP4 reader (0.6.1) reads no packet after a seek back from there.
+-        if self.ended {
++        // MUTATION: not opened anew.
++        if self.ended && self.rate == 0 {
+             self.format = self.source.reader()?;
+         }
+         self.buf.clear();
+diff --git a/crates/pe-sandbox/src/windows.rs b/crates/pe-sandbox/src/windows.rs
+index 82671b9bdc976c2a6931f90b207e8556480aec88..433834e755f5b28c33b6a46257aa772b9a0fd4d7 100644
+--- a/crates/pe-sandbox/src/windows.rs
++++ b/crates/pe-sandbox/src/windows.rs
+@@ -58,7 +58,7 @@ use windows_sys::Win32::System::JobObjects::{
+     CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+-    JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
++    JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_HANDLES,
+     JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+     JobObjectBasicUIRestrictions, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+@@ -443,7 +443,6 @@ fn job(limits: &Limits, limited: bool) -> Result<OwnedHandle, Error> {
+                 UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                     | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                     | JOB_OBJECT_UILIMIT_EXITWINDOWS
+-                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                     | JOB_OBJECT_UILIMIT_HANDLES
+                     | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                     | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+diff --git a/crates/pe-world/src/content.rs b/crates/pe-world/src/content.rs
+index a1ec047b8cf6917bed77026db1a3ba2376571d60..31148971a7b9d61a16549d15d579459c34e1e270 100644
+--- a/crates/pe-world/src/content.rs
++++ b/crates/pe-world/src/content.rs
+@@ -406,7 +406,8 @@ impl Content {
+                     continue;
+                 };
+                 out.blobs.insert(r.hash, b.clone());
+-                let file = holds_file(*c).then(|| Manifest::decode(b, crate::file::MAX_FILE)).flatten();
++                // MUTATION: a copy leaves a file's chunks behind.
++                let file = (holds_file(*c) && b.is_empty()).then(|| Manifest::decode(b, crate::file::MAX_FILE)).flatten();
+                 for h in file.iter().flat_map(Manifest::chunks).map(|c| c.hash) {
+                     match self.blobs.get(&h) {
+                         Some(b) => drop(out.blobs.insert(h, b.clone())),
