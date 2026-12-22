@@ -110,6 +110,11 @@ Per module:
   marked), and a `write` the mark does not allow. **Marking an existing engine field later is a breaking change** for
   scripts bound to that component, like a layout change: their declared copy no longer binds until the SDK's type
   follows and they rebuild; reading any listed one is allowed.
+  **One part of a row is the engine's alone:** `BodyState.digest`, the hash of the body's physics state. When it is up
+  to date depends on what a machine last had to prove, so two machines could show a script different values. pe-sdk's
+  `BodyState` has no such public field, so a script that names it doesn't build, and comparing or printing a row leaves
+  it out. Whatever type a script reads the row with, the host gives zeros there. The rest of the row is written at
+  every cut (about ten times a second), the same on every machine [V `tests/peek.rs`];
   v0's SDK ships `Light` and `Transform`; `Appearance`, writable in the table, comes when a script needs it (its
   `BlobRef` field has no SDK kind yet) (@design-reviewer)
   [V `tests/run.rs`, `binding_checks_the_engine_table_and_the_layout`, `the_sdk_engine_components_are_the_engine_layouts`];

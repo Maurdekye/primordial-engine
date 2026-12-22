@@ -319,7 +319,13 @@ impl Caller {
                         let Ok(row) = pose::row(&s.now, object) else { return Ok(status::GONE) };
                         row.to_vec()
                     }
-                    c => s.now.get_raw(c, object).expect("joined above").to_vec(),
+                    c => {
+                        let mut row = s.now.get_raw(c, object).expect("joined above").to_vec();
+                        if let Some(at) = unseen(s.now.registry(), c) {
+                            row[at].fill(0);
+                        }
+                        row
+                    }
                 });
             }
             let script = s.scripts.remove(&t.script).expect("found above");

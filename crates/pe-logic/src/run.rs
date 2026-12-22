@@ -1424,6 +1424,19 @@ struct StoreServices {
     room: u32,
 }
 
+/// Where a row of `c` holds what scripts aren't given (3.2): the hash of a body's physics state. It depends on what this
+/// machine last had to prove, not only on the world, so every row that reaches a script has zeros there, whatever type the
+/// script reads it with.
+fn unseen(registry: &Registry, c: ComponentId) -> Option<std::ops::Range<usize>> {
+    if c.0 >= ComponentId::FIRST_USER {
+        return None;
+    }
+    let desc = registry.get(c).filter(|d| d.name() == "BodyState")?;
+    let f = desc.fields().iter().find(|f| f.name == "digest")?;
+    let at = f.offset as usize;
+    Some(at..at + f.kind.size() as usize * f.count as usize)
+}
+
 /// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4).
 fn read_row(
     store: &SimStore,
@@ -1443,6 +1456,9 @@ fn read_row(
     }
     let Some(row) = store.get_raw(c, object) else { return Ok(false) };
     dst.copy_from_slice(row);
+    if let Some(at) = unseen(store.registry(), c) {
+        dst[at].fill(0);
+    }
     if let (Some(w), Some(desc)) = (per_player, store.registry().get(c))
         && w.any(c)
     {
@@ -2183,6 +2199,9 @@ fn call_system(
                         area[at + b.size * k..][..b.size].copy_from_slice(&col[i * b.size..][..b.size]);
                     }
                 }
+            }
+            if let Some(hidden) = unseen(&registry, b.id) {
+                (0..chunk.len()).for_each(|k| area[at + b.size * k..][hidden.clone()].fill(0));
             }
             report.copied_in += bytes as u64;
             if let (true, Some(w)) = (per_column[bi], per_player) {
