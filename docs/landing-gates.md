@@ -379,8 +379,8 @@ publishing rules.
   written and could raise its own token's permissions, so only an infra landing the coordinator names may.
 * **What runs:** `.github/workflows/candidate.yml`, on linux-x64 and windows-x64, runs
   `scripts/candidate_checks.sh`: the workspace check, tier 1 against the candidate's parent, and the release suites
-  the touched paths call for (pe-physics and box3d-rust; pe-replica with logic; pe-app with its ignored tests, the
-  worker trial and the rows timed in wall time). On each platform they run as four jobs side by side, `workspace`,
+  the touched paths call for (pe-physics and box3d-rust; pe-replica with logic, unless tier 1 already ran those same
+  tests; pe-app with its ignored tests, the worker trial and the rows timed in wall time). On each platform they run as four jobs side by side, `workspace`,
   `engine`, `app` and `sim`; the script's header says which holds what. Without `--part` the script runs all four, one
   after another. pe-app's release tests are shared between `app` and `sim`, and the step `app-split` compares the
   lists the test programs print: a test that would run in neither, or twice, fails it. Tier 1 is shared between `workspace` and `engine` by one list in the script, and whatever the list

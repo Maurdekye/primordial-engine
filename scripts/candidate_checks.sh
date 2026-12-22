@@ -15,9 +15,11 @@
 #     check         cargo check --workspace --all-targets --locked
 #     tier1         scripts/tier1.sh --base <base> --run (tier 1's own table, the dependents included), less what
 #                   engine's tier1-engine takes: a check added to the table runs here
+#     logic-ran     when engine leaves logic to tier1: its output shows that pe-replica was tested with the feature
 #   engine
 #     tier1-engine  the slow half of tier 1, tier1_split below: pe-agree's tests, and the convergence grid
-#     logic         pe-replica's tests with --features logic, when it touches crates/pe-logic or crates/pe-replica
+#     logic         pe-replica's tests with --features logic, when it touches crates/pe-logic or crates/pe-replica,
+#                   unless tier1 already ran the same tests with the feature on (logic_in_tier1 below)
 #     then the debug build is deleted (a hosted runner's disk holds only so much), and:
 #     physics       pe-physics's tests in release, when the diff touches crates/pe-physics or crates/box3d-fork
 #     box3d         box3d-rust's lib tests in release, likewise
@@ -210,13 +212,35 @@ printf '### candidate checks on %s, %s\n\n| step | result | time |\n|---|---|---
 # What engine takes of tier 1, so the two halves take about as long. Both halves read this one list, and what it
 # doesn't name runs in workspace (PE_TIER1_SPLIT in scripts/tier1.sh).
 tier1_split='test=pe-agree convergence-grid'
+# Whether tier 1 tests pe-replica with its `logic` feature on. Cargo builds the packages of one command with every
+# feature any of them asks for, and these four ask for pe-replica's `logic`: beside one of them, pe-replica's tests are
+# the logic step's. This reads the command tier 1 would run. workspace then proves it from tier 1's output (logic_ran),
+# so if one of the four stops asking for the feature, workspace fails rather than leaving the step out unseen.
+logic_in_tier1() {
+  local run
+  run=" $(bash scripts/tier1.sh --base "$base" HEAD | sed -n 's/^tier1:   run: cargo test //p' | tr -s '[:space:]' ' ') "
+  case $run in *" -p pe-replica "*) ;; *) return 1 ;; esac
+  case $run in *" -p pe-app "*|*" -p pe-harness "*|*" -p pe-diverge "*|*" -p pe-fork "*) return 0 ;; esac
+  return 1
+}
+logic_ran() {  # all of pe-replica's tests/reach_scripts.rs is behind the feature, so without it that file has 0 tests
+  local n
+  n=$(tr -d "$cr" < "$out/tier1.log" |
+    awk '/ Running tests.reach_scripts[.]rs [(]/ { on = 1; next } on && /^running [0-9]+ tests?$/ { print $2; exit }')
+  if [ "${n:-0}" -gt 0 ]; then echo "logic-ran: tier 1 tested pe-replica with logic ($n tests of reach_scripts.rs)"; return 0; fi
+  echo "error: logic-ran: engine left the logic step to tier 1, but tier 1 didn't test pe-replica with that feature"
+  return 1
+}
 if in_part workspace; then
   step check cargo check --workspace --all-targets --locked
   step tier1 env PE_TIER1_SPLIT="$tier1_split" PE_TIER1_SIDE=less bash scripts/tier1.sh --base "$base" --run HEAD
+  if touched crates/pe-logic crates/pe-replica && logic_in_tier1; then
+    case " ${fails[*]-} " in *" tier1 "*) ;; *) step logic-ran logic_ran ;; esac  # a failed tier1 may have stopped short of it
+  fi
 fi
 if in_part engine; then
   step tier1-engine env PE_TIER1_SPLIT="$tier1_split" PE_TIER1_SIDE=only bash scripts/tier1.sh --base "$base" --run HEAD
-  if touched crates/pe-logic crates/pe-replica; then
+  if touched crates/pe-logic crates/pe-replica && ! logic_in_tier1; then
     step logic cargo test -p pe-replica --features logic --locked --no-fail-fast
   fi
 fi
