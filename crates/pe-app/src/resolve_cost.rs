@@ -636,6 +636,7 @@ pub(crate) fn run(s: &Scenario) -> Report {
             c.policy = policy;
             c.reuse_live = reuse_live;
             c.skip_replay_roots = skip_roots;
+            c.skip_unsigned_roots = skip_roots;
             c.masked_jobs = masked;
             c.masked_refuse_all = refuse_all;
             c.job_costs = keep_jobs;

@@ -183,7 +183,8 @@ replica builds reads, at its start and at each import (6.2). A pose further than
 
 ### 2.3 `BodyState` is derived
 
-- **pe-replica writes it for every bound body at each cut frame,** before the root is taken (3, step 10). It holds
+- **pe-replica writes it for every bound body at each cut frame it roots,** before the root is taken (3, step 10; in a
+  session, the signature frames, 5.3). It holds
   the linear and angular velocity, the awake flag, the sleep timer, and the body's physics digest (5.1) [V
   `crates/pe-replica/src/replica.rs`, `physics_rows`].
 - **A hand's body has no row:** the world model has no `Body` for it. `physics_global` still covers it (5.1).
@@ -267,8 +268,8 @@ the live history and once for a re-step off it); it never steps such a world as 
      decides the frame's code commits (logic.md 6.2a): a pending version that a quorum of its voters has attested
      activates, running from f + 1, and one that can no longer activate is voided. A commit never activates in an
      entry's step. The replica keeps those decisions as S5's activation records (7).
-10. **At a cut frame f + 1:** the replica writes `BodyState` and `physics_global` (`write_physics`, 5.1), then takes
-    the root.
+10. **At a cut frame f + 1 whose root is taken (5.3):** the replica writes `BodyState` and `physics_global`
+    (`write_physics`, 5.1), then takes the root.
 11. **Events and bookkeeping, for a live step only:** the frame's script effects and activation records are kept for
     the view, with the outcomes, the ids of the entries stepped and the root, and a keyframe when the ring's policy
     takes the frame or it is a cut frame (4.1). A step off the live history (a root at a cut computed by re-stepping)
@@ -1247,9 +1248,29 @@ pe-replica puts the physics into it in two places, both written at each cut fram
 ### 5.3 Cut frames, and the cost
 
 - **Cuts lie on a grid:** frames that are multiples of K, where K is the cut interval, a duration agreed with WS-agree,
-  in frames by 3.5's rule (`ReplicaConfig::cut_every`). The replica computes the root at every grid frame it steps,
-  live or re-simulated, and keeps those roots from the floor to the present, with the ids of the entries each frame
-  stepped.
+  in frames by 3.5's rule (`ReplicaConfig::cut_every`). The replica keeps the roots it takes from the floor to the
+  present, with the ids of the entries each frame stepped.
+- **A session's live line roots only its signature frames** (`ReplicaConfig::skip_unsigned_roots`, set by pe-app's
+  `replica_config`; 2026-12-21). Since the vote's retirement nobody signs or compares a root at any other cut, so in an
+  unscripted world a step to one, first-time or re-stepped, writes no rows and takes no root. Its keyframe is still
+  saved, marked with the cut whose rows it lacks (E3's `stale`).
+  - **Why** [V, the end lines of the 12-21 two-player session]: roots of first-time steps took 142 s of the user's
+    1,341 s run and 83 s of the friend's 1,286 s, 21 % and 16 % of their simulation threads' time. That is 10.6 ms and
+    6.5 ms on average at every sixth frame, against a 120 Hz headset's 8.3 ms. A signature frame comes every 120.
+  - **The same signatures** [V `a_line_rooting_only_its_signature_frames_signs_what_one_rooting_every_cut_signs`]: a
+    row write is a function of the rows it is given, so a skipped one changes no later root (E3).
+  - **States kept at unrooted cuts still serve** (`Key::rows_ready`): the settled state (14.1), a donor's hold and its
+    bases, a fork's start and a re-run's base take a keyframe saved at a cut frame whose rows weren't written, and
+    write them from its own physics. A keyframe between cuts isn't taken: it lacks the rows of the cut below it, which
+    a script added before the next cut would read. The ring keeps the keyframe at that cut as long as this one, so
+    these are at most a cut interval older than on a line that roots every cut [V
+    `a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near`]. The derived states below the ring (one
+    per kept slot, 10 s) come from cuts alone on such a line, so the one that takes a slot can be another.
+  - **What still takes a root elsewhere:** a scripted world, whose scripts read the rows; a cut at or below the frame
+    a take's diff has pinned; and a line with L4's masked jobs on (14.1). A recheck alone compares the root at its swap
+    from the keyframe there.
+  - Off by default in `ReplicaConfig::new`, for the rows that compare a history's roots at every cut.
+    `PE_SKIP_REPLAY_ROOTS=0` turns it off in pe-app, with E3.
 - **A root at a cut** (`root_at_cut`, 8; since F6's cut retirement, 2026-12-17, `ReplicaImpl::root_of_cut`, and the
   trait's `root_at` at a signature frame) needs the state with exactly the cut's entries. The replica starts from the
   newest keyframe at or before the first frame whose live entries are not exactly the cut's (`first_difference`), or
@@ -2607,10 +2628,10 @@ The S2 calls:
   its records (the heads and digests at signature frames, and what was signed) are kept through the change.
 
 L4's masked path is kept, frozen until after M2 (the user's ruling). It keeps building and its rows keep
-passing, with `masked_jobs` off by default. The in-order live line keeps its root at every grid frame, as today
-(only who asks for it changes), because a masked job's P0 is the newest key whose cut was rooted. That per-cut hash
-exists only for the frozen masked path; the post-M2 revisit can drop it if masking goes. Re-runs and rollbacks root
-only signature frames (E3's skip, F1c).
+passing, with `masked_jobs` off by default. With masked jobs on, the in-order live line keeps its root at every grid
+frame, because a masked job's P0 is the newest key whose cut was rooted. With them off, as in the binary, nothing uses
+those roots and the live line takes only its signature frames' (5.3). Re-runs' copies root every cut they pass;
+rollbacks root only signature frames (E3's skip, F1c).
 
 ### 14.2 The time floor
 

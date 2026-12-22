@@ -156,36 +156,49 @@ mod tests {
         assert!(armed().is_none(), "no test arms the process's slowdown");
     }
 
+    /// Entries by frame, none unless a row adds one; `changed` reports a change once, as a late entry does, to make a
+    /// rollback.
+    #[derive(Default)]
+    struct Source {
+        entries: std::collections::BTreeMap<pe_seams::Frame, Vec<pe_seams::SignedEntry>>,
+        changed: Option<pe_seams::Frame>,
+    }
+
+    impl pe_seams::EntrySource for Source {
+        fn entries_at(&self, frame: pe_seams::Frame) -> Option<&[pe_seams::SignedEntry]> {
+            Some(self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+        }
+        fn kept_from(&self) -> pe_seams::Frame {
+            pe_seams::Frame(0)
+        }
+        fn take_changed_from(&mut self) -> Option<pe_seams::Frame> {
+            self.changed.take()
+        }
+    }
+
+    fn runner() -> Box<dyn pe_replica::ScriptRunner> {
+        let (settings, run) = crate::net::runner_settings();
+        Box::new(pe_replica::logic::LogicRunner::new(settings, run).expect("a runner"))
+    }
+
+    /// An object's place, rotation and velocities.
+    type Motion = (pe_seams::ObjectId, pe_seams::Pos, [f32; 4], [f32; 3], [f32; 3]);
+
+    /// Every object's in the view.
+    fn state(r: &dyn pe_seams::Replica) -> Vec<Motion> {
+        let v = r.view();
+        v.objects.iter().map(|o| (o.id, o.pos, o.rotation, o.linear_velocity, o.angular_velocity)).collect()
+    }
+
     /// Wall time only (@fable-reviewer's constraint): two ball pits, one slowed 2 ms a frame, step the same 48 frames,
     /// with a rollback to frame 12 at frame 31, to the same state at every frame (every object's place, rotation and
     /// velocities in the view) and the same root at each cut on the way. Every frame the slowed one simulates waits,
     /// re-simulated ones too: each advance's waits are its `resimulated` plus its `stepped`.
     #[test]
     fn a_slowed_replica_steps_to_the_same_roots() {
-        use pe_seams::{Frame, HostTime, Replica, SignedEntry};
-        /// No entries at any frame; `changed` reports a change once, as a late entry would, to make a rollback.
-        #[derive(Default)]
-        struct Source {
-            changed: Option<Frame>,
-        }
-        impl pe_seams::EntrySource for Source {
-            fn entries_at(&self, _frame: Frame) -> Option<&[SignedEntry]> {
-                Some(&[])
-            }
-            fn kept_from(&self) -> Frame {
-                Frame(0)
-            }
-            fn take_changed_from(&mut self) -> Option<Frame> {
-                self.changed.take()
-            }
-        }
+        use pe_seams::{Frame, HostTime, Replica};
         let rate = pe_seams::SimRate::DEFAULT;
         let me = crate::world::DEV_MEMBER;
-        let runner = || {
-            let (settings, run) = crate::net::runner_settings();
-            Box::new(pe_replica::logic::LogicRunner::new(settings, run).expect("a runner"))
-                as Box<dyn pe_replica::ScriptRunner>
-        };
         let slow = SlowFrame::new(2).expect("2 ms");
         let make = |slow: Option<Arc<SlowFrame>>| {
             let clock: Arc<dyn pe_seams::FrameClock> = Arc::new(crate::clock::LocalClock::new(HostTime(0), rate));
@@ -214,13 +227,14 @@ mod tests {
             let a = slowed.advance(Frame(f), &mut slowed_src);
             assert_eq!(slow.frames() - waited, a.resimulated + a.stepped, "frame {f}: one wait a simulated frame");
             resimulated += a.resimulated;
-            let state = |r: &dyn Replica| {
-                let v = r.view();
-                v.objects
-                    .iter()
-                    .map(|o| (o.id, o.pos, o.rotation, o.linear_velocity, o.angular_velocity))
-                    .collect::<Vec<_>>()
-            };
+            if f == 31 {
+                // Every frame from the one restored to the present it had reached (30): 12 to 29 when a keyframe stands
+                // at 12 itself, as it does with the unsigned roots skipped (the key at 16 needs its rows), more from an
+                // older one. Frame 30 is the new one, in `stepped`.
+                let k = a.rolled_back_to.expect("a rollback");
+                assert!(k <= Frame(12) && a.changed_from == Some(Frame(12)), "{a:?}");
+                assert_eq!((a.resimulated, a.stepped), (30 - k.0, 1), "{a:?}");
+            }
             assert_eq!((slowed.frame(), state(&slowed)), (plain.frame(), state(&plain)), "frame {f}");
             let at = slowed.frame();
             if at.0 > 0 && at.0.is_multiple_of(every) {
@@ -232,8 +246,65 @@ mod tests {
             }
         }
         assert!(roots >= 4, "{roots} roots compared (a cut every {every} frames)");
-        assert!(resimulated >= 19, "the rollback re-simulated {resimulated} frames");
+        assert!(resimulated >= 18, "the rollback re-simulated {resimulated} frames");
         let took = t0.elapsed();
         assert!(took >= Duration::from_millis(2 * slow.frames()), "{} waits took {took:?}", slow.frames());
+    }
+
+    /// A late entry stamped at the very frame rolled back to is stepped: a push on a ball stamped at 12 that arrives with
+    /// the present at 30. From the advance it arrives in, every frame, and the next signature frame's root, is that of a
+    /// pit that had it from the start, and not that of one that never gets it. With a session's settings, so with the
+    /// unsigned roots skipped. Red when the rollback starts from a keyframe past 12.
+    #[test]
+    fn a_late_entry_at_the_frame_rolled_back_to_is_stepped() {
+        use pe_seams::test_util::{EntryBuilder, TestKeys};
+        use pe_seams::{Class, Frame, HostTime, Replica};
+        let rate = pe_seams::SimRate::DEFAULT;
+        let keys = TestKeys::new(9, 1);
+        let me = keys.key(0);
+        let pit = || pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+        let ball = pe_world::preset::find(&pit(), "Ball 0").expect("a ball");
+        let push = pe_world::Input::Push { object: ball, impulse: [0.3, 0.6, 0.2], at: None };
+        let line = pe_world::preset::m1_line();
+        let push = EntryBuilder::on_line(&keys, 0, line).next(Class::Input, Frame(12), push.encode().into());
+        let make = || {
+            let clock: Arc<dyn pe_seams::FrameClock> = Arc::new(crate::clock::LocalClock::new(HostTime(0), rate));
+            let mut r = crate::world::ball_pit_replica_over(pit(), &[me], me, rate, clock, runner(), |w| {
+                crate::fault::FaultWorld::new(w, None)
+            })
+            .expect("a replica");
+            r.set_budget(Duration::from_secs(10));
+            r
+        };
+        let (mut late, mut early, mut never) = (make(), make(), make());
+        let (mut late_src, mut early_src, mut never_src) = (Source::default(), Source::default(), Source::default());
+        early_src.entries.insert(Frame(12), vec![push.clone()]);
+        let node = crate::genesis::settings();
+        let sig = Frame(pe_seams::sig_interval(node.sig_every, node.cut_every(rate.hz())));
+        assert!(sig > Frame(48), "a signature frame past the rollback: {sig:?}");
+        for f in 1..=sig.0 {
+            if f == 31 {
+                assert_ne!(state(&late), state(&early), "without the push yet");
+                late_src.entries.insert(Frame(12), vec![push.clone()]);
+                late_src.changed = Some(Frame(12));
+            }
+            let a = late.advance(Frame(f), &mut late_src);
+            early.advance(Frame(f), &mut early_src);
+            never.advance(Frame(f), &mut never_src);
+            if f < 31 {
+                continue;
+            }
+            if f == 31 {
+                assert_eq!(a.changed_from, Some(Frame(12)), "{a:?}");
+                assert!(a.rolled_back_to.is_some_and(|k| k <= Frame(12)), "{a:?}");
+            }
+            assert_eq!((late.frame(), state(&late)), (early.frame(), state(&early)), "frame {f}");
+            assert_ne!(state(&late), state(&never), "frame {f}: the push shows");
+        }
+        // The live line's own root at the next signature frame, the only kind it takes by itself.
+        let root = late.live_root(sig);
+        assert!(root.is_some(), "a root at {sig:?}");
+        assert_eq!(root, early.live_root(sig), "the root at {sig:?}");
+        assert_ne!(root, never.live_root(sig), "the root at {sig:?} has the push");
     }
 }
