@@ -664,6 +664,10 @@ binds, on an object that carries its script's tag. A caller can't widen that, wh
   worked. That costs one step, once, since the method's script then stops and the caller runs again in the next. Fuel
   and call depth are **the caller's**: a method runs on what is left of both, so one that never ends stops the system
   that started it, and no method on the way.
+- **What a call costs.** About 6 us on a desktop PC, besides what the method itself does, so 1,000 calls take about 6 ms
+  of a step's 16.7 ms at 60 Hz [V `tests/calls.rs`, `cost_of_1000_calls`; release, a busy PC]. The caller pays it in
+  fuel: 10,000 units (`run::CALL_FUEL`) and the bytes of the rows and values, so one system can make at most about 5,000
+  calls in a step.
 - **No circles.** A script can't be entered while it runs, so no chain of calls may come back to a script on it. A door
   whose system calls the button's `light`, and a button whose system calls the door's `open`, are fine: neither method
   calls on. code_check and the commit refuse the script that would close a circle, and name the way round, method by

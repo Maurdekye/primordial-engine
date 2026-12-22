@@ -20,8 +20,9 @@ use pe_sdk::component::Field as _;
 use pe_sdk::layout::{MAX_VALUE_BYTES, VALUES_BYTES, call as status};
 
 /// What a call costs its caller besides the method's own fuel: the host's work to set one up. The rows' and values'
-/// bytes come on top. [I: a placeholder, like [`RunSettings::fuel_per_call`].]
-pub const CALL_FUEL: u64 = 2_000;
+/// bytes come on top. A call takes about 5.7 us and a unit of fuel 0.56 ns, so a call costs what 10,000 units do [V
+/// `tests/calls.rs`, `cost_of_1000_calls`: release, a busy PC, 2026-12-22]. Part of [`crate::identity`].
+pub const CALL_FUEL: u64 = 10_000;
 
 /// The most scripts one inside another, the first caller's included. The depth meter bounds the guest's own stack over
 /// the whole chain; this bounds the host's frames between them.
