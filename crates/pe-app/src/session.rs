@@ -3362,7 +3362,7 @@ mod tests {
         assert_eq!(status.get(), Some(preparing), "the note has ended: the line is back");
         assert_eq!(step(None), (None, None), "the player left");
         let failed = Failure { reason: "its script didn't compile on this PC".into(), help: Help::OpenAgain };
-        let said = "The tower game couldn't start: its script didn't compile on this PC. Open it again from the menu.";
+        let said = "The tower game couldn't start: its script didn't compile on this PC. Start it over from the menu.";
         assert_eq!(step(Some(Install::Failed(failed))), (Some(said.into()), Some(said.into())));
         let folder = Failure { reason: "the toolchain folder is missing".into(), help: Help::UnpackAgain };
         assert!(Install::Failed(folder).line().unwrap().ends_with("Unpack the game again."));

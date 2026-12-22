@@ -127,7 +127,7 @@ impl Install {
             Install::Ready => None,
             Install::Failed(f) => {
                 let help = match f.help {
-                    Help::OpenAgain => "Open it again from the menu.",
+                    Help::OpenAgain => "Start it over from the menu.",
                     Help::UnpackAgain => "Unpack the game again.",
                 };
                 Some(format!("The tower game couldn't start: {}. {help}", f.reason))
