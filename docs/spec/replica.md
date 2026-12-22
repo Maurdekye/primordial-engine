@@ -545,8 +545,7 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
 - **Held roots are not keyframes.** A root at a cut is the state with exactly the cut's entries, which the live
   history's keyframe at that frame need not share. The replica keeps each as its own snapshot (world state, physics
   image and transfer) until its cut is final or superseded, and a rollback never takes one away (5.3, 8). Where the
-  live history did step exactly the cut's entries, the snapshot is a copy of the ring's keyframe at the cut's frame,
-  with the transfer the live take_root serialized (5.4).
+  live history did step exactly the cut's entries, its live root serves with no snapshot (5.4).
   - **Thinned in a long stall** (was O19; @coordinator-opus, with @chunks-reviewer's points) [V `replica.rs`, `release`]. A finality stall votes at every cut and finalizes none, and a snapshot
     costs about 1.15 MB at 200 balls and 3.84 MB at 500 [V, a diagnostic run, `<notes>`]: up to 11 and
     38 MB a second at 10 cuts a second. So every voted root stays, as my vote, but its snapshot only where something
@@ -1440,7 +1439,7 @@ late member's votes keep their pace (@fable-reviewer's shape, @coordinator-opus'
   Importing the state from a player who holds it, which costs the world's size and not the absence's length, is the
   alternative weighed in @ticket:primordial-engine/pe-replica-run-a-far-behind-root-s-re-step-on-a-s.
 
-### 5.4 A cut the live history matches: the live root and the kept transfer
+### 5.4 A cut the live history matches: the live root
 
 [V `crates/pe-replica/src/replica.rs`, `reuse_live_root`, `take_root`; @coordinator-opus; added after
 c9e2829a. The kept grid frames: @coordinator-opus]
@@ -1453,40 +1452,21 @@ c9e2829a. The kept grid frames: @coordinator-opus]
   apply order (`from == at`, the same test 5.3's re-step starts from). The live step then took the root at the cut's
   frame, from the same state and through the same frame function. A vote and `finalize` take that root
   (`reuse_live_root`), with no restore, re-step or hash.
-  - Its snapshot (4.1) is the one already held for that root (as at `finalize` after a vote). Otherwise it is the
-    keyframe the live history took at the cut's frame right after that take_root wrote its rows, kept with the
-    transfer the take_root serialized (below). It is not the ring's: the ring thins it past its young window.
-  - Where the live history took no root at the cut's frame, or neither snapshot source is there, the root is
-    re-stepped as in 5.3.
+  - Its snapshot (4.1) is the one already held for that root, if any. A caller that needs one where none is held gets a
+    re-step's (5.3).
+  - Where the live history took no root at the cut's frame, the root is re-stepped as in 5.3.
 - **Not under my prediction at or below the cut** (`preview_at_or_below`). The live history runs my own predicted
   code commit from its first preview frame (logic.md 6.2a's option (i); 8.2), and a re-step never does. So a live
   root there is not the cut's root, and the re-step decides, from a state that never ran the preview (8.2, C4). Test:
   `a_vote_under_a_prediction_starts_before_it_and_never_takes_the_preview`.
-- **The transfer is serialized once.** Every take_root serializes the canonical transfer (before L1, `physics_global`
-  was its check hash; since L1 it is the world's `physics_hash`, 5.1). take_root keeps those bytes and the hash
-  (`Taken`), and a computed root's snapshot takes them instead of serializing and hashing the same state again. That
-  saved about 4 ms a root at 500 balls, measured before L1. Since L1 a take_root pays for both the serialization and
-  `physics_hash` (about 3.5 ms at 500 balls and 8.0 ms at 850 for the physics part, 5.3), and the snapshot still
-  reuses both.
-- **Kept until the floor passes, for at most 16 grid frames** (`LIVE_KEPT`). Each live grid frame keeps its transfer
-  and its keyframe until the floor passes its frame, so a late vote or `finalize` still takes the live root.
-  - Why [V, 2026-11-18]: with only the newest four grid frames' transfers and the ring's keyframe, a matched vote more
-    than 16 frames late missed the live root at 3 grid frames in 4, and one more than 24 frames late at all of them.
-    Past 16 frames the ring keeps every 8th frame only, and pe-app cuts every 6. In a two-member session on one
-    machine at idle priority, 204 of 538 matched votes took the live root; the rest re-stepped 2, 4 or 6 frames, at
-    7 ms a root.
-  - Past 16 (finality stalled: an outage, a stuck member), the oldest goes, and a cut there is re-stepped as in 5.3.
-  - Memory: a kept frame holds its transfer (1.57 MB at 500 balls) and, once the ring has thinned that keyframe, its
-    image, which is never larger than the transfer that serializes it. That is at most 50 MB at 500 balls. An image is
-    shared (`Arc`), not copied, by the ring, the kept frames and the held snapshots. The kept world snapshots add
-    their own copies of the columns the live state wrote since each was taken, since a shared column is copied whole
-    on its first write: at 500 balls the `BodyState` and `Transform` columns are 32 kB and 40 kB, about 0.1 MB a frame
-    with the hash cache's map [I, from the row sizes] (@chunks-reviewer's nit on 02ee50d6).
-  - Tests: `a_vote_30_frames_late_takes_the_live_root`, `past_the_kept_grid_frames_a_late_vote_re_steps`;
-    `ReplicaImpl::live_kept()` counts the kept frames.
+- **A root serializes no transfer.** take_root hashes the physics (`physics_hash`, 5.1) and keeps that hash
+  (`Taken`), so a computed root's snapshot doesn't hash the same state again. The canonical transfer is serialized only
+  where a snapshot is made: at the end of a re-step (`scratch_finish`). A swap brings the job's own.
+  - Until 2026-12-22 every take_root serialized one, and the live history kept the newest 16 with their keyframes, for a
+    late vote or `finalize`. The vote's retirement (M2 F6) left nothing that read them. They cost a copy of the whole
+    physics at each signature frame, resting bodies included, and up to 50 MB at 500 balls.
 - **The same values.** Nothing given out changes: the roots, transfers and check hashes are the same, so no build
-  identity changes [I]. The live root at a matched cut is the root of the keyframe the old path restored, and the
-  kept bytes are the same function of the same physics state.
+  identity changes [I]. The live root at a matched cut is the root of the keyframe the old path restored.
   - `ReplicaConfig::reuse_live` off takes the old paths.
   - `the_live_root_and_the_kept_transfer_give_what_a_re_step_gives` runs both through a session-shaped run (late
     entries, rollbacks, a stall, a re-base on the floor) and compares every root, transfer and check hash.

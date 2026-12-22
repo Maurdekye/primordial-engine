@@ -23,10 +23,9 @@
 //! cut's entries, the live step already took my root at the cut's frame, from the same state: a set's root
 //! (`root_of_set`) takes it from there, with no restore, re-step or hash, unless my own predicted code commit ran at
 //! or below the cut (the live history then runs its preview, which a re-step never does; C4). Its snapshot is the one
-//! already held for that root, or the ring's keyframe at the cut's frame with the transfer the live take_root
-//! serialized. Each take_root keeps the physics transfer it serializes and the `physics_global` it hashes, so a
-//! snapshot of the same state never serializes or hashes it again. `ReplicaConfig::reuse_live` off restores the old
-//! paths, for tests that compare the two.
+//! already held for that root, or a re-step's, which serializes the physics transfer there and takes the
+//! `physics_global` its own root hashed. `ReplicaConfig::reuse_live` off restores the old paths, for tests that compare
+//! the two.
 //!
 //! **Bounded work.** Each call steps at most the budget's frames (never fewer than two). A rollback or a
 //! re-simulation that does not fit resumes on the next call; the results never depend on the split. One step is not
@@ -136,10 +135,9 @@ pub struct ReplicaConfig {
     /// and finalize never take the preview: they re-step from a state that never ran it, with no vote hold (C4). `None`
     /// for a replica with no local player (tests, a headless host).
     pub local: Option<MemberKey>,
-    /// Whether a root at a cut the live history matches is taken from the live history, and a snapshot's physics
-    /// transfer from the take_root that serialized it (5.4). Off, every root is re-stepped from a keyframe and every
-    /// snapshot's transfer serialized again, as before: the same roots and transfers, at more cost. On by default;
-    /// tests turn it off to compare.
+    /// Whether a root at a cut the live history matches is taken from the live history, and a snapshot's physics hash
+    /// from its own root (5.4). Off, every root is re-stepped from a keyframe and every snapshot's physics hashed again:
+    /// the same roots and transfers, at more cost. On by default; tests turn it off to compare.
     pub reuse_live: bool,
     /// Whether a re-step of an unscripted world skips the root at a cut frame and leaves it to the cut's vote or
     /// finalize, which roots the cut from the keyframe there (E3, re-solve step 2; diverge-eng/resolve-e3-design.md).
@@ -319,7 +317,7 @@ pub(crate) fn unique_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) -> 
 }
 
 /// A keyframe: the world model's snapshot and the physics image of the same instant. The image is shared, not copied,
-/// by the ring, a grid frame's [`Taken`] and the snapshots held for roots. The ring's are E10's keyframes (L3): by
+/// by the ring and the snapshots held for roots. The ring's are E10's keyframes (L3): by
 /// group, sharing each untouched group with the keyframe before, or whole ([`PhysicsWorld::save_keyframe`]); the
 /// others are whole.
 #[derive(Clone)]
@@ -634,22 +632,16 @@ struct Held<S> {
     epoch: u64,
 }
 
-/// The physics transfer a take_root serialized, kept so that a snapshot of the same state never serializes or hashes it
-/// again (5.4): the frame and root it was taken at, the transfer's bytes and the world's `physics_global` (its id-free
-/// `physics_hash`). At a live grid frame it also keeps the keyframe the live history took there right after the
-/// take_root, so a matched cut's snapshot never needs the ring, which thins it.
-struct Taken<S> {
+/// What the last take_root took, kept so that a snapshot of the same state never hashes it again (5.4): the frame, the
+/// root and the world's `physics_global` (its id-free `physics_hash`), which the root covers.
+struct Taken {
     frame: Frame,
     root: Hash,
-    transfer: Bytes,
     global: Hash,
-    key: Option<Key<S>>,
 }
 
-/// Every bound body's `BodyState` row, the canonical physics transfer's bytes and their check hash (`physics_rows`).
-/// The transfer is `None` where it couldn't be serialized: the rows and the hash still describe the state, so its root
-/// stands, but no image is taken from it.
-type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Option<Bytes>, Hash);
+/// Every bound body's `BodyState` row and the physics' id-free hash (`physics_rows`).
+type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Hash);
 
 /// Cut roots that couldn't be taken because the physics read under them failed ([`ReplicaImpl::unreadable_roots`]):
 /// each on the live line is a fault too ([`ReplicaImpl::faults`]); one in a re-step of a set is counted only here. No
@@ -666,26 +658,6 @@ pub struct UnreadableRoots {
     pub last: Option<Frame>,
 }
 
-/// (Tests) Which physics read under a root fails ([`ReplicaImpl::fail_root_read`]).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadFault {
-    /// The rows or the check hash: the state can't be rooted.
-    Rows,
-    /// Only the transfer's serialization: the root stands, with no image.
-    Transfer,
-}
-
-/// The most grid frames whose transfer and keyframe the live history keeps for a matched cut there (5.4). Each is kept
-/// until the floor passes its frame; past this many (finality stalled: an outage, a stuck member), the oldest goes,
-/// and a cut there is re-stepped as in 5.3. A kept frame holds its transfer and, once the ring has thinned that
-/// keyframe, its image alone, which is never larger than the transfer that serializes it: at most twice the transfer,
-/// which is 1.57 MB at 500 balls (0.43 MB at 200), so 3.1 MB a frame and 50 MB for 16. Its world snapshot adds its own
-/// copies of the columns the live state wrote since (a shared column is copied whole on its first write): at 500 balls
-/// the `BodyState` and `Transform` columns are 32 kB and 40 kB, so with the hash cache's map about 0.1 MB a frame
-/// more. That covers a vote or `finalize` 16 cut intervals late: 1.6 s on pe-app's grid (a cut every 6 frames at
-/// 60 Hz).
-const LIVE_KEPT: usize = 16;
 /// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
 const SIG_HEADS_KEPT: usize = 300;
 
@@ -1252,7 +1224,7 @@ struct CopyFrom<W: WorldModel> {
     runner: Option<Box<dyn ScriptRunner>>,
     /// (Tests) A physics read of the copy's that fails, once: its base's rows, or the read under a root.
     #[cfg(test)]
-    fault: Option<(Frame, ReadFault)>,
+    fault: Option<Frame>,
 }
 
 impl<W: WorldModel> CopyFrom<W> {
@@ -1287,7 +1259,7 @@ impl<W: WorldModel> CopyFrom<W> {
         if r.stale_rows == Some(r.frame) {
             let rows = body_rows(&r.physics, &r.world.hands()).ok().zip(r.physics.physics_hash().ok());
             #[cfg(test)]
-            let rows = rows.filter(|_| r.read_fault != Some((r.frame, ReadFault::Rows)));
+            let rows = rows.filter(|_| r.read_fault != Some(r.frame));
             let (rows, global) = rows?;
             r.world.write_physics(&rows, Hash(global));
             r.stale_rows = None;
@@ -1640,9 +1612,6 @@ pub struct ReplicaImpl<W: WorldModel> {
     ring: Ring<Key<W::Saved>>,
     /// Roots at cut-grid frames of the live history, from the floor.
     live: BTreeMap<Frame, Hash>,
-    /// The transfers the live history's take_roots serialized at its grid frames from the floor, each with the keyframe
-    /// taken there, for at most [`LIVE_KEPT`] frames (5.4).
-    live_transfers: BTreeMap<Frame, Taken<W::Saved>>,
     /// The newest grid frame whose `BodyState` rows the world model lacks, as [`Key::stale`] (E3).
     stale_rows: Option<Frame>,
     /// The first frame whose live state a late pose's preview wrote ([`Self::preview_late_poses`]; pe-app's coalescer,
@@ -1668,11 +1637,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// coasts the body by the ordinary rule at the velocity the last one left it; a rollback, swap or import clears
     /// them, so no re-step drives to them.
     body_targets: BTreeMap<ObjectId, (Frame, Frame, Pos, [f64; 3])>,
-    /// The last `take_root`'s parts, with a probe (crate::costs): the physics rows and transfer, the write into the
+    /// The last `take_root`'s parts, with a probe (crate::costs): the physics rows and hash, the write into the
     /// world model with its tree cache refresh, and the root's hash.
     root_split: [u64; 3],
-    /// The transfer the last take_root serialized, until the live history or a snapshot of that state takes it.
-    taken: Option<Taken<W::Saved>>,
+    /// The last take_root's hash of the physics, for a snapshot of that state.
+    taken: Option<Taken>,
     /// The ids of the entries each live frame stepped, in apply order, from the floor.
     stepped: BTreeMap<Frame, Vec<EntryRef>>,
     /// The outcome told for each entry, with each frame's digest of them (crate::outcomes).
@@ -1827,7 +1796,7 @@ pub struct ReplicaImpl<W: WorldModel> {
     unreadable: UnreadableRoots,
     /// (Tests) A physics read under the root at a frame that fails, once ([`ReplicaImpl::fail_root_read`]).
     #[cfg(test)]
-    read_fault: Option<(Frame, ReadFault)>,
+    read_fault: Option<Frame>,
     /// Roll-backs that restored a key above `reached`, the furthest frame the live line stepped
     /// ([`ReplicaImpl::rollbacks_above_reached`]).
     rollbacks_above_reached: u64,
@@ -2303,7 +2272,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             time_floor: Frame(0),
             ring: Ring::new(),
             live: BTreeMap::new(),
-            live_transfers: BTreeMap::new(),
             stale_rows: None,
             set_from: None,
             previewed_low: None,
@@ -2510,7 +2478,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         r.keyframe(Frame(0));
         if let Some(root) = root {
             r.live.insert(Frame(0), root);
-            r.keep_live_transfer();
         }
         r.ring.pin([Frame(0)]);
         r.first = r.ring.get(Frame(0)).cloned().map(|k| (Frame(0), k));
@@ -2553,8 +2520,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// (Tests) Make the physics read under the next root taken at `frame` fail once.
     #[cfg(test)]
-    fn fail_root_read(&mut self, frame: Frame, fault: ReadFault) {
-        self.read_fault = Some((frame, fault));
+    fn fail_root_read(&mut self, frame: Frame) {
+        self.read_fault = Some(frame);
     }
 
     /// Roll-backs that restored a key above `reached`, the furthest frame the live line has stepped (the macOS overflow,
@@ -3687,7 +3654,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.ring.pin(pins.into_iter().filter(|p| !inside(p)));
             self.ring.drop_range(Frame(d.0 + 1), t);
             self.live.retain(|f, _| !inside(f));
-            self.live_transfers.retain(|f, _| !inside(f));
             self.sig_heads.retain(|f, _| !inside(f));
             self.copy_line = Some((d, t));
             self.reruns.copy_lines += 1;
@@ -3735,7 +3701,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.previewed_low = None;
         if let Some(s) = self.set_from.take() {
             self.live.retain(|f, _| *f < s);
-            self.live_transfers.retain(|f, _| *f < s);
             self.ring.drop_if(s, t, |k| k.set);
         }
         self.end_previewed_ids();
@@ -3831,24 +3796,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.forget_after(t);
         self.live.insert(t, root);
         if self.ring.get(t).is_some() {
-            // The root just checked covers this hash, so a failure here is a fault, as `keyframe`'s is. The check took
-            // both the canonical transfer's bytes and the hash (`take_root`'s `taken`): the held state reuses them
-            // rather than serializing and hashing the same physics state again on the driver (@engine-architect's (i)
-            // on the swap tick, 2026-12-09).
-            let taken =
-                self.taken.as_ref().filter(|k| k.frame == t && k.root == root).map(|k| (k.transfer.clone(), k.global));
-            let made = match taken {
-                Some(made) => Ok(made),
-                None => self.physics.physics_hash().map(|g| (Bytes::from(swap.transfer.to_bytes()), Hash(g))),
-            };
+            // The root just checked covers this hash, so a failure here is a fault, as `keyframe`'s is. The check took it
+            // (`take_root`'s `taken`): the held state reuses it rather than hashing the same physics state again on the
+            // driver (@engine-architect's (i) on the swap tick, 2026-12-09). Its transfer is the swap's, which the physics
+            // was just restored from.
+            let taken = self.taken.as_ref().filter(|k| k.frame == t && k.root == root).map(|k| k.global);
+            let made = taken.map_or_else(|| self.physics.physics_hash().map(Hash), Ok);
             #[cfg(debug_assertions)]
-            if let Ok((bytes, global)) = &made {
+            if let Ok(global) = &made {
                 let again = self.physics.physics_hash().map(Hash);
                 assert_eq!(again.ok(), Some(*global), "the check's hash is the swap's");
-                assert!(bytes[..] == swap.transfer.to_bytes()[..], "the check's transfer is the swap's");
+                let now = self.physics.save_transfer().map(|t| t.to_bytes()).ok();
+                assert!(now == Some(swap.transfer.to_bytes()), "the physics serializes to the swap's transfer");
             }
             match made {
-                Ok((transfer, global)) => {
+                Ok(global) => {
+                    let transfer = Bytes::from(swap.transfer.to_bytes());
                     let (world, vector) = (self.world.save(), swap.vector.clone());
                     let held = Held { frame: t, world, vector, transfer, global, epoch: self.epoch };
                     self.held.insert(root, held);
@@ -3878,7 +3841,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let served = &self.served;
             self.held.retain(|r, s| s.frame >= t || served.contains(r));
             self.live.retain(|f, _| *f >= t);
-            self.live_transfers.retain(|f, _| *f >= t);
             self.reruns.history_swaps += 1;
         }
         // P6: the copy's saved states below T become bases for a follow-up (its vectors decide where they serve). A
@@ -3921,7 +3883,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // roots). Those at or below the entry's frame hold either way.
         let low = job_low;
         self.live.retain(|f, _| *f <= low || *f >= t);
-        self.live_transfers.retain(|f, _| *f <= low || *f >= t);
         self.live.extend(swap.passed.iter().filter(|(f, ..)| *f > low && *f < t).map(|(f, _, h)| (*f, *h)));
         self.rerun_passed.extend(swap.passed.into_iter().filter(|(f, ..)| *f < t).map(|(f, v, h)| (f, (v, h))));
         while self.rerun_passed.len() > crate::rerun::PASSED_KEPT {
@@ -5047,7 +5008,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     #[doc(hidden)]
     pub fn measure_root_parts(&mut self) -> Option<[Duration; 5]> {
         let t = std::time::Instant::now();
-        let (rows, _, global) = self.physics_rows().ok()?;
+        let (rows, global) = self.physics_rows().ok()?;
         let rows_t = t.elapsed();
         let t = std::time::Instant::now();
         self.world.write_physics(&rows, global);
@@ -5370,12 +5331,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// it stands or its replay is pending: [`WorldModel::predicted_from`].
     pub fn predicted_from(&self) -> Option<Frame> {
         self.world.predicted_from()
-    }
-
-    /// How many of the live history's grid frames keep their transfer and keyframe for a matched cut (5.4): those from
-    /// the floor up, at most 16 (`LIVE_KEPT`).
-    pub fn live_kept(&self) -> usize {
-        self.live_transfers.len()
     }
 
     /// The live root at a cut-grid frame, if it has been taken and is still kept. A re-step of an unscripted world
@@ -6167,7 +6122,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.outcomes.prune_log(None);
         self.live.clear();
         self.live.insert(c, root);
-        self.live_transfers.clear();
         self.stepped.retain(|f, _| *f < c);
         // A new physics world: the states held from before keep their records and transfers for exports, but none of
         // their images is restored again. The live entry log starts over at `c`: the history below it isn't this
@@ -7208,7 +7162,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let dropped = self.ring.trim(self.config.policy, self.frame, at, tail);
         self.derive(dropped);
         self.live.retain(|f, _| *f >= at);
-        self.live_transfers.retain(|f, _| *f >= at);
         self.stepped.retain(|f, _| *f >= at);
         // An import's start goes once the floor is past it: the floor is the base then.
         if self.imported.is_some_and(|i| i.0.frame < at) {
@@ -7600,10 +7553,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // and the re-step from k records each again as it passes (@engine-architect; signing may take a frame that
         // isn't settled yet, so a stale record must not wait there for it).
         self.sig_heads.retain(|g, _| *g < k);
-        // At k itself the live root, transfer and signature record are the line's being replaced: they become the
+        // At k itself the live root and signature record are the line's being replaced: they become the
         // copy's state's, as the install's T's are (the re-step records only the frames it steps into).
         self.live.remove(&k);
-        self.live_transfers.remove(&k);
         if k.0.is_multiple_of(self.config.cut_every.max(1)) {
             self.live.insert(k, root);
         }
@@ -8348,7 +8300,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             if let Some(root) = root {
                 self.live.insert(next, root);
-                self.keep_live_transfer();
             }
             self.note_own_feet(next);
             self.reached = self.reached.max(next);
@@ -8711,26 +8662,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// model's rows there would be the last ones written, so no root is taken from them, to be signed, compared or
     /// served. It is a fault ([`Self::unreadable_roots`]), and `frame`'s rows stay owed (`stale_rows`): the live line
     /// catches them up from its keyframe before a script reads them, and work off it ends
-    /// ([`Self::unreadable_since`]). A transfer that only fails to serialize leaves the root standing, with no image
-    /// taken from it (a fault too).
+    /// ([`Self::unreadable_since`]).
+    ///
+    /// It serializes no transfer of the physics. A snapshot of the state makes its own ([`Self::scratch_finish`]), and a
+    /// swap brings one.
     fn take_root_at(&mut self, frame: Frame) -> Option<Hash> {
         let probe = self.costs.is_some();
         let at = || probe.then(std::time::Instant::now);
         let t_rows = at();
         #[cfg(test)]
-        let fault = self.read_fault.filter(|(f, _)| *f == frame).map(|(_, k)| k);
+        let fault = self.read_fault == Some(frame);
         #[cfg(test)]
-        if fault.is_some() {
+        if fault {
             self.read_fault = None;
         }
         let rows = if self.masked.is_some() { self.masked_rows(frame) } else { self.physics_rows() };
         #[cfg(test)]
-        let rows = match fault {
-            Some(ReadFault::Rows) => Err(PhysicsError::InvalidValue("a test's failed read")),
-            Some(ReadFault::Transfer) => rows.map(|(rows, _, global)| (rows, None, global)),
-            None => rows,
-        };
-        let Ok((rows, transfer, global)) = rows else {
+        let rows = if fault { Err(PhysicsError::InvalidValue("a test's failed read")) } else { rows };
+        let Ok((rows, global)) = rows else {
             self.faults += 1;
             self.unreadable.count += 1;
             self.unreadable.first = Some(self.unreadable.first.map_or(frame, |f| f.min(frame)));
@@ -8752,8 +8701,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let (groups, leaves) = (self.cut_groups.take(), self.world.take_cut_leaves());
             self.last_cut = groups.zip(leaves);
         }
-        self.faults += u64::from(transfer.is_none());
-        let taken = transfer.map(|transfer| (transfer, global));
         let t_hash = at();
         let side = self.masked.as_deref().map(|m| self.leaf_side(m.leafed())).unwrap_or_default();
         // L4 (b), ruling E: the copy's own object-keyed rows, whose leaf-side ones the replaced history's replace.
@@ -8799,7 +8746,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 costs::since(h),
             ];
         }
-        self.taken = taken.map(|(transfer, global)| Taken { frame: self.frame, root, transfer, global, key: None });
+        self.taken = Some(Taken { frame: self.frame, root, global });
         self.stale_rows = None;
         Some(root)
     }
@@ -8829,7 +8776,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.physics.resume_couplings(log);
         self.world.restore(&world);
         match rows {
-            Some((rows, _, global)) if back => self.world.write_physics(&rows, global),
+            Some((rows, global)) if back => self.world.write_physics(&rows, global),
             _ => self.faults += 1,
         }
         // A row write outside a root (L4's root log): its refreshed leaves belong to no cut's delta, so the logs cover
@@ -8841,25 +8788,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
     }
 
-    /// The live history just took its root and then its keyframe at a grid frame: the transfer its take_root
-    /// serialized and that keyframe stay for a vote or `finalize` at that frame (5.4) until the floor passes it, for at
-    /// most [`LIVE_KEPT`] grid frames, the oldest going first.
-    fn keep_live_transfer(&mut self) {
-        if let Some(mut t) = self.taken.take() {
-            t.key = self.ring.get(t.frame).cloned();
-            self.live_transfers.insert(t.frame, t);
-            while self.live_transfers.len() > LIVE_KEPT {
-                self.live_transfers.pop_first();
-            }
-        }
-    }
-
-    /// Every bound body's `BodyState` row, and the physics check hash with the canonical transfer it hashes, whose
-    /// bytes a snapshot of this state takes (5.4).
+    /// Every bound body's `BodyState` row, and L1's id-free `physics_hash` (replica.md 5.1).
     fn physics_rows(&mut self) -> Result<PhysicsRows, PhysicsError> {
         let rows = body_rows(&self.physics, &self.world.hands())?;
-        // L1's id-free `physics_hash` (replica.md 5.1), with the canonical transfer's bytes kept for snapshots.
-        let transfer = self.physics.save_transfer().ok().map(|t| Bytes::from(t.to_bytes()));
         let global = if self.root_log.is_some() {
             // One encoding for the hash and the groups it composes (the root log's).
             let (hash, _, groups) = self.physics.physics_hash_and_groups()?;
@@ -8868,7 +8799,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         } else {
             Hash(self.physics.physics_hash()?)
         };
-        Ok((rows, transfer, global))
+        Ok((rows, global))
     }
 
     /// L4 (b), ruling E: the record's object-keyed table rows at cut `at`. A masked copy's are the ones its root there
@@ -9231,7 +9162,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// [`Self::physics_rows`] in a masked chase (crate::l4mask): the reached bodies' rows only (a parked body is never
     /// read), and `physics_global` composed from the copy's shared digest and unparked groups with the replaced
-    /// history's unreached groups at `frame`. No transfer (a copy keeps none). A violation refuses.
+    /// history's unreached groups at `frame`. A violation refuses.
     fn masked_rows(&mut self, frame: Frame) -> Result<PhysicsRows, PhysicsError> {
         let digests = self.physics.body_digests()?;
         let hands = self.world.hands();
@@ -9255,7 +9186,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.root_log.is_some() {
             self.cut_groups = Some(groups);
         }
-        Ok((rows, Some(Bytes::new()), Hash(global)))
+        Ok((rows, Hash(global)))
     }
 
     /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
@@ -9460,7 +9391,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         self.missing_from.retain(|_, f| *f < k);
         self.live.retain(|f, _| *f <= k);
-        self.live_transfers.retain(|f, _| *f <= k);
         self.stepped.retain(|f, _| *f < k);
         self.outcomes.forget_from(k);
     }
@@ -9835,7 +9765,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // longer keep a key there for a script added on the way to catch up from.
         if matches!(start, Start::Derived(_)) && self.stale_rows == Some(k) {
             match self.physics_rows() {
-                Ok((rows, _, global)) => {
+                Ok((rows, global)) => {
                     self.world.write_physics(&rows, global);
                     self.stale_rows = None;
                 }
@@ -9902,15 +9832,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 root.ok_or(RootError::Damaged)?
             }
         };
-        // The transfer that take_root serialized for the check hash (5.4); serialized again with `reuse_live` off.
+        // The hash that take_root took of this state (5.4); hashed again with `reuse_live` off.
         let taken = self.taken.take().filter(|t| self.config.reuse_live && t.frame == at && t.root == root);
-        let transfer = match taken {
-            Some(t) => Ok((t.transfer, t.global)),
-            None => self
-                .physics
-                .save_transfer()
-                .and_then(|t| Ok((Bytes::from(t.to_bytes()), Hash(self.physics.physics_hash()?)))),
-        };
+        let global = taken.map_or_else(|| self.physics.physics_hash().map(Hash), |t| Ok(t.global));
+        let transfer = global.and_then(|g| Ok((Bytes::from(self.physics.save_transfer()?.to_bytes()), g)));
         if transfer.is_ok() {
             self.shadow_note(at);
         }
@@ -11098,7 +11023,6 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
         r.time_floor = c;
         r.ring = Ring::new();
         r.live.clear();
-        r.live_transfers.clear();
         // Its own counts start at zero: `new` counted bodies it couldn't build into a physics world now replaced, and a
         // root it couldn't read at frame 0, whose rows are replaced too.
         r.faults = 0;
@@ -11108,7 +11032,6 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
             && let Some(root) = r.take_root()
         {
             r.live.insert(c, root);
-            r.keep_live_transfer();
         }
         r.keyframe(c);
         r.ring.pin([c]);
@@ -11138,12 +11061,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// Saves the live state as the keyframe at the current frame, replacing the one there: damage made since is then
     /// part of the saved state too, as for a member that started from a wrong state, so a replay reproduces it.
-    /// Snapshots held for roots (the floor's, `Cv`'s) are not changed (@vdw-physics). The transfer the live take_root
-    /// kept at this frame was the state's before the damage, so it goes: a root at a cut here is re-stepped from the
-    /// keyframe, as before 5.4, never pieced together from this keyframe and that transfer.
+    /// Snapshots held for roots (the floor's, `Cv`'s) are not changed (@vdw-physics).
     pub fn rekeyframe(&mut self) {
         self.keyframe(self.frame);
-        self.live_transfers.remove(&self.frame);
         // (M2 F6) The first state at this frame is a re-run's base there before the ring's (`base_kind`): it goes the
         // same way, or a recheck from it would step the state from before the damage.
         if self.first.as_ref().is_some_and(|(f, _)| *f == self.frame)
@@ -11741,14 +11661,12 @@ mod f6e_tests {
         let (mut r, mut twin) = (replica(), replica());
         let n = r.sig_interval();
         let f = Frame(n);
-        r.fail_root_read(f, ReadFault::Rows);
+        r.fail_root_read(f);
         r.advance(f, &mut s);
         twin.advance(f, &mut s);
         assert_eq!((r.frame, twin.frame), (f, f));
         assert!(twin.live_root(f).is_some(), "the twin roots f");
         assert_eq!(r.live_root(f), None, "no root from the failed read");
-        assert!(twin.live_transfers.contains_key(&f), "the twin keeps f's transfer");
-        assert!(!r.live_transfers.contains_key(&f), "no image from the failed read");
         assert_eq!(r.sig_heads.get(&f).map(|st| st.root), Some(None), "f's record waits for a root");
         assert_eq!(r.unreadable_roots(), UnreadableRoots { count: 1, first: Some(f), last: Some(f) });
         assert_eq!(r.faults(), twin.faults() + 1, "a fault");
@@ -11775,7 +11693,7 @@ mod f6e_tests {
         let mut s = source();
         let (mut r, mut twin) = (replica(), replica());
         let f = Frame(r.sig_interval());
-        r.fail_root_read(f, ReadFault::Rows);
+        r.fail_root_read(f);
         let mut signed = [Vec::new(), Vec::new()];
         for x in [&mut r, &mut twin] {
             x.config.on_loop_cap = 40;
@@ -11793,29 +11711,6 @@ mod f6e_tests {
         assert_eq!(r.sig_counts().dropped, 0, "no record dropped");
     }
 
-    /// (Full review core 3's control) A transfer that only fails to serialize doesn't stop comparison: the root stands,
-    /// the twin's, and is signed, with no image taken from it, and a fault counted. Red with the old whole-read failure.
-    #[test]
-    fn a_transfer_that_fails_to_serialize_keeps_the_root_without_an_image() {
-        let mut s = source();
-        let (mut r, mut twin) = (replica(), replica());
-        let f = Frame(r.sig_interval());
-        r.fail_root_read(f, ReadFault::Transfer);
-        r.advance(f, &mut s);
-        twin.advance(f, &mut s);
-        assert_eq!((r.frame, twin.frame), (f, f));
-        assert!(twin.live_root(f).is_some(), "the twin roots f");
-        assert_eq!(r.live_root(f), twin.live_root(f), "the root stands");
-        assert!(twin.live_transfers.contains_key(&f), "the twin keeps f's transfer");
-        assert!(!r.live_transfers.contains_key(&f), "no image without the transfer");
-        let root = |r: &ReplicaImpl<MockWorld>| r.sig_heads.get(&f).map(|st| st.root);
-        assert!(matches!(root(&twin), Some(Some(_))), "the twin's record has its root");
-        assert_eq!(root(&r), root(&twin), "f's record has the root");
-        assert_eq!(r.unreadable_roots(), UnreadableRoots::default(), "not an unreadable root");
-        assert_eq!(r.faults(), twin.faults() + 1, "a fault");
-        assert_eq!(r.stale_rows, None);
-    }
-
     /// (Full review core 3, @engine-architect's Medium) A re-run's copy whose physics read fails at a cut below T ends
     /// there and makes no swap: nothing off the live line can catch that cut's rows up, so a script would read an older
     /// cut's and T's root would name a state no in-order history has. Without the fault the same job swaps in the live
@@ -11829,7 +11724,7 @@ mod f6e_tests {
         let k = live.kept_keys(Frame(16)).first().map(|(k, _)| *k).expect("a kept state");
         let cut = Frame((k.0 / 8 + 1) * 8);
         assert!(cut < Frame(48), "a cut between the base and T: {k:?}");
-        let run = |fault: Option<(Frame, ReadFault)>| {
+        let run = |fault: Option<Frame>| {
             let mut seed = live.rerun_seed(k).expect("a base");
             seed.fault = fault;
             let copy = crate::offloop::OffLoop::of_replica(seed.build(None).expect("a copy"));
@@ -11844,18 +11739,18 @@ mod f6e_tests {
         let (stepped, _, swap) = run(None);
         assert_eq!(stepped.ok(), Some(Frame(48)));
         assert_eq!(swap, live.live_root(Frame(48)).map(|root| (Frame(48), root)), "the control swaps");
-        let (stepped, kept, swap) = run(Some((cut, ReadFault::Rows)));
+        let (stepped, kept, swap) = run(Some(cut));
         assert!(matches!(stepped, Err(crate::offloop::OffLoopError::Unreadable(f)) if f == cut), "{stepped:?}");
         assert_eq!(swap, None, "no swap");
         assert!(kept.iter().all(|f| *f < cut), "no state kept from the cut on: {kept:?}");
         // The base's own rows.
-        let base = |fault: Option<(Frame, ReadFault)>| {
+        let base = |fault: Option<Frame>| {
             let mut seed = live.rerun_seed(k).expect("a base");
             (seed.stale, seed.fault) = (Some(k), fault);
             seed.build(None).map(|r| r.stale_rows)
         };
         assert_eq!(base(None), Some(None), "a base stale at its own frame writes its rows");
-        assert_eq!(base(Some((k, ReadFault::Rows))), None, "or is no base");
+        assert_eq!(base(Some(k)), None, "or is no base");
     }
 
     /// (Full review core 3, @engine-architect's Medium) A hold job whose copy fails a physics read below the ask passes
@@ -11878,7 +11773,7 @@ mod f6e_tests {
         let run = |failing: usize| {
             let mut seed = seed();
             for base in seed.bases.iter_mut().take(failing) {
-                base.fault = Some((next_cut(base.frame), ReadFault::Rows));
+                base.fault = Some(next_cut(base.frame));
             }
             seed.run(&Arc::new(AtomicBool::new(false))).map(|out| (out.from, out.root))
         };
@@ -11902,7 +11797,7 @@ mod f6e_tests {
         let (before, root) = (live.faults(), live.live_root(Frame(48)));
         let want = live.root_of_set(Frame(48), &heads, &s);
         assert!(want.is_ok() && want.ok() != root, "another set's root: {want:?}");
-        live.fail_root_read(Frame(40), ReadFault::Rows);
+        live.fail_root_read(Frame(40));
         assert_eq!(live.root_of_set(Frame(48), &heads, &s), Err(RootError::Damaged));
         assert_eq!(
             live.unreadable_roots(),
