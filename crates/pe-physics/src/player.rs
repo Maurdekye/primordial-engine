@@ -237,7 +237,7 @@ pub struct MoverInput {
 }
 
 impl MoverInput {
-    fn validate(&self) -> Result<(), PhysicsError> {
+    pub(crate) fn validate(&self) -> Result<(), PhysicsError> {
         let ok = self.walk.iter().chain(&self.room).all(|v| v.is_finite() && v.abs() <= MAX_SPEED);
         if !ok {
             return Err(PhysicsError::InvalidValue("move input"));
@@ -333,7 +333,7 @@ pub struct Walk {
 }
 
 /// `v` with its length capped at `most`.
-fn cap(v: [f32; 2], most: f32) -> [f32; 2] {
+pub(crate) fn cap(v: [f32; 2], most: f32) -> [f32; 2] {
     let l2 = v[0] * v[0] + v[1] * v[1];
     if l2 <= most * most {
         v
@@ -344,7 +344,7 @@ fn cap(v: [f32; 2], most: f32) -> [f32; 2] {
 }
 
 /// `v` moved toward `want` by at most `most`.
-fn approach(v: [f32; 2], want: [f32; 2], most: f32) -> [f32; 2] {
+pub(crate) fn approach(v: [f32; 2], want: [f32; 2], most: f32) -> [f32; 2] {
     let d = [want[0] - v[0], want[1] - v[1]];
     let l2 = d[0] * d[0] + d[1] * d[1];
     if l2 <= most * most {
@@ -353,6 +353,20 @@ fn approach(v: [f32; 2], want: [f32; 2], most: f32) -> [f32; 2] {
         let s = most / l2.sqrt();
         [v[0] + d[0] * s, v[1] + d[1] * s]
     }
+}
+
+/// A frame's jump: the coyote time and press buffer left after it, and whether a jump starts. `coyote` is the coyote
+/// time as this frame finds it, and `held` whether the ground holds the player now, which is enough by itself.
+pub(crate) fn press(
+    params: &PlayerParams,
+    coyote: f32,
+    held: bool,
+    buffer: f32,
+    jump: bool,
+    dt: f32,
+) -> (f32, f32, bool) {
+    let buffer = if jump { params.buffer_time } else { max_float(buffer - dt, 0.0) };
+    if buffer > 0.0 && (held || coyote > 0.0) { (0.0, 0.0, true) } else { (coyote, buffer, false) }
 }
 
 /// What a player wants to do this frame: a pure function of the tuning, its state, the ground the probe found under
@@ -385,15 +399,15 @@ pub fn walk(params: &PlayerParams, state: &PlayerState, ground: Option<&Ground>,
 }
 
 /// The query filter of a player's queries. Players' own shapes have an empty mask, so no query sees them.
-fn player_query_filter() -> QueryFilter {
+pub(crate) fn player_query_filter() -> QueryFilter {
     QueryFilter { mask_bits: !PLAYER_CATEGORY, ..default_query_filter() }
 }
 
 /// Which bodies are solid to one player's move: static, kinematic, and dynamic of at least `heavy_mass`, but not
 /// the ones it ignores.
-struct Solid<'a> {
-    heavy_mass: f32,
-    ignored: &'a BTreeSet<i32>,
+pub(crate) struct Solid<'a> {
+    pub(crate) heavy_mass: f32,
+    pub(crate) ignored: &'a BTreeSet<i32>,
 }
 
 impl Solid<'_> {
@@ -452,15 +466,23 @@ fn push_out(world: &World, shape: ShapeId, at: Pos, capsule: &Capsule) -> Option
     best.map(|(push, n)| Plane { normal: rotate_vector(xf.q, n), offset: push })
 }
 
+/// How far from the feet, up or down, the body a player stands still on may be and still be the ground, m, whatever else
+/// is closer. Over the seam between two crates each is as near as the other, and the one stood on sinks and tips under
+/// the weight (24 mm in a pile of six). Legs that changed crate each time would never let the pile rest. The legs keep
+/// the feet level with their own crate however far it sinks, so this is measured from the feet, not from the crate
+/// beside it. On a crate steeper than about 22 degrees the probe's sphere touches higher than this above the feet, so
+/// there the closest ground is always the ground.
+const STAY_ON: f32 = 0.03;
+
 /// A probe's candidate hit: its fraction, its tie key (shape id, child, triangle), normal, point and body.
 type ProbeHit = (f32, (CanonicalKey, i32, i32), Vec3, Pos, BodyId);
 
 /// What a probe found: the ground, the world point it touched, and the body it belongs to.
 #[derive(Clone, Copy, Debug)]
-struct Probe {
-    ground: Ground,
-    point: Pos,
-    body: BodyId,
+pub(crate) struct Probe {
+    pub(crate) ground: Ground,
+    pub(crate) point: Pos,
+    pub(crate) body: BodyId,
 }
 
 impl PhysicsWorld {
@@ -559,7 +581,7 @@ impl PhysicsWorld {
         let start = body_get_transform(&self.world, body).p;
 
         let fall = max_float(0.0, params.gravity * dt - state.velocity[1]) * dt;
-        let found = self.probe(start, params, &solid, params.snap + fall);
+        let found = self.probe(start, params, &solid, params.snap + fall, None);
         let ground = found.filter(|p| p.ground.rise >= -params.snap);
         let want = walk(params, &state, ground.as_ref().map(|p| &p.ground), input, dt);
         let v = Vec3 { x: want.velocity[0], y: want.velocity[1], z: want.velocity[2] };
@@ -697,7 +719,17 @@ impl PhysicsWorld {
     /// closest hit not too steep to stand on, so a steep face nearer the feet (the foot of a steep slope) doesn't hide
     /// the floor below it. A shape the probe starts inside is passed through. Of two hits at the same distance the
     /// lower (shape id, child, triangle) wins, so the answer never depends on the order the cast meets them.
-    fn probe(&self, feet: Pos, params: &PlayerParams, solid: &Solid, below: f32) -> Option<Probe> {
+    ///
+    /// `on` is the body a player is standing still on: its own closest hit stays the ground while it is within
+    /// [`STAY_ON`] of the feet, even with another closer.
+    pub(crate) fn probe(
+        &self,
+        feet: Pos,
+        params: &PlayerParams,
+        solid: &Solid,
+        below: f32,
+        on: Option<BodyId>,
+    ) -> Option<Probe> {
         let world = &self.world;
         // The probe's lowest point starts this far above the feet, inside the capsule's bottom.
         let top = params.ride + params.radius - params.probe_radius;
@@ -706,6 +738,7 @@ impl PhysicsWorld {
         let proxy = make_proxy(&[VEC3_ZERO], params.probe_radius);
         let translation = Vec3 { x: 0.0, y: -reach, z: 0.0 };
         let mut best: Option<ProbeHit> = None;
+        let mut stay: Option<ProbeHit> = None;
         world_cast_shape(
             world,
             start,
@@ -715,16 +748,22 @@ impl PhysicsWorld {
             |shape, point, normal, t, _, triangle, child| {
                 if t > 0.0 && normal.y >= params.min_ground_normal && solid.shape(world, shape) {
                     let key = (shape_order(world, shape.index1 - 1), child, triangle);
-                    let closer = best.is_none_or(|(bt, bk, ..)| t < bt || (t == bt && key < bk));
-                    if closer {
-                        best = Some((t, key, normal, point, shape_get_body(world, shape)));
+                    let closer = |to: Option<ProbeHit>| to.is_none_or(|(bt, bk, ..)| t < bt || (t == bt && key < bk));
+                    let body = shape_get_body(world, shape);
+                    let hit = Some((t, key, normal, point, body));
+                    if closer(best) {
+                        best = hit;
+                    }
+                    if on == Some(body) && closer(stay) {
+                        stay = hit;
                     }
                 }
                 // Never clip the cast, so every shape on the way is seen and ties are settled by id.
                 2.0
             },
         );
-        let (_, _, n, point, body) = best?;
+        let stay = stay.filter(|s| sub_pos(s.3, feet).y.abs() <= STAY_ON);
+        let (_, _, n, point, body) = stay.or(best)?;
         // The ground's height is the touched point's, which is on the surface. The cast's own fraction is not: Box3D's
         // shape cast stops with a rounded shape about a linear slop inside what it hits, so a ride on it would sink.
         let rise = clamp_float(sub_pos(point, feet).y, -below, top);
@@ -777,7 +816,7 @@ impl PhysicsWorld {
     /// Slide a player's capsule from feet at `feet` by `delta` over what is solid to it (Box3D's mover: collide,
     /// solve the planes, cast), returning where the feet end and the planes the capsule touches there, marked to clip.
     /// `level_steep`: steep upward planes are levelled into walls ([`mover_plane`]).
-    fn slide(
+    pub(crate) fn slide(
         &self,
         feet: Pos,
         delta: Vec3,
@@ -828,6 +867,26 @@ impl PhysicsWorld {
         hands: &[Pos],
         dt: f32,
     ) {
+        let touched = self.light_touched(feet, &[params.capsule(), params.push_capsule()], params, ignored, hands);
+        for (object, touch) in touched {
+            let body = self.bodies[&object];
+            if let Some(impulse) = shove_impulse(&self.world, body, &touch, velocity, params, dt) {
+                body_apply_linear_impulse(&mut self.world, body, mul_sv(impulse, touch.away), touch.point, true);
+                self.wrote(object);
+            }
+        }
+    }
+
+    /// The light bodies `capsules` touch with the feet at `feet`, each by its deepest touch, in object-id order. Ignored
+    /// bodies are skipped, and so is a body by one of `hands` ([`Self::shove`]).
+    pub(crate) fn light_touched(
+        &self,
+        feet: Pos,
+        capsules: &[Capsule],
+        params: &PlayerParams,
+        ignored: &BTreeSet<i32>,
+        hands: &[Pos],
+    ) -> BTreeMap<ObjectId, LightTouch> {
         let world = &self.world;
         let filter = player_query_filter();
         let solid = Solid { heavy_mass: params.heavy_mass, ignored };
@@ -835,8 +894,8 @@ impl PhysicsWorld {
         let by_hand = |p: Pos| hands.iter().any(|&h| length_squared(sub_pos(p, h)) <= clear);
         // Per object: depth, shape, plane order, push direction and point; the deepest plane wins, ties by shape.
         let mut touched: BTreeMap<ObjectId, (f32, CanonicalKey, i32, Vec3, Pos)> = BTreeMap::new();
-        for capsule in [params.capsule(), params.push_capsule()] {
-            world_collide_mover(world, feet, &capsule, &filter, |shape, results| {
+        for capsule in capsules {
+            world_collide_mover(world, feet, capsule, &filter, |shape, results| {
                 let body = shape_get_body(world, shape);
                 if ignored.contains(&body.index1) || !solid.light(world, body) {
                     return true;
@@ -862,16 +921,7 @@ impl PhysicsWorld {
                 true
             });
         }
-        for (object, (depth, _, _, away, point)) in touched {
-            let body = self.bodies[&object];
-            let closing = dot(sub(velocity, body_get_linear_velocity(&self.world, body)), away);
-            let speed = min_float(max_float(closing, 0.0) + max_float(depth, 0.0) / dt, params.max_shove_speed);
-            let impulse = min_float(body_get_mass(&self.world, body) * speed, params.max_shove_impulse);
-            if impulse > 0.0 {
-                body_apply_linear_impulse(&mut self.world, body, mul_sv(impulse, away), point, true);
-                self.wrote(object);
-            }
-        }
+        touched.into_iter().map(|(o, (depth, _, _, away, point))| (o, LightTouch { depth, away, point })).collect()
     }
 }
 
@@ -976,6 +1026,28 @@ impl PhysicsWorld {
 /// The least level part of a touch's unit normal that still pushes a player on the ground.
 const MIN_LEVEL: f32 = 0.05;
 
+/// A player's deepest touch of a light body: how far in, which way is out of the player, and where.
+pub(crate) struct LightTouch {
+    pub(crate) depth: f32,
+    pub(crate) away: Vec3,
+    pub(crate) point: Pos,
+}
+
+/// The impulse a player moving at `velocity` shoves the light body it touches with ([`PhysicsWorld::shove`]), if any.
+pub(crate) fn shove_impulse(
+    world: &World,
+    body: BodyId,
+    touch: &LightTouch,
+    velocity: Vec3,
+    params: &PlayerParams,
+    dt: f32,
+) -> Option<f32> {
+    let closing = dot(sub(velocity, body_get_linear_velocity(world, body)), touch.away);
+    let speed = min_float(max_float(closing, 0.0) + max_float(touch.depth, 0.0) / dt, params.max_shove_speed);
+    let impulse = min_float(body_get_mass(world, body) * speed, params.max_shove_impulse);
+    (impulse > 0.0).then_some(impulse)
+}
+
 /// How far past a move's own volumes its read box reaches, m: Box3D's queries look at fat boxes, which this box
 /// covers with room to spare [I].
 const MOVE_READ_MARGIN: f32 = 0.25;
@@ -983,7 +1055,7 @@ const MOVE_READ_MARGIN: f32 = 0.25;
 /// A box around every query a move makes [I, by construction]: the capsule and push capsule at the start, at the
 /// slide's end, and anywhere on the slides (each slide's positions stay within its length of its target: a plane
 /// solve only shortens the way to it), and the probe's column, `below` under the feet.
-fn move_area(start: Pos, delta: Vec3, end: Pos, apart: Vec3, params: &PlayerParams, below: f32) -> Aabb {
+pub(crate) fn move_area(start: Pos, delta: Vec3, end: Pos, apart: Vec3, params: &PlayerParams, below: f32) -> Aabb {
     let len = |v: Vec3| length_squared(v).sqrt();
     // Offsets from the start, single precision (a move is short).
     let mut lo = VEC3_ZERO;

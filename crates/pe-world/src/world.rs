@@ -162,6 +162,9 @@ pub struct World {
     pub(crate) player_kind: crate::player::PlayerKind,
     /// The domain's `physics_global` record, from the last `write_physics` (replica.md 3.4).
     pub(crate) physics_global: Hash,
+    /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
+    /// state: no root, save or import takes it. A clone carries it, so a save restored later knows what its rows hold.
+    pub(crate) motion_at: Option<Frame>,
     /// The input tables (8.1): cooldowns, pending hand packs, push windows.
     pub(crate) inputs: Arc<InputTables>,
     pub(crate) input_settings: InputSettings,
@@ -200,6 +203,33 @@ pub struct World {
     /// of the root is sound only because a save is a whole `World` clone at a frame boundary (`PeWorld::save`) and an
     /// imported world's (0, 0) behaves like any earlier frame; a save made field by field must keep it.
     pub(crate) input_seq: (Frame, u32),
+    /// The members as they were before this frame's first join or leave from the agreed log, for the scripts' member
+    /// list (logic.md 7.5); `None` when nobody has joined or left in this frame. Not state, as `input_seq` isn't: a
+    /// frame's end clears it, so it is `None` in every save and import.
+    pub(crate) members_before: Option<Arc<BTreeMap<MemberKey, u32>>>,
+    /// The local scripts' commits this frame applied (logic.md 7.5), in applied order, for [`crate::FrameEnd`]'s
+    /// report. Not state, as `members_before` isn't.
+    pub(crate) local_commits: Vec<(crate::script::AssetId, Version, Option<crate::script::RekeyReport>)>,
+}
+
+/// The member list a script reads (logic.md 7.5), each part in key order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberList {
+    pub present: Vec<MemberKey>,
+    /// Present now and not at the last step (a local script's: when the system last ran).
+    pub joined: Vec<MemberKey>,
+    /// Present then and not now.
+    pub left: Vec<MemberKey>,
+}
+
+impl MemberList {
+    /// `present` against who was there `before`, both in key order. A key that left and came back in between is in
+    /// neither change.
+    pub fn since(before: &[MemberKey], present: Vec<MemberKey>) -> MemberList {
+        let joined = present.iter().copied().filter(|m| before.binary_search(m).is_err()).collect();
+        let left = before.iter().copied().filter(|m| present.binary_search(m).is_err()).collect();
+        MemberList { present, joined, left }
+    }
 }
 
 impl World {
@@ -218,6 +248,7 @@ impl World {
             blob_shapes: false,
             player_kind: crate::player::PlayerKind::Walked,
             physics_global: Hash::ZERO,
+            motion_at: None,
             inputs: Arc::new(InputTables::default()),
             input_settings: InputSettings::default(),
             m1_marker: None,
@@ -233,6 +264,8 @@ impl World {
             cycle_pins: Arc::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
+            members_before: None,
+            local_commits: Vec::new(),
         }
     }
 
@@ -282,6 +315,21 @@ impl World {
         }
     }
 
+    /// The member list as this frame's scripts read it (logic.md 7.5). World logic's key is never in it.
+    pub fn member_list(&self) -> MemberList {
+        let keys = |m: &BTreeMap<MemberKey, u32>| m.keys().copied().filter(|k| *k != MemberKey::LOGIC).collect();
+        let present: Vec<MemberKey> = keys(&self.members);
+        match &self.members_before {
+            Some(b) => MemberList::since(&keys(b), present),
+            None => MemberList { present, ..MemberList::default() },
+        }
+    }
+
+    /// Notes that a join or a leave from the agreed log changed the members, which were `before`.
+    pub(crate) fn members_changed_from(&mut self, before: Arc<BTreeMap<MemberKey, u32>>) {
+        self.members_before.get_or_insert(before);
+    }
+
     /// (M2, join alignment C1) How many members the governance table holds: the player cap's count. Notes every row as
     /// read. A key added between two reads comes by an `Admit`, a membership entry, which re-runs from its stamp.
     pub fn member_count(&self) -> usize {
@@ -295,6 +343,12 @@ impl World {
     pub fn permits(&self, who: MemberKey, perms: u32) -> bool {
         self.note_table(crate::putback::Read::Member(who));
         self.members.get(&who).is_some_and(|&p| p & perms == perms)
+    }
+
+    /// The permission bits `who` holds; `None` for a key that is no member.
+    pub fn role_of(&self, who: MemberKey) -> Option<u32> {
+        self.note_table(crate::putback::Read::Member(who));
+        self.members.get(&who).copied()
     }
 
     /// Notes a read of a world table's row when a recorder is on (`crate::putback`): a module row, a role, a push

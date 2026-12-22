@@ -1,0 +1,19 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index f63dcc924423aefcdefcc747fde18e864b30ecc2..9f8c45bb75086413c4e31bbd950985270ffb65a0 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -8776,7 +8776,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             return;
+         }
+         match motion_rows(&self.physics, &self.world.hands()) {
+-            Ok(rows) => self.world.write_motion(&rows, at),
++            Ok(mut rows) => {
++                // A re-step writes the speeds as at rest.
++                if self.frame < self.reached {
++                    rows.iter_mut().for_each(|(_, r)| (r.linear, r.angular) = ([0.0; 3], [0.0; 3]));
++                }
++                self.world.write_motion(&rows, at)
++            }
+             Err(_) => self.note_unreadable(at),
+         }
+     }

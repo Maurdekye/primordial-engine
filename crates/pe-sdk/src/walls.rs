@@ -133,3 +133,11 @@
 //! use pe_sdk::prelude::*;
 //! let b = ORIGIN.encode();
 //! ```
+//!
+//! A body's state has no hash for scripts (docs/spec/logic.md 3.2):
+//! ```
+//! fn speed(b: &pe_sdk::engine::BodyState) { let _ = &b.linear; }
+//! ```
+//! ```compile_fail,E0616
+//! fn speed(b: &pe_sdk::engine::BodyState) { let _ = &b.digest; }
+//! ```

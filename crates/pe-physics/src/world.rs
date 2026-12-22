@@ -16,14 +16,16 @@ use box3d_rust::geometry::{Capsule, ShapeType, Sphere, compute_capsule_mass, com
 use box3d_rust::hull::{HullData, compute_hull_mass, create_hull, get_hull_points, make_box_hull};
 use box3d_rust::id::{BodyId, JointId, ShapeId};
 use box3d_rust::joint::{
-    JointType, create_distance_joint, create_motor_joint, create_spherical_joint, create_weld_joint, destroy_joint,
-    joint_get_body_a, joint_get_body_b, joint_get_local_frame_a, joint_get_local_frame_b, joint_is_valid,
-    joint_set_local_frame_a, joint_wake_bodies, motor_joint_get_max_spring_force, motor_joint_set_angular_velocity,
+    JointType, create_distance_joint, create_filter_joint, create_motor_joint, create_spherical_joint,
+    create_weld_joint, destroy_joint, joint_get_body_a, joint_get_body_b, joint_get_local_frame_a,
+    joint_get_local_frame_b, joint_is_valid, joint_set_local_frame_a, joint_wake_bodies,
+    motor_joint_get_max_spring_force, motor_joint_set_angular_velocity, motor_joint_set_carry,
     motor_joint_set_linear_velocity,
 };
 use box3d_rust::math_functions::{
-    Pos, Quat, TRANSFORM_IDENTITY, Transform as BoxTransform, Vec3, WorldTransform as BoxWorldTransform, inv_mul_quat,
-    inv_rotate_vector, is_normalized_quat, mul, rotate_vector, sub_pos, transform_world_point,
+    Pos, Quat, TRANSFORM_IDENTITY, Transform as BoxTransform, VEC3_ZERO, Vec3, WorldTransform as BoxWorldTransform,
+    add, inv_mul_quat, inv_rotate_vector, is_normalized_quat, mul, mul_quat, mul_sv, offset_pos, rotate_vector, sub,
+    sub_pos, transform_world_point,
 };
 use box3d_rust::recording::hash_world_state;
 use box3d_rust::shape::{
@@ -32,8 +34,8 @@ use box3d_rust::shape::{
 };
 use box3d_rust::solver::make_soft;
 use box3d_rust::types::{
-    BodyType, default_body_def, default_distance_joint_def, default_motor_joint_def, default_query_filter,
-    default_shape_def, default_spherical_joint_def, default_weld_joint_def,
+    BodyType, default_body_def, default_distance_joint_def, default_filter_joint_def, default_motor_joint_def,
+    default_query_filter, default_shape_def, default_spherical_joint_def, default_weld_joint_def,
 };
 use box3d_rust::world::{World, world_cast_mover, world_get_awake_body_count, world_set_worker_count};
 use pe_core::ids::ObjectId;
@@ -117,6 +119,10 @@ pub enum JointKind {
     Weld = 1,
     Distance = 2,
     Grab = 3,
+    /// A physics-based player's legs, made by [`PhysicsWorld::drive_player`] and never from a [`JointDesc`].
+    Leg = 4,
+    /// Two bodies that never touch each other ([`JointDesc::Apart`]).
+    Apart = 5,
 }
 
 impl JointKind {
@@ -127,6 +133,8 @@ impl JointKind {
             JointKind::Weld => JointType::Weld,
             JointKind::Distance => JointType::Distance,
             JointKind::Grab => JointType::Motor,
+            JointKind::Leg => JointType::Leg,
+            JointKind::Apart => JointType::Filter,
         }
     }
 
@@ -136,6 +144,8 @@ impl JointKind {
             1 => JointKind::Weld,
             2 => JointKind::Distance,
             3 => JointKind::Grab,
+            4 => JointKind::Leg,
+            5 => JointKind::Apart,
             _ => return None,
         })
     }
@@ -184,6 +194,24 @@ pub enum JointDesc {
         max_torque: f32,
         spring: Option<GrabSpring>,
     },
+    /// No force at all: while it is there, `a` and `b` never touch, as the ends of any joint here don't.
+    Apart { a: ObjectId, b: ObjectId },
+}
+
+/// A hold by a hand on a physics-based player's body, for one step ([`PhysicsWorld::step_carrying`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Carried {
+    /// The hold, from [`PhysicsWorld::add_hold`].
+    pub hold: JointKey,
+    /// The body of the hand it was made for: where the object's place is, and how it moves.
+    pub hand: ObjectId,
+}
+
+/// A hand body that goes with a physics-based player's body ([`PhysicsWorld::step_carrying`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rider {
+    pub hand: ObjectId,
+    pub player: ObjectId,
 }
 
 /// A joint in the table: its Box3D id and its kind.
@@ -267,6 +295,8 @@ pub struct PhysicsWorld {
     /// What the marks are relative to, by group (its least member): the group's image when its members' marks were
     /// last taken ([`crate::grouped`]'s module docs). Local, in no image.
     pub(crate) marks_ref: std::sync::Arc<BTreeMap<ObjectId, crate::grouped::MarksRef>>,
+    /// What the last restore of a grouped keyframe left in place ([`Self::last_restore`]). Local.
+    pub(crate) last_restore: crate::grouped::RestoreCounts,
     /// This world's identity for the marks an image carries ([`crate::grouped::Marks`]): a fresh generation. Local.
     pub(crate) world_gen: u64,
     /// A new generation ([`fresh_gen`]) whenever a static body may have been added or removed (statics can't move):
@@ -421,8 +451,19 @@ fn weigh(desc: &BodyDesc, hulls: &[Option<HullData>]) -> Result<(), PhysicsError
 /// the blob gives them, before it places them (world-model.md 3.2): a placed hull its scale flattens too far can still
 /// be refused by [`PhysicsWorld::add_body`].
 pub fn check_hull(points: &[[f32; 3]]) -> Result<(), PhysicsError> {
+    checked_hull(points).map(|_| ())
+}
+
+/// The vertices of the hull built from `points` ([`check_hull`]'s checks), for an importer to write as its blob: every
+/// machine then builds that hull at the first try, where a rounder one is refused at 64 vertices and built again.
+pub fn hull_vertices(points: &[[f32; 3]]) -> Result<Vec<[f32; 3]>, PhysicsError> {
+    Ok(checked_hull(points)?.points.iter().map(|p| [p.x, p.y, p.z]).collect())
+}
+
+/// [`check_hull`], giving the hull it built.
+pub(crate) fn checked_hull(points: &[[f32; 3]]) -> Result<HullData, PhysicsError> {
     ShapeDesc::new(Geometry::Hull { points: points.to_vec() }).validate()?;
-    build_hull(points).map(|_| ()).ok_or(PhysicsError::BadHull)
+    build_hull(points).ok_or(PhysicsError::BadHull)
 }
 
 /// The fork's hull of `points`, as every hull shape is built ([`hulls_of`], [`check_hull`]): at most 64 vertices,
@@ -536,6 +577,7 @@ impl PhysicsWorld {
             bodies_gen: fresh_gen(),
             written: crate::grouped::Written { all: true, ..Default::default() },
             marks_ref: Default::default(),
+            last_restore: Default::default(),
             world_gen: fresh_gen(),
             statics_gen: fresh_gen(),
             parked_adds: 0,
@@ -644,6 +686,7 @@ impl PhysicsWorld {
             // sound setting: a rule of the physics version, since the flag is in the image and so in the check hash
             // (@coordinator-opus). Reporting them changes no pose or velocity.
             sd.enable_hit_events = true;
+            sd.filter.group_index = desc.part_of.map_or(0, crate::legs::player_group);
             match (&shape.geometry, hull) {
                 (Geometry::Sphere { center, radius }, _) => {
                     create_sphere_shape(&mut self.world, body, &sd, &Sphere { center: vec3(*center), radius: *radius });
@@ -702,6 +745,7 @@ impl PhysicsWorld {
         if is_static {
             self.statics_gen = fresh_gen();
         }
+        let jointed = self.world.bodies[(body.index1 - 1) as usize].joint_count > 0;
         destroy_body(&mut self.world, body);
         // A removal row for a body the log carries boxes of (never a static's).
         if self.world.moves.is_some() && !is_static {
@@ -711,8 +755,10 @@ impl PhysicsWorld {
         self.drain_couplings();
         self.objects.remove(&body.index1);
         // Box3D destroyed the attached joints; forget their keys.
-        let world = &self.world;
-        self.joints.retain(|_, joint| joint_is_valid(world, joint.id));
+        if jointed {
+            let world = &self.world;
+            self.joints.retain(|_, joint| joint_is_valid(world, joint.id));
+        }
         Ok(())
     }
 
@@ -860,6 +906,23 @@ impl PhysicsWorld {
 
     pub fn is_awake(&self, id: ObjectId) -> Result<bool, PhysicsError> {
         Ok(body_is_awake(&self.world, self.live_body(id)?))
+    }
+
+    /// The bound bodies that are awake ([`Self::is_awake`]), in id order, from Box3D's awake set: the cost follows the
+    /// awake bodies, not all of them. None while poisoned.
+    pub fn awake_objects(&self) -> Vec<ObjectId> {
+        if self.poisoned {
+            return Vec::new();
+        }
+        let awake = &self.world.solver_sets[box3d_rust::solver_set::AWAKE_SET as usize].body_sims;
+        let mut ids: Vec<ObjectId> = awake.iter().filter_map(|b| self.objects.get(&(b.body_id + 1)).copied()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The players, in id order ([`Self::is_player`]).
+    pub fn player_objects(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.players.keys().copied()
     }
 
     pub fn awake_body_count(&self) -> i32 {
@@ -1147,6 +1210,13 @@ impl PhysicsWorld {
                 }
                 (create_motor_joint(&mut self.world, &def), JointKind::Grab)
             }
+            JointDesc::Apart { a, b } => {
+                let (body_a, body_b) = self.joint_ends(Some(a), Some(b))?;
+                let mut def = default_filter_joint_def();
+                def.base.body_id_a = body_a;
+                def.base.body_id_b = body_b;
+                (create_filter_joint(&mut self.world, &def), JointKind::Apart)
+            }
         };
         self.joints.insert(key, JointEntry { id, kind });
         // Under the rules, the joint's key orders it among joints between the same two bodies (L0).
@@ -1156,10 +1226,48 @@ impl PhysicsWorld {
         Ok(())
     }
 
+    /// Hold `object` for `player`'s hand `hand` under `key`: a grab from the player's body, so the hold's reaction goes
+    /// into the player, but with its frame kept in the hand's: `anchor_hand` is the object's place in the hand, and the
+    /// spring keeps the rotation it has relative to the hand now. Between steps the joint says where the object goes in
+    /// the hand and nothing about the player's body, so step it only with [`Self::step_carrying`], which puts that
+    /// place on the body for the step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_hold(
+        &mut self,
+        key: JointKey,
+        player: ObjectId,
+        hand: ObjectId,
+        object: ObjectId,
+        anchor_hand: [f32; 3],
+        anchor_object: [f32; 3],
+        spring: GrabSpring,
+    ) -> Result<(), PhysicsError> {
+        let (h, o) = (self.live_body(hand)?, self.live_body(object)?);
+        let desc = JointDesc::Grab {
+            a: Some(player),
+            b: object,
+            anchor_a: anchor_hand,
+            anchor_b: anchor_object,
+            max_force: 0.0,
+            max_torque: 0.0,
+            spring: Some(spring),
+        };
+        self.add_joint(key, &desc)?;
+        let id = self.joints[&key].id;
+        let q = inv_mul_quat(body_get_transform(&self.world, h).q, body_get_transform(&self.world, o).q);
+        joint_set_local_frame_a(&mut self.world, id, BoxTransform { p: vec3(anchor_hand), q });
+        Ok(())
+    }
+
     /// The keys of every [`JointKind::Grab`] joint, in key order (no Box3D call, so poisoned or not). For pe-replica's
     /// grab pass over held objects only (E4).
     pub fn grab_joints(&self) -> impl Iterator<Item = JointKey> + '_ {
         self.joints.iter().filter(|(_, j)| j.kind == JointKind::Grab).map(|(&k, _)| k)
+    }
+
+    /// The keys of every joint of `kind`, in key order.
+    pub fn joints_of(&self, kind: JointKind) -> impl Iterator<Item = JointKey> + '_ {
+        self.joints.iter().filter(move |(_, j)| j.kind == kind).map(|(&k, _)| k)
     }
 
     /// The kind of the joint under `key`.
@@ -1239,6 +1347,28 @@ impl PhysicsWorld {
     /// without gravity there is no support: `e' = e1`. `reaches` names grab joints, each at most once, with reach and
     /// support in `0..=MAX_SIZE`; a refusal changes nothing.
     pub fn step_holding(&mut self, dt: f32, reaches: &[(JointKey, HoldReach)]) -> Result<(), PhysicsError> {
+        self.step_carrying(dt, reaches, &[], &[])
+    }
+
+    /// [`Self::step_holding`] with physics-based players' hands ([`Self::add_legged_player`]).
+    ///
+    /// **`carried`**: the holds of [`Self::add_hold`], each listed in `reaches` too. For the step, a hold's place on the
+    /// player's body is where the hand's body has it at the step's start (bounded as any hold's), and it moves on the
+    /// body as the hand moves relative to the player: at the hand's velocity less the player's, turning with the hand.
+    /// So the object sees the hand's swing within the step, whatever the step does to the player, and pulls on the
+    /// player's body, not on the hand. The place is put back after the step, as a bounded hold's is. Its ends are kept
+    /// awake.
+    ///
+    /// **`riders`**: every hand body of such a player, holding or not, that was driven to where the player's velocity
+    /// at the step's start would take it. What the step changed of the player's motion is added to the hand after it,
+    /// pose and velocity, so between steps a hand is at its place on the body.
+    pub fn step_carrying(
+        &mut self,
+        dt: f32,
+        reaches: &[(JointKey, HoldReach)],
+        carried: &[Carried],
+        riders: &[Rider],
+    ) -> Result<(), PhysicsError> {
         self.usable()?;
         check_length_units()?;
         if !(dt.is_finite() && dt > 0.0 && dt <= 1.0) {
@@ -1252,6 +1382,15 @@ impl PhysicsWorld {
         let [gx, gy, gz] = self.config.gravity;
         let g = (gx * gx + gy * gy + gz * gz).sqrt();
         let down = (g > 0.0).then(|| Vec3 { x: gx / g, y: gy / g, z: gz / g });
+        if carried.iter().any(|c| keys.binary_search(&c.hold).is_err()) {
+            return Err(PhysicsError::InvalidValue("a carried hold with no reach"));
+        }
+        let ride = |r: &Rider| -> Result<(BodyId, BodyId, Pos, Vec3), PhysicsError> {
+            let (hand, player) = (self.moving_body(r.hand)?, self.live_body(r.player)?);
+            let at = body_get_transform(&self.world, player).p;
+            Ok((hand, player, at, body_get_linear_velocity(&self.world, player)))
+        };
+        let riding = riders.iter().map(ride).collect::<Result<Vec<_>, _>>()?;
         // Validate everything and compute every moved anchor before changing anything.
         let mut moved = Vec::new();
         for &(key, reach) in reaches {
@@ -1264,7 +1403,10 @@ impl PhysicsWorld {
                 return Err(PhysicsError::NotAGrab(key.0));
             }
             let home = joint_get_local_frame_a(&self.world, joint.id);
-            let xa = body_get_transform(&self.world, joint_get_body_a(&self.world, joint.id));
+            let a = joint_get_body_a(&self.world, joint.id);
+            // The body the place is kept on: the joint's own, or the hand's for a carried hold.
+            let hand = carried.iter().find(|c| c.hold == key).map(|c| self.live_body(c.hand)).transpose()?;
+            let xa = body_get_transform(&self.world, hand.unwrap_or(a));
             let xb = body_get_transform(&self.world, joint_get_body_b(&self.world, joint.id));
             let place = transform_world_point(xa, home.p);
             let anchor_b = transform_world_point(xb, joint_get_local_frame_b(&self.world, joint.id).p);
@@ -1276,15 +1418,34 @@ impl PhysicsWorld {
                 let raise = (up(error).min(reach.support) - up(seen)).max(0.0);
                 seen = Vec3 { x: seen.x - raise * d.x, y: seen.y - raise * d.y, z: seen.z - raise * d.z };
             }
-            if seen != error {
+            let mut frame = home;
+            let bounded = seen != error;
+            if bounded {
                 let cut = Vec3 { x: error.x - seen.x, y: error.y - seen.y, z: error.z - seen.z };
                 let excess = inv_rotate_vector(xa.q, cut);
-                let p = Vec3 { x: home.p.x - excess.x, y: home.p.y - excess.y, z: home.p.z - excess.z };
-                moved.push((joint.id, home, BoxTransform { p, q: home.q }));
+                frame.p = Vec3 { x: home.p.x - excess.x, y: home.p.y - excess.y, z: home.p.z - excess.z };
+            }
+            let mut carry = None;
+            if let Some(hand) = hand {
+                let on = body_get_transform(&self.world, a);
+                let arm = rotate_vector(xa.q, frame.p);
+                let world = &self.world;
+                let velocity = sub(body_get_linear_velocity(world, hand), body_get_linear_velocity(world, a));
+                let spin = sub(body_get_angular_velocity(world, hand), body_get_angular_velocity(world, a));
+                carry = Some((arm, velocity, spin));
+                let p = inv_rotate_vector(on.q, sub_pos(transform_world_point(xa, frame.p), on.p));
+                frame = BoxTransform { p, q: inv_mul_quat(on.q, mul_quat(xa.q, frame.q)) };
+            }
+            if bounded || carry.is_some() {
+                moved.push((joint.id, home, frame, carry));
             }
         }
-        for &(id, _, frame) in &moved {
+        for &(id, _, frame, carry) in &moved {
             joint_set_local_frame_a(&mut self.world, id, frame);
+            if carry.is_some() {
+                joint_wake_bodies(&mut self.world, id);
+                motor_joint_set_carry(&mut self.world, id, carry);
+            }
             self.wrote_joint(id.index1 - 1);
         }
         self.world.swept_iteration_budget = self.config.swept_budget;
@@ -1305,8 +1466,25 @@ impl PhysicsWorld {
         for &(body, _) in &capped {
             body_set_max_contact_force(&mut self.world, body, None);
         }
-        for &(id, home, _) in &moved {
+        for &(id, home, _, carry) in &moved {
             joint_set_local_frame_a(&mut self.world, id, home);
+            if carry.is_some() {
+                motor_joint_set_carry(&mut self.world, id, None);
+            }
+        }
+        for (r, (hand, player, from, v)) in riders.iter().zip(riding) {
+            let to = body_get_transform(&self.world, player).p;
+            let now = body_get_linear_velocity(&self.world, player);
+            let gained = sub(now, v);
+            let off = sub(sub_pos(to, from), mul_sv(dt, v));
+            if gained == VEC3_ZERO && off == VEC3_ZERO {
+                continue;
+            }
+            let at = body_get_transform(&self.world, hand);
+            let velocity = add(body_get_linear_velocity(&self.world, hand), gained);
+            body_set_transform(&mut self.world, hand, offset_pos(at.p, off), at.q);
+            body_set_linear_velocity(&mut self.world, hand, velocity);
+            self.wrote(r.hand);
         }
         self.drain_couplings();
         Ok(())

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/run.rs b/crates/pe-logic/src/run.rs
+index 99bf1dc3aa3cd8ee8508f095d4fc9472d83e1f14..1aa532a113b4d7bfb067fdf00b2b03ff56f2ea02 100644
+--- a/crates/pe-logic/src/run.rs
++++ b/crates/pe-logic/src/run.rs
+@@ -1428,7 +1428,7 @@ struct StoreServices {
+ /// machine last had to prove, not only on the world, so every row that reaches a script has zeros there, whatever type the
+ /// script reads it with.
+ fn unseen(registry: &Registry, c: ComponentId) -> Option<std::ops::Range<usize>> {
+-    if c.0 >= ComponentId::FIRST_USER {
++    if c.0 < u128::MAX {
+         return None;
+     }
+     let desc = registry.get(c).filter(|d| d.name() == "BodyState")?;

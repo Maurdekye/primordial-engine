@@ -1,0 +1,13 @@
+diff --git a/crates/pe-world/src/replica.rs b/crates/pe-world/src/replica.rs
+index b9406f16f2c9046f8ccbe13f5e87359b6d0128dd..f120cb7d8044d342983eeca8def77bccd709fd5a 100644
+--- a/crates/pe-world/src/replica.rs
++++ b/crates/pe-world/src/replica.rs
+@@ -176,7 +176,7 @@ impl World {
+         let held = |id| self.store.get::<BodyState>(id).map_or([0; 32], |old| old.digest);
+         let rows: Vec<(ObjectId, BodyState)> =
+             rows.iter().map(|&(id, row)| (id, BodyState { digest: held(id), ..row })).collect();
+-        self.put_body_states(&rows);
++        let _ = rows;
+         self.motion_at = Some(at);
+     }
+ 

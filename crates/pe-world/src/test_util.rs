@@ -148,6 +148,7 @@ pub fn five_kinds() -> World {
         activate_at: Frame(1),
         faulted: None,
         born: Frame(1),
+        local: false,
     };
     let pending = PendingCommit {
         version: Version { entry: EntryRef(Hash([10; 32])), op: 1 },
@@ -298,8 +299,90 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
     }
 }
 
+/// Writes the hash of encoded content (format 2) again, after a test changed what it covers.
+pub fn rehash(content: &mut [u8]) {
+    let hash = crate::components::BlobRef::of(&content[50..]).hash;
+    content[18..50].copy_from_slice(&hash);
+}
+
+/// `c` as versions up to v0.2.1 saved it: content format 1, with no component table, whatever rows it has.
+pub fn format_1(c: &crate::content::Content) -> Vec<u8> {
+    let mut w = crate::content::MAGIC.to_vec();
+    w.extend(1u16.to_le_bytes());
+    w.extend((c.items.len() as u64).to_le_bytes());
+    for it in &c.items {
+        w.extend(it.parent.unwrap_or(u32::MAX).to_le_bytes());
+        w.extend((it.rows.len() as u32).to_le_bytes());
+        for (id, bytes) in &it.rows {
+            w.extend(id.0.to_le_bytes());
+            w.extend((bytes.len() as u64).to_le_bytes());
+            w.extend(bytes);
+        }
+    }
+    w.extend((c.blobs.len() as u64).to_le_bytes());
+    for b in c.blobs.values() {
+        w.extend((b.len() as u64).to_le_bytes());
+        w.extend(b);
+    }
+    w
+}
+
 /// Lowers the record ceiling (6.6, `tree::MAX_RECORD_BYTES`) for edits applied on this thread, so a test reaches it
 /// without 256 MiB of state. Each test runs on its own thread, so it leaks into no other.
 pub fn set_record_limit(bytes: usize) {
     crate::tree::RECORD_LIMIT.with(|c| c.set(bytes));
+}
+
+/// Marks `asset`'s current version local (logic.md 7.5), as if it had been committed so.
+pub fn make_local(w: &mut World, asset: crate::script::AssetId) {
+    Arc::make_mut(&mut w.modules).get_mut(&asset).expect("a script").local = true;
+}
+
+/// A saved home to browse (pe-app's `mydomain::index`): a box at the root ("Garden lantern", item 0), a folder "Tools"
+/// (1) holding a sphere ("Brass compass", 2) and a folder "Seed bag" (3) with a capsule in it ("Blue iris", 4), and a
+/// group of two parts ("Reading chair", 5: "Seat", "Back").
+pub fn shelves() -> crate::content::Content {
+    use crate::components::shape_kind::{BOX, CAPSULE, SPHERE};
+    let mut b = crate::content::Builder::default();
+    b.top(&[place(1.0, 0.0, 2.0), shape(BOX, [0.5; 3])], "Garden lantern");
+    let tools = b.top(&[place(5.0, 0.0, 0.0), folder()], "Tools");
+    b.child(tools, &[place(1.0, 0.5, 0.0), shape(SPHERE, [0.1, 0.0, 0.0])], "Brass compass");
+    let bag = b.child(tools, &[place(0.0, 0.0, 1.0), folder()], "Seed bag");
+    b.child(bag, &[place(0.0, 0.0, 1.0), shape(CAPSULE, [0.05, 0.2, 0.0])], "Blue iris");
+    let chair = b.top(&[place(-3.0, 0.0, 0.0)], "Reading chair");
+    b.child(chair, &[place(0.0, 0.5, 0.0), shape(BOX, [0.3, 0.05, 0.3])], "Seat");
+    b.child(chair, &[place(0.0, 1.0, -0.3), shape(BOX, [0.3, 0.5, 0.05])], "Back");
+    b.finish()
+}
+
+/// A big saved home, for measuring: `loose` boxes at the root and `folders` folders of `each` spheres.
+pub fn big_home(loose: u32, folders: u32, each: u32) -> crate::content::Content {
+    use crate::components::shape_kind::{BOX, SPHERE};
+    let mut b = crate::content::Builder::default();
+    for i in 0..loose {
+        b.top(&[place(f64::from(i % 100), 0.0, f64::from(i / 100)), shape(BOX, [0.2; 3])], "Garden lantern");
+    }
+    for f in 0..folders {
+        let id = b.top(&[place(f64::from(f), 0.0, -5.0), folder()], "Tools");
+        for k in 0..each {
+            b.child(id, &[place(0.0, f64::from(k) * 0.1, 0.0), shape(SPHERE, [0.1, 0.0, 0.0])], "Brass compass");
+        }
+    }
+    b.finish()
+}
+
+fn row<T: pe_sim::Component>(v: T) -> crate::edit::Row {
+    crate::edit::Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
+}
+
+fn place(x: f64, y: f64, z: f64) -> crate::edit::Row {
+    row(Transform::local([x, y, z]))
+}
+
+fn shape(kind: u32, size: [f32; 3]) -> crate::edit::Row {
+    row(crate::components::Shape { kind, size, density: 300.0, ..Default::default() })
+}
+
+fn folder() -> crate::edit::Row {
+    row(crate::components::Folder::default())
 }

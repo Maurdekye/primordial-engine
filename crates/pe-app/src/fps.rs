@@ -7,6 +7,10 @@
 //! between its calls. In the window, every [`TIMING_PERIOD_S`] it writes one line of the frame timing (v0.1.1, like
 //! pe-xr's phase line in VR): the interval between frames and the UI's share, p50/p95/max.
 //!
+//! In the headset it also shows the status line's warnings ([`StatusLine::warnings`]: the home that didn't open, or isn't
+//! being saved), as a small label of their own at the upper edge of the view while the menu is closed. The window has its
+//! status line for them.
+//!
 //! Under the count, while it is on, the lag readout ([`crate::lag`]): TPS, MSPT, sim busy, ticks behind, input delay and, past
 //! 2 s, the unconfirmed time, each in its traffic-light colour. Its figures also change once a second.
 
@@ -15,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::DVec3;
 use pe_render::menu::{MenuPanel, PanelSpec, Tone, Ui, UiInput, UiOutput, wrist_place};
+use pe_render::notices::StatusLine;
 use pe_render::pose::WorldPose;
+use pe_render::scene::Overlay;
 use pe_seams::HostTime;
 use std::time::Instant;
 
@@ -32,6 +38,8 @@ const BELOW_WRIST: f64 = 0.028;
 const WINDOW_AHEAD: f64 = 0.5;
 const WINDOW_UP: f64 = 0.22;
 const WINDOW_SCALE: f64 = 0.4;
+/// A warning's lines in the headset are at most this long: a panel's row fits them.
+const WARNING_CHARS: usize = 34;
 
 /// How often the window writes its frame-timing line, s.
 pub const TIMING_PERIOD_S: f64 = 5.0;
@@ -114,6 +122,9 @@ pub struct FpsUi {
     lag_shown: &'static AtomicBool,
     /// How long this machine's simulation loop has been stuck, if it is (the stall watch's [`crate::stall::SIM`]).
     sim_stuck: fn() -> Option<std::time::Duration>,
+    /// Where the warnings are read, and their label in the headset.
+    status: Arc<StatusLine>,
+    warning: Option<MenuPanel>,
     /// The re-sim debug display under them (crate::resimview), while a part of it is on.
     resim: crate::resimview::Display,
 }
@@ -146,8 +157,16 @@ impl FpsUi {
             lag,
             lag_shown,
             sim_stuck,
+            status: Default::default(),
+            warning: None,
             resim,
         }
+    }
+
+    /// The same, showing `status`'s warnings in the headset.
+    pub fn with_status(mut self, status: Arc<StatusLine>) -> FpsUi {
+        self.status = status;
+        self
     }
 
     /// Where the label goes this frame: under the wrist button while the left wrist is tracked, at the top of the
@@ -164,9 +183,33 @@ impl FpsUi {
         if input.draw_rays && !stuck {
             return None;
         }
+        Some(Self::ahead(input))
+    }
+
+    /// Ahead of the head, at the upper edge of the view.
+    fn ahead(input: &UiInput) -> (WorldPose, f64) {
         let head = input.head;
         let pos = head.moved(head.rot * DVec3::new(0.0, WINDOW_UP, -WINDOW_AHEAD) * input.scale).pos;
-        Some((WorldPose { pos, rot: head.rot }, WINDOW_SCALE * input.scale))
+        (WorldPose { pos, rot: head.rot }, WINDOW_SCALE * input.scale)
+    }
+
+    /// The warnings' label in the headset, or none: with no warning, in front of an open menu, or where the stuck
+    /// simulation's label stands (@coordinator-opus).
+    fn warn(&mut self, input: &UiInput, menu_open: bool, stuck: bool) -> Option<Overlay> {
+        let room = input.draw_rays && !menu_open && !(stuck && input.wrist.is_none());
+        let warnings = if room { self.status.warnings() } else { Vec::new() };
+        let lines: Vec<String> =
+            warnings.iter().flat_map(|w| crate::sessions_page::wrapped(w, WARNING_CHARS)).collect();
+        if lines.is_empty() {
+            self.warning = None;
+            return None;
+        }
+        let (pose, scale) = Self::ahead(input);
+        let spec = PanelSpec { lines, ..Default::default() };
+        let p = self.warning.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
+        p.tones = vec![Tone::Bad; spec.lines.len()];
+        (p.spec, p.pose, p.scale) = (spec, pose, scale);
+        Some(p.overlay(None, None))
     }
 }
 
@@ -222,6 +265,7 @@ impl FpsUi {
             }
             _ => self.label = None,
         }
+        out.overlays.extend(self.warn(input, out.menu_open, stuck.is_some()));
         out
     }
 }
@@ -278,6 +322,8 @@ mod tests {
 
     fn input(wrist: Option<WorldPose>, draw_rays: bool, now: HostTime) -> UiInput {
         UiInput {
+            camera_parent: false,
+            parent: WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY },
             now,
             head: WorldPose { pos: Pos::ORIGIN.checked_add(Offset([0.0, 1.6, 0.0])).unwrap(), rot: DQuat::IDENTITY },
             scale: 1.0,
@@ -341,6 +387,44 @@ mod tests {
         assert_eq!(lines.last().map(String::as_str), Some("This game isn't responding (8 s)"), "{lines:?}");
         ui.sim_stuck = || None;
         assert!(ui.frame(&input(None, true, HostTime(62 * 1_000_000_000 / 60))).overlays.is_empty(), "unstuck");
+    }
+
+    /// (@design-reviewer, @coordinator-opus) The headset has no status line, so its warnings get a label at the upper edge
+    /// of the view, the wrist tracked or not; none while the menu is open, none in the window, which has the line, and none
+    /// of the other lines. Red with the warnings left out.
+    #[test]
+    fn a_warning_shows_in_the_headset_but_never_in_front_of_the_open_menu() {
+        struct Dash(Arc<AtomicBool>);
+        impl Ui for Dash {
+            fn frame(&mut self, _: &UiInput) -> UiOutput {
+                UiOutput { menu_open: self.0.load(Ordering::Relaxed), ..Default::default() }
+            }
+        }
+        static OFF: AtomicBool = AtomicBool::new(false);
+        let (open, status) = (Arc::new(AtomicBool::new(false)), Arc::new(StatusLine::default()));
+        let mut ui =
+            FpsUi::with_lag(Some(Box::new(Dash(open.clone()))), Arc::default(), &OFF).with_status(status.clone());
+        ui.sim_stuck = || None;
+        let shown = |ui: &mut FpsUi, vr| {
+            let out = ui.frame(&input(None, vr, HostTime(0)));
+            (out.overlays.len(), ui.warning.as_ref().map(|p| p.spec.lines.join(" ")))
+        };
+        status.set(Some("Resyncing…".into()));
+        assert_eq!(shown(&mut ui, true), (0, None));
+        let text = "My Domain couldn't be opened. Open the menu to see why.";
+        status.set_warning("home", Some(text));
+        assert_eq!(shown(&mut ui, true), (1, Some(text.into())));
+        let p = ui.warning.as_ref().unwrap();
+        assert!(p.spec.lines.iter().all(|l| l.chars().count() <= WARNING_CHARS), "{:?}", p.spec.lines);
+        let up = (p.pose.pos - input(None, true, HostTime(0)).head.pos).0[1];
+        assert!((up - WINDOW_UP).abs() < 1e-6, "at the edge, not in the way: {up}");
+        assert_eq!(shown(&mut ui, false), (0, None), "the window's line says it");
+        open.store(true, Ordering::Relaxed);
+        assert_eq!(shown(&mut ui, true), (0, None));
+        open.store(false, Ordering::Relaxed);
+        assert_eq!(shown(&mut ui, true).0, 1);
+        status.set_warning("home", None);
+        assert_eq!(shown(&mut ui, true), (0, None));
     }
 
     /// The lag readout under the count (crate::lag): its lines while it is on and figures have come, coloured; off,

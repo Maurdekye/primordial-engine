@@ -4,7 +4,7 @@
 use box3d_rust::body::{body_get_mass_data, body_get_shape_count};
 use pe_physics::{
     BodyDesc, BodyKind, Geometry, Hit, Mesh, ObjectId, PhysicsConfig, PhysicsError, PhysicsWorld, Pose, ShapeDesc,
-    Transfer, hull_points_from_blob,
+    Transfer, hull_blob_as_mesh_blob, hull_points_from_blob, hull_vertices,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -1050,4 +1050,76 @@ fn a_dynamic_mesh_flattened_far_under_the_old_floor_weighs_its_slab_or_is_refuse
         13750212478256026624,
     ];
     assert_eq!(bits, pinned, "masses and resting positions' bits");
+}
+
+/// A hull blob is drawn as the surface of the hull the physics builds from it (world-model.md 3.2): closed, wound
+/// outward (a positive volume), and where its points are, not centred on the origin.
+#[test]
+fn a_hull_blob_gives_its_own_surface_as_a_mesh_blob() {
+    let hull = |points: &[[f32; 3]]| {
+        let mut b = b"PEH1".to_vec();
+        b.extend_from_slice(&(points.len() as u32).to_le_bytes());
+        for c in points.iter().flatten() {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        b
+    };
+    let (mut points, _) = box_parts([3.0, 1.0, -2.0], [0.5, 1.0, 0.25]);
+    points.push([3.0, 1.0, -2.0]);
+    let mesh = Mesh::from_blob(&hull_blob_as_mesh_blob(&hull(&points)).unwrap()).unwrap();
+    assert_eq!(mesh.blob_triangle_count(), 12, "a box's six quads, and no triangle for the point inside");
+    assert!(mesh.is_blob_closed());
+    assert!((mesh.mass([1.0; 3], 1.0) - 1.0).abs() < 1e-4, "{}", mesh.mass([1.0; 3], 1.0));
+    let (lo, hi) = mesh.extent();
+    for a in 0..3 {
+        assert!(
+            (lo[a] - [2.5, 0.0, -2.25][a]).abs() < 1e-5 && (hi[a] - [3.5, 2.0, -1.75][a]).abs() < 1e-5,
+            "{lo:?} {hi:?}"
+        );
+    }
+    let flat = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+    assert_eq!(hull_blob_as_mesh_blob(&hull(&flat)), Err(PhysicsError::BadHull));
+    assert!(matches!(hull_blob_as_mesh_blob(b"PEM1\0\0\0\0"), Err(PhysicsError::BadBlob(_))));
+}
+
+/// How long the largest import's drawing takes to prepare: 16 hulls of 64 points, which the renderer asks for in one
+/// frame; and how long its body takes to add, from those points and from the built hulls' own vertices, as an import
+/// writes them. A measurement, in a release build: `--release -- --ignored --nocapture sixteen_hulls`.
+#[test]
+#[ignore = "a timing run"]
+fn sixteen_hulls_of_sixty_four_points_as_meshes() {
+    let hull = |k: u32| {
+        let mut b = b"PEH1".to_vec();
+        b.extend_from_slice(&64u32.to_le_bytes());
+        for i in 0..64u32 {
+            // Points spread over a sphere (a golden spiral), so every one is on the hull.
+            let y = 1.0 - (2.0 * i as f32 + 1.0) / 64.0;
+            let (r, a) = ((1.0 - y * y).sqrt(), 2.399_963_f32 * i as f32 + k as f32);
+            for c in [r * a.cos(), y, r * a.sin()] {
+                b.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        b
+    };
+    let blobs: Vec<Vec<u8>> = (0..16).map(hull).collect();
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        let n: usize = blobs.iter().map(|b| hull_blob_as_mesh_blob(b).expect("a hull").len()).sum();
+        println!("16 hulls as meshes: {:.3} ms ({n} bytes)", t.elapsed().as_secs_f64() * 1e3);
+    }
+    let raw: Vec<_> = blobs.iter().map(|b| hull_points_from_blob(b).unwrap()).collect();
+    let own: Vec<_> = raw.iter().map(|p| hull_vertices(p).unwrap()).collect();
+    let mut pw = PhysicsWorld::new(PhysicsConfig::default()).unwrap();
+    let mut n = 0;
+    for _ in 0..5 {
+        for (what, hulls) in [("64 points", &raw), ("their own vertices", &own)] {
+            let shapes = hulls.iter().map(|p| ShapeDesc::new(Geometry::Hull { points: p.clone() })).collect();
+            let body = BodyDesc { shapes, ..BodyDesc::new(BodyKind::Dynamic, [0.0, 3.0 * f64::from(n), 0.0]) };
+            n += 1;
+            let t = std::time::Instant::now();
+            pw.add_body(id(n), &body).unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!("a body of 16 hulls of {what} ({} each): {ms:.3} ms", hulls[0].len());
+        }
+    }
 }

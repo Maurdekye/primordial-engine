@@ -1,0 +1,162 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b8dc97614995e8923c8c173b86ee94a50c286e22",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "--",
+    "a_script_",
+    "a_re_run_from_a_stale_grid_frame_base"
+   ],
+   "fails": [
+    "a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9395fde533141e62b51601fc958a59e42c40ab97",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "--",
+    "a_script_",
+    "a_re_run_from_a_stale_grid_frame_base"
+   ],
+   "fails": [
+    "a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2e26d0f12320bc1b0d8f7b3bd35e2ead3b51369b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "--",
+    "a_script_",
+    "a_re_run_from_a_stale_grid_frame_base"
+   ],
+   "fails": [
+    "a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d9717554f5584c2eeb41277daed631f12113e4dc",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "logic",
+    "--",
+    "a_script_",
+    "a_re_run_from_a_stale_grid_frame_base"
+   ],
+   "fails": [
+    "a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_rows"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5ae33bf6d10bc675aab365a6eb9ac27d2bff774c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic",
+    "--test",
+    "peek"
+   ],
+   "fails": [
+    "a_script_sees_zeros_for_a_bodys_hash_however_it_reads_the_row"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7550dc107f07b4bd5f407518f1da1e7ce038e728",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--test",
+    "fault_world"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7550dc107f07b4bd5f407518f1da1e7ce038e728",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-sdk"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7550dc107f07b4bd5f407518f1da1e7ce038e728",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-logic"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7550dc107f07b4bd5f407518f1da1e7ce038e728",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "kinds"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -1,0 +1,18 @@
+diff --git a/crates/pe-world/src/replica.rs b/crates/pe-world/src/replica.rs
+index b9406f16f2c9046f8ccbe13f5e87359b6d0128dd..1fc39d54cef3793ff1263215477bac484f8a9226 100644
+--- a/crates/pe-world/src/replica.rs
++++ b/crates/pe-world/src/replica.rs
+@@ -173,9 +173,10 @@ impl World {
+     /// machine's at every cut, whether it roots that cut or not. It may not read the digest, which only a root needs: the
+     /// next [`World::write_physics`] writes every row whole.
+     pub fn write_motion(&mut self, rows: &[(ObjectId, BodyState)], at: Frame) {
+-        let held = |id| self.store.get::<BodyState>(id).map_or([0; 32], |old| old.digest);
+-        let rows: Vec<(ObjectId, BodyState)> =
+-            rows.iter().map(|&(id, row)| (id, BodyState { digest: held(id), ..row })).collect();
++        let held = |id| self.store.get::<BodyState>(id).map_or(([0; 32], 0), |old| (old.digest, old.awake));
++        let rows: Vec<(ObjectId, BodyState)> = (rows.iter())
++            .map(|&(id, row)| (id, BodyState { digest: held(id).0, awake: held(id).1, ..row }))
++            .collect();
+         self.put_body_states(&rows);
+         self.motion_at = Some(at);
+     }

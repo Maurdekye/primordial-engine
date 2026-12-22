@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index f63dcc924423aefcdefcc747fde18e864b30ecc2..7dbaec7118c29ebb5ed311bec97f85970df632ac 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -7909,7 +7909,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // unwritten (the world was unscripted then; a code commit can make it scripted since), write them now, as an
+         // in-order history has them, before any script runs (@design-reviewer's M1 on 096fc0f2).
+         // A world scripted at that cut already has them (`write_motion`).
+-        if self.stale_rows.is_some() && self.stale_rows != self.world.motion_at() && self.world.scripted() {
++        if self.stale_rows.is_some_and(|_| false) && self.world.scripted() {
+             self.catch_up_rows();
+         }
+         self.stage_scripts.clear();

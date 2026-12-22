@@ -199,7 +199,7 @@ impl Reaper {
     }
 
     /// Takes a dropped job's thread: those that have exited go, and the oldest are joined until there is room.
-    fn adopt(&self, handle: std::thread::JoinHandle<()>) {
+    pub(crate) fn adopt(&self, handle: std::thread::JoinHandle<()>) {
         let mut threads = self.threads();
         threads.retain(|h| !h.is_finished());
         while threads.len() >= MAX_DETACHED {
@@ -723,6 +723,9 @@ pub struct RerunCounts {
     pub kept_other_within: u64,
     /// (Rule (a)) Late changes over the inline budget kept inline because a swap costs more here.
     pub kept_by_swap_cost: u64,
+    /// Roll-backs of the live line to a key above the stamp of an entry a preview had written: the entry isn't stepped
+    /// again with them, so nothing the re-step runs names what the preview wrote. Masked re-stepping must add it.
+    pub above_preview: u64,
     /// R2's known limit: frames re-stepped inline by rollbacks for changes below a standing swap's T, which roll the
     /// live line back to T (P3's path, not routed).
     pub below_swap_frames: u64,
