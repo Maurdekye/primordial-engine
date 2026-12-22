@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 4cd0f77642ad415ba4833d3168099d6aaccf70f3..2d9c674a3af24c2ef4f42c564dae7ce16aa3f1e7 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -10604,7 +10604,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         self.trim_entry_log(tail);
+         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
+         self.derive(dropped);
+-        source.rerun_reads_from(self.log_reads_low());
++        source.rerun_reads_from(self.rerun_reads_low().filter(|_| self.log_reads_low().is_some()));
+         if self.horizon.is_some() {
+             let tail = self.tail();
+             debug_assert!(

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..26902a3d6227999adaaf8d0f641fb24863f757da 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -299,7 +299,7 @@ impl Holds {
+             return;
+         }
+         let far = span >= FAR_S * rate;
+-        let grace = if far { now.plus(GRACE) } else { now };
++        let grace = now.plus(GRACE * if far { 1 } else { 60 });
+         let length = Duration::from_secs(span / rate).max(LEAST_HOLD);
+         let limit = self.limits.get(&chain).copied().unwrap_or_else(|| now.plus(length));
+         self.held.insert(chain, Hold { author, at, far, limit, stage: Stage::Grace(grace) });

@@ -48,7 +48,9 @@ use pe_net_crypto::Random;
 use pe_net_crypto::identity::{AnyPeerKey, Identity, Invite, PinnedKey, Reply, peer_id_of};
 use pe_net_crypto::quinn::{Cids, QuicClientConfig, QuicServerConfig, ResetKey, TokenKey};
 use pe_net_crypto::status::Visibility;
-use pe_seams::{HostTime, Lane, LinkState, LinkStats, MemberKey, NetEvent, PeerId, Received, SimRate, Transport};
+use pe_seams::{
+    HostTime, Lane, LinkState, LinkStats, MemberKey, NetEvent, PeerGame, PeerId, Received, SimRate, Transport,
+};
 use quinn_proto::{
     ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event,
     IdleTimeout, ServerConfig, StreamEvent, StreamId, TransportConfig, VarInt,
@@ -398,6 +400,10 @@ struct Conn {
     open_recv: bool,
     /// Another connection to the same peer won (6.2): this one is closing quietly.
     superseded: bool,
+    /// (M3 A8, 1i) It waits for its hello before it contests the link that stands to its peer ([`Core::take_peer`]).
+    contests: bool,
+    /// Whose game of its peer's it comes from, once its hello is here.
+    game: PeerGame,
     /// Incoming streams being read, with the bound their first byte sets.
     inbound: HashMap<StreamId, (Vec<u8>, usize)>,
     /// Bytes read from the peer's Repair streams, unfinished ones among them (`LinkStats::repair_in`).
@@ -424,10 +430,28 @@ struct Conn {
 
 /// The close detail of a duplicate connection (code Left, 6.2).
 const DUPLICATE: &str = "duplicate connection";
+/// The close detail of the known game's connection once another game of the same player's takes its place (code Left).
+const OTHER_GAME: &str = "another game of this player's is here now";
+
+/// (M3 A8, 1i) Whose game a hello naming `tag` comes from ([`PeerGame`]). Zeros (a socket of its own, tests) can't tell a new
+/// game, so it reads as the same, a reconnect.
+fn game_of(
+    games: &HashMap<PeerId, pe_net_crypto::quinn::Tag>,
+    members: &BTreeSet<PeerId>,
+    peer: &PeerId,
+    tag: pe_net_crypto::quinn::Tag,
+) -> PeerGame {
+    match games.get(peer).filter(|_| members.contains(peer)) {
+        _ if tag == [0; 4] => PeerGame::Same,
+        Some(known) if *known == tag => PeerGame::Same,
+        Some(_) => PeerGame::Other,
+        None => PeerGame::Unknown,
+    }
+}
 /// `T_rdv` and `R_rdv`: at most `R_rdv` rendezvous records from one peer per `T_rdv` (6.7).
 const T_RDV: Duration = Duration::from_secs(10);
 const R_RDV: u32 = 64;
-/// The most mesh and rendezvous dials (addresses) queued or under way at once (6.7).
+/// The mesh and rendezvous dials (addresses) queued or under way past which a rendezvous record adds none (6.7).
 const MAX_RDV_DIALS: usize = 64;
 
 /// Session tags kept before a rendezvous record's makes room ([`Core::tags`]): far more than a session has members.
@@ -487,6 +511,16 @@ pub struct Core {
     conns: HashMap<ConnectionHandle, Conn>,
     /// (One endpoint) Each peer's session tag in this domain, as last learned: a dial to it names the tag.
     tags: HashMap<PeerId, pe_net_crypto::quinn::Tag>,
+    /// (M3 A8, 1i) The session tag of each member's game this session knows: as of the hello I admitted it on or was
+    /// welcomed on, or the welcome I joined by. Never set by a refused or undecided hello, by one of another game's, or
+    /// by an introduction (a member could name a false tag); [`Core::adopt_game`] changes it.
+    games: HashMap<PeerId, pe_net_crypto::quinn::Tag>,
+    /// Connections of another game of a member's, its hello read, until the app admits or refuses them: beside the
+    /// known game's in `peers`, which they never contest or stand in for (@shader-lang).
+    returning: BTreeMap<PeerId, ConnectionHandle>,
+    /// The newest other game of a member's a rendezvous record named, and where it is: dialled once it is adopted. The
+    /// record isn't repeated, and a router may let in only replies.
+    told_games: BTreeMap<PeerId, (pe_net_crypto::quinn::Tag, Vec<SocketAddr>)>,
     /// (One endpoint) On a mux, the ids each connection holds claimed, released when it goes (`settle_ids`).
     owned_ids: HashMap<ConnectionHandle, Vec<[u8; Cids::LEN]>>,
     peers: BTreeMap<PeerId, ConnectionHandle>,
@@ -659,6 +693,9 @@ impl Core {
             browse_limited: false,
             conns: HashMap::new(),
             tags: HashMap::new(),
+            games: HashMap::new(),
+            returning: BTreeMap::new(),
+            told_games: BTreeMap::new(),
             owned_ids: HashMap::new(),
             peers: BTreeMap::new(),
             members: BTreeSet::new(),
@@ -981,6 +1018,12 @@ impl Core {
         for k in gone {
             self.end_redial(now, k);
         }
+        // Nor is its game known any more, unless it is a joiner's whose link stands.
+        let (members_now, conns) = (&self.members, &self.conns);
+        let stands = |k: &PeerId| conns.values().any(|c| c.peer == Some(*k) && !c.closed);
+        self.games.retain(|k, _| members_now.contains(k) || stands(k));
+        self.told_games.retain(|k, _| members_now.contains(k));
+        self.returning.retain(|_, h| conns.get(h).is_some_and(|c| !c.closed));
         self.clock.set_members(members);
         if moved {
             self.drive(now);
@@ -1059,13 +1102,24 @@ impl Core {
         if !member {
             return;
         }
+        let (games, members) = (&self.games, &self.members);
         for c in self.conns.values_mut().filter(|c| !c.member && !c.welcomed && !c.closed) {
             let Some(peer) = c.peer else { continue };
             c.member = true;
             if let Some(h) = &c.theirs {
                 let from = c.validated.filter(|a| *a == c.q.remote_address());
-                self.events.push(NetEvent::JoinRequest { peer, hello: h.encode().into(), from });
+                c.game = game_of(games, members, &peer, h.tag);
+                self.events.push(NetEvent::JoinRequest { peer, hello: h.encode().into(), from, game: c.game });
             }
+        }
+        // Another game's than the member's I know goes beside it, as one whose hello comes from now on does.
+        let others: Vec<(PeerId, ConnectionHandle)> = (self.peers.iter())
+            .filter(|(_, h)| self.conns.get(h).is_some_and(|c| !c.closed && !c.admitted && c.game == PeerGame::Other))
+            .map(|(p, h)| (*p, *h))
+            .collect();
+        for (p, h) in others {
+            self.peers.remove(&p);
+            self.returning.insert(p, h);
         }
     }
 
@@ -1147,7 +1201,17 @@ impl Core {
     }
 
     /// Admit a peer whose `JoinRequest` I raised: send the welcome (6.4).
+    ///
+    /// (M3 A8, 1i) Another game's of a member's ([`PeerGame::Other`]) takes the known game's place now, whose connection
+    /// closes, and whose redial and kept messages end. It is the member's known game only once [`Core::adopt_game`]
+    /// says so: a join that fails before the session agrees leaves the next try another game's again (@shader-lang).
     pub fn admit(&mut self, now: HostTime, peer: PeerId, welcome: &Welcome) {
+        if let Some(h) = self.returning.remove(&peer)
+            && self.conns.get(&h).is_some_and(|c| !c.closed)
+        {
+            self.drop_known_game(now, peer);
+            self.peers.insert(peer, h);
+        }
         let Some(h) = self.peers.get(&peer).copied() else { return };
         // (One endpoint) The members' tags as this session knows them, and its own: the joiner's mesh dials name them.
         let mut welcome = welcome.clone();
@@ -1164,6 +1228,14 @@ impl Core {
             && !c.closed
         {
             c.admitted = true;
+            // A member's join from a game not known here says nothing yet either.
+            let joins = c.theirs.as_ref().is_some_and(|x| !x.token.is_empty()) && self.members.contains(&peer);
+            if c.game != PeerGame::Other
+                && !joins
+                && let Some(tag) = c.theirs.as_ref().map(|x| x.tag).filter(|t| *t != [0; 4])
+            {
+                self.games.insert(peer, tag);
+            }
             c.state = LinkState::Welcomed;
             let mut b = vec![K_WELCOME];
             b.extend_from_slice(&welcome.encode());
@@ -1177,8 +1249,21 @@ impl Core {
     }
 
     /// Refuse a peer: close with the reason (6.6).
+    /// (M3 A8, 1i) Undecided, another game's of a member's is the one refused, and the known game's link stands, unless the
+    /// key itself is out (removed, or split from).
     pub fn refuse(&mut self, now: HostTime, peer: PeerId, refusal: Refusal) {
-        if let Some(h) = self.peers.get(&peer).copied() {
+        let out = matches!(refusal.code, CloseCode::Removed | CloseCode::Split);
+        let held = self.returning.remove(&peer).filter(|h| self.conns.get(h).is_some_and(|c| !c.closed));
+        if let Some(h) = held {
+            let t = self.inst(now);
+            if let Some(c) = self.conns.get_mut(&h) {
+                close(c, t, &refusal);
+            }
+            self.lifecycle.push_back(Lifecycle::Refused { peer, refusal: refusal.clone(), by_me: true });
+        }
+        if (held.is_none() || out)
+            && let Some(h) = self.peers.get(&peer).copied()
+        {
             let t = self.inst(now);
             if let Some(c) = self.conns.get_mut(&h) {
                 close(c, t, &refusal);
@@ -1186,6 +1271,60 @@ impl Core {
             self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: true });
         }
         self.drive(now);
+    }
+
+    /// (M3 A8, 1i) The session agreed that `peer` came back from another game: it is the member's from now on. `tag`: that
+    /// game's, from its hello, or `None` if none came here. What still stands to the game known before closes, a redial
+    /// of it and the messages kept for it end, and the new one is dialled where a member introduced it, unless it is
+    /// connected already. The same call again changes nothing.
+    pub fn adopt_game(&mut self, now: HostTime, peer: PeerId, tag: Option<pe_net_crypto::quinn::Tag>) {
+        let tag = tag.filter(|t| *t != [0; 4]);
+        let told = self.told_games.remove(&peer).filter(|(t, _)| tag.is_none_or(|x| x == *t));
+        match tag {
+            Some(t) => self.games.insert(peer, t),
+            None => self.games.remove(&peer),
+        };
+        // The new game's tag, for every dial to it from now on: with none from a hello, the one it was introduced with.
+        if let Some(t) = tag.or(told.as_ref().map(|(t, _)| *t)) {
+            self.tags.insert(peer, t);
+        }
+        let theirs = |h: &ConnectionHandle| {
+            self.conns.get(h).filter(|c| !c.closed).and_then(|c| c.theirs.as_ref()).map(|x| x.tag)
+        };
+        let new = |t: [u8; 4]| tag == Some(t) || t == [0; 4];
+        let here = self.peers.get(&peer).and_then(theirs);
+        let connected = here.is_some_and(new) || self.returning.get(&peer).and_then(theirs).is_some();
+        if here.is_none_or(|t| !new(t)) {
+            self.drop_known_game(now, peer);
+        }
+        if let Some((_, addrs)) =
+            told.filter(|_| !connected && !self.dialling(&peer) && !self.presence.is_removed(&peer))
+        {
+            let room = MAX_RDV_DIALS.saturating_sub(self.pending_dials());
+            self.dials.extend(addrs.into_iter().take(room).map(|a| (now, a, peer, Vec::new())));
+        }
+        self.drive(now);
+    }
+
+    /// The game known as `peer`'s gives way to another of its: its connection closes, its redial ends, and what was kept
+    /// for it or not sent yet is dropped and counted (what the old game missed is no use to the new one, whose own fetch
+    /// asks for what it lacks).
+    fn drop_known_game(&mut self, now: HostTime, peer: PeerId) {
+        let t = self.inst(now);
+        if let Some(h) = self.peers.remove(&peer)
+            && let Some(c) = self.conns.get_mut(&h).filter(|c| !c.closed)
+        {
+            let was_up = matches!(c.state, LinkState::Up | LinkState::Degraded);
+            let (msgs, unread) = owed(c);
+            self.no_link_drops += unread + msgs.len() as u64;
+            c.superseded = true;
+            close(c, t, &Refusal { code: CloseCode::Left, detail: OTHER_GAME.into() });
+            self.clock.forget(&peer);
+            if was_up {
+                self.events.push(NetEvent::LinkDown { peer });
+            }
+        }
+        self.end_redial(now, peer);
     }
 
     /// (The split-on-proof item) The session split from `peer`: every connection to it, live or connecting, a join's
@@ -1400,7 +1539,10 @@ impl Core {
 
     /// The peer's hello, once it has arrived (the app reads it with a `JoinRequest`).
     pub fn hello_of(&self, peer: &PeerId) -> Option<&Hello> {
-        self.peers.get(peer).and_then(|h| self.conns.get(h)).and_then(|c| c.theirs.as_ref())
+        // Another game's of a member's that waits for the app's decision first.
+        let conn = |h: &ConnectionHandle| self.conns.get(h).filter(|c| !c.closed);
+        let held = self.returning.get(peer).and_then(conn);
+        held.or_else(|| self.peers.get(peer).and_then(|h| self.conns.get(h))).and_then(|c| c.theirs.as_ref())
     }
 
     /// Run everything that is due: dials, quinn's events, the lanes, and the packets out.
@@ -1891,12 +2033,15 @@ impl Core {
             .filter(|(_, c)| up(c))
             .filter_map(|(h, c)| c.peer.map(|p| (*h, p, addresses(c))))
             .collect();
+        let theirs = |c: &Conn| c.theirs.as_ref().map_or([0; 4], |x| x.tag);
+        let tags: HashMap<ConnectionHandle, [u8; 4]> = self.conns.iter().map(|(h, c)| (*h, theirs(c))).collect();
         for h in new {
             let Some((_, p, pa)) = all.iter().find(|x| x.0 == h).cloned() else { continue };
-            let tag = |k: &PeerId| self.tags.get(k).copied().unwrap_or_default();
-            let p_tag = tag(&p);
+            // Its own hello's, not the map's: a returning game is up here before the session adopts it (@shader-lang).
+            let tag = |h: &ConnectionHandle| tags.get(h).copied().unwrap_or_default();
+            let p_tag = tag(&h);
             for (oh, op, oa) in all.iter().filter(|x| x.0 != h) {
-                let op_tag = tag(op);
+                let op_tag = tag(oh);
                 if let Some(c) = self.conns.get_mut(&h) {
                     let mut b = vec![K_RENDEZVOUS];
                     b.extend_from_slice(&encode_rendezvous(op, op_tag, oa));
@@ -2236,22 +2381,41 @@ impl Core {
         if matches!(c.role, Role::Dialler { .. }) && !c.hello.token.is_empty() {
             self.lifecycle.push_back(Lifecycle::Reached { peer, addr: c.q.remote_address() });
         }
+        // (M3 A8, 1i; @shader-lang) With a link to the peer's game established, this one may be another game's: it waits
+        // for its hello before it contests that link. The contest's rule is the same at both ends whenever each runs it.
+        let known = self.games.contains_key(&peer) && self.members.contains(&peer);
+        let established = self.peers.get(&peer).and_then(|o| self.conns.get(o));
+        let waits = known && established.is_some_and(|o| !o.closed && o.theirs.is_some());
+        if !waits && !self.take_peer(t, h, peer, me) {
+            return;
+        }
+        let Some(c) = self.conns.get_mut(&h) else { return };
+        c.contests = waits;
+        let mut b = vec![K_HELLO];
+        b.extend_from_slice(&c.hello.encode());
+        open_stream(c, 10, b.into());
+    }
+
+    /// Whether connection `h` to `peer` wins over `other` (6.2): the one whose client has the lower key. With the same
+    /// client (staggered dials), the lower duplicate tag, a TLS exporter value both sides derive alike; "the first
+    /// confirmed" could differ between the sides (@design-reviewer's Medium 2 on v1).
+    fn beats(&self, h: ConnectionHandle, other: ConnectionHandle, peer: PeerId, me: PeerId) -> bool {
+        let (Some(c), Some(o)) = (self.conns.get(&h), self.conns.get(&other)) else { return true };
         let client = |c: &Conn| if c.q.side().is_client() { key(&me) } else { key(&peer) };
-        let mine = client(c);
-        let my_tag = dup_tag(&c.q);
+        let (mine, theirs) = (client(c), client(o));
+        if mine == theirs { dup_tag(&c.q) < dup_tag(&o.q) } else { mine < theirs }
+    }
+
+    /// `h` becomes the connection to `peer`, unless it loses the contest to the one that stands. Whether it did.
+    fn take_peer(&mut self, t: Instant, h: ConnectionHandle, peer: PeerId, me: PeerId) -> bool {
         // A connection I've closed (a refusal, `T_welcome`, a guard) stands for nothing: a fresh one from the same
         // peer must never lose the contest to it, or it would be left neither refused nor welcomed.
         if let Some(&other) = self.peers.get(&peer)
             && other != h
-            && let Some(o) = self.conns.get(&other)
-            && !o.closed
+            && self.conns.get(&other).is_some_and(|o| !o.closed)
         {
-            // Two connections to one peer (6.2): keep the one whose client has the lower key. With the same
-            // client (staggered dials), the lower duplicate tag, a TLS exporter value both sides derive alike;
-            // "the first confirmed" could differ between the sides (@design-reviewer's Medium 2 on v1).
-            let theirs = client(o);
-            let lower = if mine == theirs { my_tag < dup_tag(&o.q) } else { mine < theirs };
-            let (keep, drop) = if lower { (h, other) } else { (other, h) };
+            // Two connections to one peer (6.2): one is kept.
+            let (keep, drop) = if self.beats(h, other, peer, me) { (h, other) } else { (other, h) };
             // The established connection loses to the new one: what its link still owed goes on the new one (L2,
             // @engine-architect's M1 on 29608c46f), not with it.
             let mut carried = None;
@@ -2267,12 +2431,21 @@ impl Core {
                 self.stash(peer, msgs);
             }
             if keep == other {
-                return;
+                return false;
             }
         }
         self.peers.insert(peer, h);
-        // What a lost or superseded link owed the peer, and what was sent to it meanwhile, goes into this one's link
-        // now, ahead of anything sent from here on; it leaves once the link opens both ways (L2).
+        // Until its hello says whose game it is, what is kept for a known one stays kept, and what is sent to it is
+        // too ([`Core::send`]).
+        if !self.games.contains_key(&peer) {
+            self.carry(h, peer);
+        }
+        true
+    }
+
+    /// What a lost or superseded link owed the peer, and what was sent to it meanwhile, goes into this one's link now,
+    /// ahead of anything sent from here on; it leaves once the link opens both ways (L2).
+    fn carry(&mut self, h: ConnectionHandle, peer: PeerId) {
         if let Some((kept, _)) = self.orphans.remove(&peer)
             && let Some(c) = self.conns.get_mut(&h)
         {
@@ -2283,10 +2456,30 @@ impl Core {
                 }
             }
         }
-        let Some(c) = self.conns.get_mut(&h) else { return };
-        let mut b = vec![K_HELLO];
-        b.extend_from_slice(&c.hello.encode());
-        open_stream(c, 10, b.into());
+    }
+
+    /// Another game's connection of a member's, its hello read: beside the known game's, until the app decides
+    /// ([`Core::returning`]). Two of the same game contest each other; a newer game's takes an older one's place. Whether
+    /// it stands.
+    fn set_beside(&mut self, t: Instant, h: ConnectionHandle, peer: PeerId, me: PeerId) -> bool {
+        // It was the only one until its hello came, perhaps.
+        if self.peers.get(&peer) == Some(&h) {
+            self.peers.remove(&peer);
+        }
+        let tag = |h: &ConnectionHandle| self.conns.get(h).and_then(|c| c.theirs.as_ref()).map(|x| x.tag);
+        let other = self.returning.get(&peer).copied().filter(|o| *o != h);
+        if let Some(other) = other.filter(|o| self.conns.get(o).is_some_and(|c| !c.closed)) {
+            let stays = tag(&other) == tag(&h) && !self.beats(h, other, peer, me);
+            if let Some(d) = self.conns.get_mut(if stays { &h } else { &other }) {
+                d.superseded = true;
+                close(d, t, &Refusal { code: CloseCode::Left, detail: DUPLICATE.into() });
+            }
+            if stays {
+                return false;
+            }
+        }
+        self.returning.insert(peer, h);
+        true
     }
 
     fn on_stream(&mut self, now: HostTime, t: Instant, h: ConnectionHandle, bytes: Vec<u8>) {
@@ -2326,15 +2519,33 @@ impl Core {
                     self.lifecycle.push_back(Lifecycle::Refused { peer, refusal, by_me: true });
                     return;
                 }
-                // (One endpoint) Its session's tag: a redial to it names it.
-                if theirs.tag != [0; 4] {
-                    self.tags.insert(peer, theirs.tag);
-                }
+                let tag = theirs.tag;
+                let game = if member { game_of(&self.games, &self.members, &peer, tag) } else { PeerGame::Unknown };
+                c.game = game;
                 c.theirs = Some(theirs);
+                let contests = std::mem::take(&mut c.contests);
+                if game == PeerGame::Other {
+                    if !self.set_beside(t, h, peer, me) {
+                        return;
+                    }
+                } else {
+                    // (One endpoint) Its session's tag: a redial to it names it. Not another game's until that is adopted: a
+                    // redial of the known one would reach the wrong game (@shader-lang).
+                    if tag != [0; 4] {
+                        self.tags.insert(peer, tag);
+                    }
+                    if contests && !self.take_peer(t, h, peer, me) {
+                        return;
+                    }
+                    if self.peers.get(&peer) == Some(&h) {
+                        self.carry(h, peer);
+                    }
+                }
+                let Some(c) = self.conns.get_mut(&h) else { return };
                 if member {
                     // Only the handshake's address, while the connection is still on it (6.8).
                     let from = c.validated.filter(|a| *a == c.q.remote_address());
-                    self.events.push(NetEvent::JoinRequest { peer, hello: Bytes::copy_from_slice(body), from });
+                    self.events.push(NetEvent::JoinRequest { peer, hello: Bytes::copy_from_slice(body), from, game });
                 }
                 if let Some(w) = c.early_welcome.take() {
                     self.on_stream(now, t, h, w);
@@ -2355,6 +2566,12 @@ impl Core {
                 }
                 c.welcomed = true;
                 let mut mesh = Vec::new();
+                // It takes me for its session's: the game I know as its (M3 A8, 1i).
+                if c.game != PeerGame::Other
+                    && let Some(tag) = c.theirs.as_ref().map(|x| x.tag).filter(|t| *t != [0; 4])
+                {
+                    self.games.insert(peer, tag);
+                }
                 if member {
                     // Between two members: my send side opens with my own admit, never before it (6.4,
                     // @design-reviewer's Medium on draft 1.6). A welcome before it is held.
@@ -2370,6 +2587,7 @@ impl Core {
                     // (One endpoint) The members' session tags it names: the mesh dials below name them.
                     for (k, tag) in w.tags.iter().filter(|(_, t)| *t != [0; 4]) {
                         self.tags.insert(*k, *tag);
+                        self.games.insert(*k, *tag);
                     }
                     // Converge on the members it names, until the start cut's list replaces them (5.4, 6.4).
                     // The mesh (6.7): dial every member the welcome names, as one would dial an invite.
@@ -2452,6 +2670,17 @@ impl Core {
                 if key != me && !(self.cfg.member && self.members.contains(&key)) {
                     self.lifecycle.push_back(Lifecycle::Introduced { by: peer, peer: key, addrs: addrs.clone() });
                 }
+                // (M3 A8, 1i) A member's other game: the session hasn't agreed that it came back, or it is a false word. Where
+                // it is, is kept for then ([`Core::adopt_game`]); the known game's link, redial and tag stay as they are.
+                if tag != [0; 4]
+                    && self.members.contains(&key)
+                    && self.games.get(&key).is_some_and(|known| *known != tag)
+                {
+                    let mut addrs = addrs;
+                    addrs.truncate(crate::lifecycle::MAX_ADDRS);
+                    self.told_games.insert(key, (tag, addrs));
+                    return;
+                }
                 // (One endpoint) Its session's tag, for every dial to it from now on, the app's included. Never over that
                 // of a peer I'm connected to or redialling, whose own hello named it.
                 if key != me && tag != [0; 4] && !self.live(&key) && !self.redials.contains_key(&key) {
@@ -2469,13 +2698,10 @@ impl Core {
                     self.tags.insert(key, tag);
                 }
                 // A member I'm redialling, back at another member: the redial takes the addresses it is at now (6.5).
-                // Only at the session it is redialled in: another tag is another game of the player's, which that redial isn't
-                // for.
+                // Only at the session it is redialled in: another game's record ended above.
                 if let Some(r) = self.redials.get_mut(&key) {
-                    if tag == [0; 4] || self.tags.get(&key).is_none_or(|t| *t == tag) {
-                        r.told(now, addrs, self.cfg.redial.map_or(Duration::ZERO, |p| p.first));
-                        self.dirty = true;
-                    }
+                    r.told(now, addrs, self.cfg.redial.map_or(Duration::ZERO, |p| p.first));
+                    self.dirty = true;
                     return;
                 }
                 // A key I'm connected to is skipped (two members may both introduce the same pair, so it isn't a fault),
@@ -2632,6 +2858,12 @@ impl Core {
             Role::Acceptor => None,
         });
         let Some(peer) = peer else { return };
+        // Another game's of a member's, undecided: the known game's link, redial and kept messages are untouched, and the
+        // app hears of the game again when it dials again.
+        if self.returning.get(&peer) == Some(&h) {
+            self.returning.remove(&peer);
+            return;
+        }
         // Quiet only if another connection to the peer stands in for this one (6.2): it already holds my map entry,
         // or this one never did and another is live. A peer's close saying "duplicate" proves nothing on its own
         // (@design-reviewer's Medium on v1b): with no other connection it is an ordinary loss.
@@ -2773,6 +3005,8 @@ impl Conn {
             open_send: false,
             open_recv: false,
             superseded: false,
+            contests: false,
+            game: PeerGame::Unknown,
             inbound: HashMap::new(),
             repair_in: 0,
             repair_out: 0,
@@ -3064,12 +3298,18 @@ impl Transport for Core {
     /// Queue a message. A link that isn't there drops it, as a down link does (S4), and counts it
     /// ([`Core::no_link_drops`]).
     fn send(&mut self, to: PeerId, lane: Lane, bytes: Bytes) {
-        let Some(c) = self.peers.get(&to).and_then(|h| self.conns.get_mut(h)) else {
+        // (M3 A8, 1i) One whose hello hasn't come may be another game's of a member whose game is known: what is sent
+        // meanwhile is kept, behind what was kept before.
+        let unread = |c: &Conn| c.theirs.is_none() && !c.closed;
+        let waits = self.games.contains_key(&to)
+            && self.members.contains(&to)
+            && self.peers.get(&to).and_then(|h| self.conns.get(h)).is_some_and(unread);
+        let Some(c) = self.peers.get(&to).filter(|_| !waits).and_then(|h| self.conns.get_mut(h)) else {
             // A pose is newest-only (3.4): never kept, never counted.
             if lane == Lane::Pose {
                 return;
             }
-            if self.redials.contains_key(&to) {
+            if waits || self.redials.contains_key(&to) {
                 self.stash(to, vec![(lane, bytes)]);
             } else {
                 self.no_link_drops += 1;

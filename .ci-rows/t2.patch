@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..46b2a3e95ff65d0b02fbe4ff051b692ac76c2faf 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1489,7 +1489,7 @@ impl Node {
+ 
+     fn rebase_onto(&mut self, base: JoinBase, live: bool) {
+         let last = self.base.unwrap_or(Frame(0));
+-        let ahead = !self.awaiting && (live || base.frame >= self.kept_from.max(last));
++        let ahead = !self.awaiting && ((live && base.frame.0 == u64::MAX) || base.frame >= self.kept_from.max(last));
+         let line = self.cfg.line;
+         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
+         heads.sort_by_key(|h| h.chain);

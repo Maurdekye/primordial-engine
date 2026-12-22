@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..7b717db870b0108991d25c9f3ab3a6af7be454c0 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3253,7 +3253,7 @@ impl Sim {
+                     if let Some(l) = self.lost_catchup.as_mut().filter(|l| take_for == TakeFor::CatchUp && l.taking) {
+                         l.verify = Some((donor, base.unwrap_or(p), now));
+                     }
+-                    if let Some(taken) = taken {
++                    if let Some(taken) = taken.filter(|_| false) {
+                         self.rebase_taken(taken, now);
+                     }
+                     self.take_ended(take_for, true, now);

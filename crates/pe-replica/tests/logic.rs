@@ -38,6 +38,7 @@ fn asset() -> [u8; 32] {
 }
 const MODULE: Hash = Hash([3; 32]);
 const BALL: u128 = 60;
+const MARKER: u128 = 70;
 const K: u64 = 8;
 /// The fake's fault code for a refused write: any code from 1 to 13 is world state.
 const REFUSED: u8 = 7;
@@ -2537,10 +2538,11 @@ fn under_a_prediction_the_author_s_check_compares_with_the_old_code_s_history() 
     assert_eq!(plain.interaction_checks().judged, 0, "not the plain replica's interaction");
 }
 
-/// E3 leaves a scripted world as it was: its scripts may read the `BodyState` rows a root writes between cuts, so a
-/// re-step of a world with modules still takes its grid roots (diverge-eng/resolve-e3-design.md, option (ii)).
+/// E3 holds in a world with scripts too: a re-step takes no root at a cut, and leaves it to be taken from the keyframe
+/// there. What its scripts read of the bodies is written without one
+/// (`a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not`).
 #[test]
-fn a_scripted_world_s_re_steps_still_take_their_roots() {
+fn a_scripted_world_s_re_steps_take_no_roots() {
     let keys = keys();
     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
     let mut world = floor_and_ball();
@@ -2558,8 +2560,11 @@ fn a_scripted_world_s_re_steps_still_take_their_roots() {
     let adv = r.advance(Frame(41), &mut s);
     assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 30), "a rollback over the cut at 32: {adv:?}");
     let c = probe.lock().unwrap().clone();
-    assert!(c.roots_replayed >= 1, "the re-step took the root at 32 and 40: {c:?}");
-    assert!(r.live_root(Frame(32)).is_some() && r.live_root(Frame(40)).is_some());
+    assert_eq!(c.roots_replayed, 0, "the re-step took a root at 32 or 40: {c:?}");
+    for f in [32, 40] {
+        assert_eq!(r.live_root(Frame(f)), None, "none taken at {f}");
+        assert!(r.grid_root(Frame(f)).is_some(), "the root at {f} can still be had");
+    }
     assert_eq!(r.faults(), 0);
 }
 
@@ -2600,9 +2605,153 @@ fn a_script_activated_after_a_cut_a_replay_left_to_its_vote_reads_that_cut_s_row
     assert_eq!((r.faults(), plain.faults()), (0, 0));
 }
 
+/// A script that reads all it may of every body: its marker moves by each `BodyState` row's speeds, sleep timer and awake
+/// flag, and by how many rows there are.
+struct Census;
+
+impl ScriptRunner for Census {
+    fn identity(&self) -> Bytes {
+        Bytes::from_static(b"the census, version 1")
+    }
+
+    fn holds(&self, module: &Hash) -> bool {
+        *module == MODULE
+    }
+
+    fn module(&self, module: &Hash) -> Option<Bytes> {
+        self.holds(module).then(|| Bytes::from_static(b"census"))
+    }
+
+    fn run_stage(
+        &mut self,
+        stage: Stage,
+        _scripts: &[ScriptRow],
+        store: &mut SimStore,
+        _w: &StageWorld<'_>,
+    ) -> StageOutcome {
+        let mut out = StageOutcome::default();
+        if stage == Stage::LogicPostPhysics {
+            return out;
+        }
+        let of = |b: &BodyState| {
+            let speeds: f32 = b.linear.iter().chain(&b.angular).sum();
+            1.0 + 0.1 * f64::from(speeds) + 0.01 * f64::from(b.sleep_time) + 0.001 * f64::from(b.awake)
+        };
+        let read: f64 = store.iter::<BodyState>().map(|(_, b)| of(b)).sum();
+        let mut t = *store.get::<Transform>(oid(MARKER)).expect("the marker");
+        t.pos[0] += 0.001 * read;
+        store.insert(oid(MARKER), t).expect("a transform");
+        out.report.written.push((ComponentId::TRANSFORM, oid(MARKER)));
+        out
+    }
+
+    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+        Some(Box::new(Census))
+    }
+}
+
+/// What a script may read of the bodies: every `BodyState` row's object and bytes but its digest. And the digests.
+type Motion = Vec<(ObjectId, Vec<u8>)>;
+
+fn motion(r: &ReplicaImpl<PeWorld>) -> (Motion, Vec<[u8; 32]>) {
+    let rows: Vec<(ObjectId, BodyState)> =
+        r.world().world().store().iter::<BodyState>().map(|(id, b)| (id, *b)).collect();
+    let bytes = |b: &BodyState| bytemuck::bytes_of(&BodyState { digest: [0; 32], ..*b }).to_vec();
+    (rows.iter().map(|(id, b)| (*id, bytes(b))).collect(), rows.iter().map(|(_, b)| b.digest).collect())
+}
+
+/// A script reads the same of every body on a machine that roots every cut and on one that roots only its signature
+/// frames, at every frame, also after a late entry rolled the second back over cuts: a box falls, is thrown up again by
+/// that entry, comes to rest and sleeps, another is made and the first is deleted, so rows come and go. The signed
+/// roots are the same. Red with the cuts between written only with their root: the script reads the last signature
+/// frame's rows. Red with a row's awake flag, or a new body's row, left to the root.
+#[test]
+fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not() {
+    const END: u64 = 240;
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut world = floor_and_ball();
+    world.create(oid(MARKER), None, MemberKey([1; 32]), GENESIS).expect("the marker");
+    world.insert(oid(MARKER), Transform::at(pos(0.0, 3.0, 0.0))).expect("its place");
+    applied(&world.apply_edit(Frame(0), &commit(&mut EntryBuilder::new(&keys, 0), 0)).0);
+    assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "the one member is its quorum");
+    // Light enough for a push within its budget to throw it up, and a box, so that it lies still after.
+    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+    let shape = Shape { kind: shape_kind::BOX, density: 100.0, size: [0.1; 3], ..Shape::default() };
+    world.insert(oid(BALL), shape).expect("a box");
+    let at = Transform::at(pos(1.0, 0.6, 0.0));
+    let rows = vec![
+        Row { component: Transform::ID, instance: 0, bytes: bytemuck::bytes_of(&at).to_vec() },
+        Row { component: Body::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
+        Row { component: Shape::ID, instance: 0, bytes: bytemuck::bytes_of(&shape).to_vec() },
+    ];
+    let made = edit(&mut b, 20, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
+    let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 1.5, 0.0], at: None };
+    let push = b.next(Class::Input, Frame(45), Bytes::from(push.encode()));
+    let deleted = edit(&mut b, 210, vec![Op::Delete { id: Target::Existing(oid(BALL)) }]);
+    // Per frame: what the script may read, the digests, and where the marker is.
+    type Seen = Vec<(Motion, Vec<[u8; 32]>, u64)>;
+    let run = |skip: bool, late: u64| -> (ReplicaImpl<PeWorld>, Seen) {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.on_loop_cap = u64::MAX;
+        config.cut_every = K;
+        config.sig_every = 120;
+        (config.skip_unsigned_roots, config.skip_replay_roots) = (skip, skip);
+        let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+            .expect("a replica")
+            .with_runner(Box::new(Census));
+        let mut s = Source::default();
+        let mut seen = Vec::new();
+        for e in [&made, &deleted] {
+            s.add(e.clone());
+        }
+        for f in 1..=END {
+            if f == late {
+                s.add(push.clone());
+            }
+            let adv = r.advance(Frame(f), &mut s);
+            assert_eq!(adv.rolled_back_to.is_some(), f == late && late > 45, "{f}: {adv:?}");
+            let (rows, digests) = motion(&r);
+            let x = r.world().world().store().get::<Transform>(oid(MARKER)).expect("the marker").pos[0];
+            seen.push((rows, digests, x.to_bits()));
+        }
+        assert_eq!(r.faults(), 0);
+        (r, seen)
+    };
+    let (every, want) = run(false, 45);
+    let (only, got) = run(true, 45);
+    // Late by 15 frames, so the re-step goes over the cuts at 48 and 56.
+    let (rolled, back) = run(true, 60);
+    for (name, seen, from) in [("on time", &got, 1), ("rolled back", &back, 60)] {
+        for f in from..=END {
+            let (a, b) = (&seen[f as usize - 1], &want[f as usize - 1]);
+            assert_eq!(a.0, b.0, "{name}: what a script may read at {f}");
+            assert_eq!(a.2, b.2, "{name}: the script's own result at {f}");
+        }
+    }
+    // The scene has what it says: a body at rest, a row that came and one that went, and digests that weren't kept up.
+    let first = |f: usize| want[f - 1].0.iter().find(|(id, _)| *id == oid(BALL));
+    let row = |f: usize| first(f).map(|(_, b)| bytemuck::pod_read_unaligned::<BodyState>(b));
+    let asleep = |f: usize| row(f).is_some_and(|b| b.awake == 0);
+    assert!(asleep(205) && !asleep(60), "it sleeps before it is deleted: {:?}, {:?}", row(60), row(205));
+    let rises = |f: usize| row(f).is_some_and(|b| b.linear[1] > 0.5);
+    assert!(rises(48) && !rises(44), "the push throws it up over the cut at 48: {:?}, {:?}", row(44), row(48));
+    assert!(want[23].0.len() > want[19].0.len() && want[219].0.len() < want[205].0.len(), "rows come and go");
+    assert_ne!(got[63].1, want[63].1, "the cut at 64 has fresh digests on both: the row tests nothing");
+    let cuts = || (K..=END).step_by(K as usize);
+    for (name, r) in [("on time", &only), ("rolled back", &rolled)] {
+        let rooted: Vec<u64> = cuts().filter(|&f| r.live_root(Frame(f)).is_some()).collect();
+        assert_eq!(rooted, [120, 240], "{name}: only the signature frames are rooted");
+        for f in rooted {
+            assert_eq!(r.live_root(Frame(f)), every.live_root(Frame(f)), "{name}: the root at {f}");
+        }
+    }
+    assert!(cuts().all(|f| every.live_root(Frame(f)).is_some()), "the other machine roots every cut");
+}
+
 /// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the
-/// line roots no cut while the world has no script, writes the rows of the last cut it passed before the script first
-/// reads them, and roots every cut from the script's start on, as a line that rooted every cut does. All on time, so no
+/// line roots its signature frames alone, before the script and after, and writes the rows of the last cut it passed
+/// before the script first reads them, as a line that rooted every cut has them. All on time, so no
 /// re-step is involved. The script moves the ball by its `BodyState` vertical speed. Red with no catch-up: it reads the
 /// rows of frame 0 and the ball goes elsewhere.
 #[test]
@@ -2622,6 +2771,7 @@ fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_r
         config.on_loop_cap = u64::MAX;
         config.cut_every = K;
         config.skip_unsigned_roots = skip;
+        config.sig_every = 56;
         let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
             .expect("a replica")
             .with_runner(Box::new(Mover { holds: MODULE, reads_state: true }));
@@ -2635,7 +2785,7 @@ fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_r
         (K..=56).step_by(K as usize).filter(|&f| r.live_root(Frame(f)).is_some()).collect()
     };
     assert_eq!(rooted(&every), [8, 16, 24, 32, 40, 48, 56]);
-    assert_eq!(rooted(&only), [32, 40, 48, 56], "none before the script, every one from its start");
+    assert_eq!(rooted(&only), [56], "the signature frame's alone");
     for f in rooted(&only) {
         assert_eq!(only.live_root(Frame(f)), every.live_root(Frame(f)), "the root at {f}");
     }

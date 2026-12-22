@@ -251,6 +251,12 @@ impl WorldImage {
         self.marks = None;
     }
 
+    /// Whether it still carries that bookkeeping (a test's read).
+    #[doc(hidden)]
+    pub fn has_marks(&self) -> bool {
+        self.marks.is_some()
+    }
+
     /// Box3D's world bytes (the part the spikes hash).
     pub fn world_bytes(&self) -> &[u8] {
         &self.world
@@ -718,6 +724,8 @@ impl PhysicsWorld {
             return Err(PhysicsError::BadImage("another world's geometry registry, with other blobs than this one's"));
         }
         image.registry = Some(self.images.id);
+        // `other`'s bookkeeping, which this world never takes: it would only keep `other`'s group images alive.
+        image.forget_marks();
         Ok(image)
     }
 

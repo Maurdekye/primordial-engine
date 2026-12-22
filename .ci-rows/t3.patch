@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..052f3d0ce0039858056ede9e943d3b98c7c2f7a0 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1507,7 +1507,7 @@ impl Node {
+         self.note_holes(&cut, |k| on_disk.contains_key(k));
+         self.keep_through(base.frame);
+         if ahead || (!self.awaiting && base.frame >= self.kept_from) {
+-            self.prune_below(&cut);
++            let _ = Self::prune_below;
+         }
+         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
+         members.sort();

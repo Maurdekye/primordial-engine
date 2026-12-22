@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 80541ce3b65e8341471d14484ace2a6b0f3e9e32..e5d903273781a08385466817f9f67670e9c76976 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2422,7 +2422,7 @@ impl MemberHook {
+         let back: Vec<MemberKey> =
+             self.returning.iter().filter(|(_, (at, _))| now >= at.plus(HOLD)).map(|(k, _)| *k).collect();
+         let below_base = |k: &MemberKey| agree.membership_of(*k).is_some_and(|m| m.opened.is_none());
+-        let (taken, back): (Vec<MemberKey>, Vec<MemberKey>) = back.into_iter().partition(below_base);
++        let (taken, back): (Vec<MemberKey>, Vec<MemberKey>) = back.into_iter().partition(|k| below_base(k) && now.0 < 0);
+         for peer in taken {
+             self.adopt_game(peer, &members);
+         }

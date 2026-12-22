@@ -1,0 +1,13 @@
+diff --git a/crates/pe-diverge/src/merging.rs b/crates/pe-diverge/src/merging.rs
+index d2dea289fe00f4d209b9ebbf01a3e3f5ee773cb9..b93fa62bdc97fb72a0f0022ca2c74ecc07994cef 100644
+--- a/crates/pe-diverge/src/merging.rs
++++ b/crates/pe-diverge/src/merging.rs
+@@ -326,7 +326,7 @@ impl Holds {
+     /// The chains held back that are an absence's work, with whose it is, for the player to read (an ordinary late action
+     /// isn't one).
+     pub fn away(&self) -> BTreeMap<ChainId, MemberKey> {
+-        self.held.iter().filter(|(_, h)| h.far).map(|(c, h)| (*c, h.author)).collect()
++        self.held.iter().filter(|(_, h)| h.far || h.at.0 < u64::MAX).map(|(c, h)| (*c, h.author)).collect()
+     }
+ 
+     /// The lowest held action: what this member lacks, in flight.

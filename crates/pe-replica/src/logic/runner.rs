@@ -515,6 +515,8 @@ pub struct LogicRunner {
     /// code (3.6). Only scripts the world marks faulted: a fault a rollback undid, or a script that left, is dropped
     /// at the next stage (@shader-reviewer's Low on F5), so the text is the fault the world's frame names.
     faults: BTreeMap<AssetId, String>,
+    /// Each script refused a create or a copy for want of room, its module then, and the first reason.
+    no_room: BTreeMap<AssetId, (Hash, String)>,
     /// The world's pin table as last given, and the pins that cut from it, in its key order: rebuilt only when the
     /// stage's table is another `Arc` (@fable-reviewer's L4).
     pins: Option<(Arc<pe_world::cycle_pins::Pins>, Vec<run::CyclePin>)>,
@@ -543,6 +545,7 @@ impl LogicRunner {
             refused: BTreeMap::new(),
             why: BTreeMap::new(),
             faults: BTreeMap::new(),
+            no_room: BTreeMap::new(),
             pins: None,
             order_inputs: Mutex::new(None),
         }
@@ -738,6 +741,10 @@ impl ScriptRunner for LogicRunner {
         self.faults.clone()
     }
 
+    fn no_room(&self) -> BTreeMap<AssetId, String> {
+        self.no_room.iter().map(|(a, (_, why))| (*a, why.clone())).collect()
+    }
+
     /// What the order was computed from, for the commit's preview (logic.md 3.5): the bound scripts and the pins the
     /// order was given. Built again only when the order was computed again (`Logic::order_generation`).
     fn order_inputs(&self) -> Arc<pe_seams::replica::OrderInputs> {
@@ -886,6 +893,14 @@ impl ScriptRunner for LogicRunner {
             match f.fault.code() {
                 Some(code) => out.report.faults.push((f.script.0, code)),
                 None => out.host_faults += 1,
+            }
+        }
+        // Said once for a version: a new one starts again.
+        let module = |a: &AssetId| scripts.iter().find(|s| s.asset == *a).map(|s| s.module);
+        self.no_room.retain(|a, (m, _)| module(a).is_none_or(|now| now == *m));
+        for (key, why) in &r.no_room {
+            if let Some(m) = module(&key.0) {
+                self.no_room.entry(key.0).or_insert_with(|| (m, why.to_string()));
             }
         }
         out.report.created = r.created;

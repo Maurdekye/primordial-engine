@@ -62,6 +62,14 @@ fn summary(name: &str) -> Option<&'static str> {
         "Appearance" => "How an object is drawn.",
         "Light" => "A light source.",
         "Sound" => "A sound the object plays, heard by each machine on its own; nothing simulated reads it.",
+        "File" => "A file in the world, named by the object's Name, which anyone here can take a copy of.",
+        "Playback" => {
+            "Where a sound or video is, in microseconds, the same for all. Set playing to pause or go on, position to skip."
+        }
+        "Picture" => "A picture on the object's face, width and height in metres.",
+        "Playlist" => {
+            "Sound files played in turn, each followed by the gap; times in microseconds. Its Playback runs over all."
+        }
         "Hand" => "A member's hand, moved only by its owner's inputs.",
         "SimSize" => "The size the simulation range uses for this object, in metres.",
         "Protection" => "Protects the object and its subtree: only the owner may take, copy or re-protect them.",

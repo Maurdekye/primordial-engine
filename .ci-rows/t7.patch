@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..13d07bc1d7d1c7b521bc0daec73e3aeed118f77b 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -4745,7 +4745,7 @@ impl Sim {
+             return;
+         }
+         let reading = crate::arriving::Reading {
+-            held: &self.holds.away().into_values().collect(),
++            held: &Default::default(),
+             fetching: &fetching,
+             merging: &self.merge_reporter.unfinished(),
+             playing: self.present && !self.importing(),
