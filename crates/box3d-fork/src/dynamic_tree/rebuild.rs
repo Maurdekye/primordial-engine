@@ -2,13 +2,21 @@
 // whole tree in DFS order and retains unmoved subtrees. The SAH heuristic
 // (B3_TREE_HEURISTIC == 1) is compiled out upstream and is not ported.
 //
+// Primordial Engine fork: upstream copies the retained subtrees too, so a rebuild goes over the whole tree however
+// little moved. Here they stay where they are if few nodes are marked: the nodes above them are built anew in the
+// pairs of those that are taken apart, which are exactly as many. The tree has the same shape either way (the same
+// build leaves, in the same order, split alike), only its nodes lie elsewhere, and only the sweep refit reads their
+// order (`dfs_ordered`). With many marked nodes the whole tree is put in order, as upstream. A world does this under
+// the canonical rules (`World::canonical_contact_order`), under which no order of nodes or slots reaches a result; one
+// without them keeps upstream's way, and its images' bytes.
+//
 // SPDX-FileCopyrightText: 2025 Erin Catto
 // SPDX-License-Identifier: MIT
 
 use super::insert::make_internal_node;
 use super::{
-    make_empty_node, tree_height, DynamicTree, SpillStack, TreeNode, MOVED_NODE, NODE_INDEX_MASK,
-    ROOT_NODE,
+    make_empty_node, tree_height, DynamicTree, SpillStack, TreeNode, MANY, MOVED_NODE,
+    NODE_INDEX_MASK, ROOT_NODE,
 };
 use crate::core::NULL_INDEX;
 use crate::math_functions::{aabb_center, add, max, min, mul_sv, sub, Vec3};
@@ -210,6 +218,69 @@ impl DynamicTree {
         }
     }
 
+    /// Primordial Engine fork: a build leaf put at `new_index` of the same array, its subtree staying where it is.
+    fn place_leaf_in_place(&mut self, leaf: TreeNode, new_index: i32) {
+        self.nodes[new_index as usize] = leaf;
+        if leaf.is_leaf() {
+            self.proxies[leaf.proxy_id() as usize].node = new_index;
+        } else {
+            let pair = leaf.left_child() as usize;
+            self.parents[pair] = new_index;
+            self.parents[pair + 1] = new_index;
+        }
+    }
+
+    /// Primordial Engine fork: [`Self::build_tree`] in the array the tree is in. `pairs` are those of the nodes taken
+    /// apart, one less than the build leaves.
+    fn build_in_place(&mut self, leaf_count: i32, pairs: &[i32]) {
+        debug_assert!(leaf_count as usize == pairs.len() + 1 && leaf_count >= 2);
+        let mut pairs = pairs.iter();
+        let mut take_pair = |tree: &mut DynamicTree, parent: i32| {
+            let pair = *pairs.next().expect("a pair for each node above two others");
+            tree.parents[pair as usize] = parent;
+            tree.parents[pair as usize + 1] = parent;
+            pair
+        };
+
+        let mut stack = SpillStack::new(RebuildItem::default(), tree_height(&self.nodes));
+        let mut item = RebuildItem { node_index: ROOT_NODE, start_index: 0, end_index: leaf_count, ..Default::default() };
+        loop {
+            // A node above more than one build leaf: split them, and go on with the first half.
+            let range = item.start_index as usize..item.end_index as usize;
+            let split = partition_mid(&mut self.leaf_indices[range.clone()], &mut self.leaf_centers[range]);
+            item.split_index = item.start_index + split;
+            item.pair = take_pair(self, item.node_index);
+            item.child_count = -1;
+            stack.push(item);
+
+            // The top item is the node being built; it pops once both its children are written.
+            let next = loop {
+                let Some(top) = stack.top_mut() else { return };
+                top.child_count += 1;
+                let top = *top;
+                if top.child_count == 2 {
+                    self.nodes[top.node_index as usize] = make_internal_node(&self.nodes, top.pair);
+                    stack.pop();
+                    continue;
+                }
+                let (start_index, end_index) = if top.child_count == 0 {
+                    (top.start_index, top.split_index)
+                } else {
+                    (top.split_index, top.end_index)
+                };
+                debug_assert!(end_index > start_index);
+                let node_index = top.pair + top.child_count;
+                if end_index - start_index == 1 {
+                    let leaf = self.leaf_nodes[self.leaf_indices[start_index as usize] as usize];
+                    self.place_leaf_in_place(leaf, node_index);
+                    continue;
+                }
+                break RebuildItem { node_index, start_index, end_index, ..Default::default() };
+            };
+            item = next;
+        }
+    }
+
     /// (static b3PlaceLeaf)
     fn place_leaf(&mut self, leaf: TreeNode, new_index: i32) {
         if leaf.is_leaf() {
@@ -307,20 +378,28 @@ impl DynamicTree {
     /// hidden. Not safe to access tree during this operation. Returns the number of build
     /// leaves. (b3DynamicTree_Rebuild)
     pub fn rebuild(&mut self, full_build: bool) -> i32 {
+        self.rebuild_with(full_build, None)
+    }
+
+    /// Primordial Engine fork: [`Self::rebuild`] of the stale parts, in place if they're few (the top of this file). An
+    /// unordered tree with nothing moved is left as it is.
+    pub(crate) fn rebuild_moved(&mut self) -> i32 {
+        self.rebuild_with(false, Some(MANY))
+    }
+
+    /// [`Self::rebuild_moved`] with `in_place`, else [`Self::rebuild`]: in place while fewer than one in that many of
+    /// the proxies are build leaves.
+    pub(crate) fn rebuild_with(&mut self, full_build: bool, in_place: Option<usize>) -> i32 {
         let proxy_count = self.proxy_count;
         if proxy_count == 0 {
             return 0;
         }
 
         // An unordered tree is rebuilt even when nothing moved, the sweep refit needs the
-        // order
+        // order. (Not for a rebuild in place: the fork's refit doesn't.)
         let root = self.nodes[ROOT_NODE as usize];
-        if !full_build && !root.is_moved() && self.dfs_ordered {
+        if !full_build && !root.is_moved() && (self.dfs_ordered || in_place.is_some()) {
             return 0;
-        }
-
-        if self.swap_nodes.is_empty() {
-            self.swap_nodes = vec![TreeNode::zeroed(); self.nodes.len()];
         }
 
         if proxy_count > self.rebuild_capacity {
@@ -338,6 +417,8 @@ impl DynamicTree {
         // array. Everything else is a build leaf, kept subtrees included. A leaf root, or an
         // unmarked root on an unordered array, is the one build leaf.
         let mut leaf_count = 0usize;
+        let mut pairs = std::mem::take(&mut self.pair_buffer);
+        pairs.clear();
         let mut stack = SpillStack::new(0i32, tree_height(&self.nodes));
         if !root.is_leaf() && (full_build || root.is_moved()) {
             stack.push(root.left_child());
@@ -353,6 +434,7 @@ impl DynamicTree {
         }
 
         while let Some(pair) = stack.pop() {
+            pairs.push(pair);
             for i in 0..2 {
                 let mut node = self.nodes[pair as usize + i];
                 if !node.is_leaf() && (full_build || node.is_moved()) {
@@ -372,6 +454,23 @@ impl DynamicTree {
 
         debug_assert!(0 < leaf_count && leaf_count as i32 <= proxy_count);
 
+        self.gone_over += 2 * leaf_count as u64;
+        let few = in_place.is_some_and(|many| leaf_count * many < proxy_count as usize);
+        if !full_build && !pairs.is_empty() && few {
+            self.build_in_place(leaf_count as i32, &pairs);
+            self.dfs_ordered = false;
+            self.pair_buffer = pairs;
+
+            self.validate();
+            self.validate_no_moved();
+            return leaf_count as i32;
+        }
+        self.pair_buffer = pairs;
+        self.gone_over += self.node_end as u64;
+
+        if self.swap_nodes.is_empty() {
+            self.swap_nodes = vec![TreeNode::zeroed(); self.nodes.len()];
+        }
         self.build_tree(leaf_count as i32);
 
         // The spare is now the tree and the old array is the spare. The build is dense, so

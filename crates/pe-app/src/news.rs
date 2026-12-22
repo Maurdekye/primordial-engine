@@ -54,6 +54,7 @@ enum What {
     NoHands(MemberKey),
     Kicked(MemberKey),
     Left(MemberKey),
+    Returned(MemberKey),
     Undone,
 }
 
@@ -196,6 +197,17 @@ impl News {
                 AgreeEvent::Joined { member, undone: false, .. } => {
                     // Back in: a later leave is news again.
                     self.lefts_told.remove(&member);
+                }
+                // (M3 A8, 1i) A member's new game took its old one's place. This machine's own is the simulation's.
+                AgreeEvent::Returned { member, .. } if own(member) => {}
+                AgreeEvent::Returned { member, at, undone: false, .. } => {
+                    self.cancel(What::Returned(member));
+                    self.wait(What::Returned(member), None, at, now, returned(member), None);
+                }
+                AgreeEvent::Returned { member, at, undone: true, .. } => {
+                    if !self.cancel(What::Returned(member)) {
+                        self.wait(What::Undone, None, at, now, return_undone(member), None);
+                    }
                 }
                 AgreeEvent::Left { member, at, undone: false } => {
                     let forged = self.waiting.iter().any(|w| w.what == What::Forged(member))
@@ -355,6 +367,16 @@ pub fn kicked_seen(m: MemberKey) -> String {
 /// A kick of `m` lost its effect (a fork's losing branch, or a late kick of the admin who made it).
 pub fn kick_undone(m: MemberKey) -> String {
     format!("{} is back: the admin's removal didn't take effect.", named(m))
+}
+
+/// `m`'s game had closed without leaving, and its new one is in, let in by an admin's game (M3 A8, 1i).
+pub fn returned(m: MemberKey) -> String {
+    format!("{} is back in the session.", named(m))
+}
+
+/// `m`'s return lost its effect (a late kick of the admin whose game let it in): its new game ends, and asks again.
+pub fn return_undone(m: MemberKey) -> String {
+    format!("{}'s return didn't take effect: their game has to join again.", named(m))
 }
 
 /// `m`'s admission lost its effect (a late kick of the admin who admitted it, a fork's losing branch).
@@ -542,6 +564,7 @@ mod tests {
                 AgreeEvent::Kicked { member: ME, at: Frame(7), undone, reason: pe_seams::RemoveReason::Admin },
                 AgreeEvent::Joined { member: ME, at: Frame(7), undone, by: C, full: false },
                 AgreeEvent::Left { member: ME, at: Frame(7), undone },
+                AgreeEvent::Returned { member: ME, at: Frame(7), by: C, undone },
             ]
         };
         let mut news = News::default();
@@ -577,6 +600,23 @@ mod tests {
         let mut news = News::default();
         news.events(&[joined(true), left(true)], Some(C), t);
         assert_eq!(later(&mut news, t), NONE);
+    }
+
+    /// (M3 A8, 1i) A member back from a new game is told once, and its return undone too, unless that comes before it was
+    /// told.
+    #[test]
+    fn a_member_s_return_is_told_once_and_so_is_its_undoing() {
+        let t = Instant::now();
+        let back = |undone| AgreeEvent::Returned { member: C, at: Frame(7), by: B, undone };
+        let mut news = News::default();
+        news.events(&[back(false)], Some(ME), t);
+        assert_eq!(later(&mut news, t), vec![returned(C)]);
+        news.events(&[back(true)], Some(ME), secs(t, 5));
+        assert_eq!(later(&mut news, secs(t, 5)), vec![return_undone(C)]);
+        let mut news = News::default();
+        news.events(&[back(false), back(true)], Some(ME), t);
+        assert_eq!(later(&mut news, t), NONE);
+        assert_eq!(returned(C), format!("{} is back in the session.", named(C)));
     }
 
     /// (M2 F6; S1's S-leave) Another member's leave is told from the fold's `Left`, once, after it settles or two

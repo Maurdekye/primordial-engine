@@ -84,8 +84,7 @@ const MAX_FACTOR: f64 = 1e6;
 
 impl Resolver<'_> {
     fn default_of(&self, id: ObjectId) -> Option<Drawn> {
-        let i = self.frame.objects.binary_search_by_key(&id, |d| d.id).ok()?;
-        Some(Drawn { pose: self.frame.objects[i].pose, scale: DVec3::ONE })
+        Some(Drawn { pose: self.frame.object(self.view, id)?.pose, scale: DVec3::ONE })
     }
 
     /// Where `id` is drawn; `None` for one this frame doesn't draw, or on a cycle.
@@ -172,10 +171,7 @@ impl Placements {
             r.drawn(id);
         }
         (r.done.into_iter())
-            .filter(|(id, d)| {
-                let i = frame.objects.binary_search_by_key(id, |o| o.id);
-                i.is_ok_and(|i| frame.objects[i].pose != d.pose || d.scale != DVec3::ONE)
-            })
+            .filter(|(id, d)| frame.object(view, *id).is_some_and(|o| o.pose != d.pose || d.scale != DVec3::ONE))
             .collect()
     }
 }

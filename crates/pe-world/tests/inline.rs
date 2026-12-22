@@ -161,10 +161,10 @@ fn a_reference_without_its_bytes_is_refused_and_the_dry_run_agrees() {
 }
 
 #[test]
-fn over_two_kibibytes_is_too_large() {
-    // pe-world's hard cap is 2 KiB, so an undo that grew past pe-api's 1 KiB still fits (@coordinator-opus, point 3); exactly 2,048 bytes apply and 2,049 do not (@engine-architect).
+fn over_sixteen_kibibytes_is_too_large() {
+    // pe-world's hard cap is 16 KiB, so an undo that grew past pe-api's 8 KiB still fits (@coordinator-opus, point 3); exactly 16,384 bytes apply and 16,385 do not (@engine-architect).
     let names = |extra: bool| -> Vec<Vec<u8>> {
-        let mut v: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; MAX_INLINE_BLOB]).collect();
+        let mut v: Vec<Vec<u8>> = (0..64).map(|i| format!("{i:0>MAX_INLINE_BLOB$}").into_bytes()).collect();
         if extra {
             v.push(b"z".to_vec());
         }
@@ -185,7 +185,7 @@ fn over_two_kibibytes_is_too_large() {
     assert!(matches!(both(&mut fx(), &tx(ops(&at), sorted(at.clone()))), Outcome::Applied { .. }));
     let over = names(true);
     let o = both(&mut fx(), &tx(ops(&over), sorted(over.clone())));
-    assert_eq!(refused(&o), Reason::TooLarge { limit: 2048 });
+    assert_eq!(refused(&o), Reason::TooLarge { limit: 16_384 });
 }
 
 #[test]

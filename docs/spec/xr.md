@@ -854,7 +854,8 @@ stays empty and the fake runtime carries the load].
 The user may be in VR on this PC. So:
 - **The guard is a run-time check in the loader,** the one place a runtime's code can start: it refuses to open any
   runtime library unless `PE_XR_REAL=1` is set, or the application's configuration turns VR on, which is off by
-  default. `#[ignore]` alone is not enough, since `cargo test -- --ignored` runs those tests; they are `#[ignore]` as
+  default. pe-app turns it on for a player's run (app.md, "How a player's run starts"), so an agent's or a tool's run
+  sets `PE_XR_REAL=0`, which refuses whatever the configuration says. `#[ignore]` alone is not enough, since `cargo test -- --ignored` runs those tests; they are `#[ignore]` as
   well, as a second guard.
 - **Tests never discover the real runtime:** discovery is injected (section 2), because a runtime is registered on
   this PC.

@@ -30,6 +30,7 @@ use pe_seams::{HostTime, PeerId};
 use pe_world::BlobRef;
 use pe_world::BlobStore;
 
+pub use pe_world::file;
 pub use wire::{Msg, WireError};
 
 /// The largest Bulk message (transport.md 10, `L_bulk`).
@@ -159,6 +160,8 @@ pub struct Stats {
     pub deferred: u64,
     /// Faults, by the sender.
     pub faults: u64,
+    /// Files noted whose manifest isn't one ([`file::Manifest::decode`]): nothing more of them is fetched.
+    pub bad_files: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +181,15 @@ struct Want {
     /// Full rounds in which every member lacked it.
     rounds: u32,
     parked: bool,
+}
+
+/// A file this machine's world names, by its manifest's hash.
+#[derive(Clone, Debug)]
+struct FileNote {
+    r: BlobRef,
+    hint: Option<PeerId>,
+    /// Its chunks, once the manifest is here; empty for one that isn't a manifest.
+    chunks: Option<Vec<BlobRef>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -221,6 +233,8 @@ pub struct Fetcher {
     /// Every blob this machine's world has named: the ones it serves.
     known: BTreeSet<[u8; 32]>,
     wanted: BTreeMap<[u8; 32], Want>,
+    /// The files among them ([`Fetcher::note_file`]).
+    files: BTreeMap<[u8; 32], FileNote>,
     /// Bytes of the wanted set.
     wanted_bytes: u64,
     load: BTreeMap<PeerId, Load>,
@@ -272,6 +286,33 @@ impl Fetcher {
     /// A parked want is asked again.
     pub fn note(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore) {
         self.note_inner(r, hint, store, true);
+    }
+
+    /// [`Fetcher::note`] for a file's manifest ([`file`]): it, and once it is here, each of its chunks, with the same
+    /// `hint`. One that turns out not to be a manifest, or of a file over [`file::MAX_FILE`], brings nothing more.
+    pub fn note_file(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore) {
+        if r.is_none() || r.len == 0 {
+            return;
+        }
+        self.note(r, hint, store);
+        let f = self.files.entry(r.hash).or_insert(FileNote { r, hint, chunks: None });
+        match f.chunks.clone() {
+            // Named again: its parked chunks are asked again, as a blob's would be.
+            Some(chunks) => chunks.into_iter().for_each(|c| self.note(c, hint, store)),
+            None => self.open_file(&r.hash, store),
+        }
+    }
+
+    /// Notes the chunks of the file whose manifest's hash is `hash`, if it is one and its manifest is here.
+    fn open_file(&mut self, hash: &[u8; 32], store: &BlobStore) {
+        let Some(f) = self.files.get_mut(hash).filter(|f| f.chunks.is_none()) else { return };
+        let Some(bytes) = store.get(&f.r) else { return };
+        let manifest = file::Manifest::decode(&bytes, file::MAX_FILE);
+        self.stats.bad_files += u64::from(manifest.is_none());
+        let chunks: Vec<BlobRef> = manifest.iter().flat_map(|m| m.chunks()).collect();
+        f.chunks = Some(chunks.clone());
+        let hint = f.hint;
+        chunks.into_iter().for_each(|c| self.note(c, hint, store));
     }
 
     fn note_inner(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore, rearm: bool) {
@@ -376,13 +417,18 @@ impl Fetcher {
         self.recheck && self.last_recheck.is_none_or(|t| now >= t.plus(self.p.retry))
     }
 
-    /// The world names exactly the blobs whose hashes are in `named` (`refs::of_snapshot`): every want it no longer
-    /// names is retired, and every blob it no longer names is no longer served.
+    /// The world names exactly the blobs whose hashes are in `named` (`refs::of_snapshot`), and with a file it names
+    /// that file's chunks: every want it no longer names is retired, and every blob it no longer names is no longer
+    /// served.
     pub fn recheck(&mut self, named: &BTreeSet<[u8; 32]>, now: HostTime) {
         self.recheck = false;
         self.last_recheck = Some(now);
-        self.known.retain(|h| named.contains(h));
-        let gone: Vec<[u8; 32]> = self.wanted.keys().filter(|h| !named.contains(*h)).copied().collect();
+        self.files.retain(|h, _| named.contains(h));
+        let chunks: BTreeSet<[u8; 32]> =
+            self.files.values().flat_map(|f| f.chunks.iter().flatten()).map(|c| c.hash).collect();
+        let stays = |h: &[u8; 32]| named.contains(h) || chunks.contains(h);
+        self.known.retain(|h| stays(h));
+        let gone: Vec<[u8; 32]> = self.wanted.keys().filter(|h| !stays(h)).copied().collect();
         for h in gone {
             self.unwant(&h, false);
             self.stats.retired += 1;
@@ -510,6 +556,7 @@ impl Fetcher {
         self.stats.fetched += 1;
         self.stats.fetched_bytes += r.len;
         self.arrived.push(r);
+        self.open_file(&r.hash, store);
         Ok(())
     }
 

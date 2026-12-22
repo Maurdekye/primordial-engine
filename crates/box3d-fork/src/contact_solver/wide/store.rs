@@ -5,7 +5,7 @@
 //! SPDX-License-Identifier: MIT
 
 use super::{lane, WideContactConstraints, EMPTY_LANE};
-use crate::bitset::BitSet;
+use crate::bitset::StepBits;
 use crate::contact::{contact_flags, Contact};
 use crate::core::SIMD_WIDTH;
 use crate::math_functions::Vec3;
@@ -14,7 +14,7 @@ use crate::math_functions::Vec3;
 pub fn store_impulses_w(
     set: &WideContactConstraints,
     contacts: &mut [Contact],
-    hit_event_bit_set: &mut BitSet,
+    hit_event_bit_set: &mut StepBits,
     has_hit_events: &mut bool,
     neg_hit_threshold: f32,
 ) {
@@ -43,7 +43,7 @@ pub(crate) unsafe fn store_impulses_w_range(
     constraint_range: core::ops::Range<usize>,
     contacts: *mut Contact,
     contact_count: usize,
-    hit_event_bit_set: &mut BitSet,
+    hit_event_bit_set: &mut StepBits,
     has_hit_events: &mut bool,
     neg_hit_threshold: f32,
 ) {

@@ -7,14 +7,13 @@
 
 use super::contact_flags;
 use super::{destroy_contact, update_contact, CollideEnv, Contact};
-use crate::bitset::BitSet;
 use crate::body::{body_flags, is_static_sim_index, BodySim};
 use crate::constants::{
     speculative_distance, CONTACT_MANIFOLD_COUNT_BUCKETS, CONTACT_RECYCLE_ANGULAR_DISTANCE,
     GRAPH_COLOR_COUNT,
 };
 use crate::constraint_graph::{add_contact_to_graph, remove_contact_from_graph};
-use crate::core::{ctz64, NULL_INDEX};
+use crate::core::NULL_INDEX;
 use crate::dynamic_tree::overlap_v;
 use crate::events::{ContactBeginTouchEvent, ContactEndTouchEvent};
 use crate::id::{ContactId, ShapeId};
@@ -385,8 +384,7 @@ pub fn collide(world: &mut World, dt: f32) {
 
     let contact_id_capacity = world.contact_id_pool.id_capacity();
     for task in &mut world.task_contexts {
-        task.contact_state_bit_set
-            .set_bit_count_and_clear(contact_id_capacity as u32);
+        task.contact_state_bit_set.clear_for(contact_id_capacity as u32);
         task.sat_call_count = 0;
         task.sat_cache_hit_count = 0;
         task.recycled_contact_count = 0;
@@ -488,21 +486,14 @@ pub fn collide(world: &mut World, dt: f32) {
     world.manifold_counts = manifold_counts;
 
     // Union worker bitsets.
-    let mut bit_set: BitSet = world.task_contexts[0].contact_state_bit_set.clone();
-    for task in &world.task_contexts[1..] {
-        bit_set.in_place_union(&task.contact_state_bit_set);
+    let (first, rest) = world.task_contexts.split_at_mut(1);
+    for task in rest {
+        first[0].contact_state_bit_set.union(&task.contact_state_bit_set);
     }
+    let mut order: Vec<i32> = first[0].contact_state_bit_set.ids();
     let end_event_array_index = world.end_event_array_index;
     let world_id = world.world_id;
 
-    let mut order: Vec<i32> = Vec::new();
-    for k in 0..bit_set.block_count() {
-        let mut bits = bit_set.block(k);
-        while bits != 0 {
-            order.push((64 * k + ctz64(bits)) as i32);
-            bits &= bits - 1;
-        }
-    }
     if world.canonical_contact_order {
         // Re-solve spike: stops and destroys first, in id order (they only clear colour bits); then starts by shape
         // pair, so the greedy colouring sees a group's new contacts in an order of its own.

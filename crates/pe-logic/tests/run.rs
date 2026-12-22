@@ -1015,8 +1015,9 @@ fn touch(touched: &[ObjectId], reads: &[ObjectId]) -> Vec<Touch> {
 fn the_touch_is_the_bound_objects_and_every_command_target() {
     big_stack(|| {
         let mut w = World::new(RunSettings::default());
-        // Bound by `count` and `double`: more than one batch.
-        let n = 5000u128;
+        // Bound by `count` and `double`: more than one batch each. With the rest it stays below half of the objects that
+        // scripts may bring a world to (4.4); from there on a script that makes any counts as reading the whole world.
+        let n = 1900u128;
         let counters: Vec<ObjectId> =
             (1..=n).map(|k| w.object(k, &[("Counter", counter(0, 1)), ("Doubled", le(&[0], &[8]))])).collect();
         // Not attached to the script: never touched.
@@ -1038,7 +1039,7 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
 
         let (pre, post) = w.frame_guarded(1, &[h]);
         assert!(pre.faults.is_empty() && post.faults.is_empty(), "{:?} {:?}", pre.faults, post.faults);
-        assert!(pre.batches > 2, "batches {}", pre.batches);
+        assert!(pre.batches > 3, "batches {}", pre.batches);
         let c1 = ObjectId::spawned(w.line, sp, Frame(1), 0);
         assert_eq!(pre.created, [(c1, sp)]);
         let mut want: Vec<ObjectId> = counters.clone();
@@ -1048,7 +1049,7 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
         assert!(matches!(post.refused.as_slice(), [(x, Refused::Guarded(g))] if *x == h && *g == h));
         // `reap` binds c1 (born this frame, reaped at frame 3); `trouble` binds t1 and t2.
         assert_eq!(post.touches, touch(&[c1, t1, t2, v, u, h], &[r, h2]));
-        // Bytes per frame at 5,000 bound objects (re-solve step 4's record).
+        // Bytes per frame at 1,900 bound objects (re-solve step 4's record).
         let bytes: usize =
             (pre.touches.iter().chain(&post.touches)).map(|t| 16 * (t.touched.len() + t.reads.len())).sum();
         eprintln!("touch record: {bytes} bytes for frame 1 ({} objects)", n);
@@ -1115,5 +1116,24 @@ fn a_system_that_declares_reads_other_flags_its_script() {
         let (pre, post) = w.frame(2);
         assert_eq!(pre.touches, touch(&[a], &[]));
         assert_eq!(post.touches, [Touch { script: KEY, reads_other: true, touched: vec![n], reads: vec![] }]);
+    });
+}
+
+/// Once the objects scripts made pass half of what the world may hold, another script's objects can decide whether this
+/// one's create goes ahead, so a script that makes any reads beyond what it is bound to (3.5a).
+#[test]
+fn near_the_worlds_limit_a_script_that_makes_objects_reads_the_world() {
+    big_stack(|| {
+        let half = pe_world::script::MAX_SCRIPT_OBJECTS / 2;
+        for (tagged, reads) in [(half - 1, false), (half, true)] {
+            let mut w = World::new(RunSettings::default());
+            w.object(1, &[("Spawner", le(&[1, 0], &[4, 4]))]);
+            for n in 1..tagged {
+                w.object(1_000 + u128::from(n), &[]);
+            }
+            let (pre, _) = w.frame(1);
+            assert_eq!(pre.created.len(), 1);
+            assert_eq!(pre.touches[0].reads_other, reads, "with {tagged} objects");
+        }
     });
 }
