@@ -582,6 +582,8 @@ pub struct Endpoint {
     welcome: Option<Welcome>,
     /// The introductions that came while this machine joins (transport.md 6.7), for its hook ([`Met`]).
     met: Met,
+    /// Where this machine's dials by invite reached their machines, for the session's hook (`Lifecycle::Reached`).
+    reached: Vec<(MemberKey, SocketAddr)>,
 }
 
 /// What A chooses for a new session.
@@ -845,7 +847,28 @@ impl Endpoint {
             e => NetError::Core(format!("{e:?}")),
         })?;
         let handle = NetHandle::spawn_on(core, session, host.clone(), QUEUE, arrival)?;
-        Ok(Endpoint { seed, me, handle, addrs, local, tag, host, welcome: None, met: Met::default() })
+        Ok(Endpoint {
+            seed,
+            me,
+            handle,
+            addrs,
+            local,
+            tag,
+            host,
+            welcome: None,
+            met: Met::default(),
+            reached: Vec::new(),
+        })
+    }
+
+    /// The next lifecycle event, but for `Reached`, which is kept for the session's hook.
+    fn lifecycle(&mut self) -> Option<Lifecycle> {
+        loop {
+            match self.handle.poll_lifecycle()? {
+                Lifecycle::Reached { peer, addr } => self.reached.push((peer, addr)),
+                l => return Some(l),
+            }
+        }
     }
 
     pub fn me(&self) -> MemberKey {
@@ -949,7 +972,7 @@ impl Endpoint {
                     _ => {}
                 }
             }
-            while let Some(l) = self.handle.poll_lifecycle() {
+            while let Some(l) = self.lifecycle() {
                 log_lifecycle(&l);
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -1116,7 +1139,7 @@ impl Endpoint {
             }
             let _ = self.handle.events();
             let mut got = None;
-            while let Some(l) = self.handle.poll_lifecycle() {
+            while let Some(l) = self.lifecycle() {
                 match l {
                     Lifecycle::Welcomed { peer, welcome } if peer == opener => got = Some(welcome),
                     // Convergence on the welcome's members only: the clock begins joining at the welcome.
@@ -1201,7 +1224,7 @@ impl Endpoint {
             if Instant::now() >= deadline {
                 return self.fail(NetError::Timeout("the clock to converge"));
             }
-            while let Some(l) = self.handle.poll_lifecycle() {
+            while let Some(l) = self.lifecycle() {
                 match l {
                     Lifecycle::ClockReady => clock = true,
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
@@ -1263,7 +1286,7 @@ impl Endpoint {
             }
             // The inviter's refusal before its link's close: a refusal closes the link, and its reason is what B says
             // (and what decides a join by address's dial again, session.rs).
-            while let Some(l) = self.handle.poll_lifecycle() {
+            while let Some(l) = self.lifecycle() {
                 match l {
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                         return self.fail(closed_refusing(&refusal));
@@ -1326,6 +1349,9 @@ impl Endpoint {
         self.command(Command::SetClockMembers(others(&members, self.me)))?;
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
         let mut hook = MemberHook::new(control, self.me, self.addrs.clone(), welcome);
+        for (peer, addr) in std::mem::take(&mut self.reached) {
+            hook.note_reached(peer, addr);
+        }
         hook.start_mesh();
         hook.take_met(std::mem::take(&mut self.met), (self.host)());
         // Every member takes joins, by address and as an admin, as the machine that started the session does: the
@@ -1386,7 +1412,7 @@ impl Endpoint {
                 return self.fail(NetError::Timeout("the clock to converge"));
             }
             let _ = self.handle.events();
-            while let Some(l) = self.handle.poll_lifecycle() {
+            while let Some(l) = self.lifecycle() {
                 match l {
                     Lifecycle::ClockReady => clock_ready = true,
                     other => log_lifecycle(&other),
@@ -1428,9 +1454,13 @@ impl Endpoint {
             sig_boot(),
         );
         let welcome = self.welcome.take().ok_or_else(|| NetError::Core("no welcome".into()))?;
+        let mut hook = MemberHook::new(control, self.me, self.addrs.clone(), welcome);
+        for (peer, addr) in std::mem::take(&mut self.reached) {
+            hook.note_reached(peer, addr);
+        }
         Ok(Session {
             me: self.me,
-            hook: MemberHook::new(control, self.me, self.addrs.clone(), welcome),
+            hook,
             linked: members.iter().copied().filter(|m| *m != self.me).collect(),
             members,
             handle: self.handle,
@@ -1471,7 +1501,7 @@ impl Endpoint {
     /// B, while it waits on the inviter: an error if its link closed or it refused this machine.
     fn watch_opener(&mut self, opener: MemberKey) -> Result<(), NetError> {
         // The refusal first: it closes the link, and its reason is the one to report.
-        while let Some(l) = self.handle.poll_lifecycle() {
+        while let Some(l) = self.lifecycle() {
             match l {
                 Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                     return Err(closed_refusing(&refusal));
@@ -1761,7 +1791,11 @@ fn log_lifecycle_after(l: &Lifecycle, left: bool) {
         Lifecycle::Redialling { peer, .. } => crate::err!("net: link to {} closed: dialling it again", short(peer)),
         Lifecycle::Lost { peer } => crate::err!("net: link to {} lost: no more dialling", short(peer)),
         // (Q6) Browse news is the browse worker's (slice 3); nothing serves or dials yet.
-        Lifecycle::ClockReady | Lifecycle::Welcomed { .. } | Lifecycle::Introduced { .. } | Lifecycle::Browse(_) => {}
+        Lifecycle::ClockReady
+        | Lifecycle::Welcomed { .. }
+        | Lifecycle::Introduced { .. }
+        | Lifecycle::Reached { .. }
+        | Lifecycle::Browse(_) => {}
     }
 }
 
@@ -1803,6 +1837,8 @@ pub struct MemberHook {
     /// The members' last addresses, for a welcome's list (transport.md 6.7): this machine's own, those its welcome
     /// named, and a joiner's from its reply.
     book: BTreeMap<MemberKey, Vec<SocketAddr>>,
+    /// Where this machine joined members, for the saved lists alone ([`MemberHook::note_reached`]).
+    reached: BTreeMap<MemberKey, SocketAddr>,
     /// The inviter's side of joins: every member's, the session's first machine's and each joiner's alike.
     inviter: Option<Inviter>,
     /// The latest tick's host time: events carry none.
@@ -1982,6 +2018,7 @@ impl MemberHook {
             control,
             welcome,
             book,
+            reached: BTreeMap::new(),
             inviter: None,
             now: HostTime(0),
             refused: 0,
@@ -2030,6 +2067,19 @@ impl MemberHook {
         crate::domains::admitted(id, label, Some(line.0.0), how);
         for (k, a) in self.book.iter().filter(|(k, _)| **k != self.me) {
             crate::domains::note(&id, *k, a);
+        }
+        for (k, a) in self.reached.iter().filter(|(k, _)| **k != self.me) {
+            crate::domains::reached(&id, *k, *a);
+        }
+    }
+
+    /// This machine joined `key` at `addr`, and is in this session with it: kept beside the addresses its machine
+    /// lists, so it can be found there again.
+    fn note_reached(&mut self, key: MemberKey, addr: SocketAddr) {
+        self.reached.insert(key, addr);
+        crate::recent::reached(key, addr);
+        if let Some(id) = &self.domain {
+            crate::domains::reached(id, key, addr);
         }
     }
 
@@ -2545,6 +2595,7 @@ impl NetHook for MemberHook {
                     }
                     introduced.push((by, peer));
                 }
+                Lifecycle::Reached { peer, addr } => self.note_reached(peer, addr),
                 Lifecycle::Browse(ref e) => self.on_browse(e),
                 // (The split-on-proof item) A present member closed with the split code: split in turn, at any size
                 // (crate::split, the mirror).
@@ -3738,6 +3789,45 @@ mod tests {
         assert_eq!(hands, 2, "A's world holds B's hands: the Admit's world side");
         assert_eq!((sim.stats().hook_entries, sim.stats().hook_entries_refused), (1, 0), "one Admit, written");
         CutPair { host, sim, notices, cj, me_a, me_b }
+    }
+
+    /// (@ticket:primordial-engine/players-in-a-group-can-fail-to-connect-directly-n) A's game lists only an address
+    /// nobody outside its home reaches, as every home router's owner's does without `--advertise`. B joined at another
+    /// one, so that is the one that finds A again: B keeps it beside the listed one. A never dialled B successfully, so
+    /// it keeps only what B lists: the port it sees B at may be a temporary one. Red before: B kept only A's list.
+    #[test]
+    fn a_joiner_keeps_the_address_it_joined_at_beside_the_listed_ones() {
+        use crate::join::T_JOIN;
+        let host = crate::clock::shared();
+        let (home_a, home_b): (SocketAddr, SocketAddr) =
+            ("192.0.2.7:24642".parse().unwrap(), "192.0.2.8:24642".parse().unwrap());
+        let a = Endpoint::bind([121; 32], loopback(), vec![home_a], true, host.clone(), None).unwrap();
+        let mut b = Endpoint::bind([122; 32], loopback(), vec![home_b], false, host.clone(), None).unwrap();
+        let (at_a, at_b) = (a.local_addr(), b.local_addr());
+        let p = OpenParams { epoch_lead: Duration::ZERO, ..params() };
+        let Opened { session: s, mut invite, replies, .. } =
+            a.open_alone(&p, Duration::from_secs(600), T_JOIN, runner()).expect("A opens alone");
+        assert_eq!(invite.addrs, vec![home_a], "A lists the address its home knows");
+        invite.addrs = vec![at_a];
+        let (me_a, me_b) = (s.me, b.me());
+        let mut sim = Sim::new(Box::new(s.node), s.replica, s.frames, Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me_a, crate::local::chain_nonce(), Arc::new(StillHands([-0.5, 1.0, -0.4])))
+            .with_transport(transport(s.handle), Some(Box::new(s.hook)))
+            .with_diverge(pe_diverge::Config::default(), None)
+            .expect("A's pe-diverge");
+        let mut notices = Vec::new();
+        wait_for_first_cut(&mut sim, &host, &mut notices);
+        replies.send(b.reply(&invite)).unwrap();
+        b.dial(&invite).unwrap();
+        let theirs = invite.clone();
+        let joiner = std::thread::spawn(move || b.join_at_cut(&theirs, RATE, Duration::from_secs(20), T_JOIN));
+        let ended = run_until(&mut sim, &host, &mut notices, Duration::from_secs(30), |_| joiner.is_finished());
+        assert!(ended, "B's join didn't end: {notices:?}");
+        let _b = joiner.join().unwrap().expect("B is admitted");
+        let (of_a, of_b) = (crate::recent::noted(me_a), crate::recent::noted(me_b));
+        assert!(of_b.contains(&home_b.to_string()) && !of_b.contains(&at_b.to_string()), "A keeps of B: {of_b}");
+        assert!(of_a.contains(&home_a.to_string()), "B keeps the address A lists: {of_a}");
+        assert!(of_a.contains(&at_a.to_string()), "and the one it joined at, {at_a}: {of_a}");
     }
 
     /// (F5 follow-ups, piece 1) B's player quits right after `JoinReady` went, before `JoinAdmitted` came: B tells A

@@ -251,6 +251,10 @@ pub enum Lifecycle {
     /// addresses its welcome didn't name (6.7, "Joiners let in together"). Raised for every such record, also when a
     /// connection to `peer` is already there.
     Introduced { by: PeerId, peer: PeerId, addrs: Vec<SocketAddr> },
+    /// My dial with an invite's token reached `peer`, its key the pinned one, at `addr`: an address I can find it at
+    /// again. Never raised for a link the peer dialled, nor for a dial to an address another machine saw it at (an
+    /// introduction, a redial), since its router may have opened that port only for a while.
+    Reached { peer: PeerId, addr: SocketAddr },
     /// (Q6) A browse connection's news (6.9).
     Browse(BrowseEvent),
 }
@@ -2228,6 +2232,10 @@ impl Core {
         c.member = member;
         c.confirmed_at = Some(now);
         c.validated = Some(c.q.remote_address());
+        // Raised even if this connection loses the contest below: the address answered as `peer` all the same.
+        if matches!(c.role, Role::Dialler { .. }) && !c.hello.token.is_empty() {
+            self.lifecycle.push_back(Lifecycle::Reached { peer, addr: c.q.remote_address() });
+        }
         let client = |c: &Conn| if c.q.side().is_client() { key(&me) } else { key(&peer) };
         let mine = client(c);
         let my_tag = dup_tag(&c.q);

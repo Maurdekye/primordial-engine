@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use pe_seams::MemberKey;
 
-use crate::recent::{MAX_ADDRS, hex32, unhex32};
+use crate::recent::{MAX_ADDRS, hex32, keep_reached, known, reached_line, unhex32};
 
 /// The file's name in the data folder.
 pub const FILE: &str = "domains.toml";
@@ -45,8 +45,23 @@ pub struct Person {
     pub key: MemberKey,
     /// The addresses its machine last advertised, newest first.
     pub addrs: Vec<SocketAddr>,
+    /// The address this machine last joined it at, if its machine doesn't advertise that one (as
+    /// [`crate::recent::Player`]'s).
+    pub reached: Option<SocketAddr>,
     /// When this machine last saw it in a session of the domain (Unix seconds).
     pub seen_unix: u64,
+}
+
+impl Person {
+    /// `key`, with nothing known of it yet.
+    fn unknown(key: MemberKey) -> Person {
+        Person { key, addrs: Vec::new(), reached: None, seen_unix: 0 }
+    }
+
+    /// Every address to look for it at, the likeliest first.
+    pub fn known(&self) -> Vec<SocketAddr> {
+        known(self.reached, &self.addrs)
+    }
 }
 
 /// One remembered domain.
@@ -159,6 +174,7 @@ impl Domains {
                 t.push_str(&format!("key = \"{}\"\n", hex32(&p.key.0)));
                 let addrs: Vec<String> = p.addrs.iter().map(SocketAddr::to_string).collect();
                 t.push_str(&format!("addresses = \"{}\"\n", addrs.join(" ")));
+                t.push_str(&reached_line(p.reached));
                 t.push_str(&format!("seen = {}\n", p.seen_unix));
             }
         }
@@ -175,7 +191,8 @@ impl Domains {
         }
         let mut list: Vec<Domain> = Vec::new();
         let mut cur: Option<(Option<DomainId>, Domain)> = None;
-        let mut person: Option<(Option<MemberKey>, Vec<SocketAddr>, u64)> = None;
+        // A person as read so far, and whether its key was.
+        let mut person: Option<(bool, Person)> = None;
         let mut at = At::Nothing;
         let empty = || Domain {
             id: [0; 16],
@@ -185,13 +202,13 @@ impl Domains {
             saved: false,
             people: Vec::new(),
         };
-        fn end_person(person: &mut Option<(Option<MemberKey>, Vec<SocketAddr>, u64)>, d: Option<&mut Domain>) {
-            if let (Some((Some(key), addrs, seen_unix)), Some(d)) = (person.take(), d)
-                && !addrs.is_empty()
+        fn end_person(person: &mut Option<(bool, Person)>, d: Option<&mut Domain>) {
+            if let (Some((true, new)), Some(d)) = (person.take(), d)
+                && !new.known().is_empty()
                 && d.people.len() < MAX_PEOPLE
-                && !d.people.iter().any(|p| p.key == key)
+                && !d.people.iter().any(|p| p.key == new.key)
             {
-                d.people.push(Person { key, addrs, seen_unix });
+                d.people.push(new);
             }
         }
         let end_domain = |cur: &mut Option<(Option<DomainId>, Domain)>, list: &mut Vec<Domain>| {
@@ -213,7 +230,7 @@ impl Domains {
                 }
                 "[[domain.person]]" => {
                     end_person(&mut person, cur.as_mut().map(|c| &mut c.1));
-                    person = cur.is_some().then(|| (None, Vec::new(), 0));
+                    person = cur.is_some().then(|| (false, Person::unknown(MemberKey([0; 32]))));
                     at = if cur.is_some() { At::Person } else { At::Nothing };
                     continue;
                 }
@@ -245,11 +262,16 @@ impl Domains {
                 At::Person => {
                     let Some(p) = person.as_mut() else { continue };
                     match (k, text) {
-                        ("key", Some(t)) => p.0 = unhex32(t).map(MemberKey),
-                        ("addresses", Some(t)) => {
-                            p.1 = t.split_whitespace().filter_map(|a| a.parse().ok()).take(MAX_ADDRS).collect();
+                        ("key", Some(t)) => {
+                            let key = unhex32(t);
+                            p.0 = key.is_some();
+                            p.1.key = MemberKey(key.unwrap_or_default());
                         }
-                        ("seen", None) => p.2 = v.parse().unwrap_or(0),
+                        ("reached", Some(t)) => p.1.reached = t.parse().ok(),
+                        ("addresses", Some(t)) => {
+                            p.1.addrs = t.split_whitespace().filter_map(|a| a.parse().ok()).take(MAX_ADDRS).collect();
+                        }
+                        ("seen", None) => p.1.seen_unix = v.parse().unwrap_or(0),
                         _ => {}
                     }
                 }
@@ -317,7 +339,7 @@ impl Domains {
         let mut p = match at {
             Some(i) => d.people.remove(i),
             None if addrs.is_empty() => return false,
-            None => Person { key, addrs: Vec::new(), seen_unix: 0 },
+            None => Person::unknown(key),
         };
         let changed = at != Some(0) || (!addrs.is_empty() && p.addrs != addrs) || p.seen_unix != now_unix;
         if !addrs.is_empty() {
@@ -327,6 +349,18 @@ impl Domains {
         d.people.insert(0, p);
         d.people.truncate(MAX_PEOPLE);
         changed
+    }
+
+    /// This machine joined `key` at `addr`, in a session of `id` ([`crate::recent::Recent::reached`]): kept if `id` is
+    /// here and its machine doesn't list it. Whether anything changed.
+    pub fn reached(&mut self, id: &DomainId, key: MemberKey, addr: SocketAddr, now_unix: u64) -> bool {
+        let Some(d) = self.list.iter_mut().find(|d| d.id == *id) else { return false };
+        if let Some(p) = d.people.iter_mut().find(|p| p.key == key) {
+            return keep_reached(&mut p.reached, &p.addrs, addr);
+        }
+        d.people.insert(0, Person { reached: Some(addr), seen_unix: now_unix, ..Person::unknown(key) });
+        d.people.truncate(MAX_PEOPLE);
+        true
     }
 
     /// `key` was removed from `id` for cause (an admin's kick, the game's split): it is no longer one of its people, so
@@ -382,12 +416,22 @@ impl Store {
         }
     }
 
+    /// [`Domains::reached`], never for this machine.
+    pub fn reached(&mut self, id: &DomainId, key: MemberKey, addr: SocketAddr, now_unix: u64) {
+        if Some(key) != self.me {
+            self.changed |= self.domains.reached(id, key, addr, now_unix);
+        }
+    }
+
     /// Take in what sessions noted before this store was installed: each domain as admitted then, and its people.
     fn take_in(&mut self, early: Domains) {
         for d in early.list.into_iter().rev() {
             self.admitted(d.id, &d.label, d.line, d.saved, d.admitted_unix);
             for p in d.people.iter().rev() {
                 self.note(&d.id, p.key, &p.addrs, p.seen_unix);
+                if let Some(a) = p.reached {
+                    self.reached(&d.id, p.key, a, p.seen_unix);
+                }
             }
         }
     }
@@ -468,6 +512,15 @@ impl Kept {
         }
     }
 
+    fn reached(&mut self, id: &DomainId, key: MemberKey, addr: SocketAddr, now_unix: u64) {
+        match &self.store {
+            Some(s) => s.lock().unwrap_or_else(|e| e.into_inner()).reached(id, key, addr, now_unix),
+            None => {
+                self.early.reached(id, key, addr, now_unix);
+            }
+        }
+    }
+
     fn removed(&mut self, id: &DomainId, key: MemberKey) {
         match &self.store {
             Some(s) => {
@@ -516,6 +569,11 @@ pub fn note(id: &DomainId, key: MemberKey, addrs: &[SocketAddr]) {
     kept().note(id, key, addrs, crate::net::unix_now());
 }
 
+/// This machine joined `key` at `addr`, and is in a session of `id` with it ([`Domains::reached`]).
+pub fn reached(id: &DomainId, key: MemberKey, addr: SocketAddr) {
+    kept().reached(id, key, addr, crate::net::unix_now());
+}
+
 /// The domains this machine is in now (a session of each runs here), with how many of its sessions: the Domains
 /// list's "joined now".
 static JOINED: Mutex<BTreeMap<DomainId, usize>> = Mutex::new(BTreeMap::new());
@@ -556,7 +614,7 @@ mod tests {
     }
 
     fn person(k: u8, a: &str, seen: u64) -> Person {
-        Person { key: MemberKey([k; 32]), addrs: vec![at(a)], seen_unix: seen }
+        Person { key: MemberKey([k; 32]), addrs: vec![at(a)], reached: None, seen_unix: seen }
     }
 
     #[test]
@@ -573,6 +631,7 @@ mod tests {
                         Person {
                             key: MemberKey([7; 32]),
                             addrs: vec![at("192.168.1.20:24642"), at("[fd7a::1]:24642")],
+                            reached: Some(at("203.0.113.9:24642")),
                             seen_unix: 9,
                         },
                         person(8, "198.51.100.3:24642", 3),
@@ -605,7 +664,12 @@ mod tests {
             admitted_unix: 0,
             line: None,
             saved: false,
-            people: vec![Person { key: MemberKey([7; 32]), addrs: vec![at("10.0.0.2:2")], seen_unix: 0 }],
+            people: vec![Person {
+                key: MemberKey([7; 32]),
+                addrs: vec![at("10.0.0.2:2")],
+                reached: None,
+                seen_unix: 0,
+            }],
         };
         assert_eq!(d.list, vec![want], "no id dropped, no key dropped, a person and a domain kept once");
     }
@@ -651,6 +715,29 @@ mod tests {
         assert!(d.note(&id, MemberKey([5; 32]), &[], 100));
         let p = &d.get(&id).unwrap().people[0];
         assert_eq!((p.key, p.addrs.clone()), (MemberKey([5; 32]), vec![at("10.0.0.5:24642")]));
+    }
+
+    /// Where this machine joined one of a domain's people is kept with them, also when noted before the browser's start,
+    /// and never makes a domain or this machine one of the list.
+    #[test]
+    fn the_address_joined_at_is_kept_with_the_domain_s_person() {
+        let (id, k, me) = ([1; 16], MemberKey([5; 32]), MemberKey([9; 32]));
+        let (home, open) = (at("10.0.0.5:24642"), at("203.0.113.9:24642"));
+        let mut early = Kept::new();
+        early.reached(&id, k, open, 1);
+        assert!(early.early.list.is_empty(), "no domain, nothing kept");
+        early.admitted(id, "Sam's home", None, How::Welcomed, 1);
+        early.note(&id, k, &[home], 1);
+        early.reached(&id, k, open, 1);
+        early.reached(&id, me, open, 1);
+        let store = Arc::new(Mutex::new(Store { me: Some(me), ..Store::default() }));
+        early.install(store.clone());
+        early.note(&id, k, &[home], 2);
+        let s = store.lock().unwrap();
+        let people = &s.domains.get(&id).expect("the domain").people;
+        assert_eq!(people.len(), 1, "{people:?}");
+        assert_eq!(people[0].known(), vec![open, home]);
+        assert_eq!(Domains::from_text(&s.domains.to_text()), s.domains);
     }
 
     /// (@engine-architect's High on b0d1fed41) A world opened here that isn't saved is remembered only once someone else

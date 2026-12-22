@@ -1903,7 +1903,9 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
 - **Players you've been with** (the domain browser's minimum for the v0.1.2 kit, so two players never get stranded in
   separate domains; the user's U3 (a), 2026-11-30; `crate::recent`): every player this machine has been in a session
   with, kept on this machine in `recent.toml` beside the identity (at most 32, the most recently seen first, each with
-  up to 4 addresses its machine advertised). A session's hook notes each member whose addresses it learns (its
+  up to 4 addresses its machine advertised, and the one this machine last joined it at if that isn't among them, asked
+  first: a player with a forwarded port usually advertises only addresses at home. Never the address a player's own
+  dial came from, whose port its router may have opened only for a while). A session's hook notes each member whose addresses it learns (its
   welcome's members, a joiner's hello, a joiner another member let in), never this machine; the browser's thread
   writes the file. Each row names the player and says the domain its machine answers for now, its players, ping and
   "joinable", or "not answering" (offline, or in a domain that takes no joins, which answers nobody). Only a card
@@ -1977,7 +1979,7 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
     world from saved content (a fork, a timeline, a kept read-only copy) carries the source's id.
   - **domains.toml** in the data folder, beside `recent.toml` (`crate::domains`): at most 32 domains, the most recently
     admitted first, each with its label, when this machine was last admitted, its last line, and its people: at most 8
-    members seen while this machine was in it, each with up to 4 addresses. A domain goes in when this machine opens its
+    members seen while this machine was in it, each with its addresses as Players you've been with keeps them. A domain goes in when this machine opens its
     own save of it (the home) or a welcome admits it; a world opened here that isn't saved (the built-ins, a preset)
     goes in only once someone else has been in it. When full, one that isn't saved here and has no people goes first,
     else the oldest; its people are the members the session's hook learns, on the same paths as Players you've been

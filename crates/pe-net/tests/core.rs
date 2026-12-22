@@ -1450,6 +1450,32 @@ fn a_joiner_takes_an_introduction_while_it_dials_the_member_s_listed_address() {
     }
 }
 
+/// Only the side that dialled with an invite hears where it reached the other: the port the other side sees may be one
+/// a router opened for a while. Nor does an introduction's dial say so, for the same reason.
+#[test]
+fn only_a_dial_by_invite_says_where_it_reached_the_peer() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    let inv = net.invite(a);
+    for i in [c, b] {
+        let now = net.now;
+        net.nodes[i].core.dial(now, &inv);
+        net.run(100);
+        net.admit_all(a);
+        net.run(200);
+        net.admit_all(c);
+        net.run(200);
+    }
+    assert!(net.up(b, net.nodes[c].key), "B and C met through A's introduction");
+    let reached = |i: usize| -> Vec<Lifecycle> {
+        net.nodes[i].life.iter().filter(|l| matches!(l, Lifecycle::Reached { .. })).cloned().collect()
+    };
+    let at_a = vec![Lifecycle::Reached { peer: net.nodes[a].key, addr: net.nodes[a].addr }];
+    assert_eq!((reached(b), reached(c), reached(a)), (at_a.clone(), at_a, vec![]));
+}
+
 #[test]
 fn a_link_degraded_long_after_joining_stays_open() {
     // @design-reviewer's High on v1: `T_welcome` covers only the way to the first Up, so a blip 11 s in leaves the
