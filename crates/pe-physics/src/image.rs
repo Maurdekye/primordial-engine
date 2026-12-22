@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use box3d_rust::body::{body_get_type, body_is_valid};
+use box3d_rust::body::{body_get_motion_locks, body_get_type, body_is_valid};
 use box3d_rust::id::{BodyId, JointId};
 use box3d_rust::joint::{joint_get_type, joint_is_valid};
 use box3d_rust::recording::{
@@ -249,6 +249,12 @@ impl WorldImage {
     /// would keep alive after the ring dropped them, uncounted (@design-reviewer's Low on ring-marks).
     pub fn forget_marks(&mut self) {
         self.marks = None;
+    }
+
+    /// Whether it still carries that bookkeeping (a test's read).
+    #[doc(hidden)]
+    pub fn has_marks(&self) -> bool {
+        self.marks.is_some()
     }
 
     /// Box3D's world bytes (the part the spikes hash).
@@ -718,6 +724,8 @@ impl PhysicsWorld {
             return Err(PhysicsError::BadImage("another world's geometry registry, with other blobs than this one's"));
         }
         image.registry = Some(self.images.id);
+        // `other`'s bookkeeping, which this world never takes: it would only keep `other`'s group images alive.
+        image.forget_marks();
         Ok(image)
     }
 
@@ -787,13 +795,22 @@ impl PhysicsWorld {
         if !image.joints.iter().all(|&(_, j, kind)| joint_get_type(world, j) == kind.box3d_type()) {
             return Err(PhysicsError::BadImage("a joint's kind differs from its Box3D type"));
         }
-        // A player is a kinematic body (`PhysicsWorld::add_player`).
+        // A player is a kinematic body (`PhysicsWorld::add_player`), or a dynamic one that can't turn
+        // (`PhysicsWorld::add_legged_player`).
+        let upright = |b: BodyId| match body_get_type(world, b) {
+            BodyType::Kinematic => true,
+            BodyType::Dynamic => {
+                let locks = body_get_motion_locks(world, b);
+                locks.angular_x && locks.angular_y && locks.angular_z
+            }
+            BodyType::Static => false,
+        };
         let mut players = BTreeMap::new();
         for (id, bytes) in &image.players {
             let state = PlayerState::take(bytes).ok_or(PhysicsError::BadImage("a player's state no move can leave"))?;
             let body = image.bodies.binary_search_by_key(id, |&(o, _)| o).map(|k| image.bodies[k].1);
-            if !body.is_ok_and(|b| body_get_type(world, b) == BodyType::Kinematic) {
-                return Err(PhysicsError::BadImage("a player's body is not kinematic"));
+            if !body.is_ok_and(upright) {
+                return Err(PhysicsError::BadImage("a player's body is neither kinematic nor locked upright"));
             }
             players.insert(*id, state);
         }

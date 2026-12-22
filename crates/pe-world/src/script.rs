@@ -29,6 +29,38 @@ pub const TAG_NAME: &str = "pe.tag";
 /// The most rows one commit's re-key moves (7.9) [I, to measure: the frame-time spike of moving them in one step].
 pub const MAX_REKEY_ROWS: u32 = 32_768;
 
+// ---- what scripts may take of every machine (logic.md 4.4) ----
+//
+// Starting values for v0.3.0, together here so a later release can raise them in one place. Every machine of a domain
+// must use the same ones; the build id keeps apart the builds that don't. A source's own cap is [`MAX_SOURCE_BYTES`].
+
+/// The most scripts a world has: the assets with a current version, a local script's included, or one waiting to
+/// activate. A commit of a new script past it is refused [`pe_seams::Reason::TooManyScripts`]; a new version of a script
+/// the world has never is. A voided first version isn't counted.
+pub const MAX_SCRIPTS: usize = 256;
+
+/// The most memory one script's instance may have, in bytes: what its module sets aside at the start (its stack, its
+/// batch area and its statics) and whatever it adds while it runs. pe-logic refuses a build that sets aside more, and
+/// makes it the runtime's limit. A machine keeps a copy of a script's starting memory too, so [`MAX_SCRIPTS`] scripts
+/// take at most 512 MiB. Every script built so far sets aside 384 KiB.
+pub const MAX_SCRIPT_MEMORY: usize = 1 << 20;
+
+/// The most bytes a script's compiled module may have, as the build gives it: pe-logic refuses a build that gives more.
+/// The game's largest script is about 60 KB, and a 189 KB source of ordinary game logic compiled to 264 KB [V
+/// docs/iteration-benchmark.md].
+pub const MAX_MODULE_BYTES: usize = 1 << 20;
+
+/// The most objects one script may make in one step, in both its stages together: each create is one, and a copy is one
+/// for every object in it. Past it a create or a copy does nothing, and the script goes on ([`MAX_SCRIPT_OBJECTS`] too).
+/// Enough to fill a ball pit of 1,000 in one step.
+pub const MAX_MADE_PER_STEP: u32 = 1_024;
+
+/// The most objects scripts may bring a world to: those that carried a script's tag when the step began, plus those any
+/// script made in it, so what a script destroys gives its place back at the next step. A script gives its tag to all it
+/// makes; an object a person attached a script to counts too, but only scripts are ever refused. Four pits of 1,000 balls,
+/// or a hundred of the tower game's towers.
+pub const MAX_SCRIPT_OBJECTS: u32 = 4_096;
+
 /// Script component ids start here: everything below is engine space (3.2).
 pub const SCRIPT_ID_FLOOR: u128 = 1 << 32;
 
@@ -51,6 +83,9 @@ pub struct ModuleRow {
     /// activation and never taken from a commit: the script's age in the order within a frame (logic.md 3.5). Never
     /// after `activate_at`.
     pub born: Frame,
+    /// The version is a local script's (logic.md 7.5): each player's own machine runs it for that player, and nothing
+    /// shared depends on whether it does. Kept in the table's flags byte ([`modules_value`]), not in the row's bytes.
+    pub local: bool,
 }
 
 impl ModuleRow {
@@ -134,6 +169,7 @@ impl ModuleRow {
             activate_at,
             faulted,
             born,
+            local: false,
         })
     }
 }
@@ -425,10 +461,12 @@ impl PendingCommit {
 }
 
 /// The modules table's value for one asset (6.6, logic.md 6.2a): its current row, its pending commit, or both.
-/// `flags u8` (bit 0: current, bit 1: pending; at least one), then `u32 len ‖ current row` if present, then the
+/// `flags u8` (bit 0: current, bit 1: pending; at least one; bit 2: the current row is a local script's, logic.md 7.5,
+/// so a shared one's value is as it was before local scripts), then `u32 len ‖ current row` if present, then the
 /// pending commit if present. Strict: anything else does not decode.
 pub(crate) fn modules_value(current: Option<&ModuleRow>, pending: Option<&PendingCommit>) -> Vec<u8> {
-    let mut b = vec![u8::from(current.is_some()) | (u8::from(pending.is_some()) << 1)];
+    let local = current.is_some_and(|m| m.local);
+    let mut b = vec![u8::from(current.is_some()) | (u8::from(pending.is_some()) << 1) | (u8::from(local) << 2)];
     if let Some(m) = current {
         let row = m.to_bytes();
         b.extend_from_slice(&(row.len() as u32).to_le_bytes());
@@ -444,14 +482,14 @@ pub(crate) fn modules_value(current: Option<&ModuleRow>, pending: Option<&Pendin
 pub(crate) fn modules_value_from(b: &[u8]) -> Option<(Option<ModuleRow>, Option<PendingCommit>)> {
     let mut r = Rd(b);
     let flags = r.arr::<1>()?[0];
-    if flags == 0 || flags > 3 {
+    if flags & 3 == 0 || flags > 7 || flags & 5 == 4 {
         return None;
     }
     let current = if flags & 1 != 0 {
         let n = u32::from_le_bytes(r.arr()?) as usize;
         let (row, rest) = r.0.split_at_checked(n)?;
         r.0 = rest;
-        Some(ModuleRow::from_bytes(row)?)
+        Some(ModuleRow { local: flags & 4 != 0, ..ModuleRow::from_bytes(row)? })
     } else {
         None
     };
@@ -644,9 +682,9 @@ pub(crate) struct PerPlayerRekey {
     stones: Vec<(ObjectId, Vec<(crate::per_player::ModeKey, crate::per_player::ModeRow)>)>,
 }
 
-/// Where field `i` of `old` lands on `new` for the per-player tables: the field `map_row` copies it to (same name,
+/// Where field `i` of `old` lands on `new` for the per-player tables and a player's local values (7.5): the field `map_row` copies it to (same name,
 /// kind, count and unit).
-fn map_field(old: &ComponentDesc, new: &ComponentDesc, i: u16) -> Option<u16> {
+pub fn map_field(old: &ComponentDesc, new: &ComponentDesc, i: u16) -> Option<u16> {
     let f = old.fields().get(usize::from(i))?;
     let j = (new.fields().iter())
         .position(|g| g.name == f.name && g.kind == f.kind && g.count == f.count && g.unit == f.unit)?;
@@ -671,6 +709,15 @@ pub(crate) struct Move {
     stone: bool,
 }
 
+impl Move {
+    /// The live rows it touches: the one it takes away and the one it writes. None for a tombstone's.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (ObjectId, ComponentId)> + use<> {
+        let to = self.to.as_ref().map(|(c, _)| *c);
+        let (object, live) = (self.object, !self.stone);
+        [Some(self.from), to].into_iter().flatten().filter(move |_| live).map(move |c| (object, c))
+    }
+}
+
 /// Maps `row` of `old` onto `new` (7.9): a field with the same name, kind, count and unit copies; anything else starts
 /// at zero. Returns the new row and the losses: a non-zero field zeroed or dropped. Padding is never a loss.
 fn map_row(old: &ComponentDesc, new: &ComponentDesc, row: &[u8]) -> (Vec<u8>, Vec<Loss>) {
@@ -693,16 +740,37 @@ fn map_row(old: &ComponentDesc, new: &ComponentDesc, row: &[u8]) -> (Vec<u8>, Ve
     (out, losses)
 }
 
+/// Whether a script may not remove or move an object in a logic stage ([`World::logic_stage`]).
+pub type StageGuard = Arc<dyn Fn(ObjectId) -> bool + Send + Sync>;
+
+/// The world's check of an engine row a script writes in a logic stage: why it is refused.
+pub type StageCheck = Arc<dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + Send + Sync>;
+
 impl World {
     /// The modules table (5.4): each script asset's row.
     pub fn modules(&self) -> &BTreeMap<AssetId, ModuleRow> {
         &self.modules
     }
 
+    /// The rows of the scripts every machine runs. Whatever decides something shared (what the step runs, which module a
+    /// machine must hold before it signs a frame, what a joiner builds first) reads these, never a local script's
+    /// (logic.md 7.5).
+    pub fn shared_modules(&self) -> impl Iterator<Item = (&AssetId, &ModuleRow)> {
+        self.modules.iter().filter(|(_, m)| !m.local)
+    }
+
     /// The modules table's pending commits (logic.md 6.2a): versions waiting for a quorum's attestations, and the
     /// voided ones, kept as their record until the asset's next commit. None of them runs.
     pub fn pending(&self) -> &BTreeMap<AssetId, PendingCommit> {
         &self.pending
+    }
+
+    /// Whether the world has room for a commit of script `a` (`None`: a new one) under [`MAX_SCRIPTS`]. A script it has,
+    /// with a current version or one waiting to activate, always has room.
+    pub fn script_fits(&self, a: Option<&AssetId>) -> bool {
+        let waiting = |a: &AssetId| self.pending.get(a).is_some_and(|p| p.void.is_none());
+        let first = self.pending.keys().filter(|a| waiting(a) && !self.modules.contains_key(*a)).count();
+        a.is_some_and(|a| self.modules.contains_key(a) || waiting(a)) || self.modules.len() + first < MAX_SCRIPTS
     }
 
     /// The asset that registered script component `c`, if it is one.
@@ -1089,15 +1157,11 @@ impl World {
     /// Runs one logic stage (9.2a): keeps the stage-start state, then calls `f` with the store, the guard (objects a
     /// script may not remove: held ones), the faulted assets, the row check and the world's side of the physical
     /// commands (7.9). pe-replica builds pe-logic's `StageCtx` from them and returns the runner's report through `f`.
+    /// The guard and the check are shared, since a method's rows are checked from inside its caller's call (logic.md
+    /// 3.8).
     pub fn logic_stage<R>(
         &mut self,
-        f: impl FnOnce(
-            &mut SimStore,
-            &dyn Fn(ObjectId) -> bool,
-            &BTreeSet<AssetId>,
-            &dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String>,
-            &crate::acts::StageActs,
-        ) -> R,
+        f: impl FnOnce(&mut SimStore, &StageGuard, &BTreeSet<AssetId>, &StageCheck, &crate::acts::StageActs) -> R,
     ) -> R {
         self.stage_start = Some(self.store.clone());
         let held: BTreeSet<ObjectId> = self.claims.keys().copied().collect();
@@ -1106,10 +1170,10 @@ impl World {
             shape_limit: self.shape_limit(),
             tombstones: Arc::clone(&self.tombstones),
         };
-        let guard = move |o: ObjectId| held.contains(&o);
+        let guard: StageGuard = Arc::new(move |o: ObjectId| held.contains(&o));
         let faulted: BTreeSet<AssetId> =
             self.modules.iter().filter(|(_, m)| m.faulted.is_some()).map(|(a, _)| *a).collect();
-        let check = self.script_row_checker();
+        let check: StageCheck = Arc::new(self.script_row_checker());
         f(&mut self.store, &guard, &faulted, &check, &acts)
     }
 
@@ -1305,6 +1369,7 @@ mod tests {
             activate_at: Frame(9),
             faulted: Some((Frame(12), 3)),
             born: Frame(4),
+            local: false,
         };
         assert_eq!(ModuleRow::from_bytes(&row.to_bytes()), Some(row.clone()));
         let b = row.to_bytes();
@@ -1315,6 +1380,34 @@ mod tests {
         let mut long = row.to_bytes();
         long.push(0);
         assert_eq!(ModuleRow::from_bytes(&long), None, "strict: nothing after born");
+    }
+
+    /// A local script's mark is one flag bit of the table's value: a shared row's value is what it was, and a mark with
+    /// no current row, or an unknown flag, does not decode.
+    #[test]
+    fn a_local_mark_is_a_flag_of_the_tables_value() {
+        let row = ModuleRow {
+            version: Version { entry: EntryRef(Hash([4; 32])), op: 2 },
+            source: BlobRef { hash: [5; 32], len: 64 },
+            toolchain: Hash([1; 32]),
+            sdk: Hash([2; 32]),
+            author_module: Hash([3; 32]),
+            components: vec![ComponentId(1 << 40)],
+            activate_at: Frame(9),
+            faulted: None,
+            born: Frame(4),
+            local: false,
+        };
+        let marked = ModuleRow { local: true, ..row.clone() };
+        let (s, l) = (modules_value(Some(&row), None), modules_value(Some(&marked), None));
+        assert_eq!((s[0], l[0], s[1..] == l[1..]), (1, 5, true));
+        assert_eq!(modules_value_from(&s), Some((Some(row), None)));
+        assert_eq!(modules_value_from(&l), Some((Some(marked), None)));
+        for flags in [4, 6, 9] {
+            let mut b = l.clone();
+            b[0] = flags;
+            assert_eq!(modules_value_from(&b), None, "flags {flags}");
+        }
     }
 
     /// The pending row's failures round-trip, and decoding is strict: out of order, a non-voter, a voter that also

@@ -21,7 +21,7 @@
 //! - **Every runner** the repo builds passes [`conformance`] (@fable-reviewer): the test fake, and
 //!   pe-logic's (`LogicRunner`, the `logic` feature).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use pe_core::{Frame, Hash, LineId, ObjectId};
@@ -33,7 +33,7 @@ use pe_world::script::AssetId;
 #[cfg(feature = "logic")]
 mod runner;
 #[cfg(feature = "logic")]
-pub use runner::{Described, LogicRunner, ModuleInbox, physics_fields};
+pub use runner::{Described, LogicRunner, ModuleInbox, local_host, others, physics_fields};
 
 /// One script a logic stage runs: its row of the world's modules table (world-model.md 5.4 and 7.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +56,7 @@ pub struct ScriptRow {
 pub const MODULE_NOT_HELD: &str = "its module isn't held on this machine";
 
 /// The world's checks for an engine row a script wrote (`World::script_row_checker`): an `Err` faults the call.
-pub type RowCheck<'a> = dyn Fn(ComponentId, ObjectId, &[u8]) -> Result<(), String> + 'a;
+pub type RowCheck = pe_world::script::StageCheck;
 
 /// What the world gives a logic stage besides the store: pe-world's hooks (`World::logic_stage`).
 pub struct StageWorld<'a> {
@@ -65,10 +65,10 @@ pub struct StageWorld<'a> {
     pub line: LineId,
     pub rate_hz: u32,
     /// True for an object a script may not destroy now: a held one.
-    pub guard: &'a dyn Fn(ObjectId) -> bool,
+    pub guard: &'a pe_world::script::StageGuard,
     /// The assets the world's state marks faulted (logic.md 3.6): they do not run.
     pub faulted: &'a BTreeSet<AssetId>,
-    pub check: &'a RowCheck<'a>,
+    pub check: &'a RowCheck,
     /// The world's side of the physical commands (pe-world `StageActs`; world-model.md 7.9). None: a script that gives
     /// one faults.
     pub acts: Option<&'a pe_world::acts::StageActs>,
@@ -77,7 +77,15 @@ pub struct StageWorld<'a> {
     /// The world's pinned cycle breaks (logic.md 3.5; pe-world `cycle_pins`), in key order. Shared, so the runner
     /// rebuilds its own list only when the table changed (`World::cycle_pins_shared`).
     pub pins: &'a std::sync::Arc<pe_world::cycle_pins::Pins>,
+    /// The modules table, local rows too: where a script finds the other scripts whose components it names (logic.md
+    /// 7.5). None: a script that names one doesn't bind.
+    pub modules: Option<&'a Modules>,
+    /// The member list this step (`World::member_list`; logic.md 7.5).
+    pub members: &'a pe_world::MemberList,
 }
+
+/// The world's modules table (`World::modules`).
+pub type Modules = BTreeMap<AssetId, pe_world::script::ModuleRow>;
 
 /// An event a script emitted (logic.md 3.2), for the frame's effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +143,11 @@ pub trait ScriptRunner: Send {
     /// Each script's last fault on this runner, in a sentence (the system, the frame, the fault), where the world keeps
     /// only its frame and code (logic.md 3.6). The default has none.
     fn faults(&self) -> std::collections::BTreeMap<AssetId, String> {
+        std::collections::BTreeMap::new()
+    }
+    /// Each script refused a create or a copy for want of room ([`pe_seams::replica::ScriptNotes::no_room`]). The default
+    /// has none.
+    fn no_room(&self) -> std::collections::BTreeMap<AssetId, String> {
         std::collections::BTreeMap::new()
     }
     /// What its order was computed from, for the commit's preview (logic.md 3.5). Empty by default.
@@ -245,8 +258,8 @@ fn run_fixture_stage(
     store: &mut SimStore,
     faulted: &BTreeSet<AssetId>,
 ) -> StageOutcome {
-    let guard = |_: ObjectId| false;
-    let check = |_: ComponentId, _: ObjectId, _: &[u8]| -> Result<(), String> { Ok(()) };
+    let guard: pe_world::script::StageGuard = std::sync::Arc::new(|_| false);
+    let check: RowCheck = std::sync::Arc::new(|_, _, _| Ok(()));
     let frame = store.frame();
     let no_pins = std::sync::Arc::<pe_world::cycle_pins::Pins>::default();
     let world = StageWorld {
@@ -259,6 +272,8 @@ fn run_fixture_stage(
         acts: None,
         per_player: None,
         pins: &no_pins,
+        modules: None,
+        members: &Default::default(),
     };
     r.run_stage(stage, &fx.scripts, store, &world)
 }

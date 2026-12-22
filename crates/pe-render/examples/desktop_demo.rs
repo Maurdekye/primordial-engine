@@ -44,6 +44,7 @@ fn object(id: u128, p: [f64; 3], v: [f32; 3], shape: Shape, color: [f32; 4], rad
         }),
         light: None,
         sound: None,
+        face: None,
         radius,
         hand_of: None,
         body_of: None,
@@ -147,6 +148,7 @@ fn main() {
         ui: None,
         moves: None,
         walk: Default::default(),
+        on_frame: None,
         snapshot: std::env::args().nth(2).map(|p| (Duration::from_secs(5), p.into())),
     };
     let r = run_desktop(cfg, slot, Arc::new(DesktopHandFeed::default()), Box::new(Print)).expect("desktop");

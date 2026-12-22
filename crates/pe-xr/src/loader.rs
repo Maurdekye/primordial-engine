@@ -161,6 +161,92 @@ impl Discovery for NoRuntime {
     }
 }
 
+/// The runtimes on this machine that can be opened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    /// Those whose manifest reads and whose library is there, each once, the default first.
+    pub runtimes: Vec<Manifest>,
+    /// The manifest, among them, of the machine's own default.
+    pub default: Option<PathBuf>,
+}
+
+/// The runtimes installed on this machine. Reads files and the registry only: no runtime is opened, so it needs no
+/// guard.
+pub fn installed() -> Installed {
+    installed_from(platform_manifests(), platform_active_manifest().ok())
+}
+
+/// Whether the manifest at `path` names the runtime this machine opens by default.
+pub fn is_default(path: &Path) -> bool {
+    let library = |p: &Path| read_manifest(p).ok().map(|m| m.library);
+    platform_active_manifest().ok().and_then(|p| library(&p)).is_some_and(|l| library(path) == Some(l))
+}
+
+/// [`installed`], from the runtimes' own manifests and the default's registration. The own manifest goes first, so a
+/// library named by both keeps the path that stays the same: the default's can name another runtime later, or go (WiVRn
+/// takes it away with the headset; @xr-eng).
+fn installed_from(own: Vec<PathBuf>, active: Option<PathBuf>) -> Installed {
+    let active = active.map(|p| real_path(&p).unwrap_or(p));
+    let library = active.as_deref().and_then(|p| read_manifest(p).ok()).map(|m| m.library);
+    let mut runtimes: Vec<Manifest> = Vec::new();
+    for m in own.into_iter().chain(active).filter_map(|p| read_manifest(&p).ok()) {
+        if m.library.is_file() && !runtimes.iter().any(|o| o.library == m.library) {
+            runtimes.push(m);
+        }
+    }
+    runtimes.sort_by_key(|m| Some(&m.library) != library.as_ref());
+    let default = runtimes.first().filter(|m| Some(&m.library) == library.as_ref()).map(|m| m.path.clone());
+    Installed { runtimes, default }
+}
+
+/// The registered runtimes' manifests: `AvailableRuntimes`, whose values are named by a manifest's path and 0 while it
+/// is on.
+#[cfg(windows)]
+fn platform_manifests() -> Vec<PathBuf> {
+    let Ok(key) = windows_registry::LOCAL_MACHINE.open(r"SOFTWARE\Khronos\OpenXR\1\AvailableRuntimes") else {
+        return Vec::new();
+    };
+    let Ok(values) = key.values() else { return Vec::new() };
+    values.filter_map(|(name, off)| (u32::try_from(off).ok()? == 0).then(|| name.into())).collect()
+}
+
+/// Linux registers only the active runtime, so this looks where the others put their manifests: the data folders'
+/// `openxr/1`, WiVRn's Flatpak, and SteamVR where OpenVR's own list or the player's Steam library has it (@xr-eng).
+#[cfg(not(windows))]
+fn platform_manifests() -> Vec<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    let home = var("HOME").map(PathBuf::from);
+    let data_home = var("XDG_DATA_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+    let data_dirs = var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let mut dirs: Vec<PathBuf> = data_home.iter().cloned().collect();
+    dirs.extend(std::env::split_paths(&data_dirs));
+    let wivrn = "flatpak/app/io.github.wivrn.wivrn/current/active/files/share";
+    dirs.push(Path::new("/var/lib").join(wivrn));
+    dirs.extend(data_home.iter().map(|d| d.join(wivrn)));
+    let mut out = Vec::new();
+    for dir in dirs {
+        let files = std::fs::read_dir(dir.join("openxr/1")).into_iter().flatten().filter_map(|e| Some(e.ok()?.path()));
+        let mut found: Vec<PathBuf> = files.filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+        found.sort();
+        out.extend(found);
+    }
+    if let Some(home) = home {
+        let listed = std::fs::read_to_string(home.join(".config/openvr/openvrpaths.vrpath")).unwrap_or_default();
+        let steamvr = openvr_runtimes(&listed).into_iter();
+        let usual = [".steam/steam", ".local/share/Steam"].map(|s| home.join(s).join("steamapps/common/SteamVR"));
+        out.extend(steamvr.chain(usual).map(|d| d.join("steamxr_linux64.json")));
+    }
+    out
+}
+
+/// The folders OpenVR's `openvrpaths.vrpath` lists as SteamVR's (its `runtime` array).
+#[cfg_attr(windows, allow(dead_code))]
+fn openvr_runtimes(text: &str) -> Vec<PathBuf> {
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let list = v.get("runtime").and_then(|r| r.as_array()).into_iter().flatten();
+    list.filter_map(|p| p.as_str()).map(PathBuf::from).collect()
+}
+
 /// A runtime manifest, parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -373,6 +459,34 @@ mod tests {
         assert_eq!(m.library, folder.join(&relative));
         assert_eq!(m.name, "VD");
         assert_eq!(m.negotiate_symbol, NEGOTIATE_SYMBOL);
+    }
+
+    /// The menu's list holds only runtimes that are there, each once, the default first and under its own manifest's path,
+    /// not its registration's.
+    #[test]
+    fn only_runtimes_that_are_there_are_listed_the_default_first_under_its_own_manifest() {
+        let d = std::env::temp_dir().join(format!("pe-xr-installed-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let d = real_path(&d).unwrap();
+        let manifest = |file: &str, name: &str, lib: &str| {
+            let text = format!(r#"{{"runtime": {{"name": "{name}", "library_path": "{lib}"}}}}"#);
+            std::fs::write(d.join(file), text).unwrap();
+            d.join(file)
+        };
+        std::fs::write(d.join("a.dll"), "").unwrap();
+        std::fs::write(d.join("b.dll"), "").unwrap();
+        let (a, b) = (manifest("a.json", "A", "a.dll"), manifest("b.json", "B", "b.dll"));
+        let own = vec![a.clone(), d.join("missing.json"), b.clone(), manifest("gone.json", "Gone", "gone.dll")];
+        let active = manifest("active.json", "B as registered", "b.dll");
+        let got = installed_from(own.clone(), Some(active.clone()));
+        assert_eq!(got.runtimes.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), [b.clone(), a.clone()]);
+        assert_eq!(got.default, Some(b));
+        // A default no manifest of its own names is still listed, and without a default nothing is called one.
+        assert_eq!(installed_from(vec![a.clone()], Some(active.clone())).default, Some(active));
+        assert_eq!(installed_from(own, None).default, None);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(openvr_runtimes(r#"{"runtime": ["/x/SteamVR", 3], "version": 1}"#), [PathBuf::from("/x/SteamVR")]);
+        assert!(openvr_runtimes("").is_empty());
     }
 
     /// A manifest registered through a symlink in another folder (WiVRn's `active_runtime.json`): a relative library
