@@ -832,6 +832,11 @@ impl Service {
         self.here
     }
 
+    /// Same state as the Inventory page, without reading its contents.
+    pub fn is_safe_courtyard(&self) -> bool {
+        self.in_safe
+    }
+
     pub fn is_builtins(&self) -> bool {
         self.in_builtins
     }

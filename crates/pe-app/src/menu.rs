@@ -229,6 +229,9 @@ pub trait MenuHost: Send {
     fn in_home(&self) -> bool {
         false
     }
+    fn in_safe_courtyard(&self) -> bool {
+        false
+    }
     /// The local settings store (crate::settings), while voice runs: the mic switch, People and the voice volume
     /// read and write it. `None`: voice isn't in this build or didn't start.
     fn settings(&self) -> Option<crate::settings::Settings> {
@@ -701,6 +704,7 @@ impl Menu {
                     access,
                     access_status,
                     home: self.host.in_home(),
+                    in_safe: self.host.in_safe_courtyard(),
                     own_reach: self.host.own_reach(),
                     label: view.as_ref().map_or("", |v| v.label.as_str()),
                     busy: self.leaving || view.as_ref().is_some_and(|v| v.step.is_some()),
@@ -813,6 +817,7 @@ impl Menu {
             Action::EnterHome => {
                 if self.leaving
                     || self.host.in_home()
+                    || self.host.in_safe_courtyard()
                     || self.host.sessions().is_some_and(|v| v.step.is_some() || v.connected.iter().any(|c| c.home))
                 {
                     return;
@@ -2003,6 +2008,9 @@ impl MenuHost for AppHost {
     fn in_home(&self) -> bool {
         crate::mydomain::installed().is_some_and(|s| s.is_home())
     }
+    fn in_safe_courtyard(&self) -> bool {
+        crate::mydomain::installed().is_some_and(|s| s.is_safe_courtyard())
+    }
 
     fn cancel(&mut self) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Cancel))
@@ -2383,6 +2391,7 @@ mod tests {
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,
+                in_safe: false,
                 own_reach: Some(pe_world::components::Reach::Lan),
                 label: "My Domain",
                 busy: false,

@@ -167,6 +167,8 @@ pub struct Ctx<'a> {
     pub access_status: crate::address::AccessStatus,
     /// This session is the player's home (the Browsable row says it is their inventory).
     pub home: bool,
+    /// The temporary courtyard of a safe-mode run, where entering home would just start it over.
+    pub in_safe: bool,
     /// The home's own network level, which it opens at next time; another admin's change here doesn't move it.
     pub own_reach: Option<Reach>,
     pub label: &'a str,
@@ -263,6 +265,8 @@ struct Catalogue {
 /// The page (module doc).
 pub struct SessionsPage {
     pane: u32,
+    can_enter_home: bool,
+    local_starter: Option<Shipped>,
     pub(crate) directory: Vec<Button>,
     pub(crate) pager: crate::menu::Pager,
     shared: Arc<Mutex<ListPage>>,
@@ -303,6 +307,8 @@ impl Default for SessionsPage {
     fn default() -> Self {
         SessionsPage {
             pane: LIST,
+            can_enter_home: false,
+            local_starter: None,
             directory: Vec::new(),
             pager: Default::default(),
             shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
@@ -572,6 +578,15 @@ impl SessionsPage {
     }
 
     fn catalogue(&mut self, ctx: &Ctx) -> Catalogue {
+        self.can_enter_home = !ctx.home && !ctx.in_safe && !ctx.busy && !ctx.connected.iter().any(|c| c.home);
+        if self.local_starter != ctx.shipped {
+            // Never carry an Open confirmation across a change to Start over, or vice versa.
+            self.local_starter = ctx.shipped;
+            if self.confirm.is_some_and(|(id, _)| (OPEN..LAST).contains(&id)) {
+                self.confirm = None;
+                self.message = None;
+            }
+        }
         // Keep the old image while the worker draws. No hit or pending
         // confirmation may carry across to a recycled slot.
         if self.slots.len() + MAX_CATALOGUE > SLOTS as usize {
@@ -811,7 +826,14 @@ impl SessionsPage {
             domains.push(Row {
                 text: "My Domain".into(),
                 marks: Some(DomainMarks { saved: Some(true), joined: Some(false), ..Default::default() }),
-                buttons: vec![Button { id: ENTER_HOME, label: "Enter".into(), enabled: !ctx.busy }, inventory],
+                buttons: vec![
+                    Button {
+                        id: ENTER_HOME,
+                        label: if ctx.in_safe { "Safe mode" } else { "Enter" }.into(),
+                        enabled: self.can_enter_home,
+                    },
+                    inventory,
+                ],
                 ..Default::default()
             });
         }
@@ -967,7 +989,7 @@ impl SessionsPage {
             None
         };
         match id {
-            ENTER_HOME if self.pane == SAVED_HOME => Some(Action::EnterHome),
+            ENTER_HOME if self.pane == SAVED_HOME && self.can_enter_home => Some(Action::EnterHome),
             i if navigation(i) => {
                 if matches!(i, PREVIOUS | NEXT) {
                     self.pager.turn(i == NEXT);
@@ -1114,10 +1136,14 @@ impl SessionsPage {
                     return Some(Action::Open(w));
                 }
                 self.confirm = Some((id, now_unix + 10));
-                self.message = Some(format!(
-                    "Press again to open the {}: you leave this domain, and nothing in the new one is saved",
-                    w.name().to_lowercase()
-                ));
+                let name = w.name().to_lowercase();
+                self.message = Some(if self.local_starter == Some(w) {
+                    format!("Press again to start the {name} over: everything you did here is lost")
+                } else {
+                    format!(
+                        "Press again to open the {name}: you leave this domain, and nothing in the new one is saved"
+                    )
+                });
                 None
             }
             _ => None,
@@ -1250,6 +1276,7 @@ mod tests {
             }),
             access_status: Default::default(),
             home: false,
+            in_safe: false,
             own_reach: None,
             busy: false,
             failure: None,
@@ -1718,9 +1745,22 @@ mod tests {
         }
     }
 
-    /// The worlds that come with the game are listed with nothing else known (offline, no favourites), each with an Open
-    /// that asks first and then names its own world; never during a swap. Red with the rows left off, or with the
-    /// second press opening the other one.
+    #[test]
+    fn an_enter_left_over_from_another_session_cannot_restart_safe_mode() {
+        let mut p = SessionsPage::default();
+        let listing = Listing::default();
+        let mut c = ctx(&listing);
+        p.press(SAVED_HOME, 1000);
+        let old = p.visible(&c).sections[0].rows[0].buttons[0].clone();
+        assert_eq!(p.press(old.id, 1000), Some(Action::EnterHome));
+        c.in_safe = true;
+        let page = p.visible(&c);
+        let buttons = &page.sections[0].rows[0].buttons;
+        assert!(!buttons[0].enabled && buttons[0].label == "Safe mode");
+        assert!(buttons[1].enabled && buttons[1].label == "Inventory");
+        assert_eq!(p.press(old.id, 1001), None);
+    }
+
     #[test]
     fn only_the_local_starter_has_start_over_on_the_current_row() {
         let mut p = SessionsPage::default();
@@ -1732,6 +1772,7 @@ mod tests {
             let start =
                 page.sections[0].rows.iter().flat_map(|r| &r.buttons).find(|b| b.label == "Start over").unwrap().id;
             assert_eq!(p.press(start, 1000), None);
+            assert!(p.message.as_ref().unwrap().contains("everything you did here is lost"));
             assert_eq!(p.press(start, 1001), Some(Action::Open(w)));
             c.shipped = None;
             let visitor = p.visible(&c);
@@ -1764,6 +1805,9 @@ mod tests {
         }
     }
 
+    /// The worlds that come with the game are listed with nothing else known (offline, no favourites), each with an Open
+    /// that asks first and then names its own world; never during a swap. Red with the rows left off, or with the
+    /// second press opening the other one.
     #[test]
     fn the_worlds_that_come_with_the_game_are_always_listed_and_open_after_asking() {
         let l = Listing::default();

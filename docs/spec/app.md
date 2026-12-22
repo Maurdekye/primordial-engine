@@ -1435,7 +1435,8 @@ the user's rulings, 11-27; @coordinator-opus).
   the world as a session of this machine's own (`Start::Shipped`), which others join as any other. It starts fresh
   each time, and nothing there is saved. The home is saved before it closes; if that fails, the player stays there and
   the menu says why. New session and Leave go back to the home. When the home is saved but disconnected,
-  its row offers Enter before Inventory, using the same return as Enter in Inventory.
+  its row offers Enter before Inventory, using the same return as Enter in Inventory. The safe-mode courtyard
+  disables this return and says Safe mode. A home that failed to open can still be tried again.
   While playing a locally opened course or tower, the current row replaces its starter and offers Start over
   with the same confirmation. A visited domain with the same name is a separate place.
 - **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
