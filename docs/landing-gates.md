@@ -371,7 +371,8 @@ publishing rules.
   history, ids or names are published. The push refuses unless that local main is already published, the public
   tree equals it (the cleaning is then the identity, and the script never rewrites), the publishing step's own
   checks and the replacement rules pass over everything the candidate adds, and `scripts/gate.sh` passes over it.
-* **What a candidate may not change:** `.github/` and `scripts/candidate_checks.sh`. A pushed workflow runs as
+* **What a candidate may not change:** `.github/`, `scripts/candidate_checks.sh` and `scripts/ci_rows.py`, which
+  decides whether a red failed as it must. A pushed workflow runs as
   written and could raise its own token's permissions, so only an infra landing the coordinator names may.
 * **What runs:** `.github/workflows/candidate.yml`, on linux-x64 and windows-x64, runs
   `scripts/candidate_checks.sh`: the workspace check, tier 1 against the candidate's parent, and the release suites
@@ -390,6 +391,21 @@ publishing rules.
   `cdb-<dump>-first-fault.txt` also records the dump exception and both ends of the visible dispatcher chain,
   including exception addresses, registers, function entries, stack memory, thread stacks and modules.
   The console omits unsymbolized stack words. A truncated walk may show only nested unwinder faults.
+* **Rows beside a batch:** `.github/workflows/rows.yml` runs single cargo commands, each on a tree of its own and as
+  a job of its own, at most 6 at once. `scripts/ci_rows.py` packs them, runs them and judges them, and its header
+  gives the format. The branch says what a push may hold:
+  * `ci/rows-*`: a batch's red commits and its extra test rows. A red passes only when the tests it names fail; one
+    that passes, doesn't compile or fails by other tests only is an error. An extra row passes only when it runs at
+    least one test. One command can also run on every commit of a batch, which finds the piece that broke it.
+  * `ci/one-*`: one named test on one commit, to look into a failure.
+  * `ci/check-*`: `cargo check` of single pieces, at most 4 at once. It can't run a test: the hosted side rebuilds the
+    command from crate names.
+
+  The pushed commit is the batch's tree plus `.ci-rows/`, with each row's tree as a patch from it; the job applies the
+  patch and refuses a tree with another id than the row's. So the secret and publication checks read the rows' code
+  with everything else. A patch that could hide something from them is refused: a NUL byte, a key file by its name, or
+  binary content that is nowhere else in the push. Only the native audit is skipped, since these trees never land. The last two kinds need no
+  review (user ruling 2026-12-22) and start from the published main.
 * **What stays public:** deleting `ci/batch-<n>` after landing or bouncing is cleanup, not a retraction: the commit
   stays fetchable by its id, and its run and logs stay public. A candidate's tests must not print environment or
   host details.

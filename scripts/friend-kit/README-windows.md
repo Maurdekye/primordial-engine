@@ -36,9 +36,27 @@ the friend joins by this PC's **address**. Over Tailscale that's this PC's tailn
 it starts `100.`), and the port is 24642. You'll see "<player> is joining by your address…" and then "<player> joined
 the session." in this window and in VR. The spawn panel beside the menu makes boxes, spheres, capsules and stacks.
 
-Who may join is on the menu's **Sessions** page: a new domain starts at **LAN and VPN** (Tailscale counts), and this
-PC keeps your last choice for every domain it opens. **Closed** means nobody can join. Anyone who can reach this PC's
-address on the network it allows can join, and every player who joins is an admin.
+> **New domains are open to anyone on the internet.** The test course, the tower game and any other domain you open can
+> be joined by anyone who can reach this PC's address, without asking you. A visitor has the same rights as you there.
+> They can:
+>
+> - add, change and delete anything that isn't protected
+> - add scripts, which your PC compiles and runs
+> - hear you while your microphone is on (it starts on)
+> - see your name: your Steam name, else your PC's account name, else the PC's own name
+> - change who may join, so they can open the domain again after you've closed it
+> - remove you from the domain, while the menu has no button yet for you to remove them
+>
+> **To change it,** open the menu, then **Domains**, then **Access**. **Network: LAN and VPN** takes only players on your
+> own networks (Tailscale counts), and **Joinable: Off** lets nobody in. Both apply to new visitors only: someone who is
+> already in stays. This PC keeps your last choice for the domains you open later. **Mic** in the menu turns your
+> microphone off.
+>
+> **Your home is different.** It starts Private, so only players you invite can join it, and it stays at LAN and VPN
+> unless you choose Anyone while you're in it. A player you've let into it can change both too; Private is then kept as
+> they left it, the network level only for that visit.
+>
+> Worlds made by other players can contain flashing lights. If you're sensitive to them, enter unknown domains with care.
 
 The left controller's menu button opens and closes the menu. **Quit** in the menu asks once more before it quits, or
 type `quit` in this window. After **New session** or **Join** in the menu, the program restarts itself, and this

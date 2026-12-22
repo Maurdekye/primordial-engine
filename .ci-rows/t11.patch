@@ -1,0 +1,39 @@
+diff --git a/crates/pe-render/src/avatars.rs b/crates/pe-render/src/avatars.rs
+index 9a0b029ac3f45d10f14b5edd8b34d8f72870bf56..b04f49ccd46f6fb7d191ec3c899f0af1d70f484e 100644
+--- a/crates/pe-render/src/avatars.rs
++++ b/crates/pe-render/src/avatars.rs
+@@ -252,7 +252,7 @@ impl Avatars {
+             });
+             let dt = time - player.time;
+             player.time = time;
+-            player.eyes_shut = eyes_next(player.eyes_shut, h.away, dt);
++            player.eyes_shut = eyes_next(player.eyes_shut, false, dt);
+             let eased = std::mem::take(&mut player.hands);
+             let mut hands = [None, None];
+             let mut grips = [None, None];
+diff --git a/crates/pe-render/src/fox.rs b/crates/pe-render/src/fox.rs
+index d89e75e5fb439fd27fc9e11fb9bc63991caab318..c71cadca737ded9b5b13d994c175c035800789d2 100644
+--- a/crates/pe-render/src/fox.rs
++++ b/crates/pe-render/src/fox.rs
+@@ -484,7 +484,7 @@ impl FoxDriver {
+         }
+         // The lids, at their place between open and shut. Open, they stay in the bind pose, untouched.
+         if let Some(i) = rig.eyes_shut
+-            && input.eyes_shut > 0.0
++            && input.eyes_shut > 9.0
+         {
+             let lids = &fox.clips[i].0;
+             lids.sample(input.eyes_shut.min(1.0) * lids.duration, &mut pose);
+diff --git a/crates/pe-replica/src/players.rs b/crates/pe-replica/src/players.rs
+index b66a63cf9fd1fa51ea93c5dc387bb7935aa790fd..77a5c1d1669ef81b741d87ad1b2cac8d836e2fe7 100644
+--- a/crates/pe-replica/src/players.rs
++++ b/crates/pe-replica/src/players.rs
+@@ -233,7 +233,7 @@ pub fn heads(rows: &[PlayerRow], local: Option<MemberKey>) -> Vec<HeadView> {
+         .filter_map(|r| {
+             let pos = r.feet.checked_add(Offset([0.0, f64::from(r.head_pos[1]), 0.0])).ok()?;
+             let rotation = mul(heading_rotation(r.heading), r.head_rot);
+-            Some(HeadView { member: r.owner, body: r.body, pos, rotation, own: local == Some(r.owner), away: r.away })
++            Some(HeadView { member: r.owner, body: r.body, pos, rotation, own: local == Some(r.owner), away: false })
+         })
+         .collect();
+     v.sort_by_key(|h| h.member);

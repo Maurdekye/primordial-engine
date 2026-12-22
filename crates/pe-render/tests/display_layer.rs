@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use glam::DQuat;
+use glam::{DQuat, DVec3};
 use pe_render::camera::{Camera, DepthRange, Fov, ViewVolume};
 use pe_render::display::{Controls, DisplayLayer, DisplaySettings, FrameInput, OwnHands};
 use pe_render::drawn_time::DrawnTime;
@@ -36,6 +36,7 @@ fn ball(id: u128, p: Pos, v: [f32; 3]) -> ViewObject {
         appearance: Some(pe_render::scene::DEFAULT_APPEARANCE),
         light: None,
         sound: None,
+        face: None,
         radius: 0.05,
         hand_of: None,
         body_of: None,
@@ -1331,6 +1332,192 @@ fn a_tracked_own_hand_is_drawn_as_its_joints_and_a_controller_as_its_sphere() {
     }
 }
 
+/// The local player's own values of what is drawn replace the shared ones in their picture, field by field, and never
+/// in a capture (render.md 7.1; logic.md 7.5).
+#[test]
+fn a_player_s_own_look_is_drawn_and_a_capture_keeps_the_shared_one() {
+    use pe_render::own_looks::{OwnLook, OwnLooks};
+    use pe_seams::{Light, LightKind};
+    let shared = Light { kind: LightKind::Point, color: [1.0; 3], intensity: 2.0, range: 5.0 };
+    let mut lamp = ball(1, at(0.0, 1.0, -1.0), [0.0; 3]);
+    lamp.light = Some(shared);
+    let v = view(1, frame_time(1, 60), vec![lamp, ball(2, at(0.5, 1.0, -1.0), [0.0; 3])]);
+    let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
+    let draw = |own: Option<fn() -> Arc<OwnLooks>>| {
+        let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+        if let Some(own) = own {
+            p.set_own_looks(own);
+        }
+        p.frame(&v, &local, &[]).scene
+    };
+    let plain = draw(None);
+    let mine = draw(Some(|| {
+        let own = OwnLook { base_color: Some([1.0, 0.0, 0.0, 1.0]), light_intensity: Some(0.5), ..OwnLook::default() };
+        Arc::new(OwnLooks::from([(ObjectId::from_u128(1), own)]))
+    }));
+    let look = |s: &pe_render::scene::Scene, id| {
+        s.items.iter().find(|i| i.id == ObjectId::from_u128(id)).expect("drawn").appearance
+    };
+    let red = pe_seams::Appearance { base_color: [1.0, 0.0, 0.0, 1.0], ..look(&plain, 1) };
+    assert_eq!(look(&mine, 1), red);
+    assert_eq!(look(&mine, 2), look(&plain, 2), "another object keeps the shared look");
+    assert_eq!((plain.lights[0].light, mine.lights[0].light), (shared, Light { intensity: 0.5, ..shared }));
+    let capture = pe_render::scene::Scene::simulated(&v);
+    assert_eq!((look(&capture, 1), capture.lights[0].light), (look(&plain, 1), shared));
+}
+
+/// What a local script places is drawn there, what is under it with it, its light too, and nothing else learns of it:
+/// the display layer's frame, which pointing reads, and a capture keep every object where it is (render.md 7.1, DR3,
+/// DR11). A held object takes only its own offset, a blocked one none (DR4); a cycle draws at the default.
+#[test]
+fn placements_move_the_picture_only() {
+    use pe_render::placements::{Placement, Placements, Space, Takes};
+    use pe_render::scene::Scene;
+    use pe_seams::{BlobRef, Face, Hash, Light, LightKind, Shows};
+    let id = ObjectId::from_u128;
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    // A quarter turn about +Y.
+    let turned = [0.0, half, 0.0, half];
+    let me = MemberKey([7; 32]);
+    let mut objects: Vec<ViewObject> = (1..=11).map(|i| ball(i, at(i as f64, 1.0, 0.0), [0.0; 3])).collect();
+    objects[0].rotation = turned;
+    objects[1].light = Some(Light { kind: LightKind::Point, color: [1.0; 3], intensity: 2.0, range: 5.0 });
+    let shows = Shows::Picture { file: BlobRef(Hash([5; 32])), both_sides: false };
+    objects[1].face = Some(Arc::new(Face { shows, size: [1.0, 0.5], lift: 0.0, take: None, by: me }));
+    for (i, flags) in [(6, ViewFlags::default()), (7, ViewFlags::default().with(ViewFlags::HELD_BLOCKED))] {
+        objects[i].held_by = Some(Holder { member: MemberKey([9; 32]), hand: ObjectId::NONE });
+        objects[i].flags = flags;
+    }
+    objects[10].hand_of = Some((me, Hand::Left));
+    let v = view(1, frame_time(1, 60), objects);
+    let still = Placement { space: Space::Own, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] };
+    let own_up = Placement { offset: [0.0, 1.0, 0.0], ..still };
+    let placements = Placements {
+        placed: [
+            // 2 in the world, turned; 3 is 1 m from it and rides along.
+            (2, Placement { space: Space::World(at(0.0, 5.0, 0.0)), rotation: turned, scale: [2.0; 3], ..still }),
+            // Ball 1 is turned: a label above it isn't, a hat is.
+            (4, Placement { space: Space::Of(id(1), Takes::Position), offset: [1.0, 0.0, 0.0], ..still }),
+            (5, Placement { space: Space::Of(id(1), Takes::Pose), offset: [1.0, 0.0, 0.0], ..still }),
+            // 6 follows the placed 2, where it is drawn.
+            (6, Placement { space: Space::Of(id(2), Takes::Position), ..still }),
+            (7, own_up),
+            (8, own_up),
+            (9, Placement { space: Space::Of(id(10), Takes::Pose), ..own_up }),
+            (10, Placement { space: Space::Of(id(9), Takes::Pose), ..own_up }),
+            (11, own_up),
+        ]
+        .into_iter()
+        .map(|(o, p)| (id(o), p))
+        .collect(),
+        under: [(id(3), id(2))].into(),
+    };
+    let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
+    let mut layer = DisplayLayer::new(DisplaySettings::default());
+    let frame = layer.frame(FrameInput { view: &v, display_time: local.display_time, volumes: &[], local: &local });
+    let plain = Scene::displayed(&v, &frame);
+    let moved = Scene::displayed_to(&v, &frame, &Default::default(), &placements);
+    let find = |s: &Scene, o: u128| s.items.iter().chain(&s.front).find(|i| i.id == id(o)).expect("drawn").clone();
+    let near = |o: u128, x: f64, y: f64, z: f64| {
+        let p = find(&moved, o).pose.pos;
+        assert!(offset_vec(p - at(x, y, z)).length() < 1e-5, "{o}: {p:?}");
+    };
+    near(2, 0.0, 5.0, 0.0);
+    // Its child was 1 m along x: turned a quarter about y and twice as far, that is 2 m along -z.
+    near(3, 0.0, 5.0, -2.0);
+    assert_eq!((find(&moved, 2).scale, find(&moved, 3).scale), ([2.0; 3], [2.0; 3]));
+    assert_eq!(moved.lights[0].pose, find(&moved, 2).pose, "its light rides along");
+    let picture = &moved.faces[0];
+    assert!(
+        offset_vec(picture.pose.pos - at(0.0, 5.0, 0.0)).length() < 0.01,
+        "and its picture: {:?}",
+        picture.pose.pos
+    );
+    assert_eq!((plain.faces[0].size, picture.size), ([1.0, 0.5], [2.0, 1.0]));
+    near(4, 2.0, 1.0, 0.0);
+    assert!(find(&moved, 4).pose.rot.angle_between(DQuat::IDENTITY) < 1e-6, "a label stays upright");
+    near(5, 1.0, 1.0, -1.0);
+    assert!(find(&moved, 5).pose.rot.angle_between(find(&plain, 1).pose.rot) < 1e-6, "a hat turns with it");
+    near(6, 0.0, 5.0, 0.0);
+    near(7, 7.0, 2.0, 0.0);
+    for o in [1, 8, 9, 10] {
+        assert_eq!(find(&moved, o), find(&plain, o), "{o} is drawn where it is");
+    }
+    assert!(!placements.resolve(&v, &frame).contains_key(&id(11)), "no script places a hand");
+    // Held, it can't be sent into the world.
+    let away = Placements {
+        placed: [(id(7), Placement { space: Space::World(Pos::ORIGIN), ..still })].into(),
+        ..Placements::default()
+    };
+    assert!(away.resolve(&v, &frame).is_empty());
+
+    let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
+    p.set_placements(|| {
+        let up =
+            Placement { space: Space::Own, offset: [0.0, 9.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] };
+        Arc::new(Placements { placed: [(ObjectId::from_u128(1), up)].into(), under: Default::default() })
+    });
+    let f = p.frame(&v, &local, &[]);
+    let drawn = f.scene.items.iter().find(|i| i.id == id(1)).expect("drawn").pose.pos;
+    let pointed_at = f.display.objects.iter().find(|d| d.id == id(1)).expect("there").pose.pos;
+    assert!(offset_vec(drawn - at(1.0, 10.0, 0.0)).length() < 1e-5, "{drawn:?}");
+    assert!(offset_vec(pointed_at - at(1.0, 1.0, 0.0)).length() < 1e-5, "{pointed_at:?}");
+    assert!(offset_vec(find(&Scene::simulated(&v), 1).pose.pos - at(1.0, 1.0, 0.0)).length() < 1e-5);
+}
+
+/// What a placed object carries, link by link: a held object, a blocked one and a hand on the way stay where they are
+/// drawn anyway, and so does what is under them; what is under a plain one rides along. Red: each object carried by the
+/// nearest placed one above it, which draws a held tool's label 1 m from the tool.
+#[test]
+fn a_held_object_carries_what_is_under_it_and_the_placed_one_above_does_not() {
+    use pe_render::placements::{Placement, Placements, Space, Takes};
+    let id = ObjectId::from_u128;
+    let mut objects: Vec<ViewObject> = (1..=9).map(|i| ball(i, at(i as f64, 1.0, 0.0), [0.0; 3])).collect();
+    for (i, flags) in [(1, ViewFlags::default()), (3, ViewFlags::default().with(ViewFlags::HELD_BLOCKED))] {
+        objects[i].held_by = Some(Holder { member: MemberKey([9; 32]), hand: ObjectId::NONE });
+        objects[i].flags = flags;
+    }
+    objects[5].hand_of = Some((MemberKey([9; 32]), Hand::Left));
+    let v = view(1, frame_time(1, 60), objects);
+    let local = LocalPresentation { display_time: frame_time(1, 60), hands: [None, None] };
+    let mut layer = DisplayLayer::new(DisplaySettings::default());
+    let frame = layer.frame(FrameInput { view: &v, display_time: local.display_time, volumes: &[], local: &local });
+    let still = Placement { space: Space::Own, offset: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] };
+    let up = Placement { offset: [0.0, 1.0, 0.0], ..still };
+    let drawn = |placed: &[(u128, Placement)], under: &[(u128, u128)]| {
+        let placements = Placements {
+            placed: placed.iter().map(|&(o, p)| (id(o), p)).collect(),
+            under: under.iter().map(|&(o, above)| (id(o), id(above))).collect(),
+        };
+        let r = placements.resolve(&v, &frame);
+        (r.iter()).map(|(o, d)| (o.to_u128(), offset_vec(d.pose.pos - Pos::ORIGIN))).collect::<Vec<_>>()
+    };
+    let is = |got: Vec<(u128, DVec3)>, want: &[(u128, [f64; 3])]| {
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want.iter().map(|w| w.0).collect::<Vec<_>>());
+        for ((o, p), (_, w)) in got.iter().zip(want) {
+            assert!((*p - DVec3::from_array(*w)).length() < 1e-5, "{o}: {p:?}, not {w:?}");
+        }
+    };
+    // The shelf 1 bobs. Under it: the held 2 with its label 3, the blocked 4 with 5, a hand 6 with 7, a plain 8 with 9.
+    let under = [(2, 1), (3, 2), (4, 1), (5, 4), (6, 1), (7, 6), (8, 1), (9, 8)];
+    is(drawn(&[(1, up)], &under), &[(1, [1.0, 2.0, 0.0]), (8, [8.0, 2.0, 0.0]), (9, [9.0, 2.0, 0.0])]);
+    // Its own script moves the held one in the hand, and the label with it; the label's own may put it in the world.
+    let tool = [(1, up), (2, up)];
+    let rides = [(1, [1.0, 2.0, 0.0]), (2, [2.0, 2.0, 0.0]), (3, [3.0, 2.0, 0.0])];
+    is(drawn(&tool, &under[..2]), &rides);
+    let away = Placement { space: Space::World(at(0.0, 7.0, 0.0)), ..still };
+    is(drawn(&[(1, up), (3, away)], &under[..2]), &[(1, [1.0, 2.0, 0.0]), (3, [0.0, 7.0, 0.0])]);
+    // 1 and 8 follow each other, so both are drawn where they are; 9 follows one of them there.
+    let of = |o| Placement { space: Space::Of(id(o), Takes::Position), ..up };
+    is(drawn(&[(1, of(8)), (8, of(1)), (9, of(8))], &[]), &[(9, [8.0, 2.0, 0.0])]);
+    // A scale past any use stays finite.
+    let huge = Placement { scale: [f32::MAX; 3], ..still };
+    let p = Placements { placed: [(id(1), huge)].into(), ..Placements::default() };
+    let s = pe_render::scene::Scene::displayed_to(&v, &frame, &Default::default(), &p);
+    let i = s.items.iter().find(|i| i.id == id(1)).expect("drawn");
+    assert!(i.scale.iter().all(|x| x.is_finite()) && i.radius.is_finite(), "{:?} {}", i.scale, i.radius);
+}
+
 /// The gap at first contact (render.md 13): a ball comes within reach of the own hand's sphere twice; each first
 /// contact counts once and measures the drawn ball against the drawn (late-latched) hand, here 3 cm apart centre to
 /// centre, so 3 − 9 − 5 = −11 cm: the hand the player saw was already inside the ball.
@@ -1425,6 +1612,7 @@ fn walkers(f: u64, me: MemberKey, them: MemberKey) -> Arc<FrameView> {
         pos: at(x, 1.6, -2.0),
         rotation: [0.0, 0.0, 0.0, 1.0],
         own,
+        away: false,
     };
     v.heads = vec![head(them, 1, x, false), head(me, 2, x + 3.0, true)];
     Arc::new(v)

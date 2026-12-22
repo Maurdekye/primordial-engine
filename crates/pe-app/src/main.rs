@@ -15,7 +15,7 @@
 //! app.md 4.1); a headless run, or one with `--alone`, runs the world alone (the headset tests need that). Machines
 //! share one world (app.md 4, "Joining from a cut"; `pe_app::net`), and joining by address is the only way in (the
 //! user, 2026-11-29): `--open` opens the world alone at once, and the domains this machine opens take joins at its
-//! address as its own last choice of who may join says (`pe_app::address`, LAN and VPN until it makes one); `--join
+//! address as its own last choice of who may join says (`pe_app::address`, Anyone until it makes one); `--join
 //! <address>` (an IP or a name, port 24642 when none is given) asks that address for its domain's status card, joins
 //! at the cut that admits it and imports the world's state there. `--listen` is the UDP address to bind
 //! (default 0.0.0.0:24642, M2's dedicated port), `--advertise` an address the welcome names (default: the bound one when it is
@@ -113,6 +113,7 @@ impl MenuSeed {
         let host = pe_app::menu::AppHost::new(self.files, console.clone())
             .with_sessions(self.asker)
             .with_link_notes(self.link_notes)
+            .with_hidden(hidden())
             .with_dash_poses(self.dash_poses)
             .with_desync_choice(self.desync_choice);
         let host = match self.settings {
@@ -131,9 +132,21 @@ impl MenuSeed {
 }
 
 /// The menu (if any), with the frame-rate counter (pe_app::fps), menu or not.
-/// The window's or headset's UI: the frame counter over the Index's panel (pe_app::index) over `menu`.
-fn with_fps(menu: Option<Box<dyn pe_render::menu::Ui>>) -> Option<Box<dyn pe_render::menu::Ui>> {
-    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(pe_app::index::IndexUi::new(menu))))))
+/// The window's or headset's UI, from the inside: `menu`, the Index's panel (pe_app::index), the Archive's
+/// (pe_app::archive), the buttons on the files in the world (pe_app::mediaui), which take only the presses no panel did, and
+/// the frame counter. Copies of files are saved where the Archive saves, in `data`'s allowed folders.
+fn with_fps(
+    menu: Option<Box<dyn pe_render::menu::Ui>>,
+    data: &std::path::Path,
+) -> Option<Box<dyn pe_render::menu::Ui>> {
+    let data = data.to_path_buf();
+    // Read again for each copy: the player may have allowed or forgotten a folder since.
+    let save: pe_app::mediaui::Save =
+        Arc::new(move |name, fill| pe_app::folders::Folders::load(&data).write_with(None, name, |f| fill(f)));
+    let index = pe_app::index::IndexUi::new(menu);
+    let archive = pe_app::archive::ArchiveUi::new(Some(Box::new(index)));
+    let media = pe_app::mediaui::MediaUi::new(Some(Box::new(archive)), hidden(), Some((meshes().clone(), save)));
+    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(media)))))
 }
 
 /// The menu's role for a session's.
@@ -241,11 +254,14 @@ struct Options {
     /// `--input-delay N`: the world's input delay an opened session records, in frames (app.md 3.2), 0 to
     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
     input_delay: u8,
-    /// `--preset home|ball-pit|plane|tower`: the world an `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`,
-    /// `TOWER`). When not given: My Domain in VR or in a window (C1, @coordinator-opus), the ball pit with 500
+    /// `--preset home|ball-pit|plane|tower|gym`: the world an `--open` session starts (genesis.rs `HOME`, `PRESET`,
+    /// `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in a window (C1, @coordinator-opus), the ball pit with 500
     /// balls headless, as the scripts expect. Only the opener's choice counts: a joiner builds the world its imported record
     /// names, and says so if it was given one (@engine-architect).
     preset: Option<pe_world::preset::Preset>,
+    /// `--safe-mode` (the user, 12-01; app.md): this run opens the home's courtyard as shipped, with none of the
+    /// player's objects, never opens or saves the home's own files, and falls back to that courtyard again.
+    safe_mode: bool,
     /// `--inject-fault-at`: the frame at which this machine injects a deliberate test fault (pe-app's `fault`).
     inject_fault_at: Option<Frame>,
     /// `--arm-fault`: the console's typed `fault` injects that test fault at the next frame.
@@ -283,6 +299,7 @@ fn options() -> Options {
         display_delay: Duration::ZERO,
         input_delay: 0,
         preset: None,
+        safe_mode: false,
         inject_fault_at: None,
         arm_fault: false,
         arm_kick: false,
@@ -338,9 +355,11 @@ fn options() -> Options {
                     Some("plane") => pe_world::preset::Preset::Plane,
                     Some("home") => pe_world::preset::Preset::Home,
                     Some("tower") => pe_world::preset::Preset::Tower,
+                    Some("gym") => pe_world::preset::Preset::Gym,
                     _ => usage(),
                 })
             }
+            "--safe-mode" => o.safe_mode = true,
             "--arm-fault" => o.arm_fault = true,
             "--arm-kick" => o.arm_kick = true,
             "--slow-frame" => o.slow_frame = Some(args.next().and_then(|a| a.parse().ok()).unwrap_or_else(|| usage())),
@@ -387,6 +406,7 @@ fn presenter(
     rate: SimRate,
     drawn_time: DrawnTime,
     status: &Arc<StatusLine>,
+    fog: &Arc<pe_render::fog::Fog>,
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))] audio: Option<
         &steam_audio::PublishAudio,
     >,
@@ -394,7 +414,14 @@ fn presenter(
     let display = DisplaySettings { drawn_time, ..DisplaySettings::default() };
     let mut p = Presenter::new(display, EffectSettings::default(), pe_app::look::home_environment(), rate.hz());
     p.set_reveal(Some(pe_app::look::REVEAL_SECS));
+    // An Enter's fog closes in over the world drawn before this machine changes domains (session.rs).
+    p.set_fog(fog.clone());
     p.set_mesh_source(Arc::new(meshes().clone()));
+    // The player's own values of per-player fields, in their own picture (logic.md 7.5).
+    p.set_own_looks(pe_app::own_looks::looks);
+    // Where this machine's local scripts place objects in the picture.
+    p.set_placements(pe_app::local_scripts::placements);
+    p.set_face_source(Arc::new(pe_app::picture::Faces::new(meshes().clone(), hidden())));
     // Every player as the fox (render.md 8.5); in a headset you see your own, headless.
     p.set_avatars(true);
     // PE_HAND_SPHERES=1 keeps the hand spheres on the foxes' hands (a debug view).
@@ -418,7 +445,7 @@ fn presenter(
 /// session's hook, which checks it. The thread waits on standard input for the whole run; the process's end ends it.
 /// A debug build also takes `panic`, which panics this thread: the test of `--log`'s panic path (tests/console_log.rs).
 /// The console's lines, on a thread of its own, for the whole run. A reply code goes to the current opener session's
-/// admission (the hidden fallback); `new`, `join <invite>` and `cancel` ask the session manager (D6), once it runs.
+/// admission (the hidden fallback); `new`, `join <address>`, `enter <address>` and `cancel` ask the session manager (D6), once it runs.
 fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::Asker>>, data: std::path::PathBuf) {
     let read = move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
@@ -440,8 +467,9 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 quit.request_from_app("the console: restarting");
                 continue;
             }
-            // In-game sessions (app.md 4.1, D6): what the menu's New session, Join and Cancel do.
-            if line == "new" || line == "cancel" || line == "join" || line.starts_with("join ") {
+            // In-game sessions (app.md 4.1, D6): what the menu's New session, Join, Enter and Cancel do.
+            let word = line.split_whitespace().next().unwrap_or_default();
+            if line == "new" || line == "cancel" || word == "join" || word == "enter" {
                 let Some(asker) = sessions.get() else {
                     pe_app::err!("pe-app: `{line}` waits for the first session to start");
                     continue;
@@ -453,16 +481,21 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                         pe_app::err!("pe-app: they've let this machine in: the join can't be cancelled now");
                     }
                 } else {
-                    // Join by address, the only way in: `join <address>[:port]`, the port 24642 when none is given.
-                    let arg = line["join".len()..].trim();
+                    // By address, the only way in: `join <address>[:port]`, or `enter` to stay in the domain this
+                    // machine is in as well (E2); the port 24642 when none is given.
+                    let arg = line[word.len()..].trim();
                     // Checked by syntax only: a name is looked up by the session manager, so a slow lookup never
                     // stalls the console (`quit` included; xr-eng's N2).
                     match pe_app::address::parse_target(arg) {
                         Ok(a) => {
                             pe_app::out!("address: asking {a}…");
-                            asker.ask(Want::JoinAddress(a, None));
+                            asker.ask(if word == "enter" {
+                                Want::EnterAddress(a, None)
+                            } else {
+                                Want::JoinAddress(a, None)
+                            });
                         }
-                        Err(e) => pe_app::err!("pe-app: `join` takes an address: {e}"),
+                        Err(e) => pe_app::err!("pe-app: `{word}` takes an address: {e}"),
                     }
                 }
                 continue;
@@ -676,9 +709,19 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The player's local settings (pe_app::settings). Voice, the dash's voice controls and world sound are their only
-/// users so far, so they load only where Steam Audio runs; a store that doesn't load leaves this run on the defaults.
-#[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+/// The player's local settings (pe_app::settings), one store for the run: voice, the dash's voice controls, world sound,
+/// and whose media is hidden.
+fn settings() -> &'static pe_app::settings::Settings {
+    static SETTINGS: OnceLock<pe_app::settings::Settings> = OnceLock::new();
+    SETTINGS.get_or_init(load_settings)
+}
+
+/// Whose pictures, sounds and files this player hides, from [`settings`].
+fn hidden() -> pe_app::hidden::Hidden {
+    pe_app::hidden::Hidden::new(settings().clone())
+}
+
+/// The settings file's store; one that doesn't load leaves this run on the defaults.
 fn load_settings() -> pe_app::settings::Settings {
     match pe_app::settings::default_settings_path().and_then(|p| pe_app::settings::Settings::load(&p)) {
         Ok((s, skipped)) => {
@@ -696,6 +739,14 @@ fn load_settings() -> pe_app::settings::Settings {
 
 fn main() {
     let mut options = options();
+    if options.safe_mode
+        && (options.alone || options.preset.is_some() || matches!(options.shared, Some(Shared::Join(_))))
+    {
+        fail("--safe-mode opens the default home on its own: it excludes --alone, --join and --preset");
+    }
+    if options.safe_mode {
+        options.shared = Some(Shared::Open);
+    }
     if options.alone && options.shared.is_some() {
         fail("--alone excludes --open and --join");
     }
@@ -804,12 +855,12 @@ fn main() {
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let mut audio_trial = steam_audio::AudioTrial::from_env(headless);
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let audio = audio_trial.as_ref().map(steam_audio::AudioTrial::publisher);
+    let audio = audio_trial.as_ref().map(|t| t.publisher(hidden()));
     // In-game voice (AV1) plays through Steam Audio, so it runs only where the trial does. Its thread lasts the whole
     // run, a world alone included, since the console's `new` and `join` can start a shared session later: each
     // networked session hands it that session's voice end (session.rs), and the mic is open only while one does.
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let audio_settings = load_settings();
+    let audio_settings = settings().clone();
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let voice = audio_trial.as_mut().and_then(|trial| steam_audio::voice::start(trial, audio_settings.clone()));
     // The dash's voice controls write the store voice reads, only while voice runs.
@@ -822,7 +873,12 @@ fn main() {
     // The world's sound sources (world-model.md 3.2 `Sound`), heard through Steam Audio's mix as voice is, for the
     // whole run.
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
-    let _world_sound = audio_trial.as_mut().and_then(|trial| steam_audio::worldsound::start(trial, audio_settings));
+    let _world_sound = audio_trial.as_mut().and_then(|trial| {
+        use pe_render::mesh::MeshSource;
+        // Sound files come from the present world's blobs, as the meshes drawn do.
+        let blobs = std::sync::Arc::new(|h: &[u8; 32]| meshes().mesh(&pe_seams::BlobRef(pe_seams::Hash(*h))));
+        steam_audio::worldsound::start(trial, audio_settings, blobs)
+    });
     #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     let voice_attach = None;
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.
@@ -851,6 +907,7 @@ fn main() {
     let display_lead = Arc::new(pe_app::shown::DisplayLead::default());
     // The window's status line (render.md 8.1): a joiner's "Joining: catching up…", and a swap's steps.
     let status = Arc::new(StatusLine::default());
+    let fog = Arc::new(pe_render::fog::Fog::default());
     // pe-api's ports (app.md 3.1) whenever the replica is pe-world's and this machine has a member: the build thread
     // submits its attestations through their edit queue (@engine-architect). The MCP thread only when a
     // transport is asked for, restarted with each session (D4).
@@ -868,6 +925,19 @@ fn main() {
     // menu's files sit beside it.
     let identity =
         options.identity.clone().map_or_else(net::default_identity_path, Ok).unwrap_or_else(|e| fail(&e.to_string()));
+    // One player, one running game (M3 A8, 1i): held until the process ends. Before anything of the identity's is read.
+    let _identity_held = networked.then(|| match net::hold_identity(&identity, net::IDENTITY_WAIT) {
+        Ok(Some(held)) => Some(held),
+        Ok(None) => fail(net::IDENTITY_IN_USE),
+        Err(e) => {
+            // A folder that can't lock files is no reason not to play.
+            pe_app::out!(
+                "the identity file {} can't be locked ({e}): don't start a second game on it",
+                identity.display()
+            );
+            None
+        }
+    });
     net::set_sig_boot_file(&identity);
     // Each session's entry log on disk (pe-agree's spill), under the per-user data folder beside the identity. Named
     // before the first session starts, which builds its agreement node (S1 finding 3: named after it, the first
@@ -880,9 +950,17 @@ fn main() {
         [0; 32]
     };
     if networked {
+        // The player's name (A1), found without asking. Only where it came from is said: logs are shared.
+        match pe_app::player_name::find() {
+            Some(f) => {
+                pe_app::out!("name: from {}", f.source.label());
+                pe_app::player_name::set_mine(f.name);
+            }
+            None => pe_app::out!("name: none found"),
+        }
         port_check(options.listen);
         // Who may join the sessions this machine opens: its own last choice, carried over every domain change (the
-        // user's bug, 11-29), LAN and VPN until it makes one.
+        // user's bug, 11-29), Anyone until it makes one. The home has a network level of its own.
         let dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
         let (reach, joinable) = pe_app::address::load_carried(&dir);
         // (Q6) Whether this machine answers browse requests, and its log of copies taken from it.
@@ -891,7 +969,8 @@ fn main() {
         // (Q6 slice 3b) Browsing other domains without joining them, as this machine.
         pe_app::browsing::install(seed);
         let j = if joinable { "joinable" } else { "not joinable" };
-        pe_app::out!("address: the domains this machine opens: {j}, network {}", reach.label());
+        let net = reach.unwrap_or(pe_app::address::NEW_REACH).label();
+        pe_app::out!("address: the domains this machine opens: {j}, network {net}; the home has its own");
     }
     let mcp: Option<session::McpOpts> = mcp_wanted.then(|| {
         let (name, agent, pipe, http) =
@@ -904,11 +983,12 @@ fn main() {
         advertise: options.advertise.clone(),
         identity: identity.clone(),
         seed,
-        preset: options.preset.unwrap_or(if options.headless {
+        preset: options.preset.unwrap_or(if options.headless && !options.safe_mode {
             pe_world::preset::Preset::BallPit { balls: 500 }
         } else {
             pe_world::preset::Preset::Home
         }),
+        safe: options.safe_mode,
         display_delay: options.display_delay,
         input_delay: options.input_delay,
         check_replay: options.check_replay,
@@ -928,6 +1008,7 @@ fn main() {
         moves: moves.clone(),
         display_lead: display_lead.clone(),
         status: status.clone(),
+        fog: fog.clone(),
         captures: captures.clone(),
         quit: console.clone(),
         replies: replies.clone(),
@@ -984,6 +1065,7 @@ fn main() {
         asker.ask(Want::JoinAddress((*addr).into(), None));
     }
     // The menu (S3), for a session shared with others: its role follows the manager's (app.md 4.1).
+    let data_dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
     let mut menu_seed = networked.then(|| MenuSeed {
         role: menu_role(&first_role),
         files: pe_app::menu::files_dir(&identity),
@@ -991,7 +1073,7 @@ fn main() {
         link_notes: link_notes.clone(),
         dash_poses: dash_poses.clone(),
         desync_choice: desync_choice.clone(),
-        data_dir: identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf),
+        data_dir: data_dir.clone(),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
         settings: voice_settings.clone(),
     });
@@ -1022,7 +1104,7 @@ fn main() {
         {
             let render = steam_audio::headless::render_requested();
             if audio.is_some() || render {
-                let presenter = presenter(rate, options.drawn_time.unwrap_or_default(), &status, audio.as_ref());
+                let presenter = presenter(rate, options.drawn_time.unwrap_or_default(), &status, &fog, audio.as_ref());
                 steam_audio::headless::run(presenter, &slot, &console, run_for, render);
                 console.quitting();
                 shutdown();
@@ -1069,6 +1151,7 @@ fn main() {
                     rate,
                     drawn_time,
                     &status,
+                    &fog,
                     #[cfg(all(
                         feature = "steam-audio-trial",
                         target_arch = "x86_64",
@@ -1083,7 +1166,7 @@ fn main() {
                 shown: Some(display_lead.clone()),
                 ahead,
                 // The menu, with the frame-rate counter under the wrist button (pe_app::fps), menu or not.
-                ui: with_fps(menu_seed.clone().map(|s| s.ui(&console))),
+                ui: with_fps(menu_seed.clone().map(|s| s.ui(&console)), &data_dir),
                 // The move feed the drawn rig turns with (locomotion L4c): pe-xr's MoveRing once L4a/L4b wire it, the
                 // same Arc the simulation samples.
                 // L4c: the sink's drawn rig reads the same ring the simulation does.
@@ -1175,6 +1258,7 @@ fn main() {
             rate,
             options.drawn_time.unwrap_or_default(),
             &status,
+            &fog,
             #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
             audio.as_ref(),
         ),
@@ -1189,9 +1273,10 @@ fn main() {
         captures: captures.clone(),
         // The menu, if VR didn't take it (a run in the window, or VR that ended), with the frame-rate counter at the top
         // of the window (pe_app::fps), menu or not.
-        ui: with_fps(menu_seed.take().map(|s| s.ui(&console))),
+        ui: with_fps(menu_seed.take().map(|s| s.ui(&console)), &data_dir),
         moves: Some(desktop_moves),
         walk: Default::default(),
+        on_frame: Some(pe_app::local_scripts::display_frame),
     };
     // The window, its surface and its GPU context are made on this thread, one context at a time (app.md 4): the XR
     // thread has dropped its own context before `wait` answers.
@@ -1312,7 +1397,7 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower|gym | --safe-mode] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

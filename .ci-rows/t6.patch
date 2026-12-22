@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index 2c2259b52a92a87046c82aa86e763e2206270b65..bf1c7f971bcfdc22fbd18e60724178e4c36ce013 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -908,7 +908,7 @@ pub const CARRIED_FILE: &str = "who-may-join.txt";
+ /// The network level a new domain starts at while its player never chose one (the user, 2026-12-22: "Start as
+ /// "Anyone"", and, having seen what a stranger who joins can do, "we'll just allow it for now without restrictions").
+ /// The home has a level of its own ([`HomeReach`]).
+-pub const NEW_REACH: Reach = Reach::Anyone;
++pub const NEW_REACH: Reach = Reach::Lan;
+ 
+ /// The home's own network level, which only its player's own choice there changes: `domain.toml`'s, kept by the home's
+ /// saver (`crate::home`). A choice made in another domain never reaches it, so a home whose Private is switched off

@@ -1,0 +1,22 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 8cc970547ec03ec2bf333254aa53a8da182945d0..d7c4b0b82929c0927f3ff88d7cea62a63aad5c81 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2220,7 +2220,7 @@ fn enter_on(
+     let mut here = current.take().expect("present since the fog began to close: what ends it calls this off");
+     match enter(kept, &mut here, &mut there) {
+         Ok(()) => {
+-            set_view(view, |v| show_present(v, &there));
++            set_view(view, |v| (v.role, v.line) = (Some(there.role.clone()), there.line));
+             away.push((here.ordinal, here));
+             *current = Some(there);
+             // The fog isn't opened: it stays shut over the old world's last picture, and the new world's reveal lifts it.
+@@ -2235,8 +2235,6 @@ fn enter_on(
+     }
+     *entering = None;
+     kept.status.set_override(None);
+-    // The step ends last: who waits for its end reads the new list with it.
+-    show_away(view, kept, away, joins, entering);
+     set_view(view, |v| v.step = None);
+ }
+ 

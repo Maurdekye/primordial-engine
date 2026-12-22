@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index 2c2259b52a92a87046c82aa86e763e2206270b65..8d9929a3871453cfdd3127425787bfbb0777f2e9 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -969,7 +969,7 @@ fn carried_text((reach, joinable): Choice) -> String {
+ /// machine's choice, if one was loaded, and `home` the home's own level when the session is the home, which `chosen`'s
+ /// level never touches.
+ fn taken(chosen: Option<Choice>, home: Option<Reach>) -> (Option<Reach>, Option<bool>) {
+-    let reach = home.or(chosen.map(|(reach, _)| reach.unwrap_or(NEW_REACH)));
++    let reach = chosen.map(|(reach, _)| reach.unwrap_or(NEW_REACH)).or(home);
+     (reach, chosen.map(|(_, joinable)| joinable))
+ }
+ 

@@ -13,13 +13,13 @@ use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
 use pe_seams::{Class, FieldPath, Note, Outcome, Reason, SignedEntry, Version};
 use pe_sim::{ComponentId, Node, RowVersion, Transform};
 
-use crate::components::{Folder, Light, Protection, SimSize, Sound, ids};
+use crate::components::{File, Folder, Light, Picture, Playback, Playlist, Protection, SimSize, Sound, ids};
 use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
 };
 use crate::script::{
-    AssetId, BuildFailure, MAX_REKEY_ROWS, MAX_SOURCE_BYTES, ModuleRow, PendingCommit, RekeyReport, VoidKind,
-    asset_created, attest_window, check_source,
+    AssetId, BuildFailure, MAX_REKEY_ROWS, MAX_SCRIPTS, MAX_SOURCE_BYTES, ModuleRow, PendingCommit, RekeyReport,
+    VoidKind, asset_created, attest_window, check_source,
 };
 use crate::world::{DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World, WorldError, depth, perm};
 
@@ -50,8 +50,9 @@ pub struct Footprint {
     /// name, [`crate::templates`]) and objects that gained or lost a `Folder` row, in id order: every body under each
     /// is affected, as under a reparent.
     pub regrouped: Vec<ObjectId>,
-    /// What a script commit's re-key did (7.9): the objects, the row count and the fields zeroed or dropped. Always
-    /// `None` for an entry since logic.md 6.2a: the re-key happens at activation, and [`World::end_frame`] reports it.
+    /// What a local script's commit re-keyed (7.9; logic.md 7.5): the objects, the row count and the fields zeroed or
+    /// dropped. The moved rows are in `rows` too, under both components. `None` for a shared script's commit, whose
+    /// re-key happens at its activation (logic.md 6.2a), and [`World::end_frame`] reports it.
     pub rekey: Option<RekeyReport>,
     /// Velocities a logic stage gave (7.9's `set_velocity` and a copy's launch), one per body, in id order: each live,
     /// dynamic and still there at the stage's end.
@@ -88,7 +89,7 @@ pub struct Push {
     pub author: MemberKey,
 }
 
-/// How an edit's count cap is judged (the shape limit, 7.1): by the world, as always, or, in a merge's re-apply in W,
+/// How an edit's count caps are judged (the shape limit, 7.1; the script limit, 7.9): by the world, as always, or, in a merge's re-apply in W,
 /// by O's verdict (`crate::putback`). Not world state: [`World::apply_edit_with`] sets it for one entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Caps {
@@ -103,12 +104,14 @@ pub enum Caps {
 
 impl Caps {
     /// The cap verdict O gave an entry, for its attempts in W: `Refuse` with O's reason if O refused it on a count
-    /// (the shape limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else `Exempt`.
+    /// (the shape limit, the script limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else
+    /// `Exempt`.
     pub fn of(outcome: &Outcome) -> Caps {
         match outcome {
-            Outcome::Refused { reason: r @ (Reason::TooManyShapes { .. } | Reason::TooLarge { .. }), .. } => {
-                Caps::Refuse(r.clone())
-            }
+            Outcome::Refused {
+                reason: r @ (Reason::TooManyShapes { .. } | Reason::TooManyScripts { .. } | Reason::TooLarge { .. }),
+                ..
+            } => Caps::Refuse(r.clone()),
             _ => Caps::Exempt,
         }
     }
@@ -235,9 +238,10 @@ fn from_row_version(v: RowVersion) -> Version {
     Version { entry: EntryRef(Hash(v.entry)), op: v.op }
 }
 
-/// Components no edit may write (7.6 step 4): the hierarchy, derived physics state and hands (inputs).
+/// Components no edit may write (7.6 step 4): the hierarchy, derived physics state, and what only its owner's inputs
+/// change (hands, player bodies and players' names).
 fn edit_writable(c: ComponentId) -> bool {
-    c != ComponentId::NODE && c != ids::BODY_STATE && c != ids::HAND && c != ids::PLAYER
+    ![ComponentId::NODE, ids::BODY_STATE, ids::HAND, ids::PLAYER, ids::PLAYER_NAME].contains(&c)
 }
 
 /// A hand's own rows an edit can't write or remove, though another object's it may: the ones that place it or make
@@ -249,9 +253,12 @@ fn hand_only(c: ComponentId) -> bool {
 
 /// What [`World::end_frame`] did to scripts (logic.md 6.2a), in asset order, each commit named by its asset and its
 /// version (the commit's entry and op): the commits activated, with their re-key's report, and the commits voided,
-/// with why. The report is `None` when no re-key was needed, so no object changed: a script's first version (no
-/// rows to move) or a same-source commit (a toolchain or SDK change, the same components). A void's [`Blocked`] is
-/// `Some` only for `RekeyBlockedAtActivation`, naming the objects as the commit-time refusal does (@engine-architect). pe-replica publishes them as S5's `FrameView.activations` (@coordinator-opus).
+/// with why. The frame's local commits come first among the activated, in applied order: each took effect in its own
+/// entry (logic.md 7.5), and is here so that its author hears of it as of any other. The report is `None` when no
+/// re-key was needed, so no object changed: a script's first version (no rows to move) or a same-source commit (a
+/// toolchain or SDK change, the same components). A void's [`Blocked`] is `Some` only for `RekeyBlockedAtActivation`,
+/// naming the objects as the commit-time refusal does (@engine-architect). pe-replica publishes them as S5's
+/// `FrameView.activations` (@coordinator-opus).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameEnd {
     pub activated: Vec<(AssetId, Version, Option<RekeyReport>)>,
@@ -308,7 +315,8 @@ fn held_rows(c: ComponentId) -> bool {
 
 /// The rules a component's whole row keeps beyond its fields' own (`invalid_field`), whoever writes it: an edit
 /// ([`World::write_row`]) or a member's published per-player value, checked on the row it patches (logic.md 7.4). A
-/// light's angles fit its kind, a sound's fields fit its kind and generator, and a folder's reserved flags stay 0.
+/// light's angles fit its kind, a sound's fields fit its kind and generator, a file, a playback, a picture and a
+/// playlist keep their own rules (3.2), and a folder's reserved flags stay 0.
 pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
     if c == ids::LIGHT {
         let l: Light = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
@@ -322,6 +330,16 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
             return Err(invalid_field(c, field));
         }
     }
+    let own = match c {
+        ids::FILE => read_pod::<File>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::PLAYBACK => read_pod::<Playback>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::PICTURE => read_pod::<Picture>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::PLAYLIST => read_pod::<Playlist>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        _ => None,
+    };
+    if let Some(field) = own {
+        return Err(invalid_field(c, field));
+    }
     if c == ids::FOLDER {
         let f: Folder = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
         if f.flags != 0 {
@@ -329,6 +347,13 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
         }
     }
     Ok(())
+}
+
+/// A `Playback` row anchored at `frame`, its position as given (3.2). Bytes of another size are left alone:
+/// [`row_rules`] has refused them.
+fn anchored(frame: Frame, bytes: &[u8]) -> Vec<u8> {
+    read_pod::<Playback>(bytes)
+        .map_or_else(|| bytes.to_vec(), |p| bytemuck::bytes_of(&Playback { anchor: frame.0, ..p }).to_vec())
 }
 
 impl World {
@@ -800,7 +825,8 @@ impl World {
             Op::Register { components, modes } => {
                 let (asset, v) = cx.script.ok_or_else(invalid)?;
                 // Each declared mode passes `SetFieldMode`'s field checks (logic.md 7.4): an eligible field of a
-                // script component (never the tag) and a selector that reads its kind. The codec held the rest.
+                // script component (never the tag), a selector that reads its kind, and a value short enough to
+                // publish. The codec held the rest.
                 for d in modes {
                     let desc = components.iter().find(|c| c.id() == d.component).ok_or_else(invalid)?;
                     let f = desc.fields().get(usize::from(d.field)).ok_or_else(invalid)?;
@@ -808,6 +834,7 @@ impl World {
                     if !script
                         || !crate::per_player::eligible(d.component, false, f)
                         || !crate::per_player::selector_fits(d.row.selector, f)
+                        || !crate::per_player::value_fits(&d.row, f)
                     {
                         return Err(invalid());
                     }
@@ -817,7 +844,7 @@ impl World {
                 cx.declared = modes.clone();
                 Ok(())
             }
-            Op::CommitScript { script, base, source, toolchain, sdk, author_module, activate_at, .. } => {
+            Op::CommitScript { script, base, source, toolchain, sdk, author_module, activate_at, local, .. } => {
                 let row = ModuleRow {
                     version: version(cx.entry, i),
                     source: *source,
@@ -829,6 +856,7 @@ impl World {
                     faulted: None,
                     // Not the row's: activation sets it from the current row, never from the commit (logic.md 3.5).
                     born: Frame(*activate_at),
+                    local: *local,
                 };
                 // A new asset only by `New(k)`; `Existing` names one the world knows (current or pending), never a
                 // creation (@coordinator-opus).
@@ -907,6 +935,10 @@ impl World {
             }
             _ if row.is_some_and(|m| m.v() == v) => {
                 let m = row.expect("checked");
+                // Nobody splits off over a local script, so there is nothing to record (logic.md 7.5).
+                if m.local {
+                    return Err(invalid());
+                }
                 if self.members.contains_key(&cx.author) && !matched(m.author_module) { Ok(()) } else { Err(invalid()) }
             }
             Some(p) if p.void.is_none() => Err(stale(p.version)),
@@ -918,7 +950,8 @@ impl World {
     /// attested activates (its re-key, re-checked, and its row); otherwise one whose deadline is `frame` is voided.
     /// Activation is tested first, so a quorum completed at the deadline activates.
     fn end_scripts(&mut self, frame: Frame) -> FrameEnd {
-        let mut out = FrameEnd::default();
+        // A local version took effect in its commit's own entry (logic.md 7.5); it is reported here with the rest.
+        let mut out = FrameEnd { activated: std::mem::take(&mut self.local_commits), voided: Vec::new() };
         let due: Vec<AssetId> = self
             .pending
             .iter()
@@ -962,45 +995,7 @@ impl World {
         if !self.permits(p.author, perm::EDIT) {
             return Err((VoidKind::AuthorRevokedAtActivation, None));
         }
-        let mut report = None;
-        let old_components = self.module_of(&a).map(|m| m.components.clone()).unwrap_or_default();
-        if let Some(m) = self.module_of(&a).cloned()
-            && m.v() != p.v()
-        {
-            let reg = self.store.registry();
-            let new: Option<Vec<_>> = p.components.iter().map(|c| reg.get(*c).cloned()).collect();
-            // Unreachable: the commit registered every one of them, and registered ids are never removed.
-            debug_assert!(new.is_some(), "a pending commit's components are registered");
-            let new = new.ok_or((VoidKind::RekeyBlockedAtActivation, None))?;
-            let (r, moves) = self.rekey_plan(&m.components, &new, &p.modes, p.author);
-            if r.rows > MAX_REKEY_ROWS {
-                return Err((VoidKind::RekeyTooLarge, None));
-            }
-            if !r.blocked.is_empty() {
-                return Err((VoidKind::RekeyBlockedAtActivation, Some(Blocked::of(&r.blocked))));
-            }
-            // Unreachable once the plan has passed: its moves name rows it just read. Mapped to a void, not a panic,
-            // but debug builds flag it so a future failure is not taken for a block.
-            let mut w = self.clone();
-            let moved = w.apply_rekey(moves, p.version.entry, p.version.op);
-            debug_assert!(moved.is_ok(), "a planned re-key applies: {moved:?}");
-            moved.map_err(|_| (VoidKind::RekeyBlockedAtActivation, None))?;
-            // The per-player tables move with the rows (logic.md 7.4), in the same step, and the new version's
-            // declared modes become its components' component-wide rows.
-            let (pp, _) = self.rekey_per_player(&m.components, &new, &p.modes);
-            w.apply_per_player_rekey(pp);
-            // The cycle pins move with the components too, so a player's pin outlives the commit (logic.md 3.5).
-            let (pins, _) = self.rekey_pins(&m.components, &new);
-            if *w.cycle_pins != pins {
-                w.cycle_pins = Arc::new(pins);
-            }
-            *self = w;
-            report = Some(r);
-        } else {
-            // A first version, or the same source again: no row moves, and the declared modes replace the
-            // component-wide rows the asset's components had (the same ones, for the same source).
-            self.set_declared(&old_components, &p.modes);
-        }
+        let (report, _) = self.move_to_version(&a, p.v(), &p.components, &p.modes, p.author, p.version)?;
         let activate_at = Frame(frame.0 + 1);
         // The asset's age (logic.md 3.5): born at an activation with no current row, then carried forward, never taken
         // from the commit.
@@ -1015,14 +1010,72 @@ impl World {
             activate_at,
             faulted: None,
             born,
+            local: false,
         };
         Arc::make_mut(&mut self.modules).insert(a, row);
         Ok(report)
     }
 
+    /// Moves asset `a`'s rows from its current version to the one with source hash `v` (7.9), whose `components` are
+    /// registered: the re-key, the per-player tables and the cycle pins; or only the declared modes when the source is
+    /// the same or `a` has no version yet. Returns the report of a re-key and the live rows it touched. All or nothing.
+    /// The modules row is the caller's.
+    #[allow(clippy::type_complexity)]
+    fn move_to_version(
+        &mut self,
+        a: &AssetId,
+        v: Hash,
+        components: &[ComponentId],
+        modes: &[crate::per_player::Declared],
+        author: MemberKey,
+        version: Version,
+    ) -> Result<(Option<RekeyReport>, Vec<(ObjectId, ComponentId)>), (VoidKind, Option<Blocked>)> {
+        let old_components = self.module_of(a).map(|m| m.components.clone()).unwrap_or_default();
+        if let Some(m) = self.module_of(a).cloned()
+            && m.v() != v
+        {
+            let reg = self.store.registry();
+            let new: Option<Vec<_>> = components.iter().map(|c| reg.get(*c).cloned()).collect();
+            // Unreachable: the commit registered every one of them, and registered ids are never removed.
+            debug_assert!(new.is_some(), "a commit's components are registered");
+            let new = new.ok_or((VoidKind::RekeyBlockedAtActivation, None))?;
+            let (r, moves) = self.rekey_plan(&m.components, &new, modes, author);
+            if r.rows > MAX_REKEY_ROWS {
+                return Err((VoidKind::RekeyTooLarge, None));
+            }
+            if !r.blocked.is_empty() {
+                return Err((VoidKind::RekeyBlockedAtActivation, Some(Blocked::of(&r.blocked))));
+            }
+            // Unreachable once the plan has passed: its moves name rows it just read. Mapped to a void, not a panic,
+            // but debug builds flag it so a future failure is not taken for a block.
+            let rows = moves.iter().flat_map(crate::script::Move::rows).collect();
+            let mut w = self.clone();
+            let moved = w.apply_rekey(moves, version.entry, version.op);
+            debug_assert!(moved.is_ok(), "a planned re-key applies: {moved:?}");
+            moved.map_err(|_| (VoidKind::RekeyBlockedAtActivation, None))?;
+            // The per-player tables move with the rows (logic.md 7.4), in the same step, and the new version's
+            // declared modes become its components' component-wide rows.
+            let (pp, _) = self.rekey_per_player(&m.components, &new, modes);
+            w.apply_per_player_rekey(pp);
+            // The cycle pins move with the components too, so a player's pin outlives the commit (logic.md 3.5).
+            let (pins, _) = self.rekey_pins(&m.components, &new);
+            if *w.cycle_pins != pins {
+                w.cycle_pins = Arc::new(pins);
+            }
+            *self = w;
+            Ok((Some(r), rows))
+        } else {
+            // A first version, or the same source again: no row moves, and the declared modes replace the
+            // component-wide rows the asset's components had (the same ones, for the same source).
+            self.set_declared(&old_components, modes);
+            Ok((None, Vec::new()))
+        }
+    }
+
     /// `CommitScript` (7.9, logic.md 6.2a): the stamp, the base, the version's components and the re-key's limits,
     /// then the asset's pending commit, which re-keys nothing yet. The voters are the governance members now, and the
-    /// commit is its author's attestation if the author is one.
+    /// commit is its author's attestation if the author is one. A local script's version waits for nobody (logic.md 7.5):
+    /// it replaces the current one here, re-key and all, from this frame on.
     fn op_commit(
         &mut self,
         cx: &mut Cx,
@@ -1046,6 +1099,15 @@ impl World {
             (Some(m), Some(b)) if m.version == b => {}
             _ => return Err(stale),
         }
+        // The world's script limit (logic.md 4.4), a count like the shape limit. A merge's re-apply in W takes O's verdict
+        // instead ([`Caps`]), here where O gave it.
+        match &self.caps {
+            Caps::Judge if !self.script_fits(Some(&script)) => {
+                return Err(Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 });
+            }
+            Caps::Refuse(r @ Reason::TooManyScripts { .. }) => return Err(r.clone()),
+            _ => {}
+        }
         let (components, modes) = match &row {
             // The same source (a toolchain or SDK change): the same components and declared modes (the live
             // component-wide rows), no re-key at activation.
@@ -1068,6 +1130,22 @@ impl World {
                 (ids, cx.declared.clone())
             }
         };
+        if new.local {
+            // The limits passed above on this very state, so the move can't fail on them.
+            let moved = self.move_to_version(&script, new.v(), &components, &modes, cx.author, new.version);
+            debug_assert!(moved.is_ok(), "a commit judged fit re-keys: {moved:?}");
+            let (report, rows) = moved.map_err(|_| invalid())?;
+            cx.fp.rows.extend(rows);
+            cx.fp.rekey = report.clone();
+            self.local_commits.push((script, new.version, report));
+            let born = row.as_ref().map_or(cx.frame, |m| m.born);
+            Arc::make_mut(&mut self.modules).insert(script, ModuleRow { components, born, ..new });
+            // A voided commit's record goes, as when an activation replaces it. A live one was refused above.
+            if self.pending.contains_key(&script) {
+                Arc::make_mut(&mut self.pending).remove(&script);
+            }
+            return Ok(());
+        }
         let voters: Vec<MemberKey> = self.members.keys().copied().collect();
         let attested = if voters.contains(&cx.author) { vec![(cx.author, cx.frame)] } else { Vec::new() };
         let deadline = Frame(cx.frame.0.saturating_add(attest_window(new.source.len, self.rate.hz())));
@@ -1310,7 +1388,8 @@ impl World {
             self.create_at(id, p, at, cx.author, v).map_err(|_| invalid())?;
             for desc in registry.iter().filter(|d| d.id() != ComponentId::NODE && d.id() != ids::BODY_STATE) {
                 let c = desc.id();
-                let Some(row) = self.store.get_raw(c, x).map(<[u8]>::to_vec) else { continue };
+                // A song's copy goes on in step with it, or from its stored place if the source is only stored (3.2).
+                let Some(row) = self.settled_row(cx.frame, c, x) else { continue };
                 let row = match (j, orphan_base) {
                     (0, Some(Some(w))) if c == ComponentId::TRANSFORM => {
                         let t: Transform = read_pod(&row).ok_or_else(invalid)?;
@@ -1389,6 +1468,10 @@ impl World {
                 return Err(too_deep(id, self.depth_limit));
             }
         }
+        // A song whose folder is still gone comes back live, but was stored until now. Asked for a song alone: the answer
+        // reads the deleted folders above it, on which nothing else's undelete depends.
+        let song = |x: &ObjectId| self.tombstones[x].rows.iter().any(|r| r.0 == ids::PLAYBACK);
+        let stored = orphaned && order.iter().any(song) && self.stone_inert(id);
         let v = version(cx.entry, i);
         for &x in &order {
             let t = self.tombstones[&x].clone();
@@ -1402,6 +1485,17 @@ impl World {
                     Some(w) if x == id && orphaned && *c == ComponentId::TRANSFORM => {
                         bytemuck::bytes_of(&w.local_in(None)).to_vec()
                     }
+                    // It goes on from the delete: the time it was gone doesn't count (3.2).
+                    _ if *c == ids::PLAYBACK => match read_pod::<Playback>(bytes) {
+                        Some(p) => {
+                            let inert = stored || crate::templates::inert_in(&self.store, x);
+                            let list = t.rows.iter().find(|r| r.0 == ids::PLAYLIST).and_then(|r| read_pod(&r.1));
+                            let run = p.over(list.as_ref()).at(t.frame.0, self.rate.hz());
+                            let was = if inert { p } else { Playback { position: run, ..p } };
+                            bytemuck::bytes_of(&Playback { anchor: cx.frame.0, ..was }).to_vec()
+                        }
+                        None => bytes.clone(),
+                    },
                     _ => bytes.clone(),
                 };
                 self.store.insert_raw(*c, x, &bytes).map_err(|e| self.store_reason(*c, e))?;
@@ -1465,6 +1559,7 @@ impl World {
         let end = self.end_scripts(frame);
         self.end_frame_inputs(frame);
         self.end_frame_players(frame);
+        self.members_before = None;
         if self.tombstones.values().any(|t| t.expires <= frame) {
             Arc::make_mut(&mut self.tombstones).retain(|_, t| t.expires > frame);
         }
@@ -1490,6 +1585,16 @@ impl World {
         let at = f.offset as usize;
         row.get_mut(at..at + len).ok_or_else(|| invalid_field(c, field as u32))?.copy_from_slice(value);
         Ok(row)
+    }
+
+    /// The row of `c` on `id` as an undo records it and a copy takes it: as it is, but a `Playback` where it has got to
+    /// at `frame`, so undoing a skip returns to where it was then, not to its last write (3.2).
+    fn settled_row(&self, frame: Frame, c: ComponentId, id: ObjectId) -> Option<Vec<u8>> {
+        if c == ids::PLAYBACK {
+            let p = crate::templates::playback_at(&self.store, id, frame.0, self.rate.hz())?;
+            return Some(bytemuck::bytes_of(&p).to_vec());
+        }
+        self.store.get_raw(c, id).map(<[u8]>::to_vec)
     }
 
     /// The protection rules for writing or removing a `Protection` row on `id` (7.8): only the object's creator may
@@ -1589,8 +1694,11 @@ impl World {
             self.check_protection_write(cx.author, id, Some(p.owner))?;
         }
         row_rules(c, bytes)?;
+        // A `Playback` is anchored at the entry's own frame, whatever anchor the author wrote (3.2).
+        let anchored = (c == ids::PLAYBACK).then(|| anchored(cx.frame, bytes));
+        let bytes = anchored.as_deref().unwrap_or(bytes);
         let before = self.store.row_version(c, id);
-        let prior = self.store.get_raw(c, id).map(<[u8]>::to_vec);
+        let prior = self.settled_row(cx.frame, c, id);
         // An overwrite keeps the instance's tag; an addition gives it this op's.
         let tag = before.map_or(cx.tag(i), |v| v.tag);
         self.store.insert_raw(c, id, bytes).map_err(|e| self.store_reason(c, e))?;
@@ -1638,7 +1746,20 @@ impl World {
         let mode = if instance == 0 { self.mode_of(id, c, field).map(|m| m.mode) } else { None };
         match (scope, mode) {
             (Scope::Everyone, _) | (Scope::ByMode, None) => {
-                let row = self.field_row(id, c, instance, field, value)?;
+                let mut row = self.field_row(id, c, instance, field, value)?;
+                // A `Playback`'s anchor is the world's own, and any other field but the position leaves the position
+                // where it has got to (3.2).
+                if c == ids::PLAYBACK {
+                    if field == Playback::ANCHOR {
+                        return Err(invalid_field(c, u32::from(field)));
+                    }
+                    let now = self.settled_row(cx.frame, c, id).as_deref().and_then(read_pod::<Playback>);
+                    if field != Playback::POSITION
+                        && let (Some(now), Some(p)) = (now, read_pod::<Playback>(&row))
+                    {
+                        row = bytemuck::bytes_of(&Playback { position: now.position, ..p }).to_vec();
+                    }
+                }
                 self.write_row(cx, i, id, c, instance, &row, false)
             }
             (Scope::ByMode | Scope::Mine, Some(Mode::Decoupled)) => {
@@ -1699,7 +1820,7 @@ impl World {
     }
 
     /// `SetFieldMode` (logic.md 7.4; @world-model): an eligible field (Q-A4), a selector that reads its
-    /// kind, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
+    /// kind, a decoupled value short enough to publish, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
     /// decoupled drops the field's published values on the object, since nothing reads them any more.
     fn op_set_field_mode(
         &mut self,
@@ -1714,7 +1835,9 @@ impl World {
         let desc = self.store.registry().get(c).ok_or_else(bad)?;
         let f = desc.fields().get(field as usize).ok_or_else(bad)?;
         if !crate::per_player::eligible(c, self.is_tag(c), f)
-            || mode.is_some_and(|m| !crate::per_player::selector_fits(m.selector, f))
+            || mode.is_some_and(|m| {
+                !crate::per_player::selector_fits(m.selector, f) || !crate::per_player::value_fits(&m, f)
+            })
         {
             return Err(bad());
         }
@@ -1836,7 +1959,7 @@ impl World {
             // This transaction added the row and now removes it: nothing it did to the row since needs undoing.
             let tail: Vec<Op> = cx.undo.split_off(at).into_iter().filter(|op| !row_undo(op, id, c)).collect();
             cx.undo.extend(tail);
-        } else if let Some(bytes) = self.store.get_raw(c, id).map(<[u8]>::to_vec) {
+        } else if let Some(bytes) = self.settled_row(cx.frame, c, id) {
             cx.undo.push(Op::SetRow { id: Target::Existing(id), row: Row { component: c, instance: 0, bytes } });
         }
         // The inverse re-adds the row only while it is still absent, so a revert never overwrites a row someone added

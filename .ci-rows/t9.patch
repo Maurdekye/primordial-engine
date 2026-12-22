@@ -1,0 +1,14 @@
+diff --git a/crates/pe-logic/src/run.rs b/crates/pe-logic/src/run.rs
+index 323d1b7fd60b4a88d067591efc6d6678db4fffd7..11c88cb3d6b36ce0d6936c245e915db1e18de88a 100644
+--- a/crates/pe-logic/src/run.rs
++++ b/crates/pe-logic/src/run.rs
+@@ -2682,6 +2682,9 @@ impl Apply<'_> {
+         // Near the world's limit, what other scripts made decides this one's outcome, so a re-solve may not leave it out
+         // (3.5a). Far below it, nothing they do in the frames of one re-solve is taken to reach it.
+         self.gather.reads_other |= self.made.total().saturating_add(n) > MAX_SCRIPT_OBJECTS / 2;
++        if n < u32::MAX {
++            return true;
++        }
+         let Err(why) = self.made.check(key, n) else { return true };
+         self.report.refused.push((spawner, Refused::NoRoom(why)));
+         self.report.no_room.entry(key).or_insert(why);

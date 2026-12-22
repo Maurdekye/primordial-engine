@@ -6,11 +6,11 @@
 //! SPDX-License-Identifier: MIT
 
 use super::{
-    prepare_distance_joint, prepare_motor_joint, prepare_parallel_joint, prepare_prismatic_joint,
+    carry_motor_joint, prepare_distance_joint, prepare_leg_joint, prepare_motor_joint, prepare_parallel_joint, prepare_prismatic_joint,
     prepare_revolute_joint, prepare_spherical_joint, prepare_weld_joint, prepare_wheel_joint,
-    solve_distance_joint, solve_motor_joint, solve_parallel_joint, solve_prismatic_joint,
+    solve_distance_joint, solve_leg_joint, solve_motor_joint, solve_parallel_joint, solve_prismatic_joint,
     solve_revolute_joint, solve_spherical_joint, solve_weld_joint, solve_wheel_joint,
-    warm_start_distance_joint, warm_start_motor_joint, warm_start_parallel_joint,
+    warm_start_distance_joint, warm_start_leg_joint, warm_start_motor_joint, warm_start_parallel_joint,
     warm_start_prismatic_joint, warm_start_revolute_joint, warm_start_spherical_joint,
     warm_start_weld_joint, warm_start_wheel_joint, JointSim, JointType,
 };
@@ -32,6 +32,7 @@ pub fn prepare_joint(world: &World, base: &mut JointSim, context: &StepContext) 
         JointType::Parallel => prepare_parallel_joint(world, base, context),
         JointType::Distance => prepare_distance_joint(world, base, context),
         JointType::Filter => {}
+        JointType::Leg => prepare_leg_joint(world, base, context),
         JointType::Motor => prepare_motor_joint(world, base, context),
         JointType::Prismatic => prepare_prismatic_joint(world, base, context),
         JointType::Revolute => prepare_revolute_joint(world, base, context),
@@ -47,6 +48,7 @@ pub fn warm_start_joint(base: &mut JointSim, states: &mut [BodyState]) {
         JointType::Parallel => warm_start_parallel_joint(base, states),
         JointType::Distance => warm_start_distance_joint(base, states),
         JointType::Filter => {}
+        JointType::Leg => warm_start_leg_joint(base, states),
         JointType::Motor => warm_start_motor_joint(base, states),
         JointType::Prismatic => warm_start_prismatic_joint(base, states),
         JointType::Revolute => warm_start_revolute_joint(base, states),
@@ -58,6 +60,7 @@ pub fn warm_start_joint(base: &mut JointSim, states: &mut [BodyState]) {
 
 /// (b3SolveJoint)
 ///
+/// The leg joint (Primordial Engine fork) ignores `use_bias` too.
 /// Motor and parallel ignore `use_bias` like C (`B3_UNUSED(useBias)` at the
 /// top of b3SolveJoint; those callees have no useBias parameter).
 pub fn solve_joint(
@@ -66,13 +69,19 @@ pub fn solve_joint(
     states: &mut [BodyState],
     use_bias: bool,
 ) {
-    let _ = use_bias;
-
     match base.type_ {
         JointType::Parallel => solve_parallel_joint(base, context, states),
         JointType::Distance => solve_distance_joint(base, context, states, use_bias),
         JointType::Filter => {}
-        JointType::Motor => solve_motor_joint(base, context, states),
+        JointType::Leg => solve_leg_joint(base, context, states),
+        JointType::Motor => {
+            solve_motor_joint(base, context, states);
+            // Primordial Engine fork: a carried frame moves with the positions, which are integrated after the one
+            // solve with bias.
+            if use_bias {
+                carry_motor_joint(base, context.h);
+            }
+        }
         JointType::Prismatic => solve_prismatic_joint(base, context, states, use_bias),
         JointType::Revolute => solve_revolute_joint(base, context, states, use_bias),
         JointType::Spherical => solve_spherical_joint(base, context, states, use_bias),
@@ -112,6 +121,14 @@ pub fn get_joint_reaction(world: &World, sim: &JointSim, inv_time_step: f32) -> 
                 joint.angular_velocity_impulse,
                 joint.angular_spring_impulse,
             ));
+        }
+        JointType::Leg => {
+            let joint = sim.leg();
+            linear_impulse = length(Vec3 {
+                x: joint.drive_impulse.x,
+                y: joint.push_impulse - joint.pull_impulse,
+                z: joint.drive_impulse.y,
+            });
         }
         JointType::Prismatic => {
             let joint = sim.prismatic();

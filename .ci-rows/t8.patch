@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 03f1bdabaee76940dc795e99d07e8917598d2947..c171795729048455afc5eac10bc2176759883df2 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2016,7 +2016,7 @@ impl Met {
+         if !addrs.is_empty() && peer != DEV_MEMBER && (self.addrs.len() < MAX_HELD || self.addrs.contains_key(&peer)) {
+             let met = self.addrs.entry(peer).or_default();
+             let mut kept: Vec<SocketAddr> = Vec::new();
+-            for a in addrs.iter().chain(met.iter()) {
++            for a in addrs.iter().chain(met.iter().take(0)) {
+                 if kept.len() < MAX_MET && !kept.contains(a) {
+                     kept.push(*a);
+                 }

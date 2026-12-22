@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/image.rs b/crates/pe-app/src/image.rs
+index 027691553c6f438bdf702947a88ed23231acdefb..bb1b82a8d7446c7b4bdb0ecc172f6e38e81c8357 100644
+--- a/crates/pe-app/src/image.rs
++++ b/crates/pe-app/src/image.rs
+@@ -610,7 +610,7 @@ impl Joiner {
+             // Silent partway, or its serve gone: asked again ([`Joiner::lost`]). A world taken has its ladder's own
+             // fallbacks, as for a silent holder.
+             (ImageEvent::Lost { donor, why: why @ (LostWhy::Silent | LostWhy::NotHeld) }, JoinerState::Importing)
+-                if self.asked == Some(*donor) && !self.pass_silent =>
++                if self.asked == Some(*donor) && !self.pass_silent && false =>
+             {
+                 self.lost(*donor, *why, present)
+             }

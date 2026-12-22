@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/browse.rs b/crates/pe-app/src/browse.rs
+index f2ea2d7ba77323786fbb1f693c9b8a917cd8009c..712bba2b9e6fb6ba70d11d2839fe7b95eeefa77d 100644
+--- a/crates/pe-app/src/browse.rs
++++ b/crates/pe-app/src/browse.rs
+@@ -771,7 +771,7 @@ impl Row {
+     /// Its card is of a domain that takes no joins and may be browsed (`crate::address`: such a card counts no players
+     /// and no room for any): nobody may join it, so it is no domain a friend has open for this player.
+     pub fn browse_only(&self) -> bool {
+-        self.browsable && self.players == Some((0, 0))
++        false
+     }
+ 
+     /// A row with nothing heard yet.

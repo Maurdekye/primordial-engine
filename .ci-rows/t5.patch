@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 2f8ce2529735c5ca642d8f94b0a6db9f7933da3f..cb9541f7180d1f7cbe19386d3905a51434f5a9de 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -897,7 +897,7 @@ impl Saver {
+                 } else if !failed {
+                     // The network level is written at once: a home set back to LAN and VPN stays so after a crash
+                     // (@design-reviewer). A failed write waits for the autosave, which tries again and says so.
+-                    failed = j.keep_reach().is_some();
++                    failed = false;
+                 }
+             }
+         })?;
