@@ -3,7 +3,7 @@
 A row is one cargo command on one tree. Three kinds of push, told apart by the branch, never land:
   ci/rows-<batch>  a batch's red commits, which must fail by the tests they name, and its extra rows, which must pass;
                    also one command on each commit of a batch, to find the piece that broke it
-  ci/one-<time>    one named test on one commit, to look into a failure
+  ci/one-<time>    one named test on one commit, to look into a failure; a push may carry several builders', a job each
   ci/check-<time>  `cargo check` of single pieces: this kind can't run a test
 The pushed commit is the batch's tree (for one- and check-, the published main's) plus .ci-rows/: rows.json, and a patch
 from that tree to each row's. So the publication and secret checks, which read the pushed commit, read every row too.
@@ -25,7 +25,7 @@ The spec file: blocks of lines, a row each. `#` starts a comment.
     run cargo test -p pe-app --release --lib -- --ignored a_long_row
   each                      as pass, on every commit of the batch, first to last
     run cargo test ...
-  one <commit>              must be the one test it runs; the only block of a ci/one- push
+  one <commit>              must be the one test it runs; the only kind a ci/one- push takes
     run cargo test -p pe-net --lib -- core::tests::a_name
   check <commit>            the only kind a ci/check- push takes
     crates pe-app pe-world
@@ -40,8 +40,8 @@ import subprocess
 import sys
 
 KINDS = {"rows": {"red", "pass"}, "one": {"one"}, "check": {"check"}}
-LIMIT = {"rows": 16, "one": 1, "check": 4}      # rows a push
-PARALLEL = {"rows": 6, "one": 1, "check": 4}    # rows at once, so the batches' own checks don't wait
+LIMIT = {"rows": 16, "one": 8, "check": 12}     # rows a push (ci_try.sh sends up all that wait for one in one push)
+PARALLEL = {"rows": 6, "one": 4, "check": 6}    # rows at once, so the batches' own checks don't wait
 OSES = {"linux-x64": "ubuntu-latest", "windows-x64": "windows-latest"}
 ZERO_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
@@ -258,7 +258,7 @@ def pack(kind, candidate, base, spec, folder):
                         row["needs"] = b["needs"]
                     checked(row, kind)
                     rows.append(row)
-                    notes.append(f"  {row['name']} ({platform}): {note}")
+                    notes.append(note)
         except Bad as e:
             raise Bad(f"the block at line {b['line']}: {e}") from None
     if not 1 <= len(rows) <= LIMIT[kind]:
@@ -282,7 +282,8 @@ def pack(kind, candidate, base, spec, folder):
     with open(os.path.join(folder, "rows.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump({"rows": rows}, f, indent=1)
         f.write("\n")
-    print("\n".join(notes))
+    for r, note in zip(rows, notes):
+        print(f"  {r['name']} ({r['platform']}, {r['patch'] or 'no patch'}): {note}")
     return 0
 
 

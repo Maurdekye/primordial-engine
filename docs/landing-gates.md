@@ -409,8 +409,9 @@ publishing rules.
   * `ci/rows-*`: a batch's red commits and its extra test rows. A red passes only when the tests it names fail; one
     that passes, doesn't compile or fails by other tests only is an error. An extra row passes only when it runs at
     least one test. One command can also run on every commit of a batch, which finds the piece that broke it.
-  * `ci/one-*`: one named test on one commit, to look into a failure.
-  * `ci/check-*`: `cargo check` of single pieces, at most 4 at once. It can't run a test: the hosted side rebuilds the
+  * `ci/one-*`: one named test on one commit, to look into a failure. A push may carry up to 8 such rows from several
+    builders, one each; 4 run at once.
+  * `ci/check-*`: `cargo check` of up to 12 pieces, 6 at once. It can't run a test: the hosted side rebuilds the
     command from crate names.
 
   A test row on Linux can ask for valgrind (`needs valgrind`); only such a row installs it.

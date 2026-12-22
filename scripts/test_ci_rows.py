@@ -52,6 +52,18 @@ class Rules(unittest.TestCase):
                   self.row(crates=["--config=x"]), self.row(crates=[]), self.row(crates=["a"], features=["--tests"])):
             self.bad(R.checked, r, "check")
 
+    def test_a_joint_push_has_its_limit(self):
+        rows = {"one": self.row(kind="one", name="one 1", args=["test", "-p", "a", "--lib", "--", "t"]), "check": self.row(crates=["a"])}
+        for kind, most in (("one", 8), ("check", 12)):
+            with tempfile.TemporaryDirectory() as d:
+                for n in (1, most, most + 1):
+                    with open(os.path.join(d, "rows.json"), "w", encoding="utf-8") as f:
+                        json.dump({"rows": [rows[kind]] * n}, f)
+                    if n <= most:
+                        self.assertEqual(len(R.load(d, kind)), n)
+                    else:
+                        self.bad(R.load, d, kind)
+
     def test_a_red_names_its_tests_and_nothing_else_does(self):
         r = self.row(kind="red", name="red 1", args=["test", "-p", "a"])
         self.bad(R.checked, r, "rows")
