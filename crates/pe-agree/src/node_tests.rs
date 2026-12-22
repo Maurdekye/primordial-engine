@@ -3418,6 +3418,48 @@ fn a_joiner_s_reads_leave_out_a_back_stamped_entry_right_past_its_base_head() {
     }
 }
 
+/// (M3 A8, 1c-1; @neon-reviewer) A joiner held a kick, stamped below the base it then starts from, before it had one: the
+/// image it takes lacks the kick, and nothing in that image's heads shows it. The node names the kick's frame as a change
+/// of who is a member, once, so the joiner's replica signs nothing without it. A base whose heads name the kick, and a
+/// later re-base that folds it again, name nothing. Red with a re-base that reports none: the joiner signed frames that
+/// lack the kick.
+#[test]
+fn a_joiner_told_of_a_kick_before_its_base_names_it_when_it_starts_without_it() {
+    use pe_seams::EntrySource;
+    for in_the_image in [false, true] {
+        let keys = TestKeys::new(4714, 3);
+        let line = LineId::origin();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
+        let mut node = Node::awaiting_base(cfg, Box::new(keys.signer(2)), Box::new(keys.clone()), HostTime(0));
+        let mut a = EntryBuilder::new(&keys, 0);
+        let mut es: Vec<pe_seams::SignedEntry> =
+            (0..5u64).map(|i| a.next(Class::Input, Frame(100 + i), Bytes::from_static(b"a"))).collect();
+        let kick = pe_seams::Remove { key: keys.key(1), reason: pe_seams::RemoveReason::Admin }.encode();
+        es.push(a.next(Class::Protocol, Frame(200), kick));
+        let bytes = crate::codec::encode(&crate::codec::Wire::Entries(es.clone()));
+        node.receive(keys.key(0), Lane::Action, &bytes, HostTime(5_000_000_000)).expect("taken");
+        assert_eq!(node.take_members_from(), None, "nothing is linked before the base");
+        let last = &es[if in_the_image { 5 } else { 4 }];
+        let head = pe_seams::ChainHead {
+            chain: last.entry.chain,
+            author: last.entry.author,
+            seq: last.entry.seq,
+            entry: last.id(),
+        };
+        let table: Vec<(MemberKey, u32)> = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+        node.rebase(crate::JoinBase { frame: Frame(240), table: table.clone(), heads: vec![head] });
+        let changed = node.take_changed_from().expect("a new base is a change");
+        let want = (!in_the_image).then_some(Frame(200));
+        assert_eq!(node.take_members_from(), want, "the kick in the image: {in_the_image}");
+        assert!(want.is_none_or(|w| changed <= w), "with the change it came with: {changed:?}");
+        let known = node.member_changes().expect("a node can tell");
+        assert_eq!(known.contains(&(es[5].entry.chain, 6)), !in_the_image, "{known:?}");
+        node.rebase(crate::JoinBase { frame: Frame(230), table, heads: vec![head] });
+        assert_eq!(node.take_members_from(), None, "folded again, the kick is no news");
+    }
+}
+
 /// The short set's bound (@fable-reviewer's Low 1 on 57f74a198): a spill-less node nobody takes changes from, its
 /// hold at its byte cap, marks every frame its trim removes short. That set must stay bounded (1,024 frames), and
 /// each frame in it still answers `None`; past the bound every frame below `kept_from` answers `None`, as any could be

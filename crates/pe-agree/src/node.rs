@@ -725,6 +725,8 @@ pub struct Node {
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
     changed_from: Option<Frame>,
+    /// (M3 A8, 1c-1) The lowest frame whose membership entries changed since [`EntrySource::take_members_from`] was read.
+    members_from: Option<Frame>,
     kept_from: Frame,
     /// The frame this node started from (genesis, or a joiner's join cut E), for good: below it no spill serves.
     started_at: Frame,
@@ -815,8 +817,9 @@ pub struct Node {
     /// the `RefCell`, as the read is `&self`). Kept past the frame's trim: a chain goes on past them long after.
     ///
     /// A late `Admit` below `kept_from` serves entries whose frames are trimmed: their marks stand until the re-run
-    /// reads those frames. That hides nothing: the `Admit` is a change from its stamp, and the replica signs no record
-    /// above an unresolved change, so by the time it signs again the re-run has read them.
+    /// reads those frames. That hides nothing: the `Admit` changes the membership from its stamp
+    /// ([`EntrySource::take_members_from`]), and the replica signs no record above such a change until its re-run is in,
+    /// so by the time it signs again the re-run has read them.
     ///
     /// Cleared with the fold at a re-base, which judges every frame linked past the base's heads again. Ranges, so its
     /// size and a count go by the times an author was out, not by what it wrote meanwhile.
@@ -1400,7 +1403,7 @@ impl Node {
         // The fold starts at the imported world's table at the base (the fold's base rule); every membership entry at
         // or above it that this node holds is folded again as its chain is predicted below.
         self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
-        self.gov_at.clear();
+        let known = std::mem::take(&mut self.gov_at);
         // (The trim) The floors and checkpoints the range jobs read from are re-set below (@engine-architect).
         self.range_jobs.clear();
         self.held_at.clear();
@@ -1457,6 +1460,13 @@ impl Node {
             self.repredict(key);
         }
         self.quiet_present = false;
+        // (M3 A8, 1c-1; @neon-reviewer) What was folded again is no news, but a membership entry this node held and had
+        // never linked is: a joiner's log holds a late kick below its base that the imported world lacks, and nothing in
+        // that world's heads shows it.
+        let new = |f: &Frame, es: &[SignedEntry]| es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)));
+        if let Some(f) = self.gov_at.iter().find(|(f, es)| new(f, es)).map(|(f, _)| *f) {
+            self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
+        }
         // (Row 5) Chains that don't link through what they held before: a gap below the old base. The present set
         // stays as before until they do, and their fetch starts at once (no gap wait).
         let short: BTreeMap<ChainKey, u64> = targets.into_iter().filter(|(k, seq)| self.linked_seq(k) < *seq).collect();
@@ -1595,6 +1605,7 @@ impl Node {
             horizon_high: std::cell::Cell::new(None),
             keep_tail: None,
             changed_from: None,
+            members_from: None,
             kept_from: start,
             started_at: start,
             held_below: [BTreeMap::new(), BTreeMap::new()],
@@ -3765,6 +3776,11 @@ impl Node {
         }
         let was = self.gov_at.remove(&f).unwrap_or_default();
         let mut changed = false;
+        // (M3 A8, 1c-1) Reported below the fold's base too, where the fold takes nothing in (a joiner's late kick); not
+        // for a re-base, which folds again what is known and reports the rest itself.
+        if now != was && !self.quiet_present {
+            self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
+        }
         if now != was {
             for e in was.iter().filter(|e| !now.contains(e)) {
                 changed |= self.fold.remove(e).is_some();
@@ -5667,6 +5683,15 @@ impl EntrySource for Node {
         self.held_short[1] = std::mem::take(&mut self.held_short[0]);
         self.held_short_over = [false, self.held_short_over[0]];
         self.changed_from.take()
+    }
+
+    fn take_members_from(&mut self) -> Option<Frame> {
+        self.members_from.take()
+    }
+
+    /// What each frame's set held of them ([`Node::fold_frame`]), below the fold's base too.
+    fn member_changes(&self) -> Option<BTreeSet<(pe_seams::ChainId, u64)>> {
+        Some(self.gov_at.values().flatten().map(|e| (e.entry.chain, e.entry.seq)).collect())
     }
 
     /// The lowest, over every present member and every chain of it held here, of the stamp its contiguous prefix

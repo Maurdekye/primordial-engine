@@ -98,7 +98,7 @@ use crate::players;
 use crate::reach_probe::{self, ReachProbe};
 use crate::rerun::{Job, RerunCounts, RerunDone};
 use crate::ring::{Policy, Ring};
-use crate::vector::Vector;
+use crate::vector::{Stepped, Vector};
 use crate::world::{BodyStateRow, HandRow, PhysicsSettings, ShapePart, ShapeRow, Unbuildable, WorldModel, apply_order};
 
 /// The replica's settings. Only `cut_every` follows from world state (the world's cut interval); the rest are local.
@@ -381,7 +381,7 @@ pub(crate) struct FrameStep {
     /// The entries applied, in apply order.
     ids: Vec<EntryRef>,
     /// The same entries as (chain, seq, id), for the state's [`Vector`].
-    heads: Vec<(ChainId, u64, EntryRef)>,
+    heads: Vec<Stepped>,
     /// The bodies the local member's own entries interacted with in this frame (3.4).
     mine: Vec<ObjectId>,
     /// Track R's observer (`ReplicaImpl::reach`): on for a live step with an observer, and whether it shadows.
@@ -397,6 +397,16 @@ pub(crate) struct FrameStep {
 
 /// The most states [`ReplicaImpl::hold_at`] looks at, newest first: each costs an `entries_past` walk, and one a re-step.
 const HOLD_TRIES: usize = 16;
+
+/// (M3 A8, 1c-1) How far back, in seconds, a pending late entry must lie for a donor to serve its live line over it. Whoever
+/// takes such an image lacks the entry and fetches its history, so for a short re-run it waits for the swap instead.
+const OVER_LATE_S: u64 = 10;
+/// (M3 A8, 1c-1; @engine-architect) The switch of the serving half: whether a member offers a joiner its world over a
+/// pending late re-run. Off, joiners wait for the re-run's swap as before, and the signing half stays. It must be off in
+/// a release until a joiner takes the merged world in one piece (1c-4): until then it fetches everything since the
+/// absence began at the ordinary rate, so it is in step only about as long after it joins as the absence was.
+#[doc(hidden)]
+pub const SERVE_OVER_LATE: bool = true;
 
 /// (M2 F6 E, @engine-architect's ruling on the donor's tick) The set cursor's mark spacing: [`ReplicaImpl::set_at`]
 /// folds at most this many frames less one from a mark. One `Vector` per this many frames over the tail window.
@@ -692,12 +702,15 @@ struct SigState {
     /// The heads' set digest, taken once when the record is made: `sig_points` compares every record's with what was
     /// signed on each call (@fable-reviewer's F1c M2).
     digest: Hash,
+    /// (M3 A8, 1c-1) The state's vector, for [`ReplicaImpl::exact`]. `None` for an import's own frame: its heads are the
+    /// signer's.
+    vector: Option<Vector>,
 }
 
 impl SigState {
     fn new(heads: Vec<ChainHead>, root: Option<Hash>) -> SigState {
         let digest = digest_of(&heads);
-        SigState { heads, root, digest, holes: Vec::new() }
+        SigState { heads, root, digest, holes: Vec::new(), vector: None }
     }
 }
 
@@ -842,6 +855,12 @@ impl EntrySource for SetSource<'_> {
     }
     fn take_changed_from(&mut self) -> Option<Frame> {
         None
+    }
+    fn take_members_from(&mut self) -> Option<Frame> {
+        None
+    }
+    fn member_changes(&self) -> Option<BTreeSet<(ChainId, u64)>> {
+        self.0.member_changes()
     }
     fn horizon(&self) -> Option<Frame> {
         self.0.horizon()
@@ -2008,6 +2027,22 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The lowest frame a late entry was reported at since the job started: the swap's records from it up are
     /// installed.
     rerun_low: Frame,
+    /// (M3 A8, 1c-1) While a change waits on a re-run, nothing at or above the lowest one is signed or served: one of them
+    /// shows in no state's heads. It is this replica's own and no entry's (its member's code commit, or a module); or it
+    /// changes who is a member ([`EntrySource::take_members_from`]); or a fork's choice took a chain off a branch the
+    /// live line had stepped ([`Self::left_path`]), noted as the source reported it, since the source prunes the place
+    /// long before a long re-run ends. Stays until none waits
+    /// ([`Self::full_hold_from`]), so another change's wait is held with it: a wait, never a wrong signature.
+    full_hold: bool,
+    /// (M3 A8, 1c-1) The queued follow-up brings in a change of who is a member that the running job was fed without: the
+    /// live line may have taken it inline, but the job's swap puts a copy without it in its place, so from that swap to
+    /// the follow-up's everything is held ([`Self::full_hold`]; @neon-reviewer).
+    followup_members: bool,
+    /// (M3 A8, 1c-1) The stamps of the changes of who is a member that my world lacks: below my last import, they start no
+    /// re-run, and wait for the history fetch that brings them in. They show in no state's heads (what a kick keeps out
+    /// counts as held places), so nothing is signed until that fetch's swap or another import (@engine-architect,
+    /// @neon-reviewer). Each has its entry in `lacked`, which serving reads.
+    lacked_members: BTreeSet<Frame>,
     /// R2 (the re-sim frame budget, replica.md 4.4): the lowest change at or above the floor sent to the job instead of
     /// an inline rollback, while the live line lacks it. A cut whose entries differ from the live line's at or above it
     /// holds the late entries and is the job's ([`Self::rerun_root`]). It ends at the job's swap, which replaces the
@@ -2432,6 +2467,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rerun_held_floor: None,
             cv_lacks_late: None,
             rerun_low: Frame(u64::MAX),
+            full_hold: false,
+            followup_members: false,
+            lacked_members: BTreeSet::new(),
             catchup: VecDeque::new(),
             catchup_stalled: false,
             catchup_counted: false,
@@ -2673,6 +2711,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// P6: the running job ended (swapped in, stale, or run to the present): the changes it passed over start one
     /// follow-up job, from the lowest.
     fn start_followup(&mut self) {
+        self.followup_members = false;
         if let Some(f) = self.rerun_followup.take() {
             self.followup_start = true;
             self.rerun_late = true;
@@ -2964,6 +3003,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 Installed::Done => {
                     self.resims.swapped(installing.elapsed(), self.reached.0.saturating_sub(self.frame.0));
                     self.reruns.swaps += 1;
+                    // (M3 A8, 1c-1) The copy may lack a change of who is a member that came behind its feed, though the
+                    // line it replaced had it (@neon-reviewer). It may bring in a branch the source has left since the
+                    // job was fed it: no report noted that, as the live line hadn't stepped it.
+                    self.full_hold |= self.followup_members || self.left_path(source);
+                    self.read_lacked_members(source);
                     self.start_followup();
                 }
                 Installed::Twin => {
@@ -3644,6 +3688,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // base on, so the new history lacks only what is stamped below it past the image's heads.
             let (base, heads) = (h.base, &self.import_heads);
             self.lacked.retain(|(ch, seq, stamp)| *stamp < base && heads.get(ch).is_none_or(|x| *seq > *x));
+            // `lacked_members` is read again after the swap, with the source ([`Self::read_lacked_members`]).
         }
         // The swap ends a late pose's preview, and what the previewed stretch left below T goes with it: its live
         // roots and transfers, which `reuse_live_root` would otherwise hand a cut there once unmarked, and its flagged
@@ -3676,7 +3721,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 match self.absolute_heads(v) {
                     Some(heads) => {
                         let holes = self.sig_holes(*f, v);
-                        self.sig_heads.insert(*f, SigState { holes, ..SigState::new(heads, Some(*root)) });
+                        let vector = Some(v.clone());
+                        self.sig_heads.insert(*f, SigState { holes, vector, ..SigState::new(heads, Some(*root)) });
                     }
                     // (@fable-reviewer's Low 1 on F1b's fixes) The old record there goes too: the floor's fill would
                     // pair its heads with this pass's root.
@@ -4009,6 +4055,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.ring.pin(pins.into_iter().filter(|p| *p <= floor));
         }
         self.rerun_low = Frame(u64::MAX);
+        self.full_hold = false;
+        self.followup_members = false;
         self.deferred = None;
         self.copy_line = None;
         self.swap_exact = false;
@@ -5370,6 +5418,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         pe_seams::sig_interval(self.config.sig_every, self.config.cut_every)
     }
 
+    /// (M3 A8, 1c-1) Whether record `s`, at or above a pending late entry, may be signed: its state is the set its heads
+    /// name ([`Self::exact`]). An import's own record is its signer's.
+    fn vouched(&self, s: &SigState, source: &dyn EntrySource) -> bool {
+        s.vector.as_ref().is_none_or(|v| self.exact(v, source))
+    }
+
     /// (M2 F6 E) Where a state with vector `v` lacks an entry below one of its chains' heads: the count of stepped
     /// entries short of the head's seq, counted from the import's head on that chain.
     /// (M2 F6 E, @engine-architect's condition 2) A hole that keeps signatures waiting for `T_join` (30 s) or more is
@@ -5428,6 +5482,81 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .collect()
     }
 
+    /// (M3 A8, 1c-1; @engine-architect's rule on the design) Whether a state with vector `v` holds exactly the set its
+    /// heads name on `source`'s path, late entries or not: a state that only lacks a late entry past a chain's head says
+    /// so itself, as its head there is lower, so it can be signed and served while the re-run that brings the entry in
+    /// runs. For each chain it stepped:
+    /// - every unbroken run lies on the path: its last entry is the path's at that seq, and each entry names the one
+    ///   stepped before it. A chain is hash-linked, so that pins them all. It fails for a branch a fork's choice left,
+    ///   also one with the winning branch's later entries stepped on top;
+    /// - what it stepped and the places the source doesn't serve on purpose (void, or held by the member filter) make up
+    ///   the head's seq. It fails for an entry missing below the head, and for one stepped before a late void or kick
+    ///   took it out.
+    ///
+    /// A source that can't tell its path ([`EntrySource::path_id`]'s default) makes every answer `false` for a state that
+    /// stepped an entry. An import nothing was stepped on is the state its signer signed. It says nothing
+    /// of a change that is no entry's, of one that changes who is a member, or of a switched branch the source has pruned
+    /// since: [`Self::full_hold`] does.
+    fn exact(&self, v: &Vector, source: &dyn EntrySource) -> bool {
+        let import: &[ChainHead] = match v.base() {
+            None => &[],
+            Some(r) if self.import_root == Some(r) => &self.import_chain_heads,
+            Some(_) => return false,
+        };
+        v.chains().all(|(chain, m)| {
+            let base = import.iter().find(|h| h.chain == *chain);
+            let from = base.map_or(0, |h| h.seq);
+            let Some(author) = self.chain_authors.get(chain).copied().or_else(|| base.map(|h| h.author)) else {
+                return false;
+            };
+            let on_path = |seq: u64, id: EntryRef| match source.path_id(chain, &author, seq) {
+                pe_seams::PathAt::Entry(e) => e == id,
+                // No longer kept by id. The path there can't have changed since the source could still name it: a fork's
+                // choice is followed only within `REFORK_WINDOW_S`, inside what the source keeps, and one that left what
+                // the live line stepped was noted as it was reported ([`Self::left_path`], a full hold).
+                pe_seams::PathAt::Pruned => true,
+                // Unknown, or past the path's end: not vouched for.
+                _ => false,
+            };
+            // Each missing place is one the source leaves out, and as many are left out in all as are missing: so the
+            // places left out are the missing ones, and no applied entry stands in for one (@neon-reviewer).
+            let out = |after: u64, through: u64| {
+                source.voided_on(chain, after, through) + source.held_on(chain, after, through)
+            };
+            let lead = (m.first > from + 1).then(|| (from + 1, m.first - 1));
+            m.linked
+                && m.first > from
+                && on_path(m.seq, m.entry)
+                && v.ends(chain).iter().all(|(seq, id)| on_path(*seq, *id))
+                && base.is_none_or(|h| on_path(h.seq, h.entry) && (m.first > from + 1 || m.first_prev == Some(h.entry)))
+                && lead.iter().chain(v.gaps(chain)).all(|&(a, b)| out(a - 1, b) == b - a + 1)
+                && m.count + out(from, m.seq) == m.seq.saturating_sub(from)
+        })
+    }
+
+    /// (M3 A8, 1c-1) Whether the source's path has left what the live line stepped on some chain: another entry lies at
+    /// the end of one of its unbroken runs. Asked as each change is reported, while the source still keeps the place by
+    /// id. (`REFORK_WINDOW_S`, 60 s: a fork's choice is followed only that far back; the source keeps 5 s more.)
+    fn left_path(&self, source: &dyn EntrySource) -> bool {
+        // Past the path's end too: the winning branch may be shorter so far, and what the live line stepped was on the path
+        // once (@neon-reviewer).
+        let left =
+            |chain: &ChainId, author: &MemberKey, seq: u64, id: EntryRef| match source.path_id(chain, author, seq) {
+                pe_seams::PathAt::Entry(e) => e != id,
+                pe_seams::PathAt::Beyond => true,
+                pe_seams::PathAt::Pruned | pe_seams::PathAt::Unknown | pe_seams::PathAt::Start => false,
+            };
+        // The import's own heads too: the first entries stepped on it name them.
+        let based = self.vector.base().is_some_and(|r| self.import_root == Some(r));
+        let base = self.import_chain_heads.iter().filter(|_| based);
+        base.into_iter().any(|h| left(&h.chain, &h.author, h.seq, h.entry))
+            || self.vector.chains().any(|(chain, m)| {
+                let Some(author) = self.chain_authors.get(chain) else { return false };
+                let mut ends = self.vector.ends(chain).iter().copied().chain([(m.seq, m.entry)]);
+                ends.any(|(seq, id)| left(chain, author, seq, id))
+            })
+    }
+
     /// (M2 F1) The absolute heads of a state with vector `v` (design note 2.2): the import's heads under it, then each
     /// chain's last stepped entry. `None` for a vector based on a state other than my last import, whose heads I don't
     /// hold.
@@ -5454,7 +5583,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return;
         };
         let holes = self.sig_holes(at, &self.vector);
-        self.sig_heads.insert(at, SigState { holes, ..SigState::new(heads, root) });
+        let vector = Some(self.vector.clone());
+        self.sig_heads.insert(at, SigState { holes, vector, ..SigState::new(heads, root) });
         self.trim_sig_heads();
     }
 
@@ -5618,35 +5748,57 @@ impl<W: WorldModel> ReplicaImpl<W> {
             .collect();
         // (M2 F6 E, @world-chunks; vote_holds' successor) No signature at or above a module activation this runner
         // doesn't hold yet: `replay_late_modules` replaces the root there once the module is built.
-        // (M2 F6 E, @engine-architect's row 5 window) Nor at or above a late entry the live line lacks: the live line
-        // applies the same chain's later entries, so its heads there name the late ones (a head's seq implies every
-        // seq below it) while its root lacks them, and a member that has them signs the same digest with another root
-        // (Desynced). The swap's passed records, or the live line's steps after it, record those frames again. Not above a
-        // lost change (@engine-architect): nothing will bring it in, so the live line's root there is the truth, and a
-        // Desynced from it, or pe-app's catch-up for a lost re-run when its set lags the others' (S1 finding 3), starts
-        // the repair. A job that ends without a swap lifts the hold.
-        let held_from = self.first_unvouched(false, false);
+        // (M2 F6 E, @engine-architect's row 5 window; narrowed by M3 A8, 1c-1) Nor, at or above a late entry the live
+        // line lacks, where the live line applies the same chain's later entries: its heads there name the late ones (a
+        // head's seq implies every seq below it) while its root lacks them, and a member that has them signs the same
+        // digest with another root (Desynced). Nor where it applied what the source has since taken out, or a fork's
+        // other branch. The swap's passed records, or the live line's steps after it, record those frames again. A
+        // record above the late entry that holds exactly the set its heads name ([`Self::exact`]: the late entry is past
+        // its chain's head there) is signed: a member that has the entry signs another digest, so the pair reads
+        // catching up, and two members that both wait for it compare. Nor at or above any pending change while one
+        // of them shows in no state's heads ([`Self::full_hold`]). Not above a lost change (@engine-architect): nothing will bring it
+        // in, so the live line's root there is the truth, and a Desynced from it, or pe-app's catch-up for a lost
+        // re-run when its set lags the others' (S1 finding 3), starts the repair. A job that ends without a swap lifts
+        // the hold.
+        let late = self.pending_late_low();
+        self.full_hold &= late.is_some();
+        // Nor above a change of who is a member that my world lacks below its import.
+        let lacked = self.lacked_members.first().copied();
+        let held_from = [self.module_holds().0, self.full_hold_from(), lacked].into_iter().flatten().min();
         let window_low = held_from.map_or(window_low, |h| window_low.min(h));
         // A record over a hole the source hasn't declared void waits: the swap of the re-run that brings the entry in
         // records the frame again, or the source declares it void later. One standing past `T_join` counts once.
         let open = |s: &SigState| s.holes.iter().any(|h| !h.filled(source));
-        let waiting: Vec<(Frame, Hole)> = (self.sig_heads.range(..window_low))
+        // One at or above a pending late entry isn't stale: the re-run under way is what fills it.
+        let settling = late.map_or(window_low, |l| window_low.min(l));
+        let waiting: Vec<(Frame, Hole)> = (self.sig_heads.range(..settling))
             .filter(|(_, s)| open(s))
             .flat_map(|(f, s)| s.holes.iter().filter(|h| !h.filled(source)).map(|h| (*f, h.clone())))
             .collect();
         self.note_stale_holes(&waiting);
         let mut due: Vec<Frame> = (self.sig_heads.range(..window_low))
             .filter(|(_, s)| !open(s))
-            .map(|(f, _)| *f)
-            .filter(|f| {
+            .filter(|(f, _)| {
                 let tenth = f.0.is_multiple_of(10 * n);
                 match self.sig_signed.get(f) {
                     None => true,
                     Some(_) if !changed.contains(f) => false,
-                    Some(_) => tenth || settled(*f),
+                    Some(_) => tenth || settled(**f),
                 }
             })
+            .map(|(f, _)| *f)
             .collect();
+        // Last, as it walks every chain: only the records otherwise due, oldest first, and none past the first that
+        // fails. The records of one line extend each other, and what fails one fails every later one: a missing place,
+        // an applied one now held, a broken link and a run's end off the path are all still there (@engine-architect).
+        if let Some(l) = late {
+            let failed = due
+                .iter()
+                .copied()
+                .filter(|f| *f >= l)
+                .find(|f| self.sig_heads.get(f).is_some_and(|s| !self.vouched(s, source)));
+            due.retain(|f| failed.is_none_or(|x| *f < x));
+        }
         // (S1, step 3 of @coordinator-opus's ruling on @engine-architect's and @fable-reviewer's shape) More than ten
         // first-time records owed at once (a member back from an outage): only the newest and the multiples of 10 x N
         // are signed, and the rest count as covered, as re-signs are above (only with the record's own root: none is
@@ -6034,6 +6186,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if let Some(past) = source.entries_past(&cut.heads, c) {
             self.lacked.extend(past);
         }
+        self.read_lacked_members(source);
         // The imported state was stepped by its sources with every module: nothing of mine below it is left.
         self.missing_from.clear();
         self.module_gone.clear();
@@ -6184,6 +6337,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub fn hold_within(&mut self, at_or_below: Frame, at_least: Option<Frame>, source: &dyn EntrySource) -> HoldAt {
         self.cancel_hold();
         self.release_images();
+        if let Some(held) = self.hold_over_late(at_or_below, at_least, source) {
+            return held;
+        }
         // (S2 v1.37) No swapped hold here: it is re-stepped only on the hold thread (fable's 3), so without one a join
         // ask inside a replaced span waits for T's release, as before.
         let (candidates, ..) = match self.hold_candidates(at_or_below, at_least, false, false, source) {
@@ -6364,6 +6520,57 @@ impl<W: WorldModel> ReplicaImpl<W> {
         Ok((candidates, near, swapped))
     }
 
+    /// (M3 A8, 1c-1) The newest of [`Self::over_late_candidates`] that can be held: asked first, as the late entry would
+    /// hold every ask below it for as long as its re-run runs. It needs no set of the source's, so it never waits for
+    /// the set cursor. `None`: the ask is answered as without it, with an older state or a wait, never refused for this
+    /// (@engine-architect).
+    fn hold_over_late(
+        &mut self,
+        at_or_below: Frame,
+        at_least: Option<Frame>,
+        source: &dyn EntrySource,
+    ) -> Option<HoldAt> {
+        if !SERVE_OVER_LATE {
+            return None;
+        }
+        let over = self.over_late_candidates(at_or_below, at_least, source);
+        let found = over.into_iter().find_map(|(f, held, vector)| self.try_hold(f, held, vector, source));
+        found.map(|(f, root, heads)| HoldAt::Held(f, root, heads))
+    }
+
+    /// (M3 A8, 1c-1) The live line's states above a pending late entry, newest first, at most
+    /// [`HOLD_TRIES`]: each a keyframe whose state is exactly the set its heads name ([`Self::exact`]), so the image
+    /// says what it leaves out, and whoever takes it notes that as lacked. Empty with nothing pending, with a pending
+    /// change of this replica's own, with a late entry less than [`OVER_LATE_S`] back, or where the other terms of [`Self::image_bound`] (an entry my world lacks, a lost
+    /// re-run, a module, my own preview) hold the bound at or below the late entry: those say nothing in the heads.
+    fn over_late_candidates(
+        &self,
+        at_or_below: Frame,
+        at_least: Option<Frame>,
+        source: &dyn EntrySource,
+    ) -> Vec<(Frame, Option<Hash>, Vector)> {
+        let far = u64::from(self.rate.hz()).saturating_mul(OVER_LATE_S);
+        let long = |late: &Frame| !self.full_hold && self.frame.0.saturating_sub(late.0) >= far;
+        let Some(late) = self.pending_late_low().filter(long) else { return Vec::new() };
+        let (pending, gone) = self.module_holds();
+        let lacked = self.lacked.iter().map(|(_, _, stamp)| *stamp).min();
+        let other = [pending, gone, self.unvouched_preview_from(), self.rerun_lost, lacked].into_iter().flatten().min();
+        let bound = at_or_below.min(self.frame).min(other.map_or(self.frame, |f| Frame(f.0.saturating_sub(1))));
+        let low = late.max(self.base_frame()).max(at_least.unwrap_or(Frame(0)));
+        let mut found = Vec::new();
+        let mut at = Some(bound);
+        while found.len() < HOLD_TRIES
+            && let Some(f) = at
+            && let Some((k, key)) = self.ring.at_or_before(f).filter(|(k, _)| *k > late && *k >= low)
+        {
+            if !self.replaced_at(k) && !key.set && self.exact(&key.vector, source) {
+                found.push((k, None, key.vector.clone()));
+            }
+            at = k.0.checked_sub(1).map(Frame);
+        }
+        found
+    }
+
     /// (S2 v1.37) Whether [`Self::hold_seed`] has a base for a swapped hold at `g`: a swapped-in copy's saved state at
     /// or below `g`, or a live kept state at or below it outside the span, whose vector is the set's below its frame.
     /// Whether the source still keeps the entries from there up is the seed's to find.
@@ -6454,6 +6661,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         vector: &Vector,
         source: &dyn EntrySource,
     ) -> Option<Vec<ChainHead>> {
+        // (M3 A8, 1c-1) Above a pending late entry the live line isn't the source's set, and its heads say so: it is
+        // served as the smaller set it is, exactly ([`Self::over_late_candidates`]).
+        if held.is_none() && self.pending_late_low().is_some_and(|late| f > late) {
+            return self.exact(vector, source).then(|| self.absolute_heads(vector)).flatten();
+        }
         // (M2 F6 E, @engine-architect) A kept state's vector must be the source's set below its frame: a key whose
         // vector misstates its set would serve a state under the wrong heads. Held roots were checked when held.
         if held.is_none() && self.set_at(f, source).is_none_or(|set| set != *vector) {
@@ -6500,6 +6712,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         self.cancel_hold();
         self.release_images();
+        if let Some(held) = self.hold_over_late(at_or_below, at_least, source) {
+            return held;
+        }
         let (candidates, near, swapped) = match self.hold_candidates(at_or_below, at_least, true, true, source) {
             Ok(found) => found,
             Err(HoldAt::Pending) => {
@@ -6822,6 +7037,27 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.rerun_followup,
         ];
         late.into_iter().flatten().min()
+    }
+
+    /// (M3 A8, 1c-1; @engine-architect) Which of the entries my world lacks change who is a member, read again from
+    /// `lacked`: at an import, at a history job's swap, and when such a change below my import is reported (the report
+    /// names only the lowest). What a fork's choice took out below the import is no entry I lack, and nothing would ever
+    /// bring it in: it holds nothing. From a source that can't tell, every entry my world lacks counts: a wait, never a
+    /// wrong signature.
+    fn read_lacked_members(&mut self, source: &dyn EntrySource) {
+        if self.lacked.is_empty() {
+            self.lacked_members.clear();
+            return;
+        }
+        let known = source.member_changes();
+        let changes =
+            |(chain, seq, _): &&(ChainId, u64, Frame)| known.as_ref().is_none_or(|k| k.contains(&(*chain, *seq)));
+        self.lacked_members = self.lacked.iter().filter(changes).map(|(_, _, stamp)| *stamp).collect();
+    }
+
+    /// (M3 A8, 1c-1) The lowest pending change while one of them holds everything above ([`Self::full_hold`]).
+    fn full_hold_from(&self) -> Option<Frame> {
+        self.pending_late_low().filter(|_| self.full_hold)
     }
 
     /// (M2 F1) The frame signatures' counts: signature frames passed without a record, records dropped for a root that
@@ -7550,7 +7786,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.scratch_records.insert(id, (record, Seen::of(e)));
             }
             acc.ids.push(id);
-            acc.heads.push((e.entry.chain, e.entry.seq, id));
+            acc.heads.push(Stepped { chain: e.entry.chain, seq: e.entry.seq, entry: id, prev: e.entry.prev });
             self.chain_authors.entry(e.entry.chain).or_insert(e.entry.author);
             if let Some(r) = acc.reads.as_mut().filter(|_| !fx.is_empty()) {
                 let t = std::time::Instant::now();
@@ -8998,6 +9234,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.sig_counts.dropped += 1;
             }
             self.late_module_from = Some(self.late_module_from.map_or(first, |l| l.min(first)));
+            self.full_hold = true;
             self.rerun_change(first, source);
             if let Some(runner) = self.runner.as_deref() {
                 self.missing_from.retain(|m, _| !runner.holds(m));
@@ -10050,6 +10287,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         if let Some(f) = changed {
             self.drop_set_marks_above(f);
         }
+        let members = source.take_members_from().filter(|_| changed.is_some());
         // The history horizon (P2): clamped to the largest given, a lower one counted; never above this advance's
         // change.
         let given = source.horizon();
@@ -10177,6 +10415,20 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
                 }
             }
         }
+        // (M3 A8, 1c-1) After the change is routed, so one an inline roll-back took holds nothing. Who is a member changed
+        // below where the live line now steps from: it goes on without the change, which shows in no state's heads (what
+        // a late kick keeps out counts as held places, @engine-architect). Or the source left a branch it still holds.
+        if members.is_some_and(|m| m < self.frame) || (changed.is_some() && self.left_path(&*source)) {
+            self.full_hold = true;
+        }
+        // One the source names (the default answer, the first frame, lies below the change it came with and names none).
+        let named = members.filter(|m| changed.is_some_and(|f| f <= *m));
+        if named.is_some_and(|m| self.import_at.is_some_and(|j| m < j)) {
+            self.read_lacked_members(&*source);
+        }
+        // Behind what the running job was fed, though the live line may have taken it: the job's copy lacks it.
+        self.followup_members |= self.rerun.is_some()
+            && members.is_some_and(|m| m < self.rerun_fed && self.rerun_followup.is_some_and(|g| g <= m));
         self.replay_late_modules(&mut out, &*source);
         self.end_late_module_hold();
         // A late `Move` the coalescer holds back is previewed before the live line steps on, so the body takes it in
@@ -10200,6 +10452,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             // (M2 F6 E, @engine-architect) Below the floor the frames from the commit up go through a re-run, as any
             // change below the floor does; the live line rolls back to the floor at most.
             if c < self.rollback_floor() {
+                self.full_hold = true;
                 self.rerun_change(c, &*source);
             }
             let to = c.max(self.rollback_floor());
@@ -10266,6 +10519,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             }
         }
         self.rerun_tick(present, &*source);
+        // Nothing waits on a re-run any more: nothing is held, whatever change comes next (@neon-reviewer).
+        self.full_hold &= self.pending_late_low().is_some();
+        self.followup_members &= self.rerun_followup.is_some();
         // The re-run counts as this advance left them, its job's start, report or end included (@neon-reviewer).
         if let Some(r) = self.l4log.as_deref_mut() {
             r.reruns(self.reruns);
@@ -12452,6 +12708,217 @@ mod f6e_tests {
         r.rerun_followup = None;
         r.end_late_module_hold();
         assert_eq!(r.late_module_from, None, "the fallback: no re-run left");
+    }
+}
+
+/// (M3 A8, 1c-1) [`ReplicaImpl::exact`] by itself: from an import's heads, against a source that can't answer, and its
+/// cost over a long absence.
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+    use crate::mock::{MockClock, MockWorld};
+    use pe_seams::PathAt;
+
+    /// A source that knows only its chains' paths.
+    #[derive(Default)]
+    struct Paths {
+        path: BTreeMap<(ChainId, u64), EntryRef>,
+        /// At or below this seq it names no entry any more.
+        pruned: u64,
+        /// It can't tell at all.
+        blind: bool,
+        /// The seqs its member filter holds, on any chain, as inclusive ranges.
+        held: Vec<(u64, u64)>,
+        /// And seq 1 of this chain.
+        also_held: Option<ChainId>,
+        /// The membership entries it holds.
+        members: BTreeSet<(ChainId, u64)>,
+    }
+
+    impl EntrySource for Paths {
+        fn entries_at(&self, _: Frame) -> Option<&[SignedEntry]> {
+            Some(&[])
+        }
+        fn kept_from(&self) -> Frame {
+            Frame(0)
+        }
+        fn take_changed_from(&mut self) -> Option<Frame> {
+            None
+        }
+        fn member_changes(&self) -> Option<BTreeSet<(ChainId, u64)>> {
+            Some(self.members.clone())
+        }
+        fn held_on(&self, on: &ChainId, after: u64, through: u64) -> u64 {
+            let held: u64 =
+                self.held.iter().map(|(a, b)| (through.min(*b) + 1).saturating_sub((after + 1).max(*a))).sum();
+            held + u64::from(self.also_held == Some(*on) && after == 0 && through >= 1)
+        }
+        fn path_id(&self, chain: &ChainId, _: &MemberKey, seq: u64) -> PathAt {
+            if self.blind {
+                return PathAt::Unknown;
+            }
+            if seq <= self.pruned {
+                return PathAt::Pruned;
+            }
+            self.path.get(&(*chain, seq)).map_or(PathAt::Beyond, |id| PathAt::Entry(*id))
+        }
+    }
+
+    fn replica() -> ReplicaImpl<MockWorld> {
+        let rate = SimRate::DEFAULT;
+        let config = ReplicaConfig::new(rate, Duration::from_millis(133), Arc::new(MockClock::new(rate)));
+        ReplicaImpl::new(MockWorld::new(DomainId(0), rate), config).expect("a replica")
+    }
+
+    fn id(chain: u8, seq: u64) -> EntryRef {
+        EntryRef(Hash::of("exact_tests", &[&[chain][..], &seq.to_le_bytes()[..]].concat()))
+    }
+
+    fn chain(n: u8) -> ChainId {
+        ChainId(Hash([n; 32]))
+    }
+
+    fn step(n: u8, seq: u64) -> Stepped {
+        Stepped { chain: chain(n), seq, entry: id(n, seq), prev: (seq > 1).then(|| id(n, seq - 1)) }
+    }
+
+    /// After an import the runs and the sum start from its heads (@engine-architect's point on 1c-1): entries 4 and 5 on a
+    /// base whose head is 3 are exact, with nothing asked about 1 to 3 but the head; a first entry that names another 3
+    /// isn't, also once the source has pruned that place; nor is one with 4 missing.
+    #[test]
+    fn a_state_on_an_import_is_checked_from_the_import_s_heads() {
+        let mut live = replica();
+        let (root, author) = (Hash([9; 32]), MemberKey([1; 32]));
+        live.import_root = Some(root);
+        live.import_chain_heads = vec![ChainHead { chain: chain(1), author, seq: 3, entry: id(1, 3) }];
+        live.chain_authors.insert(chain(1), author);
+        let mut source = Paths { path: (3..=5).map(|q| ((chain(1), q), id(1, q))).collect(), ..Paths::default() };
+        let on = |stepped: Vec<Stepped>| {
+            let mut v = Vector::based_on(root);
+            v.fold_frame(Frame(20), stepped);
+            v
+        };
+        let whole = on(vec![step(1, 4), step(1, 5)]);
+        assert!(live.exact(&whole, &source));
+        assert!(!live.exact(&on(vec![step(1, 5)]), &source), "4 is missing");
+        let other = on(vec![Stepped { prev: Some(id(7, 3)), ..step(1, 4) }, step(1, 5)]);
+        assert!(!live.exact(&other, &source), "stepped on another 3");
+        source.pruned = 3;
+        assert!(live.exact(&whole, &source), "the base's head pruned");
+        assert!(!live.exact(&other, &source), "stepped on another 3, pruned since");
+        source.blind = true;
+        assert!(!live.exact(&whole, &source), "a source that can't tell vouches for nothing");
+    }
+
+    /// A fork's choice that leaves the import's own head is noted as it is reported, like one that leaves an entry the
+    /// live line stepped; an import's head the source no longer names is none (@engine-architect's Low). Red with the
+    /// stepped entries alone looked at.
+    #[test]
+    fn a_switch_at_the_import_s_own_head_is_noted() {
+        let mut live = replica();
+        let (root, author) = (Hash([9; 32]), MemberKey([1; 32]));
+        live.import_root = Some(root);
+        live.import_chain_heads = vec![ChainHead { chain: chain(1), author, seq: 3, entry: id(1, 3) }];
+        live.vector = Vector::based_on(root);
+        let mut source = Paths { path: [((chain(1), 3), id(1, 3))].into(), ..Paths::default() };
+        assert!(!live.left_path(&source), "on the path");
+        source.path.insert((chain(1), 3), id(7, 3));
+        assert!(live.left_path(&source), "another 3 won");
+        source.path.clear();
+        assert!(live.left_path(&source), "the winning branch ends below it");
+        source.pruned = 3;
+        assert!(!live.left_path(&source), "no longer named");
+    }
+
+    /// (@neon-reviewer) Entry 1 applied and since held (a late kick's), entry 2 missing and served, entry 3 applied: two
+    /// applied and one held make three, but the place held isn't the place missing. Red with the count alone.
+    #[test]
+    fn a_held_place_never_stands_in_for_a_missing_one() {
+        let mut live = replica();
+        live.chain_authors.insert(chain(1), MemberKey([1; 32]));
+        let mut source = Paths { path: (1..=3).map(|q| ((chain(1), q), id(1, q))).collect(), ..Paths::default() };
+        let mut v = Vector::default();
+        v.fold_frame(Frame(20), vec![step(1, 1), step(1, 3)]);
+        assert!(!live.exact(&v, &source), "2 is missing");
+        source.held = vec![(1, 1)];
+        assert!(!live.exact(&v, &source), "1 is held, 2 is missing");
+        source.held = vec![(2, 2)];
+        assert!(live.exact(&v, &source), "2 is held");
+        source.held = vec![(1, 2)];
+        assert!(!live.exact(&v, &source), "1 is held too");
+    }
+
+    /// What an import costs more for picking out the changes of who is a member from what it lacks (@engine-architect:
+    /// at most 5 ms): ten minutes of one player's own entries past the image, 36,000 of them, and 200 membership
+    /// entries at the source, one of them lacked.
+    #[test]
+    #[ignore = "a measurement (release)"]
+    fn measure_the_lacked_changes_of_members_at_an_import() {
+        let mut live = replica();
+        live.lacked = (1..=36_000).map(|q| (chain(1), q, Frame(q))).collect();
+        let members = (0..199).map(|q| (chain(2), q)).chain([(chain(1), 20_000)]).collect();
+        let source = Paths { members, ..Paths::default() };
+        let mut took: Vec<Duration> = (0..101)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                live.read_lacked_members(&source);
+                assert_eq!(live.lacked_members, BTreeSet::from([Frame(20_000)]));
+                t.elapsed()
+            })
+            .collect();
+        took.sort();
+        println!("lacked changes of members, 36000 entries lacked: median {:?}, longest {:?}", took[50], took[100]);
+    }
+
+    /// What the check costs over an hour's absence at 8 players (@engine-architect's ask): 300 records kept (10 min of
+    /// signature frames), 8 members with two chains each, 70 s of each current chain (8,400 entries) on the path, and
+    /// three gaps a chain. `sig_points` with one record due, an ordinary tick at a signature frame, and with all 300 due:
+    /// paid at every call while the records stay unsigned, as over a hole under a long re-run (@engine-architect).
+    #[test]
+    #[ignore = "a measurement (release)"]
+    fn measure_the_exact_check_at_8_players() {
+        let mut live = replica();
+        let n = live.sig_interval();
+        // Every place between the runs is held, and on the last chain one applied entry too: no state is exact, and that
+        // shows only in the last test of the last chain, so each check walks everything.
+        let held = vec![(11, 20), (31, 40), (51, 8_390)];
+        let mut source = Paths { held, also_held: Some(chain(15)), ..Paths::default() };
+        let mut v = Vector::default();
+        for c in 0..16u8 {
+            live.chain_authors.insert(chain(c), MemberKey([c / 2; 32]));
+            for q in 1..=8_400 {
+                source.path.insert((chain(c), q), id(c, q));
+            }
+        }
+        // Each chain stepped in four runs.
+        for (at, seqs) in [(10, 1..=10u64), (20, 21..=30), (30, 41..=50), (40, 8_391..=8_400)] {
+            v.fold_frame(Frame(at), (0..16u8).flat_map(|c| seqs.clone().map(move |q| step(c, q))).collect());
+        }
+        for i in 1..=300u64 {
+            let heads = live.absolute_heads(&v).expect("absolute");
+            let vector = Some(v.clone());
+            live.sig_heads.insert(Frame(i * n), SigState { vector, ..SigState::new(heads, Some(Hash([3; 32]))) });
+        }
+        live.frame = Frame(301 * n);
+        (live.rerun_late, live.rerun_low) = (true, Frame(60));
+        let timed = |live: &mut ReplicaImpl<MockWorld>, due: u64| {
+            live.sig_signed = (1..=300 - due)
+                .map(|i| (Frame(i * n), (live.sig_heads[&Frame(i * n)].digest, Hash([3; 32]))))
+                .collect();
+            let mut took: Vec<Duration> = (0..101)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let out = live.sig_points(Frame(301 * n), None, 64, &source);
+                    assert!(out.is_empty(), "none is exact here");
+                    t.elapsed()
+                })
+                .collect();
+            took.sort();
+            took[50]
+        };
+        for due in [0, 1, 300] {
+            println!("exact check, 8 players, 16 chains, 300 records: {due} due, median {:?}", timed(&mut live, due));
+        }
     }
 }
 

@@ -48,6 +48,8 @@ pub use costs::{CostProbe, ReplayCostSummary, ReplayCosts};
 pub use drive::{DriveReport, Driver};
 pub use logic::{ScriptRunner, Waited, event_kind};
 pub use peworld::PeWorld;
+#[doc(hidden)]
+pub use replica::SERVE_OVER_LATE;
 pub use replica::{
     AbsentBlobs, CorrectedInteraction, InteractionChecks, KeptPolicy, ReplicaConfig, ReplicaImpl, UnreadableRoots,
 };

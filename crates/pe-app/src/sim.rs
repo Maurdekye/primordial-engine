@@ -3556,8 +3556,9 @@ impl Sim {
 
     /// The join failed, saying why: the joiner quits (app.md 4). A history fetch (D) that fails isn't a failed join,
     /// and gets no message of its own (@coordinator-opus's ruling, 2026-12-09): it is any desync. The entry stays in
-    /// this member's set but not in its world, so at the next signature frames its digest matches the others' and its
-    /// root doesn't [I]: its pairs go out of sync, and the player gets the status and remedy of an out-of-sync world
+    /// this member's set but not in its world, and giving that hole up (`Agreement::give_up_hole`) puts its pairs out of
+    /// sync by itself, with no roots compared: its signatures stay held above the hole, and above a lacked change of who is
+    /// a member (M3 A8, 1c-1; @engine-architect). The player gets the status and remedy of an out-of-sync world
     /// (crate::desync). The console says why, for developers.
     fn fail_join(&mut self, why: String, now: HostTime) {
         if let Some(catchup) = self.history_check.as_ref().filter(|c| c.take.is_some()).map(|c| c.catchup) {
@@ -9830,6 +9831,8 @@ pub(crate) mod tests {
         pub(crate) spike: ByLink<(i64, i64, i64)>,
         /// Messages sent, for the jitter's sequence.
         sent: Arc<std::sync::atomic::AtomicU64>,
+        /// What each member's replica counts, by its key ([`Damaged::seen`]); a member's later game replaces the earlier.
+        seen: Arc<std::sync::Mutex<BTreeMap<MemberKey, Seen>>>,
     }
 
     impl Hub {
@@ -10328,6 +10331,12 @@ pub(crate) mod tests {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             }
+        }
+        fn take_members_from(&mut self) -> Option<Frame> {
+            self.inner.take_members_from()
+        }
+        fn member_changes(&self) -> Option<std::collections::BTreeSet<(pe_seams::ChainId, u64)>> {
+            self.inner.member_changes()
         }
         fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
             self.inner.void_reason(entry)
@@ -12191,6 +12200,25 @@ pub(crate) mod tests {
     impl JoinSet {
         /// Founder `i`, its hands sweeping, on an 8-ball pit.
         fn founder(&self, i: usize, hook: Option<Box<dyn NetHook>>) -> Sim {
+            self.founder_with(i, hook, Arc::new(SweepHands::until(HostTime(i64::MAX))), crate::world::threaded)
+        }
+
+        /// [`counted`], its counts kept at the hub too ([`Hub::seen`]).
+        fn counted(&self, me: MemberKey, inner: ReplicaImpl<crate::fault::FaultWorld>) -> Damaged {
+            let d = counted(inner);
+            let seen = d.seen.clone().expect("counted");
+            self.hub.seen.lock().expect("the counts").insert(me, seen);
+            d
+        }
+
+        /// [`JoinSet::founder`] with its hands and its re-runs as given.
+        fn founder_with(
+            &self,
+            i: usize,
+            hook: Option<Box<dyn NetHook>>,
+            hands: Arc<dyn pe_seams::HandFeed>,
+            reruns: fn(ReplicaImpl<crate::fault::FaultWorld>) -> ReplicaImpl<crate::fault::FaultWorld>,
+        ) -> Sim {
             let me = self.keys.key(i);
             let node = pe_agree::Node::new(
                 crate::genesis::world_node(self.line, self.members.clone(), self.genesis.clone()),
@@ -12200,16 +12228,17 @@ pub(crate) mod tests {
             )
             .with_spill(Box::new(spill_log()));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let inner = crate::world::ball_pit_threaded(world, &self.members, me, RATE, self.clock.clone(), runner())
-                .expect("a replica");
+            let inner =
+                crate::world::ball_pit_reruns(world, &self.members, me, RATE, self.clock.clone(), runner(), reruns)
+                    .expect("a replica");
             Sim::new(
                 Box::new(node),
-                Box::new(counted(inner)),
+                Box::new(self.counted(me, inner)),
                 self.clock.clone(),
                 Arc::new(FrameSlot::new()),
                 Budget::new(RATE),
             )
-            .with_local(me, self.keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+            .with_local(me, self.keys.nonce(i, 0), hands)
             .with_transport(Box::new(Port::new(me, self.hub.clone())), hook)
             .with_linked(self.members.iter().copied().filter(|k| *k != me).collect())
             .with_diverge(pe_diverge::Config::default(), None)
@@ -12239,7 +12268,7 @@ pub(crate) mod tests {
             .with_runner(runner());
             let mut sim = Sim::new(
                 Box::new(node),
-                Box::new(counted(crate::world::threaded(inner))),
+                Box::new(self.counted(me, crate::world::threaded(inner))),
                 self.clock.clone(),
                 Arc::new(FrameSlot::new()),
                 Budget::new(RATE),
@@ -12303,6 +12332,134 @@ pub(crate) mod tests {
         assert!(a_sim.agree.present().contains(&b), "A counts B present");
         let pairs = a_sim.agree.pair_states();
         assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
+    }
+
+    /// Hands that sweep until a time and then aren't tracked: their player does nothing more.
+    struct HandsGoneAt(SweepHands);
+
+    impl pe_seams::HandFeed for HandsGoneAt {
+        fn hand_at(&self, hand: pe_seams::Hand, at: HostTime) -> Option<pe_seams::HandInput> {
+            if at >= self.0.until { None } else { self.0.hand_at(hand, at) }
+        }
+    }
+
+    /// (M3 A8, 1c-1) A fourth player gets in while the others merge a long absence: B is cut off from A and C for 60 s and
+    /// plays on for 55 s of them. (What it did in the last moments before the return would still be within the live
+    /// worlds' roll-back when it comes, and go in at once above all the rest: no heads could then name what such a state
+    /// leaves out, and D would wait.) B's actions reach A and C at once, and their re-runs over them take about 9 s of
+    /// scripted time (the jobs step on the simulation thread, 8 frames a tick). A admits D a second into that. D is in
+    /// while both re-runs still run, on a state that leaves B's late actions out and says so; once they are merged,
+    /// everyone is in step, D included, later than the others: it fetches the whole minute from before its world, every
+    /// author's, at the ordinary rate. (Its replica counts each of those as below its horizon, `horizon_violations`: the
+    /// horizon stays at the first world's frame while the fetch goes back below it.) Red before 1c-1: no member offered a
+    /// state above the late actions until its re-run was in, so D waited for all of it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_fourth_player_joins_while_the_others_merge_a_long_absence() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(43, 4);
+        let ids = [keys.key(0), keys.key(1), keys.key(2), keys.key(3)];
+        let [a, c, b, d] = ids;
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in ids {
+            for to in ids.into_iter().filter(|to| *to != from) {
+                hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+            }
+        }
+        let s = |secs: i64| HostTime(secs * 1_000_000_000);
+        let (gone, back) = (s(5), s(65));
+        for (from, to) in [(a, b), (b, a), (c, b), (b, c)] {
+            hub.dark.lock().expect("the dark windows").insert((from, to), (gone.0, back.0));
+        }
+        let admit = pe_seams::Admit::new(d, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(s(66), admit)].into_iter().collect();
+        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+        let mut members = vec![a, c, b];
+        members.sort();
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let mut founders: Vec<Sim> = [0, 1, 2]
+            .map(|i| {
+                let hands: Arc<dyn pe_seams::HandFeed> = if i == 2 {
+                    Arc::new(HandsGoneAt(SweepHands::until(s(60))))
+                } else {
+                    Arc::new(SweepHands::until(HostTime(i64::MAX)))
+                };
+                set.founder_with(i, if i == 0 { hook.take() } else { None }, hands, crate::world::on_sim_thread)
+            })
+            .into();
+        let mut d_sim: Option<Sim> = None;
+        // When D was in, and whether A's and C's re-runs still ran then; when each of the two was last seen running one.
+        let mut joined: Option<(u64, [bool; 2])> = None;
+        let mut merging = [0u64; 2];
+        // Since when every pair is in step at every member, D's own included, at a frame at most 4 s back (the newest a
+        // pair can have compared is a little over 3 s back: the readmission row's bound).
+        let mut in_step: Option<u64> = None;
+        let end = 170 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for sim in &mut founders {
+                sim.tick(now).expect("ticked");
+            }
+            let running = [0, 1].map(|i| founders[i].replica.rerun_status().job.is_some());
+            for i in [0, 1] {
+                if running[i] {
+                    merging[i] = f;
+                }
+            }
+            if let Some(d_sim) = &mut d_sim {
+                let _ = d_sim.tick(now);
+                if joined.is_none() && !d_sim.joining() && d_sim.join_failed().is_none() {
+                    joined = Some((f, running));
+                }
+                // D's own jobs run on threads of their own.
+                if d_sim.replica.rerun_status().job.is_some() {
+                    pace_while_open();
+                }
+            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                d_sim = Some(set.joiner(3, a, 0, stamp, now));
+            }
+            if f.is_multiple_of(hz) && joined.is_some() {
+                let near =
+                    |s: &pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > f);
+                let all = founders.iter().chain(&d_sim).all(|s| s.agree.pair_states().iter().all(|p| near(&p.state)));
+                in_step = if all { in_step.or(Some(f)) } else { None };
+            }
+        }
+        let d_sim = d_sim.expect("A wrote D's Admit");
+        println!(
+            "fourth player: Admit {:?}; D in at {joined:?}; A and C last re-ran at {merging:?}; in step {in_step:?} of {end}; failed {:?}",
+            written.lock().expect("the written entries"),
+            d_sim.join_failed()
+        );
+        for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &founders[2]), ("D", &d_sim)] {
+            println!("{who}: re-runs {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
+        }
+        assert_eq!(d_sim.join_failed(), None, "D's join failed");
+        let (at, running) = joined.expect("D got in");
+        // With the offering half switched off D waits for a re-run's end, as on main.
+        let during = pe_replica::SERVE_OVER_LATE;
+        assert_eq!(running.iter().all(|r| *r), during, "D in at {at}, the re-runs last seen at {merging:?}");
+        for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &founders[2]), ("D", &d_sim)] {
+            assert!(sim.agree.present().contains(&d), "{who} counts D present");
+            let runs = sim.replica.rerun_status();
+            assert!(runs.job.is_none(), "{who} still re-runs at the end");
+            assert_eq!((runs.lost, runs.jobs_failed, runs.jobs_no_base), (None, 0, 0), "{who} lost a re-run");
+            let me = sim.local_member().expect("a member");
+            let faults = hub.seen.lock().expect("the counts")[&me].lock().expect("the counts").faults;
+            assert_eq!(faults, 0, "{who} counted a fault");
+            // The newest frame a pair can have compared is a little over 3 s back (the readmission row's bound).
+            let out: Vec<_> = (sim.agree.pair_states().into_iter())
+                .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end))
+                .collect();
+            assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+        }
     }
 
     /// (F5 owed row 4, @fable-reviewer) A kick isn't a ban (@coordinator-opus's ruling 2026-12-09, condition 2): B

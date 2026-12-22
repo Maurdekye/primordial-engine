@@ -1918,7 +1918,8 @@ ruling 3). The calls, and what the replica does behind each:
   budget refill of 4, with a margin for jitter), after `finalize`. The
   interval is pe-agree's `sig_every` (pe-app sets the replica's from `NodeConfig`), rounded to the cut grid by both;
   the replica's grid is fixed at its start, so after a rate change its frames are refused and counted
-  (`AgreeStats::sig_own_off_grid`). Empty by default.
+  (`AgreeStats::sig_own_off_grid`). While a late entry's re-run runs, only a state that is exactly the set its heads
+  name is returned at or above the entry (divergence.md 3.1). Empty by default.
 - **`sig_counts()`** (S2 v1.22; M2 F1) is what kept this machine's own signature frames from being signed, counted
   since its start: frames passed without a record (heads that couldn't be made absolute), records dropped for a root
   that can't be had, and set roots refused for a state that wasn't the set asked for. This machine's figures, never

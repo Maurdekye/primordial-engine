@@ -688,7 +688,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   pending in E's state, and could activate before B's build ends; B then holds its start until it has it (the held
   start, next). So a world with scripts takes joins at any n, as one without does (the interim refusal of
   2026-11-29, `SCRIPTS_PAST_TWO`, is gone) [V: crate::join's `a_world_with_scripts_takes_a_join_with_two_players_in`].
-- **The held start** (divergence.md 4.5; @coordinator-opus's ruling (b) 2026-11-29, semantics agreed with
+- **The held start** (divergence.md 4.2; @coordinator-opus's ruling (b) 2026-11-29, semantics agreed with
   @diverge-eng): after its import, B steps nothing while its replica's `vote_holds()` names a frame at or below E, a
   module active there that its runner lacks. Its imported world is published meanwhile, so the build service loads
   what it lacks, and the console says "Joining: loading this world's scripts before stepping…". The final log from
