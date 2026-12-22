@@ -595,3 +595,154 @@ fn column_generations_move_with_every_change_and_never_repeat_across_branches() 
     s.mk(3);
     assert_ne!(s.column_gens(ComponentId::NODE).1, n);
 }
+
+/// What a store that kept nothing between passes makes of `s`: the same bytes in a new store.
+fn passed_afresh(s: &SimStore) -> (usize, u64) {
+    let mut fresh = new_store();
+    fresh.restore(&pe_sim::Snapshot::from_bytes(&s.snapshot().to_bytes(), s.registry()).unwrap()).unwrap();
+    (fresh.maintain_transforms(), fresh.state_hash())
+}
+
+/// A maintenance pass on `s`, checked against [`passed_afresh`]. Returns its count.
+fn pass(s: &mut SimStore) -> usize {
+    let want = passed_afresh(s);
+    let n = s.maintain_transforms();
+    assert_eq!((n, s.state_hash()), want);
+    n
+}
+
+/// Between passes the store keeps which objects have a frame. An object can get or lose its frame with no write to its
+/// own `Transform`: it or a parent of its is moved, or a parent gets or loses a `Transform`. Each time the next pass
+/// must see it: a root 5 km out is rebased into its chunk, the same row under a frame is not.
+#[test]
+fn a_maintenance_pass_sees_a_frame_gained_or_lost_without_a_write() {
+    let far = Transform::local([5000.0, 0.0, 0.0]);
+    let chunk = |s: &SimStore, o| s.get::<Transform>(o).unwrap().chunk[0];
+    let mut s = new_store();
+    // A frame, an object with no Transform under it, and a far object under that.
+    let (frame, group, child) = (s.mk(1), s.mk(1), s.mk(1));
+    s.insert(frame, Transform::IDENTITY).unwrap();
+    s.set_parent(group, Some(frame), None).unwrap();
+    s.set_parent(child, Some(group), None).unwrap();
+    s.insert(child, far).unwrap();
+    assert_eq!(pass(&mut s), 0, "under a frame it stays as it is");
+    assert_eq!(pass(&mut s), 0);
+    let under = s.clone();
+
+    // Its parent is moved out of the frame.
+    s.set_parent(group, None, None).unwrap();
+    assert_eq!(pass(&mut s), 1, "the group moved: a root now");
+    assert_eq!(chunk(&s, child), 4);
+
+    // A rollback to before the move, and the move again: the same state, and the same as with other moves in between.
+    let first = s.state_hash();
+    let mut again = under.clone();
+    assert_eq!(pass(&mut again), 0, "back under its frame");
+    again.set_parent(group, None, None).unwrap();
+    assert_eq!((pass(&mut again), again.state_hash()), (1, first));
+
+    // The same through a snapshot's restore into the store that has passed since.
+    s.restore(&under.snapshot()).unwrap();
+    assert_eq!((pass(&mut s), chunk(&s, child)), (0, 0));
+
+    // The object itself is moved.
+    s.set_parent(child, None, None).unwrap();
+    assert_eq!((pass(&mut s), chunk(&s, child)), (1, 4));
+
+    // The frame loses its Transform, and gets it back.
+    let mut s = under.clone();
+    assert!(s.remove::<Transform>(frame).unwrap());
+    assert_eq!((pass(&mut s), chunk(&s, child)), (1, 4), "no frame left above it");
+    let mut s = under.clone();
+    assert!(s.remove::<Transform>(frame).unwrap());
+    s.insert(frame, Transform::IDENTITY).unwrap();
+    assert_eq!((pass(&mut s), chunk(&s, child)), (0, 0));
+
+    // An import that moves it: records as another member's world has them.
+    let mut there = under.clone();
+    there.set_parent(child, None, None).unwrap();
+    let mut s = under.clone();
+    for id in [group, child] {
+        let rows = there.object_rows(id);
+        s.import_object(id, &there.node(id), &rows).unwrap();
+    }
+    assert_eq!((pass(&mut s), chunk(&s, child)), (1, 4));
+
+    // And one that removes the frame and leaves the rest as roots.
+    let mut there = under.clone();
+    there.set_parent(group, None, None).unwrap();
+    there.destroy(frame).unwrap();
+    let mut s = under;
+    s.import_remove(frame);
+    for id in [group, child] {
+        let rows = there.object_rows(id);
+        s.import_object(id, &there.node(id), &rows).unwrap();
+    }
+    assert_eq!((pass(&mut s), chunk(&s, child)), (1, 4));
+}
+
+/// A pass that finds nothing to do writes nothing, and one after any write looks again.
+#[test]
+fn a_maintenance_pass_after_a_write_looks_again() {
+    let t = ComponentId::TRANSFORM;
+    let mut s = new_store();
+    let (a, b) = (s.mk(1), s.mk(1));
+    s.insert(a, Transform::IDENTITY).unwrap();
+    s.insert(b, Transform::local([1.0, 0.0, 0.0])).unwrap();
+    assert_eq!(pass(&mut s), 0);
+    let gens = s.column_gens(t);
+    assert_eq!((pass(&mut s), s.column_gens(t)), (0, gens), "nothing written");
+    s.get_mut::<Transform>(b).unwrap().pos[0] = 2048.5;
+    assert_eq!(pass(&mut s), 1, "a write through get_mut");
+    s.column_mut::<Transform>().1[0].pos[1] = -1.0;
+    assert_eq!(pass(&mut s), 1, "one through column_mut");
+    s.insert(a, Transform::local([0.0, 0.0, 1024.0])).unwrap();
+    assert_eq!(pass(&mut s), 1, "an insert over a row");
+    assert_eq!(pass(&mut s), 0);
+    // Out of the limits and as far as a repair goes: what it leaves needs no more.
+    s.get_mut::<Transform>(a).unwrap().rot = [f32::NAN; 4];
+    assert_eq!((s.maintain_transforms(), s.maintain_transforms()), (1, 0));
+    assert_eq!(s.check_values(), Ok(()));
+}
+
+/// Random moves, writes, creations, removals, passes and rollbacks: every pass is the one a store that kept nothing
+/// would make.
+#[test]
+fn maintenance_passes_match_ones_that_keep_nothing() {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let mut s = new_store();
+    let ids: Vec<ObjectId> = (0..24).map(|_| s.mk(1)).collect();
+    let mut kept = vec![s.clone()];
+    let (mut changed, mut refused) = (0, 0);
+    for _ in 0..4000 {
+        let (a, b) = (ids[below(ids.len())], ids[below(ids.len())]);
+        let r = match below(12) {
+            0..=2 => s.set_parent(a, Some(b), None),
+            3 => s.set_parent(a, None, None),
+            4 => s.set_parent_keep_world(a, Some(b), Some(0)),
+            5 | 6 => s.insert(a, Transform::local([below(9000) as f64 - 4500.0, 0.0, 1.0])),
+            7 => s.remove::<Transform>(a).map(drop),
+            8 => s.destroy(a),
+            9 => s.create(a),
+            10 => {
+                kept.push(s.clone());
+                Ok(())
+            }
+            _ => {
+                s = kept[below(kept.len())].clone();
+                Ok(())
+            }
+        };
+        refused += usize::from(r.is_err());
+        if below(3) == 0 {
+            changed += pass(&mut s);
+        }
+    }
+    assert!(changed > 100 && refused > 100, "{changed} rows changed, {refused} operations refused");
+}
