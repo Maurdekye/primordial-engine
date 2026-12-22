@@ -2117,6 +2117,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// (v0.3.0; @coordinator-opus) A folder of eight songs just under 7 MiB is taken out of one domain and into another
+    /// whole, its pieces in the new one's store, and one undo takes it away. Each song's manifest is the longest that
+    /// travels in the change (236 bytes, blobs.md 2a), so together they are past the 1 KiB a change carried before.
+    #[test]
+    fn a_folder_of_eight_songs_is_taken_out_whole() {
+        use pe_seams::MemberKey;
+        use pe_seams::test_util::{EntryBuilder, TestKeys};
+        use pe_world::components::{File, Name, Playlist, file_kind};
+        use pe_world::file::{Manifest, take_in};
+        let store = pe_world::BlobStore::default();
+        let mut w = pe_world::World::new(1, store.clone());
+        let mut put = |id: u128, parent: Option<u128>, name: &str| {
+            let id = ObjectId::from_u128(id);
+            w.create(id, parent.map(ObjectId::from_u128), MemberKey([1; 32]), pe_world::GENESIS).unwrap();
+            w.insert(id, pe_sim::Transform::local([0.0; 3])).unwrap();
+            w.insert(id, Name { text: store.put(name.as_bytes()) }).unwrap();
+            id
+        };
+        let album = put(1, None, "Album");
+        let songs: Vec<ObjectId> = (0..8).map(|k| put(2 + k, Some(1), &format!("Song {k}.flac"))).collect();
+        // The songs differ in their last piece only, so the test holds little.
+        let start = vec![0u8; 6 << 20];
+        let mut list = Playlist::default();
+        for (k, &id) in songs.iter().enumerate() {
+            let mut bytes = std::io::Read::chain(&start[..], std::io::Read::take(std::io::repeat(k as u8 + 1), 1000));
+            let (content, len) = take_in(&mut bytes, &store).expect("taken in");
+            assert_eq!(content.len, 236);
+            w.insert(id, File { content, len, kind: file_kind::SOUND, _pad: 0 }).unwrap();
+            (list.clips[k], list.lengths[k]) = (content, 1_000_000);
+        }
+        w.insert(album, list).unwrap();
+        let piece = w.snapshot(pe_seams::Frame(0)).object_content(album, Pos::ORIGIN).expect("a copy");
+
+        let keys = TestKeys::new(1, 1);
+        let there = pe_world::BlobStore::default();
+        let mut other = pe_world::World::new(2, there.clone());
+        other.set_member(keys.key(0), pe_world::perm::ADMIN | pe_world::perm::EDIT);
+        let snap = other.snapshot(pe_seams::Frame(0));
+        let take = take_out_tx(&piece, 0, &snap, None, None).expect("a take-out change");
+        let view = pe_api::world::WorldView::new(snap.clone(), None);
+        let resolved = pe_api::resolve::resolve_tx(&view, &take, &|_| None).expect("resolved");
+        let edit =
+            pe_api::edit::to_world(&resolved, pe_world::edit::Actor::Person, &snap, None).expect("in one change");
+        // The pieces go into this machine's store with the change, for the others to fetch.
+        for b in &edit.blobs {
+            there.put(b);
+        }
+        let mut author = EntryBuilder::new(&keys, 0);
+        let mut apply = |w: &mut pe_world::World, tx: Vec<u8>| {
+            let entry = author.next(pe_seams::Class::Edit, pe_seams::Frame(0), bytes::Bytes::from(tx));
+            match w.apply_edit(pe_seams::Frame(0), &entry).0 {
+                pe_seams::Outcome::Applied { created, inverse, .. } => (created, inverse),
+                o => panic!("{o:?}"),
+            }
+        };
+        let (made, undo) = apply(&mut other, edit.tx.encode());
+        assert_eq!(made.len(), 9, "the album and its songs");
+        let got: Playlist = *other.store().get(made[0]).expect("its list");
+        assert_eq!(got, list);
+        for c in &got.clips {
+            let m = Manifest::of(&there, c).expect("its manifest");
+            assert_eq!(m.held(&there), (6 << 20) + 1000, "every piece is here");
+        }
+        apply(&mut other, undo.expect("an undo").to_vec());
+        assert!(made.iter().all(|&id| !other.store().exists(id)), "one undo takes the whole folder away");
+    }
+
     /// (@engine-architect's M1 and Low 3) A connected domain's list refuses what someone else's protected folder holds,
     /// on the list and at the pick; its note follows the domain as it comes in, arrives and goes, and a domain that has
     /// gone leaves nothing behind once another is read. Red with notes that aren't part of the revision.

@@ -2153,7 +2153,7 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
   root and an unknown id are `Unknown`.
 - **Sizes before the download:** "placeable" is the take-out's insert's own rule on the copy's blob references
   (`pe_api::edit::insert_fits`: every blob travels in the change, and its names' and carried bytes are within one
-  change's caps, 1 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
+  change's caps, 8 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
   so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy. An object that
   holds a file (a picture, a sound) is never placeable, since only members fetch a file's bytes: the list says so, its copy
   is refused `Files`, and the page says "Join this domain to take out an object with files".

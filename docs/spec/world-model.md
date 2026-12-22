@@ -491,7 +491,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   `courtyard::COURT_FLOOR_Y`), below the courtyard's lowest surface, where it catches whatever a removed piece no
   longer holds up, and the lamp hangs 3 m over the court) and then its content (further transactions on the same
   chain, built from this machine's own store and never sent, so they carry no inline bytes and the courtyard's one
-  subtree is not held to an entry's 2 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
+  subtree is not held to an entry's 16 KiB inline cap). Blob shapes are on (config item 8). The save keeps the content
   only: every root except the scenery (`home::scenery_ids`, a function of the line and seed), members' hands and
   bodies, and the domain's settings root, one holding a `Limits` or `Access` row (`World::content_roots`; in a home it
   is scenery anyway, in the plane it isn't, and no player carries it off: @coordinator-opus's ruling 12-17). Ids re-derive in each session; a save and reopen keeps every object and row, and
@@ -990,16 +990,18 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
   display and simulation alike, which covers every name (pe-api caps a name below 256 bytes). "None" and the empty
   blob are not of the class; every store answers the empty blob's reference with no bytes.
   - **In the entry:** `Transaction.inline` carries the bytes of the inline-class blobs its ops introduce, inside the
-    signed, hashed payload (7.1), in ascending order of hash, none twice, at most 2 KiB in all (`MAX_INLINE_BYTES`).
+    signed, hashed payload (7.1), in ascending order of hash, none twice, at most 16 KiB in all (`MAX_INLINE_BYTES`).
     An op introduces a blob when a `Create` row, a `SetRow` or a `SetField` of a blob field writes its reference; a
     `Copy` introduces none (its rows' blobs are on every machine that has the source). There is no dedup against
     the store: the bytes are always carried, and the store dedups by hash.
-  - **At apply:** over 2 KiB is `TooLarge { limit: 2048 }`, and a blob no op introduces is `Invalid`, on every
+  - **At apply:** over 16 KiB is `TooLarge { limit: 16384 }`, and a blob no op introduces is `Invalid`, on every
     machine alike. An applied edit puts the bytes into the machine's store; a refused one stores nothing.
   - **Two limits** (@coordinator-opus, amending the ruling's point 3, after @fable-reviewer): pe-api
-    refuses any edit over 1 KiB, predicting a forward edit's inverse at the dry run too ("split this change; undoing
+    refuses any edit over 8 KiB, predicting a forward edit's inverse at the dry run too ("split this change; undoing
     it would be too large"); pe-world's hard cap is twice that, so an inverse whose old values grew through a race
-    still fits. An undo still over 2 KiB is refused ("undo this in parts"); there is no split undo.
+    still fits. An undo still over 16 KiB is refused ("undo this in parts"); there is no split undo.
+    Until v0.3.0 the two were 1 KiB and 2 KiB. A file's manifest is of this class up to 7 MiB (236 bytes, blobs.md 2a),
+    so a folder of six 5 MB songs was refused.
   - **Undo:** an outcome's inverse carries the bytes of the blobs it restores, from the store. A delete's inverse is
     `Undelete`, which names objects, not blobs, and carries none: the tombstone keeps the rows, the tombstones are
     imported state (6.6), and the tombstone's expiry is the undo window.
@@ -1049,7 +1051,7 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     less encodes exactly as before, so no entry id or pinned root moves. An op introduces a carried blob as it
     does an inline one (a `Create` row, a `SetRow`, or a `SetField` of a `SimBlobRef` field); a `Copy` introduces
     none.
-  - **At apply:** inline-class bytes over 2 KiB, or carried bytes over 960 KiB in all (`MAX_CARRIED_BYTES`), are
+  - **At apply:** inline-class bytes over 16 KiB, or carried bytes over 960 KiB in all (`MAX_CARRIED_BYTES`), are
     `TooLarge` with that cap as the limit. A carried blob no op introduces is `Invalid`, and so is a carried reference
     an op introduces without its bytes. A display blob over 256 bytes in the list is one no op introduces, so it is
     `Invalid` too. A simulation reference an op writes that is over 960 KiB is `TooLarge { limit: MAX_CARRIED_BLOB }`:
@@ -1980,7 +1982,7 @@ pub struct Transaction {
     pub preconditions: Vec<Precondition>, // all must hold, or nothing applies
     pub ops: Vec<Op>,                     // applied in order, all or nothing
     pub blobs: Vec<BlobRef>,              // blobs this transaction introduces (3.4)
-    pub inline: Vec<Vec<u8>>,             // the inline-class ones' bytes, ascending by hash, ≤ 1 KiB (3.4)
+    pub inline: Vec<Vec<u8>>,             // the inline-class ones' bytes, ascending by hash, ≤ 16 KiB (3.4)
 }
 pub enum Op {
     Create { new: u32, parent: Target, index: Option<u32>, class: Class, rows: Vec<Row> },
@@ -2066,8 +2068,8 @@ pub enum Precondition {
 - **Inline bytes** are the payload's last section, present only when non-empty, so a transaction without them
   encodes as it did before they existed (3.4). A section that is present but empty (a count of 0) is malformed: one
   encoding per transaction.
-- **Limits** per transaction [I, to tune]: 4,096 ops, 1 MiB of payload apart from blobs, 2 KiB of inline blob bytes
-  (pe-api: 1 KiB; 3.4), 960 KiB of carried simulation blob bytes (pe-api: 768 KiB; 3.4), the whole edit within
+- **Limits** per transaction [I, to tune]: 4,096 ops, 1 MiB of payload apart from blobs, 16 KiB of inline blob bytes
+  (pe-api: 8 KiB; 3.4), 960 KiB of carried simulation blob bytes (pe-api: 768 KiB; 3.4), the whole edit within
   `MAX_EDIT_BYTES`, and 65,536 created
   objects (`MAX_NEW_OBJECTS`), counting each `Create` and every object of each `Copy`'s subtree; `Undelete`
   restores objects that were in the world before, so it does not count. Over a limit is a

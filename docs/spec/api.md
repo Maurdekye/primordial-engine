@@ -567,8 +567,8 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
 - A row of a component the domain doesn't have refuses the insert `invalid`, naming it (a folder can't go into a
   domain without folders), except a starter object's `Starter` provenance row, which is left out there.
 - **Its size.** An insert can't be split, since it takes exactly one top, so a subtree over a change's caps is refused
-  `too_large` with a message that says it can't be inserted in one change yet: 1 KiB of names in all (in practice
-  about 50 to 100 named objects), 768 KiB of meshes and hulls, and 4,096 edits (one per object, a few more for the
+  `too_large` with a message that says so: 8 KiB of names and small files' manifests in all (blobs.md 2a; in
+  practice some 400 named objects, or about 30 files of 6 to 7 MiB; it was 1 KiB until v0.3.0), 768 KiB of meshes and hulls, and 4,096 edits (one per object, a few more for the
   placement), checked before the dry run. Inserting a subtree in parts (a child subtree under a top made by an
   earlier change) is open (12).
 
@@ -1132,10 +1132,10 @@ is signed. The refusal gives `limit` and
 **Names travel inside the entry** (world-model.md 3.4; rulings). A name is at most 255
 bytes of UTF-8, so it is always of pe-world's inline class (at most 256 B), and its bytes go into the signed entry
 (`Transaction::inline`, each once, in ascending order of hash). Every machine that has the entry or the state can
-then show it. A longer name is refused `invalid` on its op. pe-api refuses a change that carries more than 1 KiB of
-names `too_large` ("split this change"), and it refuses one whose undo would carry more than 1 KiB, predicted at its
+then show it. A longer name is refused `invalid` on its op. pe-api refuses a change that carries more than 8 KiB of
+names and files' manifests `too_large` ("split this change"), and it refuses one whose undo would carry more than 8 KiB, predicted at its
 dry run from the inverse pe-world records ("undoing this change … split this change"). A delete's undo names objects
-rather than bytes, so it carries none. A `revert` may carry up to pe-world's hard cap of 2 KiB per entry, which
+rather than bytes, so it carries none. A `revert` may carry up to pe-world's hard cap of 16 KiB per entry, which
 leaves room for an inverse grown through a race. Past that cap the revert is refused `too_large`: "undo this in
 parts". There is no split undo.
 
