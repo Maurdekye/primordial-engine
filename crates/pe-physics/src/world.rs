@@ -342,6 +342,8 @@ pub struct PhysicsWorld {
     pub(crate) marks_ref: crate::grouped::MarksRef,
     /// What the last restore of a grouped keyframe left in place ([`Self::last_restore`]). Local.
     pub(crate) last_restore: crate::grouped::RestoreCounts,
+    /// Grouped saves refused for not holding each body once ([`crate::RestingCheck::refused_saves`]). Local.
+    pub(crate) refused_saves: u32,
     /// This world's identity for the marks an image carries ([`crate::grouped::Marks`]): a fresh generation. Local.
     pub(crate) world_gen: u64,
     /// A new generation ([`fresh_gen`]) whenever a static body may have been added or removed (statics can't move):
@@ -641,6 +643,7 @@ impl PhysicsWorld {
             written: crate::grouped::Written { all: true, ..Default::default() },
             marks_ref: Default::default(),
             last_restore: Default::default(),
+            refused_saves: 0,
             world_gen: fresh_gen(),
             statics_gen: fresh_gen(),
             parked_adds: 0,

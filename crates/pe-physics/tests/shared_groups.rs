@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pe_physics::{
-    BodyDesc, BodyKind, Geometry, GroupedImage, InPlace, JointDesc, JointKey, Keyframe, ObjectId, PhysicsConfig,
-    PhysicsWorld, Push, ShapeDesc,
+    BodyDesc, BodyKind, GROUPED_MIN_RESTING, Geometry, GroupedImage, InPlace, JointDesc, JointKey, Keyframe, ObjectId,
+    PhysicsConfig, PhysicsWorld, Push, ShapeDesc,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -397,4 +397,156 @@ fn a_wall_doesnt_cost_the_other_walls() {
     };
     let (few, many) = (cost(20), cost(2000));
     assert!(many < few + 8 * 6, "{few} nodes walked with 20 walls, {many} with 2,000");
+}
+
+/// With every moving body awake, the states of a world of walls are still kept by group, and a save and a restore cost no
+/// more with ten times the walls (@engine-architect's Medium: the walls weren't counted among what rests).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "as a_wall_doesnt_cost_the_other_walls")]
+fn awake_bodies_dont_make_a_state_copy_the_walls() {
+    let cost = |walls: u32| {
+        let mut pw = field(50);
+        for n in 0..walls {
+            wall(&mut pw, 10_000 + n, [f64::from(n % 100) * 3.0, 30.0, f64::from(n / 100) * 3.0], [0.5; 3]);
+        }
+        let stir = |pw: &mut PhysicsWorld| {
+            (0..50).for_each(|n| hop(pw, n));
+            pw.step(DT).unwrap();
+        };
+        stir(&mut pw);
+        let first = pw.save_keyframe(None, GROUPED_MIN_RESTING).unwrap().0;
+        let k0 = pw.save_keyframe(Some(&first), GROUPED_MIN_RESTING).unwrap().0;
+        stir(&mut pw);
+        let from = pe_core::idmap::visits();
+        let k1 = pw.save_keyframe(Some(&k0), GROUPED_MIN_RESTING).unwrap().0;
+        assert_eq!((grouped(&k0).groups.sum().awake, grouped(&k1).groups.sum().awake), (50, 50));
+        stir(&mut pw);
+        for k in [&k0, &k1] {
+            pw.restore_keyframe(k).unwrap();
+            assert_eq!(Some(pw.physics_hash().unwrap()), grouped(k).physics_hash());
+        }
+        pe_core::idmap::visits() - from
+    };
+    let (few, many) = (cost(200), cost(2000));
+    println!("{few} nodes walked with 200 walls, {many} with 2,000");
+    assert!(many < few + 8 * 6 || many < few + few / 4, "{few} nodes walked with 200 walls, {many} with 2,000");
+}
+
+/// A cube on its own, at rest, is edited to a fixed one and back, or the other way round (the game rebuilds the body under
+/// the same id). Each state holds it once, as what it is then, and going back or forward over an edit gives the state a run
+/// without rollbacks has (@engine-architect's High: the group it had stayed beside the fixed body).
+#[test]
+fn a_cube_turned_fixed_and_back_is_saved_once() {
+    const TURNED: u32 = 40;
+    let put = |pw: &mut PhysicsWorld, kind: BodyKind| {
+        if pw.has_body(oid(TURNED)) {
+            pw.remove_body(oid(TURNED)).unwrap();
+        }
+        let density = if kind == BodyKind::Static { 0.0 } else { 1.0 };
+        let shape = ShapeDesc::new(Geometry::Box { half_extents: [0.4; 3] }).with_density(density);
+        pw.add_body(oid(TURNED), &BodyDesc::new(kind, [0.0, 0.4, 200.0]).with_shape(shape)).unwrap();
+    };
+    for [first, then] in [[BodyKind::Dynamic, BodyKind::Static], [BodyKind::Static, BodyKind::Dynamic]] {
+        let build = || {
+            let mut pw = field(30);
+            put(&mut pw, first);
+            for _ in 0..90 {
+                pw.step(DT).unwrap();
+            }
+            assert!(first == BodyKind::Static || !pw.is_awake(oid(TURNED)).unwrap());
+            pw
+        };
+        let act = |pw: &mut PhysicsWorld, f: u32| {
+            match f {
+                10 | 90 => put(pw, then),
+                50 => put(pw, first),
+                _ => {}
+            }
+            if f % 25 == 3 {
+                hop(pw, 0);
+            }
+            pw.step(DT).unwrap();
+        };
+        let mut straight = build();
+        let mut hashes = vec![straight.physics_hash().unwrap()];
+        for f in 0..130 {
+            act(&mut straight, f);
+            hashes.push(straight.physics_hash().unwrap());
+        }
+
+        let mut pw = build();
+        let mut ring = vec![(0u32, pw.save_keyframe(None, 0.0).unwrap().0)];
+        for f in 0..130u32 {
+            act(&mut pw, f);
+            let now = f + 1;
+            if now % 4 == 0 {
+                let key = pw.save_keyframe(ring.last().map(|k| &k.1), 0.0).unwrap().0;
+                assert_eq!(grouped(&key).physics_hash(), Some(hashes[now as usize]), "{first:?}: the state at {now}");
+                assert_eq!(pw.check_resting(None, 1).unwrap().refused_saves, 0);
+                ring.push((now, key));
+            }
+            if now % 6 == 0 && ring.len() > 5 {
+                for back in [ring.len() - 4, ring.len() - 2] {
+                    let (at, key) = &ring[back];
+                    pw.restore_keyframe(key).unwrap();
+                    assert_eq!(pw.physics_hash().unwrap(), hashes[*at as usize], "{first:?}: back at {at} from {now}");
+                    assert!(pw.last_restore().put_back < 5, "{:?}", pw.last_restore());
+                    for g in *at..now {
+                        act(&mut pw, g);
+                        assert_eq!(pw.physics_hash().unwrap(), hashes[g as usize + 1], "{first:?}: {} again", g + 1);
+                    }
+                }
+            }
+        }
+        // From any of them to any other, forward too.
+        for i in [2, 20, 5, 30, 14, 1, 24, 3, 11, 29] {
+            let (at, key) = &ring[i];
+            pw.restore_keyframe(key).unwrap();
+            assert_eq!(pw.physics_hash().unwrap(), hashes[*at as usize], "{first:?}: over to {at}");
+        }
+    }
+}
+
+/// A ball rolls past a sleeping cube, so close that the two pair without touching, and a state saved then has them in one
+/// group. Once the ball is by, or gone, the cube's record has a contact less than that state says, though nothing wrote it
+/// and it never woke: the check during play passes over it, since the next save groups the two again (@engine-architect's
+/// High on the check).
+#[test]
+fn a_ball_that_rolled_past_is_no_fault() {
+    for deleted in [false, true] {
+        let mut pw = ground();
+        cube(&mut pw, 5, [0.0, 0.4, 0.0]);
+        for _ in 0..90 {
+            pw.step(DT).unwrap();
+        }
+        let first = pw.save_grouped(None).unwrap().0;
+        let ball = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.3 }).with_density(1.0);
+        let mut ball = BodyDesc::new(BodyKind::Dynamic, [-1.5, 0.3, 0.4 + 0.3 + 0.03]).with_shape(ball);
+        ball.linear_velocity = [1.5, 0.0, 0.0];
+        pw.add_body(oid(7), &ball).unwrap();
+        let paired = |pw: &PhysicsWorld| pw.group_of(&[oid(5)], false).unwrap().0.len() == 2;
+        let until = |pw: &mut PhysicsWorld, want: bool| {
+            for _ in 0..300 {
+                if paired(pw) == want {
+                    return;
+                }
+                pw.step(DT).unwrap();
+            }
+            panic!("paired: never {want}");
+        };
+        until(&mut pw, true);
+        let beside = pw.save_grouped(Some(&first)).unwrap().0;
+        assert_eq!(beside.group_of(oid(5)).unwrap().members.len(), 2);
+        if deleted {
+            pw.remove_body(oid(7)).unwrap();
+        } else {
+            until(&mut pw, false);
+        }
+        assert!(!paired(&pw) && !pw.is_awake(oid(5)).unwrap(), "it slept through");
+        let check = pw.check_resting(None, 6).unwrap();
+        assert_eq!((check.compared, check.wrong), (1, vec![]), "deleted: {deleted}");
+        let after = pw.save_grouped(Some(&beside)).unwrap().0;
+        assert_eq!(after.physics_hash(), Some(pw.physics_hash().unwrap()));
+        assert_eq!(after.group_of(oid(5)).unwrap().members, [oid(5)]);
+    }
 }

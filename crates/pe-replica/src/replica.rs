@@ -7711,14 +7711,16 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// One resting body a frame, going round, against the image the saved states share for it
     /// ([`PhysicsWorld::check_resting`]): a write that marked nothing would otherwise stand in every later state and its
-    /// signed value. One that differs is a fault, and the next state is saved afresh.
+    /// signed value. One that differs is a fault, and the next state is saved afresh. A grouped save refused since the
+    /// last check is one too.
     fn check_a_resting_body(&mut self) {
         match self.physics.check_resting(self.resting_at, 1) {
             Ok(c) => {
                 self.resting_at = c.next;
                 self.reruns.resting_checked += c.compared as u64;
-                self.reruns.resting_wrong += c.wrong.len() as u64;
-                self.faults += c.wrong.len() as u64;
+                let wrong = c.wrong.len() as u64 + u64::from(c.refused_saves);
+                self.reruns.resting_wrong += wrong;
+                self.faults += wrong;
             }
             Err(_) => self.faults += 1,
         }

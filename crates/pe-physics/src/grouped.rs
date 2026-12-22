@@ -335,6 +335,9 @@ pub struct RestingCheck {
     pub wrong: Vec<ObjectId>,
     /// Where to go on; `None` at the end of the round.
     pub next: Option<ObjectId>,
+    /// Grouped saves refused since the last check because they missed a body or held one twice: a fault, though what
+    /// [`PhysicsWorld::save_keyframe`] saved instead was whole and right.
+    pub refused_saves: u32,
 }
 
 /// A keyframe's moving bodies by group (E10), each group's image shared with the previous keyframe's where the group
@@ -636,7 +639,17 @@ impl PhysicsWorld {
         prev: Option<&GroupedImage>,
         every: bool,
     ) -> Result<(GroupedImage, GroupedCounts), PhysicsError> {
-        let saved = self.save_groups_inner(groups, written, prev);
+        let mut saved = self.save_groups_inner(groups, written, prev);
+        // Each body once, moving or static, whatever was kept of the state before (@engine-architect).
+        if every && let Ok((image, _)) = &saved {
+            let held = image.groups.sum().bodies + image.statics.len();
+            let bound = self.bodies.len() + usize::from(self.anchor.is_some());
+            debug_assert_eq!(held, bound, "a saved state misses a body or holds one twice");
+            if held != bound {
+                self.refused_saves += 1;
+                saved = Err(PhysicsError::InvalidValue("a saved state that misses a body or holds one twice"));
+            }
+        }
         match &saved {
             Ok((image, _)) => {
                 let step = image.step;
@@ -1005,6 +1018,8 @@ impl PhysicsWorld {
     /// - every body written since the reference;
     /// - every awake body, and every body of a sleeping set made since the oldest reference.
     ///
+    /// A static body is named only where `image` has it as a moving one (an edit fixed it since): its group there goes.
+    ///
     /// Costs what it names, and what the two maps of groups don't share.
     pub(crate) fn changed_since(&self, image: &GroupedImage) -> Option<BTreeSet<ObjectId>> {
         if self.written.all || self.marks_ref.is_empty() {
@@ -1023,9 +1038,7 @@ impl PhysicsWorld {
             let sims = &self.world.solver_sets[set as usize].body_sims;
             changed.extend(sims.iter().filter_map(|b| self.objects.get(&(b.body_id + 1)).copied()));
         }
-        changed.retain(|id| {
-            self.bodies.get(id).is_none_or(|b| self.world.bodies[(b.index1 - 1) as usize].set_index != STATIC_SET)
-        });
+        changed.retain(|&id| self.static_body(id).is_none() || image.groups.least_of(id).is_some());
         Some(changed)
     }
 
@@ -1107,7 +1120,8 @@ impl PhysicsWorld {
     /// the caller reports it. Nothing while bodies are parked.
     pub fn check_resting(&mut self, after: Option<ObjectId>, most: usize) -> Result<RestingCheck, PhysicsError> {
         self.usable()?;
-        let mut out = RestingCheck::default();
+        let refused_saves = std::mem::take(&mut self.refused_saves);
+        let mut out = RestingCheck { refused_saves, ..RestingCheck::default() };
         if self.not_parked().is_err() || self.written.all {
             return Ok(out);
         }
@@ -1128,7 +1142,10 @@ impl PhysicsWorld {
                 continue;
             }
             out.compared += 1;
-            if !self.as_saved(id, b, &g.group)? {
+            // One that differs is right all the same if another of its group doesn't rest any more: a body that rolled
+            // past took its contact along, and the next save groups them all again (@engine-architect).
+            let still = |m: &ObjectId| !self.written.has(*m) && self.slept_since(&[*m], Some(step));
+            if !self.as_saved(id, b, &g.group)? && g.members.iter().all(still) {
                 out.wrong.push(id);
             }
         }
@@ -1142,33 +1159,46 @@ impl PhysicsWorld {
         self.last_restore
     }
 
-    /// The share of moving bodies in groups whose members are all asleep and unwritten: the groups a grouped keyframe
-    /// shares now, or saves now and shares from the next keyframe on (an investment). [`Self::save_keyframe`]'s
-    /// predictor. A group is closed under the couplings, non-touching contacts included, so a pile whose islands sleep
-    /// apart but whose bodies still overlap a moving one counts as moving (the 850-ball pit, settling).
+    /// The share of the bodies that are static, or in groups whose members are all asleep, and unwritten: those a grouped
+    /// keyframe shares now, or saves now and shares from the next keyframe on (an investment). The statics count, since a
+    /// whole keyframe copies every wall whoever is awake (@engine-architect). [`Self::save_keyframe`]'s predictor. A group is
+    /// closed under the couplings, non-touching contacts included, so a pile whose islands sleep apart but whose bodies
+    /// still overlap a moving one counts as moving (the 850-ball pit, settling).
     pub fn resting_share(&self) -> Result<f64, PhysicsError> {
         let moving = self.moving_bodies();
         let groups = self.groups_of(&moving)?;
         Ok(self.regrouped_share(&Regrouped { groups, gone: None, moving: moving.len() }))
     }
 
-    /// The share of moving bodies asleep and unwritten, by body: O(bodies), no grouping. Every body of a group wholly
-    /// asleep and unwritten is one, so it bounds [`Self::resting_share`] from above: below `min_resting` the keyframe is
-    /// whole without grouping (@engine-architect's gate after @physics-2's run: the grouping pass cost about 0.46 ms a
-    /// frame in swat*4, all of it to conclude "whole").
+    /// How many static bodies there are, and how many of them nothing wrote.
+    fn resting_statics(&self) -> (usize, usize) {
+        let all = self.world.solver_sets[STATIC_SET as usize].body_sims.len();
+        let written = self.written.ids.iter().filter(|&&id| self.static_body(id).is_some()).count();
+        (all, if self.written.all { 0 } else { all - written })
+    }
+
+    /// The share of the bodies that are static or asleep, and unwritten, by body: O(bodies), no grouping. Every
+    /// body of a group wholly asleep and unwritten is one, so it bounds [`Self::resting_share`] from above: below
+    /// `min_resting` the keyframe is whole without grouping (@engine-architect's gate after @physics-2's run: the
+    /// grouping pass cost about 0.46 ms a frame in swat*4, all of it to conclude "whole").
     fn resting_bodies_share(&self) -> f64 {
         // Counted from the bodies that don't rest when every Box3D body is a bound one (or the anchor, a static), so that
         // it costs nothing for those that do.
         let held = |set: i32| self.world.solver_sets[set as usize].body_sims.len();
+        let (statics, still) = self.resting_statics();
+        let share = |moving: usize, resting: usize| match moving + statics {
+            0 => 1.0,
+            all => (resting + still) as f64 / all as f64,
+        };
         let all = self.world.body_id_pool.id_count() as usize;
         if all == self.bodies.len() + usize::from(self.anchor.is_some()) && !self.written.all {
-            let moving = all - held(STATIC_SET);
+            let moving = all - statics;
             let asleep = |set: i32| set >= FIRST_SLEEPING_SET;
             let written = (self.written.ids.iter().filter_map(|id| self.bodies.get(id)))
                 .filter(|b| asleep(self.world.bodies[(b.index1 - 1) as usize].set_index))
                 .count();
             let resting = moving - held(AWAKE_SET) - held(DISABLED_SET);
-            return if moving == 0 { 1.0 } else { (resting - written) as f64 / moving as f64 };
+            return share(moving, resting - written);
         }
         let (mut moving, mut resting) = (0usize, 0usize);
         for (&id, b) in &self.bodies {
@@ -1180,13 +1210,17 @@ impl PhysicsWorld {
                 }
             }
         }
-        if moving == 0 { 1.0 } else { resting as f64 / moving as f64 }
+        share(moving, resting)
     }
 
     /// [`Self::resting_share`], from the groups found for a save: one kept from the keyframe before rests, unwritten.
     fn regrouped_share(&self, r: &Regrouped) -> f64 {
         let kept = r.moving - r.groups.iter().map(Vec::len).sum::<usize>();
-        if r.moving == 0 { 1.0 } else { (kept + self.resting_in(&r.groups)) as f64 / r.moving as f64 }
+        let (statics, still) = self.resting_statics();
+        match r.moving + statics {
+            0 => 1.0,
+            all => (kept + self.resting_in(&r.groups) + still) as f64 / all as f64,
+        }
     }
 
     /// How many bodies are in those of `groups` that rest whole and unwritten.
@@ -1198,7 +1232,7 @@ impl PhysicsWorld {
             .sum()
     }
 
-    /// A keyframe (E10): grouped while at least `min_resting` of the moving bodies are in groups wholly asleep and
+    /// A keyframe (E10): grouped while at least `min_resting` of the bodies are static or in groups wholly asleep, and
     /// unwritten ([`Self::resting_share`]), sharing each such group with `prev` where `prev` holds the image its marks
     /// are relative to, and saving it afresh otherwise, to be shared from the next keyframe on; otherwise the whole
     /// image. Decided before saving, never by saving both. So a keyframe that could reuse nothing now or next time
