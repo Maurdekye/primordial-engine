@@ -631,7 +631,7 @@ pub fn build_archive_reporting(
     std::fs::create_dir_all(work_dir).map_err(io)?;
     std::fs::write(work_dir.join(WORK_MARK), "This folder is the script build service's own.\n").map_err(io)?;
     if there {
-        std::fs::remove_dir_all(&dir).map_err(io)?;
+        remove_tree(&dir).map_err(io)?;
     }
     for (path, body) in &files {
         let to = dir.join(path);
@@ -645,6 +645,28 @@ pub fn build_archive_reporting(
     check_reads(&dir, sdk, target_dir, "script", &built.sdk_dep_info)?;
     check_module(&built.wasm)?;
     Ok(built)
+}
+
+/// Deletes `dir` and what is in it. On Windows a file or folder that a process has open can't go, and one that was just
+/// ended (a build past its memory limit), or a virus scanner, may hold one a moment longer: it is tried again for up to
+/// 2 s. Without that, the next build would fail as this machine's own trouble.
+fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    // Access denied, in use by another process, and a folder not empty yet.
+    const HELD: [i32; 3] = [5, 32, 145];
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && e.raw_os_error().is_some_and(|c| HELD.contains(&c))
+                    && std::time::Instant::now() < end =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// What a module must pass before anything loads it (logic.md 4.4): at most [`MAX_MODULE_BYTES`] long, and at most
@@ -1162,6 +1184,33 @@ mod tests {
             text,
             "error: linking with `rust-lld` failed: exit code: 1\n  = note: rust-lld: error: unknown argument: --bogus-flag\n"
         );
+    }
+
+    /// A file another process still has open for a moment doesn't stop the next build. Red: the folder deleted in one try.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_in_use_for_a_moment_is_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().join(format!("pe-logic-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Shared with nobody, as a program's own files may be.
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(dir.join("held"))
+            .unwrap();
+        assert!(std::fs::remove_dir_all(&dir).is_err(), "the file isn't held");
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        super::remove_tree(&dir).unwrap();
+        assert!(!dir.exists());
+        super::remove_tree(&dir).expect("one that isn't there is no error");
+        let_go.join().unwrap();
     }
 
     #[test]
