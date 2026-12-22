@@ -567,8 +567,8 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
 - A row of a component the domain doesn't have refuses the insert `invalid`, naming it (a folder can't go into a
   domain without folders), except a starter object's `Starter` provenance row, which is left out there.
 - **Its size.** An insert can't be split, since it takes exactly one top, so a subtree over a change's caps is refused
-  `too_large` with a message that says it can't be inserted in one change yet: 1 KiB of names in all (in practice
-  about 50 to 100 named objects), 768 KiB of meshes and hulls, and 4,096 edits (one per object, a few more for the
+  `too_large` with a message that says so: 8 KiB of names and small files' manifests in all (blobs.md 2a; in
+  practice some 400 named objects, or about 30 files of 6 to 7 MiB; it was 1 KiB until v0.3.0), 768 KiB of meshes and hulls, and 4,096 edits (one per object, a few more for the
   placement), checked before the dry run. Inserting a subtree in parts (a child subtree under a top made by an
   earlier change) is open (12).
 
@@ -627,7 +627,7 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 | `not_permitted` | The world's permissions; an edit of a field a script's link drives (logic.md 3.7; `details` has `script` and `link`, and the object's `driven` lists such fields); a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
 | `protected` | V1: a protected object, for anyone but its owner (10.4); a script change whose re-key would lose data on objects its author may not edit (world-model.md 7.9) | `owner`, `action`; for a re-key, `objects` (the first 16) and `more` |
 | `held` | A held object (or an object under it) may not be deleted, nor its `Transform`, `Body`, `Shape` or parent edited, while a player holds it; other edits, such as a colour, pass (world-model.md 7.2) | `held_by` |
-| `too_large` | Past the size limits (9.3), or past the world's shape limit | `limit`; for the shape limit also `count`, the shapes the change would leave |
+| `too_large` | Past the size limits (9.3), past the world's shape limit, or a new script in a domain that has as many as it may (logic.md 4.4; refused before it is built) | `limit`; for the shape limit also `count`, the shapes the change would leave |
 | `rate_limited` | Past the principal's rate (9.3) | `retry_after_ms` |
 | `not_ready` | This machine is still catching up; or its frame clock is catching up with its own last stamp (agreement's `BelowOwnStamp`: retry in a moment) | — |
 | `compile` | A `code` op whose source does not compile on the author's machine. Only at submission: no entry is made (section 7) | `diagnostics` |
@@ -918,7 +918,9 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
 ### 7.1 The build port and the machine lane
 
 Agreed with @vdw-physics and @engine-architect. pe-api doesn't depend on pe-logic, so
-it never links the compiler or the runtime; pe-app gives it a handle to the machine's one build service.
+it never links the compiler or the runtime; pe-app gives it a handle to the session's build service. Each session's
+service builds in a folder of its own under `<identity>.b` (`0`, `1`, ..., held by the OS's lock on its `lock` file), so
+two sessions at once, or two copies of the game, never build in one folder; the modules it saves are shared.
 
 ```rust
 pub trait Builds: Send + Sync {
@@ -974,9 +976,9 @@ pub enum BuildRefused {
   attesting builds don't come through this port). A margin refusal names the margin, never `compile`. `build_ms`
   and `peak_bytes` measure the build itself at the pinned job count (logic.md 6.2b), never the time in the queue:
   an author queued behind others' attesting builds is not refused at 15 s. The service times the build itself today, so the 15 s
-  margin applies now; the 512 MiB margin applies once pe-logic reports the peak of the build's process tree (a job
-  object on Windows, `RUSAGE_CHILDREN` on Unix; @iter-bench's), and until then `peak_bytes` is `None` and no memory
-  margin is applied (@vdw-physics).
+  margin applies now; the 512 MiB margin applies to the peak of all the build's processes together, which
+  pe-logic measures on Windows and Linux. Elsewhere, and for a version the attester built first, `peak_bytes` is `None`
+  and no memory margin is applied. The scripts that ship with the game have no time margin (logic.md 6.2a item 5).
 - **Diagnostics** are rustc's JSON messages with paths remapped to `/script/...`, once pe-logic returns them
   (@iter-bench: `BuildError::Rustc { text, diagnostics }`). Until then a failure is one `rustc`
   diagnostic holding the text.
@@ -1130,10 +1132,10 @@ is signed. The refusal gives `limit` and
 **Names travel inside the entry** (world-model.md 3.4; rulings). A name is at most 255
 bytes of UTF-8, so it is always of pe-world's inline class (at most 256 B), and its bytes go into the signed entry
 (`Transaction::inline`, each once, in ascending order of hash). Every machine that has the entry or the state can
-then show it. A longer name is refused `invalid` on its op. pe-api refuses a change that carries more than 1 KiB of
-names `too_large` ("split this change"), and it refuses one whose undo would carry more than 1 KiB, predicted at its
+then show it. A longer name is refused `invalid` on its op. pe-api refuses a change that carries more than 8 KiB of
+names and files' manifests `too_large` ("split this change"), and it refuses one whose undo would carry more than 8 KiB, predicted at its
 dry run from the inverse pe-world records ("undoing this change … split this change"). A delete's undo names objects
-rather than bytes, so it carries none. A `revert` may carry up to pe-world's hard cap of 2 KiB per entry, which
+rather than bytes, so it carries none. A `revert` may carry up to pe-world's hard cap of 16 KiB per entry, which
 leaves room for an inverse grown through a race. Past that cap the revert is refused `too_large`: "undo this in
 parts". There is no split undo.
 

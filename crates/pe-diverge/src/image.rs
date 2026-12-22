@@ -75,13 +75,41 @@ pub enum ImageEvent {
     /// Joiner side: the accepted offer's import failed: the donor's fault when the root didn't match
     /// (`ImportError::RootMismatch`), a local one otherwise.
     ImportFailed { donor: MemberKey, error: pe_seams::ImportError },
-    /// Joiner side: the accepted offer's parts stopped coming partway: the donor was left as silent (the pull's
-    /// waits), no longer held the root, stayed busy, or sent parts that failed their proofs. The donor's fault, as a
-    /// root mismatch is: ask the next one.
-    Lost { donor: MemberKey, why: String },
+    /// Joiner side: the accepted offer's parts stopped coming partway, for `why`. Ask the next donor; one that went
+    /// silent or no longer held the root can be asked again.
+    Lost { donor: MemberKey, why: LostWhy },
     /// Joiner side: an import accepted only ahead of the live frame ([`Diverge::accept_ahead`]) was dropped before it
     /// went in: the live frame had reached the image's `frame`. Nobody's fault; nothing was imported.
     Overtaken { donor: MemberKey, frame: Frame },
+}
+
+/// Why an accepted image's parts stopped coming ([`ImageEvent::Lost`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostWhy {
+    /// Nothing came from the donor for the pull's waits: its game froze, or its link is dark.
+    Silent,
+    /// The donor no longer held the root: it lets a serve go when the asker's requests, or its own answers, stop for
+    /// `t_join_peer`, as after a freeze of its own.
+    NotHeld,
+    /// The donor answered `Busy` `n_busy_max` times in a row.
+    Busy,
+    /// Parts failed their proofs, were too large, or left out what the image needs: the donor's fault, as a root
+    /// mismatch is.
+    BadParts,
+    /// The pull was dropped on this side.
+    Dropped,
+}
+
+impl std::fmt::Display for LostWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LostWhy::Silent => "it went silent",
+            LostWhy::NotHeld => "it no longer held it",
+            LostWhy::Busy => "it stayed busy",
+            LostWhy::BadParts => "parts of it failed their checks",
+            LostWhy::Dropped => "the download was dropped",
+        })
+    }
 }
 
 /// The joiner's fetch on one line: the asks that stand, the donor asked last (or whose offer is in hand), its offer

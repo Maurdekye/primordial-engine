@@ -149,8 +149,26 @@ pub fn touching_closure(world: &World, seeds: &[i32]) -> (Vec<i32>, Vec<i32>) {
     closure(world, seeds, true)
 }
 
-fn closure(world: &World, seeds: &[i32], touching_only: bool) -> (Vec<i32>, Vec<i32>) {
+/// The groups holding `seeds`, each as [`group_closure`] of any of its members gives it, in the order the seeds first
+/// name them. One table of marks serves them all: groups share no non-static body.
+pub fn group_partition(world: &World, seeds: &[i32]) -> Vec<Vec<i32>> {
     let mut seen = vec![false; world.bodies.len()];
+    let mut out = Vec::new();
+    for &s in seeds {
+        let (members, _) = flood(world, &mut seen, &[s], false);
+        if !members.is_empty() {
+            out.push(members);
+        }
+    }
+    out
+}
+
+fn closure(world: &World, seeds: &[i32], touching_only: bool) -> (Vec<i32>, Vec<i32>) {
+    flood(world, &mut vec![false; world.bodies.len()], seeds, touching_only)
+}
+
+/// The bodies reached from `seeds` and not marked `seen` yet, which it marks.
+fn flood(world: &World, seen: &mut [bool], seeds: &[i32], touching_only: bool) -> (Vec<i32>, Vec<i32>) {
     let mut statics = Vec::new();
     let mut stack: Vec<i32> = Vec::new();
     for &s in seeds {
@@ -220,17 +238,19 @@ fn shape_at(world: &World, body_id: i32, place: usize) -> i32 {
 
 /// Saves the group `members` (closed, as [`group_closure`] gives it), whose records may refer to `statics`.
 pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<GroupImage, GroupError> {
-    let mut place = vec![usize::MAX; world.bodies.len()];
-    for (i, &b) in members.iter().enumerate() {
+    // Each member's place, by body id: looked up, so that a save costs its group and not the world.
+    let mut place: Vec<(i32, usize)> = members.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    place.sort_unstable();
+    let place_of = |b: i32| place.binary_search_by_key(&b, |&(m, _)| m).ok().map(|k| place[k].1);
+    for &b in members {
         let body = world.bodies.get(b as usize).filter(|body| body.id == b && body.set_index != STATIC_SET);
         if body.is_none() {
             return Err(GroupError::BadMember { body: b });
         }
-        place[b as usize] = i;
     }
     let refer = |b: i32| -> Result<GroupRef, GroupError> {
-        if place[b as usize] != usize::MAX {
-            Ok(GroupRef::Member(place[b as usize]))
+        if let Some(i) = place_of(b) {
+            Ok(GroupRef::Member(i))
         } else if world.bodies[b as usize].set_index == STATIC_SET {
             statics.iter().position(|&s| s == b).map(GroupRef::Static).ok_or(GroupError::UnlistedStatic { body: b })
         } else {
@@ -267,22 +287,34 @@ pub fn save_group(world: &World, members: &[i32], statics: &[i32]) -> Result<Gro
         let name = world.names.find_name_with_default(body.name_id, "").to_string();
         image.bodies.push(GroupBody { body: body.clone(), sim, state, shapes, name });
     }
-    for c in world.contacts.iter().filter(|c| c.contact_id != NULL_INDEX) {
-        let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
-        if place[ba as usize] == usize::MAX && place[bb as usize] == usize::MAX {
-            continue;
+    // The contacts and joints on the members' own lists, in id order, as the world's tables hold them.
+    let (mut contacts, mut joints) = (Vec::new(), Vec::new());
+    for &b in members {
+        let mut key = world.bodies[b as usize].head_contact_key;
+        while key != NULL_INDEX {
+            contacts.push(key >> 1);
+            key = world.contacts[(key >> 1) as usize].edges[(key & 1) as usize].next_key;
         }
+        let mut key = world.bodies[b as usize].head_joint_key;
+        while key != NULL_INDEX {
+            joints.push(key >> 1);
+            key = world.joints[(key >> 1) as usize].edges[(key & 1) as usize].next_key;
+        }
+    }
+    for ids in [&mut contacts, &mut joints] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    for c in contacts.iter().map(|&c| &world.contacts[c as usize]) {
+        let (ba, bb) = (c.edges[0].body_id, c.edges[1].body_id);
         image.contacts.push(GroupContact {
             contact: c.clone(),
             a: (refer(ba)?, shape_place(world, c.shape_id_a)),
             b: (refer(bb)?, shape_place(world, c.shape_id_b)),
         });
     }
-    for j in world.joints.iter().filter(|j| j.joint_id != NULL_INDEX) {
+    for j in joints.iter().map(|&j| &world.joints[j as usize]) {
         let (ba, bb) = (j.edges[0].body_id, j.edges[1].body_id);
-        if place[ba as usize] == usize::MAX && place[bb as usize] == usize::MAX {
-            continue;
-        }
         let sim = if j.set_index == AWAKE_SET {
             world.constraint_graph.colors[j.color_index as usize].joint_sims[j.local_index as usize]
         } else {

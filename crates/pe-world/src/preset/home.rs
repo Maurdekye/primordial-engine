@@ -97,7 +97,7 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     let txs = content.transactions(w.store.registry(), &blobs, Target::Root, origin, Actor::Person, "My Domain")?;
     for (k, mut tx) in txs.into_iter().enumerate() {
         // Built here from this machine's own store and never sent, like genesis: the bytes are in the store already,
-        // and an entry's inline cap (3.4, 2 KiB) bounds what travels. The courtyard's names and small meshes are one
+        // and an entry's inline cap (3.4, 16 KiB) bounds what travels. The courtyard's names and small meshes are one
         // subtree, so one transaction, and carry more than that.
         tx.inline.clear();
         let d = crate::apply::Draft { seq: k as u64 + 1, ..draft };

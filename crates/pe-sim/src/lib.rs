@@ -17,6 +17,7 @@
 
 mod column;
 pub mod hierarchy;
+mod kept;
 pub mod registry;
 pub mod schedule;
 pub mod snapshot;
@@ -26,6 +27,7 @@ pub mod unit;
 
 pub use column::RowVersion;
 pub use hierarchy::Node;
+pub use kept::KeptRows;
 pub use registry::{ColorSpace, Component, ComponentDesc, ComponentId, FieldDesc, FieldKind, Registry};
 pub use schedule::{Schedule, SystemFn, TickCtx};
 pub use snapshot::Snapshot;

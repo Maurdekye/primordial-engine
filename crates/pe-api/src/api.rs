@@ -2632,6 +2632,31 @@ mod tests {
         (asset, ids)
     }
 
+    /// logic.md 4.4: in a domain with as many scripts as it may have, a new one is refused with the reason before anything
+    /// is built, and a new version of one it has is built and accepted.
+    #[test]
+    fn a_new_script_in_a_full_domain_is_refused_before_its_build() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let mut first = [0; 32];
+        let mut fill = |w: &mut World| {
+            (first, _) = script_declaring(w, "// 0", 0, &[], true);
+            for n in 1..=255u8 {
+                script_declaring(w, &format!("// {n}"), n, &[], false);
+            }
+        };
+        let none = Arc::new(FakeBuilds(Mutex::new(vec![]), Default::default()));
+        let a = api_with(&mut fill).with_builds(none.clone());
+        let code = |id: &str| tx(json!([{"op": "code", "id": id, "source": "// one more"}]));
+        let f = a.apply(&c, code("$mine"), &dry).unwrap().refusal.expect("refused");
+        assert_eq!((f.code, f.op), (RefusalCode::TooLarge, Some(0)), "{f:?}");
+        assert!(f.message.contains("already has 256 scripts, the most it can have"), "{}", f.message);
+        assert_eq!(none.1.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was built for it");
+        let a = api_with(&mut fill).with_builds(Arc::new(Passes(Default::default())));
+        let o = a.apply(&c, code(&crate::resolve::asset_text(&first)), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+    }
+
     /// Attaches `asset` (its active version's tag) to `obj`, with a row of each of `rows` (`speed` = `speed`).
     fn attach_with(w: &mut World, chain: u8, asset: [u8; 32], obj: u128, rows: &[pe_sim::ComponentId], speed: f32) {
         use pe_world::edit::{Op, Row, Target};
