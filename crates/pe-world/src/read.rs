@@ -88,6 +88,11 @@ impl WorldSnapshot {
         self.world.pending()
     }
 
+    /// [`World::script_fits`] at this frame.
+    pub fn script_fits(&self, a: Option<&crate::script::AssetId>) -> bool {
+        self.world.script_fits(a)
+    }
+
     /// What the edit path would give `tx` from `draft` at this snapshot, changing nothing (7.6; api.md 9.2 step 3).
     /// See [`World::dry_run_draft`] for what in the outcome is provisional. `frame` is the frame the entry would be
     /// applied at, which is never before this snapshot's [`WorldSnapshot::frame`]; it only dates the tombstones a
@@ -239,6 +244,16 @@ impl WorldSnapshot {
     /// The invited list at this frame (the Private item, [`crate::components::Invited`]), in the order keys were added.
     pub fn invited(&self) -> Vec<pe_core::MemberKey> {
         self.world.invited()
+    }
+
+    /// Every player here with its name, empty without one ([`crate::World::player_names`]).
+    pub fn player_names(&self) -> Vec<(pe_core::MemberKey, &str)> {
+        self.world.player_names()
+    }
+
+    /// The name of the player whose body is `body`, if it has given one ([`crate::World::player_name`]).
+    pub fn player_name(&self, body: ObjectId) -> Option<&str> {
+        self.world.player_name(body)
     }
 
     /// How far joins and browsing reach at this frame (the network access level, [`crate::components::Access`]).

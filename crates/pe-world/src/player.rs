@@ -16,10 +16,10 @@
 use std::sync::Arc;
 
 use pe_core::{Frame, MemberKey, ObjectId, Offset};
-use pe_seams::{Outcome, Reason, SignedEntry};
+use pe_seams::{Note, Outcome, Reason, SignedEntry};
 
 use crate::apply::Footprint;
-use crate::components::{Hand, Player};
+use crate::components::{Hand, Player, PlayerName, ids};
 use crate::world::World;
 
 /// The most samples one `Move` may carry, as for a hand pack (8.1).
@@ -317,6 +317,42 @@ impl World {
             let _ = self.store.insert(body, Player { away: 0, ..p });
             fp.players.push(body);
         }
+    }
+
+    /// The name of the player whose body is `body` ([`PlayerName`]), if it has given one.
+    pub fn player_name(&self, body: ObjectId) -> Option<&str> {
+        self.store.registry().get(ids::PLAYER_NAME)?;
+        self.store.get::<PlayerName>(body).map(PlayerName::as_str).filter(|n| !n.is_empty())
+    }
+
+    /// Every player here with its body's name (empty for a body without one), by its key, in body order.
+    pub fn player_names(&self) -> Vec<(MemberKey, &str)> {
+        self.store.iter::<Player>().map(|(b, p)| (p.owner, self.player_name(b).unwrap_or(""))).collect()
+    }
+
+    /// A `SetName` input: the author's own body carries `name` from now on, or none if it is empty. `Invalid` for one
+    /// [`PlayerName::of`] refuses; `NotYourHand` for a body that isn't the author's.
+    pub(crate) fn name_input(
+        &mut self,
+        author: MemberKey,
+        body: ObjectId,
+        name: &[u8],
+        notes: &mut Vec<Note>,
+        fp: &mut Footprint,
+    ) -> Result<(), Reason> {
+        self.own_body(author, body)?;
+        let row = std::str::from_utf8(name).ok().and_then(PlayerName::of).ok_or(Reason::Invalid { field: None })?;
+        if self.player_name(body).unwrap_or("") == row.as_str() {
+            notes.push(Note::NoEffect { op: 0 });
+            return Ok(());
+        }
+        if self.store.registry().get(ids::PLAYER_NAME).is_none() {
+            crate::components::register_player_name(&mut self.store);
+        }
+        // An empty name stays as an empty row: a removal would be a second way to say "none".
+        self.store.insert(body, row).map_err(|_| Reason::Invalid { field: None })?;
+        fp.rows.push((body, ids::PLAYER_NAME));
+        Ok(())
     }
 
     /// An `Away` input (the domain browser's B3): the owner is connected but present in another domain, so its body

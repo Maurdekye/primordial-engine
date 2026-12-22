@@ -7449,6 +7449,54 @@ fn a_donor_serves_its_live_line_while_a_late_chain_s_re_run_runs() {
     assert!(held.iter().all(|(at, ..)| *at <= Frame(820)), "served over a hole: {:?}", held.last().map(|h| h.0));
 }
 
+/// (M3 A8, 1c-4) What a member tells the others of its merge: while a late chain's re-run runs, the live line has none of that
+/// chain, and names the frames still to go; once it is in, it has it all.
+#[test]
+fn the_live_line_says_what_a_re_run_has_yet_to_bring_in() {
+    let to = 1_400;
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    sign_through(&mut live, &mut s, 2, CAME, None);
+    let late = side_chain(&s, &[60, 66], &[66, 72]);
+    let chain = late[0].entry.chain;
+    let head = |l: &pe_seams::LiveLine| l.heads.iter().find(|(c, _)| *c == chain).map(|(_, seq)| *seq);
+    let before = live.live_line(&s).expect("it can tell");
+    assert_eq!((head(&before), before.pending, before.left, before.lost), (None, false, 0, false));
+    assert!(!before.heads.is_empty(), "the pit's own chains");
+    for e in late {
+        s.add(e);
+    }
+    let mut f = CAME + K;
+    live.advance(Frame(f), &mut s);
+    let during = live.live_line(&s).expect("it can tell");
+    assert!(head(&during).is_none() && during.pending && during.left > 0, "{during:?}");
+    assert!(during.restarts > before.restarts && during.lacked.is_empty(), "{during:?}");
+    // Two frames at a time: the re-run steps 8 an advance, so at 8 it would never come closer.
+    while f < to && live.live_line(&s).is_some_and(|l| l.pending) {
+        f += 2;
+        live.advance(Frame(f), &mut s);
+    }
+    let after = live.live_line(&s).expect("it can tell");
+    assert_eq!((head(&after), after.pending, after.left), (Some(2), false, 0), "at {f}");
+}
+
+/// (M3 A8, 1c-4) The driver knows from another member's report of a kick at 200 that this world lacks: nothing is signed or
+/// served from there up, until the driver says it is settled. Red with the driver's word left out.
+#[test]
+fn a_kick_known_from_a_report_stops_signing_and_serving_from_its_frame() {
+    use pe_seams::HoldAt;
+    let to = 1_000;
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    live.hold_members_from(Some(Frame(200)));
+    let held = sign_through(&mut live, &mut s, 2, CAME, None);
+    assert!(!held.is_empty() && held.keys().all(|f| *f < Frame(200)), "signed over it: {:?}", held.keys().last());
+    let offer = live.hold_within(Frame(CAME), Some(Frame(200)), &s);
+    assert!(!matches!(offer, HoldAt::Held(..)), "served over it");
+    live.hold_members_from(None);
+    let after = sign_through(&mut live, &mut s, CAME + 2, to, None);
+    assert!(after.keys().any(|f| *f > Frame(CAME)), "signs again: {:?}", after.keys().last());
+    assert!(matches!(live.hold_within(Frame(to), Some(Frame(200)), &s), HoldAt::Held(..)), "serves again");
+}
+
 /// The control: the same late entries on a chain that goes on with an entry applied on time (820). Above it the live
 /// line's head names them, so nothing is signed there until the swap.
 #[test]
