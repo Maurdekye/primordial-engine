@@ -47,5 +47,7 @@ pub use costs::{CostProbe, ReplayCostSummary, ReplayCosts};
 pub use drive::{DriveReport, Driver};
 pub use logic::{ScriptRunner, Waited, event_kind};
 pub use peworld::PeWorld;
-pub use replica::{AbsentBlobs, CorrectedInteraction, InteractionChecks, KeptPolicy, ReplicaConfig, ReplicaImpl};
+pub use replica::{
+    AbsentBlobs, CorrectedInteraction, InteractionChecks, KeptPolicy, ReplicaConfig, ReplicaImpl, UnreadableRoots,
+};
 pub use world::{Phase, WorldModel, apply_order};
