@@ -175,16 +175,16 @@ pub fn back(m: MemberKey) -> String {
 
 /// The remaining member, when pe-net lost `m`'s link for good (`Lost`: a close, or a refused redial) with no
 /// `Leave` from it in hand. `m` stays a member (nobody is removed for silence). It is back if its redial still reaches
-/// this machine (`Sim::link_up`), but a member whose process restarted can't rechain yet (agreement.md 8). Said only
+/// this machine (`Sim::link_up`). Said only
 /// once `m` is unheard on every path too (`Sim::tell_drops`). It doesn't hold a join: since M2 F6 the present set is
 /// the fold's table with every held membership entry applied (pe-agree's `refresh_present`), with no settled frame
 /// awaited, and a join ends once the joiner is in it (crate::join, step 6); v0.1.3's join guard went with the switch.
-/// Everyone who stays plays on, at any player count. A game that closed can't come back into this session yet: its key
-/// is still a member's, so its join is refused ([`crate::join::STILL_COUNTED`]). This machine can't tell a closed
-/// game from a lost path, so the line says "if" (@coordinator-opus's ruling on M3 A8, 1h).
+/// Everyone who stays plays on, at any player count. A game that closed comes back by joining again, in its old one's
+/// place (`Return`, M3 A8 1i). This machine can't tell a closed game from a lost path, so the line says "if"
+/// (@coordinator-opus's ruling on M3 A8, 1h).
 pub fn gone(m: MemberKey) -> String {
     format!(
-        "{}'s connection closed. You can keep playing. If their game closed, they can't come back to this session yet.",
+        "{}'s connection closed. You can keep playing. If their game closed, they can join again.",
         capitalized(player(m))
     )
 }
@@ -317,8 +317,7 @@ mod tests {
         let (a, b) = (MemberKey([0x0a; 32]), MemberKey([0x0b; 32]));
         assert_eq!(
             gone(m),
-            "Player abababab's connection closed. You can keep playing. If their game closed, they can't come back to \
-             this session yet."
+            "Player abababab's connection closed. You can keep playing. If their game closed, they can join again."
         );
         // The menu's note says the same in short lines, each fitting a panel row (@xr-eng's Medium).
         assert_eq!(

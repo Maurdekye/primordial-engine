@@ -194,6 +194,9 @@ fn own_row(
     per_player: Option<&Arc<dyn PerPlayer>>,
 ) -> Option<Vec<u8>> {
     let mut row = store.get_raw(c, object)?.to_vec();
+    if let Some(at) = unseen(store.registry(), c) {
+        row[at].fill(0);
+    }
     if let (Some(w), Some(desc)) = (per_player, store.registry().get(c))
         && w.any(c)
     {

@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6aba39037497e10438766b9bc2a0525a3206d373",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::a_history_no_member",
+    "sim::tests::a_joiner_",
+    "sim::tests::a_kicked_joiner",
+    "sim::tests::a_member_mid_history",
+    "sim::tests::a_member_that_gave_up",
+    "sim::tests::a_world_taken_that",
+    "sim::tests::work_done_while_away"
+   ],
+   "patch": null
+  }
+ ]
+}

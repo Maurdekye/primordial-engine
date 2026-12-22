@@ -3046,7 +3046,8 @@ fn leave(s: &mut Sim, i: usize) -> EntryRef {
     s.per_frame[i] = None;
     s.every_ms[i] = 0;
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
-    let e = s.builders[i].next_unsigned(Class::Protocol, present, Bytes::from_static(crate::LEAVE));
+    let payload = Bytes::from(pe_seams::leave_payload(&Agreement::closed_ends(&s.nodes[i])));
+    let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
     let e = s.nodes[i].submit(e).expect("own Leave refused");
     s.submitted[i].push(e.id());
     s.submitted_at[i].push(present);
@@ -3885,6 +3886,8 @@ mod scale;
 mod scale_eval;
 mod stamp_ahead;
 
+/// A member that closes its chain and starts another (M3 A8, 1c-2).
+mod chains;
 /// Frame signatures through the node (M2 F1, S3 v1.26).
 mod frame_sigs;
 /// A hostile member (M2 S1 hardening).
@@ -3893,6 +3896,8 @@ mod hostile;
 mod plausible;
 /// `Remove` (S3 v1.13).
 mod remove;
+/// A member back from a new game (M3 A8, 1i).
+mod returns;
 // v0.1.3 part 2, P2-1: no entry is late.
 mod stamps;
 // M2 F5 piece B: the announcements a joiner picks its donor by.
@@ -3905,6 +3910,10 @@ mod delivery;
 mod outage;
 // A member's own chain after a re-base (M3 A8).
 mod own_chain;
+// A re-base ahead, at a world taken (M3 A8, 1c-4).
+mod base_ahead;
+// Chains a joiner waits to get in one piece (M3 A8, 1c-4).
+mod held_chains;
 // Forks settled by entry id (M2 F4b, the design note's 5.4).
 mod forks;
 // v0.1.3 (the on-time ticks after a 5-min return, (i)): a trim bounded per tick serves every frame as before.

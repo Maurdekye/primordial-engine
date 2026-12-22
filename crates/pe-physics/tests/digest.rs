@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use pe_physics::{ObjectId, PhysicsConfig, PhysicsWorld};
+use pe_physics::{ObjectId, PhysicsConfig, PhysicsWorld, digests_taken};
 
 /// The pile, stepped with the scripted inputs up to `frames`.
 fn pile_at(frames: u64) -> Game {
@@ -24,6 +24,31 @@ fn equal_worlds_have_equal_digests() {
     let transfer = a.pw.save_transfer().unwrap();
     let c = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &transfer, &a.pw.check_hash().unwrap()).unwrap();
     assert_eq!(da, c.body_digests().unwrap());
+}
+
+/// The digests of a few named bodies are theirs among all bodies': touching or alone, awake or asleep, static or not.
+/// Only the named ones are hashed, and an id without a body gives none.
+#[test]
+fn named_bodies_digests_are_theirs_among_all() {
+    let pile = pile_at(200).pw;
+    let mut asleep = stack(3, [1, 2, 4]);
+    let top = ObjectId::from_u128(4);
+    for _ in 0..600 {
+        asleep.step(1.0 / 72.0).unwrap();
+    }
+    assert!(!asleep.is_awake(top).unwrap(), "the case: a stack at rest");
+    for pw in [pile, asleep] {
+        let all = pw.body_digests().unwrap();
+        for d in &all {
+            let before = digests_taken();
+            assert_eq!(pw.body_digests_of([d.0]).unwrap(), [*d]);
+            assert_eq!(digests_taken() - before, 1);
+        }
+        let unknown = ObjectId::from_u128(u128::MAX);
+        assert!(all.iter().all(|d| d.0 != unknown));
+        assert_eq!(pw.body_digests_of([all[2].0, unknown, all[0].0]).unwrap(), [all[2], all[0]]);
+        assert_eq!(pw.body_digests_of([unknown]).unwrap(), []);
+    }
 }
 
 #[test]

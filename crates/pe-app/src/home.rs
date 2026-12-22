@@ -87,6 +87,9 @@ pub struct Settings {
     /// save never keeps (@design-reviewer's H1): an invite lasts until an admin removes it, across openings. Written as
     /// `invited = <hex key>,<hex key>`; a key it can't read is skipped.
     pub invited: Vec<pe_seams::MemberKey>,
+    /// The home's own network level ([`crate::address::HomeReach`]): LAN and VPN until its player chooses Anyone in the
+    /// home itself. Written as `network = anyone`, only then.
+    pub reach: pe_world::components::Reach,
     /// (Remembered domains) The home's lasting domain id, which every session of it carries in its genesis record and
     /// cards: made on the first load that finds none (a new home, or one saved before ids) and kept from then on.
     /// Written as `domain = <32 hex>`.
@@ -102,6 +105,7 @@ impl Default for Settings {
             browsable: false,
             private: true,
             invited: Vec::new(),
+            reach: pe_world::components::Reach::Lan,
             domain: None,
             other: Vec::new(),
         }
@@ -134,6 +138,9 @@ impl Settings {
             let keys: Vec<String> = self.invited.iter().map(|k| crate::recent::hex32(&k.0)).collect();
             s.push_str(&format!("invited = {}\n", keys.join(",")));
         }
+        if self.reach != pe_world::components::Reach::Lan {
+            s.push_str(&format!("network = {}\n", self.reach.as_str()));
+        }
         if let Some(d) = &self.domain {
             s.push_str(&format!("domain = {}\n", d.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         }
@@ -158,6 +165,7 @@ impl Settings {
                 }
                 "browsable" => s.browsable = v == "true",
                 "domain" => s.domain = unhex16(v),
+                "network" => s.reach = pe_world::components::Reach::parse(v).unwrap_or(s.reach),
                 "private" => s.private = v != "false",
                 "invited" => {
                     s.invited = v
@@ -703,6 +711,9 @@ struct Job {
     store: Store,
     shared: std::sync::Arc<crate::api::ApiShared>,
     exclude: Vec<pe_seams::ObjectId>,
+    /// Held while `domain.toml` is read, changed and written back: the saver's thread and a caller of
+    /// [`Saver::save_now`] would otherwise each write a file without the other's setting (@design-reviewer).
+    writing: std::sync::Mutex<()>,
     /// The bytes last saved, so an unchanged home writes nothing.
     last: std::sync::Mutex<Option<Vec<u8>>>,
     /// (Q6) `domain.toml`'s browsable as last written, and whether the carry-over of it has ended
@@ -713,10 +724,22 @@ struct Job {
     /// (The Private item) `domain.toml`'s private and invited list as last written. The genesis set the world's from
     /// them, so there is no carry to wait for.
     private: std::sync::Mutex<(bool, Vec<pe_seams::MemberKey>)>,
+    /// `domain.toml`'s network level as last written, and the home's own now. Never the world's: another admin's change
+    /// holds for the session, not for the home.
+    reach: std::sync::Mutex<pe_world::components::Reach>,
+    own_reach: crate::address::HomeReach,
     /// My Domain's page for this session, which says so for as long as saving fails ([`Saver::says_on`]).
     page: std::sync::OnceLock<std::sync::Arc<crate::mydomain::Service>>,
     /// Whether the last save failed, so the page's line is this job's to take down.
     failing: std::sync::atomic::AtomicBool,
+    /// Whether what is in the home now failed to be saved; its settings alone don't count ([`Saver::unsaved`]).
+    unsaved: std::sync::atomic::AtomicBool,
+}
+
+/// The bytes a save is compared by with the last one: a song that only played on is no change, since saving it would
+/// push an older save out each time. Nor is a skip while it plays: its place is saved with the next real change.
+fn compared(c: &Content) -> Vec<u8> {
+    if c.plays() { c.at_rest().encode() } else { c.encode() }
 }
 
 impl Job {
@@ -731,24 +754,34 @@ impl Job {
         }
     }
 
-    fn save_latest(&self, why: &str) {
+    /// Saves the newest snapshot if it changed. An error says what isn't saved, objects or settings, in the page's words.
+    fn save_latest(&self, why: &str) -> Result<(), String> {
         let (_, snap) = self.shared.wait_newer(0, std::time::Duration::ZERO);
         // A setting that can't be written is said too, though no object changed (@neon-reviewer).
         let (a, b) = (self.keep_browsable(snap.browsable()), self.keep_private(snap.private(), snap.invited()));
-        let unkept = a.or(b).map(|e| format!("Your domain's settings aren't being saved: {e}"));
+        let unkept = a.or(b).or(self.keep_reach()).map(|e| format!("Your domain's settings aren't being saved: {e}"));
         let roots = snap.content_roots(&self.exclude);
         let content = match snap.content(&roots, pe_seams::Pos::ORIGIN) {
             Ok(c) => c,
             Err(e) => {
                 crate::err!("home: not saved ({why}): {e:?}");
-                return;
+                self.unsaved.store(true, std::sync::atomic::Ordering::Release);
+                let line = format!("Your changes here aren't being saved: {e:?}");
+                self.say(Some(line.clone()));
+                return Err(line);
             }
         };
-        let bytes = content.encode();
+        // Only a note on the page: a save that leaves scripts out has gone through, so the player may go on (Leave,
+        // another domain).
+        if let Some(p) = self.page.get() {
+            p.note(scripts_unsaved(content.skipped_rows));
+        }
+        let bytes = compared(&content);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_deref() == Some(bytes.as_slice()) {
-            self.say(unkept);
-            return;
+            self.unsaved.store(false, std::sync::atomic::Ordering::Release);
+            self.say(unkept.clone());
+            return unkept.map_or(Ok(()), Err);
         }
         match self.store.save(&content) {
             Ok(()) => {
@@ -756,16 +789,30 @@ impl Job {
                     0 => String::new(),
                     n => format!("; {n} script row(s) not saved yet (content keeps engine components only)"),
                 };
-                crate::out!("home: saved {} top-level object(s) ({why}){skipped}", roots.len());
+                let missing = match content.missing {
+                    0 => String::new(),
+                    n => format!("; {n} part(s) of files not here yet, saved once they are"),
+                };
+                crate::out!("home: saved {} top-level object(s) ({why}){skipped}{missing}", roots.len());
                 *last = Some(bytes);
-                self.say(unkept);
+                self.unsaved.store(false, std::sync::atomic::Ordering::Release);
+                self.say(unkept.clone());
+                unkept.map_or(Ok(()), Err)
             }
             Err(e) => {
                 crate::err!("home: not saved ({why}): {e}");
-                self.say(Some(format!("Your changes here aren't being saved: {e}")));
+                self.unsaved.store(true, std::sync::atomic::Ordering::Release);
+                let line = format!("Your changes here aren't being saved: {e}");
+                self.say(Some(line.clone()));
+                Err(line)
             }
         }
     }
+}
+
+/// What My Domain's page says while the home has scripts, `rows` rows of them, which no save keeps yet.
+fn scripts_unsaved(rows: usize) -> Option<String> {
+    (rows > 0).then(|| "Scripts in your domain aren't saved yet: they're gone once it closes.".into())
 }
 
 impl Job {
@@ -780,6 +827,12 @@ impl Job {
     fn keep_private(&self, private: bool, invited: Vec<pe_seams::MemberKey>) -> Option<io::Error> {
         let now = (private, invited);
         self.keep("private", &self.private, &crate::home::DONE, now, |s, (p, i)| (s.private, s.invited) = (p, i))
+    }
+
+    /// Writes the home's own network level into `domain.toml` when it differs from the file's.
+    fn keep_reach(&self) -> Option<io::Error> {
+        let now = *self.own_reach.lock().unwrap_or_else(|e| e.into_inner());
+        self.keep("network", &self.reach, &crate::home::DONE, now, |s, r| s.reach = r)
     }
 
     /// Writes setting `name`'s world value `now` into `domain.toml` (by `write`) when it differs from `said`, the
@@ -799,6 +852,7 @@ impl Job {
         if now == *said {
             return None;
         }
+        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         // A file that is there but can't be read is left alone; `said` stands, so the next save tries again.
         let mut s = match self.store.read_settings() {
             Ok(s) => s,
@@ -822,8 +876,8 @@ impl Job {
     }
 }
 
-/// A running home's saver: a thread that saves every [`SAVE_EVERY`] while anything changed, and a last save when the
-/// session stops.
+/// A running home's saver: a thread that saves every [`SAVE_EVERY`] while anything changed (the home's own network
+/// level at once), and a last save when the session stops.
 pub struct Saver {
     /// The home's write lock, released after the last save.
     _lock: Lock,
@@ -835,7 +889,8 @@ pub struct Saver {
 impl Saver {
     /// Starts saving the home on `line` (built with `seed`) from `shared`'s snapshots into `store`. `opened` is the
     /// content the session started from, which counts as saved. `browsable` and `private` are `domain.toml`'s values
-    /// and their carries' end flags. `lock` is the home's, held since before `opened` was read ([`Store::load`]).
+    /// and their carries' end flags; `own_reach` is the home's own network level, `domain.toml`'s now. `lock` is the
+    /// home's, held since before `opened` was read ([`Store::load`]).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         store: Store,
@@ -846,30 +901,42 @@ impl Saver {
         opened: &Content,
         browsable: (bool, std::sync::Arc<std::sync::atomic::AtomicBool>),
         private: (bool, Vec<pe_seams::MemberKey>),
+        own_reach: crate::address::HomeReach,
     ) -> std::io::Result<Saver> {
         use std::sync::atomic::{AtomicBool, Ordering};
         store.keep_opened(opened)?;
         let exclude = pe_world::preset::home::scenery_ids(line, seed).to_vec();
+        let reach = *own_reach.lock().unwrap_or_else(|e| e.into_inner());
         let job = std::sync::Arc::new(Job {
             store,
             shared,
             exclude,
-            last: std::sync::Mutex::new(Some(opened.encode())),
+            writing: Default::default(),
+            last: std::sync::Mutex::new(Some(compared(opened))),
             browsable: std::sync::Mutex::new(browsable.0),
             carried: browsable.1,
             private: std::sync::Mutex::new(private),
+            reach: std::sync::Mutex::new(reach),
+            own_reach,
             page: std::sync::OnceLock::new(),
             failing: Default::default(),
+            unsaved: Default::default(),
         });
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (j, s) = (job.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("pe-home-save".into()).spawn(move || {
             let mut next = std::time::Instant::now() + SAVE_EVERY;
+            let mut failed = false;
             while !s.load(Ordering::Acquire) {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 if std::time::Instant::now() >= next {
-                    j.save_latest("autosave");
+                    let _ = j.save_latest("autosave");
                     next = std::time::Instant::now() + SAVE_EVERY;
+                    failed = false;
+                } else if !failed {
+                    // The network level is written at once: a home set back to LAN and VPN stays so after a crash
+                    // (@design-reviewer). A failed write waits for the autosave, which tries again and says so.
+                    failed = j.keep_reach().is_some();
                 }
             }
         })?;
@@ -881,9 +948,14 @@ impl Saver {
         let _ = self.job.page.set(page);
     }
 
-    /// Saves now (a Leave, a Quit, a "Keep in My Domain").
-    pub fn save_now(&self, why: &str) {
-        self.job.save_latest(why);
+    /// Whether changes made in the home aren't being saved now.
+    pub fn unsaved(&self) -> bool {
+        self.job.unsaved.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Saves now. An error says what isn't saved, so a caller about to close the home can keep it open instead.
+    pub fn save_now(&self, why: &str) -> Result<(), String> {
+        self.job.save_latest(why)
     }
 
     /// Stops the thread, then saves the session's last state.
@@ -892,7 +964,7 @@ impl Saver {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.job.save_latest("session end");
+        let _ = self.job.save_latest("session end");
     }
 }
 
@@ -951,12 +1023,16 @@ mod tests {
             store: store.clone(),
             shared: ports.shared.clone(),
             exclude: Vec::new(),
+            writing: Default::default(),
             last: std::sync::Mutex::new(None),
             browsable: std::sync::Mutex::new(true),
             carried: carried.clone(),
             private: std::sync::Mutex::new((true, Vec::new())),
+            reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
+            own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::new(),
             failing: Default::default(),
+            unsaved: Default::default(),
         };
         let read = || store.read_settings().unwrap();
         // The carry hasn't ended (the world still says off): nothing is written.
@@ -973,6 +1049,32 @@ mod tests {
         assert_eq!((s.browsable, s.label.as_str(), s.get("future")), (false, "Robin", Some("7")));
         job.keep_browsable(true);
         assert!(read().browsable, "and back on");
+        // The home's own network level: none written while it is LAN and VPN, then the player's choice, and back.
+        use pe_world::components::Reach;
+        assert!(job.keep_reach().is_none());
+        assert_eq!((read().reach, read().encode().contains("network")), (Reach::Lan, false));
+        *job.own_reach.lock().unwrap() = Reach::Anyone;
+        assert!(job.keep_reach().is_none());
+        assert_eq!((read().reach, read().label.as_str(), read().get("future")), (Reach::Anyone, "Robin", Some("7")));
+        *job.own_reach.lock().unwrap() = Reach::Lan;
+        assert!(job.keep_reach().is_none());
+        assert_eq!(read().reach, Reach::Lan);
+        // Two threads that write different settings at once keep both: the second waits for the first's file.
+        let (reading, begun) = std::sync::mpsc::channel();
+        std::thread::scope(|t| {
+            let first = t.spawn(|| {
+                job.keep("private", &job.private, &crate::home::DONE, (false, Vec::new()), |s, (p, i)| {
+                    reading.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    (s.private, s.invited) = (p, i);
+                })
+            });
+            begun.recv().unwrap();
+            assert!(job.keep_browsable(false).is_none());
+            assert!(first.join().unwrap().is_none());
+        });
+        assert_eq!((read().private, read().browsable), (false, false), "neither is lost");
+        job.keep_browsable(true);
         // A domain.toml that is there but can't be read (here a folder) is an error, not the defaults, and the saver
         // writes nothing over it; a missing one reads as the defaults.
         fs::remove_file(dir.join(SETTINGS)).unwrap();
@@ -985,48 +1087,104 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// While a running home can't be saved (here a later version's file came in its place), its page says so, and stops
-    /// once a save goes through (@engine-architect).
-    #[test]
-    fn a_running_home_that_can_t_be_saved_says_so_on_its_page_until_it_can() {
-        let dir = temp("unsaved");
-        let store = given(dir.clone());
+    /// The page of a running home whose world is `w`, and what saves it to `store`.
+    fn saver_of(w: &pe_world::World, store: &Store) -> (std::sync::Arc<crate::mydomain::Service>, Job) {
         let line = pe_seams::LineId(pe_seams::Hash([4; 32]));
         let facts = crate::api::Facts { world_name: "Home".into(), line, rate: pe_seams::SimRate::DEFAULT, me: None };
-        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
-        w.set_frame(pe_seams::Frame(1));
-        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let ports = crate::api::Ports::new(w.snapshot(w.frame()), facts, || {});
         let page = crate::mydomain::Service::new(true, store.clone(), ports.shared.clone(), Vec::new(), None);
         let page = std::sync::Arc::new(page);
         let job = Job {
             store: store.clone(),
             shared: ports.shared.clone(),
             exclude: Vec::new(),
+            writing: Default::default(),
             last: std::sync::Mutex::new(None),
             browsable: std::sync::Mutex::new(false),
             carried: std::sync::Arc::default(),
             private: std::sync::Mutex::new((true, Vec::new())),
+            reach: std::sync::Mutex::new(pe_world::components::Reach::Lan),
+            own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::from(page.clone()),
             failing: Default::default(),
+            unsaved: Default::default(),
         };
+        (page, job)
+    }
+
+    /// A home with a script is saved without it. Its page says so for as long as it is there, and the save has still
+    /// gone through, so nobody is kept in the home for it.
+    #[test]
+    fn a_home_with_a_script_says_it_isnt_saved_and_lets_its_player_go() {
+        use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
+        let dir = temp("scripted");
+        let store = given(dir.clone());
+        let keys = pe_seams::test_util::TestKeys::new(5, 1);
+        let mut author = pe_seams::test_util::EntryBuilder::new(&keys, 0);
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_member(keys.key(0), pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        let mut run = |w: &mut pe_world::World, ops| {
+            let (label, preconditions, inline, blobs) = (None, vec![], vec![], vec![]);
+            let t = Transaction { inline, actor: Actor::Person, label, preconditions, ops, blobs };
+            let e = author.next(pe_seams::Class::Edit, w.frame(), bytes::Bytes::from(t.encode()));
+            let (o, _) = w.apply_edit(w.frame(), &e);
+            assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "refused: {o:?}");
+        };
+        let archive: bytes::Bytes = pe_api::builds::archive_of("// a script").expect("packs").into();
+        let v = pe_seams::Hash(pe_world::BlobRef::of(&archive).hash);
+        let hash = |b| pe_seams::Hash([b; 32]);
+        // A local one is there at once: nobody has to build it first.
+        let commit = Op::commit_script(AssetTarget::New(0), None, archive, hash(1), hash(2), hash(3), w.frame().0);
+        let tag = pe_world::script::tag_desc(&v);
+        let row = Row { component: tag.id(), instance: 0, bytes: vec![] };
+        run(&mut w, vec![Op::Register { components: vec![tag], modes: vec![] }, commit.as_local()]);
+        run(&mut w, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![row] }]);
+        let (page, job) = saver_of(&w, &store);
+        for _ in 0..2 {
+            assert_eq!(job.save_latest("Leave"), Ok(()), "the second time with nothing new to write");
+            assert!(page.page().status.is_some_and(|l| l.contains("aren't saved yet")));
+        }
+        // Any other lasting line stays, and what fails is said first.
+        page.warn(Some("another line".into()));
+        assert_eq!(job.save_latest("Leave"), Ok(()));
+        assert_eq!(page.page().status.as_deref(), Some("another line"));
         fs::write(dir.join(CONTENT), newer_home()).unwrap();
-        job.save_latest("autosave");
+        *job.last.lock().unwrap() = None;
+        assert!(job.save_latest("Leave").is_err());
+        assert!(page.page().status.is_some_and(|l| l.contains("aren't being saved")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// While a running home can't be saved (here a later version's file came in its place), its page says so, and stops
+    /// once a save goes through (@engine-architect).
+    #[test]
+    fn a_running_home_that_can_t_be_saved_says_so_on_its_page_until_it_can() {
+        let dir = temp("unsaved");
+        let store = given(dir.clone());
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let (page, job) = saver_of(&w, &store);
+        fs::write(dir.join(CONTENT), newer_home()).unwrap();
+        let _ = job.save_latest("autosave");
         let line = page.page().status.expect("a line");
         assert!(line.contains("aren't being saved: a newer version"), "{line}");
+        let unsaved = || job.unsaved.load(std::sync::atomic::Ordering::Acquire);
+        assert!(unsaved(), "the world says it too (Saver::unsaved)");
         assert_eq!(fs::read(dir.join(CONTENT)).unwrap(), newer_home());
         fs::remove_file(dir.join(CONTENT)).unwrap();
-        job.save_latest("autosave");
+        let _ = job.save_latest("autosave");
         assert_eq!(page.page().status, None);
-        assert!(dir.join(CONTENT).exists());
+        assert!(!unsaved() && dir.join(CONTENT).exists());
         // The same for a setting that can't be written (a folder in the file's place), with no object changed.
         fs::remove_file(dir.join(SETTINGS)).unwrap();
         fs::create_dir(dir.join(SETTINGS)).unwrap();
         job.carried.store(true, std::sync::atomic::Ordering::Release);
         *job.browsable.lock().unwrap() = !job.shared.wait_newer(0, std::time::Duration::ZERO).1.browsable();
-        job.save_latest("autosave");
+        let _ = job.save_latest("autosave");
         assert!(page.page().status.is_some_and(|l| l.contains("settings aren't being saved")));
+        assert!(!unsaved(), "what was built is saved");
         fs::remove_dir(dir.join(SETTINGS)).unwrap();
-        job.save_latest("autosave");
+        let _ = job.save_latest("autosave");
         assert_eq!(page.page().status, None);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1177,10 +1335,13 @@ mod tests {
         assert!(l.note.contains("opened the save before it (home.bin.1)"), "{}", l.note);
         assert!(l.note.ends_with(LOWERED), "{}", l.note);
         assert_lowered(&l.content, &box_);
-        crate::mydomain::keep(&store, &box_).unwrap();
+        // Asked for on the court: this fixture has no outer ground, so past its rings the plain floor, lower, counts.
+        let at = crate::mydomain::keep(&store, &box_, Some([3.0, 3.0])).unwrap();
         let saved = store.load().unwrap().content;
         let kept = saved.tops().last().unwrap();
-        let rests = box_.top_view(0).unwrap().pos[1] + OLD_COURT;
+        let ground = crate::mydomain::spot::ground_at(&saved, at[0], at[2]).expect("ground under it");
+        assert!(ground > OLD_COURT - 0.1, "on the lowered court or above it: {ground}");
+        let rests = box_.top_view(0).unwrap().pos[1] + ground;
         assert!((saved.top_view(kept).unwrap().pos[1] - rests).abs() < 1e-6, "{:?}", saved.top_view(kept));
         let _ = fs::remove_dir_all(dir);
     }
@@ -1563,7 +1724,7 @@ mod tests {
             fs::write(dir.join(BEFORE), &theirs).unwrap();
             // Something kept from another domain before My Domain opens again: the change is still to be told
             // (@engine-architect).
-            crate::mydomain::keep(&store, &pe_world::preset::home::starter()).unwrap();
+            crate::mydomain::keep(&store, &pe_world::preset::home::starter(), None).unwrap();
             let mine = Content::decode(&fs::read(dir.join(CONTENT)).unwrap()).unwrap();
             assert!(store.read().unwrap().older_played, "a session that can't write says so too");
             let l = store.load().unwrap();
@@ -1688,6 +1849,7 @@ mod tests {
             browsable: true,
             private: false,
             invited: keys.clone(),
+            reach: pe_world::components::Reach::Anyone,
             domain: Some([0x5a; 16]),
             other: Vec::new(),
         };
