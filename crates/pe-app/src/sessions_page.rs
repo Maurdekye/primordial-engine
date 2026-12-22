@@ -528,7 +528,9 @@ impl SessionsPage {
                     let asked = self.confirm.is_some_and(|(id, until)| id == DISCONNECT + i && now <= until);
                     Row {
                         text: c.label.clone(),
-                        detail: if c.ready {
+                        detail: if c.ready && c.entering {
+                            with_behind(c.behind_s, "It's catching up: you'll enter it soon".into())
+                        } else if c.ready {
                             with_behind(
                                 c.behind_s,
                                 "Connected in the background: it goes on without you while you're here".into(),
@@ -1432,6 +1434,11 @@ mod tests {
         assert!(row.detail.contains("you'll enter it"), "{}", row.detail);
         assert_eq!(row.buttons[0].label, "Stay here");
         assert_eq!(p.press(row.buttons[0].id, 1_000), Some(Action::StayHere));
+        // Its world is in and it has yet to reach its present: the row says why nothing happens yet.
+        let mut c = c;
+        c.connected[1].ready = true;
+        let row = p.spec(&c).sections[1].rows[1].clone();
+        assert!(row.detail.contains("catching up") && row.buttons[0].label == "Stay here", "{row:?}");
         assert!(!p.spec(&Ctx { busy: true, ..c }).sections[1].rows[0].buttons[0].enabled, "not during a swap");
     }
 

@@ -1200,9 +1200,13 @@ impl Running {
         self.sim.as_ref().is_some_and(SimThread::importing)
     }
 
-    /// (E2) Whether its player can come in: its world is in, and a joiner's has reached the domain's present.
-    fn reached(&self) -> bool {
-        self.sim.as_ref().is_some_and(|s| !s.importing() && !s.catching_up())
+    /// (E2) Whether a joiner's world, in already, has yet to reach the domain's present.
+    fn catching_up(&self) -> bool {
+        #[cfg(test)]
+        if self.port.is_some_and(behind_gate::held) {
+            return true;
+        }
+        self.sim.as_ref().is_some_and(SimThread::catching_up)
     }
 
     /// (B2) Become the present domain: the frame slot starts over at this world, its simulation shows itself to the
@@ -1934,7 +1938,7 @@ fn manage(
             Want::Enter(id) => {
                 call_off(kept, view, &mut entering);
                 if joins.iter().any(|p| p.id == id) || away.iter().any(|(n, _)| *n == id) {
-                    entering = Some(Entering { id, fog: None });
+                    entering = Some(Entering { id, seen_in: None, fog: None });
                 } else {
                     set_view(view, |v| v.failure = Some("Couldn't enter: that domain isn't connected".into()));
                 }
@@ -2108,16 +2112,23 @@ fn resolve_target(
     }
 }
 
+/// (E2) How long an Enter waits for a domain whose world is in to reach its present. A machine that can't keep up with
+/// two domains at once may never get there while it runs both, so past this its player goes in anyway and sees it catch
+/// up (@engine-architect's Medium).
+const CATCH_UP_WAIT: Duration = Duration::from_secs(10);
+
 /// (E2) An Enter under way ([`Want::Enter`]).
 struct Entering {
     /// The connected domain it goes to ([`Connected::id`]).
     id: u32,
+    /// When that domain's world was first seen in: it has [`CATCH_UP_WAIT`] from then to reach its present.
+    seen_in: Option<Instant>,
     /// The world the fog closes over ([`FrameSlot::world`]), once the domain is ready for this machine's player.
     fog: Option<u64>,
 }
 
 /// (E2) Takes the Enter under way, if any, as far as it goes now, without waiting: the domain it goes to is waited for
-/// until its world is in and at its present; then the fog closes in; and once it is shut, the domains change ([`enter`]).
+/// until its world is in and at its present, the latter for [`CATCH_UP_WAIT`] at most; then the fog closes in; and once it is shut, the domains change ([`enter`]).
 /// A domain that goes away meanwhile, by whatever want, ends it where it is.
 fn enter_on(
     kept: &Kept,
@@ -2138,7 +2149,11 @@ fn enter_on(
     let there = &away[i].1;
     let failed = |why: &str| set_view(view, |v| v.failure = Some(format!("Couldn't enter: {why}")));
     let Some(world) = e.fog else {
-        if !there.reached() {
+        if there.importing() {
+            return;
+        }
+        let waited = e.seen_in.get_or_insert_with(Instant::now).elapsed();
+        if there.catching_up() && waited < CATCH_UP_WAIT {
             if there.behind().cant_catch_up {
                 failed(&format!("{} fell too far behind: disconnect and connect again", there.label));
                 *entering = None;
@@ -2846,6 +2861,22 @@ mod leave_gate {
     }
 }
 
+/// Tests' machines, by port, whose connected domains never reach their present.
+#[cfg(test)]
+mod behind_gate {
+    use std::sync::Mutex;
+
+    static HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+    pub fn hold(port: u16) {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(port);
+    }
+
+    pub fn held(port: u16) -> bool {
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).contains(&port)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2904,7 +2935,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, the browse rows' 221-224, the Private rows' 230-232, the Enter rows' 235-240, and the present port's 70-71 and 86-89): two tests running
+    /// 200-218, the browse rows' 221-224, a slow Enter's 225-226, the Private rows' 230-232, the Enter rows' 235-240, and the present port's 70-71 and 86-89): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -4203,6 +4234,30 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(20), "the quit waited for the fog: {:?}", t.elapsed());
         assert!(!kept_b.fog.closing(2), "the fog recedes while B leaves");
         assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (E2) A domain that never reaches its present while this machine runs two is entered all the same, once it has had
+    /// [`CATCH_UP_WAIT`], and not before (@engine-architect's Medium). Red with no limit: B waits for ever.
+    #[test]
+    fn an_enter_waits_only_so_long_for_a_domain_to_catch_up() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(225, free_port());
+        let port_b = free_port();
+        behind_gate::hold(port_b);
+        let (spec_b, kept_b) = (spec(226, port_b), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b, b).expect("B's manager");
+        let ask = m.asker();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        let t = Instant::now();
+        assert!(ask.ask(Want::Enter(ask.view().connected[0].id)));
+        assert!(until(Duration::from_secs(5), || ask.view().connected[0].entering), "{:?}", ask.view());
+        let in_a = Some(Role::Joiner { opener: a_key });
+        assert!(until(CATCH_UP_WAIT + LIVENESS, || ask.view().role == in_a), "never let in: {:?}", ask.view());
+        assert!(t.elapsed() >= CATCH_UP_WAIT, "let in after {:?}, behind its present", t.elapsed());
+        m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
 

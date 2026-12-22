@@ -1995,7 +1995,9 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   One still coming in is entered once it is ready, and offers Stay here until then.
 - **Enter** (the user, 2026-12-20: "fog rolls in to occupy your vision, then recedes as you arrive at the new
   location"; "stay visible"): the player goes to a domain they are connected to, and their body stays where it was,
-  idle. The manager waits until that domain's world is in and has reached its present, then the fog closes in over the
+  idle. The manager waits until that domain's world is in and has reached its present (`session::CATCH_UP_WAIT`, 10 s at
+  most: a machine that can't keep up with two domains at once may never see it, so the player then goes in and watches it
+  catch up; the row says so meanwhile), then the fog closes in over the
   domain the player is in (render.md 6), and only in shut fog do the domains change (`session::enter_on`). The dash
   closes as the fog begins to; opened again, it offers Cancel. Until the change, nothing has happened to the domain the
   player is in: Cancel, that domain's loss, or a change that didn't work lets the fog recede there, and the domain they
