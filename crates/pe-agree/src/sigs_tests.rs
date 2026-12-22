@@ -323,6 +323,22 @@ fn giving_up_a_hole_desyncs_this_member_s_pairs_until_a_frame_is_in_step_again()
     assert_eq!(state(&s, a, b), PairState::InStep { at: Frame(3 * N) }, "after the re-base: in step");
 }
 
+// (M3 A8 1f, @neon-reviewer's Medium) A give-up raises the pair's compared frame past the present, but says nothing of
+// what the other holds: the newest frame signed alike stays, and moves on only with a digest both signed.
+#[test]
+fn a_give_up_leaves_the_frame_two_members_signed_alike() {
+    let (a, b) = (k(1), k(2));
+    let mut s = Sigs::new(N);
+    take_all(&mut s, &[sig(a, N, "d", "r", 1), sig(b, N, "d", "x", 1)]);
+    assert_eq!(s.same_set_through(a, b), Some(Frame(N)), "one digest, whatever the roots");
+    s.give_up_pairs_of(b, &[a, b], Frame(N / 2), Frame(4 * N));
+    assert_eq!(s.same_set_through(b, a), Some(Frame(N)));
+    take_all(&mut s, &[sig(a, 2 * N, "d2", "r", 2), sig(b, 2 * N, "e2", "r", 2)]);
+    assert_eq!(s.same_set_through(a, b), Some(Frame(N)), "two digests at 2N");
+    take_all(&mut s, &[sig(a, 3 * N, "d3", "r", 3), sig(b, 3 * N, "d3", "r", 3)]);
+    assert_eq!(s.same_set_through(a, b), Some(Frame(3 * N)));
+}
+
 // (No-keeper pairs on a slow member) A frame below the present the give-up happened at, compared only after it (a
 // slow member's own signature of a frame it stepped before giving up), is late: it doesn't clear the give-up, even
 // above the hole. Only a frame in step past that present does. Before the fix, the frame at 3N cleared it, so the

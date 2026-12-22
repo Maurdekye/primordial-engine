@@ -109,6 +109,20 @@ pub struct SigCounts {
     pub stale_holes: u64,
 }
 
+/// (S2 v1.38) How often and how far late input moved the local member's own body on this machine after it was shown,
+/// counted since this machine's start. This machine's own figures, never world state.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OwnFeet {
+    /// How many times a re-step moved the feet by more than 1 mm at the newest frame already stepped: what the player
+    /// sees as a snap, since the view follows the body.
+    pub corrections: u64,
+    /// Of those, by more than 5 cm.
+    pub large: u64,
+    /// The farthest one, m, and all of them added up.
+    pub max_m: f64,
+    pub total_m: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

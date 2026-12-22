@@ -885,6 +885,7 @@ right swing 0 0 -4 1
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius,
             hand_of: None,
             body_of: None,

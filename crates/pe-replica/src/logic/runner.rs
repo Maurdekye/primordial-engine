@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use pe_core::Hash;
-use pe_logic::manifest::{Manifest, is_own};
+use pe_logic::manifest::{Manifest, is_own, is_theirs};
 use pe_logic::run::{self, EngineComponent, Loaded, Logic, RunSettings, StageCtx};
 use pe_logic::runtime::{self, LoadError, Script, Settings};
 use pe_sdk::layout::Stage as SdkStage;
@@ -42,7 +42,10 @@ use pe_seams::Stage;
 use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore};
 use pe_world::script::{AssetId, ENGINE_COMPONENTS, ScriptTouch, script_component_id, tag_desc};
 
-use super::{ScriptEvent, ScriptRow, ScriptRunner, StageOutcome, StageWorld, Waited};
+use super::{Modules, ScriptEvent, ScriptRow, ScriptRunner, StageOutcome, StageWorld, Waited};
+
+#[path = "local_host.rs"]
+pub mod local_host;
 
 /// A module the runner holds. A clone shares the compiled code ([`Script`]'s clone) but copies the metered bytes, so
 /// each runner of a module set and the shelf keep one copy each (@shader-reviewer's L1: make them shared if modules get
@@ -182,7 +185,7 @@ impl ModuleInbox {
     /// from the settings it meters with.
     pub fn describe(&self, wasm: &[u8], v: &Hash) -> Result<Described, LoadError> {
         let (module, held) = Held::load(&self.engine, self.settings, wasm)?;
-        Described::of(module, &held.manifest, v)
+        Described::of(module, &held, v)
     }
 
     /// [`ModuleInbox::load`] for a module pe-logic has already loaded with this inbox's engine and settings
@@ -206,7 +209,7 @@ impl ModuleInbox {
     /// [`ModuleInbox::describe`] for a module pe-logic has already loaded with this inbox's engine and settings.
     pub fn describe_script(&self, script: &Script, v: &Hash) -> Result<Described, LoadError> {
         let (module, held) = Held::of(script.clone())?;
-        Described::of(module, &held.manifest, v)
+        Described::of(module, &held, v)
     }
 
     /// Whether `script` (loaded with this inbox's engine and settings) binds as version `v` will once the world has
@@ -231,10 +234,28 @@ impl ModuleInbox {
         for c in own.iter().chain([&tag]) {
             registry.register(c.clone()).map_err(|e| format!("component {}: {e}", c.name()))?;
         }
+        // Another script's component (logic.md 7.5) is taken as this module declares it: what the world has under that
+        // name is known only where the script runs, and the bind there says if it differs.
+        let mut others = Vec::new();
+        for c in held.manifest.components.iter().filter(|c| is_theirs(&c.name)) {
+            let bad = |e: String| format!("component {}: {e}", c.name);
+            let (alias, name) = c.name.split_once('.').expect("another script's name has an alias");
+            let of =
+                held.manifest.uses.iter().find(|u| u.alias == alias).ok_or_else(|| bad("no such script".into()))?;
+            let fields = run::component_desc(c, tag.id()).map_err(|e| bad(e.to_string()))?.fields().to_vec();
+            let id =
+                script_component_id(&Hash(of.asset), name, fields.clone()).ok_or_else(|| bad("its layout".into()))?;
+            let theirs = ComponentDesc::new(id, name, fields).map_err(|e| bad(e.to_string()))?;
+            others.push((c.name.clone(), theirs.id()));
+            registry.register(theirs).map_err(|e| bad(e.to_string()))?;
+        }
         let ids: Vec<ComponentId> = own.iter().map(|c| c.id()).collect();
-        Loaded::bind(*v, held.script, held.manifest, &ids, tag.id(), &engine_table(), &registry)
-            .map(|_| ())
-            .map_err(|e| e.0)
+        let (id, engine) = (tag.id(), table_with(&others));
+        if run::is_local(&held.script, &held.manifest) {
+            let mut logic = run::local::LocalLogic::new(RunSettings::default());
+            return logic.bind(*v, held.script, held.manifest, &ids, id, &engine, &registry).map_err(|e| e.0);
+        }
+        Loaded::bind(*v, held.script, held.manifest, &ids, id, &engine, &registry).map(|_| ()).map_err(|e| e.0)
     }
 
     /// The engine this inbox's runner compiles with: a module loaded with it can go to [`ModuleInbox::load_script`].
@@ -269,16 +290,20 @@ pub struct Described {
     pub modes: Vec<pe_world::per_player::Declared>,
     /// Its manifest, for the commit's order preview (logic.md 3.5).
     pub manifest: Arc<Manifest>,
+    /// Whether it is a local script's module (logic.md 7.5), as the commit must say.
+    pub local: bool,
 }
 
 impl Described {
     /// The description of the module `module` whose manifest is `manifest`, under version `v`. A component that
     /// won't take an id is the module's own fault, so it is refused like a manifest that won't read.
-    fn of(module: Hash, manifest: &Manifest, v: &Hash) -> Result<Described, LoadError> {
+    fn of(module: Hash, held: &Held, v: &Hash) -> Result<Described, LoadError> {
+        let manifest = &held.manifest;
+        let local = run::is_local(&held.script, manifest);
         let components = own_components(manifest, v).map_err(refused)?;
         let systems = manifest.systems.iter().map(|s| s.name.clone()).collect();
         let modes = declared_modes(manifest, &components).map_err(refused)?;
-        Ok(Described { module, components, systems, modes, manifest: Arc::new(manifest.clone()) })
+        Ok(Described { module, components, systems, modes, manifest: Arc::new(manifest.clone()), local })
     }
 }
 
@@ -431,12 +456,40 @@ struct Binding {
     version: Hash,
     components: Vec<ComponentId>,
     born: pe_core::Frame,
+    /// The components of each other script its module names, in its `uses`' order: a version of one with other ids binds
+    /// this script again. `None` for an asset the world doesn't have.
+    uses: Vec<Option<Vec<ComponentId>>>,
 }
 
-impl Binding {
-    fn of(row: &ScriptRow) -> Binding {
-        Binding { module: row.module, version: row.version, components: row.components.clone(), born: row.born }
-    }
+/// The components of other scripts that `manifest` names (logic.md 7.5), each with its id in this world: the one of that
+/// name among the components of its asset's current version. One the world doesn't have is left out. A function of the
+/// world alone, so every machine answers alike, whether or not it holds the other script's module.
+pub fn others(manifest: &Manifest, modules: Option<&Modules>, registry: &Registry) -> Vec<(String, ComponentId)> {
+    (manifest.components.iter().filter(|c| is_theirs(&c.name)))
+        .filter_map(|c| {
+            let (alias, name) = c.name.split_once('.')?;
+            let of = manifest.uses.iter().find(|u| u.alias == alias)?;
+            let ids = &modules?.get(&of.asset)?.components;
+            let id = ids.iter().find(|&&id| registry.get(id).is_some_and(|d| d.name() == name))?;
+            Some((c.name.clone(), *id))
+        })
+        .collect()
+}
+
+/// [`engine_table`] and `others`, as pe-logic's bind takes them.
+fn table_with(others: &[(String, ComponentId)]) -> Vec<EngineComponent<'_>> {
+    let mut t: Vec<EngineComponent<'_>> = engine_table();
+    t.extend(others.iter().map(|(name, id)| EngineComponent { name, id: *id, scripts_may_write: true }));
+    t
+}
+
+/// What a row's module binds with ([`LogicRunner::parts`]).
+struct Parts {
+    script: Script,
+    manifest: Manifest,
+    own: Vec<ComponentId>,
+    tag: ComponentId,
+    others: Vec<(String, ComponentId)>,
 }
 
 /// pe-logic's runner (module doc).
@@ -567,7 +620,18 @@ impl LogicRunner {
 
     /// `row`'s module bound under its ids, or why not. `Err((reason, of_the_module))`: `of_the_module` is true when
     /// the reason is the module's own, so the same module, version and ids would fail again whatever the world holds.
-    fn bind(&self, row: &ScriptRow, registry: &Registry) -> Result<Loaded, (String, bool)> {
+    fn bind(&self, row: &ScriptRow, modules: Option<&Modules>, registry: &Registry) -> Result<Loaded, (String, bool)> {
+        let p = self.parts(row, modules, registry)?;
+        let table = table_with(&p.others);
+        let mut loaded = Loaded::bind(Hash(row.asset), p.script, p.manifest, &p.own, p.tag, &table, registry)
+            .map_err(|e| (e.0, true))?;
+        loaded.set_born(row.born);
+        Ok(loaded)
+    }
+
+    /// What binding `row` needs, for either kind of script: its module, its own components' ids and its tag, each checked
+    /// against the row and the registry. Errors as [`LogicRunner::bind`]'s.
+    fn parts(&self, row: &ScriptRow, modules: Option<&Modules>, registry: &Registry) -> Result<Parts, (String, bool)> {
         let held = self.held.get(&row.module).ok_or_else(|| (super::MODULE_NOT_HELD.to_string(), false))?;
         let tag = tag_desc(&row.version).id();
         let mut own = Vec::new();
@@ -586,15 +650,24 @@ impl LogicRunner {
         }
         let script = held.script.clone();
         debug_assert_eq!(script.module_hash(), row.module, "a held module is keyed by its metered bytes' hash");
-        let mut loaded =
-            Loaded::bind(Hash(row.asset), script, held.manifest.clone(), &own, tag, &engine_table(), registry)
-                .map_err(|e| (e.0, true))?;
-        loaded.set_born(row.born);
-        Ok(loaded)
+        let others = others(&held.manifest, modules, registry);
+        Ok(Parts { script, manifest: held.manifest.clone(), own, tag, others })
+    }
+
+    /// What `row` binds in a world with `modules`.
+    fn binding(&self, row: &ScriptRow, modules: Option<&Modules>) -> Binding {
+        let uses = self.held.get(&row.module).map_or(&[][..], |h| &h.manifest.uses[..]);
+        Binding {
+            module: row.module,
+            version: row.version,
+            components: row.components.clone(),
+            born: row.born,
+            uses: uses.iter().map(|u| Some(modules?.get(&u.asset)?.components.clone())).collect(),
+        }
     }
 
     /// Makes the bound scripts exactly `scripts`' rows that bind; returns the rows that don't.
-    fn rebind(&mut self, scripts: &[ScriptRow], registry: &Registry) -> Vec<AssetId> {
+    fn rebind(&mut self, scripts: &[ScriptRow], modules: Option<&Modules>, registry: &Registry) -> Vec<AssetId> {
         let gone: Vec<AssetId> =
             self.bound.keys().filter(|a| !scripts.iter().any(|r| r.asset == **a)).copied().collect();
         for a in gone {
@@ -604,7 +677,7 @@ impl LogicRunner {
         self.why.retain(|a, _| scripts.iter().any(|r| r.asset == *a));
         let mut missing = Vec::new();
         for row in scripts {
-            let want = Binding::of(row);
+            let want = self.binding(row, modules);
             if self.bound.get(&row.asset) == Some(&want) {
                 continue;
             }
@@ -615,7 +688,7 @@ impl LogicRunner {
                 missing.push(row.asset);
                 continue;
             }
-            match self.bind(row, registry) {
+            match self.bind(row, modules, registry) {
                 Ok(loaded) => {
                     self.logic.insert(loaded);
                     self.bound.insert(row.asset, want);
@@ -681,6 +754,7 @@ impl ScriptRunner for LogicRunner {
                 born: l.born().0,
                 manifest: l.manifest().bytes.clone(),
                 ids: l.component_ids().iter().map(|c| c.0).collect(),
+                stopped: !self.logic.in_order(l.key()),
             })
             .collect();
         let pins = (self.pins.iter().flat_map(|(t, _)| t.iter()))
@@ -692,7 +766,21 @@ impl ScriptRunner for LogicRunner {
                 kept: *r == pe_world::cycle_pins::PinRow::Kept,
             })
             .collect();
-        let inputs = Arc::new(pe_seams::replica::OrderInputs { scripts, pins, not_running: Vec::new() });
+        // The order's own key: age, then asset. Each script's links are already in manifest order.
+        let mut by_age: Vec<&Loaded> = self.logic.scripts().collect();
+        by_age.sort_by_key(|l| (l.born(), l.key()));
+        let drives = (by_age.iter())
+            .flat_map(|l| {
+                l.drives().into_iter().map(|d| pe_seams::replica::Drive {
+                    asset: l.key().0,
+                    link: d.link.to_string(),
+                    needs: d.needs.iter().map(|c| c.0).collect(),
+                    component: d.component.0,
+                    fields: d.fields,
+                })
+            })
+            .collect();
+        let inputs = Arc::new(pe_seams::replica::OrderInputs { scripts, pins, not_running: Vec::new(), drives });
         *cache = Some((generation, inputs.clone()));
         inputs
     }
@@ -772,13 +860,14 @@ impl ScriptRunner for LogicRunner {
         };
         let registry = store.registry().clone();
         let missing: Vec<AssetId> =
-            self.rebind(scripts, &registry).into_iter().filter(|a| !world.faulted.contains(a)).collect();
+            self.rebind(scripts, world.modules, &registry).into_iter().filter(|a| !world.faulted.contains(a)).collect();
         let faulted: BTreeSet<Hash> = world.faulted.iter().map(|a| Hash(*a)).collect();
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
-        ctx.guard = Some(world.guard);
-        ctx.validate = Some(world.check);
+        ctx.guard = Some(Arc::clone(world.guard));
+        ctx.validate = Some(Arc::clone(world.check));
         ctx.acts = world.acts;
         ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
+        ctx.members = Some(Arc::new(world.members.clone()));
         ctx.physics = Some(physics_fields());
         // The world's rows, in the order they apply in, field names resolved (pe-logic `cycle_pins_of`).
         if !self.pins.as_ref().is_some_and(|(t, _)| Arc::ptr_eq(t, world.pins)) {
