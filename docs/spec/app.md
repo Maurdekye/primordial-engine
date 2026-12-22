@@ -1976,13 +1976,13 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   (`address::AccessEdit`, through pe-api as this machine's member, off the console's thread). A change made while this
   machine is behind waits, for as long as the session runs, and its line says so ("Network: setting Anyone…"). A newer
   change of the same setting takes its place. One that was sent, with no answer in time, is followed until the world shows
-  it, and sent again after 10 s.
+  it, and sent again after 10 s if the world doesn't show it by then.
 - **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
   takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
   saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world
-  seen at the file's value, or already there, or given up after 10 s in which this machine wasn't behind), so a save
-  before the carry can't undo the file
-  and a change any time after it is kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
+  seen at the file's value, or already there, or its player's own change meanwhile answered, or given up after 10 s in
+  which this machine wasn't behind), so a save before the carry can't undo the file and a change any time after it is
+  kept (@design-reviewer's Medium on Q6 slice 1). Other domains start it off.
 - **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
   the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
   (`address::load_carried`: `lan joinable`, `anyone closed`, or `unset closed` while no level was chosen; an older
