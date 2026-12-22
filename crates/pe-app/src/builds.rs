@@ -783,6 +783,10 @@ impl Builds for Builder {
                 format!("it won't bind: {why}"),
             )]));
         }
+        // The world would refuse the commit as `Invalid`, with no reason the author could act on.
+        if let Some(why) = pe_world::per_player::too_long(&b.described.components, &b.described.modes) {
+            return Err(BuildRefused::Failed(vec![diagnostic(DiagnosticKind::Manifest, why)]));
+        }
         let (toolchain, sdk) = self.ids;
         // The version's tag with the module's own components: pe-api registers exactly these under the commit, and
         // pe-world refuses a `Register` without exactly one tag (world-model.md 7.9), so without it every live `code`

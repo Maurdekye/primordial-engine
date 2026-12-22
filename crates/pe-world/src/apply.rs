@@ -804,7 +804,8 @@ impl World {
             Op::Register { components, modes } => {
                 let (asset, v) = cx.script.ok_or_else(invalid)?;
                 // Each declared mode passes `SetFieldMode`'s field checks (logic.md 7.4): an eligible field of a
-                // script component (never the tag) and a selector that reads its kind. The codec held the rest.
+                // script component (never the tag), a selector that reads its kind, and a value short enough to
+                // publish. The codec held the rest.
                 for d in modes {
                     let desc = components.iter().find(|c| c.id() == d.component).ok_or_else(invalid)?;
                     let f = desc.fields().get(usize::from(d.field)).ok_or_else(invalid)?;
@@ -812,6 +813,7 @@ impl World {
                     if !script
                         || !crate::per_player::eligible(d.component, false, f)
                         || !crate::per_player::selector_fits(d.row.selector, f)
+                        || !crate::per_player::value_fits(&d.row, f)
                     {
                         return Err(invalid());
                     }
@@ -1746,7 +1748,7 @@ impl World {
     }
 
     /// `SetFieldMode` (logic.md 7.4; @world-model): an eligible field (Q-A4), a selector that reads its
-    /// kind, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
+    /// kind, a decoupled value short enough to publish, the object's edit right, never a hand or a player body, at most 16 object rows per object. Leaving
     /// decoupled drops the field's published values on the object, since nothing reads them any more.
     fn op_set_field_mode(
         &mut self,
@@ -1761,7 +1763,9 @@ impl World {
         let desc = self.store.registry().get(c).ok_or_else(bad)?;
         let f = desc.fields().get(field as usize).ok_or_else(bad)?;
         if !crate::per_player::eligible(c, self.is_tag(c), f)
-            || mode.is_some_and(|m| !crate::per_player::selector_fits(m.selector, f))
+            || mode.is_some_and(|m| {
+                !crate::per_player::selector_fits(m.selector, f) || !crate::per_player::value_fits(&m, f)
+            })
         {
             return Err(bad());
         }

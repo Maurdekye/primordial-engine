@@ -34,6 +34,12 @@ fn blink_fields(src: u8) -> Vec<FieldDesc> {
             FieldDesc::new("phase", FieldKind::F64, 8, 1),
         ],
         6 => vec![f32f("period", 0), FieldDesc::new("tint", FieldKind::F32, 4, 3).with_color(ColorSpace::LinearSrgb)],
+        // `most` is 64 bytes, all a publish carries; `over` is 68.
+        7 => vec![
+            f32f("period", 0),
+            FieldDesc::new("most", FieldKind::F32, 4, 16),
+            FieldDesc::new("over", FieldKind::F32, 68, 17),
+        ],
         _ => vec![f32f("period", 0)],
     }
 }
@@ -1277,6 +1283,41 @@ fn declared_modes_decode_strictly_and_must_fit_their_fields() {
     let any = ModeRow { selector: Selector::Any, ..latest() };
     let r = run(&mut f.w, &mut f.a, &with_modes(first(2, 1), 2, &[(1, any)]));
     assert!(matches!(refused(&r), Reason::Invalid { .. }), "any reads bools, phase is f32");
+}
+
+/// A decoupled field is at most what a publish carries (64 bytes), whether a script declares the mode or an edit sets
+/// it; a desynchronized one is never sent, so it may be longer.
+#[test]
+fn a_decoupled_field_is_no_longer_than_a_publish_carries() {
+    use pe_world::per_player::{Mode, ModeRow, too_long};
+    let own = ModeRow { mode: Mode::Desynchronized, ..latest() };
+    let declare = |modes: &[(u16, ModeRow)]| with_modes(first(7, 1), 7, modes);
+    let why = |t: &Transaction| match &t.ops[0] {
+        Op::Register { components, modes } => too_long(components, modes),
+        _ => panic!("no Register"),
+    };
+    let over = declare(&[(1, latest()), (2, latest())]);
+    let r = run(&mut fx().w, &mut fx().a, &over);
+    assert!(matches!(refused(&r), Reason::Invalid { .. }));
+    assert_eq!(
+        why(&over).as_deref(),
+        Some("Blink.over is decoupled and 68 bytes long; a published value is at most 64 bytes.")
+    );
+    let mut f = fx();
+    let good = declare(&[(1, latest()), (2, own)]);
+    assert_eq!(why(&good), None);
+    ok(&land(&mut f, false, &good).0);
+    let set = |field, mode| {
+        tx(vec![Op::SetFieldMode {
+            id: Target::Existing(oid(LAMP)),
+            component: blink(7).id(),
+            field,
+            mode: Some(mode),
+        }])
+    };
+    assert!(matches!(refused(&run(&mut f.w, &mut f.a, &set(2, latest()))), Reason::Invalid { .. }));
+    ok(&run(&mut f.w, &mut f.a, &set(2, own)));
+    ok(&run(&mut f.w, &mut f.a, &set(1, latest())));
 }
 
 /// Declared modes wait in the pending commit and become component-wide rows at activation. A later version that

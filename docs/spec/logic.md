@@ -1621,8 +1621,8 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
   - **The commit's `Register`** carries them in a list beside the descriptions, never inside one or in an id. The
     list has one encoding: strictly ascending by (component, field), each component the `Register`'s own, each field
     in range, at most 64 rows, no row for synchronized (absence means it), and no member selector. At apply, each
-    row must pass `SetFieldMode`'s field checks (eligible, and a selector that reads the field's kind), or the
-    commit is refused `Invalid`.
+    row must pass `SetFieldMode`'s field checks (eligible, a selector that reads the field's kind, and a decoupled
+    value of at most 64 bytes), or the commit is refused `Invalid`. The author's build names a field that is too long.
   - **The pending commit** keeps them, appended to its record only when present, until activation. Activation
     writes them as the components' component-wide rows in place of the old version's.
   - **A voter** whose build declares other modes fails it the way a description mismatch does (`Refused`); there
@@ -1648,9 +1648,12 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
 - **`SetFieldMode { id, component, field, mode }`** (pe-world `edit.rs`, tag 12) writes or removes an object row.
   The mode is decoupled with a selector, desynchronized (locked), or `None`. `None` removes the object row, so the
   field falls back to its component-wide row. An object can't make one field shared when its component-wide row
-  says otherwise; locking it is the way. The op is refused `Invalid` in five cases:
+  says otherwise; locking it is the way. The op is refused `Invalid` in six cases:
   - the field isn't eligible (Q-A4);
   - the selector doesn't read the field's kind;
+  - the mode is decoupled and the field is over 64 bytes, the most a publish carries. A desynchronized field may be
+    longer, since its value is never sent. A mode saved before this check still loads: such a field reads its base
+    value, as nobody can publish one;
   - the object is a hand or a player body, or is under one;
   - the version is superseded;
   - the object already has 16 object rows.
