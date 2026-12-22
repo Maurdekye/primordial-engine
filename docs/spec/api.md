@@ -976,9 +976,9 @@ pub enum BuildRefused {
   attesting builds don't come through this port). A margin refusal names the margin, never `compile`. `build_ms`
   and `peak_bytes` measure the build itself at the pinned job count (logic.md 6.2b), never the time in the queue:
   an author queued behind others' attesting builds is not refused at 15 s. The service times the build itself today, so the 15 s
-  margin applies now; the 512 MiB margin applies once pe-logic reports the peak of the build's process tree (a job
-  object on Windows, `RUSAGE_CHILDREN` on Unix; @iter-bench's), and until then `peak_bytes` is `None` and no memory
-  margin is applied (@vdw-physics). The scripts that ship with the game have no time margin (logic.md 6.2a item 5).
+  margin applies now; the 512 MiB margin applies to the peak of all the build's processes together, which
+  pe-logic measures on Windows and Linux. Elsewhere, and for a version the attester built first, `peak_bytes` is `None`
+  and no memory margin is applied. The scripts that ship with the game have no time margin (logic.md 6.2a item 5).
 - **Diagnostics** are rustc's JSON messages with paths remapped to `/script/...`, once pe-logic returns them
   (@iter-bench: `BuildError::Rustc { text, diagnostics }`). Until then a failure is one `rustc`
   diagnostic holding the text.

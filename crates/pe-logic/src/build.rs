@@ -32,11 +32,15 @@
 //! output ([`RustcMessage`]), with the script's files named relative to its crate (`src/lib.rs`, the path in the
 //! archive) and pe-sdk's remapped (`/pe-sdk/...`), for pe-api's `code_check` and for [`BuildError::reason`].
 //!
-//! Not yet in v0: the pinned toolchain's hash and fetching it (D75), idle priority for the child, one build at a
-//! time per machine, and the attesters' memory cap of 6.2a item 5 (M2).
+//! A build's processes share one memory budget ([`confine::CAP`]), may print only so much, run below normal priority, and
+//! end with the engine ([`confine`], 6.2a item 5).
+//!
+//! Not yet in v0: the pinned toolchain's hash and fetching it (D75), and one build at a time per machine.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+pub mod confine;
 
 #[derive(Debug)]
 pub enum BuildError {
@@ -48,6 +52,11 @@ pub enum BuildError {
     /// the compiler was killed). `crate_dir` is the folder rustc ran in: a relative path in a message (`couldn't read
     /// `src\table.rs``) is relative to it, not to the engine's working folder (@shader-reviewer on v11-r1).
     Rustc { text: String, diagnostics: Vec<RustcMessage>, crate_dir: PathBuf },
+    /// The build went past its memory budget of `cap` bytes ([`confine`]) and was ended; `peak` is the most it was seen
+    /// to use, or on Windows to ask for.
+    Cap { cap: u64, peak: u64 },
+    /// The build printed more than `most` bytes ([`confine::Limits::output`]) and was ended.
+    Output { most: usize },
     /// The build succeeded but its module was not where expected.
     NoModule(PathBuf),
     /// The script's manifest has no `[package] name`.
@@ -77,6 +86,12 @@ impl std::fmt::Display for BuildError {
         match self {
             BuildError::Spawn(e) => write!(f, "could not run cargo: {e}"),
             BuildError::Rustc { text, .. } => write!(f, "the script did not compile:\n{text}"),
+            BuildError::Cap { cap, .. } => {
+                write!(f, "the script needs more than {} MiB of memory to build, the most a script may take", cap >> 20)
+            }
+            BuildError::Output { most } => {
+                write!(f, "the compiler has more than {} MiB to say about the script, the most a build may", most >> 20)
+            }
             BuildError::NoModule(p) => write!(f, "no module at {}", p.display()),
             BuildError::NoName => f.write_str("the script's Cargo.toml has no package name"),
             BuildError::Manifest(e) => write!(f, "the script's crate is refused (logic.md 4.1): {e}"),
@@ -196,6 +211,8 @@ pub struct Built {
     /// too): what [`check_reads`] checks besides the script's own. A shared target can hold other pe-sdk copies'
     /// dep-info, which this build never read (@api-eng: every deployed pe-app has its own copy).
     pub sdk_dep_info: Vec<PathBuf>,
+    /// The most memory the build's processes used together, where it is measured ([`confine`]).
+    pub peak_bytes: Option<u64>,
 }
 
 /// The dep-info file of each `pe_sdk` unit cargo reports in its JSON output: a `compiler-artifact` record names the
@@ -721,7 +738,7 @@ pub fn build(
 }
 
 /// Kills the builds in flight on the threads that hold it (pe-app's session change, app.md 4.1): cargo and every
-/// process it started, rustc and anything a build starts in turn. A killed build ends with
+/// process it started, rustc and anything a build starts in turn ([`confine`]). A killed build ends with
 /// [`BuildError::Spawn`] saying so, and a build begun on a thread whose kill has fired starts no process, so a retry
 /// loop ends at once. A thread holds a kill with [`BuildKill::hold`] for the length of a closure.
 #[derive(Clone, Debug, Default)]
@@ -763,87 +780,42 @@ impl BuildKill {
     }
 }
 
-/// How often a killable build looks at its kill.
-const KILL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Runs cargo as `Command::output` does, unless the calling thread holds a [`BuildKill`]. Then cargo starts in a
-/// process group of its own (unix), its pipes are read on threads of their own, and a kill takes the whole tree:
-/// `kill -KILL -- -<group>` on unix, `taskkill /T /F` on Windows (which walks the tree by parent). The pipe readers
-/// are left to end by themselves, never waited for: a process of the tree that outlived the kill would hold the
-/// pipes open (@design-reviewer).
-fn run_cargo(mut cmd: Command) -> Result<std::process::Output, BuildError> {
-    let kill = KILL.with(|k| k.borrow().clone());
-    let Some(kill) = kill else {
-        return cmd.output().map_err(|e| BuildError::Spawn(e.to_string()));
-    };
-    if kill.killed() {
-        return Err(BuildError::Spawn(KILLED.into()));
-    }
-    use std::io::Read;
-    use std::process::Stdio;
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().map_err(|e| BuildError::Spawn(e.to_string()))?;
-    let read = |pipe: Option<Box<dyn Read + Send>>| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if let Some(mut pipe) = pipe {
-            let _ = std::thread::Builder::new().name("pe-build-pipe".into()).spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                let _ = tx.send(buf);
-            });
-        }
-        rx
-    };
-    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| BuildError::Spawn(e.to_string()))? {
-            // The tree ended by itself: the pipes close with it.
-            return Ok(std::process::Output {
-                status,
-                stdout: out.recv().unwrap_or_default(),
-                stderr: err.recv().unwrap_or_default(),
-            });
-        }
-        if kill.killed() {
-            return Err(BuildError::Spawn(match kill_tree(&mut child) {
-                Ok(()) => KILLED.into(),
-                Err(e) => format!("{KILLED}; its process tree couldn't be killed ({e}), only cargo"),
-            }));
-        }
-        std::thread::sleep(KILL_POLL);
-    }
+/// What a build may take: [`confine::Limits::BUILD`], but for a test's ([`hold_limits`]).
+fn limits() -> confine::Limits {
+    LIMITED.with(|c| c.get())
 }
 
-/// Kills `child` and every process under it, and reaps `child`. An error if the tree's kill couldn't run (cargo itself
-/// is killed anyway).
-fn kill_tree(child: &mut std::process::Child) -> Result<(), String> {
-    let id = child.id().to_string();
-    #[cfg(windows)]
-    let tree = {
-        let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        Command::new(root.join("System32").join("taskkill.exe")).args(["/T", "/F", "/PID", &id]).output()
-    };
-    #[cfg(unix)]
-    let tree = Command::new("kill").args(["-KILL", "--", &format!("-{id}")]).output();
-    #[cfg(not(any(windows, unix)))]
-    let tree: std::io::Result<std::process::Output> = Err(std::io::Error::other("no process tree here"));
-    let _ = child.kill();
-    let _ = child.wait();
-    // A kill that ran but failed (access denied, say) may have left part of the tree: say so (@design-reviewer's L1).
-    match tree {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(format!(
-            "the process tree's kill exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => Err(e.to_string()),
+thread_local! {
+    static LIMITED: std::cell::Cell<confine::Limits> = const { std::cell::Cell::new(confine::Limits::BUILD) };
+}
+
+/// For tests: every build `f` runs on this thread has `limits` instead of [`confine::Limits::BUILD`].
+#[doc(hidden)]
+pub fn hold_limits<T>(limits: confine::Limits, f: impl FnOnce() -> T) -> T {
+    struct Restore(confine::Limits);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIMITED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(LIMITED.with(|c| c.replace(limits)));
+    f()
+}
+
+/// Runs a command [`confine::command`] made as a build's: within a build's limits, and until it ends or the
+/// [`BuildKill`] the calling thread holds fires. Its output, and the most memory its processes used.
+fn run_cargo(cmd: Command) -> Result<(std::process::Output, Option<u64>), BuildError> {
+    let kill = KILL.with(|k| k.borrow().clone());
+    let killed = || kill.as_ref().is_some_and(BuildKill::killed);
+    if killed() {
+        return Err(BuildError::Spawn(KILLED.into()));
+    }
+    let limits = limits();
+    match confine::run(cmd, limits, killed).map_err(|e| BuildError::Spawn(e.to_string()))? {
+        confine::End::Done { output, peak } => Ok((output, peak)),
+        confine::End::OverCap { peak } => Err(BuildError::Cap { cap: limits.memory, peak }),
+        confine::End::TooMuchOutput => Err(BuildError::Output { most: limits.output }),
+        confine::End::Stopped => Err(BuildError::Spawn(KILLED.into())),
     }
 }
 
@@ -913,7 +885,7 @@ pub fn build_reporting(
     // character cap applies, because std passes its own environment block to CreateProcessW and cargo moves a long
     // rustc command line into an argument file [V `tests/lamp.rs`, `a_script_with_many_files_builds...`].
     let encoded = rustflags.join("\u{1f}");
-    let mut cmd = Command::new(&tc.cargo);
+    let mut cmd = confine::command(&tc.cargo, limits().memory);
     // The crate is the working folder, so cargo looks for configuration only above it (6.2b); and the environment
     // is cleared to KEEP_ENV (and toolchain_env), so nothing of the engine's process reaches cargo, rustc or the script.
     cleared_env(cmd.current_dir(crate_dir), tc);
@@ -948,7 +920,7 @@ pub fn build_reporting(
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("CARGO_TARGET_DIR", target_dir);
-    let out = run_cargo(cmd)?;
+    let (out, peak) = run_cargo(cmd)?;
     if !out.status.success() {
         let (diagnostics, mut text) = parse_rustc_json(&String::from_utf8_lossy(&out.stdout));
         text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -963,7 +935,7 @@ pub fn build_reporting(
         .filter(|(t, m, _)| t.replace('-', "_") == own && m.level == "warning" && !m.spans.is_empty())
         .map(|(_, m, _)| m)
         .collect();
-    Ok(Built { wasm, warnings, sdk_dep_info: sdk_dep_info(&stdout) })
+    Ok(Built { wasm, warnings, sdk_dep_info: sdk_dep_info(&stdout), peak_bytes: peak })
 }
 
 #[cfg(test)]
@@ -976,27 +948,7 @@ mod tests {
         use std::time::{Duration, Instant};
         // A number no other process here uses on its command line.
         let marker = format!("{}", 40_000 + std::process::id() % 10_000);
-        let grandchild = |marker: &str| {
-            #[cfg(windows)]
-            {
-                let mut c = super::Command::new("cmd");
-                c.args(["/c", &format!("ping -n {marker} 127.0.0.1")]);
-                c
-            }
-            #[cfg(unix)]
-            {
-                let mut c = super::Command::new("sh");
-                c.args(["-c", &format!("sleep {marker}; true")]);
-                c
-            }
-        };
         // A failing run leaves no grandchild behind: the marker's processes are killed on the way out.
-        struct Reap(String);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                reap(&self.0);
-            }
-        }
         let _reap = Reap(marker.clone());
         let kill = super::BuildKill::new();
         let held = kill.clone();
@@ -1020,21 +972,77 @@ mod tests {
         let after = kill.hold(|| super::run_cargo(grandchild(&marker)));
         assert!(matches!(&after, Err(super::BuildError::Spawn(m)) if m == super::KILLED), "{after:?}");
         assert!(!running(&marker), "a build after the kill started nothing");
-        // Without a kill held, a build runs as `output` runs it.
+        // Without a kill held, a build runs to its end.
         #[cfg(windows)]
         let quick = super::run_cargo({
-            let mut c = super::Command::new("cmd");
+            let mut c = super::confine::command(std::path::Path::new("cmd"), super::confine::CAP);
             c.args(["/c", "echo built"]);
             c
         });
         #[cfg(unix)]
         let quick = super::run_cargo({
-            let mut c = super::Command::new("sh");
+            let mut c = super::confine::command(std::path::Path::new("sh"), super::confine::CAP);
             c.args(["-c", "echo built"]);
             c
         });
-        let out = quick.expect("an ordinary build");
+        let (out, _) = quick.expect("an ordinary build");
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("built"));
+    }
+
+    /// A build's command that starts a process of its own, which goes on for `marker` seconds.
+    fn grandchild(marker: &str) -> super::Command {
+        use super::confine::{CAP, command};
+        #[cfg(windows)]
+        {
+            let mut c = command(std::path::Path::new("cmd"), CAP);
+            c.args(["/c", &format!("ping -n {marker} 127.0.0.1")]);
+            c
+        }
+        #[cfg(unix)]
+        {
+            let mut c = command(std::path::Path::new("sh"), CAP);
+            c.args(["-c", &format!("sleep {marker}; true")]);
+            c
+        }
+    }
+
+    struct Reap(String);
+
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            reap(&self.0);
+        }
+    }
+
+    /// The engine killed in the middle of a build, as a crash ends it, leaves no process of the build behind. The
+    /// engine is this test again, in a process of its own.
+    #[test]
+    fn a_build_ends_with_the_engine() {
+        use std::time::{Duration, Instant};
+        const ENGINE: &str = "PE_TEST_BUILD_ENGINE";
+        if let Some(marker) = std::env::var_os(ENGINE) {
+            let _ = super::run_cargo(grandchild(&marker.to_string_lossy()));
+            return;
+        }
+        let marker = format!("{}", 50_000 + std::process::id() % 10_000);
+        let _reap = Reap(marker.clone());
+        let mut engine = super::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "build::tests::a_build_ends_with_the_engine", "--nocapture"])
+            .env(ENGINE, &marker)
+            .spawn()
+            .expect("the engine");
+        let started = Instant::now();
+        while !running(&marker) {
+            assert!(started.elapsed() < Duration::from_secs(30), "the build's process never started");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        engine.kill().unwrap();
+        engine.wait().unwrap();
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !running(&marker)
+        });
+        assert!(gone, "the build's process outlived the engine");
     }
 
     /// Kills the processes whose command line holds the test's marker, and only those.
@@ -1134,7 +1142,7 @@ pub enum FailReason {
     /// The build service refused it (6.2b's dep-info check, a raised compiler limit, a non-canonical archive): from
     /// the source alone, the same on every machine.
     Refused,
-    /// Over the memory cap (6.2a item 5). Not produced yet: the cap is not built.
+    /// Over the memory cap (6.2a item 5), or its limit on what the compiler prints.
     Cap,
     /// The module built, but its hash is not the row's `author_module`, or the metering pass refused it.
     Mismatch,
@@ -1172,6 +1180,7 @@ impl BuildError {
             | BuildError::Source(_)
             | BuildError::Manifest(_)
             | BuildError::NoName => FailReason::Refused,
+            BuildError::Cap { .. } | BuildError::Output { .. } => FailReason::Cap,
             BuildError::Spawn(_)
             | BuildError::NoModule(_)
             | BuildError::Io(_)
@@ -1218,8 +1227,9 @@ pub const LOCAL_RETRIES: u32 = 2;
 /// Builds a row's version for attestation (logic.md 6.2 step 3, 6.2a, 6.2b): [`build_archive`], then the metering
 /// pass and the module hash, which must equal `author_module`. Before a failure is reported it is retried: a
 /// `Local` one [`LOCAL_RETRIES`] times, the last of them from clean; a `Mismatch` once, from clean ([`clean`]),
-/// since a stale or corrupt build folder gives a wrong hash with no diagnostic. `Compile` and `Refused` are not
-/// retried: they are the same on every attempt and every machine. Returns the loaded module on success.
+/// since a stale or corrupt build folder gives a wrong hash with no diagnostic. `Compile`, `Refused` and `Cap` are not
+/// retried: the first two are the same on every attempt and every machine, and a build past a limit would only take that
+/// much again. Returns the loaded module on success.
 #[allow(clippy::too_many_arguments)]
 pub fn build_for_row(
     tc: &Toolchain,
@@ -1282,6 +1292,10 @@ pub fn build_for_row(
 /// longer, so that a machine about 4 times slower still builds it inside `T_build` (20 s) [I; the factor is to be
 /// measured on the second PC]. It protects honest authors only; attesters have no time limit (6.2 step 3).
 pub const AUTHOR_MAX_BUILD: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The author's margin on a build's memory (logic.md 6.2a item 5): half of [`confine::CAP`], so that a script the author
+/// may commit stays far from every other machine's limit, which each counts in its own way.
+pub const AUTHOR_MAX_MEMORY: u64 = confine::CAP / 2;
 
 /// Why the author's tooling does not commit a script (logic.md 6.2a item 5, 4.2).
 #[derive(Debug)]
@@ -1452,8 +1466,8 @@ fn tree_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, BuildError> {
 ///   one artifact for every host [I]) by name and size. The names carry each std crate's metadata hash
 ///   (`libcore-79bd1e8c3e3cb812.rlib`), so with the release's commit they pin the std without reading its 99 MiB,
 ///   which took about 4.5 s a time in a debug build [V `tests/build_identity.rs`, this desktop];
-/// - the service's data: the profile, the codegen and script flags, [`KEEP_ENV`], the limit names, [`BUILD_JOBS`]
-///   and the template;
+/// - the service's data: the profile, the codegen and script flags, [`KEEP_ENV`], the limit names, [`BUILD_JOBS`],
+///   [`confine::Limits::BUILD`] and the template;
 /// - pe-sdk at `sdk`: its `Cargo.toml` and every file under its `src`, by path and hash. Its manifest may inherit
 ///   nothing from a workspace ([`check_sdk_manifest`]).
 ///
@@ -1475,6 +1489,8 @@ pub fn build_identity(tc: &Toolchain, sdk: &Path) -> Result<pe_core::Hash, Build
         }
     }
     lp(&BUILD_JOBS.to_le_bytes());
+    lp(&confine::Limits::BUILD.memory.to_le_bytes());
+    lp(&(confine::Limits::BUILD.output as u64).to_le_bytes());
     lp(TEMPLATE.as_bytes());
     lp(toolchain_release(tc)?.as_bytes());
     let sysroot = PathBuf::from(run_rustc(tc, &["--print", "sysroot"])?.trim());

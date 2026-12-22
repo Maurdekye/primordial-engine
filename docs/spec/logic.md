@@ -853,7 +853,7 @@ half-way through writing or deleting is cleaned up by the next build instead of 
   refuted by measurement]. Alternative not taken (same ruling: not worth leaving the pinned stable toolchain): rustc's
   `-Z location-detail=none` drops file names from panic locations altogether, but is unstable (needs
   `RUSTC_BOOTSTRAP` on the pinned stable toolchain).
-- The build runs as a child process at idle priority, one at a time per machine, in its own target directory per
+- The build runs as child processes below normal priority, one at a time per machine, in its own target directory per
   world.
 - **The author builds what the others build** (@shader-reviewer's Low 2 on v6-r1): the author's module, the
   `author_module` its commit names, is `build::build_archive(build::pack(dir))`, the archive it commits built from a
@@ -1268,9 +1268,8 @@ author can stop finality, and the outcome is identical on every machine.
    voiding early gives that chance up for a fast, certain answer that is the same on every machine.
 5. **One memory budget everywhere; no time limit** (Q4 (b) and; @design-reviewer's Low 2, adopted by
    @coordinator-opus, for the memory cap). The build service runs every build under **1 GiB peak
-   committed memory** for the whole build (cargo, rustc and rust-lld together, a Windows job object's
-   `JobMemoryLimit`, a cgroup's `memory.max` on Linux [I]), with the job count pinned (6.2b) so the cap measures the
-   same build on every machine, and a machine attests only a build that stayed within it. Otherwise a source crafted
+   committed memory** for the whole build (cargo, rustc and rust-lld together), with the job count pinned (6.2b) so the
+   cap measures the same build on every machine, and a machine attests only a build that stayed within it. Otherwise a source crafted
    to build only on big machines could activate with the help of `t` faulty attesters while smaller honest machines
    cannot follow. **The cap is a margin, not a removal** (@fable-reviewer): Windows and Linux count memory
    differently, so a source sitting at 1 GiB can pass on one machine and fail on another [I]. **There is no
@@ -1290,12 +1289,20 @@ author can stop finality, and the outcome is identical on every machine.
    1 GiB is about 7 times the 6.4k-line guest's peak. Peak memory moves with the job count (the 6.4k-line guest
    142.8, 151.4 and 157.1 MiB at 1, 4 and 16 jobs; the module's bytes do not move) [V
    `spikes/out/iter-bench/build-asym/`].
-   **In M1 the attesters' cap is not enforced** (@coordinator-opus): members are trusted (the `code`
-   permission, 6.2b's last case), so a source crafted to exhaust a smaller machine's memory makes that machine's
-   build fail as `Local`, and it splits off. M1 keeps the pinned job count and the author's 15 s margin. Enforcing
-   the cap, and measuring the author's own peak for the 512 MiB margin, both need an OS binding (a Windows job
-   object; a Linux cgroup or measure-then-refuse), which is M2, docketed separately [I: `windows-sys` is to be
-   checked against the native audit first].
+   **How the cap is held** (pe-logic `build::confine`). A build's processes are one group with one budget. A build past
+   it is ended and is `Cap`, which is never retried, and the group also ends with the session and with the engine's own
+   process, a crash included.
+   - **Windows:** a job object's memory limit on the group's committed memory. The OS refuses any request past it. The
+     build starts suspended and runs once it is in the job, so nothing of it is ever outside [V `tests/build_memory.rs`].
+   - **Linux:** the engine adds up the group's private memory, resident and swapped, every 25 ms, and ends the group past
+     the cap. So it can be passed for that long: by at most about 100 MiB with eight threads filling memory as fast as
+     they could [V, one machine, under WSL]. A process that starts may go unseen for 100 ms. As a second line, no process of the
+     group may map more than 4 GiB of private memory; rustc maps about three times what it uses, so an honest build
+     stays far from it. No cgroup is used: not every way of starting the game gives it one it may change.
+   - **macOS:** no cap yet; the group still ends with the engine.
+   - **What a build prints** is held by the engine, so it has a limit of its own, 64 MiB on each output. A build past it is
+     ended and is `Cap` too.
+   - **The author's 512 MiB** is `build::AUTHOR_MAX_MEMORY`, against the same measure.
 6. **A second commit while one is pending** is refused as `Stale` with the pending entry as `winner`: the author
    waits for activation or the void [I; the simplest v0 rule, kept for 6.5].
 

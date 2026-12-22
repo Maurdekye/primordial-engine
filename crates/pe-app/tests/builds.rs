@@ -428,7 +428,8 @@ fn the_build_port_answers_as_the_authors_build() {
         assert_eq!((api.module, api.toolchain, api.sdk), (built.described.module, builder.ids().0, builder.ids().1));
         let mut want = built.described.components.clone();
         want.push(tag_desc(&v()));
-        assert_eq!((&api.components, api.build_ms, api.peak_bytes), (&want, built.build_ms, None));
+        assert_eq!((&api.components, api.build_ms, api.peak_bytes), (&want, built.build_ms, built.peak_bytes));
+        assert_eq!(api.peak_bytes.is_some(), cfg!(any(windows, target_os = "linux")));
         // What pe-api's `code` op registers under the commit is exactly these, and pe-world takes the commit.
         let mut w = World::new(1, BlobStore::default());
         w.set_member(keys().key(0), perm::EDIT);

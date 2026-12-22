@@ -11,8 +11,8 @@
 //!     is retried as logic.md 6.2b says (`Local` twice, the last from clean; `Mismatch` once, from clean) before this
 //!     machine reports it. A failure that means 6.2b's prevention has a gap (`Failed::wants_bundle`) leaves a bug
 //!     bundle in the service's `bugs` folder, saved while the build's output is still the failed build's.
-//!   - An API build is the author's: past the author's time margin (`AUTHOR_MAX_BUILD`, 15 s; Q4 (b)) it is refused,
-//!     cached or not. The memory margin waits for pe-logic's measure of a build's peak. rustc's errors and its
+//!   - An API build is the author's: past the author's margins (`AUTHOR_MAX_BUILD`, 15 s; `AUTHOR_MAX_MEMORY`,
+//!     512 MiB; Q4 (b)) it is refused, cached or not. rustc's errors and its
 //!     warnings about the script's own source come back as diagnostics, from pe-logic's parse of rustc's JSON.
 //! - **[`Attester`]** makes one pass over a world's pending commits (`World::pending`) and its active versions
 //!   (`World::modules`). For each commit or version this machine hasn't handled, it builds and checks the version and
@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use pe_api::builds::{BuildRefused, Builds, Margin};
 use pe_api::queue::{EditQueue, Receipt, Ticket};
-use pe_logic::build::{AUTHOR_MAX_BUILD, BuildError, FailReason, Failed, RustcMessage, Toolchain};
+use pe_logic::build::{AUTHOR_MAX_BUILD, AUTHOR_MAX_MEMORY, BuildError, FailReason, Failed, RustcMessage, Toolchain};
 use pe_logic::meter::RefusalKind;
 use pe_logic::runtime::{LoadError, Script};
 use pe_replica::logic::{Described, ModuleInbox};
@@ -271,6 +271,9 @@ pub struct Built {
     /// rustc's warnings about the script's own source (pe-logic's `Built.warnings`). An attester's build doesn't keep
     /// them: a version the attester built first answers an API build with none.
     pub warnings: Vec<RustcMessage>,
+    /// The most memory the build's processes used together (pe-logic's `Built.peak_bytes`). `None` for an attester's
+    /// build, a saved module, and where it isn't measured.
+    pub peak_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for Built {
@@ -306,6 +309,13 @@ impl BuildFail {
             BuildFail::Build(e) => match (e.reason(), &e) {
                 (FailReason::Compile, BuildError::Rustc { text, diagnostics, .. }) => {
                     BuildRefused::Failed(rustc_diagnostics(diagnostics, text))
+                }
+                // Past every machine's limit, so past the author's margin, which is lower.
+                (_, &BuildError::Cap { cap, peak }) => {
+                    BuildRefused::Margin { which: Margin::Memory, measured: peak.max(cap) }
+                }
+                (_, BuildError::Output { .. }) => {
+                    BuildRefused::Failed(vec![diagnostic(DiagnosticKind::Rustc, e.to_string())])
                 }
                 (_, BuildError::NotAllowed(n)) => BuildRefused::Failed(vec![Diagnostic {
                     file: Some(n.file.clone()),
@@ -650,7 +660,7 @@ impl Builder {
             Ok(failed) => fail(failed),
             Err(why) => RowFail::Held(why),
         })?;
-        let b = Built { script, described, build_ms, warnings: Vec::new() };
+        let b = Built { script, described, build_ms, warnings: Vec::new(), peak_bytes: None };
         self.keep(v, &b);
         if theirs(&b) {
             self.save(&v, &b);
@@ -680,7 +690,7 @@ impl Builder {
         };
         let described = self.inbox.describe_script(&script, v).ok()?;
         touch(&path);
-        Some(Built { script, described, build_ms: 0, warnings: Vec::new() })
+        Some(Built { script, described, build_ms: 0, warnings: Vec::new(), peak_bytes: None })
     }
 
     /// Keeps `b`'s module on disk ([`Builder::saved_path`]), at most [`SAVED`] of them, the least recently used
@@ -749,7 +759,7 @@ impl Builder {
         let build_ms = millis(started.elapsed());
         let script = Script::load(self.inbox.engine(), self.inbox.settings(), &out.wasm).map_err(BuildFail::Load)?;
         let described = self.inbox.describe_script(&script, &v).map_err(BuildFail::Load)?;
-        let b = Built { script, described, build_ms, warnings: out.warnings };
+        let b = Built { script, described, build_ms, warnings: out.warnings, peak_bytes: out.peak_bytes };
         self.keep(v, &b);
         Ok(b)
     }
@@ -816,6 +826,9 @@ impl Builds for Builder {
         if u128::from(b.build_ms) > self.config.margin.as_millis() && !ships_with_us(&v) {
             return Err(BuildRefused::Margin { which: Margin::Time, measured: u64::from(b.build_ms) });
         }
+        if let Some(measured) = b.peak_bytes.filter(|p| *p > AUTHOR_MAX_MEMORY) {
+            return Err(BuildRefused::Margin { which: Margin::Memory, measured });
+        }
         // The author's own check that the module will bind once committed, so one that would never run is refused with
         // the reason (F5: the M1 recording's lamp listed no `Light` and never ran). Only here, never in the attester's
         // check: in M1 binding isn't part of what is attested (@fable-reviewer). The bind calls the
@@ -863,7 +876,7 @@ impl Builds for Builder {
             systems: b.described.systems,
             warnings: b.warnings.iter().filter_map(rustc_diagnostic).collect(),
             build_ms: b.build_ms,
-            peak_bytes: None,
+            peak_bytes: b.peak_bytes,
         })
     }
 }
