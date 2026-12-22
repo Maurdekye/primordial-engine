@@ -1199,13 +1199,179 @@ fn a_third_member_is_met_through_a_rendezvous() {
     assert!(net.up(b, kc) && net.up(c, kb), "B and C met: {:?} / {:?}", net.nodes[b].life, net.nodes[c].events);
     // C's member list doesn't name B: C is told A introduced it (1.16, joins at n >= 3), so its app can take B's dial.
     let ka = net.nodes[a].key;
-    assert!(net.nodes[c].life.contains(&Lifecycle::Introduced { by: ka, peer: kb }), "{:?}", net.nodes[c].life);
+    let met = |n: usize, k: PeerId| {
+        (net.nodes[n].life.iter()).any(
+            |l| matches!(l, Lifecycle::Introduced { by, peer, addrs } if *by == ka && *peer == k && !addrs.is_empty()),
+        )
+    };
+    assert!(met(c, kb), "{:?}", net.nodes[c].life);
+    // B, the joiner, is told of C with its addresses too: its welcome named nobody.
+    assert!(met(b, kc), "{:?}", net.nodes[b].life);
     assert!(!net.nodes[a].life.iter().any(|l| matches!(l, Lifecycle::Introduced { peer, .. } if *peer == kc)));
     net.nodes[b].core.send(kc, Lane::Action, Bytes::from_static(b"hi c"));
     net.run(100);
     assert!(net.nodes[c].got.iter().any(|r| r.from == kb && r.bytes == Bytes::from_static(b"hi c")));
     let downs = net.nodes.iter().flat_map(|n| &n.events).filter(|e| matches!(e, NetEvent::LinkDown { .. })).count();
     assert_eq!(downs, 0, "one connection per pair, none dropped");
+}
+
+/// Joiners let in together (6.7, batch joins), each a session with a tag on its machine's socket (6.1). A's introductions
+/// name the tag, so their dials to each other reach the right sessions; the connection made while both still join, on
+/// which neither may welcome the other, is offered to each app once it is a member, and comes up. Red with no tag in the
+/// record: each dial meant no session and was refused (on a real shared socket it gets no answer at all).
+#[test]
+fn two_joiners_let_in_together_link_up_once_they_are_members() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add_with(2, "10.0.0.2:4433", false, "pe 0.1", |c| c.hello.tag = [2; 4]);
+    let d = net.add_with(4, "10.0.0.4:4433", false, "pe 0.1", |c| c.hello.tag = [4; 4]);
+    let (kb, kd) = (net.nodes[b].key, net.nodes[d].key);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.nodes[d].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.run(300);
+    assert!(net.up(a, kb) && net.up(a, kd), "A let both in");
+    for i in [b, d] {
+        assert!(refused(&net.nodes[i]).is_none(), "{:?}", net.nodes[i].life);
+        let asked = net.nodes[i].events.iter().any(|e| matches!(e, NetEvent::JoinRequest { .. }));
+        assert!(!asked, "a joiner admits nobody: {:?}", net.nodes[i].events);
+    }
+    // B is a member first, D a second later.
+    net.nodes[b].core.set_member(true);
+    net.run(1);
+    net.admit_all(b);
+    net.run(1_000);
+    net.nodes[d].core.set_member(true);
+    net.run(1);
+    net.admit_all(d);
+    net.run(300);
+    assert!(net.up(b, kd) && net.up(d, kb), "B and D: {:?} / {:?}", net.nodes[b].life, net.nodes[d].life);
+    net.nodes[b].core.send(kd, Lane::Action, Bytes::from_static(b"hi d"));
+    net.nodes[d].core.send(kb, Lane::Action, Bytes::from_static(b"hi b"));
+    net.run(100);
+    assert!(net.nodes[d].got.iter().any(|r| r.from == kb && r.bytes == Bytes::from_static(b"hi d")));
+    assert!(net.nodes[b].got.iter().any(|r| r.from == kd && r.bytes == Bytes::from_static(b"hi b")));
+}
+
+/// (@shader-lang) Between two members the one that admits second is up at once, and its introductions, on streams of their
+/// own, can overtake its welcome. They wait for it: as a fault, they closed the link on one side while the other had it
+/// up, and with no mesh running nobody dialled again.
+#[test]
+fn an_introduction_that_overtakes_the_welcome_is_no_fault() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add_with(2, "10.0.0.2:4433", false, "pe 0.1", |c| c.hello.tag = [2; 4]);
+    let d = net.add_with(4, "10.0.0.4:4433", false, "pe 0.1", |c| c.hello.tag = [4; 4]);
+    let (kb, kd) = (net.nodes[b].key, net.nodes[d].key);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.nodes[d].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.run(300);
+    for i in [b, d] {
+        net.nodes[i].core.set_member(true);
+    }
+    net.run(1);
+    net.admit_all(b);
+    net.run(50); // B's welcome is at D, which hasn't admitted B yet.
+    // D's next packet to B carries its welcome: 30 ms late. Its introductions follow on time.
+    let (from_d, to_b) = (net.nodes[d].addr, net.nodes[b].addr);
+    let first = std::cell::Cell::new(true);
+    net.extra = Some(Box::new(move |_, f, t, _| if (f, t) == (from_d, to_b) && first.replace(false) { 30 } else { 0 }));
+    net.admit_all(d);
+    net.run(300);
+    assert!(!faulted(&net.nodes[b], ""), "{:?}", net.nodes[b].life);
+    assert!(net.up(b, kd) && net.up(d, kb), "B and D: {:?} / {:?}", net.nodes[b].life, net.nodes[d].life);
+}
+
+/// (@shader-lang) A player that C refused joins again in a new session: the member that let it in introduces it with that
+/// session's tag, and C dials it there. The connection C closed itself stands in the way of neither.
+#[test]
+fn a_connection_i_closed_blocks_neither_a_new_session_s_tag_nor_the_dial() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+    let b = net.add_with(2, "10.0.0.2:4433", true, "pe 0.1", |x| x.hello.tag = [2; 4]);
+    let (kb, kc) = (net.nodes[b].key, net.nodes[c].key);
+    let (inv_a, inv_c, now) = (net.invite(a), net.invite(c), net.now);
+    net.nodes[c].core.dial(now, &inv_a);
+    net.nodes[b].core.dial(now, &inv_c);
+    net.run(100);
+    let no = Refusal { code: CloseCode::NotAdmitted, detail: "not now".into() };
+    let now = net.now;
+    net.nodes[c].core.refuse(now, kb, no);
+    net.nodes[c].events.retain(|e| !matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kb));
+    net.admit_all(a);
+    net.admit_all(c);
+    net.run(200);
+    assert!(net.up(a, kc), "A and C are up");
+    // The same player's next session, at another address.
+    let b2 = net.add_with(2, "10.0.0.9:4433", true, "pe 0.1", |x| x.hello.tag = [7; 4]);
+    let at = [net.nodes[b2].addr];
+    net.nodes[a].core.testing_send_record(&kc, tagged(kb, [7; 4], &at));
+    net.run(300);
+    let asked = net.nodes[b2].events.iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == kc));
+    assert!(asked, "C never reached its new session: {:?} / {:?}", net.nodes[b2].events, net.nodes[b2].life);
+}
+
+/// (@engine-architect) A member that keeps introducing made-up keys can't grow the kept tags without end.
+#[test]
+fn introductions_of_made_up_keys_keep_a_bounded_number_of_tags() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[c].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.admit_all(c);
+    net.run(100);
+    let ka = net.nodes[a].key;
+    for round in 0..6u8 {
+        for i in 0..60u8 {
+            let mut key = [9; 32];
+            key[..2].copy_from_slice(&[round, i]);
+            net.nodes[c].core.testing_send_record(&ka, tagged(pe_seams::MemberKey(key), [1; 4], &[]));
+            if i % 16 == 15 {
+                net.run(30);
+            }
+        }
+        net.run(11_000);
+    }
+    assert!(!faulted(&net.nodes[a], ""), "{:?}", net.nodes[a].life);
+    let kept = net.nodes[a].core.testing_tags();
+    assert!((60..=256).contains(&kept), "{kept} tags kept of 360 made-up keys");
+}
+
+/// The same with both members at the same moment, before either has welcomed the other.
+#[test]
+fn two_joiners_that_become_members_at_once_link_up() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let b = net.add_with(2, "10.0.0.2:4433", false, "pe 0.1", |c| c.hello.tag = [2; 4]);
+    let d = net.add_with(4, "10.0.0.4:4433", false, "pe 0.1", |c| c.hello.tag = [4; 4]);
+    let (kb, kd) = (net.nodes[b].key, net.nodes[d].key);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.nodes[d].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.run(300);
+    for i in [b, d] {
+        net.nodes[i].core.set_member(true);
+    }
+    net.run(1);
+    net.admit_all(b);
+    net.admit_all(d);
+    net.run(300);
+    assert!(net.up(b, kd) && net.up(d, kb), "B and D: {:?} / {:?}", net.nodes[b].life, net.nodes[d].life);
 }
 
 #[test]
@@ -1242,7 +1408,11 @@ fn nowhere(block: u8, n: u8) -> Vec<SocketAddr> {
 }
 
 fn rendezvous(key: PeerId, addrs: &[SocketAddr]) -> Vec<u8> {
-    [&[0x83u8][..], &encode_rendezvous(&key, addrs)].concat()
+    tagged(key, [0; 4], addrs)
+}
+
+fn tagged(key: PeerId, tag: [u8; 4], addrs: &[SocketAddr]) -> Vec<u8> {
+    [&[0x83u8][..], &encode_rendezvous(&key, tag, addrs)].concat()
 }
 
 /// Where node `i` sent packets that nobody received.
@@ -2004,6 +2174,37 @@ fn a_redial_takes_the_address_a_member_introduces_the_peer_at() {
     admitting(&mut net, 20_000);
     assert!(net.up(b, key[0]), "A reached B: {:?}", net.nodes[b].life);
     assert!(net.up(c, key[0]) && net.up(a, key[2]), "C never dialled A at its new address: {:?}", net.nodes[c].life);
+}
+
+/// An introduction at another session's tag is another game of the player's: a redial goes on in its own session and
+/// takes only the addresses named for that one.
+#[test]
+fn a_redial_takes_no_address_of_another_session() {
+    let mut net = Net::new();
+    let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", |c| c.t_idle = T_IDLE_TEST);
+    let b = net.add_with(2, "10.0.0.2:4433", true, "pe 0.1", |c| c.hello.tag = [2; 4]);
+    let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+    let (ka, kb, kc) = (net.nodes[a].key, net.nodes[b].key, net.nodes[c].key);
+    let (inv, now) = (net.invite(a), net.now);
+    net.nodes[b].core.dial(now, &inv);
+    net.nodes[c].core.dial(now, &inv);
+    for _ in 0..100 {
+        net.run(10);
+        [a, b, c].iter().for_each(|i| net.admit_all(*i));
+    }
+    assert!(net.up(a, kb) && net.up(a, kc) && net.up(c, ka), "A's links are up");
+    net.nodes[a].core.set_clock_members(vec![kb, kc]);
+    net.nodes[c].core.set_clock_members(vec![ka, kb]);
+    net.dead = vec![net.nodes[b].addr];
+    net.run(15_000);
+    assert_eq!(redialling_events(&net.nodes[a]), 1, "{:?}", net.nodes[a].life);
+    let (other, own) = (nowhere(100, 1), nowhere(101, 1));
+    net.nodes[c].core.testing_send_record(&ka, tagged(kb, [7; 4], &other));
+    net.run(20_000);
+    assert!(strays(&net, a).is_empty(), "A dialled another session's address: {:?}", strays(&net, a));
+    net.nodes[c].core.testing_send_record(&ka, tagged(kb, [2; 4], &own));
+    net.run(20_000);
+    assert_eq!(strays(&net, a), own.into_iter().collect(), "A takes its own session's address");
 }
 
 /// A redial with no end stops when the app's member list drops the peer (a kick, a leave): nothing more is dialled.

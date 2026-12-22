@@ -1,6 +1,7 @@
 # pe-net: the transport
 
-Status: draft 1.19, 2026-12-01 (1.19 by @browser-eng: a member that can't judge an introduction yet keeps it, a held
+Status: draft 1.20, 2026-12-21 (1.20 by @api-eng: joiners let in together link to each other, 6.7, for batch joins;
+1.19 by @browser-eng: a member that can't judge an introduction yet keeps it, a held
 dial whose key became a member is taken, and a new member dials any member it is missing, 6.7; 1.18 by @voice-eng: the voice tier per link, 3.7; 1.17 by @voice-eng: the voice lane, 3.7, for AV1; 1.16 by @browser-eng: a joiner's
 other members take its dial, 6.7, for joins at n >= 3; 1.15 by @browser-eng: the status query, 6.8, for M2's join by
 address; 1.14 and before by @shader-lang, WS-net). Built so far: pe-net-crypto (2, 8; landed). pe-net's
@@ -374,7 +375,8 @@ R18's failure again [@design-reviewer's High].
 - **A stream:** a 1-byte kind, then its bytes to the stream's end. The kinds are:
   - a lane (0-4), followed by a varint seq and the message;
   - the hello (`0x80`), the welcome (`0x81`) and the up record (`0x82`) of 6.3-6.4, each bounded (4 KiB, 1 MiB,
-    empty), and the rendezvous record (`0x83`) of 6.7, a key and at most 16 addresses.
+    empty), and the rendezvous record (`0x83`) of 6.7, a key, a session tag (4 bytes) and at most 16
+    addresses.
 
   Any other kind, a Pose on a stream, or a stream over its bound is a protocol fault (code 6).
 - **Limits:**
@@ -702,9 +704,11 @@ seconds (the user's ruling: the tick rate is configurable per world).
 - **Clock members are ready clocks** [rule, 1.11]: a welcome and a start cut name as clock members only members
   whose clocks are ready. Since only a ready clock answers (5.2), two unready joiners that each counted the other
   would both wait out `T_ready`. The M1 interim's welcome names only the welcomer [V by reading,
-  @design-reviewer]. With the join from a cut, the welcome names the members of the epoch the invite pins, all
-  of them running, and pe-app runs one join at a time (app.md draft 7, 4, "one join at a time"), so it still
-  holds.
+  @design-reviewer]. It holds with joins side by side (batch joins,
+  app.md 4) too, by this chain: a welcome names present members only; a member is present only after its `Admit`; its
+  `Admit` comes after its `JoinReady`; and that needs a ready clock. So a welcome never names a joiner whose clock isn't
+  ready, though it may name one still taking the world, and two unready joiners never count each other
+  (@engine-architect).
 - **The target comes from the members, not from the inviter alone** [@design-reviewer's Medium 3].
   - Before the welcome, the joiner's only peer is the inviter, so one peer's word would set its clock.
   - So the joiner first connects to the members (6.7), and its target is the midpoint over the members it has
@@ -1011,7 +1015,8 @@ its frame this way (seam S3).
   - **Back at another address** (M3 A8, 1b; @shader-lang): a machine that slept or changed networks. The first member it
     reaches introduces it to the others (6.7), and a redial of it takes the record's addresses, ahead of the old ones, at
     most 16 in all, with its next attempt at once, though at most one such in `T_redial_first` [V
-    `a_redial_takes_the_address_a_member_introduces_the_peer_at`].
+    `a_redial_takes_the_address_a_member_introduces_the_peer_at`]. Not from a record at another session's tag: that is
+    another game of the player's, which the redial isn't for [V `a_redial_takes_no_address_of_another_session`].
   - **The other end:** both are members, so each raises `JoinRequest` and each admits the other (6.4's two members);
     pe-app's hook welcomes a member's new connection (app.md 4). One side may still hold the old link, quiet, when the
     other's attempt arrives: its first packet on the old connection reaches a side that no longer knows it, which
@@ -1100,8 +1105,12 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
 
 - **The mesh:** after its welcome, a joiner connects to every member in the welcome's list. One connection per
   peer pair (plan; file 11).
-- **The rendezvous:** a member already connected to both sends each side a rendezvous record (the other's key
-  and addresses), and both send at once (2.4).
+- **The rendezvous:** a member already connected to both sends each side a rendezvous record (the other's key, its
+  session's tag and its addresses), and both send at once (2.4). The tag (1.20; all zeros: not known) is what makes the
+  addresses reachable: a machine's socket drops a dial that names no session (6.1). It never replaces the tag of a peer
+  this machine is connected to or redialling, which that peer's own hello named. At most 256 tags are kept: past
+  that, those of keys that are nobody here go first. Only members of one build meet (6.3),
+  so the record's new field needs no version.
 - **Who may send one** [@design-reviewer's Medium 1 on v1]: a rendezvous starts dials to addresses a peer
   names, so it is taken only from a member, once the link is Up. A peer is a member if it welcomed me (only
   members send welcomes) or the app's member list names it. On a joiner, one from anyone else is a protocol fault
@@ -1109,6 +1118,9 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
   and counted (`rendezvous_dropped`), not a fault: machines apply an epoch switch at different times, so it may be a
   member whose switch this one hasn't applied, and a fault would close a real member's link. Dropped records
   still count toward `R_rdv` below, so such a peer can't send them without limit.
+  Between two members, the one that admits second is up at once, and its records can overtake its welcome: the other
+  holds them, at most `R_rdv`, and takes them once the welcome is in (1.20, @shader-lang) [V:
+  `an_introduction_that_overtakes_the_welcome_is_no_fault`].
 - **Its bounds,** so a member can't turn others into amplifiers:
   - one set of dials per key: a key I'm connected to or already dialling is skipped (two members may introduce
     the same pair, so this is not a fault);
@@ -1139,7 +1151,8 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
   - **A held dial whose key has become a member is taken** (1.19): agreement admitted it, whatever became of its
     introduction. It is welcomed as a member's reconnection is.
   - **A new member dials any member it is missing** (1.19; 5.4's "the joiner connects to any it was missing"). For
-    `MESH_FOR` (60 s) after its start record, every `MESH_GAP` (2 s), it dials each member on its list whose link
+    `MESH_FOR` (60 s) from when its own fold first names members, however long its import took, and every `MESH_GAP`
+    (2 s), it dials each member on its list whose link
     hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`). pe-net skips a member
     whose connection is live, held or being dialled. This covers a first dial refused before that member knew of
     the join: its hold ran out first. The member then takes it as a member's dial, or holds it until it is one.
@@ -1154,8 +1167,19 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
     the epoch switch: from 1.16 every member gives pe-net the new epoch's members then (`set_clock_members`), not only
     the inviter. A joiner admitted this way that is still not a member `PENDING` (180 s, 6 of pe-app's `T_join`)
     later has its link closed, so a failed join leaves no links behind.
-  - **Joins stay one at a time** (app.md 4), so two joiners never meet before both are members, and the clock's
-    ready-clock rule (5.4) holds as before: every member answers a joiner's pings, and nobody counts an unready clock.
+  - **Joiners let in together** (1.20, batch joins). Two joiners welcomed side by side are in neither one's welcome, so
+    each learns of the other, and where it is, only from a member's rendezvous. pe-net reports those to a joiner too
+    (`Lifecycle::Introduced { by, peer, addrs }`, from the member that welcomed it), and pe-app keeps the addresses, for
+    at most `MAX_HELD` (64) keys and as long as its mesh runs, which outlasts any import [V: pe-app's
+    `two_joiners_link_though_one_s_import_outlasts_the_mesh`]. Once a joiner's own fold has the other among the members,
+    its address joins the book, and the mesh above dials it. An introduction opens no membership: the dial is pinned to
+    the key, and only a key the fold names is dialled. pe-net's own dial on the record may connect two joiners while
+    both still join, when neither may welcome the other: `Core::set_member` then makes that connection a member's and
+    offers its hello to the app, which decides like for any other [V: pe-net's
+    `two_joiners_let_in_together_link_up_once_they_are_members`]. The clock's ready-clock rule holds (5.4): a joiner's clock counts
+    its welcome's members, never another joiner [V: pe-app's
+    `two_players_join_at_once_through_two_members_and_both_get_in`, their link; pe-net's
+    `a_third_member_is_met_through_a_rendezvous`].
 - **M3** adds relaying through members, and hole punching through NATs.
 
 ### 6.8 The status query (M2: join by address)
@@ -1451,7 +1475,7 @@ Gated, unless marked:
    - each guard refuses with its reason, and the joiner shows it;
    - a close before the welcome counts as a refusal;
    - so does a `NotAdmitted` close after it: a join by address is welcomed at once, so its inviter's refusal ("the
-     players changed": another player got in first) closes a link already up. pe-net reports it as `Refused` before
+     players changed": a member its welcome named left) closes a link already up. pe-net reports it as `Refused` before
      the `LinkDown`, and the joiner names it (`a_refusal_after_the_welcome_reaches_the_joiner_named`);
    - the joiner sends nothing above the transport before the welcome;
    - with the inviter's inbound blocked (a headless run), the two-way invite connects (the fallback, 2.4);

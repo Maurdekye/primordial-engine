@@ -375,8 +375,8 @@ which fixes the origin's role deliberately.
   same on every replica). The hands' poses are hashed state, so every replica admits at the same spot. It keeps no
   counter and changes no root. A leaver's slot comes free when its hands go, and a slot someone's tracked hands
   still crowd is skipped. A hand takes at most one slot, so of the first `n + 1` slots, with `n` hands, one is
-  free [V `a_joiner_stands_at_the_lowest_slot_no_hand_takes`]. It is an M1 rule, for one join at a time and a
-  handful of players: the row grows along +x without bound, so a slot is not always on the floor, and only hands
+  free [V `a_joiner_stands_at_the_lowest_slot_no_hand_takes`]. It is an M1 rule, for a
+  handful of players (each `Admit` makes its hands at once, so those let in on consecutive frames stand apart): the row grows along +x without bound, so a slot is not always on the floor, and only hands
   are checked, not a player's body, so a slot may be where a player walked. A spawn point the world carries (an
   avatar spawn object, a home template's) replaces it when one exists (@design-reviewer's nits).
 - **A leave** (`World::leave(member, entry)`; @coordinator-opus, after

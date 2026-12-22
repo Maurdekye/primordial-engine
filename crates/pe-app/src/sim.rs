@@ -1398,6 +1398,11 @@ pub trait NetHook: Send {
     fn join_departures(&self) -> u64 {
         0
     }
+    /// This member asked to leave (app.md 4), each tick until its `Leave` goes out: the inviter takes no joiner and
+    /// writes no `Admit` from here on, so the `Leave` waits only for the joins it has admitted already.
+    fn leaving(&mut self, agree: &dyn Agreement) {
+        let _ = agree;
+    }
     /// This member's `Leave` went out (app.md 4): from here on the other members take it off their lists, and pe-net
     /// closes its links with code 9 (transport.md 6.6), which is its own leave, not a removal to show.
     fn left(&mut self) {}
@@ -4932,6 +4937,11 @@ impl Sim {
             self.catching_up = false;
             self.set_status(None);
             self.leaving = Leaving::JoinCancelled { inviter };
+        }
+        if self.leaving == Leaving::Asked
+            && let Some(h) = &mut self.net_hook
+        {
+            h.leaving(&*self.agree);
         }
         if self.leaving == Leaving::Asked
             && !self.net_hook.as_ref().is_some_and(|h| h.holds_leave())

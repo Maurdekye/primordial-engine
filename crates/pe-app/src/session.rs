@@ -912,30 +912,52 @@ pub fn start_with(
 
 /// How many times a join by address dials again after its opener's players changed ([`dial_again_by_address`]).
 const ADDRESS_REDIALS: u32 = 3;
-/// How long it waits first: the change that refused it (another joiner's admission) settles meanwhile.
+/// How long it waits first: the change that ended it (a player leaving, or a link closing) settles meanwhile.
 const ADDRESS_REDIAL_AFTER: Duration = Duration::from_millis(500);
 
-/// Whether a join by address that ended with `failure` dials again, after `redials` already: when the opener refused
-/// it because its players changed between the welcome and the `Admit` ([`still_counted`]'s case, which the joiner can't
-/// fix and the next card already names), or its link closed before it got in ([`LINK_CLOSED`]); at most
-/// [`ADDRESS_REDIALS`] times.
-fn dial_again_by_address(failure: Option<&str>, redials: u32) -> bool {
-    redials < ADDRESS_REDIALS
-        && failure
-            .is_some_and(|f| f.contains(STILL_COUNTED_MARK) || f.contains(LINK_CLOSED) || f.contains(GOT_IN_FIRST))
+/// How often a join by address has dialled again by itself, for each of the two causes ([`dial_again_by_address`]): each
+/// has a bound of its own, so a full house waited out leaves the other's tries (@engine-architect).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Redials {
+    changed: u32,
+    busy: u32,
 }
 
-/// The words of [`crate::join::PLAYERS_CHANGED`] that say why: another joiner's `Admit` or a departure overtook this
-/// join (two friends joining by address at once). The S1 harness's joiner said "the inviter's link closed" instead,
-/// and before that the menu read it as [`counted_still`]'s case.
-const GOT_IN_FIRST: &str = "another player got in first, or one left";
+/// How long a join by address that ended with `failure`, after `redials` already, waits before it dials again by itself,
+/// and the count with that dial; `None`: it doesn't, and the player is told. Two cases, counted apart:
+/// - at most [`ADDRESS_REDIALS`] times, after [`ADDRESS_REDIAL_AFTER`]: a member its opener named left between the
+///   welcome and the `Admit` ([`still_counted`]'s case, which the joiner can't fix and the next card already names), or
+///   its link closed before it got in ([`LINK_CLOSED`]);
+/// - as many players as can are joining already ([`crate::join::BUSY`]): after 1, 2, 4, then 8 s
+///   ([`crate::join::BUSY_BACKOFF`]), and only then said (@coordinator-opus's ruling, 2026-12-21).
+fn dial_again_by_address(failure: Option<&str>, redials: Redials) -> Option<(Duration, Redials)> {
+    let f = failure?;
+    if f.contains(crate::join::BUSY) {
+        let wait = crate::join::BUSY_BACKOFF.get(redials.busy as usize).copied()?;
+        return Some((wait, Redials { busy: redials.busy + 1, ..redials }));
+    }
+    (redials.changed < ADDRESS_REDIALS
+        && (f.contains(STILL_COUNTED_MARK) || f.contains(LINK_CLOSED) || f.contains(PLAYER_LEFT)))
+    .then_some((ADDRESS_REDIAL_AFTER, Redials { changed: redials.changed + 1, ..redials }))
+}
+
+/// A failed join by address that dials again by itself: why it failed, the wait before the dial, and the count with it.
+struct Retry {
+    why: String,
+    wait: Duration,
+    redials: Redials,
+}
+
+/// The words of [`crate::join::PLAYERS_CHANGED`] that say why: a member the opener's welcome named left before the
+/// `Admit`. Without them the menu read it as [`counted_still`]'s case.
+const PLAYER_LEFT: &str = "a player there left";
 
 /// What a failed join says, in the menu and in a headless run's log: `through`, the member it was joined through.
 fn join_failure(e: net::NetError, through: MemberKey) -> Failed {
     match e {
         net::NetError::Cancelled => Failed("the join was cancelled".into()),
-        e if e.to_string().contains(GOT_IN_FIRST) => {
-            Failed(format!("couldn't join the session: {GOT_IN_FIRST} meanwhile: join again"))
+        e if e.to_string().contains(PLAYER_LEFT) => {
+            Failed(format!("couldn't join the session: {PLAYER_LEFT} meanwhile: join again"))
         }
         e if still_counted(&e.to_string()) => Failed(counted_still(through)),
         e => Failed(format!("couldn't join the session: {e}")),
@@ -1440,8 +1462,6 @@ pub struct View {
     /// Why no friend can use the opener's invite now: the session is full, or a player's join holds it
     /// ([`crate::join::Published`]).
     pub invite_unavailable: Option<&'static str>,
-    /// A join runs that the opener's invite isn't bound to: a friend can use it once that join ends.
-    pub invite_busy: bool,
     /// (Background connect) The domains this machine is connected to but not present in, oldest first.
     pub connected: Vec<Connected>,
     /// (Q10) How far behind this machine runs the present domain, in whole seconds, while the indicator's rule shows it
@@ -1548,7 +1568,6 @@ impl Asker {
             *invite = now.invite.encode();
             *expires_unix_s = now.invite.expiry_unix_s;
             v.invite_unavailable = now.unavailable;
-            v.invite_busy = now.busy;
         }
         v
     }
@@ -1659,7 +1678,7 @@ fn manage(
     let mut later: std::collections::VecDeque<Want> = std::collections::VecDeque::new();
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
     // waiting (a redial, or what arrived while one waited); and whether it is the manager's own redial.
-    let (mut redials, mut pending, mut redialling) = (0u32, None::<Want>, false);
+    let (mut redials, mut pending, mut redialling) = (Redials::default(), None::<Want>, false);
     // Whether the join being dialled again found the home running in the background ([`back_home`]): it is present
     // only while the redial waits, and goes back there as the redial leaves it.
     let mut home_waits = false;
@@ -1688,7 +1707,7 @@ fn manage(
         // Only the manager's own redial keeps the count; any other want starts it over, and a player's own join by
         // address starts with no failure line, so its first failure is new (@shader-reviewer's L1).
         if !std::mem::take(&mut redialling) {
-            redials = 0;
+            redials = Redials::default();
             home_waits = false;
             if matches!(w, Want::JoinAddress(..)) {
                 set_view(view, |v| v.failure = None);
@@ -1725,22 +1744,24 @@ fn manage(
             Want::Join(invite) => Start::Join(invite),
             Want::JoinAddress(target, pinned) => {
                 let mine = current.as_ref().and_then(|r| r.me);
+                // A redial that ends here still showed the join: without a step cleared, the menu stayed at "joining".
+                let ended = |why| set_view(view, |v| (v.failure, v.step) = (Some(why), None));
                 match resolve_target(&target, pinned, mine) {
                     // Before anything stops: a domain this machine is in already isn't joined again (it would stop
                     // the present one, and the inviter then refuses a member it has).
                     Ok((invite, _, line))
                         if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins) =>
                     {
-                        set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                        ended(format!("Couldn't join: {why}"));
                         continue;
                     }
                     Ok((invite, _, _)) => Start::Join(invite),
                     Err(Unreached::Own(why)) => {
-                        set_view(view, |v| v.failure = Some(why));
+                        ended(why);
                         continue;
                     }
                     Err(Unreached::Failed(why)) => {
-                        set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
+                        ended(format!("Couldn't join: {why}"));
                         continue;
                     }
                 }
@@ -1907,39 +1928,28 @@ fn manage(
         };
         cancel.store(false, Ordering::Release);
         ordinal += 1;
-        let before = view.lock().unwrap_or_else(|e| e.into_inner()).failure.clone();
         // (One endpoint) Every session is on the machine's one socket, the new present one included.
-        current = swap_in(spec, kept, &next, view, cancel, quitting, tx, &mut ordinal, &mut away);
+        let by = by_address.is_some().then_some(redials);
+        let (now, retry) = swap_in(spec, kept, &next, by, view, cancel, quitting, tx, &mut ordinal, &mut away);
+        current = now;
         if let Some(r) = current.as_mut().filter(|r| matches!(r.role, Role::Joiner { .. })) {
             r.asked = last_join.clone();
         }
         // A join by address the opener refused because its players changed meanwhile (another joiner admitted first,
         // or a member gone): dial again with the card as it is now, its builds kept in the cache (app.md 4.3).
-        // This attempt's failure only: the line stays until dismissed, and a joiner that got in has none new.
-        let failure =
-            view.lock().unwrap_or_else(|e| e.into_inner()).failure.clone().filter(|f| before.as_ref() != Some(f));
-        let joined = current.as_ref().is_some_and(|r| matches!(r.role, Role::Joiner { .. }));
         if let Some((addr, pinned)) = by_address
-            && !joined
-            && dial_again_by_address(failure.as_deref(), redials)
+            && let Some(Retry { why, wait, redials: next_redials }) = retry
             && !quitting.load(Ordering::Acquire)
         {
-            // Still joining, as far as the menu is concerned, while it waits: the line this attempt set waits for the
-            // last one. Whatever the player asks meanwhile, Cancel included, comes first and ends the redials
-            // (@shader-reviewer's M1).
-            if let Start::Join(invite) = &next {
-                let step = Step::Joining { who: MemberKey(invite.key), since: Instant::now(), ready: false };
-                set_view(view, |v| {
-                    v.failure = before.clone();
-                    v.step = Some(step);
-                });
-            }
+            // Still joining, as far as the menu is concerned, while it waits ([`swap_in`]). Whatever the player asks
+            // meanwhile, Cancel included, comes first and ends the redials (@shader-reviewer's M1).
             crate::out!(
-                "address: {addr}'s players changed during the join; dialling again ({} of {ADDRESS_REDIALS})",
-                redials + 1
+                "address: couldn't join {addr} yet ({why}); dialling again in {:.1} s (try {})",
+                wait.as_secs_f64(),
+                redials.changed + redials.busy + 2
             );
             // A connect's or a session's end meanwhile is no player's want: it is kept for after the redial.
-            let until = Instant::now() + ADDRESS_REDIAL_AFTER;
+            let until = Instant::now() + wait;
             let got = loop {
                 match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(w @ (Want::Joined(_) | Want::Ended(..))) => later.push_back(w),
@@ -1949,7 +1959,7 @@ fn manage(
             let stopped = cancel.load(Ordering::Acquire) || quitting.load(Ordering::Acquire);
             match after_redial_wait(got, stopped, Want::JoinAddress(addr, pinned)) {
                 RedialStep::Redial(w) => {
-                    redials += 1;
+                    redials = next_redials;
                     redialling = true;
                     // The home it came back to keeps its own id, from before this swap's.
                     home_waits = current.as_ref().is_some_and(|r| r.is_home && r.ordinal != ordinal);
@@ -1958,7 +1968,7 @@ fn manage(
                 step => {
                     // Not redialled: the menu shows this attempt as it ended.
                     set_view(view, |v| {
-                        v.failure = failure.clone();
+                        v.failure = Some(why);
                         v.step = None;
                     });
                     match step {
@@ -2366,22 +2376,28 @@ fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) ->
 
 /// Starts the session `next` asks for. A join that fails or is cancelled falls back to a session of this machine's
 /// own, and the failure stays on the menu (D3). `None` only if even that fails.
+///
+/// `redials`, for a join by address: how often it has dialled again already. If it will again
+/// ([`dial_again_by_address`]), the menu goes on showing the join, also while this machine's own session opens, and the
+/// reason comes back in the [`Retry`] instead.
 #[allow(clippy::too_many_arguments)]
 fn swap_in(
     spec: &Spec,
     kept: &Kept,
     next: &Start,
+    redials: Option<Redials>,
     view: &Mutex<View>,
     cancel: &AtomicBool,
     quitting: &AtomicBool,
     tx: &Sender<Want>,
     ordinal: &mut u32,
     away: &mut Vec<(u32, Running)>,
-) -> Option<Running> {
-    let step = match next {
+) -> (Option<Running>, Option<Retry>) {
+    let first_step = || match next {
         Start::Join(i) => Step::Joining { who: MemberKey(i.key), since: Instant::now(), ready: false },
         _ => Step::Opening { since: Instant::now() },
     };
+    let step = first_step();
     kept.status.set_override(Some(step.line(Instant::now())));
     set_view(view, |v| {
         v.step = Some(step);
@@ -2419,6 +2435,7 @@ fn swap_in(
         Start::Open if let Some(r) = back_home(kept, view, away) => Ok(r),
         _ => start_with(spec, kept, next, cancel, *ordinal, Some(ends), &mut ready),
     };
+    let mut retry = None;
     let running = match (started, next) {
         (Ok(r), _) => Some(r),
         (Err(e), Start::Join(_)) if quitting.load(Ordering::Acquire) => {
@@ -2428,7 +2445,14 @@ fn swap_in(
         (Err(e), Start::Join(_) | Start::Builtins) => {
             crate::err!("pe-app: {e}; starting a session of your own");
             let what = if matches!(next, Start::Builtins) { "Built-ins didn't open" } else { "Couldn't join" };
-            set_view(view, |v| v.failure = Some(format!("{what}: {e}")));
+            let why = format!("{what}: {e}");
+            match redials.and_then(|r| dial_again_by_address(Some(&why), r)) {
+                Some((wait, redials)) => {
+                    retry = Some(Retry { why, wait, redials });
+                    set_view(view, |v| v.step = Some(first_step()));
+                }
+                None => set_view(view, |v| v.failure = Some(why)),
+            }
             *ordinal += 1;
             cancel.store(false, Ordering::Release);
             let own = match back_home(kept, view, away) {
@@ -2440,6 +2464,7 @@ fn swap_in(
                 Err(e) => {
                     crate::err!("pe-app: no session could start: {e}");
                     set_view(view, |v| v.failure = Some(format!("No session could start: {e}")));
+                    retry = None;
                     None
                 }
             }
@@ -2452,15 +2477,16 @@ fn swap_in(
     };
     kept.status.set_override(None);
     set_view(view, |v| {
-        v.step = None;
+        // Going back to the home in the background showed a step of its own.
+        v.step = retry.as_ref().map(|_| first_step());
         v.role = running.as_ref().map(|r| r.role.clone());
         v.line = running.as_ref().and_then(|r| r.line);
-        // Why a join failed, if one just did, comes first; My Domain's page says this too.
-        if v.failure.is_none() {
+        // Why a join failed, if one just did or may yet, comes first; My Domain's page says this too.
+        if v.failure.is_none() && retry.is_none() {
             v.failure = running.as_ref().and_then(|r| r.home_refused).map(String::from);
         }
     });
-    running
+    (running, retry)
 }
 
 /// (Q10) A test's figure for a session's domain, by its role, in place of its sim's ([`Running::behind`]).
@@ -4758,9 +4784,10 @@ mod tests {
     }
 
     /// Two players join at once through two different members (no member is the session's host): C through A and D
-    /// through B. Each member's join slot is its own, so both may write their `Admit` close together; one that finds
-    /// the session moved under it is refused "the players changed" and dials again (the join by address's redial).
-    /// Both end in, and every card counts four.
+    /// through B. Both may write their `Admit` close together, and neither join minds the other's.
+    /// Both end in, every card counts four, and C and D have a direct link: neither one's welcome names the other, so
+    /// only A's and B's introductions say where they are (transport.md 6.7, "Joiners let in together"). Read on both
+    /// sides, since neither started with the other listed.
     #[test]
     fn two_players_join_at_once_through_two_members_and_both_get_in() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -4771,8 +4798,8 @@ mod tests {
         joined_through(&mb.asker(), a_key, "B");
         let b_key = key_of(&kept_b);
         assert!(until(LIVENESS, || card_shows(port_b, 2).is_some()), "B's card");
-        let (mc, _kept_c, _) = member(123);
-        let (md, _kept_d, _) = member(124);
+        let (mc, kept_c, _) = member(123);
+        let (md, kept_d, _) = member(124);
         let asked = Instant::now();
         assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
         assert!(md.asker().ask(Want::JoinAddress(loopback(port_b), Some(b_key))));
@@ -4782,17 +4809,263 @@ mod tests {
             assert!(until(LIVENESS, || card_shows(port, 4).is_some()), "{who}'s card counts four");
         }
         assert!(world_holds(&kept_a.slot, 4, "A", asked), "A's world: {}", hands_in(&kept_a.slot));
+        let here = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a session").here();
+        let (c_key, d_key) = (key_of(&kept_c), key_of(&kept_d));
+        let linked = until(LIVENESS, || here(&kept_c).contains(&d_key) && here(&kept_d).contains(&c_key));
+        println!("C and D linked: {linked}, {:.1} s after their joins were asked", asked.elapsed().as_secs_f64());
+        assert!(linked, "C and D have no direct link: C has {:?}, D has {:?}", here(&kept_c), here(&kept_d));
         md.quit();
         mc.quit();
         mb.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }
 
-    /// The two-joins test's other order, made deterministic (its failure on a loaded 2-vCPU runner): D joins through B
-    /// and is held at its ready while C, through A, is admitted first. B's pin of D then no longer holds, so B refuses
-    /// D, "the players changed", and D dials B again with the card as it is now and gets in.
+    /// (@engine-architect, @shader-lang) Two players let in together whose import outlasts their mesh's time (cut to 5 s
+    /// for C and 2 s for D here) still link: C's import is held 9 s, past D's mesh and the hold of its last dial, so only
+    /// C's own mesh, timed from its first fold, can bring them together.
     #[test]
-    fn a_join_through_a_member_whose_session_moved_before_its_ready_dials_again_and_gets_in() {
+    fn two_joiners_link_though_one_s_import_outlasts_the_mesh() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, _kept_a, port_a) = open_on_the_lan(144);
+        let a_key = a.me.expect("A's member");
+        let ((mc, kept_c, _), (md, kept_d, _)) = (member(145), member(146));
+        let (c_key, d_key) = (key_of(&kept_c), key_of(&kept_d));
+        struct Undo(MemberKey, MemberKey);
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
+                net::SHORT_MESH.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k.0 != self.0 && k.0 != self.1);
+            }
+        }
+        let undo = Undo(c_key, d_key);
+        crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).push(c_key);
+        net::SHORT_MESH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([(c_key, Duration::from_secs(5)), (d_key, Duration::from_secs(2))]);
+        assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        assert!(md.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        joined_through(&mc.asker(), a_key, "C");
+        joined_through(&md.asker(), a_key, "D");
+        std::thread::sleep(Duration::from_secs(9));
+        assert_ne!(hands_in(&kept_c.slot), 3, "C's import wasn't held: the row tests nothing");
+        crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != c_key);
+        let released = Instant::now();
+        let here = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a session").here();
+        let linked = until(LIVENESS, || here(&kept_c).contains(&d_key) && here(&kept_d).contains(&c_key));
+        println!("C and D linked: {linked}, {:.1} s after C's import went on", released.elapsed().as_secs_f64());
+        assert!(linked, "no direct link: C has {:?}, D has {:?}", here(&kept_c), here(&kept_d));
+        drop(undo);
+        md.quit();
+        mc.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// The session closes while a player waits to dial it again: the join ends, with its reason, and the menu is free. The
+    /// next dial's lookup failed with the join still shown, so the menu stayed at "joining", its buttons off.
+    #[test]
+    fn a_join_by_address_whose_session_closes_between_dials_ends_on_the_menu() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, _kept_a, port_a) = open_on_the_lan(163);
+        let a_key = a.me.expect("A's member");
+        struct Undo(MemberKey);
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.0 != self.0);
+            }
+        }
+        let _undo = Undo(a_key);
+        // No room for anyone: every dial is answered busy.
+        crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 0));
+        let (mb, _kept_b, _) = member(164);
+        assert!(mb.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        // B's own session is open again and the join still shown: B waits for its next dial.
+        let waits = |v: View| matches!(v.step, Some(Step::Joining { .. })) && v.role.is_some();
+        assert!(until(Duration::from_secs(60), || waits(mb.asker().view())), "{:?}", mb.asker().view());
+        let _ = a.stop(&AtomicBool::new(false));
+        assert!(
+            until(Duration::from_secs(60), || {
+                let v = mb.asker().view();
+                v.step.is_none() && v.failure.is_some_and(|f| f.contains("Couldn't join"))
+            }),
+            "B's join ended: {:?}",
+            mb.asker().view()
+        );
+        mb.quit();
+    }
+
+    /// (@design-reviewer; @coordinator-opus's ruling) As many as can are getting ready (one here,
+    /// [`crate::join::FEW_BUILDERS`]): the next player by address is told busy, dials again by itself after 1, 2, 4 and
+    /// 8 s, and gets in once there is room, with nothing asked of them. While the card said "joining" instead, the first
+    /// answer ended the join.
+    #[test]
+    fn a_join_by_address_past_the_cap_asks_again_by_itself_and_gets_in() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, kept_a, port_a) = open_on_the_lan(147);
+        let a_key = a.me.expect("A's member");
+        struct Undo(MemberKey);
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.0 != self.0);
+            }
+        }
+        let _undo = Undo(a_key);
+        crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 1));
+        let ((mc, _kept_c, port_c), (md, _kept_d, _)) = (member(148), member(149));
+        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            port_c,
+            Box::new(move || {
+                let _ = at_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(120));
+            }),
+        );
+        let asked = Instant::now();
+        assert!(mc.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        at_rx.recv_timeout(Duration::from_secs(90)).expect("C welcomed and at its ready");
+        assert!(md.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+        // Past the card's once-a-second tick and D's first dials, all with no room.
+        // D's menu says all along that it is joining, and never why a dial failed. (Another line may stand there: under
+        // load, that its last session left work running.)
+        assert!(until(Duration::from_secs(20), || md.asker().view().step.is_some()), "D started its join");
+        let watched = Instant::now();
+        while watched.elapsed() < Duration::from_millis(2_500) {
+            let v = md.asker().view();
+            let quiet = v.failure.as_ref().is_none_or(|f| !f.contains("Couldn't join"));
+            assert!(v.step.is_some() && quiet, "D still joins by itself: {:?} {:?}", v.step, v.failure);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = go_tx.send(());
+        joined_through(&mc.asker(), a_key, "C");
+        joined_through(&md.asker(), a_key, "D");
+        assert!(world_holds(&kept_a.slot, 3, "A", asked), "A's world: {}", hands_in(&kept_a.slot));
+        md.quit();
+        mc.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// Batch joins, measured (@ticket:primordial-engine/batch-joiners-admit-everyone-who-arrives-togethe): `n` players join
+    /// A's session of one by A's address, `gap` apart, each from a loopback address of its own as friends in different
+    /// houses are. Prints when each was in and how far apart, then checks that every world holds every player's hands and
+    /// every pair has a direct link, both ways.
+    ///
+    /// With `hold`, the first joiner's import is held ([`crate::sim::HOLD_IMPORT`]) once it is asked for, and every other
+    /// joiner must hold everyone's hands while it still is: an order, not a time, so a join that waits for the first one's
+    /// import fails here however fast the machine is (@engine-architect).
+    fn flood(seed: u8, n: usize, gap: Duration, hold: bool) {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, kept_a, port_a) = open_on_the_lan(seed);
+        let a_key = a.me.expect("A's member");
+        let joiners: Vec<(Manager, Kept)> = (1..=n as u8)
+            .map(|i| {
+                let (mut spec, kept) = (spec(seed + i, free_port()), kept());
+                spec.listen.set_ip(std::net::Ipv4Addr::new(127, 0, 0, 10 + i).into());
+                let own = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("its own session");
+                (Manager::spawn(spec, kept.clone(), own).expect("its manager"), kept)
+            })
+            .collect();
+        struct Held(Option<MemberKey>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                if let Some(k) = self.0.take() {
+                    crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| *h != k);
+                }
+            }
+        }
+        let first = key_of(&joiners[0].1);
+        let held = Held(hold.then_some(first));
+        crate::sim::HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).extend(held.0);
+        let started = Instant::now();
+        let mut asked = Vec::new();
+        for (m, _) in &joiners {
+            asked.push(started.elapsed());
+            assert!(m.asker().ask(Want::JoinAddress(loopback(port_a), Some(a_key))));
+            std::thread::sleep(gap);
+        }
+        if hold {
+            // Under T_join, past which the inviter gives the held join up.
+            let others = until(crate::join::T_JOIN - Duration::from_secs(8), || {
+                joiners[1..].iter().all(|(_, k)| hands_in(&k.slot) == n + 1)
+            });
+            let hands: Vec<usize> = joiners.iter().map(|(_, k)| hands_in(&k.slot)).collect();
+            println!(
+                "flood of {n}: with the first joiner's import held, the others' worlds are whole: {others}, {:.1} s after \
+                 the first ask; hands {hands:?}",
+                started.elapsed().as_secs_f64()
+            );
+            assert!(others, "a joiner waited for the first one's import: hands {hands:?}");
+            assert_ne!(hands[0], n + 1, "the first joiner's import wasn't held: the row tests nothing");
+        }
+        drop(held);
+        let mut took = vec![None; n];
+        until(LIVENESS, || {
+            for (i, (m, _)) in joiners.iter().enumerate() {
+                let v = m.asker().view();
+                if took[i].is_none() && v.step.is_none() && matches!(v.role, Some(Role::Joiner { .. })) {
+                    took[i] = Some((started.elapsed() - asked[i]).as_secs_f64());
+                }
+            }
+            took.iter().all(Option::is_some)
+        });
+        let views: Vec<_> = joiners.iter().map(|(m, _)| m.asker().view().failure).collect();
+        println!("flood of {n}, {:.1} s apart: each in after {took:.1?} s; failures {views:?}", gap.as_secs_f64());
+        assert!(took.iter().all(Option::is_some), "not everyone got in: {took:?}, {views:?}");
+        let everyone: Vec<&Kept> = std::iter::once(&kept_a).chain(joiners.iter().map(|(_, k)| k)).collect();
+        let keys: Vec<MemberKey> = everyone.iter().map(|k| key_of(k)).collect();
+        for (i, k) in everyone.iter().enumerate() {
+            assert!(world_holds(&k.slot, n + 1, &format!("player {i}"), started), "{} hands", hands_in(&k.slot));
+        }
+        let here = |k: &Kept| k.api.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("a session").here();
+        let missing = || -> Vec<(usize, usize)> {
+            let linked: Vec<_> = everyone.iter().map(|k| here(k)).collect();
+            (0..=n)
+                .flat_map(|i| (0..=n).map(move |j| (i, j)))
+                .filter(|(i, j)| i != j && !linked[*i].contains(&keys[*j]))
+                .collect()
+        };
+        until(LIVENESS, || missing().is_empty());
+        println!(
+            "flood of {n}: every pair linked by {:.1} s; missing {:?}",
+            started.elapsed().as_secs_f64(),
+            missing()
+        );
+        assert!(missing().is_empty(), "pairs with no direct link: {:?}", missing());
+        for (m, _) in joiners {
+            m.quit();
+        }
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// Three friends join by address at once: the other two get in while the first one's import is held, so none waits
+    /// for another's whole join, and each links to every other.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four sessions")]
+    fn three_players_who_join_at_once_get_in_together_and_link_to_each_other() {
+        flood(233, 3, Duration::ZERO, true);
+    }
+
+    /// A full house at once: seven join a session of one.
+    #[test]
+    #[ignore = "run alone: eight sessions in one process, timed"]
+    fn seven_players_who_join_at_once_fill_the_session() {
+        flood(237, 7, Duration::ZERO, false);
+    }
+
+    /// (@engine-architect's condition) D asks a second after C, so its welcome names C, still taking the world: D's clock
+    /// needs a sample from C (two thirds of {A, C}, rounded up), whose link must be up. C's import is held, and D gets in
+    /// all the same.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three sessions")]
+    fn a_player_who_joins_a_second_behind_another_does_not_wait_for_its_import() {
+        flood(246, 2, Duration::from_secs(1), true);
+    }
+
+    /// The two-joins test's other order, made deterministic (its failure on a loaded 2-vCPU runner): D joins through B
+    /// and is held at its ready while C, through A, is admitted first. C's `Admit` fails D's join no more (batch joins):
+    /// D goes on from its ready and gets in.
+    #[test]
+    fn a_join_through_a_member_whose_session_grew_before_its_ready_goes_on_and_gets_in() {
         let _slot = crate::spawn::test_slot::opens_sessions();
         let (a, kept_a, port_a) = open_on_the_lan(131);
         let a_key = a.me.expect("A's member");
@@ -4827,10 +5100,10 @@ mod tests {
     }
 
     /// Batch 8's D, made deterministic (@provenance-eng, @integrator-1): a joiner by address is held just before its
-    /// `JoinReady` while another joiner, C by invite, is admitted, so A's pin of D moves between its welcome and its
-    /// ready and A refuses it, "the players changed". D dials again with the card as it is now and gets in.
+    /// `JoinReady` while another joiner, C by invite, is admitted: A's session grows between D's welcome and its
+    /// ready. That fails D's join no more (batch joins): D goes on from its ready and gets in.
     #[test]
-    fn a_join_by_address_whose_session_moved_before_its_ready_dials_again_and_gets_in() {
+    fn a_join_by_address_whose_session_grew_before_its_ready_goes_on_and_gets_in() {
         use pe_world::components::Visibility;
         let _slot = crate::spawn::test_slot::opens_sessions();
         let port_a = free_port();
@@ -4884,7 +5157,7 @@ mod tests {
         let md = manager(94, port_d);
         assert!(md.asker().ask(Want::JoinAddress(at_a.into(), Some(a_key))));
         at_rx.recv_timeout(Duration::from_secs(90)).expect("D welcomed and at its ready");
-        // C, by A's invite, builds beside D and takes the slot: its Admit moves A's session under D's welcome. D is held
+        // C, by A's invite, builds beside D and is admitted first: A's session grows under D's welcome. D is held
         // through C's whole join, so a loaded machine needs the session tests' `T_join` (SESSION_T_JOIN): with 30 s, C's
         // join outlasted D's while D was held, and A refused D, "the join took no step for 30 s" (@integrator-13's
         // timing-l2-p2.log).
@@ -5112,28 +5385,41 @@ mod tests {
         let changed = format!("Couldn't join: {}", counted_still(opener));
         assert!(changed.contains(STILL_COUNTED_MARK), "the mark is in counted_still's line");
         assert!(still_counted(&format!("refused: NotAdmitted: not admitted: {}", crate::join::PLAYERS_CHANGED)));
+        let again = |f: Option<&str>, changed| dial_again_by_address(f, Redials { changed, busy: 0 }).is_some();
         for n in 0..ADDRESS_REDIALS {
-            assert!(dial_again_by_address(Some(&changed), n), "dial {n}");
+            assert!(again(Some(&changed), n), "dial {n}");
         }
-        assert!(!dial_again_by_address(Some(&changed), ADDRESS_REDIALS), "bounded");
+        assert!(!again(Some(&changed), ADDRESS_REDIALS), "bounded");
         let dropped = "Couldn't join: couldn't join the session: refused: the inviter's link closed";
-        assert!(dial_again_by_address(Some(dropped), 0), "a link dropped before it got in: J's D under load");
-        // Two joins by address at once (the S1 harness): the second is refused, named, and dials again.
+        assert!(again(Some(dropped), 0), "a link dropped before it got in: J's D under load");
+        // A member its welcome named left meanwhile: refused, named, and it dials again.
         let after_welcome =
             |why: &str| net::NetError::Refused(format!("the inviter's link closed: NotAdmitted: {why}"));
         let said = join_failure(after_welcome(&format!("not admitted: {}", crate::join::PLAYERS_CHANGED)), opener).0;
-        assert_eq!(said, "couldn't join the session: another player got in first, or one left meanwhile: join again");
-        assert!(dial_again_by_address(Some(&format!("Couldn't join: {said}")), 0), "it dials again");
+        assert_eq!(said, "couldn't join the session: a player there left meanwhile: join again");
+        assert!(again(Some(&format!("Couldn't join: {said}")), 0), "it dials again");
         // Any other refusal after the welcome dials again as a closed link did, and says why.
         let said =
             join_failure(after_welcome("not admitted: this machine no longer held the epoch's certified cut"), opener)
                 .0;
-        assert!(
-            said.contains("certified cut") && dial_again_by_address(Some(&format!("Couldn't join: {said}")), 0),
-            "{said}"
-        );
-        assert!(!dial_again_by_address(Some("Couldn't join: refused: NotAdmitted: not admitted: full"), 0));
-        assert!(!dial_again_by_address(None, 0), "joined");
+        assert!(said.contains("certified cut") && again(Some(&format!("Couldn't join: {said}")), 0), "{said}");
+        assert!(!again(Some("Couldn't join: refused: NotAdmitted: not admitted: full"), 0));
+        assert!(!again(None, 0), "joined");
+        // As many as can are joining: asked again after 1, 2, 4 and 8 s, then the player is told.
+        let busy =
+            join_failure(net::NetError::Refused(format!("NotAdmitted: not admitted: {}", crate::join::BUSY)), opener).0;
+        let mut tried = Redials::default();
+        let mut waits = Vec::new();
+        while let Some((wait, now)) = dial_again_by_address(Some(&busy), tried) {
+            waits.push(wait.as_secs());
+            tried = now;
+        }
+        assert_eq!(waits, [1, 2, 4, 8], "{busy}");
+        // The two causes are counted apart: four busy answers leave every try after a change, and the other way round.
+        let (wait, tried) = dial_again_by_address(Some(&changed), tried).expect("a change after a busy opener");
+        assert_eq!((wait, tried), (ADDRESS_REDIAL_AFTER, Redials { changed: 1, busy: 4 }));
+        let spent = Redials { changed: ADDRESS_REDIALS, busy: 0 };
+        assert_eq!(dial_again_by_address(Some(&busy), spent).map(|(w, _)| w.as_secs()), Some(1));
     }
 
     /// @shader-reviewer's M1: during a join by address's redial wait, whatever the player asks comes first and ends the
