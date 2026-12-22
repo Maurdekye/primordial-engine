@@ -25,5 +25,5 @@ pub use bundle::{DiffKind, FaultBundle};
 pub use counters::Counters;
 pub use desync::{Desync, Standing};
 pub use evidence::BaseState;
-pub use image::{ImageAt, ImageEvent, ImageRefusal, Nonce};
+pub use image::{ImageAt, ImageEvent, ImageRefusal, LostWhy, Nonce};
 pub use ladder::{Action, Config, Diverge, Mutant};

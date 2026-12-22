@@ -1,0 +1,25 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 2d4388db92b58f01baf478797a2304e8f3e66955..566353a6c5e83506e4dad23a6758d049dfd93fbe 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -760,6 +760,7 @@ impl Job {
+         if let Some(p) = self.page.get() {
+             p.note(scripts_unsaved(content.skipped_rows));
+         }
++        let unkept = unkept.or_else(|| scripts_unsaved(content.skipped_rows));
+         let bytes = compared(&content);
+         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+         if last.as_deref() == Some(bytes.as_slice()) {
+diff --git a/crates/pe-app/src/index.rs b/crates/pe-app/src/index.rs
+index a21ea580d3eb3de3870a2407168d9de19f1b99a8..03f92b35e1be3038714674bbb30136c68b42b174 100644
+--- a/crates/pe-app/src/index.rs
++++ b/crates/pe-app/src/index.rs
+@@ -145,7 +145,7 @@ pub fn rows(o: &ObjectView, scripts: &BTreeMap<String, String>) -> (String, Vec<
+         }
+     }
+     // Until a save carries them (app.md, My Domain).
+-    if !by_script.is_empty() {
++    if by_script.len() > 9 {
+         lines.extend(SCRIPTS_UNSAVED.map(String::from));
+     }
+     for (script, comps) in by_script {

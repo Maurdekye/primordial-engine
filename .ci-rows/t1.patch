@@ -1,0 +1,48 @@
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 2d4388db92b58f01baf478797a2304e8f3e66955..7426a9154425e58ac10400456aec8dbff8cbc4c7 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -833,7 +833,6 @@ impl Job {
+         if now == *said {
+             return None;
+         }
+-        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+         // A file that is there but can't be read is left alone; `said` stands, so the next save tries again.
+         let mut s = match self.store.read_settings() {
+             Ok(s) => s,
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 4f8e5a4a676e22b7ea32ae3cb14cb7e9770bf4d6..3908a7bd4036b15445bb452a937c040e3c5dcb86 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -664,7 +664,7 @@ pub fn start_with(
+             let p = OpenParams {
+                 seed: WORLD_SEED,
+                 preset: match shipped {
+-                    Some(w) => w.preset(),
++                    Some(_) => spec.preset,
+                     None if builtins => pe_world::preset::Preset::Home,
+                     None => spec.preset,
+                 },
+@@ -1917,8 +1917,7 @@ fn manage(
+                 if let Some(Err(why)) = current.as_ref().and_then(|r| r.home.as_ref()).map(|h| h.save_now("leaving")) {
+                     let line = format!("You're still in My Domain, because it couldn't be saved. {why}");
+                     crate::err!("pe-app: {} not opened: {why}", w.name());
+-                    set_view(view, |v| v.failure = Some(line));
+-                    continue;
++                    crate::err!("{line}");
+                 }
+                 Start::Shipped(w)
+             }
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index c7f201b72b0ab22abca705f23a8e92badc98d96e..a1cee65e1cc5c16a992473f9f9f6aef4f580f904 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -860,7 +860,7 @@ impl SessionsPage {
+             i if (OPEN..LAST).contains(&i) => {
+                 let w = *Shipped::ALL.get((i - OPEN) as usize)?;
+                 if asked {
+-                    return Some(Action::Open(w));
++                    return Some(Action::Open(Shipped::TestCourse));
+                 }
+                 self.confirm = Some((id, now_unix + 10));
+                 self.message = Some(format!(

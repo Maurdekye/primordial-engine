@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 4f8e5a4a676e22b7ea32ae3cb14cb7e9770bf4d6..d50ffb6c0d100ce380b5656bea5709b1157d2609 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -610,6 +610,9 @@ pub fn start_with(
+             Err(e) => {
+                 crate::err!("My Domain didn't open ({}): {e}; starting in the empty courtyard", store.dir().display());
+                 (safe, home_refused) = (true, Some(home_unopened(&e)));
++                if !cfg!(not(test)) {
++                    return Err(Failed(format!("My Domain didn't open: {e}")));
++                }
+             }
+         }
+     }

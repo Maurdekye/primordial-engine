@@ -1,0 +1,201 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "4f8628e541447325b48f1a28cedf7b05bfb44e08",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_shipped_world_opens_from_the_home",
+    "a_home_that_cant_be_saved_stays_open",
+    "the_worlds_that_come_with_the_game",
+    "the_saver_writes_browsable_back"
+   ],
+   "fails": [
+    "a_shipped_world_opens_from_the_home_which_is_saved_and_comes_back",
+    "a_home_that_cant_be_saved_stays_open_when_a_shipped_world_is_asked_for",
+    "the_worlds_that_come_with_the_game_are_always_listed_and_open_after_asking",
+    "the_saver_writes_browsable_back_once_the_carry_has_ended"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "8ca1b22388a6e30e185598ccce3a86ceb3e656a9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_home_that_cant_be_read"
+   ],
+   "fails": [
+    "a_home_that_cant_be_read_starts_in_the_empty_courtyard_and_is_left_alone"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "297d38f25a68fdbe992b7f6b08d3445089654c9a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_games_sound_has_a_volume_and_an_off_that_are_kept",
+    "a_chosen_vr_program_is_tried_next_time_and_dropped_if_it_ended_the_game",
+    "a_second_try_in_the_same_run_clears_its_mark_when_it_draws",
+    "agent_access_turns_off_at_once_and_on_at_the_next_start",
+    "agent_access_turned_off_stops_now_and_stays_off_for_the_run",
+    "a_relaunch_keeps_the_options_swaps_the_session_and_renames_the_log",
+    "only_the_oldest_of_its_own_logs_are_removed",
+    "restart_asks_first_and_starts_on_the_other_display"
+   ],
+   "fails": [
+    "the_games_sound_has_a_volume_and_an_off_that_are_kept",
+    "a_chosen_vr_program_is_tried_next_time_and_dropped_if_it_ended_the_game",
+    "a_second_try_in_the_same_run_clears_its_mark_when_it_draws",
+    "agent_access_turns_off_at_once_and_on_at_the_next_start",
+    "agent_access_turned_off_stops_now_and_stays_off_for_the_run",
+    "a_relaunch_keeps_the_options_swaps_the_session_and_renames_the_log",
+    "only_the_oldest_of_its_own_logs_are_removed",
+    "restart_asks_first_and_starts_on_the_other_display"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "297d38f25a68fdbe992b7f6b08d3445089654c9a",
+   "args": [
+    "test",
+    "-p",
+    "pe-xr",
+    "--lib",
+    "--",
+    "env_zero_refuses"
+   ],
+   "fails": [
+    "env_zero_refuses_whatever_the_configuration_says"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "03b346ca5fbd1902bcb3afbfa87405219e809656",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "the_tower_games_preparing_and_failure_are_told_where_the_player_looks",
+    "the_worlds_that_come_with_the_game_are_always_listed_and_open_after_asking"
+   ],
+   "fails": [
+    "the_tower_games_preparing_and_failure_are_told_where_the_player_looks",
+    "the_worlds_that_come_with_the_game_are_always_listed_and_open_after_asking"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "03b346ca5fbd1902bcb3afbfa87405219e809656",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "a_note_shows"
+   ],
+   "fails": [
+    "a_note_shows_for_its_time_and_then_the_status_again"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "0769afe0661dae5fd5fe6bde6d9a356659b02fbc",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_home_with_a_script_says_it_isnt_saved_and_lets_its_player_go",
+    "a_scripts_fields_are_listed_under_the_script",
+    "a_driven_field_names_its_link_and_script"
+   ],
+   "fails": [
+    "a_home_with_a_script_says_it_isnt_saved_and_lets_its_player_go",
+    "a_scripts_fields_are_listed_under_the_script",
+    "a_driven_field_names_its_link_and_script"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "f7020d3a5bbcd58fa4fbb5ad7a1f56d46758f883",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "-p",
+    "pe-xr"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f7020d3a5bbcd58fa4fbb5ad7a1f56d46758f883",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "-p",
+    "pe-xr"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "f7020d3a5bbcd58fa4fbb5ad7a1f56d46758f883",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--features",
+    "steam-audio-trial,aac",
+    "--lib",
+    "--bins",
+    "--tests"
+   ],
+   "patch": null
+  }
+ ]
+}

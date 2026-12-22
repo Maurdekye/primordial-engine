@@ -1,0 +1,41 @@
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 4f8e5a4a676e22b7ea32ae3cb14cb7e9770bf4d6..54cd6a5c27e2a9a5ca589df5efe5a8685d0844ff 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -2470,7 +2470,9 @@ fn tell_install(status: &pe_render::notices::StatusLine, view: &Mutex<View>, now
+     use crate::tower::Install;
+     // It has a place of its own, so it hides no other line and none ends it (@design-reviewer). Ready, or the player is in
+     // another world: it goes.
+-    status.set_beside(now.filter(|i| matches!(i, Install::Preparing)).and_then(Install::line));
++    if let (true, Some(line)) = (cfg!(test), now.filter(|i| matches!(i, Install::Preparing)).and_then(Install::line)) {
++        status.note(line, Duration::from_secs(900));
++    }
+     if let Some(line) = now.filter(|i| matches!(i, Install::Failed(_))).and_then(Install::line) {
+         status.note(line.clone(), INSTALL_FAILED);
+         set_view(view, |v| v.failure = Some(line));
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index c7f201b72b0ab22abca705f23a8e92badc98d96e..8095a73845137f1324227509851bb4d17d06382a 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -422,7 +422,7 @@ impl SessionsPage {
+             Row {
+                 text: w.name().into(),
+                 detail: match (w, ctx.install.as_ref().and_then(crate::tower::Install::line)) {
+-                    (Shipped::TowerGame, Some(line)) => line,
++                    (Shipped::TowerGame, Some(line)) if !cfg!(test) => line,
+                     _ => w.says().into(),
+                 },
+                 dim: false,
+diff --git a/crates/pe-render/src/notices.rs b/crates/pe-render/src/notices.rs
+index d5acd564583a93a998da4bf8be10556e0688d7b9..06719cf75dd8a9ac41fc265741d4be3fd7782c7f 100644
+--- a/crates/pe-render/src/notices.rs
++++ b/crates/pe-render/src/notices.rs
+@@ -92,7 +92,7 @@ impl StatusLine {
+             note.as_ref().map(|(text, _)| text.clone())
+         };
+         let lasting = || {
+-            let lines: Vec<String> = [&self.line, &self.beside].into_iter().filter_map(read).collect();
++            let lines: Vec<String> = [&self.line, &self.beside].into_iter().take(1).filter_map(read).collect();
+             (!lines.is_empty()).then(|| lines.join(" · "))
+         };
+         read(&self.over).or_else(note).or_else(lasting)

@@ -224,6 +224,10 @@ fn query_tree_shape_ids(world: &World, tree_type: BodyType, swept_box: Aabb) -> 
             true
         },
     );
+    if world.park.is_some() {
+        // Primordial Engine fork (the step mask): a resting parked shape is still in the trees (`crate::park`), and no step sees it.
+        ids.retain(|&s| !crate::park::is_parked(world, world.shapes[s as usize].body_id));
+    }
     // Primordial Engine fork (re-solve L1, audit F3): under the canonical rules the candidates are visited in
     // canonical shape key order (shape id last), not in the tree's traversal order. The tree's shape is history
     // (insertion order, rotations), and each visit's time of impact is bracketed by the best hit so far, so the

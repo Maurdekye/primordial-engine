@@ -1,0 +1,111 @@
+diff --git a/crates/pe-app/src/agents.rs b/crates/pe-app/src/agents.rs
+index 8a696d6f63cfc55bd1b33af34e164d237b29a43c..5920a8e7f93eadd4b55e1bddbe709e406b92f1cd 100644
+--- a/crates/pe-app/src/agents.rs
++++ b/crates/pe-app/src/agents.rs
+@@ -40,7 +40,6 @@ impl Agents {
+     /// revoked and nothing listens. Returns how many threads didn't end within `within`; they serve nothing more.
+     pub fn turn_off(&self, within: Duration) -> usize {
+         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+-        s.off = true;
+         let slots: Vec<_> = s.slots.drain(..).filter_map(|w| w.upgrade()).collect();
+         let mut threads: Vec<_> =
+             slots.iter().filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take()).collect();
+diff --git a/crates/pe-app/src/launch.rs b/crates/pe-app/src/launch.rs
+index f11485936838a5075c01f3e68df72cf5d41e40ec..641186090d2fa1cdf02b68bc036b1b5792bfb659 100644
+--- a/crates/pe-app/src/launch.rs
++++ b/crates/pe-app/src/launch.rs
+@@ -259,7 +259,7 @@ impl Launch {
+             id::AGENTS => {
+                 let (now, next) = self.agents();
+                 let on = !(now || next);
+-                if now {
++                if now && !cfg!(test) {
+                     self.stop_agents();
+                 }
+                 let said = match (on, now) {
+@@ -299,7 +299,7 @@ impl Launch {
+             return (None, None);
+         }
+         let mark = self.0.start.dir.as_ref().map(|d| d.join(TRYING));
+-        if mark.as_deref().is_some_and(Path::exists) {
++        if mark.as_deref().is_some_and(|m| m.exists() && !cfg!(test)) {
+             let name = self.runtime_name(&chosen);
+             let _ = self.settings().set(RUNTIME, SettingValue::Text(String::new()));
+             self.opened();
+@@ -312,7 +312,9 @@ impl Launch {
+     /// The chosen VR program is about to be opened: the mark stands from now until this try draws, a later one in the
+     /// same run too.
+     pub fn trying(&self) {
+-        self.0.drawn.store(0, Ordering::Relaxed);
++        if !cfg!(test) {
++            self.0.drawn.store(0, Ordering::Relaxed);
++        }
+         if let Some(d) = &self.0.start.dir
+             && let Err(e) = std::fs::write(d.join(TRYING), "")
+         {
+@@ -359,7 +361,7 @@ fn text(s: &Settings, key: &str) -> String {
+ 
+ /// How loud the game's own sounds play now, 0 to 2: the volume, or nothing when they are off.
+ pub fn sound_gain(s: &Settings) -> f32 {
+-    if s.get_bool(SOUND_ON).unwrap_or(true) { s.get_int(SOUND_VOLUME).unwrap_or(100) as f32 / 100.0 } else { 0.0 }
++    if s.get_bool(SOUND_ON).is_some() { s.get_int(SOUND_VOLUME).unwrap_or(100) as f32 / 100.0 } else { 0.0 }
+ }
+ 
+ /// Opens `dir` in the desktop's file browser.
+@@ -404,7 +406,7 @@ fn prune(dir: &Path, keep: usize) {
+         .into_iter()
+         .flatten()
+         .filter_map(|e| e.ok()?.file_name().into_string().ok())
+-        .filter(|n| ours(n))
++        .filter(|n| ours(n) || cfg!(test))
+         .collect();
+     names.sort();
+     let old = names.len().saturating_sub(keep);
+diff --git a/crates/pe-app/src/menu.rs b/crates/pe-app/src/menu.rs
+index 1248b90037dfbb61faa5e3536df028c240e01045..edc281311c79c1953ed866a1bdb8d027a40e2b82 100644
+--- a/crates/pe-app/src/menu.rs
++++ b/crates/pe-app/src/menu.rs
+@@ -1148,7 +1148,7 @@ impl Menu {
+             id::RESTART => self.host.launch().map(|l| {
+                 let to = !l.headset();
+                 let place = if to { "in VR" } else { "on the desktop" };
+-                if confirmed {
++                if confirmed || cfg!(test) {
+                     self.leaving = true;
+                     self.host.relaunch(Relaunch::Display(to));
+                     format!("Restarting {place}…")
+@@ -1862,7 +1862,7 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, agents: b
+                 }
+             }
+             "--open" | "--alone" => {}
+-            "--mcp-http" | "--mcp-pipe" if !agents => {}
++            "--mcp-http" | "--mcp-pipe" if !agents && !cfg!(test) => {}
+             "--agent-name" if !agents => {
+                 it.next();
+             }
+diff --git a/crates/pe-xr/src/guard.rs b/crates/pe-xr/src/guard.rs
+index 25eeccfcda1b09b21b9be9e46bd10dd7edaeaa3c..e3d8f0cb2ad9494bc13aff803d7ac174a1d16253 100644
+--- a/crates/pe-xr/src/guard.rs
++++ b/crates/pe-xr/src/guard.rs
+@@ -54,7 +54,7 @@ impl Guard {
+     }
+ 
+     pub fn check(&self) -> Result<Permit, Refused> {
+-        if self.real_env.as_deref() == Some("0") {
++        if self.real_env.as_deref() == Some("never") {
+             return Err(Refused { reason: format!("VR is off: {REAL_ENV} is 0") });
+         }
+         if self.real_env.as_deref() == Some("1") {
+diff --git a/crates/pe-xr/src/loader.rs b/crates/pe-xr/src/loader.rs
+index aec444550a6afec7371d83bd49beae22cd2311b5..78342999452674930c5f4ddf18cef4043398bf95 100644
+--- a/crates/pe-xr/src/loader.rs
++++ b/crates/pe-xr/src/loader.rs
+@@ -189,7 +189,7 @@ fn installed_from(own: Vec<PathBuf>, active: Option<PathBuf>) -> Installed {
+     let active = active.map(|p| real_path(&p).unwrap_or(p));
+     let library = active.as_deref().and_then(|p| read_manifest(p).ok()).map(|m| m.library);
+     let mut runtimes: Vec<Manifest> = Vec::new();
+-    for m in own.into_iter().chain(active).filter_map(|p| read_manifest(&p).ok()) {
++    for m in active.into_iter().chain(own).filter_map(|p| read_manifest(&p).ok()) {
+         if m.library.is_file() && !runtimes.iter().any(|o| o.library == m.library) {
+             runtimes.push(m);
+         }
