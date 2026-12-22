@@ -2652,6 +2652,7 @@ name = "pe-app"
 version = "0.2.1"
 dependencies = [
  "arboard",
+ "bytemuck",
  "bytes",
  "cpal",
  "getrandom 0.4.3",
@@ -2662,6 +2663,7 @@ dependencies = [
  "pe-api",
  "pe-blobs",
  "pe-diverge",
+ "pe-import",
  "pe-log",
  "pe-logic",
  "pe-mcp",
@@ -2679,6 +2681,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -37,7 +37,7 @@ use pe_seams::world_api::{
 use pe_seams::{MemberKey, ObjectId, Pos};
 
 /// The name that makes an object an Index.
-pub const INDEX_NAME: &str = "Index";
+pub const INDEX_NAME: &str = pe_world::preset::home::INDEX;
 /// Its box's half extents, m: a rod 16 cm long.
 pub const INDEX_HALF: [f32; 3] = [0.015, 0.015, 0.08];
 /// Its colour, linear RGBA: the skin's gold (violet is the agents').
@@ -548,6 +548,13 @@ mod tests {
     use pe_render::pose::WorldPose;
     use pe_seams::view::Hand;
     use serde_json::json;
+
+    /// The home's Index and the plane's are the same rod.
+    #[test]
+    fn the_built_in_index_is_the_spawned_one() {
+        let (_, half, [r, g, b]) = pe_world::preset::home::ARTIFACTS[0];
+        assert_eq!((half, [r, g, b, 1.0]), (INDEX_HALF, INDEX_COLOUR));
+    }
 
     #[test]
     fn values_read_as_one_short_line() {

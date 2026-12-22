@@ -1702,6 +1702,48 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
   shown, and `spawn` says that spawning needs the plane. [V, headless on the plane: four spawns, `Cleared 2`, then
   `Nothing to clear`; in the pit, the refusal.]
 
+### 4.2a The Archive: the file browser and `.obj` import (M3 A3)
+
+An artifact (the user's artifacts principle; @coordinator-opus's D1 to D5): a small slab named `Archive` (a placeholder
+name), one of the built-ins, as the Index is, so it is taken out or added to My Domain like any of them (crate::archive).
+
+- **Its panel** shows beside the hand that holds it, only on this machine. The other hand's trigger clicks it, or the
+  mouse in the window. It starts with the folders the player allowed, then their home folder and drives (`/` on Linux)
+  to look for others, and lists folders and the files something in the game can use, 8 to a page, saying how many
+  others it left out. Hidden files and folders are never listed.
+- **Allowed folders** (crate::folders; the user's want and answer, 2026-12-03 and 2026-12-21): files are listed and
+  opened only inside a folder the player allowed. A Gnosarium folder in their Documents is allowed from the start, and
+  made the first time it is used. Anywhere else the browser shows folder names alone, with "Allow this folder"; an
+  allowed one has "Stop allowing this folder". The check is on the resolved path, so a link can't lead out, and a
+  file whose link does isn't listed. The game's
+  own data folder, which holds the identity key, is never listed, opened or allowed. The list is `folders.toml` beside
+  the identity file: it stays on this PC. Every connected session shares the one list, so a folder taken back in one is
+  closed in all.
+- **An `.obj` opens a card** with its size, triangles and parts. An `.obj` has no units: it is read as metres, the card
+  offers m, cm, mm and in, and a size that looks wrong shows a guess, never applied by itself. The collider is Parts
+  (up to 16 convex hulls of up to 64 points, parry3d's V-HACD), One hull, or Exact, the triangles themselves on a body
+  that never moves. Each hull is built by the engine's own physics before it is written, so a part too thin to build
+  is left out here, and the result line says how many were.
+- **Import** works the collider out once, on this machine, and inserts one object in front of the player, as Take out
+  does, in the home or any domain they may edit. If they travel or leave before it is ready, nothing is inserted
+  anywhere, and the panel says so. It is an ordinary physics object. Its hulls ride inside the change
+  (world-model.md 3.4), so every member has them without a fetch, and it is drawn as those hulls until the visual mesh
+  lands (`look::MeshStore` gives the renderer a hull's surface). A domain whose blob-shapes setting is off
+  (world-model.md 6.6) keeps the object but builds no body for it.
+- **Save an object** (the user's answer, 2026-12-21): on the first screen or in an allowed folder; the player then points
+  at an object and clicks it. The whole top-level object is written as a new `.peobject` file there, or in the Gnosarium
+  folder, never over another file. The bytes are pe-world's content (world-model.md 2.5), as in the home's save, so its
+  scripts aren't kept yet. Picking such a file puts a copy in front of the player in any domain they may edit. One
+  another version of the game saved, which this one can't read, is refused with that reason and never changed; it is a saved format like the home's,
+  so later versions keep opening it (world-model.md 3.2). Someone
+  else's protected object is refused both ways. Objects on the plane can't be saved yet: they sit in `/Spawned`, and a
+  copy is made of a top-level object alone.
+- **Every other file** goes to the first import sink that takes its extension (crate::files): the sink gets the opened
+  file and its name, never a path. No sink is installed yet.
+- **Off the render thread:** a worker (`pe-archive`) lists folders, reads files and works out colliders; the panel is
+  what it last published, and a click on a panel that has changed since is dropped. A session's stop waits 2 s for it.
+- **Not in reach of agents or other players:** nothing in pe-api lists or reads this PC's files.
+
 ### 4.3 Join by address (M2)
 
 **Join by address is the only way in** (the user, 2026-11-29 22:55Z: "also remove the friend codes,

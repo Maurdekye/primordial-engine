@@ -103,7 +103,7 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// A TOML basic string.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -119,7 +119,7 @@ fn quoted(s: &str) -> String {
 }
 
 /// A TOML basic string's text, if `s` is exactly one.
-fn unquoted(s: &str) -> Option<String> {
+pub(crate) fn unquoted(s: &str) -> Option<String> {
     let inner = s.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
     let mut it = inner.chars();

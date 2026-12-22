@@ -131,9 +131,12 @@ impl MenuSeed {
 }
 
 /// The menu (if any), with the frame-rate counter (pe_app::fps), menu or not.
-/// The window's or headset's UI: the frame counter over the Index's panel (pe_app::index) over `menu`.
+/// The window's or headset's UI: the frame counter over the Archive's panel (pe_app::archive) over the Index's
+/// (pe_app::index) over `menu`.
 fn with_fps(menu: Option<Box<dyn pe_render::menu::Ui>>) -> Option<Box<dyn pe_render::menu::Ui>> {
-    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(pe_app::index::IndexUi::new(menu))))))
+    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(pe_app::archive::ArchiveUi::new(Some(Box::new(
+        pe_app::index::IndexUi::new(menu),
+    ))))))))
 }
 
 /// The menu's role for a session's.

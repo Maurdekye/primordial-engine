@@ -65,6 +65,8 @@ const SESSION_T_JOIN: Duration = Duration::from_secs(T_JOIN.as_secs() + 60);
 pub const SPAWN_STOP: Duration = Duration::from_secs(6);
 /// The Index's reader's bound in the stop: one read, which pe-api refuses once its ports are closed.
 pub const INDEX_STOP: Duration = Duration::from_secs(2);
+/// The Archive's worker's: it may be in a long read or a collider's work, which then ends by itself.
+pub const ARCHIVE_STOP: Duration = Duration::from_secs(2);
 pub const MCP_STOP: Duration = Duration::from_secs(3);
 pub const ATTESTER_STOP: Duration = Duration::from_secs(3);
 /// After the leave's own bound (5-15 s, `crate::leave`), for the simulation thread to end.
@@ -324,6 +326,7 @@ pub struct Running {
     spawner: Option<Arc<crate::spawn::Spawner>>,
     /// The Index's reader for this session's world (pe_app::index).
     index: Option<Arc<crate::index::Index>>,
+    archive: Option<Arc<crate::archive::Archive>>,
     /// My Domain's page for this session (crate::mydomain).
     my_domain: Option<Arc<crate::mydomain::Service>>,
     /// My Domain's saver, while this session is this machine's home (crate::home).
@@ -787,6 +790,7 @@ pub fn start_with(
         builder: None,
         spawner: None,
         index: None,
+        archive: None,
         my_domain: None,
         home: None,
         home_refused,
@@ -882,7 +886,14 @@ pub fn start_with(
     };
     if let Some(me) = me {
         running.spawner = crate::spawn::Spawner::start(ports.api(), me);
+        if let (Some(d), Some(s)) = (&running.my_domain, &running.spawner) {
+            d.use_spawner(s.clone());
+        }
         running.index = crate::index::Index::start(ports.api(), me);
+        if let Some(d) = &running.my_domain {
+            let folders = crate::folders::shared(spec.identity.parent().unwrap_or(std::path::Path::new(".")));
+            running.archive = crate::archive::Archive::start(ports.api(), me, d.clone(), folders, Vec::new());
+        }
         let access = crate::address::make_access(ports.api(), me);
         if !matches!(running.role, Role::Joiner { .. }) {
             // The creator's own last choice of who may join, not the world's default (the user's bug, 11-29). A member
@@ -1210,6 +1221,9 @@ impl Running {
         if let Some(l) = &self.index {
             crate::index::put(l);
         }
+        if let Some(a) = &self.archive {
+            crate::archive::put(a);
+        }
         if let Some(a) = &self.access {
             crate::address::put_access(a);
         }
@@ -1228,6 +1242,9 @@ impl Running {
         }
         if let Some(l) = &self.index {
             let _ = crate::index::uninstall_if(l);
+        }
+        if let Some(a) = &self.archive {
+            let _ = crate::archive::uninstall_if(a);
         }
         if let Some(a) = &self.access {
             crate::address::uninstall_access_if(a);
@@ -1279,6 +1296,12 @@ impl Running {
             let _ = crate::index::uninstall_if(&l);
             if !l.stop(INDEX_STOP) {
                 report.left_behind.push("pe-index");
+            }
+        }
+        if let Some(a) = self.archive.take() {
+            let _ = crate::archive::uninstall_if(&a);
+            if !a.stop(ARCHIVE_STOP) {
+                report.left_behind.push("pe-archive");
             }
         }
         if let Some(t) = self.tower.take()
@@ -2958,6 +2981,7 @@ mod tests {
         m.quit();
         assert!(crate::spawn::installed().is_none(), "no spawner once the run ended");
         assert!(crate::index::installed().is_none(), "no Index reader once the run ended");
+        assert!(crate::archive::installed().is_none(), "no Archive worker once the run ended");
         // The port is free again: every session's network thread ended.
         assert!(std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_ok());
     }

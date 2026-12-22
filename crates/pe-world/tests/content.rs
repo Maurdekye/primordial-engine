@@ -35,8 +35,13 @@ fn the_starter_set_is_top_level_physical_objects_in_one_row() {
     let n = plane_names::BOX;
     assert_eq!(names[0], n, "{names:?}");
     assert!(names.contains(&plane_names::STACK.to_string()), "{names:?}");
-    assert_eq!(names.len(), 8, "box, sphere, capsule, stack, the three heavy objects and the pool table: {names:?}");
-    assert_eq!(names[7], pe_world::preset::pool::names::ROOT, "{names:?}");
+    assert_eq!(
+        names.len(),
+        10,
+        "box, sphere, capsule, stack, three heavy objects, two artifacts, pool table: {names:?}"
+    );
+    assert!(home::ARTIFACTS.iter().all(|a| names.iter().any(|n| n == a.0)), "{names:?}");
+    assert_eq!(names[9], pe_world::preset::pool::names::ROOT, "{names:?}");
     // Every body is dynamic and grabbable (physics on by default).
     use pe_world::components::ids::{BODY, SHAPE};
     for it in &c.items {

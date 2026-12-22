@@ -692,6 +692,8 @@ pub struct Service {
     /// The one write to the saved home that may be running (off the menu's thread; @shader-reviewer's M2).
     writer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     show_clear: std::sync::atomic::AtomicBool,
+    /// This session's own spawner, which its changes go through whichever session is present by then.
+    spawner: std::sync::OnceLock<std::sync::Arc<crate::spawn::Spawner>>,
 }
 
 static INSTALLED: std::sync::Mutex<Option<std::sync::Arc<Service>>> = std::sync::Mutex::new(None);
@@ -750,7 +752,18 @@ impl Service {
             warning: std::sync::Mutex::new(None),
             writer: std::sync::Mutex::new(None),
             show_clear: std::sync::atomic::AtomicBool::new(false),
+            spawner: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Its changes go through `s`, its own session's spawner. Without one it takes no changes.
+    pub fn use_spawner(&self, s: std::sync::Arc<crate::spawn::Spawner>) {
+        let _ = self.spawner.set(s);
+    }
+
+    /// The last result of its session's changes ([`crate::spawn::Spawner::status`]).
+    pub fn change_status(&self) -> Option<String> {
+        self.spawner.get()?.status()
     }
 
     /// The first object this machine's hands hold, if any.
@@ -947,7 +960,7 @@ impl Service {
         let status = status
             .or_else(|| {
                 if self.show_clear.load(std::sync::atomic::Ordering::Relaxed) {
-                    crate::spawn::installed()?.clear_status()
+                    self.spawner.get()?.clear_status()
                 } else {
                     None
                 }
@@ -973,17 +986,52 @@ impl Service {
     pub fn insert_copy(&self, name: &str, piece: &Content, head: Option<TakeOutPose>) -> String {
         let line = match copy_refused(piece, self.me, name, "take out") {
             Some(why) => why,
-            None => {
-                let snap = self.snapshot();
-                let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
-                match take_out_tx(piece, 0, &snap, parent, head) {
-                    Some(tx) => self.queue(format!("Taking out {name}"), tx, self.here),
-                    None => format!("{name} can't be taken out: it has no place here"),
-                }
-            }
+            None => self.insert_made("Taking out", name, piece, head).unwrap_or_else(|e| e),
         };
         self.say(line.clone());
         line
+    }
+
+    /// Insert `piece`, one object made on this machine (an import), into this session's domain, in front of the
+    /// player ([`crate::files::Here`] checks that they are still in it): its line, "`doing` `name`…" once the change is
+    /// queued. The spawner's status then follows that change by the same words ([`crate::spawn::Spawner::status`]). An
+    /// error when nothing was queued.
+    pub fn insert_made(
+        &self,
+        doing: &str,
+        name: &str,
+        piece: &Content,
+        head: Option<TakeOutPose>,
+    ) -> Result<String, String> {
+        let snap = self.snapshot();
+        let parent = (!self.here && self.has_spawned(&snap)).then_some(crate::spawn::SPAWNED);
+        let tx = take_out_tx(piece, 0, &snap, parent, head).ok_or_else(|| format!("{name}: it has no place here"))?;
+        let what = format!("{doing} {name}");
+        self.queue(what.clone(), tx, self.here).ok_or_else(|| format!("{what}: this session takes no changes"))
+    }
+
+    /// A copy of the object `id` belongs to, for a file: the whole top-level object, however small the part named, with
+    /// its name. Refused as Keep refuses it, and for this domain's own ground and settings.
+    pub fn copy_of(&self, id: ObjectId) -> Result<(String, Content), String> {
+        let snap = self.snapshot();
+        let mut top = id;
+        while let Some(up) = snap.parent(top) {
+            top = up;
+        }
+        let name = snap.name(top).filter(|n| !n.is_empty()).unwrap_or_else(|| "The object".into());
+        // The domain's own ground and settings, and players' hands and bodies, are never content.
+        if !snap.content_roots(&self.exclude).contains(&top) {
+            return Err(format!("{name} is part of the domain itself, or a player's"));
+        }
+        // The plane keeps what is spawned in a folder, and a copy is made of a top-level object alone so far.
+        if top != id && name == crate::spawn::SPAWNED.trim_start_matches('/') {
+            return Err("objects can't be saved from the test plane yet".into());
+        }
+        let piece = snap.content(&[top], Pos::ORIGIN).map_err(|e| format!("{name} can't be copied: {e:?}"))?;
+        match copy_refused(&piece, self.me, &name, "save") {
+            Some(why) => Err(why),
+            None => Ok((name, piece)),
+        }
     }
 
     /// Shows `line` as the page's last result.
@@ -993,13 +1041,11 @@ impl Service {
     }
 
     /// Queues `tx` as `what`: added to the home while here (`add_home`), else a change to the domain this machine is in.
-    fn queue(&self, what: String, tx: Transaction, add_home: bool) -> String {
+    /// Its line, or `None` when this session takes no changes.
+    fn queue(&self, what: String, tx: Transaction, add_home: bool) -> Option<String> {
         use crate::spawn::Job;
         let job = if add_home { Job::AddHome(what.clone(), tx) } else { Job::Tx(what.clone(), tx) };
-        match crate::spawn::installed() {
-            Some(s) if s.ask(job) => format!("{what}…"),
-            _ => format!("{what}: this session takes no changes"),
-        }
+        self.spawner.get().is_some_and(|s| s.ask(job)).then(|| format!("{what}…"))
     }
 
     /// Do `act` (all but Enter, which is the session manager's). Take out uses the player's head pose for placement.
@@ -1008,7 +1054,7 @@ impl Service {
         let add_home = self.here && matches!(act, Act::AddBuiltin(_) | Act::TakeOutBuiltin(_) | Act::TakeOutFrom(..));
         let queue = |what: String, tx: Transaction| {
             let job = if add_home { Job::AddHome(what.clone(), tx) } else { Job::Tx(what.clone(), tx) };
-            match crate::spawn::installed() {
+            match self.spawner.get() {
                 Some(s) if s.ask(job) => format!("{what}…"),
                 _ => format!("{what}: this session takes no changes"),
             }
@@ -1019,7 +1065,7 @@ impl Service {
             Act::Enter | Act::EnterBuiltins => Err("Enter is the session manager's".to_string()),
             Act::Clear => {
                 let job = if self.here { Job::ClearHome } else { Job::Clear };
-                if crate::spawn::installed().is_some_and(|s| s.ask(job)) {
+                if self.spawner.get().is_some_and(|s| s.ask(job)) {
                     self.show_clear.store(true, std::sync::atomic::Ordering::Relaxed);
                     Ok("Clearing…".into())
                 } else {
@@ -1110,9 +1156,8 @@ impl Service {
         }
         let snap = self.snapshot();
         let parent = self.has_spawned(&snap).then_some(crate::spawn::SPAWNED);
-        take_out_tx(saved, i, &snap, parent, head)
-            .map(|tx| self.queue("Take out".into(), tx, false))
-            .ok_or_else(|| "That object isn't in My Domain any more".into())
+        let tx = take_out_tx(saved, i, &snap, parent, head).ok_or("That object isn't in My Domain any more")?;
+        self.queue("Take out".into(), tx, false).ok_or_else(|| "Take out: this session takes no changes".into())
     }
 
     /// (Q6) Ask browse `id` for a copy of `root`: its reply goes to the page installed when it comes
