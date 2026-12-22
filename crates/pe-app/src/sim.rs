@@ -12137,6 +12137,12 @@ pub(crate) mod tests {
             assert!(sim.agree.present().contains(&b), "{who} counts B present again");
             assert_eq!(hands_of(sim, b), 2, "{who}'s world holds B's two hands again");
         }
+        // (The 12-21 test's point 2) What they did keeps settling: B's chain from before the kick holds nothing back.
+        for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &bs)] {
+            let h = sim.agree.horizon().map_or(0, |h| h.0);
+            println!("{who}'s settled frame at the end: {h} of {end}");
+            assert!(h + 2 * hz > end, "{who}'s settled frame {h} stands {} frames back", end - h);
+        }
         for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &bs)] {
             let pairs = sim.agree.pair_states();
             let out: Vec<_> = pairs.iter().filter(|p| !matches!(p.state, pe_seams::PairState::InStep { .. })).collect();

@@ -1415,10 +1415,15 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     which would leave the replica no re-runs (@fable-reviewer's Low on 67e61e31b); once its announcement names no
     chain at all, it counts from that announcement's next-stamp frame (P2-6'), and so does every chain held for it
     (all from an earlier membership: an empty list means its Node has signed nothing, and a Node starts only at
-    genesis or behind a new `Admit`; the log keeps a departed author's chains). It never goes back. A chain held
-    through the head its author last announced counts from the announcement's next-stamp frame instead, and a chain
-    the author announced that isn't held at all counts from its admission; this member's own chains count from its
-    own next-stamp frame (P2-3, below).
+    genesis or behind a new `Admit`; the log keeps a departed author's chains). Once a chain of the author's reaches
+    its current admission, its chains from before, which its announcement doesn't name, count for nothing (v0.2.1, the
+    12-21 test's point 2: a key admitted again that plays named only its new chain, so its old one held the horizon at the
+    admission for as long as it stayed). An entry of such a chain that arrives late is taken as any departed author's
+    is: served at its frame and reported as a change there [V,
+    `a_late_entry_from_before_a_kick_is_taken_alike_with_the_key_back_or_gone`]. The horizon never goes back. A chain
+    held through the head its author last announced counts from the announcement's next-stamp frame instead, and a
+    chain the author announced that isn't held at all counts from its admission; this member's own chains count from
+    its own next-stamp frame (P2-3, below).
   - *An unfilled hole* (M2's written limit; @coordinator-opus's rulings of 2026-12-16 and 12-17, with
     @engine-architect and @fable-reviewer). An author that signs an entry over a hole on its own chain, stamped below
     its announced next-stamp frame, and never fills the hole has broken its promise: every member holding that entry
@@ -1846,7 +1851,9 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
     that is longer, since a healthy member that isn't leading and sends no input signs about one timeout per view;
     with head announcements (v0.1.3 part 2) it becomes 5 s. `joining` lists the members admitted that this member
     hasn't heard acting since their admission: a joiner signs nothing until it has started, fetched the cut's state
-    and simulated to the present, so pe-app gives it `T_join` first. It is local, reads only, and is in no vote. pe-app sets
+    and simulated to the present, so pe-app gives it `T_join` first. A key admitted again counts from that admission,
+    not from what it did in an earlier membership; and it is reported `Joined`, never as its leave or kick undone, which
+    is said only when the closing lost its effect (v0.2.1). It is local, reads only, and is in no vote. pe-app sets
     `silence_s` to infinity, so the tally below removes nobody: a silent machine is never dropped (the user, 11-29,
     Q2 b), and its players are told instead. M2's F6 removes votes and timeouts, and must keep this read alive on
     head announcements.

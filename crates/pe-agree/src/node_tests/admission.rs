@@ -1132,3 +1132,143 @@ fn a_rebase_to_an_earlier_frame_never_takes_the_next_stamp_frame_below_an_announ
     }
     assert_eq!(r.err(), Some(pe_seams::agree::SubmitError::BelowOwnStamp));
 }
+
+/// n = 2: member 1 leaves, its process ends, and member 0 admits its key again. Returns the sim 1.5 s after that
+/// `Admit`, with node 0's events since, and the `Admit`'s stamp.
+fn left_and_admitted_again(seed: u64) -> (Sim, Frame) {
+    let mut s = Sim::new(2, seed);
+    s.run(2_000);
+    let k1 = s.keys.key(1);
+    let _ = leave(&mut s, 1);
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    let gone = s.events[0].iter().any(|e| matches!(e, AgreeEvent::Left { member, undone: false, .. } if *member == k1));
+    assert!(gone, "seed {seed}: node 0 saw member 1 leave");
+    s.cut_off = Some(1);
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    s.events[0].clear();
+    let _ = admit(&mut s, 0, 1, 1);
+    let at = *s.submitted_at[0].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    assert!(table.iter().any(|(k, _)| *k == k1), "seed {seed}: key 1 is a member again");
+    (s, at)
+}
+
+/// Member 1's key in a new process: a fresh node from an image half a second back, whose heads are `held`'s chains as a
+/// donor's log has them, and a chain of its own. It plays from now.
+fn restart_member_1(s: &mut Sim, held: &[usize], founders: &[usize]) {
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let j = Frame(present.0 - 30);
+    let table = Agreement::present_roles(&s.nodes[0]);
+    let heads = heads_below(s, held, j);
+    let mut cfg = s.base.clone();
+    cfg.members = founders.iter().map(|i| s.keys.key(*i)).collect();
+    cfg.members.sort();
+    s.nodes[1] = Node::awaiting_base(cfg, Box::new(s.keys.signer(1)), Box::new(s.keys.clone()), HostTime(s.now));
+    let old = s.builders[1].chain();
+    s.builders[1] = EntryBuilder::restarted(&s.keys, 1, 1);
+    assert_ne!(s.builders[1].chain(), old, "a new process starts a chain of its own");
+    s.submitted[1].clear();
+    s.submitted_at[1].clear();
+    s.cut_off = None;
+    s.nodes[1].rebase(crate::JoinBase { frame: j, table, heads });
+    s.every_ms[1] = s.every_ms[0];
+}
+
+/// (12-21 two-player test, point 2) A member that leaves and joins again under the same key, as a fresh process (a new
+/// chain), and then plays, doesn't hold h at its new admission. Its chain from the first membership stays in the log
+/// (it is history), and its new node's announcements name only the new chain, so that old chain was never lifted past
+/// the admission frame: in the test, settling stood still for 417 s, until the friend left again. Red before: node 0's h
+/// stayed at the admission frame.
+#[test]
+fn a_member_rejoined_under_the_same_key_from_a_new_process_does_not_hold_h() {
+    for seed in [681u64, 682] {
+        let (mut s, at) = left_and_admitted_again(seed);
+        restart_member_1(&mut s, &[0, 1], &[0]);
+        let t = s.now / MS;
+        s.run(t + 3_000);
+        assert!(!s.submitted[1].is_empty(), "seed {seed}: the new node 1 made entries");
+        let h = pe_seams::EntrySource::horizon(&s.nodes[0]).expect("an h");
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        eprintln!("seed {seed}: Admit at {at:?}, present {present:?}: node 0's h {h:?}");
+        assert!(
+            h.0 + 60 > present.0,
+            "seed {seed}: node 0's h {h:?} stands {} frames behind the present {present:?} (Admit at {at:?})",
+            present.0 - h.0
+        );
+    }
+}
+
+/// (Point 2) The new `Admit` is news of its own: `Joined`, not the leave undone, which the players were told as "their
+/// leave didn't take effect". And the member's silence counts from it, not from its first membership ("isn't responding
+/// (304 s)" the moment it came back).
+#[test]
+fn a_key_admitted_again_is_told_as_joined_and_its_silence_starts_there() {
+    let (s, at) = left_and_admitted_again(683);
+    let k1 = s.keys.key(1);
+    let news: Vec<_> = (s.events[0].iter())
+        .filter(|e| matches!(e, AgreeEvent::Joined { .. } | AgreeEvent::Left { .. } | AgreeEvent::Kicked { .. }))
+        .collect();
+    let silent = Agreement::not_heard(&s.nodes[0]).members.iter().find(|(k, _)| *k == k1).map(|(_, f)| *f);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    eprintln!("told {news:?}; silent {silent:?} frames, {} since the Admit", present.0 - at.0);
+    assert!(matches!(news.as_slice(), [AgreeEvent::Joined { undone: false, .. }]), "told {news:?}");
+    assert!(silent.is_some_and(|f| f <= present.0 - at.0), "silent {silent:?} frames, admitted at {at:?}");
+}
+
+/// (Point 2, @engine-architect's question) An entry on the chain from before a kick, stamped below it, that reaches the
+/// others only once h has passed it: it is taken as any departed author's late entry is, whether or not the key has been
+/// admitted again since. Both of the others serve it at its frame, report the change from there, and h doesn't go back.
+#[test]
+fn a_late_entry_from_before_a_kick_is_taken_alike_with_the_key_back_or_gone() {
+    for back in [false, true] {
+        let mut s = Sim::new(3, 684);
+        s.run(2_000);
+        s.every_ms[1] = 0;
+        let t = s.now / MS;
+        s.run(t + 300);
+        s.cut_off = Some(1);
+        // Its last entry before the kick, which nobody got.
+        let p = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let stamp = Frame(p.0 - 3);
+        let late = s.builders[1].next(Class::Input, stamp, Bytes::from_static(b"late"));
+        let payload = pe_seams::Remove { key: s.keys.key(1), reason: pe_seams::RemoveReason::Admin }.encode();
+        let kick = s.builders[0].next_unsigned(Class::Protocol, p, payload);
+        let kick = s.nodes[0].submit(kick).expect("own Remove refused");
+        s.submitted[0].push(kick.id());
+        s.submitted_at[0].push(p);
+        let t = s.now / MS;
+        s.run(t + 1_500);
+        if back {
+            let _ = admit(&mut s, 0, 1, 1);
+            let t = s.now / MS;
+            s.run(t + 1_500);
+            restart_member_1(&mut s, &[0, 1, 2], &[0, 2]);
+        }
+        let t = s.now / MS;
+        s.run(t + 3_000);
+        let bytes = crate::codec::encode(&crate::codec::Wire::Entries(vec![late.clone()]));
+        for (i, from) in [(0, 2), (2, 0)] {
+            let h = pe_seams::EntrySource::horizon(&s.nodes[i]).expect("an h");
+            assert!(h.0 > stamp.0 + 60, "back {back}: node {i}'s h {h:?} is past the entry at {stamp:?}");
+            let _ = pe_seams::EntrySource::take_changed_from(&mut s.nodes[i]);
+            let from = s.keys.key(from);
+            s.nodes[i].receive(from, Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+        }
+        let t = s.now / MS;
+        let before = [0, 2].map(|i| pe_seams::EntrySource::horizon(&s.nodes[i]).expect("an h"));
+        let changed = [0, 2].map(|i| pe_seams::EntrySource::take_changed_from(&mut s.nodes[i]));
+        s.run(t + 500);
+        for (n, i) in [0usize, 2].into_iter().enumerate() {
+            let served = pe_seams::EntrySource::entries_at(&s.nodes[i], stamp).map(|v| v.to_vec()).unwrap_or_default();
+            let h = pe_seams::EntrySource::horizon(&s.nodes[i]).expect("an h");
+            eprintln!("back {back}, node {i}: changed from {:?}, h {:?} -> {h:?}", changed[n], before[n]);
+            assert!(served.iter().any(|e| e.id() == late.id()), "back {back}: node {i} serves it at {stamp:?}");
+            assert_eq!(changed[n], Some(stamp), "back {back}: node {i} reports the change");
+            assert!(h >= before[n], "back {back}: node {i}'s h went back");
+        }
+    }
+}
