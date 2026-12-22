@@ -1271,12 +1271,29 @@ f 5 6 12 11\nf 6 1 7 12\n";
         w
     }
 
+    /// The plane, with `members` its editors, at frame 0.
+    fn plane(members: &[MemberKey], store: pe_world::BlobStore) -> pe_world::World {
+        let mut w = pe_world::preset::plane_on(pe_world::preset::m1_line(), 1, store, Pos::ORIGIN);
+        for &m in members {
+            w.set_member(m, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        }
+        w
+    }
+
     /// The change an import makes in the home (no parent), its place taken from a head 1.6 m up.
     fn home_tx(c: &Collider, snap: &pe_world::WorldSnapshot) -> pe_seams::world_api::Transaction {
+        import_tx(c, snap, None)
+    }
+
+    fn import_tx(
+        c: &Collider,
+        snap: &pe_world::WorldSnapshot,
+        parent: Option<&str>,
+    ) -> pe_seams::world_api::Transaction {
         let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
         let head = head.moved(glam::DVec3::Y * 1.6);
         let from = TakeOutPose { head, floor_y: Some(1.0) };
-        crate::mydomain::take_out_tx(&import_content("L", c), 0, snap, None, Some(from)).expect("a place")
+        crate::mydomain::take_out_tx(&import_content("L", c), 0, snap, parent, Some(from)).expect("a place")
     }
 
     /// Every collider kind's import is a change pe-api accepts in the home (a dry run: blobs, children and all).
@@ -1297,11 +1314,21 @@ f 5 6 12 11\nf 6 1 7 12\n";
         }
     }
 
-    /// Two members over the in-process network, each with its own blob store, in one home. A imports the L as parts.
-    /// B holds every hull without fetching one (they ride in the entry), sees every part, and the object falls and
-    /// comes to rest at the same place on both: it is a physics object (the user's ruling).
     #[test]
     fn an_import_reaches_the_other_member_with_its_hulls_and_falls() {
+        an_import_falls_on_both(home, None);
+    }
+
+    /// The same on the plane, whose blob-shapes setting makes it a physics object there too (world-model.md 6.6).
+    #[test]
+    fn an_import_on_the_plane_falls_on_both_members() {
+        an_import_falls_on_both(plane, Some(crate::spawn::SPAWNED));
+    }
+
+    /// Two members over the in-process network, each with its own blob store, in one domain. A imports the L as parts.
+    /// B holds every hull without fetching one (they ride in the entry), sees every part, and the object falls and
+    /// comes to rest at the same place on both: it is a physics object (the user's ruling).
+    fn an_import_falls_on_both(domain: fn(&[MemberKey], pe_world::BlobStore) -> pe_world::World, parent: Option<&str>) {
         use crate::clock::LocalClock;
         use crate::sim::tests::{Hub, Port, RATE, StillHands, runner};
         use crate::sim::{Budget, Sim};
@@ -1324,7 +1351,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
             let config = crate::genesis::world_node(line, members.clone(), genesis);
             let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
             let store = pe_world::BlobStore::default();
-            let world = home(&members, store.clone());
+            let world = domain(&members, store.clone());
             let replica =
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let slot = Arc::new(FrameSlot::new());
@@ -1358,7 +1385,10 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let snap = crate::api::snapshot_of(sims[0].0.replica_for_tests()).expect("a pe-world replica");
         // Not waited for here: the simulation that applies it is ticked by this very thread.
         let opts = ApplyOpts { wait: Wait::None, ..Default::default() };
-        let o = ports.api().apply(&crate::spawn::person(keys.key(0)), home_tx(&c, &snap), &opts).expect("an answer");
+        let o = ports
+            .api()
+            .apply(&crate::spawn::person(keys.key(0)), import_tx(&c, &snap, parent), &opts)
+            .expect("an answer");
         assert_ne!(o.status, Status::Refused, "{:?}", o.refusal);
         let held = |s: &pe_world::BlobStore| {
             c.shapes.iter().filter(|p| s.get(&pe_world::BlobRef::of(&p.bytes)).is_some()).count()

@@ -115,8 +115,8 @@ Rules for shapes, as built [V `peworld.rs`]:
 - **A sphere or capsule under non-uniform scale, or an unknown kind, cannot be built,** and the object has no body.
   pe-world's shape kinds are box, sphere, capsule, mesh and hull; there is no plane [V `components.rs`].
 - **Meshes and hulls are built from their blobs** (CCD part 2 D; world-model.md 3.2), and only in a world whose
-  blob-shapes setting is on (world-model.md 6.6, config item 8: set when the world is founded, off in every preset;
-  @coordinator-opus). Off, a mesh or a hull can't be built (`SwitchOff`): it is still drawn, and nothing
+  blob-shapes setting is on (world-model.md 6.6, config item 8: set when the world is founded, on in the home and
+  plane presets; @coordinator-opus). Off, a mesh or a hull can't be built (`SwitchOff`): it is still drawn, and nothing
   collides with it. On [V tests/peworld.rs, "meshes and hulls built from their blobs"]:
   - **A mesh sits at its body's origin, unturned (v1):** where its place, composed down the chain from the body, is
     exactly the body's (the `f32` position all ±0, the rotation's x, y and z all ±0 with w ±1). Anywhere else the
