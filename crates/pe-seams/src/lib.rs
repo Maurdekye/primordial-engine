@@ -49,32 +49,36 @@ pub mod world_api;
 pub mod test_util;
 
 pub use agree::{
-    AgreeEvent, AgreeStats, Agreement, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault, FaultKind, LEAVE, LatenessReport,
-    LogNote, NotHeard, Outgoing, SelfTest, StoreIo, SubmitError, VoidReason, is_leave, quorum,
+    AgreeEvent, AgreeStats, Agreement, ChainBehind, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault, FaultKind,
+    KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest, StoreIo,
+    SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{
-    CATCHING_UP_PERIODS, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest, sig_interval,
+    CATCHING_UP_PERIODS, OwnFeet, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest,
+    sig_interval,
 };
 pub use gov::{
-    ADMIT, Admit, GovState, GovVerdict, MAX_MEMBERS, REMOVE, ROLE_ADMIN, Remove, RemoveReason, VOTER, Voter,
+    ADMIT, Admit, GovState, GovVerdict, MAX_MEMBERS, REMOVE, RETURN, RETURN_VERSION, ROLE_ADMIN, Remove, RemoveReason,
+    Return, VOTER, Voter, lets_in,
 };
 pub use ids::{
     ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ORIGIN_ENTRY, ObjectId, Offset, OutOfRange, Pos,
 };
-pub use membership::{GovOp, GovPlace, Membership, gov_place};
+pub use membership::{GovOp, GovPlace, Membership, Opening, gov_place};
 pub use replica::{
     Advance, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, HistoryJob, HoldAt, ImportError, Lacking,
-    LateChange, LeafKey, Mismatch, Nibbles, Node, Note, Outcome, PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage,
-    Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops,
-    RootError, RunnerIdentity, Stage, Tree, TreePath, Version, module_wait,
+    LateChange, LeafKey, LiveLine, MaskCheck, MaskCheckFailed, Mismatch, Nibbles, Node, Note, Outcome, PathAt,
+    PhysicsGroup, PhysicsGroups, PhysicsImage, Reason, Recheck, Record, Replica, RerunJob, RerunStatus, Resim,
+    ResimReport, ResimRouting, ResimRunning, RootDrops, RootError, RunnerIdentity, Stage, Tree, TreePath, Version,
+    module_wait,
 };
 pub use time::{HostTime, SimRate, frames_ceil};
 pub use trace::{DivergeEvent, Rung, TraceEvent};
-pub use transport::{FrameClock, Lane, LinkState, LinkStats, NetEvent, PeerId, Received, Transport};
+pub use transport::{FrameClock, Lane, LinkState, LinkStats, NetEvent, PeerGame, PeerId, Received, Transport};
 pub use view::{
     Activation, ActivationKey, ActivationOutcome, Appearance, BREAK_AWAY, BREAK_BACK, BlobRef, BuildFailure, Effect,
-    EffectCause, EffectKey, EffectKind, FrameView, Hand, HandFeed, HandInput, HandSource, HeadView, Health, Hit,
-    Holder, Light, LightKind, MoveFeed, MoveInput, ObjectClass, RigPose, RigTransform, Shape, Sound, SoundGenerator,
-    StepRecord, UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
+    EffectCause, EffectKey, EffectKind, Face, FileKind, FrameView, Hand, HandFeed, HandInput, HandSource, HeadView,
+    Health, Hit, Holder, Light, LightKind, MoveFeed, MoveInput, ObjectClass, RigPose, RigTransform, Shape, Shows,
+    Sound, SoundClips, SoundGenerator, StepRecord, UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
 };

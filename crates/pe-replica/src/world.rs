@@ -335,6 +335,8 @@ pub struct PlayerRow {
     pub head_rot: [f32; 4],
     pub prev_head: [f32; 3],
     pub tracked: bool,
+    /// The owner is away (pe-world's `Player::away`). For the view only: no step reads it here.
+    pub away: bool,
 }
 
 /// A claim (world-model.md 7.2): `hand` holds `object` since frame `since`.
@@ -397,6 +399,9 @@ pub fn apply_order<'a>(
 }
 
 // ---- the trait -----------------------------------------------------------------------------------------------------
+
+/// What a world model keeps of a state for [`WorldModel::view_changed`].
+pub type ViewMark = Box<dyn Any + Send + Sync>;
 
 /// pe-world, as the replica drives it (replica.md 3 and 8.1). Every call is deterministic in the state and its
 /// arguments.
@@ -581,6 +586,12 @@ pub trait WorldModel: Send {
     }
     fn settings(&self) -> PhysicsSettings;
 
+    /// Whether this world's players are physics-based (world-model.md 6.6, config item 9), instead of walked by the
+    /// mover ([`crate::players`]). The same for a world's whole life, on every machine in it.
+    fn physical_players(&self) -> bool {
+        false
+    }
+
     // what the frame view draws (S5)
 
     /// What the frame view draws, once per publication (S5): every object with something to draw, and (S5 v1.16, for
@@ -607,6 +618,7 @@ pub trait WorldModel: Send {
                     appearance: None,
                     light: None,
                     sound: None,
+                    face: None,
                     radius: crate::replica::bounding_radius(&row.shapes),
                     hand_of: None,
                     body_of: None,
@@ -618,6 +630,28 @@ pub trait WorldModel: Send {
                 })
             })
             .collect()
+    }
+
+    /// Its state now, to find later what the view must draw anew ([`Self::view_changed`]): cheap to take and to hold.
+    /// `None`, the default, keeps nothing, so every view is built whole. The replica takes it before it builds the view,
+    /// so what this machine fetches in between counts as changed the next time. `again` holds at least what
+    /// [`Self::view_changed`] gives now for the last mark, so the new one needn't look at any other object; `None` if
+    /// that isn't known.
+    fn view_mark(&self, _again: Option<&[ObjectId]>) -> Option<ViewMark> {
+        None
+    }
+    /// Every object whose entry in [`Self::view_objects`] may differ from the one at `mark`, or is only in one of the
+    /// two, in id order and once each. Always among them, changed or not: every hand, every player's body and its
+    /// parts, and everything held, now and at `mark`. `None`, the default: any may differ.
+    fn view_changed(&self, _mark: &ViewMark) -> Option<Vec<ObjectId>> {
+        None
+    }
+    /// The entries [`Self::view_objects`] has for `ids`, which are in id order and once each. The default builds them
+    /// all.
+    fn view_some(&self, ids: &[ObjectId]) -> Vec<ViewObject> {
+        let mut all = self.view_objects();
+        all.retain(|o| ids.binary_search(&o.id).is_ok());
+        all
     }
 
     /// The model's read-only snapshot of its live state, for [`pe_seams::Replica::world_snapshot`]: `final_frame` is
@@ -656,6 +690,15 @@ pub trait WorldModel: Send {
     /// every `BodyState` row: a body missing from `rows` has none afterwards. The root of a `save()` taken right after
     /// it, once restored, is the root taken then (rung 1 checks `Cv` that way).
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash);
+    /// At cut `at` of a world with scripts, where no root is taken: [`WorldModel::write_physics`]'s rows but for their
+    /// digests, which stay as they were, as `physics_global` does. What a script reads of a body is written, and the same
+    /// bodies have a row. A `save()` carries that it was done ([`WorldModel::motion_at`]). A model without scripts, the
+    /// default, needs none.
+    fn write_motion(&mut self, _rows: &[(ObjectId, BodyStateRow)], _at: Frame) {}
+    /// The cut of the last [`WorldModel::write_motion`] on this state's history.
+    fn motion_at(&self) -> Option<Frame> {
+        None
+    }
 
     // state
 

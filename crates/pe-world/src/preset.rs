@@ -23,6 +23,7 @@ use crate::world::{BlobStore, World, perm};
 
 pub mod course;
 pub mod courtyard;
+pub mod gym;
 pub mod home;
 pub mod pool;
 pub mod tower;
@@ -155,6 +156,8 @@ pub enum Preset {
     Home,
     /// The tower-and-cannon game ([`tower_on`]), its base empty: each round copies the picked tower onto it.
     Tower,
+    /// The physics-based player's test world ([`gym::gym_on`]).
+    Gym,
 }
 
 /// What M1's session genesis is built from ([`m1_session`]): the preset and its arguments, and the settings and
@@ -230,6 +233,7 @@ pub fn m1_session_home(
         Preset::BallPit { balls } => ball_pit_on(s.line, s.seed, blobs, s.origin, balls),
         Preset::Plane => plane_on(s.line, s.seed, blobs, s.origin),
         Preset::Tower => tower_on(s.line, s.seed, blobs, s.origin, None),
+        Preset::Gym => gym::gym_on(s.line, s.seed, blobs, s.origin),
         Preset::Home => {
             let empty = crate::content::Content::default();
             home::home_on(s.line, s.seed, blobs, s.origin, home.unwrap_or(&empty)).map_err(SessionError::Home)?.world

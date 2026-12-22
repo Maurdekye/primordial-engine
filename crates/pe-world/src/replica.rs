@@ -3,7 +3,7 @@
 
 use pe_core::commit::Hasher;
 use pe_core::{Hash, ObjectId, Pos};
-use pe_seams::SimRate;
+use pe_seams::{Frame, SimRate};
 use pe_sim::transform::quat_normalize;
 use pe_sim::{Component, Transform, WorldTransform};
 
@@ -163,6 +163,30 @@ impl World {
     /// every old row is removed from the highest id down, so each removal takes the last row, and the wanted rows are
     /// then inserted in ascending id order, so each insert appends.
     pub fn write_physics(&mut self, rows: &[(ObjectId, BodyState)], global: Hash) {
+        self.put_body_states(rows);
+        self.physics_global = global;
+    }
+
+    /// [`World::write_physics`] at cut `at` for a world with scripts whose root nobody takes there: the same rows, the
+    /// same bodies with and without one, but each row's `digest` stays what it was (zero in a new row), and so does
+    /// `physics_global`. A script may read a body's speed, sleep timer and awake flag at any frame, so those are every
+    /// machine's at every cut, whether it roots that cut or not. It may not read the digest, which only a root needs: the
+    /// next [`World::write_physics`] writes every row whole.
+    pub fn write_motion(&mut self, rows: &[(ObjectId, BodyState)], at: Frame) {
+        let held = |id| self.store.get::<BodyState>(id).map_or([0; 32], |old| old.digest);
+        let rows: Vec<(ObjectId, BodyState)> =
+            rows.iter().map(|&(id, row)| (id, BodyState { digest: held(id), ..row })).collect();
+        self.put_body_states(&rows);
+        self.motion_at = Some(at);
+    }
+
+    /// The cut of the last [`World::write_motion`] on this world's history.
+    pub fn motion_at(&self) -> Option<Frame> {
+        self.motion_at
+    }
+
+    /// Makes `rows` the `BodyState` rows ([`World::write_physics`]).
+    fn put_body_states(&mut self, rows: &[(ObjectId, BodyState)]) {
         let mut want: Vec<(ObjectId, BodyState)> = rows.to_vec();
         want.sort_by_key(|&(id, _)| id);
         want.reverse();
@@ -190,7 +214,6 @@ impl World {
                 let _ = self.store.insert(id, row);
             }
         }
-        self.physics_global = global;
     }
 
     /// The domain's `physics_global` record, as the last [`World::write_physics`] set it.

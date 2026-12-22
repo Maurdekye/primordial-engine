@@ -3,8 +3,8 @@
 //! `iter_bench_toolchain_min.py` made permanent (@fable-reviewer).
 
 use pe_logic::build::{
-    BuildError, Toolchain, build, build_archive, build_archive_reporting, check_dep_info, engine_sdk, pack,
-    toolchain_env,
+    BuildError, Toolchain, build, build_archive, build_archive_reporting, build_reporting, check_dep_info, check_reads,
+    engine_sdk, pack, toolchain_env,
 };
 use std::path::{Path, PathBuf};
 
@@ -50,18 +50,20 @@ fn leaky_lamp(root: &Path) -> PathBuf {
 }
 
 /// One test, since it changes the process's environment and working folder, which other tests would share. It
-/// drives the raw compile, [`build`], on the unpacked folder: [`build_archive`] refuses this script outright for
-/// asking for a variable (the dep-info check, below), and the cleared environment must hold without that check too.
+/// drives the raw compile, [`build`], on the lamp's unpacked folder with this source put in it: [`build_archive`] refuses
+/// the script outright for asking for a variable, and the cleared environment must hold without that check too.
 #[test]
 fn nothing_of_the_engines_environment_or_working_folder_reaches_the_module() {
     let root = scratch("leak");
-    let archive = pack(&leaky_lamp(&root)).unwrap_or_else(|e| panic!("{e}"));
-    let unpacked = root.join("w");
-    assert!(matches!(
-        build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &root.join("t-archive"), true),
-        Err(BuildError::Refused(_))
-    ));
+    let leaky = leaky_lamp(&root);
+    let archive = pack(&leaky).unwrap_or_else(|e| panic!("{e}"));
+    let (unpacked, target) = (root.join("w"), root.join("t-archive"));
+    let refused = build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &target, true);
+    assert!(matches!(refused, Err(BuildError::NotAllowed(_))), "{refused:?}");
+    let clean = pack(&lamp_dir()).unwrap();
+    build_archive(&tc(), &clean, &engine_sdk(), &unpacked, &target, true).unwrap_or_else(|e| panic!("{e}"));
     let crate_dir = unpacked.join("script");
+    std::fs::copy(leaky.join("src/lib.rs"), crate_dir.join("src/lib.rs")).unwrap();
     let build = |tag: &str| {
         build(&tc(), &crate_dir, &engine_sdk(), &root.join(format!("t-{tag}")), true)
             .unwrap_or_else(|e| panic!("{tag}: {e}"))
@@ -151,17 +153,24 @@ fn a_script_that_reads_outside_its_archive_is_refused_on_every_machine_alike() {
         ("include_bytes", format!("\npub static B: &[u8] = include_bytes!(\"{}\");\n", fwd(&outside.join("data.bin")))),
         ("path_module", format!("\n#[path = \"{}\"]\nmod far;\n", fwd(&outside.join("far.rs")))),
     ];
+    let clean = pack(&lamp_dir()).unwrap();
     for (tag, extra) in cases {
-        let archive = lamp_plus(&root, tag, &extra);
-        match build_archive(
-            &tc(),
-            &archive,
-            &engine_sdk(),
-            &root.join(format!("w-{tag}")),
-            &root.join(format!("t-{tag}")),
-            true,
-        ) {
-            Err(BuildError::Refused(e)) => eprintln!("{tag}: refused: {e}"),
+        let (work, target) = (root.join(format!("w-{tag}")), root.join(format!("t-{tag}")));
+        // The source check refuses it before a compiler starts...
+        match build_archive(&tc(), &lamp_plus(&root, tag, &extra), &engine_sdk(), &work, &target, true) {
+            Err(BuildError::NotAllowed(e)) => eprintln!("{tag}: refused: {e}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+        // ... and the second line, the dep-info check, still would after one: the raw compile of the same script.
+        build_archive(&tc(), &clean, &engine_sdk(), &work, &target, true).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let script = work.join("script");
+        let lib = script.join("src/lib.rs");
+        let src = std::fs::read_to_string(&lib).unwrap() + &extra;
+        std::fs::write(&lib, src).unwrap();
+        let built =
+            build_reporting(&tc(), &script, &engine_sdk(), &target, true).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        match check_reads(&script, &engine_sdk(), &target, "script", &built.sdk_dep_info) {
+            Err(BuildError::Refused(e)) => eprintln!("{tag}: refused after the build: {e}"),
             other => panic!("{tag}: {other:?}"),
         }
     }
