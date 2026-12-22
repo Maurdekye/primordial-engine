@@ -1991,8 +1991,13 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   It is off while a swap runs, for a domain that can't be joined, and once the player is in `session::MAX_DOMAINS`
   domains. While the player is connected to other domains, a **Connected** section after This domain lists each by
   its label, with Disconnect (`Want::Disconnect`), which asks first ("Press again to disconnect: you leave <domain>")
-  and names that domain by its id even if the list moved. Each also offers **Travel** (`Want::Travel`, one press),
+  and names that domain by its id even if the list moved. Each also offers **Travel** (`Want::Enter`, one press),
   once its world is in; one still coming in says "Connecting" with Travel off.
+  A leave runs on a thread of its own (`session::Leaves`), so one that waits (a dead link, up to `leave::MAX_WAIT`)
+  holds up nothing else. Three things still wait for it: a Join or Connect to that domain is refused until it ends
+  ("you're still leaving <domain>: try again in a moment"); the home, if it is what is being left, opens again only
+  once its last save is made and its lock let go, and after 2 s (`HOME_LEAVE_WAIT`) its leave is cut short for that;
+  and a Quit waits for every leave under way, a second Quit cutting them all short.
 - **Domains you're in already** (by the line their card names, `StatusCard::line`): a row for the present domain says
   "You're here" and offers neither Join nor Connect; a row for a connected one offers Travel there in place of Join,
   and "Connected" in place of Connect. The manager's own guard refuses a Join or Connect to them anyway (B2). These

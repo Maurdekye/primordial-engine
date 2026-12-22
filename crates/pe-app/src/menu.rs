@@ -1566,7 +1566,7 @@ impl MenuHost for AppHost {
     }
 
     fn travel(&mut self, id: u32) -> bool {
-        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Travel(id)))
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Enter(id)))
     }
 
     fn access(&self) -> Option<(crate::address::AccessNow, crate::address::AccessStatus)> {

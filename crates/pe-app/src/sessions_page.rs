@@ -16,7 +16,7 @@
 //!   (`Want::Connect`). It asks nothing first, since nothing is left. It is off while a swap runs, and once the
 //!   player is in [`crate::session::MAX_DOMAINS`] domains.
 //! - **Connected** (B7): while the player is connected to domains besides the present one, a section after "This
-//!   domain" lists each, with Travel (`Want::Travel`, once its world is in) and Disconnect, which asks first
+//!   domain" lists each, with Travel (`Want::Enter`, once its world is in) and Disconnect, which asks first
 //!   (`Want::Disconnect`).
 //! - **Domains you're in already** (B7, by the line their card names, `StatusCard::line`): a row for the present domain
 //!   says "You're here" and offers nothing; a row for a connected one offers Travel there in place of Join, and no
