@@ -2226,7 +2226,9 @@ orphaned. if the delete occured second, then everything is destroyed."
   High 1). Tombstones are a world table, so they are hashed.
   Each tombstone stores its **expiry frame**, fixed at the delete: the delete's frame plus one minute (the
   unconfirmed-play bound) converted at the tick rate in effect then, so a later change of the rate does not move
-  existing expiries (@design-reviewer's r9 Low 2). It is dropped once the current frame passes its expiry, a
+  existing expiries (@design-reviewer's r9 Low 2). **It holds no `BodyState`:** which cuts wrote that row is each
+  machine's own affair, and nothing writes a tombstone again before a root, so equal worlds would sign different
+  roots. An undeleted body has none until the next cut, as a new one. A tombstone is dropped once the current frame passes its expiry, a
   deterministic rule of the state [I]. Every time limit in this file is in seconds, never a fixed count of frames
   (@coordinator-opus). A merge older than that reads them back from the world record (M3,
   M5).

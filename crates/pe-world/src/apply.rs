@@ -2077,6 +2077,10 @@ impl World {
 }
 
 /// A tombstone for `d` as `store` holds it (7.5): its rows, versions, place and last world transform.
+///
+/// Not its `BodyState`: that row is as of the last cut this machine wrote, and which cuts those are is its own affair (a
+/// re-step roots few of them, a re-run all). A live row is written again before each root and a tombstone never is, so two
+/// machines with one world signed different roots until it expired (@harness-eng's desync, 2026-12-22).
 pub(crate) fn tombstone_of(
     store: &pe_sim::SimStore,
     d: ObjectId,
@@ -2089,7 +2093,7 @@ pub(crate) fn tombstone_of(
     let rows = store
         .registry()
         .iter()
-        .filter(|desc| desc.id() != ComponentId::NODE)
+        .filter(|desc| desc.id() != ComponentId::NODE && desc.id() != ids::BODY_STATE)
         .filter_map(|desc| {
             let row = store.get_raw(desc.id(), d)?;
             Some((desc.id(), row.to_vec(), store.row_version(desc.id(), d).unwrap_or_default()))

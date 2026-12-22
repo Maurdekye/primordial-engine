@@ -289,6 +289,75 @@ fn the_replica_steps_the_real_world_and_rolls_back_to_the_same_roots() {
     assert_eq!(b.faults(), 0);
 }
 
+/// (@harness-eng's desync, 2026-12-22) Bodies are deleted: one as it falls, one made and gone between two signature
+/// frames, and one that was undeleted before. A line that roots only its signature frames, as a session's does, signs what
+/// one that roots every cut signs, also when a late entry takes it back over the deletes: a tombstone holds nothing of
+/// which cuts were rooted.
+#[test]
+fn deleted_bodies_leave_the_same_roots_whichever_cuts_were_rooted() {
+    const SIG: u64 = 5 * K;
+    const TO: u64 = 5 * SIG;
+    let keys = keys();
+    let world = || {
+        let mut w = genesis();
+        for (id, x) in [(oid(2), -2.0), (oid(3), 2.0)] {
+            w.create(id, None, MemberKey([1; 32]), GENESIS).expect("a ball");
+            w.insert(id, Transform::at(pos(x, 6.0, 0.0))).expect("its place");
+            w.insert(id, dynamic()).expect("its body");
+            w.insert(id, sphere(0.25)).expect("its shape");
+        }
+        w
+    };
+    let run = |skip: bool, entries: &[SignedEntry], late: Option<&SignedEntry>| {
+        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+        config.on_loop_cap = u64::MAX;
+        config.cut_every = K;
+        config.sig_every = SIG;
+        (config.skip_unsigned_roots, config.skip_replay_roots) = (skip, skip);
+        let mut r = ReplicaImpl::new(PeWorld::new(world(), DomainId(0)), config).expect("a replica");
+        let mut s = Source::default();
+        entries.iter().for_each(|e| s.add(e.clone()));
+        r.advance(Frame(75), &mut s);
+        if let Some(e) = late {
+            s.add(e.clone());
+            let back = r.advance(Frame(76), &mut s).rolled_back_to;
+            assert!(back.is_some_and(|f| f <= e.entry.stamp), "rolled back: {back:?}");
+        }
+        let mut signed: Vec<Hash> = Vec::new();
+        for f in (SIG..=TO).step_by(SIG as usize) {
+            r.advance(r.frame().max(Frame(f)), &mut s);
+            signed.push(r.live_root(Frame(f)).unwrap_or_else(|| panic!("no root at signature frame {f}")));
+        }
+        assert_eq!(r.faults(), 0);
+        (signed, r)
+    };
+
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut at = |f: u64, op: Op| b.next(Class::Edit, Frame(f), Bytes::from(tx(vec![op]).encode()));
+    let delete = |id: ObjectId| Op::Delete { id: Target::Existing(id) };
+    let rows = vec![row(Transform::at(pos(0.0, 6.0, 0.0))), row(dynamic()), row(sphere(0.25))];
+    let drop = Op::Create { new: 0, parent: Target::Root, index: None, rows };
+    let mut entries = vec![at(30, delete(oid(2))), at(41, drop)];
+    // The made ball's id comes from its edit: a run without its delete tells it.
+    let (_, r) = run(true, &entries, None);
+    let bodies = r.world().world().physical();
+    let made: Vec<ObjectId> = bodies.into_iter().filter(|&id| id != oid(1) && id != oid(3)).collect();
+    assert_eq!(made.len(), 1, "the made ball: {made:?}");
+    // It is there at the cut at 48 and gone before the signature frame at 80.
+    entries.push(at(52, delete(made[0])));
+    entries.push(at(60, delete(oid(3))));
+    entries.push(at(65, Op::Undelete { id: oid(3) }));
+    entries.push(at(130, delete(oid(3))));
+
+    let (every, _) = run(false, &entries, None);
+    assert!(every.windows(2).all(|w| w[0] != w[1]), "the roots move");
+    assert_eq!(run(true, &entries, None).0, every, "in order");
+    let late = entries.remove(0);
+    for skip in [false, true] {
+        assert_eq!(run(skip, &entries, Some(&late)).0, every, "the first delete comes late, skip {skip}");
+    }
+}
+
 /// The frame view draws pe-world's objects (S5): the floor's box, a ball's sphere and colour, the ball held by the
 /// local member's right hand (`HELD_LOCAL`), that hand as a `HAND_RADIUS` sphere marked `OWN_HAND`, and another
 /// member's hand, which is neither.

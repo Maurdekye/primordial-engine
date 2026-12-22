@@ -62,7 +62,8 @@ pub struct Tombstone {
     pub world: Option<WorldTransform>,
     /// Its `Node` row as it was (links, creator, versions).
     pub node: Node,
-    /// Its rows and their versions, in component-id order, `Node` excluded.
+    /// Its rows and their versions, in component-id order, less `Node` and `BodyState` (an undeleted body has none until
+    /// the next cut, as a new one).
     pub rows: Vec<(ComponentId, Vec<u8>, RowVersion)>,
     /// Its object-scope per-player field modes (logic.md 7.4), in key order: an undelete puts them back. Its feed
     /// rows are not kept (they are inputs; the next publish refills them).
