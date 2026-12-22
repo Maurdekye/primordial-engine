@@ -88,6 +88,8 @@ struct RenderLog {
     /// Overlay textures made and written over the window and the run.
     uploads: [u64; 2],
     writes: [u64; 2],
+    /// The most lights drawn in a frame and the most left out of one, over the window and the run.
+    lights: [[u32; 2]; 2],
     /// The newest view's `frames_resimulated` at the last drawn frame: a replica's counters are totals since it
     /// started, so a frame's share is the difference (@shader-reviewer's Medium on 14f12b0b).
     resimulated_total: Option<u64>,
@@ -111,6 +113,7 @@ impl RenderLog {
             run: Default::default(),
             uploads: [0; 2],
             writes: [0; 2],
+            lights: [[0; 2]; 2],
             resimulated_total: None,
             display_last: None,
             display_window: [0; 4],
@@ -163,6 +166,9 @@ impl RenderLog {
             self.uploads[k] += u64::from(st.overlay_uploads);
             self.writes[k] += u64::from(st.overlay_writes);
         }
+        for most in &mut self.lights {
+            *most = [most[0].max(st.lights), most[1].max(st.lights_left_out)];
+        }
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
         if now.duration_since(since).as_secs_f64() < Self::WINDOW_S {
@@ -172,16 +178,18 @@ impl RenderLog {
         let line = format!(
             "{}; display: corrections {corrections}, extrapolation misses {misses}, drawn past newest {past}, \
              jumps out of view {jumps}",
-            Self::line("over", &self.window, self.uploads[0], self.writes[0])
+            Self::line("over", &self.window, [self.uploads[0], self.writes[0]], self.lights[0])
         );
         self.display_window = [0; 4];
         self.window = Default::default();
-        (self.uploads[0], self.writes[0]) = (0, 0);
+        (self.uploads[0], self.writes[0], self.lights[0]) = (0, 0, [0; 2]);
         self.since = Some(now);
         Some(line)
     }
 
-    fn line(what: &str, h: &[Histogram; RenderLog::N], uploads: u64, writes: u64) -> String {
+    /// `lights`: the most drawn in a frame, and the most left out of one because they would cost too much.
+    fn line(what: &str, h: &[Histogram; RenderLog::N], overlays: [u64; 2], lights: [u32; 2]) -> String {
+        let ([uploads, writes], [lit, dark]) = (overlays, lights);
         let parts: Vec<String> = Self::NAMES
             .iter()
             .zip(h)
@@ -191,7 +199,7 @@ impl RenderLog {
             })
             .collect();
         format!(
-            "XR render {what} {} frames, p50/p95/max (ms; views and resimulated per frame): {}; overlay textures made {uploads}, written {writes}",
+            "XR render {what} {} frames, p50/p95/max (ms; views and resimulated per frame): {}; overlay textures made {uploads}, written {writes}; lights at most {lit}, left out at most {dark}",
             h[0].summary().count,
             parts.join(", ")
         )
@@ -199,7 +207,7 @@ impl RenderLog {
 
     fn run_line(&self) -> Option<String> {
         (self.on && self.run[0].summary().count > 0)
-            .then(|| Self::line("over the run,", &self.run, self.uploads[1], self.writes[1]))
+            .then(|| Self::line("over the run,", &self.run, [self.uploads[1], self.writes[1]], self.lights[1]))
     }
 }
 
@@ -486,6 +494,8 @@ impl FrameSink for VrSink {
         self.follow_ahead();
         let now = crate::clock::now();
         let local = local_presentation(frame, self.present.then_some(now));
+        // This machine's local scripts run once per display frame, beside it (logic.md 7.5).
+        crate::local_scripts::display_frame(now, frame.timing.predicted_display_time);
         // The rig at this frame's drawn time, turned by the local heading's lead (render.md 7; locomotion L4c): the eye
         // cameras, the menu and the own hands all go through it, so a walk doesn't judder and a turn shows at once.
         let walk = self.moves.as_ref().and_then(|m| m.move_at(frame.timing.predicted_display_time));
@@ -840,6 +850,9 @@ pub fn start(
     if let Some(source) = presenter.mesh_source() {
         renderer.set_mesh_source(source);
     }
+    if let Some(source) = presenter.face_source() {
+        renderer.set_face_source(source);
+    }
     // The whole image until the render scale comes (@xr-eng's L2, with the 90 Hz pacing work).
     let mut sink = VrSink::new(slot, presenter, renderer, targets, effects, None, report);
     if let Some(lead) = shown {
@@ -914,6 +927,18 @@ mod tests {
         let line = log.frame(&st, 1, None, &c(4, 3, 9, 1)).expect("the next window's line");
         let want = "corrections 0, extrapolation misses 0, drawn past newest 0, jumps out of view 0";
         assert!(line.ends_with(want), "{line}");
+    }
+
+    /// The log says how many lamps were left out of a view, so a world's builder can tell why one is dark.
+    #[test]
+    fn the_render_log_says_how_many_lamps_were_left_out() {
+        let mut log = RenderLog::new(true);
+        for (lights, lights_left_out) in [(17, 0), (23, 41), (20, 3)] {
+            let st = pe_render::scene::FrameStats { lights, lights_left_out, ..Default::default() };
+            let _ = log.frame(&st, 1, None, &Default::default());
+        }
+        let line = log.run_line().expect("frames were logged");
+        assert!(line.ends_with("; lights at most 23, left out at most 41"), "{line}");
     }
     use std::sync::atomic::AtomicU32;
 
@@ -1340,6 +1365,7 @@ mod tests {
             identity: dir.join(format!("identity-{seed}.seed")),
             seed: [seed; 32],
             preset,
+            safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
             check_replay: false,
@@ -1355,6 +1381,7 @@ mod tests {
             moves: Arc::new(pe_render::desktop_move::DesktopMoveFeed::default()),
             display_lead: Arc::new(crate::shown::DisplayLead::default()),
             status: Arc::new(pe_render::notices::StatusLine::default()),
+            fog: Default::default(),
             captures: None,
             quit: crate::console::Quit::new(),
             replies: Arc::new(Mutex::new(None)),

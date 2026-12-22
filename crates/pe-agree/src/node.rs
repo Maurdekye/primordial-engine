@@ -31,6 +31,9 @@ use crate::codec::{self, MAX_FETCH, Wire};
 use crate::core::{self, Timing};
 use crate::mutants::Mutation;
 
+/// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
+pub(crate) mod log_keep;
+
 /// The NoSignatureCheck mutation's verifier.
 struct AcceptAll;
 
@@ -424,6 +427,22 @@ impl NodeConfig {
     }
 }
 
+/// Unverified entries waiting for a sender's check budget, each with when it arrived, and their bytes ([`Node::unchecked`]).
+type Unchecked = (std::collections::VecDeque<(SignedEntry, HostTime)>, usize);
+
+/// Which of two queues an entry waits in, `true` the backlog's: the one its chain already waits in, so order holds within
+/// the chain even when a later silence turns it into backlog midway, else by whether it was `missed` in an absence.
+fn queue_of(waiting: Option<&[usize; 2]>, missed: bool) -> bool {
+    match waiting {
+        Some([_, backlog]) if *backlog > 0 => true,
+        Some([new, _]) if *new > 0 => false,
+        _ => missed,
+    }
+}
+
+/// An entry waiting for a later tick's ingest: who sent it, the member it was relayed for, and when it arrived.
+type IngestWaiting = (PeerId, Option<MemberKey>, SignedEntry, HostTime);
+
 /// One author's checked entries waiting for its budget, in chain order, with who sent each and when it arrived (the
 /// host time pe-net handed to `receive`: the lateness sample is taken there, not at admission). Since v0.1.3 P2-2 an
 /// entry waits in memory up to `NodeConfig::defer_bytes`, then on disk ([`crate::defer_store`]).
@@ -432,6 +451,27 @@ struct Deferred {
     entries: BTreeMap<(ChainId, u64, EntryRef), (Waiting, PeerId, HostTime)>,
     /// Bytes of the entries waiting in memory.
     bytes: usize,
+}
+
+/// How many of an author's waiting chains are looked through for one that starts above its outage mark
+/// ([`Deferred::first_new`]): a player has one a session, and a flooder's many must not cost a walk an entry.
+const DEFER_CHAINS: usize = 16;
+
+impl Deferred {
+    /// The first waiting entry of a chain with none of an absence's backlog waiting: its lowest is stamped at `mark` or
+    /// later.
+    fn first_new(&self, mark: Frame) -> Option<(ChainId, u64, EntryRef)> {
+        let mut at = self.entries.iter().next();
+        for _ in 0..DEFER_CHAINS {
+            let (k, (w, _, _)) = at?;
+            if w.stamp() >= mark {
+                return Some(*k);
+            }
+            let end = (k.0, u64::MAX, EntryRef(Hash([0xff; 32])));
+            at = self.entries.range((std::ops::Bound::Excluded(end), std::ops::Bound::Unbounded)).next();
+        }
+        None
+    }
 }
 
 /// Where a waiting entry is.
@@ -472,6 +512,15 @@ const TRIM_PER_TICK: usize = 5_000;
 /// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
 /// cap's span, so the bucket is unchanged at the defaults.
 const CHECK_BURST_S: f64 = 40.0;
+/// (M3 A8, piece 1d) An absence's backlog, the entries stamped below an outage mark, is served to an asker, and checked
+/// from a sender, at this many times one author's rate budget, as many as the absence bought ([`Node::fast_checks`]):
+/// about 4,000 entries a second at 60 Hz. One chain then comes an answer of [`MAX_FETCH`] entries a round, about 200 ms at
+/// a 100 ms round trip with the gap's wait and the read from disk: 1,250 a second. So an hour of one player's hands
+/// (432,000 entries) arrives in about 6 min at 2 players, and about 12 at 8, where seven ask for it at once. At 2 x, the
+/// ordinary check budget, it took about 13 at 2 players [I, arithmetic; @diverge-eng, @world-chunks].
+/// It costs a server about 9 Mbit/s and a receiver about a fifth of a core, which its ingest budget a tick bounds on a
+/// slow machine [I]. Local, never consensus.
+const BACKLOG_FACTOR: f64 = 16.0;
 
 /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
 /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
@@ -508,8 +557,12 @@ pub struct Node {
     verifier: Box<dyn Verifier>,
     log: ChainLog,
     by_ref: BTreeMap<EntryRef, ChainKey>,
-    /// This member's chain: its key and head.
+    /// This member's chain: its key and head. `None` before its first entry, and between chains ([`Node::closed`]).
     my_head: Option<(ChainKey, u64, EntryRef)>,
+    /// (M3 A8, 1c-2) The chains this member closed since it became a member ([`Agreement::start_chain`]), each at its last
+    /// signed entry, never the lower head a re-base leaves. Every announcement names them all: one left out would read as
+    /// a broken promise, to a member shown that announcement and one entry of the chain.
+    closed: Vec<ClosedChain>,
     out: Vec<Outgoing>,
     events: Vec<AgreeEvent>,
 
@@ -548,11 +601,30 @@ pub struct Node {
     range_turn: Option<MemberKey>,
     /// Entries admitted on an outage allowance rather than a token (F3 K8). A diagnostic.
     outage_admitted: u64,
-    /// Per (sender, author): how many more entries this member will check (tokens in thousandths), and when.
-    verify_budget: BTreeMap<(PeerId, MemberKey), (u64, HostTime)>,
+    /// Per (sender, author, whether an absence's backlog): how many more entries this member will check (tokens in
+    /// thousandths), and when. A backlog has a budget of its own ([`BACKLOG_FACTOR`]), so it takes nothing from what the
+    /// same author does now (M3 A8, 1d; @diverge-eng).
+    verify_budget: BTreeMap<(PeerId, MemberKey, bool), (u64, HostTime)>,
     /// Per sender: entries past its check budget, waiting unverified to be checked as the budget refills (v0.1.3 P2-2,
     /// condition 1: they count against the sender, never the author they claim), with when each arrived, and their bytes.
-    unchecked: BTreeMap<PeerId, (std::collections::VecDeque<(SignedEntry, HostTime)>, usize)>,
+    /// (M3 A8, 1d) Two queues a sender: what is new (`false`, checked first) and an absence's backlog (`true`), so a
+    /// player back after an hour is seen acting at once, not once its backlog is through. Order holds within a chain: a new
+    /// entry of a chain with some of it waiting goes behind that, in whichever queue that is ([`Node::unchecked_chains`]).
+    unchecked: BTreeMap<(PeerId, bool), Unchecked>,
+    /// Per (sender, chain): how many of its entries wait in the sender's two queues, the new ones' and the backlog's
+    /// ([`queue_of`]).
+    unchecked_chains: BTreeMap<(PeerId, ChainKey), [usize; 2]>,
+    /// The sender whose waiting backlog, and new entries, were checked first last time: the next in key order goes first
+    /// now, so no sender's queue holds up the others' for good (@world-chunks).
+    unchecked_turn: [Option<PeerId>; 2],
+    /// (M3 A8, 1d; @world-chunks) What absences bought at the backlog's rate ([`BACKLOG_FACTOR`]): an absence buys its own
+    /// length at the author's rate, once. Per author, the entries of its that each sender may have checked at that rate in
+    /// all, and what each (sender, author) has used; past it the ordinary budget applies. Without a limit the rate would
+    /// stand for the rest of the session after any one silence, for whoever sends forged entries.
+    fast_checks: BTreeMap<MemberKey, u64>,
+    fast_checked: BTreeMap<(PeerId, MemberKey), u64>,
+    /// The same for serving: per asker, the entries it may still be served at that rate, every author's over its silence.
+    fast_serves: BTreeMap<PeerId, u64>,
     /// Entries shed past a sender's unchecked bound (unverified, so no hole is recorded: a real author's chain still
     /// shows its hole through its head announcements and the range refetch). A diagnostic.
     unchecked_shed: u64,
@@ -611,11 +683,12 @@ pub struct Node {
     range_asked: BTreeMap<ChainKey, (u64, i64, u32)>,
     /// Per requester: the entries this member will still serve it by range refetch, in thousandths, and when
     /// (@design-reviewer's Medium 2 and later Low 1; row 5's ruling, coordinator): 2 x the sum of the
-    /// present members' rate budgets, with one author's burst, so a member re-fetching history catches up.
-    serve_budget: BTreeMap<PeerId, (u64, HostTime)>,
+    /// present members' rate budgets, with one author's burst, so a member re-fetching history catches up. What one of
+    /// the two missed of the other's absence (`true`) has a budget of its own ([`BACKLOG_FACTOR`]; M3 A8, 1d).
+    serve_budget: BTreeMap<(PeerId, bool), (u64, HostTime)>,
     /// (Row 5's ruling, after @design-reviewer) The same bucket shared by every requester: a donor serves the smaller of
     /// the two, so its total upload by range refetch doesn't grow with n squared.
-    serve_total: Option<(u64, HostTime)>,
+    serve_total: BTreeMap<bool, (u64, HostTime)>,
     /// Per other member: the highest seq of this member's own chain its verified votes name as held, for pacing.
     acked: BTreeMap<MemberKey, u64>,
     /// Per other member: how long its votes take to name this member's entries (from the entry to the vote naming it),
@@ -658,7 +731,11 @@ pub struct Node {
     horizon_high: std::cell::Cell<Option<Frame>>,
     /// The tail the replica's history below its floor needs (`keep_from`), forward only.
     keep_tail: Option<Frame>,
+    /// (M3 A8 1f) What the log on disk is kept for.
+    log_keep: log_keep::LogKeep,
     changed_from: Option<Frame>,
+    /// (M3 A8, 1c-1) The lowest frame whose membership entries changed since [`EntrySource::take_members_from`] was read.
+    members_from: Option<Frame>,
     kept_from: Frame,
     /// The frame this node started from (genesis, or a joiner's join cut E), for good: below it no spill serves.
     started_at: Frame,
@@ -729,9 +806,20 @@ pub struct Node {
     /// (M2 F6) The keys reported `Left`, with the closing's place, so a closing that loses its effect is reported
     /// `Left { undone }`.
     left_reported: BTreeMap<MemberKey, pe_seams::GovPlace>,
+    /// (M3 A8, 1c-2) By its chain, each `Leave` held here that isn't linked yet, since a chain it names as closed isn't
+    /// here to its end: those chains, with their ends ([`pe_seams::leave_ends`]).
+    leave_waits: BTreeMap<ChainKey, Vec<(ChainKey, u64)>>,
     /// (M2 F6) While `rebase` folds again: the present set follows the fold without events; `rebase` reports the
     /// change across the re-base once at its end.
     quiet_present: bool,
+    /// (M3 A8, 1i) Where each present key's membership opened as this node last told it, and whether by a `Return`: a key
+    /// that comes back changes no present set, only this. And the fold's base then: an opening below it was in the
+    /// starting table, so it is no news when a re-base below it folds it.
+    openings: BTreeMap<MemberKey, pe_seams::Opening>,
+    openings_base: Frame,
+    /// (M3 A8, 1i) The return this node's game came in by ([`Node::came_back`]): its frame and author, and whether it was
+    /// told as undone.
+    own_return: Option<(Frame, MemberKey, bool)>,
     /// (Row 5's history fetch, @engine-architect) After a re-base below what this node held: the present
     /// set from before, each chain's seq linked before, and the relink's progress. Until every chain links through that
     /// seq again, the present set stays as before and nothing is reported: a membership entry above the gap, this
@@ -749,15 +837,22 @@ pub struct Node {
     /// the `RefCell`, as the read is `&self`). Kept past the frame's trim: a chain goes on past them long after.
     ///
     /// A late `Admit` below `kept_from` serves entries whose frames are trimmed: their marks stand until the re-run
-    /// reads those frames. That hides nothing: the `Admit` is a change from its stamp, and the replica signs no record
-    /// above an unresolved change, so by the time it signs again the re-run has read them.
+    /// reads those frames. That hides nothing: the `Admit` changes the membership from its stamp
+    /// ([`EntrySource::take_members_from`]), and the replica signs no record above such a change until its re-run is in,
+    /// so by the time it signs again the re-run has read them.
     ///
     /// Cleared with the fold at a re-base, which judges every frame linked past the base's heads again. Ranges, so its
     /// size and a count go by the times an author was out, not by what it wrote meanwhile.
     held_seqs: std::cell::RefCell<BTreeMap<pe_seams::ChainId, SeqRanges>>,
     /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
     /// and arrival time: taken in first at the next tick, under its budget.
-    ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
+    /// (M3 A8, 1d; @diverge-eng) Two of them: what is new, taken first, and an absence's backlog, so an action that comes
+    /// behind a returner's flush doesn't wait seconds for all of it. Order holds within a chain: an entry of one with some
+    /// waiting goes behind that, in whichever queue that is ([`Node::ingest_chains`]).
+    ingest_queue: std::collections::VecDeque<IngestWaiting>,
+    ingest_backlog: std::collections::VecDeque<IngestWaiting>,
+    /// Per chain: how many of its entries wait in `ingest_queue` and in `ingest_backlog` ([`queue_of`]).
+    ingest_chains: BTreeMap<ChainKey, [usize; 2]>,
     /// (S1 finding 3) Per chain, the seqs of entries waiting in `ingest_queue`, with how many copies of each wait: held
     /// for range asks (`ask_ranges`, `holes_above`), so an entry already here is never asked for again while it waits.
     /// A seq is held only as long as an entry claiming it waits; a forged one is refused, and faults its sender, when
@@ -812,9 +907,9 @@ pub struct Node {
     /// (v0.1.3 P2-3) Each other member's latest verified head announcement, its next-stamp frame and its chains' heads,
     /// and when it came (one is checked per [`HEADS_MIN_NS`] per author).
     announced: BTreeMap<MemberKey, (Frame, Vec<pe_seams::ChainHead>, HostTime)>,
-    /// (M2 F5 B) The author's signature on each of `announced`, so this member can pass the announcement on to a joiner
+    /// (M2 F5 B) The return each of `announced` was made under ([`codec::Heads::back`]) and the author's signature, so this member can pass the announcement on to a joiner
     /// as it was signed ([`Node::announcements`]).
-    announced_sigs: BTreeMap<MemberKey, pe_seams::Signature>,
+    announced_sigs: BTreeMap<MemberKey, (Frame, pe_seams::Signature)>,
     /// (M2 F6, @engine-architect's (a)) Authors whose announcement this member holds an entry against (beyond the
     /// announced head, or on an unnamed chain, stamped below the announced next), with the admission it broke and the
     /// lowest stamp reported for it: their announcements no longer raise h under that admission
@@ -1057,8 +1152,8 @@ const ACK_SAMPLES: usize = 32;
 const OWN_TIMES_NS: i64 = 10_000_000_000;
 
 /// At most this many chains per author tracked from other members' heads alone (votes' before F6, `Progress`
-/// receipts since).
-const MAX_VOTE_CHAINS: usize = 4;
+/// receipts since): as many as an honest author can have open.
+const MAX_VOTE_CHAINS: usize = codec::MAX_ANN_CHAINS;
 /// A range refetch claimed only by a vote's heads is given up after this many unanswered asks (the retry doubles,
 /// so about 15 s at the default retry).
 const RANGE_GIVE_UP: u32 = 5;
@@ -1167,6 +1262,15 @@ fn rejected_kind(r: &Rejected) -> FaultKind {
     }
 }
 
+/// One of this member's own chains it adds nothing more to ([`Node::closed`]): its last entry, and that one's stamp.
+#[derive(Clone, Copy, Debug)]
+struct ClosedChain {
+    key: ChainKey,
+    seq: u64,
+    id: EntryRef,
+    stamp: Frame,
+}
+
 impl Node {
     /// The lowest, over every chain of member `m` held here, of the stamp its contiguous prefix reaches, as
     /// [`EntrySource::horizon`] takes it (the horizon is the lowest of these over the present members, held from going
@@ -1175,8 +1279,8 @@ impl Node {
         let mut low: Option<Frame> = None;
         let keys = self.log.keys();
         if *m == self.me {
-            // This member's own entries are all here, and it stamps none below its next-stamp frame (P2-3).
-            return self.own_next();
+            // It stamps none below its next-stamp frame (P2-3), and holds its own but for a gap a re-base left.
+            return self.own_held_through();
         }
         let mut any = false;
         let admitted = Some(self.opened_at(m));
@@ -1216,7 +1320,7 @@ impl Node {
             // Held through the head its author last announced for it: it stamps nothing there below its
             // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way. An
             // announcement that names no chain says its author's Node has signed nothing (pred_head drops an own
-            // chain only when this member is removed, and my_head is never reset), and a Node starts only at genesis
+            // chain only when this member is removed, and a chain it closed is named for good), and a Node starts only at genesis
             // or behind a new Admit, so every chain held for it here predates its admission: it counts from the
             // next-stamp frame too. The log keeps a departed author's chains, so without this an idle player rejoined
             // under the same key held the horizon at its admission and was awaited by every later join
@@ -1271,6 +1375,33 @@ impl Node {
 }
 
 impl Node {
+    /// (M3 A8, own-chain) The chains this member signed on since it became a member, each with its last signed entry.
+    fn own_signed(&self) -> impl Iterator<Item = (ChainKey, u64, EntryRef)> + '_ {
+        // Those it closed since (1c-2), too.
+        self.my_head.iter().copied().chain(self.closed.iter().map(|c| (c.key, c.seq, c.id)))
+    }
+
+    /// (M3 A8, own-chain) This member's own horizon: its next-stamp frame, but no higher than where one of its own
+    /// chains stops linking short of what it signed. A re-base below entries that have left memory leaves such a gap:
+    /// were it passed, a re-run would be given those frames as whole and build a world without what this player did.
+    /// Only a gap holds it, or a tail the link budget parked: a twin's branch that won a fork of its chain doesn't.
+    fn own_held_through(&self) -> Frame {
+        let floor = self.opened_at(&self.me);
+        let short = self.own_signed().filter_map(|(key, signed, _)| {
+            let linked = self.linked_seq(&key);
+            if linked >= signed {
+                return None;
+            }
+            let (next, head) = (linked.saturating_add(1), self.pred_head.get(&key).map(|(_, id)| *id));
+            if !self.log.ids_at(&key, next).is_empty() && self.log.next_at(&key, next, head).is_empty() {
+                return None;
+            }
+            let at = head.and_then(|id| self.log.get(&key, &id)).map(|e| e.entry.stamp);
+            Some(at.map_or(floor, |h| h.max(floor)))
+        });
+        short.fold(self.own_next(), Frame::min)
+    }
+
     pub fn new(cfg: NodeConfig, signer: Box<dyn Signer>, verifier: Box<dyn Verifier>, now: HostTime) -> Node {
         Node::build(cfg, signer, verifier, now)
     }
@@ -1304,23 +1435,33 @@ impl Node {
         node
     }
 
-    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at
-    /// `Membership::at(base.frame, base.table)` and takes the membership entries at or above it that it holds, the log
-    /// takes `base.heads` as its starting heads, and h counts from `base.frame`. Used at the join and at every re-base
-    /// (a history fetch to an earlier frame, a refresh). `base.table` is read from the imported world after its root
-    /// matched, never from a donor's offer. A re-base below the old base relies on the spill covering from this node's
-    /// start (its first trim runs while it awaits its base, at genesis), so a gap relinked below `kept_from` reads back
-    /// from it; the row `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it.
+    /// (M2 F6) Start, or start again, from an image at `base.frame`: the fold starts at `Membership::at(base.frame,
+    /// base.table)` and takes the membership entries at or above it that it holds, the log takes `base.heads` as its
+    /// starting heads, and h counts from `base.frame`. Used at the join and at every re-base (a history fetch to an
+    /// earlier frame, a refresh). `base.table` is read from the imported world after its root matched, never from a
+    /// donor's offer. The log on disk covers from the base again, also where it had let go of the frames there (M3 A8
+    /// 1f), so a gap relinked below `kept_from` reads back from it; the row
+    /// `a_gap_relinked_below_kept_from_after_a_rebase_reads_back_from_the_spill` pins it. It keeps them until the
+    /// replica next says what its re-run reads (`rerun_reads_from`).
+    ///
+    /// (M3 A8, own-log) A chain the log on disk holds from the base on stays linked as it is
+    /// ([`Node::links_on_disk`]), and then so does the frame memory serves from: below it the log answers.
     pub fn rebase(&mut self, base: JoinBase) {
         let line = self.cfg.line;
         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
         heads.sort_by_key(|h| h.chain);
         let cut = Cut { at: CutRef { line, height: 0, frame: base.frame }, heads };
+        let on_disk = self.links_on_disk(&cut);
+        self.write_out(base.frame);
+        self.note_holes(&cut, &on_disk);
         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
         members.sort();
         members.dedup();
         // The present set before: a running node's, or for a joiner awaiting its first base, the base's table.
         let before = if self.awaiting { members.clone() } else { self.cfg.members.clone() };
+        if self.awaiting {
+            self.openings_base = base.frame;
+        }
         self.kept.extend(members.iter().copied());
         self.cfg.members = members;
         self.cfg.genesis = cut.clone();
@@ -1328,7 +1469,7 @@ impl Node {
         // The fold starts at the imported world's table at the base (the fold's base rule); every membership entry at
         // or above it that this node holds is folded again as its chain is predicted below.
         self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
-        self.gov_at.clear();
+        let known = std::mem::take(&mut self.gov_at);
         // (The trim) The floors and checkpoints the range jobs read from are re-set below (@engine-architect).
         self.range_jobs.clear();
         self.held_at.clear();
@@ -1342,18 +1483,37 @@ impl Node {
         // still out of reach, so an entry is never both held back and in effect.
         self.held_ahead.clear();
         // Each chain's seq linked before the re-base: it relinks through these before the present set may change.
-        let targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
+        // One that hasn't since an earlier re-base owes that one's seq still (M3 A8, own-chain).
+        let mut targets: BTreeMap<ChainKey, u64> = self.pred_head.iter().map(|(k, (seq, _))| (*k, *seq)).collect();
+        for (k, seq) in self.relinking.iter().flat_map(|r| &r.short) {
+            let t = targets.entry(*k).or_insert(*seq);
+            *t = (*t).max(*seq);
+        }
         self.pred_head.clear();
+        self.leave_waits.clear();
         self.past_forks.clear();
-        self.kept_places.clear();
+        self.kept_places.retain(|k, _| on_disk.contains_key(k));
         self.pred_high.clear();
-        self.path_high.clear();
+        self.path_high.retain(|k, _| on_disk.contains_key(k));
         // (The trim) The linked path restarts at the base's heads: each chain's floor comes down below its head there
         // (to 0 for a chain the base doesn't name), so what links above it is taken in again, the head itself included.
         // Its high through the new floor is the base head's stamp, as the re-base's own `pred_high` below; with the
         // head not held, none: the joiner's rule for a head below its base, which main already has (@engine-architect's
         // M1 and condition 3: the pruned high above it no longer counts, and no new judgement is made here).
         for key in self.log.keys() {
+            if let Some(link) = on_disk.get(&key) {
+                // Linked through its floor, and on from there as `repredict` takes it up below.
+                self.pred_head.insert(key, link.floor);
+                self.cut_path_high(&key, link.floor.0);
+                if let Some(high) = self.log.pruned_high(&key) {
+                    self.pred_high.insert(key, high);
+                }
+                if let Some((seq, at)) = link.first {
+                    // So that nothing of it reads as stamped below the base ([`EntrySource::entries_past`]).
+                    self.log.note_pruned(&key, seq, at);
+                }
+                continue;
+            }
             let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
             let at = head.map_or(0, |h| h.seq);
             let held = head.and_then(|h| self.log.get(&key, &h.entry));
@@ -1362,14 +1522,20 @@ impl Node {
         }
         for h in &cut.heads {
             let key = ChainKey { author: h.author, chain: h.chain };
-            if let Some(e) = self.log.get(&key, &h.entry) {
+            if let Some(e) = self.log.get(&key, &h.entry).filter(|_| !on_disk.contains_key(&key)) {
                 self.pred_high.insert(key, e.entry.stamp);
                 self.path_high.entry(key).or_default().insert(h.seq, (h.entry, e.entry.stamp));
             }
         }
         self.started_at = base.frame;
-        self.kept_from = base.frame;
+        if on_disk.is_empty() {
+            self.kept_from = base.frame;
+        }
         self.base = Some(base.frame);
+        if let Some(spill) = &self.spill {
+            spill.borrow_mut().cover_from(base.frame);
+        }
+        self.log_keep.rerun = Some(base.frame);
         // (Row 5's history fetch) The world starts again at the base: h, never back otherwise, is taken again from
         // what links from here. During a relink it sits at the lowest point a short chain has relinked to, so a history
         // job reading frames below h reads complete frames, and the replica signs none in the gap.
@@ -1381,10 +1547,26 @@ impl Node {
         self.rebases += 1;
         self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
         self.quiet_present = true;
+        // (M3 A8, own-log) The membership entries those chains keep below their floors: folded where they were, since
+        // linking passes them no more.
+        for (f, v) in known.range(base.frame..) {
+            let below = |e: &&SignedEntry| on_disk.get(&ChainKey::of(e)).is_some_and(|l| e.entry.seq <= l.floor.0);
+            let v: Vec<SignedEntry> = v.iter().filter(below).cloned().collect();
+            if !v.is_empty() {
+                self.fold_frame(*f, &v);
+            }
+        }
         for key in self.log.keys() {
             self.repredict(key);
         }
         self.quiet_present = false;
+        // (M3 A8, 1c-1; @neon-reviewer) What was folded again is no news, but a membership entry this node held and had
+        // never linked is: a joiner's log holds a late kick below its base that the imported world lacks, and nothing in
+        // that world's heads shows it.
+        let new = |f: &Frame, es: &[SignedEntry]| es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)));
+        if let Some(f) = self.gov_at.iter().find(|(f, es)| new(f, es)).map(|(f, _)| *f) {
+            self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
+        }
         // (Row 5) Chains that don't link through what they held before: a gap below the old base. The present set
         // stays as before until they do, and their fetch starts at once (no gap wait).
         let short: BTreeMap<ChainKey, u64> = targets.into_iter().filter(|(k, seq)| self.linked_seq(k) < *seq).collect();
@@ -1422,7 +1604,8 @@ impl Node {
     fn end_relink(&mut self, before: Vec<MemberKey>) {
         let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
         self.report_present(&before, &now);
-        if now != self.cfg.members {
+        let returned = self.report_returns(&before, &now);
+        if now != self.cfg.members || returned {
             self.present_changes += 1;
         }
         self.cfg.members = now;
@@ -1463,6 +1646,7 @@ impl Node {
             log: ChainLog::new(cfg.line),
             by_ref: BTreeMap::new(),
             my_head: None,
+            closed: Vec::new(),
             out: Vec::new(),
             events: Vec::new(),
             final_heads: cfg.genesis.clone(),
@@ -1481,6 +1665,11 @@ impl Node {
             outage_admitted: 0,
             verify_budget: BTreeMap::new(),
             unchecked: BTreeMap::new(),
+            unchecked_chains: BTreeMap::new(),
+            unchecked_turn: [None; 2],
+            fast_checks: BTreeMap::new(),
+            fast_checked: BTreeMap::new(),
+            fast_serves: BTreeMap::new(),
             unchecked_shed: 0,
             past_forks: BTreeMap::new(),
             past_fork_copies: 0,
@@ -1502,7 +1691,7 @@ impl Node {
             own_times: std::collections::VecDeque::new(),
             range_asked: BTreeMap::new(),
             serve_budget: BTreeMap::new(),
-            serve_total: None,
+            serve_total: BTreeMap::new(),
             acked: BTreeMap::new(),
             ack_delay: BTreeMap::new(),
             final_by_frame: BTreeMap::new(),
@@ -1517,7 +1706,9 @@ impl Node {
             held_at: BTreeMap::new(),
             horizon_high: std::cell::Cell::new(None),
             keep_tail: None,
+            log_keep: Default::default(),
             changed_from: None,
+            members_from: None,
             kept_from: start,
             started_at: start,
             held_below: [BTreeMap::new(), BTreeMap::new()],
@@ -1542,11 +1733,14 @@ impl Node {
             kept: cfg.members.iter().copied().collect(),
             kicked_reported: BTreeMap::new(),
             left_reported: BTreeMap::new(),
+            leave_waits: BTreeMap::new(),
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
             held_seqs: std::cell::RefCell::default(),
             ingest_queue: std::collections::VecDeque::new(),
+            ingest_backlog: std::collections::VecDeque::new(),
+            ingest_chains: BTreeMap::new(),
             queued_seqs: BTreeMap::new(),
             receive_times: ReceiveTimes::default(),
             relink_more: BTreeSet::new(),
@@ -1557,6 +1751,9 @@ impl Node {
             last_heard: BTreeMap::new(),
             stranger_admits: BTreeMap::new(),
             own_admits: BTreeMap::new(),
+            openings: BTreeMap::new(),
+            openings_base: Frame(0),
+            own_return: None,
             folded_out: BTreeMap::new(),
             progress: BTreeMap::new(),
             progress_sent: None,
@@ -1828,14 +2025,17 @@ impl Node {
         // Behind the sender's waiting unverified entries, first in first out (@fable-reviewer's F4), or past its check
         // budget: it waits unverified in the sender's queue, checked as that budget refills (v0.1.3 P2-2; never dropped
         // unchecked any more).
-        let behind = self.unchecked.get(&from).is_some_and(|q| !q.0.is_empty());
+        // An absence's backlog has a queue and a budget of its own, and what is new goes ahead of it (M3 A8, 1d).
+        let missed = self.missed(&e);
+        let backlog = queue_of(self.unchecked_chains.get(&(from, key)), missed);
+        let behind = self.unchecked.get(&(from, backlog)).is_some_and(|q| !q.0.is_empty());
         if author != self.me
             && !solicited
             && !paid
             && !self.known(&key, &id, e.entry.seq)
-            && (behind || !self.may_verify(from, author, at))
+            && (behind || !self.may_verify(from, author, missed, at))
         {
-            self.wait_unchecked(e, from, at);
+            self.wait_unchecked(e, from, backlog, at);
             return Ok(false);
         }
         let unchecked = AcceptAll;
@@ -1881,38 +2081,61 @@ impl Node {
         self.insert_checked(e, from, at, true)
     }
 
-    /// Queue an entry past `from`'s check budget, unverified, in `from`'s own queue (condition 1). Past the sender's bound
-    /// ([`UNCHECKED_BYTES`]) the newest end is shed: the arrival itself, so what waits stays a run per chain.
-    fn wait_unchecked(&mut self, e: SignedEntry, from: PeerId, at: HostTime) {
+    /// Queue an entry past `from`'s check budget, unverified, in `from`'s own queue for what is new or its backlog's
+    /// (condition 1). Past that queue's bound ([`UNCHECKED_BYTES`]) the newest end is shed: the arrival itself, so what
+    /// waits stays a run per chain.
+    fn wait_unchecked(&mut self, e: SignedEntry, from: PeerId, backlog: bool, at: HostTime) {
         let size = entry_bytes(&e);
-        let q = self.unchecked.entry(from).or_default();
+        let q = self.unchecked.entry((from, backlog)).or_default();
         if q.1 + size > UNCHECKED_BYTES {
             self.unchecked_shed += 1;
             return;
         }
+        self.unchecked_chains.entry((from, ChainKey::of(&e))).or_default()[usize::from(backlog)] += 1;
         q.1 += size;
         q.0.push_back((e, at));
     }
 
-    /// Check waiting unverified entries, each sender's in arrival order, while its check budget allows.
+    /// Check waiting unverified entries, the new ones' queues or the `backlog`s', each sender's in arrival order while its
+    /// check budget allows, the senders in turn (M3 A8, 1d; @world-chunks).
     ///
     /// (Row 5's tick budget) Under the tick's ingest budget, shared with received entries: after an entries message,
-    /// none past it; at the tick (`at_least_one`), at least one entry, so a queue always drains [V: one call took 30 ms
-    /// of a joiner's 43 ms tick in row 5's 180 s case before the budget].
-    fn check_unchecked(&mut self, at: HostTime, at_least_one: bool) {
+    /// none past it, and a backlog none past half of it ([`Node::backlog_over`]); at the tick (`at_least_one`), at least one
+    /// entry, so a queue always drains [V: one call took 30 ms of a joiner's 43 ms tick in row 5's 180 s case before the
+    /// budget].
+    fn check_unchecked(&mut self, at: HostTime, backlog: bool, at_least_one: bool) {
         let work = self.work_begin();
         let mut took = !at_least_one;
-        let senders: Vec<PeerId> = self.unchecked.iter().filter(|(_, q)| !q.0.is_empty()).map(|(s, _)| *s).collect();
+        let mut senders: Vec<PeerId> = self
+            .unchecked
+            .iter()
+            .filter(|((_, b), q)| *b == backlog && !q.0.is_empty())
+            .map(|((s, _), _)| *s)
+            .collect();
+        let turn = self.unchecked_turn[usize::from(backlog)];
+        let start = turn.map_or(0, |last| senders.partition_point(|s| *s <= last));
+        let first = if start < senders.len() { start } else { 0 };
+        senders.rotate_left(first);
+        // The turn moves on only from a sender served first: a call the budget leaves nothing for (each entries message
+        // makes one) would else pass over the same sender every tick (@world-chunks).
+        let mut turned = false;
         'senders: for from in senders {
-            while let Some(author) = self.unchecked.get(&from).and_then(|q| q.0.front()).map(|(e, _)| e.entry.author) {
-                if took && self.work_over() {
+            let queue = (from, backlog);
+            while let Some((author, stamp)) =
+                self.unchecked.get(&queue).and_then(|q| q.0.front()).map(|(e, _)| (e.entry.author, e.entry.stamp))
+            {
+                let missed = self.outage_mark.get(&author).is_some_and(|m| stamp < *m);
+                if took && (self.work_over() || !at_least_one && backlog && self.backlog_over()) {
                     break 'senders;
                 }
-                if !self.may_verify(from, author, at) {
+                if !self.may_verify(from, author, missed, at) {
                     break;
                 }
                 took = true;
-                let Some((e, arrived)) = self.unchecked.get_mut(&from).and_then(|q| {
+                if !std::mem::replace(&mut turned, true) {
+                    self.unchecked_turn[usize::from(backlog)] = Some(from);
+                }
+                let Some((e, arrived)) = self.unchecked.get_mut(&queue).and_then(|q| {
                     let x = q.0.pop_front();
                     if let Some((e, _)) = &x {
                         q.1 = q.1.saturating_sub(entry_bytes(e));
@@ -1921,6 +2144,13 @@ impl Node {
                 }) else {
                     break;
                 };
+                let chain = (from, ChainKey::of(&e));
+                if let Some(n) = self.unchecked_chains.get_mut(&chain) {
+                    n[usize::from(backlog)] = n[usize::from(backlog)].saturating_sub(1);
+                    if *n == [0, 0] {
+                        self.unchecked_chains.remove(&chain);
+                    }
+                }
                 let relay = e.clone();
                 if let Ok(true) = self.hold_with(e, from, arrived, true)
                     && from == author
@@ -1958,10 +2188,29 @@ impl Node {
         self.work_spent_ns.saturating_add(open) > self.cfg.ingest_budget_ns
     }
 
-    /// Whether `peer`'s unverified queue has room for an answer: below half its bound (a range ask goes to a target only
+    /// Whether an absence's backlog has had its share of the budget between ticks: half. What it leaves, the next tick has
+    /// for the new entries that came meanwhile: they go first there, but a budget already spent takes only one of them.
+    fn backlog_over(&self) -> bool {
+        let open = self.work_open.map_or(0, |t| nanos_since(t) as i64);
+        self.work_spent_ns.saturating_add(open) > self.cfg.ingest_budget_ns / 2
+    }
+
+    /// Whether `e` is part of an absence's backlog: stamped below its author's outage mark.
+    fn missed(&self, e: &SignedEntry) -> bool {
+        self.outage_mark.get(&e.entry.author).is_some_and(|m| e.entry.stamp < *m)
+    }
+
+    /// An absence of `author`'s, `ns` long, buys that much of its work at the backlog's rate from each sender, once.
+    fn grant_fast_checks(&mut self, author: MemberKey, ns: i64) {
+        let n = (ns.max(0) as f64 / 1e9 * self.cfg.rate_budget(self.rate_hz).per_s).ceil() as u64;
+        let g = self.fast_checks.entry(author).or_insert(0);
+        *g = g.saturating_add(n);
+    }
+
+    /// Whether `peer`'s unverified queues have room for an answer: each below half its bound (a range ask goes to a target only
     /// then, so the answer isn't shed again; @fable-reviewer's condition on item 3).
     fn unchecked_room(&self, peer: &PeerId) -> bool {
-        self.unchecked.get(peer).is_none_or(|q| q.1 * 2 < UNCHECKED_BYTES)
+        [false, true].iter().all(|b| self.unchecked.get(&(*peer, *b)).is_none_or(|q| q.1 * 2 < UNCHECKED_BYTES))
     }
 
     /// Queue a checked entry over its author's budget, with its arrival time `at`. Never refused or dropped as an action
@@ -2095,6 +2344,11 @@ impl Node {
     /// Admit waiting entries, each author's in chain order, while its budget allows; relay each one admitted that its
     /// author sent.
     ///
+    /// (M3 A8, 1d; @diverge-eng) A chain that starts after the author's last absence goes before its backlog's chains: more
+    /// of the backlog can wait here than the outage allowance takes (several absences with little delivered between them;
+    /// the allowance is the longest one's), and the chains' own order, by id, says nothing of which is newer. Order holds
+    /// within a chain, and no more is admitted for it.
+    ///
     /// (Row 5's tick budget) Under the tick's ingest budget as [`Node::check_unchecked`] is: what is left waits, in order,
     /// for the next tick.
     fn admit_deferred(&mut self, at: HostTime, at_least_one: bool) {
@@ -2108,15 +2362,20 @@ impl Node {
                     break 'authors;
                 }
                 took = true;
-                let Some((k, (w, from, arrived))) =
-                    self.deferred.get(&a).and_then(|q| q.entries.iter().next().map(|(k, v)| (*k, v.clone())))
-                else {
-                    break;
-                };
-                let held = self.by_ref.contains_key(&k.2);
-                if !held && !self.within_budget(a, false, w.stamp(), at) {
-                    break;
+                let Some(q) = self.deferred.get(&a) else { break };
+                let new = self.outage_mark.get(&a).and_then(|m| q.first_new(*m));
+                let first = q.entries.keys().next().copied();
+                // The first is tried too when the new one finds no token: a backlog's may have allowance left.
+                let mut next = None;
+                for k in [new, first.filter(|k| Some(*k) != new)].into_iter().flatten() {
+                    let Some(v) = self.deferred.get(&a).and_then(|q| q.entries.get(&k)).cloned() else { continue };
+                    let held = self.by_ref.contains_key(&k.2);
+                    if held || self.within_budget(a, false, v.0.stamp(), at) {
+                        next = Some((k, v, held));
+                        break;
+                    }
                 }
+                let Some((k, (w, from, arrived), held)) = next else { break };
                 if let Some(q) = self.deferred.get_mut(&a) {
                     q.entries.remove(&k);
                     if let Waiting::Mem(e) = &w {
@@ -2222,10 +2481,16 @@ impl Node {
         self.implausible_at.get(author).is_some_and(|at| self.now.0.saturating_sub(*at) <= keep)
     }
 
-    /// [`Node::opening_admit`]: the stamp of the `Admit` that last made `k` a member.
+    /// An entry the log holds.
+    #[cfg(test)]
+    pub(crate) fn entry_for_test(&self, chain: &ChainKey, id: &EntryRef) -> Option<SignedEntry> {
+        self.log.get(chain, id).cloned()
+    }
+
+    /// The stamp of the `Admit` or `Return` that last opened `k`'s membership.
     #[cfg(test)]
     pub(crate) fn opening_admit_for_test(&self, k: &MemberKey) -> Option<Frame> {
-        self.opening_admit(k)
+        self.fold.opening(k).map(|o| o.at.0)
     }
 
     /// Implausible pairs found in `author`'s chains (see `implausible`).
@@ -2396,7 +2661,13 @@ impl Node {
             .iter()
             .filter(|m| **m != self.me && **m != author)
             .map(|m| {
-                let holds = self.vote_heads.get(&(*m, author)).is_some_and(|(c, s)| *c == chain && *s >= seq);
+                // This member's own chains by the receipts, which keep every chain ([`Node::note_vote_head`] skips them).
+                let holds = if author == self.me {
+                    let key = ChainKey { author, chain };
+                    self.receipts.get(m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq)
+                } else {
+                    self.vote_heads.get(&(*m, author)).is_some_and(|(c, s)| *c == chain && *s >= seq)
+                };
                 (!holds, self.link_rank(m), *m)
             })
             .collect();
@@ -2407,14 +2678,17 @@ impl Node {
     /// Who a range ask for `key` from `next` goes to on try `tries` ((A')): the author alone while its link is
     /// healthy and something beyond the gap came; else (and on a retry) the author and `ASK_PEERS` holders, the next
     /// ones on each retry.
+    ///
+    /// (M3 A8, own-chain) A gap in this member's own chain is asked of the holders alone, from the first try.
     fn ask_targets(&self, key: ChainKey, next: u64, tries: u32, vote_only: bool) -> Vec<MemberKey> {
+        let own = key.author == self.me;
         // A hole only votes claim asks peers too only while the author is also quiet here: a reachable author's own
         // answer comes from its own-chain serving bucket, while peers serve a requester at one author's rate across
         // every chain it asks them for (@design-reviewer), which after a blackout of everyone drained backlogs too
         // slowly for the leader's cap wait.
         let quiet = self.silent_ns(&key.author) > RELAY_QUIET_NS;
-        let mut to = vec![key.author];
-        if tries > 0 || (vote_only && quiet) || self.degraded(&key.author) {
+        let mut to = if own { Vec::new() } else { vec![key.author] };
+        if own || tries > 0 || (vote_only && quiet) || self.degraded(&key.author) {
             let peers = self.holders_by_link(key.author, key.chain, next);
             if !peers.is_empty() {
                 let k = peers.len();
@@ -2636,12 +2910,19 @@ impl Node {
             .announced
             .iter()
             .flat_map(|(a, (_, cs, _))| cs.iter().map(|c| ChainKey { author: *a, chain: c.chain }));
-        let keys: std::collections::BTreeSet<ChainKey> =
-            self.seen_high.keys().chain(self.vote_high.keys()).copied().chain(announced).collect();
+        let keys: std::collections::BTreeSet<ChainKey> = self
+            .seen_high
+            .keys()
+            .chain(self.vote_high.keys())
+            .copied()
+            .chain(
+                self.leave_waits.values().flatten().map(|(k, _)| *k).filter(|k| self.cfg.members.contains(&k.author)),
+            )
+            .chain(announced)
+            .collect();
         for key in &keys {
-            if key.author == self.me {
-                continue;
-            }
+            // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
+            // back in a new process holds its old chain only as far as its base names it. In play they have none.
             let checked = self.seen_high.get(key).copied().unwrap_or(0);
             let high = self.range_high(key);
             let next = self.linked_seq(key) + 1;
@@ -2722,7 +3003,9 @@ impl Node {
         }
         for (key, next, count, tries, vote_only) in asks {
             // A gap that needed asking for: this author's link to this member drops entries ((A'), scale fix 5.1).
-            self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
+            if key.author != self.me {
+                self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
+            }
             self.gap_since.remove(&key);
             self.range_asked.insert(key, (next, now, tries));
             // The lowest hole, then every other hole above it in the same round (v0.1.3 P2-3): under loss a chain's
@@ -2853,43 +3136,68 @@ impl Node {
 
     /// Whether this member will check one more entry `from` sends claiming `author`: twice the author's rate, with a
     /// burst of twice its pending cap plus its burst, so a flush the queue can take is checked whole, and a flood
-    /// from one sender overflows the queue (a fault) before it is dropped unchecked.
-    fn may_verify(&mut self, from: PeerId, author: MemberKey, at: HostTime) -> bool {
+    /// from one sender overflows the queue (a fault) before it is dropped unchecked. An absence's `backlog` is checked at
+    /// [`BACKLOG_FACTOR`] times the rate, apart (M3 A8, 1d): only entries stamped below a mark this member set by its own
+    /// measure of the silence, and never past its ingest budget a tick, so a sender that forges some costs it no more
+    /// than an honest return does, and each forgery is the sender's fault.
+    /// Only as many as the author's absences bought ([`Node::fast_checks`]); past that, on the ordinary budget.
+    pub(crate) fn may_verify(&mut self, from: PeerId, author: MemberKey, backlog: bool, at: HostTime) -> bool {
         if self.mutated(Mutation::RateLimitRemoved) {
             return true;
         }
+        let bought = self.fast_checks.get(&author).copied().unwrap_or(0);
+        let backlog = backlog && self.fast_checked.get(&(from, author)).copied().unwrap_or(0) < bought;
         let b = self.cfg.rate_budget(self.rate_hz);
         // Its own size since v0.1.3 P2-2 (@fable-reviewer), not the old pending cap's: twice CHECK_BURST_S of the rate
         // plus twice the burst, the same as before at the defaults.
         let cap = 2 * ((b.per_s * CHECK_BURST_S) as u64 + b.burst as u64) * 1000;
-        let rate = (2.0 * b.per_s * 1000.0).round() as u128;
-        let (tokens, last) = self.verify_budget.get(&(from, author)).copied().unwrap_or((cap, at));
+        let factor = if backlog { BACKLOG_FACTOR } else { 2.0 };
+        let rate = (factor * b.per_s * 1000.0).round() as u128;
+        let budget = (from, author, backlog);
+        let (tokens, last) = self.verify_budget.get(&budget).copied().unwrap_or((cap, at));
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
         let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
         let ok = tokens >= 1000;
-        self.verify_budget.insert((from, author), (if ok { tokens - 1000 } else { tokens }, at.max(last)));
+        self.verify_budget.insert(budget, (if ok { tokens - 1000 } else { tokens }, at.max(last)));
+        if ok && backlog {
+            *self.fast_checked.entry((from, author)).or_insert(0) += 1;
+        }
         ok
     }
 
     /// How many entries this member will serve `from` in one range answer, at most `want`, and takes them from its
     /// serving budget (one author's rate and burst per requester, whatever chains it asks for). An answer it can't
-    /// give now is simply short; the requester asks again (@design-reviewer's Medium 2).
-    pub(crate) fn may_serve(&mut self, from: PeerId, want: usize, at: HostTime) -> usize {
+    /// give now is simply short; the requester asks again (@design-reviewer's Medium 2). `missed`: the range starts in what
+    /// one of the two missed while their link was silent, which goes at [`BACKLOG_FACTOR`] times one author's rate, apart.
+    /// Only as many as that silence bought ([`Node::fast_serves`]), then at the ordinary rate.
+    pub(crate) fn may_serve(&mut self, from: PeerId, want: usize, missed: bool, at: HostTime) -> usize {
+        let bought = self.fast_serves.get(&from).copied().unwrap_or(0);
+        let missed = missed && bought > 0;
+        let want = if missed { want.min(usize::try_from(bought).unwrap_or(usize::MAX)) } else { want };
         let b = self.cfg.rate_budget(self.rate_hz);
-        let cap = b.burst as u64 * 1000;
+        // A backlog is asked for a whole answer ([`MAX_FETCH`]) a round trip: the ordinary burst is half that,
+        // and would hold it well under its rate however fast it refills [V: 2,540 entries a second of 4,080 at an ask
+        // each 50 ms].
+        let burst = if missed { b.burst.max(4 * MAX_FETCH as u32) } else { b.burst };
+        let cap = burst as u64 * 1000;
         // (Row 5's ruling) 2 x the sum of the present members' rate budgets: a re-fetch of every author's history
         // while they go on catches up. Quoted as "2x the rate budget", not production: the budget is about 4x a
         // player's hand rate at the defaults.
-        let rate = (2.0 * b.per_s * self.cfg.members.len().max(1) as f64 * 1000.0).round() as u128;
+        let ordinary = 2.0 * self.cfg.members.len().max(1) as f64;
+        let factor = if missed { BACKLOG_FACTOR.max(ordinary) } else { ordinary };
+        let rate = (factor * b.per_s * 1000.0).round() as u128;
         let refill = |(tokens, last): (u64, HostTime)| {
             let dt = at.0.saturating_sub(last.0).max(0) as u128;
             ((tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64, at.max(last))
         };
-        let (mine, last) = refill(self.serve_budget.get(&from).copied().unwrap_or((cap, at)));
-        let (all, all_last) = refill(self.serve_total.unwrap_or((cap, at)));
+        let (mine, last) = refill(self.serve_budget.get(&(from, missed)).copied().unwrap_or((cap, at)));
+        let (all, all_last) = refill(self.serve_total.get(&missed).copied().unwrap_or((cap, at)));
         let n = ((mine.min(all) / 1000) as usize).min(want);
-        self.serve_budget.insert(from, (mine - n as u64 * 1000, last));
-        self.serve_total = Some((all - n as u64 * 1000, all_last));
+        self.serve_budget.insert((from, missed), (mine - n as u64 * 1000, last));
+        self.serve_total.insert(missed, (all - n as u64 * 1000, all_last));
+        if missed {
+            self.fast_serves.insert(from, bought - n as u64);
+        }
         n
     }
 
@@ -2932,7 +3240,7 @@ impl Node {
                 if let Some(e) = self.log.get(&key, &id).cloned() {
                     self.check_promise(author, Some(&e));
                     if author != self.me
-                        && pe_seams::Admit::of(&e).flatten().is_some_and(|a| a.key == self.me)
+                        && pe_seams::lets_in(&e) == Some(self.me)
                         && self.own_admits.get(&author).is_none_or(|o| o.entry.stamp <= e.entry.stamp)
                     {
                         self.own_admits.insert(author, e);
@@ -3094,8 +3402,8 @@ impl Node {
     }
 
     /// Whether the author's budget admits one more entry; takes it if so.
-    /// `stamp`: the entry's. One stamped below the author's outage mark takes its outage allowance when the tokens are
-    /// out (F3 K8).
+    /// `stamp`: the entry's. One stamped below the author's outage mark takes its outage allowance while there is any
+    /// (F3 K8), then tokens like any other.
     fn within_budget(&mut self, author: MemberKey, solicited: bool, stamp: Frame, at: HostTime) -> bool {
         if self.mutated(Mutation::RateLimitRemoved) {
             return true;
@@ -3124,19 +3432,26 @@ impl Node {
             let gap = at.0.saturating_sub(last.0);
             let allow = (gap as f64 / 1e9 * budget.per_s - budget.burst as f64).max(0.0).ceil() as u64;
             self.set_outage_allow(author, allow);
+            self.grant_fast_checks(author, gap);
         }
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
         let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
+        // (M3 A8, 1d) A backlog takes its allowance first and the tokens only once that is spent, so they are there for what
+        // the author does now: taking the tokens first, a returner's new actions waited behind its own backlog. What is
+        // admitted in all is never more: a little less, as the full tokens don't refill meanwhile (@diverge-eng).
+        if !solicited
+            && self.outage_mark.get(&author).is_some_and(|m| stamp < *m)
+            && let Some(n) = self.outage_allow.get_mut(&author).filter(|n| **n > 0)
+        {
+            *n -= 1;
+            self.outage_admitted += 1;
+            self.budget.insert(author, (tokens, at.max(last)));
+            return true;
+        }
         // No pending cap (v0.1.3 P2-2): an author's entries beyond the final cut are never held back for their number,
         // so a stall never stops its inputs. Only the tokens pace admission.
         if !solicited && tokens < 1000 {
             self.budget.insert(author, (tokens, at.max(last)));
-            let backlog = self.outage_mark.get(&author).is_some_and(|m| stamp < *m);
-            if backlog && let Some(n) = self.outage_allow.get_mut(&author).filter(|n| **n > 0) {
-                *n -= 1;
-                self.outage_admitted += 1;
-                return true;
-            }
             return false;
         }
         self.budget.insert(author, (tokens.saturating_sub(1000), at.max(last)));
@@ -3283,21 +3598,102 @@ impl Node {
     /// folded in already, so this changes the fold no further. Below `kept_from` the filter runs on each read.
     /// (M2 F6, site 1) The present set is the fold's table at its end: the keys whose membership is open. It replaces
     /// `cfg.members` (links, prediction, h, the hint shares, the signatures), changes only when a membership entry
-    /// is folded in or out, and raises `Joined` / `Left` / `Kicked` (or the kick undone) for each change.
+    /// is folded in or out, and raises `Joined` / `Left` / `Kicked` (or the kick undone) for each change. (M3 A8, 1i) A
+    /// key present before and after whose membership opened anew is a change too (`Returned`).
     fn refresh_present(&mut self) {
         if self.awaiting || self.relinking.is_some() {
             return;
         }
         let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
-        if now == self.cfg.members {
-            return;
-        }
         let old = std::mem::take(&mut self.cfg.members);
+        let mut news = now != old;
         if !self.quiet_present {
-            self.report_present(&old, &now);
+            if news {
+                self.report_present(&old, &now);
+            }
+            news |= self.report_returns(&old, &now);
         }
         self.cfg.members = now;
-        self.present_changes += 1;
+        self.present_changes += u64::from(news);
+    }
+
+    /// (M3 A8, 1i) The `Returned` events for the keys present in both `old` and `now`: one whose newest opening is a later
+    /// `Return` than told before came back; one whose told `Return` opens nothing any more is back in its earlier
+    /// membership. Keeps the openings told. Whether it raised any. Not while a re-base folds again: `end_relink`
+    /// compares across the whole of it.
+    fn report_returns(&mut self, old: &[MemberKey], now: &[MemberKey]) -> bool {
+        let base = self.fold.base();
+        let mut openings = BTreeMap::new();
+        for k in now {
+            if let Some(o) = self.fold.opening(k) {
+                openings.insert(*k, o);
+            }
+        }
+        let was = std::mem::replace(&mut self.openings, openings);
+        let was_base = std::mem::replace(&mut self.openings_base, base);
+        let own = self.judge_own_return();
+        let mut raised = Vec::new();
+        for k in now.iter().filter(|k| old.contains(k)) {
+            let (before, after) = (was.get(k).copied(), self.openings.get(k).copied());
+            if after > before {
+                if let Some(o) = after.filter(|o| o.by_return && o.at.0 >= was_base) {
+                    raised.push((*k, o.at, false));
+                }
+            } else if let Some(o) = before.filter(|o| before != after && o.by_return && o.at.0 >= base)
+                // This game's own return is told below.
+                && !(*k == self.me && own.is_some_and(|(q, _)| q == o.at))
+            {
+                raised.push((*k, o.at, true));
+            }
+        }
+        if let (Some((p, void)), Some(told)) = (own, self.own_return.as_mut().map(|o| &mut o.2))
+            && *told != void
+        {
+            *told = void;
+            // Out altogether is its own news.
+            if now.contains(&self.me) && !raised.iter().any(|(k, q, _)| *k == self.me && *q == p) {
+                raised.push((self.me, p, void));
+            }
+        }
+        for (k, p, undone) in &raised {
+            self.events.push(AgreeEvent::Returned { member: *k, at: p.0, by: p.2, undone: *undone });
+            // What its other game announced says nothing of this membership, either way (@engine-architect).
+            self.forget_announcement(k);
+            if *k != self.me {
+                // Nor does what it signed: its pairs are compared afresh from here.
+                self.sigs.restart_pairs_of(*k, p.0);
+            }
+            if *undone {
+                // Its new game went on by this return, and learns what undid it from the entries themselves.
+                let places = self.closing_places(k, Some(*p));
+                self.send_closing(*k, &places);
+            } else if let Some(present) = self.present {
+                // Its silence counts from now, not from what its old game did.
+                self.acting.insert(*k, present);
+                self.heard_new.insert(*k, present);
+            }
+        }
+        !raised.is_empty()
+    }
+
+    /// (M3 A8, 1i) This node's game came in by the `Return` stamped `at` that `by` wrote, as its admitter told it. Its own
+    /// fold judges it from now on: without an effect there, this game has no membership of its own, and `Returned {
+    /// undone }` says so. The start above the return doesn't show this by itself, nor does a re-base below it, where the
+    /// return may never have opened anything (@engine-architect).
+    pub fn came_back(&mut self, at: Frame, by: MemberKey) {
+        if self.own_return.is_none_or(|(a, b, _)| (a, b) != (at, by)) {
+            self.own_return = Some((at, by, false));
+            self.refresh_present();
+        }
+    }
+
+    /// This game's own return ([`Node::came_back`]) as the fold holds it: its place, and whether it has no effect. `None`
+    /// while the fold doesn't hold it (at a base above it, or before it came).
+    fn judge_own_return(&self) -> Option<(pe_seams::GovPlace, bool)> {
+        let (at, by, _) = self.own_return?;
+        let own = pe_seams::GovOp::Return { key: self.me };
+        let (p, _) = self.fold.ops().filter(|(p, op)| p.0 == at && p.2 == by && **op == own).last()?;
+        self.fold.action_at(p).map(|(_, effect)| (*p, !effect))
     }
 
     /// (M2 F6) The events for a change of the present set from `old` to `now`, each key's by its newest membership
@@ -3312,6 +3708,8 @@ impl Node {
                     | pe_seams::GovOp::Kick { key, .. }
                     | pe_seams::GovOp::Departed { key } => key == k,
                     pe_seams::GovOp::Leave => p.2 == *k,
+                    // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it.
+                    pe_seams::GovOp::Return { key } => key == k && fold.action_at(p).is_some_and(|(_, effect)| effect),
                 })
                 .map(|(p, op)| (*p, *op))
                 .last()
@@ -3379,30 +3777,43 @@ impl Node {
         // (Join alignment C3, @engine-architect's narrow (ii)) The folded-out key gets the signed entries that closed it,
         // once per change, so its own fold decides why: no machine's word for it is taken.
         for (k, places) in closing {
-            if k == self.me || self.quiet_present {
-                continue;
-            }
-            let es: Vec<SignedEntry> = places.iter().filter_map(|p| self.entry_at_place(p)).collect();
-            if !es.is_empty() {
-                let bytes = Bytes::from(codec::encode(&Wire::Entries(es)));
-                self.out.push(Outgoing { to: k, lane: Lane::Action, bytes });
-            }
+            self.send_closing(k, &places);
+        }
+    }
+
+    /// The entries at `places` ([`Node::closing_places`]), to `k` itself.
+    fn send_closing(&mut self, k: MemberKey, places: &[pe_seams::GovPlace]) {
+        if k == self.me || self.quiet_present {
+            return;
+        }
+        let es: Vec<SignedEntry> = places.iter().filter_map(|p| self.entry_at_place(p)).collect();
+        if !es.is_empty() {
+            let bytes = Bytes::from(codec::encode(&Wire::Entries(es)));
+            self.out.push(Outgoing { to: k, lane: Lane::Action, bytes });
         }
     }
 
     /// The membership entries that closed `k`, whose newest action naming it is at `last`: that action itself (a kick,
-    /// a `Leave`), and for an `Admit` that lost its effect what voided it, which sits before it: the admitter's newest
-    /// action closing it (its kick, its `Leave`, a forged claim of its own), and for the cap every `Admit` of another
-    /// key placed in the 10 s before it. At most [`MAX_CLOSING`].
+    /// a `Leave`), and for an `Admit` or a `Return` that lost its effect what voided it, which sits before it: the
+    /// newest action closing its author's membership (its kick, its `Leave`, a forged claim of its own), and for an
+    /// `Admit` (the cap) every `Admit` of another key placed in the 10 s before it. At most [`MAX_CLOSING`].
     fn closing_places(&self, k: &MemberKey, last: Option<pe_seams::GovPlace>) -> Vec<pe_seams::GovPlace> {
         let Some(last) = last else { return Vec::new() };
         let mut out = vec![last];
-        let is_admit = self.fold.ops().any(|(p, op)| *p == last && matches!(op, pe_seams::GovOp::Admit { .. }));
-        if is_admit {
+        let opens = self.fold.action_at(&last).map(|(op, _)| op);
+        let is_admit = matches!(opens, Some(pe_seams::GovOp::Admit { .. }));
+        if is_admit || matches!(opens, Some(pe_seams::GovOp::Return { .. })) {
             let admitter = last.2;
-            let closes_admitter = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| match op {
-                pe_seams::GovOp::Kick { key, .. } | pe_seams::GovOp::Departed { key } => *key == admitter,
-                pe_seams::GovOp::Leave | pe_seams::GovOp::Admit { .. } => p.2 == admitter,
+            // Its row there before the action and gone after it: its own valid admissions close nothing.
+            let closes_admitter = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| {
+                let names = match op {
+                    pe_seams::GovOp::Kick { key, .. } | pe_seams::GovOp::Departed { key } => *key == admitter,
+                    _ => false,
+                };
+                (names || p.2 == admitter) && {
+                    let mut t = self.fold.table_before(p);
+                    t.contains_key(&admitter) && op.step(p.2, &mut t) && !t.contains_key(&admitter)
+                }
             };
             let window = Frame(last.0.0.saturating_sub(10 * u64::from(self.rate_hz.max(1))));
             let before: Vec<(pe_seams::GovPlace, pe_seams::GovOp)> =
@@ -3412,6 +3823,7 @@ impl Node {
             }
             out.extend(
                 (before.iter().rev())
+                    .filter(|_| is_admit)
                     .filter(|(p, op)| p.0 >= window && matches!(op, pe_seams::GovOp::Admit { key, .. } if key != k))
                     .map(|(p, _)| *p),
             );
@@ -3584,14 +3996,15 @@ impl Node {
     /// above `kept_from` its view, below it what [`Node::rebuild_reporting`] gathers. Whether the fold changed.
     fn fold_frame(&mut self, f: Frame, v: &[SignedEntry]) -> bool {
         let now: Vec<SignedEntry> = v.iter().filter(|e| pe_seams::GovOp::of(e).is_some()).cloned().collect();
-        // The keep rule: any linked Admit's key is kept from now on, whatever the Admit's effect.
-        for e in &now {
-            if let Some(pe_seams::GovOp::Admit { key, .. }) = pe_seams::GovOp::of(e) {
-                self.kept.insert(key);
-            }
-        }
+        // The keep rule: the key any linked `Admit` or `Return` names is kept from now on, whatever its effect.
+        self.kept.extend(now.iter().filter_map(pe_seams::lets_in));
         let was = self.gov_at.remove(&f).unwrap_or_default();
         let mut changed = false;
+        // (M3 A8, 1c-1) Reported below the fold's base too, where the fold takes nothing in (a joiner's late kick); not
+        // for a re-base, which folds again what is known and reports the rest itself.
+        if now != was && !self.quiet_present {
+            self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
+        }
         if now != was {
             for e in was.iter().filter(|e| !now.contains(e)) {
                 changed |= self.fold.remove(e).is_some();
@@ -3826,8 +4239,17 @@ impl Node {
             // By seq, so it reads on from a head the trim pruned (a refork back to the floor entry; neon's High 3).
             let next = self.log.next_at(&key, head.map_or(1, |h| h.0.saturating_add(1)), head.map(|h| h.1));
             let Some(e) = next.first() else { break };
-            linked += 1;
             let e = (*e).clone();
+            // (M3 A8, 1c-2; @world-chunks) A `Leave` comes after all its author did, on the chains it closed too. Linked
+            // before they are here, it would take its author out of the members, and h would pass what is still to come.
+            let ends: Vec<(ChainKey, u64)> = (pe_seams::leave_ends(&e).into_iter().flatten())
+                .map(|h| (ChainKey { author: key.author, chain: h.chain }, h.seq))
+                .collect();
+            if ends.iter().any(|(k, seq)| self.linked_seq(k) < *seq) {
+                self.leave_waits.insert(key, ends);
+                break;
+            }
+            linked += 1;
             let id = e.id();
             // (Tests only, the stamp-ahead item's red control) Parked beside the chain instead of linked.
             #[cfg(test)]
@@ -3903,31 +4325,40 @@ impl Node {
             self.rebuild(f);
         }
         self.work_end(work);
+        // (M3 A8, 1c-2) A `Leave` that waited for the end of this chain, or of others too.
+        let ready = |(k, ends): (&ChainKey, &Vec<(ChainKey, u64)>)| {
+            let done = ends.iter().any(|(c, _)| *c == key) && ends.iter().all(|(c, seq)| self.linked_seq(c) >= *seq);
+            done.then_some(*k)
+        };
+        let ready: Vec<ChainKey> = self.leave_waits.iter().filter_map(ready).collect();
+        for k in ready {
+            self.leave_waits.remove(&k);
+            self.repredict(k);
+        }
     }
 
     // ---- finality ----
 
     /// (M2 F6, site 4; replaces S3 v1.20's `admitted_at` and `before_admission`) The frame `k`'s current membership
-    /// opened at in the fold: the stamp of the `Admit` that last made it a member (the member filter holds its entries
-    /// stamped below, and a joiner counts in the horizon from there), else the fold's base (genesis, or this node's
-    /// re-base). An `Admit` of a key already a member (a role change) opens nothing.
+    /// opened at in the fold ([`pe_seams::Membership::opening`]): the stamp of the `Admit` that last made it a member, or
+    /// of the `Return` that opened its membership again (a joiner counts in the horizon from there), else the fold's
+    /// base (genesis, or this node's re-base). An `Admit` of a key already a member (a role change) opens nothing.
     fn opened_at(&self, k: &MemberKey) -> Frame {
-        let opened = self.opening_admit(k);
-        opened.unwrap_or(self.fold.base()).max(self.cfg.genesis.at.frame)
+        self.fold.opening(k).map_or(self.fold.base(), |o| o.at.0).max(self.cfg.genesis.at.frame)
     }
 
-    /// The stamp of the `Admit` that last made `k` a member, if the fold holds one (none for a member since genesis or
-    /// this node's base).
-    fn opening_admit(&self, k: &MemberKey) -> Option<Frame> {
-        (self.fold.ops())
-            .filter_map(|(p, op)| matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k).then_some(p.0))
-            // An `Admit` stamped at the last frame (a member may stamp up to `u64::MAX`) opens nothing: no frame
-            // follows.
-            .filter(|f| {
-                !self.fold.is_member_at(k, *f)
-                    && f.0.checked_add(1).is_some_and(|n| self.fold.is_member_at(k, Frame(n)))
-            })
-            .last()
+    /// (M3 A8, 1i) Whether an announcement `author` made under the return stamped `back` (0: under none) is of the game
+    /// that is a member here. A returning player's new game announces itself before everyone has folded its return, and
+    /// after a return that was undone: as its old game's, its words would be contradicted by the old game's own
+    /// entries, and it would be taken for a cheater (@api-eng's question, @engine-architect's rule). Under a return folded
+    /// here, only the announcements that name it count. Without one, those that name none, or one below this node's
+    /// base, which its starting table holds. Two returns of one player at the same frame can't be told apart.
+    fn same_membership(&self, author: &MemberKey, back: Frame) -> bool {
+        match self.fold.opening(author) {
+            Some(o) if o.by_return => back == o.at.0,
+            Some(_) => back == Frame(0),
+            None => back == Frame(0) || back < self.fold.base(),
+        }
     }
 
     // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
@@ -4025,6 +4456,7 @@ impl Node {
             self.prune_by_seq();
             self.void_reasons.retain(|_, (stamp, _)| *stamp >= to);
         }
+        self.release_log(present);
     }
 
     /// A range answer to `to`, asked from `from_seq`.
@@ -4176,7 +4608,7 @@ impl Node {
         let Some(((key, seq), copies)) = by_place.into_iter().find(|(_, c)| c.len() >= 2) else { return };
         let mut valid = 0;
         for e in copies.into_values().take(EQUIVOCATION_CHECKS) {
-            if !self.may_verify(from, key.author, at) {
+            if !self.may_verify(from, key.author, false, at) {
                 return;
             }
             if self.log.check(e, self.verifier.as_ref()).is_ok() {
@@ -4194,6 +4626,13 @@ impl Node {
     pub(crate) fn set_keep_for_test(&mut self, keep_s: f64, keep_bytes: usize) {
         self.cfg.keep_s = keep_s;
         self.cfg.keep_bytes = keep_bytes;
+    }
+
+    /// Tests: this member's `keep_s` and `merge_window_s` (what the log on disk is kept for).
+    #[cfg(test)]
+    pub(crate) fn set_log_for_test(&mut self, keep_s: f64, merge_window_s: f64) {
+        self.cfg.keep_s = keep_s;
+        self.cfg.merge_window_s = merge_window_s;
     }
 
     /// Tests: put a checked entry in its author's deferred queue, as an arrival over the author's budget waits there.
@@ -4242,7 +4681,8 @@ impl Node {
                 }
             }
             let head = self.pred_head.get(&key).is_some_and(|(_, h)| *h == id)
-                || self.my_head.is_some_and(|(_, _, h)| h == id);
+                || self.my_head.is_some_and(|(_, _, h)| h == id)
+                || self.closed.iter().any(|c| c.id == id);
             if head || pe_seams::GovOp::of(e).is_some() {
                 // Spilled but held: the only entry kept at its seq from now on (`kept_places`).
                 self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
@@ -4353,9 +4793,13 @@ impl Node {
             return;
         }
         self.importing = false;
-        for m in self.cfg.members.iter().filter(|m| **m != self.me) {
-            let mark = self.outage_mark.entry(*m).or_insert(p);
+        // (M3 A8, 1d) What the members did since the base, at the backlog's rate.
+        let ns = p.0.saturating_sub(e.0).saturating_mul(1_000_000_000) / u64::from(self.rate_hz.max(1));
+        let others: Vec<MemberKey> = self.cfg.members.iter().filter(|m| **m != self.me).copied().collect();
+        for m in others {
+            let mark = self.outage_mark.entry(m).or_insert(p);
             *mark = (*mark).max(p);
+            self.grant_fast_checks(m, i64::try_from(ns).unwrap_or(i64::MAX));
         }
     }
 
@@ -4365,13 +4809,15 @@ impl Node {
     }
 
     /// (v0.1.3 P2-3) The lowest frame this member will stamp an entry at from now on: its current chain's last stamp, or
-    /// the highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
+    /// the frame after a closed one's (M3 A8, 1c-2: at one frame, entries apply in the order of their chains' ids), or the
+    /// highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
     /// frame (the line's first frame if it has none), or the highest it has announced (`announced_next`: the admission
     /// floor can go back at a re-base). Never back.
     pub(crate) fn own_next(&self) -> Frame {
         let last = self.my_head.and_then(|(k, _, id)| self.log.get(&k, &id)).map(|e| e.entry.stamp);
+        let closed = self.closed.last().map(|c| Frame(c.stamp.0.saturating_add(1)));
         let floor = self.opened_at(&self.me).max(self.announced_next.get());
-        [last, self.stepped].into_iter().flatten().fold(floor, Frame::max)
+        [last, closed, self.stepped].into_iter().flatten().fold(floor, Frame::max)
     }
 
     /// (v0.1.3 P2-3) This member's head announcement, signed now.
@@ -4382,23 +4828,27 @@ impl Node {
             .filter(|(k, _)| k.author == self.me)
             .map(|(k, (seq, id))| pe_seams::ChainHead { chain: k.chain, author: self.me, seq: *seq, entry: *id })
             .collect();
-        // The current chain's head as signed (@engine-architect's L1): never below an entry this member stamped, or a
-        // receiver held through a lower head would let its horizon pass entries stamped below `next`.
-        if let Some((k, seq, id)) = self.my_head {
+        // Its chains' heads as signed (@engine-architect's L1), the current one's and those it closed: never below an
+        // entry this member stamped, or a receiver held through a lower head would let its horizon pass entries stamped
+        // below `next`, and one that holds such an entry would take the promise for broken.
+        for (k, seq, id) in self.closed.iter().map(|c| (c.key, c.seq, c.id)).chain(self.my_head) {
             match chains.iter_mut().find(|c| c.chain == k.chain) {
                 Some(c) if c.seq < seq => (c.seq, c.entry) = (seq, id),
                 Some(_) => {}
                 None => chains.push(pe_seams::ChainHead { chain: k.chain, author: self.me, seq, entry: id }),
             }
         }
-        // The current chain first, then the longest: a member past `MAX_ANN_CHAINS` chains names its latest.
+        // The current chain first, then those closed since it became a member, which fit ([`Agreement::start_chain`]); then
+        // the longest of any from before, whose entries the promise doesn't cover.
         let cur = self.my_head.map(|(k, _, _)| k.chain);
-        chains.sort_by_key(|c| (Some(c.chain) != cur, std::cmp::Reverse(c.seq)));
+        let closed = |c: &pe_seams::ChainHead| self.closed.iter().any(|x| x.key.chain == c.chain);
+        chains.sort_by_key(|c| (Some(c.chain) != cur, !closed(c), std::cmp::Reverse(c.seq)));
         chains.truncate(codec::MAX_ANN_CHAINS);
         chains.sort();
         let next = self.own_next();
         self.announced_next.set(next);
-        let mut h = codec::Heads { author: self.me, next, chains, sig: pe_seams::Signature([0; 64]) };
+        let back = self.own_return.map_or(Frame(0), |(at, _, _)| at);
+        let mut h = codec::Heads { author: self.me, next, back, chains, sig: pe_seams::Signature([0; 64]) };
         h.sig = self.signer.sign(&codec::heads_signing_bytes(self.cfg.line, &h));
         h
     }
@@ -4411,8 +4861,8 @@ impl Node {
             .announced
             .iter()
             .filter_map(|(author, (next, chains, _))| {
-                let sig = *self.announced_sigs.get(author)?;
-                Some(codec::Heads { author: *author, next: *next, chains: chains.clone(), sig })
+                let (back, sig) = *self.announced_sigs.get(author)?;
+                Some(codec::Heads { author: *author, next: *next, back, chains: chains.clone(), sig })
             })
             .collect();
         all.push(self.own_heads());
@@ -4574,6 +5024,11 @@ impl Node {
         if h.author == self.me || !self.cfg.members.contains(&h.author) {
             return Ok(());
         }
+        // (M3 A8, 1i; @engine-architect) Another game's of the author's than the one that is a member here: ignored, before
+        // it can stand in for that one's, be passed on, or count as a sign of its life.
+        if !self.same_membership(&h.author, h.back) {
+            return Ok(());
+        }
         // (M2 F6) An announcement held from before the author's current admission is dropped, so the never-back
         // check below doesn't hold a re-admitted author to its old next-stamp frame.
         let opened = self.opened_at(&h.author);
@@ -4612,7 +5067,7 @@ impl Node {
                 self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
             }
         }
-        self.announced_sigs.insert(h.author, h.sig);
+        self.announced_sigs.insert(h.author, (h.back, h.sig));
         self.announced.insert(h.author, (h.next, h.chains, at));
         self.announced_opened.insert(author, opened);
         self.check_promise(author, None);
@@ -4624,10 +5079,12 @@ impl Node {
     /// chain it didn't name, stamped below its next-stamp frame breaks it (@engine-architect on the back-dated
     /// scenario). Promises are per admission: only entries stamped at or above the author's current admission count,
     /// judged only by an announcement taken in under it (a kick and a new `Admit` is a fresh promise). That makes the
-    /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit` (a member back
-    /// after a drop is refused, pe-app's join), so an honest author signs on one chain per admission, and its
-    /// announcement names its current chain first; its older chains' entries are all below the admission. Four fake
-    /// named chains hide nothing. `only`: check just that entry (one just taken in); else every held entry of the
+    /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit`, and an honest author
+    /// names every chain it signed on since: its current one and each it closed (M3 A8, 1c-2: it starts no other once an
+    /// announcement would be full, [`Agreement::start_chain`]); its older chains' entries are all below the admission. Fake
+    /// named chains hide nothing. (M3 A8, 1i) A `Return` is a fresh promise in the same way, and its new game's
+    /// announcements name no chain of the old one's: they count only once the return is folded, and only while it has
+    /// its effect ([`Node::same_membership`]). `only`: check just that entry (one just taken in); else every held entry of the
     /// current admission. Raises [`AgreeEvent::BrokenPromise`] once per author and admission, and again for an entry
     /// of it stamped lower than any reported (a relayed proof may name a higher entry than one that arrives later, and
     /// the record keeps the lowest frame the breach reaches).
@@ -4653,10 +5110,9 @@ impl Node {
             Some(e) => {
                 let beyond = named(&e.entry.chain).is_none_or(|seq| e.entry.seq > seq);
                 let lower = below.is_none_or(|low| e.entry.stamp < low);
-                (beyond && lower && e.entry.stamp < next).then(|| e.clone()).filter(|_| {
-                    let opened = self.opened_at(&author);
-                    e.entry.stamp >= opened
-                })
+                (beyond && lower && e.entry.stamp < next)
+                    .then(|| e.clone())
+                    .filter(|_| e.entry.stamp >= self.opened_at(&author))
             }
             // Once per announcement (at most every `HEADS_MIN_NS`). A chain whose newest entry is below the
             // admission is skipped unread (@engine-architect's perf Low on cf8c224fb): the log keeps a departed
@@ -4693,8 +5149,8 @@ impl Node {
         self.events.push(AgreeEvent::BrokenPromise { author, chain, seq, stamp, next });
         // (The coordinator's ruling) The proof goes to every other member, so each raises the same misbehaviour.
         let chains = self.announced.get(&author).map(|(_, cs, _)| cs.clone()).unwrap_or_default();
-        if let Some(sig) = self.announced_sigs.get(&author).copied() {
-            let heads = codec::Heads { author, next, chains, sig };
+        if let Some((back, sig)) = self.announced_sigs.get(&author).copied() {
+            let heads = codec::Heads { author, next, back, chains, sig };
             self.send_all(Lane::Protocol, &Wire::PromiseProof { heads, entry: e }, &[]);
         }
     }
@@ -4710,7 +5166,8 @@ impl Node {
     /// author stamped nothing past its present then plus the stamp lead. For a key with an opening `Admit` in the fold,
     /// a relayed proof counts only for an entry stamped at least the frame tolerance above that admission, where no
     /// earlier admission's announcement can reach. This member's own detection, by tagged announcements, isn't bound
-    /// so.
+    /// so. (M3 A8, 1i) An announcement does carry the return it was made under, so one of another game's of the author's
+    /// proves nothing here, and one under the author's return counts from it exactly.
     fn take_promise_proof(
         &mut self,
         from: PeerId,
@@ -4726,6 +5183,9 @@ impl Node {
         if author == self.me || !self.cfg.members.contains(&author) || self.relaying.is_some() {
             return Ok(());
         }
+        if !self.same_membership(&author, heads.back) {
+            return Ok(());
+        }
         let opened = self.opened_at(&author);
         // Recorded already at this stamp or lower: the entry is still taken in, as any other.
         if self.broken_promises.get(&author).is_some_and(|(f, low)| *f == opened && *low <= e.entry.stamp) {
@@ -4737,9 +5197,9 @@ impl Node {
         if !skip_sig && !(heads_ok && e.verify(self.verifier.as_ref())) {
             return Err(self.fault(from, Some(author), FaultKind::BadSignature, "a promise proof".into()));
         }
-        let floor = match self.opening_admit(&author) {
-            Some(_) => Frame(opened.0.saturating_add(self.tolerance_frames())),
-            None => opened,
+        let floor = match self.fold.opening(&author) {
+            Some(o) if !o.by_return => Frame(opened.0.saturating_add(self.tolerance_frames())),
+            _ => opened,
         };
         let named = heads.chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
         let st = e.entry.stamp;
@@ -4787,14 +5247,24 @@ impl Node {
         Ok(())
     }
 
-    /// Take in received entries from `es` until this tick's ingest budget is spent; the rest stay in `es`. The first
-    /// fault, if any.
-    fn ingest(&mut self, from: PeerId, es: &mut impl Iterator<Item = SignedEntry>, at: HostTime) -> Option<Fault> {
+    /// Take in received entries, each until the budget is spent, and queue the rest ([`Node::queue_ingest`]). The first
+    /// fault, if any, of those taken in now. An entry waits behind what waits of its own kind only, new or backlog, and a
+    /// backlog takes no more than its share ([`Node::backlog_over`]).
+    fn ingest(&mut self, from: PeerId, es: Vec<SignedEntry>, at: HostTime) -> Option<Fault> {
         let work = self.work_begin();
         let mut first_err = None;
-        while !self.work_over() {
-            let Some(e) = es.next() else { break };
+        for e in es {
             let author = e.entry.author;
+            let backlog = queue_of(self.ingest_chains.get(&ChainKey::of(&e)), self.missed(&e));
+            let wait = if backlog {
+                !self.ingest_backlog.is_empty() || self.backlog_over()
+            } else {
+                !self.ingest_queue.is_empty() || self.work_over()
+            };
+            if wait {
+                self.queue_ingest((from, self.relaying, e, at), backlog);
+                continue;
+            }
             let one = std::time::Instant::now();
             match self.hold(e.clone(), from, at) {
                 Ok(true) if from == author => self.relay_entry(e, from),
@@ -4809,17 +5279,37 @@ impl Node {
         first_err
     }
 
-    /// (Row 5's tick budget) At a tick: the entries left from earlier ticks, in order, under what is left of the tick's
-    /// budget, at least one. A sender's faults among them were reported when they arrived queued, so they are only
-    /// counted here.
-    fn drain_ingest(&mut self) {
+    /// Queue an entry the budget left, behind what is new or behind the `backlog`.
+    fn queue_ingest(&mut self, w: IngestWaiting, backlog: bool) {
+        let key = ChainKey::of(&w.2);
+        *self.queued_seqs.entry(key).or_default().entry(w.2.entry.seq).or_insert(0) += 1;
+        self.ingest_chains.entry(key).or_default()[usize::from(backlog)] += 1;
+        if backlog { self.ingest_backlog.push_back(w) } else { self.ingest_queue.push_back(w) }
+    }
+
+    /// The next entry of those the budget left, new or of the `backlog`.
+    fn next_ingest(&mut self, backlog: bool) -> Option<IngestWaiting> {
+        let w = if backlog { self.ingest_backlog.pop_front() } else { self.ingest_queue.pop_front() }?;
+        let key = ChainKey::of(&w.2);
+        if let Some(n) = self.ingest_chains.get_mut(&key) {
+            n[usize::from(backlog)] = n[usize::from(backlog)].saturating_sub(1);
+            if *n == [0, 0] {
+                self.ingest_chains.remove(&key);
+            }
+        }
+        Some(w)
+    }
+
+    /// (Row 5's tick budget) At a tick: the entries left from earlier ticks, new or of the `backlog`, in order, under what
+    /// is left of the tick's budget, at least one. Their sender's faults are only counted here.
+    fn drain_ingest(&mut self, backlog: bool) {
         let work = self.work_begin();
         let mut took = false;
         loop {
             if took && self.work_over() {
                 break;
             }
-            let Some((from, relaying, e, at)) = self.ingest_queue.pop_front() else { break };
+            let Some((from, relaying, e, at)) = self.next_ingest(backlog) else { break };
             self.unqueue(&e);
             took = true;
             let author = e.entry.author;
@@ -4858,7 +5348,7 @@ impl Node {
     /// (Row 5's tick budget, tests) Entries waiting for a later tick's ingest.
     #[cfg(test)]
     pub(crate) fn ingest_queued(&self) -> usize {
-        self.ingest_queue.len()
+        self.ingest_queue.len() + self.ingest_backlog.len()
     }
 
     /// (Join alignment A1) Whether an Admit message from `from`, a sender outside the kept keys, may be taken now.
@@ -4866,7 +5356,8 @@ impl Node {
         self.stranger_admits.get(&from).is_none_or(|t| at.0.saturating_sub(*t) >= STRANGER_ADMIT_NS)
     }
 
-    /// (Join alignment A1, C4 (b)) The `Admit` naming `key`, as an entries message to a member: the newest the fold
+    /// (Join alignment A1, C4 (b)) The `Admit` naming `key` (or, M3 A8 1i, the `Return`; the same holds for it below), as
+    /// an entries message to a member: the newest the fold
     /// holds that admits it (an admin's, taking effect). Failing that, every candidate: the fold's `Admit`s naming
     /// `key` and, for this node's own key, those it holds ([`Node::own_admits`]); with a table to judge by, only those
     /// whose author is an admin there, if any is (@neon-reviewer). Before its base a joiner has none (its fold is the
@@ -4876,7 +5367,9 @@ impl Node {
     /// `Admit` out of it (@neon-reviewer). The receiver judges what it takes.
     fn admit_message_of(&self, key: MemberKey) -> Option<(Lane, Vec<u8>)> {
         let held: Vec<(pe_seams::GovPlace, SignedEntry)> = (self.fold.ops())
-            .filter(|(_, op)| matches!(op, pe_seams::GovOp::Admit { key: k, .. } if *k == key))
+            .filter(|(_, op)| {
+                matches!(op, pe_seams::GovOp::Admit { key: k, .. } | pe_seams::GovOp::Return { key: k } if *k == key)
+            })
             .filter_map(|(p, _)| self.entry_at_place(p).map(|e| (*p, e)))
             .collect();
         // One that admits: by an admin where it applies, and changing the table (a forged admin claim changes it too,
@@ -4957,12 +5450,15 @@ impl Node {
         f
     }
 
-    /// The seq `key`'s author last announced for that chain (0 if none).
+    /// The seq `key`'s author last announced for that chain, or named as its end in a `Leave` that waits for it (0 if
+    /// none).
     fn announced_seq(&self, key: &ChainKey) -> u64 {
         self.announced
             .get(&key.author)
             .and_then(|(_, cs, _)| cs.iter().find(|c| c.chain == key.chain))
-            .map_or(0, |c| c.seq)
+            .map(|c| c.seq)
+            .max(self.leave_waits.values().flatten().filter(|(k, _)| k == key).map(|(_, seq)| *seq).max())
+            .unwrap_or(0)
     }
 
     /// Send this member's `Progress` once a cut interval (F3 S2): its stepped frame and its linked heads beyond its
@@ -5222,6 +5718,14 @@ impl Node {
         self.shed_entries
     }
 
+    /// Tests: the log on disk lets go of every whole segment below `below`, as at the free-space floor.
+    #[cfg(test)]
+    pub(crate) fn let_go_for_test(&mut self, below: Frame) {
+        if let Some(s) = &self.spill {
+            s.borrow_mut().let_go(below);
+        }
+    }
+
     /// The spill's bytes on disk, and whether it broke (diagnostics; `None` without one).
     pub fn spill_state(&self) -> Option<(u64, bool)> {
         self.spill.as_ref().map(|s| {
@@ -5342,6 +5846,12 @@ impl Node {
         self.by_ref.len()
     }
 
+    /// Whether this member's log holds the entry.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, id: &EntryRef) -> bool {
+        self.by_ref.contains_key(id)
+    }
+
     pub fn config(&self) -> &NodeConfig {
         &self.cfg
     }
@@ -5456,6 +5966,15 @@ impl EntrySource for Node {
         self.changed_from.take()
     }
 
+    fn take_members_from(&mut self) -> Option<Frame> {
+        self.members_from.take()
+    }
+
+    /// What each frame's set held of them ([`Node::fold_frame`]), below the fold's base too.
+    fn member_changes(&self) -> Option<BTreeSet<(pe_seams::ChainId, u64)>> {
+        Some(self.gov_at.values().flatten().map(|e| (e.entry.chain, e.entry.seq)).collect())
+    }
+
     /// The lowest, over every present member and every chain of it held here, of the stamp its contiguous prefix
     /// reaches (S2 v1.15): the highest stamp through the final head or the linked head beyond it. A member with no
     /// chain held counts from its admission frame, or from the first frame this member knows if it has none (its
@@ -5495,7 +6014,13 @@ impl EntrySource for Node {
     /// the time cap (below it, `entries_spilled` will serve them from disk, P2-8).
     fn keep_from(&mut self, tail: Frame) {
         self.keep_tail = Some(self.keep_tail.map_or(tail, |t| t.max(tail)));
+        self.log_keep.tail = Some(tail);
         self.trim();
+    }
+
+    /// (S2 v1.38; M3 A8 1f) What a re-run still reads: the log on disk is kept from there (`node/log_keep.rs`).
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        self.log_keep.rerun = from;
     }
 
     /// The network arrival, also for an entry that then waited in its author's queue: such an entry first reaches
@@ -5628,6 +6153,16 @@ impl EntrySource for Node {
 }
 
 impl Agreement for Node {
+    fn membership_of(&self, key: MemberKey) -> Option<pe_seams::KnownMembership> {
+        let next = self.announced.get(&key).map_or(Frame(0), |(next, _, _)| (*next).min(self.stamp_cap()));
+        let known = pe_seams::KnownMembership { opened: self.fold.opening(&key), next };
+        self.cfg.members.contains(&key).then_some(known)
+    }
+
+    fn own_return(&self) -> Option<(Frame, MemberKey)> {
+        self.own_return.map(|(at, by, _)| (at, by))
+    }
+
     fn implausible_now(&self, author: &MemberKey) -> bool {
         Node::implausible_now(self, author)
     }
@@ -5661,7 +6196,7 @@ impl Agreement for Node {
         entry.check_shape().map_err(SubmitError::Shape)?;
         let key = ChainKey { author: entry.author, chain: entry.chain };
         match self.my_head {
-            None if entry.seq == 1 => {}
+            None if entry.seq == 1 && self.closed.iter().all(|c| c.key != key) => {}
             Some((k, seq, id)) if k == key && entry.seq == seq + 1 && entry.prev == Some(id) => {}
             _ => return Err(SubmitError::NotNext),
         }
@@ -5726,6 +6261,28 @@ impl Agreement for Node {
         Ok(e)
     }
 
+    fn closed_ends(&self) -> Vec<pe_seams::ChainHead> {
+        let end =
+            |c: &ClosedChain| pe_seams::ChainHead { chain: c.key.chain, author: self.me, seq: c.seq, entry: c.id };
+        self.closed.iter().map(end).collect()
+    }
+
+    fn start_chain(&mut self) -> bool {
+        // Room for the closed ones, this one and the next in every announcement.
+        if self.awaiting || self.left || self.closed.len() + 2 > codec::MAX_ANN_CHAINS {
+            return false;
+        }
+        let Some((key, seq, id)) = self.my_head else { return false };
+        let Some(stamp) = self.log.get(&key, &id).map(|e| e.entry.stamp) else { return false };
+        self.closed.push(ClosedChain { key, seq, id, stamp });
+        self.my_head = None;
+        // Pacing counts by seq, on the current chain: with the old one's numbers the new chain would read as held by
+        // everyone until it is as long.
+        self.own_times.clear();
+        self.acked.clear();
+        true
+    }
+
     fn receive(&mut self, from: PeerId, lane: Lane, bytes: &[u8], at: HostTime) -> Result<(), Fault> {
         let _ = lane;
         // (M2 F6, the keep rule) A kept key (a member, or one a held Admit names: a joiner) may send; any other's
@@ -5749,10 +6306,7 @@ impl Agreement for Node {
             // an author this member doesn't keep mustn't cost it the rest, @neon-reviewer).
             Wire::Entries(es) if stranger => Wire::Entries(
                 es.into_iter()
-                    .filter(|e| {
-                        self.kept.contains(&e.entry.author)
-                            && pe_seams::Admit::of(e).flatten().is_some_and(|a| a.key == from)
-                    })
+                    .filter(|e| self.kept.contains(&e.entry.author) && pe_seams::lets_in(e) == Some(from))
                     .collect(),
             ),
             w => w,
@@ -5815,6 +6369,10 @@ impl Agreement for Node {
                 }
             }
             let b = self.cfg.rate_budget(self.rate_hz);
+            // (M3 A8, 1d) What it may be served at the backlog's rate: every member's work over the link's silence.
+            let served = ns as f64 / 1e9 * b.per_s * self.cfg.members.len().max(1) as f64;
+            let g = self.fast_serves.entry(from).or_insert(0);
+            *g = g.saturating_add(served.ceil() as u64);
             // The silence is also the author's budget's: at n >= 3 an author silent on this link but sending through a
             // relay spent its tokens meanwhile (@design-reviewer's Medium). An author with no entry
             // checked against its budget yet gets none (@world-chunks).
@@ -5825,6 +6383,7 @@ impl Agreement for Node {
             // If this silence's backlog already came by another path and set the allowance (v0.1.3 B2), the budget's
             // gap reads only the time since those entries: the allowance only rises, so it never cancels what is left.
             self.set_outage_allow(from, allow);
+            self.grant_fast_checks(from, ns);
         }
         if self.former.contains(&from) && !matches!(w, Wire::FetchEntries(_) | Wire::FetchRange { .. }) {
             return Ok(());
@@ -5874,7 +6433,16 @@ impl Agreement for Node {
                 if below && self.range_job_from(from, &key).is_some_and(|open| from_seq >= open) {
                     return Ok(());
                 }
-                let count = self.may_serve(from, count as usize, at);
+                // (M3 A8, 1d) What the range starts with, against when this link's last silence ended here: a returner
+                // asking for what the others did meanwhile, or the others asking the returner.
+                let starts = if below {
+                    self.log.low_stamp(&key, from_seq)
+                } else {
+                    let first = self.by_seq.get(&key).and_then(|m| m.range(from_seq..).next());
+                    first.and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp)
+                };
+                let missed = starts.zip(self.outage_mark.get(&from)).is_some_and(|(s, mark)| s < *mark);
+                let count = self.may_serve(from, count as usize, missed, at);
                 let es: Vec<SignedEntry> = self
                     .by_seq
                     .get(&key)
@@ -5893,19 +6461,12 @@ impl Agreement for Node {
             }
             Wire::Entries(es) => {
                 self.equivocation_below_floor(&es, from, at);
-                // (Row 5's tick budget) Behind a queue, every entry waits its turn, so arrival order holds.
-                let queued = !self.ingest_queue.is_empty();
-                let mut es = es.into_iter();
                 let intake = std::time::Instant::now();
-                let first_err = if queued { None } else { self.ingest(from, &mut es, at) };
-                let relaying = self.relaying;
-                for e in es {
-                    *self.queued_seqs.entry(ChainKey::of(&e)).or_default().entry(e.entry.seq).or_insert(0) += 1;
-                    self.ingest_queue.push_back((from, relaying, e, at));
-                }
+                let first_err = self.ingest(from, es, at);
                 self.receive_times.entries += nanos_since(intake);
                 let deferring = std::time::Instant::now();
-                self.check_unchecked(at, false);
+                self.check_unchecked(at, false, false);
+                self.check_unchecked(at, true, false);
                 self.admit_deferred(at, false);
                 self.receive_times.deferred += nanos_since(deferring);
                 first_err.map_or(Ok(()), Err)
@@ -5933,7 +6494,7 @@ impl Agreement for Node {
         self.trim_budget = self.trim_per_tick;
         self.present = clock.frame_at(now);
         self.release_ahead();
-        self.drain_ingest();
+        self.drain_ingest(false);
         // (M2 F6) No vote: memory follows the present, so the trim runs every tick.
         self.trim();
         let present = self.sig_present();
@@ -5941,8 +6502,11 @@ impl Agreement for Node {
         let (awaiting, members, fold) = (self.awaiting, &self.cfg.members, &self.fold);
         self.sigs.retain_by(members, |k, f| if awaiting { members.contains(k) } else { fold.is_member_at(k, f) });
         self.end_import();
-        self.check_unchecked(now, true);
+        self.check_unchecked(now, false, true);
         self.admit_deferred(now, true);
+        // (M3 A8, 1d; @world-chunks) The backlogs last, on what is left of the budget: they never hold up what is new.
+        self.drain_ingest(true);
+        self.check_unchecked(now, true, true);
         // (Row 5's tick budget) Chains whose linking a budget stopped go on, at least one chunk each, and so does
         // judging frames again after a fold change.
         for key in std::mem::take(&mut self.relink_more) {
@@ -6088,7 +6652,8 @@ impl Agreement for Node {
 
     /// (M2 F6, fable's gap on the F6 plan) Settled once every present member's `Progress` names this member's chain
     /// at or past its `Leave` (the receipts), or after [`LEAVE_SETTLE_LIMIT_NS`] with someone silent. True when this
-    /// member hasn't left.
+    /// member hasn't left. (M3 A8, 1c-2; @world-chunks) That says the chains it closed are there too: a `Leave` links only
+    /// after the ends it names ([`Agreement::closed_ends`]).
     fn leave_settled(&self) -> bool {
         let Some((key, seq, at)) = self.my_leave else { return true };
         let all = (self.cfg.members.iter())
@@ -6145,6 +6710,10 @@ impl Agreement for Node {
         }
     }
 
+    fn log_notes(&mut self) -> Vec<pe_seams::LogNote> {
+        std::mem::take(&mut self.log_keep.notes)
+    }
+
     fn disk_io(&self) -> pe_seams::DiskIo {
         pe_seams::DiskIo {
             spill: self.spill.as_ref().map(|s| s.borrow().io()).unwrap_or_default(),
@@ -6152,6 +6721,8 @@ impl Agreement for Node {
             spill_writer: self.spill.as_ref().map(|s| s.borrow().writer_io()).unwrap_or_default(),
             spill_pending_bytes: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().0),
             spill_overflows: self.spill.as_ref().map_or(0, |s| s.borrow().writer_state().1),
+            spill_bytes: self.spill.as_ref().map_or(0, |s| s.borrow().bytes()),
+            spill_free: self.spill.as_ref().and_then(|s| s.borrow().free()),
         }
     }
 

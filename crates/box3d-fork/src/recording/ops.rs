@@ -81,6 +81,9 @@ pub enum RecOp {
     ShapeSetMeshMaterial = 0x5D,
     ShapeSetHull = 0x5E,
     ShapeSetMesh = 0x5F,
+    /// Primordial Engine fork: the leg joint, in codes upstream leaves free.
+    CreateLegJoint = 0x81,
+    LegJointSetTarget = 0x82,
     CreateParallelJoint = 0x90,
     CreateDistanceJoint = 0x91,
     CreateFilterJoint = 0x92,
@@ -255,6 +258,8 @@ impl RecOp {
             0x5D => Some(Self::ShapeSetMeshMaterial),
             0x5E => Some(Self::ShapeSetHull),
             0x5F => Some(Self::ShapeSetMesh),
+            0x81 => Some(Self::CreateLegJoint),
+            0x82 => Some(Self::LegJointSetTarget),
             0x90 => Some(Self::CreateParallelJoint),
             0x91 => Some(Self::CreateDistanceJoint),
             0x92 => Some(Self::CreateFilterJoint),

@@ -269,6 +269,14 @@ impl Replica for Timed<'_> {
         self.inner.sig_counts()
     }
 
+    fn physical_players(&self) -> bool {
+        self.inner.physical_players()
+    }
+
+    fn own_feet(&self) -> pe_seams::OwnFeet {
+        self.inner.own_feet()
+    }
+
     fn module_sources(&self) -> Vec<(Hash, u64)> {
         self.inner.module_sources()
     }

@@ -261,7 +261,8 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 | `Shape`: mesh `SimBlobRef` (static bodies) | The blob's own triangles (mesh v1, `PEM1`, the same bytes as the collider), flat-shaded: each triangle gets its face normal, so a low-poly model draws faceted as modelled. `PEM1` carries no colour: a multi-material model is one child object per material (world-model's converter), each drawn in its own `Appearance` colour. pe-render reads the bytes through a `MeshSource` the app gives it (pe-app: the published world's blob store), uploads each blob once and frees it ~10 s after it was last drawn. Until the bytes are here, or if they can't be read, a box inscribed in the bounding sphere stands in |
 | A display mesh `BlobRef` | The mesh when its bytes are here; its bounding box until then (world-model 3.4) |
 | `Appearance` | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
-| `Light` | Forward-lit: up to 16 point and spot lights per frame, picked by distance and intensity, plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
+| `Light` | Forward-lit: up to 256 point and spot lights per view, picked by distance and intensity from those whose reach touches the view (`lights.rs`; a headset's two eyes are one view), so lamps behind the camera never put out one in front. An average pixel is shaded with at most 16 of them (`light_limit.rs`): where more overlap, the weakest fade out. A light grid gives each pixel only the lights that may reach it (`light_grid.rs`: 16 × 16 columns and 32 depth slices round the view, built on the CPU, looked up by position, one grid for both eyes); plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
+| `face`: a picture or a file's card (S5 v1.17) | A textured quad on the object, below ("Faces") |
 | Hands (`hand_of`) and the own hands | Section 8 |
 
 - **Invisible by default** (the user: "all things that do not directly render should be invisible by default, as in
@@ -281,6 +282,51 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   holder, a sound: replica.md's marker-only entries) cyan. Hands and players' bodies get none: their avatar stands for
   them. While on, pe-app's Index picks such an object by its marker too, so the inspector reaches lights, groups and
   spawn points. Display only: no machine sets it for another.
+
+- **Lights** (`lights.rs`, `light_grid.rs`, `lit.wgsl`): clustered forward shading, built on the CPU, with no compute
+  pass and no depth pass.
+  - **Per view:** each view picks its own lights and has its own grid, a headset's two eyes being one view. So a second
+    camera never takes lights from the first.
+  - **The grid** is a pyramid holding both eyes' views: 16 × 16 columns and 32 slices, the slices exponential from
+    0.25 m to 128 m times the rig's scale. A column and a slice each have a bit per light that may touch them, and a
+    pixel's lights are the bits set in both. The masks have a fixed size (9 KB a view), so no light is dropped where
+    lights crowd. Views too wide for a pyramid (a side past 80°) use the slices alone.
+  - **Looked up by position**, not by screen pixel or depth, so one lookup serves either eye, one pass or two, MSAA,
+    and transparent surfaces.
+  - **Without the grid:** a view with few lights, or up to 16 that nearly all overlap, shades every pixel with each,
+    from its uniforms, since finding a light through the grid costs a little too.
+  - **The limit** (`light_limit.rs`) is on what lights cost, not how many there are: at most 16 to an average pixel
+    (`RenderSettings::max_light_load`), and 256 a view (`max_lights`). The load is a bound from the grid at half its
+    resolution: the most lights that share a depth slice of each column, averaged over the columns. Best lights first,
+    by brightness and distance; one that doesn't fit is left out, and a smaller one may still fit. The bound is about
+    twice what pixels are really shaded with, so many lamps spread over a floor are cut too: of 256 that each light
+    2.5 m, 66 stay.
+  - **Nothing pops:** each view remembers its lights. One that loses its place fades out over 0.3 s, and one that gains
+    a place fades in once there is room; a drawn light keeps its place against one less than 25 % better. Past twice the
+    limit, as in a quick turn, they fade out in 50 ms, and past four times it, as after a jump to another place, at
+    once. A capture has no memory: it draws the best lights at full strength.
+  - **To see it:** `FrameStats` has the lights drawn (`lights`), those left out (`lights_left_out`) and the load
+    (`light_load`), and the headset's render log prints the most of each. A lamp that stays dark in a crowd of others is
+    one left out: give them shorter ranges.
+  - **For shaders:** `shade_at` lights a surface whole. A shader with its own response to light walks `lights_at`,
+    `next_light` and `light_sample`, and takes the key light, shadow included, from `key_sample`. No shader reads the
+    light buffers themselves, whose layout may change.
+  - **Cost** [V, `examples/light_timing.rs`: 2 × 2016 × 2240 in one pass on an RTX 3080 Ti, medians of five runs; the
+    forward shading before this, which drew at most 16 lights, in brackets]: no lamp 0.35 ms of GPU (0.35); 4 lamps
+    spread over a floor 0.40 (0.59); 16 spread 0.45 (1.34); 64 spread 0.72 (1.34, drawing 16); 256 spread 1.01, 66 of
+    them drawn (1.34, drawing 16). The most it costs is with every lamp over every pixel: 1.31-1.34 with 16, 64 or 256
+    (1.35). The CPU takes 0.16 ms a frame with no lamp and 0.41 with 256 (0.23).
+  - **Which way to shade** [V, same runs]: a light that reaches every pixel costs about 7 % more through the grid, or
+    22 % if it has no end. So a view goes through it when the load is under 0.7 of its lights, or they are over 16.
+- **Faces** (`faces.rs`): a picture, or the card a file is drawn as, on an object's +Z side.
+  - It is a thing in the world, unlike an overlay: lit, fogged and depth-tested with the object, 0.5 mm off its surface.
+    A part under half opaque is cut out, not blended. A picture shows from its front, and from behind too (mirrored) if
+    the world says so; a card is on the front and the back.
+  - Images come from a `FaceSource` the app gives the renderer (pe-app `picture`), asked each frame and never blocking. A
+    file still arriving shows its progress; one that isn't a picture this build reads says so.
+  - An image has all its smaller levels, averaged in linear light. At most 4 MB are uploaded a frame, smallest level first,
+    and the face is drawn once its texture is whole. A texture is freed ~10 s after it was last drawn, like a mesh's.
+  - A face casts no shadow of its own: the object it is on does.
 
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.
@@ -308,6 +354,13 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   the reveal, ending after three time constants and rescaled to end at exactly 0 (for 4 s: a 1 s hold, tau 1 s;
   VRChat's hold and time constant, the user's choice, kept within the 4 s). It is display only: nothing simulated
   reads it, and no machine sets it for another.
+- **The fog closing in (Enter):** before this machine changes to another domain it is connected to, the same fog closes
+  in over about 1.5 s of display time (`fog::CLOSE_SECS`, eased at both ends) and goes past the void: a veil of 2 is
+  12 per metre (`SHUT_DENSITY`), which leaves under 1 % of a surface 0.2 m away, where the void leaves 85 %. The app
+  asks for it (`fog::Fog::close`) and changes domains only once a frame was drawn with it shut, or once none has been
+  drawn for 0.5 s, when nobody sees the change. It stays shut until the new world's first view, whose reveal then
+  starts from it: the fog thins to the void's over the reveal's hold, and the rest is the reveal as it always is.
+  Called off, it recedes the way it came. World sound follows it as it follows the reveal.
 - **Markers for the user:** an outline pass (for `view_capture`'s highlight, and for the correction cue, D3): the back
   faces of a shell pushed out along the normals by a width that grows with distance, alpha-blended, no stencil.
   Box faces have flat normals, so a box's outline can crack at its edges and corners [I]; smoothed shell normals fix
@@ -416,8 +469,10 @@ world-model.md 3.7. File 21's restrictions are named DR1 to DR12 here and in log
 open points R1 to R12 (section 15).
 
 - **The rule, reworded (decision 11, adopted):** engine state updates on a fixed timestep, and
-  anything drawn per rendered frame never feeds the simulation. The invariant: for a fixed input log, every
-  simulation result is the same whether draw rules run, fail, are slow or are absent.
+  anything drawn per rendered frame never feeds the simulation. A local script's per-frame code may also write its
+  own player's local values, and those can enter the simulation as that player's input, sampled at a step (the user,
+  2026-11-28; logic.md 7.5). The invariant: for a fixed input log, every simulation result is the same whether draw
+  rules run, fail, are slow or are absent.
 - **Built in:** attachment to a player's head, hand or view at an offset, evaluated at the last moment from
   tracking. UI is personal by default (`Local` objects, world-model.md 3.1).
 - **DR3, pointing and touch never read script output.** Every pick, ray, hover, grab and hit is tested against an
@@ -818,7 +873,7 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   scripts/avatar_pea.py converts its GLB into one PEA1 blob, version 3 (`crates/pe-render/data/avatar/fox.pea`,
   compiled in; `--check` reconverts and compares). The conversion only copies bytes, so the blob is the same on every
   machine. It holds:
-  - one skinned mesh: 6,034 triangles, 68 joints, at most 4 weights per vertex. The joints carry the engine's VRM
+  - one skinned mesh: 6,034 triangles, 72 joints, at most 4 weights per vertex. The joints carry the engine's VRM
     1.0 names, mapped from the asset's by rule (`UpperArm.L` is `leftUpperArm`; the asset's thumb Proximal,
     Intermediate and Distal are VRM's Metacarpal, Proximal and Distal);
   - the clips: idle, walk (1.1 m/s), run (5.0 m/s), jump_start, jump_air and jump_land, all in place, with the walk's
@@ -827,6 +882,19 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     KHR_materials_variants (one variant per palette, one primitive per slot: fur, mantle, lining, fold, hollow, ink,
     pad, ivory, clasp, eye). Only the eyes emit, and the clasp is half metal. The GLB's KHR_materials_specular is not
     read: the scene's shading has one dielectric reflectance.
+- **Shutting the eyes** [the user, 2026-12-22: "make the geometry of the eye itself close shut"]: the opening in the
+  face closes by its own edges. scripts/fox_eyes.py prepares Fox 02's GLB for it before the conversion; it adds no
+  face and no vertex, only joints, weights and a clip, so the open fox is the asset as it was made.
+  - An eye's opening has four corners. The inner and the outer one stay; the upper and the lower one move together,
+    and the fur, the socket's walls and the eye go along. Shut, 2 mm are left between them: the socket's dark wall
+    shows there as the line of the shut eye.
+  - The joints are `EyelidUpper.L`, `EyelidLower.L`, `EyelidUpper.R` and `EyelidLower.R`, under the head.
+  - One clip moves them and nothing else: `eyes_shut`, played by position, 0 open (the rest pose exactly), 0.5 half
+    shut, 1 shut. Outside 0 to 1 it holds its ends. No other clip touches them.
+  - The facets that stretch keep their open normals, so their shade doesn't follow their tilt.
+  - A test checks that points that stand together stay together, that no fur facet folds over, that open the eye's
+    points stand where the head alone would put them, and from 25 directions round each eye that nothing of it shows
+    when shut.
 - **pe-anim** samples and blends the clips and holds the IK: analytic two-bone and aim. It is pure Rust on pe-core's
   deterministic maths, with no ozz code or port as a dependency (ozz-animation was read as a reference only). Every
   solver is total: degenerate inputs have stated tie rules and never give NaN.
@@ -874,6 +942,12 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     them (a controller, tracking lost), closes by the grip their hand entries carry (S5's `ViewObject::grip`), from
     open to fist, every finger alike [the user: "Grip-only now, recorded fingers after"]. A hand with neither keeps
     the clips' fingers. Display only, like the rest of the fox.
+  - eyes [the user: "when you arent in a world, your eyes close"; "make his eye geometry actually close shut instead
+    of changing the eye texture"]: a player who is present in another domain (S5's `HeadView::away`) has their lids shut,
+    over 0.2 s each way (`avatars::EYES_SHUT_SECS`); someone first seen away has them shut at once. The eye's own
+    geometry closes: the edges of its opening in the face follow joints under the head (`EyelidUpper.L` and so on), moved
+    only by the clip `eyes_shut`, from open (the bind pose) at its start to shut at its end. The game plays it by place (`FoxInput::eyes_shut`, 0 to 1), not by the
+    clock. A model without that clip keeps its eyes open.
   - limit (v0.2.0): the body faces where the head faces and the gait clips only go forward, so walking backwards or
     sideways moonwalks.
 - **Where the feet come from:** the body's drawn capsule (world-model.md 8.2), whose lower end is on the feet; the

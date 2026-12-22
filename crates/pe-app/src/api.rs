@@ -9,7 +9,7 @@
 //!   view's change records name is decoded once into an index that `edit()` answers from, kept as long as pe-api's
 //!   `ChangeLog` holds its entry: at most [`EDITS_MAX`] entries and [`EDIT_BYTES_MAX`] bytes of payloads.
 //! - **The rest:** `draft_for` from the member's chain as step 2 last left it; `put_blobs` into the machine's blob
-//!   store; `member_name` a short form of the key; `head_of` none in M1, which has no head object; `session()` from
+//!   store; `member_name` the name a player goes by, else a short form of its key; `head_of` none in M1, which has no head object; `session()` from
 //!   the session's facts, the members whose links are up and the last advance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -412,10 +412,12 @@ impl WorldSource for ApiWorld {
         self.0.lock().edits.by_entry.get(&entry).cloned()
     }
 
-    /// Until members have names: "member " and the key's first four bytes in hex.
+    /// The member's name as the pages show it ([`crate::player_name::known`]), else "member " and its key's first four
+    /// bytes in hex.
     fn member_name(&self, member: MemberId) -> Option<String> {
         let key: MemberKey = member.into();
-        Some(format!("member {:02x}{:02x}{:02x}{:02x}", key.0[0], key.0[1], key.0[2], key.0[3]))
+        let short = || format!("member {:02x}{:02x}{:02x}{:02x}", key.0[0], key.0[1], key.0[2], key.0[3]);
+        Some(crate::player_name::known(key).unwrap_or_else(short))
     }
 
     fn session(&self) -> SessionFacts {

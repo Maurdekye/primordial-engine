@@ -541,7 +541,7 @@ what each holds, so an agent can make "a box" without knowing every component a 
 new objects: how My Domain's "Take out" brings an object into the domain you are in (design domain-eng d1, C8).
 
 - `insert` is accepted from any caller but left out of the MCP tool schema; 6.2 says why and when that changes.
-- `content` is the `pe1c:` text of exactly one top-level object with its subtree; anything else is refused `invalid`.
+- `content` is the `pe2c:` text of exactly one top-level object with its subtree; anything else is refused `invalid`.
   Each of its objects becomes one pe-world `Create` with the content's rows, the top under `parent`, the rest under
   their own parents, so the outcome's `count` is the subtree's size and `as` names the top.
 - Where the top goes is always named, as a create's `parent` is: exactly one of `parent` (an object) and `"root":
@@ -567,8 +567,8 @@ new objects: how My Domain's "Take out" brings an object into the domain you are
 - A row of a component the domain doesn't have refuses the insert `invalid`, naming it (a folder can't go into a
   domain without folders), except a starter object's `Starter` provenance row, which is left out there.
 - **Its size.** An insert can't be split, since it takes exactly one top, so a subtree over a change's caps is refused
-  `too_large` with a message that says it can't be inserted in one change yet: 1 KiB of names in all (in practice
-  about 50 to 100 named objects), 768 KiB of meshes and hulls, and 4,096 edits (one per object, a few more for the
+  `too_large` with a message that says so: 8 KiB of names and small files' manifests in all (blobs.md 2a; in
+  practice some 400 named objects, or about 30 files of 6 to 7 MiB; it was 1 KiB until v0.3.0), 768 KiB of meshes and hulls, and 4,096 edits (one per object, a few more for the
   placement), checked before the dry run. Inserting a subtree in parts (a child subtree under a top made by an
   earlier change) is open (12).
 
@@ -624,10 +624,10 @@ One envelope for every refusal, in `apply`'s outcome, in `watch`, and in a dry r
 | `invalid` | A value of the wrong type or out of range; an unknown component or field; a read-only field; a cycle; a `duplicate` of a subtree an earlier op of the same change adds to, moves or deletes from; a push past the world's speed-change cap | `field`, `rule` (from the schema), `given`; for a push, `limit_mm_per_s` |
 | `in_change` | An op names a `$ref` this transaction does not create | `ref` |
 | `too_many` | A selector matched more than `max` | `count`, `max` |
-| `not_permitted` | The world's permissions; a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
+| `not_permitted` | The world's permissions; an edit of a field a script's link drives (logic.md 3.7; `details` has `script` and `link`, and the object's `driven` lists such fields); a grab past the most objects one member may hold (`max_claims`), or out of reach; a write to a field restricted to other players (4.2, when built) | `permission`, `role`; for a grab, `limit`; for a restricted field, `field` |
 | `protected` | V1: a protected object, for anyone but its owner (10.4); a script change whose re-key would lose data on objects its author may not edit (world-model.md 7.9) | `owner`, `action`; for a re-key, `objects` (the first 16) and `more` |
 | `held` | A held object (or an object under it) may not be deleted, nor its `Transform`, `Body`, `Shape` or parent edited, while a player holds it; other edits, such as a colour, pass (world-model.md 7.2) | `held_by` |
-| `too_large` | Past the size limits (9.3), or past the world's shape limit | `limit`; for the shape limit also `count`, the shapes the change would leave |
+| `too_large` | Past the size limits (9.3), past the world's shape limit, or a new script in a domain that has as many as it may (logic.md 4.4; refused before it is built) | `limit`; for the shape limit also `count`, the shapes the change would leave |
 | `rate_limited` | Past the principal's rate (9.3) | `retry_after_ms` |
 | `not_ready` | This machine is still catching up; or its frame clock is catching up with its own last stamp (agreement's `BelowOwnStamp`: retry in a moment) | — |
 | `compile` | A `code` op whose source does not compile on the author's machine. Only at submission: no entry is made (section 7) | `diagnostics` |
@@ -794,7 +794,7 @@ Tool names use underscores: the Anthropic API accepts only `[a-zA-Z0-9_-]` in to
   (names, descriptions, argument schemas) stays **under 5,000 tokens**, measured with Claude Code's tokenizer and
   recorded here; a test fails if the serialized list grows past the budget's byte proxy (gnosarium-ux 3.9).
   - **`insert` (5.3.1a) is left out of the tool schema but accepted** (@coordinator-opus, 11-28): with it the list
-    was 235 bytes past the 20,000-byte proxy, and no tool hands an agent content's `pe1c:` text, so an agent has
+    was 235 bytes past the 20,000-byte proxy, and no tool hands an agent content's `pe2c:` text, so an agent has
     nothing to insert; My Domain's take-out in pe-app is its caller. pe-mcp's
     `the_tool_list_stays_within_its_budget` holds the list under 20,000 bytes. When a tool that gives agents content
     is added, raise the budget and put `insert` in the schema.
@@ -844,12 +844,22 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   `a:` id of the script the source would replace; without it the source is checked as a new script, so its own
   running version shows as another writer (a note says to pass `target`). The build port's `order_notes` computes
   them from `WorldSource::order_inputs` and the snapshot the answer uses.
+- **Its calls** (logic.md 3.8), as diagnostics of kind `manifest`, from the same port. A script that would close a
+  circle of scripts calling each other is an `error` that names the way round: code_check isn't `ok`, and a commit is
+  refused as `compile` with every diagnostic in its `details`. A method it calls that isn't there, or takes or gives
+  other values, is a `warning`.
 - **A script is an asset, not an object.** It is bound to objects through a `Script` component.
 - **The `code` op** of `apply`: `{"op": "code", "id": <script asset id, or a $ref for a new script>, "source":
   "<text>" | "b:<hash>", "attach": [objects to bind]}`. In M1 the text is one file, `lib.rs`, depending only on
   pe-sdk; a blob tree (`"b:…"`) for multi-file crates comes later, and the schema keeps both forms. Its
   precondition is the script's current version (the hash of its source tree): two agents committing on one base get
   one winner and one `stale_version`.
+  - **A local script** (logic.md 7.5): the build says whether the code is local, and the commit carries it. A commit
+    that would turn a shared script local is refused `invalid`, with the reason, unless the op has `"confirm_local":
+    true` (logic.md 7.1 point 5). A local version is current from its own commit, so `attach` in the same change
+    carries its tag. A `detach` after the `code` op in one change is refused `invalid`: the commit has already moved
+    the old tag's rows; before it, it works. Nobody attests the commit, but its author is told `activated` as for any
+    other, with the commit's own frame. `code_check` and the change's `diagnostics` carry a `local` note (S6 v1.20).
   - **A script's id** is an asset id, written `"a:<64 hex>"`, apart from object ids (ruling, after
     @fable-reviewer). A new script's id is never chosen by the client: its `$name` maps to `New(k)`
     as for objects, and pe-world derives the id from the creating entry (line, author, chain, seq, k) under its own
@@ -908,7 +918,9 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
 ### 7.1 The build port and the machine lane
 
 Agreed with @vdw-physics and @engine-architect. pe-api doesn't depend on pe-logic, so
-it never links the compiler or the runtime; pe-app gives it a handle to the machine's one build service.
+it never links the compiler or the runtime; pe-app gives it a handle to the session's build service. Each session's
+service builds in a folder of its own under `<identity>.b` (`0`, `1`, ..., held by the OS's lock on its `lock` file), so
+two sessions at once, or two copies of the game, never build in one folder; the modules it saves are shared.
 
 ```rust
 pub trait Builds: Send + Sync {
@@ -921,6 +933,8 @@ pub struct Built {
     pub toolchain: Hash,
     pub sdk: Hash,             // as CommitScript carries them
     pub components: Vec<ComponentDesc>, // as declared, under V's ids
+    pub modes: Vec<Declared>,  // their per-player modes (logic.md 7.4)
+    pub local: bool,           // a local script (logic.md 7.5): the build decides, by what the code uses
     pub systems: Vec<String>,
     pub warnings: Vec<Diagnostic>,
     pub build_ms: u32,
@@ -962,9 +976,9 @@ pub enum BuildRefused {
   attesting builds don't come through this port). A margin refusal names the margin, never `compile`. `build_ms`
   and `peak_bytes` measure the build itself at the pinned job count (logic.md 6.2b), never the time in the queue:
   an author queued behind others' attesting builds is not refused at 15 s. The service times the build itself today, so the 15 s
-  margin applies now; the 512 MiB margin applies once pe-logic reports the peak of the build's process tree (a job
-  object on Windows, `RUSAGE_CHILDREN` on Unix; @iter-bench's), and until then `peak_bytes` is `None` and no memory
-  margin is applied (@vdw-physics).
+  margin applies now; the 512 MiB margin applies to the peak of all the build's processes together, which
+  pe-logic measures on Windows and Linux. Elsewhere, and for a version the attester built first, `peak_bytes` is `None`
+  and no memory margin is applied. The scripts that ship with the game have no time margin (logic.md 6.2a item 5).
 - **Diagnostics** are rustc's JSON messages with paths remapped to `/script/...`, once pe-logic returns them
   (@iter-bench: `BuildError::Rustc { text, diagnostics }`). Until then a failure is one `rustc`
   diagnostic holding the text.
@@ -1118,10 +1132,10 @@ is signed. The refusal gives `limit` and
 **Names travel inside the entry** (world-model.md 3.4; rulings). A name is at most 255
 bytes of UTF-8, so it is always of pe-world's inline class (at most 256 B), and its bytes go into the signed entry
 (`Transaction::inline`, each once, in ascending order of hash). Every machine that has the entry or the state can
-then show it. A longer name is refused `invalid` on its op. pe-api refuses a change that carries more than 1 KiB of
-names `too_large` ("split this change"), and it refuses one whose undo would carry more than 1 KiB, predicted at its
+then show it. A longer name is refused `invalid` on its op. pe-api refuses a change that carries more than 8 KiB of
+names and files' manifests `too_large` ("split this change"), and it refuses one whose undo would carry more than 8 KiB, predicted at its
 dry run from the inverse pe-world records ("undoing this change … split this change"). A delete's undo names objects
-rather than bytes, so it carries none. A `revert` may carry up to pe-world's hard cap of 2 KiB per entry, which
+rather than bytes, so it carries none. A `revert` may carry up to pe-world's hard cap of 16 KiB per entry, which
 leaves room for an inverse grown through a race. Past that cap the revert is refused `too_large`: "undo this in
 parts". There is no split undo.
 
@@ -1398,7 +1412,7 @@ advice):
     list's entries for the scripts attached to the object, left out when empty (5.1). With S2 v1.12: the replica's
     `script_notes()` (`ScriptNotes { not_run, faults }`, empty by default) gives pe-app the runner's reasons.
   - **S6 v1.13** (My Domain's take-out, @domain-eng; @coordinator-opus, C8): `Op::Insert { as, parent, root,
-    content, components }`, new objects from pe-world's content in its `pe1c:` text form (5.3.1a); exactly one of
+    content, components }`, new objects from pe-world's content in its `pe2c:` text form (5.3.1a); exactly one of
     `parent` and `root: true`.
   - **S6 v1.14** (physics on by default, the coordinator's rulings): `ComponentValues` is
     `BTreeMap<String, Option<BTreeMap<String, Json>>>`, so a `create`'s `components` may give `"Body": null` (5.3).
@@ -1422,6 +1436,9 @@ advice):
     new one named (pe-mcp reads the call's top-level keys), never ignored. What "settled" promises, and that an
     action can still arrive below it and be applied, is 5.1's. Sections 7, 9.1 and 9.4 still describe the
     vote-era final cuts behind some statuses; their F6 pass is a follow-up.
+  - **S6 v1.20** (local scripts, @step4-scripts; reviewer @api-eng): `Op::Code.confirm_local: bool`, default false
+    and left out when false, and out of the tool schema (its budget; the refusal that asks for it names it);
+    `DiagnosticKind::Local` (7).
 
 ## 12. Open points, and whose they are
 

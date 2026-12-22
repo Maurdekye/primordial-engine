@@ -41,10 +41,29 @@ menu's **Sessions** page: press **Join** on a favourite (the kit may ship one fo
 domain listed under "On this network", or Paste an address (from the clipboard, or from `paste.txt` in the
 `friend-test` folder beside your identity file) and press Join. Each Join asks once more before it goes.
 
-The address reaches whatever domain that machine is in now, as long as it lets players in: a domain starts at
-**Who may join: LAN and VPN** (Tailscale counts), each machine keeps its own last choice for the domains it opens,
-and the Sessions page shows it. **Closed** means nobody can join. Anyone who can reach that address on the network
-it allows can join, and every player who joins is an admin.
+The address reaches whatever domain that machine is in now, as long as it lets players in.
+
+> **New domains are open to anyone on the internet.** The test course, the tower game and any other domain you open can
+> be joined by anyone who can reach this PC's address, without asking you. A visitor has the same rights as you there.
+> They can:
+>
+> - add, change and delete anything that isn't protected
+> - add scripts, which your PC compiles and runs
+> - hear you while your microphone is on (it starts on)
+> - see your name: your Steam name, else your PC's account name, else the PC's own name
+> - change who may join, so they can open the domain again after you've closed it
+> - remove you from the domain, while the menu has no button yet for you to remove them
+>
+> **To change it,** open the menu, then **Domains**, then **Access**. **Network: LAN and VPN** takes only players on your
+> own networks (Tailscale counts), and **Joinable: Off** lets nobody in. Both apply to new visitors only: someone who is
+> already in stays. This PC keeps your last choice for the domains you open later. **Mic** in the menu turns your
+> microphone off.
+>
+> **Your home is different.** It starts Private, so only players you invite can join it, and it stays at LAN and VPN
+> unless you choose Anyone while you're in it. A player you've let into it can change both too; Private is then kept as
+> they left it, the network level only for that visit.
+>
+> Worlds made by other players can contain flashing lights. If you're sensitive to them, enter unknown domains with care.
 
 To quit, type `quit` and Enter in the terminal, or press Ctrl-C, or close the program. In VR, the menu button on your
 left controller opens the menu; **Quit** asks once more before it quits. While the program waits to be let in,

@@ -15,7 +15,8 @@
 //!   joiner, a merge's copy, after a re-binding) hold the same rows.
 //! - **Nothing the world can see depends on the cache.** The world's checks on a row run whenever it differs from the
 //!   store, cached or not. Only good runs are cached, so a fault comes from the same object everywhere. The fuel
-//!   limit is one object's ([`LINK_FUEL`]), never a sum over them. The bound objects are reported either way.
+//!   limit is one object's ([`LINK_FUEL`]), never a sum over them. The bound objects, and those a link read through a
+//!   reference, are reported either way.
 
 use super::*;
 
@@ -93,16 +94,21 @@ struct Memo {
     output: Vec<u8>,
 }
 
-/// A pass's column generations, and the objects it ran over.
-type Settled = (Vec<(ComponentId, u64)>, Vec<ObjectId>);
-
 /// One link's cache.
 #[derive(Default)]
 struct Cache {
     memo: BTreeMap<ObjectId, Memo>,
-    /// The bound objects of a pass that found every output already in place, with the generation of every column it
-    /// read or joined: while none moves, another pass would find the same (`SimStore::column_gens`).
+    /// A pass that found every output already in place.
     settled: Option<Settled>,
+}
+
+/// A pass that had nothing to write: while no column it read or joined moves (`SimStore::column_gens`), another would
+/// find the same.
+struct Settled {
+    generations: Vec<(ComponentId, u64)>,
+    objects: Vec<ObjectId>,
+    /// The objects its references named, there or not.
+    followed: BTreeSet<ObjectId>,
 }
 
 /// A script's links: their instance, made at the first run, and each one's cache by plan index.
@@ -128,16 +134,72 @@ fn generations(
     Some(plan.bound.iter().map(|b| of(b.id)).chain([of(tag)]).collect())
 }
 
-/// The bound objects of link `pi`, if nothing it depends on changed since a pass found every output in place.
-pub(super) fn settled(
-    script: &Loaded,
+/// The bound objects of link `pi`, and those its references named, if nothing it depends on changed since a pass found
+/// every output in place.
+pub(super) fn settled<'a>(
+    script: &'a Loaded,
     pi: usize,
     store: &SimStore,
     per_player: Option<&Arc<dyn PerPlayer>>,
-) -> Option<Vec<ObjectId>> {
-    let (gens, objects) = script.links.caches.get(&pi)?.settled.as_ref()?;
+) -> Option<(&'a [ObjectId], &'a BTreeSet<ObjectId>)> {
+    let s = script.links.caches.get(&pi)?.settled.as_ref()?;
     let now = generations(&script.plans[pi], script.tag, store, per_player)?;
-    (now == *gens).then(|| objects.clone())
+    (now == s.generations).then_some((&s.objects[..], &s.followed))
+}
+
+/// The objects the references of link `plan` name on its bound `objects`, there or not, and into `gather` as read. This
+/// is done whether or not the link runs, and before it can fault: which of these happens can differ between two
+/// histories (3.5a).
+pub(super) fn follow(
+    plan: &Plan,
+    objects: &[ObjectId],
+    store: &SimStore,
+    per_player: Option<&Arc<dyn PerPlayer>>,
+    gather: &mut Gather,
+) -> BTreeSet<ObjectId> {
+    let mut followed = BTreeSet::new();
+    for b in &plan.bound {
+        let Some(at) = b.through else { continue };
+        for &o in objects {
+            let Some(target) = named(plan, at, o, store, per_player) else { continue };
+            if b.id == pose::ID {
+                gather.ancestors(store, target);
+            }
+            followed.insert(target);
+        }
+    }
+    gather.reads.extend(&followed);
+    followed
+}
+
+/// The object that the reference at `at` (a binding, and the offset in its row) names in `object`'s row, if any: as the
+/// link reads that row, so a per-player reference gives its plain read (7.4). The world allows none yet.
+fn named(
+    plan: &Plan,
+    (of, at): (usize, usize),
+    object: ObjectId,
+    store: &SimStore,
+    per_player: Option<&Arc<dyn PerPlayer>>,
+) -> Option<ObjectId> {
+    let row = own_row(plan.bound[of].id, object, store, per_player).expect("a bound object has its own bound rows");
+    let target = object_of(row[at..at + 16].try_into().expect("an object id"));
+    (target.to_u128() != 0).then_some(target)
+}
+
+/// `object`'s stored row of `c`, if it has one, a per-player field as its plain read (7.4).
+fn own_row(
+    c: ComponentId,
+    object: ObjectId,
+    store: &SimStore,
+    per_player: Option<&Arc<dyn PerPlayer>>,
+) -> Option<Vec<u8>> {
+    let mut row = store.get_raw(c, object)?.to_vec();
+    if let (Some(w), Some(desc)) = (per_player, store.registry().get(c))
+        && w.any(c)
+    {
+        feed::substitute(desc, object, &mut row, &**w);
+    }
+    Some(row)
 }
 
 /// One pass of link `pi` over its bound objects, in id order: each output that isn't the link's value, checked, for
@@ -151,6 +213,7 @@ pub(super) fn call(
     store: &SimStore,
     checks: Checks<'_>,
     report: &mut StageReport,
+    followed: BTreeSet<ObjectId>,
 ) -> Result<(Rows, Vec<Cmd>, Vec<ObjectId>), Fault> {
     let link = plan.link.as_ref().expect("a link's plan");
     // Taken for the pass, so a fault leaves neither: a script whose fault is cleared starts afresh.
@@ -185,7 +248,7 @@ pub(super) fn call(
     cache.settled = (rows.is_empty() && held.is_empty())
         .then(|| generations(plan, script.tag, store, checks.per_player))
         .flatten()
-        .map(|g| (g, objects.to_vec()));
+        .map(|generations| Settled { generations, objects: objects.to_vec(), followed });
     script.links.caches.insert(pi, cache);
     // The rows it writes may be ones the systems' area still holds from before.
     script.resident.clear();
@@ -194,8 +257,8 @@ pub(super) fn call(
     Ok((rows, Vec::new(), held))
 }
 
-/// The bound rows of `object` as the link is shown them, one after another: its input fields' bytes, a per-player one
-/// as its plain read (7.4), and zeros.
+/// What the link is shown for `object`: one byte per bound row, 1 where there is one, then the rows one after another,
+/// each with its input fields' bytes, a per-player one as its plain read (7.4), and zeros.
 fn input(
     plan: &Plan,
     link: &LinkPlan,
@@ -203,25 +266,26 @@ fn input(
     store: &SimStore,
     per_player: Option<&Arc<dyn PerPlayer>>,
 ) -> Result<Vec<u8>, Fault> {
-    let mut all = Vec::new();
-    for (b, spans) in plan.bound.iter().zip(&link.inputs) {
-        if spans.is_empty() {
-            all.resize(all.len() + b.size, 0);
-            continue;
+    let row = |b: &Bound, of: ObjectId| -> Result<Option<Vec<u8>>, Fault> {
+        match b.id {
+            pose::ID if store.get_raw(ComponentId::TRANSFORM, of).is_none() => Ok(None),
+            pose::ID => Ok(Some(pose::row(store, of)?.to_vec())),
+            c => Ok(own_row(c, of, store, per_player)),
         }
-        let mut row = match b.id {
-            pose::ID => pose::row(store, object)?.to_vec(),
-            c => store.get_raw(c, object).expect("a bound object has every bound row").to_vec(),
-        };
-        if let (Some(w), Some(desc)) = (per_player, store.registry().get(b.id))
-            && w.any(b.id)
-        {
-            feed::substitute(desc, object, &mut row, &**w);
-        }
+    };
+    let mut rows: Vec<Option<Vec<u8>>> = Vec::with_capacity(plan.bound.len());
+    for b in &plan.bound {
+        let of = b.through.map_or(Some(object), |at| named(plan, at, object, store, per_player));
+        rows.push(of.map(|of| row(b, of)).transpose()?.flatten());
+    }
+    let mut all: Vec<u8> = rows.iter().map(|r| r.is_some() as u8).collect();
+    for ((b, spans), row) in plan.bound.iter().zip(&link.inputs).zip(&rows) {
         let at = all.len();
         all.resize(at + b.size, 0);
-        for s in spans {
-            all[at + s.start..at + s.end].copy_from_slice(&row[s.clone()]);
+        if let Some(row) = row {
+            for s in spans {
+                all[at + s.start..at + s.end].copy_from_slice(&row[s.clone()]);
+            }
         }
     }
     Ok(all)
@@ -250,7 +314,9 @@ fn run_one(
     let mem = &mut inst.memory_mut()[area.start..area.start + link.extent];
     mem.fill(0);
     mem[..HEADER_BYTES].copy_from_slice(&header.to_bytes());
-    let mut at = 0;
+    // Which rows are there, where a batch has its objects' ids: a link isn't told whose rows it sees.
+    let mut at = plan.bound.len();
+    mem[link.ids_at..link.ids_at + at].copy_from_slice(&input[..at]);
     for (b, &c) in plan.bound.iter().zip(&link.columns) {
         mem[c..c + b.size].copy_from_slice(&input[at..at + b.size]);
         at += b.size;
@@ -305,24 +371,12 @@ fn place(
             new[s.clone()].copy_from_slice(&output[at..at + s.len()]);
             at += s.len();
         }
-        if new == old {
-            continue;
-        }
-        if b.id == ComponentId::TRANSFORM && checks.guard.is_some_and(|g| g(object)) {
-            held.push(object);
-            continue;
-        }
         let desc = store.registry().get(b.id).expect("bound at bind");
-        let bad = |field: String| Fault::InvalidRow { component: desc.name().into(), field };
-        if let Some(field) = desc.invalid_field(&new) {
-            return Err(bad(field.into()));
+        match check_row(&script.engine, b, desc, object, old, &new, checks)? {
+            Written::Same => {}
+            Written::Held => held.push(object),
+            Written::New => rows.push((b.id, object, new)),
         }
-        if script.engine.contains(&b.id) {
-            let check =
-                (checks.validate).ok_or_else(|| bad("no world check (StageCtx::validate) for an engine row".into()))?;
-            check(b.id, object, &new).map_err(bad)?;
-        }
-        rows.push((b.id, object, new));
     }
     Ok(())
 }

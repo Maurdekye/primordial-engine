@@ -3319,6 +3319,90 @@ fn a_silence_vote_is_nothing_in_the_world_and_the_first_departure_takes_the_hand
     assert!(!pw.world().store().exists(oid(B_HAND)), "B's old hand came back");
 }
 
+/// (M3 A8, 1i) B comes back from a new game by A's `Return` at 10: B's old hand goes, the toy it held is a root where it
+/// was, its grab is gone, and it has two new hands from the entry's frame, with the role it held, and its place on the
+/// Private list. A return of C, no member, and A's of itself do nothing. B's return of A is a forged claim: B goes. The
+/// return that comes late ends at the roots of a replica that had it in order.
+#[test]
+fn a_return_gives_a_member_fresh_hands_at_its_place() {
+    let (grab, _) = grab_then_leave();
+    // The same keys and a third, no member.
+    let keys = TestKeys::new(5, 3);
+    let (ka, kb) = (keys.key(0), keys.key(1));
+    let world = || {
+        let mut w = with_bs_hand();
+        w.create(oid(900), None, ka, GENESIS).expect("the settings object");
+        let private = pe_world::components::Access { private: 1, ..Default::default() };
+        w.set_access(oid(900), private).expect("its access row");
+        w.add_invited([ka, kb]).expect("both invited");
+        w
+    };
+    let role = world().role_of(kb).expect("a member");
+    let back = |by: usize, k| {
+        let mut b = EntryBuilder::new(&keys, by);
+        if by == 1 {
+            // B's chain begins with the grab.
+            input(&mut b, 3, &Input::Grab { object: oid(BALL), hand: Some(oid(B_HAND)) });
+        }
+        b.next(Class::Protocol, Frame(10), pe_seams::Return { key: k }.encode())
+    };
+    let hands = |r: &ReplicaImpl<PeWorld>, k| {
+        let mut h: Vec<_> = r.world().hands().into_iter().filter(|h| h.owner == k).map(|h| h.hand).collect();
+        h.sort_by_key(|id| id.to_u128());
+        h
+    };
+    let run = |e: &SignedEntry| {
+        let mut s = Source::default();
+        s.add(grab.clone());
+        s.add(e.clone());
+        let mut r = replica_of(world());
+        r.advance(Frame(20), &mut s);
+        assert_eq!(r.faults(), 0);
+        r
+    };
+    let e = back(0, kb);
+    let mut r = run(&e);
+    assert!(matches!(r.outcome(&e.id()).map(|o| o.1), Some(Outcome::Applied { .. })), "{:?}", r.outcome(&e.id()));
+    let line = e.entry.line;
+    let mut fresh = vec![ObjectId::hand(line, kb, 0, Frame(10)), ObjectId::hand(line, kb, 1, Frame(10))];
+    fresh.sort_by_key(|id| id.to_u128());
+    assert_eq!(hands(&r, kb), fresh, "two new hands");
+    let w = r.world().world();
+    assert!(!w.store().exists(oid(B_HAND)) && w.store().exists(oid(HAND)), "B's old hand is gone, A's stays");
+    assert_eq!(w.store().parent(oid(TOY)), None, "the toy it held is a root");
+    assert!(w.claims().next().is_none() && r.physics().joint_count() == 0, "no grab");
+    assert_eq!(w.role_of(kb), Some(role), "the role it had");
+    assert!(w.invited().contains(&kb), "still invited");
+    // Late: the same roots as in order.
+    let mut s = Source::default();
+    s.add(grab.clone());
+    let mut late = replica_of(world());
+    late.advance(Frame(20), &mut s);
+    s.add(e);
+    late.advance(Frame(20), &mut s);
+    assert_eq!(roots(&mut late, 20), roots(&mut r, 20), "the late return ends at the in-order roots");
+    // The others.
+    for (e, why) in [(back(0, keys.key(2)), "no member"), (back(0, ka), "its own")] {
+        let r = run(&e);
+        assert!(
+            matches!(r.outcome(&e.id()).map(|o| o.1), Some(Outcome::Refused { .. })),
+            "{why}: {:?}",
+            r.outcome(&e.id())
+        );
+        assert!(r.world().world().store().exists(oid(B_HAND)) && r.world().world().store().exists(oid(HAND)), "{why}");
+        assert_eq!(r.world().world().role_of(keys.key(2)), None);
+    }
+    let e = back(1, ka);
+    let r = run(&e);
+    let forged = pe_seams::Note::ForgedAdmin { author: kb };
+    assert!(
+        matches!(r.outcome(&e.id()).map(|o| o.1), Some(Outcome::Applied { notes, .. }) if notes.contains(&forged)),
+        "{:?}",
+        r.outcome(&e.id())
+    );
+    assert!(r.world().world().store().exists(oid(HAND)) && hands(&r, kb).is_empty(), "A stays as it was, B goes");
+}
+
 /// A leave that arrives late rolls the replica back to its stamp and reaches the roots of a replica that had it in
 /// order. Until then the hand and the grab stay.
 #[test]
