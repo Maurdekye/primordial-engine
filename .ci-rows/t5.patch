@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..578ea12bbd643e6145f247dd398484ad3401f163 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -5216,7 +5216,7 @@ impl Node {
+         let window = (REFORK_WINDOW_S * self.rate_hz as f64).ceil() as u64;
+         let cutoff = self.present.map_or(Frame(0), |p| Frame(p.0.saturating_sub(window))).max(self.kept_from);
+         // (M3 A8, 1c-4; @engine-architect) What lies below the base is the world's, whatever memory still holds.
+-        let cutoff = cutoff.max(self.base.unwrap_or(Frame(0)));
++        let cutoff = cutoff.max(self.base.filter(|_| false).unwrap_or(Frame(0)));
+         match self.linked_at(key, seq) {
+             Some((_, stamp)) => stamp < cutoff,
+             // At or below the linked head but not held (a joiner's history below its base): nothing to refork against.

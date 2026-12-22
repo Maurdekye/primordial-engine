@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..19f6f95eb3e53ff127e751f74b4a9b6b11fc6b52 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1721,7 +1721,7 @@ impl Node {
+                 }
+             }
+         }
+-        self.note_holes(cut, |k| !short.contains(k));
++        self.note_holes(cut, |_| true);
+         self.keep_through(base.frame);
+         for (key, seq, at) in pruned {
+             // So that no more of it reads as stamped below the base than is ([`EntrySource::entries_past`]).

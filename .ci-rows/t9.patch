@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..8a33634cd8afced845e2f0e25150dff1040421f9 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1762,7 +1762,7 @@ impl Node {
+         if let Some(f) = members.filter(|_| ahead) {
+             self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
+         }
+-        if !judged {
++        if !judged && self.awaiting {
+             self.rejudge_above(Frame(base.frame.0.saturating_sub(1)));
+         }
+         // While chains still relink from an earlier re-base, the present set stays as it was before that one.

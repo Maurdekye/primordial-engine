@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..f455ec6fc8cdfe0cb11620ebbb0ed37439717f19 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1733,7 +1733,7 @@ impl Node {
+         let mut judged = self.fold.table_at(base.frame) == table;
+         let last = self.fold.base();
+         self.kept.extend(base.table.iter().map(|(k, _)| *k));
+-        self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
++        self.fold = pe_seams::Membership::at(last.min(base.frame), base.table.iter().copied());
+         for e in self.gov_at.range(base.frame..).flat_map(|(_, es)| es) {
+             self.fold.insert(e);
+         }

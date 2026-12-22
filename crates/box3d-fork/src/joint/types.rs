@@ -167,6 +167,24 @@ pub struct MotorJoint {
     pub frame_b: Transform,
     pub delta_center: Vec3,
     pub angular_mass: Matrix3,
+
+    /// Primordial Engine fork: how frame A moves on body A during the step, if it does
+    /// ([`crate::joint::motor_joint_set_carry`]). For the step only: in no image, recording or hash.
+    pub carry: Option<FrameCarry>,
+}
+
+/// Primordial Engine fork: the motion of a motor joint's frame A on body A during a step, as if the frame were on a
+/// third, kinematic body that moves relative to A (a hand on a player's body): around a pivot that moves at `velocity`,
+/// turning at `spin`. In world axes at the start of the step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameCarry {
+    /// Frame A's origin from the pivot.
+    pub arm: Vec3,
+    pub velocity: Vec3,
+    pub spin: Vec3,
+    /// How far the pivot has come and the frame has turned since the step's start; the solver advances them.
+    pub shift: Vec3,
+    pub turn: Quat,
 }
 
 impl Default for MotorJoint {
@@ -194,6 +212,7 @@ impl Default for MotorJoint {
             frame_b: TRANSFORM_IDENTITY,
             delta_center: VEC3_ZERO,
             angular_mass: MAT3_ZERO,
+            carry: None,
         }
     }
 }

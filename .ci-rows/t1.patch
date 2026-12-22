@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..32ba2d6fee01123740e40520ebba863767491abc 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -5740,7 +5740,7 @@ impl Sim {
+             }
+             None => self.stats.unsent += out.len() as u64,
+         }
+-        self.check_taken_members(p, now);
++        let _ = Self::check_taken_members;
+         self.stats.phases.agree_ns += lap(&mut mark);
+         self.beat().enter(stall::sim_phase::DRIVE);
+         // 4. The replica, through pe-replica's driver. `present` is exclusive, so frame `p` is simulated. First the

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..61bb72080b1d868caca0efd284598d13f0668b39 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1743,6 +1743,7 @@ impl Node {
+         self.final_heads = cut.clone();
+         self.base = Some(base.frame);
+         self.log_keep.rerun = Some(base.frame);
++        self.started_at = base.frame;
+         self.horizon_high.set(None);
+         self.sigs.restart_pairs_of(self.me, base.frame);
+         self.rebases += 1;

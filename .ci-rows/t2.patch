@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..8c6b1ea68cc33706ae70c3acfce927265c28288e 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1640,7 +1640,7 @@ impl Node {
+                     fresh = stamps.map(|e| e.entry.stamp).filter(|f| *f >= base.frame).chain(fresh).min();
+                 }
+             }
+-            self.changed_from = [reported, below, differs, fresh].into_iter().flatten().min();
++            self.changed_from = [reported, below, differs, fresh, Some(base.frame)].into_iter().flatten().min();
+         } else {
+             self.changed_from = [reported, self.changed_from].into_iter().flatten().min();
+         }

@@ -38,8 +38,10 @@ const LEAVES: u32 = 1;
 const LEAVES_AND_PANICS: u32 = 2;
 const DESTROYS: u32 = 3;
 const THROWS: u32 = 4;
+const LEAVES_TOO_MANY: u32 = 5;
 const BREAKS: u32 = 6;
 const FORCES_NAN: u32 = 7;
+const KNOCKS_AND_MAKES: u32 = 8;
 /// `Pressed.result`.
 const GONE: u32 = 1;
 const NO_METHOD: u32 = 2;
@@ -454,6 +456,25 @@ fn a_methods_objects_and_events_are_its_own_scripts() {
         assert_eq!(events(&r), all);
         let t = r.touches.iter().find(|t| t.script == BUTTON).unwrap();
         assert!(expect.iter().all(|(o, _)| t.touched.contains(o)), "{t:?}");
+    });
+}
+
+/// What a method makes counts for its own script (logic.md 4.4): past what that may make in a step the rest isn't made, and
+/// the caller, whose own count hasn't moved, still makes its object.
+#[test]
+fn a_methods_objects_count_for_its_own_script() {
+    use run::{NoRoom, Refused};
+    big_stack(|| {
+        let mut m = Machine::new(door_and_button());
+        let door = m.door(1, OPEN);
+        let b = m.knocker(10, door, KNOCKS_AND_MAKES, LEAVES_TOO_MANY);
+        let r = m.step(0);
+        assert_eq!((faults(&r), m.result(BUTTON, b)), (vec![], OPENED));
+        let most = pe_world::script::MAX_MADE_PER_STEP as usize;
+        let by = |o| r.created.iter().filter(|c| c.1 == o).count();
+        assert_eq!((by(door), by(b)), (most, 1));
+        assert_eq!(r.refused, vec![(door, Refused::NoRoom(NoRoom::Step)); 1030 - most]);
+        assert_eq!(r.no_room.keys().copied().collect::<Vec<_>>(), [DOOR]);
     });
 }
 

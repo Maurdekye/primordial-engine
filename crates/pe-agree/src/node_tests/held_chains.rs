@@ -1,0 +1,147 @@
+//! Chains a joiner doesn't ask for, since the others merge them and it waits to take their world (M3 A8, 1c-4;
+//! [`pe_seams::Agreement::hold_fetch`]).
+
+use super::*;
+use crate::codec::{Wire, decode, encode};
+use pe_log::ChainKey;
+use pe_seams::ChainId;
+
+/// Member 0 of two, started from a world at frame 240, with member 1's keys.
+fn joiner(seed: u64) -> (TestKeys, Node) {
+    let keys = TestKeys::new(seed, 2);
+    let line = LineId::origin();
+    let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+    let cfg = NodeConfig::new(line, keys.sorted_keys(), genesis);
+    let table = keys.sorted_keys().into_iter().map(|k| (k, 1)).collect();
+    let base = crate::JoinBase { frame: Frame(240), table, heads: Vec::new() };
+    let node = Node::join_at(cfg, base, Box::new(keys.signer(0)), Box::new(keys.clone()), HostTime(0));
+    (keys, node)
+}
+
+fn give(node: &mut Node, from: MemberKey, es: &[SignedEntry], ms: i64) {
+    let bytes = Bytes::from(encode(&Wire::Entries(es.to_vec())));
+    node.receive(from, Lane::Action, &bytes, HostTime(ms * MS)).expect("taken");
+}
+
+/// Two chains of one author, both with work below the base, the second stamped above the first: each is told of. Red with
+/// one report an author: while the first is waited for, nobody hears of the second.
+#[test]
+fn each_chain_below_the_base_is_told_of() {
+    let (keys, mut node) = joiner(9601);
+    let one = keys.key(1);
+    let (mut x, mut y) = (EntryBuilder::new(&keys, 1), EntryBuilder::restarted(&keys, 1, 1));
+    let early = x.next(Class::Input, Frame(100), Bytes::from_static(b"x"));
+    let later = y.next(Class::Input, Frame(150), Bytes::from_static(b"y"));
+    give(&mut node, one, &[early], 5_000);
+    give(&mut node, one, &[later], 5_020);
+    let _ = Agreement::tick(&mut node, HostTime(5_040 * MS), &Clock(60));
+    let told: Vec<_> = (node.events().into_iter())
+        .filter_map(|e| match e {
+            AgreeEvent::BelowBase { at, author, chain } => Some((at, author, chain)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, vec![(Frame(100), one, x.chain()), (Frame(150), one, y.chain())]);
+}
+
+/// Member 1's chain X has a hole; its chain Y is whole. While X is held, nobody is asked for the hole, and the settled frame
+/// with X left out is where Y reaches, though h itself waits at the hole. Let go, X is asked for.
+#[test]
+fn a_held_chain_is_not_asked_for_and_does_not_limit_the_bound() {
+    let (keys, mut node) = joiner(9602);
+    let one = keys.key(1);
+    let clock = Clock(60);
+    let (mut x, mut y) = (EntryBuilder::new(&keys, 1), EntryBuilder::restarted(&keys, 1, 1));
+    let xs: Vec<SignedEntry> =
+        (0..3u64).map(|i| x.next(Class::Input, Frame(260 + i), Bytes::from_static(b"x"))).collect();
+    let on_y = y.next(Class::Input, Frame(900), Bytes::from_static(b"y"));
+    Agreement::hold_fetch(&mut node, [x.chain()].into());
+    Agreement::stepped(&mut node, Frame(1_000));
+    give(&mut node, one, &[xs[0].clone(), xs[2].clone(), on_y], 17_000);
+    let asks = |node: &mut Node, from: i64, to: i64| {
+        let mut asked = 0;
+        for ms in (from..to).step_by(20) {
+            for o in Agreement::tick(node, HostTime(ms * MS), &clock) {
+                let of_x = |w: &Wire| matches!(w, Wire::FetchRange { chain, .. } if *chain == x.chain());
+                asked += usize::from(decode(&o.bytes).is_ok_and(|w| of_x(&w)));
+            }
+        }
+        asked
+    };
+    assert_eq!(asks(&mut node, 17_020, 20_000), 0, "asked for a held chain");
+    assert_eq!(node.linked_seq(&ChainKey { author: one, chain: xs[0].entry.chain }), 1, "the hole is still there");
+    assert_eq!(EntrySource::horizon(&node), Some(Frame(260)), "h waits at the hole");
+    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(900)));
+    Agreement::hold_fetch(&mut node, Default::default());
+    assert!(asks(&mut node, 20_000, 23_000) > 0, "nobody was asked once it was let go");
+    assert_eq!(Agreement::horizon_but_held(&node), Some(Frame(260)));
+}
+
+/// What a world lacks of each chain, by its heads: past the head, over a hole too, and only from below the frame asked. A
+/// chain it has to its end, or whose next action comes later than that, isn't named.
+#[test]
+fn what_a_world_lacks_of_each_chain_is_named_by_its_heads() {
+    let (keys, mut node) = joiner(9603);
+    let one = keys.key(1);
+    let (mut x, mut y) = (EntryBuilder::new(&keys, 1), EntryBuilder::restarted(&keys, 1, 1));
+    let xs: Vec<SignedEntry> =
+        (0..4u64).map(|i| x.next(Class::Input, Frame(260 + 10 * i), Bytes::from_static(b"x"))).collect();
+    let on_y = y.next(Class::Input, Frame(900), Bytes::from_static(b"y"));
+    // The second action of X isn't here.
+    give(&mut node, one, &[xs[0].clone(), xs[2].clone(), xs[3].clone(), on_y], 17_000);
+    let _ = Agreement::tick(&mut node, HostTime(17_020 * MS), &Clock(60));
+    let behind = |line: &[(ChainId, u64)], below: u64| -> Vec<(ChainId, u64, u64, u64, Frame)> {
+        let all = Agreement::behind(&node, line, Frame(below)).into_iter();
+        all.map(|b| (b.chain, b.first, b.have, b.last, b.from)).collect()
+    };
+    let (cx, cy) = (x.chain(), y.chain());
+    let sorted = |mut v: Vec<(ChainId, u64, u64, u64, Frame)>| {
+        v.sort();
+        v
+    };
+    let whole = vec![(cx, 1, 1, 4, Frame(260)), (cy, 1, 1, 1, Frame(900))];
+    assert_eq!(sorted(behind(&[], 1_000)), sorted(whole));
+    assert_eq!(behind(&[], 900), vec![(cx, 1, 1, 4, Frame(260))], "Y's lies at 900");
+    // Past the head, not here: at or above the head's stamp.
+    assert_eq!(behind(&[(cx, 1), (cy, 1)], 1_000), vec![(cx, 2, 1, 4, Frame(260))]);
+    // A world that has the missing one: the next is here, over the hole.
+    assert_eq!(behind(&[(cx, 2), (cy, 1)], 1_000), vec![(cx, 3, 1, 4, Frame(280))]);
+    assert!(behind(&[(cx, 2), (cy, 1)], 280).is_empty(), "its next comes at 280");
+    assert!(behind(&[(cx, 4), (cy, 1)], 1_000).is_empty());
+    // Receipts: nobody has said anything yet.
+    assert!(!Agreement::vouched(&node, cx, one, 1, &Default::default()));
+}
+
+/// (Found by @world-chunks) Member 2 took a world, and member 1's work from its absence comes in below that world's frame, a
+/// kick in it. What member 2 tells the others of that chain has the kick, and the frame its first action lies at. Red with
+/// the kicks read from the fold, which takes in none below its base: a joiner that hears only of member 2 goes on counting the
+/// kicked player.
+#[test]
+fn a_member_that_took_a_world_tells_of_the_kicks_below_it() {
+    let mut s = Sim::with(3, 9604, |c| c.keep_s = 1.0);
+    s.clock = Clock(60);
+    let nodes = std::mem::take(&mut s.nodes);
+    s.nodes = nodes.into_iter().map(super::own_chain::with_log).collect();
+    s.partition = Some((1, 2_000, 6_000));
+    s.run(3_000);
+    let kick = super::remove::remove(&mut s, 1, 0, pe_seams::RemoveReason::Admin);
+    s.run(5_800);
+    let frame = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 30);
+    let key = ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
+    let mut heads = super::admission::heads_below(&s, &[0, 2], frame);
+    let has = s.nodes[0].linked_seq(&key);
+    heads.push(pe_seams::ChainHead {
+        chain: key.chain,
+        author: key.author,
+        seq: has,
+        entry: s.submitted[1][has as usize - 1],
+    });
+    let line: Vec<(ChainId, u64)> = heads.iter().map(|h| (h.chain, h.seq)).collect();
+    let table = Agreement::present_roles(&s.nodes[0]);
+    s.nodes[2].rebase_live(crate::JoinBase { frame, table, heads });
+    s.run(7_500);
+    let behind = Agreement::behind(&s.nodes[2], &line, frame);
+    let of_it = behind.iter().find(|b| b.chain == key.chain).expect("member 1's chain is told of");
+    assert_eq!((of_it.first, of_it.from <= s.submitted_at[1][has as usize]), (has + 1, true), "{:?}", of_it.from);
+    assert_eq!(of_it.members.iter().map(|e| e.id()).collect::<Vec<_>>(), vec![kick]);
+}

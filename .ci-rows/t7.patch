@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..a40095c3b7266eff5f341f4b485690b217a435e8 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1752,7 +1752,7 @@ impl Node {
+         }
+         // What is linked past the heads and stamped below the base: the world lacks it, and linking passes it no more.
+         self.below_base.clear();
+-        for (key, at) in lacked {
++        for (key, at) in lacked.into_iter().take(0) {
+             self.below_base.insert(key, at);
+             self.events.push(AgreeEvent::BelowBase { at, author: key.author, chain: key.chain });
+             self.changed_from = Some(self.changed_from.map_or(at, |c| c.min(at)));

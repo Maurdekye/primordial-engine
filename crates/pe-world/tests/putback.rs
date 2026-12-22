@@ -7,11 +7,12 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, Outcome, Reason, SignedEntry};
+use pe_seams::{Class, Hash, Outcome, Reason, SignedEntry};
 use pe_sim::{Component, ComponentId, Transform};
 use pe_world::components::Name;
-use pe_world::edit::{Actor, Op, Precondition, Row, Target, Transaction};
-use pe_world::{BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, WorldError, perm};
+use pe_world::edit::{Actor, AssetTarget, Op, Precondition, Row, Target, Transaction};
+use pe_world::script::{MAX_SCRIPTS, pack_source, tag_desc};
+use pe_world::{BlobRef, BlobStore, Caps, Claim, Footprint, GENESIS, PutBack, Read, World, WorldError, perm};
 
 fn oid(k: u128) -> ObjectId {
     ObjectId::from_u128(k)
@@ -669,4 +670,50 @@ fn a_landing_whose_sets_do_not_fit_is_refused_and_changes_nothing() {
         "8 in neither"
     );
     assert_eq!(misfit(&destroy, &[oid(99)]), WorldError::UnknownObject(oid(99)));
+}
+
+/// The commit of a new small script, the `n`-th.
+fn script(b: &mut EntryBuilder, n: usize) -> SignedEntry {
+    let lib = format!("// small script {n}\n");
+    let source: Bytes = pack_source(&[("src/lib.rs", lib.as_bytes())]).expect("packs").into();
+    let v = Hash(BlobRef::of(&source).hash);
+    let ops = vec![
+        Op::Register { components: vec![tag_desc(&v)], modes: vec![] },
+        Op::commit_script(AssetTarget::New(0), None, source, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), 1),
+    ];
+    signed(b, vec![], ops.into_iter().map(plain).collect())
+}
+
+/// The script limit in a merge (logic.md 4.4; divergence.md 9.3's counts), with two places left at the split. While apart
+/// the others fill them (and are refused a third), and so does B. In the merged order one of the others' comes first, then
+/// B's two, then the rest. B's first fits and its second is refused, with the reason, on every machine that merges; each of
+/// the others' ends as it did, so the world holds one script too many and takes no more.
+#[test]
+fn a_merge_refuses_the_same_scripts_on_every_machine() {
+    let mut start = base();
+    let mut b = EntryBuilder::new(&keys(), 0);
+    let mut them = EntryBuilder::new(&keys(), 1);
+    for n in 0..MAX_SCRIPTS - 2 {
+        let e = script(&mut them, n);
+        assert!(matches!(start.apply_edit(Frame(1), &e).0, Outcome::Applied { .. }), "script {n}");
+    }
+    let theirs: Vec<SignedEntry> = (0..3).map(|n| script(&mut them, 1_000 + n)).collect();
+    let mine: Vec<SignedEntry> = (0..2).map(|n| script(&mut b, 2_000 + n)).collect();
+    let full = Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 };
+    let applied = |o: &Outcome| matches!(o, Outcome::Applied { .. });
+    let refused = |o: &Outcome| *o == Outcome::Refused { op: Some(1), reason: full.clone() };
+    let merged = || {
+        let (mut o, mut w) = (start.clone(), start.clone());
+        let first = merge_any(&mut o, &mut w, &theirs[0]).2;
+        let mine: Vec<Outcome> = mine.iter().map(|e| w.apply_edit(Frame(1), e).0).collect();
+        let rest: Vec<Outcome> = theirs[1..].iter().map(|e| merge_any(&mut o, &mut w, e).2).collect();
+        (w, [vec![first], mine, rest].concat())
+    };
+    let (mut w, out) = merged();
+    assert!(applied(&out[0]) && applied(&out[1]) && refused(&out[2]), "{out:?}");
+    assert!(applied(&out[3]) && refused(&out[4]), "the others' end as they did: {out:?}");
+    let (on_another, again) = merged();
+    assert_eq!((again, on_another.root()), (out, w.root()));
+    assert_eq!(w.pending().len(), MAX_SCRIPTS + 1);
+    assert!(refused(&w.apply_edit(Frame(1), &script(&mut b, 3_000)).0), "over the limit, nothing new fits");
 }

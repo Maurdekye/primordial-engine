@@ -1,0 +1,267 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "fc96e6d0653476fcf22a530eaf89c446e2aa3959",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "a_world_taken_that_lacks"
+   ],
+   "fails": [
+    "a_world_taken_that_lacks_a_late_kick_is_dropped"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "129af15c3667de3ccfa5b6b703f5354abe62c979",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_base_ahead_reports_no_frame_whose_entries_are_the_same"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "23247ac70e46fadc1637f4308c9027937ee47db4",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_base_ahead_reports_no_frame_whose_entries_are_the_same"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "558c82f3d4b187c47e3d2e8e2ecd19845c316dcc",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_known_kick_a_base_ahead_lacks_is_named"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2d4412e394f49f33663b03589edfe4378df4fb2d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_branch_that_comes_late_below_a_base_ahead_moves_no_path"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "278daf8a562a8fdaa4c50631cfd0d2292ab2fc71",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_re_base_in_place_gives_what_linking_it_all_again_does"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7962b587ffdb508eea31006a0a06446ca99766c6",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_re_base_in_place_gives_what_linking_it_all_again_does"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4bf3563087281131543989b1936988ed88d35b30",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_re_base_in_place_gives_what_linking_it_all_again_does"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9cffe9f7f48259c5156f2d394121422a8c4aec34",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_re_base_in_place_gives_what_linking_it_all_again_does"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b1ec5898ed4133e3788d75bdf5ba6a451fa8fc47",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "work_that_left_memory_before_the_base_is_told_of_from_the_disk"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3221edb48f67359a67fa3bcfedfb03bf8d473a6d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "base_ahead::"
+   ],
+   "fails": [
+    "a_re_base_below_an_earlier_base_ahead_finds_every_frame_on_disk"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "de6a83903aaac149946d17615bd1cebbb219316a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "a_joiner_"
+   ],
+   "fails": [
+    "a_joiner_takes_the_merged_world_and_fetches_no_history"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a7a44b194cf00180c4c420de86a579d19cba76fe",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "a_joiner_"
+   ],
+   "fails": [
+    "a_joiner_that_asks_three_seconds_late_still_gets_in_during_the_merge"
+   ],
+   "patch": "t13.patch"
+  }
+ ]
+}

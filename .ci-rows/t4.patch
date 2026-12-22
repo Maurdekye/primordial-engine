@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..36f12561416c51f364db9d6b3c73f3c4c514ca0e 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1650,7 +1650,7 @@ impl Node {
+         // that world's heads shows it.
+         // Ahead, any that links below the base is lacked there, and one above it may be gone.
+         let new = |f: &Frame, es: &[SignedEntry]| {
+-            (ahead && *f < base.frame) || es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)))
++            es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)))
+         };
+         let came = self.gov_at.iter().find(|(f, es)| new(f, es)).map(|(f, _)| *f);
+         let gone = known.range(base.frame..).find(|(f, es)| ahead && self.gov_at.get(f) != Some(*es)).map(|(f, _)| *f);

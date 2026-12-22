@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index da7d5dbfa9a9009e50b81a868884341db8cdc704..57b1ba29a40889e51dcf5a8b5ab12cc432a78558 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -1625,7 +1625,7 @@ impl Node {
+             self.repredict(key);
+         }
+         if ahead {
+-            self.link_whole();
++            let _ = Self::link_whole;
+             // What links below the base changed; from the base on, what isn't served as before.
+             let below = self.changed_from.filter(|f| *f < base.frame);
+             let frames = served.range(base.frame..).chain(self.view_by_frame.range(base.frame..)).map(|(f, _)| *f);

@@ -56,7 +56,8 @@ pub struct Built {
     pub warnings: Vec<Diagnostic>,
     /// The build itself at the pinned job count (logic.md 6.2b), never the time in the queue.
     pub build_ms: u32,
-    /// `None` until pe-logic measures a build's peak (logic.md 6.2a item 5); no memory margin applies meanwhile.
+    /// The most memory the build's processes used together (logic.md 6.2a item 5); `None` where it isn't known, and then
+    /// no memory margin applies.
     pub peak_bytes: Option<u64>,
 }
 

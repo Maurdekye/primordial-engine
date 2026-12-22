@@ -335,6 +335,8 @@ pub struct PlayerRow {
     pub head_rot: [f32; 4],
     pub prev_head: [f32; 3],
     pub tracked: bool,
+    /// The owner is away (pe-world's `Player::away`). For the view only: no step reads it here.
+    pub away: bool,
 }
 
 /// A claim (world-model.md 7.2): `hand` holds `object` since frame `since`.
@@ -581,6 +583,12 @@ pub trait WorldModel: Send {
     }
     fn settings(&self) -> PhysicsSettings;
 
+    /// Whether this world's players are physics-based (world-model.md 6.6, config item 9), instead of walked by the
+    /// mover ([`crate::players`]). The same for a world's whole life, on every machine in it.
+    fn physical_players(&self) -> bool {
+        false
+    }
+
     // what the frame view draws (S5)
 
     /// What the frame view draws, once per publication (S5): every object with something to draw, and (S5 v1.16, for
@@ -607,6 +615,7 @@ pub trait WorldModel: Send {
                     appearance: None,
                     light: None,
                     sound: None,
+                    face: None,
                     radius: crate::replica::bounding_radius(&row.shapes),
                     hand_of: None,
                     body_of: None,
@@ -656,6 +665,15 @@ pub trait WorldModel: Send {
     /// every `BodyState` row: a body missing from `rows` has none afterwards. The root of a `save()` taken right after
     /// it, once restored, is the root taken then (rung 1 checks `Cv` that way).
     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash);
+    /// At cut `at` of a world with scripts, where no root is taken: [`WorldModel::write_physics`]'s rows but for their
+    /// digests, which stay as they were, as `physics_global` does. What a script reads of a body is written, and the same
+    /// bodies have a row. A `save()` carries that it was done ([`WorldModel::motion_at`]). A model without scripts, the
+    /// default, needs none.
+    fn write_motion(&mut self, _rows: &[(ObjectId, BodyStateRow)], _at: Frame) {}
+    /// The cut of the last [`WorldModel::write_motion`] on this state's history.
+    fn motion_at(&self) -> Option<Frame> {
+        None
+    }
 
     // state
 

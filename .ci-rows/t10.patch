@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/log_keep.rs b/crates/pe-agree/src/node/log_keep.rs
+index 1b38edf03878478fb73af90e9353399ec7161f89..bc54c50c3b84caf13ab704addd91757099b1317f 100644
+--- a/crates/pe-agree/src/node/log_keep.rs
++++ b/crates/pe-agree/src/node/log_keep.rs
+@@ -239,7 +239,7 @@ impl Node {
+             // (@world-chunks) What a member did while away can have left memory at once, its stamps being old: the first
+             // entry past the head is read from disk, and its link shows that the head is on the path.
+             let next = self.first_past(key, seq, entry, from, read).or_else(|| {
+-                let low = self.log.low_stamp(key, seq + 1)?;
++                let low = self.log.low_stamp(key, seq + 1).filter(|_| false)?;
+                 self.pruned_after(key, seq, entry, (low, CHECKPOINT_SPAN), read)
+             });
+             let at = next.filter(|at| self.log_covers(*at) && self.whole_from(key) <= *at).ok_or(Moved::Unread)?;
