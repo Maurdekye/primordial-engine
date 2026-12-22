@@ -37,7 +37,8 @@
 //!   threaded spill's writer thread, off the simulation thread: `disk_writer_ms` and `disk_writer_max_ms`, its time
 //!   that second and its worst tick's (a held write shows in the second it ends); `spill_pending_kb`, what it hasn't
 //!   written yet; and `spill_overflows`, appends refused past its pending cap (the spill broke on a slow disk, not a
-//!   failed call).
+//!   failed call). Last, `spill_mb`, the entry log on disk, and `spill_free_gb`, its drive's free space as last read
+//!   (`-` if it can't be).
 //! - `dropped`: `s=<second> long=<n>`, just before the `sec` line of a second that left `long` lines out: how many.
 //! - `long`: one per tick longer than `PE_TICK_TRACE_MS` (default 50; the friend kit sets 12), with its every phase.
 //!   Those under [`LONG_MS`] are at most [`LONG_LINES_PER_S`] a frame-clock second; one of [`LONG_MS`] or more is
@@ -359,7 +360,7 @@ impl TickTrace {
             self.out,
             " out_of_reach={} others_input={} others_edit={} others_other={} pending={} others_late_max_ms={} lead_max={} swaps={} \
              swap_max_ms={:.1} disk_ms={} disk_max_ms={} disk_slow={} disk_writer_ms={} disk_writer_max_ms={} \
-             spill_pending_kb={} spill_overflows={}",
+             spill_pending_kb={} spill_overflows={} spill_mb={} spill_free_gb={}",
             s.out_of_reach,
             s.others[0],
             s.others[1],
@@ -376,6 +377,8 @@ impl TickTrace {
             ms(s.disk_writer_max_ns),
             t.disk.spill_pending_bytes / 1024,
             t.disk.spill_overflows,
+            t.disk.spill_bytes >> 20,
+            t.disk.spill_free.map_or("-".to_string(), |f| format!("{:.1}", f as f64 / (1u64 << 30) as f64)),
         )?;
         self.out.flush()
     }
@@ -410,6 +413,8 @@ fn io_delta(a: &DiskIo, b: &DiskIo) -> DiskIo {
         spill_writer: store(&a.spill_writer, &b.spill_writer),
         spill_pending_bytes: b.spill_pending_bytes,
         spill_overflows: b.spill_overflows,
+        spill_bytes: b.spill_bytes,
+        spill_free: b.spill_free,
     }
 }
 
@@ -654,7 +659,7 @@ mod tests {
         assert!(secs[2].contains("inputs=0 refused=1 thinned=0 unpublished=0"), "{}", secs[2]);
         assert!(secs[0].contains(" out_of_reach=0 ") && secs[2].contains(" out_of_reach=60 "), "{}", secs[2]);
         // The swaps come last (none here).
-        let none = " swaps=0 swap_max_ms=0.0 disk_ms=0.0 disk_max_ms=0.0 disk_slow=0 disk_writer_ms=0.0 disk_writer_max_ms=0.0 spill_pending_kb=0 spill_overflows=0";
+        let none = " swaps=0 swap_max_ms=0.0 disk_ms=0.0 disk_max_ms=0.0 disk_slow=0 disk_writer_ms=0.0 disk_writer_max_ms=0.0 spill_pending_kb=0 spill_overflows=0 spill_mb=0 spill_free_gb=-";
         let s0 = " others_input=0 others_edit=0 others_other=0 pending=59 others_late_max_ms=- lead_max=0";
         assert!(secs[0].ends_with(&format!("{s0}{none}")), "{}", secs[0]);
         let s1 = " others_input=60 others_edit=0 others_other=0 pending=119 others_late_max_ms=5.0 lead_max=49";
@@ -774,7 +779,7 @@ mod tests {
             longs[0]
         );
         // Second 0: 59 ticks of 20 us after the first (whose totals have no tick before them). Second 1: the stall.
-        let rest = " disk_writer_ms=0.0 disk_writer_max_ms=0.0 spill_pending_kb=0 spill_overflows=0";
+        let rest = " disk_writer_ms=0.0 disk_writer_max_ms=0.0 spill_pending_kb=0 spill_overflows=0 spill_mb=0 spill_free_gb=-";
         assert!(secs[0].ends_with(&format!(" disk_ms=1.2 disk_max_ms=0.0 disk_slow=0{rest}")), "{}", secs[0]);
         assert!(secs[1].ends_with(&format!(" disk_ms=1907.2 disk_max_ms=1906.0 disk_slow=2{rest}")), "{}", secs[1]);
     }
@@ -796,6 +801,7 @@ mod tests {
             disk.spill_writer.write.add(if f == 70 { 2_000_000_000 } else { 100_000 });
             disk.spill_pending_bytes = if f < 120 { 2048 } else { 3072 };
             disk.spill_overflows = u64::from(f >= 150);
+            (disk.spill_bytes, disk.spill_free) = (7 << 20, Some(11 << 29));
             let at = Tick { disk, ..tick(f, 1, f as i64 * 1000 / 60) };
             t.record(&Before::take(&phases, 0), &phases, 0, at);
         }
@@ -806,9 +812,9 @@ mod tests {
         assert_eq!(secs.len(), 3, "{text}");
         // Second 0 has 59 ticks after the first, whose totals have no tick before them.
         let want = [
-            " disk_writer_ms=5.9 disk_writer_max_ms=0.1 spill_pending_kb=2 spill_overflows=0",
-            " disk_writer_ms=2005.9 disk_writer_max_ms=2000.0 spill_pending_kb=2 spill_overflows=0",
-            " disk_writer_ms=6.0 disk_writer_max_ms=0.1 spill_pending_kb=3 spill_overflows=1",
+            " disk_writer_ms=5.9 disk_writer_max_ms=0.1 spill_pending_kb=2 spill_overflows=0 spill_mb=7 spill_free_gb=5.5",
+            " disk_writer_ms=2005.9 disk_writer_max_ms=2000.0 spill_pending_kb=2 spill_overflows=0 spill_mb=7 spill_free_gb=5.5",
+            " disk_writer_ms=6.0 disk_writer_max_ms=0.1 spill_pending_kb=3 spill_overflows=1 spill_mb=7 spill_free_gb=5.5",
         ];
         for (line, w) in secs.iter().zip(want) {
             assert!(line.ends_with(w), "{line}");

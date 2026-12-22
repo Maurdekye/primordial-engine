@@ -1,7 +1,7 @@
 //! The plane's movement and physics test course (the friend test of 2026-11-27; the user's): static
-//! stations around the spawn row, every piece a static box or sphere. Meshes and hulls stay off in every preset
-//! (config item 8), so curves are arcs of overlapping box segments and rough ground is half-buried spheres and tilted
-//! slabs.
+//! stations around the spawn row, every piece a static box or sphere (it is older than the plane's meshes and hulls,
+//! world-model.md 6.6, item 8), so curves are arcs of overlapping box segments and rough ground is half-buried
+//! spheres and tilted slabs.
 //!
 //! The open ground around the spawn row and the spawn grid, x and z within about ±7 m and -10..4 m of the origin, is
 //! kept clear. Every station stands on the floor, above the void (pe-replica's `VOID_DEPTH`).

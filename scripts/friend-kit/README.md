@@ -1,6 +1,6 @@
 # Primordial Engine: the friend-test kit (Linux)
 
-A prototype build for one test session: two people in VR on a flat plane, spawning and throwing physics objects
+A prototype build for one test session: two people in VR, spawning and throwing physics objects
 together. This kit is the Linux side: Fedora with an NVIDIA GPU and a Quest 3 through WiVRn.
 
 The kit also carries `toolchain/` (the Rust compiler that builds a world's scripts, about 500 MB) and `pe-sdk/` (what
@@ -23,8 +23,17 @@ opened or joined. Nothing needs installing; the kit uses its own copy, never ano
 Optional, without the headset: `./run.sh --headless --seconds 20` checks that the program starts on this machine.
 Send the logs back afterwards (below).
 
-`run.sh` opens the flat plane, which has the spawn panel. A `pe-app` started by hand without `--preset plane` opens
-My Domain instead (the ball pit with `--headless`), and neither has a spawn panel.
+The game starts in your home. The test course (which has the spawn panel) and the tower game open from the menu, on
+the page that lists domains: press **Open** beside one, then press it again. Each starts fresh every time, and nothing
+you do there is saved. Your home is saved first, and is as you left it when you go back.
+**To play with a friend,** meet in the test course. To have them in your home, go there, switch **Private** off (menu,
+**Domains**, **Access**), let them join, and switch it on again. They stay invited. Your home
+takes only players on your own networks (Tailscale counts), unless you set **Network** to Anyone there.
+
+**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under Settings (Configuration in
+the new menu), then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
+identity file, for programs on this machine only. Other players can name objects in ways your agent might read as
+instructions, so turn it on only while you use it.
 
 ## Joining the session
 
@@ -41,10 +50,29 @@ menu's **Sessions** page: press **Join** on a favourite (the kit may ship one fo
 domain listed under "On this network", or Paste an address (from the clipboard, or from `paste.txt` in the
 `friend-test` folder beside your identity file) and press Join. Each Join asks once more before it goes.
 
-The address reaches whatever domain that machine is in now, as long as it lets players in: a domain starts at
-**Who may join: LAN and VPN** (Tailscale counts), each machine keeps its own last choice for the domains it opens,
-and the Sessions page shows it. **Closed** means nobody can join. Anyone who can reach that address on the network
-it allows can join, and every player who joins is an admin.
+The address reaches whatever domain that machine is in now, as long as it lets players in.
+
+> **New domains are open to anyone on the internet.** The test course, the tower game and any other domain you open can
+> be joined by anyone who can reach this PC's address, without asking you. A visitor has the same rights as you there.
+> They can:
+>
+> - add, change and delete anything that isn't protected
+> - add scripts, which your PC compiles and runs
+> - hear you while your microphone is on (it starts on)
+> - see your name: your Steam name, else your PC's account name, else the PC's own name
+> - change who may join, so they can open the domain again after you've closed it
+> - remove you from the domain, while the menu has no button yet for you to remove them
+>
+> **To change it,** open the menu, then **Domains**, then **Access**. **Network: LAN and VPN** takes only players on your
+> own networks (Tailscale counts), and **Joinable: Off** lets nobody in. Both apply to new visitors only: someone who is
+> already in stays. This PC keeps your last choice for the domains you open later. **Mic** in the menu turns your
+> microphone off.
+>
+> **Your home is different.** It starts Private, so only players you invite can join it, and it stays at LAN and VPN
+> unless you choose Anyone while you're in it. A player you've let into it can change both too; Private is then kept as
+> they left it, the network level only for that visit.
+>
+> Worlds made by other players can contain flashing lights. If you're sensitive to them, enter unknown domains with care.
 
 To quit, type `quit` and Enter in the terminal, or press Ctrl-C, or close the program. In VR, the menu button on your
 left controller opens the menu; **Quit** asks once more before it quits. While the program waits to be let in,

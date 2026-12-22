@@ -103,7 +103,7 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// A TOML basic string.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -119,7 +119,7 @@ fn quoted(s: &str) -> String {
 }
 
 /// A TOML basic string's text, if `s` is exactly one.
-fn unquoted(s: &str) -> Option<String> {
+pub(crate) fn unquoted(s: &str) -> Option<String> {
     let inner = s.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
     let mut it = inner.chars();
@@ -768,6 +768,12 @@ enum Asked {
 }
 
 impl Row {
+    /// Its card is of a domain that takes no joins and may be browsed (`crate::address`: such a card counts no players
+    /// and no room for any): nobody may join it, so it is no domain a friend has open for this player.
+    pub fn browse_only(&self) -> bool {
+        self.browsable && self.players == Some((0, 0))
+    }
+
     /// A row with nothing heard yet.
     fn empty() -> Row {
         Row {
@@ -801,7 +807,7 @@ fn recent_row(p: &crate::recent::Player, answer: Option<&(Row, u64)>, invited: O
         // (The Private item) No status answer, but the machine-wide ask found a domain that admits this machine.
         None if let Some(row) = invited => row.clone(),
         None => Row {
-            address: p.addrs.first().map(SocketAddr::to_string).unwrap_or_default(),
+            address: p.known().first().map(SocketAddr::to_string).unwrap_or_default(),
             not_joinable: Some(NOT_ANSWERING.into()),
             player: Some(p.key),
             ..Row::empty()
@@ -865,14 +871,14 @@ fn people_to_ask(
     me: Option<MemberKey>,
 ) -> Vec<(MemberKey, Vec<SocketAddr>)> {
     let mut out: Vec<(MemberKey, Vec<SocketAddr>)> = Vec::new();
-    let people = domains.list.iter().flat_map(|d| d.people.iter().map(|p| (p.key, &p.addrs)));
-    for (k, addrs) in people.chain(players.iter().map(|p| (p.key, &p.addrs))) {
+    let people = domains.list.iter().flat_map(|d| d.people.iter().map(|p| (p.key, p.known())));
+    for (k, addrs) in people.chain(players.iter().map(|p| (p.key, p.known()))) {
         if me == Some(k) {
             continue;
         }
         match out.iter_mut().find(|(x, _)| *x == k) {
             Some((_, a)) => a.extend(addrs.iter().filter(|x| !a.contains(x)).copied().collect::<Vec<_>>()),
-            None => out.push((k, addrs.clone())),
+            None => out.push((k, addrs)),
         }
     }
     out
@@ -905,7 +911,8 @@ fn home_domain(dir: &Path) -> Option<(crate::domains::DomainId, String)> {
 /// (Remembered domains) The Domains list (module doc): each remembered domain (the home among them, first if never
 /// admitted), with every live session one of its people's machines signed, one per line; then a row per other id the
 /// live cards name (a friend's domain never admitted to, or a session of a remembered id that none of its people
-/// signed a card for), by label. A card naming no id (an older build's) isn't listed.
+/// signed a card for), by label. A card naming no id (an older build's) isn't listed, nor is one of a domain that can
+/// only be browsed ([`Row::browse_only`]): that is the Browse button's, on the row of the player it came from.
 fn domain_rows(
     remembered: &crate::domains::Domains,
     live: &[(MemberKey, Row)],
@@ -932,6 +939,10 @@ fn domain_rows(
     }
     let mut others: Vec<DomainRow> = Vec::new();
     for (via, r) in live {
+        // Only what this player may join, now or once there is room (the user, 2026-12-22: "if theyre set to public").
+        if r.browse_only() {
+            continue;
+        }
         let Some(id) = r.domain else { continue };
         let session = LiveSession { via: *via, row: r.clone() };
         let target = if remembered.vouches(&id, *via) {
@@ -1072,7 +1083,7 @@ mod tests {
     #[test]
     fn a_recent_player_with_no_answer_for_two_rounds_is_not_answering() {
         let at: SocketAddr = "10.0.0.7:24642".parse().unwrap();
-        let p = crate::recent::Player { key: MemberKey([7; 32]), addrs: vec![at], seen_unix: 1 };
+        let p = crate::recent::Player { key: MemberKey([7; 32]), addrs: vec![at], reached: None, seen_unix: 1 };
         let quiet = recent_row(&p, None, None, 5);
         assert_eq!(
             (quiet.player, quiet.address.as_str(), quiet.not_joinable.as_deref()),
@@ -1303,8 +1314,8 @@ mod tests {
             (1, &[(6, "192.0.2.6:1"), (5, "192.0.2.55:1")]),
         ]);
         let players = vec![
-            crate::recent::Player { key: k(7), addrs: vec![sa("10.0.0.7:1")], seen_unix: 1 },
-            crate::recent::Player { key: k(6), addrs: vec![sa("192.0.2.66:1")], seen_unix: 1 },
+            crate::recent::Player { key: k(7), addrs: vec![sa("10.0.0.7:1")], reached: None, seen_unix: 1 },
+            crate::recent::Player { key: k(6), addrs: vec![sa("192.0.2.66:1")], reached: None, seen_unix: 1 },
         ];
         let people = people_to_ask(&d, &players, Some(k(9)));
         let keys: Vec<MemberKey> = people.iter().map(|(k, _)| *k).collect();
@@ -1404,6 +1415,30 @@ mod tests {
             let own: Vec<_> = rows.iter().filter(|r| !r.remembered).flat_map(lines).collect();
             assert_eq!(own, if cards.len() == 2 { vec![] } else { vec![(6, 22)] });
         }
+        // A domain that can only be browsed is nobody's open domain: a remembered one stays, not open, and one never
+        // admitted to isn't listed. A full one stays, saying so.
+        let shut = |(via, r): (MemberKey, Row)| {
+            (
+                via,
+                Row {
+                    browsable: true,
+                    players: Some((0, 0)),
+                    not_joinable: Some(crate::address::NOT_OPEN.into()),
+                    ..r
+                },
+            )
+        };
+        let cards = [
+            shut(live(5, Some(2), 20, false, 1)),
+            shut(live(7, Some(3), 30, false, 1)),
+            live(5, Some(4), 41, false, 1),
+        ];
+        let rows = domain_rows(&d, &cards, &BTreeSet::new(), None);
+        assert_eq!(
+            rows.iter().map(|r| (r.id[0], r.open_via_friend())).collect::<Vec<_>>(),
+            [(2, false), (1, false), (4, true)]
+        );
+        assert_eq!(rows[2].sessions[0].row.not_joinable.as_deref(), Some("full"));
         // The home is listed even if never admitted, first; with no live card a remembered row is not open.
         let rows = domain_rows(&d, &[], &BTreeSet::new(), Some(([8; 16], "Home".into())));
         assert_eq!(rows.iter().map(|r| r.id[0]).collect::<Vec<_>>(), [8, 2, 1]);

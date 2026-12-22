@@ -42,34 +42,60 @@ use crate::scene::{Overlay, OverlayImage};
 /// A line pe-app keeps up while a state lasts, such as "Joining: catching up…" while a joiner simulates on to the
 /// present: set from the simulation thread, read by the render thread each frame ([`crate::present::Presenter::set_status`]).
 #[derive(Debug, Default)]
-pub struct StatusLine(Mutex<(Option<String>, Option<String>)>, Mutex<Option<(String, Instant)>>);
+pub struct StatusLine {
+    /// [`StatusLine::set`]'s line.
+    line: Mutex<Option<String>>,
+    /// [`StatusLine::set_beside`]'s, shown after it.
+    beside: Mutex<Option<String>>,
+    /// [`StatusLine::set_override`]'s.
+    over: Mutex<Option<String>>,
+    /// [`StatusLine::note`]'s, and when it goes.
+    note: Mutex<Option<(String, Instant)>>,
+}
+
+fn put(at: &Mutex<Option<String>>, text: Option<String>) {
+    *at.lock().unwrap_or_else(|e| e.into_inner()) = text;
+}
+
+fn read(at: &Mutex<Option<String>>) -> Option<String> {
+    at.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 impl StatusLine {
     /// Put `text` up, or take the line down with `None`.
     pub fn set(&self, text: Option<String>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 = text;
+        put(&self.line, text);
+    }
+
+    /// A second line that lasts, shown after [`StatusLine::set`]'s and hiding nothing (pe-app's tower game being
+    /// prepared, which can take minutes); `None` takes it down.
+    pub fn set_beside(&self, text: Option<String>) {
+        put(&self.beside, text);
     }
 
     /// A line that shows in place of [`StatusLine::set`]'s while it is up (pe-app's session change: its steps, over
     /// what the leaving simulation still says); `None` takes it down.
     pub fn set_override(&self, text: Option<String>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).1 = text;
+        put(&self.over, text);
     }
 
     /// A line that shows for `life` and then goes by itself, in place of [`StatusLine::set`]'s but not of the
     /// override's: something the player should know once, such as why the window opened instead of VR.
     pub fn note(&self, text: impl Into<String>, life: Duration) {
-        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.into(), Instant::now() + life));
+        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.into(), Instant::now() + life));
     }
 
     pub fn get(&self) -> Option<String> {
-        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let note = || {
-            let mut note = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            let mut note = self.note.lock().unwrap_or_else(|e| e.into_inner());
             note.take_if(|(_, until)| Instant::now() >= *until);
             note.as_ref().map(|(text, _)| text.clone())
         };
-        g.1.clone().or_else(note).or_else(|| g.0.clone())
+        let lasting = || {
+            let lines: Vec<String> = [&self.line, &self.beside].into_iter().filter_map(read).collect();
+            (!lines.is_empty()).then(|| lines.join(" · "))
+        };
+        read(&self.over).or_else(note).or_else(lasting)
     }
 }
 
@@ -523,6 +549,7 @@ fn plain_reason(r: &Reason) -> Option<&'static str> {
         Reason::TooDeep { .. } => "it would nest things too deep",
         Reason::TooLarge { .. } => "too many new things at once",
         Reason::TooManyShapes { .. } => "the world can't hold more things",
+        Reason::TooManyScripts { .. } => "the domain can't hold more scripts",
         Reason::NotYourHand => "that isn't your hand",
         _ => return None,
     })
@@ -830,6 +857,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.09,
             hand_of: Some((member, Hand::Right)),
             body_of: None,
@@ -1256,5 +1284,11 @@ mod tests {
         line.set_override(None);
         line.note("No VR here", Duration::ZERO);
         assert_eq!(line.get().as_deref(), Some("Joining"), "its time is over");
+        line.set_beside(Some("Preparing".into()));
+        assert_eq!(line.get().as_deref(), Some("Joining · Preparing"), "neither hides the other");
+        line.set(None);
+        assert_eq!(line.get().as_deref(), Some("Preparing"));
+        line.set_beside(None);
+        assert_eq!(line.get(), None);
     }
 }
