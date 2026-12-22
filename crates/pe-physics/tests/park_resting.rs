@@ -51,7 +51,9 @@ fn world(bullet: bool) -> PhysicsWorld {
 
 fn frame(pw: &mut PhysicsWorld, f: u64, walk: [f32; 2]) {
     if f.is_multiple_of(8) && !pw.is_parked(oid(STIRRED[0])) {
-        pw.push(oid(STIRRED[2]), Push::Impulse([0.02, 0.3, 0.0])).unwrap();
+        // To and fro, and too weak to lift the top cube off: the stack stays one group, awake.
+        let to = if f.is_multiple_of(16) { 0.02 } else { -0.02 };
+        pw.push(oid(STIRRED[2]), Push::Impulse([to, 0.03, 0.0])).unwrap();
     }
     let input = MoverInput { walk, ..MoverInput::default() };
     pw.move_player(oid(PLAYER_ID), &input, &[], &PLAYER, DT).unwrap();
