@@ -87,6 +87,27 @@ fn every_tower_rests_piece_on_piece_inside_the_base() {
     assert!((tower::height(Kind::Pyramid) - 1.5).abs() < 1e-6);
 }
 
+/// The user's spec (2026-11-28): the base is "barely large enough to house the physics tower itself", so every tower
+/// spans the base, leaving no ring of bare base a tower player can step down onto (the 12-21 test: Jenga stood 1.2 m
+/// wide on the 2.1 m base).
+#[test]
+fn every_tower_spans_the_base() {
+    const SPARE: f64 = 0.1;
+    for kind in Kind::ALL {
+        let ps = tower::pieces(kind);
+        for a in [0, 2] {
+            let lo = ps.iter().map(|p| p.at[a] - f64::from(p.half[a])).fold(f64::MAX, f64::min);
+            let hi = ps.iter().map(|p| p.at[a] + f64::from(p.half[a])).fold(f64::MIN, f64::max);
+            let base = 2.0 * f64::from(BASE_HALF[a]);
+            assert!(
+                hi - lo >= base - SPARE - 1e-6,
+                "{kind:?} spans {:.2} m of the base's {base:.2} m on axis {a}",
+                hi - lo
+            );
+        }
+    }
+}
+
 #[test]
 fn the_world_has_its_lobby_arena_and_templates_and_the_members_stand_in_the_lobby() {
     let w = m1_session(&session(4), BlobStore::default()).expect("the tower world");

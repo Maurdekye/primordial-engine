@@ -5,7 +5,7 @@
 //! - **The lobby** is a static floor around the spawn row (`m1_session`'s slots, x 0..9 m, z 1.5 m), with a start
 //!   button and one pedestal per tower, the lobby's picker panel. Each pedestal has a lamp above it, and the arena has a
 //!   result lamp over the base, for the scripts to light (v1 shows results by light colour).
-//! - **The base platform** is barely larger than the widest tower ([`BASE_HALF`]), its top at the origin's height, and
+//! - **The base platform** is barely larger than the towers ([`BASE_HALF`]), its top at the origin's height, and
 //!   nothing is under it: a player who falls off drops into the void and the replica puts them back at the spawn row
 //!   (pe-replica's `VOID_DEPTH`, 30 m).
 //! - **The towers** ([`Kind`]): a jenga stack, scaffolding (platforms on corner beams) and a crate pyramid. Every
@@ -83,7 +83,7 @@ impl Kind {
 /// The base platform's centre, relative to the origin: its top is at the origin's height, 12 m ahead (-z) of the
 /// lobby's front edge.
 pub const BASE_AT: [f64; 3] = [0.0, -0.5, -14.0];
-/// The base's half extents, m: 2.1 m square, 0.1 m wider than the widest tower (the pyramid's 2.0 m).
+/// The base's half extents, m: 2.1 m square, 0.1 m wider than the towers (each 2.0 m square).
 pub const BASE_HALF: [f32; 3] = [1.05, 0.5, 1.05];
 /// The cannon deck's centre: 12 m past the base, its top 1 m above the base's top, so the cannon looks down on the
 /// tower's middle.
@@ -102,8 +102,10 @@ const PEDESTAL_HALF: [f32; 3] = [0.3, 0.45, 0.3];
 /// The template folder's place, 50 m under the origin (below the void, where nothing is ever live).
 pub const TEMPLATES_DEPTH: f64 = 50.0;
 
-/// Wood, kg/m³: the jenga blocks and the scaffolding's floors.
-pub const WOOD: f32 = 600.0;
+/// The jenga blocks' wood, kg/m³: light, so a block as wide as the base still weighs what a cannonball can knock out.
+pub const JENGA_WOOD: f32 = 216.0;
+/// The scaffolding's floors, kg/m³: light for the same reason.
+pub const FLOOR_WOOD: f32 = 294.0;
 /// The scaffolding's beams, kg/m³ (steel tube, as a solid box a little lighter than steel).
 pub const BEAM: f32 = 2400.0;
 /// The crates, kg/m³ (filled crates).
@@ -133,11 +135,12 @@ impl Piece {
     }
 }
 
-/// Jenga: 9 layers of 3 blocks 1.2 m × 0.2 m × 0.4 m (58 kg each), each layer turned 90° from the one below. 1.8 m tall,
-/// 1.2 m square.
+/// Jenga: 9 layers of 3 blocks 2.0 m × 0.2 m × 2/3 m (58 kg each), each layer turned 90° from the
+/// one below. 1.8 m tall, 2.0 m square, so it spans the base (the user's "barely large enough to house the physics
+/// tower itself"; the 12-21 test found the 1.2 m tower left bare base around it).
 pub const JENGA_LAYERS: usize = 9;
-/// Scaffolding: 4 storeys, each 4 corner beams 0.15 m square and 0.9 m tall (49 kg) under a floor 1.4 m square and
-/// 0.1 m thick (118 kg). 4 m tall.
+/// Scaffolding: 4 storeys, each 4 corner beams 0.15 m square and 0.9 m tall (49 kg) under a floor 2.0 m square and
+/// 0.1 m thick (118 kg). 4 m tall, and as wide as the jenga and the pyramid.
 pub const SCAFFOLD_STOREYS: usize = 4;
 /// The crate pyramid: 0.5 m crates (50 kg), 4 × 4, then 3 × 3 and 2 × 2 on the joints, so its top seats 4 like the
 /// others. 1.5 m tall, 2.0 m square.
@@ -149,7 +152,7 @@ pub fn pieces(kind: Kind) -> Vec<Piece> {
     let mut out = Vec::new();
     match kind {
         Kind::Jenga => {
-            let (long, tall, wide) = (0.6f32, 0.1f32, 0.2f32);
+            let (long, tall, wide) = (1.0f32, 0.1f32, 1.0f32 / 3.0);
             for layer in 0..JENGA_LAYERS {
                 let y = f64::from(tall) * (2 * layer + 1) as f64;
                 for k in 0..3 {
@@ -159,12 +162,12 @@ pub fn pieces(kind: Kind) -> Vec<Piece> {
                     } else {
                         ([off, y, 0.0], [wide, tall, long])
                     };
-                    out.push(Piece { at, half, density: WOOD, dark: (layer * 3 + k) % 2 == 1 });
+                    out.push(Piece { at, half, density: JENGA_WOOD, dark: (layer * 3 + k) % 2 == 1 });
                 }
             }
         }
         Kind::Scaffold => {
-            let (beam, post, floor, slab) = (0.075f32, 0.45f32, 0.7f32, 0.05f32);
+            let (beam, post, floor, slab) = (0.075f32, 0.45f32, 1.0f32, 0.05f32);
             let corner = f64::from(floor - beam);
             let storey = 2.0 * (f64::from(post) + f64::from(slab));
             for s in 0..SCAFFOLD_STOREYS {
@@ -180,7 +183,7 @@ pub fn pieces(kind: Kind) -> Vec<Piece> {
                 out.push(Piece {
                     at: [0.0, y0 + 2.0 * f64::from(post) + f64::from(slab), 0.0],
                     half: [floor, slab, floor],
-                    density: WOOD,
+                    density: FLOOR_WOOD,
                     dark: false,
                 });
             }
