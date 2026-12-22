@@ -1920,7 +1920,8 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// [`Self::poll_hold`] once it has.
     hold_wait: Option<(Frame, Option<Frame>)>,
     /// (M2 F6 E) A pending ask's answer, for [`Self::hold_done`]: never `HoldAt::Pending`. With the physics epoch it
-    /// was answered in: after an import it no longer stands (`HoldAt::Stale`).
+    /// was answered in: after an import it no longer stands (`HoldAt::Stale`), nor after a recheck's swap, which puts that
+    /// answer here.
     hold_answer: Option<(HoldAt, u64)>,
     /// (M2 F6 E, @engine-architect's ruling) The set cursor: the source's set vector at its frame (every entry the
     /// source holds stamped below it), folded forward each advance ([`Self::advance_set_cursor`]).
@@ -2595,7 +2596,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let module = self.module_tail_hold();
         // And the check during play's base: its copy steps every entry from there.
         let check = self.play.holds();
-        let waiting = [self.rerun_pending, self.rerun_followup, feeding, module, check].into_iter().flatten().min();
+        // And a recheck's frame until it ends: the states above it may be the wrong line's, which go if it finds my state
+        // wrong ([`Self::drop_wrong_line`]), and the tail never goes back. A state at or below it is kept (`recheck`).
+        let recheck = self.recheck.as_ref().filter(|r| !r.status.done).map(|r| r.at);
+        let waiting = [self.rerun_pending, self.rerun_followup, feeding, module, check, recheck];
+        let waiting = waiting.into_iter().flatten().min();
         let h = waiting.map_or(h, |w| h.min(w)).min(floor);
         // The tail's state is always a valid base for what the source holds (v0.1.3's cliff, the 40 s row's member 1;
         // @engine-architect and @fable-reviewer): the fold's mark at its frame is the authority where it has one, the
@@ -3775,6 +3780,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // (@neon-reviewer's L4 on F1b) As the live step's records are.
         self.trim_sig_heads();
+        // The replaced line may be wrong from any frame above the recheck's. Not only where `changed` says it was: with a
+        // late entry on board, the frames from that entry up weren't compared. A recheck that compared them all and found
+        // no difference ended above, as a twin.
+        let rechecked = self.recheck.as_ref().map(|r| r.at).filter(|_| rechecking);
         if rechecking {
             self.end_recheck(changed, false);
         }
@@ -3814,13 +3823,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // The kept line's span ends at this T: above it the copy's state replaces it (@neon-reviewer's Low on (ii)).
         self.kept_line = self.kept_line.map(|(from, end)| (from, end.min(t))).filter(|(from, end)| from < end);
         self.ring.truncate_after(t);
-        // The check during play's repair: the replaced line's states below T hold what the copy's do by their vectors, and
-        // are wrong. The copy's own go in below.
-        if let Some(from) = self.play.repaired(self.rerun_followup) {
-            self.rerun_states.retain(|f, _| *f <= from);
-            let pins = self.ring.pinned();
-            self.ring.pin(pins.into_iter().filter(|p| *p <= from || *p >= t));
-            self.ring.drop_range(Frame(from.0 + 1), t);
+        // The check during play's repair, or a recheck's.
+        let repaired = self.play.repaired(self.rerun_followup);
+        if let Some(from) = [repaired, rechecked].into_iter().flatten().min() {
+            self.drop_wrong_line(from, t);
         }
         if history.is_some() {
             // (M2 A4) Below T only the job's line is kept: the old line's keys go, T's own too (`keyframe` makes it
@@ -4141,6 +4147,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
         }
         self.ring.drop_range(Frame(f.0 + 1), self.floor_frame());
+    }
+
+    /// A swap at `t` replaces a line that may be wrong from any frame above `from`, whatever made it so. No entry changed,
+    /// so the states kept of that line still name the right entries, and the base rule would take them: a later change
+    /// would bring the wrong world back, and a member asking for a world could be given one. All of them go, one being
+    /// served too (its asker is told it isn't held, and asks another member) and what a hold under way makes of one
+    /// ([`HoldAt::Stale`]). The copy's own states, T's among them, go in after this.
+    fn drop_wrong_line(&mut self, from: Frame, t: Frame) {
+        self.rerun_states.retain(|f, _| *f <= from);
+        self.derived.retain(|f, _| *f <= from);
+        self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
+        let pins = self.ring.pinned();
+        self.ring.pin(pins.into_iter().filter(|p| *p <= from || *p >= t));
+        self.ring.drop_range(Frame(from.0 + 1), t);
+        self.live.retain(|f, _| *f <= from || *f >= t);
+        self.held.retain(|_, s| s.frame <= from);
+        if self.hold_job.is_some() || self.hold_answer.is_some() {
+            self.cancel_hold();
+            self.hold_answer = Some((HoldAt::Stale, self.epoch));
+        }
     }
 
     /// The frames of the derived states, oldest first (P2).
@@ -6919,8 +6945,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// `HoldAt::NotYet` (an ask that waited for the set cursor, whose bound has since fallen below its `at_least`:
     /// design-reviewer's M1, carried rather than read as `NotHeld`), or `HoldAt::Nothing` (every base failed and no
     /// cheaper candidate passed; the donor refuses `NotHeld`). A running job's result or a stored answer from before an
-    /// import (another physics epoch) is discarded: `HoldAt::Stale`, a `Held` included (its state may be the line the
-    /// import replaced), so the embedding holds again at each waiter's bounds rather than refuse it (F5 piece 4).
+    /// import (another physics epoch) or a recheck's swap is discarded: `HoldAt::Stale`, a `Held` included (its state may
+    /// be the line the import or the swap replaced), so the embedding holds again at each waiter's bounds rather than refuse it (F5 piece 4).
     pub fn hold_done(&mut self) -> Option<HoldAt> {
         if let Some((answer, epoch)) = self.hold_answer.take() {
             return Some(if epoch == self.epoch { answer } else { HoldAt::Stale });

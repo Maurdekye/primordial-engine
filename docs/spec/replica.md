@@ -1318,6 +1318,14 @@ pe-replica puts the physics into it in two places, both written at each cut fram
   - **What still takes a root elsewhere:** a cut at or below the frame
     a take's diff has pinned; and a line with L4's masked jobs on (14.1). A recheck alone compares the root at its swap
     from the keyframe there.
+    Every recheck's swap drops every state kept of the replaced line above its frame, whatever may have made it wrong:
+    keyframes, derived states, earlier copies' states, live roots and held states. No entry changed, so their vectors
+    still fit, and a late input would start from one and bring the wrong world back. A serve of such a state ends (its
+    asker is told `NotHeld`), and a hold under way answers `Stale`. A recheck alone that compared and found no difference
+    swaps nothing in, and drops nothing. The tail stays at or below the recheck's frame until it ends, so it never rests
+    on such a state [V `live_check/tests.rs`'s `a_corrected_recheck_leaves_no_state_of_the_wrong_line`,
+    `a_recheck_with_a_late_input_on_board_leaves_none_either`, `a_recheck_ends_the_serve_and_the_hold_of_a_wrong_state`,
+    `the_tail_never_rests_on_a_state_a_recheck_may_drop`].
   - Off by default in `ReplicaConfig::new`, for the rows that compare a history's roots at every cut.
     `PE_SKIP_REPLAY_ROOTS=0` turns it off in pe-app, with E3.
 - **A root at a cut** (`root_at_cut`, 8; since F6's cut retirement, 2026-12-17, `ReplicaImpl::root_of_cut`, and the

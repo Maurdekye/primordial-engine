@@ -264,6 +264,104 @@ fn a_difference_with_no_re_runs_is_kept_as_lost() {
     assert!(s.live.rerun_lost.is_some());
 }
 
+/// To `now` with no check and nothing masked, as shipped, a state kept every cut, and ball `BALL` where it shouldn't be
+/// from 210 on. The horizon trails by `trails`.
+fn wrong_unchecked(now: u64, trails: u64) -> Scene {
+    let mut s = scene();
+    s.live.play.run = None;
+    s.live.config.kept.every = CUT;
+    s.source.trails = Some(trails);
+    s.run(1, 209);
+    let before = s.body(BALL);
+    s.push(210 - LATE, BALL);
+    s.advance(210);
+    s.leave_out(BALL, before);
+    s.run(211, now);
+    s
+}
+
+/// A recheck finds my state wrong, with no entry missing: no state of the wrong line stays, or a late input would start
+/// from one and bring the wrong world back.
+#[test]
+fn a_corrected_recheck_leaves_no_state_of_the_wrong_line() {
+    let mut s = wrong_unchecked(300, 250);
+    s.live.recheck(Frame(198), &s.source).expect("a base below");
+    let mut wrong: Vec<Frame> = Vec::new();
+    while s.live.reruns().swaps == 0 {
+        wrong = s.live.derived_states();
+        assert!(s.now < 440, "no swap");
+        s.advance(s.now + 1);
+    }
+    assert!(s.live.recheck.as_ref().is_some_and(|r| r.status.done && r.status.changed));
+    let own = |f: Frame| s.live.rerun_states.contains_key(&f);
+    let at = wrong.into_iter().rfind(|&f| f > Frame(210) && !own(f) && !own(Frame(f.0 + 1)));
+    let at = at.expect("a derived state of the wrong line");
+    let left: Vec<Frame> = s.live.derived_states().into_iter().filter(|f| *f > Frame(198)).collect();
+    s.late_from_a_kept_state(at.0 + 1);
+    assert_eq!(left, [], "derived states of the wrong line");
+}
+
+/// With a late input on board, no signature frame lies below it, so the recheck compares nothing and can't say that the
+/// state was wrong: the states of the replaced line go all the same.
+#[test]
+fn a_recheck_with_a_late_input_on_board_leaves_none_either() {
+    let mut s = wrong_unchecked(300, 250);
+    s.live.recheck(Frame(198), &s.source).expect("a base below");
+    s.pusher = EntryBuilder::new(&TestKeys::new(5, 2), 1);
+    s.push(228, 3);
+    s.until_swaps(1);
+    let status = s.live.recheck.as_ref().expect("a recheck").status;
+    assert!(status.done && !status.changed && !status.failed, "nothing compared: {status:?}");
+    let left: Vec<Frame> = s.live.derived_states().into_iter().filter(|f| *f > Frame(198)).collect();
+    assert_eq!(left, [], "derived states of the wrong line");
+    s.advance(s.now + 1);
+    let [whole, live] = s.whole();
+    assert_eq!(live, whole);
+}
+
+/// A state of the wrong line held to serve a member goes with the others, and so does what a hold under way makes of one:
+/// its asker is held for again.
+#[test]
+fn a_recheck_ends_the_serve_and_the_hold_of_a_wrong_state() {
+    let mut s = wrong_unchecked(300, 250);
+    let (f, root, _) = s.live.hold_at(Frame(290), &s.source).expect("a state to serve");
+    assert!(f > Frame(210), "a wrong one: {f:?}");
+    s.live.set_served(&[root]);
+    s.live.recheck(Frame(198), &s.source).expect("a base below");
+    while s.live.reruns().swaps == 0 {
+        assert!(s.live.tree(&root).is_some(), "served until the swap");
+        assert!(s.now < 440, "no swap");
+        // As a job, or an answer nobody has taken: made of a state of this line.
+        s.live.hold_answer = Some((HoldAt::Held(f, root, Vec::new()), s.live.epoch));
+        s.advance(s.now + 1);
+    }
+    assert!(s.live.tree(&root).is_none(), "no longer served");
+    assert_eq!(s.live.hold_done(), Some(HoldAt::Stale));
+    assert_eq!(s.live.hold_done(), None, "answered once");
+}
+
+/// The horizon passes the first wrong state while the recheck runs: the tail doesn't rest on that state, which goes, and
+/// a late input just above the horizon finds a base.
+#[test]
+fn the_tail_never_rests_on_a_state_a_recheck_may_drop() {
+    let mut s = wrong_unchecked(320, 120);
+    s.live.recheck(Frame(198), &s.source).expect("a base below");
+    // From here on it trails by less, so it passes that state well before the recheck comes near the present.
+    s.source.trails = Some(90);
+    let mut passed = false;
+    while s.live.reruns().swaps == 0 {
+        let h = s.live.horizon.expect("a horizon");
+        passed = s.live.derived_states().iter().any(|f| *f > Frame(210) && *f <= h);
+        assert!(s.live.tail() <= Frame(198), "the tail at {:?}", s.live.tail());
+        assert!(s.now < 440, "no swap");
+        s.advance(s.now + 1);
+    }
+    assert!(passed, "the horizon passed a wrong state");
+    let h = s.live.horizon.expect("a horizon");
+    s.late_from_a_kept_state(h.0 + 3);
+    assert!(s.live.rerun_lost.is_none());
+}
+
 /// A change below the base ends it. The new one has unproven rollbacks behind it, and is counted.
 #[test]
 fn a_change_below_the_base_takes_a_new_one() {
