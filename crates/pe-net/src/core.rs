@@ -451,7 +451,7 @@ fn game_of(
 /// `T_rdv` and `R_rdv`: at most `R_rdv` rendezvous records from one peer per `T_rdv` (6.7).
 const T_RDV: Duration = Duration::from_secs(10);
 const R_RDV: u32 = 64;
-/// The most mesh and rendezvous dials (addresses) queued or under way at once (6.7).
+/// The mesh and rendezvous dials (addresses) queued or under way past which a rendezvous record adds none (6.7).
 const MAX_RDV_DIALS: usize = 64;
 
 /// Session tags kept before a rendezvous record's makes room ([`Core::tags`]): far more than a session has members.

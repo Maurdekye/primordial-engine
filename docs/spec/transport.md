@@ -1144,8 +1144,10 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
     under way: a joiner is always dialling the ones its welcome lists when the introduction arrives, and those are
     often only the member's addresses at home, while the introduction names the one that works [V:
     `a_joiner_takes_an_introduction_while_it_dials_the_member_s_listed_address`];
-  - at most `N_rdv_dials` mesh and rendezvous dials (addresses) queued or under way at once; past that, the
-    rest of a record is dropped;
+  - a record's dials (addresses) are taken only while fewer than `N_rdv_dials` mesh and rendezvous dials are queued or
+    under way; past that, the rest of a record is dropped. The mesh's own dials count but aren't held to it: a joining
+    machine dials the members it has no link to, for a minute, at what its welcome lists and where they were
+    introduced, the newest 16 of those per member;
   - more than `R_rdv` records from one peer within `T_rdv` is a protocol fault, dropped ones included.
   - These bound the harm but don't remove it: a member can still fill the shared dial budget with dead
     addresses for made-up keys every `T_rdv`, delaying real introductions. Members are trusted in M1; M3
@@ -1612,7 +1614,7 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_stagger` | 0.25 s | Gap between dials to an invite's addresses |
 | `T_welcome` | 10 s | Longest from confirmation to the first Up before the connection is closed (6.4) |
 | `R_rdv` / `T_rdv` | 64 / 10 s | Most rendezvous records from one peer per window (6.7) |
-| `N_rdv_dials` | 64 | Most mesh and rendezvous dials queued or under way (6.7) |
+| `N_rdv_dials` | 64 | Mesh and rendezvous dials queued or under way past which a record adds none (6.7) |
 | `T_reply` | 3 s | No answer before the joiner shows a reply code |
 | `T_keepalive` | 0.25 s | QUIC PING after this long with nothing received; an outage's probe (6.5) |
 | `T_trip` | max(0.3 s, 3 × srtt) | No acknowledgement with packets in flight before the outage probe opens the window (6.5) |

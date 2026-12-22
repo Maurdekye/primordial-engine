@@ -1983,7 +1983,7 @@ pub const MESH_GAP: Duration = Duration::from_secs(2);
 /// The peers a joining machine was introduced to, and at which addresses (transport.md 6.7, "Joiners let in together"):
 /// another joiner let in beside it is in no welcome it ever got, so this is the only place its address comes from. An
 /// address is dialled only once this machine's own fold has its key among the members, and the dial is pinned to that
-/// key: an introduction makes nobody a member. At most [`MAX_HELD`] keys (a record names at most 16 addresses), and
+/// key: an introduction makes nobody a member. At most [`MAX_HELD`] keys, each with at most [`MAX_MET`] addresses, and
 /// gone when the mesh ends (@engine-architect).
 #[derive(Debug, Default)]
 struct Met {
@@ -1991,6 +1991,9 @@ struct Met {
     /// Who introduced whom, for the hook to judge once it has a fold: `(by, peer)`.
     by: Vec<(MemberKey, MemberKey)>,
 }
+
+/// The most addresses kept for one peer introduced to a joining machine, as many as one record names.
+const MAX_MET: usize = 16;
 
 impl Met {
     /// Keep `l` if it is an introduction, and log it otherwise: the join thread's, before there is a hook.
@@ -2006,10 +2009,19 @@ impl Met {
         }
     }
 
-    /// Keep `peer`'s addresses: the latest named ones, for at most [`MAX_HELD`] keys.
+    /// Keep `peer`'s addresses, for at most [`MAX_HELD`] keys: the ones just named first, then those named before, the
+    /// newest [`MAX_MET`] in all. Each member names a peer where it sees it, so one on the peer's own network names an
+    /// address that works for nobody else: it must not push out the one that does (@shader-lang's Medium).
     fn keep(&mut self, peer: MemberKey, addrs: &[SocketAddr]) {
         if !addrs.is_empty() && peer != DEV_MEMBER && (self.addrs.len() < MAX_HELD || self.addrs.contains_key(&peer)) {
-            self.addrs.insert(peer, addrs.to_vec());
+            let met = self.addrs.entry(peer).or_default();
+            let mut kept: Vec<SocketAddr> = Vec::new();
+            for a in addrs.iter().chain(met.iter()) {
+                if kept.len() < MAX_MET && !kept.contains(a) {
+                    kept.push(*a);
+                }
+            }
+            *met = kept;
         }
     }
 }
@@ -3669,6 +3681,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(hook.book[&b.me].len(), 1, "the book, and so the welcomes D sends, hold what B lists");
+    }
+
+    /// (@shader-lang's Medium) Two members introduce B: the one that let it in, where the Internet reaches it, then one
+    /// on B's own network, at its address there. The mesh dials the first too. Red with the latest introduction alone
+    /// kept: the mesh only ever dialled B's address at home. At most [`MAX_MET`] are kept, the newest.
+    #[test]
+    fn a_second_introduction_keeps_the_address_the_first_one_named() {
+        let (d, mut b, mut hook, _node) = awaiting_donor(false);
+        let home: SocketAddr = "192.0.2.8:24642".parse().unwrap();
+        hook.met.keep(b.me, &b.addrs);
+        hook.met.keep(b.me, &[home]);
+        hook.met.keep(b.me, &[home]);
+        assert_eq!(hook.met.addrs[&b.me][..2], [home, b.addrs[0]], "the newest first, each once");
+        hook.tick_mesh(&[d.me, b.me]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !b.handle.events().iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == d.me)) {
+            assert!(Instant::now() < until, "D never dialled B where the first introduction named it");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let many: Vec<SocketAddr> = (0..20u16).map(|p| SocketAddr::new(home.ip(), 30_000 + p)).collect();
+        hook.met.keep(b.me, &many);
+        assert_eq!(hook.met.addrs[&b.me], many[..MAX_MET]);
     }
 
     /// (@shader-lang) An import longer than [`MESH_FOR`]: the mesh and the addresses D was told outlast it, and once D's
