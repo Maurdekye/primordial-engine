@@ -4797,8 +4797,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// The scratch records a step with `live = false` keeps, cleared (S7 row 4b: the off-loop copy reads none).
     /// This state's world save and physics image, for a re-run copy's own kept states (P3).
+    /// The image keeps no marks ([`WorldImage::forget_marks`]): a copy makes no grouped save against an earlier one, and
+    /// a swap hands the image over, where they would keep the base keyframe's groups alive after the ring let them go.
     pub(crate) fn save_state(&mut self) -> Option<(W::Saved, WorldImage)> {
-        let image = self.physics.save_image().ok()?;
+        let mut image = self.physics.save_image().ok()?;
+        image.forget_marks();
         Some((self.world.save(), image))
     }
 
@@ -12024,6 +12027,17 @@ mod f6e_tests {
             live.advance(Frame(p), &mut s);
         }
         (live, s, b)
+    }
+
+    /// The states a swap hands over keep no write marks (@neon-reviewer's second Low on ring-marks): they would keep the
+    /// base keyframe's group images alive after the ring let them go. Red (`save_state` keeps them): every state has them.
+    #[test]
+    fn the_states_a_swap_hands_over_keep_no_marks() {
+        let (live, ..) = swapping_donor();
+        assert!(!live.rerun_states.is_empty(), "the swapped-in copy's states");
+        let marked: Vec<Frame> =
+            live.rerun_states.iter().filter(|(_, s)| s.image.has_marks()).map(|(f, _)| *f).collect();
+        assert!(marked.is_empty(), "marks kept at {marked:?}");
     }
 
     /// (S2 v1.37, the stuck-donor join; coordinator's ruling (B), fable's conditions) A join ask whose window lies in a
