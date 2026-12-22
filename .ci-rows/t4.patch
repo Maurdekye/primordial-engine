@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/dynamic_tree/moved.rs b/crates/box3d-fork/src/dynamic_tree/moved.rs
+index b657c865be34fc52e71f783e9f6ab8f3a2e7379e..cc471931dcf1a56aaabdc02386a9d0b12ed16927 100644
+--- a/crates/box3d-fork/src/dynamic_tree/moved.rs
++++ b/crates/box3d-fork/src/dynamic_tree/moved.rs
+@@ -212,7 +212,7 @@ impl DynamicTree {
+         }
+ 
+         let mut pairs = std::mem::take(&mut self.pair_buffer);
+-        let few = self.moved_pairs(&mut pairs, (self.node_end as usize / 2 / super::MANY).max(1));
++        let few = self.moved_pairs(&mut pairs, 0);
+         self.gone_over += pairs.len() as u64;
+         if few {
+             for &pair in pairs.iter().rev() {

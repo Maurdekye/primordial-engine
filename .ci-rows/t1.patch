@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/dynamic_tree/rebuild.rs b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+index 0f13257f26aaa9f63fd57a0e9ae993e788938c4d..b5fda05cda3350610bacdf72d4cdca747cc2e72a 100644
+--- a/crates/box3d-fork/src/dynamic_tree/rebuild.rs
++++ b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+@@ -384,7 +384,7 @@ impl DynamicTree {
+     /// Primordial Engine fork: [`Self::rebuild`] of the stale parts, in place if they're few (the top of this file). An
+     /// unordered tree with nothing moved is left as it is.
+     pub(crate) fn rebuild_moved(&mut self) -> i32 {
+-        self.rebuild_with(false, Some(MANY))
++        self.rebuild_with(false, None)
+     }
+ 
+     /// [`Self::rebuild_moved`] with `in_place`, else [`Self::rebuild`]: in place while fewer than one in that many of

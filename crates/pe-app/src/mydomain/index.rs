@@ -405,10 +405,12 @@ pub(crate) fn browse_entries(tab: &super::BrowseTab) -> Listed {
                 super::Glyph::Folder => Kind::Folder,
                 super::Glyph::Other => Kind::Other,
             };
-            let too_large = matches!(i.key, Key::Browsed(_, r) if tab.unplaceable.contains(&r));
-            let take_out = match &tab.ended {
-                Some(why) => Err(why.clone()),
-                None if too_large => Err(format!("The {} is too large to take out here", i.name)),
+            let unplaceable = match i.key {
+                Key::Browsed(_, r) => tab.unplaceable(r, &i.name),
+                _ => None,
+            };
+            let take_out = match tab.ended.clone().or(unplaceable) {
+                Some(why) => Err(why),
                 None if tab.taking => Err(format!("A take-out from {} is under way", tab.label)),
                 None => Ok(()),
             };

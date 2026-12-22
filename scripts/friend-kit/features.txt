@@ -3,3 +3,6 @@
 # Audio trial on (docs/steam-audio-trial.md, on main from 8d21bffe). Both builders then run its audit and need Valve's
 # library in PE_KIT_EXTRA.
 steam-audio-trial
+# AAC sound in M4A files (pe-app/Cargo.toml): the user, 2026-12-22, "Everything". AAC carries patent licences, so taking this
+# line out is how a release ships without it.
+aac

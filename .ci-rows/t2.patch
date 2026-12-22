@@ -1,0 +1,12 @@
+diff --git a/crates/box3d-fork/src/dynamic_tree/rebuild.rs b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+index 0f13257f26aaa9f63fd57a0e9ae993e788938c4d..be172d5fb9d71934c6ecc6ee04e57e8d137dc1dc 100644
+--- a/crates/box3d-fork/src/dynamic_tree/rebuild.rs
++++ b/crates/box3d-fork/src/dynamic_tree/rebuild.rs
+@@ -226,7 +226,6 @@ impl DynamicTree {
+         } else {
+             let pair = leaf.left_child() as usize;
+             self.parents[pair] = new_index;
+-            self.parents[pair + 1] = new_index;
+         }
+     }
+ 

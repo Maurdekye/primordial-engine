@@ -57,8 +57,8 @@ pub struct Transaction {
     pub blobs: Vec<BlobRef>,
     /// The bytes of the blobs the ops introduce that travel in the entry (3.4, [`crate::inline::is_carried`]),
     /// inside the signed entry: inline-class ones (1 to 256 bytes) and carried simulation ones (to 960 KiB), in one
-    /// list in ascending order of hash. Apply refuses a blob no op introduces, inline-class bytes over 2 KiB in all
-    /// ([`crate::inline::MAX_INLINE_BYTES`]; pe-api's 1 KiB first) and carried bytes over 960 KiB
+    /// list in ascending order of hash. Apply refuses a blob no op introduces, inline-class bytes over 16 KiB in all
+    /// ([`crate::inline::MAX_INLINE_BYTES`]; pe-api's 8 KiB first) and carried bytes over 960 KiB
     /// ([`crate::inline::MAX_CARRIED_BYTES`]; pe-api's 768 KiB first).
     pub inline: Vec<Vec<u8>>,
 }
@@ -109,6 +109,13 @@ pub struct Row {
     pub component: ComponentId,
     pub instance: u16,
     pub bytes: Vec<u8>,
+}
+
+impl Row {
+    /// `row`, the first instance of its component.
+    pub fn of<T: pe_sim::Component>(row: &T) -> Row {
+        Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(row).to_vec() }
+    }
 }
 
 /// The asset a `CommitScript` commits to (7.9; @coordinator-opus): an existing asset, or a new one

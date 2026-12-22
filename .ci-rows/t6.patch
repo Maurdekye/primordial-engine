@@ -1,0 +1,13 @@
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index e18b3f24333a83e0d9d87ced4ffb2c8947031ffc..ef4ac7a91c72db839225af3e888a1e08511587e2 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -1377,7 +1377,7 @@ pub fn build_for_row(
+             Err(e) => fail(e.reason(), None, e.to_string()),
+         };
+         match err.reason {
+-            FailReason::Local if locals < LOCAL_RETRIES => {
++            FailReason::Local | FailReason::Cap if locals < LOCAL_RETRIES => {
+                 locals += 1;
+                 // The last retry starts clean: a corrupt artifact (a half-written rlib after a killed build) fails
+                 // the same way every time it is reused (@shader-reviewer's Low 2 on v9-r1).

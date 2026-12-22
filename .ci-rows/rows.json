@@ -1,0 +1,311 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d788c010c2d5b42702471c736e126f9fa15b5f40",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "--",
+    "dynamic_tree::",
+    "broad_phase"
+   ],
+   "fails": [
+    "a_step_goes_over_what_moved_and_not_the_tree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d788c010c2d5b42702471c736e126f9fa15b5f40",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "search_tree"
+   ],
+   "fails": [
+    "a_step_goes_over_the_nodes_of_what_moves",
+    "a_world_restored_between_such_steps_goes_on_alike"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5680b17d6e7352a6cc55d7cad3c6b606f76c9510",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "--",
+    "dynamic_tree::",
+    "broad_phase"
+   ],
+   "fails": [
+    "a_step_goes_over_what_moved_and_not_the_tree",
+    "a_rebuild_in_place_leaves_the_shape_a_whole_one_does"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5680b17d6e7352a6cc55d7cad3c6b606f76c9510",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "search_tree"
+   ],
+   "fails": [
+    "a_step_goes_over_the_nodes_of_what_moves",
+    "a_world_restored_between_such_steps_goes_on_alike"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ef708b6f661155d1cfb297225ad326ce194d9fb9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "--",
+    "dynamic_tree::",
+    "broad_phase"
+   ],
+   "fails": [
+    "a_rebuild_in_place_leaves_the_shape_a_whole_one_does"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ef708b6f661155d1cfb297225ad326ce194d9fb9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "search_tree"
+   ],
+   "fails": [
+    "a_step_goes_over_the_nodes_of_what_moves",
+    "a_world_restored_between_such_steps_goes_on_alike"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b83dc41dff85ded9f973115cad8adcfd881eb02d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "--",
+    "dynamic_tree::",
+    "broad_phase"
+   ],
+   "fails": [
+    "a_step_goes_over_what_moved_and_not_the_tree"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b83dc41dff85ded9f973115cad8adcfd881eb02d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "search_tree"
+   ],
+   "fails": [
+    "a_step_goes_over_the_nodes_of_what_moves"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "baca8fa7042838d928b45c6e0aba9df344c31336",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "box3d-rust",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "baca8fa7042838d928b45c6e0aba9df344c31336",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--release"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6e85b478c4888b72e7e6f30ea7f5c7849a6c8d2a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_past_the_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3fa3971108fcaf84213b481b7fce06a190dc992d",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_past_the_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2c1c10b6b6f802dabf97b906b5c6654c07a68771",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "build::tests::a_build_ends_with_the_engine"
+   ],
+   "fails": [
+    "a_build_ends_with_the_engine"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ca4599b325b78f4389a69299e3da3d0d83692ce2",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_that_prints_past_its_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "baca8fa7042838d928b45c6e0aba9df344c31336",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--test",
+    "hostile"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "baca8fa7042838d928b45c6e0aba9df344c31336",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--test",
+    "hostile"
+   ],
+   "patch": null
+  }
+ ]
+}
