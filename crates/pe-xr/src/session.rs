@@ -178,6 +178,8 @@ pub struct XrSession<B: Backend> {
     moves: Option<Arc<MoveRing>>,
     /// A recentre's correction, applied to every pose read (spec 3.2).
     space: SpaceCorrection,
+    /// Events polled inside a frame, for the next step's drain.
+    held_events: std::collections::VecDeque<XrEvent>,
     /// The sink's world at the last frame ([`FrameSink::world`]).
     world: u64,
     /// Whether the first focused frame's locomotion actions were logged (a runtime that left them unbound shows here).
@@ -232,6 +234,7 @@ impl<B: Backend> XrSession<B> {
             locomotion: MoveState::default(),
             moves: None,
             space: SpaceCorrection::default(),
+            held_events: Default::default(),
             world: 0,
             moves_logged: false,
             last_display_time: None,
@@ -417,10 +420,13 @@ impl<B: Backend> XrSession<B> {
         }
         // Step 0: drain the events.
         loop {
-            let ev = match self.backend.poll_event() {
-                Ok(Some(ev)) => ev,
-                Ok(None) => break,
-                Err(e) => return self.fail(e),
+            let ev = match self.held_events.pop_front() {
+                Some(ev) => ev,
+                None => match self.backend.poll_event() {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break,
+                    Err(e) => return self.fail(e),
+                },
             };
             let r = match ev {
                 XrEvent::StateChanged(s) => self.on_state(s),
@@ -429,9 +435,7 @@ impl<B: Backend> XrSession<B> {
                     Ok(())
                 }
                 XrEvent::ReferenceSpaceChangePending(change) => {
-                    // Corrected from its change time on (spec 3.2), so the hands don't jump.
-                    self.counters.recentres += 1;
-                    self.space.on_change(change);
+                    self.space_change(change);
                     Ok(())
                 }
                 XrEvent::InteractionProfileChanged => {
@@ -473,6 +477,12 @@ impl<B: Backend> XrSession<B> {
             Err(e @ (XrError::SessionLost | XrError::InstanceLost)) => self.fail(e),
             Err(e) => self.survive(e, progress),
         }
+    }
+
+    /// The reference space is changing: corrected from its change time on (spec 3.2), so the hands don't jump.
+    fn space_change(&mut self, change: crate::space::SpaceChange) {
+        self.counters.recentres += 1;
+        self.space.on_change(change);
     }
 
     /// Close a frame that failed with an error other than a loss, and end the session only if frames have been failing
@@ -540,28 +550,30 @@ impl<B: Backend> XrSession<B> {
             }
         }
 
+        // Most of a frame passes in the wait, so a recentre usually falls in it: its event is taken before the head is
+        // located, or the jump would be shown for a frame (@engine-architect's M2). The other events keep their place
+        // for the next step's drain.
+        while let Some(ev) = self.backend.poll_event()? {
+            match ev {
+                XrEvent::ReferenceSpaceChangePending(change) => self.space_change(change),
+                other => self.held_events.push_back(other),
+            }
+        }
         // A recentre's correction (spec 3.2): the changes due at this display time apply before any pose is read, and
         // its yaw goes into this frame's heading, in the same sample as the corrected head and hands.
-        let applied_before = {
-            let c = self.space.counters;
-            c.by_pose + c.by_head + c.unmeasured
-        };
         let applied = self.space.frame(timing.predicted_display_time, self.backend.head(timing.predicted_display_time));
         if applied.yaw != 0.0 {
             self.locomotion.turn_by(applied.yaw);
         }
-        if applied.unmeasured {
-            // Not measurable, and the head jumped: the jump goes through, so the hands say so.
+        if applied.mark_hands {
+            // The poses jump in this frame ([`crate::space::Applied::mark_hands`]), so the hands say so.
             for h in &mut self.hands {
                 h.recentre();
             }
         }
         self.counters.recentre = self.space.counters;
-        if let Some(note) = applied.first {
-            // The first change applied this frame, numbered as it (@chunks-reviewer's nit).
-            if let Some(line) = self.diag.space_change(applied_before + 1, &note) {
-                diag::emit(&line);
-            }
+        if let Some(line) = applied.note.and_then(|n| self.diag.space_change(&n)) {
+            diag::emit(&line);
         }
 
         // Step 3: actions and hands, whether or not this frame is drawn.

@@ -235,8 +235,9 @@ fn a_recentre_keeps_the_hands_continuous_and_turns_the_heading_in_the_same_frame
     let to_new = RigPose { position: [-r[0], -r[1], -r[2]], orientation: back };
     let hand = RigPose { position: [0.2, 1.0, -0.3], orientation: [0.0, 0.0, 0.0, 1.0] };
     let head = RigPose { position: [0.1, 1.6, 0.05], orientation: [0.0, 0.0, 0.0, 1.0] };
-    // By the event's pose, then (poseValid false) by the head across the change time.
-    for previous in [Some(jump), None] {
+    // By the event's pose, then (poseValid false) by the head across the change time, then as SteamVR does it: no
+    // pose, everything located in the new space at once, and a change time before the display time by the lead.
+    for (previous, at_once) in [(Some(jump), false), (None, false), (None, true)] {
         let change = Rc::new(Cell::new(i64::MAX));
         let located =
             move |c: &Rc<Cell<i64>>, at: HostTime, p: RigPose| if at.0 >= c.get() { compose(to_new, p) } else { p };
@@ -263,9 +264,9 @@ fn a_recentre_keeps_the_hands_continuous_and_turns_the_heading_in_the_same_frame
         let t0 = shown_time(&s);
         let (h0, m0) = (ring.hand_at(Hand::Right, t0).unwrap(), moves.move_at(t0).unwrap());
         // From the next frame on, the runtime locates everything in the new space.
-        change.set(t0.0 + 1);
-        s.backend_mut()
-            .push(XrEvent::ReferenceSpaceChangePending(SpaceChange { change_time: HostTime(t0.0 + 1), previous }));
+        change.set(if at_once { i64::MIN } else { t0.0 + 1 });
+        let change_time = if at_once { s.backend().now_for_test() } else { HostTime(t0.0 + 1) };
+        s.backend_mut().push(XrEvent::ReferenceSpaceChangePending(SpaceChange { change_time, previous }));
         run(&mut s, &mut k, 1);
         let t1 = shown_time(&s);
         let (h1, m1) = (ring.hand_at(Hand::Right, t1).unwrap(), moves.move_at(t1).unwrap());
@@ -287,6 +288,36 @@ fn a_recentre_keeps_the_hands_continuous_and_turns_the_heading_in_the_same_frame
         assert_eq!((s.counters.recentre.by_pose, s.counters.recentre.by_head), by);
         no_violations(&s);
     }
+}
+
+/// Most of a frame passes in `wait_frame`: a recentre in it is corrected in that same frame, so nothing shows it, and
+/// another event polled then waits for the next step.
+#[test]
+fn a_recentre_during_the_wait_is_corrected_in_the_same_frame() {
+    use crate::space::{SpaceChange, compose, yaw_quat};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let jump = RigPose { position: [1.0, 0.0, 0.5], orientation: yaw_quat(60f64.to_radians()) };
+    let head = RigPose { position: [0.1, 1.6, 0.05], orientation: [0.0, 0.0, 0.0, 1.0] };
+    let jumped = Rc::new(Cell::new(false));
+    let j = jumped.clone();
+    let rt = FakeRuntime::new().started().heads(move |_| Some(if j.get() { compose(jump, head) } else { head }));
+    let (mut s, ring) = session(rt);
+    let mut k = sink();
+    run(&mut s, &mut k, 4);
+    let before = ring.hand_at(Hand::Left, shown_time(&s)).unwrap().discontinuity;
+    jumped.set(true);
+    let change_time = s.backend().now_for_test();
+    // Not there to the drain before the wait, only to the poll after it.
+    s.backend_mut().push_in_next_wait(XrEvent::EventsLost(2));
+    s.backend_mut()
+        .push_in_next_wait(XrEvent::ReferenceSpaceChangePending(SpaceChange { change_time, previous: None }));
+    run(&mut s, &mut k, 1);
+    assert_eq!((s.counters.recentre.by_head, s.counters.events_lost), (1, 0));
+    assert_eq!(ring.hand_at(Hand::Left, shown_time(&s)).unwrap().discontinuity, before, "never shown jumped");
+    run(&mut s, &mut k, 1);
+    assert_eq!(s.counters.events_lost, 2, "the other event, in the next step");
+    no_violations(&s);
 }
 
 #[test]
@@ -487,7 +518,19 @@ fn losses_end_the_session_as_what_they_are() {
     let rt = FakeRuntime::new().started().failing(Op::PollEvent, 2, XrError::InstanceLost);
     let (mut s, _) = session(rt);
     let steps = run(&mut s, &mut sink(), 4);
-    assert_eq!(steps[2], Step::Ended(EndReason::InstanceLost));
+    assert_eq!(steps[1], Step::Ended(EndReason::InstanceLost));
+    no_violations(&s);
+}
+
+/// The poll after the wait fails once: the begun frame is closed with no layer, and the session goes on.
+#[test]
+fn a_failed_poll_inside_a_frame_costs_that_frame_only() {
+    let rt = FakeRuntime::new().started().failing(Op::PollEvent, 3, XrError::Other("XR_ERROR_RUNTIME_FAILURE".into()));
+    let (mut s, _) = session(rt);
+    let steps = run(&mut s, &mut sink(), 6);
+    assert!(steps.iter().all(|x| *x == Step::Frame), "{steps:?}");
+    assert_eq!(s.counters.frame_errors, 1);
+    assert_eq!(s.backend().count(&Call::EndFrame(Layers::None)), 1);
     no_violations(&s);
 }
 
