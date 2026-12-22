@@ -406,6 +406,20 @@ fn first_file(d: &Path, deep: u32) -> Option<PathBuf> {
         .or_else(|| if deep == 0 { None } else { folders.iter().find_map(|f| first_file(f, deep - 1)) })
 }
 
+/// Whether a packet comes within half a second. It looks again and again: a receive that gives up after a time of its own can
+/// still write into this program's memory later, on Windows (pe-net's udp.rs).
+fn arrives(udp: &UdpSocket) -> bool {
+    let until = Instant::now() + Duration::from_millis(500);
+    loop {
+        match udp.recv(&mut [0; 8]) {
+            Ok(_) => return true,
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => panic!("the port failed: {e}"),
+            Err(_) if Instant::now() >= until => return false,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 fn no_network() {
     // In the lesser container Windows' socket library doesn't even load, which says nothing about a program that brings its
     // own. In the ordinary one it does, and what refuses is the container.
@@ -422,15 +436,14 @@ fn no_network() {
     assert!(said.contains(code), "not refused: {said}");
     println!("  {outside} {l:?}: {}", said.trim());
     let udp = UdpSocket::bind("127.0.0.1:0").expect("a port");
-    udp.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    udp.set_nonblocking(true).unwrap();
     let to = udp.local_addr().unwrap().to_string();
     // Sending may look as if it worked: what counts is whether it arrives.
-    let mut b = [0; 8];
     attempt(&["udp", &to], nothing(), NONE);
-    assert!(udp.recv(&mut b).is_ok(), "nothing arrives without a sandbox either");
+    assert!(arrives(&udp), "nothing arrives without a sandbox either");
     for l in std::iter::once(&ALL).chain(layers) {
         let (said, _) = attempt(&["udp", &to], nothing(), *l);
-        assert!(udp.recv(&mut b).is_err(), "a packet got out past {l:?}");
+        assert!(!arrives(&udp), "a packet got out past {l:?}");
         println!("  udp {l:?}: {}", said.trim());
     }
 }
