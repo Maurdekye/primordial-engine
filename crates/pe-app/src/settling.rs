@@ -96,7 +96,10 @@ impl Settling {
                 AgreeEvent::Equivocation { author, .. } | AgreeEvent::BrokenPromise { author, .. } => {
                     self.proven.insert(author);
                 }
-                AgreeEvent::Left { member, undone: false, .. } | AgreeEvent::Kicked { member, undone: false, .. } => {
+                // (M3 A8, 1i) A new game's membership is a new one.
+                AgreeEvent::Left { member, undone: false, .. }
+                | AgreeEvent::Kicked { member, undone: false, .. }
+                | AgreeEvent::Returned { member, undone: false, .. } => {
                     self.proven.remove(&member);
                     self.marked.remove(&member);
                 }

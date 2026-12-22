@@ -86,6 +86,10 @@ pub const HOME_VERSION: u32 = 2;
 /// empty, since each round's world logic copies its tower there (tower step C, 11-30).
 pub const TOWER: &str = "tower";
 pub const TOWER_VERSION: u32 = 3;
+/// The physics-based player's test world (pe-world `preset::gym`): the plane with things to lift, its players
+/// physics-based. Its record carries no balls.
+pub const GYM: &str = "gym";
+pub const GYM_VERSION: u32 = 1;
 /// Bounds a record keeps: `decode` refuses bytes past them, and `ball_pit` refuses values past them, so a record A
 /// sends is one B can read.
 const MAX_BUILD: usize = 256;
@@ -354,6 +358,13 @@ impl Genesis {
                     balls: 0,
                     origin: params.origin,
                 },
+                preset::Preset::Gym => Preset {
+                    name: GYM.into(),
+                    version: GYM_VERSION,
+                    seed: params.seed,
+                    balls: 0,
+                    origin: params.origin,
+                },
             },
             epoch_ns: params.epoch_ns,
             root: Hash([0; 32]),
@@ -425,6 +436,7 @@ impl Genesis {
             (PLANE, PLANE_VERSION) if p.balls == 0 => Ok(preset::Preset::Plane),
             (HOME, HOME_VERSION) if p.balls == 0 => Ok(preset::Preset::Home),
             (TOWER, TOWER_VERSION) if p.balls == 0 => Ok(preset::Preset::Tower),
+            (GYM, GYM_VERSION) if p.balls == 0 => Ok(preset::Preset::Gym),
             _ => Err(GenesisError::Preset { name: p.name.clone(), version: p.version }),
         }
     }

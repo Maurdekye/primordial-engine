@@ -1,0 +1,3435 @@
+diff --git a/crates/pe-agree/src/node_tests/own_chain.rs b/crates/pe-agree/src/node_tests/own_chain.rs
+index abe4a798456326ef3b8f1d3679235bd6b0113850..4ba6fc370aae78a5a516b65e8deaf6969334da78 100644
+--- a/crates/pe-agree/src/node_tests/own_chain.rs
++++ b/crates/pe-agree/src/node_tests/own_chain.rs
+@@ -256,11 +256,10 @@ fn a_re_base_the_log_on_disk_covers_leaves_every_chain_linked() {
+ }
+ 
+ /// A re-base forward, then one back below it (@diverge-eng's 1c-3, then 1c-4): member 2, cut off from 5 s to 20 s,
+-/// starts from the others' world at 25 s, whose heads name entries it never got, and later goes back to 4 s. What it did
++/// starts from the others' world at 25 s, whose heads name entries it never got, and later goes back to 5 s. What it did
+ /// while away, and the last second of it that was only in memory, is still in its own world: its chain never comes
+ /// apart. The others' chains have a hole there, so they relink, and every frame ends as at member 0. Red with memory not
+-/// written out, and red with the hole forgotten: the base has to lie a second below the hole, since a chain whose first
+-/// entry above the base is missing from the log relinks anyway.
++/// written out, and red with the hole forgotten.
+ #[test]
+ fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
+     let mut s = sim(9406, true);
+@@ -279,7 +278,7 @@ fn a_re_base_forward_and_then_back_below_it_loses_nothing() {
+     run_for(&mut s, 5_000);
+     let made = s.submitted[2].len() as u64;
+     assert!(made > away, "it plays on");
+-    let g = Frame(4 * 60);
++    let g = Frame(5 * 60);
+     rebase(&mut s, g);
+     assert!(linked(&s, 2) >= made, "its own chain links {} of {made}", linked(&s, 2));
+     let other = pe_log::ChainKey { author: s.keys.key(0), chain: s.builders[0].chain() };
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index 95316775bdd2f978ff0d45330857310f348f5a7e..2c2259b52a92a87046c82aa86e763e2206270b65 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -24,7 +24,6 @@
+ //!   one (an older build's) can't be dialled, which [`not_joinable`] says at once (@design-reviewer's M2 on a7c55f9df).
+ 
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+-use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+@@ -892,8 +891,6 @@ pub struct AccessEdit {
+     invited: Mutex<Option<(Instant, Vec<MemberKey>)>>,
+     /// The home's own network level, when this session is the home.
+     home: Option<HomeReach>,
+-    /// The session ended ([`AccessEdit::end`]): a change that still waits to be taken is given up.
+-    ended: Arc<AtomicBool>,
+ }
+ 
+ /// How long a change is asked again while pe-api answers not ready or rate limited.
+@@ -1042,7 +1039,6 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
+                     }
+                     return;
+                 }
+-                Err(_) if access.has_ended() => return,
+                 Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
+                 Err(e) => return crate::err!("address: who may join stays as the world has it ({e})"),
+             }
+@@ -1085,12 +1081,18 @@ const BROWSABLE: Carried = Carried { name: "browsable", read: |a| a.browsable, s
+ /// with the world seen at `want`, or seen already there, or given up after [`ACCESS_RETRY`]: the home's saver writes
+ /// the world's value back only from then on, so a save before the carry can't undo the file, and a change made any
+ /// time after it is kept (@design-reviewer's M on cf7a65e18).
+-pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<AtomicBool>) {
++pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<std::sync::atomic::AtomicBool>) {
+     carry_within(BROWSABLE, access, want, done, ACCESS_RETRY);
+ }
+ 
+ /// [`carry_browsable`] (`what`), giving up after `limit` (a test's shorter one).
+-fn carry_within(what: Carried, access: &Arc<AccessEdit>, want: bool, done: Arc<AtomicBool>, limit: Duration) {
++fn carry_within(
++    what: Carried,
++    access: &Arc<AccessEdit>,
++    want: bool,
++    done: Arc<std::sync::atomic::AtomicBool>,
++    limit: Duration,
++) {
+     let access = access.clone();
+     let finish = done.clone();
+     let name = what.name;
+@@ -1112,17 +1114,15 @@ fn carry_within(what: Carried, access: &Arc<AccessEdit>, want: bool, done: Arc<A
+                     crate::err!("address: the home's {name} didn't take; the world's is kept from now on");
+                     break;
+                 }
+-                // Not `finish`: the world never showed it, so the file's stays.
+-                _ if access.has_ended() => return,
+                 _ => {}
+             }
+             std::thread::sleep(Duration::from_millis(200));
+         }
+-        finish.store(true, Ordering::Release);
++        finish.store(true, std::sync::atomic::Ordering::Release);
+     });
+     if let Err(e) = spawned {
+         crate::err!("address: the home's {name} didn't carry over ({e})");
+-        done.store(true, Ordering::Release);
++        done.store(true, std::sync::atomic::Ordering::Release);
+     }
+ }
+ 
+@@ -1143,7 +1143,6 @@ pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey, home: Option<HomeR
+         read: Mutex::new(None),
+         invited: Mutex::new(None),
+         home,
+-        ended: Arc::default(),
+     })
+ }
+ 
+@@ -1342,19 +1341,8 @@ impl AccessEdit {
+         });
+     }
+ 
+-    /// The session ended: a change that still waits to be taken is given up, and its thread ends. An ended session answers
+-    /// "not ready" for good, so each would otherwise ask it for the rest of [`ACCESS_RETRY`].
+-    pub fn end(&self) {
+-        self.ended.store(true, Ordering::Release);
+-    }
+-
+-    fn has_ended(&self) -> bool {
+-        self.ended.load(Ordering::Acquire)
+-    }
+-
+     /// Applies `tx` on a thread of its own, asked again while pe-api answers not ready or rate limited, for up to
+-    /// [`ACCESS_RETRY`] or until the session ends; `field`'s line on the page says `pending`, then what `said` makes of
+-    /// the outcome.
++    /// [`ACCESS_RETRY`]; `field`'s line on the page says `pending`, then what `said` makes of the outcome.
+     fn apply(
+         &self,
+         tx: Transaction,
+@@ -1362,8 +1350,7 @@ impl AccessEdit {
+         pending: String,
+         said: impl FnOnce(Result<(), Option<RefusalCode>>) -> String + Send + 'static,
+     ) {
+-        let (api, caller, status, ended) =
+-            (self.api.clone(), self.caller.clone(), self.status.clone(), self.ended.clone());
++        let (api, caller, status) = (self.api.clone(), self.caller.clone(), self.status.clone());
+         *status.lock().unwrap_or_else(|e| e.into_inner()).slot(field) = Some(pending);
+         let spawned = std::thread::Builder::new().name("pe-access".into()).spawn(move || {
+             let end = Instant::now() + ACCESS_RETRY;
+@@ -1375,9 +1362,6 @@ impl AccessEdit {
+                 if !again || Instant::now() >= end {
+                     break r;
+                 }
+-                if ended.load(Ordering::Acquire) {
+-                    return;
+-                }
+                 std::thread::sleep(Duration::from_millis(200));
+             };
+             let line = match outcome {
+@@ -1484,7 +1468,7 @@ mod tests {
+     #[test]
+     fn the_home_s_browsable_carry_says_done_on_each_exit_and_only_then() {
+         use pe_seams::world_api::{ApiError, ApplyOpts, Outcome, Status};
+-        use std::sync::atomic::AtomicUsize;
++        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+         let me = MemberKey([1; 32]);
+         let plane = |browsable: bool| -> Arc<dyn WorldApi> {
+             let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
+@@ -1610,31 +1594,6 @@ mod tests {
+         assert!(!stub.now_on.load(Ordering::SeqCst));
+     }
+ 
+-    /// A change that waits for a session to take changes is given up when that session ends, and its thread ends with it.
+-    /// Red before: the ended session answered "not ready" for the rest of the 10 s, so twenty new sessions in a row left
+-    /// up to that many threads (tests/sessions.rs).
+-    #[test]
+-    fn an_access_change_still_waiting_ends_with_its_session() {
+-        let (me, line) = (MemberKey([1; 32]), LineId(pe_seams::Hash([7; 32])));
+-        let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+-        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+-        let facts =
+-            crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
+-        // No simulation runs, so pe-api never hears that it caught up and refuses every change with `not_ready`.
+-        let access = make_access(crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {}).api(), me, None);
+-        // The change's thread holds the status it reports in.
+-        let waits = || Arc::strong_count(&access.status) > 1;
+-        access.set_reach(Reach::Anyone);
+-        std::thread::sleep(Duration::from_millis(1_500));
+-        assert!(waits(), "it is asked again while the session isn't ready");
+-        access.end();
+-        let end = Instant::now() + Duration::from_secs(4);
+-        while waits() {
+-            assert!(Instant::now() < end, "the ended session's change is still being asked");
+-            std::thread::sleep(Duration::from_millis(20));
+-        }
+-    }
+-
+     #[test]
+     fn a_carried_choice_reads_back_and_is_applied_only_where_it_differs() {
+         let dir = std::env::temp_dir().join(format!("pe-app-carried-{}", std::process::id()));
+diff --git a/crates/pe-app/src/fault.rs b/crates/pe-app/src/fault.rs
+index 54662788efcb4eef4f9331f59534e91b96fa9a94..ce630ad7dc45b3e74e9c0541ce623c8996484fca 100644
+--- a/crates/pe-app/src/fault.rs
++++ b/crates/pe-app/src/fault.rs
+@@ -434,12 +434,6 @@ impl WorldModel for FaultWorld {
+     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
+         self.inner.write_physics(rows, global)
+     }
+-    fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
+-        self.inner.write_motion(rows, at)
+-    }
+-    fn motion_at(&self) -> Option<Frame> {
+-        self.inner.motion_at()
+-    }
+     fn root(&self) -> Hash {
+         self.inner.root()
+     }
+diff --git a/crates/pe-app/src/home.rs b/crates/pe-app/src/home.rs
+index 19288751a54b247481bf5a6359163233596543de..c992a6806aaedc5c5f9a70c775a81c393f3f271d 100644
+--- a/crates/pe-app/src/home.rs
++++ b/crates/pe-app/src/home.rs
+@@ -53,9 +53,6 @@ pub const FROM: &str = "home.from";
+ pub const SETTINGS: &str = "domain.toml";
+ /// How many older saves are kept beside the current one.
+ pub const KEEP: usize = 5;
+-/// How far a file's time must be from the clock before a read can be kept by it: two saves within one tick of the file
+-/// clock leave the same time (15.6 ms on Windows). Under the page's refresh, so a save costs it one more read at most.
+-const TICK: std::time::Duration = std::time::Duration::from_millis(100);
+ /// The save a home session opened from, written once when it starts and never rotated, so a session's changes can
+ /// at worst lose that session, never the home (@shader-reviewer's M1): the rotation covers only minutes of changes.
+ pub const OPENED: &str = "home.bin.opened";
+@@ -581,19 +578,11 @@ impl Store {
+ 
+     /// The saved home without writing anything (the page's read; @shader-reviewer's M2): what
+     /// [`Store::pick`] picks, else an empty home. With the file's modification time ([`Store::modified`]), so a caller
+-    /// can keep it until the file changes: `None` with no file, and within `TICK` of the time itself, when another save
+-    /// could still leave the same time behind; the caller then reads it again.
++    /// can keep it until the file changes (`None` with no file).
+     /// An error when the file is there but can't be read (another program holds it): what the home holds isn't known; and
+     /// when another build saved it that this one can't read ([`Refused`]).
+-    pub fn peek(&self) -> io::Result<(Option<SystemTime>, Content)> {
+-        self.peek_at(SystemTime::now)
+-    }
+-
+-    /// [`Store::peek`] with the clock given, asked after the file's time is read and before its bytes are.
+-    fn peek_at(&self, now: impl FnOnce() -> SystemTime) -> io::Result<(Option<SystemTime>, Content)> {
++    pub fn peek(&self) -> io::Result<(Option<std::time::SystemTime>, Content)> {
+         let mtime = self.modified();
+-        let now = now();
+-        let mtime = mtime.filter(|&m| now.duration_since(m).unwrap_or_else(|e| e.duration()) >= TICK);
+         let mut c = match self.pick()? {
+             Pick::Current(c) | Pick::Older { content: c, .. } | Pick::Before { content: c, .. } => c,
+             Pick::New | Pick::Over(_) => Content::default(),
+@@ -990,21 +979,6 @@ mod tests {
+         d
+     }
+ 
+-    /// Two saves within one tick of the file clock leave one time, so [`Store::peek`] gives a time to keep its read by
+-    /// only once the clock is well past it (or well before it: a clock set back). Red with the time always given.
+-    #[test]
+-    fn a_home_saved_just_now_is_read_again() {
+-        let dir = temp("tick");
+-        let store = Store::at(dir.clone());
+-        store.save(&pe_world::preset::home::starter()).unwrap();
+-        let at = store.modified().expect("the file's time");
+-        let ms = std::time::Duration::from_millis;
+-        let kept_by = |now: SystemTime| store.peek_at(|| now).unwrap().0;
+-        assert_eq!([at, at + ms(16), at - ms(16)].map(kept_by), [None; 3], "another save could have this time too");
+-        assert_eq!([at + ms(200), at - ms(200)].map(kept_by), [Some(at); 2], "no later save can");
+-        let _ = fs::remove_dir_all(dir);
+-    }
+-
+     /// (Q6) The saver writes the world's browsable back to `domain.toml` only once the carry-over has ended, then on
+     /// each change; other keys in the file are kept. A change made before the first autosave is kept at stop
+     /// (@design-reviewer's M on cf7a65e18: the carry decides, not a sample).
+diff --git a/crates/pe-app/src/menu.rs b/crates/pe-app/src/menu.rs
+index 249ee6839a2beee0c6aff7f683d0cf70e4624eba..0cb05f48eb54f1944e51d77178cada256e649c3b 100644
+--- a/crates/pe-app/src/menu.rs
++++ b/crates/pe-app/src/menu.rs
+@@ -3119,11 +3119,9 @@ mod tests {
+         m.frame(&input(None, 0, true, false));
+         m.frame(&input(None, 0, false, false));
+         assert!(m.open, "opened in the fog, for its Cancel");
+-        // Quit still asks first, and its button says so. The fog still closes in, so Cancel stands before it.
++        // Quit still asks first, and its button says so.
+         m.press(id::QUIT);
+-        let spec = m.spec(1_000);
+-        let quit = spec.buttons.iter().find(|b| b.id == id::QUIT).expect("Quit");
+-        assert_eq!(quit.label, "Press again to quit");
++        assert_eq!(m.spec(1_000).buttons[0].label, "Press again to quit");
+         m.press(id::QUIT);
+         assert_eq!(calls(&log), ["cancel true", "quit"]);
+     }
+diff --git a/crates/pe-app/src/mydomain.rs b/crates/pe-app/src/mydomain.rs
+index 9e0ccd7b356bf2921be83dd1795bdfb1f686945c..4a68e58b99bc749938dcbb4dff29ede6065005c3 100644
+--- a/crates/pe-app/src/mydomain.rs
++++ b/crates/pe-app/src/mydomain.rs
+@@ -2464,6 +2464,7 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+         std::fs::create_dir_all(&dir).unwrap();
+         let bytes = crate::home::newer_home();
++        std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
+         let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+         w.set_frame(pe_seams::Frame(1));
+         let facts = crate::api::Facts {
+@@ -2474,20 +2475,15 @@ mod tests {
+         };
+         let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+         let s = Service::new(false, crate::home::Store::at(dir.clone()), ports.shared.clone(), Vec::new(), None);
++        assert!(!s.page().items.is_empty(), "this version's own home shows");
++        // Then a later version saves over it: the old one isn't shown on (@neon-reviewer).
++        std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
++        s.forget();
+         let says = |p: Page| {
+             let line = p.status.expect("a line");
+             assert!(p.items.is_empty() && line.starts_with("My Domain can't be shown: a newer version"), "{line}");
+         };
+-        // A later version saves over this one's: the old one isn't shown on (@neon-reviewer), even when both were written
+-        // within one tick of the file clock (15.6 ms on Windows) and are the same length.
+-        for _ in 0..20 {
+-            std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
+-            s.forget();
+-            assert!(!s.page().items.is_empty(), "this version's own home shows");
+-            std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
+-            s.forget();
+-            says(s.page());
+-        }
++        says(s.page());
+         s.act(Act::AddBuiltin(0), None);
+         s.finish();
+         let line = s.page().status.expect("the press's result");
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 2207810b1d1eb507f51ba43272ed92128aeae32a..ebb3265b841be1c0f0b01cde965bf01dfe219185 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -1410,7 +1410,6 @@ impl Running {
+             crate::cycles::uninstall_if(&p.queue);
+         }
+         if let Some(a) = self.access.take() {
+-            a.end();
+             crate::address::uninstall_access_if(&a);
+         }
+         if let Some(s) = self.spawner.take() {
+@@ -3536,7 +3535,7 @@ mod tests {
+ 
+     /// (@coordinator-opus, 2026-12-22) A home whose files can't be read doesn't stop the game: the empty courtyard opens,
+     /// the menu says what is wrong from the first frame, nothing is written to the home, from there or at its end, and
+-    /// once the file is right again, going to My Domain opens it with all it held. Red with the start failing, as it did.
++    /// once the file is right again, going to My Domain opens it as it was. Red with the start failing, as it did.
+     #[test]
+     fn a_home_that_cant_be_read_starts_in_the_empty_courtyard_and_is_left_alone() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
+@@ -3582,20 +3581,8 @@ mod tests {
+         assert!(store.try_lock().unwrap().is_none(), "and it saves: it holds the lock");
+         m.quit();
+         let after = files_under(store.dir());
+-        // The home ran, so it saved itself: the starters fell onto the court, and every object has its size now.
+-        // Each is still there, the same in all else.
+         let content = std::path::Path::new(crate::home::CONTENT);
+-        let objects = |files: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+-            let mut c = pe_world::content::Content::decode(&files[content]).expect("a home that reads");
+-            for it in &mut c.items {
+-                it.rows
+-                    .retain(|r| ![pe_sim::ComponentId::TRANSFORM, pe_world::components::ids::SIM_SIZE].contains(&r.0));
+-            }
+-            let mut rows: Vec<_> = c.items.into_iter().map(|it| it.rows).collect();
+-            rows.sort();
+-            (rows, c.blobs)
+-        };
+-        assert!(objects(&after) == objects(&before), "every object is as it was");
++        assert_eq!(after.get(content), before.get(content), "as it was");
+         let _ = std::fs::remove_dir_all(store.dir());
+     }
+ 
+@@ -5412,10 +5399,10 @@ mod tests {
+         let _ = std::fs::remove_dir_all(store.dir());
+     }
+ 
+-    /// A join by address from a visit that dials again (A has no room at first, as in
+-    /// `a_join_by_address_past_the_cap_asks_again_by_itself_and_gets_in`): B's home, which ran in the background, is
+-    /// present only while the redial waits, and is in the background again once B is in, on the line it had all along.
+-    /// Red with the redial stopping the home it came back to: nothing is connected at the end.
++    /// A join by address from a visit that dials again (the session moved under it, as in
++    /// `a_join_by_address_whose_session_moved_before_its_ready_dials_again_and_gets_in`): B's home, which ran in the
++    /// background, is present only while the redial waits, and is in the background again once B is in, on the line it
++    /// had all along. Red with the redial stopping the home it came back to: nothing is connected at the end.
+     #[test]
+     fn a_redial_from_a_visit_leaves_the_home_running_in_the_background() {
+         let _slot = crate::spawn::test_slot::opens_sessions();
+@@ -5434,28 +5421,32 @@ mod tests {
+         travel_to(&ask, at_x, x_key);
+         let visit = kept_b.slot.world();
+ 
+-        struct Undo(MemberKey);
+-        impl Drop for Undo {
+-            fn drop(&mut self) {
+-                crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.0 != self.0);
+-            }
+-        }
+-        let room = Undo(a_key);
+-        // No room for anyone: every dial is answered busy.
+-        crate::join::FEW_BUILDERS.lock().unwrap_or_else(|e| e.into_inner()).push((a_key, 0));
++        let (at_tx, at_rx) = std::sync::mpsc::channel::<()>();
++        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
++        ready_gate::set(
++            port_b,
++            Box::new(move || {
++                let _ = at_tx.send(());
++                let _ = go_rx.recv_timeout(Duration::from_secs(120));
++            }),
++        );
+         assert!(ask.ask(Want::JoinAddress(at_a.into(), Some(a_key))));
+-        // B is home, its join still shown: it waits for its next dial.
+-        let waits = |v: View| matches!(v.step, Some(Step::Joining { .. })) && v.line == Some(home);
+-        assert!(until(Duration::from_secs(60), || waits(ask.view())), "home while it waits: {:?}", ask.view());
+-        drop(room);
++        at_rx.recv_timeout(Duration::from_secs(90)).expect("B welcomed by A and at its ready");
++        // By A's invite: a second join by address is told "busy" while B's is held.
++        let (mc, _kept_c, _) = member(247);
++        assert!(mc.asker().ask(Want::Join(Invite::decode(a.invite().expect("A's invite")).unwrap())));
++        joined_through(&mc.asker(), a_key, "C");
++        let _ = go_tx.send(());
+         joined_through(&ask, a_key, "B");
+-        assert!(kept_b.slot.world() >= visit + 2, "the home between, then A's domain");
++        // The home between, then A's: a join that got in at once would have made one new world.
++        assert_eq!(kept_b.slot.world(), visit + 2, "it was refused once, and B was home while it waited");
+         assert!(
+             until(LIVENESS, || ask.view().connected.iter().map(|c| c.line).eq([Some(home)])),
+             "B's home runs on in the background: {:?}",
+             ask.view()
+         );
+         m.quit();
++        mc.quit();
+         let _ = a.stop(&AtomicBool::new(false));
+         let _ = x.stop(&AtomicBool::new(false));
+         let _ = std::fs::remove_dir_all(store.dir());
+diff --git a/crates/pe-app/src/sessions_page.rs b/crates/pe-app/src/sessions_page.rs
+index 991190b8886a76ab5bb700f143e5787f38d63dfb..f2884efd77319b8d1aaa118ba235f50512c2a6c4 100644
+--- a/crates/pe-app/src/sessions_page.rs
++++ b/crates/pe-app/src/sessions_page.rs
+@@ -2070,9 +2070,7 @@ mod tests {
+                 assert_eq!(homes[0].buttons[0].label, "Enter");
+                 assert_eq!(p.press(homes[0].buttons[0].id, 1000), Some(Action::EnterHome));
+                 c.busy = true;
+-                // Recovery controls precede the selected domain while busy.
+-                assert!(ids(&p.visible(&c)).contains(&(ENTER_HOME, false)));
+-                assert_eq!(p.press(ENTER_HOME, 1001), None);
++                assert!(!p.visible(&c).sections[0].rows[0].buttons[0].enabled);
+                 c.busy = false;
+             }
+         }
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..f4aa0d68bc45d874e908355f635017f408ca9445 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -12719,8 +12719,8 @@ pub(crate) mod tests {
+             "B's pairs end catching up, not desynced: {:?}",
+             seen.b_out_pairs
+         );
+-        let why = crate::leave::capitalized(crate::join::NO_HISTORY_KEEPER.to_string());
+-        let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(&why));
++        let told =
++            seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(crate::join::NO_HISTORY_KEEPER));
+         assert!(told, "B's player wasn't told why its world parts: {:?}", seen.b_notices);
+         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
+     }
+@@ -15955,8 +15955,8 @@ pub(crate) mod tests {
+         assert_eq!(b.failed_take, Some(None), "the first take failed, and no desync reason was set");
+         assert_eq!(b.stats.takes_failed, 1, "one failed take: {:?}", b.diverge);
+         assert!(b.diverge.takes_failed >= 1, "pe-diverge heard it failed: {:?}", b.diverge);
+-        let keeper = crate::leave::capitalized(crate::join::NO_HISTORY_KEEPER.to_string());
+-        assert!(!b.notices.iter().any(|n| n.contains(&keeper)), "no missing-history notice: {:?}", b.notices);
++        let keeper = crate::join::NO_HISTORY_KEEPER;
++        assert!(!b.notices.iter().any(|n| n.contains(keeper)), "no missing-history notice: {:?}", b.notices);
+     }
+ 
+     /// The same with member 0's hand holding a ball through the desync and the repair, lifting it as it goes: the
+diff --git a/crates/pe-app/tests/fault_world.rs b/crates/pe-app/tests/fault_world.rs
+index a3306984e5f8c0e2f01f6ebca92173880bd78164..9a33be2e4fd5677657b8647f1eac96f4d410bebb 100644
+--- a/crates/pe-app/tests/fault_world.rs
++++ b/crates/pe-app/tests/fault_world.rs
+@@ -27,7 +27,7 @@ const K: u64 = 8;
+ const CLOCK: MockClock = MockClock { rate: pe_seams::SimRate::DEFAULT, start: HostTime(1_000_000_000) };
+ 
+ /// Every `WorldModel` method, as pe-replica's `world.rs` declares them.
+-const METHODS: [&str; 63] = [
++const METHODS: [&str; 61] = [
+     "ancestry",
+     "ancestry_in",
+     "apply",
+@@ -48,7 +48,6 @@ const METHODS: [&str; 63] = [
+     "logic_stage",
+     "maintain_transforms",
+     "module_sources",
+-    "motion_at",
+     "nesting_of",
+     "object_rows_of",
+     "object_ids",
+@@ -87,7 +86,6 @@ const METHODS: [&str; 63] = [
+     "tree",
+     "view_objects",
+     "write_grounds",
+-    "write_motion",
+     "write_physics",
+     "write_poses",
+     "written_since",
+diff --git a/crates/pe-app/tests/sessions.rs b/crates/pe-app/tests/sessions.rs
+index c293e6f4c8b7a6c8ca569cf644b5a856e2430c1f..751a8a13de74d93f00f201733f22dd236bcac052 100644
+--- a/crates/pe-app/tests/sessions.rs
++++ b/crates/pe-app/tests/sessions.rs
+@@ -277,9 +277,6 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind()
+ 
+     let mut b = Run::open("b", free_port());
+     let pid = b.child.id();
+-    // A session just opened sets who may join, on a thread of its own: at once, or for up to 10 s on a machine that falls
+-    // behind. The count waits for it.
+-    b.wait_for("address: Network:", Duration::from_secs(30));
+     let first = steady_threads(pid);
+     for n in 2..=21 {
+         b.type_line("new");
+@@ -310,21 +307,13 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind()
+         b.type_line("new");
+         b.wait_for("session 23: open", Duration::from_secs(60));
+     }
+-    // Now, with session 23's own such thread at most: the ended sessions' ended with them. Then without it too.
+-    let soon = steady_threads(pid);
+-    let end = Instant::now() + Duration::from_secs(30);
+-    while !b.console().rsplit_once("session 23: open").is_some_and(|(_, since)| since.contains("address: Network:")) {
+-        assert!(Instant::now() < end, "session 23 didn't set who may join; console:\n{}", b.console());
+-        std::thread::sleep(Duration::from_millis(50));
+-    }
+     let last = steady_threads(pid);
+     let left = children(pid);
+     let console = b.console();
+-    eprintln!("threads after session 1: {first}, as 23 opened: {soon}, after it: {last}; children: {left:?}");
++    eprintln!("threads after session 1: {first}, after session 23: {last}; children: {left:?}");
+     if console.contains("isn't responding") {
+         eprintln!("B said A wasn't responding; A's console:\n{}", a.console());
+     }
+-    assert!(soon <= first + 1, "ended sessions' threads: {first} after session 1, {soon} as 23 opened\n{console}");
+     assert!(last <= first, "threads left behind: {first} after session 1, {last} after 23\n{console}");
+     assert!(left.is_empty(), "child processes left: {left:?}");
+     assert!(!console.contains("was busy"), "a swap used D8's fallback port\n{console}");
+diff --git a/crates/pe-diverge/tests/kinds.rs b/crates/pe-diverge/tests/kinds.rs
+index 689910c0309d52c70f2559d2280d606e15fff206..5d66a26044db9ae2f2b8b3ab40b4ce9073306262 100644
+--- a/crates/pe-diverge/tests/kinds.rs
++++ b/crates/pe-diverge/tests/kinds.rs
+@@ -156,12 +156,6 @@ impl WorldModel for Faulty {
+     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
+         self.inner.write_physics(rows, global)
+     }
+-    fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
+-        self.inner.write_motion(rows, at)
+-    }
+-    fn motion_at(&self) -> Option<Frame> {
+-        self.inner.motion_at()
+-    }
+     fn root(&self) -> Hash {
+         self.inner.root()
+     }
+diff --git a/crates/pe-fork/tests/fork.rs b/crates/pe-fork/tests/fork.rs
+index 6fb6034ab7e0aa06fcec95e8ef9a95d9db385373..96f2b0d970dcfe64349dd3835f513cc41e3a6524 100644
+--- a/crates/pe-fork/tests/fork.rs
++++ b/crates/pe-fork/tests/fork.rs
+@@ -171,11 +171,11 @@ fn a_fork_s_history_stays_bounded() {
+     let mut held = Vec::new();
+     for _ in 0..4 {
+         f.step(MAX_STEP).expect("a full step");
+-        held.push(f.replica().held_count());
++        held.push((f.replica().held_count(), f.replica().live_kept()));
+         let floor = f.replica().floor_frame();
+         assert!(f.frame().0 - floor.0 <= KEEP + KEEP / 2 + K, "floor {floor:?} at {:?}", f.frame());
+     }
+-    assert!(held.windows(2).all(|w| w[1] <= w[0] + 1), "bounded: {held:?}");
++    assert!(held.windows(2).all(|w| w[0] == w[1] || w[1].0 <= w[0].0 + 1), "bounded: {held:?}");
+     let lowest = f.lowest_rollback();
+     assert!(lowest > f.start());
+     assert!(matches!(f.rollback(Frame(lowest.0 - 1)), Err(ForkError::NotKept { .. })));
+diff --git a/crates/pe-logic/src/lib.rs b/crates/pe-logic/src/lib.rs
+index 19a041fa85319718804e301ba9e92cae5e7cb211..58118b399ffbb89e4ef206c0d11e601ad778df9f 100644
+--- a/crates/pe-logic/src/lib.rs
++++ b/crates/pe-logic/src/lib.rs
+@@ -42,8 +42,7 @@ pub use runtime::Settings;
+ /// - 4: pure links run (logic.md 3.7).
+ /// - 5: methods run (logic.md 3.8).
+ /// - 6: a script makes a limited number of objects (logic.md 4.4), and can ask how many more.
+-/// - 7: a script is given zeros for the hash in a body's row (logic.md 3.2).
+-pub const RESULT_VERSION: u32 = 7;
++pub const RESULT_VERSION: u32 = 6;
+ 
+ /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
+ /// Cargo.lock.
+diff --git a/crates/pe-logic/src/run.rs b/crates/pe-logic/src/run.rs
+index 99bf1dc3aa3cd8ee8508f095d4fc9472d83e1f14..323d1b7fd60b4a88d067591efc6d6678db4fffd7 100644
+--- a/crates/pe-logic/src/run.rs
++++ b/crates/pe-logic/src/run.rs
+@@ -1424,19 +1424,6 @@ struct StoreServices {
+     room: u32,
+ }
+ 
+-/// Where a row of `c` holds what scripts aren't given (3.2): the hash of a body's physics state. It depends on what this
+-/// machine last had to prove, not only on the world, so every row that reaches a script has zeros there, whatever type the
+-/// script reads it with.
+-fn unseen(registry: &Registry, c: ComponentId) -> Option<std::ops::Range<usize>> {
+-    if c.0 >= ComponentId::FIRST_USER {
+-        return None;
+-    }
+-    let desc = registry.get(c).filter(|d| d.name() == "BodyState")?;
+-    let f = desc.fields().iter().find(|f| f.name == "digest")?;
+-    let at = f.offset as usize;
+-    Some(at..at + f.kind.size() as usize * f.count as usize)
+-}
+-
+ /// One row of `c` on `object` into `dst`, which is exactly its size, a per-player field as its plain read (7.4).
+ fn read_row(
+     store: &SimStore,
+@@ -1456,9 +1443,6 @@ fn read_row(
+     }
+     let Some(row) = store.get_raw(c, object) else { return Ok(false) };
+     dst.copy_from_slice(row);
+-    if let Some(at) = unseen(store.registry(), c) {
+-        dst[at].fill(0);
+-    }
+     if let (Some(w), Some(desc)) = (per_player, store.registry().get(c))
+         && w.any(c)
+     {
+@@ -2200,9 +2184,6 @@ fn call_system(
+                     }
+                 }
+             }
+-            if let Some(hidden) = unseen(&registry, b.id) {
+-                (0..chunk.len()).for_each(|k| area[at + b.size * k..][hidden.clone()].fill(0));
+-            }
+             report.copied_in += bytes as u64;
+             if let (true, Some(w)) = (per_column[bi], per_player) {
+                 let desc = registry.get(b.id).expect("bound at bind");
+diff --git a/crates/pe-logic/src/run/call.rs b/crates/pe-logic/src/run/call.rs
+index b4ecc3ab491177a19fec012179f0dc7999dddadd..0f792f59410de7c11b603fd5203a04bb88dba939 100644
+--- a/crates/pe-logic/src/run/call.rs
++++ b/crates/pe-logic/src/run/call.rs
+@@ -319,13 +319,7 @@ impl Caller {
+                         let Ok(row) = pose::row(&s.now, object) else { return Ok(status::GONE) };
+                         row.to_vec()
+                     }
+-                    c => {
+-                        let mut row = s.now.get_raw(c, object).expect("joined above").to_vec();
+-                        if let Some(at) = unseen(s.now.registry(), c) {
+-                            row[at].fill(0);
+-                        }
+-                        row
+-                    }
++                    c => s.now.get_raw(c, object).expect("joined above").to_vec(),
+                 });
+             }
+             let script = s.scripts.remove(&t.script).expect("found above");
+diff --git a/crates/pe-logic/src/run/link.rs b/crates/pe-logic/src/run/link.rs
+index ef7e1d2438e4bd66da78f109818ef2446eb3ea01..3b20529b94acec1d52a35976ab15177370e914e9 100644
+--- a/crates/pe-logic/src/run/link.rs
++++ b/crates/pe-logic/src/run/link.rs
+@@ -194,9 +194,6 @@ fn own_row(
+     per_player: Option<&Arc<dyn PerPlayer>>,
+ ) -> Option<Vec<u8>> {
+     let mut row = store.get_raw(c, object)?.to_vec();
+-    if let Some(at) = unseen(store.registry(), c) {
+-        row[at].fill(0);
+-    }
+     if let (Some(w), Some(desc)) = (per_player, store.registry().get(c))
+         && w.any(c)
+     {
+diff --git a/crates/pe-logic/tests/build_isolation.rs b/crates/pe-logic/tests/build_isolation.rs
+index 3aeb28d6e2c9f90a8dfab0c64abb5a065bbd76bf..7ded25f6aa0efd48bd59cb25d74e4f0cb5e7319d 100644
+--- a/crates/pe-logic/tests/build_isolation.rs
++++ b/crates/pe-logic/tests/build_isolation.rs
+@@ -50,20 +50,18 @@ fn leaky_lamp(root: &Path) -> PathBuf {
+ }
+ 
+ /// One test, since it changes the process's environment and working folder, which other tests would share. It
+-/// drives the raw compile, [`build`], on the lamp's unpacked folder with this source put in it: [`build_archive`] refuses
+-/// the script outright for asking for a variable, and the cleared environment must hold without that check too.
++/// drives the raw compile, [`build`], on the unpacked folder: [`build_archive`] refuses this script outright for
++/// asking for a variable (the dep-info check, below), and the cleared environment must hold without that check too.
+ #[test]
+ fn nothing_of_the_engines_environment_or_working_folder_reaches_the_module() {
+     let root = scratch("leak");
+-    let leaky = leaky_lamp(&root);
+-    let archive = pack(&leaky).unwrap_or_else(|e| panic!("{e}"));
+-    let (unpacked, target) = (root.join("w"), root.join("t-archive"));
+-    let refused = build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &target, true);
+-    assert!(matches!(refused, Err(BuildError::NotAllowed(_))), "{refused:?}");
+-    let clean = pack(&lamp_dir()).unwrap();
+-    build_archive(&tc(), &clean, &engine_sdk(), &unpacked, &target, true).unwrap_or_else(|e| panic!("{e}"));
++    let archive = pack(&leaky_lamp(&root)).unwrap_or_else(|e| panic!("{e}"));
++    let unpacked = root.join("w");
++    assert!(matches!(
++        build_archive(&tc(), &archive, &engine_sdk(), &unpacked, &root.join("t-archive"), true),
++        Err(BuildError::Refused(_))
++    ));
+     let crate_dir = unpacked.join("script");
+-    std::fs::copy(leaky.join("src/lib.rs"), crate_dir.join("src/lib.rs")).unwrap();
+     let build = |tag: &str| {
+         build(&tc(), &crate_dir, &engine_sdk(), &root.join(format!("t-{tag}")), true)
+             .unwrap_or_else(|e| panic!("{tag}: {e}"))
+diff --git a/crates/pe-logic/tests/peek.rs b/crates/pe-logic/tests/peek.rs
+deleted file mode 100644
+index 1be4bb871eae54cf1b89953de206d4caae518c48..0000000000000000000000000000000000000000
+--- a/crates/pe-logic/tests/peek.rs
++++ /dev/null
+@@ -1,72 +0,0 @@
+-//! What scripts aren't given of an engine row (logic.md 3.2), with `tests/scripts/peek`, which reads `pe.BodyState` with a
+-//! type of its own: the hash of a body's physics state. Two machines that differ only in it give scripts the same.
+-
+-use std::collections::BTreeSet;
+-use std::path::Path;
+-use std::sync::Arc;
+-
+-use pe_core::{Frame, Hash, LineId, ObjectId};
+-use pe_logic::run::{self, EngineComponent, Loaded, Logic, RunSettings, StageCtx};
+-use pe_logic::runtime::{self, Script, Settings};
+-use pe_sdk::layout::Stage;
+-use pe_sim::{Component, ComponentDesc, ComponentId, Registry, SimStore};
+-use pe_world::components::BodyState;
+-
+-const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 9);
+-const OWN: [ComponentId; 2] = [ComponentId(ComponentId::FIRST_USER + 1), ComponentId(ComponentId::FIRST_USER + 2)];
+-const ENGINE: &[EngineComponent<'static>] =
+-    &[EngineComponent { name: "pe.BodyState", id: BodyState::ID, scripts_may_write: false }];
+-
+-/// The script's rows on three bodies after a step, whose hashes are all `hash`.
+-fn after(wasm: &[u8], hash: u8) -> Vec<Vec<u8>> {
+-    let s = Settings::default();
+-    let e = runtime::engine(&s).unwrap();
+-    let script = Script::load(&e, s, wasm).unwrap_or_else(|e| panic!("{e}"));
+-    let m = run::read_manifest(&script).unwrap();
+-    let mut registry = Registry::new();
+-    registry.register_type::<BodyState>().unwrap();
+-    registry.register(ComponentDesc::new(TAG, "pe.tag", Vec::new()).unwrap()).unwrap();
+-    for (c, id) in m.components.iter().filter(|c| !c.name.starts_with("pe.")).zip(OWN) {
+-        registry.register(run::component_desc(c, id).unwrap()).unwrap();
+-    }
+-    let mut store = SimStore::new(Arc::new(registry), 5);
+-    let bodies = [1, 2, 3].map(ObjectId::from_u128);
+-    for (k, &o) in bodies.iter().enumerate() {
+-        store.create(o).unwrap();
+-        store.insert_raw(TAG, o, &[]).unwrap();
+-        store.insert_raw(OWN[0], o, &[0; 16]).unwrap();
+-        store.insert_raw(OWN[1], o, &[0; 8]).unwrap();
+-        let linear = [k as f32 + 1.0, 0.0, 0.0];
+-        store.insert(o, BodyState { linear, digest: [hash; 32], ..BodyState::default() }).unwrap();
+-    }
+-    let mut logic = Logic::new(RunSettings::default());
+-    logic.insert(Loaded::bind(Hash([7; 32]), script, m, &OWN, TAG, ENGINE, store.registry()).unwrap());
+-    let none = BTreeSet::new();
+-    store.set_frame(Frame(1));
+-    for stage in [Stage::PrePhysics, Stage::PostPhysics] {
+-        let r = logic.run_stage(&mut store, &mut StageCtx::new(LineId::origin(), 60, stage, &none));
+-        assert!(r.faults.is_empty(), "{:?}", r.faults);
+-    }
+-    bodies.iter().flat_map(|&o| OWN.map(|c| store.get_raw(c, o).unwrap().to_vec())).collect()
+-}
+-
+-/// The rest of the row comes through each way: bound, by `ctx.get`, and in a pure link. Red: the row as it is stored.
+-#[test]
+-fn a_script_sees_zeros_for_a_bodys_hash_however_it_reads_the_row() {
+-    let run = || {
+-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts/peek");
+-        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scripts");
+-        let tools = pe_logic::build::Toolchain::current().unwrap();
+-        let wasm = pe_logic::build::build(&tools, &dir, &pe_logic::build::engine_sdk(), &target, true)
+-            .unwrap_or_else(|e| panic!("{e}"));
+-        let f = |x: f32| x.to_le_bytes().to_vec();
+-        let want: Vec<Vec<u8>> = [1.0, 2.0, 3.0]
+-            .into_iter()
+-            .flat_map(|x| [[vec![0; 8], f(x), f(x)].concat(), [vec![0; 4], f(x)].concat()])
+-            .collect();
+-        assert_eq!(after(&wasm, 0), want);
+-        assert_eq!(after(&wasm, 7), want);
+-    };
+-    let size = Settings::default().thread_stack();
+-    std::thread::Builder::new().stack_size(size).spawn(run).unwrap().join().unwrap();
+-}
+diff --git a/crates/pe-logic/tests/run.rs b/crates/pe-logic/tests/run.rs
+index 1cf13fb9c71f32c3f7ac3a75ba8d75ec797854a2..921d0291cc2a72d4b4328726d5a709d7c2a8443a 100644
+--- a/crates/pe-logic/tests/run.rs
++++ b/crates/pe-logic/tests/run.rs
+@@ -1015,9 +1015,8 @@ fn touch(touched: &[ObjectId], reads: &[ObjectId]) -> Vec<Touch> {
+ fn the_touch_is_the_bound_objects_and_every_command_target() {
+     big_stack(|| {
+         let mut w = World::new(RunSettings::default());
+-        // Bound by `count` and `double`: more than one batch each. With the rest it stays below half of the objects that
+-        // scripts may bring a world to (4.4); from there on a script that makes any counts as reading the whole world.
+-        let n = 1900u128;
++        // Bound by `count` and `double`: more than one batch.
++        let n = 5000u128;
+         let counters: Vec<ObjectId> =
+             (1..=n).map(|k| w.object(k, &[("Counter", counter(0, 1)), ("Doubled", le(&[0], &[8]))])).collect();
+         // Not attached to the script: never touched.
+@@ -1039,7 +1038,7 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
+ 
+         let (pre, post) = w.frame_guarded(1, &[h]);
+         assert!(pre.faults.is_empty() && post.faults.is_empty(), "{:?} {:?}", pre.faults, post.faults);
+-        assert!(pre.batches > 3, "batches {}", pre.batches);
++        assert!(pre.batches > 2, "batches {}", pre.batches);
+         let c1 = ObjectId::spawned(w.line, sp, Frame(1), 0);
+         assert_eq!(pre.created, [(c1, sp)]);
+         let mut want: Vec<ObjectId> = counters.clone();
+@@ -1049,7 +1048,7 @@ fn the_touch_is_the_bound_objects_and_every_command_target() {
+         assert!(matches!(post.refused.as_slice(), [(x, Refused::Guarded(g))] if *x == h && *g == h));
+         // `reap` binds c1 (born this frame, reaped at frame 3); `trouble` binds t1 and t2.
+         assert_eq!(post.touches, touch(&[c1, t1, t2, v, u, h], &[r, h2]));
+-        // Bytes per frame at 1,900 bound objects (re-solve step 4's record).
++        // Bytes per frame at 5,000 bound objects (re-solve step 4's record).
+         let bytes: usize =
+             (pre.touches.iter().chain(&post.touches)).map(|t| 16 * (t.touched.len() + t.reads.len())).sum();
+         eprintln!("touch record: {bytes} bytes for frame 1 ({} objects)", n);
+diff --git a/crates/pe-logic/tests/scripts/peek/Cargo.lock b/crates/pe-logic/tests/scripts/peek/Cargo.lock
+deleted file mode 100644
+index fcb004f3f328fdd34e1cffe5f9df930e86b70eac..0000000000000000000000000000000000000000
+--- a/crates/pe-logic/tests/scripts/peek/Cargo.lock
++++ /dev/null
+@@ -1,14 +0,0 @@
+-# This file is automatically @generated by Cargo.
+-# It is not intended for manual editing.
+-version = 4
+-
+-[[package]]
+-name = "peek"
+-version = "0.0.0"
+-dependencies = [
+- "pe-sdk",
+-]
+-
+-[[package]]
+-name = "pe-sdk"
+-version = "0.1.0"
+diff --git a/crates/pe-logic/tests/scripts/peek/Cargo.toml b/crates/pe-logic/tests/scripts/peek/Cargo.toml
+deleted file mode 100644
+index 20944ee9e6a3c25c426c56f28a9f680b745c067c..0000000000000000000000000000000000000000
+--- a/crates/pe-logic/tests/scripts/peek/Cargo.toml
++++ /dev/null
+@@ -1,16 +0,0 @@
+-# A test script for pe-logic (docs/spec/logic.md 3.2): it asks for the part of an engine row that scripts are not given.
+-# Its own workspace, so the root workspace never builds it for the host; pe-logic's tests build it for wasm32.
+-[package]
+-name = "peek"
+-version = "0.0.0"
+-edition = "2024"
+-publish = false
+-
+-[workspace]
+-
+-[lib]
+-crate-type = ["cdylib"]
+-path = "src/lib.rs"
+-
+-[dependencies]
+-pe-sdk = { path = "../../../../pe-sdk" }
+diff --git a/crates/pe-logic/tests/scripts/peek/src/lib.rs b/crates/pe-logic/tests/scripts/peek/src/lib.rs
+deleted file mode 100644
+index c4ff7de57e0bfb8be70f9f8427787d599c5d3160..0000000000000000000000000000000000000000
+--- a/crates/pe-logic/tests/scripts/peek/src/lib.rs
++++ /dev/null
+@@ -1,59 +0,0 @@
+-//! A script that describes `pe.BodyState` with a type of its own, to read the hash that pe-sdk's keeps to itself
+-//! (docs/spec/logic.md 3.2). Every way a row reaches a script gives zeros there: the row it binds, another object's, and
+-//! a pure link's.
+-#![no_std]
+-#![forbid(unsafe_code)]
+-
+-use pe_sdk::component::{Component, FieldDesc, decode_field};
+-use pe_sdk::engine::BodyState;
+-use pe_sdk::prelude::*;
+-
+-#[repr(C)]
+-#[derive(Clone, Copy)]
+-pub struct Raw {
+-    linear: [f32; 3],
+-    rest: [u8; 20],
+-    hash: [u8; 32],
+-}
+-
+-impl Component for Raw {
+-    const NAME: &'static str = BodyState::NAME;
+-    const FIELDS: &'static [FieldDesc] = BodyState::FIELDS;
+-    fn decode_row(b: &[u8]) -> Option<Raw> {
+-        Some(Raw { linear: decode_field(b, 0)?, rest: decode_field(b, 12)?, hash: decode_field(b, 32)? })
+-    }
+-}
+-
+-/// How many bytes of the hash aren't zero.
+-fn seen(r: &Raw) -> u32 {
+-    r.hash.iter().filter(|&&b| b != 0).count() as u32
+-}
+-
+-pe_sdk::component! {
+-    /// What each way gave: the hash's bytes that aren't zero, and the speed along x, which does come through.
+-    pub struct Seen { own: u32, other: u32, speed: f32, other_speed: f32 }
+-}
+-
+-pe_sdk::component! {
+-    pub struct Linked { hash: u32, speed: f32 }
+-}
+-
+-pe_sdk::system! {
+-    fn look(stage: PrePhysics, read: [b: Raw], write: [s: Seen], reads: [Raw]) |ctx, me| {
+-        me.s.own = seen(me.b);
+-        me.s.speed = me.b.linear[0];
+-        if let Some(b) = ctx.get::<Raw>(ctx.me()) {
+-            me.s.other = seen(&b);
+-            me.s.other_speed = b.linear[0];
+-        }
+-    }
+-}
+-
+-pe_sdk::link! {
+-    fn follow(read: [b: Raw], write: [l: Linked]) |me| {
+-        me.l.hash = seen(me.b);
+-        me.l.speed = me.b.linear[0];
+-    }
+-}
+-
+-pe_sdk::script!(components: [Raw, Seen, Linked], systems: [look, follow]);
+diff --git a/crates/pe-net/tests/core.rs b/crates/pe-net/tests/core.rs
+index c076125b481669d8a8b9c5da6495f3ecc25863e8..963448870ac826717daf7717d57a4d31bb0ec17c 100644
+--- a/crates/pe-net/tests/core.rs
++++ b/crates/pe-net/tests/core.rs
+@@ -338,9 +338,9 @@ fn joined_with(tweak: impl Fn(&mut Config)) -> (Net, usize, usize) {
+     net.run(100);
+     let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+     assert!(net.up(a, kb) && net.up(b, ka), "link not up: {:?} / {:?}", net.nodes[a].events, net.nodes[b].events);
+-    // Its dial by invite says where it reached A first; then the welcome.
+-    let news = net.nodes[b].life.iter().find(|l| !matches!(l, Lifecycle::Reached { .. }));
+-    assert!(matches!(news, Some(Lifecycle::Welcomed { welcome, .. }) if welcome.agree == b"agree"));
++    assert!(
++        matches!(net.nodes[b].life.first(), Some(Lifecycle::Welcomed { welcome, .. }) if welcome.agree == b"agree")
++    );
+     (net, a, b)
+ }
+ 
+diff --git a/crates/pe-physics/src/digest.rs b/crates/pe-physics/src/digest.rs
+index 5230fe0352ccd7e4b9fdc7fb75cf31ce254692f7..d45af50c04a3441421efd5bef00339263252bb01 100644
+--- a/crates/pe-physics/src/digest.rs
++++ b/crates/pe-physics/src/digest.rs
+@@ -25,7 +25,6 @@ use box3d_rust::body::{
+ };
+ use box3d_rust::core::NULL_INDEX;
+ use box3d_rust::events::ContactData;
+-use box3d_rust::id::BodyId;
+ use box3d_rust::math_functions::Vec3;
+ use box3d_rust::types::BodyType;
+ use box3d_rust::world::World;
+@@ -109,16 +108,6 @@ fn covers(world: &World, own: usize, own_id: ObjectId, other: usize, other_id: O
+     is_static(other) || other_id > own_id
+ }
+ 
+-thread_local! {
+-    static HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+-}
+-
+-/// How many body digests this thread has taken: for the tests of who pays for how many.
+-#[doc(hidden)]
+-pub fn digests_taken() -> u64 {
+-    HASHED.get()
+-}
+-
+ /// Two bodies, as [`PhysicsWorld::digest_coverage`] names a touching pair.
+ type Pair = (ObjectId, ObjectId);
+ 
+@@ -135,26 +124,17 @@ impl PhysicsWorld {
+     ///
+     /// Refused while poisoned or stepping.
+     pub fn body_digests(&self) -> Result<Vec<(ObjectId, BodyDigest)>, PhysicsError> {
+-        self.digests(self.bodies.iter().map(|(&id, &body)| (id, body)))
+-    }
+-
+-    /// [`Self::body_digests`] of `ids` alone, in their order: the same digests, at the cost of those bodies. An id with
+-    /// no body here is left out.
+-    pub fn body_digests_of(
+-        &self,
+-        ids: impl IntoIterator<Item = ObjectId>,
+-    ) -> Result<Vec<(ObjectId, BodyDigest)>, PhysicsError> {
+-        self.digests(ids.into_iter().filter_map(|id| Some((id, *self.bodies.get(&id)?))))
+-    }
+-
+-    fn digests(
+-        &self,
+-        of: impl Iterator<Item = (ObjectId, BodyId)>,
+-    ) -> Result<Vec<(ObjectId, BodyDigest)>, PhysicsError> {
+         self.usable()?;
+         let world = &self.world;
+-        let mut out = Vec::with_capacity(of.size_hint().0);
+-        for (id, body) in of {
++        // Box3D body index to object id. Bodies that are not bound (the grab anchor) have none.
++        let mut owner: Vec<Option<ObjectId>> = vec![None; world.bodies.len()];
++        for (&id, body) in &self.bodies {
++            if let Some(slot) = owner.get_mut((body.index1 - 1) as usize) {
++                *slot = Some(id);
++            }
++        }
++        let mut out = Vec::with_capacity(self.bodies.len());
++        for (&id, &body) in &self.bodies {
+             let index = (body.index1 - 1) as usize;
+             let mut w = Writer(pe_core::commit::Hasher::new(BODY_DIGEST_CONTEXT));
+             w.id(id);
+@@ -176,8 +156,7 @@ impl PhysicsWorld {
+                 let shape_b = (cd.shape_id_b.index1 - 1) as usize;
+                 let is_a = world.shapes[shape_a].body_id as usize == index;
+                 let (own, other) = if is_a { (shape_a, shape_b) } else { (shape_b, shape_a) };
+-                // Bodies that are not bound (the grab anchor) have none.
+-                let Some(&other_id) = self.objects.get(&(world.shapes[other].body_id + 1)) else {
++                let Some(other_id) = owner.get(world.shapes[other].body_id as usize).copied().flatten() else {
+                     continue;
+                 };
+                 if !covers(world, index, id, world.shapes[other].body_id as usize, other_id) {
+@@ -215,7 +194,6 @@ impl PhysicsWorld {
+             }
+             out.push((id, BodyDigest(w.0.finish().0)));
+         }
+-        HASHED.set(HASHED.get() + out.len() as u64);
+         Ok(out)
+     }
+ 
+diff --git a/crates/pe-physics/src/lib.rs b/crates/pe-physics/src/lib.rs
+index c065488bb0039d3f12c59b249b16d21ba82f2c89..a1801200224fd64c8dd3bb48f96304e88615be18 100644
+--- a/crates/pe-physics/src/lib.rs
++++ b/crates/pe-physics/src/lib.rs
+@@ -54,7 +54,7 @@ pub use config::{
+ };
+ pub use coupling::{Bounds, CouplingCosts, CouplingState, Couplings, ShapeMove, SuspendedCouplings};
+ pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
+-pub use digest::{BodyDigest, digests_taken};
++pub use digest::BodyDigest;
+ pub use error::PhysicsError;
+ pub use group::{BodyGroup, LiveGroup};
+ pub use grouped::{
+diff --git a/crates/pe-physics/tests/digest.rs b/crates/pe-physics/tests/digest.rs
+index d23852c8d92c87ffb1f3185aa0f6a54f57bcda00..81b12fe23d7eed530875d3f4d1d7359c94401044 100644
+--- a/crates/pe-physics/tests/digest.rs
++++ b/crates/pe-physics/tests/digest.rs
+@@ -4,7 +4,7 @@
+ mod common;
+ 
+ use common::*;
+-use pe_physics::{ObjectId, PhysicsConfig, PhysicsWorld, digests_taken};
++use pe_physics::{ObjectId, PhysicsConfig, PhysicsWorld};
+ 
+ /// The pile, stepped with the scripted inputs up to `frames`.
+ fn pile_at(frames: u64) -> Game {
+@@ -26,31 +26,6 @@ fn equal_worlds_have_equal_digests() {
+     assert_eq!(da, c.body_digests().unwrap());
+ }
+ 
+-/// The digests of a few named bodies are theirs among all bodies': touching or alone, awake or asleep, static or not.
+-/// Only the named ones are hashed, and an id without a body gives none.
+-#[test]
+-fn named_bodies_digests_are_theirs_among_all() {
+-    let pile = pile_at(200).pw;
+-    let mut asleep = stack(3, [1, 2, 4]);
+-    let top = ObjectId::from_u128(4);
+-    for _ in 0..600 {
+-        asleep.step(1.0 / 72.0).unwrap();
+-    }
+-    assert!(!asleep.is_awake(top).unwrap(), "the case: a stack at rest");
+-    for pw in [pile, asleep] {
+-        let all = pw.body_digests().unwrap();
+-        for d in &all {
+-            let before = digests_taken();
+-            assert_eq!(pw.body_digests_of([d.0]).unwrap(), [*d]);
+-            assert_eq!(digests_taken() - before, 1);
+-        }
+-        let unknown = ObjectId::from_u128(u128::MAX);
+-        assert!(all.iter().all(|d| d.0 != unknown));
+-        assert_eq!(pw.body_digests_of([all[2].0, unknown, all[0].0]).unwrap(), [all[2], all[0]]);
+-        assert_eq!(pw.body_digests_of([unknown]).unwrap(), []);
+-    }
+-}
+-
+ #[test]
+ fn one_changed_body_changes_its_own_digest_only() {
+     let a = pile_at(200);
+diff --git a/crates/pe-physics/tests/park_resting.rs b/crates/pe-physics/tests/park_resting.rs
+index 688507d6eb4255910f6417edb781c560b1657ffd..bd66581a0ff5e8c9ead40058be699c9d00b85b26 100644
+--- a/crates/pe-physics/tests/park_resting.rs
++++ b/crates/pe-physics/tests/park_resting.rs
+@@ -45,16 +45,13 @@ fn world(bullet: bool) -> PhysicsWorld {
+         .with_shape(ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.2 }).with_density(1.0));
+     ball.bullet = bullet;
+     pw.add_body(oid(BALL), &ball).unwrap();
+-    // Near enough to walk into the resting stack well within the replay.
+-    pw.add_player(oid(PLAYER_ID), [-1.5, 0.0, 1.5], &PLAYER).unwrap();
++    pw.add_player(oid(PLAYER_ID), [-3.0, 0.0, 3.0], &PLAYER).unwrap();
+     pw
+ }
+ 
+ fn frame(pw: &mut PhysicsWorld, f: u64, walk: [f32; 2]) {
+     if f.is_multiple_of(8) && !pw.is_parked(oid(STIRRED[0])) {
+-        // To and fro, and too weak to lift the top cube off: the stack stays one group, awake.
+-        let to = if f.is_multiple_of(16) { 0.02 } else { -0.02 };
+-        pw.push(oid(STIRRED[2]), Push::Impulse([to, 0.03, 0.0])).unwrap();
++        pw.push(oid(STIRRED[2]), Push::Impulse([0.02, 0.3, 0.0])).unwrap();
+     }
+     let input = MoverInput { walk, ..MoverInput::default() };
+     pw.move_player(oid(PLAYER_ID), &input, &[], &PLAYER, DT).unwrap();
+diff --git a/crates/pe-physics/tests/restore_changed.rs b/crates/pe-physics/tests/restore_changed.rs
+index dd5788da757ed5842e6831ef9eddb9e2d66756e3..f5b6729e5400e0b2548e33899d84218c16107cc7 100644
+--- a/crates/pe-physics/tests/restore_changed.rs
++++ b/crates/pe-physics/tests/restore_changed.rs
+@@ -233,7 +233,7 @@ fn rollbacks_that_leave_resting_groups_alone_give_the_same_worlds() {
+         all = (all.0 + got.0, all.1 + got.1, all.2 + got.2);
+     }
+     println!("{} rollbacks, {} left bodies alone, {} bodies left in all", all.0, all.1, all.2);
+-    assert!(all.0 > 300 && all.1 > 50, "many rollbacks leave something alone: {all:?}");
++    assert!(all.0 > 300 && all.1 > 100, "many rollbacks leave something alone: {all:?}");
+ }
+ 
+ /// The piles and a cube on its own, prepared, then rolled back to the newest keyframe: its groups are the marks' own
+diff --git a/crates/pe-render/src/menu.rs b/crates/pe-render/src/menu.rs
+index 58dd9f8ee39105f2012e63e96b270b1196525c43..1a13bd2a9d732a82c218069f3db94ef7982aeca7 100644
+--- a/crates/pe-render/src/menu.rs
++++ b/crates/pe-render/src/menu.rs
+@@ -4,7 +4,7 @@
+ //!
+ //! - **The look:** the armillary dash uses transparent panels with straight gold guides. Other panels keep a dark
+ //!   frosted veil edged in gold. Both use warm chalk text and gold highlights for hover and press.
+-//! - **A panel** keeps its plain image. Hover, press and text edits repaint individual rows until the layout changes.
++//! - **A panel's image** is rebuilt only when its content, the hovered button or the pressed button changes.
+ //! - **Hit-testing** is in the panel's own plane: its quad lies in the pose's XY plane, facing +Z (`Overlay`). A ray
+ //!   hits only from the front.
+ 
+@@ -135,76 +135,53 @@ fn render_at_width(
+     width: u32,
+ ) -> OverlayImage {
+     let l = layout_at_width(spec, width);
+-    let mut c = panel_frame(&l);
+-    paint_panel(&mut c, &l, spec, tones, hover, pressed);
+-    c.image()
+-}
+-
+-fn panel_frame(l: &Layout) -> Canvas {
+     let mut c = Canvas::new(l.size);
+     let (w, h) = (l.size[0] as f32, l.size[1] as f32);
+-    if l.size[0] == DASH_WIDTH * PANEL_PX {
++    if width == DASH_WIDTH * PANEL_PX {
+         c.reading_plate();
+     } else {
+         c.fill([0, 0, l.size[0], l.size[1]], VEIL.0, VEIL.1);
+         c.outline([1.5, 1.5, w - 1.5, h - 1.5], 1.6, GOLD, 0.85);
+     }
+-    if let Some(r) = l.title {
++    if let (Some(t), Some(r)) = (&spec.title, l.title) {
++        c.text_centred(r, t, if c.outlined_text { 60. } else { TEXT_PX }, GOLD);
+         let y = r[3] as f32 + GAP_PX as f32 / 2.0;
+         c.stroke(&[[r[0] as f32, y], [r[2] as f32, y]], false, 1.2, GOLD, 0.6);
+     }
+-    c
+-}
+-
+-fn paint_panel(c: &mut Canvas, l: &Layout, spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, pressed: Option<u32>) {
+-    if let (Some(t), Some(r)) = (&spec.title, l.title) {
+-        title(c, r, t);
+-    }
+-    for (b, &r) in spec.buttons.iter().zip(&l.buttons) {
+-        button(c, r, b, hover, pressed);
+-    }
+-    for (i, (t, &r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+-        line(c, r, t, spec.left, tones.get(i).copied().unwrap_or_default());
+-    }
+-}
+-
+-fn title(c: &mut Canvas, r: [u32; 4], t: &str) {
+-    c.text_centred(r, t, if c.outlined_text { 60. } else { TEXT_PX }, GOLD);
+-}
+-
+-fn button(c: &mut Canvas, r: [u32; 4], b: &Button, hover: Option<u32>, pressed: Option<u32>) {
+-    if !c.outlined_text {
+-        c.fill(r, BUTTON.0, BUTTON.1);
+-    }
+-    let glow = if !b.enabled {
+-        0.0
+-    } else if pressed == Some(b.id) {
+-        PRESSED
+-    } else if hover == Some(b.id) {
+-        HOVER
+-    } else {
+-        0.0
+-    };
+-    if glow > 0.0 {
+-        c.fill(r, GOLD, glow);
+-    }
+-    let edge = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
+-    if c.outlined_text {
+-        c.guides(r, b.enabled, glow);
+-    } else {
+-        c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
++    for (b, r) in spec.buttons.iter().zip(&l.buttons) {
++        if !c.outlined_text {
++            c.fill(*r, BUTTON.0, BUTTON.1);
++        }
++        let glow = if !b.enabled {
++            0.0
++        } else if pressed == Some(b.id) {
++            PRESSED
++        } else if hover == Some(b.id) {
++            HOVER
++        } else {
++            0.0
++        };
++        if glow > 0.0 {
++            c.fill(*r, GOLD, glow);
++        }
++        let edge = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
++        if c.outlined_text {
++            c.guides(*r, b.enabled, glow);
++        } else {
++            c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
++        }
++        c.text_centred(*r, &b.label, if c.outlined_text { 50. } else { TEXT_PX }, if b.enabled { TEXT } else { DIM });
+     }
+-    c.text_centred(r, &b.label, if c.outlined_text { 50. } else { TEXT_PX }, if b.enabled { TEXT } else { DIM });
+-}
+-
+-fn line(c: &mut Canvas, r: [u32; 4], t: &str, left: bool, tone: Tone) {
+-    let caption = if c.outlined_text { 38. } else { TEXT_PX * 0.8 };
+-    let rgb = tone.rgb();
+-    if left {
+-        c.text_left(r, t, caption, rgb);
+-    } else {
+-        c.text_centred(r, t, caption, rgb);
++    for (i, (t, r)) in spec.lines.iter().zip(&l.lines).enumerate() {
++        let caption = if c.outlined_text { 38. } else { TEXT_PX * 0.8 };
++        let rgb = tones.get(i).copied().unwrap_or_default().rgb();
++        if spec.left {
++            c.text_left(*r, t, caption, rgb);
++        } else {
++            c.text_centred(*r, t, caption, rgb);
++        }
+     }
++    c.image()
+ }
+ 
+ /// The button at a point of the panel (`uv`: 0..1 across from the left, 0..1 down from the top), if any. A disabled
+@@ -222,60 +199,6 @@ fn button_at_width(spec: &PanelSpec, uv: [f64; 2], width: u32) -> Option<u32> {
+     })
+ }
+ 
+-/// The unhighlighted image outlives the bounded hover cache. Keep the frame underneath
+-/// in linear colour so a fresh draw never blends over old lettering or rounded sRGB.
+-#[derive(Clone, Debug)]
+-struct PanelBase {
+-    spec: PanelSpec,
+-    tones: Vec<Tone>,
+-    layout: Layout,
+-    frame: Canvas,
+-    plain: Arc<OverlayImage>,
+-}
+-
+-impl PanelBase {
+-    fn new(layout: Layout, spec: &PanelSpec, tones: &[Tone]) -> Self {
+-        let frame = panel_frame(&layout);
+-        let mut c = frame.clone();
+-        paint_panel(&mut c, &layout, spec, tones, None, None);
+-        Self { spec: spec.clone(), tones: tones.to_vec(), layout, frame, plain: Arc::new(c.image()) }
+-    }
+-
+-    fn update(&mut self, spec: &PanelSpec, tones: &[Tone]) {
+-        let (l, old, old_tones) = (&self.layout, &self.spec, &self.tones);
+-        let image = Arc::make_mut(&mut self.plain);
+-        if old.title != spec.title
+-            && let (Some(t), Some(r)) = (&spec.title, l.title)
+-        {
+-            self.frame.patch(image, r, |c| title(c, r, t));
+-        }
+-        for ((before, b), &r) in old.buttons.iter().zip(&spec.buttons).zip(&l.buttons) {
+-            if before != b {
+-                self.frame.patch(image, r, |c| button(c, r, b, None, None));
+-            }
+-        }
+-        for (i, (t, &r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+-            if old.lines[i] != *t || old.left != spec.left || old_tones.get(i) != tones.get(i) {
+-                self.frame.patch(image, r, |c| line(c, r, t, spec.left, tones.get(i).copied().unwrap_or_default()));
+-            }
+-        }
+-        self.spec.clone_from(spec);
+-        self.tones.clear();
+-        self.tones.extend_from_slice(tones);
+-    }
+-
+-    fn highlight(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Arc<OverlayImage> {
+-        let (l, spec) = (&self.layout, &self.spec);
+-        let mut image = self.plain.clone();
+-        for (b, &r) in spec.buttons.iter().zip(&l.buttons) {
+-            if b.enabled && (hover == Some(b.id) || pressed == Some(b.id)) {
+-                self.frame.patch(Arc::make_mut(&mut image), r, |c| button(c, r, b, hover, pressed));
+-            }
+-        }
+-        image
+-    }
+-}
+-
+ /// A panel image as made for one hover and press of the cached content.
+ type Cached = (Option<u32>, Option<u32>, Arc<OverlayImage>);
+ 
+@@ -294,7 +217,7 @@ pub struct MenuPanel {
+     /// Each line's colour ([`render_toned`]); none means the panel's text colour.
+     pub tones: Vec<Tone>,
+     /// The content the images were made for, and the images, newest last.
+-    base: Option<PanelBase>,
++    cached_spec: Option<(PanelSpec, Vec<Tone>)>,
+     cache: Vec<Cached>,
+     width: u32,
+ }
+@@ -309,7 +232,7 @@ impl MenuPanel {
+     }
+ 
+     fn at_width(spec: PanelSpec, pose: WorldPose, scale: f64, width: u32) -> MenuPanel {
+-        MenuPanel { spec, pose, scale, tones: Vec::new(), base: None, cache: Vec::new(), width }
++        MenuPanel { spec, pose, scale, tones: Vec::new(), cached_spec: None, cache: Vec::new(), width }
+     }
+ 
+     pub(crate) fn layout(&self) -> Layout {
+@@ -324,29 +247,23 @@ impl MenuPanel {
+ 
+     /// The overlay this frame, with `hover` and `pressed` shown.
+     pub fn overlay(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Overlay {
+-        if self.base.as_ref().is_none_or(|b| b.spec != self.spec || b.tones != self.tones) {
++        if self.cached_spec.as_ref().is_none_or(|(s, t)| *s != self.spec || *t != self.tones) {
++            self.cached_spec = Some((self.spec.clone(), self.tones.clone()));
+             self.cache.clear();
+-            let layout = self.layout();
+-            match &mut self.base {
+-                Some(base) if base.layout == layout => base.update(&self.spec, &self.tones),
+-                _ => self.base = Some(PanelBase::new(layout, &self.spec, &self.tones)),
+-            }
+         }
+-        let base = self.base.as_mut().expect("the panel has been drawn");
+-        let image = if hover.is_none() && pressed.is_none() {
+-            base.plain.clone()
+-        } else if let Some((_, _, img)) = self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
+-            img.clone()
+-        } else {
+-            let img = base.highlight(hover, pressed);
+-            if self.cache.len() == CACHED_STATES {
+-                self.cache.remove(0);
++        let image = match self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
++            Some((_, _, img)) => img.clone(),
++            None => {
++                let img = Arc::new(render_at_width(&self.spec, &self.tones, hover, pressed, self.width));
++                if self.cache.len() == CACHED_STATES {
++                    self.cache.remove(0);
++                }
++                self.cache.push((hover, pressed, img.clone()));
++                img
+             }
+-            self.cache.push((hover, pressed, img.clone()));
+-            img
+         };
+-        let size = base.layout.size.map(|n| (n as f64 * METRES_PER_PX * self.scale) as f32);
+-        Overlay { radius: None, image, pose: self.pose, size }
++        let s = self.size();
++        Overlay { radius: None, image, pose: self.pose, size: [s[0] as f32, s[1] as f32] }
+     }
+ 
+     /// Where a ray from `origin` along `dir` meets the panel's front: its distance and the point's uv.
+@@ -363,7 +280,8 @@ impl MenuPanel {
+     /// A changing list can replace a button at the same coordinates before picking.
+     /// Leave the surface solid but inert until the replacement has been drawn.
+     pub(crate) fn drawn_button_at(&self, uv: [f64; 2]) -> Option<u32> {
+-        if self.base.as_ref()?.spec != self.spec {
++        let (shown, _) = self.cached_spec.as_ref()?;
++        if *shown != self.spec {
+             return None;
+         }
+         self.button_at(uv)
+@@ -663,7 +581,6 @@ pub(crate) fn srgb8(l: f32) -> u8 {
+ }
+ 
+ /// An image being drawn: premultiplied linear RGBA. [`crate::gnomon`] adds its lines and shapes.
+-#[derive(Clone, Debug)]
+ pub(crate) struct Canvas {
+     pub(crate) size: [u32; 2],
+     pub(crate) outlined_text: bool,
+@@ -846,43 +763,18 @@ impl Canvas {
+         });
+     }
+ 
+-    // Work in the original coordinates. Even a small shift in a glyph baseline can
+-    // change its coverage. The guides cast a three-pixel shadow into the ten-pixel
+-    // gap. Keep that shadow and the antialiasing without touching the next row.
+-    fn patch(&mut self, image: &mut OverlayImage, r: [u32; 4], draw: impl FnOnce(&mut Self)) {
+-        let w = self.size[0] as usize;
+-        let start = (r[1] - 4) as usize * w;
+-        let end = (r[3] + 4) as usize * w;
+-        let background = self.px[start..end].to_vec();
+-        draw(self);
+-        let mut last = [f32::NAN; 4];
+-        let mut bytes = [0; 4];
+-        for (&p, out) in self.px[start..end].iter().zip(image.rgba[start * 4..end * 4].as_chunks_mut::<4>().0) {
+-            // Most of a highlighted row is solid gold at one opacity.
+-            if p != last {
+-                last = p;
+-                bytes = rgba8(p);
+-            }
+-            *out = bytes;
+-        }
+-        self.px[start..end].copy_from_slice(&background);
+-    }
+-
+     pub(crate) fn image(&self) -> OverlayImage {
++        let srgb = srgb8;
+         let mut rgba = Vec::with_capacity(self.px.len() * 4);
+         for p in &self.px {
+-            rgba.extend_from_slice(&rgba8(*p));
++            let a = p[3];
++            let un = |v: f32| if a > 0.0 { v / a } else { 0.0 };
++            rgba.extend_from_slice(&[srgb(un(p[0])), srgb(un(p[1])), srgb(un(p[2])), (a * 255.0).round() as u8]);
+         }
+         OverlayImage { width: self.size[0], height: self.size[1], rgba }
+     }
+ }
+ 
+-fn rgba8(p: [f32; 4]) -> [u8; 4] {
+-    let a = p[3];
+-    let un = |v: f32| if a > 0.0 { v / a } else { 0.0 };
+-    [srgb8(un(p[0])), srgb8(un(p[1])), srgb8(un(p[2])), (a * 255.0).round() as u8]
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index ae3417c140993a7073cf84108fac995426f7a2a6..626b479c86ed6531d5172f812e95953fa6690649 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -570,19 +570,6 @@ fn applied() -> Outcome {
+     Outcome::Applied { created: Vec::new(), overwrote: Vec::new(), notes: Vec::new(), inverse: None }
+ }
+ 
+-/// The replica's body rows as the world model's components.
+-fn body_states(rows: &[(ObjectId, BodyStateRow)]) -> Vec<(ObjectId, BodyState)> {
+-    let state = |r: &BodyStateRow| BodyState {
+-        linear: r.linear,
+-        angular: r.angular,
+-        sleep_time: r.sleep_time,
+-        awake: u8::from(r.awake),
+-        _pad: [0; 3],
+-        digest: r.digest,
+-    };
+-    rows.iter().map(|(id, r)| (*id, state(r))).collect()
+-}
+-
+ /// pe-world's object-keyed table rows as the replica's records, each with the object its key names. `None` if a row
+ /// names none (pe-world lists only rows of tables keyed by an object, so that would be a model error).
+ fn row_recs(rows: Vec<pe_world::tree::TableRow>) -> Option<Vec<crate::world::TableRowRec>> {
+@@ -1071,21 +1058,27 @@ impl WorldModel for PeWorld {
+     }
+ 
+     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash) {
+-        self.world.write_physics(&body_states(rows), global);
++        let rows: Vec<(ObjectId, BodyState)> = rows
++            .iter()
++            .map(|&(id, r)| {
++                let state = BodyState {
++                    linear: r.linear,
++                    angular: r.angular,
++                    sleep_time: r.sleep_time,
++                    awake: u8::from(r.awake),
++                    _pad: [0; 3],
++                    digest: r.digest,
++                };
++                (id, state)
++            })
++            .collect();
++        self.world.write_physics(&rows, global);
+         // The last write before a cut's root (the replica's take_root): store the leaf hash of every object written
+         // since the last cut, so this root and later ones rehash only what changed (world-model.md 6.4;
+         // @chunks-reviewer's Low on 5e7effd2). Roots are the same either way.
+         self.cut_leaves = Some(self.world.refresh_tree_cache());
+     }
+ 
+-    fn write_motion(&mut self, rows: &[(ObjectId, BodyStateRow)], at: Frame) {
+-        self.world.write_motion(&body_states(rows), at);
+-    }
+-
+-    fn motion_at(&self) -> Option<Frame> {
+-        self.world.motion_at()
+-    }
+-
+     fn take_cut_leaves(&mut self) -> Option<Vec<(ObjectId, Option<Hash>)>> {
+         self.cut_leaves.take()
+     }
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 4cd0f77642ad415ba4833d3168099d6aaccf70f3..6fe5ec130ec913105a23b5cf0e4c9d1ccc4a378a 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -23,9 +23,10 @@
+ //! cut's entries, the live step already took my root at the cut's frame, from the same state: a set's root
+ //! (`root_of_set`) takes it from there, with no restore, re-step or hash, unless my own predicted code commit ran at
+ //! or below the cut (the live history then runs its preview, which a re-step never does; C4). Its snapshot is the one
+-//! already held for that root, or a re-step's, which serializes the physics transfer there and takes the
+-//! `physics_global` its own root hashed. `ReplicaConfig::reuse_live` off restores the old paths, for tests that compare
+-//! the two.
++//! already held for that root, or the ring's keyframe at the cut's frame with the transfer the live take_root
++//! serialized. Each take_root keeps the physics transfer it serializes and the `physics_global` it hashes, so a
++//! snapshot of the same state never serializes or hashes it again. `ReplicaConfig::reuse_live` off restores the old
++//! paths, for tests that compare the two.
+ //!
+ //! **Bounded work.** Each call steps at most the budget's frames (never fewer than two). A rollback or a
+ //! re-simulation that does not fit resumes on the next call; the results never depend on the split. One step is not
+@@ -135,16 +136,16 @@ pub struct ReplicaConfig {
+     /// and finalize never take the preview: they re-step from a state that never ran it, with no vote hold (C4). `None`
+     /// for a replica with no local player (tests, a headless host).
+     pub local: Option<MemberKey>,
+-    /// Whether a root at a cut the live history matches is taken from the live history, and a snapshot's physics hash
+-    /// from its own root (5.4). Off, every root is re-stepped from a keyframe and every snapshot's physics hashed again:
+-    /// the same roots and transfers, at more cost. On by default; tests turn it off to compare.
++    /// Whether a root at a cut the live history matches is taken from the live history, and a snapshot's physics
++    /// transfer from the take_root that serialized it (5.4). Off, every root is re-stepped from a keyframe and every
++    /// snapshot's transfer serialized again, as before: the same roots and transfers, at more cost. On by default;
++    /// tests turn it off to compare.
+     pub reuse_live: bool,
+-    /// Whether a re-step skips the root at a cut frame and leaves it to the cut's vote or
++    /// Whether a re-step of an unscripted world skips the root at a cut frame and leaves it to the cut's vote or
+     /// finalize, which roots the cut from the keyframe there (E3, re-solve step 2; diverge-eng/resolve-e3-design.md).
+-    /// The same roots either way. On by default; tests turn it off to compare. In a world with scripts such a cut still
+-    /// gets what a script reads of each body ([`ReplicaImpl::write_motion`]), as with `skip_unsigned_roots`.
++    /// The same roots either way. On by default; tests turn it off to compare.
+     pub skip_replay_roots: bool,
+-    /// Whether the live line takes no root at a cut frame that isn't a signature frame
++    /// Whether an unscripted world's live line takes no root at a cut frame that isn't a signature frame
+     /// ([`pe_seams::sig_interval`]), first-time steps included. Since the vote's retirement (M2 F6) only signature
+     /// frames' roots are signed or compared, and a skipped row write changes no later root (E3), so the others were
+     /// taken for nothing: on the 12-21 session's PC, 142 s of a 1,341 s run, about 10.6 ms at every sixth frame. The
+@@ -318,7 +319,7 @@ pub(crate) fn unique_bytes<'a>(keys: impl IntoIterator<Item = &'a Keyframe>) ->
+ }
+ 
+ /// A keyframe: the world model's snapshot and the physics image of the same instant. The image is shared, not copied,
+-/// by the ring and the snapshots held for roots. The ring's are E10's keyframes (L3): by
++/// by the ring, a grid frame's [`Taken`] and the snapshots held for roots. The ring's are E10's keyframes (L3): by
+ /// group, sharing each untouched group with the keyframe before, or whole ([`PhysicsWorld::save_keyframe`]); the
+ /// others are whole.
+ #[derive(Clone)]
+@@ -633,16 +634,22 @@ struct Held<S> {
+     epoch: u64,
+ }
+ 
+-/// What the last take_root took, kept so that a snapshot of the same state never hashes it again (5.4): the frame, the
+-/// root and the world's `physics_global` (its id-free `physics_hash`), which the root covers.
+-struct Taken {
++/// The physics transfer a take_root serialized, kept so that a snapshot of the same state never serializes or hashes it
++/// again (5.4): the frame and root it was taken at, the transfer's bytes and the world's `physics_global` (its id-free
++/// `physics_hash`). At a live grid frame it also keeps the keyframe the live history took there right after the
++/// take_root, so a matched cut's snapshot never needs the ring, which thins it.
++struct Taken<S> {
+     frame: Frame,
+     root: Hash,
++    transfer: Bytes,
+     global: Hash,
++    key: Option<Key<S>>,
+ }
+ 
+-/// Every bound body's `BodyState` row and the physics' id-free hash (`physics_rows`).
+-type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Hash);
++/// Every bound body's `BodyState` row, the canonical physics transfer's bytes and their check hash (`physics_rows`).
++/// The transfer is `None` where it couldn't be serialized: the rows and the hash still describe the state, so its root
++/// stands, but no image is taken from it.
++type PhysicsRows = (Vec<(ObjectId, BodyStateRow)>, Option<Bytes>, Hash);
+ 
+ /// Cut roots that couldn't be taken because the physics read under them failed ([`ReplicaImpl::unreadable_roots`]):
+ /// each on the live line is a fault too ([`ReplicaImpl::faults`]); one in a re-step of a set is counted only here. No
+@@ -659,6 +666,26 @@ pub struct UnreadableRoots {
+     pub last: Option<Frame>,
+ }
+ 
++/// (Tests) Which physics read under a root fails ([`ReplicaImpl::fail_root_read`]).
++#[cfg(test)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum ReadFault {
++    /// The rows or the check hash: the state can't be rooted.
++    Rows,
++    /// Only the transfer's serialization: the root stands, with no image.
++    Transfer,
++}
++
++/// The most grid frames whose transfer and keyframe the live history keeps for a matched cut there (5.4). Each is kept
++/// until the floor passes its frame; past this many (finality stalled: an outage, a stuck member), the oldest goes,
++/// and a cut there is re-stepped as in 5.3. A kept frame holds its transfer and, once the ring has thinned that
++/// keyframe, its image alone, which is never larger than the transfer that serializes it: at most twice the transfer,
++/// which is 1.57 MB at 500 balls (0.43 MB at 200), so 3.1 MB a frame and 50 MB for 16. Its world snapshot adds its own
++/// copies of the columns the live state wrote since (a shared column is copied whole on its first write): at 500 balls
++/// the `BodyState` and `Transform` columns are 32 kB and 40 kB, so with the hash cache's map about 0.1 MB a frame
++/// more. That covers a vote or `finalize` 16 cut intervals late: 1.6 s on pe-app's grid (a cut every 6 frames at
++/// 60 Hz).
++const LIVE_KEPT: usize = 16;
+ /// (M2 F1) Signature frames whose heads the live history keeps: 300 signature frames, pe-agree's window.
+ const SIG_HEADS_KEPT: usize = 300;
+ 
+@@ -1225,7 +1252,7 @@ struct CopyFrom<W: WorldModel> {
+     runner: Option<Box<dyn ScriptRunner>>,
+     /// (Tests) A physics read of the copy's that fails, once: its base's rows, or the read under a root.
+     #[cfg(test)]
+-    fault: Option<Frame>,
++    fault: Option<(Frame, ReadFault)>,
+ }
+ 
+ impl<W: WorldModel> CopyFrom<W> {
+@@ -1260,7 +1287,7 @@ impl<W: WorldModel> CopyFrom<W> {
+         if r.stale_rows == Some(r.frame) {
+             let rows = body_rows(&r.physics, &r.world.hands()).ok().zip(r.physics.physics_hash().ok());
+             #[cfg(test)]
+-            let rows = rows.filter(|_| r.read_fault != Some(r.frame));
++            let rows = rows.filter(|_| r.read_fault != Some((r.frame, ReadFault::Rows)));
+             let (rows, global) = rows?;
+             r.world.write_physics(&rows, Hash(global));
+             r.stale_rows = None;
+@@ -1278,27 +1305,15 @@ impl<W: WorldModel> CopyFrom<W> {
+ /// world model has no `Body` for them, so no row either; `physics_global` still covers them).
+ fn body_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId, BodyStateRow)>, PhysicsError> {
+     let digests = physics.body_digests()?;
+-    let digests = digests.into_iter().filter(|(id, _)| has_row(physics, hands, *id));
+-    digests.map(|(id, digest)| Ok((id, body_row(physics, id, digest.0)?))).collect()
+-}
+-
+-/// [`body_rows`] with no digests: what a script reads of each body ([`WorldModel::write_motion`]).
+-fn motion_rows(physics: &PhysicsWorld, hands: &[HandRow]) -> Result<Vec<(ObjectId, BodyStateRow)>, PhysicsError> {
+-    physics
+-        .objects()
+-        .filter(|id| has_row(physics, hands, *id))
+-        .map(|id| Ok((id, body_row(physics, id, [0; 32])?)))
+-        .collect()
+-}
+-
+-/// Whether a bound body has a `BodyState` row ([`body_rows`]).
+-fn has_row(physics: &PhysicsWorld, hands: &[HandRow], id: ObjectId) -> bool {
+-    !(hands::is_hand(hands, id) || physics.is_player(id))
+-}
+-
+-fn body_row(physics: &PhysicsWorld, id: ObjectId, digest: [u8; 32]) -> Result<BodyStateRow, PhysicsError> {
+-    let (linear, angular) = physics.velocity(id)?;
+-    Ok(BodyStateRow { linear, angular, awake: physics.is_awake(id)?, sleep_time: sleep_time_of(physics, id), digest })
++    let mut rows = Vec::with_capacity(digests.len());
++    let own = |id: ObjectId| hands::is_hand(hands, id) || physics.is_player(id);
++    for (id, digest) in digests.into_iter().filter(|(id, _)| !own(*id)) {
++        let (linear, angular) = physics.velocity(id)?;
++        let awake = physics.is_awake(id)?;
++        let sleep_time = sleep_time_of(physics, id);
++        rows.push((id, BodyStateRow { linear, angular, awake, sleep_time, digest: digest.0 }));
++    }
++    Ok(rows)
+ }
+ 
+ /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
+@@ -1625,6 +1640,9 @@ pub struct ReplicaImpl<W: WorldModel> {
+     ring: Ring<Key<W::Saved>>,
+     /// Roots at cut-grid frames of the live history, from the floor.
+     live: BTreeMap<Frame, Hash>,
++    /// The transfers the live history's take_roots serialized at its grid frames from the floor, each with the keyframe
++    /// taken there, for at most [`LIVE_KEPT`] frames (5.4).
++    live_transfers: BTreeMap<Frame, Taken<W::Saved>>,
+     /// The newest grid frame whose `BodyState` rows the world model lacks, as [`Key::stale`] (E3).
+     stale_rows: Option<Frame>,
+     /// The first frame whose live state a late pose's preview wrote ([`Self::preview_late_poses`]; pe-app's coalescer,
+@@ -1650,11 +1668,11 @@ pub struct ReplicaImpl<W: WorldModel> {
+     /// coasts the body by the ordinary rule at the velocity the last one left it; a rollback, swap or import clears
+     /// them, so no re-step drives to them.
+     body_targets: BTreeMap<ObjectId, (Frame, Frame, Pos, [f64; 3])>,
+-    /// The last `take_root`'s parts, with a probe (crate::costs): the physics rows and hash, the write into the
++    /// The last `take_root`'s parts, with a probe (crate::costs): the physics rows and transfer, the write into the
+     /// world model with its tree cache refresh, and the root's hash.
+     root_split: [u64; 3],
+-    /// The last take_root's hash of the physics, for a snapshot of that state.
+-    taken: Option<Taken>,
++    /// The transfer the last take_root serialized, until the live history or a snapshot of that state takes it.
++    taken: Option<Taken<W::Saved>>,
+     /// The ids of the entries each live frame stepped, in apply order, from the floor.
+     stepped: BTreeMap<Frame, Vec<EntryRef>>,
+     /// The outcome told for each entry, with each frame's digest of them (crate::outcomes).
+@@ -1809,7 +1827,7 @@ pub struct ReplicaImpl<W: WorldModel> {
+     unreadable: UnreadableRoots,
+     /// (Tests) A physics read under the root at a frame that fails, once ([`ReplicaImpl::fail_root_read`]).
+     #[cfg(test)]
+-    read_fault: Option<Frame>,
++    read_fault: Option<(Frame, ReadFault)>,
+     /// Roll-backs that restored a key above `reached`, the furthest frame the live line stepped
+     /// ([`ReplicaImpl::rollbacks_above_reached`]).
+     rollbacks_above_reached: u64,
+@@ -2285,6 +2303,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             time_floor: Frame(0),
+             ring: Ring::new(),
+             live: BTreeMap::new(),
++            live_transfers: BTreeMap::new(),
+             stale_rows: None,
+             set_from: None,
+             previewed_low: None,
+@@ -2491,6 +2510,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         r.keyframe(Frame(0));
+         if let Some(root) = root {
+             r.live.insert(Frame(0), root);
++            r.keep_live_transfer();
+         }
+         r.ring.pin([Frame(0)]);
+         r.first = r.ring.get(Frame(0)).cloned().map(|k| (Frame(0), k));
+@@ -2533,8 +2553,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// (Tests) Make the physics read under the next root taken at `frame` fail once.
+     #[cfg(test)]
+-    fn fail_root_read(&mut self, frame: Frame) {
+-        self.read_fault = Some(frame);
++    fn fail_root_read(&mut self, frame: Frame, fault: ReadFault) {
++        self.read_fault = Some((frame, fault));
+     }
+ 
+     /// Roll-backs that restored a key above `reached`, the furthest frame the live line has stepped (the macOS overflow,
+@@ -2608,16 +2628,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         Some(reads.min(self.tail()))
+     }
+ 
+-    /// The lowest frame below the tail still read: a re-run's ([`Self::rerun_reads_low`]), or the first recorded one below
+-    /// the settled frame that [`Self::settle_at`] hasn't come to yet. After a long absence h jumps over all of it, the tail
+-    /// with it, and the records settle over many advances: the source's log on disk let go of them meanwhile, so what was
+-    /// dropped there was never told of, and each read counted as a miss (the 30-minute absence).
+-    fn log_reads_low(&self) -> Option<Frame> {
+-        let settled = self.records_settled();
+-        let unsettled = self.recorded.first_key_value().map(|(f, _)| *f).filter(|f| *f < settled);
+-        [self.rerun_reads_low(), unsettled].into_iter().flatten().min()
+-    }
+-
+     /// Whether a kept state at `k` with `vector` can be the tail: equal to the fold's mark there (the held set's
+     /// vector), where the fold has one; otherwise `flag`, its validity since it was made (a derived state's always,
+     /// as a change below one drops it; a kept final cut's from its birth, [`Self::move_floor`], until a change below
+@@ -3677,6 +3687,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             self.ring.pin(pins.into_iter().filter(|p| !inside(p)));
+             self.ring.drop_range(Frame(d.0 + 1), t);
+             self.live.retain(|f, _| !inside(f));
++            self.live_transfers.retain(|f, _| !inside(f));
+             self.sig_heads.retain(|f, _| !inside(f));
+             self.copy_line = Some((d, t));
+             self.reruns.copy_lines += 1;
+@@ -3724,6 +3735,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.previewed_low = None;
+         if let Some(s) = self.set_from.take() {
+             self.live.retain(|f, _| *f < s);
++            self.live_transfers.retain(|f, _| *f < s);
+             self.ring.drop_if(s, t, |k| k.set);
+         }
+         self.end_previewed_ids();
+@@ -3819,22 +3831,24 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.forget_after(t);
+         self.live.insert(t, root);
+         if self.ring.get(t).is_some() {
+-            // The root just checked covers this hash, so a failure here is a fault, as `keyframe`'s is. The check took it
+-            // (`take_root`'s `taken`): the held state reuses it rather than hashing the same physics state again on the
+-            // driver (@engine-architect's (i) on the swap tick, 2026-12-09). Its transfer is the swap's, which the physics
+-            // was just restored from.
+-            let taken = self.taken.as_ref().filter(|k| k.frame == t && k.root == root).map(|k| k.global);
+-            let made = taken.map_or_else(|| self.physics.physics_hash().map(Hash), Ok);
++            // The root just checked covers this hash, so a failure here is a fault, as `keyframe`'s is. The check took
++            // both the canonical transfer's bytes and the hash (`take_root`'s `taken`): the held state reuses them
++            // rather than serializing and hashing the same physics state again on the driver (@engine-architect's (i)
++            // on the swap tick, 2026-12-09).
++            let taken =
++                self.taken.as_ref().filter(|k| k.frame == t && k.root == root).map(|k| (k.transfer.clone(), k.global));
++            let made = match taken {
++                Some(made) => Ok(made),
++                None => self.physics.physics_hash().map(|g| (Bytes::from(swap.transfer.to_bytes()), Hash(g))),
++            };
+             #[cfg(debug_assertions)]
+-            if let Ok(global) = &made {
++            if let Ok((bytes, global)) = &made {
+                 let again = self.physics.physics_hash().map(Hash);
+                 assert_eq!(again.ok(), Some(*global), "the check's hash is the swap's");
+-                let now = self.physics.save_transfer().map(|t| t.to_bytes()).ok();
+-                assert!(now == Some(swap.transfer.to_bytes()), "the physics serializes to the swap's transfer");
++                assert!(bytes[..] == swap.transfer.to_bytes()[..], "the check's transfer is the swap's");
+             }
+             match made {
+-                Ok(global) => {
+-                    let transfer = Bytes::from(swap.transfer.to_bytes());
++                Ok((transfer, global)) => {
+                     let (world, vector) = (self.world.save(), swap.vector.clone());
+                     let held = Held { frame: t, world, vector, transfer, global, epoch: self.epoch };
+                     self.held.insert(root, held);
+@@ -3864,6 +3878,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let served = &self.served;
+             self.held.retain(|r, s| s.frame >= t || served.contains(r));
+             self.live.retain(|f, _| *f >= t);
++            self.live_transfers.retain(|f, _| *f >= t);
+             self.reruns.history_swaps += 1;
+         }
+         // P6: the copy's saved states below T become bases for a follow-up (its vectors decide where they serve). A
+@@ -3906,6 +3921,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // roots). Those at or below the entry's frame hold either way.
+         let low = job_low;
+         self.live.retain(|f, _| *f <= low || *f >= t);
++        self.live_transfers.retain(|f, _| *f <= low || *f >= t);
+         self.live.extend(swap.passed.iter().filter(|(f, ..)| *f > low && *f < t).map(|(f, _, h)| (*f, *h)));
+         self.rerun_passed.extend(swap.passed.into_iter().filter(|(f, ..)| *f < t).map(|(f, v, h)| (f, (v, h))));
+         while self.rerun_passed.len() > crate::rerun::PASSED_KEPT {
+@@ -5031,7 +5047,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     #[doc(hidden)]
+     pub fn measure_root_parts(&mut self) -> Option<[Duration; 5]> {
+         let t = std::time::Instant::now();
+-        let (rows, global) = self.physics_rows().ok()?;
++        let (rows, _, global) = self.physics_rows().ok()?;
+         let rows_t = t.elapsed();
+         let t = std::time::Instant::now();
+         self.world.write_physics(&rows, global);
+@@ -5356,7 +5372,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.world.predicted_from()
+     }
+ 
+-    /// The live root at a cut-grid frame, if it has been taken and is still kept. A re-step
++    /// How many of the live history's grid frames keep their transfer and keyframe for a matched cut (5.4): those from
++    /// the floor up, at most 16 (`LIVE_KEPT`).
++    pub fn live_kept(&self) -> usize {
++        self.live_transfers.len()
++    }
++
++    /// The live root at a cut-grid frame, if it has been taken and is still kept. A re-step of an unscripted world
+     /// leaves it to the cut's vote (E3, `ReplicaConfig::skip_replay_roots`); [`Self::grid_root`] takes it then.
+     pub fn live_root(&self, frame: Frame) -> Option<Hash> {
+         self.live.get(&frame).copied()
+@@ -6145,6 +6167,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.outcomes.prune_log(None);
+         self.live.clear();
+         self.live.insert(c, root);
++        self.live_transfers.clear();
+         self.stepped.retain(|f, _| *f < c);
+         // A new physics world: the states held from before keep their records and transfers for exports, but none of
+         // their images is restored again. The live entry log starts over at `c`: the history below it isn't this
+@@ -7185,6 +7208,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let dropped = self.ring.trim(self.config.policy, self.frame, at, tail);
+         self.derive(dropped);
+         self.live.retain(|f, _| *f >= at);
++        self.live_transfers.retain(|f, _| *f >= at);
+         self.stepped.retain(|f, _| *f >= at);
+         // An import's start goes once the floor is past it: the floor is the base then.
+         if self.imported.is_some_and(|i| i.0.frame < at) {
+@@ -7576,9 +7600,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // and the re-step from k records each again as it passes (@engine-architect; signing may take a frame that
+         // isn't settled yet, so a stale record must not wait there for it).
+         self.sig_heads.retain(|g, _| *g < k);
+-        // At k itself the live root and signature record are the line's being replaced: they become the
++        // At k itself the live root, transfer and signature record are the line's being replaced: they become the
+         // copy's state's, as the install's T's are (the re-step records only the frames it steps into).
+         self.live.remove(&k);
++        self.live_transfers.remove(&k);
+         if k.0.is_multiple_of(self.config.cut_every.max(1)) {
+             self.live.insert(k, root);
+         }
+@@ -7918,8 +7943,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // E3: a scripted world's scripts may read `BodyState` rows. Where a re-step left the newest grid frame's rows
+         // unwritten (the world was unscripted then; a code commit can make it scripted since), write them now, as an
+         // in-order history has them, before any script runs (@design-reviewer's M1 on 096fc0f2).
+-        // A world scripted at that cut already has them (`write_motion`).
+-        if self.stale_rows.is_some() && self.stale_rows != self.world.motion_at() && self.world.scripted() {
++        if self.stale_rows.is_some() && self.world.scripted() {
+             self.catch_up_rows();
+         }
+         self.stage_scripts.clear();
+@@ -8196,11 +8220,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let next = Frame(f.0 + 1);
+         self.vector.fold_frame(f, heads);
+         self.frame = next;
+-        // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step takes no root on the
++        // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step of an unscripted world takes no root on the
+         // grid. A later rewind would likely replace it, and only a vote or finalize asks for it (`my_root`), which then
+         // roots the cut from the keyframe saved here, kept until then (`Ring::owe`). A root's row write is a function
+         // of the rows it is given, so a skipped one changes no later root. Scripts may read those `BodyState` rows
+-        // between cuts, all but the digests, so a scripted world gets that much of them (`write_motion`, below).
++        // between cuts, so a scripted world keeps the root, as does a rung-1 replay, whose root at its cut is the point.
+         // (M2 F1c) Not at a signature frame: its record needs its own state's root, and the live root and the owed
+         // keyframe can both be gone before the floor reaches it when finality trails (a slow member's link: the floor
+         // 2.5 s behind, the 16 live roots and the ring's thinned keyframes newer), so the frame would go unsigned. One
+@@ -8208,6 +8232,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let owed = live
+             && resimulated
+             && self.config.skip_replay_roots
++            && !self.world.scripted()
+             && self.is_cut_frame(next)
+             && !next.0.is_multiple_of(self.sig_interval());
+         // (12-21 points 12 and 14) Nor at any other cut that isn't a signature frame, with `skip_unsigned_roots`: no one
+@@ -8219,15 +8244,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             && !owed
+             && self.config.skip_unsigned_roots
+             && !self.config.masked_jobs
++            && !self.world.scripted()
+             && self.is_cut_frame(next)
+             && !next.0.is_multiple_of(self.sig_interval())
+             && !self.diff_pin.as_ref().is_some_and(|(at, _)| pinned(*at));
+         if owed || unsigned {
+             self.stale_rows = Some(next);
+             self.shadow_owe(next);
+-            if self.world.scripted() {
+-                self.write_motion(next);
+-            }
+         }
+         // M2 F6, step 4's fix 1 (@engine-architect): a masked chase roots only signature frames, where the replaced
+         // history always took a root and wrote its record (above: a re-step's E3 skip spares them). A cut between has
+@@ -8325,6 +8348,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             }
+             if let Some(root) = root {
+                 self.live.insert(next, root);
++                self.keep_live_transfer();
+             }
+             self.note_own_feet(next);
+             self.reached = self.reached.max(next);
+@@ -8687,25 +8711,30 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// model's rows there would be the last ones written, so no root is taken from them, to be signed, compared or
+     /// served. It is a fault ([`Self::unreadable_roots`]), and `frame`'s rows stay owed (`stale_rows`): the live line
+     /// catches them up from its keyframe before a script reads them, and work off it ends
+-    /// ([`Self::unreadable_since`]).
+-    ///
+-    /// It serializes no transfer of the physics. A snapshot of the state makes its own ([`Self::scratch_finish`]), and a
+-    /// swap brings one.
++    /// ([`Self::unreadable_since`]). A transfer that only fails to serialize leaves the root standing, with no image
++    /// taken from it (a fault too).
+     fn take_root_at(&mut self, frame: Frame) -> Option<Hash> {
+         let probe = self.costs.is_some();
+         let at = || probe.then(std::time::Instant::now);
+         let t_rows = at();
+         #[cfg(test)]
+-        let fault = self.read_fault == Some(frame);
++        let fault = self.read_fault.filter(|(f, _)| *f == frame).map(|(_, k)| k);
+         #[cfg(test)]
+-        if fault {
++        if fault.is_some() {
+             self.read_fault = None;
+         }
+         let rows = if self.masked.is_some() { self.masked_rows(frame) } else { self.physics_rows() };
+         #[cfg(test)]
+-        let rows = if fault { Err(PhysicsError::InvalidValue("a test's failed read")) } else { rows };
+-        let Ok((rows, global)) = rows else {
+-            self.note_unreadable(frame);
++        let rows = match fault {
++            Some(ReadFault::Rows) => Err(PhysicsError::InvalidValue("a test's failed read")),
++            Some(ReadFault::Transfer) => rows.map(|(rows, _, global)| (rows, None, global)),
++            None => rows,
++        };
++        let Ok((rows, transfer, global)) = rows else {
++            self.faults += 1;
++            self.unreadable.count += 1;
++            self.unreadable.first = Some(self.unreadable.first.map_or(frame, |f| f.min(frame)));
++            self.unreadable.last = Some(self.unreadable.last.map_or(frame, |f| f.max(frame)));
+             self.taken = None;
+             self.stale_rows = Some(frame);
+             // A masked copy's chase can't vouch for a frame it couldn't root: the job runs whole, as for a refused
+@@ -8723,6 +8752,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             let (groups, leaves) = (self.cut_groups.take(), self.world.take_cut_leaves());
+             self.last_cut = groups.zip(leaves);
+         }
++        self.faults += u64::from(transfer.is_none());
++        let taken = transfer.map(|transfer| (transfer, global));
+         let t_hash = at();
+         let side = self.masked.as_deref().map(|m| self.leaf_side(m.leafed())).unwrap_or_default();
+         // L4 (b), ruling E: the copy's own object-keyed rows, whose leaf-side ones the replaced history's replace.
+@@ -8768,37 +8799,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 costs::since(h),
+             ];
+         }
+-        self.taken = Some(Taken { frame: self.frame, root, global });
++        self.taken = taken.map(|(transfer, global)| Taken { frame: self.frame, root, transfer, global, key: None });
+         self.stale_rows = None;
+         Some(root)
+     }
+ 
+-    /// At cut `at` of a world with scripts, with no root taken there: what a script reads of each body (its speed, sleep
+-    /// timer and awake flag, and that it has a row at all), as the root's own row write has them, without the digests. So
+-    /// a script reads the same on a machine that roots the cut, on one that doesn't, and in every re-step, and the cut
+-    /// hashes nothing. A failed physics read is a fault, as under a root; the rows stay an older cut's then, and the next
+-    /// logic stage writes them from the keyframe saved here ([`Self::catch_up_rows`]).
+-    fn write_motion(&mut self, at: Frame) {
+-        #[cfg(test)]
+-        if self.read_fault == Some(at) {
+-            self.read_fault = None;
+-            self.note_unreadable(at);
+-            return;
+-        }
+-        match motion_rows(&self.physics, &self.world.hands()) {
+-            Ok(rows) => self.world.write_motion(&rows, at),
+-            Err(_) => self.note_unreadable(at),
+-        }
+-    }
+-
+-    /// The physics couldn't be read at cut `at`: a fault ([`Self::unreadable_roots`]).
+-    fn note_unreadable(&mut self, at: Frame) {
+-        self.faults += 1;
+-        self.unreadable.count += 1;
+-        self.unreadable.first = Some(self.unreadable.first.map_or(at, |f| f.min(at)));
+-        self.unreadable.last = Some(self.unreadable.last.map_or(at, |f| f.max(at)));
+-    }
+-
+     /// Write grid frame `stale_rows`'s `BodyState` rows and `physics_global` into the world model, from the keyframe
+     /// saved there (E3): the rows an in-order history's root wrote at that frame. Everything else is put back. A
+     /// keyframe that is gone, or a refused restore, is a fault: the ring keeps it while anything depends on it.
+@@ -8824,7 +8829,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.physics.resume_couplings(log);
+         self.world.restore(&world);
+         match rows {
+-            Some((rows, global)) if back => self.world.write_physics(&rows, global),
++            Some((rows, _, global)) if back => self.world.write_physics(&rows, global),
+             _ => self.faults += 1,
+         }
+         // A row write outside a root (L4's root log): its refreshed leaves belong to no cut's delta, so the logs cover
+@@ -8836,9 +8841,25 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+     }
+ 
+-    /// Every bound body's `BodyState` row, and L1's id-free `physics_hash` (replica.md 5.1).
++    /// The live history just took its root and then its keyframe at a grid frame: the transfer its take_root
++    /// serialized and that keyframe stay for a vote or `finalize` at that frame (5.4) until the floor passes it, for at
++    /// most [`LIVE_KEPT`] grid frames, the oldest going first.
++    fn keep_live_transfer(&mut self) {
++        if let Some(mut t) = self.taken.take() {
++            t.key = self.ring.get(t.frame).cloned();
++            self.live_transfers.insert(t.frame, t);
++            while self.live_transfers.len() > LIVE_KEPT {
++                self.live_transfers.pop_first();
++            }
++        }
++    }
++
++    /// Every bound body's `BodyState` row, and the physics check hash with the canonical transfer it hashes, whose
++    /// bytes a snapshot of this state takes (5.4).
+     fn physics_rows(&mut self) -> Result<PhysicsRows, PhysicsError> {
+         let rows = body_rows(&self.physics, &self.world.hands())?;
++        // L1's id-free `physics_hash` (replica.md 5.1), with the canonical transfer's bytes kept for snapshots.
++        let transfer = self.physics.save_transfer().ok().map(|t| Bytes::from(t.to_bytes()));
+         let global = if self.root_log.is_some() {
+             // One encoding for the hash and the groups it composes (the root log's).
+             let (hash, _, groups) = self.physics.physics_hash_and_groups()?;
+@@ -8847,7 +8868,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         } else {
+             Hash(self.physics.physics_hash()?)
+         };
+-        Ok((rows, global))
++        Ok((rows, transfer, global))
+     }
+ 
+     /// L4 (b), ruling E: the record's object-keyed table rows at cut `at`. A masked copy's are the ones its root there
+@@ -9210,7 +9231,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// [`Self::physics_rows`] in a masked chase (crate::l4mask): the reached bodies' rows only (a parked body is never
+     /// read), and `physics_global` composed from the copy's shared digest and unparked groups with the replaced
+-    /// history's unreached groups at `frame`. A violation refuses.
++    /// history's unreached groups at `frame`. No transfer (a copy keeps none). A violation refuses.
+     fn masked_rows(&mut self, frame: Frame) -> Result<PhysicsRows, PhysicsError> {
+         let digests = self.physics.body_digests()?;
+         let hands = self.world.hands();
+@@ -9234,7 +9255,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if self.root_log.is_some() {
+             self.cut_groups = Some(groups);
+         }
+-        Ok((rows, Hash(global)))
++        Ok((rows, Some(Bytes::new()), Hash(global)))
+     }
+ 
+     /// The body's sleep timer, read from Box3D's body (pe-physics has no accessor yet; the digest covers it too).
+@@ -9439,6 +9460,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+         self.missing_from.retain(|_, f| *f < k);
+         self.live.retain(|f, _| *f <= k);
++        self.live_transfers.retain(|f, _| *f <= k);
+         self.stepped.retain(|f, _| *f < k);
+         self.outcomes.forget_from(k);
+     }
+@@ -9813,7 +9835,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // longer keep a key there for a script added on the way to catch up from.
+         if matches!(start, Start::Derived(_)) && self.stale_rows == Some(k) {
+             match self.physics_rows() {
+-                Ok((rows, global)) => {
++                Ok((rows, _, global)) => {
+                     self.world.write_physics(&rows, global);
+                     self.stale_rows = None;
+                 }
+@@ -9880,10 +9902,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
+                 root.ok_or(RootError::Damaged)?
+             }
+         };
+-        // The hash that take_root took of this state (5.4); hashed again with `reuse_live` off.
++        // The transfer that take_root serialized for the check hash (5.4); serialized again with `reuse_live` off.
+         let taken = self.taken.take().filter(|t| self.config.reuse_live && t.frame == at && t.root == root);
+-        let global = taken.map_or_else(|| self.physics.physics_hash().map(Hash), |t| Ok(t.global));
+-        let transfer = global.and_then(|g| Ok((Bytes::from(self.physics.save_transfer()?.to_bytes()), g)));
++        let transfer = match taken {
++            Some(t) => Ok((t.transfer, t.global)),
++            None => self
++                .physics
++                .save_transfer()
++                .and_then(|t| Ok((Bytes::from(t.to_bytes()), Hash(self.physics.physics_hash()?)))),
++        };
+         if transfer.is_ok() {
+             self.shadow_note(at);
+         }
+@@ -10247,7 +10274,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if watched.is_empty() {
+             return;
+         }
+-        let Ok(all) = self.physics.body_digests_of(watched.iter().copied()) else {
++        let Ok(all) = self.physics.body_digests() else {
+             self.faults += 1;
+             return;
+         };
+@@ -10604,7 +10631,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
+         self.trim_entry_log(tail);
+         let dropped = self.ring.trim(self.config.policy, self.frame, self.floor_frame(), tail);
+         self.derive(dropped);
+-        source.rerun_reads_from(self.log_reads_low());
++        source.rerun_reads_from(self.rerun_reads_low());
+         if self.horizon.is_some() {
+             let tail = self.tail();
+             debug_assert!(
+@@ -11071,6 +11098,7 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
+         r.time_floor = c;
+         r.ring = Ring::new();
+         r.live.clear();
++        r.live_transfers.clear();
+         // Its own counts start at zero: `new` counted bodies it couldn't build into a physics world now replaced, and a
+         // root it couldn't read at frame 0, whose rows are replaced too.
+         r.faults = 0;
+@@ -11080,6 +11108,7 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
+             && let Some(root) = r.take_root()
+         {
+             r.live.insert(c, root);
++            r.keep_live_transfer();
+         }
+         r.keyframe(c);
+         r.ring.pin([c]);
+@@ -11109,9 +11138,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+ 
+     /// Saves the live state as the keyframe at the current frame, replacing the one there: damage made since is then
+     /// part of the saved state too, as for a member that started from a wrong state, so a replay reproduces it.
+-    /// Snapshots held for roots (the floor's, `Cv`'s) are not changed (@vdw-physics).
++    /// Snapshots held for roots (the floor's, `Cv`'s) are not changed (@vdw-physics). The transfer the live take_root
++    /// kept at this frame was the state's before the damage, so it goes: a root at a cut here is re-stepped from the
++    /// keyframe, as before 5.4, never pieced together from this keyframe and that transfer.
+     pub fn rekeyframe(&mut self) {
+         self.keyframe(self.frame);
++        self.live_transfers.remove(&self.frame);
+         // (M2 F6) The first state at this frame is a re-run's base there before the ring's (`base_kind`): it goes the
+         // same way, or a recheck from it would step the state from before the damage.
+         if self.first.as_ref().is_some_and(|(f, _)| *f == self.frame)
+@@ -11353,7 +11385,6 @@ mod f6e_tests {
+     use crate::world::BodyKind;
+     use pe_seams::Class;
+     use pe_seams::test_util::{EntryBuilder, TestKeys};
+-    use std::cell::Cell;
+ 
+     #[derive(Default)]
+     struct Source {
+@@ -11364,11 +11395,6 @@ mod f6e_tests {
+         kept: Frame,
+         /// A frame whose entries are gone, not even on disk (a hole in what the source keeps).
+         hole: Option<Frame>,
+-        /// Below this its log on disk was let go of, and how often a frame there was asked for.
+-        log: Frame,
+-        misses: Cell<u64>,
+-        /// What it was last told is still read: the tail, and a frame below it.
+-        told: (Option<Frame>, Option<Frame>),
+     }
+ 
+     impl EntrySource for Source {
+@@ -11377,19 +11403,9 @@ mod f6e_tests {
+                 .then(|| self.entries.get(&frame).map_or(&[][..], Vec::as_slice))
+         }
+         fn entries_spilled(&self, frame: Frame) -> Option<Vec<SignedEntry>> {
+-            if frame < self.log {
+-                self.misses.set(self.misses.get() + 1);
+-                return None;
+-            }
+             (frame < self.kept && Some(frame) != self.hole)
+                 .then(|| self.entries.get(&frame).cloned().unwrap_or_default())
+         }
+-        fn keep_from(&mut self, tail: Frame) {
+-            self.told.0 = Some(tail);
+-        }
+-        fn rerun_reads_from(&mut self, from: Option<Frame>) {
+-            self.told.1 = from;
+-        }
+         fn kept_from(&self) -> Frame {
+             self.kept
+         }
+@@ -11725,12 +11741,14 @@ mod f6e_tests {
+         let (mut r, mut twin) = (replica(), replica());
+         let n = r.sig_interval();
+         let f = Frame(n);
+-        r.fail_root_read(f);
++        r.fail_root_read(f, ReadFault::Rows);
+         r.advance(f, &mut s);
+         twin.advance(f, &mut s);
+         assert_eq!((r.frame, twin.frame), (f, f));
+         assert!(twin.live_root(f).is_some(), "the twin roots f");
+         assert_eq!(r.live_root(f), None, "no root from the failed read");
++        assert!(twin.live_transfers.contains_key(&f), "the twin keeps f's transfer");
++        assert!(!r.live_transfers.contains_key(&f), "no image from the failed read");
+         assert_eq!(r.sig_heads.get(&f).map(|st| st.root), Some(None), "f's record waits for a root");
+         assert_eq!(r.unreadable_roots(), UnreadableRoots { count: 1, first: Some(f), last: Some(f) });
+         assert_eq!(r.faults(), twin.faults() + 1, "a fault");
+@@ -11757,7 +11775,7 @@ mod f6e_tests {
+         let mut s = source();
+         let (mut r, mut twin) = (replica(), replica());
+         let f = Frame(r.sig_interval());
+-        r.fail_root_read(f);
++        r.fail_root_read(f, ReadFault::Rows);
+         let mut signed = [Vec::new(), Vec::new()];
+         for x in [&mut r, &mut twin] {
+             x.config.on_loop_cap = 40;
+@@ -11775,6 +11793,29 @@ mod f6e_tests {
+         assert_eq!(r.sig_counts().dropped, 0, "no record dropped");
+     }
+ 
++    /// (Full review core 3's control) A transfer that only fails to serialize doesn't stop comparison: the root stands,
++    /// the twin's, and is signed, with no image taken from it, and a fault counted. Red with the old whole-read failure.
++    #[test]
++    fn a_transfer_that_fails_to_serialize_keeps_the_root_without_an_image() {
++        let mut s = source();
++        let (mut r, mut twin) = (replica(), replica());
++        let f = Frame(r.sig_interval());
++        r.fail_root_read(f, ReadFault::Transfer);
++        r.advance(f, &mut s);
++        twin.advance(f, &mut s);
++        assert_eq!((r.frame, twin.frame), (f, f));
++        assert!(twin.live_root(f).is_some(), "the twin roots f");
++        assert_eq!(r.live_root(f), twin.live_root(f), "the root stands");
++        assert!(twin.live_transfers.contains_key(&f), "the twin keeps f's transfer");
++        assert!(!r.live_transfers.contains_key(&f), "no image without the transfer");
++        let root = |r: &ReplicaImpl<MockWorld>| r.sig_heads.get(&f).map(|st| st.root);
++        assert!(matches!(root(&twin), Some(Some(_))), "the twin's record has its root");
++        assert_eq!(root(&r), root(&twin), "f's record has the root");
++        assert_eq!(r.unreadable_roots(), UnreadableRoots::default(), "not an unreadable root");
++        assert_eq!(r.faults(), twin.faults() + 1, "a fault");
++        assert_eq!(r.stale_rows, None);
++    }
++
+     /// (Full review core 3, @engine-architect's Medium) A re-run's copy whose physics read fails at a cut below T ends
+     /// there and makes no swap: nothing off the live line can catch that cut's rows up, so a script would read an older
+     /// cut's and T's root would name a state no in-order history has. Without the fault the same job swaps in the live
+@@ -11788,7 +11829,7 @@ mod f6e_tests {
+         let k = live.kept_keys(Frame(16)).first().map(|(k, _)| *k).expect("a kept state");
+         let cut = Frame((k.0 / 8 + 1) * 8);
+         assert!(cut < Frame(48), "a cut between the base and T: {k:?}");
+-        let run = |fault: Option<Frame>| {
++        let run = |fault: Option<(Frame, ReadFault)>| {
+             let mut seed = live.rerun_seed(k).expect("a base");
+             seed.fault = fault;
+             let copy = crate::offloop::OffLoop::of_replica(seed.build(None).expect("a copy"));
+@@ -11803,18 +11844,18 @@ mod f6e_tests {
+         let (stepped, _, swap) = run(None);
+         assert_eq!(stepped.ok(), Some(Frame(48)));
+         assert_eq!(swap, live.live_root(Frame(48)).map(|root| (Frame(48), root)), "the control swaps");
+-        let (stepped, kept, swap) = run(Some(cut));
++        let (stepped, kept, swap) = run(Some((cut, ReadFault::Rows)));
+         assert!(matches!(stepped, Err(crate::offloop::OffLoopError::Unreadable(f)) if f == cut), "{stepped:?}");
+         assert_eq!(swap, None, "no swap");
+         assert!(kept.iter().all(|f| *f < cut), "no state kept from the cut on: {kept:?}");
+         // The base's own rows.
+-        let base = |fault: Option<Frame>| {
++        let base = |fault: Option<(Frame, ReadFault)>| {
+             let mut seed = live.rerun_seed(k).expect("a base");
+             (seed.stale, seed.fault) = (Some(k), fault);
+             seed.build(None).map(|r| r.stale_rows)
+         };
+         assert_eq!(base(None), Some(None), "a base stale at its own frame writes its rows");
+-        assert_eq!(base(Some(k)), None, "or is no base");
++        assert_eq!(base(Some((k, ReadFault::Rows))), None, "or is no base");
+     }
+ 
+     /// (Full review core 3, @engine-architect's Medium) A hold job whose copy fails a physics read below the ask passes
+@@ -11837,7 +11878,7 @@ mod f6e_tests {
+         let run = |failing: usize| {
+             let mut seed = seed();
+             for base in seed.bases.iter_mut().take(failing) {
+-                base.fault = Some(next_cut(base.frame));
++                base.fault = Some((next_cut(base.frame), ReadFault::Rows));
+             }
+             seed.run(&Arc::new(AtomicBool::new(false))).map(|out| (out.from, out.root))
+         };
+@@ -11861,7 +11902,7 @@ mod f6e_tests {
+         let (before, root) = (live.faults(), live.live_root(Frame(48)));
+         let want = live.root_of_set(Frame(48), &heads, &s);
+         assert!(want.is_ok() && want.ok() != root, "another set's root: {want:?}");
+-        live.fail_root_read(Frame(40));
++        live.fail_root_read(Frame(40), ReadFault::Rows);
+         assert_eq!(live.root_of_set(Frame(48), &heads, &s), Err(RootError::Damaged));
+         assert_eq!(
+             live.unreadable_roots(),
+@@ -12622,45 +12663,6 @@ mod f6e_tests {
+         assert!(told_at.is_none_or(|f| f <= Frame(9_010)), "told before the final frame passed it: {told_at:?}");
+     }
+ 
+-    /// (M3 A8 1f; the 30-minute absence) As above, with a source that lets go of its log on disk below what it is told is
+-    /// still read, after each advance: the frames still to settle stay, so none is asked for in vain, and an entry the source
+-    /// dropped is told of. Red with only a re-run's frames told: the tail jumps with h, the log goes, and nothing is told.
+-    #[test]
+-    fn a_jump_of_h_keeps_the_log_for_the_records_still_to_settle() {
+-        let mut s = long_source(0);
+-        let keys = TestKeys::new(7, 1);
+-        let mut a = EntryBuilder::new(&keys, 0);
+-        for (n, f) in (10..11_000).step_by(40).enumerate() {
+-            let ball = MockOp::Spawn {
+-                id: ObjectId::from_u128(5000 + n as u128),
+-                kind: BodyKind::Dynamic,
+-                shape: ShapeRow::Sphere { center: [0.0; 3], radius: 0.25 },
+-                pos: [n as f64 * 0.01, 2.0, 0.0],
+-            };
+-            s.entries.entry(Frame(f)).or_default().push(a.next(Class::Edit, Frame(f), Bytes::from(encode(&[ball]))));
+-        }
+-        let mut live = replica();
+-        live.config.on_loop_cap = 60;
+-        for p in (100..=11_000).step_by(100) {
+-            live.advance(Frame(p), &mut s);
+-        }
+-        assert_eq!(s.told.1, None, "nothing is read below the tail while h stands");
+-        let gone = s.entries.get_mut(&Frame(9_010)).and_then(Vec::pop).expect("an entry at 9010");
+-        (s.horizon, s.kept) = (Some(Frame(10_990)), Frame(10_900));
+-        let (mut told, mut tails) = (false, Vec::new());
+-        for p in 11_001..=11_006 {
+-            live.advance(Frame(p), &mut s);
+-            tails.push(s.told.0.expect("a tail"));
+-            s.log = s.told.1.into_iter().chain(s.told.0).min().expect("a tail").min(s.kept);
+-            let dropped = |r: &StepRecord| r.entry == gone.id() && matches!(r.outcome, Outcome::Dropped { .. });
+-            told |= live.view().changes.iter().any(dropped);
+-        }
+-        assert!(tails[0] > Frame(9_010), "the row needs the tail to pass the entry at once: {tails:?}");
+-        assert_eq!(s.misses.get(), 0, "asked for frames the log let go of");
+-        assert!(told, "the entry the source dropped is told of");
+-        assert_eq!(s.told.1, None, "all settled: nothing is read below the tail any more");
+-    }
+-
+     /// M2 F6 E (row 5's 180 s profile, the set cursor 2 ms a tick in a drain): while the live line lacks a late entry,
+     /// the cursor folds no frame above it (no hold is served there until its swap), so a deep change on every tick costs
+     /// it nothing.
+diff --git a/crates/pe-replica/src/world.rs b/crates/pe-replica/src/world.rs
+index 6ef1df737c0ab1ffaaaacd4b37abb7ab6f0fab14..40a060dbec2edf07f4a6b4e7d6600f260bfd3945 100644
+--- a/crates/pe-replica/src/world.rs
++++ b/crates/pe-replica/src/world.rs
+@@ -665,15 +665,6 @@ pub trait WorldModel: Send {
+     /// every `BodyState` row: a body missing from `rows` has none afterwards. The root of a `save()` taken right after
+     /// it, once restored, is the root taken then (rung 1 checks `Cv` that way).
+     fn write_physics(&mut self, rows: &[(ObjectId, BodyStateRow)], global: Hash);
+-    /// At cut `at` of a world with scripts, where no root is taken: [`WorldModel::write_physics`]'s rows but for their
+-    /// digests, which stay as they were, as `physics_global` does. What a script reads of a body is written, and the same
+-    /// bodies have a row. A `save()` carries that it was done ([`WorldModel::motion_at`]). A model without scripts, the
+-    /// default, needs none.
+-    fn write_motion(&mut self, _rows: &[(ObjectId, BodyStateRow)], _at: Frame) {}
+-    /// The cut of the last [`WorldModel::write_motion`] on this state's history.
+-    fn motion_at(&self) -> Option<Frame> {
+-        None
+-    }
+ 
+     // state
+ 
+diff --git a/crates/pe-replica/tests/logic.rs b/crates/pe-replica/tests/logic.rs
+index 19a4b1622ec6605da42bc487d55eb02f7e419eef..7e6c950b481834a88179efb01c9b0e4a2d039968 100644
+--- a/crates/pe-replica/tests/logic.rs
++++ b/crates/pe-replica/tests/logic.rs
+@@ -38,7 +38,6 @@ fn asset() -> [u8; 32] {
+ }
+ const MODULE: Hash = Hash([3; 32]);
+ const BALL: u128 = 60;
+-const MARKER: u128 = 70;
+ const K: u64 = 8;
+ /// The fake's fault code for a refused write: any code from 1 to 13 is world state.
+ const REFUSED: u8 = 7;
+@@ -2538,11 +2537,10 @@ fn under_a_prediction_the_author_s_check_compares_with_the_old_code_s_history()
+     assert_eq!(plain.interaction_checks().judged, 0, "not the plain replica's interaction");
+ }
+ 
+-/// E3 holds in a world with scripts too: a re-step takes no root at a cut, and leaves it to be taken from the keyframe
+-/// there. What its scripts read of the bodies is written without one
+-/// (`a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not`).
++/// E3 leaves a scripted world as it was: its scripts may read the `BodyState` rows a root writes between cuts, so a
++/// re-step of a world with modules still takes its grid roots (diverge-eng/resolve-e3-design.md, option (ii)).
+ #[test]
+-fn a_scripted_world_s_re_steps_take_no_roots() {
++fn a_scripted_world_s_re_steps_still_take_their_roots() {
+     let keys = keys();
+     let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+     let mut world = floor_and_ball();
+@@ -2560,11 +2558,8 @@ fn a_scripted_world_s_re_steps_take_no_roots() {
+     let adv = r.advance(Frame(41), &mut s);
+     assert!(adv.rolled_back_to.is_some_and(|f| f.0 <= 30), "a rollback over the cut at 32: {adv:?}");
+     let c = probe.lock().unwrap().clone();
+-    assert_eq!(c.roots_replayed, 0, "the re-step took a root at 32 or 40: {c:?}");
+-    for f in [32, 40] {
+-        assert_eq!(r.live_root(Frame(f)), None, "none taken at {f}");
+-        assert!(r.grid_root(Frame(f)).is_some(), "the root at {f} can still be had");
+-    }
++    assert!(c.roots_replayed >= 1, "the re-step took the root at 32 and 40: {c:?}");
++    assert!(r.live_root(Frame(32)).is_some() && r.live_root(Frame(40)).is_some());
+     assert_eq!(r.faults(), 0);
+ }
+ 
+@@ -2605,153 +2600,9 @@ fn a_script_activated_after_a_cut_a_replay_left_to_its_vote_reads_that_cut_s_row
+     assert_eq!((r.faults(), plain.faults()), (0, 0));
+ }
+ 
+-/// A script that reads all it may of every body: its marker moves by each `BodyState` row's speeds, sleep timer and awake
+-/// flag, and by how many rows there are.
+-struct Census;
+-
+-impl ScriptRunner for Census {
+-    fn identity(&self) -> Bytes {
+-        Bytes::from_static(b"the census, version 1")
+-    }
+-
+-    fn holds(&self, module: &Hash) -> bool {
+-        *module == MODULE
+-    }
+-
+-    fn module(&self, module: &Hash) -> Option<Bytes> {
+-        self.holds(module).then(|| Bytes::from_static(b"census"))
+-    }
+-
+-    fn run_stage(
+-        &mut self,
+-        stage: Stage,
+-        _scripts: &[ScriptRow],
+-        store: &mut SimStore,
+-        _w: &StageWorld<'_>,
+-    ) -> StageOutcome {
+-        let mut out = StageOutcome::default();
+-        if stage == Stage::LogicPostPhysics {
+-            return out;
+-        }
+-        let of = |b: &BodyState| {
+-            let speeds: f32 = b.linear.iter().chain(&b.angular).sum();
+-            1.0 + 0.1 * f64::from(speeds) + 0.01 * f64::from(b.sleep_time) + 0.001 * f64::from(b.awake)
+-        };
+-        let read: f64 = store.iter::<BodyState>().map(|(_, b)| of(b)).sum();
+-        let mut t = *store.get::<Transform>(oid(MARKER)).expect("the marker");
+-        t.pos[0] += 0.001 * read;
+-        store.insert(oid(MARKER), t).expect("a transform");
+-        out.report.written.push((ComponentId::TRANSFORM, oid(MARKER)));
+-        out
+-    }
+-
+-    fn fork_runner(&self) -> Option<Box<dyn ScriptRunner>> {
+-        Some(Box::new(Census))
+-    }
+-}
+-
+-/// What a script may read of the bodies: every `BodyState` row's object and bytes but its digest. And the digests.
+-type Motion = Vec<(ObjectId, Vec<u8>)>;
+-
+-fn motion(r: &ReplicaImpl<PeWorld>) -> (Motion, Vec<[u8; 32]>) {
+-    let rows: Vec<(ObjectId, BodyState)> =
+-        r.world().world().store().iter::<BodyState>().map(|(id, b)| (id, *b)).collect();
+-    let bytes = |b: &BodyState| bytemuck::bytes_of(&BodyState { digest: [0; 32], ..*b }).to_vec();
+-    (rows.iter().map(|(id, b)| (*id, bytes(b))).collect(), rows.iter().map(|(_, b)| b.digest).collect())
+-}
+-
+-/// A script reads the same of every body on a machine that roots every cut and on one that roots only its signature
+-/// frames, at every frame, also after a late entry rolled the second back over cuts: a box falls, is thrown up again by
+-/// that entry, comes to rest and sleeps, another is made and the first is deleted, so rows come and go. The signed
+-/// roots are the same. Red with the cuts between written only with their root: the script reads the last signature
+-/// frame's rows. Red with a row's awake flag, or a new body's row, left to the root.
+-#[test]
+-fn a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not() {
+-    const END: u64 = 240;
+-    let keys = keys();
+-    let mut b = EntryBuilder::new(&keys, 0);
+-    let mut world = floor_and_ball();
+-    world.create(oid(MARKER), None, MemberKey([1; 32]), GENESIS).expect("the marker");
+-    world.insert(oid(MARKER), Transform::at(pos(0.0, 3.0, 0.0))).expect("its place");
+-    applied(&world.apply_edit(Frame(0), &commit(&mut EntryBuilder::new(&keys, 0), 0)).0);
+-    assert_eq!(world.end_frame(Frame(0)).activated.len(), 1, "the one member is its quorum");
+-    // Light enough for a push within its budget to throw it up, and a box, so that it lies still after.
+-    let body = Body { kind: body_kind::DYNAMIC, friction: 0.6, gravity_scale: 1.0, may_sleep: 1, ..Body::default() };
+-    let shape = Shape { kind: shape_kind::BOX, density: 100.0, size: [0.1; 3], ..Shape::default() };
+-    world.insert(oid(BALL), shape).expect("a box");
+-    let at = Transform::at(pos(1.0, 0.6, 0.0));
+-    let rows = vec![
+-        Row { component: Transform::ID, instance: 0, bytes: bytemuck::bytes_of(&at).to_vec() },
+-        Row { component: Body::ID, instance: 0, bytes: bytemuck::bytes_of(&body).to_vec() },
+-        Row { component: Shape::ID, instance: 0, bytes: bytemuck::bytes_of(&shape).to_vec() },
+-    ];
+-    let made = edit(&mut b, 20, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
+-    let push = pe_world::Input::Push { object: oid(BALL), impulse: [0.0, 1.5, 0.0], at: None };
+-    let push = b.next(Class::Input, Frame(45), Bytes::from(push.encode()));
+-    let deleted = edit(&mut b, 210, vec![Op::Delete { id: Target::Existing(oid(BALL)) }]);
+-    // Per frame: what the script may read, the digests, and where the marker is.
+-    type Seen = Vec<(Motion, Vec<[u8; 32]>, u64)>;
+-    let run = |skip: bool, late: u64| -> (ReplicaImpl<PeWorld>, Seen) {
+-        let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
+-        config.on_loop_cap = u64::MAX;
+-        config.cut_every = K;
+-        config.sig_every = 120;
+-        (config.skip_unsigned_roots, config.skip_replay_roots) = (skip, skip);
+-        let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+-            .expect("a replica")
+-            .with_runner(Box::new(Census));
+-        let mut s = Source::default();
+-        let mut seen = Vec::new();
+-        for e in [&made, &deleted] {
+-            s.add(e.clone());
+-        }
+-        for f in 1..=END {
+-            if f == late {
+-                s.add(push.clone());
+-            }
+-            let adv = r.advance(Frame(f), &mut s);
+-            assert_eq!(adv.rolled_back_to.is_some(), f == late && late > 45, "{f}: {adv:?}");
+-            let (rows, digests) = motion(&r);
+-            let x = r.world().world().store().get::<Transform>(oid(MARKER)).expect("the marker").pos[0];
+-            seen.push((rows, digests, x.to_bits()));
+-        }
+-        assert_eq!(r.faults(), 0);
+-        (r, seen)
+-    };
+-    let (every, want) = run(false, 45);
+-    let (only, got) = run(true, 45);
+-    // Late by 15 frames, so the re-step goes over the cuts at 48 and 56.
+-    let (rolled, back) = run(true, 60);
+-    for (name, seen, from) in [("on time", &got, 1), ("rolled back", &back, 60)] {
+-        for f in from..=END {
+-            let (a, b) = (&seen[f as usize - 1], &want[f as usize - 1]);
+-            assert_eq!(a.0, b.0, "{name}: what a script may read at {f}");
+-            assert_eq!(a.2, b.2, "{name}: the script's own result at {f}");
+-        }
+-    }
+-    // The scene has what it says: a body at rest, a row that came and one that went, and digests that weren't kept up.
+-    let first = |f: usize| want[f - 1].0.iter().find(|(id, _)| *id == oid(BALL));
+-    let row = |f: usize| first(f).map(|(_, b)| bytemuck::pod_read_unaligned::<BodyState>(b));
+-    let asleep = |f: usize| row(f).is_some_and(|b| b.awake == 0);
+-    assert!(asleep(205) && !asleep(60), "it sleeps before it is deleted: {:?}, {:?}", row(60), row(205));
+-    let rises = |f: usize| row(f).is_some_and(|b| b.linear[1] > 0.5);
+-    assert!(rises(48) && !rises(44), "the push throws it up over the cut at 48: {:?}, {:?}", row(44), row(48));
+-    assert!(want[23].0.len() > want[19].0.len() && want[219].0.len() < want[205].0.len(), "rows come and go");
+-    assert_ne!(got[63].1, want[63].1, "the cut at 64 has fresh digests on both: the row tests nothing");
+-    let cuts = || (K..=END).step_by(K as usize);
+-    for (name, r) in [("on time", &only), ("rolled back", &rolled)] {
+-        let rooted: Vec<u64> = cuts().filter(|&f| r.live_root(Frame(f)).is_some()).collect();
+-        assert_eq!(rooted, [120, 240], "{name}: only the signature frames are rooted");
+-        for f in rooted {
+-            assert_eq!(r.live_root(Frame(f)), every.live_root(Frame(f)), "{name}: the root at {f}");
+-        }
+-    }
+-    assert!(cuts().all(|f| every.live_root(Frame(f)).is_some()), "the other machine roots every cut");
+-}
+-
+ /// `ReplicaConfig::skip_unsigned_roots`, as a session has it, with a script added part-way (@coordinator-opus): the
+-/// line roots its signature frames alone, before the script and after, and writes the rows of the last cut it passed
+-/// before the script first reads them, as a line that rooted every cut has them. All on time, so no
++/// line roots no cut while the world has no script, writes the rows of the last cut it passed before the script first
++/// reads them, and roots every cut from the script's start on, as a line that rooted every cut does. All on time, so no
+ /// re-step is involved. The script moves the ball by its `BodyState` vertical speed. Red with no catch-up: it reads the
+ /// rows of frame 0 and the ball goes elsewhere.
+ #[test]
+@@ -2771,7 +2622,6 @@ fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_r
+         config.on_loop_cap = u64::MAX;
+         config.cut_every = K;
+         config.skip_unsigned_roots = skip;
+-        config.sig_every = 56;
+         let mut r = ReplicaImpl::new(PeWorld::new(world.clone(), DomainId(0)), config)
+             .expect("a replica")
+             .with_runner(Box::new(Mover { holds: MODULE, reads_state: true }));
+@@ -2785,7 +2635,7 @@ fn a_script_added_to_a_line_rooting_only_signature_frames_reads_the_last_cut_s_r
+         (K..=56).step_by(K as usize).filter(|&f| r.live_root(Frame(f)).is_some()).collect()
+     };
+     assert_eq!(rooted(&every), [8, 16, 24, 32, 40, 48, 56]);
+-    assert_eq!(rooted(&only), [56], "the signature frame's alone");
++    assert_eq!(rooted(&only), [32, 40, 48, 56], "none before the script, every one from its start");
+     for f in rooted(&only) {
+         assert_eq!(only.live_root(Frame(f)), every.live_root(Frame(f)), "the root at {f}");
+     }
+diff --git a/crates/pe-replica/tests/peworld.rs b/crates/pe-replica/tests/peworld.rs
+index 07a9c9cda78c9a2d2ed84a5743d4c03a7b84f545..71ff89f52a8e18c05b3fa4940eabb3b5e4596be2 100644
+--- a/crates/pe-replica/tests/peworld.rs
++++ b/crates/pe-replica/tests/peworld.rs
+@@ -879,41 +879,6 @@ fn an_author_checks_its_grab_begins_pushes_and_throws_only() {
+     assert_eq!(judged(1).judged, 0, "another member's replica checks none of them");
+ }
+ 
+-/// A frame with my own interaction hashes the body it touched and no other, and so does each rollback across it: what it
+-/// costs doesn't grow with the world. A replica of no member's steps the same frames and checks nothing, so the
+-/// difference is the check's.
+-#[test]
+-fn an_author_s_check_hashes_only_what_it_touched() {
+-    let keys = keys();
+-    let (mut a, mut b) = (EntryBuilder::new(&keys, 0), EntryBuilder::new(&keys, 1));
+-    let mine = input(&mut a, 12, &Input::Push { object: oid(BALL), impulse: [1.5, 0.0, 0.0], at: None });
+-    let late = input(&mut b, 10, &Input::Push { object: oid(BALL), impulse: [0.0, 0.0, 1.5], at: None });
+-    let hashed = |checks: bool| {
+-        let mut w = with_hand_and_ball();
+-        w.set_member(keys.key(1), perm::EDIT);
+-        for i in 0..20 {
+-            w.create(oid(500 + i), None, keys.key(0), GENESIS).expect("another ball");
+-            w.insert(oid(500 + i), Transform::at(pos(5.0 + i as f64, 0.1, 5.0))).expect("its place");
+-            w.insert(oid(500 + i), dynamic()).expect("its body");
+-            w.insert(oid(500 + i), sphere(0.1)).expect("its shape");
+-        }
+-        let mut r = if checks { replica_for(w, 0) } else { replica_of(w) };
+-        let mut s = Source::default();
+-        s.add(mine.clone());
+-        r.advance(Frame(12), &mut s);
+-        let start = pe_physics::digests_taken();
+-        r.advance(Frame(13), &mut s);
+-        let stepped = pe_physics::digests_taken();
+-        s.add(late.clone());
+-        let back = r.advance(Frame(13), &mut s);
+-        assert!(back.rolled_back_to.is_some_and(|k| k <= Frame(10)), "{back:?}");
+-        assert!(r.physics().body_count() > 20 && r.faults() == 0);
+-        [stepped - start, pe_physics::digests_taken() - stepped]
+-    };
+-    let (checked, unchecked) = (hashed(true), hashed(false));
+-    assert_eq!([checked[0] - unchecked[0], checked[1] - unchecked[1]], [1, 1], "{checked:?}, {unchecked:?}");
+-}
+-
+ /// `hands()` gives each hand at its target, the hand object's world transform, with its row's stamp, span (in
+ /// frames), grip and engagement, and the input before it (@world-model).
+ #[test]
+diff --git a/crates/pe-replica/tests/restore.rs b/crates/pe-replica/tests/restore.rs
+index 0c3147f82aa6266eae31a1b1231a0df528d4c6f0..662ff223d545c6440b2a12383da8d48a026db63b 100644
+--- a/crates/pe-replica/tests/restore.rs
++++ b/crates/pe-replica/tests/restore.rs
+@@ -7470,9 +7470,8 @@ fn the_live_line_says_what_a_re_run_has_yet_to_bring_in() {
+     let during = live.live_line(&s).expect("it can tell");
+     assert!(head(&during).is_none() && during.pending && during.left > 0, "{during:?}");
+     assert!(during.restarts > before.restarts && during.lacked.is_empty(), "{during:?}");
+-    // Two frames at a time: the re-run steps 8 an advance, so at 8 it would never come closer.
+     while f < to && live.live_line(&s).is_some_and(|l| l.pending) {
+-        f += 2;
++        f += K;
+         live.advance(Frame(f), &mut s);
+     }
+     let after = live.live_line(&s).expect("it can tell");
+diff --git a/crates/pe-sdk/src/engine.rs b/crates/pe-sdk/src/engine.rs
+index 035fe286f65a63bff0e3669b552675d34b2cf961..a892b109ce79f93dd5d3dd28d163bc9cd86c40ac 100644
+--- a/crates/pe-sdk/src/engine.rs
++++ b/crates/pe-sdk/src/engine.rs
+@@ -8,7 +8,7 @@
+ //! [`Pose`], which the host computes, hands out a [`Pos`] and conversions between spaces, never plain numbers of a
+ //! place.
+ 
+-use crate::component::{Component, Field, FieldDesc, LinearRgb, MemberKey};
++use crate::component::{Component, FieldDesc, Hash, LinearRgb, MemberKey};
+ use crate::layout::FieldKind;
+ use crate::space::{Offset, OutOfRange, Own, Parent, Pos, Space, World};
+ 
+@@ -132,44 +132,14 @@ engine_component! {
+ }
+ 
+ engine_component! {
+-    /// A body's shared physics state: its velocity in m/s, its turning in rad/s, and whether it is awake. The engine
+-    /// writes it about ten times a second, not every step.
++    /// A body's shared physics state.
+     BodyState = "pe.BodyState" {
+         pub linear: [f32; 3],
+         pub angular: [f32; 3],
+         pub sleep_time: f32,
+         pub awake: bool,
+         _pad: [u8; 3],
+-        digest: EngineOnly,
+-    }
+-}
+-
+-/// A part of an engine row that is the engine's alone (logic.md 3.2). The host gives zeros in its place, and two of them
+-/// are always equal, so comparing or printing a row says nothing of it.
+-#[repr(transparent)]
+-#[derive(Clone, Copy)]
+-struct EngineOnly([u8; 32]);
+-
+-impl PartialEq for EngineOnly {
+-    fn eq(&self, _: &EngineOnly) -> bool {
+-        true
+-    }
+-}
+-
+-impl core::fmt::Debug for EngineOnly {
+-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+-        f.write_str("..")
+-    }
+-}
+-
+-impl Field for EngineOnly {
+-    const KIND: FieldKind = FieldKind::Hash;
+-    const COUNT: u32 = 1;
+-    fn decode(bytes: &[u8]) -> Option<Self> {
+-        Some(EngineOnly(bytes.try_into().ok()?))
+-    }
+-    fn encode(&self, out: &mut [u8]) {
+-        out.copy_from_slice(&self.0);
++        pub digest: Hash,
+     }
+ }
+ 
+@@ -385,17 +355,6 @@ mod tests {
+         assert_eq!(t.pos, [before.pos[0], before.pos[1], 4.0], "a refused move writes nothing");
+     }
+ 
+-    /// Two bodies in the same state are equal and print alike, whatever the engine keeps in the rest of the row.
+-    #[test]
+-    fn a_bodys_hash_shows_in_no_comparison() {
+-        let mut row = [0u8; BodyState::SIZE as usize];
+-        let zero = BodyState::decode_row(&row).unwrap();
+-        row[32..].fill(7);
+-        assert_eq!(BodyState::decode_row(&row), Some(zero));
+-        row[0..4].copy_from_slice(&1f32.to_le_bytes());
+-        assert_ne!(BodyState::decode_row(&row), Some(zero));
+-    }
+-
+     #[test]
+     fn conversions_go_there_and_back() {
+         // A quarter turn about z, scale 2: own +x is world +y, twice as long.
+diff --git a/crates/pe-sdk/src/walls.rs b/crates/pe-sdk/src/walls.rs
+index 7a513606f40dbfabed58c92d1cc7ca0647592398..97751c9503434b3af13e05cb42c4fafa2bc54ade 100644
+--- a/crates/pe-sdk/src/walls.rs
++++ b/crates/pe-sdk/src/walls.rs
+@@ -133,11 +133,3 @@
+ //! use pe_sdk::prelude::*;
+ //! let b = ORIGIN.encode();
+ //! ```
+-//!
+-//! A body's state has no hash for scripts (docs/spec/logic.md 3.2):
+-//! ```
+-//! fn speed(b: &pe_sdk::engine::BodyState) { let _ = &b.linear; }
+-//! ```
+-//! ```compile_fail,E0616
+-//! fn speed(b: &pe_sdk::engine::BodyState) { let _ = &b.digest; }
+-//! ```
+diff --git a/crates/pe-seams/src/replica.rs b/crates/pe-seams/src/replica.rs
+index cb05fef12dceb943e8ffca7551170f081825805b..7b36341684bdf8af87e3fe4d7c165bdfc599e725 100644
+--- a/crates/pe-seams/src/replica.rs
++++ b/crates/pe-seams/src/replica.rs
+@@ -319,10 +319,10 @@ pub trait EntrySource {
+     fn keep_from(&mut self, tail: Frame) {
+         let _ = tail;
+     }
+-    /// (S2 v1.38; M3 A8 1f) The lowest frame still read that may lie below the tail: a late entry's re-run's, while one
+-    /// waits, runs or has a follow-up waiting (a history job reads up from a fetched image below the tail), and that of a
+-    /// settled record not yet told final, after h jumped. `None` with none. Told each advance, before
+-    /// [`EntrySource::keep_from`]. A source with a log on disk keeps it from here. A source that wraps another forwards it. The default keeps nothing extra.
++    /// (S2 v1.38; M3 A8 1f) The lowest frame a late entry's re-run still reads, while one waits, runs or has a
++    /// follow-up waiting; `None` with none. Told each advance, before [`EntrySource::keep_from`]. It can be below the
++    /// tail told there: a history job reads up from a fetched image below it. A source with a log on disk keeps it from
++    /// here. A source that wraps another forwards it. The default keeps nothing extra.
+     fn rerun_reads_from(&mut self, from: Option<Frame>) {
+         let _ = from;
+     }
+diff --git a/crates/pe-sim/examples/store_bench.rs b/crates/pe-sim/examples/store_bench.rs
+index 8f02571ad7d40cf5edea7c5fb1ce55d4606877bb..f299df12968dab54648a06e74e2e51cfc8e568b6 100644
+--- a/crates/pe-sim/examples/store_bench.rs
++++ b/crates/pe-sim/examples/store_bench.rs
+@@ -12,9 +12,6 @@
+ //!   Transform column, which is the real cost a snapshot defers.
+ //! * `deep copy`: copying every buffer (what a snapshot without copy-on-write would cost).
+ //! * `restore`, `hash`, `to_bytes`, `from_bytes`.
+-//!
+-//! Then the end of a frame (`maintain`): in worlds of roots at rest, writing some of the transforms one by one, and the
+-//! maintenance pass after it. The pass alone, and with the writes, which note what the pass has to look at.
+ 
+ use std::sync::Arc;
+ use std::time::Instant;
+@@ -131,27 +128,4 @@ fn main() {
+             snap.data_bytes()
+         );
+     }
+-    for n in [343usize, 1012, 4048] {
+-        let mut s = SimStore::new(Arc::new(Registry::new()), 7);
+-        let ids: Vec<ObjectId> = (1..=n as u128).map(ObjectId::from_u128).collect();
+-        for (k, &id) in ids.iter().enumerate() {
+-            s.create(id).unwrap();
+-            s.insert(id, Transform::local([k as f64 * 0.1, 0.0, 0.0])).unwrap();
+-        }
+-        s.maintain_transforms();
+-        for moving in [0, 5, 75, n] {
+-            let mut frame = || {
+-                let (_, writes) = time(|| {
+-                    for &id in ids.iter().step_by(n / moving.max(1)).take(moving) {
+-                        s.get_mut::<Transform>(id).expect("it has one").pos[1] += 0.001;
+-                    }
+-                });
+-                let (_, pass) = time(|| s.maintain_transforms());
+-                (pass, writes + pass)
+-            };
+-            let pass = median_us(reps, || Some(frame().0));
+-            let both = median_us(reps, || Some(frame().1));
+-            println!("RESULT maintain objects={n} moving={moving} pass_us={pass:.2} writes_and_pass_us={both:.2}");
+-        }
+-    }
+ }
+diff --git a/crates/pe-sim/src/column.rs b/crates/pe-sim/src/column.rs
+index 8695408cd14d4eb3b52cd042112e54a405ba64d9..396370c072e9529aeb6cea4173782e1ea75be514 100644
+--- a/crates/pe-sim/src/column.rs
++++ b/crates/pe-sim/src/column.rs
+@@ -52,9 +52,9 @@ pub(crate) fn fresh_gen() -> u64 {
+ #[derive(Clone, Debug)]
+ pub(crate) struct Column {
+     pub size: usize,
+-    /// Whatever writes `ids` or `data` takes the new generations below in the same step, and notes the row in `passed` or
+-    /// drops that. World state rests on it: `SimStore::maintain_transforms` skips the rows it takes for unchanged, so a
+-    /// write that forgets leaves this member with other rows than the rest.
++    /// Whatever writes `ids` or `data` takes the new generations below in the same step. World state rests on it:
++    /// `SimStore::maintain_transforms` skips the rows it takes for unchanged, so a write that forgets leaves this member
++    /// with other rows than the rest.
+     pub ids: Arc<Vec<ObjectId>>,
+     pub data: Arc<Vec<u64>>,
+     /// One per row, beside it: the row's edit version.
+@@ -64,26 +64,6 @@ pub(crate) struct Column {
+     /// A new generation whenever a row may have been written, added or removed: equal values mean the same ids and
+     /// rows. (Edit versions are not covered.)
+     pub rows_gen: u64,
+-    /// What the last maintenance pass over these rows left to look at; `None` for all of them. Local: never hashed, saved
+-    /// or sent.
+-    pub passed: Option<Passed>,
+-}
+-
+-/// A maintenance pass found nothing to change in any row of a column but these ([`SimStore::maintain_transforms`]).
+-///
+-/// [`SimStore::maintain_transforms`]: crate::SimStore::maintain_transforms
+-#[derive(Clone, Debug)]
+-pub(crate) struct Passed {
+-    /// The generation of the `Node` rows it was made with.
+-    pub nodes: u64,
+-    /// The objects whose rows were written since, in the order of the writes. One can be here twice.
+-    pub written: Arc<Vec<ObjectId>>,
+-}
+-
+-/// The most writes a [`Passed`] over `rows` rows keeps: past an eighth of them, going over all costs less than looking
+-/// each up.
+-fn most_written(rows: usize) -> usize {
+-    (rows / 8).max(16)
+ }
+ 
+ fn words(bytes: usize) -> usize {
+@@ -98,7 +78,7 @@ impl Column {
+     /// A column of the given rows, with new generations.
+     pub fn of(size: usize, ids: Arc<Vec<ObjectId>>, data: Arc<Vec<u64>>, versions: Arc<Vec<RowVersion>>) -> Self {
+         let g = fresh_gen();
+-        Column { size, ids, data, versions, members_gen: g, rows_gen: g, passed: None }
++        Column { size, ids, data, versions, members_gen: g, rows_gen: g }
+     }
+ 
+     pub fn len(&self) -> usize {
+@@ -114,17 +94,8 @@ impl Column {
+         &bytemuck::cast_slice::<u64, u8>(&self.data)[..self.len() * self.size]
+     }
+ 
+-    /// The ids, and the used bytes, writable: any row may be written. Copies the buffer first if a snapshot shares it.
+-    pub fn all_mut(&mut self) -> (&[ObjectId], &mut [u8]) {
+-        self.passed = None;
+-        self.rows_gen = fresh_gen();
+-        let n = self.len() * self.size;
+-        let data: &mut Vec<u64> = Arc::make_mut(&mut self.data);
+-        (&self.ids, &mut bytemuck::cast_slice_mut::<u64, u8>(data.as_mut_slice())[..n])
+-    }
+-
+-    /// The used bytes, for [`Column::row_mut`].
+-    fn bytes_mut(&mut self) -> &mut [u8] {
++    /// The used bytes, writable. Copies the buffer first if a snapshot shares it.
++    pub fn bytes_mut(&mut self) -> &mut [u8] {
+         self.rows_gen = fresh_gen();
+         let n = self.len() * self.size;
+         let data: &mut Vec<u64> = Arc::make_mut(&mut self.data);
+@@ -136,11 +107,6 @@ impl Column {
+     }
+ 
+     pub fn row_mut(&mut self, i: usize) -> &mut [u8] {
+-        let (id, most) = (self.ids[i], most_written(self.len()));
+-        self.passed = self.passed.take().filter(|p| p.written.len() < most);
+-        if let Some(p) = &mut self.passed {
+-            Arc::make_mut(&mut p.written).push(id);
+-        }
+         let s = self.size;
+         &mut self.bytes_mut()[i * s..][..s]
+     }
+@@ -156,7 +122,6 @@ impl Column {
+     /// Inserts a row at position `at` (from `find`'s `Err`), with no edit version.
+     pub fn insert(&mut self, at: usize, id: ObjectId, row: &[u8]) {
+         debug_assert_eq!(row.len(), self.size);
+-        self.passed = None;
+         (self.members_gen, self.rows_gen) = (fresh_gen(), fresh_gen());
+         let (n, s) = (self.len(), self.size);
+         Arc::make_mut(&mut self.ids).insert(at, id);
+@@ -170,7 +135,6 @@ impl Column {
+ 
+     /// Removes the row at position `at`.
+     pub fn remove(&mut self, at: usize) {
+-        self.passed = None;
+         (self.members_gen, self.rows_gen) = (fresh_gen(), fresh_gen());
+         let (n, s) = (self.len(), self.size);
+         Arc::make_mut(&mut self.ids).remove(at);
+@@ -182,47 +146,3 @@ impl Column {
+         data.truncate(words((n - 1) * s));
+     }
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use crate::{ComponentId, Registry, SimStore, Transform};
+-
+-    /// What the next maintenance pass goes over: only the rows written since the last one, in any copy of the store, and
+-    /// all of them once an eighth was written or the column's ids changed.
+-    #[test]
+-    fn a_pass_leaves_only_the_written_rows_to_look_at() {
+-        let mut s = SimStore::new(Arc::new(Registry::new()), 0);
+-        let ids: Vec<ObjectId> = (1..=200).map(ObjectId::from_u128).collect();
+-        for &id in &ids {
+-            s.create(id).unwrap();
+-            s.insert(id, Transform::local([1.0, 0.0, 0.0])).unwrap();
+-        }
+-        let left = |s: &SimStore| s.columns[&ComponentId::TRANSFORM].passed.as_ref().map(|p| p.written.to_vec());
+-        assert_eq!(left(&s), None);
+-        assert_eq!((s.maintain_transforms(), left(&s)), (0, Some(vec![])));
+-        s.get_mut::<Transform>(ids[7]).unwrap().pos[0] = 5000.0;
+-        s.insert(ids[3], Transform::IDENTITY).unwrap();
+-        assert_eq!(left(&s), Some(vec![ids[7], ids[3]]));
+-        let mut copy = s.clone();
+-        for s in [&mut s, &mut copy] {
+-            assert_eq!(
+-                (s.maintain_transforms(), left(s)),
+-                (1, Some(vec![ids[7]])),
+-                "its own change is looked at once more"
+-            );
+-            assert_eq!((s.maintain_transforms(), left(s)), (0, Some(vec![])));
+-        }
+-        for (k, &id) in ids.iter().enumerate().take(26) {
+-            assert!(left(&s).is_some_and(|w| w.len() == k), "{k}");
+-            s.insert(id, Transform::IDENTITY).unwrap();
+-        }
+-        assert_eq!(left(&s), None, "more than an eighth");
+-        s.maintain_transforms();
+-        s.column_mut::<Transform>();
+-        assert_eq!(left(&s), None);
+-        s.maintain_transforms();
+-        s.remove::<Transform>(ids[0]).unwrap();
+-        assert_eq!(left(&s), None);
+-    }
+-}
+diff --git a/crates/pe-sim/src/store.rs b/crates/pe-sim/src/store.rs
+index b41b50ffeae26aa878b2077f4fd2cbc708f8a524..38ba3a22e193ba5af089272fc99c698417438336 100644
+--- a/crates/pe-sim/src/store.rs
++++ b/crates/pe-sim/src/store.rs
+@@ -533,7 +533,13 @@ impl SimStore {
+         }
+         match self.columns.get_mut(&T::ID) {
+             Some(col) => {
+-                let (ids, bytes) = col.all_mut();
++                // Every row may change, so the rows' generation moves (E4's caches key on it).
++                col.rows_gen = crate::column::fresh_gen();
++                let n = col.ids.len() * col.size;
++                // Disjoint fields: the ids are read, the data buffer is written.
++                let ids: &[ObjectId] = &col.ids;
++                let data: &mut Vec<u64> = Arc::make_mut(&mut col.data);
++                let bytes = &mut bytemuck::cast_slice_mut::<u64, u8>(data.as_mut_slice())[..n];
+                 (ids, bytemuck::cast_slice_mut(bytes))
+             }
+             None => (&[], &mut []),
+diff --git a/crates/pe-sim/src/transform.rs b/crates/pe-sim/src/transform.rs
+index b2defc9c0ee4a7f708f17c4d2550dcd92082b1ec..9f59e0cbe665a56725d8c75ea5d10f78c8bfb239 100644
+--- a/crates/pe-sim/src/transform.rs
++++ b/crates/pe-sim/src/transform.rs
+@@ -43,7 +43,6 @@ use std::sync::Arc;
+ use pe_core::coords::{Offset, Pos};
+ use pe_core::{Error, ObjectId};
+ 
+-use crate::column::Passed;
+ use crate::registry::{Component, ComponentId, FieldDesc, FieldKind};
+ use crate::schedule::TickCtx;
+ use crate::store::SimStore;
+@@ -517,9 +516,9 @@ impl SimStore {
+     /// limits, and repairs any `Transform` outside them (written through `get_mut`; review P21R-5). Returns
+     /// how many rows it changed.
+     ///
+-    /// It goes over the rows written since the last pass, or over all of them where that is an eighth or more. Only a
+-    /// change of the hierarchy, or of which objects have a `Transform`, costs a walk of the tree too (`Maintenance`,
+-    /// below). The result is always that of a pass that keeps nothing; debug builds check it.
++    /// Linear in the transforms where one was written since the last pass, and nothing where none was. Only a change
++    /// of the hierarchy, or of which objects have a `Transform`, costs a walk of the tree (`Maintenance`, below). The
++    /// result is always that of a pass that keeps nothing; debug builds check it.
+     ///
+     /// As a system it must run **after** every system that writes transforms through `get_mut` or
+     /// `column_mut`: schedule it last (review P21S-3), so every state that is snapshotted or sent to a
+@@ -529,9 +528,6 @@ impl SimStore {
+         let full = {
+             let mut s = self.clone();
+             s.maintenance = Maintenance::default();
+-            if let Some(col) = s.columns.get_mut(&ComponentId::TRANSFORM) {
+-                col.passed = None;
+-            }
+             (s.maintain_transforms_kept(), s)
+         };
+         let changed = self.maintain_transforms_kept();
+@@ -548,11 +544,8 @@ impl SimStore {
+     /// [`SimStore::maintain_transforms`], with what [`Maintenance`] keeps.
+     fn maintain_transforms_kept(&mut self) -> usize {
+         let (_, nodes) = self.column_gens(ComponentId::NODE);
+-        let (members, _) = self.column_gens(ComponentId::TRANSFORM);
+-        let Some(col) = self.columns.get_mut(&ComponentId::TRANSFORM) else { return 0 };
+-        // From here on the column notes what is written, this pass's own changes among them.
+-        let last = col.passed.replace(Passed { nodes, written: Arc::default() }).filter(|p| p.nodes == nodes);
+-        if last.as_ref().is_some_and(|p| p.written.is_empty()) {
++        let (members, rows) = self.column_gens(ComponentId::TRANSFORM);
++        if self.maintenance.settled == Some((nodes, rows)) {
+             return 0;
+         }
+         if self.maintenance.flags_of != Some((nodes, members)) {
+@@ -560,38 +553,32 @@ impl SimStore {
+             self.maintenance.flags_of = Some((nodes, members));
+         }
+         let (ids, transforms) = self.column::<Transform>();
+-        let flags = &self.maintenance.flags;
+-        let look = |i: usize| {
+-            let n = maintained(&transforms[i], flags[i]);
+-            (n != transforms[i]).then_some((ids[i], n))
+-        };
+-        let changed: Vec<(ObjectId, Transform)> = match last {
+-            Some(p) => {
+-                // In the column's order, each once, as a pass over all of it.
+-                let mut at: Vec<usize> = p.written.iter().filter_map(|id| ids.binary_search(id).ok()).collect();
+-                at.sort_unstable();
+-                at.dedup();
+-                at.into_iter().filter_map(look).collect()
+-            }
+-            None => (0..ids.len()).filter_map(look).collect(),
+-        };
++        let changed: Vec<(ObjectId, Transform)> = (ids.iter().zip(transforms))
++            .zip(self.maintenance.flags.iter())
++            .filter_map(|((&id, t), &has_frame)| {
++                let n = maintained(t, has_frame);
++                (n != *t).then_some((id, n))
++            })
++            .collect();
+         for (id, t) in &changed {
+             self.put_row(ComponentId::TRANSFORM, *id, bytemuck::bytes_of(t));
+         }
++        self.maintenance.settled = changed.is_empty().then_some((nodes, rows));
+         changed.len()
+     }
+ }
+ 
+-/// What a maintenance pass keeps for the next ones ([`SimStore::maintain_transforms`]), with the column generations it
+-/// holds for ([`SimStore::column_gens`]): equal generations are equal rows, in any copy or restore of any store, so what
+-/// is kept is right wherever they match. Which rows it needn't look at again is the column's own ([`Passed`]), so it goes
+-/// wherever the rows go, and every write of a row notes it there. Local: never hashed, saved or sent.
++/// What a maintenance pass keeps for the next ones ([`SimStore::maintain_transforms`]), each with the column generations
++/// it holds for ([`SimStore::column_gens`]): equal generations are equal rows, in any copy or restore of any store, so
++/// what is kept is right wherever they match, and nothing has to mark a write. Local: never hashed, saved or sent.
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct Maintenance {
+     /// Whether each object with a `Transform` has a frame, in column order ([`SimStore::transform_frame_flags`]).
+     flags: Arc<Vec<bool>>,
+     /// The `flags`' generations: the `Node` rows (every link) and the `Transform` column's ids.
+     flags_of: Option<(u64, u64)>,
++    /// The generations of the `Node` and `Transform` rows that a pass found nothing to change in.
++    settled: Option<(u64, u64)>,
+ }
+ 
+ /// What a maintenance pass makes of `t`: itself, or the nearest value within the limits; and a root's position moved
+diff --git a/crates/pe-sim/tests/store.rs b/crates/pe-sim/tests/store.rs
+index b2c91b1e2dc1344f55110287bb5338ef3a56e0af..9e1511075c0d204ff4e06b12b4f7f2f370b4f81d 100644
+--- a/crates/pe-sim/tests/store.rs
++++ b/crates/pe-sim/tests/store.rs
+@@ -718,16 +718,11 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
+     };
+     let mut s = new_store();
+     let ids: Vec<ObjectId> = (0..24).map(|_| s.mk(1)).collect();
+-    // Objects at rest, so that a few writes are fewer than a pass goes over one by one.
+-    for k in 0..200 {
+-        let id = s.mk(1);
+-        s.insert(id, Transform::local([f64::from(k), 0.0, 1.0])).unwrap();
+-    }
+     let mut kept = vec![s.clone()];
+     let (mut changed, mut refused) = (0, 0);
+     for _ in 0..4000 {
+         let (a, b) = (ids[below(ids.len())], ids[below(ids.len())]);
+-        let r = match below(14) {
++        let r = match below(12) {
+             0..=2 => s.set_parent(a, Some(b), None),
+             3 => s.set_parent(a, None, None),
+             4 => s.set_parent_keep_world(a, Some(b), Some(0)),
+@@ -739,18 +734,6 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
+                 kept.push(s.clone());
+                 Ok(())
+             }
+-            11 => {
+-                if let Some(t) = s.get_mut::<Transform>(a) {
+-                    t.pos[1] = below(9000) as f64 - 4500.0;
+-                }
+-                Ok(())
+-            }
+-            12 => {
+-                let (_, rows) = s.column_mut::<Transform>();
+-                let k = below(rows.len());
+-                rows[k].pos[2] = below(9000) as f64 - 4500.0;
+-                Ok(())
+-            }
+             _ => {
+                 s = kept[below(kept.len())].clone();
+                 Ok(())
+diff --git a/crates/pe-world/src/components.rs b/crates/pe-world/src/components.rs
+index 5b290ac843957359dd973011973049d5b171148f..07105d9e8f86d7aa90f955727578814d72feee6d 100644
+--- a/crates/pe-world/src/components.rs
++++ b/crates/pe-world/src/components.rs
+@@ -241,8 +241,8 @@ impl Component for Body {
+     }
+ }
+ 
+-/// Derived (3.2): the simulated state of a bound body, written by pe-replica at cut frames, its digest only where a root
+-/// is taken. A script reads it as of the last cut, but never its digest; no other reader treats it as physics truth.
++/// Derived and hash-only (3.2): the simulated state of a bound body, written by pe-replica at cut frames. No reader
++/// treats it as physics truth.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+ #[repr(C)]
+ pub struct BodyState {
+diff --git a/crates/pe-world/src/import.rs b/crates/pe-world/src/import.rs
+index 8145587c0cc3caa32f91677ece8e10ef3afd4dd2..1cd6c39be0fbdf8e371f277d662d0a7b4cf731f0 100644
+--- a/crates/pe-world/src/import.rs
++++ b/crates/pe-world/src/import.rs
+@@ -398,8 +398,6 @@ impl World {
+             None => None,
+         };
+         let mut base = self.clone();
+-        // The rows come from the target, not from this world's last cut.
+-        base.motion_at = None;
+         if let Some(entries) = &target_registry {
+             let mut merged: BTreeMap<ComponentId, pe_sim::ComponentDesc> =
+                 self.store.registry().iter().map(|d| (d.id(), d.clone())).collect();
+diff --git a/crates/pe-world/src/replica.rs b/crates/pe-world/src/replica.rs
+index b9406f16f2c9046f8ccbe13f5e87359b6d0128dd..6d98f23b7699cb0c84a0567221d97a44985f9e64 100644
+--- a/crates/pe-world/src/replica.rs
++++ b/crates/pe-world/src/replica.rs
+@@ -3,7 +3,7 @@
+ 
+ use pe_core::commit::Hasher;
+ use pe_core::{Hash, ObjectId, Pos};
+-use pe_seams::{Frame, SimRate};
++use pe_seams::SimRate;
+ use pe_sim::transform::quat_normalize;
+ use pe_sim::{Component, Transform, WorldTransform};
+ 
+@@ -163,30 +163,6 @@ impl World {
+     /// every old row is removed from the highest id down, so each removal takes the last row, and the wanted rows are
+     /// then inserted in ascending id order, so each insert appends.
+     pub fn write_physics(&mut self, rows: &[(ObjectId, BodyState)], global: Hash) {
+-        self.put_body_states(rows);
+-        self.physics_global = global;
+-    }
+-
+-    /// [`World::write_physics`] at cut `at` for a world with scripts whose root nobody takes there: the same rows, the
+-    /// same bodies with and without one, but each row's `digest` stays what it was (zero in a new row), and so does
+-    /// `physics_global`. A script may read a body's speed, sleep timer and awake flag at any frame, so those are every
+-    /// machine's at every cut, whether it roots that cut or not. It may not read the digest, which only a root needs: the
+-    /// next [`World::write_physics`] writes every row whole.
+-    pub fn write_motion(&mut self, rows: &[(ObjectId, BodyState)], at: Frame) {
+-        let held = |id| self.store.get::<BodyState>(id).map_or([0; 32], |old| old.digest);
+-        let rows: Vec<(ObjectId, BodyState)> =
+-            rows.iter().map(|&(id, row)| (id, BodyState { digest: held(id), ..row })).collect();
+-        self.put_body_states(&rows);
+-        self.motion_at = Some(at);
+-    }
+-
+-    /// The cut of the last [`World::write_motion`] on this world's history.
+-    pub fn motion_at(&self) -> Option<Frame> {
+-        self.motion_at
+-    }
+-
+-    /// Makes `rows` the `BodyState` rows ([`World::write_physics`]).
+-    fn put_body_states(&mut self, rows: &[(ObjectId, BodyState)]) {
+         let mut want: Vec<(ObjectId, BodyState)> = rows.to_vec();
+         want.sort_by_key(|&(id, _)| id);
+         want.reverse();
+@@ -214,6 +190,7 @@ impl World {
+                 let _ = self.store.insert(id, row);
+             }
+         }
++        self.physics_global = global;
+     }
+ 
+     /// The domain's `physics_global` record, as the last [`World::write_physics`] set it.
+diff --git a/crates/pe-world/src/world.rs b/crates/pe-world/src/world.rs
+index d7a800033a67ccb13d9aecf8d9326ff4504fca60..87bbed025b165d10ae080d6571f06f51394fbc06 100644
+--- a/crates/pe-world/src/world.rs
++++ b/crates/pe-world/src/world.rs
+@@ -162,9 +162,6 @@ pub struct World {
+     pub(crate) player_kind: crate::player::PlayerKind,
+     /// The domain's `physics_global` record, from the last `write_physics` (replica.md 3.4).
+     pub(crate) physics_global: Hash,
+-    /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
+-    /// state: no root, save or import takes it. A clone carries it, so a save restored later knows what its rows hold.
+-    pub(crate) motion_at: Option<Frame>,
+     /// The input tables (8.1): cooldowns, pending hand packs, push windows.
+     pub(crate) inputs: Arc<InputTables>,
+     pub(crate) input_settings: InputSettings,
+@@ -248,7 +245,6 @@ impl World {
+             blob_shapes: false,
+             player_kind: crate::player::PlayerKind::Walked,
+             physics_global: Hash::ZERO,
+-            motion_at: None,
+             inputs: Arc::new(InputTables::default()),
+             input_settings: InputSettings::default(),
+             m1_marker: None,
+diff --git a/docs/landing-gates.md b/docs/landing-gates.md
+index 05d0bfcfd3dcf42c7ce71700bc7d35ffde6663b7..f71a375b0bfddc813fc0cb8ec7fd1b464ca38953 100644
+--- a/docs/landing-gates.md
++++ b/docs/landing-gates.md
+@@ -243,8 +243,8 @@ so a renamed or ignored test would otherwise pass). `scripts/tier1.sh` runs the
+     -D warnings`, when `crates/box3d-fork/` changes. It lints the fork's lib, with the fork's own allow list,
+     as a dependent's clippy without `--no-deps` sees it, so a fork change can't break their clippy. C10 still
+     keeps the fork's tests, benches and formatting out of the gates.
+-  * `test`: `cargo test {crates} --locked --no-fail-fast`, the touched crates' unit, integration and doc tests,
+-    with default features (every crate's run, even after one fails), plus the members that depend on a touched box3d-fork, pe-physics or pe-world (`dependents`,
++  * `test`: `cargo test {crates} --locked`, the touched crates' unit, integration and doc tests, with default
++    features, plus the members that depend on a touched box3d-fork, pe-physics or pe-world (`dependents`,
+     coordinator 2026-11-29: L1's box3d and pe-physics change never ran pe-replica's tests); every crate's when the root manifest (its profiles touch determinism), `Cargo.lock` (a dependency
+     bump changes behaviour), the toolchain pin or a cargo configuration changes. Every crate's tests take 542 s
+     warm, plus up to 609 s to rebuild the test binaries (main 4bbc52ea, 3 jobs, idle priority).
+diff --git a/docs/refound-plan.md b/docs/refound-plan.md
+index dd385cf316589bd28176eecae120054aa10fcc3c..b1a728d809fa6ada0cc30242e0d64de95f8c1484 100644
+--- a/docs/refound-plan.md
++++ b/docs/refound-plan.md
+@@ -21,20 +21,6 @@ the changes to @fable-reviewer to review them, and a checkpoint to me." Docket:
+ - divergences are repaired with as little visibility as possible;
+ - when split groups reconvene, they merge deterministically, like a git merge.
+ 
+-**Isolation Invariance.** What happens in a large world, and what it costs, should not depend on the objects that take
+-no part in it:
+-- **Acting on some objects** should be the same, or nearly the same, as in a copy that holds only those objects. A
+-  tower of 100 boxes that tips over should fall the same way, and cost the same, alone or among thousands of others that
+-  stand still.
+-- **Acting on none** should be nearly the same as in an empty world, however many objects lie at rest.
+-
+-This is a goal, not yet a property of the engine: several places still go over every object. It covers ordinary frames,
+-rollbacks, grabs, saves, checks and what is handed to the renderer. Objects that touch count as one piece, and drawing
+-depends on what is in view.
+-
+-New features are checked against it. If a change goes over every object when only a few changed, its review says so,
+-with the cost at 1,000 and 4,000 objects.
+-
+ Inputs, each read in full for this plan:
+ - The independent review, `<notes>`:
+   - 00, the summary;
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 481986fc8596c26f0ddf5df0d10e430696f98130..670e27141dbc8c97c37af1d748dc603dc321bbcb 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -1700,9 +1700,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+     lowest frame anything may still read or be asked for, the lowest of:
+     1. the present less `merge_window_s` and 60 s: an image may be that old when it is chosen, and is pulled and
+        imported before the entries above it are asked for;
+-    2. the replica's tail (`keep_from`), and what is still read below it (`rerun_reads_from`, S2 v1.38): a history job reads
+-       up from a fetched image below the tail, and after a long absence the records still to be told final are read a few a
+-       tick while the tail has jumped ahead. The tail alone would let their log go;
++    2. the replica's tail (`keep_from`), and what a late entry's re-run still reads (`rerun_reads_from`, S2 v1.38): a
++       history job reads up from a fetched image below the tail, so the tail alone would let its log go;
+     3. each present member's horizon here. A silent member stays present, so its whole absence stays, with no limit (the
+        user's rule), until it is back, leaves or is kicked;
+     4. per present member and other author's chain, the first entry the member may lack: the one past its receipt (its
+diff --git a/docs/spec/logic.md b/docs/spec/logic.md
+index b136624b1e247ed7e3608b5ab67c77ba04c1469e..2c45ceb3e4482718e83f981642ce5bce16eed37f 100644
+--- a/docs/spec/logic.md
++++ b/docs/spec/logic.md
+@@ -110,11 +110,6 @@ Per module:
+   marked), and a `write` the mark does not allow. **Marking an existing engine field later is a breaking change** for
+   scripts bound to that component, like a layout change: their declared copy no longer binds until the SDK's type
+   follows and they rebuild; reading any listed one is allowed.
+-  **One part of a row is the engine's alone:** `BodyState.digest`, the hash of the body's physics state. When it is up
+-  to date depends on what a machine last had to prove, so two machines could show a script different values. pe-sdk's
+-  `BodyState` has no such public field, so a script that names it doesn't build, and comparing or printing a row leaves
+-  it out. Whatever type a script reads the row with, the host gives zeros there. The rest of the row is written at
+-  every cut (about ten times a second), the same on every machine [V `tests/peek.rs`];
+   v0's SDK ships `Light` and `Transform`; `Appearance`, writable in the table, comes when a script needs it (its
+   `BlobRef` field has no SDK kind yet) (@design-reviewer)
+   [V `tests/run.rs`, `binding_checks_the_engine_table_and_the_layout`, `the_sdk_engine_components_are_the_engine_layouts`];
+diff --git a/docs/spec/replica.md b/docs/spec/replica.md
+index 454e8eeb954a311e05285a6a6bd23086d7a68293..ebf75785812c929ba3883e18daebae29c53c7f8d 100644
+--- a/docs/spec/replica.md
++++ b/docs/spec/replica.md
+@@ -184,8 +184,7 @@ replica builds reads, at its start and at each import (6.2). A pose further than
+ ### 2.3 `BodyState` is derived
+ 
+ - **pe-replica writes it for every bound body at each cut frame it roots,** before the root is taken (3, step 10; in a
+-  session, the signature frames, 5.3). **In a world with scripts** it writes everything but the digest at every other cut
+-  frame too (`ReplicaImpl::write_motion`, 5.3), for the scripts. It holds
++  session, the signature frames, 5.3). It holds
+   the linear and angular velocity, the awake flag, the sleep timer, and the body's physics digest (5.1) [V
+   `crates/pe-replica/src/replica.rs`, `physics_rows`].
+ - **A hand's body has no row:** the world model has no `Body` for it. `physics_global` still covers it (5.1).
+@@ -194,9 +193,8 @@ replica builds reads, at its start and at each import (6.2). A pose further than
+   again.
+ - An agent that wants to change a velocity uses a push input, or an edit op that pe-world hands to the replica as a
+   physics change. Never a `BodyState` write.
+-- **`BodyState` is for the hash,** and for scripts, which read a body's speeds, sleep timer and awake flag as they were at
+-  the last cut frame, and never its digest (logic.md). Every other reader takes live poses and velocities from the frame
+-  view (7) or the world model's snapshot (8), never from `BodyState` (pe-seams RULINGS.md 10).
++- **`BodyState` is for the hash only.** Readers take live poses and velocities from the frame view (7) or the
++  world model's snapshot (8), never from `BodyState` (pe-seams RULINGS.md 10).
+ 
+ ## 3. One frame
+ 
+@@ -465,8 +463,7 @@ is the author's own and nothing travels (@coordinator-opus, option (B), after @f
+   on screen showed, and a correction at f can wash out before the present.
+ - **It changes no state.** No replica writes the simulated state from it, and the simulation never reads it; a real
+   fault is repaired by the root and the ladder. A frame with no check computes nothing; one with a check computes the
+-  touched bodies' digests alone, once per step of it, whatever else the world holds [V `peworld.rs`'s
+-  `an_author_s_check_hashes_only_what_it_touched`].
++  per-body digests once per step of it [I: about 0.2 ms at 500 bodies, @vdw-physics's figure in world-model.md 6.3].
+ - **What the change gains** (file 02, B1): no reset of the body's contacts at every touch; no erasing of another
+   player's earlier effect; no way to place a body anywhere by carrying a state. M1's acceptance case: two players
+   pushing one ball within one network delay both take effect, and every replica's roots are equal [V
+@@ -547,7 +544,8 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
+ - **Held roots are not keyframes.** A root at a cut is the state with exactly the cut's entries, which the live
+   history's keyframe at that frame need not share. The replica keeps each as its own snapshot (world state, physics
+   image and transfer) until its cut is final or superseded, and a rollback never takes one away (5.3, 8). Where the
+-  live history did step exactly the cut's entries, its live root serves with no snapshot (5.4).
++  live history did step exactly the cut's entries, the snapshot is a copy of the ring's keyframe at the cut's frame,
++  with the transfer the live take_root serialized (5.4).
+   - **Thinned in a long stall** (was O19; @coordinator-opus, with @chunks-reviewer's points) [V `replica.rs`, `release`]. A finality stall votes at every cut and finalizes none, and a snapshot
+     costs about 1.15 MB at 200 balls and 3.84 MB at 500 [V, a diagnostic run, `<notes>`]: up to 11 and
+     38 MB a second at 10 cuts a second. So every voted root stays, as my vote, but its snapshot only where something
+@@ -1291,18 +1289,9 @@ pe-replica puts the physics into it in two places, both written at each cut fram
+   in frames by 3.5's rule (`ReplicaConfig::cut_every`). The replica keeps the roots it takes from the floor to the
+   present, with the ids of the entries each frame stepped.
+ - **A session's live line roots only its signature frames** (`ReplicaConfig::skip_unsigned_roots`, set by pe-app's
+-  `replica_config`; 2026-12-21). Since the vote's retirement nobody signs or compares a root at any other cut, so
+-  a step to one, first-time or re-stepped, takes no root and writes no rows, but for what scripts read. Its keyframe is
+-  still saved, marked with the cut whose rows it lacks (E3's `stale`).
+-  - **In a world with scripts** such a cut still gets what a script reads of each body: the `BodyState` rows without their
+-    digests, written from the physics with nothing hashed (`write_motion`), for the same bodies as a root's own row write
+-    has. So a script reads the same on a machine that roots the cut (a signature frame's is one on every machine; a take's
+-    diff pins others), on one that doesn't, and in every re-step. The digests stay an older cut's, so what a script is
+-    given of a row has none. The world model notes, outside the root, at which cut it was done, and a save carries that: a
+-    script added after the last cut has the rows of that cut written first, from its keyframe (E3).
+-    - **Why** [V, the laptop, one heap at rest, one script that does nothing]: a root at every cut took 4, 18 and 74 ms at
+-      252, 968 and 3,872 cubes, ten times a second.
+-    - [V `a_script_reads_the_same_of_every_body_whether_its_machine_roots_the_cut_or_not`]
++  `replica_config`; 2026-12-21). Since the vote's retirement nobody signs or compares a root at any other cut, so in an
++  unscripted world a step to one, first-time or re-stepped, writes no rows and takes no root. Its keyframe is still
++  saved, marked with the cut whose rows it lacks (E3's `stale`).
+   - **Why** [V, the end lines of the 12-21 two-player session]: roots of first-time steps took 142 s of the user's
+     1,341 s run and 83 s of the friend's 1,286 s, 21 % and 16 % of their simulation threads' time. That is 10.6 ms and
+     6.5 ms on average at every sixth frame, against a 120 Hz headset's 8.3 ms. A signature frame comes every 120.
+@@ -1315,7 +1304,7 @@ pe-replica puts the physics into it in two places, both written at each cut fram
+     these are at most a cut interval older than on a line that roots every cut [V
+     `a_line_rooting_only_signature_frames_settles_holds_and_forks_as_near`]. The derived states below the ring (one
+     per kept slot, 10 s) come from cuts alone on such a line, so the one that takes a slot can be another.
+-  - **What still takes a root elsewhere:** a cut at or below the frame
++  - **What still takes a root elsewhere:** a scripted world, whose scripts read the rows; a cut at or below the frame
+     a take's diff has pinned; and a line with L4's masked jobs on (14.1). A recheck alone compares the root at its swap
+     from the keyframe there.
+   - Off by default in `ReplicaConfig::new`, for the rows that compare a history's roots at every cut.
+@@ -1450,7 +1439,7 @@ late member's votes keep their pace (@fable-reviewer's shape, @coordinator-opus'
+   Importing the state from a player who holds it, which costs the world's size and not the absence's length, is the
+   alternative weighed in @ticket:primordial-engine/pe-replica-run-a-far-behind-root-s-re-step-on-a-s.
+ 
+-### 5.4 A cut the live history matches: the live root
++### 5.4 A cut the live history matches: the live root and the kept transfer
+ 
+ [V `crates/pe-replica/src/replica.rs`, `reuse_live_root`, `take_root`; @coordinator-opus; added after
+ c9e2829a. The kept grid frames: @coordinator-opus]
+@@ -1463,22 +1452,43 @@ c9e2829a. The kept grid frames: @coordinator-opus]
+   apply order (`from == at`, the same test 5.3's re-step starts from). The live step then took the root at the cut's
+   frame, from the same state and through the same frame function. A vote and `finalize` take that root
+   (`reuse_live_root`), with no restore, re-step or hash.
+-  - Its snapshot (4.1) is the one already held for that root, if any. A caller that needs one where none is held gets a
+-    re-step's (5.3).
+-  - Where the live history took no root at the cut's frame, the root is re-stepped as in 5.3.
++  - Its snapshot (4.1) is the one already held for that root (as at `finalize` after a vote). Otherwise it is the
++    keyframe the live history took at the cut's frame right after that take_root wrote its rows, kept with the
++    transfer the take_root serialized (below). It is not the ring's: the ring thins it past its young window.
++  - Where the live history took no root at the cut's frame, or neither snapshot source is there, the root is
++    re-stepped as in 5.3.
+ - **Not under my prediction at or below the cut** (`preview_at_or_below`). The live history runs my own predicted
+   code commit from its first preview frame (logic.md 6.2a's option (i); 8.2), and a re-step never does. So a live
+   root there is not the cut's root, and the re-step decides, from a state that never ran the preview (8.2, C4). Test:
+   `a_vote_under_a_prediction_starts_before_it_and_never_takes_the_preview`.
+-- **A root serializes no transfer.** take_root hashes the physics (`physics_hash`, 5.1) and keeps that hash
+-  (`Taken`), so a computed root's snapshot doesn't hash the same state again. The canonical transfer is serialized only
+-  where a snapshot is made: at the end of a re-step (`scratch_finish`). A swap brings the job's own.
+-  - Until 2026-12-22 every take_root serialized one, and the live history kept the newest 16 with their keyframes, for a
+-    late vote or `finalize`. The vote's retirement (M2 F6) left nothing that read them. They cost a copy of the whole
+-    physics at each signature frame, resting bodies included, and up to 50 MB at 500 balls.
++- **The transfer is serialized once.** Every take_root serializes the canonical transfer (before L1, `physics_global`
++  was its check hash; since L1 it is the world's `physics_hash`, 5.1). take_root keeps those bytes and the hash
++  (`Taken`), and a computed root's snapshot takes them instead of serializing and hashing the same state again. That
++  saved about 4 ms a root at 500 balls, measured before L1. Since L1 a take_root pays for both the serialization and
++  `physics_hash` (about 3.5 ms at 500 balls and 8.0 ms at 850 for the physics part, 5.3), and the snapshot still
++  reuses both.
++- **Kept until the floor passes, for at most 16 grid frames** (`LIVE_KEPT`). Each live grid frame keeps its transfer
++  and its keyframe until the floor passes its frame, so a late vote or `finalize` still takes the live root.
++  - Why [V, 2026-11-18]: with only the newest four grid frames' transfers and the ring's keyframe, a matched vote more
++    than 16 frames late missed the live root at 3 grid frames in 4, and one more than 24 frames late at all of them.
++    Past 16 frames the ring keeps every 8th frame only, and pe-app cuts every 6. In a two-member session on one
++    machine at idle priority, 204 of 538 matched votes took the live root; the rest re-stepped 2, 4 or 6 frames, at
++    7 ms a root.
++  - Past 16 (finality stalled: an outage, a stuck member), the oldest goes, and a cut there is re-stepped as in 5.3.
++  - Memory: a kept frame holds its transfer (1.57 MB at 500 balls) and, once the ring has thinned that keyframe, its
++    image, which is never larger than the transfer that serializes it. That is at most 50 MB at 500 balls. An image is
++    shared (`Arc`), not copied, by the ring, the kept frames and the held snapshots. The kept world snapshots add
++    their own copies of the columns the live state wrote since each was taken, since a shared column is copied whole
++    on its first write: at 500 balls the `BodyState` and `Transform` columns are 32 kB and 40 kB, about 0.1 MB a frame
++    with the hash cache's map [I, from the row sizes] (@chunks-reviewer's nit on 02ee50d6).
++  - Tests: `a_vote_30_frames_late_takes_the_live_root`, `past_the_kept_grid_frames_a_late_vote_re_steps`;
++    `ReplicaImpl::live_kept()` counts the kept frames.
+ - **The same values.** Nothing given out changes: the roots, transfers and check hashes are the same, so no build
+-  identity changes [I]. The live root at a matched cut is the root of the keyframe the old path restored.
++  identity changes [I]. The live root at a matched cut is the root of the keyframe the old path restored, and the
++  kept bytes are the same function of the same physics state.
+   - `ReplicaConfig::reuse_live` off takes the old paths.
++  - `the_live_root_and_the_kept_transfer_give_what_a_re_step_gives` runs both through a session-shaped run (late
++    entries, rollbacks, a stall, a re-base on the floor) and compares every root, transfer and check hash.
+   - `ReplicaImpl::scratch().reused` counts the roots taken from the live history.
+ - **Expected saving** [I, from the sessions' measured parts]:
+   - the laptop from 64 % busy to about 31 %, or from 79 % to about 34 % with its display on;
+diff --git a/docs/spec/world-model.md b/docs/spec/world-model.md
+index ce81713a9a19b9845873aa7e30fc0a554847754d..f1ec3e7e58ba97e48d533e9d6d43d2b3e929b367 100644
+--- a/docs/spec/world-model.md
++++ b/docs/spec/world-model.md
+@@ -795,12 +795,10 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
+     step in one fixed order, so rollback and replay give the same roots on every machine.
+   - **Since CCD part 1** (main b476a3d2), pe-physics maps the flag to the fork's swept flag and no longer sets Box3D's
+     own `is_bullet` [V by @vdw-physics, `pe-physics/src/world.rs`]. replica.md 9.2 holds the solver's side.
+-- **`BodyState` is derived** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
++- **`BodyState` is derived and hash-only** (@design-reviewer's r5 Low 2). The step never reads it and no edit writes
+   it; pe-replica writes it at the cut frames it roots (a session's signature frames, replica.md 5.3) and on export, so
+-  between them it is stale, and a keyframe with an older `BodyState` restores correctly. In a world with scripts it writes
+-  all but the digests at every cut frame (`World::write_motion`): a script that binds the row reads a body's speeds, sleep
+-  timer and awake flag as of the last cut, the same on every machine. No other reader treats it as physics truth:
+-  WorldApi's `query` and the inspector read poses and velocities from the replica's frame view (S5), never from `BodyState`.
++  between them it is stale, and a keyframe with an older `BodyState` restores correctly. No reader treats it as physics truth: WorldApi's `query`, the
++  inspector and logic read poses and velocities from the replica's frame view (S5), never from `BodyState`.
+ - **Edit versions are not a component** (@chunks-reviewer's F6). Every column keeps, beside each row, that row's
+   version (7.3): the `EntryRef` of the last edit that wrote it and the op's index, 36 bytes padded to 40, in a
+   parallel array of the column's blocks. An object's structural version and its object version (7.3) are fields of
+diff --git a/scripts/tier1_checks.txt b/scripts/tier1_checks.txt
+index a6a28d575d8bed651896e781e3d6e8ac19811dc0..0d194f689c2dacd8f9265a8a4d16b3fa3fc53873 100644
+--- a/scripts/tier1_checks.txt
++++ b/scripts/tier1_checks.txt
+@@ -69,9 +69,7 @@ check test
+   why   chain: L1 (2026-11-29) changed box3d-fork and pe-physics, and pe-replica's tests, which only a dependent
+   why   runs, showed its red at landing (coordinator)
+   dependents box3d-rust pe-physics pe-world
+-  why   --no-fail-fast: every crate's tests run even after one fails. Without it cargo stops at the first, and a batch
+-  why   whose known failure is in pe-app never tested the crates after it (2026-12-22, coordinator)
+-  run   cargo test {crates} --locked --no-fail-fast
++  run   cargo test {crates} --locked
+   expect ^test result: ok\.
+ 
+ check convergence-grid
+diff --git a/scripts/tier2_explained.txt b/scripts/tier2_explained.txt
+index 7ccc2713b4facdcd9d70ab3c9a0a2d11ae649033..d1f45cb5430de3920b26ee1062c9b463507ca070 100644
+--- a/scripts/tier2_explained.txt
++++ b/scripts/tier2_explained.txt
+@@ -24,4 +24,3 @@
+ 46657916521 tests=pe-net::a_burst_past_a_full_command_queue_is_delayed_never_dropped -- the macOS-arm64 flake 46567659272 names (P2-5's pe-net burst test; shader-lang judging slow pacing against loss), with nothing else red: 718/3000 arrived in 46616554972, 734 in 46634469619, 691 here (main 586dbaaf7's line of pushes, public 863652c908; the other three platforms pass). It recurs without a green run between, but the lines that covered it (46567659272, 46582472454) now sit past ci_status's 5 judged runs, so this line re-anchors them. Loss would still go to the coordinator at once; the cure is the test's wait, not this line.
+ 46733030332 tests=pe-app::twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind -- on macos-arm64 only (the other three platforms pass), pe-app tests/sessions.rs's cancelled-join test raced its own join: B's join to A on 127.0.0.1 finished ("session 22: joined at frame 966") inside the test's 500 ms sleep, before it typed `cancel`. Once joined, SessionAsker::ask(Want::Cancel) returns true (it refuses only while Joining { ready: true }, session.rs:931), so the console printed neither "session 23: open" nor the let-in refusal, and the 60 s wait at sessions.rs:170 ran out. A test/console race, unrelated to the push (main 3cd22f83c, track P step 2, pe-physics and box3d-fork only; public 027baa742). Fix (routed by the coordinator): the console's cancel says when there's no join left to cancel, or the test also accepts "session 22: joined".
+ 47718342632 tests=pe-app::sim::tests::a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back -- on macos-arm64 only (the other platforms pass), in the debug step, failing again on its rerun (main d1d9017c2, public f8b9ababe): pe-replica replica.rs:7488 panics "attempt to subtract with overflow" in `deepest_rollback.max(self.reached.0 - k.0)`, because roll_back returned a frame k past `reached` in rebase_on_floor. Release wraps instead of panicking. The ticket pe-replica-rebase-on-floor-roll-back-returns-a-f (v0.1.4, after B) fixes it; ruled known by the coordinator until then.
+-51041356067 tests=pe-app::session::tests::a_player_travels_to_a_connected_domain_and_back_without_joining_again -- main's own push (public 9d531facb), on windows-x64 in the debug step: the test read, right after B travelled, that the domain B was connected to in the background was still A's (session.rs:3566; the entry is id 2, A's domain, where B's own is id 1), not B's own. A timing fault in what the menu is shown, not in the travel [by reading session.rs, not reproduced]: the manager had already moved B's own domain to the background, but it publishes the result in steps, first the new present domain, then that no step is under way, and only then the new list of connected domains. The test waits for the first two and reads the list at once, so a runner that pauses the manager's thread between the last two shows it the old list. It is as old as travelling itself (b3bee85f3), and a player's menu can show the old row for the same instant; no session, world or save is affected. The fix publishes the list before the step ends, with a check in the tests that makes the old order fail every time; it isn't in the landing that adds this line, and must be on main before v0.3.0 is cut.

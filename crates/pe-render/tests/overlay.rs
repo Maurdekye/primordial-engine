@@ -205,6 +205,7 @@ fn several_overlays_draw_in_order() {
     let solid = |c: [u8; 3]| Arc::new(OverlayImage { width: 4, height: 4, rgba: [c[0], c[1], c[2], 255].repeat(16) });
     // 1 m ahead: blue on the left half and the middle, green on the middle and the right half.
     let quad = |x: f64, c: [u8; 3]| Overlay {
+        radius: None,
         image: solid(c),
         pose: WorldPose { pos: at([x, 0.0, -1.0]), rot: DQuat::IDENTITY },
         size: [0.4, 0.3],
@@ -225,26 +226,51 @@ fn several_overlays_draw_in_order() {
     assert!(mid[2] > 200 && mid[1] < 60, "order decides: {mid:?}");
 }
 
-/// Overlay textures are reused (the friend test's hover stall, 2026-11-26): an image already shown keeps its texture
-/// wherever it moves in the list, a new image of a free slot's size is written into that slot's texture, and only
-/// otherwise is a texture made. The written image is the one drawn.
+/// At one metre a 1.4 m strip subtends 70 degrees flat, 80 degrees on a 1 m cylinder.
+/// The outside samples distinguish the two. The colour break also checks that texture
+/// coordinates run across the whole arc instead of repeating for each strip.
 #[test]
-fn overlays_keep_their_textures_by_image_then_by_size() {
-    use pe_render::scene::{EyeView, Overlay, OverlayImage};
+fn one_image_follows_the_arc_and_returns_to_flat_in_the_same_slot() {
+    use pe_render::scene::{Overlay, OverlayImage};
     let Some(mut r) = renderer(RenderSettings::default()) else { return };
     let cam = Camera::placed(
         WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY },
         Fov::symmetric(1.0, 16.0 / 9.0),
         DepthRange::DESKTOP,
     );
-    let solid = |n: u32, c: [u8; 3]| {
-        Arc::new(OverlayImage { width: n, height: n, rgba: [c[0], c[1], c[2], 255].repeat((n * n) as usize) })
-    };
-    let quad = |image: &Arc<OverlayImage>, x: f64| Overlay {
-        image: image.clone(),
-        pose: WorldPose { pos: at([x, 0.0, -1.0]), rot: DQuat::IDENTITY },
-        size: [0.2, 0.2],
-    };
+    let image = Arc::new(OverlayImage {
+        width: 64,
+        height: 1,
+        rgba: [[0, 0, 255, 255].repeat(32), [0, 255, 0, 255].repeat(32)].concat(),
+    });
+    for radius in [None, Some(1.), None] {
+        let panel = Overlay {
+            image: image.clone(),
+            pose: WorldPose { pos: at([0., 0., -1.]), rot: DQuat::IDENTITY },
+            size: [1.4, 0.3],
+            radius,
+        };
+        let scene = Scene { items: vec![wall()], overlays: vec![panel], ..Scene::default() };
+        let img =
+            r.capture(&scene, cam, SIZE).expect("capture").wait(&r.context().device, Duration::from_secs(60)).unwrap();
+        for (x, channel) in [(30, 2), (290, 1)] {
+            let sample = px(&img, x, 90);
+            assert_eq!(sample[channel] > 200, radius.is_some(), "{radius:?}, {x}: {sample:?}");
+        }
+        for x in 60..260 {
+            if !(150..170).contains(&x) {
+                let channel = if x < 160 { 2 } else { 1 };
+                assert!(px(&img, x, 90)[channel] > 200, "{radius:?}, {x}");
+            }
+        }
+    }
+}
+
+fn overlay_counts(
+    r: &Renderer,
+    cam: Camera,
+) -> impl Fn(&mut Renderer, Vec<pe_render::scene::Overlay>) -> (u32, u32) + use<> {
+    use pe_render::scene::{EyeView, Overlay};
     let tex = r.context().device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: SIZE[0], height: SIZE[1], depth_or_array_layers: 1 },
@@ -256,12 +282,73 @@ fn overlays_keep_their_textures_by_image_then_by_size() {
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
-    let frame = |r: &mut Renderer, overlays: Vec<Overlay>| {
+    move |r: &mut Renderer, overlays: Vec<Overlay>| {
         let s = Scene { items: vec![wall()], overlays, ..Scene::default() };
         let eye = EyeView { camera: cam, color: &view, format: wgpu::TextureFormat::Rgba8UnormSrgb, size: SIZE };
         let st = r.render_views(&s, &[eye]);
         (st.overlay_uploads, st.overlay_writes)
+    }
+}
+
+#[test]
+fn the_armillary_coasts_without_uploading_or_rewriting_textures() {
+    use pe_render::gnomon::{Arrangement, DialSpec, Glyph, Gnomon, Grip, Node, Place};
+    use pe_render::menu::PanelSpec;
+    let Some(mut r) = renderer(RenderSettings::default()) else { return };
+    let head = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY };
+    let frame = overlay_counts(&r, Camera::placed(head, Fov::symmetric(1.0, 16. / 9.), DepthRange::DESKTOP));
+    let a = Arrangement::WINDOW;
+    let anchor = Gnomon::anchor_at(&head, Gnomon::default_rel(&a), 1.);
+    let nodes = [
+        ("Domains", Glyph::Sessions, Place::Orbit),
+        ("Kin", Glyph::People, Place::Orbit),
+        ("Configuration", Glyph::Settings, Place::Orbit),
+        ("Catch up", Glyph::CatchUp, Place::Aux),
+        ("Mic off", Glyph::MicOff, Place::Left),
+        ("Close", Glyph::Close, Place::Right),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (label, glyph, place))| Node { id: i as u32, label: label.into(), glyph, place })
+    .collect();
+    let dial = DialSpec { nodes, selected: Some(0), alert: None };
+    let page = PanelSpec { left: false, title: Some("Domains".into()), buttons: vec![], lines: vec![] };
+    let mut dash = Gnomon::new(dial, page, anchor, 1., a);
+    for ms in [0, 250, 640, 1300, 2000, 3456, 5020, 9000] {
+        dash.advance(HostTime::from_millis(ms), false);
+        let plates = dash.overlays((None, None), (None, false), Grip::Plain);
+        assert!(plates.len() <= 28);
+        let counts = frame(&mut r, plates);
+        if ms == 0 {
+            assert!(counts.0 > 0);
+        } else {
+            assert_eq!(counts, (0, 0), "at {ms} ms");
+        }
+    }
+}
+
+/// Overlay textures are reused (the friend test's hover stall, 2026-11-26): an image already shown keeps its texture
+/// wherever it moves in the list, a new image of a free slot's size is written into that slot's texture, and only
+/// otherwise is a texture made. The written image is the one drawn.
+#[test]
+fn overlays_keep_their_textures_by_image_then_by_size() {
+    use pe_render::scene::{Overlay, OverlayImage};
+    let Some(mut r) = renderer(RenderSettings::default()) else { return };
+    let cam = Camera::placed(
+        WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY },
+        Fov::symmetric(1.0, 16.0 / 9.0),
+        DepthRange::DESKTOP,
+    );
+    let solid = |n: u32, c: [u8; 3]| {
+        Arc::new(OverlayImage { width: n, height: n, rgba: [c[0], c[1], c[2], 255].repeat((n * n) as usize) })
     };
+    let quad = |image: &Arc<OverlayImage>, x: f64| Overlay {
+        radius: None,
+        image: image.clone(),
+        pose: WorldPose { pos: at([x, 0.0, -1.0]), rot: DQuat::IDENTITY },
+        size: [0.2, 0.2],
+    };
+    let frame = overlay_counts(&r, cam);
     let (blue, green, cursor, red) =
         (solid(4, [0, 0, 255]), solid(4, [0, 255, 0]), solid(8, [255, 255, 255]), solid(4, [255, 0, 0]));
     assert_eq!(frame(&mut r, vec![quad(&blue, -0.25), quad(&green, 0.25)]), (2, 0), "two new textures");

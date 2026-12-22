@@ -323,17 +323,9 @@ mod tests {
         assert!(!r.reached(k, home, 2), "a listed one is kept already");
         r.note(k, &[home, at("[fd7a::1]:24642")], 3);
         assert_eq!(r.list[0].known(), vec![open, home, at("[fd7a::1]:24642")]);
-        let older: String = r
-            .to_text()
-            .lines()
-            .filter(|l| !l.starts_with("reached"))
-            .map(|l| {
-                format!(
-                    "{l}
-"
-                )
-            })
-            .collect();
+        let text = r.to_text();
+        let older: Vec<&str> = text.lines().filter(|l| !l.starts_with("reached")).collect();
+        let older = older.join("\n");
         assert_eq!(Recent::from_text(&older).list[0].known(), vec![home, at("[fd7a::1]:24642")], "an older file");
         // One whose machine lists nothing is kept for that address alone.
         let mut r = Recent::default();

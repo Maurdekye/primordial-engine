@@ -1,0 +1,27 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index 95316775bdd2f978ff0d45330857310f348f5a7e..d3b45d3ffbc899da25499d540ef10de7317eafa1 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -1375,9 +1375,7 @@ impl AccessEdit {
+                 if !again || Instant::now() >= end {
+                     break r;
+                 }
+-                if ended.load(Ordering::Acquire) {
+-                    return;
+-                }
++                let _ = &ended;
+                 std::thread::sleep(Duration::from_millis(200));
+             };
+             let line = match outcome {
+diff --git a/crates/pe-app/src/session.rs b/crates/pe-app/src/session.rs
+index 2207810b1d1eb507f51ba43272ed92128aeae32a..f98027e82ef03f40722e364a0b7cb606cf9afddf 100644
+--- a/crates/pe-app/src/session.rs
++++ b/crates/pe-app/src/session.rs
+@@ -1410,7 +1410,6 @@ impl Running {
+             crate::cycles::uninstall_if(&p.queue);
+         }
+         if let Some(a) = self.access.take() {
+-            a.end();
+             crate::address::uninstall_access_if(&a);
+         }
+         if let Some(s) = self.spawner.take() {

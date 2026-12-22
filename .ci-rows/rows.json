@@ -1,0 +1,61 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f0ae1dca62fb00c31cc295f28fbd191b756b6b8d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "menu::tests::a_cold_highlight_only_draws_the_affected_label",
+    "--exact"
+   ],
+   "fails": [
+    "menu::tests::a_cold_highlight_only_draws_the_affected_label"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "menu::tests::panel_updates_match_every_byte_of_a_full_render",
+    "--exact"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0707915e6e0c7dc15805d9a64a51149dfa18ac03",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "address::tests::an_access_change_still_waiting_ends_with_its_session"
+   ],
+   "fails": [
+    "address::tests::an_access_change_still_waiting_ends_with_its_session"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
