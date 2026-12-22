@@ -23,8 +23,8 @@
 //! session change shows no stall. A bad value ends in " !", so it reads without the colour (@gnosarium-ux).
 //!
 //! Each value is coloured by how good it is ([`LagFigures::lines`]): green, yellow, red, the user's thresholds. TPS
-//! and MSPT scale with the world's rate (@coordinator-opus); at 60 Hz they are the item's numbers. It is on by default; the Settings page's button and the console's `lag on|off` switch it
-//! ([`shown`]), and off leaves the frame-rate label alone.
+//! and MSPT scale with the world's rate (@coordinator-opus); at 60 Hz they are the item's numbers. It is on by default; the Debug
+//! views page's button (Settings) and the console's `lag on|off` switch it ([`shown`]), and off leaves the frame-rate label alone.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -468,7 +468,7 @@ then arrive above the cuts' frames, are never void as late, and cost the receive
 default from 2026-12-09 12:52Z as the user's trial: "lets make it optional and turn it off for now, i want to
 see if the delay is a problem for gameplay";
 @ticket:primordial-engine/vr-simulate-ahead-shown-present-becomes-an-optio).
-- **The switch** (`crate::shown::simulate_ahead`) is local: the dash's Settings page ("Simulate ahead (VR)"), the
+- **The switch** (`crate::shown::simulate_ahead`) is local: the dash's Debug views page (Settings; "Simulate ahead (VR)"), the
   console's `ahead on|off` and `--simulate-ahead on|off` set it. It is not in the genesis record or the consensus hash,
   so members may differ (mixed leads already agree, `mixed_display_leads_agree_on_the_race_and_the_world`).
 - **Off:** the VR sink draws by Present at two simulation frames (render.md 7) and records no lead, so the shown
@@ -1277,7 +1277,7 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   under the frame-rate count, one line per value, value first, each in a traffic-light text colour (green, yellow,
   red; pe-render's `Tone`, distinct from the inspector's purple and the agents' teal). A red line ends in " !", so it
   reads without the colour. Display only: the simulation thread samples it at each tick's end and writes it once a
-  second; the label reads it each drawn frame. On by default; the Settings page's "Lag readout" button and the
+  second; the label reads it each drawn frame. On by default; the Debug views page's "Lag readout" button (4.1b) and the
   console's `lag on|off` switch it, and off leaves the count alone.
 
   | Line | What it is | Green | Yellow | Red |
@@ -1298,6 +1298,14 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   coordinator's C3; 4's "Pairs out of sync", with the same rule for who sees a pair): "1a1a/3c3c catching up, last in
   step 2400" in yellow, "1a1a/3c3c desynced at 2520 (9f3a/07c1) !" in red, at most 6 one by one and then a count,
   and then "N pairs in step" in green. Fresh figures only: a stalled simulation shows no rows.
+- **The re-simulation graphs** (crate::resimview): debug graphs under the readout, each part off by default and
+  switched on the Debug views page (4.1b) or in the console. Every graph has one column per tick, the last 240, so
+  the same column is the same tick in all of them. The rollback graphs show the deepest rollback that ended in each tick and the
+  time of the longest, and leave the column empty when none did. In the MSPT graph a tick is green within the budget
+  and red over it; one that re-stepped a rollback on the simulation thread, whether or not it ended there, is dark pink
+  within it and bright pink over it. A white line is the mean over the last second. Each graph sits in its own frame
+  (pe-render's `graph_frame`): its caption above it, wrapped and never cut, its scale to a round top down the left
+  side, and ticks ago along the bottom, with the time the graph spans once it is full.
 
 ### 4.1a My Domain, the home domain (M2; design domain-eng d1)
 
@@ -1392,7 +1400,10 @@ so.
   has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
   the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
   names the player who was shown. The list is read only while People shows.
-- **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value.
+- **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value,
+  and Debug views, which opens a page of its own for the debug switches (the lag readout, group tint, debug markers,
+  simulate ahead and the re-simulation graphs), with Back to Settings. Opening another section closes it. A page too
+  tall for the room above the dial is shrunk to fit it, plain pages and custom ones alike, so none covers the dial.
 - A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
 
 ### 4.1c The outline others see of an open dash (M2, the Gnomon's slice 2)

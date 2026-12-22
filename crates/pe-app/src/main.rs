@@ -30,7 +30,7 @@
 //!
 //! `--simulate-ahead on|off` sets VR's simulate-ahead at start (pe_app::shown, B; on by default, the user 2026-12-21):
 //! on, VR draws Shown and the simulation runs to the moment the headset shows; off, VR draws Present at two simulation
-//! frames. The dash's Settings page and the console's `ahead on|off` switch it while running. `--drawn-time` overrides
+//! frames. The dash's Debug views page and the console's `ahead on|off` switch it while running. `--drawn-time` overrides
 //! both, and then the switch changes nothing.
 //!
 //! `--mcp-pipe` and `--mcp-http` start pe-mcp's transports over pe-api, so an agent can read and edit the world for

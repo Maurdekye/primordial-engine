@@ -275,7 +275,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   depth cue) [R @coordinator-opus, option A]. Nothing in the simulation changes: this is the renderer's choice alone.
 - **Debug markers** (the user: "a debug mode that renders billboarded sprites or simple geometry overtop of objects
   that have no rendered component to them, to see where they are, toggleable on or of"; `markers.rs`): a local view
-  switch, off by default, from the console's `markers on|off` and the Settings page's "Debug markers" button. While on,
+  switch, off by default, from the console's `markers on|off` and the Debug views page's "Debug markers" button. While on,
   each object of the view that draws nothing gets an 8 cm glowing cube at its drawn pose, coloured by kind: a collider
   (a shape without an appearance) magenta, a light yellow, anything else placed (a group, a spawn point, a script's
   holder, a sound: replica.md's marker-only entries) cyan. Hands and players' bodies get none: their avatar stands for
@@ -787,7 +787,7 @@ The user asked (2026-11-30) for a debug view that colour-codes groups of related
 re-solve step 4 hashes and restores: an island, awake or asleep, or a non-static body with no island (pe-physics
 `live_groups`, the same grouping `group_digests` hashes). A replay's reach is made of several groups, closed over
 couplings, so the tint is not the replay set. Display only, off by default; the console's
-`groups on|off`, the desktop window's G and the Settings page's "Physics groups" button switch it
+`groups on|off`, the desktop window's G and the Debug views page's "Physics groups" button switch it
 (`pe_render::groups`).
 
 - **Where the groups come from:** while the view is on, pe-app's simulation thread reads the live physics groups
