@@ -6452,9 +6452,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         swapped_ok: bool,
         source: &dyn EntrySource,
     ) -> Result<(Vec<(Frame, Option<Hash>, Vector)>, Option<Frame>, Option<(Frame, Option<HoldAt>)>), HoldAt> {
-        let bound = self.image_bound(at_or_below).ok_or(HoldAt::Nothing)?;
         let every = self.config.cut_every.max(1);
         let least = at_least.unwrap_or(Frame(0));
+        // With no frame at all (what my world lacks starts at frame 0, as during a history job from there), an ask with an
+        // `at_least` is still answered below: what I lack comes in, so it's no final refusal.
+        let bound = match self.image_bound(at_or_below) {
+            Some(bound) => bound,
+            None if least > Frame(0) => Frame(0),
+            None => return Err(HoldAt::Nothing),
+        };
         // (design-reviewer's M1) `NotYet` first: it needs only the bound and `at_least`, not the set's fold, so an ask
         // the donor can't serve yet never waits for the set cursor.
         if bound.0 / every * every < least.0 {
@@ -12964,6 +12970,11 @@ mod f6e_tests {
         assert_eq!(ask(&mut live, &s), HoldAt::Lacking { from: Frame(400), why: Lacking::LostRerun });
         live.rerun_lost = Some(Frame(500));
         assert_eq!(ask(&mut live, &s), HoldAt::Lacking { from: Frame(500), why: Lacking::Entries });
+        // One at frame 0, as during a history job from there, leaves no frame to serve: it still reads as that. Red before:
+        // `Nothing`, a final refusal. An ask with no lower bound gets that, as it would take a state at any frame.
+        live.rerun_lost = Some(Frame(0));
+        assert_eq!(ask(&mut live, &s), HoldAt::Lacking { from: Frame(0), why: Lacking::LostRerun });
+        assert_eq!(live.hold_within(Frame(1_800), None, &s), HoldAt::Nothing);
         // Neither term binds when it stands above the asked grid frame: the ask is served below it.
         live.rerun_lost = None;
         live.lacked.clear();
