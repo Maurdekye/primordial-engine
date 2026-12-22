@@ -8178,6 +8178,7 @@ pub(crate) mod tests {
                 hold_script: None,
                 hold_scripted: None,
                 refuse_history: None,
+                silent: false,
                 bad_history_roots: 0,
                 no_final,
             });
@@ -8233,6 +8234,7 @@ pub(crate) mod tests {
             hold_script: None,
             hold_scripted: None,
             refuse_history: None,
+            silent: false,
             bad_history_roots: 0,
             no_final: false,
         });
@@ -8315,6 +8317,7 @@ pub(crate) mod tests {
             hold_script: None,
             hold_scripted: None,
             refuse_history: None,
+            silent: false,
             bad_history_roots: 0,
             no_final: false,
         });
@@ -10890,6 +10893,8 @@ pub(crate) mod tests {
         /// (F5 owed row 3) If set, a history ask (no `at_least`) finds nothing held here: a member that keeps no history.
         /// And from when it is true, no ask does. A world taken to repair a desync would bring in what the history lacks.
         refuse_history: Option<Arc<std::sync::atomic::AtomicBool>>,
+        /// If set, this member tells nobody of a merge ([`Replica::live_line`] can't tell): a joiner then fetches the history.
+        silent: bool,
         /// (F5 owed row 2) The next this many history images are checked against a root with one bit flipped: what
         /// this member sees of a donor whose image doesn't build the root it signed.
         bad_history_roots: u32,
@@ -11120,7 +11125,7 @@ pub(crate) mod tests {
         // (M3 A8, 1c-4) Without these the defaults answered: no member in this wrapper told of a merge, so a joiner
         // fetched the history instead of waiting for the merged world, and a reported kick held nothing back.
         fn live_line(&self, source: &dyn pe_seams::EntrySource) -> Option<pe_seams::LiveLine> {
-            self.inner.live_line(source)
+            self.inner.live_line(source).filter(|_| !self.silent)
         }
         fn hold_members_from(&mut self, from: Option<Frame>) {
             self.inner.hold_members_from(from)
@@ -11313,6 +11318,7 @@ pub(crate) mod tests {
                 hold_script: None,
                 hold_scripted: None,
                 refuse_history: None,
+                silent: false,
                 bad_history_roots: 0,
                 no_final: false,
             });
@@ -11497,6 +11503,7 @@ pub(crate) mod tests {
             hold_script: None,
             hold_scripted: None,
             refuse_history: None,
+            silent: false,
             bad_history_roots: 0,
             no_final: false,
         }
@@ -11946,10 +11953,13 @@ pub(crate) mod tests {
         }
         // With `no_keeper`, the founders serve nothing any more once B is in; B itself goes on answering.
         let no_worlds = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let damaged = |inner: ReplicaImpl<crate::fault::FaultWorld>, none: Arc<std::sync::atomic::AtomicBool>| Damaged {
-            refuse_history: no_keeper.then_some(none),
-            ..counted(inner)
-        };
+        let damaged =
+            |inner: ReplicaImpl<crate::fault::FaultWorld>, none: Arc<std::sync::atomic::AtomicBool>| Damaged {
+                refuse_history: no_keeper.then_some(none),
+                // These rows are of the history fetch.
+                silent: true,
+                ..counted(inner)
+            };
         // C's whole link is held from 10 s until 5 s after the Admit, every lane, as a real outage stalls them all
         // together (@engine-architect's ruling: the outage allowance is for a silent link, @fable-reviewer's rule);
         // or only `held_lane` (a thin link: pe-net sends by strict lane priority, so Action lags while Protocol keeps
@@ -14623,6 +14633,7 @@ pub(crate) mod tests {
                 hold_script: None,
                 hold_scripted: None,
                 refuse_history: None,
+                silent: false,
                 bad_history_roots: 0,
                 no_final: false,
             });
