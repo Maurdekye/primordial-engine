@@ -354,6 +354,7 @@ impl Resims {
             step_ns: self.step.ns(),
             routing: pe_seams::ResimRouting::default(),
             swaps: std::mem::take(&mut self.swaps).into(),
+            ..ResimReport::default()
         }
     }
 }

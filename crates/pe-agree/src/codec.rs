@@ -5,7 +5,7 @@ use pe_seams::{ChainHead, ChainId, EntryRef, Frame, Hash, LineId, MemberKey, Sig
 
 use crate::sigs::FrameSig;
 
-/// Most heads in a cut: one per chain, and a member has one chain per line (a few more over restarts).
+/// Most heads in a cut: one per chain, and a member has a few (one more at each restart or long gap).
 pub const MAX_HEADS: usize = 1024;
 /// Most signatures in a certificate.
 pub const MAX_SIGNERS: usize = 256;
@@ -29,8 +29,10 @@ pub const MAX_HOLDS: usize = 8;
 /// The most blocks one ranged answer may carry (its byte budget, `core::RANGE_BYTES`, holds far fewer).
 pub const MAX_RANGE_BLOCKS: usize = 4096;
 
-/// Most chains one head announcement names (v0.1.3 P2-3): the author's current chain and its latest few before it.
-pub const MAX_ANN_CHAINS: usize = 4;
+/// Most chains one head announcement names (v0.1.3 P2-3): the author's current chain and every one it closed since it
+/// became a member (M3 A8, 1c-2; @engine-architect: 8, from 4), so a member closes at most 7. Each named chain costs each
+/// link about 0.3 kB/s [I].
+pub const MAX_ANN_CHAINS: usize = 8;
 
 /// (v0.1.3 P2-3; design note 2.3 and 5.) A head announcement, signed by its author: the head of each of its chains,
 /// and `next`, the lowest frame it will stamp an entry at from now on. Sent every 250 ms and to a peer heard after a
@@ -40,6 +42,11 @@ pub const MAX_ANN_CHAINS: usize = 4;
 pub struct Heads {
     pub author: MemberKey,
     pub next: Frame,
+    /// (M3 A8, 1i) The stamp of the `Return` this game of the author's came in by; 0 for any other game. A new game is a
+    /// member by its old game's membership until its return is folded, and this keeps its announcement from being
+    /// read as the old game's, whose chains it doesn't name (`Node::same_membership`). A false one gets its own author's
+    /// announcements ignored, which sending none does as well.
+    pub back: Frame,
     /// At most [`MAX_ANN_CHAINS`], each `author`'s.
     pub chains: Vec<ChainHead>,
     pub sig: Signature,
@@ -47,10 +54,11 @@ pub struct Heads {
 
 /// What a [`Heads`]' author signs: a domain tag, the line, then the announcement without its signature.
 pub fn heads_signing_bytes(line: LineId, h: &Heads) -> Vec<u8> {
-    let mut w = W(b"pe.agree.heads.v1".to_vec());
+    let mut w = W(b"pe.agree.heads.v2".to_vec());
     w.b32(&line.0.0);
     w.b32(&h.author.0);
     w.u64(h.next.0);
+    w.u64(h.back.0);
     w.u32(h.chains.len() as u32);
     for c in &h.chains {
         w.head(c);
@@ -253,6 +261,7 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             w.u8(T_HEADS);
             w.b32(&h.author.0);
             w.u64(h.next.0);
+            w.u64(h.back.0);
             w.u32(h.chains.len() as u32);
             for c in &h.chains {
                 w.head(c);
@@ -263,6 +272,7 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             w.u8(T_PROMISE_PROOF);
             w.b32(&h.author.0);
             w.u64(h.next.0);
+            w.u64(h.back.0);
             w.u32(h.chains.len() as u32);
             for c in &h.chains {
                 w.head(c);
@@ -348,6 +358,7 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
         T_HEADS => {
             let author = MemberKey(r.b32()?);
             let next = Frame(r.u64()?);
+            let back = Frame(r.u64()?);
             let n = r.count(MAX_ANN_CHAINS)?;
             let mut chains = Vec::with_capacity(n);
             for _ in 0..n {
@@ -357,11 +368,12 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
                 }
                 chains.push(c);
             }
-            Wire::Heads(Heads { author, next, chains, sig: r.sig()? })
+            Wire::Heads(Heads { author, next, back, chains, sig: r.sig()? })
         }
         T_PROMISE_PROOF => {
             let author = MemberKey(r.b32()?);
             let next = Frame(r.u64()?);
+            let back = Frame(r.u64()?);
             let n = r.count(MAX_ANN_CHAINS)?;
             let mut chains = Vec::with_capacity(n);
             for _ in 0..n {
@@ -371,7 +383,7 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
                 }
                 chains.push(c);
             }
-            let heads = Heads { author, next, chains, sig: r.sig()? };
+            let heads = Heads { author, next, back, chains, sig: r.sig()? };
             let len = r.u32()? as usize;
             let entry = SignedEntry::decode(r.take(len)?).map_err(|_| DecodeError)?;
             Wire::PromiseProof { heads, entry }
@@ -412,6 +424,7 @@ mod tests {
             Wire::Heads(Heads {
                 author: MemberKey([5; 32]),
                 next: Frame(77),
+                back: Frame(70),
                 chains: vec![ChainHead {
                     chain: ChainId(h(b"c")),
                     author: MemberKey([5; 32]),
@@ -440,7 +453,10 @@ mod tests {
                 let entry = b.next(pe_seams::Class::Input, Frame(5), bytes::Bytes::from_static(b"x"));
                 let author = keys.key(0);
                 let chains = vec![ChainHead { chain: b.chain(), author, seq: 0, entry: EntryRef(h(b"e")) }];
-                Wire::PromiseProof { heads: Heads { author, next: Frame(9), chains, sig: Signature([7; 64]) }, entry }
+                Wire::PromiseProof {
+                    heads: Heads { author, next: Frame(9), back: Frame(0), chains, sig: Signature([7; 64]) },
+                    entry,
+                }
             },
         ]
     }

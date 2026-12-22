@@ -97,6 +97,8 @@ struct Env {
     members: Option<Arc<MemberList>>,
     rate_hz: u32,
     settings: RunSettings,
+    /// What the scripts had made as the first caller's call began (4.4).
+    made: Made,
 }
 
 /// One system or method that is running: its script, the objects it runs on, ascending, and the components it writes
@@ -188,6 +190,7 @@ impl Calls {
         stopped: BTreeSet<ScriptKey>,
         ctx: &StageCtx<'_>,
         settings: RunSettings,
+        made: Made,
     ) -> Calls {
         let env = Env {
             base: store.clone(),
@@ -198,6 +201,7 @@ impl Calls {
             members: ctx.members.clone(),
             rate_hz: ctx.rate_hz,
             settings,
+            made,
         };
         Calls(Arc::new(Mutex::new(Shared {
             env: Arc::new(env),
@@ -315,7 +319,13 @@ impl Caller {
                         let Ok(row) = pose::row(&s.now, object) else { return Ok(status::GONE) };
                         row.to_vec()
                     }
-                    c => s.now.get_raw(c, object).expect("joined above").to_vec(),
+                    c => {
+                        let mut row = s.now.get_raw(c, object).expect("joined above").to_vec();
+                        if let Some(at) = unseen(s.now.registry(), c) {
+                            row[at].fill(0);
+                        }
+                        row
+                    }
                 });
             }
             let script = s.scripts.remove(&t.script).expect("found above");
@@ -430,6 +440,7 @@ impl Caller {
             members: env.members.clone().filter(|_| plan.members),
             local: None,
             caller: Some(Caller { calls: self.calls.clone(), targets: Arc::clone(&plan.calls) }),
+            room: if plan.creates { env.made.room(*key) } else { 0 },
         }));
         let ran = inst.run_method(plan.index, depth, fuel);
         inst.set_services(Box::new(NoServices));
@@ -454,6 +465,7 @@ impl Caller {
             members: None,
             local: None,
             calls: None,
+            room: 0,
         };
         for ((b, &at), old) in plan.bound.iter().zip(&plan.columns).zip(&rows) {
             if b.access != Access::Write {

@@ -889,6 +889,8 @@ pub struct AccessEdit {
     read: Mutex<AccessRead>,
     /// (The Private item) The invited list's last read and when, as `read`.
     invited: Mutex<Option<(Instant, Vec<MemberKey>)>>,
+    /// The home's own network level, when this session is the home.
+    home: Option<HomeReach>,
 }
 
 /// How long a change is asked again while pe-api answers not ready or rate limited.
@@ -899,54 +901,93 @@ pub const ACCESS_READ_EVERY: Duration = Duration::from_millis(500);
 static ACCESS: Mutex<Option<Arc<AccessEdit>>> = Mutex::new(None);
 
 /// The file beside the identity that keeps this machine's own choice of who may join: its network level and whether
-/// its domains are joinable, `lan joinable` or `anyone closed` (an older build's single word, `closed`, `lan` or
-/// `internet`, still reads: closed is LAN and VPN, not joinable).
+/// its domains are joinable, `lan joinable`, `anyone closed`, or `unset closed` while no level was ever chosen (an
+/// older build's single word, `closed`, `lan` or `internet`, still reads: closed is LAN and VPN, not joinable).
 pub const CARRIED_FILE: &str = "who-may-join.txt";
+
+/// The network level a new domain starts at while its player never chose one (the user, 2026-12-22: "Start as
+/// "Anyone"", and, having seen what a stranger who joins can do, "we'll just allow it for now without restrictions").
+/// The home has a level of its own ([`HomeReach`]).
+pub const NEW_REACH: Reach = Reach::Anyone;
+
+/// The home's own network level, which only its player's own choice there changes: `domain.toml`'s, kept by the home's
+/// saver (`crate::home`). A choice made in another domain never reaches it, so a home whose Private is switched off
+/// stays at LAN and VPN until its player opens the home itself to anyone (@design-reviewer).
+pub type HomeReach = Arc<Mutex<Reach>>;
+
+/// This machine's own choice of who may join: the network level, `None` while it never chose one, and joinable.
+pub type Choice = (Option<Reach>, bool);
 
 /// This machine's own last choice of the network level and joinable, and the file it lives in: `None` until
 /// [`load_carried`] (a test process never loads one, so nothing it sets carries over into another test's session).
-static CARRIED: Mutex<Option<((Reach, bool), std::path::PathBuf)>> = Mutex::new(None);
+static CARRIED: Mutex<Option<(Choice, std::path::PathBuf)>> = Mutex::new(None);
 
 /// Load this machine's choice of the network level and joinable from `dir`'s [`CARRIED_FILE`] (the user's bug, 11-29:
-/// the choice reset on every domain change). Without the file, or with text it can't read, it is LAN and VPN,
-/// joinable, as a new world starts (the user's 2a). From now on every change that applies is written back, and every
-/// session this machine opens takes it ([`carry_over`]).
-pub fn load_carried(dir: &std::path::Path) -> (Reach, bool) {
+/// the choice reset on every domain change). Without the file, or with text it can't read, it is joinable, with no
+/// level chosen. From now on every change that applies is written back, and every session this machine opens takes it
+/// ([`carry_over`]).
+pub fn load_carried(dir: &std::path::Path) -> Choice {
     let path = dir.join(CARRIED_FILE);
     let v = read_carried(&path);
     *CARRIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, path));
     v
 }
 
-/// The choice `path` holds (see [`CARRIED_FILE`]); LAN and VPN, joinable, without the file or with text it can't read.
-fn read_carried(path: &std::path::Path) -> (Reach, bool) {
-    std::fs::read_to_string(path).ok().and_then(|t| parse_carried(&t)).unwrap_or((Reach::Lan, true))
+/// The choice `path` holds (see [`CARRIED_FILE`]); joinable, with no level chosen, without the file or with text it
+/// can't read.
+fn read_carried(path: &std::path::Path) -> Choice {
+    std::fs::read_to_string(path).ok().and_then(|t| parse_carried(&t)).unwrap_or((None, true))
 }
 
-/// `lan joinable`, `anyone closed`; or an older build's single word.
-fn parse_carried(t: &str) -> Option<(Reach, bool)> {
+/// The word [`CARRIED_FILE`] holds for a level never chosen.
+const UNSET: &str = "unset";
+
+/// `lan joinable`, `anyone closed`, `unset closed`; or an older build's single word.
+fn parse_carried(t: &str) -> Option<Choice> {
     let mut words = t.split_whitespace();
     let first = words.next()?;
     match words.next() {
-        None => Visibility::parse(first).map(Visibility::split),
+        None => Visibility::parse(first).map(Visibility::split).map(|(reach, joinable)| (Some(reach), joinable)),
         Some(j) => {
             let joinable = match j.to_ascii_lowercase().as_str() {
                 "joinable" => true,
                 "closed" => false,
                 _ => return None,
             };
-            Some((Reach::parse(first)?, joinable))
+            let reach = if first.eq_ignore_ascii_case(UNSET) { None } else { Some(Reach::parse(first)?) };
+            Some((reach, joinable))
         }
     }
 }
 
 /// The text [`parse_carried`] reads.
-fn carried_text((reach, joinable): (Reach, bool)) -> String {
-    format!("{} {}\n", reach.as_str(), if joinable { "joinable" } else { "closed" })
+fn carried_text((reach, joinable): Choice) -> String {
+    format!("{} {}\n", reach.map_or(UNSET, Reach::as_str), if joinable { "joinable" } else { "closed" })
+}
+
+/// What a session this machine opens takes, as (network level, joinable), `None` leaving the world's: `chosen` is this
+/// machine's choice, if one was loaded, and `home` the home's own level when the session is the home, which `chosen`'s
+/// level never touches.
+fn taken(chosen: Option<Choice>, home: Option<Reach>) -> (Option<Reach>, Option<bool>) {
+    let reach = home.or(chosen.map(|(reach, _)| reach.unwrap_or(NEW_REACH)));
+    (reach, chosen.map(|(_, joinable)| joinable))
+}
+
+/// A change of the network level or joinable made here applied: in the `home` the level is the home's own, anywhere
+/// else it is this machine's choice for the domains it opens.
+fn chose(home: Option<&HomeReach>, reach: Option<Reach>, joinable: Option<bool>) {
+    match (home, reach) {
+        (Some(h), Some(r)) => *h.lock().unwrap_or_else(|e| e.into_inner()) = r,
+        (None, Some(_)) => return remember(reach, joinable),
+        (_, None) => {}
+    }
+    if joinable.is_some() {
+        remember(None, joinable);
+    }
 }
 
 /// This machine's carried choice, once [`load_carried`] ran.
-pub fn carried() -> Option<(Reach, bool)> {
+pub fn carried() -> Option<Choice> {
     CARRIED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(v, _)| *v)
 }
 
@@ -955,15 +996,15 @@ pub fn carried() -> Option<(Reach, bool)> {
 fn remember(reach: Option<Reach>, joinable: Option<bool>) {
     let mut c = CARRIED.lock().unwrap_or_else(|e| e.into_inner());
     let Some((now, path)) = c.as_mut() else { return };
-    let next = (reach.unwrap_or(now.0), joinable.unwrap_or(now.1));
+    let next = (reach.or(now.0), joinable.unwrap_or(now.1));
     if *now == next {
         return;
     }
     *now = next;
     if let Err(e) = std::fs::write(&*path, carried_text(next)) {
         crate::err!(
-            "address: who may join is {}, but {} wasn't written: {e}",
-            Visibility::of(next.0, next.1).label(),
+            "address: this machine's choice of who may join (\"{}\") wasn't written to {}: {e}",
+            carried_text(next).trim_end(),
             path.display()
         );
     }
@@ -972,9 +1013,12 @@ fn remember(reach: Option<Reach>, joinable: Option<bool>) {
 /// A session this machine opened takes its carried choice (the user's bug, 11-29): one admin edit, as a press on the
 /// dash would make, of the settings where the world's differ. On a thread of its own: the world is read until pe-api
 /// answers, for up to [`ACCESS_RETRY`] (a session just opened may not answer at once), so a world that has no Access
-/// row is left as it is. Nothing without a loaded choice.
+/// row is left as it is. A home takes its own network level ([`HomeReach`]). Nothing where there is nothing to take.
 pub fn carry_over(access: &Arc<AccessEdit>) {
-    let Some(v) = carried() else { return };
+    let v = taken(carried(), access.own_reach());
+    if v == (None, None) {
+        return;
+    }
     let access = access.clone();
     let spawned = std::thread::Builder::new().name("pe-access-carry".into()).spawn(move || {
         let end = Instant::now() + ACCESS_RETRY;
@@ -983,7 +1027,7 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
                 Ok(now) => {
                     if let Some(tx) = carry_tx(v, now) {
                         // The line goes on the Network row when only the network level differs (the reviewers' nit).
-                        let (field, what) = if now.joinable == v.1 {
+                        let (field, what) = if v.1.is_none_or(|j| now.joinable == j) {
                             (AccessField::Reach, "Network")
                         } else {
                             (AccessField::Joinable, "Who may join")
@@ -1005,13 +1049,13 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
     }
 }
 
-/// The edit [`carry_over`] makes: the carried network level and joinable, each where the world's differs.
-fn carry_tx((reach, joinable): (Reach, bool), now: AccessNow) -> Option<Transaction> {
+/// The edit [`carry_over`] makes: the network level and joinable it takes, each where the world's differs.
+fn carry_tx((reach, joinable): (Option<Reach>, Option<bool>), now: AccessNow) -> Option<Transaction> {
     let mut ops = Vec::new();
-    if now.reach != reach {
+    if let Some(reach) = reach.filter(|r| *r != now.reach) {
         ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.reach", "value": reach.code()}));
     }
-    if now.joinable != joinable {
+    if let Some(joinable) = joinable.filter(|j| *j != now.joinable) {
         let v = u32::from(joinable);
         ops.push(json!({"op": "set", "id": crate::spawn::SETTINGS, "field": "Access.joinable", "value": v}));
     }
@@ -1084,19 +1128,21 @@ fn carry_within(
 
 /// The session's handle over `api`, as `member`, installed in place of any before.
 pub fn install_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
-    let a = make_access(api, member);
+    let a = make_access(api, member, None);
     put_access(&a);
     a
 }
 
-/// The session's handle over `api`, as `member`, not installed: a domain connected in the background (B2).
-pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey) -> Arc<AccessEdit> {
+/// The session's handle over `api`, as `member`, not installed: a domain connected in the background (B2). `home`: the
+/// home's own network level, when the session is this machine's home.
+pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey, home: Option<HomeReach>) -> Arc<AccessEdit> {
     Arc::new(AccessEdit {
         api,
         caller: crate::spawn::person(member),
         status: Arc::new(Mutex::new(AccessStatus::default())),
         read: Mutex::new(None),
         invited: Mutex::new(None),
+        home,
     })
 }
 
@@ -1234,13 +1280,14 @@ impl AccessEdit {
     /// The old one-word change (the console's `visibility closed|lan|internet`): joinable and the network level.
     pub fn set(&self, v: Visibility) {
         let (reach, joinable) = v.split();
+        let home = self.home.clone();
         self.apply(
             visibility_tx(v),
             AccessField::Joinable,
             format!("Who may join: setting {}…", v.label()),
             move |r| match r {
                 Ok(()) => {
-                    remember(joinable.then_some(reach), Some(joinable));
+                    chose(home.as_ref(), joinable.then_some(reach), Some(joinable));
                     format!("Who may join: {} (every member takes it at this change's frame)", v.label())
                 }
                 Err(e) => refused("Who may join", e),
@@ -1253,7 +1300,7 @@ impl AccessEdit {
         let tx = access_tx("joinable", u32::from(on), if on { "Joinable: on" } else { "Joinable: off" });
         self.apply(tx, AccessField::Joinable, format!("Joinable: turning it {}…", on_off(on)), move |r| match r {
             Ok(()) => {
-                remember(None, Some(on));
+                chose(None, None, Some(on));
                 format!("Joinable: {} (every member takes it at this change's frame)", on_off(on))
             }
             Err(e) => refused("Joinable", e),
@@ -1263,9 +1310,10 @@ impl AccessEdit {
     /// How far joins and browsing reach (an admin's edit).
     pub fn set_reach(&self, reach: Reach) {
         let tx = access_tx("reach", reach.code(), &format!("Network: {}", reach.label()));
+        let home = self.home.clone();
         self.apply(tx, AccessField::Reach, format!("Network: setting {}…", reach.label()), move |r| match r {
             Ok(()) => {
-                remember(Some(reach), None);
+                chose(home.as_ref(), Some(reach), None);
                 format!("Network: {} (every member takes it at this change's frame)", reach.label())
             }
             Err(e) => refused("Network", e),
@@ -1328,6 +1376,11 @@ impl AccessEdit {
         if let Err(e) = spawned {
             crate::err!("address: the access change didn't start ({e})");
         }
+    }
+
+    /// The home's own network level, which it opens at next time ([`HomeReach`]); `None` in any other session.
+    pub fn own_reach(&self) -> Option<Reach> {
+        self.home.as_ref().map(|h| *h.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Each setting's last change's result.
@@ -1518,7 +1571,7 @@ mod tests {
                 takes,
                 applied: AtomicUsize::new(0),
             });
-            let access = make_access(stub.clone(), me);
+            let access = make_access(stub.clone(), me, None);
             let done = Arc::new(AtomicBool::new(false));
             let t0 = Instant::now();
             carry_within(BROWSABLE, &access, true, done.clone(), limit);
@@ -1546,28 +1599,61 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pe-app-carried-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(CARRIED_FILE);
-        assert_eq!(read_carried(&path), (Reach::Lan, true), "no file: LAN and VPN, joinable, as a new world starts");
+        assert_eq!(read_carried(&path), (None, true), "no file: joinable, no level chosen");
         // An older build's single word.
         std::fs::write(&path, "internet\n").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Anyone, true));
+        assert_eq!(read_carried(&path), (Some(Reach::Anyone), true));
         std::fs::write(&path, "closed").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Lan, false), "closed is LAN and VPN, not joinable");
+        assert_eq!(read_carried(&path), (Some(Reach::Lan), false), "closed is LAN and VPN, not joinable");
         std::fs::write(&path, "invite").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Lan, true), "the old text form names no level now");
+        assert_eq!(read_carried(&path), (None, true), "the old text form names no level now");
         // This build's two words, written as it reads them.
-        for v in [(Reach::Anyone, false), (Reach::Lan, true), (Reach::Anyone, true)] {
+        for v in [(Some(Reach::Anyone), false), (Some(Reach::Lan), true), (Some(Reach::Anyone), true), (None, false)] {
             std::fs::write(&path, carried_text(v)).unwrap();
             assert_eq!(read_carried(&path), v);
         }
         std::fs::write(&path, "anyone maybe").unwrap();
-        assert_eq!(read_carried(&path), (Reach::Lan, true));
+        assert_eq!(read_carried(&path), (None, true));
         let _ = std::fs::remove_dir_all(dir);
         // The session's first edit: only the settings where the world's differ.
         let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, private: false };
         let ops = |c, w| carry_tx(c, w).map(|t| t.ops.len());
-        assert_eq!(ops((Reach::Anyone, true), world), Some(1));
-        assert_eq!(ops((Reach::Anyone, false), world), Some(2));
-        assert_eq!(ops((Reach::Lan, true), world), None);
+        assert_eq!(ops((Some(Reach::Anyone), Some(true)), world), Some(1));
+        assert_eq!(ops((Some(Reach::Anyone), Some(false)), world), Some(2));
+        assert_eq!(ops((Some(Reach::Lan), Some(true)), world), None);
+        assert_eq!(ops((None, None), world), None, "nothing to take: the world's stays");
+    }
+
+    /// (@design-reviewer) The home never takes a network level chosen for another domain: only its own, which its
+    /// player chose there. So a home whose Private is switched off stays at LAN and VPN. Joinable carries over as before.
+    /// Red before: the home took this machine's last choice, Anyone.
+    #[test]
+    fn a_new_domain_starts_at_anyone_and_a_home_keeps_its_own_network_level() {
+        let elsewhere = [None, Some((None, true)), Some((Some(Reach::Lan), true)), Some((Some(Reach::Anyone), true))];
+        for chosen in elsewhere {
+            assert_eq!(taken(chosen, Some(Reach::Lan)).0, Some(Reach::Lan), "{chosen:?}");
+            assert_eq!(taken(chosen, Some(Reach::Anyone)).0, Some(Reach::Anyone), "its own choice holds: {chosen:?}");
+        }
+        assert_eq!(taken(Some((Some(Reach::Anyone), false)), Some(Reach::Lan)), (Some(Reach::Lan), Some(false)));
+        // Another domain takes this machine's choice, or the start of a new one; with none loaded, the world's stays.
+        assert_eq!(taken(Some((Some(Reach::Anyone), true)), None), (Some(Reach::Anyone), Some(true)));
+        assert_eq!(taken(Some((None, true)), None), (Some(NEW_REACH), Some(true)));
+        assert_eq!(taken(None, None), (None, None));
+        // A new domain is open to anyone until its player chooses otherwise, and a choice of LAN and VPN holds.
+        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, private: false };
+        let reach = |chosen| {
+            let tx = carry_tx(taken(Some(chosen), None), world)?;
+            let v = serde_json::to_value(&tx).expect("json");
+            let op = v["ops"].as_array()?.iter().find(|o| o["field"] == "Access.reach")?.clone();
+            Reach::of_code(u32::try_from(op["value"].as_u64()?).ok()?)
+        };
+        assert_eq!((reach((None, true)), reach((None, false))), (Some(Reach::Anyone), Some(Reach::Anyone)));
+        assert_eq!(reach((Some(Reach::Lan), true)), None, "the world's LAN and VPN stays");
+        // A level chosen in the home is the home's own.
+        let home: HomeReach = Arc::new(Mutex::new(Reach::Lan));
+        chose(Some(&home), Some(Reach::Anyone), None);
+        assert_eq!(*home.lock().unwrap(), Reach::Anyone);
+        assert_eq!(carried(), None, "and no other domain's");
     }
 
     /// (Q6) A domain that isn't joinable but is browsable answers with a card that carries nothing a join could use:
