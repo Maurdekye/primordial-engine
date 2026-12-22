@@ -63,7 +63,7 @@ jobs:
         run: |
           py=$(command -v python3 || command -v python)
           rows=$(printf '%s' "$RUNNER_TEMP" | tr '\\' '/')/ci-rows
-          mkdir "$rows" && cp scripts/ci_rows.py .ci-rows/* "$rows/"
+          mkdir "$rows" && cp scripts/ci_rows.py scripts/ci_render_driver.sh .ci-rows/* "$rows/"
           "$py" -I "$rows/ci_rows.py" prepare "$ROW" "$rows"
           { echo "PY=$py"; echo "ROWS=$rows"; } >> "$GITHUB_ENV"
       - name: Toolchain (the tree's rust-toolchain.toml pins it)
@@ -75,6 +75,10 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind libc6-dbg
           valgrind --version
+      - name: The software renderer the renderer tests draw on
+        if: ${{ !startsWith(github.ref_name, 'ci/check-') }}
+        timeout-minutes: 15
+        run: bash "$ROWS/ci_render_driver.sh"
       - name: The row
         run: |
           "$PY" -I "$ROWS/ci_rows.py" run "$ROW" "$ROWS" "$ROWS/out"

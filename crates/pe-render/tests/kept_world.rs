@@ -26,6 +26,7 @@ use pe_seams::{Appearance, BlobRef, Face, Hash, Light, LightKind, ObjectId, Offs
 
 const SIZE: [u32; 2] = [320, 200];
 
+#[track_caller]
 fn renderer() -> Option<TestRenderer> {
     TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())
 }

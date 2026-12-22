@@ -391,6 +391,13 @@ publishing rules.
   built from this repository: `candidate_checks.sh --pass warm` deletes those and checks that none is left. GitHub
   keeps a branch's caches from every other branch, so a candidate can't change what main or another candidate reads.
   Tier 2, the release and the local gate don't use it. To drop a cache, raise the number in the script's cache key.
+* **The renderer tests draw on a software renderer:** WARP on Windows, and on Linux Mesa's lavapipe, which
+  `scripts/ci_render_driver.sh` installs from Ubuntu's archive (three tries) and whose version it prints in the job
+  summary, since an update can change what's drawn. The script also sets `PE_RENDER_EXPECT`, what that renderer is
+  supposed to have (`adapter`, `timestamps`, `multiview`). A test that lacks one of those fails instead of skipping
+  itself; any other skip is named in the job summary. Every skip goes through `pe_render::testing::skip`, and a test
+  there refuses one written by hand. The candidate jobs, the rows (not `ci/check-*`) and the ignored pass use it.
+  Tier 2 doesn't yet, so its Linux and macOS jobs still skip these tests.
 * **Windows crash evidence** comes from `scripts/ci_crash_watch.ps1` in candidate and tier 2 jobs.
   It enables WER minidumps and samples commit charge every 5 seconds in `commit-samples.log`.
   Git bash disables WER for its children, so `scripts/ci_crash_run.ps1` clears that flag for candidate cargo

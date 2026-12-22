@@ -26,6 +26,7 @@ impl FaceSource for One {
     }
 }
 
+#[track_caller]
 fn renderer(image: FaceImage) -> Option<(TestRenderer, Arc<One>)> {
     let mut r = TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())?;
     let one = Arc::new(One(Mutex::new(Some(Arc::new(image)))));
