@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use glam::{DQuat, DVec3};
-use pe_render::menu::{MenuPanel, PanelSpec, Tone, Ui, UiInput, UiOutput, wrist_place};
+use pe_render::menu::{METRES_PER_PX, MenuPanel, PanelSpec, Tone, Ui, UiInput, UiOutput, lettering, wrist_place};
 use pe_render::notices::StatusLine;
 use pe_render::pose::WorldPose;
-use pe_render::scene::Overlay;
+use pe_render::scene::{Overlay, OverlayImage};
 use pe_seams::HostTime;
 use std::time::Instant;
 
@@ -41,9 +41,9 @@ const WINDOW_UP: f64 = 0.22;
 const WINDOW_SCALE: f64 = 0.4;
 /// A warning's lines in the headset are at most this long: a panel's row fits them.
 const WARNING_CHARS: usize = 36;
-/// A warning's size against a main panel's: its capitals are about 1 degree high. At the stuck label's size they hardly read
-/// in the engine's own frame at a headset's 1440x1600.
-const WARNING_SCALE: f64 = 0.65;
+/// A warning's size: its capitals are about 1 degree high. At the stuck label's size they hardly read in the engine's own
+/// frame at a headset's 1440x1600.
+const WARNING_SCALE: f64 = 0.38;
 
 /// How often the window writes its frame-timing line, s.
 pub const TIMING_PERIOD_S: f64 = 5.0;
@@ -128,7 +128,7 @@ pub struct FpsUi {
     sim_stuck: fn() -> Option<std::time::Duration>,
     /// Where the warnings are read, and their label in the headset.
     status: Arc<StatusLine>,
-    warning: Option<MenuPanel>,
+    warning: Option<(Vec<String>, Arc<OverlayImage>)>,
     /// The re-sim debug display under them (crate::resimview), while a part of it is on.
     resim: crate::resimview::Display,
 }
@@ -208,14 +208,17 @@ impl FpsUi {
             self.warning = None;
             return None;
         }
-        // It faces the eyes, and its text is light: red on the see-through panel hardly reads against a day sky.
+        // It faces the eyes, in the dash's lettering with no panel behind it.
         let up = DQuat::from_rotation_x((WINDOW_UP / WINDOW_AHEAD).atan());
         let ahead = Self::ahead(input).0;
         let (pose, scale) = (ahead.with_rot(ahead.rot * up), WARNING_SCALE * input.scale);
-        let spec = PanelSpec { lines, ..Default::default() };
-        let p = self.warning.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
-        (p.spec, p.pose, p.scale) = (spec, pose, scale);
-        Some(p.overlay(None, None))
+        if self.warning.as_ref().is_none_or(|(was, _)| *was != lines) {
+            let image = Arc::new(lettering(&lines));
+            self.warning = Some((lines, image));
+        }
+        let image = self.warning.as_ref()?.1.clone();
+        let size = [image.width, image.height].map(|v| (f64::from(v) * METRES_PER_PX * scale) as f32);
+        Some(Overlay { radius: None, image, pose, size })
     }
 }
 
@@ -412,18 +415,21 @@ mod tests {
         ui.sim_stuck = || None;
         let shown = |ui: &mut FpsUi, vr| {
             let out = ui.frame(&input(None, vr, HostTime(0)));
-            (out.overlays.len(), ui.warning.as_ref().map(|p| p.spec.lines.join(" ")))
+            (out.overlays.len(), ui.warning.as_ref().map(|(lines, _)| lines.join(" ")))
         };
         status.set(Some("Resyncing…".into()));
         assert_eq!(shown(&mut ui, true), (0, None));
         let text = "My Domain couldn't be opened. Open the menu to see why.";
         status.set_warning("home", Some(text));
         assert_eq!(shown(&mut ui, true), (1, Some(text.into())));
-        let p = ui.warning.as_ref().unwrap();
-        assert!(p.spec.lines.iter().all(|l| l.chars().count() <= WARNING_CHARS), "{:?}", p.spec.lines);
+        let lines = ui.warning.as_ref().unwrap().0.clone();
+        assert!(lines.iter().all(|l| l.chars().count() <= WARNING_CHARS), "{lines:?}");
+        let p = ui.frame(&input(None, true, HostTime(0))).overlays.remove(0);
+        assert!(Arc::ptr_eq(&p.image, &ui.warning.as_ref().unwrap().1), "drawn once");
+        assert_eq!(p.image.rgba[3], 0, "no panel behind the text");
         let up = (p.pose.pos - input(None, true, HostTime(0)).head.pos).0[1];
         assert!((up - WINDOW_UP).abs() < 1e-6, "at the edge, not in the way: {up}");
-        assert_eq!(p.spec.lines.len(), 2, "each sentence on a line of its own");
+        assert_eq!(lines.len(), 2, "each sentence on a line of its own");
         let front = p.pose.rot * DVec3::Z;
         let back = pe_render::pose::offset_vec(input(None, true, HostTime(0)).head.pos - p.pose.pos).normalize();
         assert!(front.dot(back) > 0.999, "it faces the eyes: {front:?}");

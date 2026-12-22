@@ -207,6 +207,23 @@ fn line(c: &mut Canvas, r: [u32; 4], t: &str, left: bool, tone: Tone) {
     }
 }
 
+/// The text size of [`lettering`], and its rows' height, in pixels.
+pub const LETTERING_PX: f32 = 44.0;
+const LETTERING_ROW_PX: u32 = 60;
+
+/// Lines of text alone in the dash's lettering, with nothing behind them (the user, 2026-12-19: no background panels):
+/// light, with a dark contour and a soft shadow, so they read on a bright world as on a dark one.
+pub fn lettering(lines: &[String]) -> OverlayImage {
+    let widest = lines.iter().map(|l| text_width(l, LETTERING_PX)).fold(0.0, f32::max);
+    let w = widest.ceil() as u32 + 2 * (GAP_PX + MARGIN_PX);
+    let mut c = Canvas::instrument([w, (LETTERING_ROW_PX * lines.len() as u32).max(1)]);
+    for (i, l) in lines.iter().enumerate() {
+        let top = LETTERING_ROW_PX * i as u32;
+        c.text_centred([0, top, w, top + LETTERING_ROW_PX], l, LETTERING_PX, TEXT);
+    }
+    c.image()
+}
+
 /// The button at a point of the panel (`uv`: 0..1 across from the left, 0..1 down from the top), if any. A disabled
 /// button is never hit.
 pub fn button_at(spec: &PanelSpec, uv: [f64; 2]) -> Option<u32> {
