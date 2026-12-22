@@ -4,7 +4,7 @@
 //!
 //! - **The look:** the armillary dash uses transparent panels with straight gold guides. Other panels keep a dark
 //!   frosted veil edged in gold. Both use warm chalk text and gold highlights for hover and press.
-//! - **A panel's image** is rebuilt only when its content, the hovered button or the pressed button changes.
+//! - **A panel** keeps its plain image. Hover, press and text edits repaint individual rows until the layout changes.
 //! - **Hit-testing** is in the panel's own plane: its quad lies in the pose's XY plane, facing +Z (`Overlay`). A ray
 //!   hits only from the front.
 
@@ -135,53 +135,76 @@ fn render_at_width(
     width: u32,
 ) -> OverlayImage {
     let l = layout_at_width(spec, width);
+    let mut c = panel_frame(&l);
+    paint_panel(&mut c, &l, spec, tones, hover, pressed);
+    c.image()
+}
+
+fn panel_frame(l: &Layout) -> Canvas {
     let mut c = Canvas::new(l.size);
     let (w, h) = (l.size[0] as f32, l.size[1] as f32);
-    if width == DASH_WIDTH * PANEL_PX {
+    if l.size[0] == DASH_WIDTH * PANEL_PX {
         c.reading_plate();
     } else {
         c.fill([0, 0, l.size[0], l.size[1]], VEIL.0, VEIL.1);
         c.outline([1.5, 1.5, w - 1.5, h - 1.5], 1.6, GOLD, 0.85);
     }
-    if let (Some(t), Some(r)) = (&spec.title, l.title) {
-        c.text_centred(r, t, if c.outlined_text { 60. } else { TEXT_PX }, GOLD);
+    if let Some(r) = l.title {
         let y = r[3] as f32 + GAP_PX as f32 / 2.0;
         c.stroke(&[[r[0] as f32, y], [r[2] as f32, y]], false, 1.2, GOLD, 0.6);
     }
-    for (b, r) in spec.buttons.iter().zip(&l.buttons) {
-        if !c.outlined_text {
-            c.fill(*r, BUTTON.0, BUTTON.1);
-        }
-        let glow = if !b.enabled {
-            0.0
-        } else if pressed == Some(b.id) {
-            PRESSED
-        } else if hover == Some(b.id) {
-            HOVER
-        } else {
-            0.0
-        };
-        if glow > 0.0 {
-            c.fill(*r, GOLD, glow);
-        }
-        let edge = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
-        if c.outlined_text {
-            c.guides(*r, b.enabled, glow);
-        } else {
-            c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
-        }
-        c.text_centred(*r, &b.label, if c.outlined_text { 50. } else { TEXT_PX }, if b.enabled { TEXT } else { DIM });
+    c
+}
+
+fn paint_panel(c: &mut Canvas, l: &Layout, spec: &PanelSpec, tones: &[Tone], hover: Option<u32>, pressed: Option<u32>) {
+    if let (Some(t), Some(r)) = (&spec.title, l.title) {
+        title(c, r, t);
     }
-    for (i, (t, r)) in spec.lines.iter().zip(&l.lines).enumerate() {
-        let caption = if c.outlined_text { 38. } else { TEXT_PX * 0.8 };
-        let rgb = tones.get(i).copied().unwrap_or_default().rgb();
-        if spec.left {
-            c.text_left(*r, t, caption, rgb);
-        } else {
-            c.text_centred(*r, t, caption, rgb);
-        }
+    for (b, &r) in spec.buttons.iter().zip(&l.buttons) {
+        button(c, r, b, hover, pressed);
     }
-    c.image()
+    for (i, (t, &r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+        line(c, r, t, spec.left, tones.get(i).copied().unwrap_or_default());
+    }
+}
+
+fn title(c: &mut Canvas, r: [u32; 4], t: &str) {
+    c.text_centred(r, t, if c.outlined_text { 60. } else { TEXT_PX }, GOLD);
+}
+
+fn button(c: &mut Canvas, r: [u32; 4], b: &Button, hover: Option<u32>, pressed: Option<u32>) {
+    if !c.outlined_text {
+        c.fill(r, BUTTON.0, BUTTON.1);
+    }
+    let glow = if !b.enabled {
+        0.0
+    } else if pressed == Some(b.id) {
+        PRESSED
+    } else if hover == Some(b.id) {
+        HOVER
+    } else {
+        0.0
+    };
+    if glow > 0.0 {
+        c.fill(r, GOLD, glow);
+    }
+    let edge = [r[0] as f32 + 0.5, r[1] as f32 + 0.5, r[2] as f32 - 0.5, r[3] as f32 - 0.5];
+    if c.outlined_text {
+        c.guides(r, b.enabled, glow);
+    } else {
+        c.outline(edge, 1.2, GOLD, if b.enabled { 0.45 } else { 0.15 });
+    }
+    c.text_centred(r, &b.label, if c.outlined_text { 50. } else { TEXT_PX }, if b.enabled { TEXT } else { DIM });
+}
+
+fn line(c: &mut Canvas, r: [u32; 4], t: &str, left: bool, tone: Tone) {
+    let caption = if c.outlined_text { 38. } else { TEXT_PX * 0.8 };
+    let rgb = tone.rgb();
+    if left {
+        c.text_left(r, t, caption, rgb);
+    } else {
+        c.text_centred(r, t, caption, rgb);
+    }
 }
 
 /// The button at a point of the panel (`uv`: 0..1 across from the left, 0..1 down from the top), if any. A disabled
@@ -197,6 +220,60 @@ fn button_at_width(spec: &PanelSpec, uv: [f64; 2], width: u32) -> Option<u32> {
         let inside = x >= r[0] as f64 && x < r[2] as f64 && y >= r[1] as f64 && y < r[3] as f64;
         (inside && b.enabled).then_some(b.id)
     })
+}
+
+/// The unhighlighted image outlives the bounded hover cache. Keep the frame underneath
+/// in linear colour so a fresh draw never blends over old lettering or rounded sRGB.
+#[derive(Clone, Debug)]
+struct PanelBase {
+    spec: PanelSpec,
+    tones: Vec<Tone>,
+    layout: Layout,
+    frame: Canvas,
+    plain: Arc<OverlayImage>,
+}
+
+impl PanelBase {
+    fn new(layout: Layout, spec: &PanelSpec, tones: &[Tone]) -> Self {
+        let frame = panel_frame(&layout);
+        let mut c = frame.clone();
+        paint_panel(&mut c, &layout, spec, tones, None, None);
+        Self { spec: spec.clone(), tones: tones.to_vec(), layout, frame, plain: Arc::new(c.image()) }
+    }
+
+    fn update(&mut self, spec: &PanelSpec, tones: &[Tone]) {
+        let (l, old, old_tones) = (&self.layout, &self.spec, &self.tones);
+        let image = Arc::make_mut(&mut self.plain);
+        if old.title != spec.title
+            && let (Some(t), Some(r)) = (&spec.title, l.title)
+        {
+            self.frame.patch(image, r, |c| title(c, r, t));
+        }
+        for ((before, b), &r) in old.buttons.iter().zip(&spec.buttons).zip(&l.buttons) {
+            if before != b {
+                self.frame.patch(image, r, |c| button(c, r, b, None, None));
+            }
+        }
+        for (i, (t, &r)) in spec.lines.iter().zip(&l.lines).enumerate() {
+            if old.lines[i] != *t || old.left != spec.left || old_tones.get(i) != tones.get(i) {
+                self.frame.patch(image, r, |c| line(c, r, t, spec.left, tones.get(i).copied().unwrap_or_default()));
+            }
+        }
+        self.spec.clone_from(spec);
+        self.tones.clear();
+        self.tones.extend_from_slice(tones);
+    }
+
+    fn highlight(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Arc<OverlayImage> {
+        let (l, spec) = (&self.layout, &self.spec);
+        let mut image = self.plain.clone();
+        for (b, &r) in spec.buttons.iter().zip(&l.buttons) {
+            if b.enabled && (hover == Some(b.id) || pressed == Some(b.id)) {
+                self.frame.patch(Arc::make_mut(&mut image), r, |c| button(c, r, b, hover, pressed));
+            }
+        }
+        image
+    }
 }
 
 /// A panel image as made for one hover and press of the cached content.
@@ -217,7 +294,7 @@ pub struct MenuPanel {
     /// Each line's colour ([`render_toned`]); none means the panel's text colour.
     pub tones: Vec<Tone>,
     /// The content the images were made for, and the images, newest last.
-    cached_spec: Option<(PanelSpec, Vec<Tone>)>,
+    base: Option<PanelBase>,
     cache: Vec<Cached>,
     width: u32,
 }
@@ -232,7 +309,7 @@ impl MenuPanel {
     }
 
     fn at_width(spec: PanelSpec, pose: WorldPose, scale: f64, width: u32) -> MenuPanel {
-        MenuPanel { spec, pose, scale, tones: Vec::new(), cached_spec: None, cache: Vec::new(), width }
+        MenuPanel { spec, pose, scale, tones: Vec::new(), base: None, cache: Vec::new(), width }
     }
 
     pub(crate) fn layout(&self) -> Layout {
@@ -247,23 +324,29 @@ impl MenuPanel {
 
     /// The overlay this frame, with `hover` and `pressed` shown.
     pub fn overlay(&mut self, hover: Option<u32>, pressed: Option<u32>) -> Overlay {
-        if self.cached_spec.as_ref().is_none_or(|(s, t)| *s != self.spec || *t != self.tones) {
-            self.cached_spec = Some((self.spec.clone(), self.tones.clone()));
+        if self.base.as_ref().is_none_or(|b| b.spec != self.spec || b.tones != self.tones) {
             self.cache.clear();
-        }
-        let image = match self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
-            Some((_, _, img)) => img.clone(),
-            None => {
-                let img = Arc::new(render_at_width(&self.spec, &self.tones, hover, pressed, self.width));
-                if self.cache.len() == CACHED_STATES {
-                    self.cache.remove(0);
-                }
-                self.cache.push((hover, pressed, img.clone()));
-                img
+            let layout = self.layout();
+            match &mut self.base {
+                Some(base) if base.layout == layout => base.update(&self.spec, &self.tones),
+                _ => self.base = Some(PanelBase::new(layout, &self.spec, &self.tones)),
             }
+        }
+        let base = self.base.as_mut().expect("the panel has been drawn");
+        let image = if hover.is_none() && pressed.is_none() {
+            base.plain.clone()
+        } else if let Some((_, _, img)) = self.cache.iter().find(|(h, p, _)| *h == hover && *p == pressed) {
+            img.clone()
+        } else {
+            let img = base.highlight(hover, pressed);
+            if self.cache.len() == CACHED_STATES {
+                self.cache.remove(0);
+            }
+            self.cache.push((hover, pressed, img.clone()));
+            img
         };
-        let s = self.size();
-        Overlay { radius: None, image, pose: self.pose, size: [s[0] as f32, s[1] as f32] }
+        let size = base.layout.size.map(|n| (n as f64 * METRES_PER_PX * self.scale) as f32);
+        Overlay { radius: None, image, pose: self.pose, size }
     }
 
     /// Where a ray from `origin` along `dir` meets the panel's front: its distance and the point's uv.
@@ -280,8 +363,7 @@ impl MenuPanel {
     /// A changing list can replace a button at the same coordinates before picking.
     /// Leave the surface solid but inert until the replacement has been drawn.
     pub(crate) fn drawn_button_at(&self, uv: [f64; 2]) -> Option<u32> {
-        let (shown, _) = self.cached_spec.as_ref()?;
-        if *shown != self.spec {
+        if self.base.as_ref()?.spec != self.spec {
             return None;
         }
         self.button_at(uv)
@@ -581,6 +663,7 @@ pub(crate) fn srgb8(l: f32) -> u8 {
 }
 
 /// An image being drawn: premultiplied linear RGBA. [`crate::gnomon`] adds its lines and shapes.
+#[derive(Clone, Debug)]
 pub(crate) struct Canvas {
     pub(crate) size: [u32; 2],
     pub(crate) outlined_text: bool,
@@ -763,16 +846,41 @@ impl Canvas {
         });
     }
 
+    // Work in the original coordinates. Even a small shift in a glyph baseline can
+    // change its coverage. The guides cast a three-pixel shadow into the ten-pixel
+    // gap. Keep that shadow and the antialiasing without touching the next row.
+    fn patch(&mut self, image: &mut OverlayImage, r: [u32; 4], draw: impl FnOnce(&mut Self)) {
+        let w = self.size[0] as usize;
+        let start = (r[1] - 4) as usize * w;
+        let end = (r[3] + 4) as usize * w;
+        let background = self.px[start..end].to_vec();
+        draw(self);
+        let mut last = [f32::NAN; 4];
+        let mut bytes = [0; 4];
+        for (&p, out) in self.px[start..end].iter().zip(image.rgba[start * 4..end * 4].as_chunks_mut::<4>().0) {
+            // Most of a highlighted row is solid gold at one opacity.
+            if p != last {
+                last = p;
+                bytes = rgba8(p);
+            }
+            *out = bytes;
+        }
+        self.px[start..end].copy_from_slice(&background);
+    }
+
     pub(crate) fn image(&self) -> OverlayImage {
-        let srgb = srgb8;
         let mut rgba = Vec::with_capacity(self.px.len() * 4);
         for p in &self.px {
-            let a = p[3];
-            let un = |v: f32| if a > 0.0 { v / a } else { 0.0 };
-            rgba.extend_from_slice(&[srgb(un(p[0])), srgb(un(p[1])), srgb(un(p[2])), (a * 255.0).round() as u8]);
+            rgba.extend_from_slice(&rgba8(*p));
         }
         OverlayImage { width: self.size[0], height: self.size[1], rgba }
     }
+}
+
+fn rgba8(p: [f32; 4]) -> [u8; 4] {
+    let a = p[3];
+    let un = |v: f32| if a > 0.0 { v / a } else { 0.0 };
+    [srgb8(un(p[0])), srgb8(un(p[1])), srgb8(un(p[2])), (a * 255.0).round() as u8]
 }
 
 #[cfg(test)]
@@ -985,6 +1093,55 @@ mod tests {
         p.spec.lines = vec!["Joining…".into()];
         assert!(!Arc::ptr_eq(&a, &p.overlay(None, None).image), "new content: a new image");
         assert!(!Arc::ptr_eq(&h, &p.overlay(Some(2), None).image), "new content: the hover's image too");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_cold_highlight_only_draws_the_affected_label() {
+        let pose = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY };
+        for mut p in [MenuPanel::new(spec(), pose, 1.), MenuPanel::dashboard(spec(), pose, 1.)] {
+            p.overlay(None, None);
+            for (hover, press) in [(Some(2), None), (Some(2), Some(2)), (None, Some(2))] {
+                let (_, runs) = audit_rendered_text(|| p.overlay(hover, press));
+                assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Join"]);
+            }
+            p.spec.buttons[1].label = "Enter".into();
+            let (_, runs) = audit_rendered_text(|| p.overlay(None, None));
+            assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Enter"]);
+        }
+    }
+
+    #[test]
+    fn panel_updates_match_every_byte_of_a_full_render() {
+        let pose = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY };
+        let check = |p: &mut MenuPanel, hover, press| {
+            let expected = render_at_width(&p.spec, &p.tones, hover, press, p.width);
+            let actual = p.overlay(hover, press).image;
+            assert!(*actual == expected, "{} px, hover {hover:?}, press {press:?}", p.width);
+        };
+        for mut p in [MenuPanel::new(spec(), pose, 1.), MenuPanel::dashboard(spec(), pose, 1.)] {
+            check(&mut p, Some(1), None);
+            check(&mut p, None, None);
+            check(&mut p, Some(2), Some(1));
+            check(&mut p, Some(2), Some(2));
+            check(&mut p, None, Some(2));
+            check(&mut p, Some(3), Some(3));
+            p.spec.buttons[0].label = "A long name ".repeat(12);
+            p.spec.buttons[2].enabled = true;
+            p.spec.title = Some("Changed".into());
+            p.spec.left = true;
+            p.tones.push(Tone::Bad);
+            check(&mut p, Some(1), Some(3));
+            check(&mut p, None, None);
+            p.spec.lines[0].clear();
+            p.spec.buttons[0].id = 2;
+            check(&mut p, Some(2), None);
+            p.spec.title = None;
+            p.spec.lines.clear();
+            check(&mut p, None, Some(3));
+            check(&mut p, Some(2), None);
+            check(&mut p, None, None);
+        }
     }
 
     #[test]
