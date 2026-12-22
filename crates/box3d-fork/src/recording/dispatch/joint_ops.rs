@@ -6,7 +6,7 @@
 //! SPDX-License-Identifier: MIT
 
 use crate::joint::{
-    create_distance_joint, create_filter_joint, create_motor_joint, create_parallel_joint,
+    create_distance_joint, create_filter_joint, create_leg_joint, create_motor_joint, create_parallel_joint,
     create_prismatic_joint, create_revolute_joint, create_spherical_joint, create_weld_joint,
     create_wheel_joint,
 };
@@ -97,6 +97,35 @@ pub(super) fn dispatch(
                 );
             }
             let _ = (payload_start, payload_size);
+        }
+        RecOp::CreateLegJoint => {
+            let mut s = rdr.snap();
+            let _world_id = s.world_id();
+            let mut def = s.leg_joint_def();
+            let rec_id = s.joint_id();
+            rdr.sync_from(&s);
+            if rdr.ok {
+                def.base.body_id_a = rdr.make_body_id(def.base.body_id_a);
+                def.base.body_id_b = rdr.make_body_id(def.base.body_id_b);
+                let got = create_leg_joint(world, &def);
+                RecReader::check_id(
+                    &mut rdr.ok,
+                    "joint",
+                    got.index1,
+                    got.generation,
+                    rec_id.index1,
+                    rec_id.generation,
+                );
+            }
+        }
+        RecOp::LegJointSetTarget => {
+            let mut s = rdr.snap();
+            let joint = s.joint_id();
+            let (velocity, lift) = (s.vec3(), s.f32());
+            rdr.sync_from(&s);
+            if rdr.ok {
+                crate::joint::leg_joint_set_target(world, rdr.make_joint_id(joint), velocity, lift);
+            }
         }
         RecOp::CreateMotorJoint => {
             let mut s = rdr.snap();

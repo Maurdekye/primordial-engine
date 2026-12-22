@@ -244,6 +244,9 @@ struct Carry {
     refs: Vec<BlobRef>,
     bytes: Vec<Vec<u8>>,
     sim: std::collections::BTreeSet<BlobRef>,
+    /// The chunks of the files it brings (`pe_world::file`): into this machine's store with the rest, but no row names
+    /// them, so they are in neither list above and never in the entry. The other members fetch them.
+    chunks: Vec<Vec<u8>>,
 }
 
 impl Carry {
@@ -729,8 +732,9 @@ fn default_bodies(snap: &WorldSnapshot, made: &[MadeObj]) -> Result<Vec<(u32, Bo
 /// The longest name, in UTF-8 bytes (api.md 5.3; ruling): under pe-world's inline class (256 B), so a
 /// name's bytes always travel inside the entry that sets it and every machine can show it.
 pub const NAME_MAX: usize = 255;
-/// The most inline bytes (names) one change may carry, its undo's included (api.md 5.3; rulings). pe-world's own cap is twice this, so an undo whose old values grew through a race still fits.
-pub const INLINE_MAX: usize = 1024;
+/// The most inline bytes (names, and the manifests of files up to 7 MiB, blobs.md 2a) one change may carry, its undo's
+/// included (api.md 5.3; rulings): a folder of eight such songs and more (@coordinator-opus, v0.3.0). pe-world's own cap is twice this, so an undo whose old values grew through a race still fits.
+pub const INLINE_MAX: usize = 8 * 1024;
 /// The most carried bytes (simulation blobs over 256 B: meshes and hulls, world-model.md 3.4) one change may carry, its
 /// undo's included (@coordinator-opus): pe-world's own cap is 960 KiB (`MAX_CARRIED_BYTES`), so an undo
 /// whose old values grew through a race still fits.
@@ -881,6 +885,13 @@ fn refused_at(op: u32, code: RefusalCode, message: String) -> Unmapped {
     Unmapped::Refused(f)
 }
 
+/// An `invalid` refusal of op `op`, with what to do about it in `next`.
+fn refused_next(op: u32, message: &str, next: &str) -> Unmapped {
+    let mut f = refusal(RefusalCode::Invalid, message);
+    (f.op, f.next) = (Some(op), Some(next.into()));
+    Unmapped::Refused(f)
+}
+
 /// The tag of `script`'s active version, which attach and detach write (world-model.md 7.9; ruling),
 /// or why there is none: a script this change commits, or a pending first version, isn't active yet; a voided first
 /// version has nothing to wait for.
@@ -921,7 +932,8 @@ fn active_tag(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim:
 }
 
 /// The refusals of a change's script ops that need no build, run before `apply` builds (a build can take up to the
-/// 15 s margin): an unknown script, or an attach or detach with no active version to tag.
+/// 15 s margin): an unknown script, a new one in a domain that has no room for it, or an attach or detach with no active
+/// version to tag.
 pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapped> {
     for (i, op) in r.ops.iter().enumerate() {
         let at = r.op_of.get(i).copied().unwrap_or(i as u32);
@@ -930,6 +942,16 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapp
                 if !snap.modules().contains_key(a) && !snap.pending().contains_key(a) =>
             {
                 return Err(refused_at(at, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))));
+            }
+            ROp::Code { script, .. } => {
+                let known = match script {
+                    Script::Existing(a) => Some(a),
+                    Script::New(_) => None,
+                };
+                if !snap.script_fits(known) {
+                    let limit = pe_world::script::MAX_SCRIPTS as u32;
+                    return Err(Unmapped::Refused(Box::new(crate::outcome::too_many_scripts(Some(at), limit))));
+                }
             }
             ROp::Tag { script, .. } => {
                 active_tag(snap, script, at)?;
@@ -977,6 +999,8 @@ pub fn to_world_built(
             .push(Precondition::ObjectVersion { id: (*id).into(), is: version(v).map_err(Unmapped::Refused)? });
     }
     let mut ops = Vec::with_capacity(r.ops.len());
+    // The script this change commits as a local one, with its version's tag (logic.md 7.5).
+    let mut local_tag: Option<(Script, pe_sim::ComponentId)> = None;
     let mut op_of: Vec<u32> = Vec::with_capacity(r.ops.len());
     let mut prev = 0u32;
     let mut dirty = Dirty::default();
@@ -1274,8 +1298,30 @@ pub fn to_world_built(
                                     "The content references a blob it doesn't carry.".into(),
                                 ));
                             };
-                            if !pe_world::inline::is_carried(&b, sim) {
+                            // A file's manifest may be longer than an entry takes: it stays in the store, as its
+                            // chunks do, and the other members fetch them (blobs.md 2a).
+                            if pe_world::file::holds_file(*c) {
+                                let file = pe_world::file::Manifest::decode(data, pe_world::file::MAX_FILE);
+                                for r in file.iter().flat_map(|m| m.chunks()) {
+                                    // Content made on this machine may leave them out: they are in the store already.
+                                    match content.blobs.get(&r.hash) {
+                                        Some(bytes) => carry.chunks.push(bytes.clone()),
+                                        None if snap.blob_store().get(&r).is_some() => {}
+                                        None => {
+                                            return Err(refused_at(
+                                                prev,
+                                                RefusalCode::Invalid,
+                                                "The content names a file whose bytes aren't all here.".into(),
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else if !pe_world::inline::is_carried(&b, sim) {
                                 return Err(not_yet(i, "inserting content with a blob too large to travel in an edit"));
+                            }
+                            if !pe_world::inline::is_carried(&b, sim) {
+                                carry.add(b, data, sim);
+                                continue;
                             }
                             if data.len() > pe_world::inline::MAX_INLINE_BLOB {
                                 carried += data.len();
@@ -1289,16 +1335,24 @@ pub fn to_world_built(
                     }
                     ops.push(Op::Create { new: at, parent: p, index: None, rows });
                 }
-                for (what, n, limit) in [("names", names_bytes, INLINE_MAX), ("meshes or hulls", carried, CARRIED_MAX)]
-                {
+                let caps = [
+                    (
+                        names_bytes,
+                        INLINE_MAX,
+                        "This folder holds too many files and names to move at once. Move it in smaller parts.".into(),
+                    ),
+                    (
+                        carried,
+                        CARRIED_MAX,
+                        format!(
+                            "This object's subtree carries {carried} bytes of meshes or hulls, more than the \
+                             {CARRIED_MAX} one change may; it can't be inserted in one change yet."
+                        ),
+                    ),
+                ];
+                for (n, limit, why) in caps {
                     if n > limit {
-                        let mut f = refusal(
-                            RefusalCode::TooLarge,
-                            format!(
-                                "This object's subtree carries {n} bytes of {what}, more than the {limit} one change \
-                                 may; it can't be inserted in one change yet."
-                            ),
-                        );
+                        let mut f = refusal(RefusalCode::TooLarge, why);
                         f.op = Some(prev);
                         f.details = Some(serde_json::json!({ "limit": limit, "bytes": n }));
                         return Err(Unmapped::Refused(f));
@@ -1447,7 +1501,7 @@ pub fn to_world_built(
                     }
                 }
             }
-            ROp::Code { script, if_version, source } => {
+            ROp::Code { script, if_version, source, confirm_local } => {
                 let Some(b) = built else {
                     return Err(Unmapped::Failed(ApiError::new(
                         ErrorCode::Unavailable,
@@ -1476,13 +1530,46 @@ pub fn to_world_built(
                         (AssetTarget::Existing(*a), base)
                     }
                 };
+                // A script turns local by what its code uses, so its author hears of it before it happens (logic.md 7.1
+                // point 5): from then on each player's machine runs it for that player only.
+                let shared = |a: &pe_world::script::AssetId| snap.modules().get(a).is_some_and(|m| !m.local);
+                if b.local && !confirm_local && matches!(script, Script::Existing(a) if shared(a)) {
+                    return Err(refused_next(
+                        prev,
+                        "This makes the script local, because it uses local_user, elapsed_s, published or a Frame \
+                         system: each player's own machine would run it, for that player only, and it could write \
+                         only that player's own values.",
+                        "If that's what you want, commit again with \"confirm_local\": true. To keep the script \
+                         shared, move that code to a script of its own.",
+                    ));
+                }
                 // Its components, the tag included, registered under the commit (world-model.md 7.9), then the
                 // commit; `activate_at` is set by the submitting machine's step 2 (api.md 7).
                 ops.push(Op::Register { components: b.components.clone(), modes: b.modes.clone() });
-                ops.push(Op::commit_script(target, base, archive.into(), b.toolchain, b.sdk, b.module, 0));
+                let v = pe_core::Hash(pe_world::BlobRef::of(&archive).hash);
+                let commit = Op::commit_script(target, base, archive.into(), b.toolchain, b.sdk, b.module, 0);
+                if b.local {
+                    local_tag = Some((*script, pe_world::script::tag_desc(&v).id()));
+                }
+                ops.push(if b.local { commit.as_local() } else { commit });
                 continue;
             }
             ROp::Tag { script, target: t, on } => {
+                // A local version is current from its own commit, so what this change attaches carries its tag. (A new
+                // script is attached by a later change, local or not: `precheck_scripts` refuses it before any build.)
+                if let Some((_, tag)) = local_tag.filter(|(s, _)| *on && s == script) {
+                    ops.push(Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } });
+                    continue;
+                }
+                // Its re-key has already moved the old tag's rows, so a detach here would find none to remove.
+                if local_tag.is_some_and(|(s, _)| s == *script) {
+                    return Err(refused_next(
+                        prev,
+                        "The `code` op before this makes the script's new, local version current at once, so this \
+                         detach would remove nothing.",
+                        "Put the detach before the `code` op, or in a change of its own.",
+                    ));
+                }
                 let (tag, a) = active_tag(snap, script, prev)?;
                 if *on {
                     Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } }
@@ -1516,7 +1603,8 @@ pub fn to_world_built(
         }
     }
     let inline = inline_with(&carry.bytes, &carry.sim);
-    let Carry { refs, bytes: blobs, .. } = carry;
+    let Carry { refs, bytes: mut blobs, chunks, .. } = carry;
+    blobs.extend(chunks);
     let tx = Transaction { inline, actor, label: Some(r.label.clone()), preconditions, ops, blobs: refs };
     Ok(WorldEdit { tx, blobs, op_of, undo: false, replaced })
 }
@@ -2215,21 +2303,20 @@ mod tests {
             }
         }
 
-        // Over the caps: 60 distinct names are past the change's 1 KiB of names; 4,100 objects are past its edits.
+        // Over the caps: 300 distinct names are past the change's 8 KiB of names; 4,100 objects are past its edits.
         let mut b = Builder::default();
         let top = b.top(&[], "Box of names");
-        for k in 0..60 {
+        for k in 0..300 {
             b.child(top, &[], &format!("a rather long name, number {k:03}"));
         }
         let ops = json!([{"op": "insert", "parent": "/Shelf", "content": b.finish().to_text()}]);
         match to_world(&resolved(&v, ops), Actor::Person, &s, None) {
             Err(Unmapped::Refused(f)) => {
                 assert_eq!(f.code, RefusalCode::TooLarge);
-                assert!(
-                    f.message.contains("bytes of names") && f.message.contains("can't be inserted"),
-                    "{}",
-                    f.message
-                );
+                assert!(f.message.contains("too many files and names to move at once"), "{}", f.message);
+                let d = f.details.expect("the count");
+                assert_eq!(d["limit"], json!(INLINE_MAX));
+                assert!(d["bytes"].as_u64().unwrap() > INLINE_MAX as u64, "{d}");
             }
             other => panic!("{other:?}"),
         }
@@ -2242,6 +2329,81 @@ mod tests {
         let (code, msg) = refused(ops).expect("refused");
         assert_eq!(code, RefusalCode::TooLarge);
         assert!(msg.contains("4101 objects") && msg.contains("can't be inserted"), "{msg}");
+    }
+
+    /// (v0.3.0; @coordinator-opus) A folder of eight songs just under 7 MiB, each with the longest manifest that
+    /// travels in the entry (236 bytes, blobs.md 2a), and the list that plays them, goes in as one change and out again as
+    /// one undo. 40 such songs don't, said in plain words.
+    #[test]
+    fn a_folder_of_eight_songs_is_inserted_and_undone_in_one_change() {
+        use pe_world::components::{File, Playlist, file_kind, ids};
+        use pe_world::content::Builder;
+        let (s, v) = world_with(|w| w.set_member(ALICE, pe_world::perm::EDIT));
+        let row = |c: pe_sim::ComponentId, bytes: &[u8]| pe_world::edit::Row {
+            component: c,
+            instance: 0,
+            bytes: bytes.to_vec(),
+        };
+        // The songs differ in their last piece only, so the store holds little. The content leaves the pieces out, as a
+        // file brought in on this machine does.
+        let start = vec![0u8; 6 << 20];
+        let song = |k: u8| {
+            let mut bytes = std::io::Read::chain(&start[..], std::io::Read::take(std::io::repeat(k), 1000));
+            let (content, len) = pe_world::file::take_in(&mut bytes, s.blob_store()).expect("taken in");
+            assert_eq!((content.len, len), (236, (6 << 20) + 1000), "the longest manifest that travels in the entry");
+            File { content, len, kind: file_kind::SOUND, _pad: 0 }
+        };
+        let folder = |n: u8| {
+            let songs: Vec<File> = (0..n).map(song).collect();
+            let mut list = Playlist::default();
+            for (k, f) in songs.iter().take(Playlist::MAX_CLIPS).enumerate() {
+                (list.clips[k], list.lengths[k]) = (f.content, 1_000_000);
+            }
+            let mut b = Builder::default();
+            let top = b.top(&[row(ids::PLAYLIST, bytemuck::bytes_of(&list))], "Album");
+            for (k, f) in songs.iter().enumerate() {
+                b.child(top, &[row(ids::FILE, bytemuck::bytes_of(f))], &format!("Song {k}.flac"));
+            }
+            let mut c = b.finish();
+            for f in &songs {
+                c.blobs.insert(f.content.hash, s.blob_store().get(&f.content).expect("its manifest").to_vec());
+            }
+            (songs, c)
+        };
+        let insert = |c: &pe_world::content::Content| {
+            let r = resolved(&v, json!([{"op": "insert", "parent": "/Shelf", "content": c.to_text()}]));
+            to_world(&r, Actor::Person, &s, None).map(|e| (r, e))
+        };
+        let (songs, album) = folder(8);
+        let (r, e) = insert(&album).map_err(|e| format!("{e:?}")).expect("eight songs in one change");
+        let names: usize = e.tx.inline.iter().map(Vec::len).sum();
+        assert!(names > 8 * 236 && names <= INLINE_MAX, "{names} bytes, past the old 1 KiB");
+        let draft = pe_world::Draft {
+            author: ALICE,
+            line: pe_core::LineId(Hash([7; 32])),
+            chain: pe_core::ChainId(Hash([9; 32])),
+            seq: 1,
+        };
+        assert!(crate::outcome::dry_run(&s, &r, &e, &draft).refusal.is_none());
+        let (o, after) = s.dry_run_state(Frame(10), &draft, &e.tx);
+        let pe_seams::Outcome::Applied { created, inverse: Some(inverse), .. } = o else { panic!("{o:?}") };
+        assert_eq!(created.len(), 9);
+        for (&id, f) in created[1..].iter().zip(&songs) {
+            let held = after.fields(id, "File").expect("a file").into_iter().find(|(k, _)| k == "content");
+            let want = s.decode_row_of(ids::FILE, bytemuck::bytes_of(f)).unwrap();
+            assert_eq!(held, want.into_iter().find(|(k, _)| k == "content"));
+        }
+        let undo = Transaction::decode(&inverse).unwrap();
+        let (o, back) = after.dry_run_state(Frame(11), &pe_world::Draft { seq: 2, ..draft }, &undo);
+        assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "{o:?}");
+        assert!(created.iter().all(|&id| !back.exists(id)), "the undo removes the whole folder");
+        match insert(&folder(40).1) {
+            Err(Unmapped::Refused(f)) => {
+                assert_eq!(f.code, RefusalCode::TooLarge);
+                assert!(f.message.contains("too many files and names to move at once"), "{}", f.message);
+            }
+            other => panic!("40 songs: {:?}", other.map(|_| ())),
+        }
     }
 
     /// The M1 recordings' `create`s gave a query's output back (`"material": null`, `"Name": {"text": …}`) and were

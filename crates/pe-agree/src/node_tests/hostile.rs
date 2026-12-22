@@ -1517,6 +1517,7 @@ fn an_announcement_from_before_a_new_admit_judges_none_of_its_entries() {
     let mut h = crate::codec::Heads {
         author: k2,
         next: Frame(present.0 + 400),
+        back: Frame(0),
         chains: vec![pe_seams::ChainHead { chain: chain2.chain, author: k2, seq: seq2, entry: head2 }],
         sig: pe_seams::Signature([0; 64]),
     };
@@ -1561,20 +1562,20 @@ fn an_announcement_from_before_a_new_admit_judges_none_of_its_entries() {
     assert!(broken.is_empty(), "the old announcement judged the new admission: {broken:?}");
 }
 
-/// (M2 F6, @engine-architect on cf8c224fb's narrowing) Naming four chains hides no fifth: an announcement's unnamed
-/// chain counts whatever it names, since an honest author signs on one chain per admission. n = 4 (seed 700): member 3
-/// never inputs; node 0 is handed a signed announcement of member 3's that names four made-up chains, then an entry on
-/// member 3's real chain stamped below that announcement's next. It raises `BrokenPromise`. Red before: with four
-/// chains named, an unnamed chain wasn't checked.
+/// (M2 F6, @engine-architect on cf8c224fb's narrowing) Naming as many chains as fit hides no other: an announcement's
+/// unnamed chain counts whatever it names, since an honest author names every chain it signed on since its admission. n = 4
+/// (seed 700): member 3 never inputs; node 0 is handed a signed announcement of member 3's full of made-up chains, then an entry on
+/// member 3's real chain stamped below that announcement's next. It raises `BrokenPromise`. Red before: with it
+/// full, an unnamed chain wasn't checked.
 #[test]
-fn four_named_chains_hide_no_fifth() {
+fn a_full_announcement_hides_no_unnamed_chain() {
     let mut s = Sim::new(4, 700);
     s.every_ms[3] = 0;
     s.run(1_000);
     let k3 = s.keys.key(3);
     let line = Agreement::line(&s.nodes[0]);
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
-    let chains = (0..4u8)
+    let chains = (0..crate::codec::MAX_ANN_CHAINS as u8)
         .map(|i| pe_seams::ChainHead {
             chain: pe_seams::ChainId::new(line, k3, [100 + i; 32]),
             author: k3,
@@ -1582,7 +1583,8 @@ fn four_named_chains_hide_no_fifth() {
             entry: EntryRef(Hash([i; 32])),
         })
         .collect();
-    let mut h = crate::codec::Heads { author: k3, next: present, chains, sig: pe_seams::Signature([0; 64]) };
+    let mut h =
+        crate::codec::Heads { author: k3, next: present, back: Frame(0), chains, sig: pe_seams::Signature([0; 64]) };
     h.chains.sort();
     h.sig = pe_seams::Signer::sign(&s.keys.signer(3), &crate::codec::heads_signing_bytes(line, &h));
     let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Heads(h)));
@@ -1643,8 +1645,13 @@ fn a_promise_proof_that_proves_nothing_raises_nothing() {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let mut twin = s.builders[2].clone();
     let e = twin.next(Class::Input, Frame(present.0 + 10), Bytes::from(vec![9u8; 8]));
-    let mut heads =
-        crate::codec::Heads { author: k2, next: present, chains: Vec::new(), sig: pe_seams::Signature([0; 64]) };
+    let mut heads = crate::codec::Heads {
+        author: k2,
+        next: present,
+        back: Frame(0),
+        chains: Vec::new(),
+        sig: pe_seams::Signature([0; 64]),
+    };
     heads.sig = pe_seams::Signer::sign(&s.keys.signer(2), &crate::codec::heads_signing_bytes(line, &heads));
     let proof = |heads: &crate::codec::Heads| {
         Bytes::from(crate::codec::encode(&crate::codec::Wire::PromiseProof { heads: heads.clone(), entry: e.clone() }))
@@ -2214,7 +2221,7 @@ fn a_back_stamp_is_no_branch_change() {
 ///
 /// No row for a restart (@fable-reviewer): a new process starts with no chain head and a chain nonce of its own, each
 /// session has a fresh line its announcements are signed over, and a restarted game whose old membership is still
-/// open is refused at the join (pe-app's `BACK_AFTER_DROP`), so it only comes back behind a new `Admit`: the rejoin
+/// open is refused at the join (pe-app's `STILL_COUNTED`), so it only comes back behind a new `Admit`: the rejoin
 /// here. The highest next-stamp frame a node announced (`announced_next`) lives in memory only: if restarting in place
 /// (`Rechain`) is ever built, it must be saved and restored, or a restarted honest game can stamp below a promise it
 /// made before the restart and be split off. No row for a rate change or a deep re-run either: the remembered frame
