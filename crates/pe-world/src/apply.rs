@@ -738,6 +738,9 @@ impl World {
                     return Err(stale(current));
                 }
             }
+            // A `BodyState` row is as of the last cut this machine wrote, so its bytes are no ground for a verdict that
+            // must be every machine's (7.3): refused whatever the row holds, or whether there is one.
+            Precondition::Content { component: ids::BODY_STATE, .. } => return Err(invalid()),
             Precondition::Content { id, component, instance, hash } => {
                 if !self.store.exists(id) {
                     return Err(self.missing(id));

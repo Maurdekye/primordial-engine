@@ -8218,7 +8218,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // E3 (re-solve step 2; diverge-eng/resolve-e3-design.md): a re-step takes no root on the
         // grid. A later rewind would likely replace it, and only a vote or finalize asks for it (`my_root`), which then
         // roots the cut from the keyframe saved here, kept until then (`Ring::owe`). A root's row write is a function
-        // of the rows it is given, so a skipped one changes no later root. Scripts may read those `BodyState` rows
+        // of the rows it is given, so a skipped one changes no later root, as long as no copy of a row outlives its
+        // object (a tombstone holds none) and no edit's verdict reads one. Scripts may read those `BodyState` rows
         // between cuts, all but the digests, so a scripted world gets that much of them (`write_motion`, below).
         // (M2 F1c) Not at a signature frame: its record needs its own state's root, and the live root and the owed
         // keyframe can both be gone before the floor reaches it when finality trails (a slow member's link: the floor

@@ -87,6 +87,7 @@ pub enum Precondition {
     Exists(ObjectId),
     Absent(ObjectId),
     /// `Hash::of("pe.content", row bytes)` of the row as the author read it; stale if any writer changed it.
+    /// Never of a `BodyState`, which apply refuses as `Invalid`: its bytes depend on which cuts a machine wrote.
     Content {
         id: ObjectId,
         component: ComponentId,

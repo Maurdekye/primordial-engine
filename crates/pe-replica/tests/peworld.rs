@@ -291,15 +291,16 @@ fn the_replica_steps_the_real_world_and_rolls_back_to_the_same_roots() {
 
 /// (@harness-eng's desync, 2026-12-22) Bodies are deleted: one as it falls, one made and gone between two signature
 /// frames, and one that was undeleted before. A line that roots only its signature frames, as a session's does, signs what
-/// one that roots every cut signs, also when a late entry takes it back over the deletes: a tombstone holds nothing of
-/// which cuts were rooted.
+/// one that roots every cut signs, also when a late entry takes it back over the deletes, or re-runs them on a copy that
+/// is then swapped in: a tombstone holds nothing of which cuts were rooted.
 #[test]
 fn deleted_bodies_leave_the_same_roots_whichever_cuts_were_rooted() {
     const SIG: u64 = 5 * K;
-    const TO: u64 = 5 * SIG;
+    const TO: u64 = 7 * SIG;
     let keys = keys();
     let world = || {
         let mut w = genesis();
+        w.set_member(keys.key(1), perm::EDIT);
         for (id, x) in [(oid(2), -2.0), (oid(3), 2.0)] {
             w.create(id, None, MemberKey([1; 32]), GENESIS).expect("a ball");
             w.insert(id, Transform::at(pos(x, 6.0, 0.0))).expect("its place");
@@ -308,27 +309,36 @@ fn deleted_bodies_leave_the_same_roots_whichever_cuts_were_rooted() {
         }
         w
     };
-    let run = |skip: bool, entries: &[SignedEntry], late: Option<&SignedEntry>| {
+    // The roots at the signature frames, with entry `late` arriving at 76: below the floor with `swap`.
+    let run = |skip: bool, entries: &[SignedEntry], late: Option<usize>, swap: bool| {
         let mut config = ReplicaConfig::new(pe_seams::SimRate::DEFAULT, Duration::from_millis(133), Arc::new(CLOCK));
-        config.on_loop_cap = u64::MAX;
+        config.on_loop_cap = if swap { K } else { u64::MAX };
         config.cut_every = K;
         config.sig_every = SIG;
         (config.skip_unsigned_roots, config.skip_replay_roots) = (skip, skip);
         let mut r = ReplicaImpl::new(PeWorld::new(world(), DomainId(0)), config).expect("a replica");
         let mut s = Source::default();
-        entries.iter().for_each(|e| s.add(e.clone()));
-        r.advance(Frame(75), &mut s);
-        if let Some(e) = late {
-            s.add(e.clone());
-            let back = r.advance(Frame(76), &mut s).rolled_back_to;
-            assert!(back.is_some_and(|f| f <= e.entry.stamp), "rolled back: {back:?}");
+        if swap {
+            r = r.with_fold_budget(Duration::from_secs(3_600)).with_reruns().with_swaps(15);
+            s.horizon = Some(Frame(0));
         }
-        let mut signed: Vec<Hash> = Vec::new();
-        for f in (SIG..=TO).step_by(SIG as usize) {
-            r.advance(r.frame().max(Frame(f)), &mut s);
-            signed.push(r.live_root(Frame(f)).unwrap_or_else(|| panic!("no root at signature frame {f}")));
+        entries.iter().enumerate().filter(|&(i, _)| Some(i) != late).for_each(|(_, e)| s.add(e.clone()));
+        let mut signed: BTreeMap<u64, Hash> = BTreeMap::new();
+        for f in 1..=TO {
+            let came = late.filter(|_| f == 76).map(|i| &entries[i]);
+            if let Some(e) = came {
+                s.add(e.clone());
+            }
+            let back = r.advance(Frame(f), &mut s).rolled_back_to;
+            if let Some(e) = came.filter(|_| !swap) {
+                assert!(back.is_some_and(|g| g <= e.entry.stamp), "rolled back: {back:?}");
+            }
+            for g in (SIG..=f).step_by(SIG as usize) {
+                signed.extend(r.live_root(Frame(g)).map(|root| (g, root)));
+            }
         }
-        assert_eq!(r.faults(), 0);
+        assert_eq!((r.faults(), r.reruns().swaps), (0, u64::from(swap)));
+        assert_eq!(signed.len() as u64, TO / SIG, "a root at each signature frame");
         (signed, r)
     };
 
@@ -337,9 +347,13 @@ fn deleted_bodies_leave_the_same_roots_whichever_cuts_were_rooted() {
     let delete = |id: ObjectId| Op::Delete { id: Target::Existing(id) };
     let rows = vec![row(Transform::at(pos(0.0, 6.0, 0.0))), row(dynamic()), row(sphere(0.25))];
     let drop = Op::Create { new: 0, parent: Target::Root, index: None, rows };
-    let mut entries = vec![at(30, delete(oid(2))), at(41, drop)];
+    // The second member paints a ball, on nothing the deletes touch, while the made ball is there.
+    let paint = Op::SetRow { id: Target::Existing(oid(3)), row: row(Appearance::default()) };
+    let paint = Bytes::from(tx(vec![paint]).encode());
+    let paint = EntryBuilder::new(&keys, 1).next(Class::Edit, Frame(50), paint);
+    let mut entries = vec![at(30, delete(oid(2))), paint, at(41, drop)];
     // The made ball's id comes from its edit: a run without its delete tells it.
-    let (_, r) = run(true, &entries, None);
+    let (_, r) = run(true, &entries, None, false);
     let bodies = r.world().world().physical();
     let made: Vec<ObjectId> = bodies.into_iter().filter(|&id| id != oid(1) && id != oid(3)).collect();
     assert_eq!(made.len(), 1, "the made ball: {made:?}");
@@ -349,13 +363,26 @@ fn deleted_bodies_leave_the_same_roots_whichever_cuts_were_rooted() {
     entries.push(at(65, Op::Undelete { id: oid(3) }));
     entries.push(at(130, delete(oid(3))));
 
-    let (every, _) = run(false, &entries, None);
-    assert!(every.windows(2).all(|w| w[0] != w[1]), "the roots move");
-    assert_eq!(run(true, &entries, None).0, every, "in order");
-    let late = entries.remove(0);
-    for skip in [false, true] {
-        assert_eq!(run(skip, &entries, Some(&late)).0, every, "the first delete comes late, skip {skip}");
+    let (every, _) = run(false, &entries, None, false);
+    let roots: Vec<Hash> = every.values().copied().collect();
+    assert!(roots.windows(2).all(|w| w[0] != w[1]), "the roots move");
+    // Every way a line can pass the deletes, and the frame from which its roots are the final line's (a swap's from 160,
+    // long after the re-run caught up).
+    let ways = [
+        ("in order", true, None, false, 0),
+        ("the first delete late, every cut rooted", false, Some(0), false, 0),
+        ("the first delete late", true, Some(0), false, 0),
+        ("the paint late", true, Some(1), false, 0),
+        ("the paint late, every cut rooted, by a swap", false, Some(1), true, 160),
+        ("the paint late, by a swap", true, Some(1), true, 160),
+    ];
+    let mut wrong = Vec::new();
+    for (way, skip, late, swap, from) in ways {
+        let (signed, _) = run(skip, &entries, late, swap);
+        let off = every.range(from..).filter(|(f, root)| signed[*f] != **root).map(|(f, _)| *f);
+        wrong.extend(off.map(|f| (way, f)));
     }
+    assert!(wrong.is_empty(), "other roots than the line in order that roots every cut: {wrong:?}");
 }
 
 /// The frame view draws pe-world's objects (S5): the floor's box, a ball's sphere and colour, the ball held by the

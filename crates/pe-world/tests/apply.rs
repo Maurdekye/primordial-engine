@@ -573,6 +573,27 @@ fn a_tombstone_is_the_same_whichever_cuts_wrote_the_bodies_rows() {
     }
 }
 
+/// An edit that names a `BodyState` row's content is refused with one reason, whether the machine's row is the one the
+/// author read, another cut's or none yet.
+#[test]
+fn a_content_precondition_on_a_body_state_is_refused_whatever_the_row_holds() {
+    let mut f = fx();
+    let (_, ball, _) = table_and_ball(&mut f);
+    let falling = |v: f32| BodyState { linear: [0.0, v, 0.0], awake: 1, ..BodyState::default() };
+    let (none, mut other) = (f.w.clone(), f.w.clone());
+    f.w.write_physics(&[(ball, falling(-3.0))], pe_core::Hash([1; 32]));
+    other.write_physics(&[(ball, falling(-2.0))], pe_core::Hash([2; 32]));
+    let hash = content_hash(f.w.store().get_raw(ids::BODY_STATE, ball).unwrap());
+    let t = Transaction {
+        preconditions: vec![Precondition::Content { id: ball, component: ids::BODY_STATE, instance: 0, hash }],
+        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }])
+    };
+    let e = entry(&mut f.a, &t);
+    for (which, mut w) in [("as read", f.w), ("another cut's", other), ("none", none)] {
+        assert_eq!(refused(&apply(&mut w, &e).0), (None, Reason::Invalid { field: None }), "{which}");
+    }
+}
+
 #[test]
 fn revert_of_edits_restores_rows_and_is_stale_after_another_edit() {
     let mut f = fx();

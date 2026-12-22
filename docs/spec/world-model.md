@@ -1761,7 +1761,8 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
   edit that would leave an object's record past it (a row it writes, or an object it creates), or the tombstones
   table's (an edit that grows it), is refused `TooLarge { limit: MAX_RECORD_BYTES }` and changes nothing. The lengths
   are counted without building the records (`tree::record_len`, `tree::tombstones_record_len`), equal to the
-  encoders' [V `tests/record_cap.rs`]. The ceiling is far above use: the tombstones table, all of one minute's
+  encoders' [V `tests/record_cap.rs`], except that an object's length always counts a `BodyState` (174 bytes), also
+  where it has none: whether it has one yet depends on which cuts a machine wrote, and the verdict may not. The ceiling is far above use: the tombstones table, all of one minute's
   deletes in one record, reaches it after about six copy-then-deletes of the largest copy (65,536 objects at about
   650 B each [I]). It is a ceiling, not a bound on the table: deletes stay free below it, and nothing expires early.
   - **Known gap:** a script's `Destroy` also makes tombstones (9.2a), outside any edit, so nothing refuses one. A
@@ -2166,6 +2167,8 @@ pub enum Precondition {
   should name only the rows its script declares as causes (the lamp), never everything it touched
   (@design-reviewer's r2 Low 2; a note for WS-logic).
   The refusal names no winner, since the writer may be no entry; it reports the current row instead.
+  **Never of a `BodyState`:** that row is as of the last cut a machine wrote, and which cuts those are is its own
+  affair, so its bytes can't decide an edit. Such a precondition is refused as `Invalid`, whatever the row holds.
 - **The check.** At the transaction's place in the agreed order, every precondition is evaluated against the state
   just before it. If any fails, nothing applies, and the outcome is
 
