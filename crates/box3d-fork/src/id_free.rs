@@ -15,9 +15,11 @@
 //! the encoding treats arrays as sets. The broad phase's pair set is not encoded: it is exactly the contacts' pair
 //! keys, added and removed with them.
 
-use crate::body::Body;
+use crate::body::{Body, BodySim, BodyState};
 use crate::core::NULL_INDEX;
-use crate::joint::{JointSim, JointUnion};
+use crate::group::{GroupBody, GroupImage, GroupRef};
+use crate::joint::{Joint, JointSim, JointUnion};
+use crate::math_functions::Aabb;
 use crate::recording::RecBuffer;
 use crate::recording::snapshot::{joints as sj, pod_bodies as sb, pod_contacts as sc};
 use crate::solver_set::{AWAKE_SET, FIRST_SLEEPING_SET};
@@ -162,12 +164,12 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
         let body = &world.bodies[b as usize];
         let out = if is_static(b) { &mut shared } else { &mut records[group_of[b as usize]] };
         if keep(Class::Body) {
-            out.push(body_record(world, keys, bkey[b as usize], b));
+            out.push(world_body_record(world, keys, bkey[b as usize], b));
         }
         if keep(Class::Shape) {
             let mut s = body.head_shape_id;
             while s != NULL_INDEX {
-                out.push(shape_record(world, s, shape_key(s)));
+                out.push(world_shape_record(world, s, shape_key(s)));
                 s = world.shapes[s as usize].next_shape_id;
             }
         }
@@ -184,7 +186,7 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
     if keep(Class::Joint) {
         for j in world.joints.iter().filter(|j| j.joint_id != NULL_INDEX) {
             let (a, b) = (j.edges[0].body_id, j.edges[1].body_id);
-            let rec = joint_record(world, keys, &bkey, j.joint_id)?;
+            let rec = world_joint_record(world, keys, &bkey, j.joint_id)?;
             match owner(a, b) {
                 Some(g) => records[g].push(rec),
                 None => shared.push(rec),
@@ -208,20 +210,12 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
             } = island;
             let Some(&first) = bodies.first() else { continue };
             let g = group_of[first as usize];
-            let mut buf = RecBuffer::new();
-            buf.append_u8(Class::Island as u8);
-            buf.append_i32(*constraint_remove_count);
-            buf.append_bool(*set_index == AWAKE_SET);
-            records[g].push(buf.data);
+            records[g].push(island_record(*constraint_remove_count, *set_index == AWAKE_SET));
         }
     }
     // The world's settings and the state that steps (`ser_world_config`'s fields). Masked: the capacity high-water
     // marks, which size allocations only and grow with history.
     if keep(Class::World) {
-        let mut buf = RecBuffer::new();
-        buf.append_u8(Class::World as u8);
-        buf.append(&crate::recording::snapshot::world_settings(world));
-        buf.append_u64(world.step_index);
         // The island waiting on a split, by its least member's key. Masked under the canonical rules: the end of a
         // solve picks it with ties broken by island id (a slot), and the next solve overwrites it unread (it splits
         // every ready island instead).
@@ -230,12 +224,7 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
             NULL_INDEX => 0,
             id => world.islands[id as usize].bodies.iter().map(|&b| bkey[b as usize]).min().unwrap_or(0),
         };
-        buf.append(&split.to_le_bytes());
-        buf.append_f32(world.inv_h);
-        buf.append_f32(world.inv_dt);
-        buf.append_i32(world.end_event_array_index);
-        buf.append_i32(world.compound_shape_count);
-        shared.push(buf.data);
+        shared.push(world_record_with(world, split));
     }
 
     let mut groups: Vec<GroupRecords> = (members.into_iter().zip(records))
@@ -247,6 +236,122 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
     groups.sort_unstable_by(|x, y| x.members[0].cmp(&y.members[0]));
     shared.sort_unstable();
     Ok(Encoding { groups, shared })
+}
+
+fn world_record_with(world: &World, split: u128) -> Vec<u8> {
+    let mut buf = RecBuffer::new();
+    buf.append_u8(Class::World as u8);
+    buf.append(&crate::recording::snapshot::world_settings(world));
+    buf.append_u64(world.step_index);
+    buf.append(&split.to_le_bytes());
+    buf.append_f32(world.inv_h);
+    buf.append_f32(world.inv_dt);
+    buf.append_i32(world.end_event_array_index);
+    buf.append_i32(world.compound_shape_count);
+    buf.data
+}
+
+/// The shared part's record of the world's settings and stepping state, as [`encode`] gives it under the canonical
+/// rules. The last of the shared records: its class is the highest. O(1).
+pub fn world_record(world: &World) -> Vec<u8> {
+    debug_assert!(world.canonical_contact_order);
+    world_record_with(world, 0)
+}
+
+/// The shared part's records of a saved static body ([`crate::group::save_static`]) with key `key`: itself and its shapes,
+/// as [`encode`] gives them. With every static's and [`world_record`], sorted, they are the shared part of a world with no
+/// joint between two statics.
+pub fn encode_static(saved: &GroupBody, key: u128) -> Vec<Vec<u8>> {
+    encode_body(saved, key, &[])
+}
+
+/// The records of one saved body and its shapes, with the owner's state `extra` of it, as [`encode`] gives them.
+pub fn encode_body(saved: &GroupBody, key: u128, extra: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = vec![body_record(&saved.body, &saved.sim, saved.state.as_ref(), key, extra)];
+    out.extend(saved_shape_records(saved, key));
+    out
+}
+
+fn saved_shape_records(saved: &GroupBody, key: u128) -> impl Iterator<Item = Vec<u8>> + '_ {
+    saved.shapes.iter().enumerate().map(move |(n, s)| {
+        let flags = crate::dynamic_tree::LEAF_NODE | if s.moved { crate::dynamic_tree::MOVED_NODE } else { 0 };
+        let leaf = Leaf { aabb: s.tree_box, flags, category_bits: s.shape.filter.category_bits };
+        shape_record(&s.shape, (key, n as u32), s.fat, leaf)
+    })
+}
+
+/// The keys the owner gives a saved group's bodies and joints ([`Keys`]), by their place in its [`GroupImage`].
+pub struct GroupKeys<'a> {
+    pub members: &'a [u128],
+    pub statics: &'a [u128],
+    /// The owner's state of a member, as [`Keys::body_extra`].
+    pub body_extra: &'a dyn Fn(usize) -> Vec<u8>,
+    /// As [`Keys::joint`].
+    pub joint: &'a dyn Fn(usize) -> (u64, Vec<u8>),
+}
+
+/// The encoding of a saved group: what [`encode`] gives, in the world it was saved from and at that step, for the groups
+/// its members are in (an image closed over contacts can hold several islands), by key. From the image alone, so on any
+/// thread and with no world. Both go through the same record functions.
+pub fn encode_group(image: &GroupImage, keys: &GroupKeys<'_>) -> Vec<GroupRecords> {
+    let mut group_of = vec![usize::MAX; image.bodies.len()];
+    let mut members: Vec<Vec<u128>> = Vec::new();
+    let mut add = |bodies: &[usize]| {
+        for &b in bodies {
+            group_of[b] = members.len();
+        }
+        let mut m: Vec<u128> = bodies.iter().map(|&b| keys.members[b]).collect();
+        m.sort_unstable();
+        members.push(m);
+    };
+    for island in &image.islands {
+        add(&island.bodies);
+    }
+    for (b, body) in image.bodies.iter().enumerate().filter(|(_, b)| b.body.island_id == NULL_INDEX) {
+        debug_assert!(body.body.type_ != BodyType::Static);
+        add(&[b]);
+    }
+    debug_assert!(!group_of.contains(&usize::MAX), "a saved island lists each of its members");
+    let key = |r: GroupRef| match r {
+        GroupRef::Member(m) => keys.members[m],
+        GroupRef::Static(s) => keys.statics[s],
+    };
+    // As `encode`'s: the lesser key's group, or the non-static body's.
+    let owner = |a: GroupRef, b: GroupRef| -> usize {
+        match (a, b) {
+            (GroupRef::Member(a), GroupRef::Member(b)) => {
+                let (x, y) = (group_of[a], group_of[b]);
+                if members[x][0] <= members[y][0] { x } else { y }
+            }
+            (GroupRef::Member(m), _) | (_, GroupRef::Member(m)) => group_of[m],
+            _ => unreachable!("a saved group's record has a member at one end"),
+        }
+    };
+    let mut records: Vec<Vec<Vec<u8>>> = vec![Vec::new(); members.len()];
+    for (b, body) in image.bodies.iter().enumerate() {
+        let out = &mut records[group_of[b]];
+        out.push(body_record(&body.body, &body.sim, body.state.as_ref(), keys.members[b], &(keys.body_extra)(b)));
+        out.extend(saved_shape_records(body, keys.members[b]));
+    }
+    for c in &image.contacts {
+        let (a, b) = ((key(c.a.0), c.a.1 as u32), (key(c.b.0), c.b.1 as u32));
+        records[owner(c.a.0, c.b.0)].push(contact_record(&c.contact, a, b));
+    }
+    for (j, joint) in image.joints.iter().enumerate() {
+        let rec = joint_record(&joint.joint, &joint.sim, (keys.joint)(j), key(joint.a), key(joint.b));
+        records[owner(joint.a, joint.b)].push(rec);
+    }
+    for (g, island) in image.islands.iter().enumerate() {
+        records[g].push(island_record(island.constraint_remove_count, !island.asleep));
+    }
+    let mut out: Vec<GroupRecords> = (members.into_iter().zip(records))
+        .map(|(members, mut records)| {
+            records.sort_unstable();
+            GroupRecords { members, records }
+        })
+        .collect();
+    out.sort_unstable_by(|x, y| x.members[0].cmp(&y.members[0]));
+    out
 }
 
 /// How many leading bytes of a record of `class` are its key (its class tag included), for a diagnostic view.
@@ -272,9 +377,16 @@ fn put_shape_key(buf: &mut RecBuffer, k: (u128, u32)) {
     buf.append_u32(k.1);
 }
 
-/// A body: `Body` with its slots and links masked, its sim, and its state when awake.
-fn body_record(world: &World, keys: &Keys<'_>, key: u128, b: i32) -> Vec<u8> {
+fn world_body_record(world: &World, keys: &Keys<'_>, key: u128, b: i32) -> Vec<u8> {
     let body = &world.bodies[b as usize];
+    let set = &world.solver_sets[body.set_index as usize];
+    let local = body.local_index as usize;
+    let state = (body.set_index == AWAKE_SET).then(|| &set.body_states[local]);
+    body_record(body, &set.body_sims[local], state, key, &(keys.body_extra)(b))
+}
+
+/// A body: `Body` with its slots and links masked, its sim, and its state when awake.
+fn body_record(body: &Body, sim: &BodySim, state: Option<&BodyState>, key: u128, extra: &[u8]) -> Vec<u8> {
     let mut buf = record_buffer();
     buf.append_u8(Class::Body as u8);
     buf.append(&key.to_le_bytes());
@@ -311,21 +423,37 @@ fn body_record(world: &World, keys: &Keys<'_>, key: u128, b: i32) -> Vec<u8> {
     // Which kind of set it is in: awake, static, disabled or a sleeping one (which one is a slot).
     buf.append_i32(body.set_index.min(FIRST_SLEEPING_SET));
     sb::ser_body(&mut buf, &masked);
-    let set = &world.solver_sets[body.set_index as usize];
-    let sim = set.body_sims[body.local_index as usize];
-    sb::ser_body_sim(&mut buf, &crate::body::BodySim { body_id: 0, ..sim });
-    if body.set_index == AWAKE_SET {
-        sb::ser_body_state(&mut buf, &set.body_states[body.local_index as usize]);
+    sb::ser_body_sim(&mut buf, &BodySim { body_id: 0, ..*sim });
+    if let Some(state) = state {
+        sb::ser_body_state(&mut buf, state);
     }
-    let extra = (keys.body_extra)(b);
     buf.append_u32(extra.len() as u32);
-    buf.append(&extra);
+    buf.append(extra);
     buf.data
 }
 
-/// A shape: its scalars with its ids and links masked, its geometry by content, its fat box and moved mark.
-fn shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
+/// A shape's leaf in the broad phase: its box, its flags (leaf, moved) and its category. The tree's shape and its node
+/// slots are masked: queries find the same overlaps whatever the tree's shape, and the canonical rules order what they
+/// find.
+struct Leaf {
+    aabb: Aabb,
+    flags: u32,
+    category_bits: u64,
+}
+
+fn world_shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
     let shape = &world.shapes[s as usize];
+    let tree = &world.broad_phase.trees[crate::broad_phase::proxy_type(shape.proxy_key) as usize];
+    let proxy = &tree.proxies[crate::broad_phase::proxy_id(shape.proxy_key) as usize];
+    let node = &tree.nodes[proxy.node as usize];
+    // Only the flag bits: the low 30 bits are the proxy id (a slot).
+    let flags = node.flag_index & !crate::dynamic_tree::NODE_INDEX_MASK;
+    let leaf = Leaf { aabb: node.aabb, flags, category_bits: proxy.category_bits };
+    shape_record(shape, key, world.fat_aabbs[s as usize], leaf)
+}
+
+/// A shape: its scalars with its ids and links masked, its geometry by content, its fat box and its leaf.
+fn shape_record(shape: &crate::shape::Shape, key: (u128, u32), fat: Aabb, leaf: Leaf) -> Vec<u8> {
     let mut buf = record_buffer();
     buf.append_u8(Class::Shape as u8);
     put_shape_key(&mut buf, key);
@@ -382,16 +510,10 @@ fn shape_record(world: &World, s: i32, key: (u128, u32)) -> Vec<u8> {
         buf.append_material(*m);
     }
     sc::ser_geometry_content(&mut buf, geometry);
-    buf.append_aabb(world.fat_aabbs[s as usize]);
-    let tree = &world.broad_phase.trees[crate::broad_phase::proxy_type(shape.proxy_key) as usize];
-    let proxy = crate::broad_phase::proxy_id(shape.proxy_key);
-    // Its leaf: the box and the flags (leaf, moved). The tree's shape and its node slots are masked: queries
-    // find the same overlaps whatever the tree's shape, and the canonical rules order what they find.
-    let leaf = &tree.nodes[tree.proxies[proxy as usize].node as usize];
+    buf.append_aabb(fat);
     buf.append_aabb(leaf.aabb);
-    // Only the flag bits: the low 30 bits are the proxy id (a slot).
-    buf.append_u32(leaf.flag_index & 0xC000_0000);
-    buf.append(&tree.proxies[proxy as usize].category_bits.to_le_bytes());
+    buf.append_u32(leaf.flags);
+    buf.append(&leaf.category_bits.to_le_bytes());
     buf.data
 }
 
@@ -493,17 +615,40 @@ fn contact_record(c: &crate::contact::Contact, ka: (u128, u32), kb: (u128, u32))
     buf.data
 }
 
+/// An island: its pending removals, and whether it is awake. Its members are the group's.
+fn island_record(constraint_remove_count: i32, awake: bool) -> Vec<u8> {
+    let mut buf = RecBuffer::new();
+    buf.append_u8(Class::Island as u8);
+    buf.append_i32(constraint_remove_count);
+    buf.append_bool(awake);
+    buf.data
+}
+
+/// `joint`'s sim: an awake joint's is in its graph colour (the overflow colour is one), any other's in its set.
+fn joint_sim<'a>(world: &'a World, joint: &Joint) -> Result<&'a JointSim, EncodeError> {
+    let sims = if joint.set_index == AWAKE_SET {
+        usize::try_from(joint.color_index).ok().and_then(|c| world.constraint_graph.colors.get(c)).map(|c| &c.joint_sims)
+    } else {
+        usize::try_from(joint.set_index).ok().and_then(|s| world.solver_sets.get(s)).map(|s| &s.joint_sims)
+    };
+    sims.and_then(|sims| usize::try_from(joint.local_index).ok().and_then(|l| sims.get(l)))
+        .ok_or(EncodeError::JointSim { joint: joint.joint_id })
+}
+
+fn world_joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Result<Vec<u8>, EncodeError> {
+    let joint = &world.joints[j as usize];
+    let (a, b) = (joint.edges[0].body_id, joint.edges[1].body_id);
+    Ok(joint_record(joint, joint_sim(world, joint)?, (keys.joint)(j), bkey[a as usize], bkey[b as usize]))
+}
+
 /// A joint: its key, its bodies' keys, `Joint` with slots and links masked, and its sim with the solver's slots
 /// masked.
-fn joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Result<Vec<u8>, EncodeError> {
-    let joint = &world.joints[j as usize];
+fn joint_record(joint: &Joint, sim: &JointSim, (key, extra): (u64, Vec<u8>), a: u128, b: u128) -> Vec<u8> {
     let mut buf = record_buffer();
     buf.append_u8(Class::Joint as u8);
-    let (key, extra) = (keys.joint)(j);
     buf.append_u64(key);
-    let (a, b) = (joint.edges[0].body_id, joint.edges[1].body_id);
-    buf.append(&bkey[a as usize].to_le_bytes());
-    buf.append(&bkey[b as usize].to_le_bytes());
+    buf.append(&a.to_le_bytes());
+    buf.append(&b.to_le_bytes());
     let mut masked = joint.clone();
     masked.set_index = joint.set_index.min(FIRST_SLEEPING_SET);
     masked.local_index = 0;
@@ -512,19 +657,10 @@ fn joint_record(world: &World, keys: &Keys<'_>, bkey: &[u128], j: i32) -> Result
     }
     (masked.joint_id, masked.island_id, masked.island_index, masked.generation) = (0, 0, 0, 0);
     sj::ser_joint(&mut buf, &masked);
-    // An awake joint's sim is in its graph colour (the overflow colour is one); any other's is in its set.
-    let sims = if joint.set_index == AWAKE_SET {
-        usize::try_from(joint.color_index).ok().and_then(|c| world.constraint_graph.colors.get(c)).map(|c| &c.joint_sims)
-    } else {
-        usize::try_from(joint.set_index).ok().and_then(|s| world.solver_sets.get(s)).map(|s| &s.joint_sims)
-    };
-    let sim = sims
-        .and_then(|sims| usize::try_from(joint.local_index).ok().and_then(|l| sims.get(l)))
-        .ok_or(EncodeError::JointSim { joint: j })?;
     sj::ser_joint_sim(&mut buf, &masked_joint_sim(sim));
     buf.append_u32(extra.len() as u32);
     buf.append(&extra);
-    Ok(buf.data)
+    buf.data
 }
 
 /// A joint sim with its ids and the awake set's solver slots (`index_a`, `index_b`, rebuilt at each prepare) masked.

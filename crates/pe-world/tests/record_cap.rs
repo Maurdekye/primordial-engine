@@ -8,7 +8,7 @@ use pe_core::{Frame, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, DomainId, Outcome, Reason};
 use pe_sim::{Component, Transform};
-use pe_world::components::{Appearance, Name, Shape};
+use pe_world::components::{Appearance, Body, BodyState, Name, Shape};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::tree::{MAX_RECORD_BYTES, record_len, table, table_record, tombstones_record_len};
 use pe_world::{BlobRef, BlobStore, World, perm};
@@ -67,8 +67,11 @@ fn the_lengths_are_the_encoders() {
         rows: vec![row(Transform::at(Pos::ORIGIN)), row(Name { text: BlobRef { hash: [3; 32], len: 900 } })],
     };
     let kid = created(&apply(&mut f, tx(vec![child])))[0];
+    // A `BodyState` counts whether or not the object holds one (174 bytes: its row, version and header).
+    f.w.write_physics(&[(ids[2], BodyState::default())], pe_core::Hash([1; 32]));
     for &id in ids.iter().chain([&kid]) {
-        assert_eq!(record_len(f.w.store(), id), f.w.object_record(id).map(|r| r.len()), "{id:?}");
+        let missing = if f.w.store().get::<BodyState>(id).is_some() { 0 } else { 174 };
+        assert_eq!(record_len(f.w.store(), id), f.w.object_record(id).map(|r| r.len() + missing), "{id:?}");
     }
     assert_eq!(record_len(f.w.store(), ObjectId::from_u128(77)), None);
     let empty = table_record(&f.w.table_entries(table::TOMBSTONES)).len();
@@ -125,6 +128,30 @@ fn an_edit_that_would_take_an_object_past_the_ceiling_is_refused() {
     pe_world::test_util::set_record_limit(now - 1);
     let o = apply(&mut f, tx(vec![thing(0)]));
     assert!(matches!(o, Outcome::Refused { reason: Reason::TooLarge { .. }, .. }), "{o:?}");
+}
+
+/// Two machines hold one world, and one of them wrote the body's `BodyState` at a cut the other passed over. The
+/// ceiling gives both the same verdict on an edit, at every limit around the body's length.
+#[test]
+fn the_ceiling_judges_a_body_alike_whichever_cuts_wrote_its_state() {
+    let mut f = fx();
+    let id = created(&apply(&mut f, tx(vec![thing(0)])))[0];
+    created(&apply(&mut f, tx(vec![Op::SetRow { id: Target::Existing(id), row: row(Body::default()) }])));
+    let other = f.w.clone();
+    f.w.write_physics(&[(id, BodyState::default())], pe_core::Hash([1; 32]));
+    assert!(f.w.store().get::<BodyState>(id).is_some() && other.store().get::<BodyState>(id).is_none());
+    let [with, without] = [&f.w, &other].map(|w| w.object_record(id).unwrap().len());
+    assert_eq!(with, without + 174);
+    let look = row(Appearance { roughness: 0.25, ..Appearance::default() });
+    let look = tx(vec![Op::SetRow { id: Target::Existing(id), row: look }]);
+    let e = f.keys.next(Class::Edit, Frame(1), Bytes::from(look.encode()));
+    for (limit, fits) in [(without - 1, false), (without, false), (with - 1, false), (with, true)] {
+        pe_world::test_util::set_record_limit(limit);
+        for w in [&f.w, &other] {
+            let o = w.clone().apply_edit(Frame(1), &e).0;
+            assert_eq!(matches!(o, Outcome::Applied { .. }), fits, "at {limit}: {o:?}");
+        }
+    }
 }
 
 #[test]

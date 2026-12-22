@@ -12,14 +12,23 @@
 struct VIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) m0: vec4<f32>,
-    @location(3) m1: vec4<f32>,
-    @location(4) m2: vec4<f32>,
-    @location(5) m3: vec4<f32>,
-    @location(6) color: vec4<f32>,
-    @location(7) emissive_rough: vec4<f32>,
-    @location(8) params: vec4<f32>, // metalness, -, -, -
+    // Which of `instances`, and which of `regions` it is in.
+    @location(2) drawn: vec2<u32>,
 };
+
+// instances.rs's `Instance`: the model matrix's columns, with its translation from the region's middle in their w.
+struct Instance {
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>,
+    color: vec4<f32>,
+    emissive_rough: vec4<f32>,
+    params: vec4<f32>, // metalness, -, -, -
+};
+
+// Each region's middle, relative to the anchor. The first is the anchor itself, for what isn't kept.
+@group(0) @binding(1) var<storage, read> regions: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> instances: array<Instance>;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -31,34 +40,37 @@ struct VOut {
     @location(5) eye: vec3<f32>,
 };
 
-fn model_of(v: VIn) -> mat4x4<f32> {
-    return mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+// Where a vertex is. The two translations are added first: near the eye they nearly cancel.
+fn place_of(v: VIn, i: Instance) -> vec3<f32> {
+    let t = vec3<f32>(i.m0.w, i.m1.w, i.m2.w) + regions[v.drawn.y].xyz;
+    return t + mat3x3<f32>(i.m0.xyz, i.m1.xyz, i.m2.xyz) * v.pos;
 }
 
 // M = R S, so the normal transform R S^-1 is M S^-2.
-fn normal_of(v: VIn) -> vec3<f32> {
-    let s = vec3<f32>(length(v.m0.xyz), length(v.m1.xyz), length(v.m2.xyz));
-    return normalize((model_of(v) * vec4<f32>(v.normal / (s * s), 0.0)).xyz);
+fn normal_of(v: VIn, i: Instance) -> vec3<f32> {
+    let s = vec3<f32>(length(i.m0.xyz), length(i.m1.xyz), length(i.m2.xyz));
+    return normalize(mat3x3<f32>(i.m0.xyz, i.m1.xyz, i.m2.xyz) * (v.normal / (s * s)));
 }
 
 @vertex
 fn vs_main(v: VIn/*VIEW*/) -> VOut {
     let vi = VIEW_INDEX;
-    let w = model_of(v) * vec4<f32>(v.pos, 1.0);
+    let i = instances[v.drawn.x];
+    let w = place_of(v, i);
     var o: VOut;
-    o.clip = g.view_proj[vi] * w;
+    o.clip = g.view_proj[vi] * vec4<f32>(w, 1.0);
     o.eye = g.eye[vi].xyz;
-    o.world = w.xyz;
-    o.normal = normal_of(v);
-    o.color = v.color;
-    o.emissive_rough = v.emissive_rough;
-    o.metal = v.params.x;
+    o.world = w;
+    o.normal = normal_of(v, i);
+    o.color = i.color;
+    o.emissive_rough = i.emissive_rough;
+    o.metal = i.params.x;
     return o;
 }
 
 @vertex
 fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
-    return g.light_vp * (model_of(v) * vec4<f32>(v.pos, 1.0));
+    return g.light_vp * vec4<f32>(place_of(v, instances[v.drawn.x]), 1.0);
 }
 
 // The outline: back faces of a shell pushed out along the normal, by a width that grows with distance so it stays
@@ -66,17 +78,18 @@ fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
 @vertex
 fn vs_outline(v: VIn/*VIEW*/) -> VOut {
     let vi = VIEW_INDEX;
-    let w0 = model_of(v) * vec4<f32>(v.pos, 1.0);
-    let n = normal_of(v);
-    let width = g.eye[vi].w * distance(w0.xyz, g.eye[vi].xyz);
-    let w = vec4<f32>(w0.xyz + n * width, 1.0);
+    let i = instances[v.drawn.x];
+    let w0 = place_of(v, i);
+    let n = normal_of(v, i);
+    let width = g.eye[vi].w * distance(w0, g.eye[vi].xyz);
+    let w = w0 + n * width;
     var o: VOut;
-    o.clip = g.view_proj[vi] * w;
+    o.clip = g.view_proj[vi] * vec4<f32>(w, 1.0);
     o.eye = g.eye[vi].xyz;
-    o.world = w.xyz;
+    o.world = w;
     o.normal = n;
-    o.color = v.color;
-    o.emissive_rough = v.emissive_rough;
+    o.color = i.color;
+    o.emissive_rough = i.emissive_rough;
     o.metal = 0.0;
     return o;
 }
@@ -103,9 +116,10 @@ fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
 }
 
 // The overlay (render.md 8.1): a textured quad, the notices strip, drawn after the scene's items without the depth
-// test. Its model matrix carries its size; the quad is the unit square in the model's XY plane.
+// test. Flat overlays use a unit quad. Curved ones map horizontal UV to an angle about local Y.
 struct OverlayU {
     model: mat4x4<f32>,
+    arc: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> ov: OverlayU;
@@ -124,10 +138,16 @@ fn vs_overlay(@builtin(vertex_index) k: u32/*VIEW*/) -> OOut {
         vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, -0.5), vec2<f32>(0.5, 0.5),
         vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, 0.5), vec2<f32>(-0.5, 0.5),
     );
-    let c = corners[k];
+    let c = corners[k % 6u];
+    let u = (f32(k / 6u) + (c.x + 0.5)) / ov.arc.y;
+    var p = vec3<f32>(c, 0.0);
+    if ov.arc.x > 0.0 {
+        let angle = (u - 0.5) * ov.arc.x;
+        p = vec3<f32>(sin(angle), c.y, 1.0 - cos(angle));
+    }
     var o: OOut;
-    o.clip = g.view_proj[vi] * (ov.model * vec4<f32>(c, 0.0, 1.0));
-    o.uv = vec2<f32>(c.x + 0.5, 0.5 - c.y);
+    o.clip = g.view_proj[vi] * (ov.model * vec4<f32>(p, 1.0));
+    o.uv = vec2<f32>(u, 0.5 - c.y);
     return o;
 }
 
@@ -136,4 +156,47 @@ fn vs_overlay(@builtin(vertex_index) k: u32/*VIEW*/) -> OOut {
 fn fs_overlay(i: OOut) -> @location(0) vec4<f32> {
     let t = textureSample(ov_tex, ov_smp, i.uv);
     return vec4<f32>(encode(t.rgb), t.a);
+}
+
+// A face (faces.rs): an image on an object's front, lit and fogged as the object is. Its instance's model carries its
+// size; the square's X and Y are -0.5 to 0.5.
+@group(2) @binding(0) var face_tex: texture_2d<f32>;
+@group(2) @binding(1) var face_smp: sampler;
+
+struct FOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) eye: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) both: f32,
+    @location(5) rough: f32,
+};
+
+@vertex
+fn vs_face(v: VIn/*VIEW*/) -> FOut {
+    let vi = VIEW_INDEX;
+    let i = instances[v.drawn.x];
+    let w = place_of(v, i);
+    var o: FOut;
+    o.clip = g.view_proj[vi] * vec4<f32>(w, 1.0);
+    o.eye = g.eye[vi].xyz;
+    o.world = w;
+    o.normal = normal_of(v, i);
+    o.uv = vec2<f32>(v.pos.x + 0.5, 0.5 - v.pos.y);
+    o.both = i.params.x;
+    o.rough = i.emissive_rough.w;
+    return o;
+}
+
+// A see-through part of the image is cut out, not blended, so faces need no sorting and always write their depth.
+@fragment
+fn fs_face(i: FOut) -> @location(0) vec4<f32> {
+    let t = textureSample(face_tex, face_smp, i.uv);
+    let ahead = dot(i.normal, i.eye - i.world) > 0.0;
+    if t.a < 0.5 || (!ahead && i.both < 0.5) {
+        discard;
+    }
+    let n = select(-i.normal, i.normal, ahead);
+    return vec4<f32>(finish(shade_at(i.world, n, i.eye, t.rgb, vec3<f32>(0.0), i.rough, 0.0), i.world, i.eye), 1.0);
 }

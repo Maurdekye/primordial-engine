@@ -13,6 +13,7 @@ use pe_render::DisplayHand;
 use pe_render::camera::{Camera, DepthRange, Fov};
 use pe_render::gpu::AdapterChoice;
 use pe_render::hands::markers;
+use pe_render::kept::KeptObject;
 use pe_render::pose::WorldPose;
 use pe_render::scene::{DEFAULT_APPEARANCE, DrawItem, LightItem, RenderSettings, Renderer, Scene, StereoTarget};
 use pe_render::testing::TestRenderer;
@@ -231,10 +232,16 @@ fn only_the_extent_is_drawn() {
 }
 
 /// Where the device has multiview, one multiview pass draws the same images as two passes (pixels equal, on one
-/// adapter). WARP under FXC has none, so it skips there.
+/// adapter), of kept objects in several regions too. WARP under FXC has none, so it skips there.
 #[test]
 fn multiview_draws_what_two_passes_draw() {
-    let (s, eyes) = lamplit();
+    let (mut s, eyes) = lamplit();
+    for i in 0..12_u32 {
+        let f = f64::from(i);
+        let place = at([f * 0.7 - 3.8, 1.0 + f * 0.1, -3.0 - f]);
+        let item = Some(ball(100 + u128::from(i), place, 0.25, [0.2, 0.7, 0.3, 1.0]));
+        s.kept.insert(ObjectId::from_u128(100 + u128::from(i)), KeptObject { item, ..Default::default() });
+    }
     // One renderer after the other: a test holds one headless device at a time (pe_render::testing).
     let multiview = {
         let Some(mut one) = renderer(RenderSettings::default()) else { return };
@@ -243,7 +250,8 @@ fn multiview_draws_what_two_passes_draw() {
             return;
         }
         let a = texture(&one, wgpu::TextureFormat::Rgba8UnormSrgb, 2);
-        one.render_stereo(&s, eyes, &StereoTarget { color: &a, depth: None, extent: SIZE });
+        let st = one.render_stereo(&s, eyes, &StereoTarget { color: &a, depth: None, extent: SIZE });
+        assert!(st.kept > 6 && st.regions > 1, "{st:?}");
         [0, 1].map(|l| read_layer(&one, &a, l, wgpu::TextureAspect::All))
     };
     let Some(mut two) = renderer(RenderSettings { multiview: false, ..Default::default() }) else { return };

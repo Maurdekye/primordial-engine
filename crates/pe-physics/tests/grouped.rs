@@ -199,7 +199,7 @@ fn a_reach_save_keeps_the_other_bodies_write_marks() {
 
 /// The whole world reassembled from the keyframe's groups at P (a body added after K included, which K never had),
 /// then stepped on: the same future as the world rebuilt from K's transfer, by the id-free hash, every frame. And a
-/// static body added since refuses the reassembly.
+/// static body added since goes with it.
 #[test]
 fn a_world_reassembled_from_its_groups_steps_as_a_whole_restore() {
     reassembled_at(461);
@@ -227,7 +227,8 @@ fn reassembled_at(p: u64) {
     live.reassemble(&grouped).unwrap();
     assert!(live.pose(ObjectId::from_u128(9000)).is_err(), "the body added after K is gone");
     let mut full = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap();
-    assert_eq!(live.physics_hash().unwrap(), full.physics_hash().unwrap(), "P {p}: at K, after the reassembly");
+    let at_k = full.physics_hash().unwrap();
+    assert_eq!(live.physics_hash().unwrap(), at_k, "P {p}: at K, after the reassembly");
     for f in K..K + 180 {
         frame(&mut live, f);
         frame(&mut full, f);
@@ -237,7 +238,10 @@ fn reassembled_at(p: u64) {
     let post = ShapeDesc::new(Geometry::Box { half_extents: [0.2, 2.0, 0.2] });
     live.add_body(ObjectId::from_u128(9001), &BodyDesc::new(BodyKind::Static, [0.0, 1.0, 20.0]).with_shape(post))
         .unwrap();
-    assert!(live.reassemble(&grouped).is_err(), "a static added since refuses it");
+    assert_ne!(live.physics_hash().unwrap(), at_k);
+    live.reassemble(&grouped).unwrap();
+    assert!(!live.has_body(ObjectId::from_u128(9001)), "the static added since is gone");
+    assert_eq!(live.physics_hash().unwrap(), at_k, "P {p}: at K again, past a static");
 }
 
 /// A mixed ring (E10's fallback): while most bodies move the keyframes are whole, and once B rests they are grouped;
@@ -730,10 +734,10 @@ fn a_grouped_keyframe_still_reassembles_after_a_restore_and_back() {
     steps_as(&mut live, &whole, &check, K);
 }
 
-/// L3's ring: a rollback to a grouped keyframe from before a static was added restores its base first, then its
-/// groups: the static is gone and the world steps as the one rebuilt from K.
+/// L3's ring: a rollback to a grouped keyframe from before a static was added takes the static away, and the world steps
+/// as the one rebuilt from K.
 #[test]
-fn a_rollback_past_a_static_edit_restores_the_grouped_keyframe_s_base() {
+fn a_rollback_past_a_static_edit_takes_the_static_away() {
     const K: u64 = 300;
     let mut live = scene();
     let (_, kf, whole, check) = based_keyframe_at(&mut live, K);
@@ -745,14 +749,12 @@ fn a_rollback_past_a_static_edit_restores_the_grouped_keyframe_s_base() {
         }
         frame(&mut live, f);
     }
-    let Keyframe::Grouped(g) = &kf else { unreachable!() };
-    assert!(live.reassemble(g).is_err(), "the statics changed: no direct reassembly");
-    live.restore_keyframe(&kf).expect("through its base");
+    live.restore_keyframe(&kf).unwrap();
     assert!(live.body_id(wall).is_none(), "the static added after K is gone");
     steps_as(&mut live, &whole, &check, K);
 }
 
-/// L3's ring: a re-run's copy seeded from a grouped keyframe (its base's world, its groups reassembled) equals one
+/// L3's ring: a re-run's copy seeded from a grouped keyframe (its statics and groups in an empty world) equals one
 /// seeded from the whole image at the same frame.
 #[test]
 fn a_copy_seeded_from_a_grouped_keyframe_equals_one_from_the_whole_image() {
@@ -767,18 +769,18 @@ fn a_copy_seeded_from_a_grouped_keyframe_equals_one_from_the_whole_image() {
     steps_as(&mut from_whole, &whole, &check, K);
 }
 
-/// L3's ring, @engine-architect's gen rules: (b) a world built from bytes (a transfer: a join, a repair) never takes a
-/// local statics generation, so a grouped image doesn't reassemble into it; (a) generations are process-wide, so a
-/// copy and the live world that each add a static from the same generation end on different ones, and neither's
-/// grouped image reassembles into the other.
+/// A grouped image holds its statics: it goes back into a world built from bytes (a join, a repair), and into a copy that
+/// has another wall in the same place's stead, and is there the state it was saved from.
 #[test]
-fn statics_generations_never_travel_in_bytes_nor_collide_between_worlds() {
+fn a_grouped_image_brings_its_statics_into_any_world() {
     const K: u64 = 300;
     let mut live = scene();
     let (_, kf, whole, check) = based_keyframe_at(&mut live, K);
     let Keyframe::Grouped(g) = &kf else { unreachable!() };
+    let at_k = g.physics_hash().unwrap();
     let mut joined = PhysicsWorld::from_transfer(PhysicsConfig::engine(), &whole, &check).unwrap();
-    assert!(joined.reassemble(g).is_err(), "(b): a transfer's world has a fresh generation");
+    joined.reassemble(g).unwrap();
+    assert_eq!(joined.physics_hash().unwrap(), at_k, "in a transfer's world");
     let (image, snapshot) = (live.save_image().unwrap(), live.registry_snapshot());
     let mut copy = PhysicsWorld::from_image_with(PhysicsConfig::engine(), &image, &snapshot).unwrap();
     let wall = |at: f64| {
@@ -787,33 +789,53 @@ fn statics_generations_never_travel_in_bytes_nor_collide_between_worlds() {
     };
     live.add_body(ObjectId::from_u128(9300), &wall(0.0)).unwrap();
     copy.add_body(ObjectId::from_u128(9300), &wall(5.0)).unwrap();
+    let ours = (live.physics_hash().unwrap(), copy.physics_hash().unwrap());
+    assert_ne!(ours.0, ours.1, "the two walls differ");
     let (on_live, _) = live.save_grouped(None).unwrap();
     let (on_copy, _) = copy.save_grouped(None).unwrap();
-    assert!(copy.reassemble(&on_live).is_err(), "(a): the copy's statics are not the live world's");
-    assert!(live.reassemble(&on_copy).is_err(), "(a): nor the other way");
+    copy.reassemble(&on_live).unwrap();
+    live.reassemble(&on_copy).unwrap();
+    assert_eq!((copy.physics_hash().unwrap(), live.physics_hash().unwrap()), ours, "each is the other");
+    live.reassemble(g).unwrap();
+    assert!(!live.has_body(ObjectId::from_u128(9300)));
+    assert_eq!(live.physics_hash().unwrap(), at_k, "and back at K, with no wall");
 }
 
-/// L3's ring (@design-reviewer's L1): a joint to the world anchor can't be saved by group (the anchor has no object), so
-/// the ring's keyframe falls back to the whole image instead of failing; and the anchor, a static body, takes a fresh
-/// statics generation, so a grouped image from before it doesn't reassemble directly.
+/// A joint to the world anchor, a static body with no object: keyframes stay grouped, and a rollback across the joint's
+/// making takes the anchor away or brings it back.
 #[test]
-fn a_joint_to_the_world_anchor_gives_a_whole_keyframe_and_a_new_statics_generation() {
+fn a_joint_to_the_world_anchor_is_saved_by_group() {
     let mut pw = scene();
     for f in 0..200 {
         frame(&mut pw, f);
     }
-    let (base, _) = pw.save_keyframe(None, 0.0).unwrap();
-    let (before, _) = pw.save_keyframe(Some(&base), 0.0).unwrap();
-    let Keyframe::Grouped(g) = &before else { panic!("grouped before the anchor") };
+    let (first, _) = pw.save_keyframe(None, 0.0).unwrap();
+    let (before, _) = pw.save_keyframe(Some(&first), 0.0).unwrap();
+    let was = pw.physics_hash().unwrap();
     let tether = JointDesc::Spherical { a: oid(1, 0), b: None, anchor_a: [0.0; 3], anchor_b: [15.0, 2.0, 0.0] };
     pw.add_joint(JointKey(7), &tether).unwrap();
-    assert!(pw.reassemble(g).is_err(), "the anchor is a new static: a fresh statics generation");
     for f in 200..210 {
         frame(&mut pw, f);
     }
-    let (base, _) = pw.save_keyframe(None, 0.0).unwrap();
-    let (kf, _) = pw.save_keyframe(Some(&base), 0.0).expect("a keyframe, not a refusal");
-    assert!(matches!(kf, Keyframe::Whole { .. }), "a group can't name the anchor: whole");
+    let (after, _) = pw.save_keyframe(Some(&before), 0.0).unwrap();
+    let is = pw.physics_hash().unwrap();
+    for (key, hash, joint) in [(&before, was, false), (&after, is, true), (&before, was, false), (&after, is, true)] {
+        let Keyframe::Grouped(g) = key else { panic!("grouped") };
+        pw.restore_keyframe(key).unwrap();
+        assert_eq!((pw.physics_hash().unwrap(), g.physics_hash()), (hash, Some(hash)));
+        assert_eq!(pw.joint_kind(JointKey(7)).is_some(), joint);
+    }
+    let mut straight = scene();
+    for f in 0..240 {
+        if f == 200 {
+            straight.add_joint(JointKey(7), &tether).unwrap();
+        }
+        frame(&mut straight, f);
+    }
+    for f in 210..240 {
+        frame(&mut pw, f);
+    }
+    assert_eq!(pw.physics_hash().unwrap(), straight.physics_hash().unwrap(), "the same future as with no rollback");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1107,26 +1129,37 @@ fn a_restore_in_place_across_a_rate_change_is_the_state_at_k() {
     }
 }
 
-/// A keyframe saved before any step since a static was added is whole, base or not: its statics still carry the
-/// broad phase's moved marks, which a grouped one couldn't restore ([`GroupedImage::statics_settled`]). After a step,
-/// on the same base, it is grouped.
+/// A keyframe saved before any step since a static was added is grouped too: the static's image has its moved mark, and a
+/// restore puts it back with the static, so its first pairs are found again.
 #[test]
-fn a_keyframe_before_any_step_since_a_static_was_added_is_whole() {
+fn a_keyframe_before_any_step_since_a_static_was_added_has_its_mark() {
     let mut live = scene();
-    let (base, _) = live.save_keyframe(None, 0.0).unwrap();
-    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
-    assert!(matches!(kf, Keyframe::Whole { step: 0, .. }), "no step yet: whole");
+    let (first, _) = live.save_keyframe(None, 0.0).unwrap();
+    let (kf, _) = live.save_keyframe(Some(&first), 0.0).unwrap();
+    assert!(matches!(kf, Keyframe::Grouped(_)), "at step 0");
     frame(&mut live, 0);
-    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
-    let Keyframe::Grouped(g) = &kf else { panic!("a step since: grouped") };
-    assert!(g.statics_settled);
-    let shape = ShapeDesc::new(Geometry::Box { half_extents: [1.0, 1.0, 0.2] });
-    live.add_body(ObjectId::from_u128(9300), &BodyDesc::new(BodyKind::Static, [0.0, 1.0, 12.0]).with_shape(shape))
+    let (settled, _) = live.save_keyframe(Some(&kf), 0.0).unwrap();
+    // In the middle of pile 0: its first step makes contacts with bodies that touched nothing of it before.
+    let shape = ShapeDesc::new(Geometry::Box { half_extents: [0.3, 0.3, 0.3] });
+    live.add_body(ObjectId::from_u128(9300), &BodyDesc::new(BodyKind::Static, [0.0, 1.0, 0.0]).with_shape(shape))
         .unwrap();
-    let (base, _) = live.save_keyframe(Some(&kf), 0.0).unwrap();
-    assert!(matches!(base, Keyframe::Whole { .. }), "a new statics generation: whole");
-    let (kf, _) = live.save_keyframe(Some(&base), 0.0).unwrap();
-    assert!(matches!(kf, Keyframe::Whole { .. }), "the added static's mark is still set: whole");
+    let (added, _) = live.save_keyframe(Some(&settled), 0.0).unwrap();
+    assert!(matches!(added, Keyframe::Grouped(_)), "before a step");
+    let mut hashes = vec![live.physics_hash().unwrap()];
+    for f in 1..40 {
+        frame(&mut live, f);
+        hashes.push(live.physics_hash().unwrap());
+    }
+    for _ in 0..2 {
+        live.restore_keyframe(&settled).unwrap();
+        assert!(!live.has_body(ObjectId::from_u128(9300)));
+        live.restore_keyframe(&added).unwrap();
+        assert_eq!(live.physics_hash().unwrap(), hashes[0], "at the add");
+        for (f, hash) in (1..40).zip(&hashes[1..]) {
+            frame(&mut live, f);
+            assert_eq!(live.physics_hash().unwrap(), *hash, "frame {f}");
+        }
+    }
 }
 
 /// pe-replica's L4 piece 7: a world built from a grouped keyframe hands its state to another world built from the same
@@ -1149,6 +1182,7 @@ fn an_adopted_image_restores_against_the_adopting_world_s_registry() {
     let (later, _) = live.save_keyframe(None, 0.0).unwrap();
     let host = PhysicsWorld::from_keyframe_with(config, &later, &live.registry_snapshot()).unwrap();
     let image = host.adopt_image(&mut base).unwrap();
+    assert!(!image.has_marks(), "the other world's marks, which this one never takes, stay behind");
     assert!(PhysicsWorld::from_image_with(config, &image, &base.registry_snapshot()).is_err());
     let mut back = PhysicsWorld::from_image_with(config, &image, &host.registry_snapshot()).unwrap();
     assert_eq!(back.physics_hash().unwrap(), base.physics_hash().unwrap(), "at K");
@@ -1168,17 +1202,76 @@ fn an_adopted_image_restores_against_the_adopting_world_s_registry() {
     assert!(stranger.adopt_image(&mut other).is_err(), "other blobs: refused");
 }
 
-/// @neon-reviewer's Low on the grouped-rate fix: an image saved before any step under its statics (their broad-phase
-/// moved marks still set) goes back into a world that hasn't stepped either, but a world that has stepped since has
-/// cleared the marks, and which statics the image had marked is unknown: refused, with nothing changed.
+/// An image saved before any step under its statics (their broad-phase moved marks still set) goes back into a world that
+/// has stepped since and cleared them: the marks come with the statics.
 #[test]
-fn an_image_saved_before_the_statics_settled_is_refused_by_a_world_stepped_since() {
+fn an_image_saved_before_the_first_step_goes_back_after_it() {
     let mut pw = scene();
     let (early, _) = pw.save_grouped(None).unwrap();
-    assert!(!early.statics_settled, "saved at step 0: the statics' marks are set");
-    pw.reassemble(&early).expect("a world that hasn't stepped either takes it");
+    let at = pw.physics_hash().unwrap();
     pw.step(DT).unwrap();
-    let before = pw.physics_hash().unwrap();
-    assert!(pw.reassemble(&early).is_err(), "a world stepped since refuses it");
-    assert_eq!(pw.physics_hash().unwrap(), before, "nothing changed");
+    let after = pw.physics_hash().unwrap();
+    for _ in 0..2 {
+        pw.reassemble(&early).unwrap();
+        assert_eq!(pw.physics_hash().unwrap(), at, "before the first step");
+        pw.step(DT).unwrap();
+        assert_eq!(pw.physics_hash().unwrap(), after, "after it");
+    }
+}
+
+/// A partial restore without parking (@neon-reviewer's third Low on ring-marks): the step counter goes back to the
+/// image's, and so do the references of the groups left as they are. A box asleep since before K is still shared after
+/// it. A box that a ball then wakes and pushes, and that sleeps again before the step of the last save, is saved afresh.
+/// Red (`refs_back_to` changes nothing): its reference stands at the later step, so its sleep looks older than that,
+/// and its old image is shared (debug builds panic on the difference).
+#[test]
+fn a_group_a_partial_restore_left_alone_is_saved_afresh_once_it_moved() {
+    let (ball, cube) = (ObjectId::from_u128(10), ObjectId::from_u128(11));
+    // Both asleep at K, saved there and again 600 steps later, then the ball alone restored at K.
+    let restored = || {
+        let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+        let ground = ShapeDesc::new(Geometry::Box { half_extents: [40.0, 1.0, 40.0] });
+        pw.add_body(ObjectId::from_u128(1), &BodyDesc::new(BodyKind::Static, [0.0, -1.0, 0.0]).with_shape(ground))
+            .unwrap();
+        let sphere = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.4 }).with_density(1.0);
+        pw.add_body(ball, &BodyDesc::new(BodyKind::Dynamic, [-3.0, 0.4, 0.0]).with_shape(sphere)).unwrap();
+        let shape = ShapeDesc::new(Geometry::Box { half_extents: [0.4; 3] }).with_density(1.0);
+        pw.add_body(cube, &BodyDesc::new(BodyKind::Dynamic, [0.0, 0.4, 0.0]).with_shape(shape)).unwrap();
+        for _ in 0..300 {
+            pw.step(DT).unwrap();
+        }
+        let (at_k, _) = pw.save_grouped(None).unwrap();
+        assert!(at_k.groups.len() == 2 && at_k.groups.values().all(|g| g.asleep), "two groups, asleep at K");
+        for _ in 0..600 {
+            pw.step(DT).unwrap();
+        }
+        let (later, counts) = pw.save_grouped(Some(&at_k)).unwrap();
+        assert_eq!(counts.shared, 2, "both shared at the later save");
+        pw.restore_groups(&at_k, &[ball]).unwrap();
+        assert_eq!(pw.raw().step_index, at_k.step, "back at K");
+        (pw, later)
+    };
+
+    let (mut pw, later) = restored();
+    let (next, _) = pw.save_grouped(Some(&later)).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&next.groups[&cube], &later.groups[&cube]), "asleep since before K: still shared");
+
+    let (mut pw, later) = restored();
+    let was = pw.pose(cube).unwrap();
+    pw.set_velocity(ball, [6.0, 0.0, 0.0], [0.0; 3]).unwrap();
+    while !pw.is_awake(cube).unwrap() {
+        assert!(pw.raw().step_index < later.step, "the ball never reached the box");
+        pw.step(DT).unwrap();
+    }
+    for _ in 0..5 {
+        pw.step(DT).unwrap();
+    }
+    pw.remove_body(ball).unwrap();
+    while pw.is_awake(cube).unwrap() {
+        pw.step(DT).unwrap();
+        assert!(pw.raw().step_index < later.step, "asleep again before the later save's step");
+    }
+    assert_ne!(pw.pose(cube).unwrap(), was, "the ball pushed the box");
+    let (next, _) = pw.save_grouped(Some(&later)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&next.groups[&cube], &later.groups[&cube]), "it moved: saved afresh");
 }

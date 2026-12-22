@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5f8cd4a12422a9929c268fd6e78d6d100866ff9c",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "the_end_of_a_chain_whose_player_left_before_the_base_is_what_the_base_names"
+   ],
+   "fails": [
+    "node_tests::returns::the_end_of_a_chain_whose_player_left_before_the_base_is_what_the_base_names"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

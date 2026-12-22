@@ -158,8 +158,8 @@ pub fn hull_blob(points: &[[f32; 3]]) -> Result<ShapeBlob, ColliderError> {
     if pe_physics::check_hull(&built).is_ok() {
         kept = built;
     }
-    // A blob of 256 B or less is of the inline class (world-model.md 3.4), which pe-api holds a change to 1 KiB of
-    // (its "bytes of names"), so 16 small hulls would be refused. Repeating points (the hull is the same; the fork's
+    // A blob of 256 B or less is of the inline class (world-model.md 3.4), which pe-api holds a change to 8 KiB of
+    // (its "bytes of names"), so many small hulls would crowd out the names. Repeating points (the hull is the same; the fork's
     // builder welds duplicates) makes every hull blob at least MIN_HULL_BLOB_POINTS points, over 256 B: carried.
     let written: Vec<[f32; 3]> = kept.iter().cycle().take(kept.len().max(MIN_HULL_BLOB_POINTS)).copied().collect();
     let mut bytes = Vec::with_capacity(8 + 12 * written.len());

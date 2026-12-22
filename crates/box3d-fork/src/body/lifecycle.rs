@@ -268,6 +268,7 @@ pub fn create_body(world: &mut World, def: &crate::types::BodyDef) -> BodyId {
             debug_assert!(world.solver_sets[set_id as usize].set_index == NULL_INDEX);
         }
         world.solver_sets[set_id as usize].set_index = set_id;
+        crate::solver_set::set_slept_at(world, set_id, 0);
     }
 
     debug_assert!(0 <= set_id && set_id < world.solver_sets.len() as i32);
@@ -426,15 +427,49 @@ pub fn create_body(world: &mut World, def: &crate::types::BodyDef) -> BodyId {
 
 /// Destroy all contacts attached to a body. (static b3DestroyBodyContacts)
 pub(crate) fn destroy_body_contacts(world: &mut World, body_index: i32, wake_bodies: bool) {
+    // Primordial Engine fork: see `bodies_to_wake`.
+    let later = wake_bodies && world.canonical_contact_order;
+    let wake = if later { bodies_to_wake(world, body_index, false) } else { Vec::new() };
     let mut edge_key = world.bodies[body_index as usize].head_contact_key;
     while edge_key != NULL_INDEX {
         let contact_id = edge_key >> 1;
         let edge_index = edge_key & 1;
         edge_key = world.contacts[contact_id as usize].edges[edge_index as usize].next_key;
-        crate::contact::destroy_contact(world, contact_id, wake_bodies);
+        crate::contact::destroy_contact(world, contact_id, wake_bodies && !later);
+    }
+    for b in wake {
+        wake_body(world, b);
     }
 
     world.validate_solver_sets();
+}
+
+/// Primordial Engine fork: the bodies that destroying a body's contacts, and its joints if `joints`, wakes, that body
+/// included.
+///
+/// Upstream wakes them at each one it destroys, so the first wakes a sleeping island while the body's other contacts
+/// still exist. Those then take solver colours, and other contacts of the island other colours than they would have.
+/// Which ones depends on the order of the body's contact list, and that depends on history: a world whose groups were
+/// put back one by one lists them in another order. Under `World::canonical_contact_order` a contact's colour is
+/// content, so there the joints and contacts all go first, and what they touched is woken after.
+fn bodies_to_wake(world: &World, body_index: i32, joints: bool) -> Vec<i32> {
+    let body = &world.bodies[body_index as usize];
+    let mut out = Vec::new();
+    let mut key = if joints { body.head_joint_key } else { NULL_INDEX };
+    while key != NULL_INDEX {
+        let edges = &world.joints[(key >> 1) as usize].edges;
+        out.extend(edges.iter().map(|e| e.body_id));
+        key = edges[(key & 1) as usize].next_key;
+    }
+    let mut key = body.head_contact_key;
+    while key != NULL_INDEX {
+        let contact = &world.contacts[(key >> 1) as usize];
+        if (contact.flags & crate::contact::contact_flags::TOUCHING) != 0 {
+            out.extend(contact.edges.iter().map(|e| e.body_id));
+        }
+        key = contact.edges[(key & 1) as usize].next_key;
+    }
+    out
 }
 
 /// Destroy a rigid body. (b3DestroyBody)
@@ -457,7 +492,10 @@ pub fn destroy_body(world: &mut World, body_id: BodyId) {
     }
 
     // Wake bodies attached to this body, even if this body is static.
-    let wake_bodies = true;
+    // Primordial Engine fork: under the canonical rules, only once all its joints and contacts are gone
+    // (`bodies_to_wake`).
+    let wake_bodies = !world.canonical_contact_order;
+    let wake = if wake_bodies { Vec::new() } else { bodies_to_wake(world, body_index, true) };
 
     // Destroy the attached joints
     let mut edge_key = world.bodies[body_index as usize].head_joint_key;
@@ -471,6 +509,9 @@ pub fn destroy_body(world: &mut World, body_id: BodyId) {
     }
 
     destroy_body_contacts(world, body_index, wake_bodies);
+    for b in wake {
+        wake_body(world, b);
+    }
 
     // Destroy the attached shapes and their broad-phase proxies.
     let mut shape_id = world.bodies[body_index as usize].head_shape_id;

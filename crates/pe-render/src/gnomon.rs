@@ -1,26 +1,20 @@
-//! The Gnomon, Gnosarium's dash (the user's pick D via @liaison-opus; design in
-//! gnosarium-ux's dash-options.html, option D): a sundial. Pure CPU, like [`crate::menu`]: the images, where the
-//! parts sit, and which part a ray hits. pe-app owns what the sections hold and what the buttons do.
-//!
-//! - **The dial:** a half-disc lying at about waist height, tilted toward the player, its straight edge (the
-//!   diameter) away from them. The sections sit at the ends of its hour lines; the mic switch and Close sit at the two
-//!   ends of the diameter. The dial is one textured quad, so its foreshortening is the scene's own.
-//! - **The gnomon:** the dial's upright pointer, a thin gold right triangle standing on the diameter's centre. Its tip
-//!   is the dash's grab point (a small diamond).
-//! - **The page:** the chosen section, a [`MenuPanel`] standing upright on the gnomon at eye height, facing the player.
-//! - **Desktop parity:** the same parts, flat in front of the camera, with the dial along the bottom of the view and
-//!   the page above it ([`Arrangement::WINDOW`]).
-//! - **Draw order:** overlays draw in list order with no depth test, so the dial goes first, then the gnomon, the page
-//!   and the grip.
-//! - **The look:** thin, steady gold lines over a faint lattice and dark frosted veils (the 10-31 approval). Colours
-//!   are [`crate::menu`]'s.
-
+//! The armillary dash. One local clock poses both the drawing and its ray targets.
+//! Remote players see two anonymous hoops at the same anchor.
+mod art;
+mod cylinder;
+mod guides;
+mod motion;
+mod rails;
+mod symbol;
+pub use art::{outline_overlays, prepare_instrument};
+use pe_seams::HostTime;
 use std::sync::Arc;
+pub use symbol::Symbol;
 
 use glam::{DQuat, DVec3};
 use pe_seams::Pos;
 
-use crate::menu::{CHALK, Canvas, GOLD, INK, MenuPanel, PanelSpec, RayHit, Tone, VEIL, hit_quad};
+use crate::menu::{CHALK, Canvas, GOLD, INK, MenuPanel, PanelSpec, RayHit, Tone, hit_quad};
 use crate::pose::{WorldPose, offset_vec};
 use crate::scene::{Overlay, OverlayImage};
 
@@ -40,7 +34,11 @@ impl Canvas {
     /// the joints aren't doubled.
     pub(crate) fn stroke(&mut self, pts: &[[f32; 2]], closed: bool, w: f32, c: [f32; 3], a: f32) {
         let Some(&first) = pts.first() else { return };
-        let pad = w / 2.0 + 1.0;
+        // Store the distance to the nearest stroke once. Its ink edge and
+        // displaced shadow use that same coverage, including at the joins.
+        let instrument = self.outlined_text;
+        let half = w * 0.5 + if instrument { 0.38 } else { 0. };
+        let pad = half + if instrument { 3. } else { 1. };
         let (mut lo, mut hi) = (first, first);
         for p in pts {
             lo = [lo[0].min(p[0]), lo[1].min(p[1])];
@@ -73,16 +71,34 @@ impl Canvas {
             for y in y0..y1 {
                 for x in x0..x1 {
                     let d = seg_dist([x as f32 + 0.5, y as f32 + 0.5], sa, sb);
-                    let cov = (w / 2.0 + 0.5 - d).clamp(0.0, 1.0);
+                    let cov = (pad - d).max(0.);
                     let m = &mut mask[(y - by0) as usize * bw + (x - bx0) as usize];
                     *m = m.max(cov);
                 }
             }
         }
-        for (k, m) in mask.into_iter().enumerate() {
-            if m > 0.0 {
-                self.over(bx0 + (k % bw) as u32, by0 + (k / bw) as u32, c, a * m);
+        let offset = |k: usize| (bx0 + (k % bw) as u32, by0 + (k / bw) as u32);
+        const EDGE: [f32; 3] = [0.001, 0.002, 0.006];
+        if instrument {
+            for (k, &m) in mask.iter().enumerate() {
+                if m <= 0. {
+                    continue;
+                }
+                let (x, y) = offset(k);
+                if x + 1 < self.size[0] && y + 3 < self.size[1] {
+                    self.over(x + 1, y + 3, EDGE, a * 0.17 * (m / 3.).min(1.));
+                }
             }
+        }
+        for (k, m) in mask.into_iter().enumerate() {
+            if m <= 0. {
+                continue;
+            }
+            let (x, y) = offset(k);
+            if instrument {
+                self.over(x, y, EDGE, a * 0.81 * (m - 0.75).clamp(0., 1.));
+            }
+            self.over(x, y, c, a * (m - (pad - half) + 0.5).clamp(0., 1.));
         }
     }
 
@@ -192,14 +208,17 @@ pub enum Glyph {
     Mic,
     MicOff,
     Close,
+    CatchUp,
 }
 
 /// Where a node sits on the dial.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
-    /// At the end of the hour line this many degrees round from the diameter's right end (90: nearest the player).
-    Hour(f32),
-    /// The diameter's left end (the mic) or right end (Close).
+    /// A moving station on the indexing band.
+    Orbit,
+    /// A conditional action on the fixed frame.
+    Aux,
+    /// Fixed controls on either side of the grip.
     Left,
     Right,
 }
@@ -221,39 +240,6 @@ pub struct DialSpec {
     /// A node drawn in the notice red with a broken ring round it: something there needs the player (People while a
     /// desync stands, @gnosarium-ux's desync-choice design 2).
     pub alert: Option<u32>,
-}
-
-/// The dial's image in pixels, the diameter's centre in it, the dial's radius and a node's.
-pub const DIAL_PX: [u32; 2] = [640, 384];
-const DIAL_O: [f32; 2] = [320.0, 34.0];
-const DIAL_R: f32 = 270.0;
-const NODE_R: f32 = 26.0;
-const LABEL_PX: f32 = 26.0;
-
-/// A node's centre on the dial's image.
-pub fn node_px(p: Place) -> [f32; 2] {
-    match p {
-        Place::Hour(t) => {
-            let t = t.to_radians();
-            [DIAL_O[0] + DIAL_R * t.cos(), DIAL_O[1] + DIAL_R * t.sin()]
-        }
-        Place::Left => [DIAL_O[0] - DIAL_R, DIAL_O[1]],
-        Place::Right => [DIAL_O[0] + DIAL_R, DIAL_O[1]],
-    }
-}
-
-/// The node at a point of the dial (`uv` as [`RayHit::uv`]): within its ring and a little beyond.
-pub fn node_at(spec: &DialSpec, uv: [f64; 2]) -> Option<u32> {
-    let (x, y) = ((uv[0] * DIAL_PX[0] as f64) as f32, (uv[1] * DIAL_PX[1] as f64) as f32);
-    spec.nodes
-        .iter()
-        .map(|n| {
-            let c = node_px(n.place);
-            (n.id, ((x - c[0]).powi(2) + (y - c[1]).powi(2)).sqrt())
-        })
-        .filter(|(_, d)| *d <= NODE_R * 1.35)
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(id, _)| id)
 }
 
 fn glyph(c: &mut Canvas, g: Glyph, at: [f32; 2], k: f32, col: [f32; 3]) {
@@ -285,10 +271,11 @@ fn glyph(c: &mut Canvas, g: Glyph, at: [f32; 2], k: f32, col: [f32; 3]) {
             s(quad(p(-4.0, -3.5), p(0.0, -11.0), p(4.0, -3.5), 16), false);
         }
         Glyph::Settings => {
-            s(ring(0.0, 0.0, 4.2), true);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                s(vec![p(6.0 * a.cos(), 6.0 * a.sin()), p(9.5 * a.cos(), 9.5 * a.sin())], false);
+            // Three straight rules with sliding diamond cursors.
+            for (x, y) in [(-4., -7.), (4., 0.), (-4., 7.)] {
+                s(vec![p(-10., y), p(x - 2.6, y)], false);
+                s(vec![p(x + 2.6, y), p(10., y)], false);
+                s(vec![p(x - 2.6, y), p(x, y - 2.6), p(x + 2.6, y), p(x, y + 2.6)], true);
             }
         }
         Glyph::Exit => {
@@ -305,133 +292,16 @@ fn glyph(c: &mut Canvas, g: Glyph, at: [f32; 2], k: f32, col: [f32; 3]) {
                 s(vec![p(-8.0, -9.0), p(8.0, 9.0)], false);
             }
         }
+        Glyph::CatchUp => {
+            for x in [-7., 1.] {
+                s(vec![p(x, -6.), p(x + 6., 0.), p(x, 6.)], false);
+            }
+        }
         Glyph::Close => {
             s(vec![p(-6.0, -6.0), p(6.0, 6.0)], false);
             s(vec![p(-6.0, 6.0), p(6.0, -6.0)], false);
         }
     }
-}
-
-/// The dial's image with `hover` and `pressed` (node ids) shown.
-pub fn dial_image(spec: &DialSpec, hover: Option<u32>, pressed: Option<u32>) -> OverlayImage {
-    let mut c = Canvas { size: DIAL_PX, px: plate_px().to_vec() };
-    draw_nodes(&mut c, spec, hover, pressed);
-    c.image()
-}
-
-/// The dial's plate, which no state changes: its fills, lattice, arcs, diameter and foot, drawn once for the run
-/// (@shader-reviewer's Medium on fd9cdd11: a dial state missed in the cache drew it all again).
-fn plate_px() -> &'static [[f32; 4]] {
-    static PX: std::sync::OnceLock<Vec<[f32; 4]>> = std::sync::OnceLock::new();
-    PX.get_or_init(|| {
-        let mut c = Canvas::new(DIAL_PX);
-        draw_plate(&mut c);
-        c.px
-    })
-}
-
-fn draw_plate(c: &mut Canvas) {
-    let (o, r) = (DIAL_O, DIAL_R);
-    let mut plate = arc(o, [r, r], 0.0, 180.0, 96);
-    plate.push(o);
-    // The plate: a dark frosted half-disc with a faint gold wash, so the lines read against any world.
-    c.fill_poly(&plate, VEIL.0, 0.55);
-    c.fill_poly(&plate, GOLD, 0.05);
-    // The lattice, inside the plate.
-    let step = 30.0;
-    let mut y = o[1] + step;
-    while y < o[1] + r {
-        let half = (r * r - (y - o[1]).powi(2)).sqrt();
-        c.stroke(&[[o[0] - half, y], [o[0] + half, y]], false, 1.0, GOLD, 0.08);
-        y += step;
-    }
-    let mut x = o[0] - r + step / 2.0 + (r % step);
-    while x < o[0] + r {
-        let down = (r * r - (x - o[0]).powi(2)).max(0.0).sqrt();
-        c.stroke(&[[x, o[1]], [x, o[1] + down]], false, 1.0, GOLD, 0.08);
-        x += step;
-    }
-    for k in [0.33, 0.66] {
-        c.stroke(&arc(o, [r * k, r * k], 0.0, 180.0, 64), false, 1.2, GOLD, 0.45);
-    }
-    c.stroke(&arc(o, [r, r], 0.0, 180.0, 128), false, 1.8, GOLD, 0.9);
-    c.stroke(&[[o[0] - r - 22.0, o[1]], [o[0] + r + 22.0, o[1]]], false, 1.8, GOLD, 0.9);
-    // The gnomon's foot.
-    c.fill_disc(o, 3.5, GOLD, 0.9);
-}
-
-/// What changes with the state: the hour lines (the open section's is brighter), the nodes and their labels.
-fn draw_nodes(c: &mut Canvas, spec: &DialSpec, hover: Option<u32>, pressed: Option<u32>) {
-    let o = DIAL_O;
-    // The hour lines, to each section's ring.
-    for n in &spec.nodes {
-        if let Place::Hour(_) = n.place {
-            let e = node_px(n.place);
-            let (dx, dy) = (e[0] - o[0], e[1] - o[1]);
-            let len = (dx * dx + dy * dy).sqrt();
-            let end = [o[0] + dx * (len - NODE_R) / len, o[1] + dy * (len - NODE_R) / len];
-            let sel = spec.selected == Some(n.id);
-            c.stroke(&[o, end], false, if sel { 1.8 } else { 1.2 }, GOLD, if sel { 0.9 } else { 0.5 });
-        }
-    }
-    for n in &spec.nodes {
-        let at = node_px(n.place);
-        let sel = spec.selected == Some(n.id);
-        let ring = arc(at, [NODE_R, NODE_R], 0.0, 360.0, 48);
-        c.fill_disc(at, NODE_R, INK, 0.92);
-        let glow = if pressed == Some(n.id) {
-            0.40
-        } else if sel {
-            0.24
-        } else if hover == Some(n.id) {
-            0.16
-        } else {
-            0.0
-        };
-        if glow > 0.0 {
-            c.fill_disc(at, NODE_R - 4.0, GOLD, glow);
-        }
-        let alert = spec.alert == Some(n.id);
-        c.stroke(&ring, true, 1.8, if alert { Tone::Bad.rgb() } else { GOLD }, 0.9);
-        if alert {
-            // A broken ring: two arcs, open to the left and right, constructed like the plate's own arcs.
-            let r = NODE_R + 12.0;
-            for (from, to) in [(20.0, 160.0), (200.0, 340.0)] {
-                c.stroke(&arc(at, [r, r], from, to, 32), false, 2.0, Tone::Bad.rgb(), 0.95);
-            }
-        }
-        if sel || hover == Some(n.id) {
-            c.stroke(
-                &arc(at, [NODE_R + 7.0, NODE_R + 7.0], 0.0, 360.0, 56),
-                true,
-                1.2,
-                GOLD,
-                if sel { 0.9 } else { 0.5 },
-            );
-        }
-        glyph(c, n.glyph, at, 1.3, if sel { CHALK } else { GOLD });
-        c.label([at[0], at[1] + NODE_R * 1.9], &n.label, LABEL_PX, 190.0, if sel { GOLD } else { CHALK });
-    }
-}
-
-/// The gnomon's image: a right triangle, its upright edge on the image's left, its foot along the bottom.
-const GNOMON_PX: [u32; 2] = [96, 480];
-const GNOMON_FOOT: [f32; 2] = [6.0, 478.0];
-const GNOMON_TIP: [f32; 2] = [6.0, 8.0];
-
-fn gnomon_image() -> Arc<OverlayImage> {
-    static IMG: std::sync::OnceLock<Arc<OverlayImage>> = std::sync::OnceLock::new();
-    IMG.get_or_init(|| {
-        let mut c = Canvas::new(GNOMON_PX);
-        let far = [GNOMON_PX[0] as f32 - 4.0, GNOMON_FOOT[1]];
-        c.fill_poly(&[GNOMON_FOOT, GNOMON_TIP, far], GOLD, 0.10);
-        c.stroke(&[GNOMON_FOOT, GNOMON_TIP, far], false, 2.0, GOLD, 0.85);
-        // The right angle at the foot.
-        let (fx, fy) = (GNOMON_FOOT[0], GNOMON_FOOT[1]);
-        c.stroke(&[[fx, fy - 14.0], [fx + 14.0, fy - 14.0], [fx + 14.0, fy]], false, 1.2, GOLD, 0.5);
-        Arc::new(c.image())
-    })
-    .clone()
 }
 
 /// How the grip shows.
@@ -470,30 +340,31 @@ fn grip_image(g: Grip) -> Arc<OverlayImage> {
 /// Where the parts sit, in metres at a rig scale of 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Arrangement {
-    /// The dial's centre (on its diameter) ahead of the head along its level forward, and below it.
+    /// The anchor ahead of the head along its level forward, and below it.
     pub ahead: f64,
     pub down: f64,
     /// The dial's plane, tipped back from upright by this many degrees (90 would lie flat).
     pub tilt_deg: f64,
-    /// The gnomon's height, from the dial's centre to its tip.
+    /// Height of the grip above the anchor.
     pub height: f64,
 }
 
 impl Arrangement {
     /// In VR: the dial at about waist height, with room for the wide page in both eyes.
-    pub const VR: Arrangement = Arrangement { ahead: 0.60, down: 0.5, tilt_deg: 55.0, height: 0.62 };
-    /// In the window: nearly flat in front of the camera, the dial along the bottom of a 1-radian view, the page
-    /// above, clear of the help strip at the bottom and the fps counter at the top (the engine still of 11-27).
-    pub const WINDOW: Arrangement = Arrangement { ahead: 0.85, down: 0.02, tilt_deg: 15.0, height: 0.35 };
+    pub const VR: Arrangement = Arrangement { ahead: VR_RADIUS + GLOBE_Z, down: 0.395, tilt_deg: 34.38, height: 0.62 };
+    /// In a 1-radian window keep the reading surface clear of the help strip and fps counter.
+    pub const WINDOW: Arrangement = Arrangement { ahead: 1.32, down: 0.26, tilt_deg: 34.38, height: 0.56 };
 }
 
-/// Metres per dial pixel at scale 1: the dial's radius is 0.2 m.
-pub const DIAL_M_PER_PX: f64 = 0.00075;
 /// The grip's width, and the gap from the gnomon's tip down to the page's top, at scale 1.
 const GRIP_M: f64 = 0.045;
 const PAGE_GAP: f64 = 0.04;
-/// The page stands this far in front of the gnomon, toward the player, so the gnomon is behind it.
-const PAGE_FWD: f64 = 0.004;
+/// The opening radius through the globe centre, independent of the player's physical lean.
+const VR_RADIUS: f64 = 0.856;
+const GLOBE_Z: f64 = -0.056;
+// Keep the outside right edge in both eyes and the inside clear of the armillary.
+const PAGE_WIDTH: f64 = 0.578;
+const PAGE_X: f64 = 0.548;
 
 /// The part of the dash a ray meets.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -502,6 +373,8 @@ pub enum Part {
     Grip,
     /// The page, and its button there if any.
     Page(Option<u32>),
+    /// Left directory or right detail scroll handle.
+    Scroll(usize),
     /// A custom page's point that is no button ([`PageHit::Point`]).
     PageAt([f64; 2]),
     /// The dial, and its node there if any.
@@ -538,10 +411,6 @@ fn px_local(px: [f32; 2], size_px: [u32; 2], size_m: [f64; 2]) -> DVec3 {
     )
 }
 
-/// A dial image as made for one hover and press of the cached content.
-type Cached = (Option<u32>, Option<u32>, Arc<OverlayImage>);
-const CACHED_STATES: usize = 16;
-
 /// The dash in the world.
 pub struct Gnomon {
     /// The dial's centre, on its diameter; upright, its +Z toward the player.
@@ -555,12 +424,19 @@ pub struct Gnomon {
     custom: Option<Box<dyn PageView>>,
     /// The page's quad, whichever page it is.
     page_pose: WorldPose,
-    cached_dial: Option<DialSpec>,
-    cache: Vec<Cached>,
+    directory: Option<MenuPanel>,
+    /// An illustration local to this viewer, never part of a ray target or remote outline.
+    pub symbol: Option<Symbol>,
+    scroll: [Option<f64>; 2],
+    clock: motion::Clock,
+    closing: Option<(HostTime, motion::Pose)>,
+    motion: motion::Pose,
+    cache: Vec<(art::Face, Arc<OverlayImage>)>,
 }
 
 impl Gnomon {
     pub fn new(dial: DialSpec, page: PanelSpec, anchor: WorldPose, scale: f64, arrangement: Arrangement) -> Gnomon {
+        let clock = motion::Clock::new(art::selected(&dial));
         let mut g = Gnomon {
             anchor,
             scale,
@@ -568,8 +444,13 @@ impl Gnomon {
             dial,
             page: MenuPanel::dashboard(page, anchor, scale),
             custom: None,
+            motion: clock.sample(HostTime(0)),
+            clock,
+            closing: None,
             page_pose: anchor,
-            cached_dial: None,
+            directory: None,
+            symbol: None,
+            scroll: [None; 2],
             cache: Vec::new(),
         };
         g.place_page();
@@ -625,7 +506,8 @@ impl Gnomon {
                 // covers the dial (which would take the dial's clicks: the page is hit first).
                 let s = v.size_m().map(|m| m * self.scale);
                 let room = self.page_room();
-                if s[1] > room { s.map(|m| m * room / s[1]) } else { s }
+                let fit = (room / s[1]).min(PAGE_WIDTH * self.scale / s[0]).min(1.);
+                s.map(|m| m * fit * self.motion.growth())
             }
             None => self.page.size(),
         }
@@ -644,26 +526,9 @@ impl Gnomon {
         self.set_anchor(WorldPose { pos, rot }, self.scale);
     }
 
-    /// The gnomon's tip.
+    /// The grip centre.
     pub fn tip(&self) -> Pos {
         self.anchor.moved(self.anchor.rot * DVec3::Y * self.arrangement.height * self.scale).pos
-    }
-
-    fn dial_size(&self) -> [f64; 2] {
-        dial_size_at(self.scale)
-    }
-
-    /// The dial quad's centre and orientation.
-    pub fn dial_pose(&self) -> WorldPose {
-        dial_pose_at(&self.anchor, self.scale, &self.arrangement)
-    }
-
-    fn gnomon_size(&self) -> [f64; 2] {
-        gnomon_size_at(self.scale, &self.arrangement)
-    }
-
-    fn gnomon_pose(&self) -> WorldPose {
-        gnomon_pose_at(&self.anchor, self.scale, &self.arrangement)
     }
 
     fn grip_pose(&self) -> WorldPose {
@@ -671,41 +536,47 @@ impl Gnomon {
     }
 
     fn grip_size(&self) -> [f64; 2] {
-        [GRIP_M * self.scale; 2]
+        [GRIP_M * self.scale * self.motion.growth(); 2]
     }
 
     fn place_page(&mut self) {
         // The plain page is shrunk to fit the same room as a custom one (12-21 point 3: Settings ran down over the
         // dial, which then lost its clicks to the page).
         self.page.scale = self.scale;
-        let tall = self.page.size()[1];
-        let room = self.page_room();
-        if tall > room {
-            self.page.scale = self.scale * room / tall;
+        if self.custom.is_none() {
+            let [w, h] = self.page.size();
+            self.page.scale *= self.motion.growth() * (self.page_room() / h).min(PAGE_WIDTH * self.scale / w).min(1.);
         }
         let h = self.page_size()[1];
-        let up = self.arrangement.height * self.scale - PAGE_GAP * self.scale - h / 2.0;
-        self.page_pose = WorldPose {
-            pos: self.anchor.moved(self.anchor.rot * DVec3::new(0.0, up, PAGE_FWD * self.scale)).pos,
-            rot: self.anchor.rot,
-        };
+        let up = (self.arrangement.height - PAGE_GAP) * self.scale - h / 2.;
+        self.page_pose = self.on_arc(PAGE_X, up);
         self.page.pose = self.page_pose;
+        self.place_directory();
     }
 
-    /// Where a dial node's centre is in the world.
-    pub fn node_point(&self, id: u32) -> Option<Pos> {
-        let n = self.dial.nodes.iter().find(|n| n.id == id)?;
-        let d = self.dial_pose();
-        Some(d.moved(d.rot * px_local(node_px(n.place), DIAL_PX, self.dial_size())).pos)
+    /// Advance before picking. Re-sampling after a press applies feedback at the same timestamp.
+    pub fn advance(&mut self, now: HostTime, strike: bool) {
+        self.motion = self.clock.advance(now, art::selected(&self.dial), strike);
+        self.place_page();
     }
-
+    /// After a close, continue only the drawing, with no hits or new presses.
+    pub fn withdraw(&mut self, now: HostTime) -> Vec<Overlay> {
+        let (start, pose) = *self.closing.get_or_insert((now, self.motion));
+        let Some(pose) = pose.withdrawing(now.secs_since(start)) else { return Vec::new() };
+        self.motion = pose;
+        self.place_page();
+        self.overlays((None, None), (None, false), Grip::Plain)
+    }
     /// Where a page button's centre is in the world.
     pub fn button_point(&self, id: u32) -> Option<Pos> {
-        let l = crate::menu::layout(&self.page.spec);
-        let r = self.page.spec.buttons.iter().zip(&l.buttons).find(|(b, _)| b.id == id)?.1;
-        let c = [(r[0] + r[2]) as f32 / 2.0, (r[1] + r[3]) as f32 / 2.0];
-        let p = self.page.pose;
-        Some(p.moved(p.rot * px_local(c, l.size, self.page.size())).pos)
+        let right = self.custom.is_none().then_some(&self.page);
+        right.into_iter().chain(self.directory.as_ref()).find_map(|panel| {
+            let index = panel.spec.buttons.iter().position(|b| b.id == id)?;
+            let layout = panel.layout();
+            let r = layout.buttons[index];
+            let c = [(r[0] + r[2]) as f32 / 2.0, (r[1] + r[3]) as f32 / 2.0];
+            Some(self.on_panel(panel.pose, px_local(c, layout.size, panel.size())))
+        })
     }
 
     /// The part of the dash a ray meets first, and where.
@@ -713,7 +584,7 @@ impl Gnomon {
         let grip = hit_quad(&self.grip_pose(), self.grip_size(), origin, dir)
             .filter(|h| (h.uv[0] - 0.5).abs() + (h.uv[1] - 0.5).abs() <= 0.5)
             .map(|h| (Part::Grip, h));
-        let page = hit_quad(&self.page_pose, self.page_size(), origin, dir).map(|h| {
+        let page = self.panel_hit(self.page_pose, self.page_size(), origin, dir).map(|h| {
             let part = match &self.custom {
                 Some(v) => match v.hit(h.uv) {
                     Some(PageHit::Button(b)) => Part::Page(Some(b)),
@@ -724,100 +595,57 @@ impl Gnomon {
             };
             (part, h)
         });
-        let dial = hit_quad(&self.dial_pose(), self.dial_size(), origin, dir)
-            .map(|h| (Part::Dial(node_at(&self.dial, h.uv)), h));
+        let left = self.directory.as_ref().and_then(|p| {
+            self.panel_hit(p.pose, p.size(), origin, dir).map(|h| (Part::Page(p.drawn_button_at(h.uv)), h))
+        });
+        let dial = self.station_hit(origin, dir);
         // What is drawn on top wins, so a click goes to what the player sees (@shader-reviewer's Low on fd9cdd11):
         // the grip, then the page, then the dial.
-        grip.or(page).or(dial)
+        grip.or_else(|| self.rail_hit(origin, dir)).or(left).or(page).or(dial)
     }
 
-    /// This frame's overlays, in draw order: the dial, the gnomon, the page, the grip.
+    /// Draw the instrument, then the page, then the grip.
     pub fn overlays(
         &mut self,
         dial: (Option<u32>, Option<u32>),
         page: (Option<PageHit>, bool),
         grip: Grip,
     ) -> Vec<Overlay> {
-        if self.cached_dial.as_ref() != Some(&self.dial) {
-            self.cached_dial = Some(self.dial.clone());
-            self.cache.clear();
-        }
-        let image = match self.cache.iter().find(|(h, p, _)| (*h, *p) == dial) {
-            Some((_, _, img)) => img.clone(),
+        let mut out = self.mechanism(dial);
+        let f = |s: [f64; 2]| s.map(|x| x as f32);
+        let hover = match page.0 {
+            Some(PageHit::Button(id)) => Some(id),
+            _ => None,
+        };
+        let mut right = match self.custom.as_mut() {
+            Some(v) => {
+                // Completing an asynchronous list render can change its height.
+                // Place the quad from exactly the layout that was just shown.
+                let image = v.image(page.0, page.1);
+                self.place_page();
+                Overlay { radius: None, image, pose: self.page_pose, size: f(self.page_size()) }
+            }
             None => {
-                let img = Arc::new(dial_image(&self.dial, dial.0, dial.1));
-                if self.cache.len() == CACHED_STATES {
-                    self.cache.remove(0);
-                }
-                self.cache.push((dial.0, dial.1, img.clone()));
-                img
+                let b = match page.0 {
+                    Some(PageHit::Button(b)) => Some(b),
+                    _ => None,
+                };
+                self.page.overlay(b, b.filter(|_| page.1))
             }
         };
-        let f = |s: [f64; 2]| [s[0] as f32, s[1] as f32];
-        vec![
-            Overlay { image, pose: self.dial_pose(), size: f(self.dial_size()) },
-            Overlay { image: gnomon_image(), pose: self.gnomon_pose(), size: f(self.gnomon_size()) },
-            match self.custom.as_mut() {
-                Some(v) => Overlay { image: v.image(page.0, page.1), pose: self.page_pose, size: f(self.page_size()) },
-                None => {
-                    let b = match page.0 {
-                        Some(PageHit::Button(b)) => Some(b),
-                        _ => None,
-                    };
-                    self.page.overlay(b, b.filter(|_| page.1))
-                }
-            },
-            Overlay { image: grip_image(grip), pose: self.grip_pose(), size: f(self.grip_size()) },
-        ]
+        right.radius = Some(self.arc_radius() as f32);
+        if let Some(p) = &mut self.directory {
+            let mut left = p.overlay(hover, hover.filter(|_| page.1));
+            left.radius = right.radius;
+            self.guides(&mut out, [&left, &right]);
+            out.push(left);
+        }
+        self.draw_rails(&mut out);
+        out.push(right);
+        out.push(Overlay { radius: None, image: grip_image(grip), pose: self.grip_pose(), size: f(self.grip_size()) });
+        out
     }
 }
-
-fn dial_size_at(scale: f64) -> [f64; 2] {
-    [DIAL_PX[0] as f64 * DIAL_M_PER_PX * scale, DIAL_PX[1] as f64 * DIAL_M_PER_PX * scale]
-}
-
-fn dial_pose_at(anchor: &WorldPose, scale: f64, a: &Arrangement) -> WorldPose {
-    let rot = anchor.rot * DQuat::from_rotation_x(-a.tilt_deg.to_radians());
-    let o = px_local(DIAL_O, DIAL_PX, dial_size_at(scale));
-    WorldPose { pos: anchor.moved(rot * -o).pos, rot }
-}
-
-fn gnomon_size_at(scale: f64, a: &Arrangement) -> [f64; 2] {
-    let h = a.height * scale * GNOMON_PX[1] as f64 / (GNOMON_FOOT[1] - GNOMON_TIP[1]) as f64;
-    [h * GNOMON_PX[0] as f64 / GNOMON_PX[1] as f64, h]
-}
-
-fn gnomon_pose_at(anchor: &WorldPose, scale: f64, a: &Arrangement) -> WorldPose {
-    let foot = px_local(GNOMON_FOOT, GNOMON_PX, gnomon_size_at(scale, a));
-    WorldPose { pos: anchor.moved(anchor.rot * -foot).pos, rot: anchor.rot }
-}
-
-/// The blank outline another player sees of someone's open dash (the user's pick D: "a blank outline for others"):
-/// the dial's rim and diameter and the gnomon's edges, faint, with no sections, labels, page or grip, so nothing
-/// of what its owner is doing shows. `anchor` is the gnomon's foot, as the owner's own dash places it; the pose
-/// comes from the owner's presentation-only stream (crate::dash_pose in pe-app), never the sim.
-pub fn outline_overlays(anchor: &WorldPose, scale: f64, a: &Arrangement) -> [Overlay; 2] {
-    static IMG: std::sync::OnceLock<[Arc<OverlayImage>; 2]> = std::sync::OnceLock::new();
-    let [dial, gnomon] = IMG.get_or_init(|| {
-        let mut c = Canvas::new(DIAL_PX);
-        let (o, r) = (DIAL_O, DIAL_R);
-        c.stroke(&arc(o, [r, r], 0.0, 180.0, 128), false, 2.2, GOLD, OUTLINE_A);
-        c.stroke(&[[o[0] - r - 22.0, o[1]], [o[0] + r + 22.0, o[1]]], false, 2.2, GOLD, OUTLINE_A);
-        let mut g = Canvas::new(GNOMON_PX);
-        let far = [GNOMON_PX[0] as f32 - 4.0, GNOMON_FOOT[1]];
-        g.stroke(&[GNOMON_FOOT, GNOMON_TIP, far], false, 2.2, GOLD, OUTLINE_A);
-        [Arc::new(c.image()), Arc::new(g.image())]
-    });
-    let f = |s: [f64; 2]| [s[0] as f32, s[1] as f32];
-    [
-        Overlay { image: dial.clone(), pose: dial_pose_at(anchor, scale, a), size: f(dial_size_at(scale)) },
-        Overlay { image: gnomon.clone(), pose: gnomon_pose_at(anchor, scale, a), size: f(gnomon_size_at(scale, a)) },
-    ]
-}
-
-/// How strongly the outline others see is drawn: present enough to say "this player is in their dash", faint
-/// enough not to cover them.
-const OUTLINE_A: f32 = 0.45;
 
 /// The upright turn whose -Z points along `dir`'s level part.
 fn level_yaw(dir: DVec3) -> Option<DQuat> {
@@ -839,11 +667,10 @@ mod tests {
         let n = |id, label: &str, glyph, place| Node { id, label: label.into(), glyph, place };
         DialSpec {
             nodes: vec![
-                n(1, "Leave · Quit", Glyph::Exit, Place::Hour(150.0)),
-                n(2, "Settings", Glyph::Settings, Place::Hour(120.0)),
-                n(3, "Sessions", Glyph::Sessions, Place::Hour(90.0)),
-                n(4, "My Domain", Glyph::Inventory, Place::Hour(60.0)),
-                n(5, "People", Glyph::People, Place::Hour(30.0)),
+                n(2, "Configuration", Glyph::Settings, Place::Orbit),
+                n(3, "Domains", Glyph::Sessions, Place::Orbit),
+                n(5, "Kin", Glyph::People, Place::Orbit),
+                n(8, "Catch up", Glyph::CatchUp, Place::Aux),
                 n(6, "Mic", Glyph::MicOff, Place::Left),
                 n(7, "Close", Glyph::Close, Place::Right),
             ],
@@ -870,37 +697,179 @@ mod tests {
         Gnomon::new(dial(), page(), Gnomon::anchor_at(&head(), Gnomon::default_rel(&a), 1.0), 1.0, a)
     }
 
-    fn uv_of(px: [f32; 2]) -> [f64; 2] {
-        [px[0] as f64 / DIAL_PX[0] as f64, px[1] as f64 / DIAL_PX[1] as f64]
+    #[test]
+    fn an_open_gold_rule_has_a_dark_edge_and_a_faint_shadow_but_no_backing() {
+        let mut c = Canvas::new([32, 32]);
+        c.outlined_text = true;
+        c.stroke(&[[0., 12.5], [32., 12.5]], false, 2., GOLD, 1.);
+        let at = |y: usize| c.px[y * 32 + 16];
+        assert!(at(12)[0] > 0.8);
+        assert!(at(10)[3] > 0.4 && at(10)[0] < 0.05);
+        assert!(at(17)[3] > 0. && at(17)[3] < 0.3);
+        assert_eq!(at(24)[3], 0.);
     }
 
     #[test]
-    fn each_node_is_hit_at_its_place_and_nothing_between() {
-        let d = dial();
-        for n in &d.nodes {
-            assert_eq!(node_at(&d, uv_of(node_px(n.place))), Some(n.id), "{}", n.label);
+    fn a_reordered_directory_waits_for_the_new_image_before_picking() {
+        let mut g = gnomon();
+        let row = |id| PanelSpec { buttons: vec![Button::new(id, "Player")], ..Default::default() };
+        g.set_directory(row(21), [None; 2]);
+        let paint = |g: &mut Gnomon| {
+            g.overlays((None, None), (None, false), Grip::Plain);
+        };
+        paint(&mut g);
+        let ray = offset_vec(g.directory.as_ref().unwrap().pose.pos - head().pos).normalize();
+        let hit = |g: &Gnomon| g.hit(head().pos, ray).map(|h| h.0);
+        assert_eq!(hit(&g), Some(Part::Page(Some(21))));
+        g.set_directory(row(22), [None; 2]);
+        assert_eq!(hit(&g), Some(Part::Page(None)), "do not press an unseen name");
+        paint(&mut g);
+        assert_eq!(hit(&g), Some(Part::Page(Some(22))));
+    }
+
+    #[test]
+    fn the_dial_is_a_spatial_instrument_with_three_level_stations() {
+        let mut g = gnomon();
+        let at = |g: &Gnomon, id| offset_vec(g.node_point(id).unwrap() - g.anchor.pos);
+        assert!(at(&g, 3).z > 0.03 && at(&g, 5).z > 0.01 && at(&g, 5).z < at(&g, 3).z);
+        assert!(at(&g, 5).y > at(&g, 3).y && at(&g, 5).x > at(&g, 3).x);
+        let fixed = [6, 7, 8].map(|id| at(&g, id));
+        g.advance(HostTime(0), false);
+        g.dial.selected = Some(2);
+        g.advance(HostTime::from_millis(2000), true);
+        for ms in (2000..=3000).step_by(20) {
+            g.advance(HostTime::from_millis(ms), false);
+            assert_eq!(fixed, [6, 7, 8].map(|id| at(&g, id)));
+            for n in &g.dial.nodes {
+                let ray = offset_vec(g.node_point(n.id).unwrap() - head().pos).normalize();
+                assert_eq!(g.hit(head().pos, ray).map(|h| h.0), Some(Part::Dial(Some(n.id))), "{} at {ms}", n.label);
+            }
         }
-        assert_eq!(node_at(&d, uv_of(DIAL_O)), None, "the gnomon's foot");
-        assert_eq!(node_at(&d, uv_of(node_px(Place::Hour(75.0)))), None, "between two hours");
+        assert!(at(&g, 2).z > 0.01);
+        // The lowered front station now straddles the ray to the foot. The globe above it is inert.
+        let aim = |p| g.hit(head().pos, offset_vec(p - head().pos).normalize()).map(|h| h.0);
+        assert_eq!(aim(g.anchor.pos), Some(Part::Dial(Some(3))));
+        assert_eq!(aim(g.anchor.moved(DVec3::Y * 0.31).pos), None);
     }
 
     #[test]
-    fn the_dial_lies_low_and_tilted_and_the_page_stands_at_eye_height() {
+    fn the_reading_surface_does_not_move_on_a_press_and_has_no_backing() {
+        let mut g = gnomon();
+        g.advance(HostTime(0), false);
+        g.advance(HostTime::from_millis(2000), true);
+        let place = g.page_pose;
+        g.dial.selected = Some(2);
+        g.advance(HostTime::from_millis(2100), true);
+        g.advance(HostTime::from_millis(3240), false);
+        assert_eq!(g.page_pose.pos, place.pos);
+        assert_eq!(g.page_pose.rot, place.rot);
+        let out = g.overlays((None, None), (None, false), Grip::Plain);
+        let image = &out[out.len() - 2].image;
+        let clear = image.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] == 0).count();
+        assert!(clear > image.rgba.len() / 8, "more than half the page looks into the world");
+        for n in g.dial.nodes.iter().filter(|n| n.place == Place::Orbit) {
+            let p = g.node_point(n.id).unwrap();
+            let x = (p - g.anchor.pos).0[0];
+            let expected = match n.glyph {
+                Glyph::Settings => -1.,
+                Glyph::Sessions => 0.,
+                Glyph::People => 1.,
+                _ => unreachable!(),
+            };
+            assert!((x - 0.167 * (67.5_f64.to_radians() * expected).sin()).abs() < 1e-6, "{x}");
+        }
+        assert!((g.page_pose.pos - g.anchor.pos).0[0] > 0.);
+    }
+
+    #[test]
+    fn both_panels_and_rails_share_the_fixed_cylinder_through_the_globe() {
+        for a in [Arrangement::VR, Arrangement::WINDOW] {
+            for scale in [0.5, 1., 1.75] {
+                let mut g =
+                    Gnomon::new(dial(), page(), Gnomon::anchor_at(&head(), Gnomon::default_rel(&a), scale), scale, a);
+                g.set_directory(page(), [Some(0.2), Some(0.7)]);
+                g.advance(HostTime(0), false);
+                g.advance(HostTime::from_millis(2400), false);
+                let radius = (a.ahead + 0.056) * scale;
+                let check = |p: Pos| {
+                    let v = offset_vec(p - head().pos);
+                    assert!((v.x.hypot(v.z) - radius).abs() < 1e-6, "off cylinder {v:?}");
+                };
+                for p in [g.page.pose, g.directory.as_ref().unwrap().pose] {
+                    check(p.pos);
+                    let toward = offset_vec(head().pos - p.pos);
+                    assert!((p.rot * DVec3::Z).dot(toward) > 0.99999 * radius);
+                }
+                for side in 0..2 {
+                    for t in [0., 0.33, 1.] {
+                        let pt = g.rail_point(side, t);
+                        check(pt);
+                        let dir = offset_vec(pt - head().pos).normalize();
+                        assert_eq!(g.hit(head().pos, dir).unwrap().0, Part::Scroll(side));
+                        assert!((g.rail_fraction(side, head().pos, dir).unwrap() - t).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_eyes_find_the_globe_and_inner_edges_then_read_each_page_and_rail() {
+        use crate::camera::{Camera, DepthRange, Fov};
+        for a in [Arrangement::VR, Arrangement::WINDOW] {
+            let vr = a == Arrangement::VR;
+            let mut g = Gnomon::new(dial(), page(), Gnomon::anchor_at(&head(), Gnomon::default_rel(&a), 1.), 1., a);
+            g.advance(HostTime(0), false);
+            g.advance(HostTime::from_millis(2400), false);
+            let fov =
+                if vr { Fov { left: -0.8, right: 0.7, up: 0.75, down: -0.8 } } else { Fov::symmetric(1., 16. / 9.) };
+            for dx in [-0.032, 0.032] {
+                let visible = |yaw: DQuat, pt: WorldPose| {
+                    let eye = head().with_rot(yaw).moved(yaw * DVec3::X * if vr { dx } else { 0. });
+                    let cam = Camera::placed(eye, fov, DepthRange::VR);
+                    let clip = cam.projection() * cam.model(&pt, [1.; 3]) * glam::Vec4::W;
+                    assert!(clip.x.abs() < clip.w && clip.y.abs() < clip.w, "{pt:?} {clip:?}");
+                };
+                for sign in [-1., 1.] {
+                    let face = if vr { g.on_arc(sign * PAGE_X, 0.).rot } else { DQuat::IDENTITY };
+                    for y in [PAGE_GAP, a.height - PAGE_GAP] {
+                        visible(DQuat::IDENTITY, g.on_arc(sign * 0.21, y));
+                        visible(DQuat::IDENTITY, g.on_arc(sign * (PAGE_X - PAGE_WIDTH / 2.), y));
+                        for edge in [PAGE_X - PAGE_WIDTH / 2., PAGE_X + PAGE_WIDTH / 2., rails::OUTER] {
+                            visible(face, g.on_arc(sign * edge, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn curved_hits_track_the_printed_point_even_when_leaning() {
+        let mut g = gnomon();
+        g.set_directory(page(), [Some(0.4), Some(0.2)]);
+        let eye = head().moved(DVec3::new(-0.14, 0.03, -0.16)).pos;
+        for pose in [g.page.pose, g.directory.as_ref().unwrap().pose] {
+            let [w, h] = g.page.size();
+            for u in [0.001, 0.16, 0.5, 0.9, 0.999] {
+                let p = g.on_panel(pose, DVec3::new((u - 0.5) * w, 0.23 * h, 0.));
+                let d = offset_vec(p - eye).normalize();
+                let hit = g.panel_hit(pose, [w, h], eye, d).unwrap();
+                assert!((hit.uv[0] - u).abs() < 1e-7 && (hit.uv[1] - 0.27).abs() < 1e-7);
+                assert!((p - hit.point).length() < 1e-7);
+            }
+        }
+        let to = g.on_arc(0., g.arrangement.height / 2.).pos;
+        let dir = offset_vec(to - eye).normalize();
+        assert!((g.rail_fraction(1, eye, dir).unwrap() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_page_stands_upright_under_the_grip() {
         let g = gnomon();
-        // The anchor 0.6 m ahead and 0.5 m below the head; the tip 0.62 m above it.
-        assert!((g.anchor.pos - at([0.0, 1.1, -0.6])).length() < 1e-9);
-        assert!((g.tip() - at([0.0, 1.72, -0.6])).length() < 1e-9);
-        // The dial's face looks up and back toward the player; its nodes are nearer the player than its diameter.
-        let n = g.dial_pose().rot * DVec3::Z;
-        assert!(n.y > 0.7 && n.z > 0.4, "{n:?}");
-        let near =
-            g.dial_pose().moved(g.dial_pose().rot * px_local(node_px(Place::Hour(90.0)), DIAL_PX, g.dial_size()));
-        assert!((near.pos - Pos::ORIGIN).0[2] > -0.6 && (near.pos - Pos::ORIGIN).0[1] < 1.1, "{:?}", near.pos);
-        // The page: upright, facing the player, under the tip, its top below it.
-        let p = g.page.pose;
-        let top = (p.pos - Pos::ORIGIN).0[1] + g.page.size()[1] / 2.0;
-        assert!((top - (1.72 - PAGE_GAP)).abs() < 1e-9 && (p.pos - Pos::ORIGIN).0[2] > -0.6);
-        assert!((p.rot * DVec3::Z - DVec3::Z).length() < 1e-9);
+        let top = (g.page.pose.pos - g.anchor.pos).0[1] + g.page.size()[1] / 2.;
+        assert!((top - (g.arrangement.height - PAGE_GAP)).abs() < 1e-9);
+        assert!((g.page.pose.rot * DVec3::Y).abs_diff_eq(g.anchor.rot * DVec3::Y, 1e-9));
     }
 
     #[test]
@@ -909,9 +878,11 @@ mod tests {
         let eye = head().pos;
         let toward = |p: Pos| offset_vec(p - eye).normalize();
         assert_eq!(g.hit(eye, toward(g.tip())).map(|h| h.0), Some(Part::Grip));
-        assert_eq!(g.hit(eye, toward(g.page.pose.pos)).map(|h| h.0), Some(Part::Page(Some(10))));
+        // The 72 px heading puts the page centre in the gap above the first button.
+        assert_eq!(g.hit(eye, toward(g.page.pose.pos)).map(|h| h.0), Some(Part::Page(None)));
+        assert_eq!(g.hit(eye, toward(g.button_point(10).unwrap())).map(|h| h.0), Some(Part::Page(Some(10))));
         for n in &g.dial.nodes {
-            let p = g.dial_pose().moved(g.dial_pose().rot * px_local(node_px(n.place), DIAL_PX, g.dial_size())).pos;
+            let p = g.node_point(n.id).unwrap();
             assert_eq!(g.hit(eye, toward(p)).map(|h| h.0), Some(Part::Dial(Some(n.id))), "{}", n.label);
         }
         assert!(g.hit(eye, DVec3::Z).is_none(), "behind");
@@ -934,55 +905,34 @@ mod tests {
 
     #[test]
     fn the_dial_image_shows_hover_press_and_selection_and_is_cached() {
-        let d = dial();
-        let at_node = |img: &OverlayImage, id: u32| {
-            let p = node_px(d.nodes.iter().find(|n| n.id == id).unwrap().place);
-            // Inside the ring, off the glyph.
-            let (x, y) = (p[0] as u32 + 15, p[1] as u32 + 12);
-            img.rgba[((y * img.width + x) * 4) as usize]
-        };
-        let plain = dial_image(&d, None, None);
-        let hover = dial_image(&d, Some(2), None);
-        let press = dial_image(&d, Some(2), Some(2));
-        assert!(at_node(&hover, 2) > at_node(&plain, 2), "hover glows");
-        assert!(at_node(&press, 2) > at_node(&hover, 2), "a press glows more");
-        assert!(at_node(&plain, 3) > at_node(&plain, 2), "the open section glows");
         let mut g = gnomon();
-        let a = g.overlays((None, None), (None, false), Grip::Plain);
-        assert_eq!(a.len(), 4);
-        let b = g.overlays((None, None), (None, false), Grip::Hover);
-        assert!(Arc::ptr_eq(&a[0].image, &b[0].image), "same dial state: the same image");
-        assert!(!Arc::ptr_eq(&a[3].image, &b[3].image), "the grip shows its hover");
-        g.dial.selected = Some(4);
+        // Sample the fill between the slider glyph and the inner ring.
+        let at_node = |img: &OverlayImage| img.rgba[((58 * img.width + img.width / 2 + 26) * 4) as usize];
+        let mut draw = |hover, press, grip| g.overlays((hover, press), (None, false), grip);
+        let a = draw(None, None, Grip::Plain);
+        let b = draw(None, None, Grip::Hover);
+        assert!(a.len() <= 28);
+        assert!(a.iter().zip(&b).take(a.len() - 1).all(|(a, b)| Arc::ptr_eq(&a.image, &b.image)));
+        assert!(!Arc::ptr_eq(&a.last().unwrap().image, &b.last().unwrap().image));
+        let hover = draw(Some(2), None, Grip::Plain);
+        let press = draw(Some(2), Some(2), Grip::Plain);
+        let idx = a.iter().zip(&hover).position(|(a, b)| !Arc::ptr_eq(&a.image, &b.image)).unwrap();
+        assert!(at_node(&hover[idx].image) > at_node(&a[idx].image));
+        assert!(at_node(&press[idx].image) > at_node(&hover[idx].image));
+        g.dial.selected = Some(2);
         let c = g.overlays((None, None), (None, false), Grip::Plain);
-        assert!(!Arc::ptr_eq(&a[0].image, &c[0].image), "a new selection: a new image");
-    }
-
-    /// An alerted node gets a red ring and a broken red ring outside it; the others stay gold, and the alert is part of
-    /// the dial's state, so the cache draws it.
-    #[test]
-    fn an_alerted_node_is_ringed_in_red() {
-        let mut d = dial();
-        let red_at = |img: &OverlayImage, id: u32, r: f32| {
-            let p = node_px(d.nodes.iter().find(|n| n.id == id).unwrap().place);
-            // Below the node on the broken ring (90 degrees is down on the image, inside the lower arc).
-            let (x, y) = (p[0] as u32, (p[1] + r) as u32);
-            let i = ((y * img.width + x) * 4) as usize;
-            let (r, g) = (img.rgba[i] as i32, img.rgba[i + 1] as i32);
-            r > 120 && r - g > 60
-        };
-        let plain = dial_image(&d, None, None);
-        assert!(!red_at(&plain, 5, NODE_R + 12.0), "no alert: no red ring");
-        d.alert = Some(5);
-        let alerted = dial_image(&d, None, None);
-        assert!(red_at(&alerted, 5, NODE_R + 12.0), "the broken ring is red");
-        assert!(red_at(&alerted, 5, NODE_R), "the node's own ring is red");
-        assert!(!red_at(&alerted, 4, NODE_R + 12.0), "another node stays gold");
-        let mut g = gnomon();
-        let a = g.overlays((None, None), (None, false), Grip::Plain);
-        g.dial.alert = Some(5);
-        let b = g.overlays((None, None), (None, false), Grip::Plain);
-        assert!(!Arc::ptr_eq(&a[0].image, &b[0].image), "an alert is a new dial state");
+        assert!(at_node(&c[idx].image) > at_node(&a[idx].image));
+        g.dial.alert = Some(2);
+        let alert = g.overlays((None, None), (None, false), Grip::Plain);
+        let img = &alert[idx].image;
+        // The alert leaves a gap on the right. Hover has a continuous outer guide.
+        let centre = img.width / 2;
+        let alpha = ((50 * img.width + centre + 44) * 4 + 3) as usize;
+        assert!(hover[idx].image.rgba[alpha] > img.rgba[alpha]);
+        for y in [84, 94] {
+            let i = ((y * img.width + centre) * 4) as usize;
+            assert!(img.rgba[i] > img.rgba[i + 1] && img.rgba[i + 3] > 0, "alert ring {y}");
+        }
     }
 
     #[test]
@@ -992,10 +942,18 @@ mod tests {
         // In tan of the angle from the view's centre: the help strip covers below -0.38, the fps counter above 0.42.
         let (below, above) = (-0.36, 0.42);
         let eye = head().pos;
-        let d = g.dial_pose();
-        let corners = [[0.0, 0.0], [DIAL_PX[0] as f32, DIAL_PX[1] as f32], [0.0, DIAL_PX[1] as f32]];
-        let mut pts: Vec<Pos> =
-            corners.iter().map(|c| d.moved(d.rot * px_local(*c, DIAL_PX, g.dial_size())).pos).collect();
+        let mut pts: Vec<Pos> = g
+            .dial
+            .nodes
+            .iter()
+            .flat_map(|n| {
+                let p = g.node_point(n.id).unwrap();
+                [
+                    WorldPose { pos: p, rot: DQuat::IDENTITY }.moved(DVec3::Y * 0.03).pos,
+                    WorldPose { pos: p, rot: DQuat::IDENTITY }.moved(-DVec3::Y * 0.056).pos,
+                ]
+            })
+            .collect();
         pts.push(g.grip_pose().moved(DVec3::Y * GRIP_M / 2.0).pos);
         for p in pts {
             let v = offset_vec(p - eye);
@@ -1025,16 +983,20 @@ mod tests {
         let img = Arc::new(OverlayImage { width: 1, height: 1, rgba: vec![0; 4] });
         g.set_custom(Some(Box::new(Fake(img.clone()))));
         let o = g.overlays((None, None), (None, false), Grip::Plain);
-        assert!(Arc::ptr_eq(&o[2].image, &img) && o[2].size == [0.3, 0.2], "its image, at its size");
-        let top = (o[2].pose.pos - Pos::ORIGIN).0[1] + 0.1;
-        assert!((top - (1.72 - PAGE_GAP)).abs() < 1e-6, "its top under the tip");
+        assert!(
+            Arc::ptr_eq(&o[o.len() - 2].image, &img) && o[o.len() - 2].size == [0.3, 0.2],
+            "its image, at its size"
+        );
+        let top = (o[o.len() - 2].pose.pos - Pos::ORIGIN).0[1] + 0.1;
+        assert!((top - (1.825 - PAGE_GAP)).abs() < 1e-6, "its top under the tip");
         let eye = head().pos;
-        let at = |dy: f64| offset_vec(o[2].pose.moved(DVec3::new(0.0, dy, 0.0)).pos - eye).normalize();
+        let at = |dy: f64| offset_vec(o[o.len() - 2].pose.moved(DVec3::new(0.0, dy, 0.0)).pos - eye).normalize();
         assert_eq!(g.hit(eye, at(0.05)).map(|h| h.0), Some(Part::Page(Some(9))));
         assert!(matches!(g.hit(eye, at(-0.05)).map(|h| h.0), Some(Part::PageAt(p)) if p[1] > 0.5));
         g.set_custom(None);
         assert!(!g.has_custom());
-        assert_eq!(g.hit(eye, offset_vec(g.page.pose.pos - eye).normalize()).map(|h| h.0), Some(Part::Page(Some(10))));
+        let ray = offset_vec(g.button_point(10).unwrap() - eye).normalize();
+        assert_eq!(g.hit(eye, ray).map(|h| h.0), Some(Part::Page(Some(10))));
     }
 
     #[test]
@@ -1057,10 +1019,13 @@ mod tests {
         g.set_custom(Some(Box::new(Tall(img))));
         let o = g.overlays((None, None), (None, false), Grip::Plain);
         let room = a.height - 2.0 * PAGE_GAP;
-        assert!((f64::from(o[2].size[1]) - room).abs() < 1e-6, "{:?}", o[2].size);
-        assert!((f64::from(o[2].size[0]) / f64::from(o[2].size[1]) - 0.36 / 0.50).abs() < 1e-6, "its shape kept");
+        assert!((f64::from(o[o.len() - 2].size[1]) - room).abs() < 1e-6, "{:?}", o[o.len() - 2].size);
+        assert!(
+            (f64::from(o[o.len() - 2].size[0]) / f64::from(o[o.len() - 2].size[1]) - 0.36 / 0.50).abs() < 1e-6,
+            "its shape kept"
+        );
         let foot = g.anchor.pos;
-        let bottom = (o[2].pose.pos - foot).0[1] - f64::from(o[2].size[1]) / 2.0;
+        let bottom = (o[o.len() - 2].pose.pos - foot).0[1] - f64::from(o[o.len() - 2].size[1]) / 2.0;
         assert!(bottom >= PAGE_GAP - 1e-6, "its bottom stays above the foot: {bottom}");
         // A dial node is the dial's again.
         let eye = head().pos;
@@ -1085,13 +1050,14 @@ mod tests {
             };
             let natural = MenuPanel::dashboard(tall.clone(), g.page.pose, 1.0).size();
             g.set_page(tall);
-            let o = g.overlays((None, None), (None, false), Grip::Plain);
+            let overlays = g.overlays((None, None), (None, false), Grip::Plain);
+            let page = &overlays[overlays.len() - 2];
             let room = a.height - 2.0 * PAGE_GAP;
             assert!(natural[1] > room, "the test page is too tall: {natural:?}");
-            assert!((f64::from(o[2].size[1]) - room).abs() < 1e-6, "{:?}", o[2].size);
-            let shape = f64::from(o[2].size[0]) / f64::from(o[2].size[1]);
+            assert!((f64::from(page.size[1]) - room).abs() < 1e-6, "{:?}", page.size);
+            let shape = f64::from(page.size[0]) / f64::from(page.size[1]);
             assert!((shape - natural[0] / natural[1]).abs() < 1e-6, "its shape kept");
-            let bottom = (o[2].pose.pos - g.anchor.pos).0[1] - f64::from(o[2].size[1]) / 2.0;
+            let bottom = (page.pose.pos - g.anchor.pos).0[1] - f64::from(page.size[1]) / 2.0;
             assert!(bottom >= PAGE_GAP - 1e-6, "its bottom stays above the foot: {bottom}");
             let eye = head().pos;
             for n in &g.dial.nodes {
@@ -1110,20 +1076,21 @@ mod tests {
         let mut g = gnomon();
         let own = g.overlays((None, None), (None, false), Grip::Plain);
         let out = outline_overlays(&g.anchor, g.scale, &g.arrangement);
-        for (o, m) in out.iter().zip(&own[..2]) {
-            assert!((o.pose.pos - m.pose.pos).length() < 1e-9 && o.size == m.size, "on the owner's dial and gnomon");
+        for (o, m) in out.iter().zip([&own[1], &own[8]]) {
+            assert!((o.pose.pos - m.pose.pos).length() < 1e-9);
+            assert!(o.image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+            // Everything except the rim must be clear.
+            for (i, p) in o.image.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] > 0) {
+                let x = (i % 512) as f32 - 256.;
+                let y = (i / 512) as f32 - 256.;
+                assert!(x.hypot(y) > 246., "ink inside outline {p:?}");
+            }
         }
-        // The nodes sit on the rim, so check where each node's label and glyph inside the ring would be: blank.
-        let img = &out[0].image;
-        let at = |p: [f32; 2]| img.rgba[((p[1] as u32 * img.width + p[0] as u32) * 4 + 3) as usize];
-        for n in &g.dial.nodes {
-            let c = node_px(n.place);
-            assert_eq!(at([c[0], c[1] + NODE_R * 1.9]), 0, "no label at {:?}", n.place);
-        }
-        // And far less ink than the owner's dial: no node discs, glyphs, lattice or labels, only the rim lines.
-        let inked = |i: &OverlayImage| i.rgba.chunks(4).filter(|p| p[3] > 0).count();
-        assert!(inked(img) * 4 < inked(&own[0].image), "{} vs {}", inked(img), inked(&own[0].image));
-        assert!(img.rgba.chunks(4).any(|p| p[3] > 0), "the rim shows");
+        g.dial.selected = Some(2);
+        g.dial.alert = Some(5);
+        g.advance(HostTime(0), true);
+        let again = outline_overlays(&g.anchor, g.scale, &g.arrangement);
+        assert!(again.iter().zip(&out).all(|(a, b)| Arc::ptr_eq(&a.image, &b.image)));
     }
 
     /// Writes the dash's images, over the mock-ups' dark background, to `$PE_GNOMON_PREVIEW/*.png` for a look by eye.
@@ -1144,17 +1111,10 @@ mod tests {
             e.set_color(png::ColorType::Rgba);
             e.write_header().unwrap().write_image_data(&rgb).unwrap();
         };
-        save("dial", &dial_image(&dial(), Some(2), None));
-        let mut ms: Vec<f64> = (0..20)
-            .map(|i| {
-                let t = std::time::Instant::now();
-                std::hint::black_box(dial_image(&dial(), Some(1 + i % 7), None));
-                t.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        println!("dial_image over 20 states: min {:.2} ms, median {:.2} ms, max {:.2} ms", ms[0], ms[10], ms[19]);
-        save("gnomon", &gnomon_image());
+        let mut g = gnomon();
+        for (i, o) in g.overlays((Some(2), None), (None, false), Grip::Plain).iter().enumerate() {
+            save(&format!("layer-{i}"), &o.image);
+        }
         save("grip", &grip_image(Grip::Hover));
         let page = PanelSpec {
             left: false,

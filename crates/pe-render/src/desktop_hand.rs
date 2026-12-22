@@ -26,13 +26,15 @@
 //! - `discontinuity` is bumped when the hover depth jumps by more than 20 cm, so a jump is never read as a throw.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use glam::{DQuat, DVec3};
 use pe_seams::{
-    Hand, HandFeed, HandInput, HandSource, HostTime, Pos, RigPose, RigTransform, Shape, ViewFlags, ViewObject,
+    FrameView, Hand, HandFeed, HandInput, HandSource, HostTime, ObjectId, Pos, RigPose, RigTransform, Shape, ViewFlags,
+    ViewObject,
 };
 
+use crate::display::{DisplayFrame, DrawnObject};
 use crate::pose::{WorldPose, offset_vec, quat};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -265,6 +267,38 @@ fn grip_along(dir: DVec3) -> DQuat {
         .unwrap_or_else(|| (DVec3::NEG_Z - y * DVec3::NEG_Z.dot(y)).normalize());
     let z = x.cross(y);
     DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z)).normalize()
+}
+
+/// How far ahead the desktop hand looks for something to stop at, m: past its longest reach (`max_depth`).
+const LOOK_AHEAD: f64 = 60.0;
+
+/// What the desktop's ray may hit: the solids of the last picture, each where it was drawn.
+#[derive(Default)]
+pub struct Targets {
+    near: crate::near::Near,
+    view: Option<Arc<FrameView>>,
+    /// The objects that weren't at rest in it.
+    unrested: Vec<DrawnObject>,
+}
+
+impl Targets {
+    /// The picture just made: `frame`, of `view`.
+    pub fn drawn(&mut self, view: &Arc<FrameView>, frame: &DisplayFrame) {
+        self.near.follow(&view.objects);
+        self.view = Some(view.clone());
+        self.unrested.clone_from(&frame.objects);
+    }
+
+    /// Those the ray from `origin` along `dir` may hit within [`LOOK_AHEAD`], in no order.
+    pub fn ahead(&self, origin: Pos, dir: DVec3) -> Vec<Target> {
+        let Some(view) = &self.view else { return Vec::new() };
+        let moving = self.unrested.iter().filter_map(|d| Target::of_object(view.object(d.id)?, d.pose));
+        let at_rest = |id: &ObjectId| self.unrested.binary_search_by_key(id, |d| d.id).is_err();
+        let ahead = self.near.along(origin, dir.normalize_or(DVec3::NEG_Z), LOOK_AHEAD);
+        let resting = (ahead.iter().filter(|id| at_rest(id)))
+            .filter_map(|id| view.object(*id).and_then(|o| Target::of_object(o, WorldPose::of(o))));
+        moving.chain(resting).collect()
+    }
 }
 
 /// The nearest entry along the ray, as a distance from its origin: never 0, since a solid the origin is inside is

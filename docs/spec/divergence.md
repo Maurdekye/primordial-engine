@@ -181,10 +181,34 @@ flag [C].
 **Taking a world** (M2 F6). pe-diverge emits `Action::TakeWorld { from, at_least }`, the members to ask in order and
 the frame the image must be at or above (the episode's `since`, k; none after a recheck answered `NotKept`
 [@fable-reviewer]). pe-app runs it as a history fetch (4.5c, M2 A4): it asks each member in turn for an image at a
-signed frame at or below its take bound, `min(h, my live frame)`, waiting while that bound is below `at_least`. The
+signed frame at or below its take bound, my live frame, waiting while that bound is below `at_least`. The
 image is pulled as below and becomes a re-run job's base (`Replica::rerun_from_signed`), so my live world stays mine
-until the job swaps in. The swap is the take (`Diverge::world_taken`). Agreement is not re-based: a desync is the same
-set with different roots, so nothing in agreement's keeping is wrong. The episode then waits `t_settle` for my pairs to
+until the job swaps in. The swap is the take (`Diverge::world_taken`).
+
+**Agreement starts again from the world taken, in the tick it goes live** (M3 A8, 1c-4; `Sim::rebase_taken`). The image's
+frame is then the first the replica has any history of. An action stamped below it can still come, from a member that was
+away: agreement tells of it (`AgreeEvent::BelowBase`), and its history is fetched as a joiner's is (4.5c). Without the
+re-base nothing told of it, and this machine lacked that work for good.
+- *Not before the swap:* until then the live world still steps, and rolls back to, frames below the image.
+- *The image was at or above `kept_from` and the last base when it was asked for,* so what lies above it is in memory, or,
+  after a long re-run that `kept_from` has passed meanwhile, on disk (1f). What is linked stays linked (agreement.md 5, a
+  re-base in place).
+- *Nothing is re-run for it:* only frames whose entries differ are reported as changed, wherever `kept_from` is by then
+  (`Agreement::rebase_live`). Reported from its frame, a re-run longer than memory reaches back would start again as it
+  ends, for ever on a machine that is slow enough to need the take [@engine-architect].
+- *It takes one call on the simulation thread* (`SimStats::take_rebase_max_ns`; measured by pe-agree's
+  `measure_a_base_ahead_after_a_long_take`) [@design-reviewer]. Where the chains can't stay linked, which is rare, that call
+  is long, and the console says so and why.
+- *Without a member table* the job is dropped before it can go live.
+- *A kick or an admission that came in below the image after its heads were checked* would be forgotten there, since the
+  member table starts at the image. So the job is dropped, before the advance that could swap it in, and a world asked for
+  again (`Sim::check_taken_members`, `SimStats::takes_dropped`).
+- The same goes for a catch-up's take (replica.md, M2 S1), which asks below the settled frame, where nothing late comes.
+
+Tests: sim.rs `work_done_while_away_reaches_a_member_that_took_a_world_meanwhile` and
+`a_world_taken_that_lacks_a_late_kick_is_dropped`; pe-agree's node_tests/base_ahead.rs.
+
+The episode then waits `t_settle` for my pairs to
 compare in step at a newer frame: a rung-2 cure, with a bundle naming the sources. A take that fails at every member,
 or doesn't bring the pairs in step, leaves the episode standing (`TakeFailed`).
 
@@ -478,6 +502,15 @@ the replay evidence, section 6), then decides, in this order:
    desynced peers' world at any `n`, with no prompt. Such a machine also serves no state at or above that frame, so
    nobody takes a world lacking it [C, condition 3]; an ask with a lower bound below it is served a state below it
    (`hold_at` passes over the rest).
+   While a machine checks itself (step 1, or its physics self-test), an ask for a state above the last frame in step is
+   told `NotYet` (`Diverge::waits_for_check`), and so is one until the pairs have compared again after a check that
+   changed something; asks that stood then are dropped, so no hold begun on the wrong state answers them [V
+   `a_member_checking_itself_gives_no_world_yet`]. Two members that went wrong alike are in step with each other, so the
+   third, who is right, is the odd one out, and would take their world if its own check ended first. It keeps its world:
+   its fetch ends once nothing wants it, unless it has accepted an image [V pe-app's
+   `two_wrong_alike_correct_themselves_and_the_third_keeps_its_world`]. An asker waits 20 s in all at most
+   (`CHECKING_MOST`), below pe-app's `T_JOIN`; one with another member left to ask goes there at once. **Not covered:** a
+   world whose parts are already being pulled when the check starts still goes in, and the next comparison finds it.
    The same serving guard (not the self-check) covers entries a machine holds that its world lacks
    (`RerunStatus::lacked_from`: a joiner's late entries below its import, until its history fetch's swap brings them
    in; for good once it gave that fetch up with no member keeping the history). Its images are refused from the
@@ -604,14 +637,13 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   entry are offered first, each only if it is exactly the set its heads name (3.1, the same check as a signature's). The
   image then says what it leaves out, and whoever takes it notes that as lacked and gets it by its history fetch.
   Without this, nobody could join, jump to or take a world from a donor for as long as a long absence's re-run takes.
-  **It reaches only a joiner that asks early:** these keyframes go back no further than the donor's floor, 60 frames, and
-  a joiner asks at most 1 s past its `Admit`. One whose ask comes more than about 2 s after its `Admit` (a slow link, a
-  wait, a second donor) waits for the swap as before [@design-reviewer]; 1c-4's joiner part has to lift that.
+  **A joiner that asks late:** these keyframes go back no further than the donor's floor, 60 frames, and a joiner asks at
+  most 1 s past its `Admit`. So one that has the donor's merge report (4.5d) asks it for its newest state instead
+  (`Joiner::set_merging`) [@design-reviewer].
   For a shorter one the asker waits, as before: the wait costs less than the fetch. Whoever took such an image serves
-  none above what it lacks until it has it. A joiner that took one fetches everything since the late entry, every
-  author's, at the ordinary rate: it is in step only about as long after it joins as the span it lacks. Until a joiner
-  takes the merged world in one piece instead (1c-4), no release has this exception: `SERVE_OVER_LATE` switches it off
-  [@engine-architect]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
+  none above what it lacks until it has it. A joiner that took one waits for the merged world (4.5d). Without that it would fetch everything
+  since the late entry, every author's, at the ordinary rate, and be in step only about as long after it joins as the
+  span it lacks; so `SERVE_OVER_LATE` is off in any release without 4.5d [@engine-architect]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
   so the driver serves each ask (`serve_image`, which names it) before it takes the next one; otherwise the earlier
   ask's root is no longer held and `serve_image` refuses it `NotHeld`, which fails safe [@fable-reviewer]. pe-app adds each head's
   chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`
@@ -627,9 +659,12 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   `image_refused`, `images_imported` and `image_failures` count it (7).
 - **How it ends** (`Diverge::image_events`): `Imported { frame, root }`; `ImportFailed` with `RootMismatch` (the image
   isn't the signed one: the donor's fault, never re-descended, since the joiner holds nothing to trust) or a local
-  error; or `Lost`: the donor's parts stopped coming (silent past 4.2's waits, `NotHeld`, busy past `n_busy_max`, or
-  parts that failed their proofs, a physics image's check included), the donor's fault too; a line switch or a root
-  key on another line ends the pull as `Lost` as well. pe-app asks the next donor after either donor's fault. A
+  error; or `Lost { why }`: the donor's parts stopped coming. `why` is `Silent` (past 4.2's waits), `NotHeld`, `Busy`
+  (past `n_busy_max`), `BadParts` (parts that failed their proofs, a physics image's check included: the donor's fault)
+  or `Dropped` (the pull ended on the joiner's side). pe-app asks the next donor after any of them. A donor lost as
+  `Silent` or `NotHeld` may only have frozen for a while, so a join or a history fetch asks it again, the other donors
+  left first, until `T_join` (30 s) from about when it went silent: with two players the only sender's freeze of a few
+  seconds doesn't end the join. A world taken gives it up (its ladder has fallbacks of its own). A
   `PhysicsCheck` after every proof passed can also be the joiner's own: if every donor ends that way, pe-app says the
   fault may be its own rather than blaming them all [I, @fable-reviewer].
 - **Messages** (tags 15-17 within repair-lane version 3, as 4.5b's): `ImageAsk`, `ImageAt` (the signature, opaque, and
@@ -652,6 +687,67 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   `a_history_fetch_s_pull_bases_a_re_run_job_and_never_imports` (the member's line lacks a push the donor holds; the
   pull ends `Imported` with the member's frame its own, the job swaps in, and both end alike).
 
+### 4.5d A joiner takes the merged world (M3 A8, 1c-4)
+
+While members merge a long absence, a joiner gets in at once with a world that lacks the absent player's work (4.5c). That
+work then reaches it below the frame its world started from. It waits for a member that has merged it and takes that
+member's world, instead of fetching the history of everyone since and running it all again.
+
+- **The report** (`Msg::Merging`, tag 18; `merging::MergeRow`; pe-app `merging.rs`). A member whose live world lacks part of a
+  chain, from an action 10 s or more below its present, tells every present member: the chain, the first and last action
+  numbers lacked, `have` (how far it holds the chain without a hole), how many are still to come, how many frames the
+  re-run has to go, how often that has started again, and the chain's membership entries among those lacked, as signed. The
+  states are `Receiving`, `Rerunning`, `Done { at }` and `Cant` (the re-run was lost). `Done` comes a second after the live
+  world has it, when a state above the swap can be served, and is repeated for a minute; with `have` below the last number
+  it means all there is, of a chain whose author stopped half-way 30 s ago. A report goes once a second, and at once on a
+  change of state or to a new member. What a member lacks below its own import, or below a world it took, is no merge, and isn't reported.
+  A report is unsigned and decides nothing that has to agree between machines.
+- **The hold** (`merging::Holds`). An action below the base (`BelowBase`) is fetched as history unless a present member's
+  report covers its chain. For one 10 s or more below, the first report is waited for up to 2 s. While a chain is held, nobody is asked
+  for it (`Agreement::hold_fetch`): the player who was away has a thin upload, and the members that merge need it.
+  - *Fresh* means nearer the end: a row counts for 30 s after its (still to come, still to go) last reached a new low. The low
+    starts again when the chain's end grows or the re-run starts again.
+  - *The limit* is set when the hold begins: as long as the span lacked, at least 30 s. A re-base or a low that starts again
+    never moves it.
+  - *A fetch for another member's action* that moves the base below the held action ends the hold: the joiner then has the old
+    state, and asks for the chain as anyone does.
+- **The take.** Members that say `Done` are asked, those with every held chain first, in one round each 10 s. The bound is the settled frame with the
+  held chains left out, and members silent for 3 s with them, less 1 s for the joiner's own last actions to reach the donor, taken down to the cut
+  grid. (An ask keeps its bounds, and a donor answers "not yet" while no grid frame lies between them: with a bound off the grid the joiner
+  asked for a span of a few frames for 30 s a donor.) A member that says `Done { at }`
+  is asked once the bound has reached `at`, and for a world from there up: its older states are the line its re-run replaced. The image's signed heads decide,
+  never the report: it needs at least one held chain to its end, and everything else the joiner holds below its frame. The
+  end is the last action number known; once nothing has come in for 30 s at any reporter, the most any of them has. A
+  member whose image falls short isn't believed for that chain until its row changes. The world becomes a re-run job's base
+  as any world taken, and agreement starts again from it (4.2); chains it lacks are told of again and stay held.
+- **The last round.** At the limit, or with no fresh row, every present member is asked once for such a world: one that had
+  the work all along never reported it. If none has it, the history is fetched as before. With no frame to ask at just
+  then, the round waits for one, up to 10 s.
+- **A kick the joiner only hears of.** The joiner hasn't the entry, so its world still counts the kicked player. A report's
+  membership entries, each checked against its author's signature, hold it back: from the lowest one's stamp up it signs
+  nothing and serves nothing (`Replica::hold_members_from`), whether or not the kick will count. It works out itself whom
+  they take out, with the fold's rules and its own present table, and neither asks those players nor counts their reports: a
+  kick by someone who may not kick takes out its author. That trial only chooses whom to ask; the fold decides once the
+  entry is in. The hold ends when the world has the entry, or when no present member's report names it and nobody vouches
+  for it.
+  - *Anyone can make up a player, and a kick by it* [@design-reviewer]. So an entry counts only where the joiner needs a
+    report to know of it: stamped below its base, or on a chain it holds back. Who was there before the entry's frame goes
+    by none, so a made-up one never keeps anybody from joining (`Holds::settle_members`).
+  - *Nobody else vouches for it:* then it counts for the span from the entry to the base, at least 30 s and at most
+    10 minutes, once for each reporter and never again while that one is present. The price: a later honest kick that only
+    this reporter tells of doesn't count, and if the joiner signs over it, the repair puts that right. Vouched for means (`Agreement::vouched`): its author, a present
+    member, announced it, or a present member's receipts reach it that isn't the only one to report it.
+  - Only what each member's newest report names is kept, and a member's reports are read four times a second at most.
+  - A silent member that still counts as present and vouches for the entry can keep the joiner from signing for long: it
+    then signs too little, never something wrong [@engine-architect].
+- **What the joiner's player reads** (`crate::arriving` in pe-app; @gnosarium-ux's words): "Some of what Ann did while away
+  isn't here yet. Things may jump when it arrives.", once for 10 s, if the wait still goes on 3 s after they are in; and "What
+  Ann did while away is here now." for 6 s as the world with it comes in, or once the game's own message there is gone, if they read the first. Two are named, of more one
+  and how many others. No number says how long it takes. A history fetch in its place counts as the same wait, for
+  everybody whose work it brings, until this member has merged it; one that comes to nothing says neither line. The players who
+  merge read nothing. Today only players at the window read these lines: the headset doesn't draw the status line.
+- [I: none of this has run yet.]
+
 ### 4.6 A member that can't keep real time
 
 M1's resync at the newest final cut went with the vote, and is not rebuilt [C]: a slow member keeps
@@ -660,13 +756,13 @@ stalls far behind rebases on a newer signed image (S1, after the rekey; @item:pr
 A4 scope).
 
 **The jump to the present** [the user's ruling (b), 2026-12-18 13:03Z: the view skips forward at about 10 s behind,
-and a "catch up" button is always there; plan reviewed by @engine-architect and @fable-reviewer;
+with a manual control now shown only while behind per the 2026-12-19 dash ruling, app.md 4.1f,
 @ticket:primordial-engine/slow-member-s-jump-to-the-present-a-machine-that]. Since F6 a slow member holds no one else,
 but nothing brought it back while it stayed slow: the M1 laptop's recording was 250 s behind. pe-app's
 `Sim::jump_check` runs each tick:
 
 - **When.** The live frame is `JUMP_LAG` (10 s) behind the present, counted again from the last jump, or the player
-  pressed "catch up" (`Sim::catch_up_now`; the Sessions page's button, app.md 4.1f, which answers every press).
+  pressed "catch up" (`Sim::catch_up_now`; the fixed dash control, app.md 4.1f, which answers every press).
   Never while leaving, while joining, beside a history fetch, a take, a waiting take or another image fetch. A failed
   or empty one is tried again after `JUMP_RETRY` (5 s).
 - **What.** A signed image of the others' world (4.5c's fetch, `Joiner::take`), asked of the present members in turn,
@@ -1241,11 +1337,12 @@ differently into someone's later push. That is the guarantee r5 gave too.
   whole candidate set while recording, even when it stops at the first match. Otherwise B's second claim under the
   same object would refuse the re-apply after the first was put back;
 - it also holds **the settings rows a check compares against** [I, design-reviewer]: the reach and speed limits
-  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, the tombstones table's `TooLarge`,
+  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, `TooManyScripts`, the tombstones table's `TooLarge`,
   `TooDeep`'s depth limit), and the settings and roles rows behind `Protected` and `NoPermission`. If B changed one in the gap, a
   final verdict can differ, and only that row explains it;
-- two reads are **counts**, not objects: the world's shape count (`TooManyShapes`) and the tombstones table's size
-  (`TooLarge` when the table would grow past the record limit) [V, pe-world apply.rs; @world-model]. The read set
+- three reads are **counts**, not objects: the world's shape count (`TooManyShapes`), its number of scripts
+  (`TooManyScripts`, logic.md 4.4) and the tombstones table's size (`TooLarge` when the table would grow past the record
+  limit) [V, pe-world apply.rs; @world-model]. The read set
   names them as counts, and 9.3 treats them separately. pe-world has no per-author claim cap; one added later joins
   them;
 - an entry's **write set** is what it wrote. The report's hints use it (9.3).
@@ -1443,7 +1540,7 @@ refuses; structure is under the same rule as holds and preconditions (9.3, unwit
 
 A put-back object can land inside a body B moved there. Physics separates them in the next step.
 
-**Counts** (`TooManyShapes`, and the tombstones table's `TooLarge`) and **the existence of a W-only object** cannot be
+**Counts** (`TooManyShapes`, `TooManyScripts`, and the tombstones table's `TooLarge`) and **the existence of a W-only object** cannot be
 put back. **The verdict is imposed both ways** [C 11-28]:
 - an entry in both copies that a cap refused in `O` is refused in `W` too, even if B's deletes made room;
 - one a cap let pass in `O` passes in `W`, decided with `O`'s count, even if B's creates filled the cap.

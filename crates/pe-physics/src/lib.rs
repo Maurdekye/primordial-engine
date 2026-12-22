@@ -54,11 +54,12 @@ pub use config::{
 };
 pub use coupling::{Bounds, CouplingCosts, CouplingState, Couplings, ShapeMove, SuspendedCouplings};
 pub use desc::{BodyDesc, BodyKind, Geometry, ShapeDesc, limits};
-pub use digest::BodyDigest;
+pub use digest::{BodyDigest, digests_taken};
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
 pub use grouped::{
-    GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, ReachDecision, ReachRestore, SavedGroup, Written,
+    GROUPED_MIN_RESTING, GroupSum, GroupedCounts, GroupedImage, Groups, Keyframe, ReachDecision, ReachRestore,
+    RestingCheck, RestoreCounts, SavedGroup, Written,
 };
 pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
@@ -70,8 +71,8 @@ pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};
 pub use selftest::{SELF_TEST_DT, SELF_TEST_FRAMES, SelfTestDigest, self_test_digest};
 pub use world::{
-    GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, WriteBack, check_hull,
-    hull_vertices,
+    Carried, GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, Rider, WriteBack,
+    check_hull, hull_vertices,
 };
 
 /// Sends Box3D's warnings (the narrow phase's complex-mesh warning) to `sink` instead of standard error: pe-app's

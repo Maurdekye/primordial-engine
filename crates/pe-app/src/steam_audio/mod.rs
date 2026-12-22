@@ -20,6 +20,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use pe_app::hidden::Hidden;
 use pe_render::counters::{Histogram, Summary};
 use pe_render::pose::WorldPose;
 use pe_render::present::Presenter;
@@ -43,6 +44,8 @@ pub(crate) struct PublishAudio {
     report: Arc<StreamCounters>,
     mouths: voicemix::Mouths,
     world: worldsound::Tap,
+    /// Whose sound files stay silent.
+    hidden: Hidden,
 }
 
 impl PublishAudio {
@@ -54,6 +57,7 @@ impl PublishAudio {
             report: self.report.clone(),
             mouths: self.mouths.clone(),
             world: self.world.clone(),
+            hidden: self.hidden.clone(),
         }
         .attach(presenter);
     }
@@ -113,8 +117,9 @@ impl AudioTrial {
         self.voice.take()
     }
 
-    pub(crate) fn publisher(&self) -> PublishAudio {
-        self.publish.clone()
+    /// What a presenter publishes to, leaving out the sound files of whoever `hidden` hides.
+    pub(crate) fn publisher(&self, hidden: Hidden) -> PublishAudio {
+        PublishAudio { hidden, ..self.publish.clone() }
     }
 
     fn start(path: &Path, log: &mut Option<File>, headless: bool) -> Result<Self, Box<dyn Error>> {
@@ -169,6 +174,7 @@ impl AudioTrial {
             report: Arc::default(),
             mouths,
             world: tap,
+            hidden: Hidden::new(pe_app::settings::Settings::in_memory()),
         };
         let counters = publish.report.clone();
         let callback = Callback {
