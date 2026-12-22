@@ -23,9 +23,10 @@ opened or joined. Nothing needs installing; the kit uses its own copy, never ano
 Optional, without the headset: `./run.sh --headless --seconds 20` checks that the program starts on this machine.
 Send the logs back afterwards (below).
 
-The game starts in your home. The test course (which has the spawn panel) and the tower game open from the menu, on
-the page that lists domains: press **Open** beside one, then press it again. Each starts fresh every time, and nothing
-you do there is saved. Your home is saved first, and is as you left it when you go back.
+The game starts in your home. The left controller's menu button opens the menu; in the window, it's **Tab**. The test
+course (which has the spawn panel) and the tower game open from the menu, on the page that lists domains: press **Open**
+beside one, then press it again. Each starts fresh every time, and nothing you do there is saved. Your home
+is saved first, and is as you left it when you go back.
 **To play with a friend,** meet in the test course. To have them in your home, go there, switch **Private** off (menu,
 **Domains**, **Access**), let them join, and switch it on again. They stay invited. Your home
 takes only players on your own networks (Tailscale counts), unless you set **Network** to Anyone there.

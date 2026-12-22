@@ -1,6 +1,6 @@
 //! The friend test's menu (S3; @item:primordial-engine/friend-test-xr-eng-s-slices-vr-pointers-menu-and): open at
-//! launch, toggled by a controller's menu button, the wrist button or the window's Tab key, and aimed at with a
-//! pointer (xr.md 5.7) or the mouse.
+//! launch, but closed when the game starts in the home ([`Menu::closed`]), toggled by a controller's menu button, the
+//! wrist button or the window's Tab key, and aimed at with a pointer (xr.md 5.7) or the mouse.
 //!
 //! - **Option (D)** (@coordinator-opus): pe-app is always in a session. With no session flag it opens
 //!   its own; New session and Join relaunch the process (`Relaunch`), at the very end of this one, after VR has shut
@@ -322,6 +322,8 @@ pub struct Menu {
     role: Role,
     host: Box<dyn MenuHost>,
     open: bool,
+    /// The status line, while it says that the menu, not opened yet, has why the home didn't open ([`Menu::closed`]).
+    unread: Option<std::sync::Arc<pe_render::notices::StatusLine>>,
     /// The dash, placed in front of the head when the menu opens.
     dash: Option<Gnomon>,
     /// The open section.
@@ -452,6 +454,10 @@ const VOICE_STEP: i64 = 10;
 const DRAG_DEADBAND_M: f64 = 0.002;
 /// A ray that meets nothing is drawn this long (metres at a rig scale of 1).
 const RAY_LEN: f64 = 2.0;
+/// [`HOME_UNOPENED`]'s name among the status line's warnings.
+const UNOPENED: &str = "home unopened";
+/// What the world says while a menu that started closed has why the home didn't open.
+const HOME_UNOPENED: &str = "My Domain couldn't be opened. Open the menu to see why.";
 /// How long a first press of Quit or Join waits for the second, in seconds.
 pub const CONFIRM_S: u64 = 10;
 /// What Join's first press says in-game (app.md 4.1): nothing restarts, and VR stays on.
@@ -540,6 +546,7 @@ impl Menu {
             role,
             host,
             open: true,
+            unread: None,
             dash: None,
             section: Section::Sessions,
             configuration: Configuration::Sound,
@@ -1339,8 +1346,22 @@ impl Menu {
         }
     }
 
+    /// The menu starts closed: the game starts in the home (the user, 2026-12-01: "no prompts, no ui, nothing"). If the
+    /// home didn't open, the menu has why, so the status line says so until the menu is first opened.
+    pub fn closed(mut self, status: std::sync::Arc<pe_render::notices::StatusLine>) -> Menu {
+        self.open = false;
+        if self.host.sessions().is_some_and(|v| v.failure.is_some()) {
+            status.set_warning(UNOPENED, Some(HOME_UNOPENED));
+            self.unread = Some(status);
+        }
+        self
+    }
+
     fn toggle(&mut self) {
         self.open = !self.open;
+        if let Some(status) = self.unread.take() {
+            status.set_warning(UNOPENED, None);
+        }
         self.host.log(if self.open { "menu: opened" } else { "menu: closed" });
         if self.open {
             self.dash = None; // placed again in front of the head
@@ -1679,6 +1700,7 @@ impl Ui for Menu {
         } else if !input.typed.is_empty() {
             self.type_sessions(&input.typed);
         }
+        out.menu_open = self.open;
         out.text = self.keyboard && self.sessions_shown() && self.sessions_page.focused();
         if self.section == Section::MyDomain {
             for uv in points {
@@ -3369,6 +3391,45 @@ mod tests {
 
     /// Ten mechanical layers, three stations, mic and close, the page and the grip.
     const DASH: usize = 10 + 3 + 2 + 3 + 5; // including the central proof and two guides per panel
+
+    /// (The user, 2026-12-01: "no prompts, no ui, nothing") Started in the home, the menu is closed: nothing is drawn but
+    /// its wrist button, and a click meets nothing. The first frames may come before the headset is tracked or on a
+    /// head; opened later, the menu stands in front of the head as it is then. Red with the menu left open.
+    #[test]
+    fn a_menu_that_starts_closed_opens_in_front_of_the_head_as_it_is_then() {
+        let (m, log) = opener(Err("x".into()), true);
+        let status = std::sync::Arc::new(pe_render::notices::StatusLine::default());
+        let mut m = m.closed(status.clone());
+        let mut desk = input(Some(at([0.0, 1.2, -1.0])), 1, false, true);
+        desk.head.pos = Pos::ORIGIN;
+        let out = m.frame(&desk);
+        assert!(!m.is_open() && m.dash.is_none() && out.overlays.len() < DASH, "closed at the start");
+        assert!(!out.took[1] && !out.menu_open, "the click is the world's");
+        assert_eq!(status.get(), None, "nothing to tell");
+        let worn = input(None, 0, true, false);
+        assert!(m.frame(&worn).menu_open && m.is_open());
+        let anchor = m.dash.as_ref().expect("the dash").anchor.pos;
+        let front = Gnomon::anchor_at(&worn.head, Gnomon::default_rel(&Arrangement::VR), 1.0).pos;
+        assert!((anchor - front).length() < 1e-6, "in front of the head, not of the desk: {anchor:?}");
+        assert!(calls(&log).is_empty());
+    }
+
+    /// A home that didn't open is told with the menu closed too, in VR as in the window: the status line says that the
+    /// menu has why, for as long as the menu wasn't opened. Red with nothing said.
+    #[test]
+    fn a_closed_menu_says_that_the_home_didnt_open_until_it_is_opened() {
+        let (m, _, view) = in_game(Err("x".into()));
+        view.lock().unwrap().failure = Some("My Domain couldn't be opened, because the disk is full.".into());
+        let status = std::sync::Arc::new(pe_render::notices::StatusLine::default());
+        let mut m = m.closed(status.clone());
+        for _ in 0..3 {
+            m.frame(&input(None, 0, false, false));
+            assert_eq!(status.get().as_deref(), Some(HOME_UNOPENED));
+        }
+        m.frame(&input(None, 0, true, false));
+        assert_eq!(status.get(), None, "the menu says it now");
+        assert!(m.spec(1_000).lines.iter().any(|l| l.contains("the disk is full")));
+    }
 
     #[test]
     fn a_click_presses_the_button_the_ray_points_at_and_the_toggle_closes_the_menu() {

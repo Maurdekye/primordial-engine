@@ -31,9 +31,10 @@ In PowerShell, in this folder:
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ```
 
-It starts in your home, in VR, with the menu open. The test course and the tower game open from the menu, on the page
-that lists domains: press **Open** beside one, then press it again. Each starts fresh every time, and nothing you do
-there is saved. Your home is saved first, and is as you left it when you go back.
+It starts in your home, in VR. The left controller's menu button opens the menu; in the window, it's **Tab**. The test
+course and the tower game open from the menu, on the page that lists domains: press **Open** beside one, then press it
+again. Each starts fresh every time, and nothing you do there is saved. Your home is saved first, and is as you left it
+when you go back.
 
 **To play with a friend,** open the test course first. There are no invite codes any more:
 the friend joins by this PC's **address**. Over Tailscale that's this PC's tailnet IP (`tailscale ip -4` prints it;

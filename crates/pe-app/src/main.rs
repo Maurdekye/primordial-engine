@@ -93,6 +93,8 @@ impl EffectSink for LogEffects {
 #[derive(Clone)]
 struct MenuSeed {
     role: pe_app::menu::Role,
+    /// The game starts in the home: the menu starts closed, and this line says when it has something to tell.
+    closed: Option<Arc<StatusLine>>,
     files: std::path::PathBuf,
     asker: session::Asker,
     link_notes: pe_app::leave::LinkNotes,
@@ -130,7 +132,11 @@ impl MenuSeed {
                 host
             }
         };
-        Box::new(pe_app::menu::Menu::new(self.role, Box::new(host)))
+        let menu = pe_app::menu::Menu::new(self.role, Box::new(host));
+        Box::new(match self.closed {
+            Some(status) => menu.closed(status),
+            None => menu,
+        })
     }
 }
 
@@ -141,6 +147,7 @@ impl MenuSeed {
 fn with_fps(
     menu: Option<Box<dyn pe_render::menu::Ui>>,
     data: &std::path::Path,
+    status: &Arc<StatusLine>,
 ) -> Option<Box<dyn pe_render::menu::Ui>> {
     let data = data.to_path_buf();
     // Read again for each copy: the player may have allowed or forgotten a folder since.
@@ -149,7 +156,7 @@ fn with_fps(
     let index = pe_app::index::IndexUi::new(menu);
     let archive = pe_app::archive::ArchiveUi::new(Some(Box::new(index)));
     let media = pe_app::mediaui::MediaUi::new(Some(Box::new(archive)), hidden(), Some((meshes().clone(), save)));
-    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(media)))))
+    Some(Box::new(pe_app::fps::FpsUi::new(Some(Box::new(media))).with_status(status.clone())))
 }
 
 /// The menu's role for a session's.
@@ -1119,7 +1126,7 @@ fn main() {
     // On a thread with a stated stack: a debug build's start is deeper than Windows' 1 MB main thread.
     let first = session::start_first(&spec, &kept, &first_start, ends).unwrap_or_else(|e| fail(&e.to_string()));
     let display_delay = first.display_delay;
-    let first_role = first.role.clone();
+    let (first_role, in_home) = (first.role.clone(), first.in_home());
     let manager = session::Manager::spawn(spec, kept, first)
         .unwrap_or_else(|e| fail(&format!("the session manager did not start: {e}")));
     let asker = manager.asker();
@@ -1132,6 +1139,7 @@ fn main() {
     let data_dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
     let mut menu_seed = networked.then(|| MenuSeed {
         role: menu_role(&first_role),
+        closed: (in_home && !matches!(options.shared, Some(Shared::Join(_)))).then(|| status.clone()),
         files: pe_app::menu::files_dir(&identity),
         asker: asker.clone(),
         link_notes: link_notes.clone(),
@@ -1239,7 +1247,7 @@ fn main() {
                 shown: Some(display_lead.clone()),
                 ahead,
                 // The menu, with the frame-rate counter under the wrist button (pe_app::fps), menu or not.
-                ui: with_fps(menu_seed.clone().map(|s| s.ui(&console)), &data_dir),
+                ui: with_fps(menu_seed.clone().map(|s| s.ui(&console)), &data_dir, &status),
                 // The move feed the drawn rig turns with (locomotion L4c): pe-xr's MoveRing once L4a/L4b wire it, the
                 // same Arc the simulation samples.
                 // L4c: the sink's drawn rig reads the same ring the simulation does.
@@ -1372,7 +1380,7 @@ fn main() {
         captures: captures.clone(),
         // The menu, if VR didn't take it (a run in the window, or VR that ended), with the frame-rate counter at the top
         // of the window (pe_app::fps), menu or not.
-        ui: with_fps(menu_seed.take().map(|s| s.ui(&console)), &data_dir),
+        ui: with_fps(menu_seed.take().map(|s| s.ui(&console)), &data_dir, &status),
         moves: Some(desktop_moves),
         walk: Default::default(),
         on_frame: Some(pe_app::local_scripts::display_frame),

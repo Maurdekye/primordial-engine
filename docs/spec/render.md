@@ -712,9 +712,11 @@ advice). Only the local member's own **Input-class** entries: grabs, pushes and 
     "Resyncing…" shows above the other lines, until a view says `Agreed`.
   - **pe-app's status line** (`notices::StatusLine`, `Presenter::set_status`): a line pe-app keeps up while a state
     lasts, carried as `PresentedFrame::status`. The window shows it above the controls and the notices (section 9).
-    A second lasting line (`set_beside`: the tower game being prepared) shows after it, joined with " · ", and a note
-    (`note`) shows over both for its time.
-    M1's one use is a joiner's "Joining: catching up…". pe-app's VR sink places no text panel yet.
+    A second lasting line (`set_beside`: the tower game being prepared) shows after it, joined with " · ". A
+    warning (`set_warning`: something is wrong and the player could lose by not knowing) shows before it, by its name,
+    and a note (`note`) shows over them all for its time.
+    M1's one use is a joiner's "Joining: catching up…". pe-app's VR sink places no text panel yet: the headset shows the
+    warnings alone, on a label of pe-app's (app.md 4.1a).
 - **Dropped** (S2 v1.5, @coordinator-opus's ruling): an entry the replica stepped and a final cut left
   out arrives as `Outcome::Dropped { reason }` before `final_frame` passes its frame. It is told as a void, at once,
   in the void's words, and only once whether it comes as a record or as S3's `Voided`. A refusal of it already told

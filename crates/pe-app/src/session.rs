@@ -1253,6 +1253,11 @@ impl Running {
         self.sim.as_ref().map(SimThread::behind).unwrap_or_default()
     }
 
+    /// Whether it is the home, or what opened in the home's place.
+    pub fn in_home(&self) -> bool {
+        self.is_home
+    }
+
     /// How far the tower game's install is, on the machine that opened a tower world ([`crate::tower::Install`]).
     pub fn install(&self) -> Option<crate::tower::Install> {
         self.tower.as_ref().and_then(crate::tower::Installer::state)

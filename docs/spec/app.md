@@ -1211,7 +1211,8 @@ The friend test (@item:primordial-engine/friend-test-xr-eng-s-slices-vr-pointers
 from a menu instead of the console (crate::menu, on pe-render's panels, render.md 8.2).
 
 - **Option (D)** (@coordinator-opus): pe-app is always in a session. With no session flag, a run in
-  VR or in a window opens its own (`--open`) and the menu is open from the first frame.
+  VR or in a window opens its own (`--open`). The menu is open from the first frame, but closed when that session is the
+  home (4.1a, the default launch).
 - **In-game sessions** (@item:primordial-engine/pe-app-join-and-start-a-new-session-inside-the-r, design d3, approved
   by @design-reviewer): **New session**, **Join a session** and **Leave** change sessions inside the running process,
   so VR and the window stay up. crate::session's manager thread owns the running session: its port and pe-net
@@ -1407,6 +1408,11 @@ the user's rulings, 11-27; @coordinator-opus).
   headless run keeps the ball pit, as the scripts expect; there `--preset home|ball-pit|plane|tower|gym` chooses. A run
   in VR or in a window takes only the home and the gym (the physics-based player's test world, which a person has to
   try and no menu lists), and names the menu for the others (`preset_refusal`).
+  The menu starts closed when the game starts in the home (the user, 12-01: "no prompts, no ui, nothing"). If the home
+  didn't open, the menu has why, and until it is opened the window's status line says so: "My Domain couldn't be
+  opened. Open the menu to see why." In the headset, which draws no status line yet, a small label at the upper edge of
+  the view says it (crate::fps), never in front of an open menu. Every other start opens the menu, as a `--join`, which
+  it shows.
 - **Safe mode** (`--safe-mode`; the user, 12-01: "a version of the default home world with nothing in it … so nothing
   is lost"): every session this run opens is the courtyard as shipped, without the player's objects, in the default avatar
   whatever avatar the player has chosen (there is only the default one today), Private, and not
@@ -1476,7 +1482,7 @@ the user's rulings, 11-27; @coordinator-opus).
   know or in a layout it can't read, isn't damaged. When the pick comes to one, the home doesn't open, and nothing in its
   folder is written, renamed or replaced.
   - **The built-ins start in its place**, at the process's start as after New session, a Leave or a failed join. The
-    menu, open from the first frame, says that a newer version saved My Domain, that nothing in it was changed and that
+    menu says from the first frame that a newer version saved My Domain, that nothing in it was changed and that
     updating the game opens it. Joining works from there.
   - **The My Domain page** says it can't be shown and why, for as long as it is so, instead of showing an empty home.
   - **Every save checks again** just before it writes, behind the lock: a session that finds a later version's home there

@@ -23,7 +23,7 @@
 //!   already seen, from a late entry re-run in, tells nothing new. The player was told, or not, at its frame's
 //!   finality; a late line long after would read as noise.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,8 @@ use crate::scene::{Overlay, OverlayImage};
 pub struct StatusLine {
     /// [`StatusLine::set`]'s line.
     line: Mutex<Option<String>>,
+    /// [`StatusLine::set_warning`]'s by their names, shown before it.
+    warnings: Mutex<BTreeMap<&'static str, String>>,
     /// [`StatusLine::set_beside`]'s, shown after it.
     beside: Mutex<Option<String>>,
     /// [`StatusLine::set_override`]'s.
@@ -73,6 +75,23 @@ impl StatusLine {
         put(&self.beside, text);
     }
 
+    /// A warning that lasts, shown before the other lasting lines and hiding none: something is wrong and the player could
+    /// lose by not knowing. Each has a `name` of its own, by which `None` takes it down. The headset shows these too
+    /// ([`StatusLine::warnings`]).
+    pub fn set_warning(&self, name: &'static str, text: Option<&str>) {
+        let mut all = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
+        match text {
+            Some(t) if all.get(name).is_some_and(|was| was == t) => {}
+            Some(t) => drop(all.insert(name, t.to_string())),
+            None => drop(all.remove(name)),
+        }
+    }
+
+    /// The warnings up now.
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+    }
+
     /// A line that shows in place of [`StatusLine::set`]'s while it is up (pe-app's session change: its steps, over
     /// what the leaving simulation still says); `None` takes it down.
     pub fn set_override(&self, text: Option<String>) {
@@ -92,7 +111,8 @@ impl StatusLine {
             note.as_ref().map(|(text, _)| text.clone())
         };
         let lasting = || {
-            let lines: Vec<String> = [&self.line, &self.beside].into_iter().filter_map(read).collect();
+            let mut lines = self.warnings();
+            lines.extend([&self.line, &self.beside].into_iter().filter_map(read));
             (!lines.is_empty()).then(|| lines.join(" · "))
         };
         read(&self.over).or_else(note).or_else(lasting)

@@ -502,6 +502,8 @@ pub struct UiOutput {
     /// A text field has the keyboard: from the next frame the window sends its keys as [`UiInput::typed`] instead of
     /// its controls (no walking, flying or shortcuts while the player types; Tab still toggles the menu).
     pub text: bool,
+    /// The menu is open: nothing may stand in front of it.
+    pub menu_open: bool,
 }
 
 /// A caller's UI over the menus: pe-app's.
