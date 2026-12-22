@@ -17,18 +17,20 @@
 //!
 //! One-shot effects (D6) are in [`crate::effects`]. The capture bypasses this layer: it draws simulated poses.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use glam::{DQuat, DVec3};
 use pe_seams::{
-    EffectKind, Frame, FrameView, Hand, HostTime, MemberKey, ObjectId, Pos, RigTransform, ViewFlags, ViewObject,
+    EffectKind, Frame, FrameView, Hand, HostTime, MemberKey, ObjectId, Pos, RigTransform, ViewFlags, ViewHas,
+    ViewObject, ViewObjects,
 };
 
 use crate::camera::ViewVolume;
 use crate::drawn_time::{DrawnTime, extrapolate, resolve, resolve_head};
+use crate::near::Near;
 use crate::pose::{WorldPose, angle_of, offset_vec, rig_to_world};
 use crate::{DisplayHand, LocalPresentation};
 
@@ -209,7 +211,7 @@ pub struct DisplayCounters {
     /// The largest offset ever applied to an own hand or a held object, in metres (or radians at the bounding
     /// radius): must be exactly 0.
     pub own_error: f64,
-    /// Drawn against target, objects in view: the largest, and the sum and count for a mean.
+    /// Drawn against target, objects in view that aren't at rest: the largest, and the sum and count for a mean.
     pub visible_error_max: f64,
     pub visible_error_sum: f64,
     pub visible_samples: u64,
@@ -281,11 +283,11 @@ struct ObjState {
     own: bool,
     last_drawn: Option<WorldPose>,
     pending: Vec<Pending>,
-    /// In contact with an own hand in the newest view; and a first contact `frame` has yet to measure. An object the
-    /// next `frame` doesn't draw keeps it, and is measured when it is next drawn, at that pose: rare, and accepted
-    /// (@shader-reviewer's nit on 197fc122).
-    in_contact: bool,
+    /// A first contact with an own hand that `frame` has yet to measure. An object the next `frame` doesn't draw keeps
+    /// it, and is measured when it is next drawn, at that pose: rare, and accepted (@shader-reviewer's nit on 197fc122).
     contact_new: bool,
+    /// The newest view in which it differed from the view before ([`DisplayLayer::taken`]).
+    changed: u64,
     /// While held by an own hand and drawn there (D4): that hand and the object's grip offset in it, as last drawn.
     grip: Option<(ObjectId, DVec3)>,
     /// The local player's own `Release` ended the hold in the newest view (D4's hand-off): `frame` measures the gap,
@@ -294,6 +296,17 @@ struct ObjState {
 }
 
 impl ObjState {
+    /// Whether nothing moves or changes how `o` is drawn from here on, while its views stay as they are.
+    fn rests(&self, o: &ViewObject) -> bool {
+        self.components.is_empty()
+            && self.cue.is_none()
+            && self.pending.is_empty()
+            && !(self.own || self.contact_new || self.hand_off)
+            && !is_own(o)
+            && o.linear_velocity == [0.0; 3]
+            && o.angular_velocity == [0.0; 3]
+    }
+
     fn offset(&self, now: HostTime) -> (DVec3, DQuat) {
         let mut p = DVec3::ZERO;
         let mut q = DQuat::IDENTITY;
@@ -317,7 +330,17 @@ pub struct DisplayLayer {
     settings: DisplaySettings,
     /// Oldest first.
     history: VecDeque<Arc<FrameView>>,
+    /// The views taken into the history so far: the newest one's number.
+    taken: u64,
+    /// The objects that aren't at rest: whatever changed within the history, moves, is blended or cued, or is the local
+    /// player's. Every other object has no state here and is drawn where the newest view has it, so a frame costs what
+    /// is in here and a view what changed in it, however many objects rest (Isolation Invariance).
     objects: BTreeMap<ObjectId, ObjState>,
+    /// Every object keeps its state ([`DisplayLayer::let_none_rest`]).
+    none_rest: bool,
+    /// Where the newest view's objects are, and which of them an own hand touches there.
+    near: Near,
+    touched: BTreeSet<ObjectId>,
     /// Under (b): per object, the old timeline's pose at a corrected view, used in place of that view's pose.
     substitutes: BTreeMap<(ObjectId, Frame), WorldPose>,
     counters: DisplayCounters,
@@ -367,10 +390,43 @@ pub struct DisplayFrame {
     pub span: f64,
     /// The age of the newest frame view at the display time, in seconds.
     pub view_age: f64,
-    /// Sorted by id.
+    /// The objects that aren't at rest, sorted by id. Every other object of the view is drawn where the view has it:
+    /// [`DisplayFrame::object`] gives either.
     pub objects: Vec<DrawnObject>,
     /// The other players' heads, in the newest view's member order; never the local player's own.
     pub heads: Vec<DrawnHead>,
+}
+
+impl DisplayFrame {
+    /// How `id` is drawn in this frame, which was made from `view`. `None` if the view hasn't got it.
+    pub fn object(&self, view: &FrameView, id: ObjectId) -> Option<DrawnObject> {
+        let o = view.object(id)?;
+        Some(self.unrested(id).cloned().unwrap_or_else(|| DrawnObject::at_rest(o)))
+    }
+
+    /// `id`, if it isn't at rest.
+    pub fn unrested(&self, id: ObjectId) -> Option<&DrawnObject> {
+        self.objects.binary_search_by_key(&id, |d| d.id).ok().map(|i| &self.objects[i])
+    }
+
+    /// Every object of `view`, in id order. This goes over the whole world.
+    pub fn all(&self, view: &FrameView) -> Vec<DrawnObject> {
+        let mut own = self.objects.iter().peekable();
+        (view.objects.iter())
+            .map(|o| {
+                while own.next_if(|d| d.id < o.id).is_some() {}
+                own.next_if(|d| d.id == o.id).cloned().unwrap_or_else(|| DrawnObject::at_rest(o))
+            })
+            .collect()
+    }
+}
+
+impl DrawnObject {
+    /// `o`, where its view has it.
+    pub fn at_rest(o: &ViewObject) -> DrawnObject {
+        let pose = WorldPose::of(o);
+        DrawnObject { id: o.id, pose, target: pose, cue: None }
+    }
 }
 
 impl DisplayLayer {
@@ -378,7 +434,11 @@ impl DisplayLayer {
         DisplayLayer {
             settings,
             history: VecDeque::new(),
+            taken: 0,
             objects: BTreeMap::new(),
+            none_rest: false,
+            near: Near::default(),
+            touched: BTreeSet::new(),
             substitutes: BTreeMap::new(),
             counters: DisplayCounters::default(),
             gap: false,
@@ -391,6 +451,13 @@ impl DisplayLayer {
             period: Duration::from_nanos(PERIOD_MAX_NS.unsigned_abs()),
             drawn_rig: None,
         }
+    }
+
+    /// Go over every object in every frame, as if none ever came to rest: for a test that both draw alike, and to
+    /// measure what resting objects would cost. Before the first view.
+    #[doc(hidden)]
+    pub fn let_none_rest(&mut self) {
+        self.none_rest = true;
     }
 
     /// The measured display period: the median of the newest intervals between display frames, clamped to 240-40 Hz.
@@ -527,7 +594,7 @@ impl DisplayLayer {
         // against it, both resolved to the same moment. Under Shown the newest view runs ahead of the drawn time, and
         // a grip read there would carry the spring's slip from a later moment of the swing.
         let mut hand_target: BTreeMap<ObjectId, WorldPose> = BTreeMap::new();
-        let mut out = Vec::with_capacity(newest.objects.len());
+        let mut out = Vec::with_capacity(self.objects.len());
         let span = match self.rule() {
             DrawnTime::Extrapolate { l_max } | DrawnTime::Present { l_max } => {
                 let cap = l_max.as_secs_f64();
@@ -542,10 +609,11 @@ impl DisplayLayer {
             self.counters.drawn_past_newest += 1;
             self.counters.drawn_past_newest_max = self.counters.drawn_past_newest_max.max(past);
         }
-        for o in &newest.objects {
+        let unrested: Vec<ObjectId> = self.objects.keys().copied().collect();
+        for o in unrested.iter().filter_map(|id| newest.object(*id)) {
             let (target, _) = self.resolve_in(&hist, o.id, t_draw);
             let Some(target) = target else { continue };
-            let st = self.objects.entry(o.id).or_default();
+            let st = self.objects.get_mut(&o.id).expect("among them");
             st.components.retain(|c| !c.done(now));
             if st.cue.is_some_and(|c| now.secs_since(c.start) >= self.settings.t_cue.as_secs_f64()) {
                 st.cue = None;
@@ -590,7 +658,7 @@ impl DisplayLayer {
                 pose = hd.moved(hd.rot * grip_pos).with_rot((hd.rot * grip_rot).normalize());
                 gripped = Some((h.hand, grip_pos));
             }
-            let st = self.objects.get_mut(&o.id).expect("state made above");
+            let st = self.objects.get_mut(&o.id).expect("among them");
             if std::mem::take(&mut st.hand_off) {
                 // Where the hand would have drawn it now, from the grip it was last drawn at; else where it was drawn.
                 let would = st
@@ -607,10 +675,8 @@ impl DisplayLayer {
             st.last_drawn = Some(pose);
             if std::mem::take(&mut st.contact_new) {
                 // The first contact: the drawn object against the nearest drawn own hand's sphere.
-                let gap = newest
-                    .objects
-                    .iter()
-                    .filter(|h| h.flags.contains(ViewFlags::OWN_HAND) && h.id != o.id)
+                let gap = (newest.objects.having(ViewHas::flag(ViewFlags::OWN_HAND)).into_iter())
+                    .filter(|h| h.id != o.id)
                     .map(|h| {
                         let hp = hand_drawn.get(&h.id).copied().unwrap_or_else(|| WorldPose::of(h));
                         offset_vec(pose.pos - hp.pos).length() - f64::from(o.radius) - f64::from(h.radius)
@@ -640,6 +706,12 @@ impl DisplayLayer {
             }
             objects.push(DrawnObject { id: o.id, pose, target, cue });
         }
+        // What has been the same throughout the history, stands still and has nothing left to blend is at rest: every
+        // rule then resolves it to its place in the view.
+        let oldest = self.taken + 1 - self.history.len() as u64;
+        self.objects.retain(|id, st| {
+            newest.object(*id).is_some_and(|o| self.none_rest || !(st.changed <= oldest && st.rests(o)))
+        });
         let rule = self.rule();
         let heads = newest
             .heads
@@ -649,6 +721,57 @@ impl DisplayLayer {
             .collect();
         self.measure(now);
         DisplayFrame { t_draw, span, view_age: now.secs_since(newest.sim_time), objects, heads }
+    }
+
+    /// `view` goes into the history. Gives the objects its arrival can mean anything for, in id order: those that differ
+    /// from the view before, and those not at rest. Every other object is drawn where both views have it. Each of them
+    /// has a state from here on, and in an open gap the pose it was last drawn at, if it was at rest until now.
+    fn takes(&mut self, view: &Arc<FrameView>) -> Vec<ObjectId> {
+        let nothing = ViewObjects::new();
+        let last = self.history.back().cloned();
+        let last = last.as_ref().map_or(&nothing, |v| &v.objects);
+        self.taken += 1;
+        view.objects.diff(last, |d| {
+            let Some(o) = d.now else {
+                self.objects.remove(&d.id);
+                self.gap_drawn.remove(&d.id);
+                return;
+            };
+            if self.gap_open
+                && !self.objects.contains_key(&o.id)
+                && let Some(was) = d.was
+            {
+                self.gap_drawn.insert(o.id, (WorldPose::of(was), false));
+            }
+            self.objects.entry(o.id).or_default().changed = self.taken;
+        });
+        self.history.push_back(view.clone());
+        while self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
+        self.objects.keys().copied().collect()
+    }
+
+    /// The objects an own hand touches in `view`, the newest, for the first time since the view before: each has a state
+    /// from here on, for `frame` to measure.
+    fn touch(&mut self, view: &FrameView) {
+        let hands = own_hands(view);
+        let mut now = BTreeSet::new();
+        if !hands.is_empty() {
+            self.near.follow(&view.objects);
+        }
+        for (_, at, r) in &hands {
+            self.near.around(*at, r + CONTACT_MARGIN, |id| {
+                if view.object(id).is_some_and(|o| !is_own(o) && touches(o, &hands)) {
+                    now.insert(id);
+                }
+            });
+        }
+        // Kept until `frame` measures it: a batch's later view mustn't clear a first contact (@ballpit-viz).
+        for id in now.difference(&self.touched) {
+            self.objects.entry(*id).or_default().contact_new = true;
+        }
+        self.touched = now;
     }
 
     /// A new frame view: D2's change of prediction for every object, at this display frame's `t_draw`.
@@ -665,18 +788,16 @@ impl DisplayLayer {
         }
         self.counters.views_taken += 1;
         let old: Vec<Arc<FrameView>> = self.history.iter().cloned().collect();
-        self.history.push_back(view.clone());
-        while self.history.len() > HISTORY {
-            self.history.pop_front();
-        }
+        let ids = self.takes(&view);
         let oldest = self.history.front().map(|v| v.frame).unwrap_or_default();
         self.substitutes.retain(|(_, f), _| *f >= oldest);
         let Some(prev) = old.last().cloned() else {
-            for o in &view.objects {
+            for o in ids.iter().filter_map(|id| view.object(*id)) {
                 self.objects.entry(o.id).or_default().own = is_own(o);
             }
             return;
         };
+        self.touch(&view);
         let old_hist: Vec<&FrameView> = old.iter().map(|v| &**v).collect();
         let new_owned: Vec<Arc<FrameView>> = self.history.iter().cloned().collect();
         let new_hist: Vec<&FrameView> = new_owned.iter().map(|v| &**v).collect();
@@ -691,18 +812,13 @@ impl DisplayLayer {
         let deep = self.deep(&view);
         // Under (b) a gap's batch arrives here: its blend (`close_gap`) is cued if any of its views was deep.
         self.gap_deep |= self.gap_open && deep;
-        let hands = own_hands(&view);
-        for o in &view.objects {
+        for o in ids.iter().filter_map(|id| view.object(*id)) {
             let own_now = is_own(o) && !self.settings.controls.correct_own;
             let corrected = o.flags.contains(ViewFlags::CORRECTED);
-            let touching = !is_own(o) && touches(o, &hands);
             let was = self.objects.get(&o.id).cloned();
             let st = self.objects.entry(o.id).or_default();
             let was_own = was.as_ref().is_some_and(|w| w.own);
             st.own = own_now;
-            // Kept until `frame` measures it: a batch's later view mustn't clear a first contact (@ballpit-viz).
-            st.contact_new |= touching && !st.in_contact;
-            st.in_contact = touching;
             if own_now {
                 // D4: a hold starting snaps to the hand; own objects never carry an offset.
                 st.components.clear();
@@ -772,8 +888,6 @@ impl DisplayLayer {
             let force_cue = was_own && lost.contains(&o.id);
             self.correct(o, old_target, drawn_before, target_now, corrected || was_own, force_cue, deep, now, volumes);
         }
-        let ids: Vec<ObjectId> = view.objects.iter().map(|o| o.id).collect();
-        self.objects.retain(|id, _| ids.binary_search(id).is_ok());
     }
 
     /// A view after a gap (see [`DisplayLayer::gap`]): the history and every pending correction start over from it,
@@ -784,32 +898,26 @@ impl DisplayLayer {
         self.counters.views_taken += 1;
         self.counters.gaps += 1;
         self.gap_deep = self.deep(&view);
-        self.history.clear();
-        self.history.push_back(view.clone());
-        self.substitutes.clear();
         self.gap_drawn.clear();
-        for o in &view.objects {
+        // Before anything of this view: what was at rest and differs in it blends from where the last view has it.
+        self.gap_open = true;
+        let ids = self.takes(&view);
+        // Only this view is history from here on.
+        self.history.drain(..self.history.len() - 1);
+        self.substitutes.clear();
+        for o in ids.iter().filter_map(|id| view.object(*id)) {
             let own_now = is_own(o) && !self.settings.controls.correct_own;
-            let Some(st) = self.objects.get_mut(&o.id) else {
-                // New to the view: nothing to blend from.
-                self.objects.entry(o.id).or_default().own = own_now;
-                continue;
-            };
+            let st = self.objects.get_mut(&o.id).expect("each has a state");
             st.pending.clear();
-            if let Some(drawn) = st.last_drawn
-                && !own_now
-            {
+            if own_now {
+                self.gap_drawn.remove(&o.id);
+                st.components.clear();
+                st.cue = None;
+            } else if let Some(drawn) = st.last_drawn {
                 self.gap_drawn.insert(o.id, (drawn, st.own));
             }
             st.own = own_now;
-            if own_now {
-                st.components.clear();
-                st.cue = None;
-            }
         }
-        let ids: Vec<ObjectId> = view.objects.iter().map(|o| o.id).collect();
-        self.objects.retain(|id, _| ids.binary_search(id).is_ok());
-        self.gap_open = true;
     }
 
     /// The rest of a batch after a gap, under X8 (a): history only, no change of prediction (the blend in `close_gap`
@@ -817,11 +925,8 @@ impl DisplayLayer {
     fn arrive_in_gap(&mut self, view: Arc<FrameView>) {
         self.counters.views_taken += 1;
         self.gap_deep |= self.deep(&view);
-        self.history.push_back(view.clone());
-        while self.history.len() > HISTORY {
-            self.history.pop_front();
-        }
-        for o in &view.objects {
+        let ids = self.takes(&view);
+        for o in ids.iter().filter_map(|id| view.object(*id)) {
             let own_now = is_own(o) && !self.settings.controls.correct_own;
             let st = self.objects.entry(o.id).or_default();
             if own_now && !st.own {
@@ -831,8 +936,6 @@ impl DisplayLayer {
             }
             st.own = own_now;
         }
-        let ids: Vec<ObjectId> = view.objects.iter().map(|o| o.id).collect();
-        self.objects.retain(|id, _| ids.binary_search(id).is_ok());
     }
 
     /// After a gap, at the display frame that took the batch: every object kept by `open_gap` blends from where it
@@ -848,8 +951,8 @@ impl DisplayLayer {
         self.gap_open = false;
         let deep = std::mem::take(&mut self.gap_deep);
         let kept = std::mem::take(&mut self.gap_drawn);
-        for o in &newest.objects {
-            let Some(&(drawn, was_own)) = kept.get(&o.id) else { continue };
+        for (id, (drawn, was_own)) in kept {
+            let Some(o) = newest.object(id) else { continue };
             if self.objects.get(&o.id).is_none_or(|st| st.own) {
                 continue;
             }
@@ -987,9 +1090,7 @@ impl DisplayLayer {
 
 /// The own hands in `view`: id, simulated position and radius.
 fn own_hands(view: &FrameView) -> Vec<(ObjectId, Pos, f64)> {
-    view.objects
-        .iter()
-        .filter(|h| h.flags.contains(ViewFlags::OWN_HAND))
+    (view.objects.having(ViewHas::flag(ViewFlags::OWN_HAND)).iter())
         .map(|h| (h.id, h.pos, f64::from(h.radius)))
         .collect()
 }

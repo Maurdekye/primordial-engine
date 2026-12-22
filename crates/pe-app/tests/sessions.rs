@@ -25,6 +25,15 @@ impl Run {
         let dir = std::env::temp_dir().join(format!("pe-app-sessions-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a test folder");
+        Run::start_in(dir, port, extra)
+    }
+
+    /// The same player's next game, its identity kept, after this one ended.
+    fn again(mut self, port: u16) -> Run {
+        Run::start_in(std::mem::take(&mut self.dir), port, &[])
+    }
+
+    fn start_in(dir: PathBuf, port: u16, extra: &[&str]) -> Run {
         let console = std::fs::File::create(dir.join("console.txt")).expect("console");
         let child = Command::new(env!("CARGO_BIN_EXE_pe-app"))
             .args(["--headless", "--open", "--listen", &format!("127.0.0.1:{port}"), "--identity"])
@@ -45,8 +54,10 @@ impl Run {
         run
     }
 
+    /// What it printed so far, fit for a public log ([`redacted`]).
     fn console(&self) -> String {
-        std::fs::read_to_string(self.dir.join("console.txt")).unwrap_or_default()
+        let said = std::fs::read_to_string(self.dir.join("console.txt")).unwrap_or_default();
+        redacted(&said, &self.dir)
     }
 
     fn wait_for(&self, what: &str, within: Duration) {
@@ -79,8 +90,52 @@ impl Drop for Run {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // Its next game's, if there is one ([`Run::again`]).
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
+}
+
+/// `said` without what names the machine it ran on: the test's folder `dir`, the temporary folder, the source tree, and
+/// every address but a loopback one. A failing row prints its consoles, and a hosted run's log is public.
+fn redacted(said: &str, dir: &std::path::Path) -> String {
+    let mut out = said.replace(&dir.display().to_string(), "<test folder>");
+    let temp = std::env::temp_dir();
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("the workspace");
+    for (path, name) in [(sources, "<sources>"), (temp.as_path(), "<temp>")] {
+        let path = path.display().to_string();
+        let path = path.trim_end_matches(['/', '\\']);
+        if !path.is_empty() {
+            out = out.replace(path, name);
+        }
+    }
+    let splits = |c: char| c.is_whitespace() || "=(){},;\"'/…".contains(c);
+    out.split_inclusive(splits)
+        .map(|piece| {
+            let word = piece.trim_end_matches(|c: char| splits(c) || c == '.').trim_end_matches(':');
+            let ip = word.parse::<std::net::SocketAddr>().map(|a| a.ip()).or_else(|_| word.parse::<std::net::IpAddr>());
+            match ip {
+                Ok(ip) if !ip.is_loopback() => piece.replacen(word, "<address>", 1),
+                _ => piece.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// A console fit for a public log keeps loopback addresses and every other word, and loses the rest.
+#[test]
+fn a_printed_console_names_no_folder_or_address_of_the_machine() {
+    let dir = std::env::temp_dir().join("a-test");
+    let said = format!(
+        "log on disk: {}\nat 192.0.2.7:4100, [2001:db8::1]:5 (198.51.100.2) by=203.0.113.9: gone.\nasking 127.0.0.1:28981…\npe-app 0.2.0, 3 of 8",
+        dir.join("spill").display()
+    );
+    let want = format!(
+        "log on disk: <test folder>{}spill\nat <address>, <address> (<address>) by=<address>: gone.\nasking 127.0.0.1:28981…\npe-app 0.2.0, 3 of 8",
+        std::path::MAIN_SEPARATOR
+    );
+    assert_eq!(redacted(&said, &dir), want);
 }
 
 /// This binary's test ports ([`free_port`]); the lib's tests count in 20000..25000.
@@ -214,6 +269,27 @@ fn steady_threads(pid: u32) -> usize {
         .unwrap()
 }
 
+/// `b`'s threads in session `n`, without the one on which a session just opened sets who may join. That one ends when it
+/// says so, at once or, on a machine that falls behind, only once it caught up, however long that takes.
+fn threads_in_session(b: &Run, n: u32) -> usize {
+    let set = || {
+        let console = b.console();
+        console.rsplit_once(&format!("session {n}: open")).is_some_and(|(_, since)| since.contains("address: Network:"))
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while !set() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    loop {
+        let waited = !set();
+        let now = steady_threads(b.child.id());
+        // It may have ended while they were counted.
+        if waited == !set() {
+            return now - usize::from(waited);
+        }
+    }
+}
+
 #[test]
 fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() {
     // A domain to join by its address (the only way in): A opens and stays, so B's status query is answered.
@@ -222,7 +298,7 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
 
     let mut b = Run::open("b", free_port());
     let pid = b.child.id();
-    let first = steady_threads(pid);
+    let first = threads_in_session(&b, 1);
     for n in 2..=21 {
         b.type_line("new");
         b.wait_for(&format!("session {n}: open"), Duration::from_secs(60));
@@ -252,19 +328,79 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
         b.type_line("new");
         b.wait_for("session 23: open", Duration::from_secs(60));
     }
-    let last = steady_threads(pid);
+    // Now, with session 23's own such thread at most: the ended sessions' ended with them. Then without it too.
+    let soon = steady_threads(pid);
+    let last = threads_in_session(&b, 23);
     let left = children(pid);
     let console = b.console();
-    eprintln!("threads after session 1: {first}, after session 23: {last}; children: {left:?}");
+    eprintln!("threads after session 1: {first}, as 23 opened: {soon}, after it: {last}; children: {left:?}");
     if console.contains("isn't responding") {
         eprintln!("B said A wasn't responding; A's console:\n{}", a.console());
     }
+    assert!(soon <= first + 1, "ended sessions' threads: {first} after session 1, {soon} as 23 opened\n{console}");
     assert!(last <= first, "threads left behind: {first} after session 1, {last} after 23\n{console}");
     assert!(left.is_empty(), "child processes left: {left:?}");
     assert!(!console.contains("was busy"), "a swap used D8's fallback port\n{console}");
     b.type_line("quit");
     assert_eq!(b.wait_exit(Duration::from_secs(60)), Some(0), "{}", b.console());
     drop(a);
+}
+
+/// (M3 A8, 1i) B's game is killed in A's session, with C in it too, and started again with the same identity: it joins the
+/// same session again within the join's usual time, while the others' links to the dead game still stand. A and C are told
+/// that it is back in the session, once, and never that its connection is. Nobody is blamed or out of sync, and it can be
+/// killed and come back once more, through C this time. Red on main: "that session still counts you as a player".
+///
+/// Release only. In a debug build three games on one hosted machine fall 18 to 38 s behind, and a member that far behind
+/// has no world yet from after the return's frame, so the return gives up on it after 30 s.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release only: three games on one machine (run with --release)")]
+fn a_killed_game_comes_back_into_its_session() {
+    let (a_port, c_port, b_port) = (free_port(), free_port(), free_port());
+    let mut a = Run::open("back-a", a_port);
+    let mut c = Run::open("back-c", c_port);
+    c.type_line(&format!("join 127.0.0.1:{a_port}"));
+    c.wait_for("session 2: admitted at frame", Duration::from_secs(90));
+    let mut b = Run::open("back-b", b_port);
+    b.type_line(&format!("join 127.0.0.1:{a_port}"));
+    b.wait_for("session 2: admitted at frame", Duration::from_secs(90));
+    b.wait_for("Joined: catching up to the present.", Duration::from_secs(90));
+    for (n, through) in [(1, a_port), (2, c_port)] {
+        b.child.kill().expect("killed");
+        let _ = b.child.wait();
+        b = b.again(b_port);
+        b.type_line(&format!("join 127.0.0.1:{through}"));
+        let end = Instant::now() + Duration::from_secs(90);
+        while !b.console().contains("Joined: catching up to the present.") {
+            let consoles = || format!("B:\n{}\nA:\n{}\nC:\n{}", b.console(), a.console(), c.console());
+            assert!(Instant::now() < end, "return {n}: B isn't in; the consoles:\n{}", consoles());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (who, run) in [("A", &a), ("C", &c)] {
+            let end = Instant::now() + Duration::from_secs(30);
+            while run.console().matches("is back in the session.").count() < n {
+                assert!(Instant::now() < end, "{who} wasn't told of return {n}; console:\n{}", run.console());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    // Long enough for a signature or two after it, and for the dead games' links to time out.
+    std::thread::sleep(Duration::from_secs(40));
+    for (who, run) in [("A", &a), ("B", &b), ("C", &c)] {
+        // Not the counters printed when a session ends: "split: restore 0.0 ms" is one of them.
+        let console = run.console();
+        let said = console.lines().filter(|l| !l.starts_with("simulation")).collect::<Vec<_>>().join("\n");
+        for never in ["connection is back", "out of sync", "split", "removed", "still counts you"] {
+            assert!(!said.contains(never), "{who} says {never:?}; console:\n{said}");
+        }
+    }
+    for (who, run) in [("A", &a), ("C", &c)] {
+        assert_eq!(run.console().matches("is back in the session.").count(), 2, "{who}, once for each return");
+    }
+    for run in [&mut b, &mut c, &mut a] {
+        run.type_line("quit");
+        assert_eq!(run.wait_exit(Duration::from_secs(60)), Some(0), "{}", run.console());
+    }
 }
 
 /// What the console says when a cancel comes after the opener let this machine in (pe-app's main.rs).

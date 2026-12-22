@@ -8,16 +8,16 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    get_joint_sim_check_type, get_joint_sim_check_type_ref, solve_point_constraint, JointSim,
-    JointType,
+    get_joint_sim_check_type, get_joint_sim_check_type_ref, solve_point_constraint, FrameCarry,
+    JointSim, JointType, MotorJoint,
 };
 use crate::body::{body_flags, BodyState, IDENTITY_BODY_STATE};
 use crate::core::NULL_INDEX;
 use crate::id::JointId;
 use crate::math_functions::{
-    add, add_mm, cross, delta_quat_to_rotation, det, dot_quat, inv_mul_quat, invert_matrix,
-    length_squared, max_float, mul_add, mul_mv, mul_quat, mul_sub, mul_sv, neg, negate_quat,
-    normalize, rotate_vector, sub, sub_pos, Vec3, QUAT_IDENTITY,
+    add, add_mm, cross, delta_quat_to_rotation, det, dot_quat, integrate_rotation, inv_mul_quat,
+    invert_matrix, length_squared, max_float, mul_add, mul_mv, mul_quat, mul_sub, mul_sv, neg,
+    negate_quat, normalize, rotate_vector, sub, sub_pos, Quat, Vec3, QUAT_IDENTITY, VEC3_ZERO,
 };
 use crate::solver::{make_soft, StepContext};
 use crate::solver_set::AWAKE_SET;
@@ -193,6 +193,50 @@ pub fn motor_joint_get_max_spring_torque(world: &World, joint_id: JointId) -> f3
         .max_spring_torque
 }
 
+/// Primordial Engine fork: for the steps that follow, frame A moves on body A, `(arm, velocity, spin)` as
+/// [`FrameCarry`] says, or `None`, the stock joint. The joint sees a frame on a kinematic body with that motion, but
+/// its reaction goes to body A. A setting for the steps that follow, like a body's contact cap: not in the image, the
+/// recording or the hash, so a caller sets it for a step and clears it after. Every step starts from the frame as set.
+pub fn motor_joint_set_carry(world: &mut World, joint_id: JointId, carry: Option<(Vec3, Vec3, Vec3)>) {
+    get_joint_sim_check_type(world, joint_id, JointType::Motor).motor_mut().carry =
+        carry.map(|(arm, velocity, spin)| FrameCarry {
+            arm,
+            velocity,
+            spin,
+            shift: VEC3_ZERO,
+            turn: QUAT_IDENTITY,
+        });
+}
+
+/// Frame A in this sub-step, for a body A turned by `delta` since the step's start: its rotation, its origin from A's
+/// centre, and its velocity and spin on A.
+fn frame_on_a(joint: &MotorJoint, delta: Quat) -> (Quat, Vec3, Vec3, Vec3) {
+    let Some(c) = joint.carry else {
+        return (
+            mul_quat(delta, joint.frame_a.q),
+            rotate_vector(delta, joint.frame_a.p),
+            VEC3_ZERO,
+            VEC3_ZERO,
+        );
+    };
+    let arm = rotate_vector(c.turn, c.arm);
+    let origin = add(add(sub(joint.frame_a.p, c.arm), c.shift), arm);
+    (
+        mul_quat(delta, mul_quat(c.turn, joint.frame_a.q)),
+        rotate_vector(delta, origin),
+        rotate_vector(delta, add(c.velocity, cross(c.spin, arm))),
+        rotate_vector(delta, c.spin),
+    )
+}
+
+/// Move a carried frame on by a sub-step of `h`, as the positions are.
+pub fn carry_motor_joint(base: &mut JointSim, h: f32) {
+    if let Some(c) = base.motor_mut().carry.as_mut() {
+        c.shift = mul_add(c.shift, h, c.velocity);
+        c.turn = integrate_rotation(c.turn, mul_sv(h, c.spin));
+    }
+}
+
 /// (b3GetMotorJointForce)
 pub fn get_motor_joint_force(world: &World, base: &JointSim) -> Vec3 {
     mul_sv(
@@ -279,6 +323,9 @@ pub fn prepare_motor_joint(world: &World, base: &mut JointSim, context: &StepCon
     joint.linear_spring = make_soft(joint.linear_hertz, joint.linear_damping_ratio, context.h);
     joint.angular_spring = make_soft(joint.angular_hertz, joint.angular_damping_ratio, context.h);
     joint.angular_mass = angular_mass;
+    if let Some(c) = joint.carry.as_mut() {
+        (c.shift, c.turn) = (VEC3_ZERO, QUAT_IDENTITY);
+    }
 
     if !context.enable_warm_starting {
         joint.reset_impulses();
@@ -307,7 +354,7 @@ pub fn warm_start_motor_joint(base: &mut JointSim, states: &mut [BodyState]) {
         states[joint.index_b as usize]
     };
 
-    let r_a = rotate_vector(state_a.delta_rotation, joint.frame_a.p);
+    let (_, r_a, _, _) = frame_on_a(joint, state_a.delta_rotation);
     let r_b = rotate_vector(state_b.delta_rotation, joint.frame_b.p);
 
     let linear_impulse = add(joint.linear_velocity_impulse, joint.linear_spring_impulse);
@@ -359,7 +406,8 @@ pub fn solve_motor_joint(base: &mut JointSim, context: &StepContext, states: &mu
     let mut v_b = state_b.linear_velocity;
     let mut w_b = state_b.angular_velocity;
 
-    let quat_a = mul_quat(state_a.delta_rotation, joint.frame_a.q);
+    // The frame's own motion on body A is zero but for a carried one (Primordial Engine fork).
+    let (quat_a, r_a, v_f, w_f) = frame_on_a(joint, state_a.delta_rotation);
     let mut quat_b = mul_quat(state_b.delta_rotation, joint.frame_b.q);
 
     if dot_quat(quat_a, quat_b) < 0.0 {
@@ -379,7 +427,7 @@ pub fn solve_motor_joint(base: &mut JointSim, context: &StepContext, states: &mu
         let mass_scale = joint.angular_spring.mass_scale;
         let impulse_scale = joint.angular_spring.impulse_scale;
 
-        let cdot = sub(w_b, w_a);
+        let cdot = sub(sub(w_b, w_a), w_f);
 
         let max_impulse = context.h * joint.max_spring_torque;
         let old_impulse = joint.angular_spring_impulse;
@@ -401,7 +449,7 @@ pub fn solve_motor_joint(base: &mut JointSim, context: &StepContext, states: &mu
 
     // angular velocity
     if joint.max_velocity_torque > 0.0 {
-        let cdot = sub(sub(w_b, w_a), joint.angular_velocity);
+        let cdot = sub(sub(sub(w_b, w_a), w_f), joint.angular_velocity);
         let mut impulse = neg(mul_mv(joint.angular_mass, cdot));
 
         let max_impulse = context.h * joint.max_velocity_torque;
@@ -417,7 +465,6 @@ pub fn solve_motor_joint(base: &mut JointSim, context: &StepContext, states: &mu
         w_b = add(w_b, mul_mv(i_b, impulse));
     }
 
-    let r_a = rotate_vector(state_a.delta_rotation, joint.frame_a.p);
     let r_b = rotate_vector(state_b.delta_rotation, joint.frame_b.p);
 
     // linear spring
@@ -430,7 +477,7 @@ pub fn solve_motor_joint(base: &mut JointSim, context: &StepContext, states: &mu
         let mass_scale = joint.linear_spring.mass_scale;
         let impulse_scale = joint.linear_spring.impulse_scale;
 
-        let cdot = sub(add(v_b, cross(w_b, r_b)), add(v_a, cross(w_a, r_a)));
+        let cdot = sub(sub(add(v_b, cross(w_b, r_b)), add(v_a, cross(w_a, r_a))), v_f);
 
         let b = solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b, add(cdot, bias));
 
@@ -455,7 +502,7 @@ pub fn solve_motor_joint(base: &mut JointSim, context: &StepContext, states: &mu
     // linear velocity
     if joint.max_velocity_force > 0.0 {
         let mut cdot = sub(add(v_b, cross(w_b, r_b)), add(v_a, cross(w_a, r_a)));
-        cdot = sub(cdot, joint.linear_velocity);
+        cdot = sub(sub(cdot, v_f), joint.linear_velocity);
 
         let b = solve_point_constraint(m_a, m_b, i_a, i_b, r_a, r_b, cdot);
         let mut impulse = neg(b);

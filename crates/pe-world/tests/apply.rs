@@ -5,7 +5,7 @@ use pe_core::{Frame, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Note, Outcome, Reason, SignedEntry, Version};
 use pe_sim::{ComponentId, Transform};
-use pe_world::components::{Appearance, Body, Light, Protection, ids, light_kind};
+use pe_world::components::{Appearance, Body, BodyState, Light, Protection, ids, light_kind};
 use pe_world::edit::{Actor, Op, Precondition, Row, Target, Transaction, content_hash};
 use pe_world::{BlobStore, Claim, Footprint, World, perm};
 
@@ -550,6 +550,50 @@ fn revert_of_a_delete_restores_the_same_ids() {
     assert_eq!(refused(&apply(&mut f.w, &again).0).1, Reason::Exists(ball));
 }
 
+/// Two machines hold one world, and one of them wrote the bodies' `BodyState` rows at a cut the other passed over. A
+/// deleted body leaves the same tombstone on both, and undeleted it has no such row on either until the next cut.
+#[test]
+fn a_tombstone_is_the_same_whichever_cuts_wrote_the_bodies_rows() {
+    let mut f = fx();
+    let (_, ball, _) = table_and_ball(&mut f);
+    let mut other = f.w.clone();
+    let falling = BodyState { linear: [0.0, -3.0, 0.0], awake: 1, digest: [7; 32], ..BodyState::default() };
+    f.w.write_physics(&[(ball, falling)], pe_core::Hash([1; 32]));
+    assert!(f.w.store().get::<BodyState>(ball).is_some() && other.store().get::<BodyState>(ball).is_none());
+    let del = entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(ball) }]));
+    let undo = entry(&mut f.a, &tx(vec![Op::Undelete { id: ball }]));
+    for w in [&mut f.w, &mut other] {
+        created_ok(&apply(w, &del).0);
+    }
+    assert!(f.w.tombstone(ball).is_some_and(|t| t.rows.iter().any(|r| r.0 == ids::BODY)), "it keeps the others");
+    assert_eq!(f.w.tombstone(ball), other.tombstone(ball));
+    for w in [&mut f.w, &mut other] {
+        created_ok(&apply(w, &undo).0);
+        assert!(w.store().get::<Body>(ball).is_some() && w.store().get::<BodyState>(ball).is_none());
+    }
+}
+
+/// An edit that names a `BodyState` row's content is refused with one reason, whether the machine's row is the one the
+/// author read, another cut's or none yet.
+#[test]
+fn a_content_precondition_on_a_body_state_is_refused_whatever_the_row_holds() {
+    let mut f = fx();
+    let (_, ball, _) = table_and_ball(&mut f);
+    let falling = |v: f32| BodyState { linear: [0.0, v, 0.0], awake: 1, ..BodyState::default() };
+    let (none, mut other) = (f.w.clone(), f.w.clone());
+    f.w.write_physics(&[(ball, falling(-3.0))], pe_core::Hash([1; 32]));
+    other.write_physics(&[(ball, falling(-2.0))], pe_core::Hash([2; 32]));
+    let hash = content_hash(f.w.store().get_raw(ids::BODY_STATE, ball).unwrap());
+    let t = Transaction {
+        preconditions: vec![Precondition::Content { id: ball, component: ids::BODY_STATE, instance: 0, hash }],
+        ..tx(vec![Op::SetRow { id: Target::Existing(ball), row: row(Appearance::default()) }])
+    };
+    let e = entry(&mut f.a, &t);
+    for (which, mut w) in [("as read", f.w), ("another cut's", other), ("none", none)] {
+        assert_eq!(refused(&apply(&mut w, &e).0), (None, Reason::Invalid { field: None }), "{which}");
+    }
+}
+
 #[test]
 fn revert_of_edits_restores_rows_and_is_stale_after_another_edit() {
     let mut f = fx();
@@ -1073,7 +1117,7 @@ fn sound_fields_are_checked_on_edit() {
     unused.params[5] = -0.0;
     for (s, field) in [
         (dawn, None),
-        (Sound { kind: sound_kind::CLIP, ..dawn }, Some(0)),
+        (Sound { kind: sound_kind::SCRIPT, ..dawn }, Some(0)),
         (Sound { generator: 9, ..dawn }, Some(1)),
         (Sound { flags: 8, ..dawn }, Some(2)),
         (Sound { gain: -1.0, ..dawn }, Some(4)),

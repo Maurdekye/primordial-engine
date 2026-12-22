@@ -29,6 +29,10 @@
 //!   of another member on a proof that it cheated: a kick in every rule, carried so the notice says "split". The
 //!   silence tally that had every member sign one (S3 v1.14) went with the vote in M2 F6: nothing signs one by
 //!   itself on that line.
+//! - **A `Return`** (M3 A8, 1i) lets a member whose game closed back in: a Protocol entry whose payload is
+//!   [`Return::encode`], the key alone, written by an admin's game when that member's own new game asks to join. At its
+//!   place the old membership ends as by a leave and a new one opens at once, with the role the table holds there. One
+//!   entry, so no machine ever has the one half without the other. membership.rs has the rule.
 //! - **A `Voter`** (S3 v1.16; agreement.md 8, "Non-voters") changes whether a member votes at the next epoch: a
 //!   Protocol entry whose payload is [`Voter::encode`], the key and whether it votes. A non-voter stays a member: its
 //!   entries are cut and judged as any member's, and it receives every cut, but q, the proposer rotation and timeouts
@@ -60,6 +64,11 @@ pub const MAX_MEMBERS: usize = 8;
 pub const REMOVE: &[u8] = b"pe.agree.remove/";
 /// The `Remove` payload's format version.
 pub const REMOVE_VERSION: u8 = 1;
+
+/// The tag a `Return` payload starts with, then its version ([`RETURN_VERSION`]); ends in `/` as [`ADMIT`] does.
+pub const RETURN: &[u8] = b"pe.agree.return/";
+/// The `Return` payload's format version.
+pub const RETURN_VERSION: u8 = 1;
 
 /// The tag a `Voter` payload starts with, then its version ([`VOTER_VERSION`]); ends in `/` as [`ADMIT`] does.
 pub const VOTER: &[u8] = b"pe.agree.voter/";
@@ -164,6 +173,53 @@ impl Remove {
             return None;
         }
         Remove::decode(&e.entry.payload)
+    }
+}
+
+/// A `Return` entry's payload (module doc): `key`'s membership closes and opens again at the entry's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Return {
+    pub key: MemberKey,
+}
+
+impl Return {
+    /// The payload: tag, version, key.
+    pub fn encode(&self) -> Bytes {
+        let mut p = Vec::with_capacity(RETURN.len() + 1 + 32);
+        p.extend_from_slice(RETURN);
+        p.push(RETURN_VERSION);
+        p.extend_from_slice(&self.key.0);
+        Bytes::from(p)
+    }
+
+    /// The `Return` in `payload`: `None` unless it starts with [`RETURN`]; `Some(None)` when it does but isn't a
+    /// well-formed `Return` of this version.
+    pub fn decode(payload: &[u8]) -> Option<Option<Return>> {
+        let rest = payload.strip_prefix(RETURN)?;
+        Some(match rest {
+            [RETURN_VERSION, key @ ..] if key.len() == 32 => {
+                Some(Return { key: MemberKey(key.try_into().expect("32 bytes")) })
+            }
+            _ => None,
+        })
+    }
+
+    /// The `Return` `e` carries: `None` if `e` isn't one; `Some(None)` if it is a malformed one.
+    pub fn of(e: &SignedEntry) -> Option<Option<Return>> {
+        if e.entry.class != Class::Protocol {
+            return None;
+        }
+        Return::decode(&e.entry.payload)
+    }
+}
+
+/// The key `e` lets in, if it is a well-formed `Admit` or `Return`: what a joiner shows a member that doesn't count it
+/// yet. Says nothing of its effect.
+pub fn lets_in(e: &SignedEntry) -> Option<MemberKey> {
+    match (Admit::of(e), Return::of(e)) {
+        (Some(a), _) => a.map(|a| a.key),
+        (None, Some(r)) => r.map(|r| r.key),
+        (None, None) => None,
     }
 }
 
@@ -320,6 +376,15 @@ impl GovState {
                 }
                 Some(Remove { key, reason: RemoveReason::Silent }) => GovVerdict::Silent { key },
                 Some(Remove { key, reason: RemoveReason::Departed }) => GovVerdict::Departed { key },
+                _ => GovVerdict::Deny,
+            });
+        }
+        if let Some(r) = Return::of(e) {
+            // The role it holds already: an epoch's table can't show that its membership opened again.
+            return Some(match r {
+                Some(Return { key }) if self.is_admin(&e.entry.author) => {
+                    self.roles.get(&key).map_or(GovVerdict::Deny, |role| GovVerdict::Admit { key, role: *role })
+                }
                 _ => GovVerdict::Deny,
             });
         }

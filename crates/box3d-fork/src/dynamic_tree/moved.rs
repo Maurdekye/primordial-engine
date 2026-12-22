@@ -11,7 +11,9 @@ use crate::core::NULL_INDEX;
 use crate::math_functions::{aabb_contains, Aabb};
 
 /// Slow refit for unit tests. (static b3RefitSubtree)
-fn refit_subtree(nodes: &mut [TreeNode], root_index: i32) {
+///
+/// Primordial Engine fork: and for a tree out of order with many marks.
+pub(super) fn refit_subtree(nodes: &mut [TreeNode], root_index: i32) {
     let root = nodes[root_index as usize];
     if root.is_leaf() || !root.is_moved() {
         return;
@@ -170,17 +172,61 @@ impl DynamicTree {
         count as i32
     }
 
+    /// Primordial Engine fork: every sibling pair with a moved node, but the root's, each after its parent's. A pair has
+    /// one exactly when its parent is marked, so this goes over the marked nodes alone. False, with `pairs` incomplete,
+    /// for more than `limit` of them.
+    pub(crate) fn moved_pairs(&self, pairs: &mut Vec<i32>, limit: usize) -> bool {
+        pairs.clear();
+        let nodes = &self.nodes;
+        let inner = |node: &TreeNode| (node.flag_index & (LEAF_NODE | MOVED_NODE)) == MOVED_NODE;
+        let root = &nodes[ROOT_NODE as usize];
+        if !inner(root) {
+            return true;
+        }
+
+        let mut stack = SpillStack::new(0i32, tree_height(nodes));
+        stack.push(root.left_child());
+        while let Some(pair) = stack.pop() {
+            if pairs.len() == limit {
+                return false;
+            }
+            pairs.push(pair);
+            // The left one last, to go on with it: depth first, as a rebuilt tree lies in memory.
+            for node in [&nodes[pair as usize + 1], &nodes[pair as usize]] {
+                if inner(node) {
+                    stack.push(node.left_child());
+                }
+            }
+        }
+        true
+    }
+
     /// Refit the moved internal nodes so they contain their children. The moved flags are
     /// kept for pair finding. (b3DynamicTree_Refit)
+    ///
+    /// Primordial Engine fork: with few nodes marked this goes over those alone, whatever the tree holds. The sweep over
+    /// every node is kept for a tree with many.
     pub fn refit(&mut self) {
         if !self.has_tree_moved() {
             return;
         }
 
+        let mut pairs = std::mem::take(&mut self.pair_buffer);
+        let few = self.moved_pairs(&mut pairs, (self.node_end as usize / 2 / super::MANY).max(1));
+        self.gone_over += pairs.len() as u64;
+        if few {
+            for &pair in pairs.iter().rev() {
+                self.nodes[self.parents[pair as usize] as usize].aabb = union_pair_v(&self.nodes, pair);
+            }
+            self.pair_buffer = pairs;
+            return;
+        }
+        self.pair_buffer = pairs;
+        self.gone_over += self.node_end as u64;
+
         let nodes = &mut self.nodes;
 
         if !self.dfs_ordered {
-            // This only happens in unit tests.
             refit_subtree(nodes, ROOT_NODE);
             return;
         }
