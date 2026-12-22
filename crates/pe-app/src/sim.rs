@@ -5976,6 +5976,8 @@ struct Shared {
     swapped: std::sync::atomic::AtomicU64,
     /// Whether the replica still imports (a joiner's), as of the latest tick.
     importing: AtomicBool,
+    /// Whether it has yet to reach the present since its join (a joiner's), as of the latest tick.
+    catching_up: AtomicBool,
     /// (Q10) How far behind, as of the latest tick.
     behind: std::sync::Mutex<Behind>,
     /// (The slow member's jump) The player pressed "catch up": taken at the loop's next pass.
@@ -6006,6 +6008,12 @@ impl SimThread {
     /// Whether its replica still imports (a joiner's world isn't in yet), as of its latest tick (B2: Travel waits).
     pub fn importing(&self) -> bool {
         self.shared.importing.load(Ordering::Acquire)
+    }
+
+    /// Whether a joiner's replica has yet to reach the domain's present, its world in or not, as of its latest tick
+    /// (E2: an Enter waits for it, or the player would arrive in the past and watch it catch up).
+    pub fn catching_up(&self) -> bool {
+        self.shared.catching_up.load(Ordering::Acquire)
     }
 
     /// (Q10) How far behind it runs its domain, as of its latest tick.
@@ -6139,6 +6147,7 @@ pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThre
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared::default());
     shared.importing.store(sim.importing(), Ordering::Release);
+    shared.catching_up.store(sim.catching_up, Ordering::Release);
     *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
     let (flag, inner) = (stop.clone(), shared.clone());
     let join =
@@ -6172,6 +6181,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         let now = host();
         let ticked = sim.tick(now).map(|(p, _)| p);
         shared.importing.store(sim.importing(), Ordering::Release);
+        shared.catching_up.store(sim.catching_up, Ordering::Release);
         *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));

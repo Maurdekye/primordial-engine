@@ -56,7 +56,8 @@ pub struct Environment {
     /// surface `1/d` metres away is 63 % hidden.
     pub fog_density: f32,
     /// How much of the world the white void still hides, 0 to 1 (render.md 6, the entry): at 1 even the nearest
-    /// surface is the sky's colour, at 0 the fog is `fog_density`'s. A display effect only, set by the app.
+    /// surface is the sky's colour, at 0 the fog is `fog_density`'s. From 1 to 2 the fog closes past the void, until
+    /// nothing at all shows ([`SHUT_DENSITY`]; `crate::fog`). A display effect only, set by the app.
     pub veil: f32,
 }
 
@@ -66,13 +67,20 @@ pub struct Environment {
 /// (captures: at 2 cm the first half of a 4 s reveal showed nothing at all).
 pub const VOID_DENSITY: f32 = 2.0;
 
+/// The fog density at a veil of 2, the fog shut (`crate::fog`): less than 1 % of a surface 0.2 m from the eye is left,
+/// so a wall beside the player doesn't jump when the world behind the fog changes. At [`VOID_DENSITY`] 85 % is.
+pub const SHUT_DENSITY: f32 = 12.0;
+
 impl Environment {
-    /// The density the frame draws with: `fog_density` at no veil, [`VOID_DENSITY`] at a full one, and between them
-    /// evenly in its logarithm, so the fog recedes at an even pace to the eye.
+    /// The density the frame draws with: `fog_density` at no veil, [`VOID_DENSITY`] at 1, [`SHUT_DENSITY`] at 2, and
+    /// between them evenly in its logarithm, so the fog moves at an even pace to the eye.
     pub fn drawn_fog_density(&self) -> f32 {
-        let v = self.veil.clamp(0.0, 1.0);
+        let v = self.veil.clamp(0.0, 2.0);
         if v == 0.0 {
             return self.fog_density.max(0.0);
+        }
+        if v > 1.0 {
+            return (VOID_DENSITY.ln() * (2.0 - v) + SHUT_DENSITY.ln() * (v - 1.0)).exp();
         }
         let base = self.fog_density.max(1e-4);
         (base.ln() * (1.0 - v) + VOID_DENSITY.ln() * v).exp()

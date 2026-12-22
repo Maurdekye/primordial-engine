@@ -31,6 +31,7 @@ pub mod desktop_move;
 pub mod display;
 pub mod drawn_time;
 pub mod effects;
+pub mod fog;
 pub mod fox;
 pub mod gnomon;
 pub mod gpu;

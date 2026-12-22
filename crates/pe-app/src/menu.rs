@@ -196,8 +196,8 @@ pub trait MenuHost: Send {
     fn disconnect(&mut self, _id: u32) -> bool {
         false
     }
-    /// (B7) Be present in the connected domain with this id; `false` with no manager.
-    fn travel(&mut self, _id: u32) -> bool {
+    /// (B7, E2) Be present in the connected domain with this id, once it is ready; `false` with no manager.
+    fn enter(&mut self, _id: u32) -> bool {
         false
     }
     /// This session's world's access settings now (joinable, the network level, browsable) and each one's last
@@ -329,6 +329,8 @@ pub struct Menu {
     seen: Vec<(pe_seams::MemberKey, pe_seams::Pos)>,
     /// Take their world being held (crate::desync_choice): the button, when the hold began, and whether it fired.
     take_hold: Option<(u32, pe_seams::HostTime, bool)>,
+    /// (E2) An Enter's fog was closing in at the last frame: the dash closes as it begins.
+    fog_closing: bool,
 }
 
 /// Where `view` shows the other players: each one's head (`heads`, not `own`) and hands (not `OWN_HAND`). Every
@@ -505,6 +507,7 @@ impl Menu {
             others: Vec::new(),
             seen: Vec::new(),
             take_hold: None,
+            fog_closing: false,
         }
     }
 
@@ -649,11 +652,18 @@ impl Menu {
                 }
                 None => "Browsing needs the in-game sessions".into(),
             },
-            Action::Travel(id) => {
-                if self.host.travel(id) {
-                    "Travelling…".into()
+            Action::Enter(id) => {
+                if self.host.enter(id) {
+                    "Entering…".into()
                 } else {
-                    "Travelling needs the in-game sessions".into()
+                    "Entering needs the in-game sessions".into()
+                }
+            }
+            Action::StayHere => {
+                if self.host.cancel() {
+                    "You're staying here".into()
+                } else {
+                    String::new()
                 }
             }
             Action::Disconnect(id) => {
@@ -844,7 +854,9 @@ impl Menu {
             lines.push(step.line(std::time::Instant::now()));
             let cancellable = matches!(
                 step,
-                crate::session::Step::Leaving { .. } | crate::session::Step::Joining { ready: false, .. }
+                crate::session::Step::Leaving { .. }
+                    | crate::session::Step::Joining { ready: false, .. }
+                    | crate::session::Step::Entering { closing: true, .. }
             );
             if cancellable {
                 b.push(Button::new(id::CANCEL, "Cancel"));
@@ -1149,6 +1161,14 @@ impl Ui for Menu {
         if input.toggled {
             self.toggle();
         }
+        // (E2) The dash closes as an Enter's fog begins to: fog doesn't hide it (render.md 6). Opened again, it offers
+        // Cancel.
+        let step = self.host.sessions().and_then(|v| v.step);
+        let closing = matches!(step, Some(crate::session::Step::Entering { closing: true, .. }));
+        if closing && !std::mem::replace(&mut self.fog_closing, closing) && self.open {
+            self.toggle();
+        }
+        self.fog_closing = closing;
         let now = self.host.unix_now();
         let mut out = UiOutput::default();
         self.keyboard = input.keyboard;
@@ -1565,7 +1585,7 @@ impl MenuHost for AppHost {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Disconnect(id)))
     }
 
-    fn travel(&mut self, id: u32) -> bool {
+    fn enter(&mut self, id: u32) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::Enter(id)))
     }
 
@@ -2573,6 +2593,21 @@ mod tests {
         assert!(m.spec(1_000).lines[0].contains("up to 15 s"), "{:?}", m.spec(1_000).lines);
         view.lock().unwrap().step = Some(crate::session::Step::Opening { since });
         assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
+        // (E2) An Enter can be called off while its fog closes in, not once the domains change.
+        let entering = |closing| Some(crate::session::Step::Entering { to: "Ana's".into(), since, closing });
+        view.lock().unwrap().step = entering(true);
+        assert_eq!(ids(&m), [id::CANCEL, id::QUIT, id::CLOSE]);
+        view.lock().unwrap().step = entering(false);
+        assert_eq!(ids(&m), [id::QUIT, id::CLOSE]);
+        // The dash closes as the fog begins to close, once: opened again, it stays.
+        m.frame(&input(None, 0, true, false));
+        assert!(m.open);
+        view.lock().unwrap().step = entering(true);
+        m.frame(&input(None, 0, false, false));
+        assert!(!m.open, "fog doesn't hide the dash, so it closes");
+        m.frame(&input(None, 0, true, false));
+        m.frame(&input(None, 0, false, false));
+        assert!(m.open, "opened in the fog, for its Cancel");
         // Quit still asks first, and its button says so.
         m.press(id::QUIT);
         assert_eq!(m.spec(1_000).buttons[0].label, "Press again to quit");

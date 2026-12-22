@@ -344,6 +344,13 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   the reveal, ending after three time constants and rescaled to end at exactly 0 (for 4 s: a 1 s hold, tau 1 s;
   VRChat's hold and time constant, the user's choice, kept within the 4 s). It is display only: nothing simulated
   reads it, and no machine sets it for another.
+- **The fog closing in (Enter):** before this machine changes to another domain it is connected to, the same fog closes
+  in over about 1.5 s of display time (`fog::CLOSE_SECS`, eased at both ends) and goes past the void: a veil of 2 is
+  12 per metre (`SHUT_DENSITY`), which leaves under 1 % of a surface 0.2 m away, where the void leaves 85 %. The app
+  asks for it (`fog::Fog::close`) and changes domains only once a frame was drawn with it shut, or once none has been
+  drawn for 0.5 s, when nobody sees the change. It stays shut until the new world's first view, whose reveal then
+  starts from it: the fog thins to the void's over the reveal's hold, and the rest is the reveal as it always is.
+  Called off, it recedes the way it came. World sound follows it as it follows the reveal.
 - **Markers for the user:** an outline pass (for `view_capture`'s highlight, and for the correction cue, D3): the back
   faces of a shell pushed out along the normals by a width that grows with distance, alpha-blended, no stencil.
   Box faces have flat normals, so a box's outline can crack at its edges and corners [I]; smoothed shell normals fix

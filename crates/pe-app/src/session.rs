@@ -125,6 +125,8 @@ pub struct Kept {
     pub moves: Arc<dyn MoveFeed>,
     pub display_lead: Arc<crate::shown::DisplayLead>,
     pub status: Arc<StatusLine>,
+    /// (E2) The fog that closes in before an Enter's switch, which the presenter draws (render.md 6).
+    pub fog: Arc<pe_render::fog::Fog>,
     /// view_capture's queue, served by the headset or the window; `None` headless.
     pub captures: Option<Arc<pe_render::capture_service::CaptureQueue>>,
     pub quit: Arc<Quit>,
@@ -186,6 +188,7 @@ impl Kept {
             moves: Arc::new(Absent),
             display_lead: Arc::new(crate::shown::DisplayLead::default()),
             status: Arc::new(StatusLine::default()),
+            fog: Default::default(),
             captures: None,
             quit: self.quit.clone(),
             replies: Arc::new(Mutex::new(None)),
@@ -258,6 +261,9 @@ const HOME_LEAVE_WAIT: Duration = Duration::from_secs(2);
 
 /// How often the manager reads a connected domain's import again while it lasts ([`Connected::ready`]).
 const IMPORT_POLL: Duration = Duration::from_millis(250);
+
+/// (E2) How often the manager looks whether the fog has closed, before an Enter's switch.
+const FOG_POLL: Duration = Duration::from_millis(10);
 
 /// (Q10) How often the manager reads how far behind each domain runs ([`View::behind_s`], [`Connected::behind_s`]).
 const BEHIND_POLL: Duration = Duration::from_secs(1);
@@ -1194,6 +1200,11 @@ impl Running {
         self.sim.as_ref().is_some_and(SimThread::importing)
     }
 
+    /// (E2) Whether its player can come in: its world is in, and a joiner's has reached the domain's present.
+    fn reached(&self) -> bool {
+        self.sim.as_ref().is_some_and(|s| !s.importing() && !s.catching_up())
+    }
+
     /// (B2) Become the present domain: the frame slot starts over at this world, its simulation shows itself to the
     /// process and reads this machine's input, its dash services are installed, the voice thread takes its end, and
     /// the menu's invite and reply codes are its own. `Err`, with nothing changed but the slot's restart, if its
@@ -1443,9 +1454,14 @@ pub enum Want {
     Connect(crate::address::Target, Option<MemberKey>),
     /// Leave the connected domain with this id ([`Connected::id`]).
     Disconnect(u32),
-    /// (B2) Be present in the connected domain with this id, without joining again: the present domain becomes a
-    /// connected one. Refused while that domain still imports.
+    /// (B2, E2) Be present in the connected domain with this id, without joining again: the present domain becomes a
+    /// connected one. It waits until that domain is in and has reached its present, then the fog closes in, and only
+    /// then does this machine change domains. Cancel, or another want that changes the present domain, calls it off;
+    /// the domain stays connected.
     Enter(u32),
+    /// (E2) Enter the domain at this address: [`Want::Connect`], then [`Want::Enter`] by itself. One this machine is
+    /// connected to already is entered as it is. A join that fails changes nothing here.
+    EnterAddress(crate::address::Target, Option<MemberKey>),
     /// (B6) The connect with this id joined: its thread left the session in the connect's slot for the manager.
     Joined(u32),
     /// (The slow member's jump) The player pressed "catch up": the present session takes the others' world now
@@ -1472,8 +1488,9 @@ pub enum Step {
     Joining { who: MemberKey, since: Instant, ready: bool },
     /// Starting a session of this machine's own.
     Opening { since: Instant },
-    /// Becoming present in the connected domain named `to` ([`Want::Enter`]).
-    Entering { to: String, since: Instant },
+    /// Becoming present in the connected domain named `to` ([`Want::Enter`]): the fog closes in while `closing`, when
+    /// Cancel is offered; then the domains change.
+    Entering { to: String, since: Instant, closing: bool },
 }
 
 impl Step {
@@ -1494,7 +1511,7 @@ impl Step {
                 secs(since)
             ),
             Step::Opening { since } => format!("Starting a session of your own… {} s", secs(since)),
-            Step::Entering { to, since } => format!("Entering {to}… {} s", secs(since)),
+            Step::Entering { to, since, .. } => format!("Entering {to}… {} s", secs(since)),
         }
     }
 }
@@ -1544,6 +1561,8 @@ pub struct Connected {
     pub ready: bool,
     /// (B6) Its join still runs, in the background: Disconnect cancels it.
     pub joining: bool,
+    /// (E2) This machine enters it as soon as it is ready.
+    pub entering: bool,
     /// (Q10) How far behind this machine runs it, as [`View::behind_s`].
     pub behind_s: Option<u32>,
     /// The port its session listens on (B5: a port of the OS's choice).
@@ -1726,6 +1745,8 @@ fn manage(
     let mut joins: Vec<Pending> = Vec::new();
     // (E1) The domains being left in the background.
     let mut leaves = Leaves::default();
+    // (E2) The Enter under way: one at a time, the last one asked for.
+    let mut entering: Option<Entering> = None;
     // (B6) Wants a redial's wait set aside (a connect's or a session's end): handled once the redial went.
     let mut later: std::collections::VecDeque<Want> = std::collections::VecDeque::new();
     // How often a join by address has dialled again ([`dial_again_by_address`]); the want to handle next without
@@ -1740,7 +1761,11 @@ fn manage(
         // (Q10) How far behind each domain runs, every pass: after whatever the last want changed (a Travel's
         // present domain is no longer named as behind), and at least every BEHIND_POLL (@design-reviewer's L2).
         leaves.forget_ended();
-        show_away(view, kept, &away, &joins);
+        // (E2) An Enter goes on between wants, so a Quit or a Cancel is answered while the fog closes.
+        if !quitting.load(Ordering::Acquire) {
+            enter_on(kept, view, cancel, &mut entering, &mut current, &mut away, &joins);
+        }
+        show_away(view, kept, &away, &joins, &entering);
         show_behind(view, kept, current.as_ref(), &away);
         let w = match pending.take().or_else(|| later.pop_front()) {
             Some(w) => w,
@@ -1748,7 +1773,12 @@ fn manage(
             // it says when that domain can be travelled to (B2). Decided by what was shown, not by the imports now: one
             // that ends between the refresh and this check is still shown (@neon-reviewer's Medium).
             // (Q10) Otherwise every BEHIND_POLL, for how far behind each domain runs.
-            None => match rx.recv_timeout(if shows_importing(view) { IMPORT_POLL } else { BEHIND_POLL }) {
+            None => match rx.recv_timeout(match &entering {
+                Some(e) if e.fog.is_some() => FOG_POLL,
+                Some(_) => IMPORT_POLL,
+                None if shows_importing(view) => IMPORT_POLL,
+                None => BEHIND_POLL,
+            }) {
                 Ok(w) => w,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1766,6 +1796,7 @@ fn manage(
                 set_view(view, |v| v.failure = None);
             }
         }
+        let enters = matches!(w, Want::EnterAddress(..));
         let by_address = match &w {
             Want::JoinAddress(addr, pinned) => Some((addr.clone(), *pinned)),
             _ => None,
@@ -1780,8 +1811,9 @@ fn manage(
             _ => {}
         }
         let next = match w {
-            // Nothing is under way between wants: a stray Cancel only clears the flag.
+            // Only an Enter is under way between wants, and it is called off; a stray Cancel only clears the flag.
             Want::Cancel => {
+                call_off(kept, view, &mut entering);
                 cancel.store(false, Ordering::Release);
                 continue;
             }
@@ -1831,38 +1863,49 @@ fn manage(
                     Start::Open
                 }
             },
-            Want::Connect(target, pinned) => {
-                if let Some(why) = connect_refusal(away.len() + joins.len()) {
-                    set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+            Want::Connect(target, pinned) | Want::EnterAddress(target, pinned) => {
+                let what = if enters { "Couldn't enter" } else { "Couldn't connect" };
+                let refused = |why: &str| set_view(view, |v| v.failure = Some(format!("{what}: {why}")));
+                let full = connect_refusal(away.len() + joins.len());
+                // An Enter may name a domain that is connected already, which only its card tells.
+                if let Some(why) = full.as_ref().filter(|_| !enters) {
+                    refused(why);
                     continue;
                 }
                 let mine = current.as_ref().and_then(|r| r.me);
                 match resolve_target(&target, pinned, mine) {
                     // The card can take seconds to answer: a Quit meanwhile starts nothing more.
                     Ok(_) if quitting.load(Ordering::Acquire) => break,
+                    Ok((invite, _, line)) if enters && let Some(id) = connected_as(&invite, line, &away, &joins) => {
+                        pending = Some(Want::Enter(id));
+                    }
                     Ok((invite, _, line))
                         if let Some(why) = already_in(&invite, line, current.as_ref(), &away, &joins, &leaves) =>
                     {
-                        set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+                        refused(&why);
                     }
+                    Ok(_) if let Some(why) = &full => refused(why),
                     Ok((invite, label, _)) => {
                         ordinal += 1;
                         match start_connect(spec, kept, invite, label, (target.clone(), pinned), tx, ordinal) {
-                            Ok(p) => joins.push(p),
-                            Err(e) => set_view(view, |v| v.failure = Some(format!("Couldn't connect: {e}"))),
+                            Ok(p) => {
+                                joins.push(p);
+                                if enters {
+                                    pending = Some(Want::Enter(ordinal));
+                                }
+                            }
+                            Err(e) => refused(&e.to_string()),
                         }
-                        show_away(view, kept, &away, &joins);
+                        show_away(view, kept, &away, &joins, &entering);
                     }
-                    Err(Unreached::Own(why) | Unreached::Failed(why)) => {
-                        set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")))
-                    }
+                    Err(Unreached::Own(why) | Unreached::Failed(why)) => refused(&why),
                 }
                 continue;
             }
             Want::Disconnect(id) if joins.iter().any(|p| p.id == id) => {
                 let i = joins.iter().position(|p| p.id == id).expect("just found");
                 let p = joins.remove(i);
-                show_away(view, kept, &away, &joins);
+                show_away(view, kept, &away, &joins, &entering);
                 leaves.cancel(p, false);
                 continue;
             }
@@ -1872,68 +1915,39 @@ fn manage(
                     if let Some(r) = p.take() {
                         away.push((id, r));
                     }
-                    show_away(view, kept, &away, &joins);
+                    show_away(view, kept, &away, &joins, &entering);
                 }
                 continue;
             }
             Want::Disconnect(id) => {
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
-                    show_away(view, kept, &away, &joins);
+                    show_away(view, kept, &away, &joins, &entering);
                     // Its leave goes out in full, as the run's final one does: only a second Quit (`cut`), or this
                     // home opened again meanwhile, ends the wait early.
                     leaves.start(r, false);
                 }
                 continue;
             }
-            Want::Enter(id) if let Some(p) = joins.iter().find(|p| p.id == id) => {
-                let label = p.label.clone();
-                set_view(view, |v| v.failure = Some(format!("Couldn't enter: {label} is still joining")));
-                continue;
-            }
+            // The one under way already goes on.
+            Want::Enter(id) if entering.as_ref().is_some_and(|e| e.id == id) => continue,
             Want::Enter(id) => {
-                let Some(i) = away.iter().position(|(n, _)| *n == id) else {
+                call_off(kept, view, &mut entering);
+                if joins.iter().any(|p| p.id == id) || away.iter().any(|(n, _)| *n == id) {
+                    entering = Some(Entering { id, fog: None });
+                } else {
                     set_view(view, |v| v.failure = Some("Couldn't enter: that domain isn't connected".into()));
-                    continue;
-                };
-                if away[i].1.importing() {
-                    let label = away[i].1.label.clone();
-                    set_view(view, |v| v.failure = Some(format!("Couldn't enter: {label} is still joining")));
-                    continue;
                 }
-                let Some(mut here) = current.take() else {
-                    set_view(view, |v| v.failure = Some("Couldn't enter: no domain is present".into()));
-                    continue;
-                };
-                let (_, mut there) = away.remove(i);
-                let step = Step::Entering { to: there.label.clone(), since: Instant::now() };
-                kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
-                set_view(view, |v| v.step = Some(step));
-                match enter(kept, &mut here, &mut there) {
-                    Ok(()) => {
-                        let (role, line) = (there.role.clone(), there.line);
-                        away.push((here.ordinal, here));
-                        current = Some(there);
-                        set_view(view, |v| (v.role, v.line) = (Some(role), line));
-                    }
-                    Err(why) => {
-                        crate::err!("pe-app: couldn't enter {}: {why}", there.label);
-                        set_view(view, |v| v.failure = Some(format!("Couldn't enter: {why}")));
-                        away.insert(i, (id, there));
-                        current = Some(here);
-                    }
-                }
-                kept.status.set_override(None);
-                set_view(view, |v| v.step = None);
-                show_away(view, kept, &away, &joins);
                 continue;
             }
             // A connect whose join failed says so.
             Want::Ended(id, _, why) if joins.iter().any(|p| p.id == id) => {
                 let i = joins.iter().position(|p| p.id == id).expect("just found");
                 let p = joins.remove(i);
-                show_away(view, kept, &away, &joins);
-                set_view(view, |v| v.failure = Some(format!("Couldn't connect: {why}")));
+                show_away(view, kept, &away, &joins, &entering);
+                let entered = entering.as_ref().is_some_and(|e| e.id == id);
+                let what = if entered { "Couldn't enter" } else { "Couldn't connect" };
+                set_view(view, |v| v.failure = Some(format!("{what}: {why}")));
                 // Cancelled, so a session its thread finishes after all is left, not handed over unasked.
                 leaves.cancel(p, true);
                 continue;
@@ -1943,13 +1957,15 @@ fn manage(
                 if let Some(i) = away.iter().position(|(n, _)| *n == id) {
                     let (_, r) = away.remove(i);
                     let label = r.label.clone();
-                    show_away(view, kept, &away, &joins);
+                    show_away(view, kept, &away, &joins, &entering);
                     set_view(view, |v| v.failure = Some(format!("Disconnected from {label}: {why}")));
                     leaves.start(r, true);
                 }
                 continue;
             }
         };
+        // The present domain changes otherwise: an Enter under way is called off, and its domain stays connected.
+        call_off(kept, view, &mut entering);
         // The flag isn't cleared here: a Cancel pressed since the Join (it is queued behind it) cuts the leave short
         // and cancels the join below. A stray Cancel clears it in its own turn above.
         // A Quit that came while this want was handled (past the check at the loop's top; an address probe can take
@@ -2032,6 +2048,7 @@ fn manage(
             break;
         }
     }
+    call_off(kept, view, &mut entering);
     // The run's final leave reads `cut`, not the swap's `cancel`, which the Quit itself set: with `cancel` the leave was
     // cut short before it went out, so the others saw this member's link drop, and at n >= 3 lost their quorum.
     // Every connected domain leaves at the same time as the present one, each within its own bound, so a quit
@@ -2089,6 +2106,102 @@ fn resolve_target(
             Err(Unreached::Failed(why.to_string()))
         }
     }
+}
+
+/// (E2) An Enter under way ([`Want::Enter`]).
+struct Entering {
+    /// The connected domain it goes to ([`Connected::id`]).
+    id: u32,
+    /// The world the fog closes over ([`FrameSlot::world`]), once the domain is ready for this machine's player.
+    fog: Option<u64>,
+}
+
+/// (E2) Takes the Enter under way, if any, as far as it goes now, without waiting: the domain it goes to is waited for
+/// until its world is in and at its present; then the fog closes in; and once it is shut, the domains change ([`enter`]).
+/// A domain that goes away meanwhile, by whatever want, ends it where it is.
+fn enter_on(
+    kept: &Kept,
+    view: &Mutex<View>,
+    cancel: &AtomicBool,
+    entering: &mut Option<Entering>,
+    current: &mut Option<Running>,
+    away: &mut Vec<(u32, Running)>,
+    joins: &[Pending],
+) {
+    let Some(e) = entering else { return };
+    let Some(i) = away.iter().position(|(n, _)| *n == e.id) else {
+        if !joins.iter().any(|p| p.id == e.id) {
+            call_off(kept, view, entering);
+        }
+        return;
+    };
+    let there = &away[i].1;
+    let failed = |why: &str| set_view(view, |v| v.failure = Some(format!("Couldn't enter: {why}")));
+    let Some(world) = e.fog else {
+        if !there.reached() {
+            if there.behind().cant_catch_up {
+                failed(&format!("{} fell too far behind: disconnect and connect again", there.label));
+                *entering = None;
+            }
+        } else if current.is_none() {
+            failed("no domain is present");
+            *entering = None;
+        } else {
+            let world = kept.slot.world();
+            kept.fog.close(world);
+            e.fog = Some(world);
+            let step = Step::Entering { to: there.label.clone(), since: Instant::now(), closing: true };
+            kept.status.set_override(Some(crate::player_name::dress(&step.line(Instant::now()))));
+            set_view(view, |v| v.step = Some(step));
+        }
+        return;
+    };
+    // A Cancel already pressed is in the queue: it is the next want.
+    if !kept.fog.shut(world) || cancel.load(Ordering::Acquire) {
+        return;
+    }
+    set_view(view, |v| {
+        if let Some(Step::Entering { closing, .. }) = &mut v.step {
+            *closing = false;
+        }
+    });
+    let (id, mut there) = away.remove(i);
+    let mut here = current.take().expect("present since the fog began to close: what ends it calls this off");
+    match enter(kept, &mut here, &mut there) {
+        Ok(()) => {
+            let (role, line) = (there.role.clone(), there.line);
+            away.push((here.ordinal, here));
+            *current = Some(there);
+            set_view(view, |v| (v.role, v.line) = (Some(role), line));
+            // The fog isn't opened: it stays shut over the old world's last picture, and the new world's reveal lifts it.
+        }
+        Err(why) => {
+            crate::err!("pe-app: couldn't enter {}: {why}", there.label);
+            failed(&why);
+            away.insert(i, (id, there));
+            *current = Some(here);
+            kept.fog.open();
+        }
+    }
+    *entering = None;
+    kept.status.set_override(None);
+    set_view(view, |v| v.step = None);
+}
+
+/// (E2) Ends the Enter under way, if any, where it is: the fog recedes, and the domain it went to stays connected.
+fn call_off(kept: &Kept, view: &Mutex<View>, entering: &mut Option<Entering>) {
+    if entering.take().is_some_and(|e| e.fog.is_some()) {
+        kept.fog.open();
+        kept.status.set_override(None);
+        set_view(view, |v| v.step = None);
+    }
+}
+
+/// (E2) The connected domain, or the connect still joining, that `invite`'s card names, as [`already_in`] tells it.
+fn connected_as(invite: &Invite, line: Option<[u8; 32]>, away: &[(u32, Running)], joins: &[Pending]) -> Option<u32> {
+    let card = Mark { line, pin: invite.pin };
+    let away = away.iter().find(|(_, r)| card.names(Mark::of(r))).map(|(id, _)| *id);
+    away.or_else(|| joins.iter().find(|p| card.names(Mark { line: None, pin: p.pin })).map(|p| p.id))
 }
 
 /// (B2) `here`, the present domain, departs and `there`, a connected one, arrives, in that order: the old
@@ -2173,7 +2286,8 @@ fn shows_importing(view: &Mutex<View>) -> bool {
 }
 
 /// The menu's list of connected domains, from `away`, then the connects still joining.
-fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[Pending]) {
+fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[Pending], entering: &Option<Entering>) {
+    let entered = |id: u32| entering.as_ref().is_some_and(|e| e.id == id);
     // (T1) My Domain's page reads the connected domains' worlds.
     let worlds = (away.iter())
         .filter_map(|(id, r)| {
@@ -2190,6 +2304,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
         role: p.role.clone(),
         ready: false,
         joining: true,
+        entering: entered(p.id),
         behind_s: None,
         port: None,
         line: None,
@@ -2202,6 +2317,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
             role: r.role.clone(),
             ready: !r.importing(),
             joining: false,
+            entering: entered(*id),
             behind_s: behind_s(r.behind()),
             port: r.port,
             line: r.line,
@@ -2520,7 +2636,7 @@ fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Opt
 fn back_home(kept: &Kept, view: &Mutex<View>, away: &mut Vec<(u32, Running)>) -> Option<Running> {
     let i = away.iter().position(|(_, r)| r.is_home)?;
     let (_, mut home) = away.remove(i);
-    let step = Step::Entering { to: home.label.clone(), since: Instant::now() };
+    let step = Step::Entering { to: home.label.clone(), since: Instant::now(), closing: false };
     kept.status.set_override(Some(step.line(Instant::now())));
     set_view(view, |v| v.step = Some(step));
     match home.arrive(kept) {
@@ -2788,7 +2904,7 @@ mod tests {
     /// A player's session at `port`: `seed` is its key ([seed; 32]) and names its folder, which every test in this
     /// process shares. So each test's seeds are its own, and none is a seed or fixed key another pe-app test uses
     /// (7, 21-25, 42, 51 in vr.rs, 72, 74; this file's background-connect rows take 63-69, 75-79,
-    /// 200-218, the browse rows' 221-224, the Private rows' 230-232, and the present port's 70-71 and 86-89): two tests running
+    /// 200-218, the browse rows' 221-224, the Private rows' 230-232, the Enter rows' 235-240, and the present port's 70-71 and 86-89): two tests running
     /// at once with one seed would share a key, a folder of
     /// saved domains, and the key-indexed test switches (`net::BLIND`, `net::LATE_WELCOME`, `sim::REFUSE_IMAGE`) (S3).
     fn spec(seed: u8, port: u16) -> Spec {
@@ -2817,6 +2933,7 @@ mod tests {
             moves,
             display_lead: Arc::new(crate::shown::DisplayLead::default()),
             status: Arc::new(StatusLine::default()),
+            fog: Default::default(),
             captures: None,
             quit: Quit::new(),
             replies: Arc::new(Mutex::new(None)),
@@ -4023,6 +4140,155 @@ mod tests {
         assert_eq!(players_at(at_a), Some(2), "A still counts B");
         assert_eq!(tabs(&kept_b), [(v.connected[0].id, true)], "A's domain is the connected tab again");
         assert_eq!(*voice.lock().unwrap(), [true, false, true, false, true], "voice came back");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// `kept()` with a display that draws, its fog closing only as far as the test says ([`pe_render::fog::Fog::drew`]).
+    fn kept_drawn() -> Kept {
+        let fog = Arc::new(pe_render::fog::Fog::with_unseen(Duration::from_secs(3_600)));
+        fog.drew(1, false);
+        Kept { fog, ..kept() }
+    }
+
+    /// Whether an Enter's fog closes in now, on the menu and in what the display is asked for.
+    fn fog_closes(ask: &Asker, kept: &Kept) -> bool {
+        matches!(ask.view().step, Some(Step::Entering { closing: true, .. })) && kept.fog.closing(kept.slot.world())
+    }
+
+    /// (E2) B enters A's domain, connected already: nothing changes until the fog is shut in the picture. Cancel in it
+    /// leaves B where it is, still connected, and the fog recedes. Asked again, and shut, B is in A's domain. On the
+    /// way back a Quit in the fog is answered, and A sees B go. Red with the switch not waiting for the fog.
+    #[test]
+    fn an_enter_changes_domains_only_in_shut_fog_and_cancel_and_quit_are_answered_in_it() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(235, free_port());
+        let (spec_b, kept_b) = (spec(236, free_port()), kept_drawn());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().role.clone();
+        assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.ready)), "{:?}", ask.view());
+        let there = ask.view().connected[0].id;
+
+        assert!(ask.ask(Want::Enter(there)));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "the fog closes in: {:?}", ask.view());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            (ask.view().role.clone(), kept_b.slot.world()),
+            (home.clone(), 1),
+            "B is where it was till it's shut"
+        );
+        assert!(fog_closes(&ask, &kept_b));
+        assert!(ask.ask(Want::Cancel));
+        assert!(until(Duration::from_secs(5), || ask.view().step.is_none()), "called off: {:?}", ask.view());
+        assert!(!kept_b.fog.closing(1), "the fog recedes");
+        let v = ask.view();
+        assert_eq!((v.role, v.failure, v.connected.len()), (home, None, 1), "B stays, connected to A's domain");
+        assert!(until(LIVENESS, || !ask.view().connected[0].entering));
+
+        assert!(ask.ask(Want::Enter(there)));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        kept_b.fog.drew(1, true);
+        let in_a = Some(Role::Joiner { opener: a_key });
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == in_a), "{:?}", ask.view());
+        assert_eq!(kept_b.slot.world(), 2);
+
+        let back = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Enter(back)));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "over A's world now: {:?}", ask.view());
+        let t = Instant::now();
+        m.quit();
+        assert!(t.elapsed() < Duration::from_secs(20), "the quit waited for the fog: {:?}", t.elapsed());
+        assert!(!kept_b.fog.closing(2), "the fog recedes while B leaves");
+        assert!(until(LIVENESS, || players_at(at_a) == Some(1)), "B left A's domain: {:?}", players_at(at_a));
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (E2) B enters A's domain by its address alone: it joins in the background, held just before its `JoinReady`,
+    /// while B stays present at home, and then B is in A's domain without asking again, its home connected. The same
+    /// address again is refused there; and back at home it enters the domain B is connected to, with no second join.
+    /// Red with the address only connected to.
+    #[test]
+    fn an_enter_by_address_joins_in_the_background_then_goes_in_by_itself() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(237, free_port());
+        let (spec_b, kept_b) = (spec(238, free_port()), kept());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().role.clone();
+        let in_a = Some(Role::Joiner { opener: a_key });
+        let (go, release) = std::sync::mpsc::channel::<()>();
+        ready_gate::set(
+            at_a.port(),
+            Box::new(move || {
+                let _ = release.recv_timeout(Duration::from_secs(60));
+            }),
+        );
+        let enter = || Want::EnterAddress(at_a.into(), Some(a_key));
+        assert!(ask.ask(enter()));
+        assert!(
+            until(LIVENESS, || ask.view().connected.first().is_some_and(|c| c.joining && c.entering)),
+            "it joins in the background: {:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!((v.role, v.step), (home.clone(), None), "B plays on at home meanwhile");
+        let _ = go.send(());
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == in_a), "{:?}", ask.view());
+        let v = ask.view();
+        assert_eq!((v.failure, v.connected.len()), (None, 1), "its home is connected");
+        let back = v.connected[0].id;
+
+        assert!(ask.ask(enter()));
+        assert!(
+            until(LIVENESS, || ask.view().failure.is_some_and(|f| f.starts_with("Couldn't enter: you're in"))),
+            "{:?}",
+            ask.view()
+        );
+        ask.dismiss();
+        assert!(ask.ask(Want::Enter(back)));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == home), "{:?}", ask.view());
+        assert!(ask.ask(enter()));
+        assert!(until(LIVENESS, || ask.view().step.is_none() && ask.view().role == in_a), "{:?}", ask.view());
+        assert_eq!((ask.view().failure, players_at(at_a)), (None, Some(2)), "it never joined twice");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+    }
+
+    /// (E2) What B enters goes away as the fog closes in: B stays where it is, told why, and the fog recedes. An
+    /// address nobody answers at says so, and changes nothing. Red with the lost domain's Enter left standing.
+    #[test]
+    fn a_domain_lost_in_the_fog_or_never_reached_leaves_the_player_where_they_are() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(239, free_port());
+        let (spec_b, kept_b) = (spec(240, free_port()), kept_drawn());
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
+        let ask = m.asker();
+        let home = ask.view().role.clone();
+        assert!(ask.ask(Want::EnterAddress(at_a.into(), Some(a_key))));
+        assert!(until(LIVENESS, || fog_closes(&ask, &kept_b)), "{:?}", ask.view());
+        let there = ask.view().connected[0].id;
+        assert!(ask.ask(Want::Ended(there, End::JoinFailed, "its link closed".into())));
+        assert!(until(LIVENESS, || ask.view().step.is_none()), "{:?}", ask.view());
+        assert!(!kept_b.fog.closing(1), "the fog recedes");
+        let v = ask.view();
+        assert_eq!((v.role, v.connected.len()), (home.clone(), 0));
+        assert!(v.failure.is_some_and(|f| f.ends_with("its link closed")));
+
+        ask.dismiss();
+        let nobody = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        assert!(ask.ask(Want::EnterAddress(nobody.into(), None)));
+        assert!(
+            until(LIVENESS, || ask.view().failure.is_some_and(|f| f.starts_with("Couldn't enter: "))),
+            "{:?}",
+            ask.view()
+        );
+        let v = ask.view();
+        assert_eq!((v.role, v.step, kept_b.slot.world()), (home, None, 1), "B is where it was");
         m.quit();
         let _ = a.stop(&AtomicBool::new(false));
     }

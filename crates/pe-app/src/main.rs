@@ -395,6 +395,7 @@ fn presenter(
     rate: SimRate,
     drawn_time: DrawnTime,
     status: &Arc<StatusLine>,
+    fog: &Arc<pe_render::fog::Fog>,
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))] audio: Option<
         &steam_audio::PublishAudio,
     >,
@@ -402,6 +403,8 @@ fn presenter(
     let display = DisplaySettings { drawn_time, ..DisplaySettings::default() };
     let mut p = Presenter::new(display, EffectSettings::default(), pe_app::look::home_environment(), rate.hz());
     p.set_reveal(Some(pe_app::look::REVEAL_SECS));
+    // An Enter's fog closes in over the world drawn before this machine changes domains (session.rs).
+    p.set_fog(fog.clone());
     p.set_mesh_source(Arc::new(meshes().clone()));
     // The player's own values of per-player fields, in their own picture (logic.md 7.5).
     p.set_own_looks(pe_app::own_looks::looks);
@@ -430,7 +433,7 @@ fn presenter(
 /// session's hook, which checks it. The thread waits on standard input for the whole run; the process's end ends it.
 /// A debug build also takes `panic`, which panics this thread: the test of `--log`'s panic path (tests/console_log.rs).
 /// The console's lines, on a thread of its own, for the whole run. A reply code goes to the current opener session's
-/// admission (the hidden fallback); `new`, `join <invite>` and `cancel` ask the session manager (D6), once it runs.
+/// admission (the hidden fallback); `new`, `join <address>`, `enter <address>` and `cancel` ask the session manager (D6), once it runs.
 fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::Asker>>, data: std::path::PathBuf) {
     let read = move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
@@ -452,8 +455,9 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                 quit.request_from_app("the console: restarting");
                 continue;
             }
-            // In-game sessions (app.md 4.1, D6): what the menu's New session, Join and Cancel do.
-            if line == "new" || line == "cancel" || line == "join" || line.starts_with("join ") {
+            // In-game sessions (app.md 4.1, D6): what the menu's New session, Join, Enter and Cancel do.
+            let word = line.split_whitespace().next().unwrap_or_default();
+            if line == "new" || line == "cancel" || word == "join" || word == "enter" {
                 let Some(asker) = sessions.get() else {
                     pe_app::err!("pe-app: `{line}` waits for the first session to start");
                     continue;
@@ -465,16 +469,21 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
                         pe_app::err!("pe-app: they've let this machine in: the join can't be cancelled now");
                     }
                 } else {
-                    // Join by address, the only way in: `join <address>[:port]`, the port 24642 when none is given.
-                    let arg = line["join".len()..].trim();
+                    // By address, the only way in: `join <address>[:port]`, or `enter` to stay in the domain this
+                    // machine is in as well (E2); the port 24642 when none is given.
+                    let arg = line[word.len()..].trim();
                     // Checked by syntax only: a name is looked up by the session manager, so a slow lookup never
                     // stalls the console (`quit` included; xr-eng's N2).
                     match pe_app::address::parse_target(arg) {
                         Ok(a) => {
                             pe_app::out!("address: asking {a}…");
-                            asker.ask(Want::JoinAddress(a, None));
+                            asker.ask(if word == "enter" {
+                                Want::EnterAddress(a, None)
+                            } else {
+                                Want::JoinAddress(a, None)
+                            });
                         }
-                        Err(e) => pe_app::err!("pe-app: `join` takes an address: {e}"),
+                        Err(e) => pe_app::err!("pe-app: `{word}` takes an address: {e}"),
                     }
                 }
                 continue;
@@ -871,6 +880,7 @@ fn main() {
     let display_lead = Arc::new(pe_app::shown::DisplayLead::default());
     // The window's status line (render.md 8.1): a joiner's "Joining: catching up…", and a swap's steps.
     let status = Arc::new(StatusLine::default());
+    let fog = Arc::new(pe_render::fog::Fog::default());
     // pe-api's ports (app.md 3.1) whenever the replica is pe-world's and this machine has a member: the build thread
     // submits its attestations through their edit queue (@engine-architect). The MCP thread only when a
     // transport is asked for, restarted with each session (D4).
@@ -957,6 +967,7 @@ fn main() {
         moves: moves.clone(),
         display_lead: display_lead.clone(),
         status: status.clone(),
+        fog: fog.clone(),
         captures: captures.clone(),
         quit: console.clone(),
         replies: replies.clone(),
@@ -1051,7 +1062,7 @@ fn main() {
         {
             let render = steam_audio::headless::render_requested();
             if audio.is_some() || render {
-                let presenter = presenter(rate, options.drawn_time.unwrap_or_default(), &status, audio.as_ref());
+                let presenter = presenter(rate, options.drawn_time.unwrap_or_default(), &status, &fog, audio.as_ref());
                 steam_audio::headless::run(presenter, &slot, &console, run_for, render);
                 console.quitting();
                 shutdown();
@@ -1098,6 +1109,7 @@ fn main() {
                     rate,
                     drawn_time,
                     &status,
+                    &fog,
                     #[cfg(all(
                         feature = "steam-audio-trial",
                         target_arch = "x86_64",
@@ -1204,6 +1216,7 @@ fn main() {
             rate,
             options.drawn_time.unwrap_or_default(),
             &status,
+            &fog,
             #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
             audio.as_ref(),
         ),

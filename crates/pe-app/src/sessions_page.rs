@@ -16,10 +16,10 @@
 //!   (`Want::Connect`). It asks nothing first, since nothing is left. It is off while a swap runs, and once the
 //!   player is in [`crate::session::MAX_DOMAINS`] domains.
 //! - **Connected** (B7): while the player is connected to domains besides the present one, a section after "This
-//!   domain" lists each, with Travel (`Want::Enter`, once its world is in) and Disconnect, which asks first
-//!   (`Want::Disconnect`).
+//!   domain" lists each, with Enter (`Want::Enter`: one still coming in is entered once it is ready, and offers Stay
+//!   here until then) and Disconnect, which asks first (`Want::Disconnect`).
 //! - **Domains you're in already** (B7, by the line their card names, `StatusCard::line`): a row for the present domain
-//!   says "You're here" and offers nothing; a row for a connected one offers Travel there in place of Join, and no
+//!   says "You're here" and offers nothing; a row for a connected one offers Enter there in place of Join, and no
 //!   Connect.
 //! - **A favourite whose key changed** shows it, and its Join reads "Join anyway": the second press takes the new key
 //!   and joins.
@@ -69,8 +69,8 @@ const LAN_CONNECT: u32 = BASE + 0x800;
 const REC_CONNECT: u32 = BASE + 0x900;
 /// A connected domain's Disconnect, by its slot.
 const DISCONNECT: u32 = BASE + 0xa00;
-/// A connected domain's Travel, by its slot (in its row, or in a row for the same domain).
-const TRAVEL: u32 = BASE + 0xb00;
+/// A connected domain's Enter, or Stay here, by its slot (in its row, or in a row for the same domain).
+const ENTER: u32 = BASE + 0xb00;
 /// (Q6) Browse a row's domain without joining it, by its slot.
 const FAV_BROWSE: u32 = BASE + 0xc00;
 const LAN_BROWSE: u32 = BASE + 0xd00;
@@ -192,8 +192,10 @@ pub enum Action {
     Connect(crate::address::Target, Option<MemberKey>),
     /// (B7) Leave the connected domain with this id.
     Disconnect(u32),
-    /// (B7) Be present in the connected domain with this id.
-    Travel(u32),
+    /// (B7, E2) Be present in the connected domain with this id, once it is ready.
+    Enter(u32),
+    /// (E2) Call off the Enter that waits for its domain.
+    StayHere,
     /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
     /// one if one is known; the name is what the page called it.
     Browse(crate::address::Target, Option<MemberKey>, String),
@@ -377,18 +379,21 @@ impl SessionsPage {
         Button { id, label: "Connect".into(), enabled: joinable && ctx.connect_room && !ctx.busy }
     }
 
+    /// (B7, E2) A connected domain's Enter, off during a swap; Stay here while it waits for the domain to be ready.
+    fn enter_button(slot: u32, c: &crate::session::Connected, ctx: &Ctx) -> Button {
+        let label = if c.entering { "Stay here" } else { "Enter" };
+        Button { id: ENTER + slot, label: label.into(), enabled: !ctx.busy }
+    }
+
     /// (B7) A row's Join and Connect, or, for a domain the player is in already (the line its card names), what
-    /// stands in for them: "You're here" for the present one; Travel (its connected row's) and "Connected" for a
+    /// stands in for them: "You're here" for the present one; Enter (its connected row's) and "Connected" for a
     /// connected one.
     fn join_buttons(&self, d: &Domain, join: Button, connect: Button, ctx: &Ctx) -> [Button; 2] {
         let off = |id: u32, label: &str| Button { id, label: label.into(), enabled: false };
         match d.line {
             Some(l) if ctx.here_line == Some(l) => [off(join.id, "You're here"), off(connect.id, "Connect")],
             Some(l) => match self.connected.iter().find(|(_, c)| c.line.is_some_and(|x| x.0.0 == l)) {
-                Some((i, c)) => {
-                    let travel = Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy };
-                    [travel, off(connect.id, "Connected")]
-                }
+                Some((i, c)) => [Self::enter_button(*i, c, ctx), off(connect.id, "Connected")],
                 None => [join, connect],
             },
             None => [join, connect],
@@ -528,12 +533,14 @@ impl SessionsPage {
                                 c.behind_s,
                                 "Connected in the background: it goes on without you while you're here".into(),
                             )
+                        } else if c.entering {
+                            "Connecting: you'll enter it once its world is in".into()
                         } else {
                             "Connecting: its world is still coming in".into()
                         },
                         dim: false,
                         buttons: vec![
-                            Button { id: TRAVEL + i, label: "Travel".into(), enabled: c.ready && !ctx.busy },
+                            Self::enter_button(i, c, ctx),
                             Button {
                                 id: DISCONNECT + i,
                                 label: if asked { "Press again" } else { "Disconnect" }.into(),
@@ -746,9 +753,9 @@ impl SessionsPage {
                 let d = self.recent.iter().find(|(s, _)| *s == i - REC_CONNECT)?.1.clone();
                 Some(Action::Connect(d.at?.into(), d.key))
             }
-            i if (TRAVEL..TRAVEL + SLOTS).contains(&i) => {
-                let c = self.connected.iter().find(|(s, _)| *s == i - TRAVEL)?.1.clone();
-                c.ready.then_some(Action::Travel(c.id))
+            i if (ENTER..ENTER + SLOTS).contains(&i) => {
+                let c = &self.connected.iter().find(|(s, _)| *s == i - ENTER)?.1;
+                Some(if c.entering { Action::StayHere } else { Action::Enter(c.id) })
             }
             i if (DISCONNECT..DISCONNECT + SLOTS).contains(&i) => {
                 let c = self.connected.iter().find(|(s, _)| *s == i - DISCONNECT)?.1.clone();
@@ -1337,6 +1344,7 @@ mod tests {
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready: true,
             joining: false,
+            entering: false,
             behind_s,
             port: None,
             line: None,
@@ -1363,6 +1371,7 @@ mod tests {
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready: true,
             joining: false,
+            entering: false,
             behind_s: None,
             port: None,
             line: None,
@@ -1393,16 +1402,17 @@ mod tests {
             role: crate::session::Role::Joiner { opener: MemberKey([id as u8; 32]) },
             ready,
             joining: false,
+            entering: false,
             behind_s: None,
             port: None,
             line: Some(pe_seams::LineId(pe_seams::Hash([line; 32]))),
         }
     }
 
-    /// (B7, with B2's travel) Each connected domain offers Travel once its world is in, and one press travels there;
-    /// one still coming in says so, with Travel off.
+    /// (B7, E2) Each connected domain offers Enter, at one press. One still coming in says so, and once its Enter was
+    /// pressed, that this machine will enter it, with Stay here in Enter's place.
     #[test]
-    fn a_connected_domain_offers_travel_once_its_world_is_in() {
+    fn a_connected_domain_offers_enter_and_one_still_coming_in_stay_here() {
         let l = Listing::default();
         let mut p = SessionsPage::default();
         let c = Ctx {
@@ -1412,21 +1422,24 @@ mod tests {
         let s = p.spec(&c);
         let rows = &s.sections[1].rows;
         let (ana, sam) = (&rows[0].buttons[0], &rows[1].buttons[0]);
-        assert_eq!(
-            (ana.label.as_str(), ana.enabled, sam.label.as_str(), sam.enabled),
-            ("Travel", true, "Travel", false)
-        );
+        assert_eq!((ana.label.as_str(), ana.enabled, sam.label.as_str(), sam.enabled), ("Enter", true, "Enter", true));
         assert!(rows[1].detail.starts_with("Connecting"), "{}", rows[1].detail);
-        assert_eq!(p.press(ana.id, 1_000), Some(Action::Travel(4)), "one press");
-        assert_eq!(p.press(sam.id, 1_000), None, "not while its world is coming in");
+        assert_eq!(p.press(ana.id, 1_000), Some(Action::Enter(4)), "one press");
+        assert_eq!(p.press(sam.id, 1_000), Some(Action::Enter(6)), "it is entered once its world is in");
+        let mut c = c;
+        c.connected[1].entering = true;
+        let row = p.spec(&c).sections[1].rows[1].clone();
+        assert!(row.detail.contains("you'll enter it"), "{}", row.detail);
+        assert_eq!(row.buttons[0].label, "Stay here");
+        assert_eq!(p.press(row.buttons[0].id, 1_000), Some(Action::StayHere));
         assert!(!p.spec(&Ctx { busy: true, ..c }).sections[1].rows[0].buttons[0].enabled, "not during a swap");
     }
 
     /// (B7) A row whose card names the present domain's line says "You're here" and offers nothing to join; one whose
-    /// card names a connected domain's line offers Travel there in place of Join, and no Connect; others are as they
+    /// card names a connected domain's line offers Enter there in place of Join, and no Connect; others are as they
     /// were.
     #[test]
-    fn rows_for_domains_you_re_in_already_offer_travel_or_nothing() {
+    fn rows_for_domains_you_re_in_already_offer_enter_or_nothing() {
         let row = |addr: &str, line: u8| Domain { line: Some([line; 32]), ..domain(addr, true) };
         let l = Listing {
             lan: vec![row("10.0.0.1:24642", 1), row("10.0.0.2:24642", 2), row("10.0.0.3:24642", 3)],
@@ -1439,9 +1452,9 @@ mod tests {
         let lan = &s.sections.iter().find(|s| s.heading == "On this network").unwrap().rows;
         let labels = |r: &Row| r.buttons.iter().map(|b| (b.label.clone(), b.enabled)).collect::<Vec<_>>();
         assert_eq!(labels(&lan[0])[..2], [("You're here".into(), false), ("Connect".into(), false)]);
-        assert_eq!(labels(&lan[1])[..2], [("Travel".into(), true), ("Connected".into(), false)]);
+        assert_eq!(labels(&lan[1])[..2], [("Enter".into(), true), ("Connected".into(), false)]);
         assert_eq!(labels(&lan[2])[..2], [("Join".into(), true), ("Connect".into(), true)]);
-        assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Travel(6)), "Travel to Sam's domain");
+        assert_eq!(p.press(lan[1].buttons[0].id, 1_000), Some(Action::Enter(6)), "Enter Sam's domain");
     }
 
     #[test]

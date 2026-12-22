@@ -1916,18 +1916,18 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   the socket takes a port of the OS's choice after `REBIND_WAIT` (2 s) and says so ("port 24642 was busy …"), once per machine:
   later sessions share that socket with no warning. `--advertise` naming the busy port fails instead.
 - **Present at** (`address::Presence`, `StatusCard::present`, card version 4): a machine connected to several domains
-  has its player present in one, the socket's default session (`Mux::set_default`, at start and on Travel). Every card
+  has its player present in one, the socket's default session (`Mux::set_default`, at start and on Enter). Every card
   of the machine names the present session's tag while that session has a card, and a join asked of another of its
   cards follows the player there with a query naming that tag (`address::follow`, in `resolve` and the Sessions
   page's favourites and recent players) if the same key answers; otherwise the card's own domain is joined where it
   answered. A present session with no card (Closed) gives no other card its tag, so where the player is stays unsaid
-  (the plan's Q4: "not answering"). The present card names no other. Travel sets the presence (`Running::arrive`),
+  (the plan's Q4: "not answering"). The present card names no other. Enter sets the presence (`Running::arrive`),
   and the cards follow at their next tick.
 - **A card without a tag** is an older build's: it can't be dialled, and a join, connect or browse of it says the
   domain "runs another version of the game" at once. A dial the other machine refuses as meant for another session
   (pe-net's close code 11, transport.md 6.3) isn't final: the next dial tries again.
 - **The card names its line** (`StatusCard::line`, the session's line id, the same on every member's card), so a
-  machine can tell a card for a domain it is already in (B2's guard, B7's Travel on such rows). It is the line's, not a
+  machine can tell a card for a domain it is already in (B2's guard, B7's Enter on such rows). It is the line's, not a
   lasting domain id: it changes when the line does (a desync repair that splits lines), and then the already-in guard
   falls back to the pin and the inviter's refusal.
 - **`status <address>`** on the console says what a card holds: the label, the visibility, the players, the admins,
@@ -1991,15 +1991,24 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   It is off while a swap runs, for a domain that can't be joined, and once the player is in `session::MAX_DOMAINS`
   domains. While the player is connected to other domains, a **Connected** section after This domain lists each by
   its label, with Disconnect (`Want::Disconnect`), which asks first ("Press again to disconnect: you leave <domain>")
-  and names that domain by its id even if the list moved. Each also offers **Travel** (`Want::Enter`, one press),
-  once its world is in; one still coming in says "Connecting" with Travel off.
+  and names that domain by its id even if the list moved. Each also offers **Enter** (`Want::Enter`, one press).
+  One still coming in is entered once it is ready, and offers Stay here until then.
+- **Enter** (the user, 2026-12-20: "fog rolls in to occupy your vision, then recedes as you arrive at the new
+  location"; "stay visible"): the player goes to a domain they are connected to, and their body stays where it was,
+  idle. The manager waits until that domain's world is in and has reached its present, then the fog closes in over the
+  domain the player is in (render.md 6), and only in shut fog do the domains change (`session::enter_on`). The dash
+  closes as the fog begins to; opened again, it offers Cancel. Until the change, nothing has happened to the domain the
+  player is in: Cancel, that domain's loss, or a change that didn't work lets the fog recede there, and the domain they
+  were going to stays connected if it is still there. The manager answers everything else meanwhile, a Quit too.
+  `Want::EnterAddress` (the console's `enter <address>`) connects first, then enters by itself; one that can't be
+  joined says why and changes nothing. (Travel, by a portal, leaving the domain the player is in, isn't built yet.)
   A leave runs on a thread of its own (`session::Leaves`), so one that waits (a dead link, up to `leave::MAX_WAIT`)
   holds up nothing else. Three things still wait for it: a Join or Connect to that domain is refused until it ends
   ("you're still leaving <domain>: try again in a moment"); the home, if it is what is being left, opens again only
   once its last save is made and its lock let go, and after 2 s (`HOME_LEAVE_WAIT`) its leave is cut short for that;
   and a Quit waits for every leave under way, a second Quit cutting them all short.
 - **Domains you're in already** (by the line their card names, `StatusCard::line`): a row for the present domain says
-  "You're here" and offers neither Join nor Connect; a row for a connected one offers Travel there in place of Join,
+  "You're here" and offers neither Join nor Connect; a row for a connected one offers Enter there in place of Join,
   and "Connected" in place of Connect. The manager's own guard refuses a Join or Connect to them anyway (B2). These
   rows are a display convenience, never a check: a card's line is the answering machine's own claim, and lines aren't
   secret, so a hostile card naming another domain's line only hides its own Join from the player. After a line split,
@@ -2122,7 +2131,7 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
 - **Its own endpoint** (agreed with @api-eng): one pe-net Core per process, on a socket of its own, with this machine's
   identity, so the owner of a protected object still gets its copy (the server judges by the TLS key). It runs only
   while a browse needs it, and stops at quit. Like the status asker (transport.md 6.8) it needs no session: a browse
-  works from the Built-ins sandbox and outlasts a Travel. Known limits: it binds IPv4 only, as sessions listen on
+  works from the Built-ins sandbox and outlasts an Enter. Known limits: it binds IPv4 only, as sessions listen on
   IPv4, so a typed IPv6 address isn't browsed yet; and it is a full `Core`, so its port also takes member handshakes,
   which nothing answers and which time out (@engine-architect's and @design-reviewer's Lows: a client-only `Core`
   would expose nothing, if pe-net grows that option).
@@ -2134,7 +2143,7 @@ they are in (design api-eng/q6/design.md 6; `crate::browsing`, `crate::mydomain`
   with the page (the dash closed, or another section shown) and after 5 minutes (pe-net's `T_LIFE`).
 - **Take out** is off, with the reason ("The Statue is too large to take out here"), on a root the list marks as too
   large to place, and while a take-out is under way. Otherwise it asks for the root's copy, and the page installed when
-  it arrives inserts it into the domain the player is in then (after a Travel, the new one) through T1's take-out change, refusing someone else's protected object as T3 does. A refusal is
+  it arrives inserts it into the domain the player is in then (after an Enter, the new one) through T1's take-out change, refusing someone else's protected object as T3 does. A refusal is
   said in player words: "Sam's domain can't be browsed now", "Its owner protected the Lamp: only they can take out a
   copy of it", "Sam's domain is too busy: try again", "The Statue is too large to take out", "The Lamp isn't in Sam's
   domain any more".

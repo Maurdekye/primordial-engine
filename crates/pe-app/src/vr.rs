@@ -1378,6 +1378,7 @@ mod tests {
             moves: Arc::new(pe_render::desktop_move::DesktopMoveFeed::default()),
             display_lead: Arc::new(crate::shown::DisplayLead::default()),
             status: Arc::new(pe_render::notices::StatusLine::default()),
+            fog: Default::default(),
             captures: None,
             quit: crate::console::Quit::new(),
             replies: Arc::new(Mutex::new(None)),
