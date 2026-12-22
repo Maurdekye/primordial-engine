@@ -243,8 +243,8 @@ so a renamed or ignored test would otherwise pass). `scripts/tier1.sh` runs the 
     -D warnings`, when `crates/box3d-fork/` changes. It lints the fork's lib, with the fork's own allow list,
     as a dependent's clippy without `--no-deps` sees it, so a fork change can't break their clippy. C10 still
     keeps the fork's tests, benches and formatting out of the gates.
-  * `test`: `cargo test {crates} --locked`, the touched crates' unit, integration and doc tests, with default
-    features, plus the members that depend on a touched box3d-fork, pe-physics or pe-world (`dependents`,
+  * `test`: `cargo test {crates} --locked --no-fail-fast`, the touched crates' unit, integration and doc tests,
+    with default features (every crate's run, even after one fails), plus the members that depend on a touched box3d-fork, pe-physics or pe-world (`dependents`,
     coordinator 2026-11-29: L1's box3d and pe-physics change never ran pe-replica's tests); every crate's when the root manifest (its profiles touch determinism), `Cargo.lock` (a dependency
     bump changes behaviour), the toolchain pin or a cargo configuration changes. Every crate's tests take 542 s
     warm, plus up to 609 s to rebuild the test binaries (main 4bbc52ea, 3 jobs, idle priority).
