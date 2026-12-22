@@ -3142,7 +3142,8 @@ impl Sim {
         if after.in_place == before.in_place {
             // (@design-reviewer) The slow way: how often it is taken, and why.
             crate::out!(
-                "history: agreement linked everything again from the world taken, in {:.1} ms (so far: a fork {}, a head \n                 not on disk {}, stamps past the base {}; left as it was {})",
+                "history: agreement linked everything again from the world taken, in {:.1} ms (so far: a fork {}, a head \
+                 not on disk {}, stamps past the base {}; left as it was {})",
                 took as f64 / 1e6,
                 after.fork,
                 after.unread,

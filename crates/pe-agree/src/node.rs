@@ -1699,6 +1699,12 @@ impl Node {
         if self.whole_rebases {
             return Err(Moved::Fork);
         }
+        // (@world-chunks, @design-reviewer) Frames that neither memory nor the log on disk can give, as where that log broke or
+        // starts later: the whole re-base says from where the log counts, or the re-run would be fed nothing for them.
+        let on_disk = base.frame >= self.started_at && self.log_covers(base.frame);
+        if base.frame < self.kept_from && !on_disk {
+            return Err(Moved::Unread);
+        }
         let named = cut.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq));
         let mut seqs: BTreeMap<ChainKey, u64> = self.log.keys().into_iter().map(|k| (k, 0)).collect();
         seqs.extend(named);

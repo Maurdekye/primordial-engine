@@ -349,7 +349,7 @@ impl Node {
         self.spill.as_ref()?.borrow().oldest_high()
     }
 
-    fn log_covers(&self, f: Frame) -> bool {
+    pub(super) fn log_covers(&self, f: Frame) -> bool {
         self.spill.as_ref().is_some_and(|s| s.borrow().covers(f))
     }
 
