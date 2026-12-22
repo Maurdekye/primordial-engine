@@ -4,6 +4,7 @@
 //! view, from the whole state. What it returns goes out on the Bulk lane at the end of the tick.
 
 use bytes::Bytes;
+use pe_blobs::refs::Named;
 use pe_blobs::{Fetcher, Params, Stats};
 use pe_seams::{Agreement, Class, FrameView, HostTime, Outcome, PeerId, Replica};
 use pe_world::BlobRef;
@@ -66,8 +67,8 @@ impl BlobLoop {
         if self.scan || view.changes.iter().any(|r| matches!(r.outcome, Outcome::Unknown { .. })) {
             self.scan = false;
             self.scans += 1;
-            for r in pe_blobs::refs::of_snapshot(&snap) {
-                self.fetcher.note(r, None, &store);
+            for n in pe_blobs::refs::of_snapshot(&snap) {
+                self.note(n, None, &store);
             }
         }
         for rec in
@@ -75,9 +76,16 @@ impl BlobLoop {
         {
             let signed = agree.entries_at(rec.frame).and_then(|es| es.iter().find(|e| e.id() == rec.entry));
             let Some(tx) = signed.and_then(|e| pe_world::edit::Transaction::decode(&e.entry.payload)) else { continue };
-            for r in pe_blobs::refs::of_transaction(&snap, &tx) {
-                self.fetcher.note(r, Some(rec.author), &store);
+            for n in pe_blobs::refs::of_transaction(&snap, &tx) {
+                self.note(n, Some(rec.author), &store);
             }
+        }
+    }
+
+    fn note(&mut self, n: Named, hint: Option<PeerId>, store: &pe_world::BlobStore) {
+        match n.file {
+            true => self.fetcher.note_file(n.r, hint, store),
+            false => self.fetcher.note(n.r, hint, store),
         }
     }
 
@@ -106,9 +114,9 @@ impl BlobLoop {
     pub(crate) fn recheck(&mut self, replica: &dyn Replica, now: HostTime) {
         let Some(present) = crate::api::snapshot_of(replica) else { return };
         let mut named: std::collections::BTreeSet<[u8; 32]> =
-            pe_blobs::refs::of_snapshot(&present).into_iter().map(|r| r.hash).collect();
+            pe_blobs::refs::of_snapshot(&present).into_iter().map(|n| n.r.hash).collect();
         if let Some(agreed) = crate::api::agreed_of(replica) {
-            named.extend(pe_blobs::refs::of_snapshot(&agreed).into_iter().map(|r| r.hash));
+            named.extend(pe_blobs::refs::of_snapshot(&agreed).into_iter().map(|n| n.r.hash));
         }
         self.fetcher.recheck(&named, now);
         self.rechecks += 1;
@@ -247,7 +255,7 @@ mod tests {
 
     /// Whether a snapshot names `r`.
     fn names(snap: Option<Arc<pe_world::WorldSnapshot>>, r: &BlobRef) -> bool {
-        snap.is_some_and(|s| pe_blobs::refs::of_snapshot(&s).contains(r))
+        snap.is_some_and(|s| pe_blobs::refs::of_snapshot(&s).iter().any(|n| n.r == *r))
     }
 
     /// Two members over the in-process network, each with its own blob store. A puts a 1 MiB blob into its store and
@@ -277,6 +285,85 @@ mod tests {
         assert_eq!((a.bulk_refused, b.bulk_refused, a.unrouted, b.unrouted), (0, 0, 0, 0));
         // A, which made it, never wanted it; B wants nothing more.
         assert_eq!((a.blobs.fetched, sims[1].0.blobs().wanted()), (0, (0, 0)));
+    }
+
+    /// A file one member adds reaches the other whole, byte for byte: its manifest in the entry, its chunks after it. And
+    /// the song on it is at the same place for both at each agreed frame, through a pause (world-model.md 3.2).
+    #[test]
+    fn a_file_one_member_adds_is_whole_at_the_other_and_plays_at_the_same_place() {
+        use pe_api::queue::Submission;
+        use pe_world::components::{File, Playback, file_kind, ids};
+        use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+        use pe_world::file::{CHUNK, Manifest, take_in};
+        let mut p = Pair::new(23);
+        p.run(10);
+        let bytes: Vec<u8> = (0..3 * CHUNK as usize + 777).map(|i| (i * 7 + i / 251 + (i >> 20)) as u8).collect();
+        let (content, len) = take_in(&mut &bytes[..], &p.sims[0].1).expect("taken in");
+        let manifest = p.sims[0].1.get(&content).unwrap().to_vec();
+        let tx = |ops, inline: Vec<Vec<u8>>, blobs| Transaction {
+            inline,
+            actor: Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops,
+            blobs,
+        };
+        let song = Playback { duration: 600_000_000, playing: 1, ..Playback::default() };
+        let rows = vec![
+            Row::of(&pe_sim::Transform::at(pe_seams::Pos::ORIGIN)),
+            Row::of(&File { content, len, kind: file_kind::SOUND, _pad: 0 }),
+            Row::of(&song),
+        ];
+        let make = Op::Create { new: 0, parent: Target::Root, index: None, rows };
+        p.ports
+            .queue
+            .submit(Submission { tx: tx(vec![make], vec![manifest], vec![content]), base: p.f })
+            .expect("room");
+        let whole = |s: &pe_world::BlobStore| Manifest::of(s, &content).is_some_and(|m| m.held(s) == len);
+        let mut waited = 0;
+        while !whole(&p.sims[1].1) && waited < 600 {
+            p.run(1);
+            waited += 1;
+        }
+        let mut out = Vec::new();
+        Manifest::of(&p.sims[1].1, &content)
+            .expect("the manifest came")
+            .write_to(&p.sims[1].1, &mut out)
+            .expect("whole");
+        assert!(out == bytes, "the same bytes, after {waited} frames");
+        assert_eq!(p.sims[1].0.stats().blobs.faults, 0);
+
+        let at = |p: &Pair, i: usize| {
+            let s = crate::api::agreed_of(p.sims[i].0.replica_for_tests()).expect("an agreed state");
+            let id = *s.all().iter().find(|&&o| s.components_on(o).contains(&ids::PLAYBACK))?;
+            let row = s.fields_of(id, ids::PLAYBACK).expect("its row");
+            let field = |name: &str| match row.iter().find(|f| f.0 == name) {
+                Some((_, pe_world::Value::U(v))) => *v,
+                f => panic!("{name}: {f:?}"),
+            };
+            Some((id, field("playing"), field("position"), field("anchor")))
+        };
+        // Its bytes travel on the prediction, so they may be there before both have agreed on the object.
+        let mut waited = 0;
+        while (0..2).any(|i| at(&p, i).is_none()) && waited < 600 {
+            p.run(1);
+            waited += 1;
+        }
+        let id = at(&p, 0).expect("the song, agreed").0;
+        let playing = |v: u32| {
+            let (component, field, value) = (ids::PLAYBACK, 4, v.to_le_bytes().to_vec());
+            Op::SetField { id: Target::Existing(id), component, instance: 0, field, value }
+        };
+        p.ports.queue.submit(Submission { tx: tx(vec![playing(0)], vec![], vec![]), base: p.f }).expect("room");
+        let mut waited = 0;
+        while (0..2).any(|i| at(&p, i).is_none_or(|s| s.1 == 1)) && waited < 600 {
+            p.run(1);
+            waited += 1;
+        }
+        let a = at(&p, 0);
+        assert_eq!(a, at(&p, 1), "one row for both, after {waited} frames");
+        let a = a.expect("still there");
+        assert!(a.1 == 0 && a.2 > 0 && a.2 < 600_000_000, "{a:?}");
     }
 
     /// A recheck while a prediction has overwritten a field keeps the blob the agreed state still names

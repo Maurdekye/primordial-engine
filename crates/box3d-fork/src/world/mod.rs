@@ -42,7 +42,7 @@ pub use api::*;
 pub use draw::*;
 pub use query::*;
 
-use crate::bitset::BitSet;
+use crate::bitset::{BitSet, StepBits};
 use crate::body::Body;
 use crate::broad_phase::BroadPhase;
 use crate::constants::CONTACT_MANIFOLD_COUNT_BUCKETS;
@@ -122,13 +122,13 @@ pub struct TaskContext {
     pub sensor_hits: Vec<SensorHit>,
 
     /// Align with contact id capacity; signal a change in contact status.
-    pub contact_state_bit_set: BitSet,
+    pub contact_state_bit_set: StepBits,
 
     /// Align with joint id capacity; signal a change in joint status.
-    pub joint_state_bit_set: BitSet,
+    pub joint_state_bit_set: StepBits,
 
     /// Align with contact id capacity; signal a hit event.
-    pub hit_event_bit_set: BitSet,
+    pub hit_event_bit_set: StepBits,
 
     /// Fast-path flag: true when this worker set at least one bit in
     /// hit_event_bit_set this step.
@@ -169,9 +169,9 @@ impl Default for TaskContext {
     fn default() -> Self {
         TaskContext {
             sensor_hits: Vec::new(),
-            contact_state_bit_set: BitSet::default(),
-            joint_state_bit_set: BitSet::default(),
-            hit_event_bit_set: BitSet::default(),
+            contact_state_bit_set: StepBits::default(),
+            joint_state_bit_set: StepBits::default(),
+            hit_event_bit_set: StepBits::default(),
             has_hit_events: false,
             pair_keys: Vec::with_capacity(64),
             awake_island_bit_set: BitSet::default(),
@@ -286,6 +286,21 @@ pub struct World {
     pub canonical_contact_order: bool,
     /// The step mask (re-solve step 4): the parked bodies' keep (`crate::park`), while some are parked. Not in the image.
     pub park: Option<Box<crate::park::Park>>,
+
+    /// Primordial Engine fork (Isolation Invariance): the swept pass' table from body to mover, all zero between its uses:
+    /// kept, so that a step doesn't clear one entry for each body there is.
+    pub(crate) mover_of: Vec<u32>,
+
+    /// Primordial Engine fork (Isolation Invariance): the sleeping bodies that got a contact with a static one, or with
+    /// another sleeping one, since the owner last took them: a new static beside a body at rest pairs with it and wakes
+    /// nothing, though the body's record changes. Not in any image or hash, and no step reads it.
+    pub quiet_contacts: Vec<i32>,
+
+    /// Primordial Engine fork (Isolation Invariance): every sleeping set by the step it was made at
+    /// ([`crate::solver_set::SolverSet::slept_at`]), so that the sets made since a step are found without going over the
+    /// others ([`crate::solver_set::sets_slept_since`]). Kept by [`crate::solver_set::set_slept_at`] and
+    /// [`crate::solver_set::destroy_solver_set`]. Local: in no image or hash, and no step reads it.
+    pub sleep_order: std::collections::BTreeSet<(u64, i32)>,
 
     /// Re-solve step 4 (not in the image): the coupling log, when on ([`crate::coupling`]).
     pub couplings: Option<Box<crate::coupling::CouplingLog>>,
@@ -518,6 +533,9 @@ impl World {
             split_island_id: NULL_INDEX,
             canonical_contact_order: false,
             park: None,
+            mover_of: Vec::new(),
+            quiet_contacts: Vec::new(),
+            sleep_order: Default::default(),
             couplings: None,
             moves: None,
             gravity: def.gravity,

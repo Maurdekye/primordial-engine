@@ -885,6 +885,7 @@ right swing 0 0 -4 1
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius,
             hand_of: None,
             body_of: None,
@@ -915,8 +916,7 @@ right swing 0 0 -4 1
         let spawned_box = object(9, [0.0, 0.1, -1.0], half(0.1), 0.17);
         let capsule = object(7, [0.3, 0.17, -1.0], Some(Shape::Capsule { radius: 0.07, half_height: 0.1 }), 0.17);
         let stack_top = object(8, [-0.3, 0.55, -1.0], half(0.075), 0.13);
-        v.objects = vec![hand, lamp, floor, template_box, template_sphere, capsule, stack_top, spawned_box];
-        v.objects.sort_by_key(|o| o.id);
+        v.objects = vec![hand, lamp, floor, template_box, template_sphere, capsule, stack_top, spawned_box].into();
         let ids = |v: &FrameView| targets(v).map(|o| o.id.to_u128()).collect::<Vec<_>>();
         assert_eq!(ids(&v), [7, 8, 9], "the spawned shapes only");
         assert_eq!(pick(&v, Ball::First), Some(ObjectId::from_u128(7)), "the lowest id: the capsule");
@@ -924,12 +924,12 @@ right swing 0 0 -4 1
         let p = pile(&v).expect("a pile");
         assert!((p[1] - (0.1 + 0.25) as f32).abs() < 1e-4 && (p[2] + 1.0).abs() < 1e-4, "above the lowest: {p:?}");
         // Nothing spawned yet: no target, so a reach holds still (never the templates).
-        v.objects.retain(|o| o.id.to_u128() < 6);
+        v.objects = v.objects.iter().filter(|o| o.id.to_u128() < 6).cloned().collect();
         assert_eq!((ids(&v), pick(&v, Ball::Top), pile(&v)), (vec![], None, None));
         // The ball pit: the balls, never its walls (about 1.4 m across) or its floor.
         let wall = object(10, [1.25, 0.6, 0.0], Some(Shape::Box { half_extents: [0.05, 0.6, 1.25] }), 1.38);
         let ball = object(11, [0.0, 0.06, -0.8], Some(Shape::Sphere { radius: 0.06 }), 0.06);
-        v.objects = vec![wall, ball];
+        v.objects = vec![wall, ball].into();
         assert_eq!(ids(&v), [11], "the ball only");
     }
 
@@ -946,7 +946,7 @@ right swing 0 0 -4 1
         let thrown = object(5, [0.0, 0.1, -7.0], half(0.1), 0.17);
         let near = object(7, [0.3, 0.1, -2.5], half(0.1), 0.17);
         let top = object(8, [-0.3, 0.55, -2.5], half(0.075), 0.13);
-        v.objects = vec![thrown, near, top];
+        v.objects = vec![thrown, near, top].into();
         let ids = |v: &FrameView| targets(v).map(|o| o.id.to_u128()).collect::<Vec<_>>();
         assert_eq!(ids(&v), [5, 7, 8], "no body (the ball pit's way): everything within 10 m");
         v.heads = vec![pe_seams::HeadView {
@@ -955,6 +955,7 @@ right swing 0 0 -4 1
             pos: Pos::ORIGIN.checked_add(pe_seams::Offset([0.0, 1.6, 0.0])).expect("in range"),
             rotation: [0.0, 0.0, 0.0, 1.0],
             own: true,
+            away: false,
         }];
         assert_eq!(ids(&v), [7, 8], "with a body: within 3 m across the floor");
         assert_eq!(pick(&v, Ball::First), Some(ObjectId::from_u128(7)), "share's lowest id is one in reach");

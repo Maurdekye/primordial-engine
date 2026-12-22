@@ -480,11 +480,16 @@ pub(super) struct SweptPass {
 }
 
 impl SweptPass {
-    pub(super) fn new(world: &World, context: &StepContext) -> SweptPass {
+    pub(super) fn new(world: &mut World, context: &StepContext) -> SweptPass {
+        let mut mover_of = std::mem::take(&mut world.mover_of);
+        if mover_of.len() < world.bodies.len() {
+            mover_of.resize(world.bodies.len().next_power_of_two(), 0);
+        }
+        debug_assert!(mover_of.iter().all(|&m| m == 0));
         SweptPass {
             movers: Vec::new(),
             pairs: Vec::new(),
-            mover_of: vec![0; world.bodies.len()],
+            mover_of,
             pending: Vec::new(),
             held_for_step: Vec::new(),
             reach: 0.0,
@@ -712,6 +717,10 @@ impl SweptPass {
         }
         found.sort_unstable();
         found.dedup();
+        if world.park.is_some() {
+            // Primordial Engine fork (the step mask): a resting parked shape is still in the trees (`crate::park`): no candidate, but a would-link below.
+            found.retain(|&s| !crate::park::is_parked(world, world.shapes[s as usize].body_id));
+        }
         if world.canonical_contact_order {
             found.sort_by_key(|&s| crate::contact::collide::canonical_shape_key(world, s));
         }
@@ -1886,7 +1895,11 @@ impl SweptPass {
 
 /// After the step: each sleeping body an impact reached wakes with its island, the normal way, and takes the
 /// pending velocity once, before the step publishes.
-pub(super) fn finish(world: &mut World, pass: &SweptPass) {
+pub(super) fn finish(world: &mut World, pass: &mut SweptPass) {
+    for m in &pass.movers {
+        pass.mover_of[m.body_id as usize] = 0;
+    }
+    world.mover_of = std::mem::take(&mut pass.mover_of);
     crate::coupling::note_sweep_reads(world, &pass.bridge_reads);
     crate::park::note_swept_ghosts(world, &pass.ghost_reads);
     for p in &pass.pending {

@@ -13,6 +13,12 @@
 //! canonical rules, which make unpark's new slots and colours invisible to the results. Nothing here is in an image:
 //! a parked world must be unparked before it is saved, hashed or restored.
 //!
+//! **A sleeping set the caller names as resting is parked without hiding it** (selective re-stepping's cheap setup): its
+//! bodies slept, unwritten and with no moved mark, over the whole span, so their boxes in the broad-phase trees are where
+//! the unmasked step has them, and each serves as its own ghost. The checks below find them there. The pair gauntlet
+//! refuses them, the swept search and the world queries pass over them ([`is_parked`]), and nothing is copied, so
+//! parking such a set costs the same whatever it holds.
+//!
 //! So a keep set must be closed (`closed`: no contact, joint, island or sleeping set crosses it), and whatever the
 //! unmasked world would pair across it in the span is reported, not made: each parked shape has a ghost (its fat box
 //! and saved category bits) in a tree of its own, and every kept proxy that moved, every ghost moved by
@@ -25,14 +31,14 @@ use crate::broad_phase::{passes_pair_gauntlet, proxy_id, proxy_type};
 use crate::dynamic_tree::DynamicTree;
 use crate::types::BodyType;
 use crate::core::NULL_INDEX;
-use crate::solver_set::{park_island, unpark_solver_set, AWAKE_SET, FIRST_SLEEPING_SET, STATIC_SET};
+use crate::solver_set::{park_island, unpark_solver_set, SavedColors, AWAKE_SET, FIRST_SLEEPING_SET, STATIC_SET};
 use crate::world::World;
 
 /// What a parked world holds to put its parked bodies back.
 #[derive(Debug)]
 pub struct Park {
     /// Sets made by parking awake islands, which unpark wakes, each with its touching contacts' and joints' colours.
-    moved_sets: Vec<(i32, (Vec<(i32, i32)>, Vec<(i32, i32)>))>,
+    moved_sets: Vec<(i32, SavedColors)>,
     /// By solver set index: its bodies are parked (the moved sets and the sleeping sets left in place).
     parked_set: Vec<bool>,
     /// By body id: an awake body with no island, held in place.
@@ -41,6 +47,9 @@ pub struct Park {
     held: Vec<(i32, BodySim, BodyState, f32)>,
     /// Bodies of parked awake islands: id, state, sleep time.
     states: Vec<(i32, BodyState, f32)>,
+    /// Sleeping bodies parked without hiding them, and those hidden, by id.
+    resting: usize,
+    hidden: Vec<i32>,
     /// Hidden proxies: key, category bits, moved mark.
     proxies: Vec<(i32, u64, bool)>,
     split_island_id: i32,
@@ -85,6 +94,16 @@ impl Park {
         self.count
     }
 
+    /// How many of them are resting ones left in sight of the checks (module doc).
+    pub fn resting(&self) -> usize {
+        self.resting
+    }
+
+    /// The other parked bodies, by id: each shape has a ghost.
+    pub fn hidden(&self) -> &[i32] {
+        &self.hidden
+    }
+
     /// Whether solver set `set` is parked.
     pub fn is_parked_set(&self, set: i32) -> bool {
         set >= 0 && self.parked_set.get(set as usize).copied().unwrap_or(false)
@@ -101,6 +120,7 @@ pub fn is_parked(world: &World, body_id: i32) -> bool {
 }
 
 fn hide_shapes(world: &mut World, park: &mut Park, body_id: i32) {
+    park.hidden.push(body_id);
     let mut s = world.bodies[body_id as usize].head_shape_id;
     while s != NULL_INDEX {
         let key = world.shapes[s as usize].proxy_key;
@@ -132,7 +152,7 @@ fn mark_set(park: &mut Park, set: i32) {
 /// whole or not at all, and no contact (touching or not) or joint joins a kept body to an unkept non-static one. A
 /// contact between a kept and a parked body would be stepped by the narrow phase and, on touching, wake the parked set
 /// mid-step (@vdw-physics's probe), so only a new pair can ever join the two, and the ghost check reports it.
-fn closed(world: &World, kept: &impl Fn(i32) -> bool) -> bool {
+fn closed(world: &World, kept: &impl Fn(i32) -> bool, keep: &[i32]) -> bool {
     let whole = |bodies: &mut dyn Iterator<Item = i32>| {
         let (mut n, mut k) = (0usize, 0usize);
         for b in bodies {
@@ -146,14 +166,19 @@ fn closed(world: &World, kept: &impl Fn(i32) -> bool) -> bool {
             return false;
         }
     }
-    for set in FIRST_SLEEPING_SET as usize..world.solver_sets.len() {
-        let s = &world.solver_sets[set];
-        if s.set_index != NULL_INDEX && !whole(&mut s.body_sims.iter().map(|b| b.body_id)) {
-            return false;
+    // Only a set holding a kept body can be split.
+    let mut last = NULL_INDEX;
+    for &b in keep {
+        let set = world.bodies[b as usize].set_index;
+        if set >= FIRST_SLEEPING_SET && set != last {
+            if !whole(&mut world.solver_sets[set as usize].body_sims.iter().map(|b| b.body_id)) {
+                return false;
+            }
+            last = set;
         }
     }
     let loose = |o: i32| world.bodies[o as usize].set_index != STATIC_SET && !kept(o);
-    for b in (0..world.bodies.len() as i32).filter(|&b| world.bodies[b as usize].id != NULL_INDEX && kept(b)) {
+    for &b in keep {
         let mut key = world.bodies[b as usize].head_contact_key;
         while key != NULL_INDEX {
             let c = &world.contacts[(key >> 1) as usize];
@@ -178,13 +203,36 @@ fn closed(world: &World, kept: &impl Fn(i32) -> bool) -> bool {
 /// sleeping sets, and no contact or joint to an unkept body (a reach closed over groups). Returns how many bodies were
 /// parked. Refused (None) while the world is stepping or already parked, without the canonical rules (unpark's new
 /// slots and colours would then steer the next steps), or if `keep` isn't closed; nothing changes then.
-pub fn park_except(world: &mut World, keep: &[bool]) -> Option<usize> {
+///
+/// `rest` names, by solver set index, the sleeping sets that rest over the whole span (module doc): one with no kept body
+/// is parked where it lies, in sight of the checks. The caller vouches for it; a set holding a moved mark, whose pairs
+/// the next step would make, is hidden all the same. An empty `rest` hides every parked body.
+pub fn park_except(world: &mut World, keep: &[bool], rest: &[bool]) -> Option<usize> {
     if world.locked || world.park.is_some() || !world.canonical_contact_order {
         return None;
     }
     let kept = |b: i32| keep.get(b as usize).copied().unwrap_or(false);
-    if !closed(world, &kept) {
+    let keep: Vec<i32> =
+        (0..world.bodies.len() as i32).filter(|&b| kept(b) && world.bodies[b as usize].id != NULL_INDEX).collect();
+    if !closed(world, &kept, &keep) {
         return None;
+    }
+    let mut kept_set = vec![false; world.solver_sets.len()];
+    for &b in &keep {
+        kept_set[world.bodies[b as usize].set_index as usize] = true;
+    }
+    let mut rest = rest.to_vec();
+    rest.resize(world.solver_sets.len(), false);
+    for type_ in [BodyType::Dynamic, BodyType::Kinematic] {
+        let tree = &world.broad_phase.trees[type_ as usize];
+        if tree.has_tree_moved() {
+            let mut moved = vec![0; tree.proxy_capacity().max(1) as usize];
+            let n = tree.gather_moved_proxies(&mut moved) as usize;
+            for &proxy in &moved[..n] {
+                let body = world.shapes[tree.user_data(proxy) as usize].body_id;
+                rest[world.bodies[body as usize].set_index as usize] = false;
+            }
+        }
     }
     let mut park = Park {
         moved_sets: Vec::new(),
@@ -192,6 +240,8 @@ pub fn park_except(world: &mut World, keep: &[bool]) -> Option<usize> {
         held_body: vec![false; world.bodies.len()],
         held: Vec::new(),
         states: Vec::new(),
+        resting: 0,
+        hidden: Vec::new(),
         proxies: Vec::new(),
         split_island_id: world.split_island_id,
         count: 0,
@@ -251,14 +301,19 @@ pub fn park_except(world: &mut World, keep: &[bool]) -> Option<usize> {
         if s.set_index == NULL_INDEX || park.parked_set.get(set).copied().unwrap_or(false) {
             continue;
         }
-        let bodies: Vec<i32> = s.body_sims.iter().map(|b| b.body_id).collect();
-        if bodies.iter().any(|&b| kept(b)) {
+        // A set made by the parking above is marked parked already; one holding a kept body is kept whole (`closed`).
+        if kept_set.get(set).copied().unwrap_or(false) {
             continue;
         }
-        for &b in &bodies {
-            hide_shapes(world, &mut park, b);
+        park.count += s.body_sims.len();
+        if rest.get(set).copied().unwrap_or(false) {
+            park.resting += s.body_sims.len();
+        } else {
+            let bodies: Vec<i32> = s.body_sims.iter().map(|b| b.body_id).collect();
+            for &b in &bodies {
+                hide_shapes(world, &mut park, b);
+            }
         }
-        park.count += bodies.len();
         mark_set(&mut park, set as i32);
     }
 
@@ -391,6 +446,7 @@ pub fn unpark_bodies(world: &mut World, ids: &[i32]) -> Option<usize> {
     let mut park = world.park.take().expect("checked above");
     let mut bodies: Vec<i32> = held.clone();
     let mut n = held.len();
+    let hidden = park.hidden.len();
     for &set in &sets {
         let members: Vec<i32> = world.solver_sets[set as usize].body_sims.iter().map(|s| s.body_id).collect();
         n += members.len();
@@ -403,6 +459,8 @@ pub fn unpark_bodies(world: &mut World, ids: &[i32]) -> Option<usize> {
     }
     bodies.sort_unstable();
     let mine = |b: i32| bodies.binary_search(&b).is_ok();
+    park.hidden.retain(|&b| !mine(b));
+    park.resting -= n - (hidden - park.hidden.len());
     park.states.retain(|&(b, state, sleep_time)| {
         if !mine(b) {
             return true;
@@ -495,6 +553,23 @@ pub fn set_parked_bounds(world: &mut World, shape_id: i32, aabb: Aabb) -> bool {
     true
 }
 
+/// The resting parked shapes (module doc) whose own box in the trees meets `aabb`, passed to `found`.
+fn resting_shapes(world: &World, park: &Park, aabb: Aabb, mask_bits: u64, mut found: impl FnMut(i32)) {
+    if park.resting == 0 {
+        return;
+    }
+    for type_ in [BodyType::Dynamic, BodyType::Kinematic] {
+        // Hidden proxies have category bits 0, so the query skips them: their ghosts answer.
+        world.broad_phase.trees[type_ as usize].query(aabb, mask_bits, false, |_, user_data| {
+            let shape = user_data as i32;
+            if is_parked(world, world.shapes[shape as usize].body_id) {
+                found(shape);
+            }
+            true
+        });
+    }
+}
+
 /// The parked bodies whose ghosts `aabb` meets, for a kept body's query outside the step (a mover's): each shape that
 /// `mask_bits` accepts, reported as a would-link of `kind` from `kept`.
 pub fn note_ghost_reads(world: &mut World, kept: i32, aabb: Aabb, mask_bits: u64, kind: WouldKind) {
@@ -504,6 +579,7 @@ pub fn note_ghost_reads(world: &mut World, kept: i32, aabb: Aabb, mask_bits: u64
         hits.push(world.shapes[user_data as usize].body_id);
         true
     });
+    resting_shapes(world, park, aabb, mask_bits, |shape| hits.push(world.shapes[shape as usize].body_id));
     let step = world.step_index;
     let park = world.park.as_deref_mut().expect("checked above");
     park.would.extend(hits.into_iter().filter(|&p| p != kept).map(|parked| WouldLink { step, kept, parked, kind }));
@@ -541,6 +617,11 @@ pub(crate) fn check_ghosts(world: &mut World) {
                 }
                 true
             });
+            resting_shapes(world, park, tree.aabb(proxy), u64::MAX, |other| {
+                if passes_pair_gauntlet(world, shape, other) {
+                    found.push(WouldLink { step, kept, parked: body_of(other), kind: WouldKind::Pair });
+                }
+            });
         }
     }
     let mut ghosts = park.ghost_moved.clone();
@@ -576,7 +657,7 @@ pub(crate) fn note_swept_ghosts(world: &mut World, reads: &[(i32, i32)]) {
     }
 }
 
-/// The parked shapes a swept mover's `query` box meets in the ghost tree (`mask_bits` as the swept query's), for
+/// The parked shapes a swept mover's `query` box meets, ghosts and resting ones (`mask_bits` as the swept query's), for
 /// the swept pass to filter as it filters its candidates.
 pub(crate) fn ghost_shapes(world: &World, query: Aabb, mask_bits: u64) -> Vec<i32> {
     let Some(park) = world.park.as_deref() else { return Vec::new() };
@@ -585,6 +666,7 @@ pub(crate) fn ghost_shapes(world: &World, query: Aabb, mask_bits: u64) -> Vec<i3
         out.push(user_data as i32);
         true
     });
+    resting_shapes(world, park, query, mask_bits, |shape| out.push(shape));
     out.sort_unstable();
     out
 }

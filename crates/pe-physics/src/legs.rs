@@ -8,6 +8,10 @@
 //! * **The legs** are one box3d-fork leg joint from the ground's body to the player, there while the
 //!   probe finds ground: a push along the ground's normal that holds the ride, and a drive across it toward the walk
 //!   asked for. Its forces are the solver's, equal and opposite on both bodies.
+//! * **Light bodies at the feet** pass under the body, so the feet sweep them aside as the walked player's do, along
+//!   the level only, and the player takes the opposite impulse. Anything higher the body pushes by contact, and gives
+//!   it a room-scale step's speed the same way.
+//! * **Its hands** ([`BodyDesc::part_of`](crate::BodyDesc::part_of)) never touch its own body. Another player's do.
 //! * **The no-lift rule** (@fable-reviewer): nothing here moves a player upward without pushing something down, and no
 //!   force without a reaction acts at all while there are legs. Three things have none, and none of them can lift:
 //!   air control (horizontal, only without legs), the room-scale step (horizontal, exact) and the late jump
@@ -21,7 +25,8 @@
 use std::collections::BTreeSet;
 
 use box3d_rust::body::{
-    body_apply_force_to_center, body_get_angular_velocity, body_get_linear_velocity, body_get_transform, body_get_type,
+    body_apply_force_to_center, body_apply_linear_impulse, body_apply_linear_impulse_to_center,
+    body_get_angular_velocity, body_get_linear_velocity, body_get_shapes, body_get_transform, body_get_type,
     body_get_world_center, body_set_awake, body_set_linear_velocity, body_set_transform, create_body,
 };
 use box3d_rust::geometry::compute_capsule_mass;
@@ -32,11 +37,11 @@ use box3d_rust::joint::{
 };
 use box3d_rust::math_functions::{
     Pos, QUAT_IDENTITY, Quat, Transform as BoxTransform, VEC3_ZERO, Vec3, add, cross, dot, inv_mul_quat,
-    inv_rotate_vector, length_squared, max_float, mul_quat, normalize_quat, rotate_vector, sub, sub_pos,
-    transform_world_point,
+    inv_rotate_vector, length_squared, max_float, mul_quat, mul_sv, neg, normalize_quat, offset_pos, rotate_vector,
+    sub, sub_pos, transform_world_point,
 };
 use box3d_rust::park::WouldKind;
-use box3d_rust::shape::create_capsule_shape;
+use box3d_rust::shape::{create_capsule_shape, shape_get_filter};
 use box3d_rust::types::{BodyType, MotionLocks, default_body_def, default_leg_joint_def, default_shape_def};
 use pe_core::ids::ObjectId;
 
@@ -44,10 +49,10 @@ use crate::desc::limits::MAX_PUSH;
 use crate::desc::position;
 use crate::error::PhysicsError;
 use crate::player::{
-    MoverInput, PLAYER_CATEGORY, PlayerParams, PlayerState, Probe, Solid, approach, cap, move_area,
-    player_query_filter, press,
+    LightTouch, MoverInput, PLAYER_CATEGORY, PlayerParams, PlayerState, Probe, Solid, approach, cap, move_area,
+    player_query_filter, press, shove_impulse,
 };
-use crate::world::{JointEntry, JointKey, JointKind, PhysicsWorld, pos};
+use crate::world::{JointEntry, JointKey, JointKind, PhysicsWorld, Pose, pos};
 
 /// The tuning of the legs, on top of [`PlayerParams`]. Forces in newtons.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,10 +98,23 @@ const PLANE_TURN: f32 = 1.0e-5;
 /// How far from a static body's origin the legs still stand on it for another static body underfoot, m: farther, the
 /// plane's place on it rounds by enough to look moved.
 const STAND_FAR: f32 = 256.0;
+/// The fastest a player goes over the ground and still counts as standing still on it, m/s: over a real head's sway
+/// (about 0.03), well under a walk's end or a room-scale step's.
+const STILL: f32 = 0.2;
 
 /// The turn that takes up (+y) to the unit normal `n`, whose upward part is positive. Exactly none for level ground.
 fn up_to(n: Vec3) -> Quat {
     normalize_quat(Quat { v: Vec3 { x: n.z, y: 0.0, z: -n.x }, s: 1.0 + n.y })
+}
+
+/// Box3D's collision group of a physics-based player's own parts, negative: shapes that share one never touch. From the
+/// player's id alone, so every machine gives the same; two players share one by chance about once in two billion.
+pub(crate) fn player_group(id: ObjectId) -> i32 {
+    let mut h = blake3::Hasher::new_derive_key("Primordial Engine 2026-12-22 pe-physics player collision group");
+    h.update(&id.to_u128().to_le_bytes());
+    let b = h.finalize();
+    let b = b.as_bytes();
+    -(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) & i32::MAX).max(1)
 }
 
 /// The velocity of `body` at the world point `at`.
@@ -143,26 +161,82 @@ impl PhysicsWorld {
         // Hit events on every shape, the rule of the physics version (see `add_body`).
         sd.enable_hit_events = true;
         sd.filter.category_bits = PLAYER_CATEGORY;
+        sd.filter.group_index = player_group(id);
         create_capsule_shape(&mut self.world, body, &sd, &capsule);
         self.bodies.insert(id, body);
         self.objects.insert(body.index1, id);
         self.players.insert(id, PlayerState::default());
-        self.bodies_gen = crate::world::fresh_gen();
+        self.bodies_changed(&[id]);
         self.key_added(id, body);
         self.wrote(id);
         self.parked_add();
         Ok(())
     }
 
+    /// Whether `id`'s body is a physics-based player ([`Self::add_legged_player`]), not a walked one.
+    pub fn is_legged_player(&self, id: ObjectId) -> bool {
+        self.players.contains_key(&id)
+            && self.bodies.get(&id).is_some_and(|&b| body_get_type(&self.world, b) == BodyType::Dynamic)
+    }
+
+    /// Put physics-based player `id` at `feet`, at rest, its ground, coyote time and press buffer as a new one's: a
+    /// respawn or a teleport. Its own parts ([`BodyDesc::part_of`](crate::BodyDesc::part_of)) and what it holds
+    /// ([`Self::add_hold`]) go with it, each at the same place around it and at rest, so every hold keeps its grip. Its
+    /// legs go, for the next drive to make again, and so do another player's that stand on anything moved.
+    pub fn place_legged_player(
+        &mut self,
+        id: ObjectId,
+        feet: [f64; 3],
+        params: &PlayerParams,
+    ) -> Result<(), PhysicsError> {
+        self.usable()?;
+        params.validate()?;
+        position(&feet, "player position")?;
+        if !self.is_legged_player(id) {
+            return Err(PhysicsError::NotAPlayer(id));
+        }
+        let from = self.pose(id)?.position;
+        let group = player_group(id);
+        let part = |b: BodyId| {
+            let shape = body_get_shapes(&self.world, b, 1).first().copied();
+            shape.is_some_and(|s| shape_get_filter(&self.world, s).group_index == group)
+        };
+        let mut moved: BTreeSet<ObjectId> = self.bodies.iter().filter(|&(_, &b)| part(b)).map(|(&o, _)| o).collect();
+        let held = self.grab_joints().filter_map(|k| self.joint_objects(k));
+        moved.extend(held.filter_map(|(a, b)| b.filter(|_| a == Some(id))));
+        moved.insert(id);
+        let ends = |k: JointKey| self.joint_objects(k).map_or([None; 2], |(a, b)| [a, b]);
+        let on = |k: &JointKey| ends(*k).iter().flatten().any(|o| moved.contains(o));
+        let legs: Vec<JointKey> = self.joints_of(JointKind::Leg).filter(on).collect();
+        moved.remove(&id);
+        for key in legs {
+            self.remove_joint(key)?;
+        }
+        for object in moved {
+            let mut pose = self.pose(object)?;
+            for (p, (to, from)) in pose.position.iter_mut().zip(feet.iter().zip(&from)) {
+                *p += to - from;
+            }
+            self.set_state(object, pose, [0.0; 3], [0.0; 3])?;
+        }
+        self.set_state(id, Pose { position: feet, rotation: [0.0, 0.0, 0.0, 1.0] }, [0.0; 3], [0.0; 3])?;
+        self.players.insert(id, PlayerState::default());
+        self.grounds.remove(&id);
+        Ok(())
+    }
+
     /// Set player `id`'s legs for this frame's step of `dt` seconds. Called once a frame for each such player, in
     /// object-id order, before the step. `legs` is the key its leg joint is kept under, the player's own for good.
-    /// `ignore` lists what the probe and the room-scale step treat as absent.
+    /// `ignore` lists what everything here treats as absent (the hands). `held` lists what the player holds: a
+    /// room-scale step goes through it and the feet don't sweep it, but the player may stand on it, since the hold's
+    /// pull on it comes back through the legs.
     ///
     /// 1. **The room-scale step:** the capsule slides by [`MoverInput::room`], exactly, its velocity kept.
     /// 2. **The ground:** the walked player's probe. It holds a player already on its legs, or one not moving off it.
     /// 3. **The legs:** made on ground that holds, moved when the ground is another body, removed without it. They
     ///    drive toward the walk asked for, over the ground. A jump is one frame of their lift.
     /// 4. **In the air:** the walk velocity moves toward the one asked for at [`PlayerParams::air_accel`].
+    /// 5. **Light bodies at the feet** are swept aside, on the ground or not, and push back.
     #[allow(clippy::too_many_arguments)]
     pub fn drive_player(
         &mut self,
@@ -170,6 +244,7 @@ impl PhysicsWorld {
         legs: JointKey,
         input: &MoverInput,
         ignore: &[ObjectId],
+        held: &[ObjectId],
         params: &PlayerParams,
         tuning: &LegParams,
         dt: f32,
@@ -192,8 +267,11 @@ impl PhysicsWorld {
         if old.is_some_and(|j| j.kind != JointKind::Leg || joint_get_body_b(&self.world, j.id) != body) {
             return Err(PhysicsError::JointExists(legs.0));
         }
-        let ignored: BTreeSet<i32> = ignore.iter().filter_map(|o| self.bodies.get(o)).map(|b| b.index1).collect();
+        let mut ignored: BTreeSet<i32> = ignore.iter().filter_map(|o| self.bodies.get(o)).map(|b| b.index1).collect();
+        let standing = ignored.clone();
+        ignored.extend(held.iter().filter_map(|o| self.bodies.get(o)).map(|b| b.index1));
         let solid = Solid { heavy_mass: params.heavy_mass, ignored: &ignored };
+        let ground_solid = Solid { heavy_mass: params.heavy_mass, ignored: &standing };
         let start = body_get_transform(&self.world, body).p;
         let velocity = body_get_linear_velocity(&self.world, body);
 
@@ -218,9 +296,13 @@ impl PhysicsWorld {
         let want = cap(input.walk, params.max_walk);
         // Standing still, the legs stay on the body they are on: over the seam between two crates they would change
         // crate at every tremble, and never let the pile rest. A walk, by the stick or around the real room, takes the
-        // closest ground, wherever it leads.
-        let on = old.filter(|_| want == [0.0; 2] && at == start).map(|j| joint_get_body_a(&self.world, j.id));
-        let found = self.probe(at, params, &solid, below, on).filter(|p| p.ground.rise >= -params.snap);
+        // closest ground, wherever it leads, and so does coasting to a stop.
+        let still = |on: &BodyId| {
+            let over = add(sub(velocity, velocity_at(self, *on, at)), mul_sv(1.0 / dt, sub_pos(at, start)));
+            want == [0.0; 2] && length_squared(Vec3 { y: 0.0, ..over }) <= STILL * STILL
+        };
+        let on = old.map(|j| joint_get_body_a(&self.world, j.id)).filter(still);
+        let found = self.probe(at, params, &ground_solid, below, on).filter(|p| p.ground.rise >= -params.snap);
         self.note_drive_reads(id, body, start, step, at, params, below);
         let ground = found.filter(|p| {
             let n = p.ground.normal;
@@ -272,6 +354,8 @@ impl PhysicsWorld {
                 }
             }
         }
+
+        self.sweep_feet(id, body, at, sub_pos(at, start), input, params, &ignored, dt);
 
         // The body's velocity is the player's: the state keeps none.
         let next = PlayerState { velocity: [0.0; 3], grounded: ground.is_some() && !jump, coyote, buffer };
@@ -347,6 +431,58 @@ impl PhysicsWorld {
         self.wrote_joint(id.index1 - 1);
         self.drain_couplings();
         Ok(id)
+    }
+
+    /// Sweep the light bodies at the feet of player `id` aside, its feet at `at` after a room-scale step of `moved`: each
+    /// gets the walked player's shove ([`PhysicsWorld::shove`]), but only its level part, and the player the opposite, so
+    /// the two's momentum along the level is kept and neither is lifted.
+    ///
+    /// The body's own contacts push whatever is higher up, but they see no speed in a room-scale step: they would push a
+    /// light body only once it is well inside the player (0.14 m at 1.2 m/s). So a step's speed is given to it here.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_feet(
+        &mut self,
+        id: ObjectId,
+        player: BodyId,
+        at: Pos,
+        moved: Vec3,
+        input: &MoverInput,
+        params: &PlayerParams,
+        ignored: &BTreeSet<i32>,
+        dt: f32,
+    ) {
+        // The hand points come from the pose before the move; the hands go with the body.
+        let hands: Vec<Pos> = input.hands.iter().flatten().map(|&h| offset_pos(pos(h), moved)).collect();
+        let step = mul_sv(1.0 / dt, moved);
+        let mut touched: Vec<(ObjectId, LightTouch, bool)> = Vec::new();
+        for (object, touch) in self.light_touched(at, &[params.push_capsule()], params, ignored, &hands) {
+            touched.push((object, touch, true));
+        }
+        if moved != VEC3_ZERO {
+            for (object, touch) in self.light_touched(at, &[params.capsule()], params, ignored, &hands) {
+                // The contacts take up how deep it is.
+                touched.push((object, LightTouch { depth: 0.0, ..touch }, false));
+            }
+        }
+        for (object, mut touch, feet) in touched {
+            let level = Vec3 { y: 0.0, ..touch.away };
+            let across = length_squared(level).sqrt();
+            if across < 1.0e-3 {
+                continue;
+            }
+            touch.away = mul_sv(1.0 / across, level);
+            touch.depth *= across;
+            let body = self.bodies[&object];
+            let own = body_get_linear_velocity(&self.world, player);
+            let velocity = if feet { add(Vec3 { y: 0.0, ..own }, step) } else { step };
+            if let Some(impulse) = shove_impulse(&self.world, body, &touch, velocity, params, dt) {
+                let impulse = mul_sv(impulse, touch.away);
+                body_apply_linear_impulse(&mut self.world, body, impulse, touch.point, true);
+                body_apply_linear_impulse_to_center(&mut self.world, player, neg(impulse), true);
+                self.wrote(object);
+                self.wrote(id);
+            }
+        }
     }
 
     /// What the drive read, for the coupling log and for parked bodies, as [`Self::move_player`] notes its own.

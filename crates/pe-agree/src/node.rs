@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
-use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, SubmitError};
+use pe_seams::agree::{AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
 use pe_seams::tie_rank;
 use pe_seams::{
     ChainId, Class, EntryRef, EntrySource, Fault, FaultKind, Frame, FrameClock, Hash, Hasher, HostTime, Lane, LineId,
@@ -33,6 +33,7 @@ use crate::mutants::Mutation;
 
 /// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
 pub(crate) mod log_keep;
+use log_keep::{Moved, PastHead};
 
 /// The NoSignatureCheck mutation's verifier.
 struct AcceptAll;
@@ -557,8 +558,12 @@ pub struct Node {
     verifier: Box<dyn Verifier>,
     log: ChainLog,
     by_ref: BTreeMap<EntryRef, ChainKey>,
-    /// This member's chain: its key and head.
+    /// This member's chain: its key and head. `None` before its first entry, and between chains ([`Node::closed`]).
     my_head: Option<(ChainKey, u64, EntryRef)>,
+    /// (M3 A8, 1c-2) The chains this member closed since it became a member ([`Agreement::start_chain`]), each at its last
+    /// signed entry, never the lower head a re-base leaves. Every announcement names them all: one left out would read as
+    /// a broken promise, to a member shown that announcement and one entry of the chain.
+    closed: Vec<ClosedChain>,
     out: Vec<Outgoing>,
     events: Vec<AgreeEvent>,
 
@@ -784,12 +789,21 @@ pub struct Node {
     /// (M2 F6, F5's live join) A joiner's node before its `rebase`: it announces itself, keeps what members send,
     /// serves nothing, refuses `submit`, and its present set is empty.
     awaiting: bool,
-    /// (M2 F5 D) The frame the last `rebase` started from (`None` for a genesis node), and per author the lowest stamp
+    /// (M2 F5 D) The frame the last `rebase` started from (`None` for a genesis node), and per chain the lowest stamp
     /// below it already reported as `BelowBase`.
     base: Option<Frame>,
-    below_base: BTreeMap<MemberKey, Frame>,
+    /// The frame a joiner's node first started from.
+    first_base: Option<Frame>,
+    below_base: BTreeMap<ChainKey, Frame>,
+    /// (M3 A8, 1c-4) The chains nothing is asked for of ([`Agreement::hold_fetch`]).
+    unasked: BTreeSet<ChainId>,
     /// Rebases so far: `present_rev` rises with each.
     rebases: u64,
+    /// (M3 A8, 1c-4) How many left every chain linked, and why the others didn't.
+    rebased: Rebased,
+    /// Tests: every re-base takes the whole way.
+    #[cfg(test)]
+    pub(crate) whole_rebases: bool,
     /// (M2 F6, ticket site 1) Raised whenever the present set (`cfg.members`, from the fold) changes.
     present_changes: u64,
     /// (M2 F6, the keep rule, site 2) Keys whose entries this member takes and links: the genesis members, the
@@ -802,9 +816,20 @@ pub struct Node {
     /// (M2 F6) The keys reported `Left`, with the closing's place, so a closing that loses its effect is reported
     /// `Left { undone }`.
     left_reported: BTreeMap<MemberKey, pe_seams::GovPlace>,
+    /// (M3 A8, 1c-2) By its chain, each `Leave` held here that isn't linked yet, since a chain it names as closed isn't
+    /// here to its end: those chains, with their ends ([`pe_seams::leave_ends`]).
+    leave_waits: BTreeMap<ChainKey, Vec<(ChainKey, u64)>>,
     /// (M2 F6) While `rebase` folds again: the present set follows the fold without events; `rebase` reports the
     /// change across the re-base once at its end.
     quiet_present: bool,
+    /// (M3 A8, 1i) Where each present key's membership opened as this node last told it, and whether by a `Return`: a key
+    /// that comes back changes no present set, only this. And the fold's base then: an opening below it was in the
+    /// starting table, so it is no news when a re-base below it folds it.
+    openings: BTreeMap<MemberKey, pe_seams::Opening>,
+    openings_base: Frame,
+    /// (M3 A8, 1i) The return this node's game came in by ([`Node::came_back`]): its frame and author, and whether it was
+    /// told as undone.
+    own_return: Option<(Frame, MemberKey, bool)>,
     /// (Row 5's history fetch, @engine-architect) After a re-base below what this node held: the present
     /// set from before, each chain's seq linked before, and the relink's progress. Until every chain links through that
     /// seq again, the present set stays as before and nothing is reported: a membership entry above the gap, this
@@ -892,9 +917,9 @@ pub struct Node {
     /// (v0.1.3 P2-3) Each other member's latest verified head announcement, its next-stamp frame and its chains' heads,
     /// and when it came (one is checked per [`HEADS_MIN_NS`] per author).
     announced: BTreeMap<MemberKey, (Frame, Vec<pe_seams::ChainHead>, HostTime)>,
-    /// (M2 F5 B) The author's signature on each of `announced`, so this member can pass the announcement on to a joiner
+    /// (M2 F5 B) The return each of `announced` was made under ([`codec::Heads::back`]) and the author's signature, so this member can pass the announcement on to a joiner
     /// as it was signed ([`Node::announcements`]).
-    announced_sigs: BTreeMap<MemberKey, pe_seams::Signature>,
+    announced_sigs: BTreeMap<MemberKey, (Frame, pe_seams::Signature)>,
     /// (M2 F6, @engine-architect's (a)) Authors whose announcement this member holds an entry against (beyond the
     /// announced head, or on an unnamed chain, stamped below the announced next), with the admission it broke and the
     /// lowest stamp reported for it: their announcements no longer raise h under that admission
@@ -1117,6 +1142,10 @@ pub use pe_seams::{ADMIT, Admit, GovState, GovVerdict, LEAVE, ROLE_ADMIN, is_lea
 /// setting [I]; it only bounds how long a quitting machine lingers).
 const LEAVE_SETTLE_LIMIT_NS: i64 = 5_000_000_000;
 
+/// How long nothing has come from a member, forwarded or not, who no longer limits the frame a merged world is asked at
+/// ([`Agreement::horizon_but_held`]).
+const AWAY_NS: i64 = 3_000_000_000;
+
 /// (S3 v1.20, "Not responding".) Seconds of not hearing a member acting before pe-app says it isn't responding, at
 /// least; twice the current view's timeout when that is longer ([`Agreement::not_heard`]).
 const NOT_RESPONDING_S: f64 = 5.0;
@@ -1137,8 +1166,8 @@ const ACK_SAMPLES: usize = 32;
 const OWN_TIMES_NS: i64 = 10_000_000_000;
 
 /// At most this many chains per author tracked from other members' heads alone (votes' before F6, `Progress`
-/// receipts since).
-const MAX_VOTE_CHAINS: usize = 4;
+/// receipts since): as many as an honest author can have open.
+const MAX_VOTE_CHAINS: usize = codec::MAX_ANN_CHAINS;
 /// A range refetch claimed only by a vote's heads is given up after this many unanswered asks (the retry doubles,
 /// so about 15 s at the default retry).
 const RANGE_GIVE_UP: u32 = 5;
@@ -1247,18 +1276,33 @@ fn rejected_kind(r: &Rejected) -> FaultKind {
     }
 }
 
+/// One of this member's own chains it adds nothing more to ([`Node::closed`]): its last entry, and that one's stamp.
+#[derive(Clone, Copy, Debug)]
+struct ClosedChain {
+    key: ChainKey,
+    seq: u64,
+    id: EntryRef,
+    stamp: Frame,
+}
+
 impl Node {
     /// The lowest, over every chain of member `m` held here, of the stamp its contiguous prefix reaches, as
     /// [`EntrySource::horizon`] takes it (the horizon is the lowest of these over the present members, held from going
     /// back): this member can count every entry `m` stamped below it as held.
     fn member_horizon(&self, m: &MemberKey) -> Frame {
+        self.member_horizon_but(m, &BTreeSet::new())
+    }
+
+    /// (M3 A8, 1c-4) [`Node::member_horizon`] with the chains of `but` left out. A member all of whose chains are left out
+    /// limits nothing.
+    fn member_horizon_but(&self, m: &MemberKey, but: &BTreeSet<ChainId>) -> Frame {
         let mut low: Option<Frame> = None;
         let keys = self.log.keys();
         if *m == self.me {
             // It stamps none below its next-stamp frame (P2-3), and holds its own but for a gap a re-base left.
             return self.own_held_through();
         }
-        let mut any = false;
+        let (mut any, mut left_out, mut unheld) = (false, false, false);
         let admitted = Some(self.opened_at(m));
         // (M2 F6, @engine-architect's (a)) An author that broke its stamping promise here is counted by its real
         // entries alone.
@@ -1289,6 +1333,10 @@ impl Node {
             if plays_since && h < opened && !named(key.chain) {
                 continue;
             }
+            if but.contains(&key.chain) {
+                left_out = true;
+                continue;
+            }
             any = true;
             // Nothing of its author stamped below its admission frame has effect, on any chain (S3 v1.20), so an
             // old chain of a key admitted again holds the horizon no lower than that (@fable-reviewer's Low).
@@ -1296,7 +1344,7 @@ impl Node {
             // Held through the head its author last announced for it: it stamps nothing there below its
             // next-stamp frame any more (design note 2.3, P2-3). A chain that ended stops counting this way. An
             // announcement that names no chain says its author's Node has signed nothing (pred_head drops an own
-            // chain only when this member is removed, and my_head is never reset), and a Node starts only at genesis
+            // chain only when this member is removed, and a chain it closed is named for good), and a Node starts only at genesis
             // or behind a new Admit, so every chain held for it here predates its admission: it counts from the
             // next-stamp frame too. The log keeps a departed author's chains, so without this an idle player rejoined
             // under the same key held the horizon at its admission and was awaited by every later join
@@ -1316,7 +1364,13 @@ impl Node {
         if let Some((next, cs, _)) = ann {
             for c in cs {
                 let key = ChainKey { author: *m, chain: c.chain };
-                if keys.contains(&key) {
+                // One counted above. The log can hold a chain's old entries and not its head: a joiner is sent what an idle
+                // member did before its base, while its world names the end.
+                if keys.contains(&key) && head(&key).is_some() {
+                    continue;
+                }
+                if but.contains(&c.chain) {
+                    left_out = true;
                     continue;
                 }
                 if self.linked_seq(&key) >= c.seq
@@ -1326,10 +1380,13 @@ impl Node {
                     low = Some(low.map_or(h, |l| l.min(h)));
                     any = true;
                 } else {
-                    any = false;
+                    (any, unheld) = (false, true);
                     break;
                 }
             }
+        }
+        if !any && left_out && !unheld {
+            return Frame(u64::MAX);
         }
         if !any {
             // A member with no chain here counts from its admission, or else from the first frame this member
@@ -1353,7 +1410,8 @@ impl Node {
 impl Node {
     /// (M3 A8, own-chain) The chains this member signed on since it became a member, each with its last signed entry.
     fn own_signed(&self) -> impl Iterator<Item = (ChainKey, u64, EntryRef)> + '_ {
-        self.my_head.iter().copied()
+        // Those it closed since (1c-2), too.
+        self.my_head.iter().copied().chain(self.closed.iter().map(|c| (c.key, c.seq, c.id)))
     }
 
     /// (M3 A8, own-chain) This member's own horizon: its next-stamp frame, but no higher than where one of its own
@@ -1421,19 +1479,60 @@ impl Node {
     ///
     /// (M3 A8, own-log) A chain the log on disk holds from the base on stays linked as it is
     /// ([`Node::links_on_disk`]), and then so does the frame memory serves from: below it the log answers.
+    ///
+    /// (M3 A8, 1c-4) A base at or above `kept_from` is a world taken, now live: every entry above it is in memory, so all of
+    /// it links here, whatever the tick's budget, and only frames whose entries differ are reported as changed. A
+    /// membership entry stamped below the base that the base's world lacks is reported too, though this node knew it: the
+    /// fold forgets it, and nothing in that world's heads names it.
     pub fn rebase(&mut self, base: JoinBase) {
+        self.rebase_onto(base, false);
+    }
+
+    /// (M3 A8, 1c-4; [`Agreement::rebase_live`]) [`Self::rebase`] onto a world that is live and was fed from here from its
+    /// frame up. The re-run that made it may have taken longer than memory reaches back: were its frame then reported as
+    /// changed, the whole re-run would start again as it ends (@engine-architect).
+    pub fn rebase_live(&mut self, base: JoinBase) {
+        self.rebase_onto(base, true);
+    }
+
+    fn rebase_onto(&mut self, base: JoinBase, live: bool) {
+        let last = self.base.unwrap_or(Frame(0));
+        let ahead = !self.awaiting && (live || base.frame >= self.kept_from.max(last));
         let line = self.cfg.line;
         let mut heads: Vec<pe_seams::ChainHead> = base.heads.clone();
         heads.sort_by_key(|h| h.chain);
         let cut = Cut { at: CutRef { line, height: 0, frame: base.frame }, heads };
+        if !self.awaiting {
+            match self.rebase_in_place(&base, &cut, ahead) {
+                Ok(()) => return,
+                Err(Moved::Fork) => self.rebased.fork += 1,
+                Err(Moved::Unread) => self.rebased.unread += 1,
+                Err(Moved::Stamps) => self.rebased.stamps += 1,
+            }
+        }
         let on_disk = self.links_on_disk(&cut);
         self.write_out(base.frame);
-        self.note_holes(&cut, &on_disk);
+        self.note_holes(&cut, |k| on_disk.contains_key(k));
+        self.keep_through(base.frame);
+        if ahead || (!self.awaiting && base.frame >= self.kept_from) {
+            self.prune_below(&cut);
+        }
         let mut members: Vec<MemberKey> = base.table.iter().map(|(k, _)| *k).collect();
         members.sort();
         members.dedup();
         // The present set before: a running node's, or for a joiner awaiting its first base, the base's table.
         let before = if self.awaiting { members.clone() } else { self.cfg.members.clone() };
+        if self.awaiting {
+            self.first_base = Some(base.frame);
+            self.openings_base = base.frame;
+            // The welcome's members were kept until now. One the base's table lacks has left, by a kick the inviter hadn't
+            // heard of yet, say, and may have played on: what it did past that had no effect, so the base's heads don't name
+            // it, and asked for, it would lie below the base and have the game fetch the whole history for nothing. From
+            // here on the keep rule holds for them too: those the table names, and whom an `Admit` held here lets in.
+            let log = &self.log;
+            let held = self.by_seq.iter().flat_map(|(k, m)| m.values().filter_map(move |id| log.get(k, id)));
+            self.kept = held.filter_map(pe_seams::lets_in).chain([self.me]).collect();
+        }
         self.kept.extend(members.iter().copied());
         self.cfg.members = members;
         self.cfg.genesis = cut.clone();
@@ -1447,7 +1546,8 @@ impl Node {
         self.held_at.clear();
         self.held_seqs.get_mut().clear();
         self.rejudge_from = None;
-        self.view_by_frame.clear();
+        let served = std::mem::take(&mut self.view_by_frame);
+        let was_kept_from = self.kept_from;
         self.final_by_frame.clear();
         self.final_bytes = 0;
         self.predicted.clear();
@@ -1462,6 +1562,7 @@ impl Node {
             *t = (*t).max(*seq);
         }
         self.pred_head.clear();
+        self.leave_waits.clear();
         self.past_forks.clear();
         self.kept_places.retain(|k, _| on_disk.contains_key(k));
         self.pred_high.clear();
@@ -1487,6 +1588,14 @@ impl Node {
             }
             let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
             let at = head.map_or(0, |h| h.seq);
+            // (M3 A8, 1c-4; @world-chunks) The base's head is the floor entry itself, on disk, with the next one still in
+            // memory: the chain links on from it, and the floor stays where memory begins.
+            if ahead && at > 0 && self.log.floor(&key) == at && self.log.floor_id(&key) == head.map(|h| h.entry) {
+                if let Some(high) = self.log.pruned_high(&key) {
+                    self.pred_high.insert(key, high);
+                }
+                continue;
+            }
             let held = head.and_then(|h| self.log.get(&key, &h.entry));
             let (high, below) = (held.map(|e| e.entry.stamp), held.and_then(|e| e.entry.prev));
             self.log.lower_floor(&key, at.saturating_sub(1), high, below);
@@ -1516,7 +1625,8 @@ impl Node {
         self.sigs.restart_pairs_of(self.me, base.frame);
         self.awaiting = false;
         self.rebases += 1;
-        self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
+        let reported = self.changed_from.take();
+        let reported = if ahead { reported } else { Some(reported.map_or(base.frame, |c| c.min(base.frame))) };
         self.quiet_present = true;
         // (M3 A8, own-log) The membership entries those chains keep below their floors: folded where they were, since
         // linking passes them no more.
@@ -1530,12 +1640,37 @@ impl Node {
         for key in self.log.keys() {
             self.repredict(key);
         }
+        if ahead {
+            self.link_whole();
+            // What links below the base changed; from the base on, what isn't served as before.
+            let below = self.changed_from.filter(|f| *f < base.frame);
+            let frames = served.range(base.frame..).chain(self.view_by_frame.range(base.frame..)).map(|(f, _)| *f);
+            let differs = frames.filter(|f| *f >= was_kept_from && served.get(f) != self.view_by_frame.get(f)).min();
+            // Below what memory served there is nothing to compare: there it is what links now and never did before.
+            let mut fresh = None;
+            for (key, m) in self.by_seq.iter().filter(|_| base.frame < was_kept_from) {
+                let linked = self.linked_seq(key);
+                let from = targets.get(key).copied().unwrap_or(0) + 1;
+                if from <= linked {
+                    let stamps = m.range(from..=linked).filter_map(|(_, id)| self.log.get(key, id));
+                    fresh = stamps.map(|e| e.entry.stamp).filter(|f| *f >= base.frame).chain(fresh).min();
+                }
+            }
+            self.changed_from = [reported, below, differs, fresh].into_iter().flatten().min();
+        } else {
+            self.changed_from = [reported, self.changed_from].into_iter().flatten().min();
+        }
         self.quiet_present = false;
         // (M3 A8, 1c-1; @neon-reviewer) What was folded again is no news, but a membership entry this node held and had
         // never linked is: a joiner's log holds a late kick below its base that the imported world lacks, and nothing in
         // that world's heads shows it.
-        let new = |f: &Frame, es: &[SignedEntry]| es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)));
-        if let Some(f) = self.gov_at.iter().find(|(f, es)| new(f, es)).map(|(f, _)| *f) {
+        // Ahead, any that links below the base is lacked there, and one above it may be gone.
+        let new = |f: &Frame, es: &[SignedEntry]| {
+            (ahead && *f < base.frame) || es.iter().any(|e| !known.get(f).is_some_and(|k| k.contains(e)))
+        };
+        let came = self.gov_at.iter().find(|(f, es)| new(f, es)).map(|(f, _)| *f);
+        let gone = known.range(base.frame..).find(|(f, es)| ahead && self.gov_at.get(f) != Some(*es)).map(|(f, _)| *f);
+        if let Some(f) = [came, gone].into_iter().flatten().min() {
             self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
         }
         // (Row 5) Chains that don't link through what they held before: a gap below the old base. The present set
@@ -1569,13 +1704,122 @@ impl Node {
         }
     }
 
+    /// (M3 A8, 1c-4) A re-base where every chain held here goes through the base's head on it, whole from there on, or stops
+    /// short of it: nothing that is linked changes, so it all stays linked, served and in memory, and leaves by the trim as
+    /// ever. (The whole re-base writes out, forgets and links again everything memory holds, in one call: 0.14 s with 3
+    /// members, 0.55 s with 8 [V].) What moves is the base: the starting table and heads, the fold, h, this member's
+    /// signature pairs, and what is told of as below it. Also for a base further back, a history fetch's, which a re-run is
+    /// fed from. Changes nothing and says why if some chain's path would move.
+    fn rebase_in_place(&mut self, base: &JoinBase, cut: &Cut, ahead: bool) -> Result<(), Moved> {
+        #[cfg(test)]
+        if self.whole_rebases {
+            return Err(Moved::Fork);
+        }
+        // (@world-chunks, @design-reviewer) Frames that neither memory nor the log on disk can give, as where that log broke or
+        // starts later: the whole re-base says from where the log counts, or the re-run would be fed nothing for them.
+        let on_disk = base.frame >= self.started_at && self.log_covers(base.frame);
+        if base.frame < self.kept_from && !on_disk {
+            return Err(Moved::Unread);
+        }
+        let named = cut.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq));
+        let mut seqs: BTreeMap<ChainKey, u64> = self.log.keys().into_iter().map(|k| (k, 0)).collect();
+        seqs.extend(named);
+        let (mut frames, mut lacked, mut pruned, mut short) =
+            (BTreeMap::new(), Vec::new(), Vec::new(), BTreeSet::new());
+        for key in seqs.keys() {
+            match self.past_head(cut, key, &mut frames)? {
+                PastHead::On { lacked: at, read } => {
+                    lacked.extend(at.map(|at| (*key, at)));
+                    pruned.extend(read.map(|(seq, at)| (*key, seq, at)));
+                }
+                PastHead::Short => {
+                    short.insert(*key);
+                }
+            }
+        }
+        self.note_holes(cut, |k| !short.contains(k));
+        self.keep_through(base.frame);
+        for (key, seq, at) in pruned {
+            // So that no more of it reads as stamped below the base than is ([`EntrySource::entries_past`]).
+            self.log.note_pruned(&key, seq, at);
+        }
+        // The fold starts again at the base, so nothing late from below it takes effect in a world that lacks it (the
+        // game fetches the history first), with the membership entries from the base up in it again.
+        let table: BTreeMap<MemberKey, u32> = base.table.iter().copied().filter(|(_, r)| *r != 0).collect();
+        let mut judged = self.fold.table_at(base.frame) == table;
+        let last = self.fold.base();
+        self.kept.extend(base.table.iter().map(|(k, _)| *k));
+        self.fold = pe_seams::Membership::at(base.frame, base.table.iter().copied());
+        for e in self.gov_at.range(base.frame..).flat_map(|(_, es)| es) {
+            self.fold.insert(e);
+        }
+        // Between a base further back and the last one, frames were judged by the last one's table.
+        judged &= self.fold.ops().next().is_none_or(|(place, _)| place.0 >= last);
+        self.cfg.genesis = cut.clone();
+        self.final_heads = cut.clone();
+        self.base = Some(base.frame);
+        self.log_keep.rerun = Some(base.frame);
+        self.horizon_high.set(None);
+        self.sigs.restart_pairs_of(self.me, base.frame);
+        self.rebases += 1;
+        self.rebased.in_place += 1;
+        if !ahead {
+            self.changed_from = Some(self.changed_from.map_or(base.frame, |c| c.min(base.frame)));
+        }
+        // What is linked past the heads and stamped below the base: the world lacks it, and linking passes it no more.
+        self.below_base.clear();
+        for (key, at) in lacked {
+            self.below_base.insert(key, at);
+            self.events.push(AgreeEvent::BelowBase { at, author: key.author, chain: key.chain });
+            self.changed_from = Some(self.changed_from.map_or(at, |c| c.min(at)));
+        }
+        let past = |e: &SignedEntry| e.entry.seq > seqs.get(&ChainKey::of(e)).copied().unwrap_or(0);
+        let members = self.gov_at.range(..base.frame).find(|(_, es)| es.iter().any(past)).map(|(f, _)| *f);
+        if let Some(f) = members.filter(|_| ahead) {
+            self.members_from = Some(self.members_from.map_or(f, |c| c.min(f)));
+        }
+        if !judged {
+            self.rejudge_above(Frame(base.frame.0.saturating_sub(1)));
+        }
+        // While chains still relink from an earlier re-base, the present set stays as it was before that one.
+        if self.relinking.is_none() {
+            let before = self.cfg.members.clone();
+            self.end_relink(before);
+        }
+        for key in short {
+            let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
+            if let Some((h, e)) = head.and_then(|h| self.log.get(&key, &h.entry).map(|e| (h, e))) {
+                let at = e.entry.stamp;
+                let high = self.pred_high.get(&key).map_or(at, |x| at.max(*x));
+                self.pred_high.insert(key, high);
+                self.path_high.entry(key).or_default().insert(h.seq, (h.entry, high));
+            }
+            self.repredict(key);
+        }
+        Ok(())
+    }
+
+    /// (M3 A8, 1c-4) Links every chain on through all it holds, and judges every frame a fold change left, in this call.
+    fn link_whole(&mut self) {
+        while !self.relink_more.is_empty() || self.rejudge_from.is_some() {
+            // At least one chunk, or one frame, a round.
+            for key in std::mem::take(&mut self.relink_more) {
+                self.repredict(key);
+            }
+            if self.rejudge_from.is_some() {
+                self.rejudge_step();
+            }
+        }
+    }
+
     /// (Join alignment A7, C3) The change of the present set across a re-base, once, from the present set `before`:
     /// a joiner whose `Admit` is void at the new base (its admitter's late kick, stamped below its old base) is told so
     /// here, from its own fold.
     fn end_relink(&mut self, before: Vec<MemberKey>) {
         let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
         self.report_present(&before, &now);
-        if now != self.cfg.members {
+        let returned = self.report_returns(&before, &now);
+        if now != self.cfg.members || returned {
             self.present_changes += 1;
         }
         self.cfg.members = now;
@@ -1616,6 +1860,7 @@ impl Node {
             log: ChainLog::new(cfg.line),
             by_ref: BTreeMap::new(),
             my_head: None,
+            closed: Vec::new(),
             out: Vec::new(),
             events: Vec::new(),
             final_heads: cfg.genesis.clone(),
@@ -1696,12 +1941,18 @@ impl Node {
             importing: false,
             awaiting: false,
             base: None,
+            first_base: None,
             below_base: BTreeMap::new(),
+            unasked: BTreeSet::new(),
             rebases: 0,
+            rebased: Rebased::default(),
+            #[cfg(test)]
+            whole_rebases: false,
             present_changes: 0,
             kept: cfg.members.iter().copied().collect(),
             kicked_reported: BTreeMap::new(),
             left_reported: BTreeMap::new(),
+            leave_waits: BTreeMap::new(),
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
@@ -1719,6 +1970,9 @@ impl Node {
             last_heard: BTreeMap::new(),
             stranger_admits: BTreeMap::new(),
             own_admits: BTreeMap::new(),
+            openings: BTreeMap::new(),
+            openings_base: Frame(0),
+            own_return: None,
             folded_out: BTreeMap::new(),
             progress: BTreeMap::new(),
             progress_sent: None,
@@ -2446,10 +2700,16 @@ impl Node {
         self.implausible_at.get(author).is_some_and(|at| self.now.0.saturating_sub(*at) <= keep)
     }
 
-    /// [`Node::opening_admit`]: the stamp of the `Admit` that last made `k` a member.
+    /// An entry the log holds.
+    #[cfg(test)]
+    pub(crate) fn entry_for_test(&self, chain: &ChainKey, id: &EntryRef) -> Option<SignedEntry> {
+        self.log.get(chain, id).cloned()
+    }
+
+    /// The stamp of the `Admit` or `Return` that last opened `k`'s membership.
     #[cfg(test)]
     pub(crate) fn opening_admit_for_test(&self, k: &MemberKey) -> Option<Frame> {
-        self.opening_admit(k)
+        self.fold.opening(k).map(|o| o.at.0)
     }
 
     /// Implausible pairs found in `author`'s chains (see `implausible`).
@@ -2515,8 +2775,13 @@ impl Node {
             return PathAt::Start;
         }
         if let Some((id, _)) = self.path_high.get(key).and_then(|m| m.get(&seq)) {
+            // The base's head is on the path by the base's word: the chain of someone who had left by then isn't predicted
+            // from there ([`Node::repredict`]), though a joiner whose welcome still named them can hold that entry.
+            let named =
+                |h: &pe_seams::ChainHead| (h.chain, h.author, h.seq, h.entry) == (key.chain, key.author, seq, *id);
             debug_assert!(
-                self.log.get(key, id).is_none_or(|e| self.on_linked_path(e)),
+                self.final_heads.heads.iter().any(named)
+                    || self.log.get(key, id).is_none_or(|e| self.on_linked_path(e)),
                 "path_high's slot at seq {seq} is off the predicted path"
             );
             return PathAt::Entry(*id);
@@ -2555,6 +2820,14 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// The entry chain `key` links through ([`Node::linked_seq`]).
+    fn linked_head(&self, key: &ChainKey) -> Option<EntryRef> {
+        if let Some((_, id)) = self.pred_head.get(key) {
+            return Some(*id);
+        }
+        self.final_heads.heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map(|h| h.entry)
     }
 
     /// The seq this member's chain `key` links through, from the final cut's head on: the tip of the prefix
@@ -2869,9 +3142,18 @@ impl Node {
             .announced
             .iter()
             .flat_map(|(a, (_, cs, _))| cs.iter().map(|c| ChainKey { author: *a, chain: c.chain }));
-        let keys: std::collections::BTreeSet<ChainKey> =
-            self.seen_high.keys().chain(self.vote_high.keys()).copied().chain(announced).collect();
-        for key in &keys {
+        let keys: std::collections::BTreeSet<ChainKey> = self
+            .seen_high
+            .keys()
+            .chain(self.vote_high.keys())
+            .copied()
+            .chain(
+                self.leave_waits.values().flatten().map(|(k, _)| *k).filter(|k| self.cfg.members.contains(&k.author)),
+            )
+            .chain(announced)
+            .collect();
+        // Nor for the chain of someone not kept, whose entries are refused.
+        for key in keys.iter().filter(|k| !self.unasked.contains(&k.chain) && self.kept.contains(&k.author)) {
             // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
             // back in a new process holds its old chain only as far as its base names it. In play they have none.
             let checked = self.seen_high.get(key).copied().unwrap_or(0);
@@ -3191,7 +3473,7 @@ impl Node {
                 if let Some(e) = self.log.get(&key, &id).cloned() {
                     self.check_promise(author, Some(&e));
                     if author != self.me
-                        && pe_seams::Admit::of(&e).flatten().is_some_and(|a| a.key == self.me)
+                        && pe_seams::lets_in(&e) == Some(self.me)
                         && self.own_admits.get(&author).is_none_or(|o| o.entry.stamp <= e.entry.stamp)
                     {
                         self.own_admits.insert(author, e);
@@ -3549,21 +3831,102 @@ impl Node {
     /// folded in already, so this changes the fold no further. Below `kept_from` the filter runs on each read.
     /// (M2 F6, site 1) The present set is the fold's table at its end: the keys whose membership is open. It replaces
     /// `cfg.members` (links, prediction, h, the hint shares, the signatures), changes only when a membership entry
-    /// is folded in or out, and raises `Joined` / `Left` / `Kicked` (or the kick undone) for each change.
+    /// is folded in or out, and raises `Joined` / `Left` / `Kicked` (or the kick undone) for each change. (M3 A8, 1i) A
+    /// key present before and after whose membership opened anew is a change too (`Returned`).
     fn refresh_present(&mut self) {
         if self.awaiting || self.relinking.is_some() {
             return;
         }
         let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
-        if now == self.cfg.members {
-            return;
-        }
         let old = std::mem::take(&mut self.cfg.members);
+        let mut news = now != old;
         if !self.quiet_present {
-            self.report_present(&old, &now);
+            if news {
+                self.report_present(&old, &now);
+            }
+            news |= self.report_returns(&old, &now);
         }
         self.cfg.members = now;
-        self.present_changes += 1;
+        self.present_changes += u64::from(news);
+    }
+
+    /// (M3 A8, 1i) The `Returned` events for the keys present in both `old` and `now`: one whose newest opening is a later
+    /// `Return` than told before came back; one whose told `Return` opens nothing any more is back in its earlier
+    /// membership. Keeps the openings told. Whether it raised any. Not while a re-base folds again: `end_relink`
+    /// compares across the whole of it.
+    fn report_returns(&mut self, old: &[MemberKey], now: &[MemberKey]) -> bool {
+        let base = self.fold.base();
+        let mut openings = BTreeMap::new();
+        for k in now {
+            if let Some(o) = self.fold.opening(k) {
+                openings.insert(*k, o);
+            }
+        }
+        let was = std::mem::replace(&mut self.openings, openings);
+        let was_base = std::mem::replace(&mut self.openings_base, base);
+        let own = self.judge_own_return();
+        let mut raised = Vec::new();
+        for k in now.iter().filter(|k| old.contains(k)) {
+            let (before, after) = (was.get(k).copied(), self.openings.get(k).copied());
+            if after > before {
+                if let Some(o) = after.filter(|o| o.by_return && o.at.0 >= was_base) {
+                    raised.push((*k, o.at, false));
+                }
+            } else if let Some(o) = before.filter(|o| before != after && o.by_return && o.at.0 >= base)
+                // This game's own return is told below.
+                && !(*k == self.me && own.is_some_and(|(q, _)| q == o.at))
+            {
+                raised.push((*k, o.at, true));
+            }
+        }
+        if let (Some((p, void)), Some(told)) = (own, self.own_return.as_mut().map(|o| &mut o.2))
+            && *told != void
+        {
+            *told = void;
+            // Out altogether is its own news.
+            if now.contains(&self.me) && !raised.iter().any(|(k, q, _)| *k == self.me && *q == p) {
+                raised.push((self.me, p, void));
+            }
+        }
+        for (k, p, undone) in &raised {
+            self.events.push(AgreeEvent::Returned { member: *k, at: p.0, by: p.2, undone: *undone });
+            // What its other game announced says nothing of this membership, either way (@engine-architect).
+            self.forget_announcement(k);
+            if *k != self.me {
+                // Nor does what it signed: its pairs are compared afresh from here.
+                self.sigs.restart_pairs_of(*k, p.0);
+            }
+            if *undone {
+                // Its new game went on by this return, and learns what undid it from the entries themselves.
+                let places = self.closing_places(k, Some(*p));
+                self.send_closing(*k, &places);
+            } else if let Some(present) = self.present {
+                // Its silence counts from now, not from what its old game did.
+                self.acting.insert(*k, present);
+                self.heard_new.insert(*k, present);
+            }
+        }
+        !raised.is_empty()
+    }
+
+    /// (M3 A8, 1i) This node's game came in by the `Return` stamped `at` that `by` wrote, as its admitter told it. Its own
+    /// fold judges it from now on: without an effect there, this game has no membership of its own, and `Returned {
+    /// undone }` says so. The start above the return doesn't show this by itself, nor does a re-base below it, where the
+    /// return may never have opened anything (@engine-architect).
+    pub fn came_back(&mut self, at: Frame, by: MemberKey) {
+        if self.own_return.is_none_or(|(a, b, _)| (a, b) != (at, by)) {
+            self.own_return = Some((at, by, false));
+            self.refresh_present();
+        }
+    }
+
+    /// This game's own return ([`Node::came_back`]) as the fold holds it: its place, and whether it has no effect. `None`
+    /// while the fold doesn't hold it (at a base above it, or before it came).
+    fn judge_own_return(&self) -> Option<(pe_seams::GovPlace, bool)> {
+        let (at, by, _) = self.own_return?;
+        let own = pe_seams::GovOp::Return { key: self.me };
+        let (p, _) = self.fold.ops().filter(|(p, op)| p.0 == at && p.2 == by && **op == own).last()?;
+        self.fold.action_at(p).map(|(_, effect)| (*p, !effect))
     }
 
     /// (M2 F6) The events for a change of the present set from `old` to `now`, each key's by its newest membership
@@ -3578,6 +3941,8 @@ impl Node {
                     | pe_seams::GovOp::Kick { key, .. }
                     | pe_seams::GovOp::Departed { key } => key == k,
                     pe_seams::GovOp::Leave => p.2 == *k,
+                    // (M3 A8, 1i) Without an effect it neither opened nor closed anything: what did came before it.
+                    pe_seams::GovOp::Return { key } => key == k && fold.action_at(p).is_some_and(|(_, effect)| effect),
                 })
                 .map(|(p, op)| (*p, *op))
                 .last()
@@ -3645,30 +4010,43 @@ impl Node {
         // (Join alignment C3, @engine-architect's narrow (ii)) The folded-out key gets the signed entries that closed it,
         // once per change, so its own fold decides why: no machine's word for it is taken.
         for (k, places) in closing {
-            if k == self.me || self.quiet_present {
-                continue;
-            }
-            let es: Vec<SignedEntry> = places.iter().filter_map(|p| self.entry_at_place(p)).collect();
-            if !es.is_empty() {
-                let bytes = Bytes::from(codec::encode(&Wire::Entries(es)));
-                self.out.push(Outgoing { to: k, lane: Lane::Action, bytes });
-            }
+            self.send_closing(k, &places);
+        }
+    }
+
+    /// The entries at `places` ([`Node::closing_places`]), to `k` itself.
+    fn send_closing(&mut self, k: MemberKey, places: &[pe_seams::GovPlace]) {
+        if k == self.me || self.quiet_present {
+            return;
+        }
+        let es: Vec<SignedEntry> = places.iter().filter_map(|p| self.entry_at_place(p)).collect();
+        if !es.is_empty() {
+            let bytes = Bytes::from(codec::encode(&Wire::Entries(es)));
+            self.out.push(Outgoing { to: k, lane: Lane::Action, bytes });
         }
     }
 
     /// The membership entries that closed `k`, whose newest action naming it is at `last`: that action itself (a kick,
-    /// a `Leave`), and for an `Admit` that lost its effect what voided it, which sits before it: the admitter's newest
-    /// action closing it (its kick, its `Leave`, a forged claim of its own), and for the cap every `Admit` of another
-    /// key placed in the 10 s before it. At most [`MAX_CLOSING`].
+    /// a `Leave`), and for an `Admit` or a `Return` that lost its effect what voided it, which sits before it: the
+    /// newest action closing its author's membership (its kick, its `Leave`, a forged claim of its own), and for an
+    /// `Admit` (the cap) every `Admit` of another key placed in the 10 s before it. At most [`MAX_CLOSING`].
     fn closing_places(&self, k: &MemberKey, last: Option<pe_seams::GovPlace>) -> Vec<pe_seams::GovPlace> {
         let Some(last) = last else { return Vec::new() };
         let mut out = vec![last];
-        let is_admit = self.fold.ops().any(|(p, op)| *p == last && matches!(op, pe_seams::GovOp::Admit { .. }));
-        if is_admit {
+        let opens = self.fold.action_at(&last).map(|(op, _)| op);
+        let is_admit = matches!(opens, Some(pe_seams::GovOp::Admit { .. }));
+        if is_admit || matches!(opens, Some(pe_seams::GovOp::Return { .. })) {
             let admitter = last.2;
-            let closes_admitter = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| match op {
-                pe_seams::GovOp::Kick { key, .. } | pe_seams::GovOp::Departed { key } => *key == admitter,
-                pe_seams::GovOp::Leave | pe_seams::GovOp::Admit { .. } => p.2 == admitter,
+            // Its row there before the action and gone after it: its own valid admissions close nothing.
+            let closes_admitter = |p: &pe_seams::GovPlace, op: &pe_seams::GovOp| {
+                let names = match op {
+                    pe_seams::GovOp::Kick { key, .. } | pe_seams::GovOp::Departed { key } => *key == admitter,
+                    _ => false,
+                };
+                (names || p.2 == admitter) && {
+                    let mut t = self.fold.table_before(p);
+                    t.contains_key(&admitter) && op.step(p.2, &mut t) && !t.contains_key(&admitter)
+                }
             };
             let window = Frame(last.0.0.saturating_sub(10 * u64::from(self.rate_hz.max(1))));
             let before: Vec<(pe_seams::GovPlace, pe_seams::GovOp)> =
@@ -3678,6 +4056,7 @@ impl Node {
             }
             out.extend(
                 (before.iter().rev())
+                    .filter(|_| is_admit)
                     .filter(|(p, op)| p.0 >= window && matches!(op, pe_seams::GovOp::Admit { key, .. } if key != k))
                     .map(|(p, _)| *p),
             );
@@ -3795,10 +4174,10 @@ impl Node {
             }
             if let Some(b) = self.base
                 && stamp < b
-                && self.below_base.get(&key.author).is_none_or(|low| stamp < *low)
+                && self.below_base.get(&key).is_none_or(|low| stamp < *low)
             {
-                self.below_base.insert(key.author, stamp);
-                self.events.push(AgreeEvent::BelowBase { at: stamp, author: key.author });
+                self.below_base.insert(key, stamp);
+                self.events.push(AgreeEvent::BelowBase { at: stamp, author: key.author, chain: key.chain });
             }
             self.predicted.entry(stamp).or_default().push((id, e));
             touched.insert(stamp);
@@ -3850,12 +4229,8 @@ impl Node {
     /// above `kept_from` its view, below it what [`Node::rebuild_reporting`] gathers. Whether the fold changed.
     fn fold_frame(&mut self, f: Frame, v: &[SignedEntry]) -> bool {
         let now: Vec<SignedEntry> = v.iter().filter(|e| pe_seams::GovOp::of(e).is_some()).cloned().collect();
-        // The keep rule: any linked Admit's key is kept from now on, whatever the Admit's effect.
-        for e in &now {
-            if let Some(pe_seams::GovOp::Admit { key, .. }) = pe_seams::GovOp::of(e) {
-                self.kept.insert(key);
-            }
-        }
+        // The keep rule: the key any linked `Admit` or `Return` names is kept from now on, whatever its effect.
+        self.kept.extend(now.iter().filter_map(pe_seams::lets_in));
         let was = self.gov_at.remove(&f).unwrap_or_default();
         let mut changed = false;
         // (M3 A8, 1c-1) Reported below the fold's base too, where the fold takes nothing in (a joiner's late kick); not
@@ -4097,8 +4472,17 @@ impl Node {
             // By seq, so it reads on from a head the trim pruned (a refork back to the floor entry; neon's High 3).
             let next = self.log.next_at(&key, head.map_or(1, |h| h.0.saturating_add(1)), head.map(|h| h.1));
             let Some(e) = next.first() else { break };
-            linked += 1;
             let e = (*e).clone();
+            // (M3 A8, 1c-2; @world-chunks) A `Leave` comes after all its author did, on the chains it closed too. Linked
+            // before they are here, it would take its author out of the members, and h would pass what is still to come.
+            let ends: Vec<(ChainKey, u64)> = (pe_seams::leave_ends(&e).into_iter().flatten())
+                .map(|h| (ChainKey { author: key.author, chain: h.chain }, h.seq))
+                .collect();
+            if ends.iter().any(|(k, seq)| self.linked_seq(k) < *seq) {
+                self.leave_waits.insert(key, ends);
+                break;
+            }
+            linked += 1;
             let id = e.id();
             // (Tests only, the stamp-ahead item's red control) Parked beside the chain instead of linked.
             #[cfg(test)]
@@ -4141,14 +4525,14 @@ impl Node {
                 self.hold_ahead(key, &e);
                 continue;
             }
-            // (M2 F5 D) Below the base: this replica can't apply it; pe-app fetches history. Once per author and lower
+            // (M2 F5 D) Below the base: this replica can't apply it; pe-app fetches history. Once per chain and lower
             // stamp; the entry stays predicted, so after a re-base below it it is served at its stamp.
             if let Some(b) = self.base
                 && e.entry.stamp < b
-                && self.below_base.get(&e.entry.author).is_none_or(|low| e.entry.stamp < *low)
+                && self.below_base.get(&key).is_none_or(|low| e.entry.stamp < *low)
             {
-                self.below_base.insert(e.entry.author, e.entry.stamp);
-                self.events.push(AgreeEvent::BelowBase { at: e.entry.stamp, author: e.entry.author });
+                self.below_base.insert(key, e.entry.stamp);
+                self.events.push(AgreeEvent::BelowBase { at: e.entry.stamp, author: key.author, chain: key.chain });
             }
             // At any stamp: one below the final frame is pending, and applied at its stamp (S2 v1.15).
             touched.push(e.entry.stamp);
@@ -4174,31 +4558,40 @@ impl Node {
             self.rebuild(f);
         }
         self.work_end(work);
+        // (M3 A8, 1c-2) A `Leave` that waited for the end of this chain, or of others too.
+        let ready = |(k, ends): (&ChainKey, &Vec<(ChainKey, u64)>)| {
+            let done = ends.iter().any(|(c, _)| *c == key) && ends.iter().all(|(c, seq)| self.linked_seq(c) >= *seq);
+            done.then_some(*k)
+        };
+        let ready: Vec<ChainKey> = self.leave_waits.iter().filter_map(ready).collect();
+        for k in ready {
+            self.leave_waits.remove(&k);
+            self.repredict(k);
+        }
     }
 
     // ---- finality ----
 
     /// (M2 F6, site 4; replaces S3 v1.20's `admitted_at` and `before_admission`) The frame `k`'s current membership
-    /// opened at in the fold: the stamp of the `Admit` that last made it a member (the member filter holds its entries
-    /// stamped below, and a joiner counts in the horizon from there), else the fold's base (genesis, or this node's
-    /// re-base). An `Admit` of a key already a member (a role change) opens nothing.
+    /// opened at in the fold ([`pe_seams::Membership::opening`]): the stamp of the `Admit` that last made it a member, or
+    /// of the `Return` that opened its membership again (a joiner counts in the horizon from there), else the fold's
+    /// base (genesis, or this node's re-base). An `Admit` of a key already a member (a role change) opens nothing.
     fn opened_at(&self, k: &MemberKey) -> Frame {
-        let opened = self.opening_admit(k);
-        opened.unwrap_or(self.fold.base()).max(self.cfg.genesis.at.frame)
+        self.fold.opening(k).map_or(self.fold.base(), |o| o.at.0).max(self.cfg.genesis.at.frame)
     }
 
-    /// The stamp of the `Admit` that last made `k` a member, if the fold holds one (none for a member since genesis or
-    /// this node's base).
-    fn opening_admit(&self, k: &MemberKey) -> Option<Frame> {
-        (self.fold.ops())
-            .filter_map(|(p, op)| matches!(op, pe_seams::GovOp::Admit { key, .. } if key == k).then_some(p.0))
-            // An `Admit` stamped at the last frame (a member may stamp up to `u64::MAX`) opens nothing: no frame
-            // follows.
-            .filter(|f| {
-                !self.fold.is_member_at(k, *f)
-                    && f.0.checked_add(1).is_some_and(|n| self.fold.is_member_at(k, Frame(n)))
-            })
-            .last()
+    /// (M3 A8, 1i) Whether an announcement `author` made under the return stamped `back` (0: under none) is of the game
+    /// that is a member here. A returning player's new game announces itself before everyone has folded its return, and
+    /// after a return that was undone: as its old game's, its words would be contradicted by the old game's own
+    /// entries, and it would be taken for a cheater (@api-eng's question, @engine-architect's rule). Under a return folded
+    /// here, only the announcements that name it count. Without one, those that name none, or one below this node's
+    /// base, which its starting table holds. Two returns of one player at the same frame can't be told apart.
+    fn same_membership(&self, author: &MemberKey, back: Frame) -> bool {
+        match self.fold.opening(author) {
+            Some(o) if o.by_return => back == o.at.0,
+            Some(_) => back == Frame(0),
+            None => back == Frame(0) || back < self.fold.base(),
+        }
     }
 
     // ---- packages and merges (S3 v1.17; agreement.md 8a) ----
@@ -4500,6 +4893,23 @@ impl Node {
         self.by_ref.contains_key(id) || seq <= self.log.floor(key)
     }
 
+    /// (M3 A8, 1c-4; found by @world-chunks) What a base ahead covers leaves memory, on disk as it is by now: the linked
+    /// entries stamped below its frame, under its chains' heads. The trim goes by the prediction, which the re-base starts
+    /// again from the base, so it would never see them, and each world taken would leave up to `keep_s` of everyone's
+    /// entries in memory for good. What the base lacks stays: it links again.
+    fn prune_below(&mut self, base: &Cut) {
+        let heads: BTreeMap<ChainKey, u64> =
+            base.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq)).collect();
+        let Some(spill) = &self.spill else { return };
+        let on_disk = |f: &Frame| spill.borrow().covers(*f);
+        let covered: Vec<Frame> = self.predicted.range(..base.at.frame).map(|(f, _)| *f).filter(on_disk).collect();
+        for f in covered {
+            let under = |e: &&SignedEntry| heads.get(&ChainKey::of(e)).is_some_and(|seq| e.entry.seq < *seq);
+            let v: Vec<SignedEntry> = self.predicted[&f].iter().map(|(_, e)| e).filter(under).cloned().collect();
+            self.prune_spilled(&v);
+        }
+    }
+
     /// (The trim; agreement.md 5, docs: world-chunks/log-trim-design.md) Frame `v`'s linked entries, just appended to
     /// the spill: they leave memory (the chain log and the per-entry indexes) as they reach the disk, except a chain's
     /// linked head (the next entry links to it, `h` reads its stamp) and membership entries (the fold below `kept_from`
@@ -4521,7 +4931,8 @@ impl Node {
                 }
             }
             let head = self.pred_head.get(&key).is_some_and(|(_, h)| *h == id)
-                || self.my_head.is_some_and(|(_, _, h)| h == id);
+                || self.my_head.is_some_and(|(_, _, h)| h == id)
+                || self.closed.iter().any(|c| c.id == id);
             if head || pe_seams::GovOp::of(e).is_some() {
                 // Spilled but held: the only entry kept at its seq from now on (`kept_places`).
                 self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
@@ -4648,13 +5059,15 @@ impl Node {
     }
 
     /// (v0.1.3 P2-3) The lowest frame this member will stamp an entry at from now on: its current chain's last stamp, or
-    /// the highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
+    /// the frame after a closed one's (M3 A8, 1c-2: at one frame, entries apply in the order of their chains' ids), or the
+    /// highest frame its driver said it stepped to (S3 v1.22: the driver never stamps below that), or its admission
     /// frame (the line's first frame if it has none), or the highest it has announced (`announced_next`: the admission
     /// floor can go back at a re-base). Never back.
     pub(crate) fn own_next(&self) -> Frame {
         let last = self.my_head.and_then(|(k, _, id)| self.log.get(&k, &id)).map(|e| e.entry.stamp);
+        let closed = self.closed.last().map(|c| Frame(c.stamp.0.saturating_add(1)));
         let floor = self.opened_at(&self.me).max(self.announced_next.get());
-        [last, self.stepped].into_iter().flatten().fold(floor, Frame::max)
+        [last, closed, self.stepped].into_iter().flatten().fold(floor, Frame::max)
     }
 
     /// (v0.1.3 P2-3) This member's head announcement, signed now.
@@ -4665,23 +5078,27 @@ impl Node {
             .filter(|(k, _)| k.author == self.me)
             .map(|(k, (seq, id))| pe_seams::ChainHead { chain: k.chain, author: self.me, seq: *seq, entry: *id })
             .collect();
-        // The current chain's head as signed (@engine-architect's L1): never below an entry this member stamped, or a
-        // receiver held through a lower head would let its horizon pass entries stamped below `next`.
-        if let Some((k, seq, id)) = self.my_head {
+        // Its chains' heads as signed (@engine-architect's L1), the current one's and those it closed: never below an
+        // entry this member stamped, or a receiver held through a lower head would let its horizon pass entries stamped
+        // below `next`, and one that holds such an entry would take the promise for broken.
+        for (k, seq, id) in self.closed.iter().map(|c| (c.key, c.seq, c.id)).chain(self.my_head) {
             match chains.iter_mut().find(|c| c.chain == k.chain) {
                 Some(c) if c.seq < seq => (c.seq, c.entry) = (seq, id),
                 Some(_) => {}
                 None => chains.push(pe_seams::ChainHead { chain: k.chain, author: self.me, seq, entry: id }),
             }
         }
-        // The current chain first, then the longest: a member past `MAX_ANN_CHAINS` chains names its latest.
+        // The current chain first, then those closed since it became a member, which fit ([`Agreement::start_chain`]); then
+        // the longest of any from before, whose entries the promise doesn't cover.
         let cur = self.my_head.map(|(k, _, _)| k.chain);
-        chains.sort_by_key(|c| (Some(c.chain) != cur, std::cmp::Reverse(c.seq)));
+        let closed = |c: &pe_seams::ChainHead| self.closed.iter().any(|x| x.key.chain == c.chain);
+        chains.sort_by_key(|c| (Some(c.chain) != cur, !closed(c), std::cmp::Reverse(c.seq)));
         chains.truncate(codec::MAX_ANN_CHAINS);
         chains.sort();
         let next = self.own_next();
         self.announced_next.set(next);
-        let mut h = codec::Heads { author: self.me, next, chains, sig: pe_seams::Signature([0; 64]) };
+        let back = self.own_return.map_or(Frame(0), |(at, _, _)| at);
+        let mut h = codec::Heads { author: self.me, next, back, chains, sig: pe_seams::Signature([0; 64]) };
         h.sig = self.signer.sign(&codec::heads_signing_bytes(self.cfg.line, &h));
         h
     }
@@ -4694,8 +5111,8 @@ impl Node {
             .announced
             .iter()
             .filter_map(|(author, (next, chains, _))| {
-                let sig = *self.announced_sigs.get(author)?;
-                Some(codec::Heads { author: *author, next: *next, chains: chains.clone(), sig })
+                let (back, sig) = *self.announced_sigs.get(author)?;
+                Some(codec::Heads { author: *author, next: *next, back, chains: chains.clone(), sig })
             })
             .collect();
         all.push(self.own_heads());
@@ -4813,7 +5230,7 @@ impl Node {
     /// (The trim; the coordinator's ruling on log-trim section 4) Whether a fork at chain `key`'s `seq` is past the
     /// refork cut-off: at or below the chain's floor (pruned), or its linked entry stamped below the later of (present
     /// less [`REFORK_WINDOW_S`]) and this member's kept frame. Two members' cut-offs differ by their presents, and for
-    /// a joiner (its kept frame is its base; a world taken moves no kept frame, as agreement isn't re-based at a take);
+    /// one that started from a world, joining or by a take (nothing below its base reforks);
     /// a copy on the boundary may split them, and the ladder cures it. (`keep_bytes` moves no kept frame since F6: nothing adds to `final_bytes`.)
     fn past_refork_cutoff(&self, key: &ChainKey, seq: u64) -> bool {
         if seq <= self.log.floor(key) {
@@ -4821,6 +5238,8 @@ impl Node {
         }
         let window = (REFORK_WINDOW_S * self.rate_hz as f64).ceil() as u64;
         let cutoff = self.present.map_or(Frame(0), |p| Frame(p.0.saturating_sub(window))).max(self.kept_from);
+        // (M3 A8, 1c-4; @engine-architect) What lies below the base is the world's, whatever memory still holds.
+        let cutoff = cutoff.max(self.base.unwrap_or(Frame(0)));
         match self.linked_at(key, seq) {
             Some((_, stamp)) => stamp < cutoff,
             // At or below the linked head but not held (a joiner's history below its base): nothing to refork against.
@@ -4855,6 +5274,11 @@ impl Node {
         // can only delay an announcement, as a slow link can.
         let forwarded = h.author != from;
         if h.author == self.me || !self.cfg.members.contains(&h.author) {
+            return Ok(());
+        }
+        // (M3 A8, 1i; @engine-architect) Another game's of the author's than the one that is a member here: ignored, before
+        // it can stand in for that one's, be passed on, or count as a sign of its life.
+        if !self.same_membership(&h.author, h.back) {
             return Ok(());
         }
         // (M2 F6) An announcement held from before the author's current admission is dropped, so the never-back
@@ -4895,7 +5319,7 @@ impl Node {
                 self.out.push(Outgoing { to: *c, lane: Lane::Protocol, bytes: b.clone() });
             }
         }
-        self.announced_sigs.insert(h.author, h.sig);
+        self.announced_sigs.insert(h.author, (h.back, h.sig));
         self.announced.insert(h.author, (h.next, h.chains, at));
         self.announced_opened.insert(author, opened);
         self.check_promise(author, None);
@@ -4907,10 +5331,12 @@ impl Node {
     /// chain it didn't name, stamped below its next-stamp frame breaks it (@engine-architect on the back-dated
     /// scenario). Promises are per admission: only entries stamped at or above the author's current admission count,
     /// judged only by an announcement taken in under it (a kick and a new `Admit` is a fresh promise). That makes the
-    /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit` (a member back
-    /// after a drop is refused, pe-app's join), so an honest author signs on one chain per admission, and its
-    /// announcement names its current chain first; its older chains' entries are all below the admission. Four fake
-    /// named chains hide nothing. `only`: check just that entry (one just taken in); else every held entry of the
+    /// unnamed-chain rule safe with no count: a Node starts only at genesis or behind a new `Admit`, and an honest author
+    /// names every chain it signed on since: its current one and each it closed (M3 A8, 1c-2: it starts no other once an
+    /// announcement would be full, [`Agreement::start_chain`]); its older chains' entries are all below the admission. Fake
+    /// named chains hide nothing. (M3 A8, 1i) A `Return` is a fresh promise in the same way, and its new game's
+    /// announcements name no chain of the old one's: they count only once the return is folded, and only while it has
+    /// its effect ([`Node::same_membership`]). `only`: check just that entry (one just taken in); else every held entry of the
     /// current admission. Raises [`AgreeEvent::BrokenPromise`] once per author and admission, and again for an entry
     /// of it stamped lower than any reported (a relayed proof may name a higher entry than one that arrives later, and
     /// the record keeps the lowest frame the breach reaches).
@@ -4936,10 +5362,9 @@ impl Node {
             Some(e) => {
                 let beyond = named(&e.entry.chain).is_none_or(|seq| e.entry.seq > seq);
                 let lower = below.is_none_or(|low| e.entry.stamp < low);
-                (beyond && lower && e.entry.stamp < next).then(|| e.clone()).filter(|_| {
-                    let opened = self.opened_at(&author);
-                    e.entry.stamp >= opened
-                })
+                (beyond && lower && e.entry.stamp < next)
+                    .then(|| e.clone())
+                    .filter(|_| e.entry.stamp >= self.opened_at(&author))
             }
             // Once per announcement (at most every `HEADS_MIN_NS`). A chain whose newest entry is below the
             // admission is skipped unread (@engine-architect's perf Low on cf8c224fb): the log keeps a departed
@@ -4976,8 +5401,8 @@ impl Node {
         self.events.push(AgreeEvent::BrokenPromise { author, chain, seq, stamp, next });
         // (The coordinator's ruling) The proof goes to every other member, so each raises the same misbehaviour.
         let chains = self.announced.get(&author).map(|(_, cs, _)| cs.clone()).unwrap_or_default();
-        if let Some(sig) = self.announced_sigs.get(&author).copied() {
-            let heads = codec::Heads { author, next, chains, sig };
+        if let Some((back, sig)) = self.announced_sigs.get(&author).copied() {
+            let heads = codec::Heads { author, next, back, chains, sig };
             self.send_all(Lane::Protocol, &Wire::PromiseProof { heads, entry: e }, &[]);
         }
     }
@@ -4993,7 +5418,8 @@ impl Node {
     /// author stamped nothing past its present then plus the stamp lead. For a key with an opening `Admit` in the fold,
     /// a relayed proof counts only for an entry stamped at least the frame tolerance above that admission, where no
     /// earlier admission's announcement can reach. This member's own detection, by tagged announcements, isn't bound
-    /// so.
+    /// so. (M3 A8, 1i) An announcement does carry the return it was made under, so one of another game's of the author's
+    /// proves nothing here, and one under the author's return counts from it exactly.
     fn take_promise_proof(
         &mut self,
         from: PeerId,
@@ -5009,6 +5435,9 @@ impl Node {
         if author == self.me || !self.cfg.members.contains(&author) || self.relaying.is_some() {
             return Ok(());
         }
+        if !self.same_membership(&author, heads.back) {
+            return Ok(());
+        }
         let opened = self.opened_at(&author);
         // Recorded already at this stamp or lower: the entry is still taken in, as any other.
         if self.broken_promises.get(&author).is_some_and(|(f, low)| *f == opened && *low <= e.entry.stamp) {
@@ -5020,9 +5449,9 @@ impl Node {
         if !skip_sig && !(heads_ok && e.verify(self.verifier.as_ref())) {
             return Err(self.fault(from, Some(author), FaultKind::BadSignature, "a promise proof".into()));
         }
-        let floor = match self.opening_admit(&author) {
-            Some(_) => Frame(opened.0.saturating_add(self.tolerance_frames())),
-            None => opened,
+        let floor = match self.fold.opening(&author) {
+            Some(o) if !o.by_return => Frame(opened.0.saturating_add(self.tolerance_frames())),
+            _ => opened,
         };
         let named = heads.chains.iter().find(|c| c.chain == e.entry.chain).map(|c| c.seq);
         let st = e.entry.stamp;
@@ -5179,7 +5608,8 @@ impl Node {
         self.stranger_admits.get(&from).is_none_or(|t| at.0.saturating_sub(*t) >= STRANGER_ADMIT_NS)
     }
 
-    /// (Join alignment A1, C4 (b)) The `Admit` naming `key`, as an entries message to a member: the newest the fold
+    /// (Join alignment A1, C4 (b)) The `Admit` naming `key` (or, M3 A8 1i, the `Return`; the same holds for it below), as
+    /// an entries message to a member: the newest the fold
     /// holds that admits it (an admin's, taking effect). Failing that, every candidate: the fold's `Admit`s naming
     /// `key` and, for this node's own key, those it holds ([`Node::own_admits`]); with a table to judge by, only those
     /// whose author is an admin there, if any is (@neon-reviewer). Before its base a joiner has none (its fold is the
@@ -5189,7 +5619,9 @@ impl Node {
     /// `Admit` out of it (@neon-reviewer). The receiver judges what it takes.
     fn admit_message_of(&self, key: MemberKey) -> Option<(Lane, Vec<u8>)> {
         let held: Vec<(pe_seams::GovPlace, SignedEntry)> = (self.fold.ops())
-            .filter(|(_, op)| matches!(op, pe_seams::GovOp::Admit { key: k, .. } if *k == key))
+            .filter(|(_, op)| {
+                matches!(op, pe_seams::GovOp::Admit { key: k, .. } | pe_seams::GovOp::Return { key: k } if *k == key)
+            })
             .filter_map(|(p, _)| self.entry_at_place(p).map(|e| (*p, e)))
             .collect();
         // One that admits: by an admin where it applies, and changing the table (a forged admin claim changes it too,
@@ -5270,12 +5702,15 @@ impl Node {
         f
     }
 
-    /// The seq `key`'s author last announced for that chain (0 if none).
+    /// The seq `key`'s author last announced for that chain, or named as its end in a `Leave` that waits for it (0 if
+    /// none).
     fn announced_seq(&self, key: &ChainKey) -> u64 {
         self.announced
             .get(&key.author)
             .and_then(|(_, cs, _)| cs.iter().find(|c| c.chain == key.chain))
-            .map_or(0, |c| c.seq)
+            .map(|c| c.seq)
+            .max(self.leave_waits.values().flatten().filter(|(k, _)| k == key).map(|(_, seq)| *seq).max())
+            .unwrap_or(0)
     }
 
     /// Send this member's `Progress` once a cut interval (F3 S2): its stepped frame and its linked heads beyond its
@@ -5346,11 +5781,23 @@ impl Node {
         // this, two honest members that shed different parts of a flood never converged [V: @harness-eng's twin-flood
         // rows, seeds 11 and 13].
         for h in &heads {
-            if h.author == self.me || !self.cfg.members.contains(&h.author) {
+            let key = ChainKey { author: h.author, chain: h.chain };
+            // What this game signed itself it holds. A chain of an earlier game of this player's (M3 A8, 1i) it holds only as
+            // far as its base names it: that game's last second may have reached nobody but `from`, whose receipts are then all
+            // that tells of it. A game let in by a new `Admit`, after a kick say, leaves them alone on its first base: the
+            // receipts also name what the old game signed past the kick, which has no effect, and asked for, it would lie
+            // below that base and have the game fetch the history back to the kick. Once a history fetch has based it lower,
+            // the old game's work above the new base is missing here, and it asks like any other (@design-reviewer).
+            let own = h.author == self.me;
+            let as_admitted = self.own_return.is_none() && self.base >= self.first_base;
+            if own && (as_admitted || self.own_signed().any(|(k, _, _)| k == key))
+                || !self.cfg.members.contains(&h.author)
+            {
                 continue;
             }
-            let key = ChainKey { author: h.author, chain: h.chain };
-            self.note_vote_head(from, key, h.seq);
+            if !own {
+                self.note_vote_head(from, key, h.seq);
+            }
             self.claim_from_receipt(from, key, h.seq);
             // (M2 F6, the many-forks row) A head another member holds at a seq where this member holds another entry is
             // another branch of a fork there: asked for by id, so a fork at a chain's tip, which no later entry
@@ -5970,6 +6417,16 @@ impl EntrySource for Node {
 }
 
 impl Agreement for Node {
+    fn membership_of(&self, key: MemberKey) -> Option<pe_seams::KnownMembership> {
+        let next = self.announced.get(&key).map_or(Frame(0), |(next, _, _)| (*next).min(self.stamp_cap()));
+        let known = pe_seams::KnownMembership { opened: self.fold.opening(&key), next };
+        self.cfg.members.contains(&key).then_some(known)
+    }
+
+    fn own_return(&self) -> Option<(Frame, MemberKey)> {
+        self.own_return.map(|(at, by, _)| (at, by))
+    }
+
     fn implausible_now(&self, author: &MemberKey) -> bool {
         Node::implausible_now(self, author)
     }
@@ -6003,7 +6460,7 @@ impl Agreement for Node {
         entry.check_shape().map_err(SubmitError::Shape)?;
         let key = ChainKey { author: entry.author, chain: entry.chain };
         match self.my_head {
-            None if entry.seq == 1 => {}
+            None if entry.seq == 1 && self.closed.iter().all(|c| c.key != key) => {}
             Some((k, seq, id)) if k == key && entry.seq == seq + 1 && entry.prev == Some(id) => {}
             _ => return Err(SubmitError::NotNext),
         }
@@ -6068,6 +6525,107 @@ impl Agreement for Node {
         Ok(e)
     }
 
+    fn hold_fetch(&mut self, chains: BTreeSet<ChainId>) {
+        self.unasked = chains;
+    }
+
+    fn pin_log(&mut self, from: Option<Frame>) {
+        Node::pin_log(self, from);
+    }
+
+    fn vouched(&self, chain: ChainId, author: MemberKey, seq: u64, named: &BTreeSet<MemberKey>) -> bool {
+        let key = ChainKey { author, chain };
+        // A member that names it can't vouch for it itself, neither by its receipts nor as its author.
+        let besides = |m: &MemberKey| *m != self.me && (named.is_empty() || named.iter().any(|n| n != m));
+        let has = |m: &MemberKey| self.receipts.get(m).and_then(|r| r.get(&key)).is_some_and(|s| *s >= seq);
+        let ends = self.announced.get(&author).map(|(_, chains, _)| chains.as_slice()).unwrap_or_default();
+        let announced = ends.iter().any(|c| c.chain == chain && c.seq >= seq);
+        (announced && besides(&author)) || self.cfg.members.iter().any(|m| besides(m) && has(m))
+    }
+
+    fn behind(&self, line: &[(ChainId, u64)], below: Frame) -> Vec<pe_seams::ChainBehind> {
+        let line: BTreeMap<ChainId, u64> = line.iter().copied().collect();
+        let announced = self
+            .announced
+            .iter()
+            .flat_map(|(author, (_, chains, _))| chains.iter().map(|c| ChainKey { author: *author, chain: c.chain }));
+        let keys: BTreeSet<ChainKey> =
+            self.pred_head.keys().chain(self.seen_high.keys()).copied().chain(announced).collect();
+        let mut out = Vec::new();
+        for key in keys {
+            let has = line.get(&key.chain).copied().unwrap_or(0);
+            let have = self.linked_seq(&key);
+            // What an author who is no member hasn't sent, nobody waits for.
+            let member = self.cfg.members.contains(&key.author);
+            let last = if member { self.range_high(&key).max(have) } else { have };
+            if last <= has || self.voided_on(&key.chain, has, last) + self.held_on(&key.chain, has, last) == last - has
+            {
+                continue;
+            }
+            let stamp = |id: &EntryRef| self.log.get(&key, id).map(|e| e.entry.stamp);
+            // Here, though maybe over a hole; or it has left memory; or not here yet, and it lies at or above the head.
+            let first = self.by_seq.get(&key).and_then(|s| s.get(&(has + 1))).and_then(stamp);
+            let from = first.unwrap_or_else(|| {
+                if has < have {
+                    // (@world-chunks) What came late left memory at once, far below what is kept.
+                    return self.log.low_stamp(&key, has + 1).unwrap_or(self.kept_from);
+                }
+                let head = self.pred_head.get(&key).and_then(|(_, id)| stamp(id));
+                head.unwrap_or_else(|| self.opened_at(&key.author))
+            });
+            if from >= below {
+                continue;
+            }
+            // (@world-chunks) From here, not from the fold, which takes in none stamped below its base.
+            let lacked = |e: &&SignedEntry| ChainKey::of(e) == key && e.entry.seq > has;
+            let members = self.gov_at.values().flatten().filter(lacked).cloned().collect();
+            out.push(pe_seams::ChainBehind {
+                author: key.author,
+                chain: key.chain,
+                first: has + 1,
+                last,
+                have,
+                from,
+                members,
+            });
+        }
+        out
+    }
+
+    fn horizon_but_held(&self) -> Option<Frame> {
+        if self.unasked.is_empty() {
+            return self.horizon();
+        }
+        // Nor by a member nothing has come from for a while: another player still away would keep this one from taking the
+        // world that is there until they're back. What they did is told of then, like any absence's work.
+        let since = |m: &MemberKey| self.last_heard.get(m).map(|t| t.0).or(self.started).unwrap_or(self.now.0);
+        let heard = |m: &&MemberKey| **m == self.me || self.now.0.saturating_sub(since(m)) <= AWAY_NS;
+        let low = self.cfg.members.iter().filter(heard).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
+        Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
+    }
+
+    fn closed_ends(&self) -> Vec<pe_seams::ChainHead> {
+        let end =
+            |c: &ClosedChain| pe_seams::ChainHead { chain: c.key.chain, author: self.me, seq: c.seq, entry: c.id };
+        self.closed.iter().map(end).collect()
+    }
+
+    fn start_chain(&mut self) -> bool {
+        // Room for the closed ones, this one and the next in every announcement.
+        if self.awaiting || self.left || self.closed.len() + 2 > codec::MAX_ANN_CHAINS {
+            return false;
+        }
+        let Some((key, seq, id)) = self.my_head else { return false };
+        let Some(stamp) = self.log.get(&key, &id).map(|e| e.entry.stamp) else { return false };
+        self.closed.push(ClosedChain { key, seq, id, stamp });
+        self.my_head = None;
+        // Pacing counts by seq, on the current chain: with the old one's numbers the new chain would read as held by
+        // everyone until it is as long.
+        self.own_times.clear();
+        self.acked.clear();
+        true
+    }
+
     fn receive(&mut self, from: PeerId, lane: Lane, bytes: &[u8], at: HostTime) -> Result<(), Fault> {
         let _ = lane;
         // (M2 F6, the keep rule) A kept key (a member, or one a held Admit names: a joiner) may send; any other's
@@ -6091,10 +6649,7 @@ impl Agreement for Node {
             // an author this member doesn't keep mustn't cost it the rest, @neon-reviewer).
             Wire::Entries(es) if stranger => Wire::Entries(
                 es.into_iter()
-                    .filter(|e| {
-                        self.kept.contains(&e.entry.author)
-                            && pe_seams::Admit::of(e).flatten().is_some_and(|a| a.key == from)
-                    })
+                    .filter(|e| self.kept.contains(&e.entry.author) && pe_seams::lets_in(e) == Some(from))
                     .collect(),
             ),
             w => w,
@@ -6382,6 +6937,16 @@ impl Agreement for Node {
         Ok(())
     }
 
+    fn rebase_live(
+        &mut self,
+        frame: Frame,
+        table: &[(MemberKey, u32)],
+        heads: &[pe_seams::ChainHead],
+    ) -> Result<(), pe_seams::agree::RebaseError> {
+        Node::rebase_live(self, JoinBase { frame, table: table.to_vec(), heads: heads.to_vec() });
+        Ok(())
+    }
+
     fn folded_out(&self, key: MemberKey) -> Option<(Frame, HostTime)> {
         self.folded_out.get(&key).copied()
     }
@@ -6440,7 +7005,8 @@ impl Agreement for Node {
 
     /// (M2 F6, fable's gap on the F6 plan) Settled once every present member's `Progress` names this member's chain
     /// at or past its `Leave` (the receipts), or after [`LEAVE_SETTLE_LIMIT_NS`] with someone silent. True when this
-    /// member hasn't left.
+    /// member hasn't left. (M3 A8, 1c-2; @world-chunks) That says the chains it closed are there too: a `Leave` links only
+    /// after the ends it names ([`Agreement::closed_ends`]).
     fn leave_settled(&self) -> bool {
         let Some((key, seq, at)) = self.my_leave else { return true };
         let all = (self.cfg.members.iter())
@@ -6490,6 +7056,7 @@ impl Agreement for Node {
             below_floor: self.below_floor,
             range_capped: self.range_capped,
             range_jobs: self.range_jobs.values().map(|q| q.len()).sum(),
+            rebased: self.rebased,
             index_entries: self.by_ref.len()
                 + self.arrived.len()
                 + self.by_seq.values().map(|m| m.len()).sum::<usize>(),

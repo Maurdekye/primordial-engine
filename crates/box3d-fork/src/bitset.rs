@@ -21,6 +21,69 @@ pub struct BitSet {
     pub(crate) block_count: u32,
 }
 
+/// Primordial Engine fork (Isolation Invariance): a set of ids for one step, over ids as many as the world has slots. It
+/// remembers which blocks hold a bit, so that clearing it and reading it cost the bits set and not the ids there are. It
+/// gives the ids in rising order, as walking a [`BitSet`] does.
+#[derive(Debug, Clone, Default)]
+pub struct StepBits {
+    blocks: Vec<u64>,
+    /// The blocks with a bit set, each once, in no order.
+    touched: Vec<u32>,
+}
+
+impl StepBits {
+    /// Empties the set, and makes room for ids below `bit_count`.
+    pub fn clear_for(&mut self, bit_count: u32) {
+        for &t in &self.touched {
+            self.blocks[t as usize] = 0;
+        }
+        self.touched.clear();
+        let blocks = bit_count.div_ceil(u64::BITS) as usize;
+        if self.blocks.len() < blocks {
+            self.blocks.resize(blocks + blocks / 2, 0);
+        }
+    }
+
+    fn or(&mut self, block: u32, bits: u64) {
+        let b = &mut self.blocks[block as usize];
+        if *b == 0 {
+            self.touched.push(block);
+        }
+        *b |= bits;
+    }
+
+    /// Adds an id below the count it was cleared for.
+    pub fn set_bit(&mut self, bit_index: u32) {
+        self.or(bit_index / 64, 1 << (bit_index % 64));
+    }
+
+    pub fn get_bit(&self, bit_index: u32) -> bool {
+        self.blocks.get((bit_index / 64) as usize).is_some_and(|b| b >> (bit_index % 64) & 1 != 0)
+    }
+
+    /// Adds `other`'s ids; the two were cleared for the same count.
+    pub fn union(&mut self, other: &StepBits) {
+        for &t in &other.touched {
+            self.or(t, other.blocks[t as usize]);
+        }
+    }
+
+    /// The ids, in rising order.
+    pub fn ids(&self) -> Vec<i32> {
+        let mut touched = self.touched.clone();
+        touched.sort_unstable();
+        let mut out = Vec::new();
+        for t in touched {
+            let mut word = self.blocks[t as usize];
+            while word != 0 {
+                out.push((64 * t + word.trailing_zeros()) as i32);
+                word &= word - 1;
+            }
+        }
+        out
+    }
+}
+
 impl BitSet {
     /// (b3CreateBitSet)
     pub fn new(bit_capacity: u32) -> BitSet {

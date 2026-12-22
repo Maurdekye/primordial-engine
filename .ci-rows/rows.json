@@ -1,0 +1,26 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "2663b73a2c09d030e812dd6dedd32dd6018aa659",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::a_fourth_player_joins_while_the_others_merge_a_long_absence",
+    "sim::tests::a_joiner_over_lossy_links_notes_each_filled_entry_below_its_import_and_ends_in_step",
+    "sim::tests::a_joiner_takes_a_world_for_each_of_two_players_who_come_back",
+    "sim::tests::a_joiner_takes_what_there_is_of_a_chain_left_unfinished",
+    "sim::tests::a_joiner_that_asks_three_seconds_late_still_gets_in_during_the_merge",
+    "sim::tests::a_joiner_that_waits_gets_another_member_s_late_action_with_the_merged_world",
+    "sim::tests::members_go_on_comparing_past_what_a_readmitted_member_wrote_while_out"
+   ],
+   "patch": null
+  }
+ ]
+}

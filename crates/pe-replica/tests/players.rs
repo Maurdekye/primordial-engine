@@ -20,7 +20,7 @@ use pe_sim::Transform;
 use pe_world::components::{Body, Shape, body_kind, shape_kind};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::preset::{Preset, Session, m1_session};
-use pe_world::{BlobStore, BodyHandPose, GENESIS, Input, MoveSample, World, perm};
+use pe_world::{BlobStore, BodyHandPose, GENESIS, Input, MoveSample, PlayerKind, World, perm};
 
 const LINE: LineId = LineId(Hash([7; 32]));
 const K: u64 = 8;
@@ -48,6 +48,18 @@ fn plane() -> World {
         members: vec![(keys.key(0), perm::ADMIN | perm::EDIT), (keys.key(1), perm::EDIT)],
     };
     m1_session(&s, BlobStore::default()).expect("the plane")
+}
+
+/// The plane with physics-based players (world-model.md 6.6, config item 9), as a session of that kind is founded.
+fn physical_plane() -> World {
+    let mut w = plane();
+    w.set_player_kind(PlayerKind::Physical);
+    let hands: Vec<_> = w.store().iter::<pe_world::components::Hand>().map(|(id, h)| (id, *h)).collect();
+    for (id, mut h) in hands {
+        h.strength = PlayerKind::Physical.strength();
+        w.insert(id, h).expect("a hand of the kind's strength");
+    }
+    w
 }
 
 fn replica_of(world: World, local: Option<MemberKey>) -> ReplicaImpl<PeWorld> {
@@ -551,6 +563,30 @@ fn a_voided_move_rolls_my_walk_back_to_the_other_machine_s() {
     assert_eq!(heading(&one), heading(&two), "the next Move's heading on both");
 }
 
+/// A player away (present in another domain) shows as such on their head in the view, on every member's machine, until
+/// their next Move brings them back: what shuts and opens the drawn body's eyes (render.md 8.5).
+#[test]
+fn an_away_player_s_head_says_so_until_their_next_move() {
+    let world = plane();
+    let (b0, b1) = (body_of(&world, 0), body_of(&world, 1));
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b, 1, &walk(b0, [0, 0], 0, 0)));
+    s.add(input(&mut b, 20, &Input::Away { body: b0 }));
+    s.add(input(&mut b, 60, &walk(b0, [0, 0], 0, 0)));
+    let mut mine = replica_of(world.clone(), Some(member(0)));
+    let mut theirs = replica_of(world, Some(member(1)));
+    for (frame, want) in [(10, false), (30, true), (50, true), (70, false)] {
+        for r in [&mut mine, &mut theirs] {
+            r.advance(Frame(frame), &mut s);
+            let v = r.view();
+            let away = |body| v.heads.iter().find(|h| h.body == body).map(|h| h.away);
+            assert_eq!((away(b0), away(b1)), (Some(want), Some(false)), "at frame {frame}");
+        }
+    }
+    assert_eq!((mine.faults(), theirs.faults()), (0, 0));
+}
+
 /// A recentre (@design-reviewer's drive-side guard): the head jumps 2 m in the rig frame in one sample. The body takes
 /// no room step and stays where it stood; the view's rig moves instead, so the tracked head is still over the feet.
 #[test]
@@ -880,7 +916,17 @@ fn a_grab_just_after_jumping_off_your_platform_is_refused_and_a_later_one_takes_
 /// go at 40 and grips again at 50. The copy's active passes miss nothing (`check_active_passes`, on in debug).
 #[test]
 fn an_off_loop_copy_forked_while_a_player_walks_holding_a_body_has_the_live_root_at_every_cut() {
-    let mut world = plane();
+    off_loop_copy_while_holding(plane());
+}
+
+/// The same with a physics-based player: its legs, the hold on its body and the hands that ride it are in the state the
+/// copy starts from too.
+#[test]
+fn an_off_loop_copy_of_a_physical_player_holding_a_body_has_the_live_root_at_every_cut() {
+    off_loop_copy_while_holding(physical_plane());
+}
+
+fn off_loop_copy_while_holding(mut world: World) {
     let body = body_of(&world, 0);
     let f0 = feet(&world, body);
     let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
@@ -931,7 +977,7 @@ fn every_shipped_preset_s_shapes_carry_an_appearance() {
     let homes =
         [("starter", pe_world::preset::home::starter()), ("courtyard", pe_world::preset::courtyard::courtyard())];
     let mut worlds: Vec<(String, World)> = Vec::new();
-    for preset in [Preset::BallPit { balls: pe_world::preset::BALLS }, Preset::Plane, Preset::Tower] {
+    for preset in [Preset::BallPit { balls: pe_world::preset::BALLS }, Preset::Plane, Preset::Tower, Preset::Gym] {
         let s = Session { preset, ..session() };
         worlds.push((format!("{preset:?}"), m1_session(&s, BlobStore::default()).expect("the preset")));
     }
@@ -993,4 +1039,207 @@ fn the_view_carries_what_draws_nothing_as_marker_only_entries() {
     let (read, unread) = (roots(&mut r, 0), roots(&mut again, 0));
     assert!(!read.is_empty(), "a root at frame 0");
     assert_eq!(read, unread, "the same root with or without reading the view");
+}
+
+/// A hand of member 0's engaged at `offset` on its body, and a crate there of `density` (0.16 m a side).
+fn a_crate_at_hand(world: &mut World, offset: [f64; 3], density: f32) -> (ObjectId, BodyHandPose) {
+    let f0 = feet(world, body_of(world, 0));
+    let at = [f0[0] + offset[0], f0[1] + offset[1], f0[2] + offset[2]];
+    let id = add_box(world, 0x0FF200, at, [0.08; 3], body_kind::DYNAMIC, density);
+    let pose =
+        BodyHandPose { offset: Offset(offset), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true, fingers: None };
+    (id, pose)
+}
+
+/// `hand` holds `object` through `from..to`: grabbed, and renewed before the claim lapses.
+fn hold_through(b: &mut EntryBuilder, s: &mut Source, object: ObjectId, hand: ObjectId, from: u64, to: u64) {
+    for f in (from..to).step_by(10) {
+        s.add(input(b, f, &Input::Grab { object, hand: Some(hand) }));
+    }
+}
+
+/// A physics-based player walks as far as a walked one and as level, its row following the body the step moved, and its
+/// hand's body stays at its place on it, not a frame behind.
+#[test]
+fn a_physical_player_walks_and_its_hands_go_with_it() {
+    let world = physical_plane();
+    let body = body_of(&world, 0);
+    let start = feet(&world, body);
+    let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
+    let offset = [0.3, 1.2, -0.4];
+    let pose =
+        BodyHandPose { offset: Offset(offset), rot: [0.0, 0.0, 0.0, 1.0], grip: 1.0, engaged: true, fingers: None };
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
+    s.add(input(&mut b, 1, &walk(body, [0, 127], 0, 59)));
+    let mut r = replica_of(world, Some(member(0)));
+    let mut worst = 0.0f64;
+    for n in 2..=61u64 {
+        r.advance(Frame(n), &mut s);
+        let at = feet(r.world().world(), body);
+        let in_physics = r.physics().pose(body).expect("a player").position;
+        assert!(
+            (0..3).all(|i| (at[i] - in_physics[i]).abs() < 1e-6),
+            "frame {n}: the row {at:?}, the body {in_physics:?}"
+        );
+        let p = r.physics().pose(hand).expect("an engaged hand has a body").position;
+        worst = worst.max((0..3).map(|i| (p[i] - at[i] - offset[i]).abs()).fold(0.0, f64::max));
+    }
+    assert!(r.physics().is_legged_player(body), "a physics-based body");
+    let end = feet(r.world().world(), body);
+    let d = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    println!("PHYSICAL walk: {d:?}, the hand {worst} m off its place");
+    assert!(d[2] < -3.0 && d[2] > -5.1, "about 4 m forward (-Z): {d:?}");
+    assert!(d[0].abs() < 1e-3 && d[1].abs() < 0.01, "straight and level: {d:?}");
+    assert!(worst < 1e-3, "the hand is {worst} m off its place on the body");
+    r.advance(Frame(150), &mut s);
+    let rest = feet(r.world().world(), body);
+    r.advance(Frame(170), &mut s);
+    let still = feet(r.world().world(), body);
+    assert!((0..3).all(|i| (rest[i] - still[i]).abs() < 1e-4), "at rest once the stick is zero: {rest:?} {still:?}");
+    assert_eq!(r.faults(), 0);
+}
+
+/// Physics-based players' late inputs roll back to the in-order roots: one walks and jumps with a crate in its hand, the
+/// other, heard late, walks into it, so the late steps push the first player and what it holds.
+#[test]
+fn physical_players_late_moves_roll_back_to_the_same_roots() {
+    const TO: u64 = 200;
+    let mut world = physical_plane();
+    let (b0, b1) = (body_of(&world, 0), body_of(&world, 1));
+    let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
+    let (crate_box, pose) = a_crate_at_hand(&mut world, [0.3, 1.2, -0.4], 2000.0);
+    let (f0, f1) = (feet(&world, b0), feet(&world, b1));
+    let toward = |from: [f64; 3], to: [f64; 3]| {
+        let (x, z) = (to[0] - from[0], to[2] - from[2]);
+        let far = (x * x + z * z).sqrt();
+        [(127.0 * x / far) as i8, (-127.0 * z / far) as i8]
+    };
+    let mut e0 = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut e1 = EntryBuilder::on_line(&keys(), 1, LINE);
+    let mut held = Source::default();
+    held.add(input(&mut e0, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
+    hold_through(&mut e0, &mut held, crate_box, hand, 5, 50);
+    held.add(input(&mut e0, 50, &walk(b0, [0, 90], 0, 30)));
+    hold_through(&mut e0, &mut held, crate_box, hand, 52, 100);
+    held.add(input(&mut e0, 100, &walk(b0, [0, 0], 1, 0)));
+    held.add(input(&mut e0, 105, &Input::Grab { object: crate_box, hand: Some(hand) }));
+    let throw = Input::Throw { object: crate_box, linear: [0.0, 1.0, -6.0], angular: [0.0; 3] };
+    held.add(input(&mut e0, 110, &throw));
+    let a: Vec<SignedEntry> = held.entries.into_values().flatten().collect();
+    let c: Vec<SignedEntry> = vec![input(&mut e1, 5, &walk(b1, toward(f1, f0), 0, 120))];
+    let mut on_time = Source::default();
+    a.iter().chain(&c).cloned().for_each(|e| on_time.add(e));
+    let mut one = replica_of(world.clone(), None);
+    one.advance(Frame(TO + 1), &mut on_time);
+    let mut alone = Source::default();
+    a.iter().cloned().for_each(|e| alone.add(e));
+    let mut two = replica_of(world, Some(member(0)));
+    two.advance(Frame(90), &mut alone);
+    assert_eq!(two.own_feet().corrections, 0, "nothing late yet");
+    let before = feet(two.world().world(), b0);
+    assert!(pe_replica::hands::hold_gap(two.physics(), crate_box, hand).is_some(), "it holds the crate");
+    c.iter().cloned().for_each(|e| alone.add(e));
+    two.advance(Frame(90), &mut alone);
+    let after = feet(two.world().world(), b0);
+    let pushed = (0..3).map(|i| (after[i] - before[i]).powi(2)).sum::<f64>().sqrt();
+    println!("PHYSICAL late: the late walk moved the other player {pushed} m");
+    assert!(pushed > 0.01, "the late player pushed the first: {before:?} to {after:?}");
+    let own = two.own_feet();
+    assert!(own.corrections == 1 && own.large == 1, "one snap: {own:?}");
+    assert!(pe_seams::Replica::physical_players(&two), "the world's kind");
+    assert!((own.max_m - pushed).abs() < 1e-9 && own.total_m == own.max_m, "as far as it moved: {own:?}, {pushed}");
+    two.advance(Frame(TO + 1), &mut alone);
+    assert_eq!(roots(&mut two, TO), roots(&mut one, TO));
+    assert_eq!((one.faults(), two.faults()), (0, 0));
+}
+
+/// A crate handed from one hand to the other stays held where it is, and only by the second hand.
+#[test]
+fn a_crate_goes_from_one_hand_of_a_physical_player_to_the_other() {
+    let mut world = physical_plane();
+    let [left, right] = [0, 1].map(|side| ObjectId::hand(LINE, member(0), side, Frame(0)));
+    let offset = [0.1, 1.2, -0.4];
+    let (crate_box, pose) = a_crate_at_hand(&mut world, offset, 2000.0);
+    let near = BodyHandPose { offset: Offset([-0.05, 1.2, -0.4]), ..pose };
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b, 1, &Input::BodyHand { hand: right, poses: vec![pose], hold: 200 }));
+    s.add(input(&mut b, 1, &Input::BodyHand { hand: left, poses: vec![near], hold: 200 }));
+    hold_through(&mut b, &mut s, crate_box, right, 5, 40);
+    hold_through(&mut b, &mut s, crate_box, left, 40, 80);
+    s.add(input(&mut b, 80, &Input::Release { object: crate_box }));
+    let mut r = replica_of(world, Some(member(0)));
+    let gap = |r: &ReplicaImpl<PeWorld>, hand| pe_replica::hands::hold_gap(r.physics(), crate_box, hand);
+    r.advance(Frame(39), &mut s);
+    let held = place(r.world().world(), crate_box);
+    assert!(gap(&r, right).is_some_and(|g| g < 0.005) && gap(&r, left).is_none(), "in the right hand");
+    r.advance(Frame(75), &mut s);
+    assert!(gap(&r, left).is_some_and(|g| g < 0.005) && gap(&r, right).is_none(), "in the left hand");
+    let now = place(r.world().world(), crate_box);
+    assert!((0..3).all(|i| (now[i] - held[i]).abs() < 0.01), "where it was: {held:?}, now {now:?}");
+    r.advance(Frame(120), &mut s);
+    assert!(gap(&r, left).is_none() && gap(&r, right).is_none(), "let go");
+    assert!(place(r.world().world(), crate_box)[1] < held[1] - 0.5, "and it fell");
+    assert_eq!(r.faults(), 0);
+}
+
+/// A throw in the air pushes a physics-based player back: what it adds to the thrown crate's speed, its player loses.
+#[test]
+fn a_throw_in_the_air_pushes_a_physical_player_back() {
+    let mut world = physical_plane();
+    let body = body_of(&world, 0);
+    let hand = ObjectId::hand(LINE, member(0), 1, Frame(0));
+    // 8 kg.
+    let (crate_box, pose) = a_crate_at_hand(&mut world, [0.0, 1.2, -0.4], 2000.0);
+    let mut b = EntryBuilder::on_line(&keys(), 0, LINE);
+    let mut s = Source::default();
+    s.add(input(&mut b, 1, &Input::BodyHand { hand, poses: vec![pose], hold: 200 }));
+    s.add(input(&mut b, 1, &walk(body, [0, 0], 0, 0)));
+    hold_through(&mut b, &mut s, crate_box, hand, 5, 30);
+    s.add(input(&mut b, 30, &walk(body, [0, 0], 1, 0)));
+    hold_through(&mut b, &mut s, crate_box, hand, 32, 45);
+    s.add(input(&mut b, 45, &Input::Throw { object: crate_box, linear: [0.0, 0.0, -3.0], angular: [0.0; 3] }));
+    let mut r = replica_of(world, None);
+    r.advance(Frame(45), &mut s);
+    let z = |r: &ReplicaImpl<PeWorld>, id| r.physics().velocity(id).expect("a body").0[2];
+    let before = (z(&r, body), z(&r, crate_box));
+    r.advance(Frame(46), &mut s);
+    let after = (z(&r, body), z(&r, crate_box));
+    println!("PHYSICAL throw: player {} to {} m/s, crate {} to {} m/s", before.0, after.0, before.1, after.1);
+    let mass = 2000.0 * 0.16f32.powi(3);
+    let thrown = mass * (before.1 - after.1);
+    assert!(thrown > 10.0, "the crate was thrown: {thrown} N s");
+    // The frame's air control takes back at most 10 m/s² of the push.
+    let kept = pe_physics::PLAYER.mass * (after.0 - before.0);
+    let braked = pe_physics::PLAYER.mass * pe_physics::PLAYER.air_accel / 60.0;
+    assert!(kept > thrown - braked - 0.1 && kept < thrown + 0.1, "the player took {kept} of {thrown} N s");
+    assert_eq!(r.faults(), 0);
+}
+
+/// The gym's players are physics-based, with hands of that kind's strength, and stand on its floor; every crate weighs
+/// what its name says and lies still.
+#[test]
+fn the_gym_s_players_are_physics_based_and_its_crates_weigh_what_they_say() {
+    use pe_world::preset::{find, gym};
+    let s = Session { preset: Preset::Gym, ..session() };
+    let world = m1_session(&s, BlobStore::default()).expect("the gym");
+    let body = body_of(&world, 0);
+    let start = feet(&world, body);
+    assert!(world.store().iter::<pe_world::components::Hand>().all(|(_, h)| h.strength == 1500.0), "strong hands");
+    let crates: Vec<_> = gym::CRATES.map(|(n, _, kg)| (find(&world, n).expect("a crate"), kg)).to_vec();
+    let at: Vec<_> = crates.iter().map(|&(id, _)| place(&world, id)).collect();
+    let mut r = replica_of(world, Some(member(0)));
+    r.advance(Frame(120), &mut Source::default());
+    assert!(r.physics().is_legged_player(body));
+    let end = feet(r.world().world(), body);
+    assert!((0..3).all(|i| (end[i] - start[i]).abs() < 2e-3), "it stands: {start:?} to {end:?}");
+    for (&(id, kg), at) in crates.iter().zip(&at) {
+        let mass = r.physics().mass(id).expect("a body");
+        assert!((mass - kg).abs() < 0.01 * kg, "{mass} kg, not {kg}");
+        let now = place(r.world().world(), id);
+        assert!((0..3).all(|i| (now[i] - at[i]).abs() < 5e-3), "the {kg} kg crate moved: {at:?} to {now:?}");
+    }
+    assert_eq!(r.faults(), 0);
 }

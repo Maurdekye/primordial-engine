@@ -110,6 +110,11 @@ Per module:
   marked), and a `write` the mark does not allow. **Marking an existing engine field later is a breaking change** for
   scripts bound to that component, like a layout change: their declared copy no longer binds until the SDK's type
   follows and they rebuild; reading any listed one is allowed.
+  **One part of a row is the engine's alone:** `BodyState.digest`, the hash of the body's physics state. When it is up
+  to date depends on what a machine last had to prove, so two machines could show a script different values. pe-sdk's
+  `BodyState` has no such public field, so a script that names it doesn't build, and comparing or printing a row leaves
+  it out. Whatever type a script reads the row with, the host gives zeros there. The rest of the row is written at
+  every cut (about ten times a second), the same on every machine [V `tests/peek.rs`];
   v0's SDK ships `Light` and `Transform`; `Appearance`, writable in the table, comes when a script needs it (its
   `BlobRef` field has no SDK kind yet) (@design-reviewer)
   [V `tests/run.rs`, `binding_checks_the_engine_table_and_the_layout`, `the_sdk_engine_components_are_the_engine_layouts`];
@@ -329,6 +334,7 @@ machine, or anything outside the domain.
 | `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
 | `pe.member(list, index, dst) -> i32` | The key at `index` of the members present (list 0), joined (1) or left (2) since the last step, in key order; 0 past the list's end (7.5) | The system declares `members`, or the call faults |
 | `pe.call(slot, object, args, args_len, results, results_len) -> i32` | Runs another script's method on the object, at once (3.8). 0, or why it didn't run | The system declares the method, at `slot` of its `calls`; at most 64 bytes each way; `run::CALL_FUEL` and the method's own fuel |
+| `pe.room() -> i32` | How many more objects the script could make as the call began (4.4) | 0 for a system that doesn't declare `creates` |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
 | `pe.rand(object, stream) -> i64` | 64 bits for (frame, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
 | `pe.log(ptr, len)` | A diagnostic line for the author's tools only; never affects state | Dropped outside `code.test` and the author's machine |
@@ -532,7 +538,9 @@ world state.
   another object indexes that list: `pe.get`, `pe.query_near`, and another object's `pe.Pose`. So an empty list
   reads no other object. A script that gives a `copy` sets it too: a source with shapes is checked against the world's
   shape limit, which counts every shape in the world (world-model.md 7.9), so its outcome depends on objects no list
-  bounds.
+  bounds. So does a system that may ask `pe.room`, and a script that creates once the objects of 4.4 pass half of what
+  the world may hold: other scripts' objects can then decide what it gets. Below half, one re-solve is taken not to reach
+  the limit [I]. When step 4 goes live, a replay in which that count passes half must be made full.
 - **Anything new that reads beyond the bound set counts as `reads_other`.** Two such reads are designed but not
   built: per-player fields read by a shared script (7.1), and a shared script's reads of a player's tracking. When
   they land, they set the flag, or are listed in `reads`.
@@ -796,7 +804,9 @@ and builds an archive with `build::build_archive`: it checks it with the same `s
 fresh folder beside the template's `Cargo.toml`, and builds there [V `tests/archive.rs`: the lamp packs canonically
 and builds to the same bytes unpacked at two depths; a `.txt`, an upper-case name, a hyphen and a non-UTF-8 file are
 refused; a non-canonical archive is refused before anything is written; a work folder the service did not write is
-never deleted].
+never deleted]. The service marks its work folder before it first writes there, so an unpacked script it was stopped
+half-way through writing or deleting is cleaned up by the next build instead of refusing every later one [V
+`tests/build_for_row.rs`, `a_half_deleted_script_folder...`].
 
 ### 4.2 The build
 
@@ -851,7 +861,7 @@ never deleted].
   refuted by measurement]. Alternative not taken (same ruling: not worth leaving the pinned stable toolchain): rustc's
   `-Z location-detail=none` drops file names from panic locations altogether, but is unstable (needs
   `RUSTC_BOOTSTRAP` on the pinned stable toolchain).
-- The build runs as a child process at idle priority, one at a time per machine, in its own target directory per
+- The build runs as child processes below normal priority, one at a time per machine, in its own target directory per
   world.
 - **The author builds what the others build** (@shader-reviewer's Low 2 on v6-r1): the author's module, the
   `author_module` its commit names, is `build::build_archive(build::pack(dir))`, the archive it commits built from a
@@ -880,6 +890,51 @@ M1 runs rustc on source from a trusted second machine on a LAN. rustc on strange
 (file 03, defect 2), which is unbuilt; it is an M3 item, before public worlds. Until then, committing code needs the
 `code` permission, which strangers do not have (Q6) [I].
 
+### 4.4 Limits: what a script may take of every machine
+
+Every machine of a domain runs its scripts, so each limit is judged from what all of them hold, never from what one
+has free, and all of them refuse the same scripts. The numbers are v0.3.0's starting values, together in
+`pe_world::script`, to be raised in a later release if real games need more.
+
+| what | the most | when it is judged |
+|---|---|---|
+| a script's source (4.1a) | 256 KiB (`MAX_SOURCE_BYTES`) | as the commit applies |
+| scripts in a domain | 256 (`MAX_SCRIPTS`) | as the commit applies |
+| a script's memory | 1 MiB (`MAX_SCRIPT_MEMORY`) | when it is built, and as it runs |
+| a script's compiled module | 1 MiB (`MAX_MODULE_BYTES`) | when it is built |
+| new objects a script makes in one step | 1,024 (`MAX_MADE_PER_STEP`) | as the create or copy applies |
+| objects scripts may bring the world to | 4,096 (`MAX_SCRIPT_OBJECTS`) | as the create or copy applies |
+
+- **The number of scripts** is the assets with a current version, local scripts included, plus the new ones waiting to
+  activate. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
+  the domain has always goes through**, and scripts already there are never touched. A first version that was voided
+  gives its place back. A script can't be removed yet, so one nobody uses keeps its place. [V pe-world
+  `tests/script.rs`, `a_full_world_refuses...`]
+- **A script's memory** is its 64 KiB stack, the 256 KiB batch area, its statics, and what it adds while it runs. What it
+  sets aside at the start is in the module's bytes, so every machine refuses the same build (`Refused`, 6.2a item 2), and
+  the author's editor says how much it is and what to do. While it runs, `memory.grow` past the limit gives -1 (5.1).
+  Every script of ours sets aside 384 KiB [V, 28 builds]. A machine keeps a copy of a script's starting memory, so 256
+  scripts take at most 512 MiB, and about 200 MiB at today's size. Memory is only working space: it is wiped every frame.
+- **The compiled module's** limit is on the bytes the build gives, before metering. Our largest script is about 60 KB
+  [V], and 189 KB of ordinary game logic compiled to 264 KB [V `docs/iteration-benchmark.md`]. [V both build limits:
+  pe-logic `tests/build_for_row.rs`, `a_modules_size_and_memory...`, `a_script_that_takes_too_much...`]
+- **The objects scripts make.** A copy is one for each object in it; what a method makes counts for the method's script.
+  - *What the world holds* is counted from the store as the step begins: every object with a script's tag, once for each
+    tag, plus what all scripts have made in the step. So it is the same on every machine, whichever modules each holds. A
+    destroyed object's place is free from the next step.
+  - *Past a limit* a create or a copy does nothing, whole: it isn't a fault, and the script runs on. **`ctx.room()`** says
+    how many more it could make as the system began to run, so it can ask first. The author is told once for each version
+    of the script, on the console, with the limit and what to do.
+  - *People aren't limited.* What a player places, copies or imports is never refused for this. An object a player attached
+    a script to does take a place, since it carries the script's tag.
+  - Why these numbers: a ball pit of 1,000 fits in one step and four of them in the world; the tower game's towers have
+    about 30 pieces each. An object that makes another of itself each step stops at 4,096 in under a second, instead of
+    never. [V all of it: pe-logic `tests/made.rs`, `tests/acts.rs`, `a_copy_without_room...`]
+- **After a merge** the number of scripts is judged as the world's other counts are (divergence.md 9.3): a returning script past the
+  limit is refused with the reason, in the agreed order, so every machine refuses the same ones and the report names each
+  commit. A script the others' line let in stays, so the merged world can hold more than 256, by fewer than 256 more; it
+  then takes no new ones. [V pe-world `tests/putback.rs`, `a_merge_refuses_the_same_scripts...`]
+
 ## 5. The runtime: wasmtime with Cranelift
 
 ### 5.1 Configuration
@@ -894,7 +949,7 @@ Fixed settings, the same on every machine:
 - wasmtime's own fuel and epoch interruption **off**: metering is in the module (5.2);
 - the wasm features of 5.3, and nothing else;
 - `max_wasm_stack` set above the bound that the depth meter guarantees (5.2);
-- a memory limit per instance through a resource limiter; `memory.grow` past it returns -1, the same on every
+- a memory limit per instance (4.4) through a resource limiter; `memory.grow` past it returns -1, the same on every
   machine;
 - `async_stack_size` at least `max_wasm_stack`: wasmtime refuses the configuration otherwise, even with async off
   [V, pe-logic's tests];
@@ -1266,15 +1321,16 @@ author can stop finality, and the outcome is identical on every machine.
    voiding early gives that chance up for a fast, certain answer that is the same on every machine.
 5. **One memory budget everywhere; no time limit** (Q4 (b) and; @design-reviewer's Low 2, adopted by
    @coordinator-opus, for the memory cap). The build service runs every build under **1 GiB peak
-   committed memory** for the whole build (cargo, rustc and rust-lld together, a Windows job object's
-   `JobMemoryLimit`, a cgroup's `memory.max` on Linux [I]), with the job count pinned (6.2b) so the cap measures the
-   same build on every machine, and a machine attests only a build that stayed within it. Otherwise a source crafted
+   committed memory** for the whole build (cargo, rustc and rust-lld together), with the job count pinned (6.2b) so the
+   cap measures the same build on every machine, and a machine attests only a build that stayed within it. Otherwise a source crafted
    to build only on big machines could activate with the help of `t` faulty attesters while smaller honest machines
    cannot follow. **The cap is a margin, not a removal** (@fable-reviewer): Windows and Linux count memory
    differently, so a source sitting at 1 GiB can pass on one machine and fail on another [I]. **There is no
    wall-time cap:** a slow build lags (6.2 step 3). **The author's margins** keep honest scripts far from both: the
    editor refuses to commit a script whose own build took over 15 s or peaked over 512 MiB on the author's machine,
-   and says why. They protect honest authors only. Measured on this desktop, clean builds with the service's flags,
+   and says why. They protect honest authors only. The scripts that ship with the game (the tower's) have no time
+   margin: the player who opens that world didn't write them, and a slow machine must still get its game.
+   Measured on this desktop, clean builds with the service's flags,
    n=3, median [min-max] [V shared machine, idle priority, `spikes/out/iter-bench/build-budget/`,
    `scripts/iter_bench_build_budget.py`]:
 
@@ -1286,12 +1342,20 @@ author can stop finality, and the outcome is identical on every machine.
    1 GiB is about 7 times the 6.4k-line guest's peak. Peak memory moves with the job count (the 6.4k-line guest
    142.8, 151.4 and 157.1 MiB at 1, 4 and 16 jobs; the module's bytes do not move) [V
    `spikes/out/iter-bench/build-asym/`].
-   **In M1 the attesters' cap is not enforced** (@coordinator-opus): members are trusted (the `code`
-   permission, 6.2b's last case), so a source crafted to exhaust a smaller machine's memory makes that machine's
-   build fail as `Local`, and it splits off. M1 keeps the pinned job count and the author's 15 s margin. Enforcing
-   the cap, and measuring the author's own peak for the 512 MiB margin, both need an OS binding (a Windows job
-   object; a Linux cgroup or measure-then-refuse), which is M2, docketed separately [I: `windows-sys` is to be
-   checked against the native audit first].
+   **How the cap is held** (pe-logic `build::confine`). A build's processes are one group with one budget. A build past
+   it is ended and is `Cap`, which is never retried, and the group also ends with the session and with the engine's own
+   process, a crash included.
+   - **Windows:** a job object's memory limit on the group's committed memory. The OS refuses any request past it. The
+     build starts suspended and runs once it is in the job, so nothing of it is ever outside [V `tests/build_memory.rs`].
+   - **Linux:** the engine adds up the group's private memory, resident and swapped, every 25 ms, and ends the group past
+     the cap. So it can be passed for that long: by at most about 100 MiB with eight threads filling memory as fast as
+     they could [V, one machine, under WSL]. A process that starts may go unseen for 100 ms. As a second line, no process of the
+     group may map more than 4 GiB of private memory; rustc maps about three times what it uses, so an honest build
+     stays far from it. No cgroup is used: not every way of starting the game gives it one it may change.
+   - **macOS:** no cap yet; the group still ends with the engine.
+   - **What a build prints** is held by the engine, so it has a limit of its own, 64 MiB on each output. A build past it is
+     ended and is `Cap` too.
+   - **The author's 512 MiB** is `build::AUTHOR_MAX_MEMORY`, against the same measure.
 6. **A second commit while one is pending** is refused as `Stale` with the pending entry as `winner`: the author
    waits for activation or the void [I; the simplest v0 rule, kept for 6.5].
 
@@ -1392,7 +1456,17 @@ measurements: the build-asymmetry draft, section 3 (@iter-bench and @engine-arch
   variable read by `option_env!`, and an `[env]` entry in a `.cargo/config.toml` in the working folder, each
   changed the module hash [V `scripts/iter_bench_build_asym.py`, `spikes/out/iter-bench/build-asym/`]. Inside the
   archive neither can occur: 4.1a's paths allow only `src/**.rs`.
-- **The dep-info check:** after the build, the service reads rustc's dep-info files and refuses the module
+- **Scripts may only use their own files, checked before a compiler starts** (`pe_logic::own_files`, run by
+  `build::check_archive` on every archive before it is built or a module built from it earlier is used). A script's
+  source may contain only what a list allows, read as rustc's lexer reads it: a short list of attributes, the standard
+  macros on another, pe-sdk's and the script's own macros by name, `include!` and its kin with the plain name of one of
+  the script's files, `mod name;` with its file in the archive, and `extern crate` for the standard crates. A script's
+  own macros take every kind of fragment but `tt`, and define no macros. The names `env`, `option_env` and `asm`'s kin
+  stand nowhere, not even as a variable's, so nothing brings one in under another name. A `mod` block's name is lower
+  case, a file starts with `#!` only as `#![`, and a line has at most 1,000 characters. Anything else is `Refused`, on every machine
+  alike since it depends on the archive's bytes only, and the author's editor shows the file, the line and why [V
+  `tests/own_files.rs`: every script of the engine's passes].
+- **The dep-info check, the second line:** after the build, the service reads rustc's dep-info files and refuses the module
   (`Refused`) if any file it lists lies outside the unpacked `src/` (or pe-sdk's `src/` for pe-sdk) or any
   `env-dep` line appears. rustc records every file a crate read (`include!`, `include_str!`, `include_bytes!`,
   `#[path]` modules) and every variable it asked for, set or not [V `build-asym/depinfo.log`]. It refuses what a
@@ -1661,7 +1735,7 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
 - Q-A3 (a): a shared script's write to a decoupled field sets the base value.
 - Q-A4, widened (the user, 2026-11-29: "arbitrary fields on components ought to be decoupleable in isolation of
   scripts writing to them or not"; @coordinator-opus's rulings of 2026-11-30): any value field of any component, a
-  script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Four things are
+  script's or the engine's, is eligible, set by a manifest or by a `SetFieldMode` with no script. Five things are
   excluded, kept in one list (pe-world `per_player::NOT_PER_PLAYER`) so a later ruling flips one entry:
   - the components the fixed step reads: `Node`, `Transform`, `Name` (a "Templates" root makes its subtree inert),
     `Shape`, `Body`, `BodyState`, `Hand`, `SimSize` and `Player`;
@@ -1674,7 +1748,9 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
     with the kind, so a row assembled field by field could read as a light that can't exist; and `Folder.flags`,
     reserved and always 0. `Sound.kind`, `Sound.generator` and `Sound.flags` are enums and bits, for the same
     reason as `Light.kind`, and `Sound.params`, whose range and unused slots the generator decides, is spanned by
-    one rule like a light's angles.
+    one rule like a light's angles. `Picture.flags` is bits too;
+  - whole rows one rule spans: `File`, whose length and kind describe its content, `Playback`, which every write
+    settles, and `Playlist`, whose clips, lengths and gap make one cycle (world-model.md 3.2).
   A script's tag and padding fields are never eligible. The numeric selectors (sum, average, min, max) read numbers
   only. A published value keeps its row's own rules, as an edit would (a light's angles fit its kind, a folder's
   reserved flags stay 0, a sound's fields fit its kind and generator). Scripts read per-player values, and a

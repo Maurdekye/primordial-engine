@@ -19,20 +19,23 @@ pub fn wake_solver_set(world: &mut World, set_index: i32) {
     // The step mask: a parked set is woken only by unpark (`unpark_solver_set`). A closed keep set and the pair
     // gauntlet leave no other path (link_contact, enable_sleep), so this is a belt.
     debug_assert!(
-        world.park.as_deref().is_none_or(|p| !p.is_parked_set(set_index)),
+        !world.park.as_deref().is_some_and(|p| p.is_parked_set(set_index)),
         "set {set_index} is parked: only unpark wakes it"
     );
     wake_set(world, set_index, None);
 }
 
+/// The step mask: a parked set's touching contacts and its joints, by id, each with the colour it had.
+pub(crate) type SavedColors = (Vec<(i32, i32)>, Vec<(i32, i32)>);
+
 /// The step mask (re-solve step 4): wake a parked set with each touching contact and joint put back in the colour it had when
 /// parked (`colors`: contact ids, then joint ids, with their colours), not given a new one. Under the canonical rules
 /// a constraint's colour is content, and the parked bodies' colour bits were all cleared, so each one is free.
-pub(crate) fn unpark_solver_set(world: &mut World, set_index: i32, colors: &(Vec<(i32, i32)>, Vec<(i32, i32)>)) {
+pub(crate) fn unpark_solver_set(world: &mut World, set_index: i32, colors: &SavedColors) {
     wake_set(world, set_index, Some(colors));
 }
 
-fn wake_set(world: &mut World, set_index: i32, colors: Option<&(Vec<(i32, i32)>, Vec<(i32, i32)>)>) {
+fn wake_set(world: &mut World, set_index: i32, colors: Option<&SavedColors>) {
     use crate::body::IDENTITY_BODY_STATE;
     // The saved colours by contact id and by joint id (NULL_INDEX: none saved).
     let table = |pairs: &[(i32, i32)], len: usize| {
