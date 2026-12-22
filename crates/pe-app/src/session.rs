@@ -3535,7 +3535,7 @@ mod tests {
 
     /// (@coordinator-opus, 2026-12-22) A home whose files can't be read doesn't stop the game: the empty courtyard opens,
     /// the menu says what is wrong from the first frame, nothing is written to the home, from there or at its end, and
-    /// once the file is right again, going to My Domain opens it as it was. Red with the start failing, as it did.
+    /// once the file is right again, going to My Domain opens it with all it held. Red with the start failing, as it did.
     #[test]
     fn a_home_that_cant_be_read_starts_in_the_empty_courtyard_and_is_left_alone() {
         let _slot = crate::spawn::test_slot::opens_sessions();
@@ -3581,8 +3581,20 @@ mod tests {
         assert!(store.try_lock().unwrap().is_none(), "and it saves: it holds the lock");
         m.quit();
         let after = files_under(store.dir());
+        // The home ran, so it saved itself: the starters fell onto the court, and every object has its size now.
+        // Each is still there, the same in all else.
         let content = std::path::Path::new(crate::home::CONTENT);
-        assert_eq!(after.get(content), before.get(content), "as it was");
+        let objects = |files: &std::collections::BTreeMap<PathBuf, Vec<u8>>| {
+            let mut c = pe_world::content::Content::decode(&files[content]).expect("a home that reads");
+            for it in &mut c.items {
+                it.rows
+                    .retain(|r| ![pe_sim::ComponentId::TRANSFORM, pe_world::components::ids::SIM_SIZE].contains(&r.0));
+            }
+            let mut rows: Vec<_> = c.items.into_iter().map(|it| it.rows).collect();
+            rows.sort();
+            (rows, c.blobs)
+        };
+        assert!(objects(&after) == objects(&before), "every object is as it was");
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

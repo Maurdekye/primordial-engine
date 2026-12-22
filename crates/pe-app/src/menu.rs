@@ -3119,9 +3119,11 @@ mod tests {
         m.frame(&input(None, 0, true, false));
         m.frame(&input(None, 0, false, false));
         assert!(m.open, "opened in the fog, for its Cancel");
-        // Quit still asks first, and its button says so.
+        // Quit still asks first, and its button says so. The fog still closes in, so Cancel stands before it.
         m.press(id::QUIT);
-        assert_eq!(m.spec(1_000).buttons[0].label, "Press again to quit");
+        let spec = m.spec(1_000);
+        let quit = spec.buttons.iter().find(|b| b.id == id::QUIT).expect("Quit");
+        assert_eq!(quit.label, "Press again to quit");
         m.press(id::QUIT);
         assert_eq!(calls(&log), ["cancel true", "quit"]);
     }
