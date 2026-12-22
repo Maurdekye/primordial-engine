@@ -255,6 +255,7 @@ impl Mixer {
             voice.render(&self.sdk, listener, &mut self.speech);
         }
         if let Some(world) = &mut self.world {
+            world.level(&mut self.stereo);
             world.render(&mut self.stereo);
         }
         self.samples = (self.samples + BLOCK) & (TONE_PERIOD - 1);
