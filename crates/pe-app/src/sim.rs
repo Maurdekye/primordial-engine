@@ -1541,6 +1541,8 @@ struct HistoryCheck {
     take: Option<crate::diverge::Take>,
     /// Who asked for the take, and hears how it ended.
     take_for: TakeFor,
+    /// pe-diverge wanted the take when it started: it goes on only while that is so.
+    wanted: bool,
     /// (M3 A8, 1c-4) The world being taken, its root checked: agreement starts again from it once it is live.
     taken: Option<TakenBase>,
 }
@@ -3190,7 +3192,7 @@ impl Sim {
         let Some(c) = self.history_check.take() else { return };
         self.stats.takes_dropped += 1;
         if let Some((from, at_least)) = c.take {
-            self.start_take(from, at_least, p, now, c.take_for);
+            self.take_again(c.wanted, from, at_least, p, now, c.take_for);
         }
     }
 
@@ -3217,6 +3219,7 @@ impl Sim {
             && status.history_mismatches > c.mismatches
         {
             let (donor, at, author, take, take_for) = (c.donor, c.at, c.author, c.take.clone(), c.take_for);
+            let wanted = c.wanted;
             let mut skip = c.skip.clone();
             skip.push(donor);
             crate::out!(
@@ -3227,7 +3230,7 @@ impl Sim {
             match take {
                 Some((from, at_least)) => {
                     let from = from.into_iter().filter(|k| !skip.contains(k)).collect();
-                    self.start_take(from, at_least, p, now, take_for);
+                    self.take_again(wanted, from, at_least, p, now, take_for);
                 }
                 None => self.start_history(at, author, &skip, p, now),
             }
@@ -3539,6 +3542,7 @@ impl Sim {
             told_absent: false,
             take: Some((from, at_least)),
             take_for,
+            wanted: take_for == TakeFor::Desync && self.diverge.as_ref().is_some_and(|d| d.d.take_wanted()),
             taken: None,
         });
         match take_for {
@@ -3551,6 +3555,24 @@ impl Sim {
         for act in acts {
             self.join_act(act, line, now);
         }
+    }
+
+    /// A take whose image came to nothing asks the members left, unless pe-diverge wanted it (`wanted`) and no longer does.
+    #[allow(clippy::too_many_arguments)]
+    fn take_again(
+        &mut self,
+        wanted: bool,
+        from: Vec<MemberKey>,
+        at_least: Option<Frame>,
+        p: Frame,
+        now: HostTime,
+        take_for: TakeFor,
+    ) {
+        if let Some(d) = self.diverge.as_mut().filter(|d| wanted && !d.d.take_wanted()) {
+            d.d.withdraw_take(now);
+            return;
+        }
+        self.start_take(from, at_least, p, now, take_for);
     }
 
     /// (M3 A8, 1c-4) The frame a merged world is asked at or below: the settled frame with the held chains left out, less a
@@ -3956,6 +3978,7 @@ impl Sim {
             told_absent: false,
             take: None,
             take_for: TakeFor::Desync,
+            wanted: false,
             taken: None,
         });
         self.stats.history_fetches += 1;
@@ -5909,6 +5932,19 @@ impl Sim {
             d.d.withdraw_take(now);
         }
         let waiting = waiting.filter(|_| wanted);
+        // One already asking ends too, until it has accepted an image: the members asked may be the ones that were wrong,
+        // told it to wait while they checked themselves, and have corrected their worlds since (@diverge-eng).
+        let unwanted = !wanted
+            && self.history_check.as_ref().is_some_and(|c| c.wanted && c.base.is_none() && c.pending.is_none())
+            && self.image_join.as_ref().and_then(|r| r.joiner.as_ref()).is_some_and(|j| j.taken().is_none());
+        if unwanted {
+            (self.image_join, self.history_check) = (None, None);
+            if let Some(d) = &mut self.diverge {
+                d.d.cancel_image_fetch();
+                d.d.withdraw_take(now);
+            }
+            crate::out!("desync: the world asked for is no longer wanted; none was taken");
+        }
         if let Some((from, at_least)) = take.or(waiting) {
             self.start_take(from, at_least, p, now, TakeFor::Desync);
         }
@@ -6807,6 +6843,7 @@ pub(crate) mod tests {
             told_absent: false,
             take: None,
             take_for: TakeFor::Desync,
+            wanted: false,
             taken: None,
         });
         s.history_rerun = Some(HostTime(0));
@@ -6854,6 +6891,7 @@ pub(crate) mod tests {
                 told_absent: false,
                 take: None,
                 take_for: TakeFor::Desync,
+                wanted: false,
                 taken: None,
             });
             s.watch_arriving(at(4_000));
@@ -7159,6 +7197,7 @@ pub(crate) mod tests {
             told_absent: false,
             take: None,
             take_for: TakeFor::Desync,
+            wanted: false,
             taken: None,
         });
         assert!(!s.importing(), "a history fetch holds nothing");
@@ -8190,6 +8229,8 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 budget_frames: None,
+                recheck_late: None,
+                recheck_due: None,
                 stalled: None,
                 short_job: None,
                 bad_root: None,
@@ -8246,6 +8287,8 @@ pub(crate) mod tests {
             half_base: None,
             rewind: None,
             budget_frames: None,
+            recheck_late: None,
+            recheck_due: None,
             stalled: Some((60..120, gap)),
             short_job: None,
             bad_root: None,
@@ -8329,6 +8372,8 @@ pub(crate) mod tests {
             half_base: None,
             rewind: Some((Frame(300), 200)),
             budget_frames: Some(60),
+            recheck_late: None,
+            recheck_due: None,
             stalled: None,
             short_job: None,
             bad_root: None,
@@ -10890,6 +10935,10 @@ pub(crate) mod tests {
         /// The most simulated time one call may step, in frames, whatever the Sim's budget: a deep rollback then
         /// takes a few ticks.
         budget_frames: Option<u64>,
+        /// A recheck asked starts this many frames later: a machine whose self-check takes longer than the others'. And
+        /// the one that waits: when it starts, and from where.
+        recheck_late: Option<u64>,
+        recheck_due: Option<(Frame, Frame)>,
         /// While the replica's frame is in this range, it reports a stalled late-entry re-run whose copy trails the
         /// present by `.1` frames (P5's status line).
         stalled: Option<(std::ops::Range<u64>, u64)>,
@@ -11057,6 +11106,9 @@ pub(crate) mod tests {
             self.inner.set_root_cost(cost)
         }
         fn advance(&mut self, present: Frame, source: &mut dyn pe_seams::EntrySource) -> pe_seams::Advance {
+            if let Some((_, from)) = self.recheck_due.take_if(|(due, _)| present >= *due) {
+                self.inner.recheck(from, source).expect("kept when it was asked");
+            }
             let mut present = present;
             if self.half_from.is_some_and(|h| present >= h) {
                 let mine = self.inner.frame();
@@ -11185,6 +11237,10 @@ pub(crate) mod tests {
             self.inner.cancel_history()
         }
         fn recheck(&mut self, from: Frame, source: &dyn pe_seams::EntrySource) -> Result<(), pe_seams::RootError> {
+            if let Some(late) = self.recheck_late {
+                self.recheck_due = Some((Frame(self.inner.frame().0 + late), from));
+                return Ok(());
+            }
             self.inner.recheck(from, source)
         }
         fn import_signed(
@@ -11330,6 +11386,8 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 budget_frames: None,
+                recheck_late: None,
+                recheck_due: None,
                 stalled: None,
                 short_job: None,
                 bad_root: None,
@@ -11515,6 +11573,8 @@ pub(crate) mod tests {
             half_base: None,
             rewind: None,
             budget_frames: None,
+            recheck_late: None,
+            recheck_due: None,
             stalled: None,
             short_job: None,
             bad_root: None,
@@ -14616,18 +14676,25 @@ pub(crate) mod tests {
     /// under one set digest from the next signature frame: the pair is desynced (M2 F6). `wired` runs pe-diverge on
     /// both; member 1's start-up digest is made to differ, so a self-test there would fail.
     fn split_run(wired: bool) -> (Vec<SplitSide>, u64) {
+        split_run_of(2, &[1], None, wired)
+    }
+
+    /// [`split_run`] with `n` members, of which those in `wrong` take the same damage in the same frame. With `late`,
+    /// those start each recheck that many frames after it is asked, and only the others have hands: an input from one
+    /// that is ticked later arrives late, and the rollback for it would undo the damage before a signature frame.
+    fn split_run_of(n: usize, wrong: &[usize], late: Option<u64>, wired: bool) -> (Vec<SplitSide>, u64) {
         use pe_agree::Node;
         use pe_seams::test_util::TestKeys;
         const FRAMES: u64 = 720;
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
-        let keys = TestKeys::new(11, 2);
+        let keys = TestKeys::new(11, n as u32);
         let members = keys.sorted_keys();
         let line = pe_world::preset::m1_line();
         let hub = Hub::default();
-        let at = [[-0.5, 1.0, -0.4], [0.5, 1.1, -0.3]];
+        let at = [[-0.5, 1.0, -0.4], [0.5, 1.1, -0.3], [0.0, 1.2, -0.5]];
         let mut sims = Vec::new();
         let mut counts = Vec::new();
-        for (i, feed) in at.iter().enumerate() {
+        for (i, feed) in at.iter().enumerate().take(n) {
             let me = keys.key(i);
             let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
             let config = crate::genesis::world_node(line, members.clone(), genesis);
@@ -14639,12 +14706,14 @@ pub(crate) mod tests {
             counts.push(damaged.clone());
             let replica = Box::new(Damaged {
                 inner,
-                at: (i == 1).then_some(Frame(121)),
+                at: wrong.contains(&i).then_some(Frame(121)),
                 damaged,
                 half_from: None,
                 half_base: None,
                 rewind: None,
                 budget_frames: None,
+                recheck_late: late.filter(|_| wrong.contains(&i)),
+                recheck_due: None,
                 stalled: None,
                 short_job: None,
                 bad_root: None,
@@ -14660,13 +14729,17 @@ pub(crate) mod tests {
                 no_final: false,
             });
             let slot = Arc::new(FrameSlot::new());
+            let hands: Arc<dyn pe_seams::HandFeed> = match late {
+                Some(_) if wrong.contains(&i) => Arc::new(UntrackedHands),
+                _ => Arc::new(StillHands(*feed)),
+            };
             let mut sim = Sim::new(Box::new(node), replica, clock.clone(), slot.clone(), Budget::new(RATE))
-                .with_local(me, keys.nonce(i, 0), Arc::new(StillHands(*feed)))
+                .with_local(me, keys.nonce(i, 0), hands)
                 .with_transport(Box::new(Port::new(me, hub.clone())), None)
                 .with_image_verifier(Arc::new(keys.clone()));
             if wired {
                 sim = sim.with_diverge(pe_diverge::Config::default(), None).expect("pe-diverge");
-                if i == 1 {
+                if n == 2 && i == 1 {
                     sim.diverge.as_mut().expect("wired").set_startup_digest(Err("a different machine".into()));
                 }
             }
@@ -14724,6 +14797,33 @@ pub(crate) mod tests {
             assert_eq!(s.health, Health::Agreed, "member {i}: agreed again");
             assert!(s.final_frame.is_some_and(|f| f.0 + 300 >= frames), "member {i}: final {:?}", s.final_frame);
             assert_eq!(s.stats.repair_refused, 0, "member {i}");
+        }
+    }
+
+    /// Two of three went wrong alike, so they are in step with each other and the third, who is right, is the odd one out.
+    /// Its own check ends first and changes nothing, and it asks for their world: they give none while they check
+    /// themselves. Both correct themselves, and the third keeps its world. Selective re-stepping without a check of its
+    /// own in play rests on this (@design-reviewer): a wrong one leaves out the same object on every machine that heard
+    /// the input late.
+    #[test]
+    fn two_wrong_alike_correct_themselves_and_the_third_keeps_its_world() {
+        let (sides, _) = split_run_of(3, &[1, 2], Some(90), true);
+        for (i, side) in sides.iter().enumerate() {
+            println!("member {i}: {side:?}");
+        }
+        assert!(sides[1].damaged > 0 && sides[1].damaged == sides[2].damaged && sides[0].damaged == 0);
+        let third = &sides[0].diverge;
+        assert!(third.takes > 0, "it was the odd one out, and asked: {third:?}");
+        assert!(sides.iter().all(|s| s.diverge.images_offered == 0), "nobody gave a world");
+        assert_eq!((third.rechecks_changed, third.cured_by_rung), (0, [0; 5]), "its world stayed: {third:?}");
+        assert_eq!((third.takes_failed, sides[0].stats.takes_failed), (0, 0), "it stopped asking: {third:?}");
+        for (i, s) in sides.iter().enumerate() {
+            let d = &s.diverge;
+            assert!(!s.desynced && s.open.is_none(), "member {i}: in step at the end");
+            assert!(
+                i == 0 || (d.rechecks_changed == 1 && d.cured_by_rung[0] == 1),
+                "member {i} corrected itself: {d:?}"
+            );
         }
     }
 

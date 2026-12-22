@@ -502,6 +502,15 @@ the replay evidence, section 6), then decides, in this order:
    desynced peers' world at any `n`, with no prompt. Such a machine also serves no state at or above that frame, so
    nobody takes a world lacking it [C, condition 3]; an ask with a lower bound below it is served a state below it
    (`hold_at` passes over the rest).
+   While a machine checks itself (step 1, or its physics self-test), an ask for a state above the last frame in step is
+   told `NotYet` (`Diverge::waits_for_check`), and so is one until the pairs have compared again after a check that
+   changed something; asks that stood then are dropped, so no hold begun on the wrong state answers them [V
+   `a_member_checking_itself_gives_no_world_yet`]. Two members that went wrong alike are in step with each other, so the
+   third, who is right, is the odd one out, and would take their world if its own check ended first. It keeps its world:
+   its fetch ends once nothing wants it, unless it has accepted an image [V pe-app's
+   `two_wrong_alike_correct_themselves_and_the_third_keeps_its_world`]. An asker waits 20 s in all at most
+   (`CHECKING_MOST`), below pe-app's `T_JOIN`; one with another member left to ask goes there at once. **Not covered:** a
+   world whose parts are already being pulled when the check starts still goes in, and the next comparison finds it.
    The same serving guard (not the self-check) covers entries a machine holds that its world lacks
    (`RerunStatus::lacked_from`: a joiner's late entries below its import, until its history fetch's swap brings them
    in; for good once it gave that fetch up with no member keeping the history). Its images are refused from the
