@@ -9,9 +9,9 @@
 //! 1. **Check myself, always** (rung 1): re-run my history from my newest kept state at or below the last frame in
 //!    step ([`pe_seams::Replica::recheck`]). If its swap changed my state, a passing fault: the corrected roots are
 //!    signed again, and the pairs come back in step.
-//! 2. **The odd one out** (rung 2): nobody is in step with me, and exactly one group of two or more members in step
-//!    with each other is the largest. I take a world from it ([`Action::TakeWorld`]: pe-app's history fetch of a signed
-//!    image, at or above the desync's frame), with no prompt.
+//! 2. **The odd one out** (rung 2): nobody is in step with me, and exactly one group of two or more members, every pair
+//!    of them in step with each other, is the largest. I take a world from it ([`Action::TakeWorld`]: pe-app's history
+//!    fetch of a signed image, at or above the desync's frame), with no prompt.
 //! 3. **Otherwise** my self-check runs once, alone or with a group that isn't the single largest. It fails on a failed
 //!    physics self-test, or a late action I know I couldn't apply; then I take a world. If it passes, the episode
 //!    stands, and a player here may take another's world ([`Diverge::take_world`]). In the single largest group I stand
@@ -130,6 +130,24 @@ pub(crate) struct Episode {
     /// Peers whose ask for my world I refused because I was taking one myself (they were taking mine), until the
     /// episode decides again after that take.
     pub(crate) refused_takers: BTreeSet<MemberKey>,
+    /// Why the world under way (or last) was taken: an automatic take is checked against each new view and dropped
+    /// once its reason is gone (the full review's recovery finding 3).
+    take_why: Option<TakeWhy>,
+    /// The take under way was handed to the driver, and its reason has since gone ([`Diverge::take_wanted`]).
+    stale_take: bool,
+}
+
+/// Why a world is taken ([`Diverge::take`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TakeWhy {
+    /// Step 2: I'm the odd one out, against this single largest group (its members, sorted).
+    OddOneOut(Vec<MemberKey>),
+    /// My self-check failed (step 3): a fault this machine found in itself, whoever is in step with it.
+    SelfCheck,
+    /// A late action this machine knows it couldn't apply.
+    Unapplied,
+    /// A player's choice ([`Diverge::take_world`]): never dropped here.
+    Player,
 }
 
 /// How often a standing episode works out what it would decide now.
@@ -198,6 +216,8 @@ impl Diverge {
                 retry_at: None,
                 assessed_at: None,
                 refused_takers: BTreeSet::new(),
+                take_why: None,
+                stale_take: false,
             });
         }
         let ep = self.episode.as_mut().expect("opened above");
@@ -226,9 +246,62 @@ impl Diverge {
         }
         if let Some(since) = ep.pairs.values().map(|d| d.since).min() {
             ep.since = ep.since.min(since);
+            self.recheck_take();
         } else {
             self.end_episode(back_in_step, now);
         }
+    }
+
+    /// (The full review's recovery finding 3) pe-app runs the tick, which may decide on the view read last tick, before
+    /// it hands over this tick's pairs. So an automatic take decided this tick is checked against the new view here,
+    /// before the driver drains it: one whose reason is gone is dropped and the episode decides again next tick. One the
+    /// driver already holds is marked stale ([`Diverge::take_wanted`]): pe-app drops it while it waits for its bound
+    /// ([`Diverge::withdraw_take`]); a fetch already asking runs on, as when the episode ends.
+    fn recheck_take(&mut self) {
+        let Some(ep) = self.episode.as_ref() else { return };
+        let Step::Taking { .. } = ep.step else { return };
+        let holds = match &ep.take_why {
+            None | Some(TakeWhy::Player | TakeWhy::SelfCheck) => true,
+            Some(TakeWhy::Unapplied) => self.unapplied.is_some(),
+            Some(TakeWhy::OddOneOut(group)) => match self.verdict() {
+                Verdict::OddOneOut(mut g) => {
+                    g.sort();
+                    g == *group
+                }
+                _ => false,
+            },
+        };
+        // Still queued: dropped. Already handed over: stale until its reason holds again.
+        let stale = !holds && !self.drop_queued_take("its group's pairs changed before it went");
+        if let Some(ep) = self.episode.as_mut() {
+            ep.stale_take = stale;
+        }
+    }
+
+    /// An automatic take still queued for the driver (not drained yet) is withdrawn: its action, its count and its
+    /// rung-2 start are taken back, and an episode still under way decides again. Returns whether one was queued.
+    fn drop_queued_take(&mut self, why: &str) -> bool {
+        let before = self.actions.len();
+        self.actions.retain(|a| !matches!(a, Action::TakeWorld { .. }));
+        if self.actions.len() == before {
+            return false;
+        }
+        self.counters.takes -= 1;
+        self.counters.takes_withdrawn += 1;
+        self.events.retain(|e| !matches!(e, DivergeEvent::RungStarted { rung: Rung(2), .. }));
+        let at = match self.episode.as_mut() {
+            Some(ep) => {
+                ep.step = Step::Decide;
+                ep.took_from.clear();
+                ep.take_why = None;
+                ep.stale_take = false;
+                Some(ep.since.0)
+            }
+            None => None,
+        };
+        let at = at.map_or(String::new(), |f| format!("desync at frame {f}: "));
+        self.notes.push(format!("{at}the world about to be taken wasn't asked for: {why}"));
+        true
     }
 
     /// The episode under way has no desynced pair left: a cure is counted if a rung's change settled and a pair came
@@ -236,6 +309,11 @@ impl Diverge {
     fn end_episode(&mut self, back_in_step: bool, now: HostTime) {
         let Some(ep) = self.episode.take() else { return };
         self.counters.episodes_ended += 1;
+        // An automatic take decided this tick on the view read last tick is no longer wanted (recovery finding 3); a
+        // player's choice goes as pressed.
+        if matches!(ep.step, Step::Taking { .. }) && ep.take_why.as_ref().is_some_and(|w| *w != TakeWhy::Player) {
+            self.drop_queued_take("every pair compares in step again");
+        }
         if let Some(rung) = ep.cure.filter(|_| back_in_step) {
             let taken = u64::try_from(now.0.saturating_sub(ep.opened.0)).unwrap_or(0);
             self.counters.cured_by_rung[usize::from(rung - 1)] += 1;
@@ -444,7 +522,7 @@ impl Diverge {
                 self.counters.self_checks_failed += 1;
             }
             let peers = self.desynced_peers();
-            return self.take(peers, now);
+            return self.take(peers, TakeWhy::Unapplied, now);
         }
         let check = self.episode.as_ref().and_then(|ep| ep.self_check);
         match self.verdict() {
@@ -459,11 +537,15 @@ impl Diverge {
                         return;
                     }
                 }
-                self.take(donors, now)
+                let mut group = donors.clone();
+                group.sort();
+                self.take(donors, TakeWhy::OddOneOut(group), now)
             }
             Verdict::Majority => self.stand(Standing::Majority),
             Verdict::Larger => self.stand(Standing::Larger),
-            Verdict::Alone(donors) | Verdict::Tied(donors) if check == Some(false) => self.take(donors, now),
+            Verdict::Alone(donors) | Verdict::Tied(donors) if check == Some(false) => {
+                self.take(donors, TakeWhy::SelfCheck, now)
+            }
             Verdict::Alone(_) if check == Some(true) => self.stand(Standing::Choice),
             Verdict::Tied(_) if check == Some(true) => self.stand(Standing::Tied),
             Verdict::Alone(donors) => self.self_test(donors, Standing::Choice, now),
@@ -493,38 +575,17 @@ impl Diverge {
         })
     }
 
-    /// The present members grouped by being in step with each other at or above the latest `since` of my pairs (a
-    /// member whose pairs are catching up is in a group of its own), my group first.
+    /// The present members grouped by being in step with each other at or above the latest `since` of my pairs: in a
+    /// group every pair is in step directly, at a frame of its own (the user's pairwise rule; the full review's
+    /// recovery finding 2: A in step with B and B with C is no group of three). The groups are the largest such sets
+    /// (maximal cliques), so a member may be in more than one. My group first (the largest I'm in), then the others
+    /// not holding me, largest first. A member whose pairs are catching up is in a group of its own.
     fn grouped(&self) -> Vec<Vec<MemberKey>> {
         let Some(ep) = self.episode.as_ref() else { return Vec::new() };
         let low = ep.pairs.values().map(|d| d.since).max().unwrap_or(ep.since);
-        let in_step = |a: MemberKey, b: MemberKey| {
-            let (a, b) = if a < b { (a, b) } else { (b, a) };
-            ep.view.iter().any(|p| p.a == a && p.b == b && matches!(p.state, PairState::InStep { at } if at >= low))
-        };
         let mut all: Vec<MemberKey> = vec![self.me];
         all.extend(self.members.iter().copied().filter(|k| *k != self.me));
-        let mut groups: Vec<Vec<MemberKey>> = Vec::new();
-        let mut seen: BTreeSet<MemberKey> = BTreeSet::new();
-        for &o in &all {
-            if !seen.insert(o) {
-                continue;
-            }
-            let mut group = vec![o];
-            let mut i = 0;
-            while i < group.len() {
-                let g = group[i];
-                for &p in &all {
-                    if !seen.contains(&p) && in_step(g, p) {
-                        seen.insert(p);
-                        group.push(p);
-                    }
-                }
-                i += 1;
-            }
-            groups.push(group);
-        }
-        groups
+        in_step_groups(&all, &ep.view, low)
     }
 
     /// Step 2's groups (@fable-reviewer's rule, adopted by @coordinator-opus, with fable's split of the case where
@@ -533,7 +594,7 @@ impl Diverge {
         let Some(ep) = self.episode.as_ref() else { return Verdict::Alone(Vec::new()) };
         let groups = self.grouped();
         let Some((mine, others)) = groups.split_first() else { return Verdict::Alone(Vec::new()) };
-        let size_of = |k: &MemberKey| others.iter().find(|g| g.contains(k)).map_or(0, Vec::len);
+        let size_of = |k: &MemberKey| others.iter().filter(|g| g.contains(k)).map(Vec::len).max().unwrap_or(0);
         // Those I'm desynced with, the largest group's first: a failed self-check's donors.
         let mut donors: Vec<MemberKey> = ep.pairs.keys().copied().collect();
         donors.sort_by_key(|k| (std::cmp::Reverse(size_of(k)), *k));
@@ -562,11 +623,13 @@ impl Diverge {
 
     /// Take a world from the first of `from` that serves one (step 2, step 3 after a failed self-check, or a player's
     /// choice): at or above the desync's frame, unless step 1 found no kept state (an older image is then a base).
-    fn take(&mut self, from: Vec<MemberKey>, now: HostTime) {
+    fn take(&mut self, from: Vec<MemberKey>, why: TakeWhy, now: HostTime) {
         let Some(ep) = self.episode.as_mut() else { return };
         let at = ep.since;
         let at_least = (!ep.not_kept).then_some(at);
         ep.step = Step::Taking { from: from.clone(), asked: now };
+        ep.take_why = Some(why);
+        ep.stale_take = false;
         ep.took_from = from.clone();
         ep.differing = None;
         ep.cure = None;
@@ -642,7 +705,7 @@ impl Diverge {
         ep.self_check = Some(!failed);
         if failed {
             self.counters.self_checks_failed += 1;
-            self.take(donors, now);
+            self.take(donors, TakeWhy::SelfCheck, now);
         } else {
             self.stand(pass);
         }
@@ -657,7 +720,7 @@ impl Diverge {
                 && matches!(ep.step, Step::Standing(Standing::Choice | Standing::Tied | Standing::TakeFailed))
         });
         if ok {
-            self.take(vec![peer], now);
+            self.take(vec![peer], TakeWhy::Player, now);
         }
         ok
     }
@@ -688,6 +751,31 @@ impl Diverge {
     /// bound goes when this is false.
     pub fn taking(&self) -> bool {
         self.episode.as_ref().is_some_and(|ep| matches!(ep.step, Step::Taking { .. }))
+    }
+
+    /// A world is being taken and its reason still holds on the newest pairs (recovery finding 3): an automatic take
+    /// whose group changed, or whose late action turned out applied, is no longer wanted. pe-app's take that waits for
+    /// its bound goes only while this is true.
+    pub fn take_wanted(&self) -> bool {
+        self.taking() && self.episode.as_ref().is_some_and(|ep| !ep.stale_take)
+    }
+
+    /// pe-app dropped a take that waited for its bound because it's no longer wanted ([`Diverge::take_wanted`]): the
+    /// episode decides again on the next tick, with no failed take counted. Returns whether it applied.
+    pub fn withdraw_take(&mut self, now: HostTime) -> bool {
+        let _ = now;
+        let Some(ep) = self.episode.as_mut().filter(|ep| ep.stale_take && matches!(ep.step, Step::Taking { .. }))
+        else {
+            return false;
+        };
+        ep.step = Step::Decide;
+        ep.stale_take = false;
+        ep.take_why = None;
+        ep.took_from.clear();
+        let at = ep.since.0;
+        self.counters.takes_withdrawn += 1;
+        self.notes.push(format!("desync at frame {at}: the world waiting to be taken is no longer wanted"));
+        true
     }
 
     /// The desync's frame while a rung runs ([`Diverge::is_repairing`]): health reads `Repairing` from there.
@@ -733,6 +821,81 @@ impl Diverge {
     /// no episode.
     pub fn groups(&self) -> Vec<Vec<MemberKey>> {
         self.grouped()
+    }
+}
+
+/// The groups of `all` (`all[0]` is me) in step with each other at or above `low` in `view`: the maximal sets in which
+/// every pair is `InStep` at a frame at or above `low` (each pair at its own frame), my largest first (the lowest keys
+/// on a tie), then the others not holding me, largest first, then by keys. Each qualifying pair is read once. The search
+/// is Bron-Kerbosch with a pivot over bit sets, bounded by the members' cap (`MAX_MEMBERS`, 8: at most 3^(8/3), about
+/// 18, groups). Past 64 members (never, under that cap) each member is a group of its own: no automatic take follows.
+pub(crate) fn in_step_groups(all: &[MemberKey], view: &[PairView], low: Frame) -> Vec<Vec<MemberKey>> {
+    let n = all.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n > 64 {
+        return all.iter().map(|k| vec![*k]).collect();
+    }
+    let index: BTreeMap<MemberKey, usize> = all.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+    let mut adj = vec![0u64; n];
+    for p in view {
+        if !matches!(p.state, PairState::InStep { at } if at >= low) {
+            continue;
+        }
+        if let (Some(&i), Some(&j)) = (index.get(&p.a), index.get(&p.b))
+            && i != j
+        {
+            adj[i] |= 1 << j;
+            adj[j] |= 1 << i;
+        }
+    }
+    let everyone = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let mut cliques = Vec::new();
+    bron_kerbosch(0, everyone, 0, &adj, &mut cliques);
+    let members = |c: u64| -> Vec<usize> { (0..n).filter(|i| c & (1 << i) != 0).collect() };
+    let mut mine: Vec<Vec<usize>> = Vec::new();
+    let mut others: Vec<Vec<usize>> = Vec::new();
+    for c in cliques {
+        if c & 1 != 0 { mine.push(members(c)) } else { others.push(members(c)) }
+    }
+    let order = |a: &Vec<usize>, b: &Vec<usize>| b.len().cmp(&a.len()).then_with(|| a.cmp(b));
+    mine.sort_by(order);
+    others.sort_by(order);
+    let keys = |g: Vec<usize>| -> Vec<MemberKey> { g.into_iter().map(|i| all[i]).collect() };
+    let mut groups = vec![mine.into_iter().next().map_or(vec![all[0]], keys)];
+    groups.extend(others.into_iter().map(keys));
+    groups
+}
+
+/// The maximal cliques holding all of `r`, some of `p` and none of `x`, into `out` (Bron-Kerbosch, with the pivot the
+/// member of `p | x` with the most neighbours in `p`).
+fn bron_kerbosch(r: u64, mut p: u64, mut x: u64, adj: &[u64], out: &mut Vec<u64>) {
+    if p == 0 {
+        if x == 0 {
+            out.push(r);
+        }
+        return;
+    }
+    let mut px = p | x;
+    let mut pivot = px.trailing_zeros() as usize;
+    let mut best = 0;
+    while px != 0 {
+        let u = px.trailing_zeros() as usize;
+        px &= px - 1;
+        let n = (p & adj[u]).count_ones();
+        if n >= best {
+            (best, pivot) = (n, u);
+        }
+    }
+    let mut cand = p & !adj[pivot];
+    while cand != 0 {
+        let v = cand.trailing_zeros() as usize;
+        let bit = 1u64 << v;
+        cand &= !bit;
+        bron_kerbosch(r | bit, p & adj[v], x & adj[v], adj, out);
+        p &= !bit;
+        x |= bit;
     }
 }
 

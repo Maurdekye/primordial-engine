@@ -65,6 +65,8 @@ struct Source {
     missing: Option<Frame>,
     /// (M2 F6 E) The (chain, seq) of each voided entry it never serves, for `voided_on`.
     voided_seqs: std::collections::BTreeSet<(pe_seams::ChainId, u64)>,
+    /// (Recovery finding 1) The (chain, seq) of each entry its member filter holds and doesn't serve, for `held_on`.
+    held_seqs: std::collections::BTreeSet<(pe_seams::ChainId, u64)>,
     /// The first frame it keeps (S3 v1.2): 0 unless a test trims.
     kept: Frame,
     /// Below this it has no entries at all, whatever it promised (`keep_from`): a source that broke its promise, as
@@ -178,6 +180,12 @@ impl EntrySource for Source {
     }
     fn voided_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
         self.voided_seqs.range((*chain, after + 1)..=(*chain, through)).count() as u64
+    }
+    fn held_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        if through <= after {
+            return 0;
+        }
+        self.held_seqs.range((*chain, after + 1)..=(*chain, through)).count() as u64
     }
 }
 
@@ -7008,6 +7016,85 @@ fn a_voided_entry_below_a_chain_s_head_is_no_hole_and_signing_goes_on() {
     }
     assert!(unsigned.keys().all(|f| *f <= Frame(84)), "undeclared, a hole: {:?}", unsigned.keys().last());
     assert_eq!((live.sig_counts().stale_holes, blind.sig_counts().stale_holes), (0, 0), "6 s: none stale");
+}
+
+/// (The full review's recovery finding 1, the readmission gap) An entry the source's member filter holds and never
+/// serves (written by a member while it was removed) under its chain's later served entries (the member readmitted, writing
+/// on) is a filled place, not a hole: signing goes on above it, with the roots of the set without it, and no hole goes
+/// stale past `T_join` (30 s). The same source without the hold declared leaves the frames above it unsigned and counts
+/// a stale hole: the bug, where pairs stop comparing for the rest of the chain's history. Red on main (no `held_on`):
+/// nothing signed past the held place. The hold is checked place by place: a hold declared on another seq of the chain
+/// (one the state stepped) fills nothing (a count would trade it for the missing one).
+#[test]
+fn a_held_entry_below_a_readmitted_member_s_head_is_no_hole_and_signing_goes_on() {
+    let to = 2300;
+    let (live, mut s, held) = small_pit_signing(to, 16, 10_000, Some(0), Some(60), K);
+    let held = held.expect("the entry at 60");
+    let (chain, seq) = (held.entry.chain, held.entry.seq);
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(K);
+    s.held_seqs.insert((chain, seq));
+    let (blind, mut b, _) = small_pit_signing(to, 16, 10_000, Some(0), Some(60), K);
+    let mut blind = blind.with_reruns().with_swaps(15);
+    blind.set_on_loop_cap(K);
+    // The hold declared on the chain's next seq, which the state steps (the member's push at 84): no place filled.
+    let (other, mut o, _) = small_pit_signing(to, 16, 10_000, Some(0), Some(60), K);
+    let mut other = other.with_reruns().with_swaps(15);
+    other.set_on_loop_cap(K);
+    o.held_seqs.insert((chain, seq + 1));
+    let signed = sign_through(&mut live, &mut s, 2, to, None);
+    let unsigned = sign_through(&mut blind, &mut b, 2, to, None);
+    let traded = sign_through(&mut other, &mut o, 2, to, None);
+    let (mut oracle, mut all, _) = small_pit_signing(to, 16, 10_000, None, Some(60), K);
+    oracle.advance(Frame(360), &mut all);
+    // The hole opens where its chain steps on: the same member's next push, at 84.
+    let past: Vec<&pe_seams::SigPoint> = signed.values().filter(|q| q.frame > Frame(84)).collect();
+    assert!(past.len() > 100, "signing goes on past the held place: {} frames", past.len());
+    assert!(signed.keys().any(|f| *f > Frame(2160)), "still signing past T_join: {:?}", signed.keys().last());
+    for q in past.iter().filter(|q| q.frame <= Frame(360)) {
+        assert_eq!(oracle.grid_root(q.frame), Some(q.root), "the set without it at {:?}", q.frame);
+    }
+    assert_eq!(live.sig_counts().stale_holes, 0, "no false stale hole past T_join");
+    assert!(unsigned.keys().all(|f| *f <= Frame(84)), "undeclared, a hole: {:?}", unsigned.keys().last());
+    assert_eq!(blind.sig_counts().stale_holes, 1, "undeclared, it goes stale once");
+    assert!(
+        traded.keys().all(|f| *f <= Frame(84)),
+        "a hold on another place fills nothing: {:?}",
+        traded.keys().last()
+    );
+}
+
+/// (Recovery finding 1's control: an earlier `Admit` arrives later, so the held entry is served after all) The source
+/// stops holding it and serves it, reporting the change from its stamp: the records over the place wait for the
+/// re-run (no hold declared there any more), whose swap records the frames again with the entry in, and signing goes
+/// on with the roots of a replica that always had it.
+#[test]
+fn a_held_entry_served_after_all_is_stepped_and_signing_goes_on_with_it() {
+    let (live, mut s, held) = small_pit_signing(1400, 16, 10_000, Some(0), Some(60), K);
+    let held = held.expect("the entry at 60");
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(K);
+    s.held_seqs.insert((held.entry.chain, held.entry.seq));
+    let before = sign_through(&mut live, &mut s, 2, 600, None);
+    assert!(before.keys().any(|f| *f > Frame(400)), "held: signing goes on: {:?}", before.keys().last());
+    // Served after all: no longer held, and in the source at its stamp (the change reported from there).
+    s.held_seqs.clear();
+    let after = sign_through(&mut live, &mut s, 602, 1400, Some((602, held)));
+    assert!(live.reruns().swaps >= 1, "its re-run swapped in: {:?}", live.reruns());
+    let (mut oracle, mut all, _) = small_pit_signing(1400, 16, 10_000, Some(0), None, K);
+    oracle.set_on_loop_cap(K);
+    let theirs = sign_through(&mut oracle, &mut all, 2, 1400, None);
+    let late: Vec<&pe_seams::SigPoint> = after.values().filter(|q| q.frame > Frame(84)).collect();
+    assert!(!late.is_empty(), "signing goes on with it");
+    let mut same = 0;
+    for q in late {
+        if let Some(t) = theirs.get(&q.frame).filter(|t| t.digest == q.digest) {
+            assert_eq!(t.root, q.root, "the root of the set with it at {:?}", q.frame);
+            same += 1;
+        }
+    }
+    assert!(same > 0, "some frames compared with a replica that always had it");
+    assert_eq!(live.sig_counts().stale_holes, 0);
 }
 
 /// M2 F6 E (@engine-architect's condition 2 on the hole rule): a hole that keeps signatures waiting 30 s (`T_join`)

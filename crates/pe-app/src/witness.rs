@@ -101,6 +101,13 @@ impl EntrySource for Witness {
     fn held_from(&self) -> Option<Frame> {
         Some(Frame(4))
     }
+    // The range's width in the answer, and nothing on another chain, so a forward that changed any shows.
+    fn voided_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+        if *chain == self.entry.entry.chain { 100 + through.saturating_sub(after) } else { 0 }
+    }
+    fn held_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+        if *chain == self.entry.entry.chain { 200 + through.saturating_sub(after) } else { 0 }
+    }
 }
 
 /// The read-only methods on which `wrapped` (a wrapper around a [`Witness::new`]) answers otherwise than a witness
@@ -132,6 +139,9 @@ pub fn differences(wrapped: &dyn EntrySource) -> Vec<&'static str> {
     );
     check("arrived_at", wrapped.arrived_at(&e) == w.arrived_at(&e));
     check("held_from", wrapped.held_from() == w.held_from());
+    let chain = heads[0].chain;
+    check("voided_on", wrapped.voided_on(&chain, 2, 5) == w.voided_on(&chain, 2, 5));
+    check("held_on", wrapped.held_on(&chain, 2, 5) == w.held_on(&chain, 2, 5));
     out
 }
 

@@ -834,3 +834,208 @@ fn another_pair_s_desync_opens_nothing() {
     }
     assert_eq!((m.d.counters().episodes, m.rep.asked.len()), (0, 0));
 }
+
+/// D (`k[0]`), desynced with every other member, after its recheck changed nothing: the deciding tick's actions.
+fn decide_alone(k: &[MemberKey], others: &[PairView]) -> (Me, Vec<Action>) {
+    let mut pairs: Vec<PairView> = (1..k.len()).map(|i| desynced(k[0], k[i])).collect();
+    pairs.extend_from_slice(others);
+    let mut m = Me::new(k[0], k, Rep::keeping());
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    (m, acts)
+}
+
+/// (The full review's recovery finding 2; the user's pairwise rule) A group needs every
+/// pair in step directly. A in step with B and B with C, while A and C are unknown, catching up, desynced, or in step
+/// only below the desync, is no group of three: the largest groups are A-B and B-C, tied, so D, alone, runs its
+/// self-check and takes no world. Before the fix the walk followed A-B-C and D took their world with no self-check.
+#[test]
+fn a_chain_of_matches_is_no_group_and_takes_no_world() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    let (a, b, c) = (k[1], k[2], k[3]);
+    let ac_cases: [(&str, Option<PairView>); 5] = [
+        ("absent", None),
+        ("unknown", Some(pair(a, c, PairState::Unknown))),
+        ("catching up", Some(pair(a, c, PairState::CatchingUp { last_in_step: Some(Frame(120)) }))),
+        ("desynced", Some(desynced(a, c))),
+        ("in step only below the desync", Some(in_step(a, c, 120))),
+    ];
+    for (case, ac) in ac_cases {
+        let mut others = vec![in_step(a, b, 240), in_step(b, c, 300)];
+        others.extend(ac);
+        let (m, acts) = decide_alone(&k, &others);
+        assert!(Me::takes(&acts).is_empty(), "A-C {case}: no automatic take of A, B and C: {acts:?}");
+        assert_eq!(Me::self_tests(&acts), 1, "A-C {case}: alone with no single largest group, the self-check runs");
+        assert!(m.d.groups().iter().all(|g| g.len() <= 2), "A-C {case}: {:?}", m.d.groups());
+    }
+}
+
+/// The control: A-B, B-C and A-C each in step at or above the desync, at three different frames (the pairwise rule
+/// allows that), is a group of three, and D takes its world.
+#[test]
+fn every_pair_in_step_at_its_own_frame_is_a_group() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    let (a, b, c) = (k[1], k[2], k[3]);
+    let (_, acts) = decide_alone(&k, &[in_step(a, b, 240), in_step(b, c, 360), in_step(a, c, 480)]);
+    assert_eq!(Me::takes(&acts), vec![(vec![a, b, c], Some(Frame(240)))]);
+    assert_eq!(Me::self_tests(&acts), 0);
+}
+
+/// A-B in step, C alone (desynced with both): A-B is the single largest group, and D takes its world.
+#[test]
+fn a_pair_against_lone_members_is_the_single_largest_group() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    let (a, b, c) = (k[1], k[2], k[3]);
+    let (_, acts) = decide_alone(&k, &[in_step(a, b, 240), desynced(a, c), desynced(b, c)]);
+    assert_eq!(Me::takes(&acts), vec![(vec![a, b], Some(Frame(240)))]);
+}
+
+/// A complete A-B-C with E in step with A only: A-B-C is still the single largest group (E isn't in it), so D takes
+/// from A, B and C, and not from E. Before the fix the walk counted A-B-C-E as one group of four.
+#[test]
+fn a_member_in_step_with_one_of_a_group_is_not_in_it() {
+    let k: Vec<MemberKey> = (0..5).map(key).collect();
+    let (a, b, c, e) = (k[1], k[2], k[3], k[4]);
+    let others = [
+        in_step(a, b, 240),
+        in_step(b, c, 240),
+        in_step(a, c, 240),
+        in_step(a, e, 240),
+        desynced(b, e),
+        desynced(c, e),
+    ];
+    let (m, acts) = decide_alone(&k, &others);
+    assert_eq!(Me::takes(&acts), vec![(vec![a, b, c], Some(Frame(240)))]);
+    assert_eq!(m.d.groups()[1], vec![a, b, c], "{:?}", m.d.groups());
+}
+
+/// A chain A-B-C beside a complete pair E-F: the largest groups are A-B, B-C and E-F, all of two, so no single largest
+/// group; the chain isn't dropped to make E-F the largest. D self-checks and takes nothing. Before the fix A-B-C counted
+/// as the single largest group of three.
+#[test]
+fn a_chain_beside_a_pair_leaves_no_single_largest_group() {
+    let k: Vec<MemberKey> = (0..6).map(key).collect();
+    let (a, b, c, e, f) = (k[1], k[2], k[3], k[4], k[5]);
+    let mut others = vec![in_step(a, b, 240), in_step(b, c, 240), desynced(a, c), in_step(e, f, 240)];
+    for x in [a, b, c] {
+        for y in [e, f] {
+            others.push(desynced(x, y));
+        }
+    }
+    let (_, acts) = decide_alone(&k, &others);
+    assert!(Me::takes(&acts).is_empty(), "{acts:?}");
+    assert_eq!(Me::self_tests(&acts), 1);
+}
+
+/// From inside: I'm in step with A, A with B, and I'm desynced with B. Mine is A and me, B's is A and B: tied, so I run
+/// my self-check rather than stand as the single largest group of three (before the fix: `Majority`).
+#[test]
+fn in_step_with_one_who_is_in_step_with_my_peer_is_a_tie() {
+    let (me, a, b) = (key(0), key(1), key(2));
+    let pairs = [in_step(me, a, 240), in_step(a, b, 240), desynced(me, b)];
+    let mut m = Me::new(me, &[me, a, b], Rep::keeping());
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    let acts = m.tick(&pairs);
+    assert!(Me::takes(&acts).is_empty(), "{acts:?}");
+    assert_eq!(Me::self_tests(&acts), 1, "tied: the self-check runs");
+    m.d.self_test_done(false, m.now());
+    assert_eq!(m.d.standing(), Some(&Standing::Tied));
+}
+
+/// (The full review's recovery finding 3) The recheck ends unchanged on the tick that the others' late signatures put
+/// everyone back in step. The tick decides on last tick's view (the odd one out: a take), then the new pairs end the
+/// episode: the take is withdrawn before the driver sees it, and no rung 2 is counted. The recheck still counts.
+#[test]
+fn a_take_decided_on_the_tick_the_episode_ends_is_withdrawn() {
+    let (d, a, b) = (key(0), key(1), key(2));
+    let mut m = Me::new(d, &[d, a, b], Rep::keeping());
+    let split = [desynced(d, a), desynced(d, b), in_step(a, b, 240)];
+    m.tick(&split);
+    m.tick(&split);
+    m.rep.recheck_ends(false);
+    let healed = [in_step(d, a, 360), in_step(d, b, 360), in_step(a, b, 360)];
+    let acts = m.tick(&healed);
+    assert!(Me::takes(&acts).is_empty(), "no obsolete take escapes: {acts:?}");
+    let c = m.d.counters();
+    assert_eq!((c.episodes_ended, c.takes, c.takes_withdrawn, c.rechecks), (1, 0, 1, 1), "{c:?}");
+    assert!(!m.d.taking() && !m.d.take_wanted());
+    let ev = m.d.events();
+    assert!(!ev.iter().any(|e| matches!(e, DivergeEvent::RungStarted { rung: Rung(2), .. })), "{ev:?}");
+    // A later desync still opens a new episode, and decides afresh.
+    m.tick(&split);
+    m.tick(&split);
+    assert_eq!(m.d.counters().episodes, 2);
+}
+
+/// The group changes on the deciding tick while a desync persists: D comes back in step with A (so D is no longer
+/// alone; A-D against A-B-C is a tie). The take decided on the old view is withdrawn and the next tick decides on the
+/// new one: the self-check.
+#[test]
+fn a_take_whose_group_changed_on_its_deciding_tick_is_withdrawn() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    let (d, a, b, c) = (k[0], k[1], k[2], k[3]);
+    let abc = [in_step(a, b, 240), in_step(b, c, 240), in_step(a, c, 240)];
+    let mut split = vec![desynced(d, a), desynced(d, b), desynced(d, c)];
+    split.extend(abc);
+    let mut m = Me::new(d, &k, Rep::keeping());
+    m.tick(&split);
+    m.tick(&split);
+    m.rep.recheck_ends(false);
+    let mut changed = vec![in_step(d, a, 360), desynced(d, b), desynced(d, c)];
+    changed.extend(abc);
+    let acts = m.tick(&changed);
+    assert!(Me::takes(&acts).is_empty(), "{acts:?}");
+    assert_eq!((m.d.counters().takes, m.d.counters().takes_withdrawn), (0, 1));
+    let acts = m.tick(&changed);
+    assert!(Me::takes(&acts).is_empty(), "{acts:?}");
+    assert_eq!(Me::self_tests(&acts), 1, "decided again on the new view: tied, the self-check");
+}
+
+/// A take the driver already holds (waiting for its bound) whose group then changes: it reads no longer wanted while
+/// pe-diverge still takes, and pe-app's withdrawal decides again with no failed take counted. While the group stands
+/// it stays wanted.
+#[test]
+fn a_waiting_take_whose_group_changed_is_no_longer_wanted() {
+    let k: Vec<MemberKey> = (0..4).map(key).collect();
+    let (d, a, b, c) = (k[0], k[1], k[2], k[3]);
+    let abc = [in_step(a, b, 240), in_step(b, c, 240), in_step(a, c, 240)];
+    let mut split = vec![desynced(d, a), desynced(d, b), desynced(d, c)];
+    split.extend(abc);
+    let (mut m, acts) = decide_alone(&k, &abc);
+    assert_eq!(Me::takes(&acts), vec![(vec![a, b, c], Some(Frame(240)))]);
+    m.tick(&split);
+    assert!(m.d.taking() && m.d.take_wanted(), "the group stands");
+    assert!(!m.d.withdraw_take(m.now()), "a wanted take isn't withdrawn");
+    let mut changed = vec![in_step(d, a, 360), desynced(d, b), desynced(d, c)];
+    changed.extend(abc);
+    m.tick(&changed);
+    assert!(m.d.taking() && !m.d.take_wanted(), "its reason is gone");
+    assert!(m.d.withdraw_take(m.now()));
+    assert!(!m.d.taking());
+    let acts = m.tick(&changed);
+    assert_eq!(Me::self_tests(&acts), 1, "{acts:?}");
+    let cn = m.d.counters();
+    assert_eq!((cn.takes, cn.takes_withdrawn, cn.takes_failed), (1, 1, 0), "{cn:?}");
+}
+
+/// A player's choice is never withdrawn here: pressed while the episode stands, it goes even if the pairs come back in
+/// step on the same tick.
+#[test]
+fn a_player_s_choice_is_not_withdrawn() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    m.d.self_test_done(false, m.now());
+    assert!(m.d.take_world(b, m.now()));
+    let acts = m.tick(&[in_step(a, b, 360)]);
+    assert_eq!(Me::takes(&acts), vec![(vec![b], Some(Frame(240)))]);
+    assert_eq!(m.d.counters().takes_withdrawn, 0);
+}

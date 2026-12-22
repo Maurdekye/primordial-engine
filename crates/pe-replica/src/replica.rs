@@ -676,19 +676,33 @@ impl SigState {
 
 /// (M2 F6 E, @engine-architect's row 5 window) A chain whose stepped entries fall short of its head: `count` stepped
 /// of the seqs in `from + 1..=seq` (`from`: the import's head on the chain, else 0). A head's seq names every seq below
-/// it, so heads over a hole name a set the state doesn't hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// it, so heads over a hole name a set the state doesn't hold. `missing`: exactly the seqs it left out, as inclusive
+/// ranges (the vector's gaps, and those below its first stepped entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Hole {
     chain: ChainId,
     from: u64,
     seq: u64,
     count: u64,
+    missing: Vec<(u64, u64)>,
 }
 
 impl Hole {
-    /// Whether every missing seq is one the source declared void ([`EntrySource::voided_on`]).
+    /// Whether every missing seq is one the source doesn't serve on purpose: declared void
+    /// ([`EntrySource::voided_on`]), or held by its member filter ([`EntrySource::held_on`]: an entry a removed member
+    /// wrote, under a chain it went on with once readmitted; the full review's recovery finding 1). Place by place:
+    /// each missing range is checked on its own, so a void or hold elsewhere on the chain never stands in for an
+    /// entry that is missing (a void and a hold are never the same place). A hole whose places aren't known (none
+    /// listed) falls back to the count.
     fn filled(&self, source: &dyn EntrySource) -> bool {
-        self.count + source.voided_on(&self.chain, self.from, self.seq) >= self.seq.saturating_sub(self.from)
+        let skipped = |after: u64, through: u64| {
+            source.voided_on(&self.chain, after, through) + source.held_on(&self.chain, after, through)
+        };
+        if self.missing.is_empty() {
+            return self.count + source.voided_on(&self.chain, self.from, self.seq)
+                >= self.seq.saturating_sub(self.from);
+        }
+        self.missing.iter().all(|&(a, b)| skipped(a - 1, b) > b - a)
     }
 }
 
@@ -829,6 +843,9 @@ impl EntrySource for SetSource<'_> {
     }
     fn voided_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
         self.0.voided_on(chain, after, through)
+    }
+    fn held_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+        self.0.held_on(chain, after, through)
     }
 }
 
@@ -5275,9 +5292,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let gap = |h: &Hole| h.seq.saturating_sub(h.from).saturating_sub(h.count);
         let mut first: BTreeMap<(ChainId, u64), (Frame, Hole)> = BTreeMap::new();
         for (f, h) in waiting {
-            let at = first.entry((h.chain, gap(h))).or_insert((*f, *h));
+            let at = first.entry((h.chain, gap(h))).or_insert_with(|| (*f, h.clone()));
             if *f < at.0 {
-                *at = (*f, *h);
+                *at = (*f, h.clone());
             }
         }
         for ((chain, missing), (since, h)) in first {
@@ -5305,11 +5322,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     }
                     _ => 0,
                 };
-                (m.count < m.seq.saturating_sub(from)).then_some(Hole {
-                    chain: *chain,
-                    from,
-                    seq: m.seq,
-                    count: m.count,
+                (m.count < m.seq.saturating_sub(from)).then(|| {
+                    // The places left out above the import's head: below the first stepped entry, then between.
+                    let mut missing: Vec<(u64, u64)> = Vec::new();
+                    if m.first > from + 1 {
+                        missing.push((from + 1, m.first - 1));
+                    }
+                    for &(a, b) in v.gaps(chain) {
+                        if b > from {
+                            missing.push((a.max(from + 1), b));
+                        }
+                    }
+                    Hole { chain: *chain, from, seq: m.seq, count: m.count, missing }
                 })
             })
             .collect()
@@ -5519,7 +5543,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let open = |s: &SigState| s.holes.iter().any(|h| !h.filled(source));
         let waiting: Vec<(Frame, Hole)> = (self.sig_heads.range(..window_low))
             .filter(|(_, s)| open(s))
-            .flat_map(|(f, s)| s.holes.iter().filter(|h| !h.filled(source)).map(|h| (*f, *h)))
+            .flat_map(|(f, s)| s.holes.iter().filter(|h| !h.filled(source)).map(|h| (*f, h.clone())))
             .collect();
         self.note_stale_holes(&waiting);
         let mut due: Vec<Frame> = (self.sig_heads.range(..window_low))

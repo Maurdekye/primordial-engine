@@ -470,6 +470,182 @@ fn a_late_admit_serves_the_entries_a_kick_held_from_its_own_place() {
     }
 }
 
+/// (The full review's recovery finding 1, the readmission gap) The same run as above: member 2 kicked at s1, admitted
+/// again at s2, writing throughout. Node 3 declares to the replica exactly the places of member 2's chain its member
+/// filter holds (`EntrySource::held_on`): each entry between the kick and the `Admit` is a held place, each served one
+/// above the `Admit` is not, and a held place lies strictly inside the chain's served span (served entries above it).
+/// The declaration outlives the held frames' trim: the chain goes on past them for good.
+#[test]
+fn the_places_a_readmitted_member_s_chain_holds_are_declared_and_outlive_the_trim() {
+    let mut s = Sim::new(4, 693);
+    s.run(1_000);
+    s.deaf = Some((2, s.now / MS, i64::MAX));
+    let _ = remove(&mut s, 0, 2, RemoveReason::Admin);
+    let s1 = *s.submitted_at[0].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 100);
+    s.cut_off = Some(1);
+    let admit_id = admit(&mut s, 1, 2, 1);
+    let s2 = *s.submitted_at[1].last().unwrap();
+    let t = s.now / MS;
+    s.run(t + 1_000);
+    let chain1 = pe_log::ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
+    let entry = s.nodes[1].entry_by_id(&chain1, &admit_id).expect("member 1's Admit");
+    let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Entries(vec![entry])));
+    s.nodes[3].receive(s.keys.key(1), Lane::Action, &bytes, HostTime(s.now)).expect("taken");
+    let t = s.now / MS;
+    s.run(t + 500);
+    let chain2 = pe_log::ChainKey { author: s.keys.key(2), chain: s.builders[2].chain() };
+    // Member 2's entries node 3 holds, with their seq and stamp.
+    let mine: Vec<(u64, Frame)> = (s.submitted[2].iter().zip(&s.submitted_at[2]))
+        .filter_map(|(id, at)| s.nodes[3].entry_by_id(&chain2, id).map(|e| (e.entry.seq, *at)))
+        .collect();
+    let between: Vec<u64> = mine.iter().filter(|(_, at)| *at > s1 && *at <= s2).map(|(q, _)| *q).collect();
+    let above: Vec<u64> = mine.iter().filter(|(_, at)| *at > s2).map(|(q, _)| *q).collect();
+    assert!(!between.is_empty() && !above.is_empty(), "between {between:?}, above {above:?}");
+    assert!(between.iter().max() < above.iter().max(), "a held place inside the served span");
+    let check = |s: &Sim, when: &str| {
+        let n = &s.nodes[3];
+        for q in &between {
+            assert_eq!(n.held_on(&chain2.chain, q - 1, *q), 1, "{when}: seq {q} (between) is a held place");
+        }
+        for q in &above {
+            assert_eq!(n.held_on(&chain2.chain, q - 1, *q), 0, "{when}: seq {q} (above the Admit) is served");
+        }
+        let top = above.iter().max().copied().unwrap_or(0);
+        assert_eq!(n.held_on(&chain2.chain, 0, top), between.len() as u64, "{when}: exactly those");
+    };
+    check(&s, "after the Admit");
+    let low = mine.iter().filter(|(_, at)| *at > s1 && *at <= s2).map(|(_, at)| *at).max().unwrap();
+    // Node 3 keeps 1 s from here on, so the held frames leave its memory.
+    s.nodes[3].set_keep_for_test(1.0, usize::MAX);
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    eprintln!("held places {between:?} (stamps to {low:?}); node 3 kept_from {:?}", s.nodes[3].kept_from());
+    assert!(s.nodes[3].kept_from() > low, "the held frames were trimmed: nothing tested past the trim");
+    check(&s, "past the trim");
+}
+
+/// The places of member 2's chain node 3 declares held, against its kick at `s1` and its `Admit` at `s2`: every entry
+/// stamped between them, none stamped below the kick or above the `Admit`, up to its newest entry stamped below `to`,
+/// which node 3 must have linked. An entry stamped at either frame goes by its place there, so it may be held or not.
+fn assert_held_places(s: &Sim, s1: Frame, s2: Frame, to: Frame, when: &str) {
+    let n = &s.nodes[3];
+    let (chain, k2) = (s.builders[2].chain(), s.keys.key(2));
+    // One chain, seqs from 1, in the order it wrote them.
+    let mine: Vec<(u64, Frame)> =
+        (1u64..).zip(s.submitted_at[2].iter().copied()).take_while(|(_, at)| *at < to).collect();
+    let (top, top_at) = *mine.last().expect("member 2 wrote something");
+    assert!(top_at > s2, "{when}: member 2 wrote nothing above its Admit at {s2:?}");
+    // Linked up to there: `path_id` can't say so once the trim has pruned it.
+    let linked = n.linked_seq(&pe_log::ChainKey { author: k2, chain });
+    assert!(linked >= top, "{when}: linked to seq {linked} of {top} (path {:?})", n.path_id(&chain, &k2, top));
+    let (mut between, mut edge) = (0, 0);
+    for (q, at) in &mine {
+        let held = n.held_on(&chain, q - 1, *q);
+        if *at == s1 || *at == s2 {
+            edge += held;
+        } else {
+            let out = *at > s1 && *at < s2;
+            assert_eq!(held, u64::from(out), "{when}: seq {q} at {at:?}, kick {s1:?}, Admit {s2:?}");
+            between += held;
+        }
+    }
+    assert!(between > 0, "{when}: member 2 wrote nothing between the kick and the Admit");
+    assert_eq!(n.held_on(&chain, 0, top), between + edge, "{when}: the count over the whole chain");
+}
+
+/// Runs until node 3 keeps nothing at or below `at` in memory.
+fn run_past_the_trim(s: &mut Sim, at: Frame) {
+    let end = s.now / MS + 10_000;
+    while s.nodes[3].kept_from().0 <= at.0 + 30 && s.now / MS < end {
+        let next = s.now / MS + 100;
+        s.run(next);
+    }
+    assert!(s.nodes[3].kept_from().0 > at.0 + 30, "node 3 still keeps {at:?}");
+}
+
+/// (Recovery finding 1, @engine-architect's Medium 1) What a member wrote while out is a held place even when it links
+/// below what node 3 keeps, where no view judges it. Member 2 is dark: kicked at s1 and admitted again at s2 meanwhile,
+/// it goes on writing, and its backlog reaches node 3 once node 3 keeps nothing at or below s2 (`keep_s` 1 s). Red
+/// before the places were marked at the link below `kept_from`: node 3 declared none.
+#[test]
+fn a_dark_member_s_backlog_from_while_it_was_out_is_declared_held_below_the_kept_frames() {
+    let mut s = Sim::with(4, 694, |c| c.keep_s = 1.0);
+    super::stamps::spill_all(&mut s);
+    s.run(1_000);
+    s.cut_off = Some(2);
+    s.run(1_200);
+    let _ = remove(&mut s, 0, 2, RemoveReason::Admin);
+    let s1 = *s.submitted_at[0].last().unwrap();
+    s.run(1_500);
+    let _ = admit(&mut s, 0, 2, 1);
+    let s2 = *s.submitted_at[0].last().unwrap();
+    run_past_the_trim(&mut s, s2);
+    s.cut_off = None;
+    let to = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let t = s.now / MS;
+    s.run(t + 3_000);
+    assert_held_places(&s, s1, s2, to, "the backlog linked below the kept frames");
+}
+
+/// (Recovery finding 1, @engine-architect's Medium 1) A base taken while a member is out: node 3 re-bases above entries
+/// member 2 wrote since its kick, with the base's head for its chain the last one served before the kick. They link
+/// again below the base, where the base's table has member 2 out, so they are held places under what it writes once it
+/// is admitted again. Red before the places were marked at the link below `kept_from`: the re-base clears the marks and
+/// none came back.
+#[test]
+fn a_base_taken_while_a_member_is_out_declares_what_it_wrote_below_the_base() {
+    let mut s = Sim::new(4, 695);
+    s.run(1_000);
+    s.deaf = Some((2, s.now / MS, i64::MAX));
+    let _ = remove(&mut s, 0, 2, RemoveReason::Admin);
+    let s1 = *s.submitted_at[0].last().unwrap();
+    s.run(1_600);
+    let j = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 12);
+    assert!(j.0 > s1.0 + 12, "the base at {j:?} lies above some of what member 2 wrote since the kick at {s1:?}");
+    let mut heads = super::admission::heads_below(&s, &[0, 1, 3], j);
+    heads.extend(super::admission::heads_below(&s, &[2], s1));
+    let table = Agreement::present_roles(&s.nodes[0]);
+    assert!(!table.iter().any(|(k, _)| *k == s.keys.key(2)), "member 2 is out at the base");
+    s.nodes[3].rebase(crate::JoinBase { frame: j, table, heads });
+    s.run(1_900);
+    let _ = admit(&mut s, 0, 2, 1);
+    let s2 = *s.submitted_at[0].last().unwrap();
+    s.run(3_000);
+    let to = s.clock.frame_at(HostTime(2_800 * MS)).unwrap();
+    assert_held_places(&s, s1, s2, to, "after a base taken while it was out");
+}
+
+/// (Recovery finding 1) A kick and an `Admit` that both arrive once what they judge is trimmed: member 0, cut off, kicks
+/// member 2 at s1 and admits it again at s2, and node 3, which served and trimmed everything member 2 wrote meanwhile,
+/// takes both in below its kept frames. The replica's re-run from s1 reads those frames back from the spill, without
+/// what is held now, so the read declares the places. Red with the read not marking them: node 3 declared none.
+#[test]
+fn a_late_kick_below_the_kept_frames_declares_the_places_its_re_run_reads_without() {
+    let mut s = Sim::with(4, 696, |c| c.keep_s = 1.0);
+    super::stamps::spill_all(&mut s);
+    s.run(1_000);
+    s.cut_off = Some(0);
+    let _ = remove(&mut s, 0, 2, RemoveReason::Admin);
+    let s1 = *s.submitted_at[0].last().unwrap();
+    s.run(1_300);
+    let _ = admit(&mut s, 0, 2, 1);
+    let s2 = *s.submitted_at[0].last().unwrap();
+    run_past_the_trim(&mut s, s2);
+    let to = s.nodes[3].kept_from();
+    let (chain, all) = (s.builders[2].chain(), s.submitted_at[2].len() as u64);
+    assert_eq!(s.nodes[3].held_on(&chain, 0, all), 0, "node 3 served everything member 2 wrote");
+    s.cut_off = None;
+    let t = s.now / MS;
+    s.run(t + 2_000);
+    // The re-run's read (`Replica`'s feed below `kept_from`), from the kick.
+    for f in s1.0..to.0 {
+        assert!(s.nodes[3].entries_spilled(Frame(f)).is_some(), "frame {f} doesn't read back");
+    }
+    assert_held_places(&s, s1, s2, to, "once the re-run read the frames back");
+}
+
 /// (The split-on-proof item) A `Remove{k, Split}` from an admin takes k out as a kick does, and every member's
 /// `Kicked` carries its reason, so each tells it as a split; the removed member's own fold says so too.
 #[test]

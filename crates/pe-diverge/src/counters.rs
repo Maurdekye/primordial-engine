@@ -16,6 +16,10 @@ pub struct Counters {
     /// Step 2 or 3: worlds taken (asked of pe-app's history fetch), and those that failed.
     pub takes: u64,
     pub takes_failed: u64,
+    /// (Recovery finding 3) Automatic takes withdrawn before they went, or while they waited for their bound: the
+    /// episode ended, or its group changed, on the tick that decided them. One that never went isn't in `takes`; one
+    /// that was already waiting still is.
+    pub takes_withdrawn: u64,
     /// Failed takes decided again after their back-off (a standing `TakeFailed`).
     pub take_retries: u64,
     /// Step 3's self-checks run, and those that failed: the physics self-test, or a late action this machine knows it

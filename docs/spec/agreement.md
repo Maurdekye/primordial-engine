@@ -67,6 +67,28 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   their place, as at a member whose bound had them in effect already, so a bound only ever changes timing (a kicked
   player re-admitted below the stamp is an ordinary rejoin). `submit` refuses an own entry stamped past the bound (`SubmitError::StampAhead`). Tests:
   node_tests/stamp_ahead.rs (red before: an entry 15 s ahead was in effect at its frame on arrival).
+- **A readmitted member's chain goes on past what it wrote while out** (the full review's recovery finding 1, at main
+  3bdefa438). The member filter holds an entry whose author isn't a member at its place, and a readmitted member's
+  later entries on the same chain are served. The replica's frame signatures name heads, and a head's seq names every
+  seq below it, so the held places look like holes (entries missing below a head), and every later signature waited
+  on them for the rest of the chain's history: the pairs never compared again. So the node declares the places it
+  holds, by chain and seq (`EntrySource::held_on`, beside `voided_on`), and the replica counts each as a filled place,
+  place by place (a held or void place never stands in for a missing one elsewhere on the chain, and a place both void
+  and held counts once). The places are kept as ranges, past the held frames' trim. They are set and cleared wherever
+  the filter judges a frame for the replica: in memory; at the link of an entry stamped below what the node keeps (a
+  dark member's backlog, or what lies below a base taken while its author was out, judged by the base's own table); and
+  at a re-run's read of the spill (a late kick holds entries served and trimmed before it came). A late `Admit` below
+  the kept frames leaves the marks of trimmed frames until the re-run it starts reads them; the replica signs nothing
+  above that change meanwhile. A re-base clears them with the fold and judges the frames again. **What remains** [I]: a
+  base taken after the `Admit` but before the author's first entry above it. Its table has the author as a member and
+  its heads stop before the kick, so what the author wrote while out reads as missing. Those entries lie below the
+  base, so they raise `BelowBase` as any late entry there does, and the history fetch's base below them has the author
+  out; until it lands, or if no member serves one, that machine signs nothing above them. Tests: node_tests/remove.rs
+  (`the_places_a_readmitted_member_s_chain_holds_are_declared_and_outlive_the_trim`, `a_dark_member_s_backlog_...`,
+  `a_base_taken_while_a_member_is_out_...`, `a_late_kick_below_the_kept_frames_...`), pe-app sim.rs
+  (`members_go_on_comparing_past_what_a_readmitted_member_wrote_while_out`, real nodes and replicas), pe-replica
+  restore.rs (`a_held_entry_below_a_readmitted_member_s_head_is_no_hole_and_signing_goes_on`, red on main: nothing
+  signed past the held place, a stale hole at 30 s; `a_held_entry_served_after_all_...`).
 - **Memory follows the disk: the trim** (pe-log trim ticket; world-chunks' log-trim design, reviewed by
   @engine-architect and @fable-reviewer; @coordinator-opus's rulings). Measured on main b0d28545b: 120 entries a
   second per author, about 760 B each in memory, so a member grew by about n x 330 MB an hour; nothing was ever freed.

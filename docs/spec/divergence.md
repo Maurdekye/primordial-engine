@@ -67,7 +67,8 @@ Marks: **[V]** verified in the repository or the named record; **[R]** a user ru
   digest and two roots, desynced from that frame (`since`, k) until a later frame matches. The last frame they were in
   step is j.
 - **Episode:** from this machine's first desynced pair until it has none (4).
-- **Group:** present members in step with each other at or above the latest `since` of my pairs (4.3).
+- **Group:** present members every pair of whom is in step at or above the latest `since` of my pairs, each pair at a
+  frame of its own (4.3).
 - **Settled frame (h):** the frame below which no honest entry still arrives; records below it are final (replica.md
   14.1). No machine is a host, and there is no shared "now" (the user's engine facts, 2026-11-30).
 - **Line:** the history a session's members share; a world branched or rejoined starts another (9.6).
@@ -464,6 +465,16 @@ the replay evidence, section 6), then decides, in this order:
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
    pairs.
+   - **Every pair directly** [R, the user's pairwise rule; the full review's recovery
+     finding 2, at main 3bdefa438]: in a group, every pair is in step at or above that `since`, each pair at a frame of
+     its own (A-B at 240, B-C at 360 and A-C at 480 make a group of three). A in step with B and B with C, with A-C
+     unknown, catching up, desynced or in step only below it, is no group of three: the largest groups are A-B and B-C,
+     tied. The groups are the largest such sets (maximal cliques), so a member may be in two (A with E, and A in A-B-C:
+     A-B-C is still the single largest group, without E); mine is the largest I'm in. An incomplete chain isn't dropped
+     to promote a smaller group: A-B-C as a chain beside E-F leaves three groups of two, so no single largest group.
+     pe-diverge finds them by Bron-Kerbosch over bit sets, each qualifying pair read once, at most about 18 groups
+     under the 8-member cap. Before the fix a walk followed chains of matches, so D took A-B-C's world on A-B and B-C
+     alone.
    - **The odd one out:** nobody is in step with me, and there is exactly one largest group, of two or more. I take
      that group's world, asking my desynced peers in it first. Not while a present member's pair with me is still
      undecided (none of desynced, in step at or above that `since`, or catching up: its signature in flight): the
@@ -480,6 +491,16 @@ the replay evidence, section 6), then decides, in this order:
      (`Standing::Tied`) with a player's choice open [@fable-reviewer's item 3, ruled].
    - **In the single largest group:** it stands, with no choice. Every member I differ from alone: their machines take
      ours (`Standing::Majority`). Another group of two or more: its players may take ours (`Standing::Larger`).
+
+**A take whose reason is gone** [the full review's recovery finding 3, at main 3bdefa438]. pe-app runs pe-diverge's
+tick before it hands over the tick's pairs, so a recheck that ends this tick counts its cure; the tick may then decide
+on last tick's view. So each automatic take (the odd one out, a failed self-check, a late action this machine couldn't
+apply) carries its reason, and the new pairs check it before the driver drains it: once the episode ends, or the odd one
+out's group isn't the single largest any more (I'm in step with someone now, say), the take is withdrawn (counted in
+`takes_withdrawn`, not `takes`, with no rung 2 started) and an episode still under way decides again next tick. A take
+the driver already holds whose reason goes reads no longer wanted (`take_wanted`): pe-app drops it while it waits for
+its bound (`withdraw_take`, no failed take counted); a fetch already asking runs on, as when the episode ends. A
+player's choice is never withdrawn here.
 
 **Standing.** A standing episode runs nothing and is shown (pe-app's notice and health; @gnosarium-ux's design).
 `Diverge::take_world(peer)` is a player's choice, open only in `Choice`, `Tied`, or after a failed take, never for a
@@ -2214,7 +2235,13 @@ pub fn merge(base: &Root, ours: &Line, theirs: &Line, rules: &Rules, replica: &m
   module that failed to build or never came, standing, and deciding again once it comes; a late action this machine
   couldn't apply taking a world and refusing image asks for it, found before or while standing; a failed automatic
   take retried until it cures; a member taking refusing an ask for its own world; a peer leaving ending with no cure;
-  pairs of two others opening nothing.
+  pairs of two others opening nothing. The full review's recovery findings 2 and 3: a chain of matches (A-C absent,
+  unknown, catching up, desynced, or in step only below the desync) taking no world, every pair in step at its own
+  frame a group, a pair against lone members the single largest, a member in step with one of a group not in it, a
+  chain beside a pair no single largest group, and in step with one who is in step with my peer a tie; a take decided
+  on the tick its episode ends withdrawn (no rung 2, the recheck still counted, and a new episode deciding afresh),
+  one whose group changed on its deciding tick withdrawn and decided again, a waiting take whose group changed no
+  longer wanted and withdrawn with no failed take, and a player's choice never withdrawn.
 - pe-replica `restore.rs`: a recheck joined by a late entry reports no change; a recheck alone folds once a tick and
   leaves no vouching gap; its `Twin` leaves the late-entry terms as they were.
 - `tests/kinds.rs` (real replicas, real frame signatures): every kind of state damaged after a frame in step is cured

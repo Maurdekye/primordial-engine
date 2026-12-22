@@ -33,6 +33,9 @@ pub struct ChainMark {
     pub entry: EntryRef,
     /// How many entries of this chain were stepped: `seq` when none is missing below it (relative to the base).
     pub count: u64,
+    /// The seq of the first entry stepped on this chain (relative to the base): the seqs from the base's head up to it
+    /// were not stepped.
+    pub first: u64,
     /// The digest of every stepped entry of this chain, in seq order.
     pub digest: Hash,
 }
@@ -42,12 +45,16 @@ pub struct ChainMark {
 pub struct Vector {
     base: Option<Hash>,
     chains: BTreeMap<ChainId, ChainMark>,
+    /// (The full review's recovery finding 1) Per chain, the seqs skipped between two stepped entries, as inclusive
+    /// ranges in seq order: exactly which places a hole leaves out, so the replica can ask the source about each one
+    /// (void, or held by the member filter) rather than trade one place for another by count. Usually empty.
+    gaps: BTreeMap<ChainId, Vec<(u64, u64)>>,
 }
 
 impl Vector {
     /// The vector of the state an import installed with root `root`: no entry stepped since.
     pub fn based_on(root: Hash) -> Vector {
-        Vector { base: Some(root), chains: BTreeMap::new() }
+        Vector { base: Some(root), chains: BTreeMap::new(), gaps: BTreeMap::new() }
     }
 
     /// The import root this vector counts from, or `None` from frame 0 of the world.
@@ -60,6 +67,12 @@ impl Vector {
         self.chains.get(chain)
     }
 
+    /// The seqs skipped between `chain`'s stepped entries, as inclusive ranges in seq order (not those below its first
+    /// stepped entry: [`ChainMark::first`]).
+    pub fn gaps(&self, chain: &ChainId) -> &[(u64, u64)] {
+        self.gaps.get(chain).map_or(&[], Vec::as_slice)
+    }
+
     /// Every chain's mark, by chain id.
     pub fn chains(&self) -> impl Iterator<Item = (&ChainId, &ChainMark)> {
         self.chains.iter()
@@ -69,14 +82,21 @@ impl Vector {
     pub fn fold_frame(&mut self, frame: Frame, mut stepped: Vec<(ChainId, u64, EntryRef)>) {
         stepped.sort_unstable_by_key(|&(chain, seq, _)| (chain, seq));
         for (chain, seq, entry) in stepped {
-            let (count, prev) = self.chains.get(&chain).map_or((0, None), |m| (m.count, Some(m.digest)));
+            let last = self.chains.get(&chain).copied();
+            let (count, prev) = last.map_or((0, None), |m| (m.count, Some(m.digest)));
+            if let Some(m) = last
+                && seq > m.seq.saturating_add(1)
+            {
+                self.gaps.entry(chain).or_default().push((m.seq + 1, seq - 1));
+            }
+            let first = last.map_or(seq, |m| m.first);
             let mut h = Hasher::new(VECTOR);
             h.write_u8(u8::from(prev.is_some()));
             if let Some(prev) = prev {
                 h.write_hash(&prev);
             }
             h.write_u64(frame.0).write_u64(seq).write_hash(&entry.0);
-            self.chains.insert(chain, ChainMark { seq, entry, count: count + 1, digest: h.finish() });
+            self.chains.insert(chain, ChainMark { seq, entry, count: count + 1, first, digest: h.finish() });
         }
     }
 
@@ -103,6 +123,21 @@ mod tests {
         y.fold_frame(Frame(4), vec![(a, 2, id(2)), (b, 1, id(3)), (a, 1, id(1))]);
         assert_eq!(x, y);
         assert_eq!(x.chain(&a).map(|m| (m.seq, m.count)), Some((2, 2)));
+    }
+
+    /// (Recovery finding 1) The places a hole leaves out are known exactly: below the first stepped entry, and between
+    /// stepped ones.
+    #[test]
+    fn a_vector_knows_which_seqs_its_holes_leave_out() {
+        let (a, b) = (ChainId(Hash([1; 32])), ChainId(Hash([2; 32])));
+        let mut x = Vector::default();
+        x.fold_frame(Frame(4), vec![(a, 2, id(2)), (a, 3, id(3)), (b, 1, id(9))]);
+        x.fold_frame(Frame(9), vec![(a, 6, id(6))]);
+        x.fold_frame(Frame(12), vec![(a, 8, id(8)), (b, 2, id(10))]);
+        let m = x.chain(&a).unwrap();
+        assert_eq!((m.first, m.seq, m.count), (2, 8, 4));
+        assert_eq!(x.gaps(&a), &[(4, 5), (7, 7)]);
+        assert!(x.gaps(&b).is_empty());
     }
 
     #[test]

@@ -5336,10 +5336,19 @@ impl Sim {
                 None => self.stats.unsent += out.len() as u64,
             }
         }
-        // A take waiting for its bound goes once pe-diverge no longer takes (the episode ended or moved on: @fable-
-        // reviewer's item 6).
-        let taking = self.diverge.as_ref().is_some_and(|d| d.d.taking());
-        let waiting = self.take_waiting.take().filter(|_| taking);
+        // A take waiting for its bound goes only while pe-diverge still wants it: not once the episode ended or moved
+        // on (@fable-reviewer's item 6), nor once its reason is gone on the newest pairs (the group that made this
+        // machine the odd one out changed: the full review's recovery finding 3), when pe-diverge decides again. A
+        // take decided this tick was already checked against this tick's pairs before `step` handed it over.
+        let wanted = self.diverge.as_ref().is_some_and(|d| d.d.take_wanted());
+        let waiting = self.take_waiting.take();
+        if waiting.is_some()
+            && !wanted
+            && let Some(d) = &mut self.diverge
+        {
+            d.d.withdraw_take(now);
+        }
+        let waiting = waiting.filter(|_| wanted);
         if let Some((from, at_least)) = take.or(waiting) {
             self.start_take(from, at_least, p, now, false);
         }
@@ -10106,6 +10115,9 @@ pub(crate) mod tests {
         fn voided_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
             self.inner.voided_on(chain, after, through)
         }
+        fn held_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+            self.inner.held_on(chain, after, through)
+        }
         fn horizon(&self) -> Option<Frame> {
             self.inner.horizon()
         }
@@ -12166,6 +12178,121 @@ pub(crate) mod tests {
             let pairs = sim.agree.pair_states();
             let out: Vec<_> = pairs.iter().filter(|p| !matches!(p.state, pe_seams::PairState::InStep { .. })).collect();
             assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+        }
+    }
+
+    /// (The full review's recovery finding 1, the readmission gap, through real nodes and replicas) A, C and B play;
+    /// A kicks B at 5 s and admits it again at 5.5 s, on scripted time. B hears neither until 6 s (its links from both
+    /// are dark from 4.9 s), so it goes on writing on its one chain: what it wrote between the two is held at A and C,
+    /// and what it wrote after is served above it. A and C go on comparing: their newest frame in step is near the end,
+    /// not the last one before the held entries, and nothing went stale past `T_join` (30 s). Red on main: the pair
+    /// falls behind at the held place and never compares again.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn members_go_on_comparing_past_what_a_readmitted_member_wrote_while_out() {
+        use pe_agree::Node;
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(29, 3);
+        let ids = [keys.key(0), keys.key(1), keys.key(2)];
+        let [a, c, b] = ids;
+        let mut members = ids.to_vec();
+        members.sort();
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in ids {
+            for to in ids.into_iter().filter(|to| *to != from) {
+                hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+            }
+        }
+        let ms = |t: i64| HostTime(t * 1_000_000);
+        hub.dark
+            .lock()
+            .expect("the dark windows")
+            .extend([((a, b), (ms(4_900).0, ms(6_000).0)), ((c, b), (ms(4_900).0, ms(6_000).0))]);
+        let kick = pe_seams::Remove { key: b, reason: pe_seams::RemoveReason::Admin }.encode().to_vec();
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(ms(5_000), kick), (ms(5_500), admit)].into_iter().collect();
+        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+        let mut sims: Vec<Sim> = Vec::new();
+        for (i, me) in ids.into_iter().enumerate() {
+            let node = Node::new(
+                crate::genesis::world_node(line, members.clone(), genesis.clone()),
+                Box::new(keys.signer(i)),
+                Box::new(keys.clone()),
+                HostTime(0),
+            )
+            .with_spill(Box::new(spill_log()));
+            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
+            let inner =
+                crate::world::ball_pit_threaded(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
+            sims.push(
+                Sim::new(
+                    Box::new(node),
+                    Box::new(counted(inner)),
+                    clock.clone(),
+                    Arc::new(FrameSlot::new()),
+                    Budget::new(RATE),
+                )
+                .with_local(me, keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+                .with_transport(Box::new(Port::new(me, hub.clone())), if me == a { hook.take() } else { None })
+                .with_linked(members.iter().copied().filter(|k| *k != me).collect())
+                .with_diverge(pe_diverge::Config::default(), None)
+                .expect("pe-diverge"),
+            );
+        }
+        let end = 45 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for sim in &mut sims {
+                let _ = sim.tick(now).expect("ticked");
+            }
+        }
+        let w = written.lock().expect("the written entries").clone();
+        let [(_, kicked), (_, admitted)] = w[..] else { panic!("A wrote the kick and the Admit: {w:?}") };
+        // B's one chain, of which A and C hold the places it wrote between the two.
+        let (chain, wrote) = sims[2].local_head().expect("B's chain");
+        let at_ac = |sim: &Sim| {
+            let pairs = sim.agree.pair_states();
+            pairs.iter().find(|p| (p.a, p.b) == (a.min(c), a.max(c))).map(|p| p.state).expect("A-C's state")
+        };
+        // The newest frame a pair can have compared: a signature frame (every 120) goes out once the rollback window (at
+        // most 60 frames) has passed it, so it can be a little over 3 s back at any moment.
+        let recent = |at: Frame| at.0 + 4 * hz > end;
+        for (who, sim) in [("A", &sims[0]), ("C", &sims[1])] {
+            let held = pe_seams::EntrySource::held_on(&*sim.agree, &chain, 0, wrote);
+            let sigs = sim.replica.sig_counts();
+            println!(
+                "readmission row, {who}: kick {kicked:?}, Admit {admitted:?}, {held} held of B's {wrote} entries; A-C {:?}; \
+                 stale holes {}; B removed {:?}",
+                at_ac(sim),
+                sigs.stale_holes,
+                sims[2].removed()
+            );
+            assert!(sim.agree.present().contains(&b), "{who} counts B present again");
+            match at_ac(sim) {
+                pe_seams::PairState::InStep { at } => {
+                    assert!(recent(at), "{who}: A and C last compared at {at:?}, of {end}")
+                }
+                other => panic!("{who}: A and C don't compare past B's held entries: {other:?}"),
+            }
+            assert_eq!(sigs.stale_holes, 0, "{who}: a held place went stale as a hole");
+            // Last, so that a build that marks nothing held fails on what it does to A and C.
+            assert!(held > 0, "{who} holds nothing B wrote while out: the row tests nothing");
+        }
+        if sims[2].removed().is_none() {
+            for (who, sim) in [("A", &sims[0]), ("C", &sims[1]), ("B", &sims[2])] {
+                let pairs = sim.agree.pair_states();
+                let out: Vec<_> = (pairs.iter())
+                    .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if recent(at)))
+                    .collect();
+                assert!(out.is_empty(), "{who}'s pairs not comparing at the end: {out:?}");
+            }
         }
     }
 

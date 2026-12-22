@@ -412,6 +412,9 @@ impl EntrySource for Coalesced<'_> {
     fn voided_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
         self.inner.voided_on(chain, after, through)
     }
+    fn held_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        self.inner.held_on(chain, after, through)
+    }
     // The history below the floor (S2 v1.15): forwarded, or the replica would see the provided defaults. Never above
     // a change held back: the horizon says every entry below it is known, and the replica keeps history from its tail
     // only, so a horizon that passed a held change would let the tail pass it before the replica hears of it, and the

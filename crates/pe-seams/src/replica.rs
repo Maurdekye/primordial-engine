@@ -321,6 +321,17 @@ pub trait EntrySource {
         let _ = (chain, after, through);
         0
     }
+    /// (The full review's recovery finding 1) How many entries of `chain` with a seq in `after..=through`, on the path
+    /// it serves, the member filter holds and so doesn't serve (an author not a member at the entry's place: written
+    /// while it was removed, say), while the chain goes on past them. Like [`EntrySource::voided_on`], the replica
+    /// counts each as a filled place, not a hole, place by place: a frame signature above an entry a readmitted member
+    /// wrote while it was out is signed. Unlike a void it can change: a later `Admit` stamped below it serves it, and
+    /// the source then reports a change from its stamp (no record above an unresolved change is signed). A source keeps
+    /// this for as long as it can still serve the chain past it, beyond its frame's trim. The default holds none.
+    fn held_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
+        let _ = (chain, after, through);
+        0
+    }
     /// (S2 v1.34, the hostile-hole item's part 2) What this source's predicted path holds at `seq` of the chain
     /// `chain` by `author` ([`PathAt`]). A chain is hash-linked, so the path's entry at one seq pins the whole path
     /// below it: [`EntrySource::entries_past_from`]'s reader keeps the id at its cursor, and when the answer there

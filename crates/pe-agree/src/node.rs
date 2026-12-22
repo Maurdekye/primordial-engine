@@ -740,6 +740,21 @@ pub struct Node {
     /// (M2 F6 E, `EntrySource::voided_on`) Per chain, the seqs this node declared void and never serves (back-stamped),
     /// so the replica counts them as filled places in the chain, not holes. Few: one per bad entry.
     void_seqs: BTreeMap<pe_seams::ChainId, BTreeSet<u64>>,
+    /// (The full review's recovery finding 1; `EntrySource::held_on`) Per chain, the seqs of the entries on its linked
+    /// path the member filter holds as last judged (an author not a member at the entry's place), so the replica counts
+    /// them as filled places, not holes, under the chain's later served entries (a readmitted member's). Set and
+    /// cleared wherever the filter judges a frame for the replica ([`Node::note_held`]): in memory, linked below
+    /// `kept_from` (a long dark member's backlog, or what a base taken while the author was out lies above), and read
+    /// back from the spill by a re-run (a late kick below `kept_from` holds entries served and trimmed before; hence
+    /// the `RefCell`, as the read is `&self`). Kept past the frame's trim: a chain goes on past them long after.
+    ///
+    /// A late `Admit` below `kept_from` serves entries whose frames are trimmed: their marks stand until the re-run
+    /// reads those frames. That hides nothing: the `Admit` is a change from its stamp, and the replica signs no record
+    /// above an unresolved change, so by the time it signs again the re-run has read them.
+    ///
+    /// Cleared with the fold at a re-base, which judges every frame linked past the base's heads again. Ranges, so its
+    /// size and a count go by the times an author was out, not by what it wrote meanwhile.
+    held_seqs: std::cell::RefCell<BTreeMap<pe_seams::ChainId, SeqRanges>>,
     /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
     /// and arrival time: taken in first at the next tick, under its budget.
     ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
@@ -1317,6 +1332,7 @@ impl Node {
         // (The trim) The floors and checkpoints the range jobs read from are re-set below (@engine-architect).
         self.range_jobs.clear();
         self.held_at.clear();
+        self.held_seqs.get_mut().clear();
         self.rejudge_from = None;
         self.view_by_frame.clear();
         self.final_by_frame.clear();
@@ -1529,6 +1545,7 @@ impl Node {
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
+            held_seqs: std::cell::RefCell::default(),
             ingest_queue: std::collections::VecDeque::new(),
             queued_seqs: BTreeMap::new(),
             receive_times: ReceiveTimes::default(),
@@ -3225,6 +3242,10 @@ impl Node {
             v.retain(|e| seen.insert(e.id()));
             self.order(&mut v);
             let folded = self.fold_frame(f, &v);
+            // (Recovery finding 1) What links here is never judged in a view, and a base's re-run never reads below the
+            // base: its held places are marked now, by the fold (below the base, the base's own table).
+            let (served, held) = members_only(&self.fold, self.cfg.first_phase, f, v);
+            self.note_held(&served, &held);
             if changed || folded {
                 self.changed_from = Some(self.changed_from.map_or(f, |c| c.min(f)));
             }
@@ -3591,6 +3612,8 @@ impl Node {
     /// reported [`AgreeEvent::Held`] once; one held before and served now is reported [`AgreeEvent::Served`].
     fn member_filter(&mut self, f: Frame, v: Vec<SignedEntry>) -> Vec<SignedEntry> {
         let (served, held) = members_only(&self.fold, self.cfg.first_phase, f, v);
+        self.note_held(&served, &held);
+        let held: Vec<(EntryRef, MemberKey)> = held.into_iter().map(|(id, author, _, _)| (id, author)).collect();
         let was = self.held_at.remove(&f).unwrap_or_default();
         for (id, author) in &held {
             if !was.iter().any(|(w, _)| w == id) {
@@ -3610,6 +3633,26 @@ impl Node {
             self.held_at.insert(f, held);
         }
         served
+    }
+
+    /// (Recovery finding 1) A judgement of the member filter, for `held_on`: a place held now is marked, one served now
+    /// is not (judged again: a late `Admit` below it, or another branch's entry served at its seq).
+    fn note_held(&self, served: &[SignedEntry], held: &[HeldEntry]) {
+        let mut seqs = self.held_seqs.borrow_mut();
+        for (_, _, chain, seq) in held {
+            seqs.entry(*chain).or_default().insert(*seq);
+        }
+        if seqs.is_empty() {
+            return;
+        }
+        for e in served {
+            if let Some(r) = seqs.get_mut(&e.entry.chain) {
+                r.remove(e.entry.seq);
+                if r.is_empty() {
+                    seqs.remove(&e.entry.chain);
+                }
+            }
+        }
     }
 
     /// A fork at `seq` of chain `key`, after `prev` (M2 F4b, the design note's 5.4): if the prediction went down a
@@ -5475,8 +5518,11 @@ impl EntrySource for Node {
             self.spill_misses.set(self.spill_misses.get() + 1);
             return None;
         };
-        // Served by the member filter, as at or above `kept_from` (M2 F4b): a re-run from here never steps a held one.
-        Some(members_only(&self.fold, self.cfg.first_phase, frame, self.with_pending(frame, v)).0)
+        // Served by the member filter, as at or above `kept_from` (M2 F4b): a re-run from here never steps a held one,
+        // so its places are marked as the re-run learns of them (recovery finding 1).
+        let (served, held) = members_only(&self.fold, self.cfg.first_phase, frame, self.with_pending(frame, v));
+        self.note_held(&served, &held);
+        Some(served)
     }
 
     /// (S2 v1.28) Below `kept_from`: the frame's entries still in memory, final ones not trimmed yet, those the hold
@@ -5562,6 +5608,18 @@ impl EntrySource for Node {
             return 0;
         }
         self.void_seqs.get(chain).map_or(0, |s| s.range(after + 1..=through).count() as u64)
+    }
+
+    fn held_on(&self, chain: &pe_seams::ChainId, after: u64, through: u64) -> u64 {
+        if through <= after {
+            return 0;
+        }
+        let held = self.held_seqs.borrow();
+        let Some(held) = held.get(chain) else { return 0 };
+        // A place both void and held (an author's fork: one branch's entry back-stamped, the other's held) is one place,
+        // counted by `voided_on`.
+        let void = self.void_seqs.get(chain).into_iter().flat_map(|v| v.range(after + 1..=through));
+        held.count(after + 1, through) - void.filter(|q| held.contains(**q)).count() as u64
     }
 
     fn path_id(&self, chain: &pe_seams::ChainId, author: &MemberKey, seq: u64) -> pe_seams::PathAt {
@@ -6353,16 +6411,68 @@ fn back_stamped(
     before.is_some_and(|h| e.entry.stamp < h)
 }
 
+/// An entry the member filter holds: its id, author, chain and seq.
+type HeldEntry = (EntryRef, MemberKey, pe_seams::ChainId, u64);
+
+/// A set of seqs kept as inclusive ranges, by each one's first seq: none touch or overlap.
+#[derive(Debug, Default)]
+struct SeqRanges(BTreeMap<u64, u64>);
+
+impl SeqRanges {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The range holding `seq`, if one does.
+    fn range_of(&self, seq: u64) -> Option<(u64, u64)> {
+        self.0.range(..=seq).next_back().map(|(a, b)| (*a, *b)).filter(|(_, b)| seq <= *b)
+    }
+
+    fn contains(&self, seq: u64) -> bool {
+        self.range_of(seq).is_some()
+    }
+
+    fn insert(&mut self, seq: u64) {
+        if self.contains(seq) {
+            return;
+        }
+        // Joined with the range ending just below it and the one starting just above it.
+        let below = seq.checked_sub(1).and_then(|q| self.range_of(q));
+        let above = seq.checked_add(1).and_then(|q| self.0.remove(&q));
+        self.0.insert(below.map_or(seq, |(a, _)| a), above.unwrap_or(seq));
+    }
+
+    fn remove(&mut self, seq: u64) {
+        let Some((a, b)) = self.range_of(seq) else { return };
+        self.0.remove(&a);
+        if a < seq {
+            self.0.insert(a, seq - 1);
+        }
+        if seq < b {
+            self.0.insert(seq + 1, b);
+        }
+    }
+
+    /// How many of `from..=to` it holds.
+    fn count(&self, from: u64, to: u64) -> u64 {
+        if to < from {
+            return 0;
+        }
+        let first = self.range_of(from).map_or(from, |(a, _)| a);
+        self.0.range(first..=to).map(|(a, b)| (*b).min(to) - (*a).max(from) + 1).sum()
+    }
+}
+
 /// The member filter's judgement (M2 F4b): of frame `f`'s entries `v`, in order, those whose author is a member at
-/// the entry's place in `fold` (served), and the ids and authors of the rest (held). A first-phase entry is judged
-/// against the table at `f`, any other against the table just before its place, as the world applies them.
+/// the entry's place in `fold` (served), and the ids, authors, chains and seqs of the rest (held). A first-phase entry
+/// is judged against the table at `f`, any other against the table just before its place, as the world applies them.
 fn members_only(
     fold: &pe_seams::Membership,
     first: fn(&SignedEntry) -> bool,
     f: Frame,
     v: Vec<SignedEntry>,
-) -> (Vec<SignedEntry>, Vec<(EntryRef, MemberKey)>) {
-    let mut held: Vec<(EntryRef, MemberKey)> = Vec::new();
+) -> (Vec<SignedEntry>, Vec<HeldEntry>) {
+    let mut held: Vec<HeldEntry> = Vec::new();
     let mut served = Vec::with_capacity(v.len());
     for e in v {
         let author = e.entry.author;
@@ -6371,10 +6481,39 @@ fn members_only(
         if member {
             served.push(e);
         } else {
-            held.push((e.id(), author));
+            held.push((e.id(), author, e.entry.chain, e.entry.seq));
         }
     }
     (served, held)
+}
+
+#[cfg(test)]
+mod seq_ranges_tests {
+    /// The ranges answer as a plain set does, whatever the order of inserts and removes, and none touch.
+    #[test]
+    fn seq_ranges_count_as_a_set_does() {
+        let mut r = super::SeqRanges::default();
+        let mut set = std::collections::BTreeSet::new();
+        let mut x = 7u64;
+        for _ in 0..4_000 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let q = 1 + (x >> 33) % 40;
+            // Two inserts to a remove, so runs form and split.
+            if (x >> 50) % 3 < 2 {
+                r.insert(q);
+                set.insert(q);
+            } else {
+                r.remove(q);
+                set.remove(&q);
+            }
+            let (a, b) = (1 + (x >> 40) % 40, 1 + (x >> 45) % 40);
+            let want = if a <= b { set.range(a..=b).count() as u64 } else { 0 };
+            assert_eq!(r.count(a, b), want, "{a}..={b} of {r:?}");
+            assert_eq!((r.contains(a), r.is_empty()), (set.contains(&a), set.is_empty()), "{a} of {r:?}");
+            let runs: Vec<(u64, u64)> = r.0.iter().map(|(a, b)| (*a, *b)).collect();
+            assert!(runs.iter().all(|(a, b)| a <= b) && runs.windows(2).all(|w| w[0].1 + 1 < w[1].0), "{r:?}");
+        }
+    }
 }
 
 #[cfg(test)]
