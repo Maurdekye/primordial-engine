@@ -2287,7 +2287,14 @@ impl MemberHook {
         let missing: Vec<(MemberKey, Vec<SocketAddr>)> = members
             .iter()
             .filter(|k| **k != self.me && **k != DEV_MEMBER && !self.linked.contains(k))
-            .filter_map(|k| self.book.get(k).filter(|a| !a.is_empty()).map(|a| (*k, a.clone())))
+            .map(|k| {
+                // Where it was introduced too: what it lists may be only its addresses at home.
+                let mut addrs = self.book.get(k).cloned().unwrap_or_default();
+                let met = self.met.addrs.get(k).into_iter().flatten();
+                addrs.extend(met.filter(|a| self.book.get(k).is_none_or(|b| !b.contains(a))));
+                (*k, addrs)
+            })
+            .filter(|(_, addrs)| !addrs.is_empty())
             .collect();
         for (peer, addrs) in missing {
             self.command(Command::Connect { peer, addrs });
@@ -3456,6 +3463,23 @@ mod tests {
         assert!(crate::domains::joined_now().contains(&id), "joined now while the session runs");
         drop(hook);
         assert!(!crate::domains::joined_now().contains(&id), "and not once it has ended");
+    }
+
+    /// (@ticket:primordial-engine/players-in-a-group-can-fail-to-connect-directly-n) The welcome lists B only at its
+    /// address at home, which never answers; the member that welcomed D introduced B where it is reached. The mesh dials
+    /// it there too. Red before: it dialled the listed address alone.
+    #[test]
+    fn the_mesh_dials_a_listed_member_where_it_was_introduced_too() {
+        let (d, mut b, mut hook, _node) = awaiting_donor(false);
+        hook.book.insert(b.me, vec!["192.0.2.8:24642".parse().unwrap()]);
+        hook.met.keep(b.me, &b.addrs);
+        hook.tick_mesh(&[d.me, b.me]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !b.handle.events().iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == d.me)) {
+            assert!(Instant::now() < until, "D never dialled B where it was introduced");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(hook.book[&b.me].len(), 1, "the book, and so the welcomes D sends, hold what B lists");
     }
 
     /// (@shader-lang) An import longer than [`MESH_FOR`]: the mesh and the addresses D was told outlast it, and once D's

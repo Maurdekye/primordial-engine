@@ -107,6 +107,10 @@ struct Net {
     stray: Vec<(SocketAddr, SocketAddr)>,
     /// A bottleneck on every direction, or none (unthrottled).
     shaper: Option<Shaper>,
+    /// Addresses behind a home router: a packet gets in only from an address they sent to in the last 30 s.
+    nat: Vec<SocketAddr>,
+    /// When a node last sent from one address to another: what a router in `nat` remembers.
+    sent: BTreeMap<(SocketAddr, SocketAddr), HostTime>,
 }
 
 /// A serialising bottleneck with a drop-tail queue, per direction. Rates count IP bytes, as a shaper does
@@ -163,6 +167,8 @@ impl Net {
             late_1rtt: None,
             stray: Vec::new(),
             shaper: None,
+            nat: Vec::new(),
+            sent: BTreeMap::new(),
         }
     }
 
@@ -213,6 +219,10 @@ impl Net {
             let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.flight).into_iter().partition(|f| f.0 <= now);
             self.flight = later;
             for (_, from, to, bytes) in due {
+                let open = self.sent.get(&(to, from)).is_some_and(|t| now.0 - t.0 <= 30_000_000_000);
+                if self.nat.contains(&to) && !open {
+                    continue;
+                }
                 if let Some(j) = self.nodes.iter().position(|n| n.addr == to) {
                     let local = now.plus_nanos(self.nodes[j].skew);
                     self.nodes[j].core.handle_datagram(local, from, &bytes);
@@ -223,6 +233,7 @@ impl Net {
             let arrive = now.plus_nanos(self.delay_ms * 1_000_000);
             for i in 0..self.nodes.len() {
                 while let Some(tx) = self.nodes[i].core.poll_transmit() {
+                    self.sent.insert((self.nodes[i].addr, tx.to), now);
                     if self.dead.contains(&tx.to) {
                         self.swallowed += tx.bytes.len();
                     } else {
@@ -1374,6 +1385,71 @@ fn two_joiners_that_become_members_at_once_link_up() {
     assert!(net.up(b, kd) && net.up(d, kb), "B and D: {:?} / {:?}", net.nodes[b].life, net.nodes[d].life);
 }
 
+/// C is a member up with A, and B, behind a home router, joins through A. A's welcome names C only at `lan`, as C's own
+/// game lists itself: its address at home, which never answers B. pe-app's mesh is stood in for: B dials the missing C
+/// at its listed address every 2 s for 60 s (6.7). `c_nat`: C is behind a router of its own. How long after B is in it
+/// and C are both up with each other, in milliseconds, within 90 s.
+fn a_joiner_meets_a_member_listed_at_home(c_nat: bool) -> Option<u32> {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+    let b = net.add(2, "10.0.0.2:4433", false, "pe 0.1");
+    net.nat.push(net.nodes[b].addr);
+    if c_nat {
+        net.nat.push(net.nodes[c].addr);
+    }
+    let lan: SocketAddr = "192.168.1.20:4433".parse().unwrap();
+    net.dead.push(lan);
+    let (ka, kb, kc) = (net.nodes[a].key, net.nodes[b].key, net.nodes[c].key);
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[c].core.dial(now, &inv);
+    net.run(200);
+    net.admit_all(a);
+    net.admit_all(c);
+    net.run(200);
+    assert!(net.up(a, kc) && net.up(c, ka), "A and C are up");
+    let now = net.now;
+    net.nodes[b].core.dial(now, &inv);
+    net.run(200);
+    let members = vec![(ka, vec![net.nodes[a].addr]), (kc, vec![lan])];
+    let w = Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members, agree: vec![] };
+    let now = net.now;
+    net.nodes[a].core.admit(now, kb, &w);
+    net.run(200);
+    assert!(net.up(b, ka), "B is in through A");
+    net.nodes[b].core.set_member(true);
+    for i in [a, b, c] {
+        let others = [ka, kb, kc].into_iter().filter(|k| *k != net.nodes[i].key).collect();
+        net.nodes[i].core.set_clock_members(others);
+    }
+    for step in 0..900u32 {
+        if step < 600 && step % 20 == 0 {
+            let now = net.now;
+            net.nodes[b].core.dial_member(now, kc, &[lan]);
+        }
+        net.admit_all(b);
+        net.admit_all(c);
+        net.run(100);
+        if net.up(b, kc) && net.up(c, kb) {
+            return Some(step * 100);
+        }
+    }
+    None
+}
+
+/// (@ticket:primordial-engine/players-in-a-group-can-fail-to-connect-directly-n) A's introduction names C at the address
+/// A sees it at, which works for B, while B is already dialling the one C lists. B takes it, so the two link and hear
+/// each other, whether C's port is open or both sit behind routers that let answers in. Red before: B dropped it.
+#[test]
+fn a_joiner_takes_an_introduction_while_it_dials_the_member_s_listed_address() {
+    for c_nat in [false, true] {
+        let up = a_joiner_meets_a_member_listed_at_home(c_nat);
+        println!("C behind a router: {c_nat}; B and C up after {up:?} ms");
+        assert!(up.is_some_and(|ms| ms <= 3_000), "C behind a router: {c_nat}: {up:?}");
+    }
+}
+
 #[test]
 fn a_link_degraded_long_after_joining_stays_open() {
     // @design-reviewer's High on v1: `T_welcome` covers only the way to the first Up, so a blip 11 s in leaves the
@@ -1493,6 +1569,32 @@ fn a_members_rendezvous_records_dial_one_set_per_key_within_the_bounds() {
     let s = strays(&net, a);
     assert!(s.len() <= 64, "{} addresses dialled", s.len());
     assert!(faulted(&net.nodes[a], "too many rendezvous"), "{:?}", net.nodes[a].life);
+}
+
+/// C, a member up with A, introduces one key ten times, at 16 new addresses each: A adds the new ones to those it is
+/// dialling, and never has more than 64 such dials.
+#[test]
+fn a_member_naming_one_key_at_ever_new_addresses_stays_within_the_dial_bound() {
+    let mut net = Net::new();
+    let a = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+    let inv = net.invite(a);
+    let now = net.now;
+    net.nodes[c].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.admit_all(c);
+    net.run(100);
+    let ka = net.nodes[a].key;
+    let k = pe_seams::MemberKey(Identity::from_seed(&[99; 32]).public());
+    for i in 0..10u8 {
+        net.nodes[c].core.testing_send_record(&ka, rendezvous(k, &nowhere(1 + i, 16)));
+        net.run(30);
+    }
+    net.run(300);
+    let s = strays(&net, a);
+    assert!(s.len() > 16 && s.len() <= 64, "{} addresses dialled", s.len());
+    assert!(!faulted(&net.nodes[a], ""), "{:?}", net.nodes[a].life);
 }
 
 /// A QUIC packet's destination connection ID, and its source ID if it has a long header.

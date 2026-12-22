@@ -1122,8 +1122,11 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
   holds them, at most `R_rdv`, and takes them once the welcome is in (1.20, @shader-lang) [V:
   `an_introduction_that_overtakes_the_welcome_is_no_fault`].
 - **Its bounds,** so a member can't turn others into amplifiers:
-  - one set of dials per key: a key I'm connected to or already dialling is skipped (two members may introduce
-    the same pair, so this is not a fault);
+  - one dial per address of a key: a key I'm connected to is skipped, and so is an address I'm already dialling it
+    at (two members may introduce the same pair, so this is not a fault). The other addresses are dialled beside those
+    under way: a joiner is always dialling the ones its welcome lists when the introduction arrives, and those are
+    often only the member's addresses at home, while the introduction names the one that works [V:
+    `a_joiner_takes_an_introduction_while_it_dials_the_member_s_listed_address`];
   - at most `N_rdv_dials` mesh and rendezvous dials (addresses) queued or under way at once; past that, the
     rest of a record is dropped;
   - more than `R_rdv` records from one peer within `T_rdv` is a protocol fault, dropped ones included.
@@ -1153,7 +1156,8 @@ the other side of a 2-player split reads to split in turn. (pe-net `presence.rs`
   - **A new member dials any member it is missing** (1.19; 5.4's "the joiner connects to any it was missing"). For
     `MESH_FOR` (60 s) from when its own fold first names members, however long its import took, and every `MESH_GAP`
     (2 s), it dials each member on its list whose link
-    hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`). pe-net skips a member
+    hasn't come up, with no token, as the welcome's dials are (pe-net's `Command::Connect`), at the addresses it lists and
+    at those it was introduced at while this machine joined. pe-net skips a member
     whose connection is live, held or being dialled. This covers a first dial refused before that member knew of
     the join: its hold ran out first. The member then takes it as a member's dial, or holds it until it is one.
   - **Before the first image**, the joiner retries missing links to the keys in its checked welcome.

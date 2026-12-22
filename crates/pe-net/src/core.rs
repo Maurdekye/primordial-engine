@@ -2470,15 +2470,17 @@ impl Core {
                     }
                     return;
                 }
-                // One set of dials per key: a key I'm connected to or already dialling is skipped (two members may
-                // both introduce the same pair, so it isn't a fault). At most `MAX_RDV_DIALS` dials wait at once.
-                if key == me || self.live(&key) || self.dialling(&key) || self.presence.is_removed(&key) {
+                // A key I'm connected to is skipped (two members may both introduce the same pair, so it isn't a fault),
+                // and so is an address I'm already dialling it at. Not the others: a joiner is always dialling what its
+                // welcome lists, which may be only the member's addresses at home, and the introduction names the one
+                // that works. At most `MAX_RDV_DIALS` dials wait at once.
+                if key == me || self.live(&key) || self.presence.is_removed(&key) {
                     return;
                 }
                 let room = MAX_RDV_DIALS.saturating_sub(self.pending_dials());
-                for a in addrs.into_iter().take(room) {
-                    self.dials.push((now, a, key, Vec::new()));
-                }
+                let new: Vec<SocketAddr> =
+                    addrs.into_iter().filter(|a| !self.dialling_at(&key, *a)).take(room).collect();
+                self.dials.extend(new.into_iter().map(|a| (now, a, key, Vec::new())));
                 self.dirty = true;
             }
             lane @ 0..=4 => {
@@ -2581,6 +2583,17 @@ impl Core {
                 .conns
                 .values()
                 .any(|c| !c.closed && c.peer.is_none() && matches!(&c.role, Role::Dialler { pin } if pin == key))
+    }
+
+    /// A dial to `key` at `addr` is queued or under way.
+    fn dialling_at(&self, key: &PeerId, addr: SocketAddr) -> bool {
+        self.dials.iter().any(|d| d.2 == *key && d.1 == addr)
+            || self.conns.values().any(|c| {
+                !c.closed
+                    && c.peer.is_none()
+                    && matches!(&c.role, Role::Dialler { pin } if pin == key)
+                    && c.q.remote_address() == addr
+            })
     }
 
     /// Dials that have no invite or reply behind them (the mesh and rendezvous), queued or under way.
