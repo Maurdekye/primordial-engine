@@ -16441,18 +16441,19 @@ pub(crate) mod tests {
     /// so after 120 s away, past `keep_s`, neither can re-run member 2's entries from before what it keeps. On v0.1.3
     /// no cut holding them went final and confirmations stopped for the session. On M2 member 2 holds `h` while it is
     /// silent ([`assert_the_silent_member_holds_h`]), and after the return members 0 and 1 lack history no member
-    /// keeps: that is any desync (@engine-architect's F6 ruling, "no keeper is any desync"). Each reads both its pairs
-    /// out of sync, and pe-diverge takes member 2's world for it. Every member ends in step, publishing to the present,
-    /// with nothing voided or lost; member 2, which lacks nothing, takes no world. Before the harness gave the members'
-    /// image verifier ([`absence_run`]), every image offered failed its signature check and members 0 and 1 stayed at
-    /// 179. [V, release, switch e7c5eba7b] Each of members 0 and 1: a recheck that changed nothing and a self-check
-    /// that failed (it knows it lacks entries), then three takes of member 2's world, the first two refused `NotHeld`
-    /// while member 2 was still re-running its own 120 s from its entry log (its confirmations back 2,313 frames after
-    /// the return), each followed by a standing back-off, and the third imported: rung 2's cure. In step again by
-    /// frame 11,640.
+    /// keeps. Each takes member 2's world for it, once member 2 has re-run its own 120 s and signs again. Every member ends
+    /// in step in the same world, publishing to the present, with nothing voided or lost; member 2, which lacks nothing,
+    /// takes no world.
+    ///
+    /// Which of two ways takes it is a matter of timing. The lost re-run's catch-up asks from the return on. Until M3 A8 every
+    /// ask of it was refused while member 2's 120 s were on their way, so both members compared roots first, read
+    /// both their pairs out of sync, and pe-diverge took the world: 29 s out of step. Since a returner goes on on a new chain
+    /// (1c-2), and signs its live world while a merge runs (1c-1), the catch-up's second ask mostly gets it before a root is
+    /// compared, and that member is never told it is out of sync. [V, release, linux: both members so in one run, member 1 in
+    /// another, where member 0 went by the desync; the roots equal in both.]
     #[test]
     #[ignore = "release only: 5 min of three ball-pit members"]
-    fn with_no_entry_log_on_the_on_time_members_120_s_away_is_a_desync_cured_by_the_returner_s_world() {
+    fn with_no_entry_log_on_the_on_time_members_120_s_away_each_takes_the_returner_s_world() {
         let a = Absence { spill: vec![false, false, true], ..spilled_absence(120.0, 3.0, 60.0) };
         let run = absence_reported(&a);
         assert_the_silent_member_holds_h(&run, a.dark);
@@ -16463,15 +16464,15 @@ pub(crate) mod tests {
                 "member {i}: didn't settle and publish to the present: {m:?}"
             );
             assert!(m.rerun.lost_since.is_none() && !m.rerun.under_way, "member {i}: {m:?}");
+            let caught_up = m.catchups - m.catchups_failed;
             if i < 2 {
-                assert!(
-                    m.diverged == 2 && m.cured_by_take >= 1,
-                    "member {i}: both pairs desynced, cured by a world taken: {m:?}"
-                );
+                assert!(m.cured_by_take + caught_up >= 1, "member {i}: took no world for what it lacks: {m:?}");
             } else {
-                assert!(m.damaged == 0, "member 2 lacks nothing, so it takes no world: {m:?}");
+                assert!(m.damaged == 0 && m.catchups == 0, "member 2 lacks nothing, so it takes no world: {m:?}");
             }
         }
+        let roots: Vec<_> = run.members.iter().map(|m| m.check_root).collect();
+        assert!(roots[0].is_some() && roots.iter().all(|r| *r == roots[0]), "not one world: {roots:?}");
         assert!(run.back.is_some(), "member 0's settling never came back: {run:?}");
     }
 
