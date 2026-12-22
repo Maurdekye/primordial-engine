@@ -878,6 +878,10 @@ impl WorldModel for PeWorld {
         PhysicsSettings { rate: s.rate, gravity: s.gravity, origin: s.origin }
     }
 
+    fn physical_players(&self) -> bool {
+        self.world.settings().player_kind == pe_world::PlayerKind::Physical
+    }
+
     fn snapshot(&self, final_frame: Frame) -> Option<Arc<dyn Any + Send + Sync>> {
         Self::snapshot_of(&self.world, final_frame)
     }

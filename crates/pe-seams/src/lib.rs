@@ -54,7 +54,8 @@ pub use agree::{
 };
 pub use entry::{Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank};
 pub use frames::{
-    CATCHING_UP_PERIODS, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest, sig_interval,
+    CATCHING_UP_PERIODS, OwnFeet, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest,
+    sig_interval,
 };
 pub use gov::{
     ADMIT, Admit, GovState, GovVerdict, MAX_MEMBERS, REMOVE, ROLE_ADMIN, Remove, RemoveReason, VOTER, Voter,

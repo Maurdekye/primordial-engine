@@ -581,6 +581,12 @@ pub trait WorldModel: Send {
     }
     fn settings(&self) -> PhysicsSettings;
 
+    /// Whether this world's players are physics-based (world-model.md 6.6, config item 9), instead of walked by the
+    /// mover ([`crate::players`]). The same for a world's whole life, on every machine in it.
+    fn physical_players(&self) -> bool {
+        false
+    }
+
     // what the frame view draws (S5)
 
     /// What the frame view draws, once per publication (S5): every object with something to draw, and (S5 v1.16, for

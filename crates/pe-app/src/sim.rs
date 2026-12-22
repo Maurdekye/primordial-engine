@@ -443,6 +443,12 @@ pub struct SimStats {
     pub sig_unrecorded: u64,
     pub sig_dropped: u64,
     pub sig_wrong_set: u64,
+    /// This member's own feet moved by a re-step after they were shown (`pe_seams::OwnFeet`): how often by more than
+    /// 1 mm, how often by more than 5 cm, and the farthest and the sum, mm. Each is a snap the player sees.
+    pub feet_corrections: u64,
+    pub feet_corrections_large: u64,
+    pub feet_correction_max_mm: u64,
+    pub feet_correction_total_mm: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes
     /// no rollback line, so these and the log's `voids:` line are its only trace (@diverge-eng, K4's
@@ -4385,6 +4391,10 @@ impl Sim {
         let sigs = self.replica.sig_counts();
         (self.stats.sig_unrecorded, self.stats.sig_dropped, self.stats.sig_wrong_set) =
             (sigs.unrecorded, sigs.dropped, sigs.wrong_set);
+        let feet = self.replica.own_feet();
+        (self.stats.feet_corrections, self.stats.feet_corrections_large) = (feet.corrections, feet.large);
+        (self.stats.feet_correction_max_mm, self.stats.feet_correction_total_mm) =
+            ((feet.max_m * 1000.0).round() as u64, (feet.total_m * 1000.0).round() as u64);
         let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
         self.stats.rerun_age_max_ms = self.stats.rerun_age_max_ms.max(age_ms);
         match verdict {
@@ -5097,7 +5107,10 @@ impl Sim {
                 if let (Some(body), Some((st, m))) = (body, self.last_move)
                     && st == stamp
                 {
-                    let sample = local::move_sample(&m);
+                    let mut sample = local::move_sample(&m);
+                    if self.replica.physical_players() {
+                        sample = local::steadied(sample, l.moved.as_ref());
+                    }
                     let thinned = thin && l.moved.is_some_and(|last| last.jumps == sample.jumps);
                     if let Some(log) = &mut self.move_log {
                         log.record(now, stamp, !thinned, &sample);

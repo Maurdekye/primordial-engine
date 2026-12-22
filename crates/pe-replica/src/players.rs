@@ -11,13 +11,16 @@
 //!   floor since the last frame, turned by the heading; and the row's one-shot jump. The mover walks each body in id
 //!   order, treating as absent every hand and what the body's owner holds ([`ignored`]), and shoving nothing by its
 //!   own hands ([`own_hands`]). Other players are walls to it (the friend test of 11-27, superseding 3a).
+//! - **A physics-based player** (a world whose players are, [`WorldModel::physical_players`]) is a dynamic body instead:
+//!   the same input drives its legs (pe-physics `drive_player`), and the step moves it, so its row gets the pose the
+//!   write-back reads after the step. What it holds pulls on it ([`crate::hands`]).
 //! - **The rig** ([`rig`]) is where the tracking space stands so that the player's tracked head is over its feet: the
 //!   feet less the head's offset over the floor, turned by the heading. It is drawing, never simulation, so it uses
 //!   the standard library's trig; pe-app turns its hands into the body's frame with the same function
 //!   ([`turn`]), so its hands and its view agree to the bit on one machine.
 
-use pe_physics::{MoverInput, PLAYER, PhysicsWorld, PlayerParams, walk_axes};
-use pe_seams::{HeadView, MemberKey, ObjectId, Offset, Pos, RigTransform};
+use pe_physics::{JointKey, LEGS, MoverInput, PLAYER, PhysicsError, PhysicsWorld, PlayerParams, Pose, walk_axes};
+use pe_seams::{Hasher, HeadView, MemberKey, ObjectId, Offset, Pos, RigTransform};
 
 use crate::world::{ClaimRow, HandRow, PlayerRow};
 
@@ -34,18 +37,32 @@ pub const VOID_DEPTH: f64 = 30.0;
 
 /// Put player `body` back at `feet` (relative to the domain's origin), at rest: the player is removed and added
 /// again, so its velocity, ground, coyote time and press buffer start over, as a new body's do. The hands follow
-/// their moved body as from any teleport (crate::hands).
-pub fn respawn(physics: &mut PhysicsWorld, body: ObjectId, feet: [f64; 3]) -> Result<(), pe_physics::PhysicsError> {
+/// their moved body as from any teleport (crate::hands). A physics-based player is moved instead, whole: with its hands
+/// and what it holds, its state a new one's.
+pub fn respawn(physics: &mut PhysicsWorld, body: ObjectId, feet: [f64; 3]) -> Result<(), PhysicsError> {
+    if physics.is_legged_player(body) {
+        return physics.place_legged_player(body, feet, &PLAYER);
+    }
     physics.remove_body(body)?;
     physics.add_player(body, feet, &PLAYER)
 }
 
+/// The key of the joint that is a physics-based player `body`'s legs, for as long as it lives.
+pub fn legs_key(body: ObjectId) -> JointKey {
+    let mut h = Hasher::new("pe-replica.legs");
+    h.write_u128(body.to_u128());
+    let bytes = h.finish().0;
+    JointKey(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")))
+}
+
 /// Bring the players in line with the world model's player rows, before a frame's moves: a player for every row, at
-/// its feet when it is new, and none for a body the rows no longer list. `rows` is [`WorldModel::players`], in id
-/// order. Returns the number of refused physics calls (faults, replica.md 3.1).
+/// its feet when it is new, physics-based in a world of such players (`physical`,
+/// [`WorldModel::physical_players`]), and none for a body the rows no longer list. `rows` is [`WorldModel::players`],
+/// in id order. Returns the number of refused physics calls (faults, replica.md 3.1).
 ///
 /// [`WorldModel::players`]: crate::world::WorldModel::players
-pub fn sync(physics: &mut PhysicsWorld, rows: &[PlayerRow], origin: Pos) -> u64 {
+/// [`WorldModel::physical_players`]: crate::world::WorldModel::physical_players
+pub fn sync(physics: &mut PhysicsWorld, rows: &[PlayerRow], origin: Pos, physical: bool) -> u64 {
     let gone: Vec<ObjectId> = physics
         .player_objects()
         .filter(|&id| rows.binary_search_by_key(&id, |r| r.body).is_err())
@@ -58,7 +75,13 @@ pub fn sync(physics: &mut PhysicsWorld, rows: &[PlayerRow], origin: Pos) -> u64 
     }
     for r in rows {
         if !physics.has_body(r.body) {
-            faults += u64::from(physics.add_player(r.body, (r.feet - origin).0, &PLAYER).is_err());
+            let feet = (r.feet - origin).0;
+            let added = if physical {
+                physics.add_legged_player(r.body, feet, &PLAYER)
+            } else {
+                physics.add_player(r.body, feet, &PLAYER)
+            };
+            faults += u64::from(added.is_err());
         }
     }
     faults
@@ -94,8 +117,11 @@ pub(crate) fn move_all(
     let mut grounds = Vec::with_capacity(rows.len());
     for row in rows {
         let input = MoverInput { hands: own_hands(row, hands, origin), ..input(row, &PLAYER) };
-        let ignore = ignored(row, hands, claims);
-        let moved = physics.move_player(row.body, &input, &ignore, &PLAYER, dt);
+        let moved = if physics.is_legged_player(row.body) {
+            drive(physics, row, &input, hands, claims, dt)
+        } else {
+            physics.move_player(row.body, &input, &ignored(row, hands, claims), &PLAYER, dt)
+        };
         grounds.push((row.body, physics.player_ground(row.body)));
         let back = match &moved {
             Ok(pose) if pose.position[1] < -VOID_DEPTH => respawn_point(),
@@ -117,6 +143,22 @@ pub(crate) fn move_all(
         }
     }
     Moved { faults, poses, grounds }
+}
+
+/// A physics-based player's frame: its legs set for the step. Its pose is where the room-scale step left it, for the
+/// step to move, so this frame's hands are placed on the body as it stands now.
+fn drive(
+    physics: &mut PhysicsWorld,
+    row: &PlayerRow,
+    input: &MoverInput,
+    hands: &[HandRow],
+    claims: &[ClaimRow],
+    dt: f32,
+) -> Result<Pose, PhysicsError> {
+    let every: Vec<ObjectId> = hands.iter().map(|h| h.hand).collect();
+    let held: Vec<ObjectId> = claims.iter().filter(|c| c.member == row.owner).map(|c| c.object).collect();
+    physics.drive_player(row.body, legs_key(row.body), input, &every, &held, &PLAYER, &LEGS, dt)?;
+    physics.pose(row.body)
 }
 
 /// One frame's move for `row` (world-model.md 8.2): the stick in world axes at up to `params.max_walk`, the head's

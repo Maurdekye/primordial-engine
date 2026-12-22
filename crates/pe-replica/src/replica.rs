@@ -1759,6 +1759,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// (M2 F1) Signature frames passed without a record (heads that couldn't be made absolute), records dropped for a
     /// root that can't be had, and `root_of_set` answers refused for a state whose heads aren't the set asked for.
     sig_counts: SigCounts,
+    /// The local member's feet at the newest frame stepped, and what re-steps of that frame moved them
+    /// ([`Self::note_own_feet`]).
+    own_feet: (Option<(Frame, Pos)>, pe_seams::OwnFeet),
     /// (M2 F6 E) The holes counted stale ([`Self::stale_holes`]).
     stale_holes: Vec<(ChainId, u64, u64, Frame)>,
     /// (M2 F1) Per signature frame the live history stepped into, its state's absolute heads there, the newest
@@ -2330,6 +2333,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             import_root: None,
             chain_authors: BTreeMap::new(),
             sig_counts: SigCounts::default(),
+            own_feet: Default::default(),
             stale_holes: Vec::new(),
             sig_heads: BTreeMap::new(),
             sig_signed: BTreeMap::new(),
@@ -7933,7 +7937,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // A previewed hand's body: driven to where a step of its pose and the coast since would have left it, and
         // given that coast's velocity after the step (below).
         let mut coasting = Vec::new();
-        if live && !self.body_targets.is_empty() {
+        // A physics-based player's hands ride its body and take no preview (crate::hands).
+        if live && !self.body_targets.is_empty() && !self.world.physical_players() {
             let hz = f64::from(self.rate.hz());
             for h in &mut hands {
                 if let Some(&(stamp, end, at, d)) = self.body_targets.get(&h.hand)
@@ -7975,13 +7980,18 @@ impl<W: WorldModel> ReplicaImpl<W> {
             respawn,
             hands: hands.clone(),
             inputs: hands::SyncInputs {
+                owners: if self.world.physical_players() {
+                    hands::player_bodies(&self.world.players())
+                } else {
+                    Vec::new()
+                },
                 claims: self.world.claims(),
                 physical: self.world.physical(),
                 gravity: self.world.settings().gravity,
             },
         });
         let grab_ns = probe.then_some(&mut scan_ns);
-        let (faults, reaches) =
+        let (faults, holds) =
             hands::sync(&self.world, &mut self.physics, &hands, self.origin, self.rate, f, grab_ns, &mut self.passes);
         self.faults += faults;
         let inner = (digest_ns - d_hands) + (scan_ns - s_hands);
@@ -8024,7 +8034,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.masked.as_deref_mut().expect("checked").note(crate::l4mask::Violation::Refused, f);
             }
         }
-        self.faults += u64::from(self.physics.step_holding(self.dt, &reaches).is_err());
+        self.faults += u64::from(holds.step(&mut self.physics, self.dt).is_err());
         if let Some(m) = self.masked.as_deref_mut() {
             // Growth (piece 5): each parked body a would-link names, and each the replaced history coupled with the
             // reach in this step, joins.
@@ -8303,6 +8313,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.live.insert(next, root);
                 self.keep_live_transfer();
             }
+            self.note_own_feet(next);
             self.reached = self.reached.max(next);
         }
         // With a probe that tracks bodies (`costs::probe_bodies`), every body's digest after this step, to compare
@@ -8557,7 +8568,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.physics.parked().is_some() {
             rows.retain(|r| !self.physics.is_parked(r.body));
         }
-        let mut faults = players::sync(&mut self.physics, &rows, self.origin);
+        let physical = self.world.physical_players();
+        // A masked chase follows holds by their hand's body, and a physics-based player's are on its own: such a world's
+        // jobs run whole until the reach follows them (A4's piece P4).
+        if physical && let Some(m) = self.masked.as_deref_mut() {
+            m.note(crate::l4mask::Violation::Refused, self.frame);
+        }
+        let mut faults = players::sync(&mut self.physics, &rows, self.origin, physical);
         if rows.is_empty() {
             return faults;
         }
@@ -8582,6 +8599,30 @@ impl<W: WorldModel> ReplicaImpl<W> {
             "the awake set isn't the awake bodies"
         );
         awake.into_iter().filter(|id| !hands::is_hand(hands, *id) && kept(id)).collect()
+    }
+
+    /// Keep the local member's feet at the newest frame the live line has stepped, and count how far a re-step of that
+    /// frame moved them ([`pe_seams::OwnFeet`]): the snap the player sees. A respawn or a teleport heard late counts,
+    /// as it is one. Called for `at`, before `reached` moves.
+    fn note_own_feet(&mut self, at: Frame) {
+        if at < self.reached {
+            return;
+        }
+        let Some(me) = self.config.local else { return };
+        let feet = self.world.players().into_iter().find(|r| r.owner == me).map(|r| r.feet);
+        let (last, counts) = &mut self.own_feet;
+        if let (Some((f, was)), Some(now)) = (*last, feet)
+            && f == at
+        {
+            let by = (now - was).0.iter().map(|c| c * c).sum::<f64>().sqrt();
+            if by > 1.0e-3 {
+                counts.corrections += 1;
+                counts.large += u64::from(by > 0.05);
+                counts.max_m = counts.max_m.max(by);
+                counts.total_m += by;
+            }
+        }
+        *last = feet.map(|p| (at, p));
     }
 
     /// Step 7: every body that moved writes its pose into the world model, in id order. A body awake before or after
@@ -10851,6 +10892,14 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn sig_counts(&self) -> SigCounts {
         ReplicaImpl::sig_counts(self)
+    }
+
+    fn physical_players(&self) -> bool {
+        self.world.physical_players()
+    }
+
+    fn own_feet(&self) -> pe_seams::OwnFeet {
+        self.own_feet.1
     }
 
     /// The modules its world names (S2 v1.18), from the world model.

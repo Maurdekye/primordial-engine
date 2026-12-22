@@ -42,7 +42,7 @@ use bytes::Bytes;
 
 use crate::agree::{ChainHead, Cut, CutRef, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
-use crate::frames::{SigCounts, SigPoint};
+use crate::frames::{OwnFeet, SigCounts, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
@@ -1101,6 +1101,19 @@ pub trait Replica: Send {
     /// ordinary session; pe-app reports them. Default: none (a replica without signatures).
     fn sig_counts(&self) -> SigCounts {
         SigCounts::default()
+    }
+
+    /// (S2 v1.38) Whether the world's players are physics-based (world-model.md 6.6, config item 9), instead of walked
+    /// by the mover: the same for a world's whole life, on every machine in it. pe-app steadies such a player's head
+    /// before it sends it. Default: walked, or no players.
+    fn physical_players(&self) -> bool {
+        false
+    }
+
+    /// (S2 v1.38) How late input moved the local member's own body after it was shown ([`OwnFeet`]). Default: never (a
+    /// replica without players).
+    fn own_feet(&self) -> OwnFeet {
+        OwnFeet::default()
     }
 
     /// (S2 v1.16, v0.1.3 P5) This machine's late-entry re-runs (replica.md, P5): the running job's progress, if one

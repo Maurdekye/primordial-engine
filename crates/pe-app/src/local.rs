@@ -301,6 +301,25 @@ pub fn move_sample(m: &MoveInput) -> MoveSample {
     }
 }
 
+/// How far a physics-based player's sent head may trail the tracked one, m ([`steadied`]).
+pub const HEAD_SLACK: f32 = 0.005;
+
+/// `sample` with its head trailing the real one by at most [`HEAD_SLACK`]: it stays where the `last` sample sent had it,
+/// and once the real head is farther, follows it by the excess alone. A sway of up to twice that across sends one place;
+/// a lean, however slow, moves it as smoothly as the head. A tracked head never quite rests, and each move of it steps a
+/// physics-based player's body, which wakes the pile it stands on, so without this no pile would sleep under a player.
+/// Nothing the player sees moves by it: the rig stands where the sample's head is over the feet, so the view is that
+/// place plus where the real head is now, and the hands' poses are sent relative to the same sample's head. Others see
+/// the head up to that far from where it is.
+pub fn steadied(mut sample: MoveSample, last: Option<&MoveSample>) -> MoveSample {
+    let Some(last) = last else { return sample };
+    let off = [0usize, 1, 2].map(|i| sample.head_pos[i] - last.head_pos[i]);
+    let far = off.iter().map(|c| c * c).sum::<f32>().sqrt();
+    let follow = if far > HEAD_SLACK { 1.0 - HEAD_SLACK / far } else { 0.0 };
+    sample.head_pos = [0usize, 1, 2].map(|i| last.head_pos[i] + off[i] * follow);
+    sample
+}
+
 /// A hand's pose in its body's frame (`BodyHand`): its rig-frame position less the head's offset over the floor,
 /// turned by the heading, and its rotation turned by the heading, with the grip clamped and the grasp as decided.
 /// The turn is pe-replica's ([`pe_replica::players::turned`]), the one the view's rig uses, so the hand pe-world places
@@ -736,6 +755,49 @@ fn normalized(q: [f32; 4]) -> Option<[f32; 4]> {
 mod tests {
     use super::*;
     use pe_seams::{HandSource, Pos, RigPose};
+
+    /// The sent head trails the real one by 5 mm at most: a sway of 8 mm across sends one place from wherever in it the
+    /// head was caught, and a lean of 6 cm/s, or one ten times slower, moves it by no more than the head moves a sample,
+    /// with no jerk at the start, and arrives. A jump of the head arrives too. Nothing else of the sample is held.
+    #[test]
+    fn a_swaying_head_is_held_and_a_lean_moves_it_smoothly() {
+        let head = |x: f32, jumps: u32| MoveSample {
+            stick: [0, 0],
+            stick_yaw: 0,
+            heading: 7,
+            jumps,
+            head_pos: [x, 1.6, 0.0],
+            head_rot: [0.0, 0.0, 0.0, 1.0],
+            tracked: true,
+        };
+        assert_eq!(steadied(head(0.3, 0), None), head(0.3, 0), "the first goes as it is");
+        for caught in [-0.004f32, 0.0, 0.004] {
+            let mut last = head(caught, 0);
+            let mut places = Vec::new();
+            for k in 0..600u32 {
+                let sway = 0.004 * (k as f32 * 0.05).sin();
+                last = steadied(head(sway, k), Some(&last));
+                assert_eq!(last.jumps, k, "the presses as they came");
+                places.push(last.head_pos[0]);
+            }
+            let settled = &places[200..];
+            assert!(settled.iter().all(|x| *x == settled[0]), "caught at {caught}: one place after a swing");
+        }
+        for speed in [0.06f32, 0.006] {
+            let by = speed / 60.0;
+            let mut last = head(0.0, 0);
+            for k in 1..=600 {
+                let real = by * k as f32;
+                let now = steadied(head(real, 0), Some(&last));
+                let step = now.head_pos[0] - last.head_pos[0];
+                assert!((-1.0e-6..=by + 1.0e-6).contains(&step), "{speed} m/s, sample {k}: a step of {step} m");
+                assert!((real - now.head_pos[0]).abs() <= HEAD_SLACK + 1.0e-6, "{speed} m/s, sample {k}");
+                last = now;
+            }
+        }
+        let far = steadied(head(1.0, 0), Some(&head(0.0, 0)));
+        assert!((far.head_pos[0] - 0.995).abs() < 1.0e-6, "{far:?}");
+    }
 
     fn sample(position: [f32; 3], orientation: [f32; 4]) -> HandInput {
         HandInput {
