@@ -2114,8 +2114,8 @@ impl Sim {
         self.refresh_lost_note();
     }
 
-    /// The transport lost a member's link for good (pe-net's `Lost`: it closed with a close, or its redial ran out
-    /// of `T_redial`). With no `Leave` from it in hand, it stays a member; since M2 F6 it holds no join (crate::leave's
+    /// The transport lost a member's link for good (pe-net's `Lost`: it closed with a close, or the
+    /// peer refused a redial). With no `Leave` from it in hand, it stays a member; since M2 F6 it holds no join (crate::leave's
     /// `gone`). It is said closed only once unheard on every path too, and back when heard again or when its redial
     /// still reaches this one ([`Sim::link_up`]); a restarted process can't rechain yet (agreement.md 8). At n = 2
     /// every cut needs its vote, so the session can't go on: either player starts a new one (app.md 4, step 3). At 3
@@ -9801,6 +9801,12 @@ pub(crate) mod tests {
         /// arrives when it ends (or later, if its delay says so), in the order sent, as pe-net's reliable streams
         /// deliver what waited once a dark path returns.
         pub(crate) dark: ByLink<(i64, i64)>,
+        /// Given, a dark window loses what is sent in it, as a real one does: only its first so many bytes a link wait for
+        /// the end, what pe-net keeps to resend ([`pe_net::core::ORPHAN_CAP`]), and no pose. The rest has to be asked for
+        /// again. Not given, all of it waits (the older rows).
+        pub(crate) dark_keeps: Arc<std::sync::Mutex<Option<usize>>>,
+        /// With `dark_keeps`, by link: the bytes waiting, and how many messages were lost.
+        pub(crate) dark_kept: ByLink<(usize, u64)>,
         /// Links kept first in, first out, as pe-net's reliable streams are, by (from, to), each with its latest arrival
         /// so far: a message on one arrives no earlier than the one sent before it. Other links deliver by arrival
         /// time, as the jittered slow-member runs want.
@@ -9885,6 +9891,15 @@ pub(crate) mod tests {
                 && now < until
                 && at >= from
             {
+                if let Some(cap) = *self.hub.dark_keeps.lock().expect("the dark windows' cap") {
+                    let mut kept = self.hub.dark_kept.lock().expect("what waits in the dark");
+                    let (bytes_kept, lost) = kept.entry((self.me, to)).or_default();
+                    if lane == Lane::Pose || *bytes_kept + bytes.len() > cap {
+                        *lost += 1;
+                        return;
+                    }
+                    *bytes_kept += bytes.len();
+                }
                 at = at.max(until);
             }
             if let Some(last) = self.hub.in_order.lock().expect("the in-order links").get_mut(&(self.me, to)) {
@@ -14299,6 +14314,9 @@ pub(crate) mod tests {
     struct CliffSeen {
         /// (M2 F6) Every pair it compares by frame signatures reads in step at the end.
         in_step: bool,
+        /// The oldest frame at which one of its pairs was last compared and in step (`None` unless all are): a pair last
+        /// compared long ago reads in step too.
+        in_step_at: Option<u64>,
         /// (pe-log trim) The entries its chain log holds in memory at the end ([`pe_seams::AgreeStats::log_entries`]),
         /// and its per-entry indexes' ([`pe_seams::AgreeStats::index_entries`]).
         log_entries: usize,
@@ -14410,6 +14428,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         absence_run(&a)
@@ -14443,6 +14462,9 @@ pub(crate) mod tests {
         refuse_catchups: bool,
         /// (S1 finding 3) Given, the dark member goes dark a second time over this window, the same way.
         again: Option<(f64, f64)>,
+        /// (M3 A8, 1b; @diverge-eng) Given, the dark windows lose what is sent in them past this many bytes a link
+        /// ([`Hub::dark_keeps`]), so the return is by range asks, as a real one is. Else everything waits for the end.
+        dark_keeps: Option<usize>,
     }
 
     /// (pe-log trim; @coordinator-opus's v0.2.0 pick) A member's chain log holds about the keep window's entries,
@@ -14468,6 +14490,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_run(&a);
@@ -14505,6 +14528,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_run(&a);
@@ -14545,6 +14569,7 @@ pub(crate) mod tests {
             in_only,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_run(&a);
@@ -14560,6 +14585,80 @@ pub(crate) mod tests {
             assert!(m.diverged == 0 && m.in_step, "{seed_note}: member {i} diverged or isn't in step: {m:?}");
         }
         assert_eq!(run.members[2].damaged, 0, "{seed_note}: member 2 took a world instead of catching up by entries");
+    }
+
+    /// (M3 A8, piece 1b: the measurement owed before a redial with no end) `n` members, the last dark both ways for
+    /// `dark_min` minutes from 5 s in, still playing, then `after_s` seconds with everyone back. Prints what the return
+    /// costs each member: how long until its settled frame is back within a second of the present, the backlog still
+    /// waiting each 10 s after the return, its re-run jobs and swaps, and its longest tick. Asserts that nothing was lost:
+    /// every member settles, every pair is in step, nobody took a world or missed a base, and all hold one world
+    /// ([`CliffSeen::check_root`]), so every entry made in the dark is in it. The window loses what is sent in it past what
+    /// pe-net keeps (@diverge-eng), so most of the backlog comes by range asks. At n = 2 this is also the question of the
+    /// vote's 290 s blackout, whose backlog stayed unfinal (@shader-lang).
+    fn long_absence(n: usize, dark_min: f64, after_s: f64) {
+        let back = 5.0 + dark_min * 60.0;
+        let frames = ((back + after_s) * 60.0) as u64;
+        let run = absence_run(&Absence {
+            n,
+            keep_s: default_keep_s(),
+            dark: (5.0, back),
+            stagger_s: 0.0,
+            frames,
+            cost: None,
+            spill: vec![true; n],
+            body_bytes: None,
+            link_ms: 25,
+            in_only: false,
+            into_dark_ms: None,
+            dark_keeps: Some(pe_net::core::ORPHAN_CAP),
+            refuse_catchups: false,
+            again: None,
+        });
+        let title = format!("{n} members, {dark_min} min dark");
+        for (i, m) in run.members.iter().enumerate() {
+            let waiting: Vec<usize> = m.pending.iter().skip(back as usize).step_by(10).copied().take(60).collect();
+            println!(
+                "{title}: member {i}: settled again {:?} s after the return; longest tick {:?}; waiting each 10 s \
+                 {waiting:?}; re-run {:?}",
+                run.own_back[i].map(|f| f as f64 / 60.0),
+                m.tick_max_after,
+                m.rerun
+            );
+        }
+        for (i, m) in run.members.iter().enumerate() {
+            assert!(m.final_frame + 120 >= frames, "{title}: member {i} didn't settle to the present: {m:?}");
+            assert!(m.in_step && m.diverged == 0, "{title}: member {i} diverged or isn't in step: {m:?}");
+            assert_eq!((m.damaged, m.spill_misses, m.lost_told), (0, 0, 0), "{title}: member {i} lost some: {m:?}");
+            assert!(!m.ever_lost, "{title}: member {i}'s re-run was lost: {m:?}");
+            assert!(m.rerun.job.is_none() && m.rerun.jobs_no_base == 0, "{title}: member {i}'s re-runs: {m:?}");
+            assert_eq!(m.rung_failures, 0, "{title}: member {i}: {m:?}");
+            // Signatures are every 2 s and compared past the rollback window, so a little over 3 s back is as usual.
+            assert!(
+                m.in_step_at.is_some_and(|at| at + 4 * 60 >= frames),
+                "{title}: member {i} last compared a pair at {:?} of {frames}: {m:?}",
+                m.in_step_at
+            );
+        }
+        let roots: Vec<_> = run.members.iter().map(|m| m.check_root).collect();
+        assert!(roots[0].is_some() && roots.iter().all(|r| *r == roots[0]), "{title}: worlds differ: {roots:?}");
+    }
+
+    #[test]
+    #[ignore = "release only, measured: 15 min of three ball-pit members on scripted time"]
+    fn a_member_dark_for_ten_minutes_brings_back_everything_it_did() {
+        long_absence(3, 10.0, 300.0);
+    }
+
+    #[test]
+    #[ignore = "release only, measured: 15 min of two ball-pit members on scripted time"]
+    fn one_of_two_dark_for_ten_minutes_brings_back_everything_it_did() {
+        long_absence(2, 10.0, 300.0);
+    }
+
+    #[test]
+    #[ignore = "release only, measured: 45 min of three ball-pit members on scripted time"]
+    fn a_member_dark_for_thirty_minutes_brings_back_everything_it_did() {
+        long_absence(3, 30.0, 900.0);
     }
 
     #[test]
@@ -14595,6 +14694,7 @@ pub(crate) mod tests {
             refuse_catchups,
             into_dark_ms,
             again,
+            dark_keeps,
             ..
         } = a.clone();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -14602,6 +14702,7 @@ pub(crate) mod tests {
         let members = keys.sorted_keys();
         let line = pe_world::preset::m1_line();
         let hub = Hub::default();
+        *hub.dark_keeps.lock().expect("the dark windows' cap") = dark_keeps;
         let k: Vec<MemberKey> = (0..n).map(|i| keys.key(i)).collect();
         for a in 0..n {
             for b in (0..n).filter(|&b| b != a) {
@@ -14821,9 +14922,15 @@ pub(crate) mod tests {
                 let pairs = sim.pair_states();
                 let in_step =
                     !pairs.is_empty() && pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. }));
+                let compared = pairs.iter().map(|p| match p.state {
+                    pe_seams::PairState::InStep { at } => Some(at.0),
+                    _ => None,
+                });
+                let in_step_at = compared.min().flatten();
                 let told =
                     log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::CannotCatchUp)).count();
                 CliffSeen {
+                    in_step_at,
                     final_frame: slot.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0),
                     diverged: d.desyncs,
                     damaged: d.takes,
@@ -14873,6 +14980,11 @@ pub(crate) mod tests {
              trailed at most {} frames (at frame {})",
             held.0, held.1, live_trail.0, live_trail.1
         );
+        if dark_keeps.is_some() {
+            let kept = hub.dark_kept.lock().expect("what waits in the dark");
+            let by_link: Vec<(usize, u64)> = kept.values().copied().collect();
+            println!("dark window, a link: (bytes kept to resend, messages lost) {by_link:?}");
+        }
         // pe-diverge's whole tally, by member: what each desync, rung and world taken came to.
         for (i, (sim, _, _)) in sims.iter().enumerate() {
             let d = sim.diverge_counters().cloned().unwrap_or_default();
@@ -14931,6 +15043,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         (frames, absence_reported(&a))
@@ -15243,6 +15356,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         // Long enough after the return to see the returner's own confirmations back within the bound.
@@ -17446,6 +17560,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_reported(&a);
@@ -17472,6 +17587,7 @@ pub(crate) mod tests {
             in_only: true,
             refuse_catchups,
             into_dark_ms: Some(into_dark_ms),
+            dark_keeps: None,
             again: None,
         };
         let run = absence_reported(&a);
@@ -17549,6 +17665,7 @@ pub(crate) mod tests {
             in_only: true,
             refuse_catchups: false,
             into_dark_ms: Some(1_700),
+            dark_keeps: None,
             again: Some((80.0, 114.0)),
         };
         let run = absence_reported(&a);
