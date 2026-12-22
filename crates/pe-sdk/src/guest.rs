@@ -341,7 +341,16 @@ impl Ctx<'_, '_> {
         &out[..n]
     }
 
-    /// Create an object from a template component's row (3.3 step 3, the `creates` command; 3.3a (a)).
+    /// How many more objects this script could make in this step, as this system began to run (4.4): what it may make in a
+    /// step, less what it has, and no more than the world has room for. What this run itself makes isn't taken off, and
+    /// what others make before its commands apply isn't known yet. A [`Ctx::create`] or [`Ctx::copy`] past it does
+    /// nothing, without a fault, and the script's author is told. 0 for a system that doesn't declare `creates`.
+    pub fn room(&self) -> u32 {
+        host::room()
+    }
+
+    /// Create an object from a template component's row (3.3 step 3, the `creates` command; 3.3a (a)). One there is no
+    /// room for isn't made ([`Ctx::room`]).
     pub fn create<C: Component>(&mut self, row: &C) -> Result<(), Full> {
         let name = C::NAME.as_bytes();
         // SAFETY: C is a repr(C) component of plain field types; reading its bytes is reading initialized memory
@@ -366,7 +375,8 @@ impl Ctx<'_, '_> {
     /// w]`), every dynamic body of the copy starting with `linear` (m/s) and `angular` (rad/s), in the world frame
     /// (the `creates` command; world-model.md 7.9). Each body spins about its own centre of mass. The copy carries the
     /// script's tag, so the script can destroy it. For now the source must be inert (under a template folder); a
-    /// source that is gone, held or live, or a copy past the world's limits, is refused without a fault.
+    /// source that is gone, held or live, or a copy past the world's limits, is refused without a fault. So is one with more
+    /// objects than there is room for ([`Ctx::room`]).
     pub fn copy(
         &mut self,
         source: ObjectId,
@@ -676,6 +686,17 @@ mod host {
     }
 
     #[cfg(target_arch = "wasm32")]
+    pub fn room() -> u32 {
+        // SAFETY: a host function with this exact signature.
+        unsafe { pe_room() as u32 }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn room() -> u32 {
+        0
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub fn elapsed() -> f32 {
         // SAFETY: a host function with this exact signature.
         unsafe { pe_elapsed() }
@@ -728,6 +749,8 @@ mod host {
         fn pe_local_user(dst: *mut u8);
         #[link_name = "elapsed"]
         fn pe_elapsed() -> f32;
+        #[link_name = "room"]
+        fn pe_room() -> i32;
         #[link_name = "member"]
         fn pe_member(list: u32, index: u32, dst: *mut u8) -> i32;
         #[link_name = "call"]

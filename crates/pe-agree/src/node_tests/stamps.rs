@@ -439,6 +439,7 @@ fn a_signed_wild_announcement_is_bounded_and_overflows_nothing() {
         let mut h = crate::codec::Heads {
             author: s.keys.key(1),
             next: Frame(next),
+            back: Frame(0),
             chains: vec![pe_seams::ChainHead {
                 chain,
                 author: s.keys.key(1),

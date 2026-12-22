@@ -1,0 +1,18 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "1de2766949f03d9d40cb2d7cdbebbc7ae3fbb094",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

@@ -78,7 +78,7 @@ mod tests {
             seq: 3,
             entry: EntryRef(Hash([i as u8; 32])),
         }];
-        let mut h = Heads { author: keys.key(i), next: Frame(next), chains, sig: Signature([0; 64]) };
+        let mut h = Heads { author: keys.key(i), next: Frame(next), back: Frame(0), chains, sig: Signature([0; 64]) };
         h.sig = keys.signer(i).sign(&heads_signing_bytes(LINE, &h));
         h
     }

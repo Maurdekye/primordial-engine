@@ -15,7 +15,8 @@ pub struct Settings {
     /// wasmtime's own stack limit. Set above what the depth meter guarantees, so a script hits the depth meter, a
     /// deterministic fault, before wasmtime's stack check, which depends on the machine's frame sizes.
     pub max_wasm_stack: usize,
-    /// A memory limit per instance; `memory.grow` past it returns -1, the same on every machine.
+    /// A memory limit per instance; `memory.grow` past it returns -1, the same on every machine. A build whose module
+    /// starts with more is refused before it is loaded ([`crate::build::check_module`]).
     pub max_memory: usize,
 }
 
@@ -30,7 +31,11 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { meter: MeterConfig::default(), max_wasm_stack: 8 << 20, max_memory: 64 << 20 }
+        Settings {
+            meter: MeterConfig::default(),
+            max_wasm_stack: 8 << 20,
+            max_memory: pe_world::script::MAX_SCRIPT_MEMORY,
+        }
     }
 }
 
@@ -91,6 +96,10 @@ pub trait Services: Send {
     /// Seconds since the system last ran here, for a local script; `None` faults the call.
     fn elapsed(&self) -> Option<f32> {
         None
+    }
+    /// How many more objects the script could make as the system call began (4.4).
+    fn room(&self) -> u32 {
+        0
     }
     /// [`Services::get`] with each per-player field as a shared script reads it, for a local script.
     fn get_published(&mut self, _: u32, _: [u8; 16], _: &mut [u8], _: &mut i64) -> Result<bool, Fault> {
@@ -228,6 +237,7 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     l.func_wrap(abi::IMPORT_MODULE, "elapsed", |c: Caller<'_, HostState>| {
         Ok(c.data().services.elapsed().ok_or_else(|| HostFault(not_local("elapsed")))?)
     })?;
+    l.func_wrap(abi::IMPORT_MODULE, "room", |c: Caller<'_, HostState>| c.data().services.room() as i32)?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "query_near",
@@ -403,6 +413,11 @@ impl Script {
     /// machine whose own differs never runs the module (6.2 step 3, a build fault).
     pub fn module_hash(&self) -> pe_core::Hash {
         pe_core::Hash::of("pe.logic.module", &self.metered)
+    }
+
+    /// Whether the module asks how many more objects it could make.
+    pub(crate) fn asks_room(&self) -> bool {
+        self.pre.module().imports().any(|i| i.name() == "room")
     }
 
     /// Whether the module imports a function only a local script has ([`abi::LOCAL_IMPORTS`]).
