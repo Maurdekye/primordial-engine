@@ -1241,11 +1241,12 @@ differently into someone's later push. That is the guarantee r5 gave too.
   whole candidate set while recording, even when it stops at the first match. Otherwise B's second claim under the
   same object would refuse the re-apply after the first was put back;
 - it also holds **the settings rows a check compares against** [I, design-reviewer]: the reach and speed limits
-  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, the tombstones table's `TooLarge`,
+  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, `TooManyScripts`, the tombstones table's `TooLarge`,
   `TooDeep`'s depth limit), and the settings and roles rows behind `Protected` and `NoPermission`. If B changed one in the gap, a
   final verdict can differ, and only that row explains it;
-- two reads are **counts**, not objects: the world's shape count (`TooManyShapes`) and the tombstones table's size
-  (`TooLarge` when the table would grow past the record limit) [V, pe-world apply.rs; @world-model]. The read set
+- three reads are **counts**, not objects: the world's shape count (`TooManyShapes`), its number of scripts
+  (`TooManyScripts`, logic.md 4.4) and the tombstones table's size (`TooLarge` when the table would grow past the record
+  limit) [V, pe-world apply.rs; @world-model]. The read set
   names them as counts, and 9.3 treats them separately. pe-world has no per-author claim cap; one added later joins
   them;
 - an entry's **write set** is what it wrote. The report's hints use it (9.3).
@@ -1443,7 +1444,7 @@ refuses; structure is under the same rule as holds and preconditions (9.3, unwit
 
 A put-back object can land inside a body B moved there. Physics separates them in the next step.
 
-**Counts** (`TooManyShapes`, and the tombstones table's `TooLarge`) and **the existence of a W-only object** cannot be
+**Counts** (`TooManyShapes`, `TooManyScripts`, and the tombstones table's `TooLarge`) and **the existence of a W-only object** cannot be
 put back. **The verdict is imposed both ways** [C 11-28]:
 - an entry in both copies that a cap refused in `O` is refused in `W` too, even if B's deletes made room;
 - one a cap let pass in `O` passes in `W`, decided with `O`'s count, even if B's creates filled the cap.

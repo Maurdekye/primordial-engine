@@ -18,8 +18,8 @@ use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
 };
 use crate::script::{
-    AssetId, BuildFailure, MAX_REKEY_ROWS, MAX_SOURCE_BYTES, ModuleRow, PendingCommit, RekeyReport, VoidKind,
-    asset_created, attest_window, check_source,
+    AssetId, BuildFailure, MAX_REKEY_ROWS, MAX_SCRIPTS, MAX_SOURCE_BYTES, ModuleRow, PendingCommit, RekeyReport,
+    VoidKind, asset_created, attest_window, check_source,
 };
 use crate::world::{DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World, WorldError, depth, perm};
 
@@ -89,7 +89,7 @@ pub struct Push {
     pub author: MemberKey,
 }
 
-/// How an edit's count cap is judged (the shape limit, 7.1): by the world, as always, or, in a merge's re-apply in W,
+/// How an edit's count caps are judged (the shape limit, 7.1; the script limit, 7.9): by the world, as always, or, in a merge's re-apply in W,
 /// by O's verdict (`crate::putback`). Not world state: [`World::apply_edit_with`] sets it for one entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Caps {
@@ -104,12 +104,14 @@ pub enum Caps {
 
 impl Caps {
     /// The cap verdict O gave an entry, for its attempts in W: `Refuse` with O's reason if O refused it on a count
-    /// (the shape limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else `Exempt`.
+    /// (the shape limit, the script limit, or `TooLarge`, which the tombstones table's size can decide; 9.3), else
+    /// `Exempt`.
     pub fn of(outcome: &Outcome) -> Caps {
         match outcome {
-            Outcome::Refused { reason: r @ (Reason::TooManyShapes { .. } | Reason::TooLarge { .. }), .. } => {
-                Caps::Refuse(r.clone())
-            }
+            Outcome::Refused {
+                reason: r @ (Reason::TooManyShapes { .. } | Reason::TooManyScripts { .. } | Reason::TooLarge { .. }),
+                ..
+            } => Caps::Refuse(r.clone()),
             _ => Caps::Exempt,
         }
     }
@@ -1078,6 +1080,15 @@ impl World {
             (None, None) => {}
             (Some(m), Some(b)) if m.version == b => {}
             _ => return Err(stale),
+        }
+        // The world's script limit (logic.md 4.4), a count like the shape limit. A merge's re-apply in W takes O's verdict
+        // instead ([`Caps`]), here where O gave it.
+        match &self.caps {
+            Caps::Judge if !self.script_fits(Some(&script)) => {
+                return Err(Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 });
+            }
+            Caps::Refuse(r @ Reason::TooManyScripts { .. }) => return Err(r.clone()),
+            _ => {}
         }
         let (components, modes) = match &row {
             // The same source (a toolchain or SDK change): the same components and declared modes (the live

@@ -2480,7 +2480,8 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     local: version = this entry and op, the author, the source, the hashes, the component ids, `c` = this frame, the
     deadline `D = c + attest_window(source.len, hz)`, the voters at `c` (the governance members now, in
     key order; `q` is the quorum over their count), and the author's own attestation stamped `c` if the author is a
-    voter. Nothing re-keys and nothing runs yet. A second commit to the asset while one is pending is refused
+    voter. Nothing re-keys and nothing runs yet. A new script, shared or local, in a world that already has `MAX_SCRIPTS`
+    (256; logic.md 4.4) is refused `TooManyScripts { limit }`, after the base is judged. A second commit to the asset while one is pending is refused
     `Stale`, with the pending commit's entry as `winner`. The re-key's limits (`MAX_REKEY_ROWS`, the loss rule) are
     judged now, so the author hears at once, and again at activation.
   - **`AttestBuild { script, version, module }`** is a voter's statement that its build of the pending V passed

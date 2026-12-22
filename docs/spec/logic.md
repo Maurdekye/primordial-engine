@@ -882,6 +882,37 @@ M1 runs rustc on source from a trusted second machine on a LAN. rustc on strange
 (file 03, defect 2), which is unbuilt; it is an M3 item, before public worlds. Until then, committing code needs the
 `code` permission, which strangers do not have (Q6) [I].
 
+### 4.4 Limits: what a script may take of every machine
+
+Every machine of a domain runs its scripts, so each limit is judged from what all of them hold, never from what one
+has free, and all of them refuse the same scripts. The numbers are v0.3.0's starting values, together in
+`pe_world::script`, to be raised in a later release if real games need more.
+
+| what | the most | when it is judged |
+|---|---|---|
+| a script's source (4.1a) | 256 KiB (`MAX_SOURCE_BYTES`) | as the commit applies |
+| scripts in a domain | 256 (`MAX_SCRIPTS`) | as the commit applies |
+| a script's memory | 1 MiB (`MAX_SCRIPT_MEMORY`) | when it is built, and as it runs |
+| a script's compiled module | 1 MiB (`MAX_MODULE_BYTES`) | when it is built |
+
+- **The number of scripts** is the assets with a current version, local scripts included, plus the new ones waiting to
+  activate. A new script past it is refused `TooManyScripts { limit }`, and nothing changes. **A new version of a script
+  the domain has always goes through**, and scripts already there are never touched. A first version that was voided
+  gives its place back. A script can't be removed yet, so one nobody uses keeps its place. [V pe-world
+  `tests/script.rs`, `a_full_world_refuses...`]
+- **A script's memory** is its 64 KiB stack, the 256 KiB batch area, its statics, and what it adds while it runs. What it
+  sets aside at the start is in the module's bytes, so every machine refuses the same build (`Refused`, 6.2a item 2), and
+  the author's editor says how much it is and what to do. While it runs, `memory.grow` past the limit gives -1 (5.1).
+  Every script of ours sets aside 384 KiB [V, 28 builds]. A machine keeps a copy of a script's starting memory, so 256
+  scripts take at most 512 MiB, and about 200 MiB at today's size. Memory is only working space: it is wiped every frame.
+- **The compiled module's** limit is on the bytes the build gives, before metering. Our largest script is about 60 KB
+  [V], and 189 KB of ordinary game logic compiled to 264 KB [V `docs/iteration-benchmark.md`]. [V both build limits:
+  pe-logic `tests/build_for_row.rs`, `a_modules_size_and_memory...`, `a_script_that_takes_too_much...`]
+- **After a merge** the number is judged as the world's other counts are (divergence.md 9.3): a returning script past the
+  limit is refused with the reason, in the agreed order, so every machine refuses the same ones and the report names each
+  commit. A script the others' line let in stays, so the merged world can hold more than 256, by fewer than 256 more; it
+  then takes no new ones. [V pe-world `tests/putback.rs`, `a_merge_refuses_the_same_scripts...`]
+
 ## 5. The runtime: wasmtime with Cranelift
 
 ### 5.1 Configuration
@@ -896,7 +927,7 @@ Fixed settings, the same on every machine:
 - wasmtime's own fuel and epoch interruption **off**: metering is in the module (5.2);
 - the wasm features of 5.3, and nothing else;
 - `max_wasm_stack` set above the bound that the depth meter guarantees (5.2);
-- a memory limit per instance through a resource limiter; `memory.grow` past it returns -1, the same on every
+- a memory limit per instance (4.4) through a resource limiter; `memory.grow` past it returns -1, the same on every
   machine;
 - `async_stack_size` at least `max_wasm_stack`: wasmtime refuses the configuration otherwise, even with async off
   [V, pe-logic's tests];

@@ -928,7 +928,8 @@ fn active_tag(snap: &WorldSnapshot, script: &Script, op: u32) -> Result<(pe_sim:
 }
 
 /// The refusals of a change's script ops that need no build, run before `apply` builds (a build can take up to the
-/// 15 s margin): an unknown script, or an attach or detach with no active version to tag.
+/// 15 s margin): an unknown script, a new one in a domain that has no room for it, or an attach or detach with no active
+/// version to tag.
 pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapped> {
     for (i, op) in r.ops.iter().enumerate() {
         let at = r.op_of.get(i).copied().unwrap_or(i as u32);
@@ -937,6 +938,16 @@ pub fn precheck_scripts(r: &Resolved, snap: &WorldSnapshot) -> Result<(), Unmapp
                 if !snap.modules().contains_key(a) && !snap.pending().contains_key(a) =>
             {
                 return Err(refused_at(at, RefusalCode::NotFound, format!("There's no script {}.", asset_text(a))));
+            }
+            ROp::Code { script, .. } => {
+                let known = match script {
+                    Script::Existing(a) => Some(a),
+                    Script::New(_) => None,
+                };
+                if !snap.script_fits(known) {
+                    let limit = pe_world::script::MAX_SCRIPTS as u32;
+                    return Err(Unmapped::Refused(Box::new(crate::outcome::too_many_scripts(Some(at), limit))));
+                }
             }
             ROp::Tag { script, .. } => {
                 active_tag(snap, script, at)?;

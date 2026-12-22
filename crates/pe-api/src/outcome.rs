@@ -44,6 +44,18 @@ pub(crate) fn brief(snap: &WorldSnapshot, id: pe_core::ObjectId) -> Option<Objec
     snap.info(id).map(|i| ObjectBrief { id: id.into(), name: i.name.unwrap_or_default() })
 }
 
+/// The refusal of a new script in a domain that has no room for one more (logic.md 4.4), before its build or after.
+pub(crate) fn too_many_scripts(op: Option<u32>, limit: u32) -> Refusal {
+    let mut f = refusal(
+        RefusalCode::TooLarge,
+        op,
+        format!("This domain already has {limit} scripts, the most it can have. This script wasn't added."),
+    );
+    f.details = Some(json!({ "limit": limit }));
+    f.next = Some("A new version of a script the domain already has always fits: add this one's systems there.".into());
+    f
+}
+
 /// pe-world's refusal of `e` as the API's, naming the API op.
 pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason: &Reason) -> Refusal {
     let api_op = op.and_then(|o| e.op_of.get(o as usize).copied());
@@ -221,6 +233,8 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             f.next = Some(format!("Delete at least {over} {shapes} first, or add that many fewer."));
             f
         }
+        // logic.md 4.4: the most scripts a world has.
+        Reason::TooManyScripts { limit } => too_many_scripts(api_op, *limit),
         Reason::Held { by } => {
             let mut f = refusal(RefusalCode::Held, api_op, "Someone is holding it.");
             f.details = Some(json!({ "by": MemberId::from(*by).to_string() }));
@@ -618,6 +632,7 @@ mod tests {
             (Reason::TooDeep { object: id(20), limit: 64 }, C::Invalid),
             (Reason::TooLarge { limit: 1000 }, C::TooLarge),
             (Reason::TooManyShapes { limit: 520, count: 521 }, C::TooLarge),
+            (Reason::TooManyScripts { limit: 256 }, C::TooLarge),
             (Reason::Held { by: BOB }, C::Held),
             (Reason::TooManyClaims { limit: 2 }, C::NotPermitted),
             (Reason::TooFast { limit: 5000 }, C::Invalid),

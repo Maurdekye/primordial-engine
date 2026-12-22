@@ -29,6 +29,27 @@ pub const TAG_NAME: &str = "pe.tag";
 /// The most rows one commit's re-key moves (7.9) [I, to measure: the frame-time spike of moving them in one step].
 pub const MAX_REKEY_ROWS: u32 = 32_768;
 
+// ---- what scripts may take of every machine (logic.md 4.4) ----
+//
+// Starting values for v0.3.0, together here so a later release can raise them in one place. Every machine of a domain
+// must use the same ones; the build id keeps apart the builds that don't. A source's own cap is [`MAX_SOURCE_BYTES`].
+
+/// The most scripts a world has: the assets with a current version, a local script's included, or one waiting to
+/// activate. A commit of a new script past it is refused [`pe_seams::Reason::TooManyScripts`]; a new version of a script
+/// the world has never is. A voided first version isn't counted.
+pub const MAX_SCRIPTS: usize = 256;
+
+/// The most memory one script's instance may have, in bytes: what its module sets aside at the start (its stack, its
+/// batch area and its statics) and whatever it adds while it runs. pe-logic refuses a build that sets aside more, and
+/// makes it the runtime's limit. A machine keeps a copy of a script's starting memory too, so [`MAX_SCRIPTS`] scripts
+/// take at most 512 MiB. Every script built so far sets aside 384 KiB.
+pub const MAX_SCRIPT_MEMORY: usize = 1 << 20;
+
+/// The most bytes a script's compiled module may have, as the build gives it: pe-logic refuses a build that gives more.
+/// The game's largest script is about 60 KB, and a 189 KB source of ordinary game logic compiled to 264 KB [V
+/// docs/iteration-benchmark.md].
+pub const MAX_MODULE_BYTES: usize = 1 << 20;
+
 /// Script component ids start here: everything below is engine space (3.2).
 pub const SCRIPT_ID_FLOOR: u128 = 1 << 32;
 
@@ -731,6 +752,14 @@ impl World {
     /// voided ones, kept as their record until the asset's next commit. None of them runs.
     pub fn pending(&self) -> &BTreeMap<AssetId, PendingCommit> {
         &self.pending
+    }
+
+    /// Whether the world has room for a commit of script `a` (`None`: a new one) under [`MAX_SCRIPTS`]. A script it has,
+    /// with a current version or one waiting to activate, always has room.
+    pub fn script_fits(&self, a: Option<&AssetId>) -> bool {
+        let waiting = |a: &AssetId| self.pending.get(a).is_some_and(|p| p.void.is_none());
+        let first = self.pending.keys().filter(|a| waiting(a) && !self.modules.contains_key(*a)).count();
+        a.is_some_and(|a| self.modules.contains_key(a) || waiting(a)) || self.modules.len() + first < MAX_SCRIPTS
     }
 
     /// The asset that registered script component `c`, if it is one.

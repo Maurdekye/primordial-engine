@@ -66,6 +66,9 @@ pub enum BuildError {
     /// The script's source uses something scripts may not ([`crate::own_files`]): what, and where. Decided from the
     /// source before a compiler starts, the same on every machine.
     NotAllowed(crate::own_files::NotAllowed),
+    /// The module it compiled to is over a limit of logic.md 4.4 ([`check_module`]): what, and what to do. Decided from
+    /// the module's bytes, the same on every machine.
+    TooBig(String),
     /// The source archive is not canonical, or a crate holds a file under `src` it cannot carry (4.1a).
     Source(pe_world::script::SourceError),
     /// A file of the crate or of the work folder could not be read or written.
@@ -97,6 +100,7 @@ impl std::fmt::Display for BuildError {
             BuildError::Manifest(e) => write!(f, "the script's crate is refused (logic.md 4.1): {e}"),
             BuildError::Source(e) => write!(f, "the script's source is refused (logic.md 4.1a): {e}"),
             BuildError::NotAllowed(e) => write!(f, "the script is refused (logic.md 6.2b): {e}"),
+            BuildError::TooBig(e) => f.write_str(e),
             BuildError::Io(e) => write!(f, "the build service's files: {e}"),
             BuildError::Toolchain(e) => write!(f, "the build service's toolchain (logic.md 6.2b): {e}"),
             BuildError::Environment(e) => write!(f, "the build service's folder (logic.md 6.2b): {e}"),
@@ -639,7 +643,59 @@ pub fn build_archive_reporting(
     std::fs::write(dir.join("Cargo.toml"), manifest).map_err(io)?;
     let built = build_reporting(tc, &dir, sdk, target_dir, offline)?;
     check_reads(&dir, sdk, target_dir, "script", &built.sdk_dep_info)?;
+    check_module(&built.wasm)?;
     Ok(built)
+}
+
+/// What a module must pass before anything loads it (logic.md 4.4): at most [`MAX_MODULE_BYTES`] long, and at most
+/// [`MAX_SCRIPT_MEMORY`] set aside at its start. Both are read from its bytes, which one build identity makes the same on
+/// every machine, so all of them refuse alike. A module that doesn't parse passes: loading it says what is wrong.
+///
+/// [`MAX_MODULE_BYTES`]: pe_world::script::MAX_MODULE_BYTES
+/// [`MAX_SCRIPT_MEMORY`]: pe_world::script::MAX_SCRIPT_MEMORY
+pub fn check_module(wasm: &[u8]) -> Result<(), BuildError> {
+    use pe_world::script::{MAX_MODULE_BYTES, MAX_SCRIPT_MEMORY};
+    let (len, most) = (wasm.len() as u64, MAX_MODULE_BYTES as u64);
+    if len > most {
+        return Err(BuildError::TooBig(format!(
+            "The compiled script is {}; the most is {}. Make it smaller, or split it into two scripts.",
+            size(len),
+            size(most)
+        )));
+    }
+    let (memory, most) = (starting_memory(wasm), MAX_SCRIPT_MEMORY as u64);
+    if memory > most {
+        return Err(BuildError::TooBig(format!(
+            "The script sets aside {} of memory; the most is {}. Make its arrays smaller.",
+            size(memory),
+            size(most)
+        )));
+    }
+    Ok(())
+}
+
+/// `bytes` in MiB if they are whole ones, else in KiB, rounded up, so a size just over a limit never reads as the limit.
+fn size(bytes: u64) -> String {
+    match bytes.div_ceil(1024) {
+        k if k % 1024 == 0 => format!("{} MiB", k / 1024),
+        k => format!("{k} KiB"),
+    }
+}
+
+/// The bytes of memory a module starts with, all its memories together (a script has one); 0 if it doesn't parse.
+fn starting_memory(wasm: &[u8]) -> u64 {
+    const PAGE: u64 = 64 << 10;
+    let mut pages = 0u64;
+    for p in wasmparser::Parser::new(0).parse_all(wasm) {
+        match p {
+            Ok(wasmparser::Payload::MemorySection(r)) => {
+                pages = r.into_iter().flatten().fold(pages, |n, m| n.saturating_add(m.initial));
+            }
+            Ok(_) => {}
+            Err(_) => return 0,
+        }
+    }
+    pages.saturating_mul(PAGE)
 }
 
 /// The dep-info check (logic.md 6.2b): refuses a build whose compile read anything but the crate's `src` and
@@ -1139,8 +1195,8 @@ mod tests {
 pub enum FailReason {
     /// rustc refused the source: a function of the source and the build identity, the same on every machine.
     Compile,
-    /// The build service refused it (6.2b's dep-info check, a raised compiler limit, a non-canonical archive): from
-    /// the source alone, the same on every machine.
+    /// The build service refused it (6.2b's dep-info check, a raised compiler limit, a non-canonical archive, a module
+    /// over 4.4's limits): from the source and the build identity alone, the same on every machine.
     Refused,
     /// Over the memory cap (6.2a item 5), or its limit on what the compiler prints.
     Cap,
@@ -1177,6 +1233,7 @@ impl BuildError {
             }
             BuildError::Refused(_)
             | BuildError::NotAllowed(_)
+            | BuildError::TooBig(_)
             | BuildError::Source(_)
             | BuildError::Manifest(_)
             | BuildError::NoName => FailReason::Refused,
@@ -1365,7 +1422,7 @@ pub fn build_for_commit(
 /// (the dep-info check, the archive rules it applies before building, [`BuildError::reason`]). Its data, the template,
 /// the profile, the flags, [`KEEP_ENV`], [`BUILD_JOBS`] and the limit names, is hashed into B as it is, so a change to
 /// it moves B by itself (@shader-reviewer on v10-r1).
-pub const BUILD_SERVICE_VERSION: u32 = 2;
+pub const BUILD_SERVICE_VERSION: u32 = 3;
 
 /// The toolchain's release, as [`build_identity`] takes it: rustc's `release`, `commit-hash` and `LLVM version`
 /// lines from `rustc -vV`, in that order, and not its `host`, since machines on different OSes run different rustc

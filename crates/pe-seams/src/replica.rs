@@ -182,6 +182,9 @@ pub enum Reason {
     /// ([`crate::MAX_MEMBERS`]): it has no effect, as in pe-seams' membership fold, and its joiner is told the session
     /// is full.
     Full { limit: u32 },
+    /// A commit of a new script into a world that already has `limit` of them (`pe_world::script::MAX_SCRIPTS`;
+    /// logic.md 4.4). A new version of a script the world has is never refused for this.
+    TooManyScripts { limit: u32 },
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------

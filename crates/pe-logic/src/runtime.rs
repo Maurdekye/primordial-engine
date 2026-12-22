@@ -15,7 +15,8 @@ pub struct Settings {
     /// wasmtime's own stack limit. Set above what the depth meter guarantees, so a script hits the depth meter, a
     /// deterministic fault, before wasmtime's stack check, which depends on the machine's frame sizes.
     pub max_wasm_stack: usize,
-    /// A memory limit per instance; `memory.grow` past it returns -1, the same on every machine.
+    /// A memory limit per instance; `memory.grow` past it returns -1, the same on every machine. A build whose module
+    /// starts with more is refused before it is loaded ([`crate::build::check_module`]).
     pub max_memory: usize,
 }
 
@@ -30,7 +31,11 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { meter: MeterConfig::default(), max_wasm_stack: 8 << 20, max_memory: 64 << 20 }
+        Settings {
+            meter: MeterConfig::default(),
+            max_wasm_stack: 8 << 20,
+            max_memory: pe_world::script::MAX_SCRIPT_MEMORY,
+        }
     }
 }
 
