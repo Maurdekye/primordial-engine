@@ -1583,7 +1583,8 @@ fn a_full_announcement_hides_no_unnamed_chain() {
             entry: EntryRef(Hash([i; 32])),
         })
         .collect();
-    let mut h = crate::codec::Heads { author: k3, next: present, back: Frame(0), chains, sig: pe_seams::Signature([0; 64]) };
+    let mut h =
+        crate::codec::Heads { author: k3, next: present, back: Frame(0), chains, sig: pe_seams::Signature([0; 64]) };
     h.chains.sort();
     h.sig = pe_seams::Signer::sign(&s.keys.signer(3), &crate::codec::heads_signing_bytes(line, &h));
     let bytes = Bytes::from(crate::codec::encode(&crate::codec::Wire::Heads(h)));
@@ -1644,8 +1645,13 @@ fn a_promise_proof_that_proves_nothing_raises_nothing() {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let mut twin = s.builders[2].clone();
     let e = twin.next(Class::Input, Frame(present.0 + 10), Bytes::from(vec![9u8; 8]));
-    let mut heads =
-        crate::codec::Heads { author: k2, next: present, back: Frame(0), chains: Vec::new(), sig: pe_seams::Signature([0; 64]) };
+    let mut heads = crate::codec::Heads {
+        author: k2,
+        next: present,
+        back: Frame(0),
+        chains: Vec::new(),
+        sig: pe_seams::Signature([0; 64]),
+    };
     heads.sig = pe_seams::Signer::sign(&s.keys.signer(2), &crate::codec::heads_signing_bytes(line, &heads));
     let proof = |heads: &crate::codec::Heads| {
         Bytes::from(crate::codec::encode(&crate::codec::Wire::PromiseProof { heads: heads.clone(), entry: e.clone() }))
