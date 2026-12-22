@@ -1467,8 +1467,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     at its linked head all the same, since a gap the author signed for is never given up [I, `member_horizon`]. There
     is then no split: the hold lasts until the entries arrive or an admin kicks the author. The settling line names the
     member holding the horizon whether or not it is proven (pe-agree's `horizon_holder`): "Changes aren't settling:
-    waiting on Player X.", and to admins, once the present is 5 s past it, "Kicking them lets it settle." [V, read
-    settling.rs].
+    waiting on Player X." It tells no one to kick (M3 A8): a kick throws away what the member did while
+    away [V, read settling.rs].
   - *Head announcements* (`Wire::Heads`, v0.1.3 P2-3, design note 2.3 and 5; consensus v19). Every 250 ms, and at once
     to a peer heard first or again after a silence (past `outage_silence_s`; a link back, @shader-lang's pe-net audit
     L1/L2), each member sends every other member its chains' heads (its current chain first, at most 4) and its

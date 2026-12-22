@@ -4238,7 +4238,7 @@ impl Sim {
     }
 
     /// Who holds the settled frame (crate::settling; M2 F6 D item 9): "Changes aren't settling: waiting on <player>."
-    /// on the status line once the present is 2 s past h, and for admins the remedy and the implausible indicator.
+    /// on the status line once the present is 2 s past h, and for admins the implausible indicator.
     fn watch_settling(&mut self, p: Frame, now: HostTime) {
         // Nothing to read while none is named and `h` isn't held long: the holder, the grant and the sets cost a pass
         // over the members each (@fable-reviewer).
