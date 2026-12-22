@@ -186,7 +186,7 @@ fn an_offered_frame_signature_is_taken_only_for_its_donors_image() {
     other.sig = keys.signer(1).sign(&frame_sig_signing_bytes(line, &other));
     assert_eq!(refused(&encode_offered(&other), donor, 1_234, p.root, &heads, line), OfferRefused::NotTheDonors);
     // Not a frame signature, cut short, or too long.
-    let ann = encode(&Wire::Heads(crate::codec::Heads { author: donor, next: Frame(1), chains: vec![], sig: f.sig }));
+    let ann = encode(&Wire::Heads(crate::codec::Heads { author: donor, next: Frame(1), back: Frame(0), chains: vec![], sig: f.sig }));
     assert_eq!(refused(&ann, donor, 1_234, p.root, &heads, line), OfferRefused::Malformed);
     assert_eq!(refused(&bytes[..bytes.len() - 1], donor, 1_234, p.root, &heads, line), OfferRefused::Malformed);
     assert_eq!(refused(&[0; MAX_OFFERED_BYTES + 1], donor, 1_234, p.root, &heads, line), OfferRefused::Malformed);

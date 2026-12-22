@@ -899,6 +899,19 @@ fn main() {
     // menu's files sit beside it.
     let identity =
         options.identity.clone().map_or_else(net::default_identity_path, Ok).unwrap_or_else(|e| fail(&e.to_string()));
+    // One player, one running game (M3 A8, 1i): held until the process ends. Before anything of the identity's is read.
+    let _identity_held = networked.then(|| match net::hold_identity(&identity, net::IDENTITY_WAIT) {
+        Ok(Some(held)) => Some(held),
+        Ok(None) => fail(net::IDENTITY_IN_USE),
+        Err(e) => {
+            // A folder that can't lock files is no reason not to play.
+            pe_app::out!(
+                "the identity file {} can't be locked ({e}): don't start a second game on it",
+                identity.display()
+            );
+            None
+        }
+    });
     net::set_sig_boot_file(&identity);
     // Each session's entry log on disk (pe-agree's spill), under the per-user data folder beside the identity. Named
     // before the first session starts, which builds its agreement node (S1 finding 3: named after it, the first

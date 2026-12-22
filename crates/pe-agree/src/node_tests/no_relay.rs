@@ -345,7 +345,7 @@ fn diag_outage_seeds_at_four() {
 fn signed_heads(s: &Sim, author: usize, next: Frame) -> crate::codec::Heads {
     let line = Agreement::line(&s.nodes[0]);
     let mut h =
-        crate::codec::Heads { author: s.keys.key(author), next, chains: Vec::new(), sig: pe_seams::Signature([0; 64]) };
+        crate::codec::Heads { author: s.keys.key(author), next, back: Frame(0), chains: Vec::new(), sig: pe_seams::Signature([0; 64]) };
     h.sig = pe_seams::Signer::sign(&s.keys.signer(author), &crate::codec::heads_signing_bytes(line, &h));
     h
 }

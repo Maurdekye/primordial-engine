@@ -403,6 +403,12 @@ pub enum AgreeEvent {
     /// admitting admin, who judges a silent joiner first (join alignment, the user's C2 (a)). `full`, with `undone`:
     /// the player-cap rule voided the `Admit` (the user's C1 (a)), so the player is told the session is full.
     Joined { member: MemberKey, at: Frame, undone: bool, by: MemberKey, full: bool },
+    /// (M3 A8, 1i) `member`, present all along, came back from a new game: `by`'s `Return` at `at` closed its membership
+    /// and opened it again. With `undone`, that return lost its effect (a late kick of `by`, a fork's losing branch)
+    /// while the member stays present by its earlier membership. A return the member's own kick or departure voids is
+    /// told as that kick or departure instead. For this member's own key: another game of this player took over, unless
+    /// it is the return this game came in by (`Node::came_back`); that one `undone` ends this game's membership.
+    Returned { member: MemberKey, at: Frame, by: MemberKey, undone: bool },
     /// (M2 F6.) `member`'s membership closed at `at` by its own `Leave` (or its forged admin claim, option A), or,
     /// with `undone`, a closing reported before lost its effect.
     Left { member: MemberKey, at: Frame, undone: bool },
@@ -420,6 +426,16 @@ pub enum AgreeEvent {
     Paused { at: Frame },
     /// A peer's bad bytes.
     Fault(Fault),
+}
+
+/// (M3 A8, 1i) What an admin's game judges a member's return by ([`Agreement::membership_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownMembership {
+    /// How its membership opened; `None`: at this member's own start.
+    pub opened: Option<crate::Opening>,
+    /// The frame its game last announced it stamps nothing below, at most this member's reach: a return is stamped at or
+    /// above it, or the old game's entries could lie past the return and read as the new one's.
+    pub next: Frame,
 }
 
 /// Why an entry was voided at a cut.
@@ -682,6 +698,19 @@ pub trait Agreement: EntrySource + Send {
     /// in a node still awaiting its base: an empty answer means "not known".
     fn present_roles(&self) -> Vec<(MemberKey, u32)> {
         Vec::new()
+    }
+
+    /// (M3 A8, 1i) What this member knows of the membership of `key`, a present member, for its return from a new game
+    /// ([`KnownMembership`]). `None` for a key that is no member, and in a source that doesn't track it.
+    fn membership_of(&self, key: MemberKey) -> Option<KnownMembership> {
+        let _ = key;
+        None
+    }
+
+    /// (M3 A8, 1i) The return this machine's game came in by: its stamp and the admin who wrote it. `None` for a game that
+    /// joined as a new member or began the session.
+    fn own_return(&self) -> Option<(Frame, MemberKey)> {
+        None
     }
 
     /// (Join alignment A2/A3, @engine-architect's join-alignment.md) When this member last took any message signed

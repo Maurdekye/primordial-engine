@@ -6119,15 +6119,13 @@ mod tests {
         let said = join_failure(after_welcome(&format!("not admitted: {}", crate::join::PLAYERS_CHANGED))).0;
         assert_eq!(said, "couldn't join the session: a player there left meanwhile: join again");
         assert!(again(Some(&format!("Couldn't join: {said}")), 0), "it dials again");
-        // A member whose game closed: the session welcomes its key, so its own game stops the join, and the line is
-        // true for it and for a player who just left. The inviter's own refusal reads the same.
+        // A player who just left, whose key the session still names: its own game stops the join. The inviter's own
+        // refusal reads the same.
         let refused = format!("NotAdmitted: not admitted: {}", crate::join::STILL_COUNTED);
         for e in [net::NetError::Welcome("this machine is a member already".into()), net::NetError::Refused(refused)] {
             assert_eq!(
                 join_failure(e).0,
-                "That session still counts you as a player. If you just left, wait a few seconds and join again. If \
-                 you still see this, or your game closed or crashed, you can't come back to this session yet: to play \
-                 together again, one of you starts a new session."
+                "That session still counts you as a player. Wait a few seconds and join again."
             );
         }
         // Any other refusal after the welcome dials again as a closed link did, and says why.

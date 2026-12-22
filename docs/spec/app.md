@@ -467,8 +467,9 @@ its chain and writes on another from the next tick (`Sim::go_on_after_a_gap`; ag
 does now at once, while the rest is still on its way. The lead in force carries over; its record of which entry got which
 lead starts again, since reports name entries by seq. The chain changes just before the draft for pe-api's dry runs is
 published, so a dry run never names a seq on a chain that is closed by the next tick. At two players both do it, each having
-heard no one. A member's silence counts from when it was last admitted, so a rejoin closes no chain. A gap between two
-groups of players changes nothing yet. [V, sim.rs `after_a_long_gap_what_each_does_reaches_the_other_at_once`,
+heard no one. A member's silence counts from when it was last admitted or let back in
+by a `Return` (section 4), whose image has all that went before, so neither closes a chain when only two play. A gap
+between two groups of players changes nothing yet. [V, sim.rs `after_a_long_gap_what_each_does_reaches_the_other_at_once`,
 `a_player_that_leaves_right_after_a_long_gap_loses_nothing_of_it`, `a_rejoin_closes_no_chain_of_the_player_who_stayed`.]
 
 ### 3.3 The shown present (B): the simulation at the moment the headset shows
@@ -563,6 +564,9 @@ ruling for drawing the world.
    identity to two machines), `~/Library/Application Support/Primordial Engine` on macOS, and elsewhere
    `$XDG_DATA_HOME/primordial-engine`, else `~/.local/share/primordial-engine`. It is never the working directory,
    where a checkout could commit it. `--identity <path>` names another file.
+   One player is one running game: the process holds a lock beside the file (`<name>.lock`, the OS's, gone with the
+   process), and a second game on it waits up to 10 s for one that is closing, then stops: "Primordial Engine is
+   already running here as this player. Close that game first." (M3 A8, 1i: two would break each other's promises.)
 3. **GPU contexts, one at a time, on the main thread:** the XR context first in VR mode, then the window's.
    Creating contexts concurrently crashed D3D12 and WARP in 6 of 15 runs (render.md 4; @ballpit-viz); pe-render's
    creation lock covers its own calls, and pe-app never creates two from different threads.
@@ -1053,15 +1057,35 @@ with @fable-reviewer's refinements, and):
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
      Only once pe-net has lost the link for good (`Lost`: the peer refused a redial, or the link closed
      with a close, such as the other machine's New session) does the console say "<player>'s connection closed. You can
-     keep playing. If their game closed, they can't come back to this session yet." The menu's note says the same in
+     keep playing. If their game closed, they can join again." The menu's note says the same in
      short lines.
      **Everyone who stays plays on, at any player count** (M2 F6: nothing waits for a vote), so no line sends a player
      off to another session, and the menu's buttons and status lines stay as they are. The lost member is back if its
      redial still reaches this machine or it is heard again by relay (see "A lost link is the transport's state"
      below).
-     **A member whose game closed can't come back yet:** its key is still a member's, and a restarted process can't
-     pick up its old place (agreement.md 8). The session welcomes its key as a
-     member's, its own game stops the join there, and the menu says the line of "Rejoining a session just left" (4.1).
+     **A member whose game closed comes back by joining again** (M3 A8, 1i). Any admin's game lets it in, by the same
+     invite or ticket and on the same visibility as anyone; the player cap and a Private world's list don't keep out who
+     is in already.
+     - *Telling a new game from a reconnect.* pe-net says which game a hello comes from by its session tag
+       (`NetEvent::JoinRequest`'s `game`, transport.md 6.5). The same game is welcomed as a member's reconnect. Another
+       one's join (with a token) goes to the inviter; another one's dial to the other members (without) is held, as a
+       newcomer's is, until this member's fold has the return, so nobody is told "connection is back" too early. Where no
+       tag is known, a join counts as another game's and a dial as a reconnect.
+     - *The join* is an ordinary one: the welcome names the others, the scripts are built, and at the ready the admin's
+       game writes one `Return` in place of the `Admit` (agreement.md 8), stamped at or above what the old game last
+       announced. `JoinAdmitted` says which it was. If the member's own membership changed meanwhile (it left, was
+       kicked, or another admin let it back in), nothing is written and its game dials again.
+     - *What the players see:* the others "<player> is back in the session."; the returning player nothing special. It
+       stands at the spawn with empty hands and the rights it had, and what the old game did stays.
+     - *Failing after the return,* it is taken out as by its own leave, never as a kick, so it keeps its place on a
+       Private world's list, and its next try is an ordinary join. The backup admins do the same.
+     - *An old game still running* stops once it hears of the return: "You joined this session again from another game."
+       A return that lost its effect (the admin who wrote it had been kicked) ends the new game as a withdrawn admission
+       does, and it is offered to join again.
+     - *Limits:* one identity in two running games isn't supported. If they can't hear each other, the old one's
+       later actions can break its promises, and the player is split off. Two returns of one player stamped at the same
+       frame can't be told apart. A member that never had a link to the old game may say once that the connection is back.
+       What the old game did that reached nobody is gone.
      No line tells an admin to remove the player and invite them again: players have no Kick (the console's is
      for test harnesses, `--arm-kick`), and People's "Remove" only takes a player off a Private world's invited list
      (@coordinator-opus's ruling on 1h of @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen;
@@ -1210,10 +1234,8 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
     isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
     welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The
-    menu says "That session still counts you as a player. If you just left, wait a few seconds and join again. If you
-    still see this, or your game closed or crashed, you can't come back to this session yet: to play together again,
-    one of you starts a new session." One line covers them, since the game can't tell which happened (a `Leave` that
-    never arrived counts too: nothing sends it again). The page breaks it into lines that fit.
+    menu says "That session still counts you as a player. Wait a few seconds and join again." The page breaks it into lines that fit. A game
+    that closed without leaving isn't this case: it comes back in its old one's place (section 4, step 3).
   - **The console** has `new`, `join <invite>` and `cancel`, the same requests as the menu's.
   - **`--join`** (D9): headless, the join comes first, and a failure ends the run with exit code 2, as the scripts
     expect. In VR or a window, the run opens a session of its own and then joins in-game, so the display starts at
@@ -2356,9 +2378,7 @@ however late it comes (agreement.md, "No entry is late"), as far back as the ent
 - **A longer outage is redialled** (M2, transport.md 6.5): both members dial each other again for as long as each is a
   member, and catch up over the new connection (agreement.md 4, "Catching up after an outage"). Tested on loopback
   (net.rs `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark).
-- **A game that closed without leaving can't come back yet** (agreement.md 8). Its key is still a member's, so it can't
-  be admitted again (an `Admit` of a member is void as `NoChange`). Whoever stays plays on; to play with that player
-  again takes a new session (section 4, step 3).
+- **A game that closed without leaving comes back by joining again**, in its old one's place (section 4, step 3).
 
 ## 7. Tests for M1
 

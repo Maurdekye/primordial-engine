@@ -986,8 +986,9 @@ pub struct Sim {
     /// (M3 A8, 1c-2) No other member has been heard for [`NEW_CHAIN_GAP`], and none since ([`Sim::go_on_after_a_gap`]).
     unheard: bool,
     /// (M3 A8, 1c-2; @world-chunks) Each other present member, and when it was first counted present: its silence counts
-    /// from then, not from what was heard of an earlier membership.
-    present_since: BTreeMap<MemberKey, HostTime>,
+    /// from then, not from what was heard of an earlier membership. With the `Return` its game was last let in by, if one
+    /// was, from which it counts too (1i).
+    present_since: BTreeMap<MemberKey, (HostTime, Option<Frame>)>,
     /// The nonces of the heads of every image this member re-based on, each checked against its chain: what it needs
     /// to serve images of chains whose first entry it doesn't hold ([`Agreement::chain_nonce`] answers the rest).
     chain_nonces: BTreeMap<pe_seams::ChainId, pe_diverge::Nonce>,
@@ -2279,11 +2280,19 @@ impl Sim {
             self.agree.present().into_iter().filter(|m| *m != me).collect();
         self.present_since.retain(|m, _| others.contains(m));
         for m in &others {
-            self.present_since.entry(*m).or_insert(now);
+            // (M3 A8, 1i) By a `Return`: its new game started from a world with all this member did, so its old game's
+            // silence is nothing this member was away for.
+            let back = self.agree.membership_of(*m).and_then(|k| k.opened).filter(|o| o.by_return).map(|o| o.at.0);
+            let known = self.present_since.entry(*m).or_insert((now, back));
+            if back > known.1 {
+                *known = (now, back);
+                self.unheard &= others.len() > 1;
+            }
         }
         // Alone, there is nobody whose link was away.
         self.unheard &= !others.is_empty();
-        let heard = self.present_since.iter().filter_map(|(m, since)| Some(self.agree.last_heard(*m)?.max(*since)));
+        let heard =
+            self.present_since.iter().filter_map(|(m, (since, _))| Some(self.agree.last_heard(*m)?.max(*since)));
         let Some(last) = heard.max() else { return };
         if now.0.saturating_sub(last.0) >= i64::try_from(NEW_CHAIN_GAP.as_nanos()).unwrap_or(i64::MAX) {
             self.unheard = true;
@@ -4082,6 +4091,16 @@ impl Sim {
             AgreeEvent::Left { member, undone: false, .. } if member == me && self.leaving == Leaving::Staying => {
                 Some((crate::join::OwnEnd::Closed, e))
             }
+            // (M3 A8, 1i) The return this game came in by has no effect: the admin who wrote it had been kicked. Or
+            // another game of this player's came back in this one's place.
+            AgreeEvent::Returned { member, undone: true, .. } if member == me => {
+                Some((crate::join::OwnEnd::AdmissionVoid, e))
+            }
+            AgreeEvent::Returned { member, at, by, undone: false }
+                if member == me && self.agree.own_return() != Some((at, by)) =>
+            {
+                Some((crate::join::OwnEnd::Elsewhere, e))
+            }
             _ => None,
         });
         let Some((why, ev)) = found else { return };
@@ -4091,7 +4110,7 @@ impl Sim {
         // its cause in the next run's log.
         let ev = Some(ev);
         let by = match ev {
-            Some(AgreeEvent::Joined { by, .. }) => Some(*by),
+            Some(AgreeEvent::Joined { by, .. } | AgreeEvent::Returned { by, .. }) => Some(*by),
             _ => None,
         };
         let voided: Vec<String> = (events.iter())
@@ -6385,6 +6404,9 @@ pub(crate) mod tests {
             (AgreeEvent::Joined { member: me, at, undone: true, by: other, full: false }, OwnEnd::AdmissionVoid),
             (AgreeEvent::Joined { member: me, at, undone: true, by: other, full: true }, OwnEnd::Full),
             (AgreeEvent::Left { member: me, at, undone: false }, OwnEnd::Closed),
+            // (M3 A8, 1i) Another game of this player's came back in its place, and the return it came in by undone.
+            (AgreeEvent::Returned { member: me, at, by: other, undone: false }, OwnEnd::Elsewhere),
+            (AgreeEvent::Returned { member: me, at, by: other, undone: true }, OwnEnd::AdmissionVoid),
         ] {
             let (mut s, _, got) = fresh();
             s.check_own_removal(&[event.clone(), event.clone()]);
@@ -12306,14 +12328,30 @@ pub(crate) mod tests {
         /// Key `i` on a fresh machine (its chain's nonce `restart`), taking the world from a signed image after
         /// `inviter`'s `Admit` stamped at `stamp`, as net.rs's joiner does after `JoinAdmitted`.
         fn joiner(&self, i: usize, inviter: MemberKey, restart: u32, stamp: Frame, now: HostTime) -> Sim {
+            self.joiner_by(i, inviter, restart, stamp, false, now)
+        }
+
+        /// [`JoinSet::joiner`], by a `Return` if `back`.
+        fn joiner_by(
+            &self,
+            i: usize,
+            inviter: MemberKey,
+            restart: u32,
+            stamp: Frame,
+            back: bool,
+            now: HostTime,
+        ) -> Sim {
             let me = self.keys.key(i);
-            let node = pe_agree::Node::awaiting_base(
+            let mut node = pe_agree::Node::awaiting_base(
                 crate::genesis::world_node(self.line, self.members.clone(), self.genesis.clone()),
                 Box::new(self.keys.signer(i)),
                 Box::new(self.keys.clone()),
                 now,
             )
             .with_spill(Box::new(spill_log()));
+            if back {
+                node.came_back(stamp, inviter);
+            }
             let mut world = pe_world::World::new(0, pe_world::BlobStore::default());
             world.set_rate(RATE);
             let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, self.clock.clone());
@@ -12763,7 +12801,8 @@ pub(crate) mod tests {
 
     /// (M3 A8, 1c-2; found by @world-chunks) A is alone; B joins, is taken out, and joins again more than 10 s later. A
     /// closes no chain for it: B wasn't away from A meanwhile, it wasn't a member. Red with its silence counted from what
-    /// was heard before: each rejoin costs A one of the seven chains it can close.
+    /// was heard before: each rejoin costs A one of the seven chains it can close. Nor does it when B's game is killed and
+    /// a new one is let in by a `Return` 15 s later (1i): that one starts from A's world.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
     fn a_rejoin_closes_no_chain_of_the_player_who_stayed() {
@@ -12783,14 +12822,15 @@ pub(crate) mod tests {
         let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
         let kick = pe_seams::Remove { key: b, reason: pe_seams::RemoveReason::Admin }.encode().to_vec();
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let plan = [(s(3), admit.clone()), (s(12), kick), (s(30), admit)].into_iter().collect();
+        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let plan = [(s(3), admit.clone()), (s(12), kick), (s(30), admit), (s(60), back)].into_iter().collect();
         let hook = Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>;
         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
         let mut a_sim = set.founder(0, Some(hook));
         let mut b_sim: Option<Sim> = None;
-        // In which of its two memberships A heard B, counted present.
-        let mut heard = [false; 2];
-        let end = 45 * hz;
+        // Which of B's three games A heard, counting B present.
+        let mut heard = [false; 3];
+        let end = 75 * hz;
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
             hub.now.store(now.0, Ordering::SeqCst);
@@ -12800,11 +12840,12 @@ pub(crate) mod tests {
                 let _ = b_sim.tick(now);
             }
             match w.len() {
-                1 | 3 if b_sim.is_none() => {
+                1 | 3 if b_sim.is_none() && f < 45 * hz => {
                     b_sim = Some(set.joiner(1, a, u32::try_from(w.len() / 2).expect("small"), w[w.len() - 1].1, now));
                 }
-                // Taken out, that game is gone, and what its link still held for it.
-                2 if b_sim.is_some() => {
+                4 if b_sim.is_none() => b_sim = Some(set.joiner_by(1, a, 2, w[3].1, true, now)),
+                // Taken out, or killed, that game is gone, and what its link still held for it.
+                2 | 3 if b_sim.is_some() && (w.len() == 2 || f >= 45 * hz) => {
                     b_sim = None;
                     let mut old = Port::new(b, hub.clone());
                     while pe_seams::Transport::poll(&mut old).is_some() {}
@@ -12812,13 +12853,116 @@ pub(crate) mod tests {
                 _ => {}
             }
             let since = w.last().map_or(now, |(at, _)| *at);
-            if w.len() % 2 == 1 && a_sim.agree.present().contains(&b) {
-                heard[w.len() / 2] |= a_sim.agree.last_heard(b).is_some_and(|t| t > since);
+            if let Some(game) = [None, Some(0), None, Some(1), Some(2)][w.len()]
+                && a_sim.agree.present().contains(&b)
+            {
+                heard[game] |= a_sim.agree.last_heard(b).is_some_and(|t| t > since);
             }
         }
-        println!("A heard B in each membership: {heard:?}; chains A started {}", a_sim.stats().chains_started);
-        assert_eq!(heard, [true, true], "B wasn't in twice: the row tests nothing");
+        println!("A heard each of B's games: {heard:?}; chains A started {}", a_sim.stats().chains_started);
+        assert_eq!(heard, [true; 3], "B wasn't in three times: the row tests nothing");
         assert_eq!(a_sim.stats().chains_started, 0);
+    }
+
+    /// (M3 A8, 1i) B joins A and C and plays; its game is killed at 15 s, no `Leave`; A's game lets its new one in by a
+    /// `Return` at 17 s. What the old game wrote in its last second had reached C alone: it comes to A at 19 s, after the
+    /// return, and applies at its stamp. B's old hands are gone and it has two new ones; everyone counts it present
+    /// throughout; the settled frame goes on past the return within seconds; every pair ends in step; nobody is blamed;
+    /// and A and C were told of one return and no more of who is a member. Red with a membership's opening read from the
+    /// `Admit`s alone: the settled frame stands at the old game's end.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn a_player_whose_game_was_killed_comes_back_and_plays() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(37, 3);
+        let (a, c, b) = (keys.key(0), keys.key(1), keys.key(2));
+        let mut members = vec![a, c];
+        members.sort();
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in [a, b, c] {
+            for to in [a, b, c] {
+                if from != to {
+                    hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                    hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+                }
+            }
+        }
+        let s = |secs: i64| HostTime(secs * 1_000_000_000);
+        hub.dark.lock().expect("the dark windows").insert((b, a), (s(14).0, s(19).0));
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(s(5), admit), (s(17), back)].into_iter().collect();
+        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+        let set = JoinSet { clock: clock.clone(), keys: keys.clone(), hub: hub.clone(), line, members, genesis };
+        let mut founders: Vec<Sim> = [0, 1].map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).into();
+        let hands_of = |sim: &Sim, k: MemberKey| -> std::collections::BTreeSet<pe_seams::ObjectId> {
+            sim.published().map_or_else(Default::default, |v| {
+                v.objects.iter().filter(|o| o.hand_of.is_some_and(|(m, _)| m == k)).map(|o| o.id).collect()
+            })
+        };
+        let (mut b_sim, mut second, mut old_hands): (Option<Sim>, bool, _) = (None, false, Default::default());
+        let mut past = [None; 2];
+        let end = 45 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for sim in &mut founders {
+                sim.tick(now).expect("ticked");
+            }
+            let w = written.lock().expect("the written entries").clone();
+            if f == 15 * hz {
+                old_hands = hands_of(&founders[0], b);
+                assert_eq!(old_hands.len(), 2, "B plays before its game is killed");
+                drop(b_sim.take().expect("B's game"));
+            }
+            if b_sim.is_none() && w.len() == 1 && f < 15 * hz {
+                b_sim = Some(set.joiner(2, a, 0, w[0].1, now));
+            } else if !second && w.len() == 2 {
+                // What its links still held for the killed game is dropped first.
+                let mut old = Port::new(b, hub.clone());
+                while pe_seams::Transport::poll(&mut old).is_some() {}
+                b_sim = Some(set.joiner_by(2, a, 1, w[1].1, true, now));
+                second = true;
+            }
+            if let Some(bs) = &mut b_sim {
+                let _ = bs.tick(now);
+            }
+            if second {
+                for (i, sim) in founders.iter().enumerate() {
+                    assert!(sim.agree.present().contains(&b), "founder {i} counts B present at {f}");
+                    if past[i].is_none() && sim.agree.horizon().is_some_and(|h| h > w[1].1) {
+                        past[i] = Some(f);
+                    }
+                }
+            }
+        }
+        let w = written.lock().expect("the written entries").clone();
+        println!("killed and back: entries written {w:?}; settled past the return at {past:?}");
+        let bs = b_sim.expect("B again");
+        assert_eq!((bs.join_failed(), bs.removed()), (None, None), "B's new game is in");
+        for (who, p) in [("A", past[0]), ("C", past[1])] {
+            assert!(p.is_some_and(|p| p < 25 * hz), "{who}'s settled frame passed the return at {p:?}");
+        }
+        for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &bs)] {
+            let hands = hands_of(sim, b);
+            assert_eq!((hands.len(), hands.intersection(&old_hands).count()), (2, 0), "{who}: B's two new hands");
+            let h = sim.agree.horizon().map_or(0, |h| h.0);
+            assert!(h + 2 * hz > end, "{who}'s settled frame {h} stands {} frames back", end - h);
+            let pairs = sim.agree.pair_states();
+            let out: Vec<_> = pairs.iter().filter(|p| !matches!(p.state, pe_seams::PairState::InStep { .. })).collect();
+            assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+        }
+        for (who, sim) in ["A", "C"].into_iter().zip(&mut founders) {
+            let told = sim.take_notices();
+            let back = crate::news::returned(b);
+            assert_eq!(told.iter().filter(|n| **n == back).count(), 1, "{who} is told once: {told:?}");
+            assert!(!told.iter().any(|n| n.contains("split") || n.contains("out of sync")), "{told:?}");
+        }
     }
 
     /// (The full review's recovery finding 1, the readmission gap, through real nodes and replicas) A, C and B play;

@@ -1552,15 +1552,22 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     a re-base to an earlier frame, or an earlier `Admit` of it arriving late, lowers its admission frame while the
     others keep the announcement. That memory lives in the running node only: if restarting in place (`Rechain`) is
     ever built, it must be saved and restored, or a restarted honest member could stamp below a promise made before
-    the restart and be split off. Today a restarted game comes back only behind a new `Admit`. Signed by
-    the author (domain `pe.agree.heads.v1`, with the line), taken from the author itself or forwarded on the relay path
+    the restart and be split off. Today a restarted game comes back only behind a new `Admit` or a `Return`. Signed by
+    the author (domain `pe.agree.heads.v2`, with the line), taken from the author itself or forwarded on the relay path
     (dead-pair item: a dead pair's forwarder passes on the announcements it takes first-hand, once), at most one
     checked per 100 ms per author, never one whose next-stamp frame is below the last taken, and never one below the
     author's current admission frame (the signature doesn't bind the admission). A forwarded copy is taken only if
     its next-stamp frame is strictly above the last taken, so a forwarder can delay an announcement but not forge
     (a bad signature faults the forwarder), rewind or replay one; a forwarded copy taken is a life sign of its
     author's (`last_heard`) [V, `a_forwarded_head_announcement_is_taken_only_if_signed_and_moving_forward`,
-    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. The announced heads count as
+    `an_announcement_from_before_the_current_admission_is_not_taken_forwarded`]. **It names the return its game came in
+    by** (`back`: the `Return`'s stamp, or 0; M3 A8, 1i): a returning player's new game is a member by its old game's
+    membership until its return is folded, and its words, which name none of the old game's chains, would be contradicted by
+    the old game's own entries, a proof that splits the player off. So one is taken only if the author's membership opened
+    here by that very return, or it names none and the membership opened otherwise (or names one below this member's
+    base, which its starting table holds). Any other is ignored: no promise, no relay, no life sign. A relayed proof of a
+    broken promise is judged by the same test. An author that lies in it is ignored, as one that sends none is
+    [V: node_tests/returns.rs]. The announced heads count as
     known seqs for the range refetch: a lost tail is fetched, and a gap the author signed for is never given up, unlike
     one only votes claim. Cuts stop in a stall and an idle author's last stamp would hold the horizon for good; the
     announcements go on. The signed next-stamp frame is kept as sent (the never-back check compares signed values)
@@ -1877,6 +1884,18 @@ automatic removal of a silent member (below); `Rechain` is not built yet.
   - Tests (crates/pe-agree/src/node_tests.rs): 2 -> 1 (the leaver stays for E, then quits; the other finalizes
     alone), 3 -> 2, an entry signed after the `Leave` void as `AfterLeave` at the same cut everywhere, the leaver
     waiting for `leave_settled` (and the naive quit as its control), the last member's `Leave` void.
+- **A `Return`** (M3 A8, 1i; pe-seams membership.rs, gov.rs `Return`): a member's game closed without a `Leave`, and its new
+  game asked to join. An admin's game writes one Protocol entry naming the key; the key's own signed request is what ends
+  its old membership, never silence. At its place the membership closes and opens again, with the role the table holds
+  there, so no machine ever has one half without the other. It does nothing for a key that is no member there (kicked or
+  gone before it) and when it names its author; a plain member's is a forged admin claim, as its `Admit` is. The table is
+  the same before and after: `Membership::takes_effect` and `Membership::opening` show it. The world does what a leave
+  does, then what an `Admit` does, at the same place (pe-replica `come_back`): the old hands and claims go, two new hands
+  come, and a Private domain's list is untouched.
+  - The member's chains from before stay in the log and count as a departed author's: h isn't held by them, no promise
+    of the new game's covers them, and its signature pairs start afresh.
+  - `AgreeEvent::Returned` tells it, with `undone` when a late kick of its author takes the effect away. The new game
+    knows its own return (`Node::came_back`) and judges it in its own fold, also when its start lay above it.
 - **In pe-agree, `Admit`** (coordinator; shape, after
   @fable-reviewer):
   - **The entry.** A class Protocol entry whose payload is pe-seams' `gov::Admit`: a tag (`pe.agree.admit/`, delimited so no other tag starts with it), a format

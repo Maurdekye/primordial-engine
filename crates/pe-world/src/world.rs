@@ -341,6 +341,12 @@ impl World {
         self.members.get(&who).is_some_and(|&p| p & perms == perms)
     }
 
+    /// The permission bits `who` holds; `None` for a key that is no member.
+    pub fn role_of(&self, who: MemberKey) -> Option<u32> {
+        self.note_table(crate::putback::Read::Member(who));
+        self.members.get(&who).copied()
+    }
+
     /// Notes a read of a world table's row when a recorder is on (`crate::putback`): a module row, a role, a push
     /// window, a pack or a field mode. Claims and cooldowns have their own (`claim_of`, `cooldown_of`).
     pub(crate) fn note_table(&self, r: crate::putback::Read) {

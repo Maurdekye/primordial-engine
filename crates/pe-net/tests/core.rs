@@ -9,7 +9,7 @@ use pe_net::core::{Config, Core, CoreError, Lifecycle, RedialParams, VoiceReceiv
 use pe_net::lifecycle::{CloseCode, Hello, HelloError, MAX_BUILD, REMOVED, Refusal, Welcome, encode_rendezvous};
 use pe_net::voice_tier::{TIER_START, VoiceTier};
 use pe_net_crypto::identity::{Identity, Invite, Reply};
-use pe_seams::{FrameClock, HostTime, Lane, LinkState, NetEvent, PeerId, Received, SimRate, Transport};
+use pe_seams::{FrameClock, HostTime, Lane, LinkState, NetEvent, PeerGame, PeerId, Received, SimRate, Transport};
 
 fn hello(build: &str) -> Hello {
     Hello {
@@ -1322,7 +1322,7 @@ fn a_connection_i_closed_blocks_neither_a_new_session_s_tag_nor_the_dial() {
     net.run(200);
     assert!(net.up(a, kc), "A and C are up");
     // The same player's next session, at another address.
-    let b2 = net.add_with(2, "10.0.0.9:4433", true, "pe 0.1", |x| x.hello.tag = [7; 4]);
+    let b2 = net.add_with(2, "192.0.2.22:4433", true, "pe 0.1", |x| x.hello.tag = [7; 4]);
     let at = [net.nodes[b2].addr];
     net.nodes[a].core.testing_send_record(&kc, tagged(kb, [7; 4], &at));
     net.run(300);
@@ -2970,4 +2970,284 @@ fn what_is_meant_for_a_refused_peer_never_reaches_the_next_one() {
     net.run(300);
     let down = net.nodes[c].events.iter().any(|e| matches!(e, NetEvent::LinkDown { .. }));
     assert!(!down, "C's link was closed by a refusal of B: {:?}", net.nodes[c].life);
+}
+
+// A player back from another game (M3 A8, 1i; transport.md 6.5): the old game's link, redial and kept messages stay the
+// old game's until the session agrees that the player came back.
+
+const OLD: [u8; 4] = [2; 4];
+const NEW: [u8; 4] = [7; 4];
+
+/// A and B, members of one session, B's game of tag [`OLD`]. `flip`: the keys the other way round, so B's is the lower one
+/// in one case and A's in the other.
+fn with_an_old_game(flip: bool) -> (Net, usize, usize) {
+    let mut net = Net::new();
+    let (x, y) = if flip { (2, 1) } else { (1, 2) };
+    let a = net.add_with(x, "10.0.0.1:4433", true, "pe 0.1", redialling(60_000));
+    let b = net.add_with(y, "10.0.0.2:4433", false, "pe 0.1", |c| {
+        redialling(60_000)(c);
+        c.hello.tag = OLD;
+    });
+    let (inv, now) = (net.invite(a), net.now);
+    net.nodes[b].core.dial(now, &inv);
+    net.run(100);
+    net.admit_all(a);
+    net.run(100);
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    assert!(net.up(a, kb) && net.up(b, ka));
+    net.nodes[b].core.set_member(true);
+    net.nodes[a].core.set_clock_members(vec![kb]);
+    net.nodes[b].core.set_clock_members(vec![ka]);
+    (net, a, b)
+}
+
+/// B's new game: the same key, elsewhere, of tag [`NEW`].
+fn new_game(net: &mut Net, flip: bool, member: bool) -> usize {
+    net.add_with(if flip { 1 } else { 2 }, "192.0.2.22:4433", member, "pe 0.1", |c| c.hello.tag = NEW)
+}
+
+/// Node `i` is cut off: what is sent to it is lost, and what it sends never arrives (hours late), while another node at
+/// another address still gets through to the rest.
+fn cut_off(net: &mut Net, i: usize) {
+    let gone = net.nodes[i].addr;
+    net.dead = vec![gone];
+    net.extra = Some(Box::new(move |_, from, _, _| if from == gone { 10_000_000 } else { 0 }));
+}
+
+/// What `i` was asked by `peer`, by game, since the last call.
+fn asked(net: &mut Net, i: usize, peer: PeerId) -> Vec<PeerGame> {
+    let game = |e: &NetEvent| match e {
+        NetEvent::JoinRequest { peer: p, game, .. } if *p == peer => Some(*game),
+        _ => None,
+    };
+    let out = net.nodes[i].events.iter().filter_map(game).collect();
+    net.nodes[i].events.retain(|e| game(e).is_none());
+    out
+}
+
+fn dial(net: &mut Net, from: usize, to: usize) {
+    let (inv, now) = (net.invite(to), net.now);
+    net.nodes[from].core.dial(now, &inv);
+}
+
+fn welcome() -> Welcome {
+    Welcome { tags: vec![], line: [9; 32], epoch_ns: 0, rate_hz: 60, members: vec![], agree: b"agree".to_vec() }
+}
+
+/// (@shader-lang's 1) The new game dials while the old one's link still stands, once with each side holding the lower key.
+/// It waits for the app's decision beside that link, which goes on, and neither is a duplicate of the other. Admitted, it
+/// takes the link's place, which goes down first. Red with the contest at the handshake: in one case the new game is
+/// turned away as a duplicate, in the other the old link goes without a word.
+#[test]
+fn a_new_game_waits_beside_the_old_one_s_link_and_takes_its_place_once_admitted() {
+    for flip in [false, true] {
+        let (mut net, a, b) = with_an_old_game(flip);
+        let kb = net.nodes[b].key;
+        net.nodes[a].events.clear();
+        let b2 = new_game(&mut net, flip, false);
+        dial(&mut net, b2, a);
+        net.run(300);
+        assert_eq!(asked(&mut net, a, kb), [PeerGame::Other], "flip {flip}");
+        assert!(refused(&net.nodes[b2]).is_none(), "flip {flip}: turned away: {:?}", net.nodes[b2].life);
+        assert!(!net.nodes[a].events.contains(&NetEvent::LinkDown { peer: kb }), "flip {flip}: the old link stands");
+        net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"to the old game"));
+        net.run(100);
+        assert!(net.nodes[b].got.iter().any(|r| r.bytes == Bytes::from_static(b"to the old game")), "flip {flip}");
+        let now = net.now;
+        net.nodes[a].core.admit(now, kb, &welcome());
+        net.nodes[a].core.adopt_game(now, kb, Some(NEW));
+        net.run(300);
+        let links: Vec<_> = (net.nodes[a].events.iter())
+            .filter(|e| matches!(e, NetEvent::LinkUp { .. } | NetEvent::LinkDown { .. }))
+            .collect();
+        assert_eq!(links, [&NetEvent::LinkDown { peer: kb }, &NetEvent::LinkUp { peer: kb }], "flip {flip}");
+        net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"to the new game"));
+        net.run(100);
+        assert!(net.nodes[b2].got.iter().any(|r| r.bytes == Bytes::from_static(b"to the new game")), "flip {flip}");
+        assert_eq!(net.nodes[b2].got.len(), 1, "flip {flip}: nothing of the old game's");
+    }
+}
+
+/// (@shader-lang's 2) Refused twice, the new game is another game both times: a hello that wasn't taken changes nothing. The
+/// old link dies meanwhile, and its redial still means the old game, which it reaches when that is back. Red with the tag
+/// taken from every hello: the second try reads as a reconnect, and the redial is refused by the old game.
+#[test]
+fn a_refused_new_game_stays_another_game_and_the_redial_means_the_old_one() {
+    let (mut net, a, b) = with_an_old_game(false);
+    let kb = net.nodes[b].key;
+    let b2 = new_game(&mut net, false, false);
+    cut_off(&mut net, b);
+    for _ in 0..2 {
+        dial(&mut net, b2, a);
+        net.run(300);
+        assert_eq!(asked(&mut net, a, kb), [PeerGame::Other]);
+        let (now, no) = (net.now, Refusal { code: CloseCode::NotAdmitted, detail: "not now".into() });
+        net.nodes[a].core.refuse(now, kb, no);
+        net.run(300);
+    }
+    net.run(4_000);
+    assert!(net.nodes[a].events.contains(&NetEvent::LinkDown { peer: kb }), "the old link closed at T_idle");
+    net.nodes[a].events.clear();
+    net.dead.clear();
+    net.extra = None;
+    run_admitting(&mut net, a, b, 5_000);
+    assert!(net.up(a, kb), "the old game is back: {:?}", net.nodes[a].life);
+}
+
+/// (@shader-lang's 3) A new game admitted for its join loses its link before the session agrees that it came back: its next
+/// try is another game's still, not a reconnect of a member's. After the adoption it is the member's game.
+#[test]
+fn a_new_game_that_drops_before_it_is_adopted_is_another_game_again() {
+    let (mut net, a, b) = with_an_old_game(false);
+    let kb = net.nodes[b].key;
+    let b2 = new_game(&mut net, false, false);
+    for adopted in [false, true] {
+        dial(&mut net, b2, a);
+        net.run(300);
+        assert_eq!(asked(&mut net, a, kb), [PeerGame::Other], "adopted {adopted}");
+        let now = net.now;
+        net.nodes[a].core.admit(now, kb, &welcome());
+        net.run(300);
+        if adopted {
+            let now = net.now;
+            net.nodes[a].core.adopt_game(now, kb, Some(NEW));
+        }
+        let now = net.now;
+        net.nodes[b2].core.close_all(now);
+        net.run(300);
+    }
+    dial(&mut net, b2, a);
+    net.run(300);
+    assert_eq!(asked(&mut net, a, kb), [PeerGame::Same], "its own now");
+}
+
+/// (@shader-lang's 4) What is kept for the old game, or sent while the new one waits, never reaches the new one. Red with
+/// what is kept moved to the next connection before its hello is read.
+#[test]
+fn a_new_game_gets_nothing_that_was_kept_for_the_old_one() {
+    let (mut net, a, b) = with_an_old_game(false);
+    let kb = net.nodes[b].key;
+    cut_off(&mut net, b);
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"owed"));
+    net.run(4_000);
+    assert!(net.nodes[a].events.contains(&NetEvent::LinkDown { peer: kb }), "redialling");
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"while down"));
+    let b2 = new_game(&mut net, false, false);
+    dial(&mut net, b2, a);
+    for _ in 0..30 {
+        net.run(10);
+        net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"while it waits"));
+    }
+    assert_eq!(asked(&mut net, a, kb), [PeerGame::Other]);
+    let (now, dropped) = (net.now, net.nodes[a].core.no_link_drops());
+    net.nodes[a].core.adopt_game(now, kb, Some(NEW));
+    net.nodes[a].core.admit(now, kb, &welcome());
+    net.nodes[a].core.send(kb, Lane::Action, Bytes::from_static(b"yours"));
+    net.run(300);
+    let got: Vec<&Bytes> = net.nodes[b2].got.iter().map(|r| &r.bytes).collect();
+    assert_eq!(got, [&Bytes::from_static(b"yours")]);
+    assert!(net.nodes[a].core.no_link_drops() >= dropped + 32, "counted dropped");
+}
+
+/// (@shader-lang's 5) The same game back after a dropped link still gets what was kept for it, in order, ahead of what is
+/// sent from then on, also while its hello is awaited.
+#[test]
+fn the_same_game_back_gets_what_was_kept_for_it_first_and_in_order() {
+    let (mut net, a, b) = with_an_old_game(false);
+    let kb = net.nodes[b].key;
+    net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+    net.run(1_000);
+    let mut n = 0u32;
+    let mut send = |net: &mut Net| {
+        net.nodes[a].core.send(kb, Lane::Action, Bytes::from(n.to_le_bytes().to_vec()));
+        n += 1;
+    };
+    for _ in 0..50 {
+        send(&mut net);
+    }
+    net.run(4_000);
+    net.dead.clear();
+    for _ in 0..400 {
+        send(&mut net);
+        run_admitting(&mut net, a, b, 10);
+    }
+    net.run(500);
+    let mut got: Vec<u32> = (net.nodes[b].got.iter())
+        .filter(|r| r.lane == Lane::Action)
+        .map(|r| u32::from_le_bytes(r.bytes[..].try_into().expect("four bytes")))
+        .collect();
+    // One it had already got when the link went, its acknowledgement lost, comes again (transport.md 6.2).
+    let mut seen = std::collections::BTreeSet::new();
+    got.retain(|n| seen.insert(*n));
+    assert_eq!(got, (0..450).collect::<Vec<u32>>());
+}
+
+/// (@shader-lang's 6) C is introduced to B's new game while its link to the old one still stands: it dials nothing then,
+/// and dials the new game once the session adopts it, though no record comes again. Red with the record dropped.
+#[test]
+fn an_introduction_of_a_new_game_is_kept_until_it_is_adopted() {
+    let (mut net, a, b) = with_an_old_game(false);
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    let c = net.add(3, "10.0.0.3:4433", true, "pe 0.1");
+    let kc = net.nodes[c].key;
+    dial(&mut net, c, a);
+    net.nodes[b].core.note_tag(kc, [0; 4]);
+    let run = |net: &mut Net, ms: u32| {
+        for _ in 0..ms / 10 {
+            net.run(10);
+            [a, b, c].iter().for_each(|i| net.admit_all(*i));
+        }
+    };
+    run(&mut net, 1_000);
+    assert!(net.up(c, kb), "C met B's old game: {:?}", net.nodes[c].life);
+    net.nodes[c].core.set_clock_members(vec![ka, kb]);
+    let b2 = new_game(&mut net, false, true);
+    let at = [net.nodes[b2].addr];
+    net.nodes[a].core.testing_send_record(&kc, tagged(kb, NEW, &at));
+    run(&mut net, 1_000);
+    assert!(asked(&mut net, b2, kc).is_empty(), "dialled before the session agreed");
+    let now = net.now;
+    net.nodes[c].core.adopt_game(now, kb, Some(NEW));
+    net.run(300);
+    assert_eq!(asked(&mut net, b2, kc).len(), 1, "C never dialled the new game: {:?}", net.nodes[c].life);
+}
+
+/// (@shader-lang) The same with a dial held beside the player's old link, which the app refuses or leaves without an
+/// answer until `T_welcome` closes it: its connection drains, C's takes its place in quinn's table, and the new game's
+/// next dial is heard while C's link stands, whichever has the lower key. Red, for the one left without an answer, with
+/// its entry beside the old link kept: the second dial meets C's link in the contest.
+#[test]
+fn a_new_game_let_go_undecided_never_contests_another_peer_s_link() {
+    for (flip, other, refused) in
+        [(false, 0, true), (false, 0, false), (false, 9, false), (true, 0, false), (true, 9, false)]
+    {
+        let case = format!("flip {flip}, C {other}, refused {refused}");
+        let (mut net, a, b) = with_an_old_game(flip);
+        let kb = net.nodes[b].key;
+        let b2 = new_game(&mut net, flip, false);
+        dial(&mut net, b2, a);
+        net.run(300);
+        assert_eq!(asked(&mut net, a, kb), [PeerGame::Other], "{case}");
+        if refused {
+            let (now, no) = (net.now, Refusal { code: CloseCode::NotAdmitted, detail: "not now".into() });
+            net.nodes[a].core.refuse(now, kb, no);
+        } else {
+            net.run(11_000); // past T_welcome
+            assert!(net.nodes[a].life.iter().any(|l| matches!(l, Lifecycle::Refused { by_me: true, .. })), "{case}");
+        }
+        net.run(5_000); // drained at both ends
+        let c = net.add(other, "10.0.0.3:4433", false, "pe 0.1");
+        let kc = net.nodes[c].key;
+        dial(&mut net, c, a);
+        net.run(100);
+        net.admit_all(a);
+        net.run(300);
+        assert!(net.up(a, kc), "{case}: A and C are up");
+        dial(&mut net, b2, a);
+        net.run(300);
+        assert_eq!(asked(&mut net, a, kb), [PeerGame::Other], "{case}: B wasn't heard again");
+        let down = net.nodes[c].events.iter().any(|e| matches!(e, NetEvent::LinkDown { .. }));
+        assert!(!down && net.up(a, kc), "{case}: C's link was closed: {:?}", net.nodes[c].life);
+        assert!(net.up(a, kb), "{case}: the old game's link stands");
+    }
 }

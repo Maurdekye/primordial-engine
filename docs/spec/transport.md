@@ -1061,6 +1061,23 @@ its frame this way (seam S3).
 - **Address changes:** QUIC connection migration is on. A peer's new address is used only after QUIC's path
   validation, so a forged source address can't redirect a link.
 
+**Another game of a member's** (M3 A8, 1i; @shader-lang). A member whose game closed can dial from a new one while this
+side's link to the old one still stands or is being redialled.
+- **Which game** a connection comes from is its hello's session tag against the one known as the member's (`Core::games`:
+  from the hello it was admitted on or admitted me on, or the welcome I joined by). `NetEvent::JoinRequest` says it: the
+  same, another, or unknown. A refused or undecided hello never changes what is known, nor does an introduction, which a
+  member could make up; `Command::AdoptGame` does, once the session agreed that the player came back.
+- **It waits beside the known game's link.** With an established link, a new connection's contest (6.2) waits for its
+  hello. The same game contests as ever, the rule being the same at both ends whenever each runs it. Another game's stands
+  apart until the app admits it; then the old link closes (`LinkDown` if it was up), its redial ends, and what was kept
+  for it is dropped and counted. Refused, it leaves the old link and its redial as they were.
+- **Nothing meant for the old game reaches the new one:** what a lost link owed moves to a new connection only once its
+  hello shows the same game, and what is sent meanwhile waits behind it.
+- **An introduction of another game** is kept, not dialled, and dialled once that game is adopted: a router may let in
+  only replies, and no introduction is repeated.
+
+[V: `a_new_game_waits_beside_the_old_one_s_link_and_takes_its_place_once_admitted` and the five rows after it.]
+
 ### 6.6 Close reasons
 
 These are the application error codes on a QUIC close. The joiner's app shows the reason.

@@ -3896,6 +3896,8 @@ mod hostile;
 mod plausible;
 /// `Remove` (S3 v1.13).
 mod remove;
+/// A member back from a new game (M3 A8, 1i).
+mod returns;
 // v0.1.3 part 2, P2-1: no entry is late.
 mod stamps;
 // M2 F5 piece B: the announcements a joiner picks its donor by.
