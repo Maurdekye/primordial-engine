@@ -319,10 +319,10 @@ pub trait EntrySource {
     fn keep_from(&mut self, tail: Frame) {
         let _ = tail;
     }
-    /// (S2 v1.38; M3 A8 1f) The lowest frame a late entry's re-run still reads, while one waits, runs or has a
-    /// follow-up waiting; `None` with none. Told each advance, before [`EntrySource::keep_from`]. It can be below the
-    /// tail told there: a history job reads up from a fetched image below it. A source with a log on disk keeps it from
-    /// here. A source that wraps another forwards it. The default keeps nothing extra.
+    /// (S2 v1.38; M3 A8 1f) The lowest frame still read that may lie below the tail: a late entry's re-run's, while one
+    /// waits, runs or has a follow-up waiting (a history job reads up from a fetched image below the tail), and that of a
+    /// settled record not yet told final, after h jumped. `None` with none. Told each advance, before
+    /// [`EntrySource::keep_from`]. A source with a log on disk keeps it from here. A source that wraps another forwards it. The default keeps nothing extra.
     fn rerun_reads_from(&mut self, from: Option<Frame>) {
         let _ = from;
     }

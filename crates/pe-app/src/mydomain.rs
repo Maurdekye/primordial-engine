@@ -2464,7 +2464,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let bytes = crate::home::newer_home();
-        std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
         let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
         w.set_frame(pe_seams::Frame(1));
         let facts = crate::api::Facts {
@@ -2475,15 +2474,20 @@ mod tests {
         };
         let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
         let s = Service::new(false, crate::home::Store::at(dir.clone()), ports.shared.clone(), Vec::new(), None);
-        assert!(!s.page().items.is_empty(), "this version's own home shows");
-        // Then a later version saves over it: the old one isn't shown on (@neon-reviewer).
-        std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
-        s.forget();
         let says = |p: Page| {
             let line = p.status.expect("a line");
             assert!(p.items.is_empty() && line.starts_with("My Domain can't be shown: a newer version"), "{line}");
         };
-        says(s.page());
+        // A later version saves over this one's: the old one isn't shown on (@neon-reviewer), even when both were written
+        // within one tick of the file clock (15.6 ms on Windows) and are the same length.
+        for _ in 0..20 {
+            std::fs::write(dir.join(crate::home::CONTENT), starter().encode()).unwrap();
+            s.forget();
+            assert!(!s.page().items.is_empty(), "this version's own home shows");
+            std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
+            s.forget();
+            says(s.page());
+        }
         s.act(Act::AddBuiltin(0), None);
         s.finish();
         let line = s.page().status.expect("the press's result");

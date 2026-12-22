@@ -69,7 +69,9 @@ check test
   why   chain: L1 (2026-11-29) changed box3d-fork and pe-physics, and pe-replica's tests, which only a dependent
   why   runs, showed its red at landing (coordinator)
   dependents box3d-rust pe-physics pe-world
-  run   cargo test {crates} --locked
+  why   --no-fail-fast: every crate's tests run even after one fails. Without it cargo stops at the first, and a batch
+  why   whose known failure is in pe-app never tested the crates after it (2026-12-22, coordinator)
+  run   cargo test {crates} --locked --no-fail-fast
   expect ^test result: ok\.
 
 check convergence-grid
