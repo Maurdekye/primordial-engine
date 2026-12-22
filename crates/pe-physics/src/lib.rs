@@ -65,12 +65,13 @@ pub use idfree::id_free_differences;
 pub use image::{CheckHash, RegistrySnapshot, Transfer, WorldImage};
 pub use legs::{LEGS, LegParams};
 pub use mask::{InPlace, WouldKind, WouldLink};
-pub use mesh::{Mesh, hull_points_from_blob};
+pub use mesh::{HULL_MAGIC, Mesh, hull_blob_as_mesh_blob, hull_points_from_blob};
 pub use pe_core::ids::ObjectId;
 pub use player::{Ground, MoverInput, PLAYER, PLAYER_CATEGORY, PlayerParams, PlayerState, Walk, walk, walk_axes};
 pub use selftest::{SELF_TEST_DT, SELF_TEST_FRAMES, SelfTestDigest, self_test_digest};
 pub use world::{
     GrabSpring, Hit, HoldReach, JointDesc, JointKey, JointKind, PhysicsWorld, Pose, Push, WriteBack, check_hull,
+    hull_vertices,
 };
 
 /// Sends Box3D's warnings (the narrow phase's complex-mesh warning) to `sink` instead of standard error: pe-app's
