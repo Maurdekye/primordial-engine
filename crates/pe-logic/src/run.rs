@@ -1702,6 +1702,12 @@ impl Logic {
                         part.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));
                         let tag = (script.tag, script.tag_size);
                         let mut a = Apply { spawns: &mut self.spawns, tag, report: &mut part, gather: &mut *gather };
+                        // A command can rewrite a row this call bound: a destroy moves what it orphans, `place_player`
+                        // the body. The area holds the row from before that, so the next system copies it in again.
+                        if cmds.iter().any(|c| !matches!(c, Cmd::Emit { .. })) {
+                            script.resident.clear();
+                            script.resident_ids.clear();
+                        }
                         match a.apply(key, &plan, store, ctx, rows, cmds) {
                             Ok(()) => {
                                 report.absorb(part);

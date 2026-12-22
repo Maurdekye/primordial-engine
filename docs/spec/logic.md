@@ -311,6 +311,8 @@ split with the world left in guest memory (`resident`).
     script crate, so what it calls is public, and a script can open the batch with a declaration of its own in safe
     code [V `tests/run.rs`, `sneak`: before the correction the next system read the forged 999]. The skip now saves
     only a written column's copy into a later reader in the same stage (`count` then `double` in the test).
+    A call that gave a command other than an event leaves nothing to skip: a destroy moves what it orphans and
+    `place_player` moves the body, after the call's rows are written [V `tests/acts.rs`].
 - **Fuel:** per system call, identical across runs and equal to `resident`'s. With the per-frame memory reset it
   differs from `resident`'s (the allocator starts from its post-init state each frame, so the grid reallocates)
   but is the same in every run [V], so it is deterministic.
