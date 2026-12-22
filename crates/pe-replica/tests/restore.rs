@@ -3060,6 +3060,7 @@ fn a_history_fetch_s_job_cancelled_after_its_check_changes_nothing() {
     }
     let counts = live.reruns();
     assert_eq!((counts.history_swaps, counts.history_mismatches, counts.history_failed), (0, 0, 0), "{counts:?}");
+    assert_eq!(counts.history_cancelled, 1, "the running job, not the cancel with none: {counts:?}");
     let (mut without, mut s2, _) = small_pit(400, 16, 10_000, None, Some(60));
     without.advance(Frame(present), &mut s2);
     let next = present / 8 * 8;

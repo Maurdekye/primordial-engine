@@ -741,7 +741,8 @@ pub struct RerunCounts {
     /// it started (the held-over item, (B2)): its time cap passed the feed while the job ran, as pe-agree's budgeted
     /// trim does a few ticks after a long backlog goes final. The same cause as `base_gone`, met later: the job is
     /// dropped as a failed one is, its change counted as a protocol fault, but it is not counted in `failed`, so
-    /// `started` = `done` + `failed` + `missed` + `feed_gone` + `jobs_covered` + the jobs cancelled or still running.
+    /// `started` = `done` + `failed` + `missed` + `feed_gone` + `jobs_covered` + `history_cancelled` + the
+    /// jobs otherwise cancelled or still running.
     pub feed_gone: u64,
     /// Re-bases below a standing T that kept the swap's line ((ii)): a cut below T, made before the late entries came,
     /// going final after the swap.
@@ -755,7 +756,7 @@ pub struct RerunCounts {
     pub held_in_swap: u64,
     /// (M2 A4) History fetches' jobs ([`crate::ReplicaImpl::rerun_from_signed`]): started, swapped in, ended because
     /// the image's root wasn't the signed one (the donor's), and ended otherwise (a failure, a dropped feed, a stale or
-    /// refused swap, an import's cancel). `cancel_history` counts none of them.
+    /// refused swap, an import's cancel). `cancel_history` counts none of them, only `history_cancelled`.
     pub history_started: u64,
     /// History jobs successfully wrapped in a threaded job, excluding ordinary re-runs and inline fetches.
     pub history_threaded: u64,
@@ -764,6 +765,9 @@ pub struct RerunCounts {
     pub history_failed: u64,
     /// Running jobs a history job dropped at its start (a re-run job or an earlier history job), never done.
     pub history_superseded: u64,
+    /// History jobs the driver cancelled ([`Replica::cancel_history`](pe_seams::Replica::cancel_history)) while they
+    /// ran: agreement couldn't re-base onto the image.
+    pub history_cancelled: u64,
     /// (M2 A4) Change records history swaps noted for the views: only from where this member's views began (its
     /// import), never the whole history the copy re-stepped (@engine-architect's bound).
     pub history_noted: u64,

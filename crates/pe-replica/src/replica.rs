@@ -5999,10 +5999,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// (M2 A4; S2's [`Replica::cancel_history`]) The history fetch's job, if one runs, ends without its swap: the live
-    /// line as it is, nothing counted. The late changes it had superseded go back pending (@engine-architect's M1).
+    /// line as it is, the job counted in `RerunCounts::history_cancelled`. The late changes it had superseded go back
+    /// pending (@engine-architect's M1).
     pub fn cancel_history(&mut self) {
         let Some(h) = self.history.take() else { return };
         self.release_diff_pin(h.base);
+        self.reruns.history_cancelled += u64::from(self.rerun.is_some());
         self.drop_rerun();
         self.swap_wait = None;
         self.followup_start = false;
