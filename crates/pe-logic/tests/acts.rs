@@ -350,6 +350,44 @@ fn a_transform_write_on_a_held_object_is_refused_not_a_fault() {
     });
 }
 
+/// A command can move an object after its own system has written its row: the script's next system, on the same
+/// objects, sees where it is now and doesn't put it back.
+#[test]
+fn a_script_sees_what_its_own_command_moved() {
+    big_stack(|| {
+        // A crate that carries the script's tag, below a thing without it or a `Transform`, on a platform the script
+        // may destroy. The thing becomes a root, and the crate's local pose is rewritten to keep it in place.
+        let mut w = World::new();
+        let (platform, thing, krate) = (oid(60), oid(61), oid(62));
+        for (o, parent) in [(platform, None), (thing, Some(platform)), (krate, Some(thing))] {
+            w.store.create(o).unwrap();
+            w.store.set_parent(o, parent, None).unwrap();
+        }
+        w.store.insert(platform, Transform::at(pos(5.0, 2.0, 0.0))).unwrap();
+        w.store.insert(krate, Transform::local([1.0, 0.0, 0.0])).unwrap();
+        w.store.insert_raw(TAG, platform, &[]).unwrap();
+        w.store.insert_raw(TAG, krate, &[]).unwrap();
+        let place = |w: &World, o| (w.store.world_transform(o).unwrap().pos - Pos::ORIGIN).0;
+        assert_eq!(place(&w, krate), [6.0, 2.0, 0.0]);
+        // A `Tip` row is an order's without the launch.
+        let row = |kind, target, at| order(kind, target, at, STILL, STILL)[..72].to_vec();
+        let tip = w.id("Tip");
+        w.store.insert_raw(tip, krate, &row(4, platform, Pos::ORIGIN)).unwrap();
+        let r = w.frame(1, &[], true);
+        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert_eq!((r.destroyed.as_slice(), r.orphaned.as_slice()), ([platform].as_slice(), [thing].as_slice()));
+        assert_eq!(place(&w, krate), [6.0, 2.0, 0.0], "the crate stays where it was");
+
+        // A player's body that carries the tag, placed.
+        let mut w = World::new();
+        w.store.insert_raw(tip, oid(BODY), &row(3, oid(BODY), pos(4.0, 1.0, -2.0))).unwrap();
+        let r = w.frame(1, &[], true);
+        assert!(r.faults.is_empty(), "{:?}", r.faults);
+        assert_eq!(r.placed, [oid(BODY)]);
+        assert_eq!(place(&w, oid(BODY)), [4.0, 1.0, -2.0], "the player stays where they were put");
+    });
+}
+
 #[test]
 fn the_flags_byte_decodes_both_bits_and_refuses_any_other() {
     use pe_sdk::layout::{Access, Stage as S};

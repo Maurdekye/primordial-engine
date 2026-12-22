@@ -243,11 +243,43 @@ pub const fn info<C: Component>() -> ComponentInfo {
 ///     pub struct Twice { #[decoupled(sum)] #[decoupled] x: f32 }
 /// }
 /// ```
+///
+/// **Another script's component** (logic.md 7.5) is declared as `alias.Name`, with the fields that script gives it, and
+/// `script!`'s `uses` says which script the alias is. Its fields' per-player modes are that script's to declare.
+/// ```
+/// pe_sdk::component! {
+///     pub struct dial.Dial { angle: f32 }
+/// }
+/// use pe_sdk::component::Component;
+/// assert_eq!(Dial::NAME, "dial.Dial");
+/// ```
+/// ```compile_fail
+/// pe_sdk::component! {
+///     pub struct dial.Dial { #[decoupled] angle: f32 }
+/// }
+/// ```
 #[macro_export]
 macro_rules! component {
+    ($(#[$m:meta])* $vis:vis struct $alias:ident . $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? }) => {
+        $(#[$m])*
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        $vis struct $name { $($(#[$fm])* pub $f: $t,)* }
+
+        $crate::__pe_component! { $name, concat!(stringify!($alias), ".", stringify!($name)), $($f: $t [])* }
+    };
     ($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$($fm:tt)*])* $f:ident : $t:ty),* $(,)? }) => {
         $crate::__pe_struct! { @f [$(#[$m])* ; $vis $name] [] [] $($(#[$($fm)*])* $f : $t,)* }
 
+        $crate::__pe_component! { $name, stringify!($name), $($f: $t [$([$($fm)*])*])* }
+    };
+}
+
+/// [`component!`]'s description of a struct, under the name its manifest gives it.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_component {
+    ($name:ident, $named:expr, $($f:ident : $t:ty [$($mode:tt)*])*) => {
         impl $crate::component::Component for $name {
             fn decode_row(bytes: &[u8]) -> Option<Self> {
                 Some(Self {
@@ -256,7 +288,7 @@ macro_rules! component {
                     )?,)*
                 })
             }
-            const NAME: &'static str = stringify!($name);
+            const NAME: &'static str = $named;
             const FIELDS: &'static [$crate::component::FieldDesc] = &[
                 $($crate::component::FieldDesc {
                     name: stringify!($f),
@@ -264,7 +296,7 @@ macro_rules! component {
                     count: <$t as $crate::component::Field>::COUNT,
                     offset: ::core::mem::offset_of!($name, $f) as u32,
                     color: <$t as $crate::component::Field>::COLOR,
-                    mode: $crate::__pe_mode!($([$($fm)*])*),
+                    mode: $crate::__pe_mode!($($mode)*),
                 }),*
             ];
         }

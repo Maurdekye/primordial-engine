@@ -215,23 +215,12 @@ pub fn stranded(m: MemberKey) -> String {
     ))
 }
 
-/// How long a dropped member's link may stay dark and still come back (transport.md 6.5): `T_idle` on the same
-/// connection, then pe-net's redial for `T_redial`.
-pub fn rejoin_window() -> Duration {
-    pe_net::core::T_IDLE_M1 + pe_net::core::RedialParams::default().window
-}
-
-/// [`rejoin_window`] as the console and the menu say it: whole minutes from 2 min, else seconds.
-pub fn window_text() -> String {
-    let s = rejoin_window().as_secs();
-    if s >= 120 { format!("{} min", s / 60) } else { format!("{s} s") }
-}
-
 /// The remaining member, when `m`'s link goes quiet (pe-net's `LinkDegraded`, nothing heard for `T_degraded`) or
 /// closes (`T_idle`) while `m` is in its epoch with no `Leave` in hand: the link resumes on the same connection within
-/// `T_idle`, or on a redialled one within `T_redial` (transport.md 6.5; @coordinator-opus).
+/// `T_idle`, or on a redialled one whenever the path is back (transport.md 6.5), while `m` is a member. It promises no
+/// return: a machine that was switched off looks the same from here (@shader-lang).
 pub fn dropped(m: MemberKey) -> String {
-    format!("{}'s connection dropped. If they're back within {}, play goes on.", capitalized(player(m)), window_text())
+    format!("{}'s connection dropped. Play goes on, and this game keeps trying to reconnect.", capitalized(player(m)))
 }
 
 /// The member's link is back after [`dropped`].
@@ -239,7 +228,7 @@ pub fn back(m: MemberKey) -> String {
     format!("{}'s connection is back.", capitalized(player(m)))
 }
 
-/// The remaining member, when pe-net lost `m`'s link for good (`Lost`: a close, or a redial that ran out) with no
+/// The remaining member, when pe-net lost `m`'s link for good (`Lost`: a close, or a refused redial) with no
 /// `Leave` from it in hand. `m` stays a member (nobody is removed for silence). It is back if its redial still reaches
 /// this machine (`Sim::link_up`), but a member whose process restarted can't rechain yet (agreement.md 8). Said only
 /// once `m` is unheard on every path too (`Sim::tell_drops`). It doesn't hold a join: since M2 F6 the present set is
@@ -285,10 +274,7 @@ impl LinkNote {
     /// [`dropped`]'s note.
     pub fn dropped(m: MemberKey) -> LinkNote {
         LinkNote {
-            lines: vec![
-                format!("{}'s link dropped", capitalized(player(m))),
-                format!("Back within {}: play goes on", window_text()),
-            ],
+            lines: vec![format!("{}'s link dropped", capitalized(player(m))), "Still trying to reconnect".to_string()],
             gone: false,
             ends: false,
         }
@@ -457,8 +443,10 @@ mod tests {
     fn the_messages_name_the_player() {
         let m = MemberKey([0xab; 32]);
         assert!(stranded(m).starts_with("Player abababab left before the session could confirm it."));
-        assert_eq!(dropped(m), "Player abababab's connection dropped. If they're back within 2 min, play goes on.");
-        assert_eq!(window_text(), "2 min", "T_idle 30 s and T_redial 90 s: 120 s");
+        assert_eq!(
+            dropped(m),
+            "Player abababab's connection dropped. Play goes on, and this game keeps trying to reconnect."
+        );
         assert_eq!(back(m), "Player abababab's connection is back.");
         let (a, b) = (MemberKey([0x0a; 32]), MemberKey([0x0b; 32]));
         let waiting = Rest::Waiting { need: 1, dropped: vec![b] };

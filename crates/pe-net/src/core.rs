@@ -31,7 +31,8 @@
 //!
 //! **The welcome exchange** (6.4, 6.5): lane traffic is closed both ways until it completes, and each side opens
 //! so that nothing is sent before the other side takes it in:
-//! - the role comes from [`Core::set_member`], fixed per connection when it is confirmed;
+//! - the role comes from [`Core::set_member`], fixed per connection when it is confirmed, but for a joiner's connections
+//!   nobody has welcomed yet, which become a member's with it;
 //! - a member opens nothing before its own `admit`: then it sends the welcome and opens its receive side;
 //! - a joiner that gets a welcome opens both sides and answers with an "up" record, on which the member opens its
 //!   send side. Between two members, each opens its send side once it has both admitted and been welcomed;
@@ -152,35 +153,68 @@ impl Config {
 /// The redial's settings (transport.md 6.5, 10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RedialParams {
-    /// `T_redial`: how long after the close pe-net keeps dialling, before it reports the link lost.
-    pub window: Duration,
+    /// `T_redial`: how long after the close pe-net keeps dialling, before it reports the link lost. `None`: for as long
+    /// as the app names the peer a member.
+    pub window: Option<Duration>,
     /// `T_redial_first` and `T_redial_max`: the first gap between attempts, doubling up to the last. An attempt still
     /// connecting when the next is due is closed, so a handshake's own backoff into a dead path never sets the pace.
     pub first: Duration,
     pub max: Duration,
+    /// `T_redial_slow_after` and `T_redial_slow`: this long after the close, the gap doubles on, up to this.
+    pub slow_after: Duration,
+    pub slow: Duration,
 }
 
 impl Default for RedialParams {
     fn default() -> Self {
-        // 90 s, so with `T_idle` (30 s) a member may be dark for 2 min in all: the longest outage after which the
-        // whole backlog was measured to become final again (pe-app's blackout test: 120 s dark, every entry final
-        // 29 s after the return; 290 s dark resumed finality but left part of the backlog unfinal 400 s later;
-        // transport.md 6.5). 4 s apart at most: once the path is back, the next attempt reaches it within about 4 s
-        // plus a round trip.
-        Self { window: Duration::from_secs(90), first: Duration::from_millis(500), max: Duration::from_secs(4) }
+        // No end (M3 A8, piece 1b): a member dark for an hour with its game open comes back by itself. It was 90 s, 2 min
+        // dark in all, the longest outage whose whole backlog was measured to become final under the vote, which M2 F6
+        // removed. 4 s apart at most for the first 5 min: once the path is back, the next attempt reaches it within
+        // about 4 s plus a round trip. Then 15 s, and no longer: routers often forget a UDP mapping after about 30 s, and
+        // two members behind such routers meet only if both keep dialling within that (@shader-lang) [I].
+        Self {
+            window: None,
+            first: Duration::from_millis(500),
+            max: Duration::from_secs(4),
+            slow_after: Duration::from_secs(300),
+            slow: Duration::from_secs(15),
+        }
     }
 }
 
 /// A member's link being redialled (6.5).
 #[derive(Debug)]
 struct Redial {
-    /// Its last addresses: the ones its hello listed, and where its packets came from.
+    /// Its last addresses: the ones its hello listed, and where its packets came from; and, first, those a member it has
+    /// come back to introduces it at since ([`Redial::told`]).
     addrs: Vec<SocketAddr>,
-    /// `T_redial` after the close.
-    until: HostTime,
+    /// `T_redial` after the close, if it ends.
+    until: Option<HostTime>,
+    /// `T_redial_slow_after` after the close.
+    slow_from: HostTime,
     /// The next attempt, and the gap after it.
     next: HostTime,
     gap: Duration,
+    /// When an introduction last brought an attempt forward (the close, before the first).
+    told: HostTime,
+}
+
+impl Redial {
+    /// A member introduces the peer: it is back, and perhaps elsewhere, as a machine that slept or changed networks is
+    /// (@shader-lang). Its addresses come first from now on, and the next attempt is due at once, at most once in `gap`,
+    /// so records never set the pace.
+    fn told(&mut self, now: HostTime, addrs: Vec<SocketAddr>, gap: Duration) {
+        let old = std::mem::take(&mut self.addrs);
+        for a in addrs.into_iter().chain(old) {
+            if self.addrs.len() < crate::lifecycle::MAX_ADDRS && !self.addrs.contains(&a) {
+                self.addrs.push(a);
+            }
+        }
+        if now >= self.told.plus(gap) {
+            self.told = now;
+            self.next = self.next.min(now);
+        }
+    }
 }
 
 /// A packet to send.
@@ -205,15 +239,18 @@ pub enum Lifecycle {
     /// A clock fault (5.6).
     ClockFault(ClockFault),
     /// A member's link closed for silence (`T_idle`, or a stateless reset), with no close from either side: pe-net
-    /// dials it again until `until` (6.5). A `LinkUp` ends it.
-    Redialling { peer: PeerId, until: HostTime },
-    /// A member's link is down and pe-net won't dial it again (6.5): it closed with a close, its redial ran out of
-    /// `T_redial`, or the peer refused a redial.
+    /// dials it again until `until`, or with no end (6.5). A `LinkUp` ends it, and so does the app's member list without
+    /// the peer.
+    Redialling { peer: PeerId, until: Option<HostTime> },
+    /// A member's link is down and pe-net won't dial it again (6.5): it closed with a close, the peer refused a
+    /// redial, or its redial ran out of `T_redial`, if it has one.
     Lost { peer: PeerId },
-    /// On a member: member `by` introduced `peer`, a key the app's member list doesn't name, with a rendezvous (6.7).
-    /// It is a joiner its inviter let in: the app may admit its connection (transport.md 6.7, "A joiner's other
-    /// members"). Raised for every such record, also when a connection to `peer` is already there.
-    Introduced { by: PeerId, peer: PeerId },
+    /// Member `by` introduced `peer`, at `addrs`, with a rendezvous (6.7). On a member: a key the app's member list
+    /// doesn't name, a joiner its inviter let in: the app may admit its connection (transport.md 6.7, "A joiner's other
+    /// members"). On a joiner: any peer the member that welcomed it is linked to, another joiner among them, whose
+    /// addresses its welcome didn't name (6.7, "Joiners let in together"). Raised for every such record, also when a
+    /// connection to `peer` is already there.
+    Introduced { by: PeerId, peer: PeerId, addrs: Vec<SocketAddr> },
     /// (Q6) A browse connection's news (6.9).
     Browse(BrowseEvent),
 }
@@ -375,6 +412,8 @@ struct Conn {
     in_flight: BTreeMap<StreamId, Bytes>,
     /// A welcome that overtook the peer's hello (streams aren't ordered): handled once the hello is in.
     early_welcome: Option<Vec<u8>>,
+    /// Rendezvous records that overtook the peer's welcome, held until it comes (6.7): at most [`R_RDV`].
+    early_rdv: Vec<Vec<u8>>,
     /// `L_msg` and `L_bulk`, the bounds of incoming lane streams.
     limits: (usize, usize),
 }
@@ -387,6 +426,9 @@ const R_RDV: u32 = 64;
 /// The most mesh and rendezvous dials (addresses) queued or under way at once (6.7).
 const MAX_RDV_DIALS: usize = 64;
 
+/// Session tags kept before a rendezvous record's makes room ([`Core::tags`]): far more than a session has members.
+const MAX_TAGS: usize = 256;
+
 /// A voice packet from a peer (AV1): pe-voice's bytes, which pe-net never decodes. It goes to the voice end only,
 /// never to the simulation's `Transport::poll` (voice is presentation, never simulation input).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,9 +438,12 @@ pub struct VoiceReceived {
     pub at: HostTime,
 }
 
-/// The most lane bytes kept for one peer while it is redialled (L2): ten minutes of one author's hands is ~19 MB
-/// [I], so a long outage keeps most of it; past this, a message is dropped and counted (pe-agree's fetch fills it).
-pub const ORPHAN_CAP: usize = 64 << 20;
+/// The most bytes of lane messages kept for one peer being redialled (L2), its own share whoever else is dark. About 4 min
+/// of one player's entries, so an outage of a few minutes is resent whole, and seven dark peers hold 56 MiB between
+/// them. Past it a message is dropped and counted: agreement's range asks fetch the entries again, pe-diverge asks its
+/// repairs again and pe-blobs its blobs, each once the link is back, so nothing here has to be delivered (M3 A8, 1b;
+/// @shader-lang and @diverge-eng). It was 64 MiB, for a redial of 90 s.
+pub const ORPHAN_CAP: usize = 8 << 20;
 
 /// Voice packets held for the voice end: about 1.3 s of 8 speakers. Past it the oldest is dropped and counted.
 pub const VOICE_IN_CAP: usize = 512;
@@ -999,9 +1044,25 @@ impl Core {
         self.no_link_drops
     }
 
-    /// I became a member (pe-agree's join completed): from now on I admit peers.
+    /// I became a member (pe-agree's join completed): from now on I admit peers. A connection confirmed while I joined
+    /// and not welcomed yet is another joiner's, let in beside me (6.7): each of us waited for the other's welcome, which
+    /// only a member sends. It is a member's from now on, and its hello, if it is here, goes to the app like any other's.
+    ///
+    /// It may also be a welcome member's own dial that hasn't welcomed me yet. While the app still takes the world it
+    /// refuses a connection it didn't dial ([`Core::welcome_dial`]); its mesh dials that member again within seconds.
     pub fn set_member(&mut self, member: bool) {
         self.cfg.member = member;
+        if !member {
+            return;
+        }
+        for c in self.conns.values_mut().filter(|c| !c.member && !c.welcomed && !c.closed) {
+            let Some(peer) = c.peer else { continue };
+            c.member = true;
+            if let Some(h) = &c.theirs {
+                let from = c.validated.filter(|a| *a == c.q.remote_address());
+                self.events.push(NetEvent::JoinRequest { peer, hello: h.encode().into(), from });
+            }
+        }
     }
 
     fn inst(&mut self, now: HostTime) -> Instant {
@@ -1038,8 +1099,7 @@ impl Core {
     }
 
     pub fn dial_member(&mut self, now: HostTime, peer: PeerId, addrs: &[SocketAddr]) {
-        let live = self.peers.get(&peer).and_then(|h| self.conns.get(h)).is_some_and(|c| !c.closed);
-        if peer == self.me() || live || self.dialling(&peer) || self.presence.is_removed(&peer) {
+        if peer == self.me() || self.live(&peer) || self.dialling(&peer) || self.presence.is_removed(&peer) {
             return;
         }
         for a in addrs {
@@ -1308,7 +1368,7 @@ impl Core {
         let quinn = self.conns.values_mut().filter_map(|c| c.q.poll_timeout()).min().map(|t| self.host(t));
         let lanes = self.conns.values().filter(|c| c.open_send).filter_map(|c| c.link.next_timeout()).min();
         let dial = self.dials.iter().map(|d| d.0).min();
-        let redial = self.redials.values().map(|r| r.next.min(r.until)).min();
+        let redial = self.redials.values().map(|r| r.until.map_or(r.next, |u| r.next.min(u))).min();
         let ping = (!self.conns.is_empty()).then_some(self.next_ping);
         let t_degraded = self.cfg.t_degraded;
         let degraded =
@@ -1753,14 +1813,15 @@ impl Core {
         }
     }
 
-    /// The redials (6.5). A link up again ends its redial. Past `T_redial` it ends, reported `Lost`. Otherwise, when an
-    /// attempt is due, the one still connecting is closed and every address is dialled again, the gap doubling up to
-    /// `T_redial_max`; while a connection to the peer is confirmed and awaiting its welcome, no new attempt starts.
+    /// The redials (6.5). A link up again ends its redial. Past `T_redial`, if there is one, it ends, reported `Lost`.
+    /// Otherwise, when an attempt is due, the one still connecting is closed and every address is dialled again, the gap
+    /// doubling up to `T_redial_max`, and past `T_redial_slow_after` up to `T_redial_slow`; while a connection to the peer
+    /// is confirmed and awaiting its welcome, no new attempt starts.
     fn redial(&mut self, now: HostTime, t: Instant) {
         if self.redials.is_empty() {
             return;
         }
-        let max = self.cfg.redial.map_or(Duration::ZERO, |p| p.max);
+        let (max, slow) = self.cfg.redial.map_or((Duration::ZERO, Duration::ZERO), |p| (p.max, p.slow.max(p.max)));
         let keys: Vec<PeerId> = self.redials.keys().copied().collect();
         for k in keys {
             let held = self.peers.get(&k).and_then(|h| self.conns.get(h)).filter(|c| !c.closed).map(|c| c.state);
@@ -1769,7 +1830,7 @@ impl Core {
                 continue;
             }
             let Some(r) = self.redials.get_mut(&k) else { continue };
-            let ended = now >= r.until;
+            let ended = r.until.is_some_and(|u| now >= u);
             if !ended && now < r.next {
                 continue;
             }
@@ -1782,7 +1843,7 @@ impl Core {
                 self.lifecycle.push_back(Lifecycle::Lost { peer: k });
                 continue;
             }
-            r.gap = (r.gap * 2).min(max);
+            r.gap = (r.gap * 2).min(if now >= r.slow_from { slow } else { max });
             let addrs = r.addrs.clone();
             self.drop_attempts(t, k);
             self.dials.extend(addrs.into_iter().map(|a| (now, a, k, Vec::new())));
@@ -1828,15 +1889,18 @@ impl Core {
             .collect();
         for h in new {
             let Some((_, p, pa)) = all.iter().find(|x| x.0 == h).cloned() else { continue };
+            let tag = |k: &PeerId| self.tags.get(k).copied().unwrap_or_default();
+            let p_tag = tag(&p);
             for (oh, op, oa) in all.iter().filter(|x| x.0 != h) {
+                let op_tag = tag(op);
                 if let Some(c) = self.conns.get_mut(&h) {
                     let mut b = vec![K_RENDEZVOUS];
-                    b.extend_from_slice(&encode_rendezvous(op, oa));
+                    b.extend_from_slice(&encode_rendezvous(op, op_tag, oa));
                     open_stream(c, 10, b.into());
                 }
                 if let Some(o) = self.conns.get_mut(oh) {
                     let mut b = vec![K_RENDEZVOUS];
-                    b.extend_from_slice(&encode_rendezvous(&p, &pa));
+                    b.extend_from_slice(&encode_rendezvous(&p, p_tag, &pa));
                     open_stream(o, 10, b.into());
                 }
             }
@@ -2282,6 +2346,7 @@ impl Core {
                     return;
                 }
                 c.welcomed = true;
+                let mut mesh = Vec::new();
                 if member {
                     // Between two members: my send side opens with my own admit, never before it (6.4,
                     // @design-reviewer's Medium on draft 1.6). A welcome before it is held.
@@ -2300,13 +2365,7 @@ impl Core {
                     }
                     // Converge on the members it names, until the start cut's list replaces them (5.4, 6.4).
                     // The mesh (6.7): dial every member the welcome names, as one would dial an invite.
-                    for (k, addrs) in w.members.iter().filter(|(k, _)| *k != peer && *k != me) {
-                        if !self.peers.contains_key(k) {
-                            for a in addrs {
-                                self.dials.push((now, *a, *k, Vec::new()));
-                            }
-                        }
-                    }
+                    mesh.extend(w.members.iter().filter(|(k, _)| *k != peer && *k != me).cloned());
                     if !self.clock.is_running() && self.pending_start.is_none() {
                         self.pending_start = Some((w.epoch_ns, rate));
                         // (A5) Ready on the welcoming member alone; the rest count as their links come up.
@@ -2316,7 +2375,16 @@ impl Core {
                     }
                 }
                 update_open(c, &mut self.events);
+                let early = std::mem::take(&mut c.early_rdv);
+                for (k, addrs) in mesh {
+                    if !self.live(&k) {
+                        self.dials.extend(addrs.into_iter().map(|a| (now, a, k, Vec::new())));
+                    }
+                }
                 self.lifecycle.push_back(Lifecycle::Welcomed { peer, welcome: w });
+                for r in early {
+                    self.on_stream(now, t, h, r);
+                }
             }
             K_UP => {
                 // Only a joiner sends one, once, to the member that admitted it; joiners never send welcomes.
@@ -2326,10 +2394,22 @@ impl Core {
                 c.got_up = true;
                 c.open_send = true;
                 update_open(c, &mut self.events);
+                // A joiner that is a member by now may have introduced peers behind its up record.
+                for r in std::mem::take(&mut c.early_rdv) {
+                    self.on_stream(now, t, h, r);
+                }
             }
             K_RENDEZVOUS => {
                 // Only a member introduces (6.7), and only once the link is up: its word is what starts a dial.
                 // A peer is a member if it welcomed me (only members send welcomes) or the app lists it.
+                // Between two members, the one that admits second is up at once: its introductions follow its welcome on
+                // streams of their own, so a welcome lost or reordered comes after them. They wait for it
+                // (@shader-lang); a fault here closed a link the other side already had up.
+                // Only until the link is open: a joiner I admitted never welcomes me, its up record opens it instead.
+                if c.member && c.admitted && !c.welcomed && !c.open_send && c.early_rdv.len() < R_RDV as usize {
+                    c.early_rdv.push(bytes);
+                    return;
+                }
                 if !(c.open_send && c.open_recv) {
                     return fault(c, t, Some(peer), &mut self.lifecycle, "a rendezvous before the welcome".into());
                 }
@@ -2353,18 +2433,46 @@ impl Core {
                     }
                     return fault(c, t, Some(peer), &mut self.lifecycle, "a rendezvous from a non-member".into());
                 }
-                let (key, addrs) = match decode_rendezvous(body) {
+                let (key, tag, addrs) = match decode_rendezvous(body) {
                     Ok(x) => x,
                     Err(e) => return fault(c, t, Some(peer), &mut self.lifecycle, format!("bad rendezvous: {e:?}")),
                 };
                 // A member told of a non-member: a joiner its inviter let in. Its dial may be here already (it dials the
                 // welcome's members at once), held undecided by the app, so the app hears of every such record.
-                if self.cfg.member && key != me && !self.members.contains(&key) {
-                    self.lifecycle.push_back(Lifecycle::Introduced { by: peer, peer: key });
+                // A joiner has no such list: it is told of every peer, and its app keeps the addresses for the keys that
+                // become members (another joiner let in beside it is in no welcome of either).
+                if key != me && !(self.cfg.member && self.members.contains(&key)) {
+                    self.lifecycle.push_back(Lifecycle::Introduced { by: peer, peer: key, addrs: addrs.clone() });
+                }
+                // (One endpoint) Its session's tag, for every dial to it from now on, the app's included. Never over that
+                // of a peer I'm connected to or redialling, whose own hello named it.
+                if key != me && tag != [0; 4] && !self.live(&key) && !self.redials.contains_key(&key) {
+                    // Made-up keys can't grow the map without end: once it is full, the tags of keys that are nobody
+                    // here go first (@engine-architect).
+                    if self.tags.len() >= MAX_TAGS && !self.tags.contains_key(&key) {
+                        let (peers, redials, members, dials) = (&self.peers, &self.redials, &self.members, &self.dials);
+                        self.tags.retain(|k, _| {
+                            peers.contains_key(k)
+                                || redials.contains_key(k)
+                                || members.contains(k)
+                                || dials.iter().any(|d| d.2 == *k)
+                        });
+                    }
+                    self.tags.insert(key, tag);
+                }
+                // A member I'm redialling, back at another member: the redial takes the addresses it is at now (6.5).
+                // Only at the session it is redialled in: another tag is another game of the player's, which that redial isn't
+                // for.
+                if let Some(r) = self.redials.get_mut(&key) {
+                    if tag == [0; 4] || self.tags.get(&key).is_none_or(|t| *t == tag) {
+                        r.told(now, addrs, self.cfg.redial.map_or(Duration::ZERO, |p| p.first));
+                        self.dirty = true;
+                    }
+                    return;
                 }
                 // One set of dials per key: a key I'm connected to or already dialling is skipped (two members may
                 // both introduce the same pair, so it isn't a fault). At most `MAX_RDV_DIALS` dials wait at once.
-                if key == me || self.peers.contains_key(&key) || self.dialling(&key) || self.presence.is_removed(&key) {
+                if key == me || self.live(&key) || self.dialling(&key) || self.presence.is_removed(&key) {
                     return;
                 }
                 let room = MAX_RDV_DIALS.saturating_sub(self.pending_dials());
@@ -2454,6 +2562,18 @@ impl Core {
         }
     }
 
+    /// Whether a connection to `key` stands. Not whether [`Core::peers`] has an entry: one I closed myself keeps it, as
+    /// quinn reports no loss for a local close, and must block neither a dial nor a new session's tag (@shader-lang).
+    fn live(&self, key: &PeerId) -> bool {
+        self.peers.get(key).and_then(|h| self.conns.get(h)).is_some_and(|c| !c.closed)
+    }
+
+    /// Test hook (feature `testing`): how many session tags are kept.
+    #[cfg(feature = "testing")]
+    pub fn testing_tags(&self) -> usize {
+        self.tags.len()
+    }
+
     /// A dial to `key` is queued or under way.
     fn dialling(&self, key: &PeerId) -> bool {
         self.dials.iter().any(|d| d.2 == *key)
@@ -2523,7 +2643,14 @@ impl Core {
             let silent = duplicate || matches!(reason, ConnectionError::TimedOut | ConnectionError::Reset);
             match self.cfg.redial.filter(|_| silent && self.cfg.member) {
                 Some(p) => {
-                    let r = Redial { addrs, until: now.plus(p.window), next: now, gap: p.first };
+                    let r = Redial {
+                        addrs,
+                        until: p.window.map(|w| now.plus(w)),
+                        slow_from: now.plus(p.slow_after),
+                        next: now,
+                        gap: p.first,
+                        told: now,
+                    };
                     self.lifecycle.push_back(Lifecycle::Redialling { peer, until: r.until });
                     self.redials.insert(peer, r);
                     self.dirty = true;
@@ -2544,7 +2671,7 @@ impl Core {
             self.lifecycle.push_back(Lifecycle::Lost { peer });
         }
         // A link that was up, closed by the peer refusing admission (9.4): a joiner its inviter welcomed at once, as a
-        // join by address is, and then refused, such as "the players changed" when another joiner got in first. It is
+        // join by address is, and then refused, such as "the players changed" when a member left. It is
         // a refusal too, so the joiner names it, not only its `LinkDown`.
         if was_up
             && primary
@@ -2632,6 +2759,7 @@ impl Conn {
             unopened: VecDeque::new(),
             in_flight: BTreeMap::new(),
             early_welcome: None,
+            early_rdv: Vec::new(),
             limits: (lanes.l_msg, lanes.l_bulk),
         }
     }

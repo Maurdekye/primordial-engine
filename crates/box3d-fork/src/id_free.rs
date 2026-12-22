@@ -532,6 +532,7 @@ fn masked_joint_sim(s: &JointSim) -> JointSim {
     let mut m = JointSim { joint_id: 0, body_id_a: 0, body_id_b: 0, ..*s };
     match &mut m.union_ {
         JointUnion::Distance(j) => (j.index_a, j.index_b) = (0, 0),
+        JointUnion::Leg(j) => (j.index_a, j.index_b) = (0, 0),
         JointUnion::Motor(j) => (j.index_a, j.index_b) = (0, 0),
         JointUnion::Parallel(j) => (j.index_a, j.index_b) = (0, 0),
         JointUnion::Revolute(j) => (j.index_a, j.index_b) = (0, 0),

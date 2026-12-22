@@ -881,6 +881,13 @@ fn refused_at(op: u32, code: RefusalCode, message: String) -> Unmapped {
     Unmapped::Refused(f)
 }
 
+/// An `invalid` refusal of op `op`, with what to do about it in `next`.
+fn refused_next(op: u32, message: &str, next: &str) -> Unmapped {
+    let mut f = refusal(RefusalCode::Invalid, message);
+    (f.op, f.next) = (Some(op), Some(next.into()));
+    Unmapped::Refused(f)
+}
+
 /// The tag of `script`'s active version, which attach and detach write (world-model.md 7.9; ruling),
 /// or why there is none: a script this change commits, or a pending first version, isn't active yet; a voided first
 /// version has nothing to wait for.
@@ -977,6 +984,8 @@ pub fn to_world_built(
             .push(Precondition::ObjectVersion { id: (*id).into(), is: version(v).map_err(Unmapped::Refused)? });
     }
     let mut ops = Vec::with_capacity(r.ops.len());
+    // The script this change commits as a local one, with its version's tag (logic.md 7.5).
+    let mut local_tag: Option<(Script, pe_sim::ComponentId)> = None;
     let mut op_of: Vec<u32> = Vec::with_capacity(r.ops.len());
     let mut prev = 0u32;
     let mut dirty = Dirty::default();
@@ -1447,7 +1456,7 @@ pub fn to_world_built(
                     }
                 }
             }
-            ROp::Code { script, if_version, source } => {
+            ROp::Code { script, if_version, source, confirm_local } => {
                 let Some(b) = built else {
                     return Err(Unmapped::Failed(ApiError::new(
                         ErrorCode::Unavailable,
@@ -1476,13 +1485,46 @@ pub fn to_world_built(
                         (AssetTarget::Existing(*a), base)
                     }
                 };
+                // A script turns local by what its code uses, so its author hears of it before it happens (logic.md 7.1
+                // point 5): from then on each player's machine runs it for that player only.
+                let shared = |a: &pe_world::script::AssetId| snap.modules().get(a).is_some_and(|m| !m.local);
+                if b.local && !confirm_local && matches!(script, Script::Existing(a) if shared(a)) {
+                    return Err(refused_next(
+                        prev,
+                        "This makes the script local, because it uses local_user, elapsed_s, published or a Frame \
+                         system: each player's own machine would run it, for that player only, and it could write \
+                         only that player's own values.",
+                        "If that's what you want, commit again with \"confirm_local\": true. To keep the script \
+                         shared, move that code to a script of its own.",
+                    ));
+                }
                 // Its components, the tag included, registered under the commit (world-model.md 7.9), then the
                 // commit; `activate_at` is set by the submitting machine's step 2 (api.md 7).
                 ops.push(Op::Register { components: b.components.clone(), modes: b.modes.clone() });
-                ops.push(Op::commit_script(target, base, archive.into(), b.toolchain, b.sdk, b.module, 0));
+                let v = pe_core::Hash(pe_world::BlobRef::of(&archive).hash);
+                let commit = Op::commit_script(target, base, archive.into(), b.toolchain, b.sdk, b.module, 0);
+                if b.local {
+                    local_tag = Some((*script, pe_world::script::tag_desc(&v).id()));
+                }
+                ops.push(if b.local { commit.as_local() } else { commit });
                 continue;
             }
             ROp::Tag { script, target: t, on } => {
+                // A local version is current from its own commit, so what this change attaches carries its tag. (A new
+                // script is attached by a later change, local or not: `precheck_scripts` refuses it before any build.)
+                if let Some((_, tag)) = local_tag.filter(|(s, _)| *on && s == script) {
+                    ops.push(Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } });
+                    continue;
+                }
+                // Its re-key has already moved the old tag's rows, so a detach here would find none to remove.
+                if local_tag.is_some_and(|(s, _)| s == *script) {
+                    return Err(refused_next(
+                        prev,
+                        "The `code` op before this makes the script's new, local version current at once, so this \
+                         detach would remove nothing.",
+                        "Put the detach before the `code` op, or in a change of its own.",
+                    ));
+                }
                 let (tag, a) = active_tag(snap, script, prev)?;
                 if *on {
                     Op::SetRow { id: target(*t), row: Row { component: tag, instance: 0, bytes: vec![] } }

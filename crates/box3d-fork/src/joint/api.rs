@@ -6,6 +6,7 @@
 
 use super::{
     get_distance_joint_force, get_joint_full_id, get_joint_sim, get_joint_sim_ref,
+    get_leg_joint_force,
     get_motor_joint_force, get_motor_joint_torque, get_parallel_joint_torque,
     get_prismatic_joint_force, get_prismatic_joint_torque, get_revolute_joint_force,
     get_revolute_joint_torque, get_spherical_joint_force, get_spherical_joint_torque,
@@ -17,8 +18,8 @@ use crate::core::NULL_INDEX;
 use crate::id::{JointId, WorldId};
 use crate::math_functions::{
     abs_float, dot, get_quat_angle, get_swing_angle, get_twist_angle, inv_mul_quat, is_valid_float,
-    is_valid_transform, length, max_float, perp, rotate_vector, sub_pos, transform_world_point,
-    Transform, Vec3, VEC3_AXIS_X, VEC3_ZERO,
+    is_valid_transform, length, max_float, mul_quat, perp, rotate_vector, sub_pos, transform_world_point,
+    Transform, Vec3, VEC3_AXIS_X, VEC3_AXIS_Y, VEC3_ZERO,
 };
 use crate::solver_set::AWAKE_SET;
 use crate::world::World;
@@ -183,6 +184,7 @@ pub fn joint_get_constraint_force(world: &World, joint_id: JointId) -> Vec3 {
         JointType::Parallel => VEC3_ZERO,
         JointType::Distance => get_distance_joint_force(world, &base),
         JointType::Filter => VEC3_ZERO,
+        JointType::Leg => get_leg_joint_force(world, &base),
         JointType::Motor => get_motor_joint_force(world, &base),
         JointType::Prismatic => get_prismatic_joint_force(world, &base),
         JointType::Revolute => get_revolute_joint_force(world, &base),
@@ -203,7 +205,7 @@ pub fn joint_get_constraint_torque(world: &mut World, joint_id: JointId) -> Vec3
             let mut base = joint_sim_copy(world, id);
             get_parallel_joint_torque(inv_h, &mut base)
         }
-        JointType::Distance | JointType::Filter => VEC3_ZERO,
+        JointType::Distance | JointType::Filter | JointType::Leg => VEC3_ZERO,
         JointType::Motor => {
             let base = joint_sim_copy(world, id);
             get_motor_joint_torque(world, &base)
@@ -275,6 +277,10 @@ pub fn joint_get_linear_separation(world: &World, joint_id: JointId) -> f32 {
 
     match type_ {
         JointType::Parallel | JointType::Motor | JointType::Filter => 0.0,
+        JointType::Leg => {
+            let normal = rotate_vector(mul_quat(xf_a.q, base.local_frame_a.q), VEC3_AXIS_Y);
+            abs_float(dot(normal, dp))
+        }
         JointType::Distance => {
             let distance_joint = base.distance();
             let len = length(dp);
@@ -364,7 +370,7 @@ pub fn joint_get_angular_separation(world: &World, joint_id: JointId) -> f32 {
             rel_q.v.z = 0.0;
             get_quat_angle(rel_q)
         }
-        JointType::Distance | JointType::Motor | JointType::Filter => 0.0,
+        JointType::Distance | JointType::Motor | JointType::Filter | JointType::Leg => 0.0,
         JointType::Prismatic => get_quat_angle(rel_q),
         JointType::Revolute => {
             let revolute = base.revolute();

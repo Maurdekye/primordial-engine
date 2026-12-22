@@ -641,46 +641,61 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   (@coordinator-opus's ruling for joins, after the user's slow-build ruling); A plays on meanwhile, and its console
   says "<player> is building this world's N scripts before joining…" once. A `JoinBuilding` counts only for the batch
   B was sent: one of at least one script, with its count, not yet done; any other is ignored, and `T_join` runs on [V:
-  crate::join's `a_joiner_says_building_only_for_the_scripts_it_was_sent`]. **The join slot is taken at `JoinReady`**,
-  not at the welcome (@coordinator-opus's ruling): a joiner still building holds no slot, so a build that never ends
-  keeps nobody else out. A holds the builders beside the slot: an invite's joiner (an invite takes one), and joiners
-  by address, at most 4 at once (`crate::join::MAX_ADDRESS_BUILDERS`) and one per source (an IPv4 address, or an IPv6
-  /64, since one host usually holds a whole /64: `crate::join::source_of`); a joiner by address
-  past either is refused "busy: other players are joining; try again later", and nobody is evicted for it. Every
-  builder is welcomed and sent the world's scripts at once. The first `JoinReady` takes the slot; one while the slot
-  is taken is answered `JoinBusy`, which restarts that joiner's `T_join`, and B asks again after 1, 2, 4, then every
-  8 s (`crate::join::BUSY_BACKOFF`); a `JoinReady` from a key not building here is refused ("this session holds no
-  join of yours"), never a fresh claim. From `JoinReady` on, every step stays bounded by `T_join`, as before, a newer script's build included (below;
-  a `JoinBuilding` from the joiner holding the slot doesn't restart its clock) [V:
-  crate::join's `joiners_build_at_once_and_the_first_ready_takes_the_slot`,
-  `builders_by_address_are_capped_one_per_address_and_none_is_evicted`,
-  `a_join_ready_from_a_key_not_building_here_is_refused`, `a_source_is_an_ipv4_address_or_an_ipv6_64`]. Each builder
-  is pinned to the session as it was at its welcome; once another joiner is admitted, or anyone leaves, a builder whose
-  pin no longer holds fails before any `Admit` ("the players changed"), and a joiner by address dials again with the
-  new card, its builds kept, after 0.5 s and at most 3 times (`session::ADDRESS_REDIALS`; batch 8's D, @provenance-eng).
-  The joiner reads the opener's refusal before its link's close, so it knows why [V:
-  `a_builder_whose_pin_another_join_moved_fails_before_its_admit`,
-  `a_join_by_address_refused_as_the_players_changed_dials_again_a_few_times`]. The invite's
-  friend, beaten so, is refused "another player got in first: use the same invite again" (`crate::join::GOT_IN_FIRST`):
-  that failure isn't a use of theirs, so the invite stays live and unbound, and a hello with the same id builds again
-  (@coordinator-opus's ruling (U), 2026-11-29, inside the user's "single-use, 60-min life"; the same at the hello's
-  own pin check). Any failure of the friend's own (a script it can't build, a stalled join, a closed link, the
-  departure cap) spends the invite, and a fresh one replaces it [V:
-  `an_invite_s_friend_beaten_to_the_slot_uses_the_same_invite_again`]. An `Admit` that waits for its key's departure
-  to reach the world waits at most 4 x `T_join` in all (`DEPARTURE_WAIT`), then the join fails before it [V:
-  `a_builder_by_invite_holds_the_invite_and_a_departure_that_never_comes_ends_its_join`]. A's script commits wait only while a join holds the slot
-  (below). A's player has no way yet to cancel a join after its `Admit`: a separate follow-up. The
+  crate::join's `a_joiner_says_building_only_for_the_scripts_it_was_sent`]. **Joins run side by side**
+  (batch joins, the user's ask of 2026-12-09: players who arrive together don't wait in a line;
+  @ticket:primordial-engine/batch-joiners-admit-everyone-who-arrives-togethe). Every joiner is welcomed and sent the
+  world's scripts at once, and builds beside the others: joiners by address, at most 7 at once
+  (`crate::join::MAX_ADDRESS_BUILDERS`) and 3 per source (`MAX_SOURCE_BUILDERS`; an IPv4 address, or an IPv6 /64,
+  since one host usually holds a whole /64: `crate::join::source_of`), and an invite's joiner (an invite takes one). A
+  joiner by address past either is refused "busy: other players are joining; try again later", nobody is evicted for
+  it, and it dials again by itself after 1, 2, 4 and 8 s before its player is told (`session::dial_again_by_address`;
+  both figures @coordinator-opus's ruling, 2026-12-21; until then its menu says it is joining, and never why a dial
+  failed). A writes one `Admit` a frame, the earliest ready joiner's, so
+  joiners ready together are admitted on consecutive frames; one that waits (a newer script, an earlier departure
+  still on its way) holds up none behind it, and one that fails or quits touches no other's join. "Together" is each
+  inviter's own ready joiners: it needs no shared now, and two inviters admit side by side as well. A `JoinReady` from
+  a key not building here is refused ("this session holds no join of yours"). From a joiner's first `JoinReady` on,
+  every step stays bounded by `T_join`, a newer script's build included (below) [V: crate::join's
+  `joiners_ready_together_are_admitted_on_consecutive_frames_and_none_is_told_to_wait`,
+  `a_joiner_that_fails_quits_or_waits_leaves_the_others_joins_alone`,
+  `builders_by_address_are_capped_in_all_and_per_address_and_none_is_evicted`,
+  `a_join_ready_from_a_key_not_building_here_is_refused`, `a_source_is_an_ipv4_address_or_an_ipv6_64`].
+  Another player let in fails nobody's join. A member that a joiner's welcome named leaving does, before its `Admit`,
+  since its clock samples that member: it is refused "the players changed", and a joiner by address dials again with
+  the new card, its builds kept, after 0.5 s and at most 3 times (`session::ADDRESS_REDIALS`), counted apart from the
+  "busy" dials above. The check is by name, so
+  a player who comes as another leaves hides nothing. The joiner reads the opener's refusal before its link's close, so
+  it knows why [V: `a_builder_fails_only_when_a_member_its_welcome_named_leaves`,
+  `a_join_by_address_refused_as_the_players_changed_dials_again_a_few_times`]. The invite's friend, overtaken so, is
+  refused "a player left just then: use the same invite again" (`crate::join::USE_AGAIN`): that failure isn't a use of
+  theirs, so the invite stays live and unbound, and a hello with the same id builds again (@coordinator-opus's ruling
+  (U), 2026-11-29, inside the user's "single-use, 60-min life"; the same at the hello's own check). Any failure of the
+  friend's own (a script it can't build, a stalled join, a closed link, the departure cap) spends the invite, and a
+  fresh one replaces it [V: `an_invite_s_friend_a_departure_overtook_uses_the_same_invite_again`]. An `Admit` that waits
+  for its key's departure to reach the world waits at most 4 x `T_join` in all (`DEPARTURE_WAIT`), then the join fails
+  before it [V: `a_builder_by_invite_holds_the_invite_and_a_departure_that_never_comes_ends_its_join`].
+  **The cap** (8 players): an inviter counts the present members and the joiners it has admitted, each once, and
+  refuses a ready joiner "full" before any `Admit` past that [V:
+  `one_inviter_never_admits_past_the_cap_and_counts_an_admitted_member_once`]. Two inviters admitting past it at once is
+  the fold's to settle: the later `Admit` is void on every machine, and its joiner is told the session is full (the
+  user's C1 (a)). **A member that is leaving** takes no joiner and writes no `Admit`, so joiners that keep coming can't
+  hold its `Leave`; only a join it admitted already does [V:
+  `a_member_that_is_leaving_admits_nobody_and_waits_only_for_the_joins_it_admitted`].
+  A's script commits wait only while a joiner is past its first ready (below). Joins that overlap hold them from the
+  first's ready to the last's end, which no time bounds: only the session's places do, each join being bounded by
+  `T_join` a step (@engine-architect). A's player has no way yet to cancel a join after its `Admit`: a separate
+  follow-up. The
   builds are kept (logic.md 4.2's saved modules), so B's session finds them built. [V: crate::join's
   `a_joiner_builds_the_world_s_scripts_first_with_no_limit_and_one_it_can_t_build_refuses_it`.] After the `Admit` the
   ordinary member rule applies: a member whose build fails splits (logic.md 6.2 step 3).
-  From B's first ready that takes the slot until the new epoch's first final cut, or the join's end if it fails after its `Admit`, A's
+  From B's first ready until the new epoch's first final cut, or the join's end if it fails after its `Admit`, A's
   pe-api answers a live script commit `unavailable` ("a player is joining") before it builds or submits anything;
   `code_check` and dry runs still answer (api.md 7) [V: pe-api's `a_script_commit_waits_out_a_join`, crate::join's
   `Inviter::holds_script_commits`]. pe-api's flag is set in step 2, after step 1 may have made B ready, and step 2's
   drain holds back a script commit pe-api checked before that, so none is stamped with or after the `Admit` [V:
   `a_script_commit_drained_while_a_join_holds_commits_is_held_back`]. A version that reached A's world after B's batch
   (a commit made before B's ready) goes to B in the tick that would write the `Admit`, which then waits for B's next
-  `JoinReady`, B keeping the slot; one of A's own commits stamped ahead and not yet stepped holds the `Admit` until it is stepped [V:
+  `JoinReady`; one of A's own commits stamped ahead and not yet stepped holds the `Admit` until it is stepped [V:
   crate::join's `a_script_newer_than_the_joiner_s_batch_goes_to_it_before_the_admit`;
   `the_admit_s_check_counts_a_script_commit_stamped_ahead_and_not_yet_stepped`]. At n = 1 → 2 only A can commit;
   another member's commit in flight, at n > 2, is not counted [I: its archive then reaches B in its entry, and B
@@ -688,7 +703,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   pending in E's state, and could activate before B's build ends; B then holds its start until it has it (the held
   start, next). So a world with scripts takes joins at any n, as one without does (the interim refusal of
   2026-11-29, `SCRIPTS_PAST_TWO`, is gone) [V: crate::join's `a_world_with_scripts_takes_a_join_with_two_players_in`].
-- **The held start** (divergence.md 4.5; @coordinator-opus's ruling (b) 2026-11-29, semantics agreed with
+- **The held start** (divergence.md 4.2; @coordinator-opus's ruling (b) 2026-11-29, semantics agreed with
   @diverge-eng): after its import, B steps nothing while its replica's `vote_holds()` names a frame at or below E, a
   module active there that its runner lacks. Its imported world is published meanwhile, so the build service loads
   what it lacks, and the console says "Joining: loading this world's scripts before stepping…". The final log from
@@ -785,20 +800,18 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   reports `JoinFailed` (overtaken). Keeping E at the sources until the join ends, or joining at a newer cut, comes
   with joins at n >= 3, after M1.
 - **Invite-only** (the user's ruling, 2026-11-26, after the friend test's first attempts). pe-net's
-  dial puts the invite's id in B's hello (`token`). While the invite is open, its pin holds and no join is in flight,
+  dial puts the invite's id in B's hello (`token`). While the invite is open and its pin holds,
   A's inviter starts the join on a hello carrying that id at once, as a pasted reply would: no reply, and A never
   dials B, so a one-way path (a Tailscale share, B reaches A) is enough. A's console and status line say
   "<player> is joining with your invite…", then "<player> joined the session." (10 s on the status line, in VR too).
   The invite is single-use (joins at n >= 3, the coordinator's ruling 11-28, with @fable-reviewer). It binds to the
   first key whose hello or reply uses it, and until that key's join ends only that key may use it again; anyone
-  else is refused ("another player is using this invite: ask for a new one"). One while a join is in flight is
-  refused as not admitted, except a hello with the current invite during a join by address, which is told "a player
-  is joining: try again in a moment". Once that key's join ends (A's first final cut after its `JoinImported`, when A
+  else is refused ("another player is using this invite: ask for a new one"). Joins by
+  address under way don't hold it up (4, "Joins run side by side"). Once that key's join ends (A's first final cut after its `JoinImported`, when A
   says it joined), the invite's id is spent ("this invite has been used: ask for a new one"), and A makes a fresh
   invite (a new id, 60 min, pinned to the session as it is then). "Invite a friend", the console and the session's
   role show the fresh one from then on, and the console prints it. The fresh invite comes at the join's end, not
-  when the key becomes a member: one join runs at a time, so an invite made while that key's join still ran would
-  refuse whoever used it (load widened that window). A joiner that was a member and leaves the members before its
+  when the key becomes a member, so the invite's one player is in before another can take it. A joiner that was a member and leaves the members before its
   join finished (at n >= 3, failed after its `Admit` and then removed for silence) ends its join there, with "<player>
   left before their join finished; you can invite someone else.", and the invite rotates, so the session isn't
   closed to joins for good (@engine-architect). A join that fails before its `Admit` rotates the invite the
@@ -867,7 +880,7 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
     can't be passed on now. In a full session, **Invite a friend** says "Session full: 8 players is the most a domain
     takes"; while a player's join holds the invite, it says "A player is joining with your invite: a new one comes
     once they're in". Neither copies the invite, and the status line says the same in place of the minutes left.
-    During a join by address, the invite is copied with "A player is joining now: the invite works once they're in".
+    A join by address beside it doesn't hold the invite up.
     [V: join.rs's `the_published_invite_says_when_it_is_in_use_or_the_session_is_full`, menu.rs's
     `invite_a_friend_says_the_session_is_full_rather_than_copying_a_dead_invite`.]
   - **Every member takes joins** (the user, 2026-11-30: "there is no host"; @ticket:primordial-engine/any-member-of-a-session-can-be-joined-through-an):
@@ -875,15 +888,15 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
     side, so any member answers status queries, takes joins by address and admits joiners as an admin, and a session
     stays joinable while anyone is in it, the machine that started it included or not. A hello with no token goes to
     the introductions (above), never to a member's inviter: it is a joiner's dial to the members its welcome named,
-    since every build's join carries its invite's id or its address ticket. Each member's join slot is its own, so two
-    joins through two members may run at once. Each `Admit` takes effect at the cut where it becomes final, both in
+    since every build's join carries its invite's id or its address ticket. Joins through one
+    member or several run side by side. Each `Admit` takes effect at the cut where it becomes final, both in
     one epoch or each in its own: then the later joiner's start names the earlier one among the ended members ("the
     players changed since the welcome"), and the earlier joiner's import is checked against its own epoch's members,
     not the later one's [V, the test below: frames 222 and 234, one epoch each]. [V: pe-app's `any_member_can_be_joined_through_and_the_session_outlives_the_one_that_started_it`
     and `two_players_join_at_once_through_two_members_and_both_get_in`.]
   - [V: pe-app's `a_third_and_fourth_player_join_and_every_member_takes_their_links`, four sessions over loopback:
     B by invite, C by the fresh invite, D by address.]
-- **M1's limits:** one join at a time past its `JoinReady` (the slot, above; joiners build beside it); a world
+- **Limits:** a world
   with scripts is joined once B has built them (above).
   Display blobs over 256 B another member made before the join reach B by fetch, after B's import (W7, blobs.md;
   [V `net::tests::a_joiner_fetches_the_display_blobs_made_before_it_joined`]); until then B draws stand-ins.
@@ -1030,10 +1043,10 @@ with @fable-reviewer's refinements, and):
      That is the 2-player case; at 3 or more, while the rest still make the quorum without it, they confirm the
      `Leave` themselves, and the console says "<player> left the session." (the rule below). Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
-   - no `Leave` from it is in hand: "<player>'s connection dropped. If they're back within 2 min, play goes on."
+   - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
-     Only once pe-net has lost the link for good (`Lost`: its redial ran out of `T_redial`, 90 s, or the link closed
+     Only once pe-net has lost the link for good (`Lost`: the peer refused a redial, or the link closed
      with a close, such as the other machine's New session) does the console say "<player>'s connection closed, and
      this session can't go on: press New session, and they can join you by address." (on a member that joined, "press
      Leave this domain"; since 11-30 no member is the session's host, and invites are gone). At n = 2 nobody can come
@@ -1055,8 +1068,8 @@ with @fable-reviewer's refinements, and):
      @ticket:primordial-engine/pe-net-pe-app-redial-a-member-s-link-after-an-ou).
 
    Before that, when a member's link goes quiet (pe-net's `LinkDegraded`, nothing heard for `T_degraded`, 1 s), the
-   console says the same "<player>'s connection dropped. If they're back within 2 min, play goes on." (`T_idle` on
-   the same connection, then `T_redial`), and "<player>'s connection is back." if it comes back, on the same
+   console says the same "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect." (it may come
+   back on the same connection within `T_idle`, or on a redialled one), and "<player>'s connection is back." if it comes back, on the same
    connection or a redialled one (transport.md 6.5). The link's close in between adds nothing. The menu shows the
    latest of these under its status (4.1), and once a link is lost and the session can't go on, the opener's New
    session comes first. A lost link's note stays (only another lost link's note replaces it, and at 3 players or more
@@ -1082,8 +1095,8 @@ with @fable-reviewer's refinements, and):
    history, but whether it is still with us is `last_heard`'s, as above. A member already said to have dropped is
    said closed at once; one still heard (by relay) only once it is also unheard for `DROP_GRACE`, and it counts as
    out for the rest's line only once said closed. Heard again after that, it is "back", though its link stays lost
-   (pe-net doesn't redial after `T_redial`; @ticket:primordial-engine/pe-net-redial-a-lost-link-on-a-long-backoff-whil).
-   The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
+   (pe-net redials only a silent link, for as long as the peer is a member; `Lost` is a close or a refusal,
+   transport.md 6.5). The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
    membership entry applied, with no settled frame awaited (pe-agree's `refresh_present`), and a join ends once the
    joiner is in it, so an unheard member holds no join (v0.1.3's join guard, "A join waits for a silent member" above, went with the switch). "Not
    responding" is judged for every present member not said to have dropped or closed, linked or relayed, so a member
@@ -1177,6 +1190,13 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     **Cancel** while a join waits to be let in. Cancel stops working once this machine has told the opener it is
     ready (`JoinReady`); from then on the join ends either way. A join that fails, is cancelled or times out leaves
     this machine in a new session of its own (a fresh invite), and the reason stays on the menu until **OK**.
+  - **Your home, if it still runs in the background, is where you go back to** (`back_home`): whatever would open a
+    session of this machine's own (a visit's end by a removal, a closing or a split, Leave, New session, My Domain's
+    Enter, a join that failed or was cancelled) makes the running home present again instead. A second session of it
+    would start from the last save, and the running one holds the home's lock, so nothing done there would be saved. A
+    join that dials again from a visit puts the home back in the background first [V
+    `a_visits_end_goes_back_to_the_home_still_running_and_saving`,
+    `a_redial_from_a_visit_leaves_the_home_running_in_the_background`].
   - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
     isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
     welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The
@@ -1274,9 +1294,10 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   the wrist button in VR while the left wrist is tracked, and at the top of the window. It shows with or without the
   menu. With `PE_XR_LOG=1` (the kit sets it), the VR sink also logs every 5 s pe-render's CPU time per frame
   (reading back the GPU timer, preparing, recording, `queue.submit`), the GPU time, the views the simulation
-  published, the frames they re-simulated, and the overlay textures made and written, then the display layer's
-  corrections, extrapolation misses, frames drawn past the newest view and jumps out of view in that window. A line
-  for the run comes at the end, beside pe-xr's frame phases and over-budget frames (xr.md 10.4). The kit also sets
+  published, the frames they re-simulated, the overlay textures made and written, and the most lights drawn and
+  left out (render.md 6), then the display layer's corrections, extrapolation misses, frames drawn past the newest
+  view and jumps out of view in that window. A line for the run comes at the end, beside pe-xr's frame phases and
+  over-budget frames (xr.md 10.4). The kit also sets
   `PE_TICK_TRACE_MS=12`, so the tick trace has `long` lines for ticks that can cost a 90-120 Hz headset a frame (at
   most 10 a second under 50 ms, the rest counted; every one of 50 ms or more).
 - **The lag readout** (v0.1.1, crate::lag; the user's ask, @ticket:primordial-engine/v0-1-1-lag-indicator-with-mspt-tps-ticks-behind-i):
@@ -1321,7 +1342,7 @@ the user's rulings, 11-27; @coordinator-opus).
 - **The default launch** (C1): with no `--preset`, a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
   headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower` chooses.
-- **Its files** (crate::home): `domains/home/` beside the identity file. `content.bin` is pe-world's encoded content
+- **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
   (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
   chooses what goes in it (the user's rulings, 11-28). A home with no save that decodes starts over
@@ -1331,11 +1352,11 @@ the user's rulings, 11-27; @coordinator-opus).
   content isn't in the record's bytes, the frame-0 root covers it.
 - **Saving** (C3): only this machine saves its home, and only while it is in it. A thread (`pe-home-save`) saves the
   newest published snapshot every 30 s when its content changed, and the session's stop saves its last state. A
-  save is atomic (a temporary file renamed over `content.bin`) and keeps the 5 saves before it. The save the session
-  opened from is also written once, as `content.bin.opened`, and never rotated, since 5 changed saves are only
+  save is atomic (a temporary file renamed over `home.bin`) and keeps the 5 saves before it. The save the session
+  opened from is also written once, as `home.bin.opened`, and never rotated, since 5 changed saves are only
   minutes of play: at worst a session's changes are lost, never the home (@shader-reviewer). A file that doesn't
   decode opens the newest older save that does (`.1` to `.5`, then `.opened`), and is kept beside it as
-  `content.bin.damaged-<unix seconds>`. A missing `content.bin` with an older save that decodes is a recovery too, not
+  `home.bin.damaged-<unix seconds>`. A missing `home.bin` with an older save that decodes is a recovery too, not
   a first run: that save opens and is written back. The damaged file is copied aside (flushed; once, however often the
   recovery is tried), not renamed, so its replacement goes over it atomically and a stop or a failed write leaves it
   where it was. Opening the home and My Domain's map (which reads without writing) make the same pick, so the map
@@ -1345,17 +1366,31 @@ the user's rulings, 11-27; @coordinator-opus).
   player's own moves don't count as a change. While the file is there but can't be read, the map keeps what it last
   showed and says so. The pick checks
   decoding only: a save that decodes but can't be recreated fails at the session's start, as a current file does.
-- **A later version's home** (release compatibility, A9): content whose format number is above this build's isn't
-  damaged. When the pick comes to one (as `content.bin`, or as the newest older save behind a damaged or missing one),
-  the home doesn't open, and nothing in its folder is written, renamed or replaced. The same goes when a later version
-  keeps the home in a file of its own beside `content.bin`: `home.bin`, or an older save of it. That file starts with
-  the same bytes and a format number above 1, and `content.bin` is then only the home from before it.
+- **An older version's home** (release compatibility, A9; content format 2). Versions up to v0.2.1 kept the home in
+  `content.bin`, with its older saves beside it. This one makes `home.bin` from it at the first open and never writes
+  any of those files, so an older version goes on opening the home from before, and nothing it does reaches the newer
+  one.
+  - **The pick** is `home.bin`, its older saves, then `content.bin` and its older saves: so a `home.bin` damaged straight
+    after the move still opens the home from before it. Only when none decodes does the home start over.
+  - **`home.from`** holds the hash of the `content.bin` the home was made from, or `none`. It is written before
+    `home.bin`, so a stop between the two only means the move is made again. When `content.bin` differs from it at a later
+    open, someone has played in an older version since: `home.bin` opens all the same, and the My Domain page says once
+    that those changes are in the older version's own copy. Only the home session that said it writes the new hash: a Keep
+    or a move from another domain also reads the home, and has no page to say it on. A `content.bin` that can't be read
+    keeps no `home.bin` shut; nothing is said then.
+  - **`domain.toml` is shared:** a setting changed in an older version, such as Private, holds here too. It is the
+    player's setting, not the home's content.
+  - **The lock comes first:** a home session takes `home.lock` before it reads the home, and its saver keeps it. While
+    another instance holds it, the home opens as it is, nothing is written, and the page says the session isn't saved.
+- **A home another build saved** (A9): content whose format number is above this build's, or with a component it doesn't
+  know or in a layout it can't read, isn't damaged. When the pick comes to one, the home doesn't open, and nothing in its
+  folder is written, renamed or replaced.
   - **The built-ins start in its place**, at the process's start as after New session, a Leave or a failed join. The
     menu, open from the first frame, says that a newer version saved My Domain, that nothing in it was changed and that
     updating the game opens it. Joining works from there.
   - **The My Domain page** says it can't be shown and why, for as long as it is so, instead of showing an empty home.
-  - **Every save checks again** just before it writes, since a newer version that was quitting as this one started can
-    save after this one's load. That session isn't saved, and the My Domain page says so, as it does whenever a running
+  - **Every save checks again** just before it writes, behind the lock: a session that finds a later version's home there
+    isn't saved, and the My Domain page says so, as it does whenever a running
     home's save fails, until one goes through.
   - **The other way round always works:** every later version opens the homes this one saved (world-model.md 3.2;
     pe-world's `tests/saved_layouts.rs` freezes the layouts and opens a home v0.2.0 saved).
@@ -1746,18 +1781,18 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   not-joinable. Where its player is present stays unsaid, as Q4's "not answering" has it.
 - **The ticket** (B6): 8 random bytes, replaced every 60 s, each taken for 2 minutes (the newest two). A join by address
   carries it as its hello's token, as an invite's id: the card is an invite you fetch instead of paste.
-- **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while fewer than 4 joiners
-  by address are building and none from its address (4, "the join slot"), starts the join at once, before any of the invite's checks: it is welcomed if the visibility takes the address the
+- **Admission** (C14, B4, B5): a hello with a live ticket, from a key that isn't a member, while fewer than 7 joiners
+  by address are building and fewer than 3 from its address (4, "Joins run side by side"), starts the join at once, before any of the invite's checks: it is welcomed if the visibility takes the address the
   hello's connection completed its handshake from (`JoinRequest.from`, transport.md 6.8; none after a migration counts
-  as no address) and fewer than two players are in. Until S1's joins at n >= 3, two
-  players make the card say "full" and refuse the hello. The join then runs as an invite's (4, "Joining from a
+  as no address) and there is a place left of 8. The join then runs as an invite's (4, "Joining from a
   cut", and its joiner builds the world's scripts first, as 4 says), against the pin of the session as it was when it
   started, and its `Admit` makes the joiner an **admin** who may edit and act through an agent (the user's
   ruling "by default all players in a session are admins", ruled for join by address on 11-29; B4's Guest went
   with the invites). A refusal says why to both players: "this domain takes joins from its LAN and VPN only", "full:
-  …", "this domain is closed: nobody can join it now", "busy: other players are joining; try again later". While 4
-  joiners by address are building, the card itself says "a player is joining: try again in a moment"
-  (`crate::address::JOINING`).
+  …", "this domain is closed: nobody can join it now", "busy: other players are joining; try again later". The
+  card says nothing while the places to get ready in are taken: the hello is answered "busy", which the joiner waits
+  out by itself (4) [V: `a_join_by_address_past_the_cap_asks_again_by_itself_and_gets_in`], where a card that turned it
+  away ended the join.
 - **Joining by address** (`Want::JoinAddress`; the console's `join <address>`, the Sessions page later): the manager asks
   the address for its card first, from a socket of its own, while the running session goes on: three queries 0.6 s
   apart within 2 s. Then it checks the card's signature (pe-net-crypto `StatusCard::verify`), the build against this
@@ -2188,10 +2223,10 @@ final on either, though both keep simulating their predictions.
   below a cut that was already final when it arrived is void as late; at n = 2 that is rare, since no cut becomes
   final while one member is cut off.
 - **A longer outage is redialled** (M2, transport.md 6.5). pe-net closes a link silent for more than `t_idle`, and
-  then both members dial each other again, at most `T_redial_max` (4 s) apart, for `T_redial` (90 s; 2 min dark in all, the longest measured to recover whole, transport.md 6.5). The hook
+  then both members dial each other again, at most 4 s apart for 5 min and 15 s after that, for as long as each is a member (transport.md 6.5). The hook
   welcomes a member's new connection, and agreement goes on over it as after a short outage: each node kept its chain
   and votes, and asks again for what was lost with the old connection (agreement.md 4, "Catching up after an
-  outage"). Past `T_redial`, or if the link closed with a close, it ends the session for that pair, as a process
+  outage"). If the link closed with a close, it ends the session for that pair, as a process
   that ended does, and going on takes a new session with a new invite. Tested on loopback (net.rs
   `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark): both links close and
   are redialled, finality resumes 1.4 s after the path's return and every entry is final 2.7 s after it.

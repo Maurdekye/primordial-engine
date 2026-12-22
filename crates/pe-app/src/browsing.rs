@@ -588,7 +588,7 @@ fn on_event(e: BrowseEvent, conns: &mut Vec<Conn>, tabs: &Mutex<Vec<Tab>>) {
                     done(
                         Content::decode(&bytes)
                             .map(|piece| (name.clone(), piece))
-                            .map_err(|e| format!("The {name} from {label} couldn't be read: {e:?}")),
+                            .map_err(|e| format!("The {name} from {label} couldn't be read: {e}")),
                     );
                 }
                 (Pending::Object { name, done, .. }, Body::Refused(r)) => {

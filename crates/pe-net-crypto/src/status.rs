@@ -142,7 +142,7 @@ pub struct StatusCard {
     pub players: u16,
     /// The most players the session takes now; 0 for no limit.
     pub max_players: u16,
-    /// `None` if a join is taken now; otherwise why not, in player words ("full", "a player is joining").
+    /// `None` if a join is taken now; otherwise why not, in player words ("full").
     pub not_joinable: Option<String>,
     /// The engine build id, as the hello's: a browser shows a different one as incompatible.
     pub build: String,

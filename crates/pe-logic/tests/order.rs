@@ -327,3 +327,52 @@ fn a_replay_across_a_pin_change_gives_the_same_values() {
         assert_eq!(again, first[1..]);
     });
 }
+
+/// A stopped script never runs, and a machine that met the world after the fault may not have its module. So it takes no
+/// place in the order: here a stopped script that reads `Seen` and writes `Mark` would close a cycle over the other's
+/// systems, and `look` would run a step late on the machine that has it.
+#[test]
+fn a_stopped_script_takes_no_place_in_the_order() {
+    big_stack(|| {
+        let (a, stopped) = (Copy::new(1), Copy::new(2));
+        let faulted = BTreeSet::from([stopped.key]);
+        let ok = |_: ComponentId, _: ObjectId, _: &[u8]| Ok(());
+        let run = |has_module: bool| {
+            let (mut store, mut logic, o) = world(&[&a, &stopped], Rule::FieldGraph, &[0, 5]);
+            logic.remove(stopped.key);
+            if has_module {
+                let s = Settings::default();
+                let script = Script::load(&runtime::engine(&s).unwrap(), s, wasm()).unwrap();
+                let mut m = run::read_manifest(&script).unwrap();
+                m.systems.truncate(1);
+                let (read, write) = (pe_logic::manifest::Access::Read, pe_logic::manifest::Access::Write);
+                m.systems[0].bound = vec![("Seen".into(), read), ("Mark".into(), write)];
+                m.systems[0].grain =
+                    vec![pe_logic::manifest::Grain::whole(read), pe_logic::manifest::Grain::whole(write)];
+                // It binds the running script's components.
+                let mut l =
+                    Loaded::bind(stopped.key, script, m, &a.ids, stopped.tag, ENGINE, store.registry()).unwrap();
+                l.set_born(Frame(5));
+                logic.insert(l);
+            }
+            let mut touched = Vec::new();
+            for f in 1..=3 {
+                store.set_frame(Frame(f));
+                for stage in [Stage::PrePhysics, Stage::PostPhysics] {
+                    let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &faulted);
+                    ctx.validate = Some(&ok);
+                    let r = logic.run_stage(&mut store, &mut ctx);
+                    assert!(r.faults.is_empty(), "{:?}", r.faults);
+                    touched.extend(r.touches.into_iter().filter(|t| t.script == stopped.key).map(|t| t.touched));
+                }
+                assert_eq!(u32_of(&store, a.ids[1], o), f as u32, "look sees this step's count ({has_module})");
+            }
+            (store.checked_state_hash().unwrap(), logic.order().unwrap().pre.clone(), touched)
+        };
+        let (with, without) = (run(true), run(false));
+        assert_eq!((with.0, &with.1), (without.0, &without.1));
+        assert_eq!(with.1, vec![(a.key, 1), (a.key, 0), (a.key, 2)], "bump, look, glow");
+        // Whether it is stopped can differ between two histories, so what it would run on is still reported.
+        assert!(with.2.iter().any(|t| *t == [ObjectId::from_u128(1)]), "{:?}", with.2);
+    });
+}

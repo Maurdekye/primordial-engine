@@ -779,6 +779,23 @@ impl World {
         frame: Frame,
         spawn: Pos,
     ) -> Result<Admitted, crate::WorldError> {
+        let before = (!self.members.contains_key(&member)).then(|| self.members.clone());
+        let admitted = self.admission_of(line, member, perms, frame, spawn)?;
+        if let Some(before) = before {
+            self.members_changed_from(before);
+        }
+        Ok(admitted)
+    }
+
+    /// [`World::admission`]'s work.
+    fn admission_of(
+        &mut self,
+        line: LineId,
+        member: MemberKey,
+        perms: u32,
+        frame: Frame,
+        spawn: Pos,
+    ) -> Result<Admitted, crate::WorldError> {
         match self.spawn_member(line, member, perms, frame, spawn) {
             Ok((w, ids)) => {
                 if let Some(w) = w {

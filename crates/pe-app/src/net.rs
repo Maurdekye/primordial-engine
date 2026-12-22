@@ -580,6 +580,8 @@ pub struct Endpoint {
     host: HostClock,
     /// The session's welcome, once there is one: a member that reconnects is welcomed with it again.
     welcome: Option<Welcome>,
+    /// The introductions that came while this machine joins (transport.md 6.7), for its hook ([`Met`]).
+    met: Met,
 }
 
 /// What A chooses for a new session.
@@ -843,7 +845,7 @@ impl Endpoint {
             e => NetError::Core(format!("{e:?}")),
         })?;
         let handle = NetHandle::spawn_on(core, session, host.clone(), QUEUE, arrival)?;
-        Ok(Endpoint { seed, me, handle, addrs, local, tag, host, welcome: None })
+        Ok(Endpoint { seed, me, handle, addrs, local, tag, host, welcome: None, met: Met::default() })
     }
 
     pub fn me(&self) -> MemberKey {
@@ -1128,7 +1130,7 @@ impl Endpoint {
                             }
                         }
                     }
-                    other => log_lifecycle(&other),
+                    other => self.met.note(&other),
                 }
             }
             if let Some(w) = got {
@@ -1205,7 +1207,7 @@ impl Endpoint {
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                         return self.fail(closed_refusing(&refusal));
                     }
-                    other => log_lifecycle(&other),
+                    other => self.met.note(&other),
                 }
             }
             // The inviter's link down with no refusal read (a close under load can arrive bare): the join is over, and
@@ -1250,8 +1252,6 @@ impl Endpoint {
         }
         self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: AppMsg::JoinReady.encode().into() })?;
         let mut start_by = Instant::now() + t_join;
-        // Another joiner holds A's join slot: ask again after each `JoinBusy`, backing off (crate::join::BUSY_BACKOFF).
-        let (mut busy, mut ask_at) = (0usize, None::<Instant>);
         let admitted = 'wait: loop {
             // Only a quit, after `JoinReady` (the manager refuses Cancel from here). The inviter may have written the
             // `Admit` already: it is told, so it writes a departure, not a kick (F5 follow-ups, piece 1).
@@ -1268,7 +1268,7 @@ impl Endpoint {
                     Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                         return self.fail(closed_refusing(&refusal));
                     }
-                    other => log_lifecycle(&other),
+                    other => self.met.note(&other),
                 }
             }
             if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
@@ -1279,15 +1279,6 @@ impl Endpoint {
                 match AppMsg::decode(&r.bytes) {
                     Some(Some(AppMsg::JoinAdmitted { stamp })) if r.lane == Lane::Protocol && r.from == opener => {
                         break 'wait stamp;
-                    }
-                    Some(Some(AppMsg::JoinBusy)) if r.lane == Lane::Protocol && r.from == opener => {
-                        let wait = crate::join::BUSY_BACKOFF[busy.min(crate::join::BUSY_BACKOFF.len() - 1)];
-                        if busy == 0 {
-                            crate::out!("Another player is joining; waiting for my turn…");
-                        }
-                        busy += 1;
-                        ask_at = Some(Instant::now() + wait);
-                        start_by = Instant::now() + wait + t_join;
                     }
                     // A script newer than the first batch (app.md 4): built, then ready again.
                     Some(Some(AppMsg::JoinScript(s))) if r.lane == Lane::Protocol && r.from == opener => batch.push(s),
@@ -1305,10 +1296,6 @@ impl Endpoint {
                 if let Err(e) = self.build_scripts(opener, &scripts, prebuild, cancel) {
                     return self.fail(e);
                 }
-                ask_at = Some(Instant::now());
-            }
-            if ask_at.is_some_and(|at| Instant::now() >= at) {
-                ask_at = None;
                 let ready = AppMsg::JoinReady.encode().into();
                 self.command(Command::Send { to: opener, lane: Lane::Protocol, bytes: ready })?;
                 start_by = Instant::now() + t_join;
@@ -1340,6 +1327,7 @@ impl Endpoint {
         let control = self.handle.control()?.ok_or_else(|| NetError::Core("the control end was taken".into()))?;
         let mut hook = MemberHook::new(control, self.me, self.addrs.clone(), welcome);
         hook.start_mesh();
+        hook.take_met(std::mem::take(&mut self.met), (self.host)());
         // Every member takes joins, by address and as an admin, as the machine that started the session does: the
         // session stays joinable through any member, and while anyone is in it (the user, 11-30: "there is no host").
         let epoch = invite.pin.map_or(0, |p| p.epoch);
@@ -1488,7 +1476,7 @@ impl Endpoint {
                 Lifecycle::Refused { peer, refusal, by_me: false } if peer == opener => {
                     return Err(closed_refusing(&refusal));
                 }
-                other => log_lifecycle(&other),
+                other => self.met.note(&other),
             }
         }
         if self.handle.events().iter().any(|e| matches!(e, NetEvent::LinkDown { peer } if *peer == opener)) {
@@ -1690,11 +1678,7 @@ fn clock_list(inviter: Option<&Inviter>, members: &[MemberKey], me: MemberKey) -
 }
 
 fn not_admitted(peer: MemberKey) -> Refusal {
-    let why = if peer == DEV_MEMBER {
-        "the development key"
-    } else {
-        "this session takes no join from this key now (M1: one join at a time, from the invite's reply)"
-    };
+    let why = if peer == DEV_MEMBER { "the development key" } else { "this session takes no join from this key now" };
     Refusal { code: CloseCode::NotAdmitted, detail: format!("not admitted: {why}") }
 }
 
@@ -1842,6 +1826,8 @@ pub struct MemberHook {
     unjudged: Vec<(MemberKey, MemberKey, HostTime)>,
     /// A new member's dials to the members it has no link to ([`MESH_FOR`]), if this machine has just joined.
     mesh: Option<Mesh>,
+    /// Where the peers introduced to this machine while it joined are ([`Met`]), kept while its mesh runs.
+    met: Met,
     /// The peers whose link came up since this hook started. A link that drops stays here: pe-net redials an
     /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up.
     linked: BTreeSet<MemberKey>,
@@ -1891,7 +1877,7 @@ pub const HOLD: Duration = Duration::from_secs(5);
 pub const CANCEL_FLUSH: Duration = Duration::from_secs(1);
 
 /// At most this many non-members' dials held for their introduction at once; past it, a fresh one is refused, "not
-/// admitted". Joins are one at a time (app.md 4), so a real joiner is one of very few.
+/// admitted". A session has at most 8 members, so real joiners are few however many arrive together.
 pub const MAX_HELD: usize = 64;
 
 /// How long a joiner admitted on an introduction may stay a non-member before its link is closed: the inviter's steps
@@ -1899,18 +1885,54 @@ pub const MAX_HELD: usize = 64;
 pub const PENDING: Duration = Duration::from_secs(crate::join::T_JOIN.as_secs() * 6);
 
 /// How long a machine that has just joined keeps dialling the members it has no link to (transport.md 6.7: the
-/// joiner connects to any member it was missing). Its first dial to a member can be refused before that member
+/// joiner connects to any member it was missing), from when its own fold first names members. Its first dial to a member can be refused before that member
 /// knows of the join: the introduction came before the member could judge it, or the dial's hold ran out first.
 pub const MESH_FOR: Duration = Duration::from_secs(60);
 
 /// The gap between those dials' rounds. A dial still connecting or held isn't repeated (pe-net's `dial_member`).
 pub const MESH_GAP: Duration = Duration::from_secs(2);
 
-/// A new member's dials to the members it has no link to: until when (set at its first tick), and the next round.
+/// The peers a joining machine was introduced to, and at which addresses (transport.md 6.7, "Joiners let in together"):
+/// another joiner let in beside it is in no welcome it ever got, so this is the only place its address comes from. An
+/// address is dialled only once this machine's own fold has its key among the members, and the dial is pinned to that
+/// key: an introduction makes nobody a member. At most [`MAX_HELD`] keys (a record names at most 16 addresses), and
+/// gone when the mesh ends (@engine-architect).
+#[derive(Debug, Default)]
+struct Met {
+    addrs: BTreeMap<MemberKey, Vec<SocketAddr>>,
+    /// Who introduced whom, for the hook to judge once it has a fold: `(by, peer)`.
+    by: Vec<(MemberKey, MemberKey)>,
+}
+
+impl Met {
+    /// Keep `l` if it is an introduction, and log it otherwise: the join thread's, before there is a hook.
+    fn note(&mut self, l: &Lifecycle) {
+        match l {
+            Lifecycle::Introduced { by, peer, addrs } => {
+                self.keep(*peer, addrs);
+                if self.by.len() < MAX_HELD && !self.by.contains(&(*by, *peer)) {
+                    self.by.push((*by, *peer));
+                }
+            }
+            l => log_lifecycle(l),
+        }
+    }
+
+    /// Keep `peer`'s addresses: the latest named ones, for at most [`MAX_HELD`] keys.
+    fn keep(&mut self, peer: MemberKey, addrs: &[SocketAddr]) {
+        if !addrs.is_empty() && peer != DEV_MEMBER && (self.addrs.len() < MAX_HELD || self.addrs.contains_key(&peer)) {
+            self.addrs.insert(peer, addrs.to_vec());
+        }
+    }
+}
+
+/// A new member's dials to the members it has no link to, and the next round.
 #[derive(Debug, Default)]
 struct Mesh {
     /// Outbound transport links only, from the checked welcome. Discarded as soon as the fold names members.
     before_import: Vec<MemberKey>,
+    /// [`MESH_FOR`] after the fold first named members. None until then, however long the import takes: only then do two
+    /// joiners let in together name each other, and until then each refuses the other's dial (@shader-lang).
     until: Option<HostTime>,
     next: HostTime,
 }
@@ -1925,6 +1947,22 @@ pub(crate) static BLIND: std::sync::Mutex<Vec<(MemberKey, Option<Duration>)>> = 
 /// starved under load does, so whatever pe-net hears meanwhile is read together with the welcome.
 #[cfg(test)]
 pub(crate) static LATE_WELCOME: std::sync::Mutex<Vec<(MemberKey, Duration)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests only: how long the mesh of a machine whose key is here runs, for [`MESH_FOR`], so a row needn't hold an import
+/// for a minute.
+#[cfg(test)]
+pub(crate) static SHORT_MESH: std::sync::Mutex<Vec<(MemberKey, Duration)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn mesh_for(me: MemberKey) -> Duration {
+    let short = SHORT_MESH.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|s| s.0 == me).map(|s| s.1);
+    short.unwrap_or(MESH_FOR)
+}
+
+#[cfg(not(test))]
+fn mesh_for(_me: MemberKey) -> Duration {
+    MESH_FOR
+}
 
 #[cfg(test)]
 fn late_welcome(me: MemberKey) -> Option<Duration> {
@@ -1955,6 +1993,7 @@ impl MemberHook {
             pending: BTreeMap::new(),
             unjudged: Vec::new(),
             mesh: None,
+            met: Met::default(),
             linked: BTreeSet::new(),
             #[cfg(test)]
             blind_until: None,
@@ -2209,13 +2248,30 @@ impl MemberHook {
         self.mesh = Some(Mesh { before_import, ..Mesh::default() });
     }
 
+    /// What the join thread was told of other peers ([`Met`]): their introductions are judged here like any other's,
+    /// once this machine's own fold can.
+    fn take_met(&mut self, met: Met, now: HostTime) {
+        self.unjudged.extend(met.by.iter().map(|(by, peer)| (*by, *peer, now)));
+        self.met = Met { addrs: met.addrs, by: Vec::new() };
+    }
+
     /// The new member's dials, a round each [`MESH_GAP`], to each member whose link hasn't come up here.
     fn tick_mesh(&mut self, members: &[MemberKey]) {
         let now = self.now;
         let Some(m) = self.mesh.as_mut() else { return };
-        if now >= *m.until.get_or_insert(now.plus(MESH_FOR)) {
+        if !members.is_empty() && now >= *m.until.get_or_insert(now.plus(mesh_for(self.me))) {
             self.mesh = None;
+            self.met = Met::default();
             return;
+        }
+        // A player let in beside this one, now a member in its fold: its address goes in the book, for the dials below
+        // and for the welcomes this machine sends (an address its welcome or a hello named stands).
+        for k in members {
+            if self.book.get(k).is_none_or(Vec::is_empty)
+                && let Some(a) = self.met.addrs.remove(k)
+            {
+                self.book.insert(*k, a);
+            }
         }
         // While agreement awaits its base, present() is empty. An early dial can already have been refused
         // by then. Waiting for import to retry it would strand the joiner if the inviter has no image.
@@ -2415,7 +2471,7 @@ impl NetHook for MemberHook {
                             i.note_visibility(visibility);
                             i.note_private(private, invited);
                         }
-                        i.on_join_request(peer, token, *from, &members, agree.epoch(), now)
+                        i.on_join_request(peer, token, *from, &members, now)
                     })
                 {
                     self.offer_scripts(world);
@@ -2447,9 +2503,9 @@ impl NetHook for MemberHook {
             }
             NetEvent::LinkDown { peer } => {
                 crate::err!("net: link to {} down", short(peer));
-                let (members, now) = (agree.present(), self.now);
+                let members = agree.present();
                 if let Some(i) = &mut self.inviter {
-                    i.on_link_down(*peer, &members, now);
+                    i.on_link_down(*peer, &members);
                 }
                 self.act(&members);
             }
@@ -2476,7 +2532,12 @@ impl NetHook for MemberHook {
                 {
                     self.left_confirmed.push(peer);
                 }
-                Lifecycle::Introduced { by, peer } => introduced.push((by, peer)),
+                Lifecycle::Introduced { by, peer, ref addrs } => {
+                    if self.mesh.is_some() {
+                        self.met.keep(peer, addrs);
+                    }
+                    introduced.push((by, peer));
+                }
                 Lifecycle::Browse(ref e) => self.on_browse(e),
                 // (The split-on-proof item) A present member closed with the split code: split in turn, at any size
                 // (crate::split, the mirror).
@@ -2510,7 +2571,7 @@ impl NetHook for MemberHook {
             let roles = agree.present_roles();
             let admins: Vec<MemberKey> =
                 (roles.iter()).filter(|(_, r)| r & pe_seams::ROLE_ADMIN != 0).map(|(k, _)| *k).collect();
-            i.set_admins((!roles.is_empty()).then_some(&admins[..]), &agree.present(), now);
+            i.set_admins((!roles.is_empty()).then_some(&admins[..]), &agree.present());
             i.on_tick(&*agree, now);
             self.offer_scripts(world);
             let members = agree.present();
@@ -2556,7 +2617,7 @@ impl NetHook for MemberHook {
         // Only a kick or an `Admit` waiting is worth the world's snapshot. v0.1.3's join guard is gone with the
         // epochs (F6 site 8): an `Admit` takes effect at its own stamp in every fold.
         let kick = inviter.kick_waiting();
-        if !kick && inviter.join().is_none_or(|(_, step, _)| step != crate::join::Step::Ready) {
+        if !kick && !inviter.admit_waiting() {
             return None;
         }
         let stamp = world.stamp()?;
@@ -2568,6 +2629,14 @@ impl NetHook for MemberHook {
         let entry = inviter.take_entry(&world.join_scripts(), world.unstepped_script(), stamp, now);
         self.act(&members);
         entry
+    }
+
+    fn leaving(&mut self, agree: &dyn Agreement) {
+        let members = agree.present();
+        if let Some(i) = &mut self.inviter {
+            i.leaving(&members);
+        }
+        self.act(&members);
     }
 
     fn left(&mut self) {
@@ -3387,6 +3456,31 @@ mod tests {
         assert!(crate::domains::joined_now().contains(&id), "joined now while the session runs");
         drop(hook);
         assert!(!crate::domains::joined_now().contains(&id), "and not once it has ended");
+    }
+
+    /// (@shader-lang) An import longer than [`MESH_FOR`]: the mesh and the addresses D was told outlast it, and once D's
+    /// fold names B, let in beside it and in no welcome of D's, D dials it. Timed from the hook's first tick, both were
+    /// gone by then, and the two never linked.
+    #[test]
+    fn the_mesh_outlasts_a_long_import_and_dials_a_joiner_let_in_beside_it() {
+        let (d, mut b, mut hook, _node) = awaiting_donor(false);
+        hook.met.keep(b.me, &b.addrs);
+        hook.tick_mesh(&[]);
+        hook.now = hook.now.plus(MESH_FOR + Duration::from_secs(30));
+        hook.tick_mesh(&[]);
+        assert!(hook.mesh.is_some(), "the mesh ended during the import");
+        // The next round of dials.
+        hook.now = hook.now.plus(MESH_GAP);
+        hook.tick_mesh(&[d.me, b.me]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !b.handle.events().iter().any(|e| matches!(e, NetEvent::JoinRequest { peer, .. } if *peer == d.me)) {
+            assert!(Instant::now() < until, "D never dialled B");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // From then on it runs its time, and ends.
+        hook.now = hook.now.plus(MESH_FOR);
+        hook.tick_mesh(&[d.me, b.me]);
+        assert!(hook.mesh.is_none() && hook.met.addrs.is_empty(), "it ends");
     }
 
     /// D's early dial was refused. B now welcomes D, but both sides need to welcome to open the link.
@@ -4432,14 +4526,13 @@ B's console {notices_b:?}",
     }
 
     /// pe-net's settings for [`a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`]: `T_idle` 3 s, and
-    /// redial attempts 0.5 s doubling to 2 s apart, for 5 min: past the default `T_redial`, so that the measurement
-    /// mode can run longer blackouts than it.
+    /// redial attempts 0.5 s doubling to 2 s apart, with no end, as by default.
     fn short_idle(c: &mut Config) {
         c.t_idle = Duration::from_secs(3);
         c.redial = Some(pe_net::core::RedialParams {
-            window: Duration::from_secs(300),
             first: Duration::from_millis(500),
             max: Duration::from_secs(2),
+            ..Default::default()
         });
     }
 

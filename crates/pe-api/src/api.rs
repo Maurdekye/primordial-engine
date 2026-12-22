@@ -517,7 +517,7 @@ impl<S: WorldSource + 'static> Api<S> {
             Err(Unmapped::Refused(f)) => return Ok(outcome_refused(f)),
             Err(Unmapped::Failed(err)) => return Err(err),
         }
-        let mut order = Vec::new();
+        let mut notes = Vec::new();
         let built = match r.ops.iter().position(|o| matches!(o, crate::resolve::ROp::Code { .. })) {
             None => None,
             Some(i) => {
@@ -534,9 +534,11 @@ impl<S: WorldSource + 'static> Api<S> {
                             crate::resolve::Script::New(_) => None,
                         };
                         let inputs = self.src.order_inputs();
-                        order = (self.builds.as_ref())
-                            .map(|p| p.order_notes(&b, replaces, &inputs, &snap))
-                            .unwrap_or_default();
+                        notes.extend(crate::builds::local_note(&b));
+                        // A local script has no place in the shared order (7.5).
+                        if let Some(p) = self.builds.as_ref().filter(|_| !b.local) {
+                            notes.extend(p.order_notes(&b, replaces, &inputs, &snap));
+                        }
                         Some(b)
                     }
                     Err(f) => return Ok(outcome_refused(f)),
@@ -549,9 +551,9 @@ impl<S: WorldSource + 'static> Api<S> {
             Err(Unmapped::Failed(err)) => return Err(err),
         };
         let mut o = self.submit(c, &snap, &r, e, opts)?;
-        // A change that won't happen has no effect on the order to report.
+        // A change that won't happen has no effect on the order to report, and makes no script local.
         if o.status != Status::Refused {
-            o.diagnostics = order;
+            o.diagnostics = notes;
         }
         Ok(o)
     }
@@ -1512,7 +1514,9 @@ impl<S: WorldSource + 'static> Api<S> {
         match b.build(&archive, deadline) {
             Ok(built) => {
                 let mut d = diagnostics_of(&built);
-                d.diagnostics.extend(b.order_notes(&built, replaces, &self.src.order_inputs(), &self.src.latest()));
+                if !built.local {
+                    d.diagnostics.extend(b.order_notes(&built, replaces, &self.src.order_inputs(), &self.src.latest()));
+                }
                 Ok(d)
             }
             Err(BuildRefused::Failed(d)) => Ok(refusal_diagnostics(d)),
@@ -2184,6 +2188,7 @@ mod tests {
             sdk: pe_core::Hash([2; 32]),
             components: vec![pe_world::script::tag_desc(&pe_core::Hash([4; 32]))],
             modes: vec![],
+            local: false,
             systems: vec!["pulse".into()],
             warnings: vec![],
             build_ms: 812,
@@ -2226,6 +2231,96 @@ mod tests {
         assert_eq!(b.1.load(std::sync::atomic::Ordering::SeqCst), 4, "a forbidden call builds nothing");
     }
 
+    /// [`Passes`], each build a local script's (logic.md 7.5), which has no place in the order to say anything of.
+    struct PassesLocal(Passes);
+    impl Builds for PassesLocal {
+        fn build(&self, archive: &[u8], deadline: Instant) -> Result<crate::builds::Built, BuildRefused> {
+            self.0.build(archive, deadline).map(|b| crate::builds::Built { local: true, ..b })
+        }
+        fn order_notes(
+            &self,
+            _built: &crate::builds::Built,
+            _replaces: Option<[u8; 32]>,
+            _inputs: &pe_seams::replica::OrderInputs,
+            _snap: &WorldSnapshot,
+        ) -> Vec<pe_seams::world_api::Diagnostic> {
+            vec![order_line()]
+        }
+    }
+
+    /// logic.md 7.1 point 5: a commit that would turn a shared script local is refused with the reason until the caller
+    /// confirms it, and then what the change attaches carries the new version's tag, which is current from that commit.
+    /// A new local script asks nothing.
+    #[test]
+    fn a_commit_that_turns_a_shared_script_local_asks_first() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let mut asset = [0; 32];
+        let a =
+            api_with(|w| asset = with_script(w, true)).with_builds(Arc::new(PassesLocal(Passes(Default::default()))));
+        let id = crate::resolve::asset_text(&asset);
+        let code = |id: &str, extra: serde_json::Value| {
+            let mut op = json!({"op": "code", "id": id, "source": "// local"});
+            op.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            tx(json!([op]))
+        };
+        let o = a.apply(&c, code(&id, json!({})), &dry).unwrap();
+        assert!(o.diagnostics.is_empty(), "a refused change makes nothing local: {:?}", o.diagnostics);
+        let f = o.refusal.expect("refused");
+        assert!(f.code == RefusalCode::Invalid && f.message.contains("makes the script local"), "{f:?}");
+        assert!(f.next.as_deref().is_some_and(|n| n.contains("\"confirm_local\": true")), "{f:?}");
+        // The note is on the check's answer and on the change's, dry and live, for a new script too.
+        let noted = |d: &[pe_seams::world_api::Diagnostic]| {
+            assert_eq!(d.len(), 1, "{d:?}");
+            assert_eq!(d[0].kind, pe_seams::world_api::DiagnosticKind::Local);
+        };
+        let check = CodeCheck { source: "// local".into(), target: None };
+        noted(&a.code_check(&c, &check, Instant::now() + Duration::from_secs(5)).unwrap().diagnostics);
+        let o = a.apply(&c, code("$mine", json!({})), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+        noted(&o.diagnostics);
+        let attach = || code(&id, json!({"confirm_local": true, "attach": ["/Table"]}));
+        let o = a.apply(&c, attach(), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+        assert!(o.scripts.contains_key(&id));
+        noted(&o.diagnostics);
+        let o = a.apply(&c, attach(), &ApplyOpts { wait: Wait::None, ..Default::default() }).unwrap();
+        assert_eq!(o.status, Status::Queued, "{:?}", o.refusal);
+        noted(&o.diagnostics);
+        // What it attaches carries the new version's tag: the table has it once the change has applied.
+        let (_, sent) = a.queue.drain(1).pop().expect("the change is queued");
+        let mut sent = sent.tx;
+        sent.set_activation(CoreFrame(4));
+        let (o, snap) = a.src.latest().dry_run_state(CoreFrame(4), &a.src.draft_for(ALICE.into()), &sent);
+        assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "{o:?}");
+        let tag = pe_world::script::tag_desc(&v_of_archive(&archive_of("// local").unwrap())).id();
+        assert!(snap.modules()[&asset].local && snap.components_on(pe_core::ObjectId::from_u128(10)).contains(&tag));
+        let s = crate::history::summary(Some(&sent), &o, &snap);
+        assert!(s.contains("local script") && !s.contains("attestation"), "{s}");
+    }
+
+    /// A local version re-keys the script's rows in the commit's own entry, so a detach after it in the same change
+    /// would find no old tag to remove: it is refused, and says to put the detach first.
+    #[test]
+    fn a_detach_after_a_local_commit_in_one_change_is_refused() {
+        let c = caller(&[Scope::Read, Scope::Edit]);
+        let dry = ApplyOpts { mode: Mode::DryRun, ..Default::default() };
+        let mut asset = [0; 32];
+        let a = api_with(|w| {
+            asset = with_script(w, true);
+            attach_with(w, 60, asset, 10, &[], 0.0);
+        })
+        .with_builds(Arc::new(PassesLocal(Passes(Default::default()))));
+        let id = crate::resolve::asset_text(&asset);
+        let code = json!({"op": "code", "id": id, "source": "// local", "confirm_local": true});
+        let detach = json!({"op": "detach", "script": id, "from": ["/Table"]});
+        let f = a.apply(&c, tx(json!([code, detach])), &dry).unwrap().refusal.expect("refused");
+        assert_eq!((f.code, f.op), (RefusalCode::Invalid, Some(1)), "{f:?}");
+        assert!(f.next.as_deref().is_some_and(|n| n.contains("before the `code` op")), "{f:?}");
+        let o = a.apply(&c, tx(json!([detach, code])), &dry).unwrap();
+        assert_eq!(o.status, Status::Accepted, "{:?}", o.refusal);
+    }
+
     /// A build service whose every build passes, declaring only the version's tag (world-model.md 7.9).
     struct Passes(std::sync::atomic::AtomicUsize);
     impl Builds for Passes {
@@ -2237,6 +2332,7 @@ mod tests {
                 sdk: Hash([2; 32]),
                 components: vec![pe_world::script::tag_desc(&v_of_archive(archive))],
                 modes: vec![],
+                local: false,
                 systems: vec![],
                 warnings: vec![],
                 build_ms: 5,

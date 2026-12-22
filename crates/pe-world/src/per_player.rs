@@ -452,6 +452,34 @@ pub(crate) fn selector_fits(selector: Selector, f: &pe_sim::FieldDesc) -> bool {
     }
 }
 
+/// Whether a value of `f` fits what mode `r` needs of it: a decoupled field's is published, so it is at most
+/// [`MAX_VALUE`] bytes. A desynchronized one never leaves its machine, so any size does. Checked where a mode is set,
+/// not in a stored table: a world saved with a longer decoupled field still opens, and reads its base value.
+pub(crate) fn value_fits(r: &ModeRow, f: &pe_sim::FieldDesc) -> bool {
+    r.mode != Mode::Decoupled || value_bytes(f) <= MAX_VALUE as u64
+}
+
+fn value_bytes(f: &pe_sim::FieldDesc) -> u64 {
+    u64::from(f.kind.size()) * u64::from(f.count)
+}
+
+/// Why a script version declaring `modes` on `components` would be refused for a decoupled field too long to publish
+/// ([`MAX_VALUE`]), for its author; `None` if every one fits. The first such field, in `modes`' order.
+pub fn too_long(components: &[pe_sim::ComponentDesc], modes: &[Declared]) -> Option<String> {
+    modes.iter().find_map(|d| {
+        let c = components.iter().find(|c| c.id() == d.component)?;
+        let f = c.fields().get(usize::from(d.field))?;
+        (!value_fits(&d.row, f)).then(|| {
+            format!(
+                "{}.{} is decoupled and {} bytes long; a published value is at most {MAX_VALUE} bytes.",
+                c.name(),
+                f.name,
+                value_bytes(f)
+            )
+        })
+    })
+}
+
 /// A `SetFieldMode`'s mode in its op (world-model.md 6.6's value bytes, or a lone 0 for synchronized): canonical, so
 /// a desynchronized mode carries the latest selector, which it never reads.
 pub(crate) fn encode_mode(out: &mut Vec<u8>, mode: &Option<ModeRow>) {

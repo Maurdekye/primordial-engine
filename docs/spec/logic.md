@@ -24,6 +24,9 @@ Inputs: `docs/refound-plan.md` (b610464), review files 03, 11 (3.2, 3.5), 13 (Pa
 | User, Q3b | A divergence over 2 s ends in a world-line merge with the main line; nobody waits | 6.4 (M2, with WS-diverge) |
 | User, QR (b), Q8; | A per-player field is its player's input, and a shared script reading it stays shared; its plain read is the latest value, or the field's selector; a local script runs on its player's machine only | 7.1 (M2) |
 | User, 2026-11-24 | A script is shared or local as a whole, flagged automatically; local files, devices and addresses are off by default, with reading and publishing granted separately; per-frame drawing never feeds the simulation | 7.1-7.3 (design, not built) |
+| User, 2026-11-28 | A local script may run once per display frame; what it computes can't affect the simulation directly, but may enter it as its player's input | 7.5 (design, not built) |
+| User, 2026-11-28 | Support Resonite's mechanics at near parity, with extra boilerplate on them; the path of least resistance is synchronized code | 7.6 |
+| User, 2026-11-29 | Code runs in four contexts: fixed timestep, local draw, pure links and exposed methods | 7.6 |
 | User, file 17 answers; U3 | `Pos` cannot become numbers except as `pos - ORIGIN`; saved offsets name their reference; no warning or test, the types enforce it; in M2 | 8 |
 | User, U1 | M1 contains a small logic edit authored by an agent | 10 |
 | Coordinator | Cranelift from the first build, with metering injected into the module, never wasmi | 5 |
@@ -112,7 +115,10 @@ Per module:
   [V `tests/run.rs`, `binding_checks_the_engine_table_and_the_layout`, `the_sdk_engine_components_are_the_engine_layouts`];
 - (SDK 4) `uses`: the other scripts this one names, each an alias and that script's **asset id**, which every version
   of it keeps. A component of one is listed as `alias.Component`, with the layout this script expects. It is never
-  registered with this script's commit. `pe` is refused as an alias;
+  registered with this script's commit. `pe` is refused as an alias. The author writes the component as
+  `pub struct alias.Component { ... }` in `component!`, and `uses: [alias = "<64 hex digits>"]` in `script!`. The id is
+  found in the world, by name among the components of that asset's current version, whether or not this machine holds
+  its module, so every machine binds alike; when that version changes, the script binds again;
 - per system:
   - (SDK 4) its **context**, one byte after the flags: `step` (0, every system before SDK 4), `link` (1, a pure link),
     `frame` (2, per-frame local code) or `method` (3, an exposed method). Only a step system has a stage; the others'
@@ -123,8 +129,8 @@ Per module:
     - a frame system has no commands, events, calls or `prev`;
     - a method has no `prev`, since it runs at its caller's place. A script with a frame system has no method.
 
-    **Not built yet:** this engine refuses to bind a script that uses any of `frame`, `method`, `calls`, `members`, a
-    link's reference or another script's component, and says which;
+    **Not built yet:** this engine refuses to bind a script that uses any of `method`, `calls` or a link's
+    reference, and says which. A shared script with a `frame` system is refused as the local one it is (7.5);
   - `name`, `stage` (3.5) and `mode`: `shared` (default) or `per_player` (section 7, M2). Under the local rule
     (7.1) the mode is set by the build rather than declared, for the whole script [I]. Reading a per-player field
     doesn't change it (7.1, point 2);
@@ -136,7 +142,8 @@ Per module:
     with a `prev` mark;
   - `emits`: the event types it may emit, each `once_for_world` or `once_per_player` (file 11, 3.5);
   - `flags`, one byte: bit 0 `creates` (it may create, destroy and copy objects), bit 1 `physics` (it may set
-    velocities and place players, world-model.md 7.9), bit 2 `members` (SDK 4: it reads the member list). A manifest
+    velocities and place players, world-model.md 7.9), bit 2 `members` (SDK 4: it reads the member list), bit 3 `draws`
+    (SDK 4: a per-frame system that places its objects in the picture, 7.5). A manifest
     from before `physics` has 0 or 1 there and decodes unchanged; any other bit refuses the manifest, so a later bit
     is never read silently as off. A command without its flag faults the call, as a create without `creates` does
     (SDK_VERSION 2);
@@ -304,6 +311,8 @@ split with the world left in guest memory (`resident`).
     script crate, so what it calls is public, and a script can open the batch with a declaration of its own in safe
     code [V `tests/run.rs`, `sneak`: before the correction the next system read the forged 999]. The skip now saves
     only a written column's copy into a later reader in the same stage (`count` then `double` in the test).
+    A call that gave a command other than an event leaves nothing to skip: a destroy moves what it orphans and
+    `place_player` moves the body, after the call's rows are written [V `tests/acts.rs`].
 - **Fuel:** per system call, identical across runs and equal to `resident`'s. With the per-frame memory reset it
   differs from `resident`'s (the allocator starts from its post-init state each frame, so the grid reallocates)
   but is the same in every run [V], so it is deterministic.
@@ -317,6 +326,7 @@ machine, or anything outside the domain.
 |---|---|---|
 | `pe.get(component, object, dst) -> i32` | Copies one row of a component declared in `reads_other` | Only declared components; a missing row returns 0 |
 | `pe.get_sized(component, object, dst, len) -> i32` | The SDK's size-checked form of `pe.get` | The destination length must match the declared row size |
+| `pe.member(list, index, dst) -> i32` | The key at `index` of the members present (list 0), joined (1) or left (2) since the last step, in key order; 0 past the list's end (7.5) | The system declares `members`, or the call faults |
 | `pe.query_near(component, centre, radius, dst, cap) -> i32` | Finds objects with the declared component and a world position, within an inclusive world-space radius of the centre. Ordered by distance, then by object id | The centre must be in the current batch and is excluded from the results. Both stages accept radii from 0 to 64 metres and return at most `min(cap, 256)` results |
 | `pe.rand(object, stream) -> i64` | 64 bits for (frame, script, system, object, stream): pe-core's `Rng::for_frame` over the domain's seed, keyed by the rest. A pure function: the same arguments give the same bits, so each draw in a row uses its own stream [V pe-logic `tests/run.rs`: four draws distinct, the same in a fresh world, different in another frame] | The object is a pointer to its 16 bytes; the guest names it, the host keys it |
 | `pe.log(ptr, len)` | A diagnostic line for the author's tools only; never affects state | Dropped outside `code.test` and the author's machine |
@@ -348,9 +358,10 @@ into the module, so they are the same bytes on every machine [I; to check with t
   read and write (the user's rule, 2026-11-28): a value written and read within a frame is written first and read
   second, unless a cycle forbids it. Only a cycle delays a value, by one step, and the delay is reported. The order
   is `pe_logic::order` (`Rule::FieldGraph`, the default) [V: pe-logic's unit tests and `tests/order.rs`]:
-  - **Nodes.** Every system of every bound script, plus the physics step (PHYSICS). A system's key is its script's
-    age (`born`, the frame its asset first activated, carried forward by every later version and never taken from a
-    commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
+  - **Nodes.** Every system of every bound script the world hasn't stopped (3.6), plus the physics step (PHYSICS). A
+    machine that met the world after a script stopped may never have had its module, so none counts it. A system's key
+    is its script's age (`born`, the frame its asset first activated, carried forward by every later version and never
+    taken from a commit), then the asset id, then the system's index. PHYSICS's key is higher than every system's.
   - **Edges, per field.** The writers of a field run by key, oldest first (an edge from every older writer to every
     younger one), so each sees the ones before and the newest write stands. Two scripts may write one field; the commit warns that one
     write can hide the other's (the order preview below). Each pure reader runs after every writer, so it sees the write that stands.
@@ -459,8 +470,8 @@ into the module, so they are the same bytes on every machine [I; to check with t
       depends on data, so a rare branch can fault mid-game; `code_check`'s run of the author's tests reports it too
       [I]. A read of an undeclared field can't be detected; it sees whatever the order gives.
     - The `reads:` rule changes the order of some existing worlds, and field grain that of rebuilt scripts, so
-      `ORDER_VERSION` was 2. It is 5 since pins per field and `Kept` rows (4: a `physics: true` system runs before
-      PHYSICS).
+      `ORDER_VERSION` was 2. It is 6 since stopped scripts have no place in the order (5: pins per field and `Kept`
+      rows; 4: a `physics: true` system runs before PHYSICS).
   - **The commit's order preview** (rule 5; design-order-preview r2, @coordinator-opus's rulings) [V pe-logic
     `tests/preview.rs`, pe-app `tests/builds.rs`]. `pe_logic::preview` computes the world's order with and without a
     script version, through the runner's own `nodes_of` and `world_order`, from what this machine's runner computed
@@ -1057,6 +1068,8 @@ where `n` counts the spawner's *applied* spawns in that frame (a discarded call 
      duration in seconds, 2 s by default, never a frame count; the tick rate is per world, 60 Hz by default), it rolls
      back to `activate_at` and replays with the new module. Its objects jump once to the new behaviour.
 3. **Every member builds what its line activates; a slow build lags, a failed one splits off** (user rulings; @coordinator-opus).
+   This step's consequences are for shared versions. A local version (7.5) is run under the same checks, but its build
+   holds nothing back and splits nobody off, and a joiner doesn't wait for it.
    A machine never runs a module unless all of these hold:
    - its build identity (6.2b) is the session's, and its toolchain hash and SDK hash equal the row's;
    - the build succeeded within the memory cap (6.2a item 5), read nothing outside its archive and pe-sdk (the
@@ -1387,7 +1400,7 @@ desynchronized) is world-model.md 3.7; how a picture is drawn is render.md's.
 ### 7.1 The local rule (ruled)
 
 1. **A script is shared or local as a whole.** It becomes local automatically, at build time, if any function in it
-   uses `local_user` or any local-draw functionality. The mode is not declared per system.
+   uses `local_user` or any local-draw functionality (7.5 lists what counts). The mode is not declared per system.
 2. **Every local thing is reachable only that way:** tracking, display time, per-player values and, with the
    player's grant (7.2), the clock, devices, files and local web addresses. The one exception: a per-player
    field read by a shared script is not reached that way; it arrives as its player's input (below).
@@ -1446,8 +1459,9 @@ desynchronized) is world-model.md 3.7; how a picture is drawn is render.md's.
 - **How point 4 fits DR7 (7.3).** A desynced object has two sides on its player's machine: a body on the fixed
   step, and a picture per frame. A physical contact with the shared world always comes from the body. Other
   effects, such as a button press or an uploaded file, need no body: they cross through an authorized input
-  producer on the fixed step. None comes from draw code, and motion that exists only in draw code has no body,
-  so it can hit nothing.
+  producer on the fixed step. The one path from per-frame code is the sample of 7.5: a value it wrote to its
+  player's own decoupled field is published at a step, as that player's input. Motion that exists only as a drawn
+  override has no body, so it can hit nothing.
 - **Whole-script is a choice of convenience:** a flag per part would be as safe (@astra-deliberator). An author who wants shared logic and local drawing on one object writes two scripts.
 
 ### 7.2 Local access (ruled)
@@ -1467,17 +1481,23 @@ Some things must move every rendered frame, not every step: view-locked UI, atta
 curve. A **draw system** is script code run per display frame that returns *presentation overrides*
 (world-model.md 3.7): what the picture uses this frame, never a field's own value.
 
+A draw system is per-frame code, so it is part of a local script and runs in 7.5's per-frame pass. 7.5 says what
+such code may write (its player's local values); this section adds the overrides, which only the picture reads.
+
 **The invariant:** for a fixed authenticated input log, every simulation result is the same whether draw rules
-run, fail, are slow or are absent. A person reacting to what they see is not a violation; the invariant is about
-paths inside the engine.
+run, fail, are slow or are absent. What per-frame code publishes is in that log, like a hand pose. A
+person reacting to what they see is not a violation; the invariant is about paths inside the engine.
 
 **The restrictions on script code** (file 21's R1 to R12, named DR1 to DR12 here and in render.md 7.1, which
 holds DR3, DR4, DR9 and DR11):
-- **DR1, no write path.** A draw rule has no function that writes a row, issues a command, makes an entry or an
-  input, sends a message or writes a file. Its interface returns overrides only: structural, not a permission
-  check.
-- **DR2, no read path back.** No step system, local simulated field, input producer, physics query, grab or reach
-  test, pe-api read, save, hash, replay or merge reads an override or draw-local state.
+- **DR1, nothing shared is written.** Per-frame code may write its own player's local values (decoupled and
+  desynchronized fields), its own local state and overrides. It has no function that writes a shared row, issues a
+  command, makes an entry or an input, sends a message or writes a file: structural, not a permission check.
+- **DR2, one read path back.** The simulation reads what per-frame code wrote only through the per-step sample
+  (7.5): a decoupled field's published value. Nothing on the simulation's side (a step system of a shared script,
+  an input producer, a physics query, a grab or reach test, a save, a hash, a replay or a merge) reads an override,
+  draw-local state or an unpublished local value. A pe-api read never returns an override or draw-local state, and
+  one that returns a player's own local value says so.
 - **DR5, never waited for.** No step, cut, activation, build attestation (6.2a), headless replay, frame-view
   publication or input sampling waits for a draw rule, its build or its assets.
 - **DR6, budget and fallback.** Each script's draw systems have a fuel budget per display frame, and each viewer
@@ -1485,9 +1505,10 @@ holds DR3, DR4, DR9 and DR11):
   alone can't. On an overrun, a trap or a module not yet built, that script's overrides for the frame are dropped
   and its objects are drawn by the engine's default. After repeated overruns the system is paused and its author
   told. A trap discards everything the call produced. A draw fault is local, never a script fault in 3.6's sense.
-- **DR7, commands and inputs are produced elsewhere.** A draw rule can't author a command or an input, or supply a
-  command's target or pose. An *input producer* (the localization design's, on the simulation's side) turns
-  tracking or a local simulated object's contact into that player's input; a click on personal UI selects a
+- **DR7, per-frame code causes an input only through the sample.** It can't author a command or an input, or supply
+  a command's target or pose. The engine's publisher makes the input, at a step, from the latest local value. Every
+  other input comes from an input producer. An *input producer* (the localization design's, on the simulation's
+  side) turns tracking or a local simulated object's contact into that player's input; a click on personal UI selects a
   registered command whose payload the input producer computes. A preview may show that pose but never supplies
   it.
 - **DR8, nothing leaves the machine.** Draw log output is dropped except on the author's own machine (3.4).
@@ -1546,8 +1567,8 @@ separate local draw script that fails to build: the shared one still activates, 
 `state_at` parameter edit at frame k is drawn by the old path before k and the new from k, also after a rollback
 across k.
 
-M1 has no per-player script and no draw system. The manifest carries `mode` from v0, so no ABI change is needed
-for local scripts; draw and `state_at` systems are new kinds.
+M1 has no per-player script and no draw system. `state_at` systems are a new kind; a `draw` system is a per-frame
+system (7.5) that also declares overrides.
 
 ### 7.4 Per-player fields as a player's input: what M2 builds (U3, @logic-eng) [I, for review; partly built on `logic/u3-feed`]
 
@@ -1576,10 +1597,10 @@ world-model.md 3.7. Four answers of @coordinator-opus (2026-11-27) fill gaps:
     one rule like a light's angles.
   A script's tag and padding fields are never eligible. The numeric selectors (sum, average, min, max) read numbers
   only. A published value keeps its row's own rules, as an edit would (a light's angles fit its kind, a folder's
-  reserved flags stay 0, a sound's fields fit its kind and generator). Only scripts read per-player values: the
-  renderer and every other shared path draw a
-  decoupled or desynchronized field as its shared value, until a display path for a player's own value is built. The inspector's mark comes from the mode row, so it shows on a decoupled field whether or not a script
-  drives it.
+  reserved flags stay 0, a sound's fields fit its kind and generator). Scripts read per-player values, and a
+  player's own picture and sound show their own (7.5): `Appearance`'s and `Light`'s eligible fields, and `Sound`'s gain,
+  radius and seed. Every other path, a capture among them, shows a decoupled or desynchronized field's shared value.
+  The inspector's mark comes from the mode row, so it shows on a decoupled field whether or not a script drives it.
 - Q-A5: local values live in session memory.
 
 The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @shader-reviewer.
@@ -1602,8 +1623,8 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
   - **The commit's `Register`** carries them in a list beside the descriptions, never inside one or in an id. The
     list has one encoding: strictly ascending by (component, field), each component the `Register`'s own, each field
     in range, at most 64 rows, no row for synchronized (absence means it), and no member selector. At apply, each
-    row must pass `SetFieldMode`'s field checks (eligible, and a selector that reads the field's kind), or the
-    commit is refused `Invalid`.
+    row must pass `SetFieldMode`'s field checks (eligible, a selector that reads the field's kind, and a decoupled
+    value of at most 64 bytes), or the commit is refused `Invalid`. The author's build names a field that is too long.
   - **The pending commit** keeps them, appended to its record only when present, until activation. Activation
     writes them as the components' component-wide rows in place of the old version's.
   - **A voter** whose build declares other modes fails it the way a description mismatch does (`Refused`); there
@@ -1629,9 +1650,12 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
 - **`SetFieldMode { id, component, field, mode }`** (pe-world `edit.rs`, tag 12) writes or removes an object row.
   The mode is decoupled with a selector, desynchronized (locked), or `None`. `None` removes the object row, so the
   field falls back to its component-wide row. An object can't make one field shared when its component-wide row
-  says otherwise; locking it is the way. The op is refused `Invalid` in five cases:
+  says otherwise; locking it is the way. The op is refused `Invalid` in six cases:
   - the field isn't eligible (Q-A4);
   - the selector doesn't read the field's kind;
+  - the mode is decoupled and the field is over 64 bytes, the most a publish carries. A desynchronized field may be
+    longer, since its value is never sent. A mode saved before this check still loads: such a field reads its base
+    value, as nobody can publish one;
   - the object is a hand or a player body, or is under one;
   - the version is superseded;
   - the object already has 16 object rows.
@@ -1673,13 +1697,211 @@ The design is @logic-eng's `u3-design.md` (sections 2, 5 and 6), approved by @sh
   read-only snapshot of the state at the stage's start. A published value whose length isn't the field's counts as
   silence (the world never accepts one). The snapshot looks up an object's owner only when the object has a
   published value of a field whose selector is the owner, so it never walks a column.
-- **What is sent** (2.4 of the design): the publisher on each machine sends while some active shared script binds
+- **What is sent** (2.4 of the design; not built, 7.5 piece 2): the publisher on each machine sends while some active shared script binds
   the component or names it in `reads_other`. It compares against what it last sent, never against the predicted
   store. It sends once at a change, then at most every 100 ms while the value keeps changing, then the final value.
   A replay sends nothing.
 - **External data** (the user): all external information becomes a feed and is read only from a
   decoupled context. Shared logic sees outside data only through a decoupled field's published value. M2 builds no
   local access grants (7.2), so its only feeds are players' local values.
+
+### 7.5 Per-frame local scripts: local draw (design, not built) [I where marked, for review]
+
+The user, 2026-11-28, verbatim: "i would prefer if it were possible for decoupled scripts to run on a per-frame
+timestep; they surface as user input anyway, so it shouldnt ultimately matter"; "anything drawn per frame cant affect
+the synchronous simulation, but it should be able to enter it as user input"; and "i should say they would run the
+same script per player but result in differing values because of the variable delta time".
+
+**The rule:** a local script may have systems that run once per display frame. They write their own player's local
+values, never anything shared. At each step the engine samples the latest local value and publishes it as that
+player's input (7.4). Every machine's shared simulation reads only the published value, as it reads a hand pose.
+
+- **What makes a script local** (7.1 point 1). Its module imports `pe.local_user`, `pe.elapsed` or
+  `pe.get_published`, or its manifest has a per-frame system. The check is a function of the module's bytes, so every
+  machine gets the same answer.
+- **How a local version takes effect** [I, after @fable-reviewer]**.** The commit says which kind the script is, and
+  its row in the modules table records it. A version marked local becomes active at its commit's frame, with no
+  attestation (DR10). What it changes in the shared world (its row, its declared components, the re-key of 6.1) comes
+  from the commit alone, so every machine agrees on it whatever its build does.
+  - **What a machine checks before it runs one:** all of 6.2 step 3's checks (the build identity, toolchain and SDK;
+    the memory cap and the dep-info check; validation and metering; the declared components against the row; the
+    module hash against `author_module`), and that the module's kind is the one the row says.
+  - **6.2's consequences of a build don't apply.** Until its build passes, a machine doesn't run the script, and
+    nothing else happens: it posts no `AttestBuild` or `BuildFailed`, holds back no vote or signature, and never
+    splits off, and a joiner doesn't wait for the build. A failure is told to that machine's player only.
+  - **A shared script marked local** fails the kind check on every machine, so it runs nowhere.
+  - **A local script marked shared** is attested like any shared one. Every voter's build finds the wrong kind and
+    posts `BuildFailed` with `Refused`, as for other declared modes (7.4), so nobody rebuilds it as a `Mismatch`, and
+    the commit is voided. If a quorum attested it anyway, no honest machine would run it.
+  - **A commit that changes the kind** follows the new version's rule. Shared to local: the shared code stops at the
+    commit's frame. Local to shared: the local version runs until the shared one activates.
+- **Where it runs.** On every machine, for that machine's own player, over the objects that carry the script. It has
+  no place in the shared order (3.5), a stage report, a root, a replay or the reach of re-solve step 4.
+- **When.**
+  - **Per-frame systems** (`stage: Frame` in `system!`, its own run context in the manifest) run once per display
+    frame, before the frame is drawn, in one pass. In a pass every writer of a field runs before its readers, as in a
+    step, so a later system sees what an earlier one wrote. The renderer and the publisher see a script's writes
+    only when the pass ends.
+  - **Step systems** of a local script run once per new step, after the shared ones. Neither kind runs in a replay.
+  - Nothing waits for a pass (DR5), and a pass is metered (DR6).
+- **No display.** With no frames (headset off, window minimized, no renderer), the pass runs once per new step
+  instead. [I] That starts when no frame was asked for in the last 250 ms, and ends at the next frame. A machine that
+  catches up with no display runs the pass once for each step it steps for the first time; with a display, only its
+  frames run it.
+- **Elapsed time.** `ctx.elapsed_s()` is the time from the moment this system last ran for to the moment it runs for
+  now: the display times of the two frames, or a step's own time when a step drives the pass. So motion follows the
+  picture, not the pass's scheduling, and no time is lost when a display starts or stops. Values that differ between
+  players because their frame rates differ are intended. [I] It is at least 0 and at most 0.25 s, so a stall doesn't
+  make one huge step; the first run gets one step.
+- **What it reads.**
+  - Shared rows, from the newest state handed to this machine's renderer. That is predicted state: a rollback may
+    change it later.
+  - [I] It has no read of the pose a frame draws an object at. Something that follows a moving object is placed relative
+    to that object instead (piece 6), which the renderer resolves at the last moment, so it doesn't judder.
+  - A per-player field: its own player's local value. [I] Before the player has one, that is their own published
+    value, or the field's shared value if they never published.
+  - `ctx.published::<C>(id)`: the row a shared script would read, with each field's selector result. So the player
+    who computes a value can continue from anyone's last write.
+  - `ctx.local_user()`: this machine's member key.
+- **What it writes.** Its own player's local values only: a decoupled or desynchronized field, of its own components
+  or the engine's.
+  - **A field with no declared mode is synchronized,** in a local script's components as in any other's. A script
+    keeps its state between frames in a field marked `#[desynchronized]`, since its memory is reset each pass.
+  - [I] Where the SDK knows a field's mode (the script's own components), a per-frame system that writes a
+    synchronized field doesn't compile. Elsewhere, as for an engine field whose mode is set in the world, such a write
+    is dropped and noted once in that machine's script log. A value the row's rules refuse, such as a NaN, is dropped
+    the same way.
+- **The sample.** Before each new step the publisher compares each wired decoupled field's local value with what it
+  last sent, and sends under 7.4's rule: a change at once, then at most every 100 ms, then the final value. So 72 Hz
+  and 144 Hz displays send at the same rate. Nothing else per-frame code computes leaves the machine.
+- **How long a local value lasts.**
+  - **A rollback doesn't reset it.** It is not simulation state, and what was published from it is an input, which
+    isn't undone. Only draw-local state (7.3) is reset.
+  - [I] It goes when its object's removal is final, so a delete that is rolled back loses nothing.
+  - A new version of the script that declares the field starts from the old one's value, by 7.4's re-key rules: the
+    field of the same name, kind, count and unit, if it is still per-player. What a pass wrote while the version
+    changed is lost [I].
+  - It lasts for the session (Q-A5) and is never saved.
+  - [I] The player's own hand edit of the field (7.4) also sets their local value, so a per-frame system continues
+    from the edit instead of undoing it unseen.
+- **Faults.** A trap or an overrun drops what that script wrote in the pass. A local script stops only on the machine
+  where it crashed (the user, 2026-11-27), and that is never world state.
+
+**One player computes, everyone reads.** The user, 2026-11-28, verbatim: "it could be expressed in our current system
+as a mixture of two scripts: one decoupled script, that runs only on one player's machine, and then a second shared
+script that just reads the latest value, which will be that player's decoupled results". The engine runs a local
+script on every machine, so "only on one player's machine" is the script's own check:
+
+```rust
+// The shared script owns this component. The local one names it from there (`dial.Dial` in its manifest).
+// `by`, who computes, is synchronized; `angle` is each player's own, and a plain read gives the latest.
+pe_sdk::component! {
+    pub struct Dial { by: MemberKey, #[decoupled] angle: f32 }
+}
+
+// The local script. Only the computing player's machine writes, so only it publishes.
+pe_sdk::system! {
+    fn turn(stage: Frame, read: [], write: [d: Dial { by, mut angle }]) |ctx, me| {
+        if me.d.by == ctx.local_user() {
+            me.d.angle += 0.5 * ctx.elapsed_s();
+        }
+    }
+}
+
+// The shared script. Its plain read is the latest published value.
+pe_sdk::system! {
+    fn show(stage: PrePhysics, read: [d: Dial], write: [light: Light]) |_ctx, me| {
+        me.light.intensity = me.d.angle.sin().abs();
+    }
+}
+```
+
+- **This needs one script to bind another's component** (3.2's `uses`). [I] One script owns the component; the other
+  names the owning script (an alias and its asset id) and the component, with the layout it expects. The binding
+  follows the owner's asset, not a component id, because the id changes with each of the owner's versions. If the
+  layout no longer matches, the binding script doesn't run, and says why. It may write the component's rows as its own,
+  on objects that carry both scripts, but may not create an object with one.
+- **Anyone may write the value,** verbatim: "well, other players writing that value is fine, as thats how it works in
+  resonite; any player can edit any field, and that change propogates out to every other player". The latest write
+  wins. A script that wants only one player's value sets the field's selector to that member or to the owner.
+- **When the computing player leaves,** the value stays as they left it: the engine imposes no hand-off (the user:
+  "a but would depend on the implementation of the script"). A script that wants one reads the member list:
+  - `ctx.members()`: the members at this step, in member order;
+  - `ctx.joined()` and `ctx.left()`: who joined or left since the last step.
+
+  A shared script may use all three. They are a function of the agreed log, so every machine gets the same answer, and
+  the script can write the next player into `by`. [I] A system that reads the member list declares it (`members: true`,
+  last in `system!`), or the read faults it, and it counts as `reads_other` (3.5a).
+  - A join or leave shows in both stages of its own step and no later. A key that leaves and comes back within one
+    step is in neither list, and the members a world is founded with never joined.
+  - A script that wasn't running in that step (not yet active, or stopped) isn't told afterwards. One that must
+    not miss a leave checks `by` against `ctx.members()` instead.
+  - In a local script the lists are a difference: `joined` is who is in `ctx.members()` now and wasn't when that system
+    last ran on that machine, and `left` the reverse. So a join and a leave between two runs show in neither, and a
+    join that a rollback takes back shows as a leave.
+  - `ctx.members()` lists members, a silent one included: a machine that goes quiet is never dropped (the user,
+    2026-11-29), and there is no shared read of who is reachable now. A script that must not wait for a player whose
+    link is down watches for that player's published value to stop changing.
+
+**Pieces, in build order,** each landable alone:
+1. This text.
+2. Local values and the publisher: one machine-local store, which the runner, the publisher and later the renderer
+   share.
+3. The local runner: the per-frame context, `local_user`, `elapsed`, `get_published`, and the no-display rule. The
+   commit's kind mark comes with it: a new `CommitScript` field and a new manifest version, so a build from before it
+   can't share a session with one that has it (6.2b's build identity already keeps them apart).
+4. A script binds another script's component, and the member list reads. Together they make the two-script example
+   work.
+5. The renderer draws a per-player field's own local value, read afresh for each display frame: the local value, else
+   the player's own published one, else the shared one. Another player's published value is never drawn as such: a
+   script that wants everyone to see it copies it into a shared field. A capture draws the shared values. A player's own
+   published value stays in front of a later shared write until they write again or their value is cleared; that is
+   intended, and the same order as their own scripts read it in.
+6. Draw systems' overrides (7.3), for motion per frame. `Transform` can't be per-player (Q-A4), because the fixed step
+   reads it, so moving an object per frame needs an override. An override is a second kind of output of the same
+   pass, held apart from the local values, and the publisher never sees it. Pieces 2 to 5 don't change for it.
+   - A system that declares `draws: true` places its bound object relative to where the frame would draw it anyway, in
+     the world, or relative to where the frame draws another object, taking that one's position only, its position
+     and rotation, or its scale too. What is under a placed object follows it.
+   - A held object takes only the first of these; what is under it takes all three. A blocked held object is drawn
+     where it is simulated (DR4). Hands, bodies and heads are neither placed nor followed yet. What is under a held
+     object, or a hand, follows that one and not a placed object further up. A group with no `Transform` is passed
+     over, as in the world's own poses.
+   - The pass for a frame is asked for one display frame ahead. A frame whose pass is late draws the newest placements
+     for up to 3 frames [I], then the default. A fault drops that script's placements at once.
+   - A script whose placements move more than 1,024 objects in a pass [I], what is under them included, loses that
+     pass's, and the script log says so (DR6). Past 4,096 for all scripts together [I], the ones that
+     move the most do, until the rest fit.
+   - Two systems that place one object follow the rule for two that write one field: the later wins.
+   - The object's light follows. Its sound doesn't yet.
+
+**Tests.** One recorded input log gives identical roots with a local script at 72 Hz, at 144 Hz, with no display, and
+with a script that overruns or traps. A live run at 72 Hz and one at 144 Hz each publish at most once per 100 ms plus
+the final value, and every member's shared read of it is the same. With no display the pass runs once per step, and
+the elapsed times still add up to the time that passed. A local version that one member can't build activates for the
+others, and that member stays; a commit with the wrong kind mark runs nowhere, either way round. A
+rollback leaves local values as they were and runs no local code. A synchronized field keeps its value when a local
+script writes it. A shared script hands `by` on when its player leaves, on the same step on every machine.
+
+### 7.6 The four run contexts, and the principle behind them
+
+The user, 2026-11-29, verbatim: "thats three different contexts that code can run in: fixed timestep, local draw
+(framerate dependent timestep), and pure links", and "i also want a sense of exposable methods that other scripts can
+link to and call, a fourth execution context".
+
+| Context | Runs | On | Writes |
+|---|---|---|---|
+| **Fixed timestep** (3) | every step | every machine, with the same result | shared rows |
+| **Local draw** (7.5) | every display frame | each player's own machine | its player's local values |
+| **Pure links** (design to come) | when an input changes | as its inputs' mode says | its output fields |
+| **Exposed methods** (design to come) | when another script calls it | with the callee's rights | what the callee may write |
+
+**The principle.** The user, 2026-11-28, verbatim: "i would prefer in an ideal world that our engine can support the
+same mechanics as resonite with near parity, but just discourage them by adding extra boilerplate in front of them,
+and making the path of least resistance be synchronouse, locally computed code". So a plain script is synchronized and
+runs on every machine, and per-player or per-frame behaviour is something its author writes out: a mode on the field,
+`local_user`, a per-frame system, a second script. It goes with the usage weighting in world-model.md 3.7: most
+fields synchronized, a small minority decoupled, very few desynchronized.
 
 ## 8. Positions for script authors (file 17, section 7; M2, U3) [V: built on `logic/u3-pos`, @logic-eng]
 

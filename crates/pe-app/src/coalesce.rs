@@ -86,6 +86,9 @@ pub struct Coalesce {
     gap: u64,
     /// The earliest held frame and the host time of the first held change.
     held: Option<(Frame, HostTime)>,
+    /// (M3 A8, 1c-1) The lowest change of who is a member taken from the source and not handed on yet
+    /// ([`Coalesced`]'s `take_members_from`).
+    members: Option<Frame>,
     /// Let the held go at the next filter ([`Coalesce::flush`]).
     flush: bool,
     pub stats: CoalesceStats,
@@ -115,6 +118,7 @@ impl Coalesce {
             now: None,
             gap: 0,
             held: None,
+            members: None,
             flush: false,
             stats: CoalesceStats::default(),
             mark_err: 0.0,
@@ -404,7 +408,23 @@ impl EntrySource for Coalesced<'_> {
     }
     fn take_changed_from(&mut self) -> Option<Frame> {
         let changed = self.inner.take_changed_from();
+        // (M3 A8, 1c-1; @neon-reviewer) A change of who is a member is never held back. The frames it touches can hold
+        // poses alone: a fork's choice takes a membership entry out, and what is left there reads as poses.
+        let members = self.inner.take_members_from();
+        if let Some(m) = members {
+            self.coalesce.members = Some(self.coalesce.members.map_or(m, |x| x.min(m)));
+        }
+        if members.is_some_and(|m| m < self.stepped && changed.is_some_and(|f| f <= m)) {
+            self.coalesce.flush();
+        }
         self.coalesce.filter(changed, self.stepped, &*self.inner)
+    }
+    // With the change it came with: a source that can't tell answers the first frame with every one, held ones too.
+    fn take_members_from(&mut self) -> Option<Frame> {
+        if self.coalesce.held.is_some() { None } else { self.coalesce.members.take() }
+    }
+    fn member_changes(&self) -> Option<std::collections::BTreeSet<(pe_seams::ChainId, u64)>> {
+        self.inner.member_changes()
     }
     fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
         self.inner.void_reason(entry)
@@ -599,6 +619,50 @@ mod tests {
         assert_eq!(at(&mut c, 220, Some(68), 71, &src), None);
         assert_eq!(at(&mut c, 230, Some(71), 71, &src), None);
         assert_eq!(c.held(), Some(Frame(68)));
+    }
+
+    /// (M3 A8, 1c-1; @neon-reviewer) A change of who is a member is never held back with the poses, though poses are all
+    /// the frames it touches hold: a fork's choice took a membership entry out of one. It goes at once with what is held,
+    /// and who is a member with it. A source that can't tell answers the first frame with every change: that holds back
+    /// nothing less, and comes with the change once it goes. Red with the filter alone: held, and the note lost.
+    #[test]
+    fn a_change_of_who_is_a_member_goes_at_once_though_only_poses_are_left() {
+        struct Refork {
+            inner: Src,
+            changed: Option<Frame>,
+            members: Option<Frame>,
+        }
+        impl EntrySource for Refork {
+            fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
+                self.inner.entries_at(frame)
+            }
+            fn kept_from(&self) -> Frame {
+                Frame(0)
+            }
+            fn take_changed_from(&mut self) -> Option<Frame> {
+                self.changed.take()
+            }
+            fn take_members_from(&mut self) -> Option<Frame> {
+                self.members.take()
+            }
+            fn horizon(&self) -> Option<Frame> {
+                None
+            }
+        }
+        let keys = TestKeys::new(5, 2);
+        let mut src = Refork { inner: poses(&keys, 0..200, u64::MAX), changed: None, members: None };
+        let mut c = Coalesce::default();
+        let mut tick = |c: &mut Coalesce, ms: i64, changed: Option<u64>, members: Option<u64>| {
+            c.set_now(HostTime::from_millis(ms));
+            (src.changed, src.members) = (changed.map(Frame), members.map(Frame));
+            let mut s = Coalesced { inner: &mut src, coalesce: c, stepped: Frame(60) };
+            (s.take_changed_from().map(|f| f.0), s.take_members_from().map(|f| f.0))
+        };
+        assert_eq!(tick(&mut c, 0, Some(55), None), (None, None), "poses: held");
+        assert_eq!(tick(&mut c, 10, Some(56), Some(56)), (Some(55), Some(56)), "at once, with what was held");
+        assert_eq!(tick(&mut c, 20, Some(55), Some(0)), (None, None), "a source that can't tell: held");
+        assert_eq!(tick(&mut c, 200, None, None), (Some(55), Some(0)), "both once it is due");
+        assert_eq!(tick(&mut c, 210, None, None), (None, None));
     }
 
     /// (Row 5's tick budget, @engine-architect) A change older than MARK_KEEP_S (2 s at 60 Hz) goes at once, with what

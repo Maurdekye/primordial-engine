@@ -213,6 +213,10 @@ pub struct Presenter {
     reveal_from: Option<HostTime>,
     /// Where the renderer reads mesh blobs from, handed to each renderer made for this presenter.
     mesh_source: Option<Arc<dyn crate::mesh::MeshSource>>,
+    /// Where the local player's own values of what is drawn come from (crate::own_looks).
+    own_looks: Option<crate::own_looks::OwnLooksSource>,
+    /// Where local scripts place objects in the picture (crate::placements).
+    placements: Option<crate::placements::PlacementsSource>,
     /// The players' foxes (render.md 8.5), when the app draws them ([`Presenter::set_avatars`]).
     avatars: Option<crate::avatars::Avatars>,
     #[cfg(feature = "audio-trial")]
@@ -270,6 +274,8 @@ impl Presenter {
             reveal: None,
             reveal_from: None,
             mesh_source: None,
+            own_looks: None,
+            placements: None,
             #[cfg(feature = "audio-trial")]
             audio_observer: None,
         }
@@ -293,6 +299,16 @@ impl Presenter {
     /// hands it on ([`Presenter::mesh_source`]).
     pub fn set_mesh_source(&mut self, source: Arc<dyn crate::mesh::MeshSource>) {
         self.mesh_source = Some(source);
+    }
+
+    /// Draw the local player's own values of per-player fields (render.md 7.1), asked of `source` once per frame.
+    pub fn set_own_looks(&mut self, source: crate::own_looks::OwnLooksSource) {
+        self.own_looks = Some(source);
+    }
+
+    /// Draw objects where this machine's local scripts place them (render.md 7.1), asked of `source` once per frame.
+    pub fn set_placements(&mut self, source: crate::placements::PlacementsSource) {
+        self.placements = Some(source);
     }
 
     /// Draw every player as the fox (render.md 8.5) in place of their capsule and head sphere, or stop. With two
@@ -564,7 +580,9 @@ impl Presenter {
         }
         self.last = Some(newest.clone());
         let notices = self.notices.as_mut().map(|n| n.lines(now)).unwrap_or_default();
-        let mut scene = Scene::displayed(newest, &display);
+        let own = self.own_looks.map(|f| f()).unwrap_or_default();
+        let placed = self.placements.map(|f| f()).unwrap_or_default();
+        let mut scene = Scene::displayed_to(newest, &display, &own, &placed);
         if let Some(g) = (self.groups.as_ref())
             .filter(|(_, on)| on.load(std::sync::atomic::Ordering::Relaxed))
             .and_then(|(slot, _)| slot.at(newest.frame))

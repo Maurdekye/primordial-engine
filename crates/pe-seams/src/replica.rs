@@ -260,6 +260,20 @@ pub trait EntrySource {
     /// replica's frame, as the live line steps those frames with it anyway (pe-app's coalescer does); the replica's
     /// re-run reads no frame the live line hasn't stepped, so it never needs one (replica.md, "The cap").
     fn take_changed_from(&mut self) -> Option<Frame>;
+    /// (M3 A8, 1c-1) The earliest frame from which who is a member changed since the last call, if any: a membership
+    /// entry (an `Admit`, a `Leave`, a kick) the source took in or out. Read with each reported change. No state's heads
+    /// show such a change: the entries it keeps out count as held places, so a state without them names the same heads
+    /// as one that has them. So a live line that can't take it on-loop signs and serves nothing from the change on until
+    /// its re-run is in. The default, for a source that can't tell, answers the first frame: every change may be one.
+    fn take_members_from(&mut self) -> Option<Frame> {
+        Some(Frame(0))
+    }
+    /// (M3 A8, 1c-1; @engine-architect) Every membership entry this source holds, as (chain, seq), each on its chain's
+    /// path when it was taken in: what the replica picks out of the entries its world lacks. Few, whatever the length
+    /// of an absence. `None`, the default, from a source that can't tell.
+    fn member_changes(&self) -> Option<std::collections::BTreeSet<(ChainId, u64)>> {
+        None
+    }
     /// The history horizon (v0.1.3 design note 2.3), in the replica's terms, where a state at frame `k` has stepped
     /// the frames below `k`: every entry with an effect stamped below `h` is already known here, so a state at a frame
     /// at or below `h` is complete and no change can reach it. `None`, the default, is today's S3: nothing at or below
@@ -1228,6 +1242,8 @@ pub struct OrderScript {
     pub manifest: std::sync::Arc<[u8]>,
     /// Its components' ids, one per manifest component, as bound.
     pub ids: Vec<u128>,
+    /// The world has stopped it, so it has no place in the order.
+    pub stopped: bool,
 }
 
 /// One read in the order's cycles, one read the script marked `prev`, or one pin ([`ScriptNotes::cycles`]). A system

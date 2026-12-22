@@ -53,6 +53,9 @@ struct Source {
     entries: BTreeMap<Frame, Vec<SignedEntry>>,
     /// Reads by chain (`entries_past_from`, pe-agree's walk over these entries); off: a source that can't tell.
     by_chain: bool,
+    /// (M3 A8, 1c-1) Lists what an import lacks of what came before it (`entries_past`, pe-agree's answer over these
+    /// entries); off: it can't tell.
+    lists_past: bool,
     changed: Option<Frame>,
     /// The history horizon it gives (P2), and the tail the replica last asked it to keep entries from.
     horizon: Option<Frame>,
@@ -67,6 +70,15 @@ struct Source {
     voided_seqs: std::collections::BTreeSet<(pe_seams::ChainId, u64)>,
     /// (Recovery finding 1) The (chain, seq) of each entry its member filter holds and doesn't serve, for `held_on`.
     held_seqs: std::collections::BTreeSet<(pe_seams::ChainId, u64)>,
+    /// (M3 A8, 1c-1) Whether it says what lies on its chains' paths (`path_id`), as pe-agree does; off: it can't tell.
+    tells_path: bool,
+    /// (M3 A8, 1c-1) The frame a late membership entry changed who is a member from, until read (`take_members_from`).
+    members_from: Option<Frame>,
+    /// (M3 A8, 1c-1) The (chain, seq) a test calls a change of who is a member, beside the membership entries it holds, for
+    /// `member_changes`.
+    member_seqs: std::collections::BTreeSet<(pe_seams::ChainId, u64)>,
+    /// Below this stamp it no longer names a path's entry by id (`PathAt::Pruned`), as pe-agree past its trim.
+    pruned_below: Frame,
     /// The first frame it keeps (S3 v1.2): 0 unless a test trims.
     kept: Frame,
     /// Below this it has no entries at all, whatever it promised (`keep_from`): a source that broke its promise, as
@@ -94,9 +106,27 @@ impl Source {
         at.sort_by_key(|e| (e.entry.chain, e.entry.seq));
         self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
     }
+
+    /// Stops serving `id`, reporting the change from its frame: a fork's losing branch, or an entry a late kick holds.
+    fn take_out(&mut self, id: pe_seams::EntryRef) {
+        let f = *self.entries.iter().find(|(_, v)| v.iter().any(|e| e.id() == id)).expect("served").0;
+        self.entries.get_mut(&f).expect("found").retain(|e| e.id() != id);
+        self.changed = Some(self.changed.map_or(f, |c| c.min(f)));
+    }
 }
 
 impl EntrySource for Source {
+    fn path_id(&self, chain: &pe_seams::ChainId, _: &pe_seams::MemberKey, seq: u64) -> pe_seams::PathAt {
+        if !self.tells_path {
+            return pe_seams::PathAt::Unknown;
+        }
+        let at = self.entries.values().flatten().find(|e| e.entry.chain == *chain && e.entry.seq == seq);
+        match at {
+            None => pe_seams::PathAt::Beyond,
+            Some(e) if e.entry.stamp < self.pruned_below => pe_seams::PathAt::Pruned,
+            Some(e) => pe_seams::PathAt::Entry(e.id()),
+        }
+    }
     fn entries_at(&self, frame: Frame) -> Option<&[SignedEntry]> {
         if frame < self.gone || self.missing == Some(frame) {
             return None;
@@ -129,12 +159,25 @@ impl EntrySource for Source {
         let withhold = self.withhold;
         self.changed.take().filter(|f| withhold.is_none_or(|w| *f < w))
     }
+    fn take_members_from(&mut self) -> Option<Frame> {
+        self.members_from.take()
+    }
+    fn member_changes(&self) -> Option<std::collections::BTreeSet<(pe_seams::ChainId, u64)>> {
+        let real = self.entries.values().flatten().filter(|e| pe_seams::GovOp::of(e).is_some());
+        Some(real.map(|e| (e.entry.chain, e.entry.seq)).chain(self.member_seqs.iter().copied()).collect())
+    }
     fn horizon(&self) -> Option<Frame> {
         self.horizon
     }
     fn keep_from(&mut self, tail: Frame) {
         self.tail = Some(tail);
         self.tails.push(tail);
+    }
+    fn entries_past(&self, heads: &[ChainHead], below: Frame) -> Option<Vec<(pe_seams::ChainId, u64, Frame)>> {
+        let past =
+            |e: &&SignedEntry| heads.iter().find(|h| h.chain == e.entry.chain).is_none_or(|h| e.entry.seq > h.seq);
+        let below = self.entries.range(..below).flat_map(|(_, es)| es);
+        self.lists_past.then(|| below.filter(past).map(|e| (e.entry.chain, e.entry.seq, e.entry.stamp)).collect())
     }
     fn entries_past_from(
         &self,
@@ -3500,30 +3543,40 @@ struct StaleFirst {
     race: Option<(Frame, u8)>,
     /// `fails`: every step fails (a copy whose physics refused), so the replica drops the job as failed.
     fail: bool,
+    /// `read_past`: it can't forget what it was fed, as a threaded job can't.
+    keeps_feed: bool,
 }
 
 /// Set once a [`racy`] job's frame has read low for its tick: one flag for the process, so one row may use `racy`.
 static RACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn plain(job: Box<dyn pe_replica::rerun::Job>) -> StaleFirst {
+    StaleFirst { job, stale: false, throttle: None, no_swap: false, race: None, fail: false, keeps_feed: false }
+}
+
+fn read_past(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
+    Box::new(StaleFirst { keeps_feed: true, ..plain(job) })
+}
+
 fn stale_first(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: true, throttle: None, no_swap: false, race: None, fail: false })
+    Box::new(StaleFirst { stale: true, ..plain(job) })
 }
 
 fn throttled(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: false, throttle: Some(0), no_swap: false, race: None, fail: false })
+    Box::new(StaleFirst { throttle: Some(0), ..plain(job) })
 }
 
 fn fails(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: false, throttle: None, no_swap: false, race: None, fail: true })
+    Box::new(StaleFirst { fail: true, ..plain(job) })
 }
 
 fn never_swaps(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
-    Box::new(StaleFirst { job, stale: false, throttle: None, no_swap: true, race: None, fail: false })
+    Box::new(StaleFirst { no_swap: true, ..plain(job) })
 }
 
 fn racy(job: Box<dyn pe_replica::rerun::Job>) -> Box<dyn pe_replica::rerun::Job> {
     let base = job.frame();
-    Box::new(StaleFirst { job, stale: false, throttle: None, no_swap: false, race: Some((base, 0)), fail: false })
+    Box::new(StaleFirst { race: Some((base, 0)), ..plain(job) })
 }
 
 impl pe_replica::rerun::Job for StaleFirst {
@@ -3607,7 +3660,7 @@ impl pe_replica::rerun::Job for StaleFirst {
         self.job.pin(pin);
     }
     fn rewind_feed(&mut self, k: Frame) -> bool {
-        self.job.rewind_feed(k)
+        !self.keeps_feed && self.job.rewind_feed(k)
     }
 }
 
@@ -4241,6 +4294,8 @@ struct Lane {
     nest: Option<(usize, usize)>,
     /// The late entry commits a script module instead of pushing (its quorum: two attestations at 104).
     late_commit: bool,
+    /// `late_commit`'s script is a local one (logic.md 7.5): current in the commit's own entry.
+    late_local: bool,
     /// Members whose hands move throughout, on time: each sends a `Hand` input every 4 frames from 4 on, each hand
     /// bobbing 1 cm about where it began.
     hands_moving: Vec<usize>,
@@ -4390,9 +4445,11 @@ fn lane_pit(masked: bool, lane: &Lane) -> (ReplicaImpl<PeWorld>, Source, SignedE
         .expect("an archive")
         .into();
         let version = Hash(pe_world::BlobRef::of(&archive).hash);
+        let commit =
+            Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), f);
         let ops = vec![
             Op::Register { components: vec![pe_world::script::tag_desc(&version)], modes: vec![] },
-            Op::commit_script(AssetTarget::New(0), None, archive, Hash([1; 32]), Hash([2; 32]), Hash([3; 32]), f),
+            if lane.late_local { commit.as_local() } else { commit },
         ];
         let tx = Transaction {
             inline: vec![],
@@ -4511,6 +4568,7 @@ fn lanes(drift: bool) -> Lane {
         kept_every: 16,
         nest: None,
         late_commit: false,
+        late_local: false,
         hands_moving: Vec::new(),
     }
 }
@@ -4558,6 +4616,7 @@ fn sliding_lanes(drift: bool) -> Lane {
         kept_every: 16,
         nest: None,
         late_commit: false,
+        late_local: false,
         hands_moving: Vec::new(),
     }
 }
@@ -5729,6 +5788,25 @@ fn a_late_module_commit_sends_its_masked_job_whole() {
     assert_eq!(r.refused, None, "it started masked: {r:?}");
     let at = r.violation.and_then(|(v, f)| (v == pe_replica::l4mask::Violation::Scripted).then_some(f));
     assert!(at.is_some_and(|f| f > Frame(104) && f < Frame(160)), "whole from the activation on: {r:?}");
+    assert!(whole.is_some());
+    assert_eq!(masked, whole, "the same root as with masked jobs off");
+    assert_eq!(faults_on, faults_off);
+}
+
+/// The same with a local script (logic.md 7.5; world-model.md 7.9), whose version is current in the commit's own entry.
+/// Such an entry can re-key rows, which writes tables no masked record names; this one, a first version, re-keys none,
+/// but it is what makes the world scripted. The job notes it at the commit's frame, before the attestations that would
+/// activate a shared one, and starts again whole. Red: `PeWorld::scripted` counting shared modules only.
+#[test]
+fn a_late_local_commit_ends_its_masked_job_at_its_own_frame() {
+    let mut lane = lanes(true);
+    (lane.late_commit, lane.late_local) = (true, true);
+    let (whole, _, faults_off) = run_lane(false, &lane);
+    let (masked, reports, faults_on) = run_lane(true, &lane);
+    let [r] = reports.as_slice() else { panic!("one masked job: {reports:?}") };
+    assert_eq!(r.refused, None, "it started masked: {r:?}");
+    let at = r.violation.and_then(|(v, f)| (v == pe_replica::l4mask::Violation::Scripted).then_some(f));
+    assert!(at.is_some_and(|f| f >= Frame(100) && f <= Frame(101)), "noted at the commit's frame: {r:?}");
     assert!(whole.is_some());
     assert_eq!(masked, whole, "the same root as with masked jobs off");
     assert_eq!(faults_on, faults_off);
@@ -7098,6 +7176,694 @@ fn a_held_entry_served_after_all_is_stepped_and_signing_goes_on_with_it() {
     }
     assert!(same > 0, "some frames compared with a replica that always had it");
     assert_eq!(live.sig_counts().stale_holes, 0);
+}
+
+/// The frame the 1c-1 rows' late change arrives at, long after the 60 and 66 it is stamped at.
+const CAME: u64 = 800;
+
+/// A chain of member 1's beside its usual one, as a return after a long absence leaves it (M3 A8): entry `n` pushes the
+/// ball the pit's push at `like[n]` does, stamped at `at[n]`.
+fn side_chain(s: &Source, at: &[u64], like: &[u64]) -> Vec<SignedEntry> {
+    chain_of(s, 1, at, like)
+}
+
+/// [`side_chain`] as member 1's chain number `n`.
+fn chain_of(s: &Source, n: u32, at: &[u64], like: &[u64]) -> Vec<SignedEntry> {
+    let mut b = EntryBuilder::on_chain(&keys(), 1, LINE, n);
+    let push = |f: &u64| s.entries[&Frame(*f)][0].entry.payload.clone();
+    at.iter().zip(like).map(|(at, like)| b.next(Class::Input, Frame(*at), push(like))).collect()
+}
+
+/// The pushed pit whose source tells its paths, with `first` served from the start.
+fn path_pit(to: u64, first: &dyn Fn(&Source) -> Vec<SignedEntry>) -> (ReplicaImpl<PeWorld>, Source) {
+    let (live, mut s, _) = small_pit_signing(to, 16, 10_000, Some(0), None, K);
+    s.tells_path = true;
+    for e in first(&s) {
+        s.add(e);
+    }
+    s.changed = None;
+    let mut live = live.with_reruns().with_swaps(15);
+    live.set_on_loop_cap(K);
+    (live, s)
+}
+
+type Signed = BTreeMap<Frame, pe_seams::SigPoint>;
+
+/// Signs through to `CAME`, makes the late change, and goes on to `to`: what was signed while its re-run ran, and what
+/// was signed after its swap.
+fn sign_over_a_re_run(
+    live: &mut ReplicaImpl<PeWorld>,
+    s: &mut Source,
+    to: u64,
+    change: impl FnOnce(&mut Source),
+) -> (Signed, Signed) {
+    sign_over_from(live, s, 2, CAME, to, change)
+}
+
+/// [`sign_over_a_re_run`] going on from `from`, the change made at `came`.
+fn sign_over_from(
+    live: &mut ReplicaImpl<PeWorld>,
+    s: &mut Source,
+    from: u64,
+    came: u64,
+    to: u64,
+    change: impl FnOnce(&mut Source),
+) -> (Signed, Signed) {
+    sign_through(live, s, from, came, None);
+    let swaps = live.reruns().swaps;
+    change(s);
+    let (mut during, mut after) = (Signed::new(), Signed::new());
+    for f in (came + 2..=to).step_by(2) {
+        let points = live_points(live, s, f);
+        if live.reruns().swaps == swaps { during.extend(points) } else { after.extend(points) }
+    }
+    assert!(live.reruns().swaps > swaps, "the late change's re-run swapped in: {:?}", live.reruns());
+    assert_eq!(live.sig_counts().stale_holes, 0, "nothing the re-run brings in counts as a stale hole");
+    (during, after)
+}
+
+/// Each of `signed` above frame 100 is what `with`, signing the same frames, signed: the same set and root. How many.
+fn assert_signed_as(signed: &Signed, with: &Signed, why: &str) -> usize {
+    let above: Vec<_> = signed.values().filter(|q| q.frame > Frame(100)).collect();
+    for q in &above {
+        let t = with.get(&q.frame).unwrap_or_else(|| panic!("{why}: {:?} not signed by the other", q.frame));
+        assert_eq!((q.digest, q.root), (t.digest, t.root), "{why}: at {:?}", q.frame);
+    }
+    above.len()
+}
+
+/// M3 A8, 1c-1: a late change that only adds entries past the end of a chain the live line applied nothing more of (a
+/// returner's work while away, on a chain of its own) doesn't stop the signing while its re-run runs. The live line's
+/// heads say what it lacks, so it signs the smaller set with that set's roots, as a replica that never heard of the
+/// entries does: two members that both wait for the re-run go on comparing. After the swap it signs the set with
+/// them. Red before the hold was narrowed: nothing signed above frame 60 until the swap.
+#[test]
+fn a_late_chain_of_its_own_doesn_t_stop_signing_while_its_re_run_runs() {
+    let to = 1_400;
+    let away = |s: &Source| side_chain(s, &[60, 66], &[66, 72]);
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    let (during, after) = sign_over_a_re_run(&mut live, &mut s, to, |s| {
+        for e in away(s) {
+            s.add(e);
+        }
+    });
+    let (mut without, mut w) = path_pit(to, &|_| Vec::new());
+    let without = sign_through(&mut without, &mut w, 2, to, None);
+    let (mut with, mut w) = path_pit(to, &away);
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    let n = assert_signed_as(&during, &without, "while the re-run runs");
+    assert!(n > 10 && during.keys().any(|f| *f > Frame(CAME)), "signing goes on meanwhile: {n} points");
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+    let differ = during.values().filter(|q| with.get(&q.frame).is_some_and(|t| t.digest == q.digest)).count();
+    assert_eq!(differ, 0, "the smaller set never reads as the whole one");
+}
+
+/// The same on a state that didn't step all of its own entries (@fable-reviewer's ask): what each chain's next entry
+/// links to has to come with it. After an import, the first live entry of each of the pit's chains links to the
+/// import's head. A late chain's re-run doesn't stop the signing then either. Red if the import's heads aren't linked:
+/// nothing signed while the re-run runs.
+#[test]
+fn after_an_import_a_late_chain_doesn_t_stop_signing_while_its_re_run_runs() {
+    let to = 1_400;
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    sign_through(&mut live, &mut s, 2, 100, None);
+    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+    donor.advance(Frame(100), &mut d);
+    let c = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &c);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.import_signed(e, root, import, &s), Ok(root), "the import");
+    let late = |s: &Source| side_chain(s, &[120, 126], &[66, 72]);
+    let (during, after) = sign_over_from(&mut live, &mut s, e.0 + 2, CAME, to, |s| {
+        for e in late(s) {
+            s.add(e);
+        }
+    });
+    let (mut without, mut w) = path_pit(to, &|_| Vec::new());
+    let without = sign_through(&mut without, &mut w, 2, to, None);
+    let (mut with, mut w) = path_pit(to, &late);
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    assert!(during.keys().any(|f| *f > Frame(CAME)), "signing goes on meanwhile: {:?}", during.keys().last());
+    assert!(assert_signed_as(&during, &without, "while the re-run runs") > 10);
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+}
+
+/// And after a world taken from another player: a history job from the donor's image at 48 swaps in, its copy's links
+/// with it, then the late chain comes.
+#[test]
+fn after_a_world_taken_a_late_chain_doesn_t_stop_signing_while_its_re_run_runs() {
+    let to = 1_400;
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    sign_through(&mut live, &mut s, 2, 160, None);
+    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+    donor.advance(Frame(160), &mut d);
+    let c48 = cut_at(&d, 5_000, 48);
+    let import = full_import(&mut donor, &mut d, &c48);
+    let (g, root) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.rerun_from_signed(g, root, import, &s), Ok(root), "the job is based");
+    let mut present = 160;
+    while live.reruns().history_swaps == 0 && present < 600 {
+        present += 2;
+        live_points(&mut live, &mut s, present);
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "the world is taken: {:?}", live.reruns());
+    let late = |s: &Source| side_chain(s, &[120, 126], &[66, 72]);
+    let (during, after) = sign_over_from(&mut live, &mut s, present + 2, CAME, to, |s| {
+        for e in late(s) {
+            s.add(e);
+        }
+    });
+    let (mut without, mut w) = path_pit(to, &|_| Vec::new());
+    let without = sign_through(&mut without, &mut w, 2, to, None);
+    let (mut with, mut w) = path_pit(to, &late);
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    assert!(during.keys().any(|f| *f > Frame(CAME)), "signing goes on meanwhile: {:?}", during.keys().last());
+    assert!(assert_signed_as(&during, &without, "while the re-run runs") > 10);
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+}
+
+/// And after an ordinary re-run's swap: a second return's chain comes once the first one's work is in. The swapped
+/// copy brought its links, so the live line signs the set with the first and without the second meanwhile.
+#[test]
+fn after_a_swap_a_second_late_chain_doesn_t_stop_signing_while_its_re_run_runs() {
+    let (mid, came, to) = (1_400, 1_500, 2_200);
+    let first = |s: &Source| side_chain(s, &[60, 66], &[66, 72]);
+    let second = |s: &Source| chain_of(s, 2, &[1_000, 1_006], &[78, 84]);
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    sign_over_a_re_run(&mut live, &mut s, mid, |s| {
+        for e in first(s) {
+            s.add(e);
+        }
+    });
+    let (during, after) = sign_over_from(&mut live, &mut s, mid + 2, came, to, |s| {
+        for e in second(s) {
+            s.add(e);
+        }
+    });
+    let (mut without, mut w) = path_pit(to, &first);
+    let without = sign_through(&mut without, &mut w, 2, to, None);
+    let (mut with, mut w) = path_pit(to, &|s| [first(s), second(s)].concat());
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    assert!(during.keys().any(|f| *f > Frame(came)), "signing goes on meanwhile: {:?}", during.keys().last());
+    assert!(assert_signed_as(&during, &without, "while the re-run runs") > 10);
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+}
+
+/// M3 A8, 1c-1: a donor serves its live line over such a late change while the re-run runs, so nobody waits for the
+/// long re-run to join: a state after the change arrived, with the heads and root of the set without it. One whose
+/// head names a late entry (the chain goes on at 820) is never served above the entry. Red before: every state offered
+/// lay below frame 61 until the swap. With the offering half switched off (`SERVE_OVER_LATE`), that is what it must do.
+#[test]
+fn a_donor_serves_its_live_line_while_a_late_chain_s_re_run_runs() {
+    use pe_seams::HoldAt;
+    let to = 1_000;
+    // What a donor offers at or above `CAME + 16` on each cut while the re-run runs.
+    let offers = |late: &dyn Fn(&Source) -> Vec<SignedEntry>| {
+        let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+        sign_through(&mut live, &mut s, 2, CAME, None);
+        for e in late(&s) {
+            s.add(e);
+        }
+        let mut held = Vec::new();
+        for f in (CAME + 8..=CAME + 80).step_by(K as usize) {
+            live.advance(Frame(f), &mut s);
+            assert_eq!(live.reruns().swaps, 0, "the re-run is still running at {f}");
+            if let HoldAt::Held(at, root, heads) = live.hold_within(Frame(f), Some(Frame(CAME + 16)), &s) {
+                held.push((at, root, heads));
+            }
+        }
+        (held, late(&s)[0].entry.chain)
+    };
+    let (held, chain) = offers(&|s| side_chain(s, &[60, 66], &[66, 72]));
+    let at: Vec<Frame> = held.iter().map(|h| h.0).collect();
+    if !pe_replica::SERVE_OVER_LATE {
+        assert_eq!(at, vec![], "switched off, and offered all the same");
+        return;
+    }
+    assert!(at.len() >= 5, "served meanwhile: {at:?}");
+    let (mut without, mut w) = path_pit(to, &|_| Vec::new());
+    without.advance(Frame(to), &mut w);
+    for (at, root, heads) in &held {
+        assert!(heads.iter().all(|h| h.chain != chain), "the heads leave the late chain out at {at:?}");
+        assert_eq!(without.root_of_set(*at, heads, &w), Ok(*root), "the set without it at {at:?}");
+    }
+    let (held, _) = offers(&|s| side_chain(s, &[60, 66, 820], &[66, 72, 78]));
+    assert!(held.iter().all(|(at, ..)| *at <= Frame(820)), "served over a hole: {:?}", held.last().map(|h| h.0));
+}
+
+/// The control: the same late entries on a chain that goes on with an entry applied on time (820). Above it the live
+/// line's head names them, so nothing is signed there until the swap.
+#[test]
+fn a_late_entry_under_its_chain_s_applied_head_stops_signing_until_its_swap() {
+    let to = 1_400;
+    let late = |s: &Source| side_chain(s, &[60, 66, 820], &[66, 72, 78]);
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    let (during, after) = sign_over_a_re_run(&mut live, &mut s, to, |s| {
+        for e in late(s) {
+            s.add(e);
+        }
+    });
+    let (mut with, mut w) = path_pit(to, &late);
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    assert!(during.keys().all(|f| *f <= Frame(820)), "signed over the hole: {:?}", during.keys().last());
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+}
+
+/// The control @engine-architect asked for: a fork's choice below the floor. The source drops the branch the live line
+/// applied (seq 1 at 60) for the winning one, whose next entry (seq 2 at 820) is then applied live: head and count
+/// agree there, and the set is wrong. Nothing above the change is signed until the swap.
+#[test]
+fn a_branch_switched_below_the_floor_stops_signing_until_its_swap() {
+    let to = 1_400;
+    let losing = |s: &Source| side_chain(s, &[60], &[66]);
+    let winning = |s: &Source| side_chain(s, &[60, 820], &[72, 78]);
+    let (mut live, mut s) = path_pit(to, &losing);
+    let (during, after) = sign_over_a_re_run(&mut live, &mut s, to, |s| {
+        let (old, new) = (losing(s), winning(s));
+        s.take_out(old[0].id());
+        for e in new {
+            s.add(e);
+        }
+    });
+    let (mut with, mut w) = path_pit(to, &winning);
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    assert!(during.keys().all(|f| *f <= Frame(60)), "signed a switched branch: {:?}", during.keys());
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+}
+
+/// The same switch once the source has pruned the place (@engine-architect's point on 1c-1: what it can't answer must never
+/// pass by default): the winning branch is seq 1 alone, so nothing tells but the change itself, and the source names no
+/// entry there any more by the next signature. A long re-run outlasts the trim, so this is the ordinary case for a long
+/// absence. Red without `left_path`'s note: signed as if the losing branch were the set.
+#[test]
+fn a_switched_branch_the_source_then_prunes_stops_signing_until_its_swap() {
+    let to = 1_400;
+    let losing = |s: &Source| side_chain(s, &[60], &[66]);
+    let winning = |s: &Source| side_chain(s, &[60], &[72]);
+    let (mut live, mut s) = path_pit(to, &losing);
+    sign_through(&mut live, &mut s, 2, CAME, None);
+    let (old, new) = (losing(&s), winning(&s));
+    s.take_out(old[0].id());
+    s.add(new[0].clone());
+    let mut during = live_points(&mut live, &mut s, CAME + 2);
+    s.pruned_below = Frame(CAME - 60);
+    for f in (CAME + 4..=CAME + 80).step_by(2) {
+        during.extend(live_points(&mut live, &mut s, f));
+    }
+    assert_eq!(live.reruns().swaps, 0, "the re-run is still running");
+    assert!(during.keys().all(|f| *f <= Frame(60)), "signed a switched branch: {:?}", during.keys());
+}
+
+/// The same where the winning branch is shorter at first (@neon-reviewer): the live line applied 1 to 3 of the losing one,
+/// and the winning one's 1 arrives alone, so the place of 3 lies past the path's end. Its 2 to 4 come once the source has
+/// pruned those places. Red with only another entry there taken for a switch: signed as if the losing branch were the set.
+#[test]
+fn a_switch_to_a_shorter_branch_pruned_as_it_grows_stops_signing_until_its_swap() {
+    let to = 1_400;
+    let losing = |s: &Source| side_chain(s, &[60, 66, 72], &[66, 72, 78]);
+    let winning = |s: &Source| side_chain(s, &[60, 68, 74, 80], &[72, 78, 84, 90]);
+    let (mut live, mut s) = path_pit(to, &losing);
+    sign_through(&mut live, &mut s, 2, CAME, None);
+    let (old, new) = (losing(&s), winning(&s));
+    for e in &old {
+        s.take_out(e.id());
+    }
+    s.add(new[0].clone());
+    let mut during = live_points(&mut live, &mut s, CAME + 2);
+    for e in &new[1..] {
+        s.add(e.clone());
+    }
+    s.pruned_below = Frame(CAME - 60);
+    for f in (CAME + 4..=CAME + 80).step_by(2) {
+        during.extend(live_points(&mut live, &mut s, f));
+    }
+    assert_eq!(live.reruns().swaps, 0, "the re-run is still running");
+    assert!(during.keys().all(|f| *f <= Frame(60)), "signed a switched branch: {:?}", during.keys());
+}
+
+/// Who is a member changes near the present while a late chain's re-run runs (a player joins during a long merge): an
+/// inline roll-back takes that change, so it holds nothing, and signing goes on with it. Red if any change of membership
+/// holds.
+#[test]
+fn a_membership_change_taken_inline_doesn_t_stop_signing_over_a_re_run() {
+    let to = 1_400;
+    let away = |s: &Source| side_chain(s, &[60, 66], &[66, 72]);
+    let near = |s: &Source| chain_of(s, 2, &[CAME + 8], &[78]);
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    sign_through(&mut live, &mut s, 2, CAME, None);
+    for e in away(&s) {
+        s.add(e);
+    }
+    let mut during = Signed::new();
+    for f in (CAME + 2..=CAME + 120).step_by(2) {
+        if f == CAME + 10 {
+            s.add(near(&s).remove(0));
+            s.members_from = Some(Frame(CAME + 8));
+        }
+        during.extend(live_points(&mut live, &mut s, f));
+    }
+    assert_eq!(live.reruns().swaps, 0, "the re-run is still running");
+    let (mut without, mut w) = path_pit(to, &near);
+    let without = sign_through(&mut without, &mut w, 2, to, None);
+    during.retain(|f, _| *f > Frame(CAME + 10));
+    assert!(assert_signed_as(&during, &without, "with the near change, without the late chain") > 5);
+}
+
+/// One advance to `f`, and what it signed.
+fn live_points(live: &mut ReplicaImpl<PeWorld>, s: &mut Source, f: u64) -> Signed {
+    live.advance(Frame(f), s);
+    pe_seams::Replica::sig_points_due(live, None, 64, &*s).into_iter().map(|q| (q.frame, q)).collect()
+}
+
+/// And a chain that ended long ago (a player who left, or an earlier absence) is pruned the same way without holding
+/// anything: the path there can't have changed since, so signing goes on over a later chain's re-run.
+#[test]
+fn an_old_chain_the_source_pruned_doesn_t_stop_signing_over_a_re_run() {
+    let to = 1_400;
+    let old = |s: &Source| chain_of(s, 2, &[30, 36], &[66, 72]);
+    let (mut live, mut s) = path_pit(to, &old);
+    s.pruned_below = Frame(CAME - 60);
+    let (during, _) = sign_over_a_re_run(&mut live, &mut s, to, |s| {
+        for e in side_chain(s, &[60, 66], &[66, 72]) {
+            s.add(e);
+        }
+    });
+    let (mut without, mut w) = path_pit(to, &old);
+    let without = sign_through(&mut without, &mut w, 2, to, None);
+    assert!(assert_signed_as(&during, &without, "while the re-run runs") > 10);
+}
+
+/// The other control: an entry the live line applied that a late kick then holds (seq 1 at 60, under seq 2 at 66). It
+/// is no hole, and the head is on the path, but the state holds one entry too many. Nothing above it is signed until the
+/// swap, and what is signed after lacks it.
+#[test]
+fn an_applied_entry_a_late_kick_holds_stops_signing_until_its_swap() {
+    let to = 1_400;
+    let both = |s: &Source| side_chain(s, &[60, 66], &[66, 72]);
+    let (mut live, mut s) = path_pit(to, &both);
+    let hold = |s: &mut Source| {
+        let e = both(s).remove(0);
+        s.take_out(e.id());
+        s.held_seqs.insert((e.entry.chain, e.entry.seq));
+    };
+    let (during, after) = sign_over_a_re_run(&mut live, &mut s, to, hold);
+    let (mut with, mut w) = path_pit(to, &both);
+    hold(&mut w);
+    w.changed = None;
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    assert!(during.keys().all(|f| *f <= Frame(60)), "signed a held entry: {:?}", during.keys());
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+}
+
+/// The control for a late change of who is a member (@engine-architect): a kick from 60 arrives at 800, and its re-run
+/// waits. It keeps out member 1's entries 2 and 3 (held, never applied here); then another admin lets member 1 in again,
+/// and entry 4 of the same chain is applied. Every place below that head is applied or held, so the count agrees, and a
+/// member that hasn't heard the kick, with 2 and 3 applied, names the same heads: one set digest, two roots. The source
+/// says the membership changed, so nothing from the kick on is signed or served until the swap. Red with that ignored:
+/// the wrong root is signed. The kick is stood in for by a push of member 2's, as the source here judges no membership.
+#[test]
+fn a_late_kick_that_keeps_entries_out_stops_signing_until_its_swap() {
+    use pe_seams::HoldAt;
+    let to = 1_400;
+    let x = |s: &Source| side_chain(s, &[30, 812, 818, 824], &[66, 72, 78, 84]);
+    let first = |s: &Source| vec![x(s).remove(0)];
+    let kicked = |s: &mut Source| {
+        let push = s.entries[&Frame(90)][0].entry.payload.clone();
+        s.add(EntryBuilder::on_chain(&keys(), 2, LINE, 1).next(Class::Input, Frame(60), push));
+        s.members_from = Some(Frame(60));
+        let x = x(s);
+        s.held_seqs.extend(x[1..3].iter().map(|e| (e.entry.chain, e.entry.seq)));
+        s.add(x[3].clone());
+    };
+    let (mut live, mut s) = path_pit(to, &first);
+    let (during, after) = sign_over_a_re_run(&mut live, &mut s, to, kicked);
+    let (mut unaware, mut u) = path_pit(to, &x);
+    let unaware = sign_through(&mut unaware, &mut u, 2, to, None);
+    let split =
+        during.values().filter(|q| unaware.get(&q.frame).is_some_and(|t| t.digest == q.digest && t.root != q.root));
+    let split: Vec<Frame> = split.map(|q| q.frame).collect();
+    assert!(split.is_empty(), "one set digest, two roots at {split:?}");
+    assert!(during.keys().all(|f| *f <= Frame(60)), "signed over a late kick: {:?}", during.keys());
+    let (mut with, mut w) = path_pit(to, &first);
+    kicked(&mut w);
+    (w.changed, w.members_from) = (None, None);
+    let with = sign_through(&mut with, &mut w, 2, to, None);
+    assert!(assert_signed_as(&after, &with, "after the swap") > 10);
+    // Nor served: a donor asked meanwhile offers no state from the kick on.
+    let (mut donor, mut d) = path_pit(to, &first);
+    sign_through(&mut donor, &mut d, 2, CAME, None);
+    kicked(&mut d);
+    for f in (CAME + 8..=CAME + 80).step_by(K as usize) {
+        donor.advance(Frame(f), &mut d);
+        assert_eq!(donor.reruns().swaps, 0, "the re-run is still running at {f}");
+        let answer = donor.hold_within(Frame(f), Some(Frame(CAME + 16)), &d);
+        assert!(!matches!(answer, HoldAt::Held(..)), "served over a late kick at {f}: {answer:?}");
+    }
+}
+
+/// (@neon-reviewer) A late kick near the present while a long re-run runs that has read past it: the live line takes it
+/// inline and signs on, but the job's copy lacks it, and a follow-up is queued. From the job's swap to the follow-up's the
+/// live line lacks the kick, though it lacks none of the entries its heads name: 2 and 3 are held and 4 applied, as in
+/// the row above. Nothing is signed in between. Red with the running job's gap forgotten at its swap: one set digest,
+/// two roots.
+#[test]
+fn a_late_kick_a_running_job_read_past_stops_signing_until_the_follow_up_s_swap() {
+    const M: u64 = 1_000;
+    let to = 1_500;
+    let x = |s: &Source| side_chain(s, &[30, M + 12, M + 18, M + 24], &[66, 72, 78, 84]);
+    let first = |s: &Source| vec![x(s).remove(0)];
+    let late = |s: &mut Source| {
+        for e in chain_of(s, 2, &[60, 66], &[66, 72]) {
+            s.add(e);
+        }
+    };
+    let (live, mut s) = path_pit(to, &first);
+    let mut live = live.with_job_wrapper(read_past);
+    sign_through(&mut live, &mut s, 2, CAME, None);
+    late(&mut s);
+    let (mut before, mut between, mut after, mut ticks) = (Signed::new(), Signed::new(), Signed::new(), 0);
+    for f in (CAME + 2..=to).step_by(2) {
+        if f == M + 8 {
+            let (fed, _) = live.rerun_reads().expect("the long re-run runs");
+            assert!(fed > Frame(M), "the job has read past the kick: {fed:?}");
+            let push = s.entries[&Frame(90)][0].entry.payload.clone();
+            s.add(EntryBuilder::on_chain(&keys(), 2, LINE, 1).next(Class::Input, Frame(M), push));
+            s.members_from = Some(Frame(M));
+            let x = x(&s);
+            s.held_seqs.extend(x[1..3].iter().map(|e| (e.entry.chain, e.entry.seq)));
+            s.add(x[3].clone());
+            assert_eq!(s.changed, Some(Frame(M)));
+        }
+        let points = live_points(&mut live, &mut s, f);
+        match live.reruns().swaps {
+            0 => before.extend(points),
+            1 => {
+                ticks += 1;
+                between.extend(points);
+            }
+            _ => after.extend(points),
+        }
+        if f == M + 8 {
+            assert_eq!(live.rerun_reads().expect("it runs").1, Some(Frame(M)), "the follow-up has the kick");
+        }
+    }
+    assert!(ticks > 5, "the follow-up ran a while: {ticks} ticks; {:?}", live.reruns());
+    assert!(before.keys().any(|f| *f > Frame(M + 24)), "the live line has the kick, and signs on until the swap");
+    let (mut unaware, mut u) = path_pit(to, &x);
+    late(&mut u);
+    u.changed = None;
+    let unaware = sign_through(&mut unaware, &mut u, 2, to, None);
+    let split =
+        between.values().filter(|q| unaware.get(&q.frame).is_some_and(|t| t.digest == q.digest && t.root != q.root));
+    let split: Vec<Frame> = split.map(|q| q.frame).collect();
+    assert!(split.is_empty(), "one set digest, two roots at {split:?}");
+    assert!(between.keys().all(|f| *f <= Frame(M)), "signed without the kick: {:?}", between.keys());
+    assert!(after.keys().any(|f| *f > Frame(M + 24)), "signing goes on after the follow-up: {:?}", after.keys().last());
+}
+
+/// The same kick stamped below this member's import (@engine-architect): it is noted as lacked and starts no re-run, so
+/// nothing waits on it until the history fetch that brings it in. From its arrival to that fetch's swap nothing is signed
+/// (@neon-reviewer: not only once the fetch's job runs). Red with the note not read when signing.
+#[test]
+fn a_late_kick_below_the_import_stops_signing_until_its_history_is_in() {
+    kicks_below_the_import(&[60]);
+}
+
+/// (@neon-reviewer) With another kick from before the image the fetch brought: that one is still lacked after the swap,
+/// so nothing is signed until a fetch reaches further back. Red with every note dropped at the swap.
+#[test]
+fn a_late_kick_below_a_history_fetch_s_image_goes_on_stopping_signing() {
+    kicks_below_the_import(&[60, 30]);
+}
+
+/// (@engine-architect's Low 1) Two kicks below the import in one report, which names only the lower, and a fetched image
+/// from above both that holds only the lower: the higher is still lacked, so nothing is signed after the swap. With both in
+/// the image signing goes on. Red with the notes only thinned at the swap: the higher was never noted.
+#[test]
+fn a_second_kick_of_one_report_stops_signing_until_its_history_is_in() {
+    for has_both in [false, true] {
+        let to = 1_600;
+        let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+        s.by_chain = true;
+        sign_through(&mut live, &mut s, 2, 160, None);
+        let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+        donor.advance(Frame(160), &mut d);
+        let import = |donor: &mut _, d: &mut Source| {
+            let c = cut_at(d, 900, 96);
+            full_import(donor, d, &c)
+        };
+        let i = import(&mut donor, &mut d);
+        let (e, root) = (i.cut.at.frame, i.target_root);
+        assert_eq!(live.import_signed(e, root, i, &s), Ok(root), "the import");
+        sign_through(&mut live, &mut s, e.0 + 2, CAME, None);
+        let push = s.entries[&Frame(90)][0].entry.payload.clone();
+        let kick = |i: u32, at| EntryBuilder::on_chain(&keys(), 2, LINE, i).next(Class::Input, Frame(at), push.clone());
+        let (low, high) = (kick(1, 60), kick(2, 70));
+        for k in [&low, &high] {
+            s.add(k.clone());
+            s.member_seqs.insert((k.entry.chain, k.entry.seq));
+        }
+        s.members_from = Some(Frame(60));
+        assert!(live_points(&mut live, &mut s, CAME + 2).is_empty(), "nothing over them");
+        let (mut other, mut o, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+        o.add(low.clone());
+        if has_both {
+            o.add(high.clone());
+        }
+        o.changed = None;
+        other.advance(Frame(160), &mut o);
+        let i = import(&mut other, &mut o);
+        let (g, root) = (i.cut.at.frame, i.target_root);
+        assert!(g > Frame(70), "the image is above both: {g:?}");
+        assert_eq!(live.rerun_from_signed(g, root, i, &s), Ok(root), "the history job runs");
+        let mut f = CAME + 2;
+        while live.reruns().history_swaps == 0 && f < to {
+            f += 2;
+            live_points(&mut live, &mut s, f);
+        }
+        assert_eq!(live.reruns().history_swaps, 1, "swapped: {:?}", live.reruns());
+        let after = sign_through(&mut live, &mut s, f + 2, f + 120, None);
+        assert_eq!(after.keys().any(|k| k.0 > f), has_both, "both in the image {has_both}: {:?}", after.keys().last());
+    }
+}
+
+/// (@engine-architect's Low 2) A fork's choice takes a membership entry out below the import. My world lacks no entry for
+/// it, no fetch starts, and nothing would end a wait: signing goes on, and the heads, which are the import's own, say what
+/// my world holds.
+#[test]
+fn a_kick_taken_out_below_the_import_holds_nothing() {
+    let to = 1_000;
+    let kick = EntryBuilder::on_chain(&keys(), 2, LINE, 1).next(
+        Class::Protocol,
+        Frame(60),
+        pe_seams::Remove { key: keys().key(1), reason: pe_seams::RemoveReason::Admin }.encode(),
+    );
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    s.add(kick.clone());
+    s.changed = None;
+    s.by_chain = true;
+    sign_through(&mut live, &mut s, 2, 160, None);
+    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+    d.add(kick.clone());
+    d.changed = None;
+    donor.advance(Frame(160), &mut d);
+    let c = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &c);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.import_signed(e, root, import, &s), Ok(root), "the import");
+    sign_through(&mut live, &mut s, e.0 + 2, 300, None);
+    s.take_out(kick.id());
+    s.members_from = Some(Frame(60));
+    let signed = sign_through(&mut live, &mut s, 302, 600, None);
+    assert!(signed.keys().filter(|f| **f > Frame(302)).count() > 10, "signing goes on: {:?}", signed.keys().last());
+}
+
+/// (@neon-reviewer) A kick that came before an import from someone who hadn't heard of it: the import lacks it, and no
+/// change is reported for it any more. Nothing is signed on the import. With an ordinary entry in its place signing goes
+/// on: the heads say what is lacked. Red with what the import lacks not looked at.
+#[test]
+fn an_import_that_lacks_a_kick_signs_nothing() {
+    for kick in [true, false] {
+        let to = 1_000;
+        let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+        s.lists_past = true;
+        sign_through(&mut live, &mut s, 2, 160, None);
+        let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+        donor.advance(Frame(160), &mut d);
+        let c = cut_at(&d, 900, 96);
+        let import = full_import(&mut donor, &mut d, &c);
+        let mut b = EntryBuilder::on_chain(&keys(), 2, LINE, 1);
+        s.add(if kick {
+            let gone = pe_seams::Remove { key: keys().key(1), reason: pe_seams::RemoveReason::Admin };
+            b.next(Class::Protocol, Frame(60), gone.encode())
+        } else {
+            b.next(Class::Input, Frame(60), d.entries[&Frame(90)][0].entry.payload.clone())
+        });
+        s.changed = None;
+        let (e, root) = (import.cut.at.frame, import.target_root);
+        assert_eq!(live.import_signed(e, root, import, &s), Ok(root), "the import");
+        let signed = sign_through(&mut live, &mut s, e.0 + 2, e.0 + 400, None);
+        let on = signed.keys().filter(|f| **f > Frame(e.0 + 8)).count();
+        assert_eq!(on > 10, !kick, "kick {kick}: {on} frames signed on the import");
+    }
+}
+
+/// Imports at 96 from a member that never heard of the kicks, then takes the kicks in, then the history from 48.
+fn kicks_below_the_import(kicks: &[u64]) {
+    let to = 1_600;
+    let x = |s: &Source| side_chain(s, &[30, 812, 818, 824], &[66, 72, 78, 84]);
+    let first = |s: &Source| vec![x(s).remove(0)];
+    let (mut live, mut s) = path_pit(to, &first);
+    s.by_chain = true;
+    sign_through(&mut live, &mut s, 2, 160, None);
+    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+    d.add(x(&d).remove(0));
+    d.changed = None;
+    donor.advance(Frame(160), &mut d);
+    let c = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &c);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.import_signed(e, root, import, &s), Ok(root), "the import");
+    sign_through(&mut live, &mut s, e.0 + 2, CAME, None);
+    // The kick from 60, and what it keeps out; entry 4 is applied.
+    let push = s.entries[&Frame(90)][0].entry.payload.clone();
+    for (i, at) in kicks.iter().enumerate() {
+        let k = EntryBuilder::on_chain(&keys(), 2, LINE, 1 + i as u32).next(Class::Input, Frame(*at), push.clone());
+        s.member_seqs.insert((k.entry.chain, k.entry.seq));
+        s.add(k);
+        s.members_from = Some(Frame(*at));
+        if i + 1 < kicks.len() {
+            assert!(live_points(&mut live, &mut s, CAME).is_empty(), "nothing over the first");
+        }
+    }
+    let x = x(&s);
+    s.held_seqs.extend(x[1..3].iter().map(|e| (e.entry.chain, e.entry.seq)));
+    s.add(x[3].clone());
+    let started = live.reruns().started;
+    let mut during = Signed::new();
+    for f in (CAME + 2..=CAME + 60).step_by(2) {
+        during.extend(live_points(&mut live, &mut s, f));
+    }
+    assert!(during.is_empty(), "signed before the history job starts: {:?}", during.keys());
+    assert_eq!(live.reruns().started, started, "only noted as lacked");
+    let c48 = cut_at(&d, 5_000, 48);
+    let import = full_import(&mut donor, &mut d, &c48);
+    let (g, root) = (import.cut.at.frame, import.target_root);
+    assert!(g < Frame(60), "the image is below the kick: {g:?}");
+    assert_eq!(live.rerun_from_signed(g, root, import, &s), Ok(root), "the history job runs");
+    let mut f = CAME + 60;
+    while live.reruns().history_swaps == 0 && f < to {
+        f += 2;
+        let points = live_points(&mut live, &mut s, f);
+        if live.reruns().history_swaps == 0 {
+            during.extend(points);
+        }
+    }
+    assert_eq!(live.reruns().history_swaps, 1, "swapped: {:?}", live.reruns());
+    assert!(during.is_empty(), "signed while the kick's history came in: {:?}", during.keys());
+    let after = sign_through(&mut live, &mut s, f + 2, f + 120, None);
+    let still = kicks.iter().any(|at| *at < g.0);
+    assert_eq!(after.keys().any(|k| k.0 > f), !still, "signing goes on after it: {:?}", after.keys().last());
 }
 
 /// M2 F6 E (@engine-architect's condition 2 on the hole rule): a hole that keeps signatures waiting 30 s (`T_join`)

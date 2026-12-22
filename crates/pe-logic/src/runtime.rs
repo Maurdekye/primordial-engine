@@ -75,6 +75,27 @@ pub trait Services: Send {
     ) -> Result<u32, Fault>;
     /// 64 bits of the domain's counter-based stream for (frame, system, `object`, `stream`).
     fn rand(&mut self, object: [u8; 16], stream: u32) -> u64;
+    /// The member list (7.5), for a system that declares it; `None` faults the call.
+    fn members(&self) -> Option<&pe_world::MemberList> {
+        None
+    }
+    /// This machine's member, for a local script (7.5); `None` faults the call.
+    fn local_user(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Seconds since the system last ran here, for a local script; `None` faults the call.
+    fn elapsed(&self) -> Option<f32> {
+        None
+    }
+    /// [`Services::get`] with each per-player field as a shared script reads it, for a local script.
+    fn get_published(&mut self, _: u32, _: [u8; 16], _: &mut [u8], _: &mut i64) -> Result<bool, Fault> {
+        Err(not_local("get_published"))
+    }
+}
+
+/// A local script's host function called where no local pass runs it.
+fn not_local(what: &str) -> Fault {
+    Fault::Other(format!("{what}: only a local script's pass has it"))
 }
 
 /// Services that know nothing: for loading, the manifest call and tests.
@@ -154,6 +175,7 @@ fn get_row(
     object: i32,
     dst: i32,
     cap: Option<i32>,
+    published: bool,
 ) -> wasmtime::Result<i32> {
     let (global, mut fuel) = host_fuel(&mut caller);
     let m = memory(&mut caller)?;
@@ -163,8 +185,11 @@ fn get_row(
     let len = cap.map_or(size.unwrap_or(0), |cap| cap as u32 as usize);
     let out = range(data.len(), dst as u32, len)?;
     charge(&mut fuel, 16 + len as u64, "get row").map_err(HostFault)?;
-    let found =
-        size == Some(len) && st.services.get(component as u32, id, &mut data[out], &mut fuel).map_err(HostFault)?;
+    let mut get = |out: &mut [u8]| match published {
+        true => st.services.get_published(component as u32, id, out, &mut fuel),
+        false => st.services.get(component as u32, id, out, &mut fuel),
+    };
+    let found = size == Some(len) && get(&mut data[out]).map_err(HostFault)?;
     global.set(&mut caller, Val::I64(fuel))?;
     Ok(found as i32)
 }
@@ -173,13 +198,31 @@ fn get_row(
 fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
     let mut l = Linker::<HostState>::new(e);
     l.func_wrap(abi::IMPORT_MODULE, "get", |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32| {
-        get_row(c, comp, obj, dst, None)
+        get_row(c, comp, obj, dst, None, false)
     })?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "get_sized",
-        |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, cap: i32| get_row(c, comp, obj, dst, Some(cap)),
+        |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, cap: i32| {
+            get_row(c, comp, obj, dst, Some(cap), false)
+        },
     )?;
+    l.func_wrap(
+        abi::IMPORT_MODULE,
+        "get_published",
+        |c: Caller<'_, HostState>, comp: i32, obj: i32, dst: i32, len: i32| get_row(c, comp, obj, dst, Some(len), true),
+    )?;
+    l.func_wrap(abi::IMPORT_MODULE, "local_user", |mut c: Caller<'_, HostState>, dst: i32| {
+        let m = memory(&mut c)?;
+        let (data, st) = m.data_and_store_mut(&mut c);
+        let r = range(data.len(), dst as u32, 32)?;
+        let me = st.services.local_user().ok_or_else(|| HostFault(not_local("local_user")))?;
+        data[r].copy_from_slice(&me);
+        Ok(())
+    })?;
+    l.func_wrap(abi::IMPORT_MODULE, "elapsed", |c: Caller<'_, HostState>| {
+        Ok(c.data().services.elapsed().ok_or_else(|| HostFault(not_local("elapsed")))?)
+    })?;
     l.func_wrap(
         abi::IMPORT_MODULE,
         "query_near",
@@ -203,6 +246,27 @@ fn linker(e: &Engine) -> wasmtime::Result<Linker<HostState>> {
         let r = range(data.len(), obj as u32, 16)?;
         let id: [u8; 16] = data[r].try_into().expect("16 bytes");
         Ok(st.services.rand(id, stream as u32) as i64)
+    })?;
+    l.func_wrap(abi::IMPORT_MODULE, "member", |mut c: Caller<'_, HostState>, list: i32, index: i32, dst: i32| {
+        let (global, mut fuel) = host_fuel(&mut c);
+        let m = memory(&mut c)?;
+        let (data, st) = m.data_and_store_mut(&mut c);
+        let out = range(data.len(), dst as u32, 32)?;
+        charge(&mut fuel, 48, "member").map_err(HostFault)?;
+        let undeclared = || HostFault(Fault::Other("the member list: the system doesn't declare members".into()));
+        let all = st.services.members().ok_or_else(undeclared)?;
+        let keys = match list {
+            0 => &all.present,
+            1 => &all.joined,
+            2 => &all.left,
+            _ => return Err(BadPointer.into()),
+        };
+        let key = keys.get(index as u32 as usize).copied();
+        if let Some(k) = key {
+            data[out].copy_from_slice(&k.0);
+        }
+        global.set(&mut c, Val::I64(fuel))?;
+        Ok(key.is_some() as i32)
     })?;
     l.func_wrap(abi::IMPORT_MODULE, "log", |mut c: Caller<'_, HostState>, ptr: i32, len: i32| {
         let m = memory(&mut c)?;
@@ -308,6 +372,11 @@ impl Script {
     /// machine whose own differs never runs the module (6.2 step 3, a build fault).
     pub fn module_hash(&self) -> pe_core::Hash {
         pe_core::Hash::of("pe.logic.module", &self.metered)
+    }
+
+    /// Whether the module imports a function only a local script has ([`abi::LOCAL_IMPORTS`]).
+    pub(crate) fn imports_local(&self) -> bool {
+        self.pre.module().imports().any(|i| abi::LOCAL_IMPORTS.contains(&i.name()))
     }
 }
 
