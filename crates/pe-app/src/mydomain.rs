@@ -744,9 +744,9 @@ impl Service {
     }
 
     /// Shows `line` on the page whenever no act's result is showing (the session's lasting state, such as a home
-    /// that isn't being saved).
-    pub fn warn(&self, line: String) {
-        *self.warning.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+    /// that isn't being saved); `None` once it is over.
+    pub fn warn(&self, line: Option<String>) {
+        *self.warning.lock().unwrap_or_else(|e| e.into_inner()) = line;
     }
 
     /// Whether this session is the built-ins sandbox.

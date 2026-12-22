@@ -328,6 +328,8 @@ pub struct Running {
     my_domain: Option<Arc<crate::mydomain::Service>>,
     /// My Domain's saver, while this session is this machine's home (crate::home).
     home: Option<crate::home::Saver>,
+    /// Why it is the built-ins and not My Domain, which was asked for ([`HOME_IS_NEWER`]): the menu's line for it.
+    pub home_refused: Option<&'static str>,
     /// The domain's name as players see it: the home's label, else the preset's world.
     pub label: String,
     /// The port its endpoint listens on, if networked: the machine's one socket's (one endpoint).
@@ -361,6 +363,11 @@ pub struct StopReport {
 /// Why a session didn't start.
 #[derive(Debug)]
 pub struct Failed(pub String);
+
+/// What the menu says when a later version saved My Domain ([`crate::home::newer`]), so the built-ins started in its place
+/// (release compatibility, A9). It stays until dismissed, so it reads true in any domain.
+pub const HOME_IS_NEWER: &str = "A newer version of Primordial Engine saved My Domain, so this version can't open it and \
+     started you in Built-ins instead. Nothing in My Domain was changed. Update the game to open it.";
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -503,12 +510,22 @@ pub fn start_with(
     // My Domain (C1): its content and settings, when this machine opens its own session on the home preset.
     let mut home: Option<(crate::home::Store, Arc<pe_world::content::Content>, crate::home::Settings)> = None;
     let mut home_line = None;
+    // A home a later version saved: the built-ins in its place, wherever a session of this machine's own was asked for
+    // (the process's first, New session, the fallback after a join), so the player has a place to update or join from.
+    let (sandbox, mut start, mut home_refused) = (Start::Builtins, start, None);
     if matches!(start, Start::Open) && spec.preset == pe_world::preset::Preset::Home {
         let store = crate::home::Store::beside(&spec.identity);
-        let loaded =
-            store.load().map_err(|e| Failed(format!("My Domain didn't open ({}): {e}", store.dir().display())))?;
-        crate::out!("home: {} ({})", loaded.note, store.dir().display());
-        home = Some((store, Arc::new(loaded.content), loaded.settings));
+        match store.load() {
+            Ok(loaded) => {
+                crate::out!("home: {} ({})", loaded.note, store.dir().display());
+                home = Some((store, Arc::new(loaded.content), loaded.settings));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                crate::err!("My Domain didn't open ({}): {e}; starting in Built-ins", store.dir().display());
+                (start, home_refused) = (&sandbox, Some(HOME_IS_NEWER));
+            }
+            Err(e) => return Err(Failed(format!("My Domain didn't open ({}): {e}", store.dir().display()))),
+        }
     }
     // The built-ins: the home's scenery and the shipped objects, never saved.
     let builtins = matches!(start, Start::Builtins);
@@ -739,6 +756,7 @@ pub fn start_with(
         index: None,
         my_domain: None,
         home: None,
+        home_refused,
         label,
         port,
         tag,
@@ -782,11 +800,16 @@ pub fn start_with(
         let browsable = (home_browsable.unwrap_or(false), browsable_carried.clone());
         let private = home_private.clone().unwrap_or((true, Vec::new()));
         match crate::home::Saver::start(store, ports.shared.clone(), line, WORLD_SEED, &content, browsable, private) {
-            Ok(s) => running.home = Some(s),
+            Ok(s) => {
+                if let Some(md) = &running.my_domain {
+                    s.says_on(md.clone());
+                }
+                running.home = Some(s);
+            }
             Err(e) => {
                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
                 if let Some(md) = &running.my_domain {
-                    md.warn(format!("{e}: changes here won't be saved"));
+                    md.warn(Some(format!("{e}: changes here won't be saved")));
                 }
             }
         }
@@ -1503,7 +1526,12 @@ impl Manager {
     /// Takes over `first`, the session main.rs started, and carries out what is asked from now on.
     pub fn spawn(spec: Spec, kept: Kept, first: Running) -> std::io::Result<Manager> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let view = Arc::new(Mutex::new(View { role: Some(first.role.clone()), line: first.line, ..View::default() }));
+        let view = Arc::new(Mutex::new(View {
+            role: Some(first.role.clone()),
+            line: first.line,
+            failure: first.home_refused.map(String::from),
+            ..View::default()
+        }));
         let cancel = Arc::new(AtomicBool::new(false));
         let quitting = Arc::new(AtomicBool::new(false));
         let cut = Arc::new(AtomicBool::new(false));
@@ -2329,6 +2357,10 @@ fn swap_in(
         v.step = None;
         v.role = running.as_ref().map(|r| r.role.clone());
         v.line = running.as_ref().and_then(|r| r.line);
+        // Why a join failed, if one just did, comes first; My Domain's page says this too.
+        if v.failure.is_none() {
+            v.failure = running.as_ref().and_then(|r| r.home_refused).map(String::from);
+        }
     });
     running
 }
@@ -2607,6 +2639,66 @@ mod tests {
         assert_eq!(page.builtins.len(), pe_world::preset::home::starter().tops().count());
         sandbox.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), before, "the home is untouched");
+        let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (Release compatibility, A9 piece 0b) With a home a later version saved, this machine starts in the built-ins and
+    /// the menu says why, from the first frame and again after New session; a friend can be joined from there; and
+    /// nothing done in either place writes in the home's folder.
+    #[test]
+    fn a_newer_version_s_home_starts_the_built_ins_and_a_join_works_from_there() {
+        use crate::mydomain::Act;
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (spec_a, kept_a) = (spec(233, free_port()), kept());
+        let a = start(&spec_a, &kept_a, &Start::Open, &AtomicBool::new(false), 1).expect("the friend's session");
+        let invite = Invite::decode(a.invite().expect("their invite")).unwrap();
+        let friend = MemberKey(invite.key);
+        let (mut spec_b, kept_b) = (spec(234, free_port()), kept());
+        spec_b.preset = pe_world::preset::Preset::Home;
+        let store = crate::home::Store::beside(&spec_b.identity);
+        let _ = std::fs::remove_dir_all(store.dir());
+        store.load().expect("a home, with its settings and an older save");
+        store.save(&pe_world::preset::home::starter()).unwrap();
+        drop(store.try_lock().unwrap().expect("its lock file"));
+        std::fs::write(store.dir().join(crate::home::CONTENT), crate::home::newer_home()).unwrap();
+        let files = || -> std::collections::BTreeMap<_, _> {
+            let all = std::fs::read_dir(store.dir()).unwrap().map(|e| e.unwrap());
+            all.map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())).collect()
+        };
+        let before = files();
+        let presses = |md: &crate::mydomain::Service| {
+            for act in [Act::AddBuiltin(0), Act::Keep, Act::Clear] {
+                md.act(act, None);
+                md.finish();
+            }
+            assert!(!md.page().here);
+        };
+        let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("the built-ins, not an error");
+        assert_eq!((b.label.as_str(), b.home_refused), (crate::mydomain::BUILTINS, Some(HOME_IS_NEWER)));
+        assert!(b.home.is_none(), "nothing saves");
+        presses(b.my_domain.as_ref().expect("My Domain's service"));
+        let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("the manager");
+        let ask = m.asker();
+        assert_eq!(ask.view().failure.as_deref(), Some(HOME_IS_NEWER), "from the first frame");
+        ask.dismiss();
+        assert!(ask.ask(Want::New));
+        let again = until(Duration::from_secs(60), || {
+            let v = ask.view();
+            v.step.is_none() && v.failure.is_some() && kept_b.slot.world() == 2
+        });
+        assert!(again, "{:?}", ask.view());
+        assert_eq!(ask.view().failure.as_deref(), Some(HOME_IS_NEWER), "New session says it again");
+        ask.dismiss();
+        assert!(ask.ask(Want::Join(invite)));
+        until(Duration::from_secs(60), || {
+            let v = ask.view();
+            v.step.is_none() && (matches!(v.role, Some(Role::Joiner { .. })) || v.failure.is_some())
+        });
+        let v = ask.view();
+        assert_eq!((v.role, v.failure), (Some(Role::Joiner { opener: friend }), None), "in the friend's domain");
+        m.quit();
+        let _ = a.stop(&AtomicBool::new(false));
+        assert_eq!(files(), before, "the home's folder is as it was");
         let _ = std::fs::remove_dir_all(store.dir());
     }
 

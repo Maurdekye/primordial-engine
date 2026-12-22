@@ -1347,11 +1347,18 @@ the user's rulings, 11-27; @coordinator-opus).
   decoding only: a save that decodes but can't be recreated fails at the session's start, as a current file does.
 - **A later version's home** (release compatibility, A9): content whose format number is above this build's isn't
   damaged. When the pick comes to one (as `content.bin`, or as the newest older save behind a damaged or missing one),
-  the home doesn't open, the message says a newer version saved it, and nothing in its folder is written, renamed or
-  replaced. A save checks again just before it writes, since a newer version that was quitting as this one started can
-  save after this one's load: that session isn't saved, and says so. The My Domain page says the same for as long as it is so, instead of showing an empty home. The other way
-  round always works: every later version opens the homes this one saved (world-model.md 3.2; pe-world's
-  `tests/saved_layouts.rs` freezes the layouts and opens a home v0.2.0 saved).
+  the home doesn't open, and nothing in its folder is written, renamed or replaced. The same goes when a later version
+  keeps the home in a file of its own beside `content.bin`: `home.bin`, or an older save of it. That file starts with
+  the same bytes and a format number above 1, and `content.bin` is then only the home from before it.
+  - **The built-ins start in its place**, at the process's start as after New session, a Leave or a failed join. The
+    menu, open from the first frame, says that a newer version saved My Domain, that nothing in it was changed and that
+    updating the game opens it. Joining works from there.
+  - **The My Domain page** says it can't be shown and why, for as long as it is so, instead of showing an empty home.
+  - **Every save checks again** just before it writes, since a newer version that was quitting as this one started can
+    save after this one's load. That session isn't saved, and the My Domain page says so, as it does whenever a running
+    home's save fails, until one goes through.
+  - **The other way round always works:** every later version opens the homes this one saved (world-model.md 3.2;
+    pe-world's `tests/saved_layouts.rs` freezes the layouts and opens a home v0.2.0 saved).
 - **Everyone's changes count:** the home is saved as it stands, so whatever another player in it leaves, moves or
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World
