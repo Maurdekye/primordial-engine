@@ -277,6 +277,9 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
 
     let mut b = Run::open("b", free_port());
     let pid = b.child.id();
+    // A session just opened sets who may join, on a thread of its own: at once, or for up to 10 s on a machine that falls
+    // behind. The count waits for it.
+    b.wait_for("address: Network:", Duration::from_secs(30));
     let first = steady_threads(pid);
     for n in 2..=21 {
         b.type_line("new");
@@ -307,13 +310,21 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
         b.type_line("new");
         b.wait_for("session 23: open", Duration::from_secs(60));
     }
+    // Now, with session 23's own such thread at most: the ended sessions' ended with them. Then without it too.
+    let soon = steady_threads(pid);
+    let end = Instant::now() + Duration::from_secs(30);
+    while !b.console().rsplit_once("session 23: open").is_some_and(|(_, since)| since.contains("address: Network:")) {
+        assert!(Instant::now() < end, "session 23 didn't set who may join; console:\n{}", b.console());
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let last = steady_threads(pid);
     let left = children(pid);
     let console = b.console();
-    eprintln!("threads after session 1: {first}, after session 23: {last}; children: {left:?}");
+    eprintln!("threads after session 1: {first}, as 23 opened: {soon}, after it: {last}; children: {left:?}");
     if console.contains("isn't responding") {
         eprintln!("B said A wasn't responding; A's console:\n{}", a.console());
     }
+    assert!(soon <= first + 1, "ended sessions' threads: {first} after session 1, {soon} as 23 opened\n{console}");
     assert!(last <= first, "threads left behind: {first} after session 1, {last} after 23\n{console}");
     assert!(left.is_empty(), "child processes left: {left:?}");
     assert!(!console.contains("was busy"), "a swap used D8's fallback port\n{console}");

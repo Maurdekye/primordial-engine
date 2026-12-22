@@ -1410,6 +1410,7 @@ impl Running {
             crate::cycles::uninstall_if(&p.queue);
         }
         if let Some(a) = self.access.take() {
+            a.end();
             crate::address::uninstall_access_if(&a);
         }
         if let Some(s) = self.spawner.take() {

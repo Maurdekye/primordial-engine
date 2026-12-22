@@ -24,6 +24,7 @@
 //!   one (an older build's) can't be dialled, which [`not_joinable`] says at once (@design-reviewer's M2 on a7c55f9df).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -891,6 +892,8 @@ pub struct AccessEdit {
     invited: Mutex<Option<(Instant, Vec<MemberKey>)>>,
     /// The home's own network level, when this session is the home.
     home: Option<HomeReach>,
+    /// The session ended ([`AccessEdit::end`]): a change that still waits to be taken is given up.
+    ended: Arc<AtomicBool>,
 }
 
 /// How long a change is asked again while pe-api answers not ready or rate limited.
@@ -1039,6 +1042,7 @@ pub fn carry_over(access: &Arc<AccessEdit>) {
                     }
                     return;
                 }
+                Err(_) if access.has_ended() => return,
                 Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(200)),
                 Err(e) => return crate::err!("address: who may join stays as the world has it ({e})"),
             }
@@ -1081,18 +1085,12 @@ const BROWSABLE: Carried = Carried { name: "browsable", read: |a| a.browsable, s
 /// with the world seen at `want`, or seen already there, or given up after [`ACCESS_RETRY`]: the home's saver writes
 /// the world's value back only from then on, so a save before the carry can't undo the file, and a change made any
 /// time after it is kept (@design-reviewer's M on cf7a65e18).
-pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<std::sync::atomic::AtomicBool>) {
+pub fn carry_browsable(access: &Arc<AccessEdit>, want: bool, done: Arc<AtomicBool>) {
     carry_within(BROWSABLE, access, want, done, ACCESS_RETRY);
 }
 
 /// [`carry_browsable`] (`what`), giving up after `limit` (a test's shorter one).
-fn carry_within(
-    what: Carried,
-    access: &Arc<AccessEdit>,
-    want: bool,
-    done: Arc<std::sync::atomic::AtomicBool>,
-    limit: Duration,
-) {
+fn carry_within(what: Carried, access: &Arc<AccessEdit>, want: bool, done: Arc<AtomicBool>, limit: Duration) {
     let access = access.clone();
     let finish = done.clone();
     let name = what.name;
@@ -1114,15 +1112,17 @@ fn carry_within(
                     crate::err!("address: the home's {name} didn't take; the world's is kept from now on");
                     break;
                 }
+                // Not `finish`: the world never showed it, so the file's stays.
+                _ if access.has_ended() => return,
                 _ => {}
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        finish.store(true, std::sync::atomic::Ordering::Release);
+        finish.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         crate::err!("address: the home's {name} didn't carry over ({e})");
-        done.store(true, std::sync::atomic::Ordering::Release);
+        done.store(true, Ordering::Release);
     }
 }
 
@@ -1143,6 +1143,7 @@ pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey, home: Option<HomeR
         read: Mutex::new(None),
         invited: Mutex::new(None),
         home,
+        ended: Arc::default(),
     })
 }
 
@@ -1341,8 +1342,19 @@ impl AccessEdit {
         });
     }
 
+    /// The session ended: a change that still waits to be taken is given up, and its thread ends. An ended session answers
+    /// "not ready" for good, so each would otherwise ask it for the rest of [`ACCESS_RETRY`].
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
     /// Applies `tx` on a thread of its own, asked again while pe-api answers not ready or rate limited, for up to
-    /// [`ACCESS_RETRY`]; `field`'s line on the page says `pending`, then what `said` makes of the outcome.
+    /// [`ACCESS_RETRY`] or until the session ends; `field`'s line on the page says `pending`, then what `said` makes of
+    /// the outcome.
     fn apply(
         &self,
         tx: Transaction,
@@ -1350,7 +1362,8 @@ impl AccessEdit {
         pending: String,
         said: impl FnOnce(Result<(), Option<RefusalCode>>) -> String + Send + 'static,
     ) {
-        let (api, caller, status) = (self.api.clone(), self.caller.clone(), self.status.clone());
+        let (api, caller, status, ended) =
+            (self.api.clone(), self.caller.clone(), self.status.clone(), self.ended.clone());
         *status.lock().unwrap_or_else(|e| e.into_inner()).slot(field) = Some(pending);
         let spawned = std::thread::Builder::new().name("pe-access".into()).spawn(move || {
             let end = Instant::now() + ACCESS_RETRY;
@@ -1361,6 +1374,9 @@ impl AccessEdit {
                 }));
                 if !again || Instant::now() >= end {
                     break r;
+                }
+                if ended.load(Ordering::Acquire) {
+                    return;
                 }
                 std::thread::sleep(Duration::from_millis(200));
             };
@@ -1468,7 +1484,7 @@ mod tests {
     #[test]
     fn the_home_s_browsable_carry_says_done_on_each_exit_and_only_then() {
         use pe_seams::world_api::{ApiError, ApplyOpts, Outcome, Status};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         let me = MemberKey([1; 32]);
         let plane = |browsable: bool| -> Arc<dyn WorldApi> {
             let line = pe_seams::LineId(pe_seams::Hash([7; 32]));
@@ -1592,6 +1608,31 @@ mod tests {
         assert!(done && applied == 1, "{done} {applied}");
         assert!(took >= Duration::from_secs(1), "not before the limit: {took:?}");
         assert!(!stub.now_on.load(Ordering::SeqCst));
+    }
+
+    /// A change that waits for a session to take changes is given up when that session ends, and its thread ends with it.
+    /// Red before: the ended session answered "not ready" for the rest of the 10 s, so twenty new sessions in a row left
+    /// up to that many threads (tests/sessions.rs).
+    #[test]
+    fn an_access_change_still_waiting_ends_with_its_session() {
+        let (me, line) = (MemberKey([1; 32]), LineId(pe_seams::Hash([7; 32])));
+        let mut w = pe_world::preset::plane_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        w.set_member(me, pe_world::perm::EDIT | pe_world::perm::ADMIN);
+        let facts =
+            crate::api::Facts { world_name: "Plane".into(), line, rate: pe_seams::SimRate::DEFAULT, me: Some(me) };
+        // No simulation runs, so pe-api never hears that it caught up and refuses every change with `not_ready`.
+        let access = make_access(crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {}).api(), me, None);
+        // The change's thread holds the status it reports in.
+        let waits = || Arc::strong_count(&access.status) > 1;
+        access.set_reach(Reach::Anyone);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(waits(), "it is asked again while the session isn't ready");
+        access.end();
+        let end = Instant::now() + Duration::from_secs(4);
+        while waits() {
+            assert!(Instant::now() < end, "the ended session's change is still being asked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
