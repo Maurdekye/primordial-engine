@@ -13039,19 +13039,34 @@ pub(crate) mod tests {
         admit: i64,
         end: u64,
         kick: Option<fn([MemberKey; 4]) -> Vec<u8>>,
+        each: impl FnMut(u64, &Hub, &mut Vec<Option<Sim>>, [MemberKey; 4]),
+    ) -> HeldJoin {
+        held_join_with(seed, admit, end, kick, None, each)
+    }
+
+    /// [`held_join`], with a fifth player E, if given, from the start: cut off from everyone from 5 s until then, and doing
+    /// nothing in its last 5 s away. It is the last of the founders.
+    fn held_join_with(
+        seed: u64,
+        admit: i64,
+        end: u64,
+        kick: Option<fn([MemberKey; 4]) -> Vec<u8>>,
+        second: Option<i64>,
         mut each: impl FnMut(u64, &Hub, &mut Vec<Option<Sim>>, [MemberKey; 4]),
     ) -> HeldJoin {
         use pe_seams::test_util::TestKeys;
         let hz = u64::from(RATE.hz());
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
-        let keys = TestKeys::new(seed, 4);
+        let keys = TestKeys::new(seed, 5);
         let ids = [keys.key(0), keys.key(1), keys.key(2), keys.key(3)];
         let [a, c, b, d] = ids;
         let line = pe_world::preset::m1_line();
         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
         let hub = Hub::default();
-        for from in ids {
-            for to in ids.into_iter().filter(|to| *to != from) {
+        let e = second.map(|back| (keys.key(4), back));
+        let everyone: Vec<MemberKey> = ids.into_iter().chain(e.map(|(k, _)| k)).collect();
+        for &from in &everyone {
+            for &to in everyone.iter().filter(|to| **to != from) {
                 hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
                 hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
             }
@@ -13059,6 +13074,13 @@ pub(crate) mod tests {
         let s = |secs: i64| HostTime(secs * 1_000_000_000);
         for (from, to) in [(a, b), (b, a), (c, b), (b, c)] {
             hub.dark.lock().expect("the dark windows").insert((from, to), (s(5).0, s(65).0));
+        }
+        if let Some((e, back)) = e {
+            for k in ids {
+                for link in [(e, k), (k, e)] {
+                    hub.dark.lock().expect("the dark windows").insert(link, (s(5).0, s(back).0));
+                }
+            }
         }
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hook = |at: HostTime, payload: Vec<u8>, written: &Arc<std::sync::Mutex<Vec<(HostTime, Frame)>>>| {
@@ -13069,18 +13091,21 @@ pub(crate) mod tests {
         let of_b = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut hooks = [hook(s(admit), admission, &written), None, kick.and_then(|k| hook(s(30), k(ids), &of_b))];
         let mut members = vec![a, c, b];
+        members.extend(e.map(|(k, _)| k));
         members.sort();
         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
-        let mut founders: Vec<Option<Sim>> = [0, 1, 2]
-            .map(|i| {
-                let hands: Arc<dyn pe_seams::HandFeed> = if i == 2 {
-                    Arc::new(HandsGoneAt(SweepHands::until(s(60))))
-                } else {
-                    Arc::new(SweepHands::until(HostTime(i64::MAX)))
+        // Until when each plays: a player away stops 5 s before it is back.
+        let plays = [(0, None), (1, None), (2, Some(60))].into_iter().chain(e.map(|(_, back)| (4, Some(back - 5))));
+        let mut founders: Vec<Option<Sim>> = plays
+            .map(|(i, until)| {
+                let hands: Arc<dyn pe_seams::HandFeed> = match until {
+                    Some(until) => Arc::new(HandsGoneAt(SweepHands::until(s(until)))),
+                    None => Arc::new(SweepHands::until(HostTime(i64::MAX))),
                 };
-                Some(set.founder_with(i, hooks[i].take(), hands, crate::world::on_sim_thread))
+                let hook = hooks.get_mut(i).and_then(|hook| hook.take());
+                Some(set.founder_with(i, hook, hands, crate::world::on_sim_thread))
             })
-            .into();
+            .collect();
         let mut d_sim: Option<Sim> = None;
         let (mut joined, mut took, mut in_step, mut merging) = (None, None, None, [0u64; 2]);
         let end = end * hz;
@@ -13122,7 +13147,7 @@ pub(crate) mod tests {
         }
         let d = d_sim.expect("A wrote D's Admit");
         println!("held join: D in at {joined:?}, took {took:?}, merging {merging:?}, in step {in_step:?} of {end}");
-        for (who, sim) in ["A", "C", "B"].into_iter().zip(&founders).filter_map(|(w, s)| Some((w, s.as_ref()?))) {
+        for (who, sim) in ["A", "C", "B", "E"].into_iter().zip(&founders).filter_map(|(w, s)| Some((w, s.as_ref()?))) {
             println!("{who}: {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
         }
         let st = d.stats();
@@ -13138,13 +13163,18 @@ pub(crate) mod tests {
     }
 
     impl HeldJoin {
-        /// D got in, took a world for what it held back, fetched no history, and everyone left is in step at the end, with
-        /// nobody ever out of sync.
+        /// [`Self::assert_ends_well`], and D fetched no history.
         fn assert_taken(&self) {
+            assert_eq!(self.d.stats().history_fetches, 0, "D downloaded the history");
+            self.assert_ends_well();
+        }
+
+        /// D got in, took a world for what it held back, and everyone left is in step at the end, with nobody ever out of
+        /// sync.
+        fn assert_ends_well(&self) {
             let hz = u64::from(RATE.hz());
             assert_eq!(self.d.join_failed(), None, "D's join failed");
             assert!(self.joined.is_some() && self.took.is_some(), "D in {:?}, took {:?}", self.joined, self.took);
-            assert_eq!(self.d.stats().history_fetches, 0, "D downloaded the history");
             assert!(self.in_step.is_some_and(|f| f + 10 * hz <= self.end), "in step only since {:?}", self.in_step);
             let left = self.founders.iter().flatten().filter(|sim| sim.removed().is_none());
             for sim in left.chain([&self.d]) {
@@ -13254,6 +13284,43 @@ pub(crate) mod tests {
         let over = |p: &&pe_seams::SigPoint| p.frame.0 >= 30 * hz && p.frame.0 + 2 * hz < took;
         let signed_over: Vec<Frame> = run.d.signed_points().iter().filter(over).map(|p| p.frame).collect();
         assert!(signed_over.is_empty(), "D signed over the kick: {signed_over:?}");
+    }
+
+    /// (The design's row 6) C is cut off from everyone for 3 s as D joins. What it did meanwhile comes in just below the start
+    /// of D's world, and nobody reports a merge of it: D fetches it at once, as any late action, and goes on waiting for the
+    /// merge of B's minute all the same. It takes that world and everyone ends in step. Red with every late action waited for
+    /// as a long absence is: D goes without C's work for minutes.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_that_waits_fetches_another_member_s_late_action_at_once() {
+        let hz = u64::from(RATE.hz());
+        let run = held_join(66, 66, 150, None, |f, hub, _, [a, c, b, d]| {
+            if f == 65 * hz + hz / 2 {
+                for k in [a, b, d] {
+                    for link in [(c, k), (k, c)] {
+                        hub.dark.lock().expect("the dark windows").insert(link, (65_500_000_000, 68_500_000_000));
+                    }
+                }
+            }
+        });
+        run.assert_ends_well();
+        assert!(run.d.stats().history_fetches >= 1, "nothing of C's came below D's start: the row tests nothing");
+        assert!(run.d.stats().merge_takes >= 1, "D took no merged world");
+        let merged = run.merging[0].max(run.merging[1]);
+        assert!(run.in_step.is_some_and(|f| f <= merged + 30 * hz), "in step {:?}, merged {merged}", run.in_step);
+    }
+
+    /// (The design's row 9) Two players were away, B for a minute and E for 80 s. D joins while A and C merge B's minute, and
+    /// takes the world that has it. Then E is back, and all it did lies below D's new start: D waits for that merge in its turn
+    /// and takes a second world. It fetches no history either time, and everyone ends in step. Red with no report sent.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: five ball pits on scripted time (run with --release)")]
+    fn a_joiner_takes_a_world_for_each_of_two_players_who_come_back() {
+        let hz = u64::from(RATE.hz());
+        let run = held_join_with(67, 66, 190, None, Some(85), |_, _, _, _| {});
+        run.assert_taken();
+        assert!(run.took.is_some_and(|f| f < 85 * hz), "D took B's work only once E was back: {:?}", run.took);
+        assert!(run.d.stats().merge_takes >= 2, "D took {} worlds", run.d.stats().merge_takes);
     }
 
     /// (F5 owed row 4, @fable-reviewer) A kick isn't a ban (@coordinator-opus's ruling 2026-12-09, condition 2): B

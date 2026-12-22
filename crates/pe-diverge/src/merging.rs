@@ -26,6 +26,9 @@ pub const GRACE: Duration = Duration::from_secs(2);
 pub const FAR_S: u64 = 10;
 /// The least a chain is held for, however short the span the joiner lacks.
 pub const LEAST_HOLD: Duration = Duration::from_secs(30);
+/// The most a reported membership entry counts for with nobody else to vouch for it: its stamp is its author's choice, and
+/// the span from there can be hours (@design-reviewer).
+pub const MOST_BELIEVED: Duration = Duration::from_secs(600);
 /// Between two rounds of asking for a merged world.
 pub const ROUND_EVERY: Duration = Duration::from_secs(10);
 /// A sender's reports are read no more often than this. An honest one sends one a second, and a few more as things change.
@@ -480,7 +483,7 @@ impl Holds {
     /// - only where this member wouldn't hear of it otherwise: stamped below its base, or on a chain it holds back. A
     ///   member that started no later than the entry goes by none;
     /// - with nobody else to vouch for it, only for a time, set once a reporter: the span from the entry to the base, at
-    ///   least [`LEAST_HOLD`], as a chain is held.
+    ///   least [`LEAST_HOLD`], as a chain is held, and at most [`MOST_BELIEVED`].
     pub fn settle_members(
         &mut self,
         s: Settle,
@@ -503,7 +506,8 @@ impl Holds {
                 if !known {
                     let span = Duration::from_secs(base.0.saturating_sub(e.entry.stamp.0) / s.rate_hz.max(1));
                     for k in &kick.by {
-                        let until = *believed.entry(*k).or_insert_with(|| s.now.plus(span.max(LEAST_HOLD)));
+                        let until =
+                            *believed.entry(*k).or_insert_with(|| s.now.plus(span.clamp(LEAST_HOLD, MOST_BELIEVED)));
                         counts |= s.now < until;
                     }
                 }
@@ -779,14 +783,15 @@ mod tests {
 
     /// (Found by @design-reviewer) Member 1 makes up players and kicks by them, stamped at the domain's start, a new one in
     /// every report. A member that was there from the start goes by none of them. A joiner does for as long as the span it
-    /// lacks, and no longer, however many there are; and it keeps only what the newest report names. Red with no limit: it
+    /// lacks, ten minutes at the most, however many there are; and it keeps only what the newest report names. Red with no limit: it
     /// never signs or serves a world again. Red with the base left out: nor does anyone else, and nobody can join.
     #[test]
     fn made_up_kicks_stop_nobody_for_long() {
         let keys = TestKeys::new(78, 1);
-        for base in [Frame(0), Frame(100 * HZ)] {
+        // The base, in seconds after the start, and for how long the kicks count there.
+        for (base, long) in [(0, 0), (100, 100), (7_200, 600)] {
             let mut h = Holds::default();
-            for s in 0..200u32 {
+            for s in 0..700u32 {
                 let mut nobody = EntryBuilder::restarted(&keys, 0, s);
                 let kick = nobody.next(
                     Class::Protocol,
@@ -796,10 +801,10 @@ mod tests {
                 let (author, chain) = (kick.entry.author, kick.entry.chain);
                 let now = at(i64::from(s) * 1_000);
                 h.report(key(1), vec![MergeRow { author, chain, members: vec![kick], ..row(1, 9, 0, 9) }], now);
-                h.settle_members(Settle { base: Some(base), rate_hz: HZ, now }, |_| false, |_, _| false);
+                h.settle_members(Settle { base: Some(Frame(base * HZ)), rate_hz: HZ, now }, |_| false, |_, _| false);
                 assert_eq!(h.kicks.len(), 1, "{s} s: only the newest report's");
                 let counts = h.reported_members().len();
-                assert_eq!(counts, usize::from(base > Frame(0) && s < 100), "base {base:?}, {s} s");
+                assert_eq!(counts, usize::from(s < long), "base at {base} s, {s} s");
             }
         }
     }

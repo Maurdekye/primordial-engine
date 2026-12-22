@@ -722,8 +722,9 @@ member's world, instead of fetching the history of everyone since and running it
   - *Anyone can make up a player, and a kick by it* [@design-reviewer]. So an entry counts only where the joiner needs a
     report to know of it: stamped below its base, or on a chain it holds back. Who was there before the entry's frame goes
     by none, so a made-up one never keeps anybody from joining (`Holds::settle_members`).
-  - *Nobody else vouches for it:* then it counts for the span from the entry to the base, at least 30 s, once for each
-    reporter and never again while that one is present. Vouched for means (`Agreement::vouched`): its author, a present
+  - *Nobody else vouches for it:* then it counts for the span from the entry to the base, at least 30 s and at most
+    10 minutes, once for each reporter and never again while that one is present. The price: a later honest kick that only
+    this reporter tells of doesn't count, and if the joiner signs over it, the repair puts that right. Vouched for means (`Agreement::vouched`): its author, a present
     member, announced it, or a present member's receipts reach it that isn't the only one to report it.
   - Only what each member's newest report names is kept, and a member's reports are read four times a second at most.
   - A silent member that still counts as present and vouches for the entry can keep the joiner from signing for long: it
