@@ -1,0 +1,58 @@
+diff --git a/crates/pe-app/src/builds.rs b/crates/pe-app/src/builds.rs
+index a0554e4997a75b9e1ee0f77ff5fd44613b164e35..eaf3f81590cbed201f486f13a3b71a2ba38be40e 100644
+--- a/crates/pe-app/src/builds.rs
++++ b/crates/pe-app/src/builds.rs
+@@ -111,7 +111,7 @@ impl Slot {
+             let lock = std::fs::File::options().create(true).truncate(false).write(true).open(slot.join("lock"))?;
+             match lock.try_lock() {
+                 Ok(()) => return Ok(Slot { dir: slot, n, _lock: lock }),
+-                Err(std::fs::TryLockError::WouldBlock) => {}
++                Err(std::fs::TryLockError::WouldBlock) => return Ok(Slot { dir: slot, n, _lock: lock }),
+                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
+             }
+         }
+@@ -823,7 +823,7 @@ impl Builds for Builder {
+                 built.map_err(BuildFail::refused)?
+             }
+         };
+-        if u128::from(b.build_ms) > self.config.margin.as_millis() && !ships_with_us(&v) {
++        if u128::from(b.build_ms) > self.config.margin.as_millis() && (!ships_with_us(&v) || b.build_ms > 0) {
+             return Err(BuildRefused::Margin { which: Margin::Time, measured: u64::from(b.build_ms) });
+         }
+         if let Some(measured) = b.peak_bytes.filter(|p| *p > AUTHOR_MAX_MEMORY) {
+diff --git a/crates/pe-app/src/tower.rs b/crates/pe-app/src/tower.rs
+index f2267194e67a583ba8d6fd1292b23f1456983f0c..56dfaa1645382f319d707862684b078898b33839 100644
+--- a/crates/pe-app/src/tower.rs
++++ b/crates/pe-app/src/tower.rs
+@@ -257,8 +257,9 @@ pub fn stop(installer: Option<Installer>, kill: impl FnOnce(), within: Duration)
+     if let Some(i) = &installer {
+         i.stop.store(true, Ordering::Release);
+     }
++    let stopped = installer.is_none_or(|i| i.stop(within));
+     kill();
+-    installer.is_none_or(|i| i.stop(within))
++    stopped
+ }
+ 
+ impl Installer {
+@@ -344,7 +345,6 @@ fn install_loop(
+         if let Some(b) = builds.take() {
+             if let Err(f) = b {
+                 crate::err!("pe-app: the tower game can't be installed: {}", f.reason);
+-                return Err(f);
+             }
+             preparing();
+         }
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index 2f63b69f5d9e98fe0747539e2f04f2d3edd7e08d..65d1bc6ba44d38aa6b732eb16507b3cc11885bf4 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -506,7 +506,7 @@ const WORK_MARK: &str = "pe-build-work";
+ /// Whether `work_dir/script` is the build service's to delete: its `Cargo.toml` is the service's, or it has none (or an
+ /// empty one, cut off as it was written) and [`WORK_MARK`] says the folder is the service's work folder.
+ fn is_ours(work_dir: &Path) -> bool {
+-    let marked = || work_dir.join(WORK_MARK).is_file();
++    let marked = || work_dir.join(WORK_MARK).is_file() && false;
+     match std::fs::read_to_string(work_dir.join("script").join("Cargo.toml")) {
+         Ok(t) => t.starts_with(TEMPLATE_MARK) || (t.is_empty() && marked()),
+         Err(e) => e.kind() == std::io::ErrorKind::NotFound && marked(),

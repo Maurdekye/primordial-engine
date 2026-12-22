@@ -1,0 +1,36 @@
+diff --git a/crates/pe-logic/src/build.rs b/crates/pe-logic/src/build.rs
+index 2f63b69f5d9e98fe0747539e2f04f2d3edd7e08d..bdf1011ec76b253b8535ad5dd0a8920fd9186aab 100644
+--- a/crates/pe-logic/src/build.rs
++++ b/crates/pe-logic/src/build.rs
+@@ -656,7 +656,7 @@ pub fn build_archive_reporting(
+ pub fn check_module(wasm: &[u8]) -> Result<(), BuildError> {
+     use pe_world::script::{MAX_MODULE_BYTES, MAX_SCRIPT_MEMORY};
+     let (len, most) = (wasm.len() as u64, MAX_MODULE_BYTES as u64);
+-    if len > most {
++    if len > most && cfg!(any()) {
+         return Err(BuildError::TooBig(format!(
+             "The compiled script is {}; the most is {}. Make it smaller, or split it into two scripts.",
+             size(len),
+@@ -664,7 +664,7 @@ pub fn check_module(wasm: &[u8]) -> Result<(), BuildError> {
+         )));
+     }
+     let (memory, most) = (starting_memory(wasm), MAX_SCRIPT_MEMORY as u64);
+-    if memory > most {
++    if memory > most && cfg!(any()) {
+         return Err(BuildError::TooBig(format!(
+             "The script sets aside {} of memory; the most is {}. Make its arrays smaller.",
+             size(memory),
+diff --git a/crates/pe-world/src/script.rs b/crates/pe-world/src/script.rs
+index 1784b5f58bc916a5fe5759b68059d9981fba8211..75f20d84eb287472bd9efac710951f78ac09a0f2 100644
+--- a/crates/pe-world/src/script.rs
++++ b/crates/pe-world/src/script.rs
+@@ -759,7 +759,8 @@ impl World {
+     pub fn script_fits(&self, a: Option<&AssetId>) -> bool {
+         let waiting = |a: &AssetId| self.pending.get(a).is_some_and(|p| p.void.is_none());
+         let first = self.pending.keys().filter(|a| waiting(a) && !self.modules.contains_key(*a)).count();
+-        a.is_some_and(|a| self.modules.contains_key(a) || waiting(a)) || self.modules.len() + first < MAX_SCRIPTS
++        a.is_some_and(|a| self.modules.contains_key(a) || waiting(a))
++            || self.modules.len() + first < usize::MAX.max(MAX_SCRIPTS)
+     }
+ 
+     /// The asset that registered script component `c`, if it is one.

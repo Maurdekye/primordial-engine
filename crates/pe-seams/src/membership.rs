@@ -12,7 +12,13 @@
 //!     coordinator's ruling (a) of 2026-12-10, on @design-reviewer's M2: or a modified client could remove anyone
 //!     past admins-hold-kick). A plain member's departure of another key is a forged admin claim, as its kick is
 //!     (Option A, below; the coordinator's ruling on @engine-architect's review). A silence vote (`Remove{k, Silent}`)
-//!     and a `Voter` change no membership.
+//!     and a `Voter` change no membership;
+//!   - a `Return{k}` (M3 A8, 1i) by an admin, for another key that is a member there, closes k's membership and opens it
+//!     again at once with the role it has: k's game closed and k's new one asked to join. The table is the same before
+//!     and after, so only [`Membership::takes_effect`] and [`Membership::opening`] show it. For a key that is no member
+//!     there (kicked or gone before it) or by k itself it does nothing; a plain member's is a forged admin claim.
+//! - **A membership's opening** ([`Membership::opening`]) is the place of the last `Admit` or `Return` that opened it.
+//!   What a key promised or announced before its opening belongs to an earlier membership (pe-agree).
 //! - **The world decides, this fold mirrors it.** pe-replica's world applies these entries at their frames in the
 //!   replay's order and refuses the ones above that do nothing (pe-replica peworld.rs). So the world's member table at
 //!   a frame is the fold of every entry it was served (but for the known limit below), and a late `Admit`, `Leave` or kick re-runs from its stamp like
@@ -45,7 +51,7 @@ use std::collections::BTreeMap;
 
 use crate::agree::is_leave;
 use crate::entry::{SignedEntry, tie_rank};
-use crate::gov::{Admit, MAX_MEMBERS, ROLE_ADMIN, Remove, RemoveReason};
+use crate::gov::{Admit, MAX_MEMBERS, ROLE_ADMIN, Remove, RemoveReason, Return};
 use crate::ids::{ChainId, EntryRef, Frame, MemberKey};
 
 /// Where an entry applies among its frame's second-phase entries: stamp, tie rank, author, chain, seq (module doc).
@@ -70,6 +76,8 @@ pub enum GovOp {
     Kick { key: MemberKey, reason: RemoveReason },
     /// `Remove{key, Departed}`: the author's own departure, or an admin's of another key (ruling (a)).
     Departed { key: MemberKey },
+    /// `Return{key}`: an admin's game lets another member's new game in, in place of its old one (M3 A8, 1i).
+    Return { key: MemberKey },
 }
 
 impl GovOp {
@@ -86,11 +94,15 @@ impl GovOp {
                 Remove { reason: RemoveReason::Silent, .. } => None,
             };
         }
+        if let Some(r) = Return::of(e) {
+            return Some(GovOp::Return { key: r?.key });
+        }
         let a = Admit::of(e)??;
         Some(GovOp::Admit { key: a.key, role: a.role })
     }
 
-    /// Steps `table` by this action of `author` (module doc's rule). Returns whether the table changed.
+    /// Steps `table` by this action of `author` (module doc's rule). Returns whether it had an effect: the table changed,
+    /// or a `Return` opened a membership anew, which leaves the table as it was.
     pub fn step(self, author: MemberKey, table: &mut BTreeMap<MemberKey, u32>) -> bool {
         self.step_rows(author, table)
     }
@@ -120,7 +132,10 @@ impl GovOp {
             // without ADMIN (its own kick included: the ADMIN check comes first), or (ruling (a), 2026-12-10) its
             // departure of another key, takes no effect of its own, and its author's row closes here, as by its own
             // `Leave`. A key with no row is no claimant.
+            GovOp::Return { key } if admin && key != author => t.role(&key).is_some(),
             GovOp::Admit { .. } | GovOp::Kick { .. } if !admin && t.role(&author).is_some() => take(t, author),
+            // One naming its own author is no claim over anyone.
+            GovOp::Return { key } if !admin && key != author && t.role(&author).is_some() => take(t, author),
             GovOp::Departed { key } if key != author && !admin && t.role(&author).is_some() => take(t, author),
             _ => false,
         }
@@ -204,6 +219,15 @@ pub struct Membership {
     /// The cache (module doc): for each frame that holds an action, the table after every action stamped at or below
     /// it. A function of the fields above, so the derived equality still compares folds.
     after: BTreeMap<Frame, BTreeMap<MemberKey, u32>>,
+    /// Beside each table of `after`: how each key's newest membership opened, by the actions up to there.
+    opened: BTreeMap<Frame, BTreeMap<MemberKey, Opening>>,
+}
+
+/// How a key's newest membership opened ([`Membership::opening`]): where, and whether by a `Return` rather than an `Admit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Opening {
+    pub at: GovPlace,
+    pub by_return: bool,
 }
 
 /// The least (place, id) key at frame `s`: every key of an action stamped `s` sorts at or after it. Sound only while
@@ -218,7 +242,7 @@ impl Membership {
     /// frame. A key with role bits 0 is no member.
     pub fn at(base: Frame, table: impl IntoIterator<Item = (MemberKey, u32)>) -> Membership {
         let start = table.into_iter().filter(|(_, r)| *r != 0).collect();
-        Membership { base, start, ops: BTreeMap::new(), after: BTreeMap::new() }
+        Membership { base, start, ..Membership::default() }
     }
 
     pub fn base(&self) -> Frame {
@@ -290,15 +314,33 @@ impl Membership {
         rows.role(key).is_some()
     }
 
-    /// Whether the held membership entry `e` changes the table where it applies. `None` if the fold doesn't hold it.
+    /// Where `key`'s newest membership opened: the place of the last `Admit` or `Return` naming it that an admin wrote and
+    /// that had its effect. `None` for a member since the starting table, and for a key never let in. It stands after
+    /// the membership has closed. One stamped at the last frame opens nothing: no frame follows. A forged claim never
+    /// opens one, though it has an effect (its author's).
+    pub fn opening(&self, key: &MemberKey) -> Option<Opening> {
+        self.opened.last_key_value().and_then(|(_, o)| o.get(key)).copied()
+    }
+
+    /// Whether the held membership entry `e` has an effect where it applies ([`GovOp::step`]). `None` if the fold doesn't
+    /// hold it.
     pub fn takes_effect(&self, e: &SignedEntry) -> Option<bool> {
-        let k = (gov_place(e), e.id());
+        self.effect_of((gov_place(e), e.id()))
+    }
+
+    /// The action held at `p` (the first by entry id, should a fork hold two there), and whether it has an effect.
+    pub fn action_at(&self, p: &GovPlace) -> Option<(GovOp, bool)> {
+        let (k, op) = self.in_frame(p.0).find(|((q, _), _)| q == p)?;
+        Some((*op, self.effect_of(*k)?))
+    }
+
+    fn effect_of(&self, k: (GovPlace, EntryRef)) -> Option<bool> {
         let op = *self.ops.get(&k)?;
         let mut rows = Overlay { base: self.below(k.0.0), changes: Vec::new() };
         for ((q, _), o) in self.in_frame(k.0.0).take_while(|(q, _)| *q < &k) {
             o.step_rows(q.2, &mut rows);
         }
-        Some(op.step_rows(e.entry.author, &mut rows))
+        Some(op.step_rows(k.0.2, &mut rows))
     }
 
     /// The table at `frame`, after every action stamped below it: the cache's newest table below `frame`, or the
@@ -315,17 +357,29 @@ impl Membership {
     /// The cache from stamp `s` up: drops every table at or above `s`, and refolds them from the newest kept below.
     fn refold_from(&mut self, s: Frame) {
         drop(self.after.split_off(&s));
+        drop(self.opened.split_off(&s));
         let mut table = self.after.range(..s).next_back().map_or_else(|| self.start.clone(), |(_, t)| t.clone());
+        let mut opened = self.opened.last_key_value().map_or_else(BTreeMap::new, |(_, o)| o.clone());
         let mut frame: Option<Frame> = None;
         for ((p, _), op) in self.ops.range(first_at(s)..) {
             if let Some(f) = frame.filter(|f| *f != p.0) {
                 self.after.insert(f, table.clone());
+                self.opened.insert(f, opened.clone());
             }
             frame = Some(p.0);
-            op.step(p.2, &mut table);
+            let admin = table.get(&p.2).is_some_and(|r| r & ROLE_ADMIN != 0);
+            let effect = op.step(p.2, &mut table);
+            if let GovOp::Admit { key, .. } | GovOp::Return { key } = op
+                && admin
+                && effect
+                && p.0 != Frame(u64::MAX)
+            {
+                opened.insert(*key, Opening { at: *p, by_return: matches!(op, GovOp::Return { .. }) });
+            }
         }
         if let Some(f) = frame {
             self.after.insert(f, table);
+            self.opened.insert(f, opened);
         }
     }
 }

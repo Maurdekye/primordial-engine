@@ -1,0 +1,25 @@
+diff --git a/crates/pe-sandbox/src/linux.rs b/crates/pe-sandbox/src/linux.rs
+index 6899a613ad9ccc6bda2a8d843837944f928fcf5c..9500c87031e4534822c30998660724fe271bc92d 100644
+--- a/crates/pe-sandbox/src/linux.rs
++++ b/crates/pe-sandbox/src/linux.rs
+@@ -69,7 +69,6 @@ const ALLOWED: &[c_long] = &[
+     libc::SYS_lseek,
+     libc::SYS_close,
+     // A second number for a file it has: how `ffmpeg` opens its input.
+-    libc::SYS_dup,
+     libc::SYS_fstat,
+     libc::SYS_munmap,
+     libc::SYS_mremap,
+diff --git a/crates/pe-sandbox/src/windows.rs b/crates/pe-sandbox/src/windows.rs
+index 82671b9bdc976c2a6931f90b207e8556480aec88..3e112eacad02fac8d2e201d52d0c5f5792850092 100644
+--- a/crates/pe-sandbox/src/windows.rs
++++ b/crates/pe-sandbox/src/windows.rs
+@@ -632,7 +632,7 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
+             let (o, n) = ((&raw const opt_out).cast(), size_of_val(&opt_out));
+             list.set(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, o, n, "the container's lesser rights")?;
+         }
+-        if layers.windowless {
++        if layers.windowless && false {
+             let (w, n) = ((&raw const windowless).cast(), size_of_val(&windowless));
+             list.set(PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, w, n, "the end of its window calls")?;
+         }

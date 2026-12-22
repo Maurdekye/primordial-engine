@@ -591,7 +591,10 @@ impl World {
 
     fn clear_table(&mut self, t: u8) {
         match t {
-            table::GOVERNANCE => self.members = Arc::default(),
+            table::GOVERNANCE => {
+                self.members = Arc::default();
+                self.members_before = None;
+            }
             table::CLAIMS => self.claims = Arc::default(),
             table::COOLDOWNS => Arc::make_mut(&mut self.inputs).cooldowns.clear(),
             table::TOMBSTONES => self.tombstones = Arc::default(),
@@ -636,6 +639,7 @@ impl World {
                     }
                 }
                 self.modules = Arc::new(m);
+                self.local_commits.clear();
                 self.pending = Arc::new(p);
             }
             table::GOVERNANCE => {
@@ -644,6 +648,7 @@ impl World {
                     m.insert(key_member(k)?, u32::from_le_bytes(v.try_into().ok()?));
                 }
                 self.members = Arc::new(m);
+                self.members_before = None;
             }
             table::CLAIMS => {
                 let mut m = BTreeMap::new();

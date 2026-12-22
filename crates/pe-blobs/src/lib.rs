@@ -22,6 +22,7 @@ pub mod refs;
 pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -29,6 +30,7 @@ use pe_seams::{HostTime, PeerId};
 use pe_world::BlobRef;
 use pe_world::BlobStore;
 
+pub use pe_world::file;
 pub use wire::{Msg, WireError};
 
 /// The largest Bulk message (transport.md 10, `L_bulk`).
@@ -48,26 +50,36 @@ pub struct Params {
     pub max_blob: u64,
     /// Blobs asked of one member and not yet answered.
     pub ask_blobs_per_peer: usize,
-    /// Their bytes. One blob larger than this still goes, alone.
+    /// Their bytes. One blob larger than this still goes, alone. Small enough that a link at [`Params::ask_rate`]
+    /// delivers it all within [`Params::ask_max`], and that a member full of asks sends the rest to the others, who may
+    /// hold them by now.
     pub ask_bytes_per_peer: u64,
-    /// How long an ask may go unanswered: this, plus its length at [`Params::ask_rate`], at most
-    /// [`Params::ask_max`]. Then the next member. An answer arriving later is still taken.
+    /// How long an ask may go unanswered: this, plus everything asked of that member and unanswered at
+    /// [`Params::ask_rate`] (its answers share the link, so a batch's blobs all arrive near its end), at most
+    /// [`Params::ask_max`]. Asks made of it later put an earlier one off, to at most twice `ask_max` in all. Then the
+    /// next member. An answer arriving later is still taken.
     pub ask_base: Duration,
     /// Bytes a second an answer is expected to arrive at, at the least.
     pub ask_rate: u64,
     pub ask_max: Duration,
-    /// When every member whose link is up has lacked a blob, the wait before asking them all again: one round.
+    /// When every member whose link is up has lacked a blob, the wait before asking them all again: one round. Within a
+    /// round, a member that lacked it is asked again after as long, since by then another may have served it.
     pub retry: Duration,
     /// After this many rounds the blob is parked: not asked again until it is named again or a new member's link
     /// comes up.
     pub park_rounds: u32,
     /// After a busy answer, the wait before asking for that blob again.
     pub busy_retry: Duration,
-    /// Bytes a second this machine serves one asker, on average.
+    /// Bytes a second this machine serves one asker, on average: at most this, and at most an even share of
+    /// [`Params::serve_total_rate`] among those asking now, so no asker can use up what the others wait for.
     pub serve_rate: u64,
     /// And the most it serves one asker at once, above that. The answer that spends the last token may overshoot
     /// it by one blob.
     pub serve_burst: u64,
+    /// The same for every asker together. It bounds the work, and what a changed client can draw. It is more than many
+    /// home uplinks carry, so it doesn't keep one free: pe-net's delay guard does, on each link by itself.
+    pub serve_total_rate: u64,
+    pub serve_total_burst: u64,
     /// Bytes served, and bytes checked on arrival, between two polls (one tick of pe-app's loop): past it a `Want`
     /// is answered busy and a `Have` waits for the next poll. One blob larger than this still goes, alone. At most
     /// twice this waits; a `Have` past that is dropped and counted ([`Stats::over`]), and its ask runs out and goes
@@ -89,7 +101,7 @@ impl Default for Params {
             max_want: 64,
             max_blob: MAX_BLOB,
             ask_blobs_per_peer: 32,
-            ask_bytes_per_peer: 64 * 1024 * 1024,
+            ask_bytes_per_peer: 6 * 1024 * 1024,
             ask_base: Duration::from_secs(5),
             ask_rate: 128 * 1024,
             ask_max: Duration::from_secs(60),
@@ -97,7 +109,9 @@ impl Default for Params {
             park_rounds: 3,
             busy_retry: Duration::from_secs(2),
             serve_rate: 8 * 1024 * 1024,
-            serve_burst: 64 * 1024 * 1024,
+            serve_burst: 16 * 1024 * 1024,
+            serve_total_rate: 8 * 1024 * 1024,
+            serve_total_burst: 64 * 1024 * 1024,
             tick_bytes: 8 * 1024 * 1024,
             max_wanted: 65_536,
             max_wanted_per_author: 8_192,
@@ -146,6 +160,8 @@ pub struct Stats {
     pub deferred: u64,
     /// Faults, by the sender.
     pub faults: u64,
+    /// Files noted whose manifest isn't one ([`file::Manifest::decode`]): nothing more of them is fetched.
+    pub bad_files: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -153,14 +169,27 @@ struct Want {
     r: BlobRef,
     /// Who to ask first: the member whose entry named it. Its caps are charged.
     hint: Option<PeerId>,
-    /// Members that lacked it, or let an ask run out, since the last round.
-    lacked: BTreeSet<PeerId>,
+    /// Members that lacked it, or let an ask run out, since the last round, each with when it may be asked again while
+    /// another member still may hold the blob ([`Params::retry`] after a lack; not this round after wrong bytes or an
+    /// ask that ran out).
+    lacked: BTreeMap<PeerId, HostTime>,
     /// Asked of this member, answer due by then.
     asked: Option<(PeerId, HostTime)>,
+    /// The latest that due time is put off to, whatever else that member is asked for.
+    latest: HostTime,
     not_before: HostTime,
     /// Full rounds in which every member lacked it.
     rounds: u32,
     parked: bool,
+}
+
+/// A file this machine's world names, by its manifest's hash.
+#[derive(Clone, Debug)]
+struct FileNote {
+    r: BlobRef,
+    hint: Option<PeerId>,
+    /// Its chunks, once the manifest is here; empty for one that isn't a manifest.
+    chunks: Option<Vec<BlobRef>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -179,7 +208,20 @@ struct Load {
 #[derive(Clone, Copy, Debug)]
 struct Bucket {
     tokens: i128,
+    /// When it was last refilled: for an asker's, its last `Want`.
     at: HostTime,
+}
+
+/// Not again this round ([`Want::lacked`]).
+const NOT_THIS_ROUND: HostTime = HostTime(i64::MAX);
+
+impl Bucket {
+    /// Refilled at `rate` bytes a second since it was last looked at, up to `burst`.
+    fn refill(&mut self, rate: u64, burst: u64, now: HostTime) {
+        let dt = (now.0 - self.at.0).max(0) as i128;
+        self.tokens = (self.tokens + rate as i128 * dt / 1_000_000_000).min(burst as i128);
+        self.at = now;
+    }
 }
 
 /// One machine's fetcher and server (module docs).
@@ -191,11 +233,17 @@ pub struct Fetcher {
     /// Every blob this machine's world has named: the ones it serves.
     known: BTreeSet<[u8; 32]>,
     wanted: BTreeMap<[u8; 32], Want>,
+    /// The files among them ([`Fetcher::note_file`]).
+    files: BTreeMap<[u8; 32], FileNote>,
     /// Bytes of the wanted set.
     wanted_bytes: u64,
     load: BTreeMap<PeerId, Load>,
     asked: BTreeMap<PeerId, Asked>,
     buckets: BTreeMap<PeerId, Bucket>,
+    /// The budget all askers share, from the first serve on.
+    total: Option<Bucket>,
+    /// Where in the hashes this machine starts asking ([`Fetcher::start_from`]).
+    start: [u8; 32],
     /// `Have`s past this tick's budget, checked at the next poll, each blob once, and their bytes.
     later: VecDeque<(PeerId, BlobRef, Bytes, BlobStore)>,
     later_bytes: u64,
@@ -218,11 +266,53 @@ impl Fetcher {
         Fetcher { p, ..Default::default() }
     }
 
+    /// Ask for wanted blobs from `start` up in the order of their hashes, then around: each member passes something of its
+    /// own (its key), so members that want the same blobs at the same time ask for different ones first, and can then
+    /// serve each other. All from the lowest hash, every member would pull every blob from its author.
+    pub fn start_from(&mut self, start: [u8; 32]) {
+        self.start = start;
+    }
+
+    /// A reference this machine's world names, whose bytes it doesn't ask for: served if it holds them, fetched only
+    /// once it is noted ([`Fetcher::note`]), as when this machine had no room for it at first.
+    pub fn know(&mut self, r: BlobRef) {
+        if !r.is_none() && r.len > 0 {
+            self.known.insert(r.hash);
+        }
+    }
+
     /// A reference this machine's world names (an applied entry wrote it, an import holds it, a script's archive):
     /// it may be served from now on, and is wanted if the store lacks it. `hint` is the member whose entry named it.
     /// A parked want is asked again.
     pub fn note(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore) {
         self.note_inner(r, hint, store, true);
+    }
+
+    /// [`Fetcher::note`] for a file's manifest ([`file`]): it, and once it is here, each of its chunks, with the same
+    /// `hint`. One that turns out not to be a manifest, or of a file over [`file::MAX_FILE`], brings nothing more.
+    pub fn note_file(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore) {
+        if r.is_none() || r.len == 0 {
+            return;
+        }
+        self.note(r, hint, store);
+        let f = self.files.entry(r.hash).or_insert(FileNote { r, hint, chunks: None });
+        match f.chunks.clone() {
+            // Named again: its parked chunks are asked again, as a blob's would be.
+            Some(chunks) => chunks.into_iter().for_each(|c| self.note(c, hint, store)),
+            None => self.open_file(&r.hash, store),
+        }
+    }
+
+    /// Notes the chunks of the file whose manifest's hash is `hash`, if it is one and its manifest is here.
+    fn open_file(&mut self, hash: &[u8; 32], store: &BlobStore) {
+        let Some(f) = self.files.get_mut(hash).filter(|f| f.chunks.is_none()) else { return };
+        let Some(bytes) = store.get(&f.r) else { return };
+        let manifest = file::Manifest::decode(&bytes, file::MAX_FILE);
+        self.stats.bad_files += u64::from(manifest.is_none());
+        let chunks: Vec<BlobRef> = manifest.iter().flat_map(|m| m.chunks()).collect();
+        f.chunks = Some(chunks.clone());
+        let hint = f.hint;
+        chunks.into_iter().for_each(|c| self.note(c, hint, store));
     }
 
     fn note_inner(&mut self, r: BlobRef, hint: Option<PeerId>, store: &BlobStore, rearm: bool) {
@@ -265,8 +355,9 @@ impl Fetcher {
         let w = Want {
             r,
             hint,
-            lacked: BTreeSet::new(),
+            lacked: BTreeMap::new(),
             asked: None,
+            latest: HostTime(i64::MIN),
             not_before: HostTime(i64::MIN),
             rounds: 0,
             parked: false,
@@ -326,13 +417,18 @@ impl Fetcher {
         self.recheck && self.last_recheck.is_none_or(|t| now >= t.plus(self.p.retry))
     }
 
-    /// The world names exactly the blobs whose hashes are in `named` (`refs::of_snapshot`): every want it no longer
-    /// names is retired, and every blob it no longer names is no longer served.
+    /// The world names exactly the blobs whose hashes are in `named` (`refs::of_snapshot`), and with a file it names
+    /// that file's chunks: every want it no longer names is retired, and every blob it no longer names is no longer
+    /// served.
     pub fn recheck(&mut self, named: &BTreeSet<[u8; 32]>, now: HostTime) {
         self.recheck = false;
         self.last_recheck = Some(now);
-        self.known.retain(|h| named.contains(h));
-        let gone: Vec<[u8; 32]> = self.wanted.keys().filter(|h| !named.contains(*h)).copied().collect();
+        self.files.retain(|h, _| named.contains(h));
+        let chunks: BTreeSet<[u8; 32]> =
+            self.files.values().flat_map(|f| f.chunks.iter().flatten()).map(|c| c.hash).collect();
+        let stays = |h: &[u8; 32]| named.contains(h) || chunks.contains(h);
+        self.known.retain(|h| stays(h));
+        let gone: Vec<[u8; 32]> = self.wanted.keys().filter(|h| !stays(h)).copied().collect();
         for h in gone {
             self.unwant(&h, false);
             self.stats.retired += 1;
@@ -359,7 +455,7 @@ impl Fetcher {
         for w in self.wanted.values_mut().filter(|w| w.parked) {
             w.parked = false;
             w.rounds = last;
-            w.lacked = others.clone();
+            w.lacked = others.iter().map(|m| (*m, NOT_THIS_ROUND)).collect();
             w.not_before = HostTime(i64::MIN);
         }
     }
@@ -430,7 +526,7 @@ impl Fetcher {
                     if busy {
                         w.not_before = now.plus(self.p.busy_retry);
                     } else {
-                        w.lacked.insert(from);
+                        w.lacked.insert(from, now.plus(self.p.retry));
                     }
                     self.unask(from, r.len);
                 }
@@ -448,7 +544,7 @@ impl Fetcher {
         };
         self.tick_checked += r.len;
         if !store.put_checked(&r, bytes) {
-            w.lacked.insert(from);
+            w.lacked.insert(from, NOT_THIS_ROUND);
             if w.asked.is_some_and(|(p, _)| p == from) {
                 w.asked = None;
                 self.unask(from, r.len);
@@ -460,6 +556,7 @@ impl Fetcher {
         self.stats.fetched += 1;
         self.stats.fetched_bytes += r.len;
         self.arrived.push(r);
+        self.open_file(&r.hash, store);
         Ok(())
     }
 
@@ -470,21 +567,24 @@ impl Fetcher {
         }
     }
 
-    /// Answers a `Want`: the bytes of each blob this world named and the store holds, while the asker's budget and
-    /// this tick's last; "busy" for the rest of those; "lack" for the others.
+    /// Answers a `Want`: the bytes of each blob this world named and the store holds, while the asker's budget, all
+    /// askers' and this tick's last; "busy" for the rest of those; "lack" for the others.
     fn serve(&mut self, to: PeerId, refs: &[BlobRef], store: &BlobStore, now: HostTime) {
-        let (rate, burst) = (self.p.serve_rate as i128, self.p.serve_burst as i128);
-        let b = self.buckets.entry(to).or_insert(Bucket { tokens: burst, at: now });
-        let dt = (now.0 - b.at.0).max(0) as i128;
-        b.tokens = (b.tokens + rate * dt / 1_000_000_000).min(burst);
-        b.at = now;
+        // Asking now: this member, and each whose last `Want` is at most two busy waits old.
+        let since = now.0.saturating_sub(2 * self.p.busy_retry.as_nanos() as i64);
+        let asking = 1 + self.buckets.iter().filter(|(k, b)| **k != to && b.at.0 >= since).count() as u64;
+        let b = self.buckets.entry(to).or_insert(Bucket { tokens: self.p.serve_burst as i128, at: now });
+        b.refill(self.p.serve_rate.min(self.p.serve_total_rate / asking), self.p.serve_burst, now);
+        let all = self.total.get_or_insert(Bucket { tokens: self.p.serve_total_burst as i128, at: now });
+        all.refill(self.p.serve_total_rate, self.p.serve_total_burst, now);
         let (mut lack, mut busy) = (Vec::new(), Vec::new());
         for r in refs {
             let held = self.known.contains(&r.hash).then(|| store.get(r)).flatten();
             let tick = self.tick_served == 0 || self.tick_served + r.len <= self.p.tick_bytes;
             match held {
-                Some(bytes) if b.tokens > 0 && tick => {
+                Some(bytes) if b.tokens > 0 && all.tokens > 0 && tick => {
                     b.tokens -= r.len as i128;
+                    all.tokens -= r.len as i128;
                     self.tick_served += r.len;
                     self.stats.served += 1;
                     self.stats.served_bytes += r.len;
@@ -531,65 +631,86 @@ impl Fetcher {
         let mut soon = |t: HostTime| next = Some(next.map_or(t, |n| n.min(t)));
         let mut batches: BTreeMap<PeerId, Vec<BlobRef>> = BTreeMap::new();
         let (p, up) = (&self.p, &self.up);
+        // From this machine's own place in the hashes up, then around.
+        let ranges = [(Bound::Included(self.start), Bound::Unbounded), (Bound::Unbounded, Bound::Excluded(self.start))];
+        for range in ranges {
+            for w in self.wanted.range_mut::<[u8; 32], _>(range).map(|(_, w)| w).filter(|w| !w.parked) {
+                if let Some((peer, due)) = w.asked {
+                    if due > now {
+                        soon(due);
+                        continue;
+                    }
+                    self.stats.timeouts += 1;
+                    w.asked = None;
+                    w.lacked.insert(peer, NOT_THIS_ROUND);
+                    if let Some(a) = self.asked.get_mut(&peer) {
+                        a.blobs = a.blobs.saturating_sub(1);
+                        a.bytes = a.bytes.saturating_sub(w.r.len);
+                    }
+                }
+                if w.not_before > now {
+                    soon(w.not_before);
+                    continue;
+                }
+                if up.is_empty() {
+                    continue; // link_up marks dirty
+                }
+                if up.iter().all(|m| w.lacked.contains_key(m)) {
+                    // A full round: the world may no longer name it (a recheck retires it), or nobody has it yet.
+                    w.lacked.clear();
+                    w.rounds += 1;
+                    self.recheck = true;
+                    if w.rounds >= p.park_rounds {
+                        w.parked = true;
+                        self.stats.parked += 1;
+                        continue;
+                    }
+                    w.not_before = now.plus(p.retry);
+                    soon(w.not_before);
+                    continue;
+                }
+                let room = |m: &PeerId| {
+                    let a = self.asked.get(m).copied().unwrap_or_default();
+                    a.blobs < p.ask_blobs_per_peer && (a.blobs == 0 || a.bytes + w.r.len <= p.ask_bytes_per_peer)
+                };
+                // The author first, then those not asked this round, then those whose lack is `retry` old: while the
+                // author is full, they may have it by now, from it or from each other.
+                let least = |again: bool| {
+                    up.iter()
+                        .filter(|m| w.lacked.get(*m).map_or(!again, |t| again && *t <= now))
+                        .filter(|m| room(m))
+                        .min_by_key(|m| self.asked.get(*m).map_or(0, |a| a.blobs))
+                        .copied()
+                };
+                let hint = w.hint.filter(|h| up.contains(h) && !w.lacked.contains_key(h) && room(h));
+                let Some(m) = hint.or_else(|| least(false)).or_else(|| least(true)) else {
+                    // Every member it may ask is full: an answer marks dirty. The others, once their lack is old enough.
+                    if let Some(t) =
+                        w.lacked.iter().filter(|(m, t)| up.contains(*m) && **t > now).map(|(_, t)| *t).min()
+                        && t < NOT_THIS_ROUND
+                    {
+                        soon(t);
+                    }
+                    continue;
+                };
+                // Its due time is set below, once all that this member is asked for now is known.
+                w.asked = Some((m, now));
+                w.latest = now.plus(p.ask_max.saturating_mul(2));
+                let a = self.asked.entry(m).or_default();
+                a.blobs += 1;
+                a.bytes += w.r.len;
+                batches.entry(m).or_default().push(w.r);
+            }
+        }
+        // The members asked now: every ask unanswered there is due once all of them could have arrived.
         for w in self.wanted.values_mut() {
-            if w.parked {
-                continue;
+            let Some((m, due)) = &mut w.asked else { continue };
+            if batches.contains_key(m) {
+                let queued = self.asked.get(m).map_or(0, |a| a.bytes);
+                let wait = p.ask_base + Duration::from_secs_f64(queued as f64 / p.ask_rate.max(1) as f64);
+                *due = (*due).max(now.plus(wait.min(p.ask_max))).min(w.latest);
             }
-            if let Some((peer, due)) = w.asked {
-                if due > now {
-                    soon(due);
-                    continue;
-                }
-                self.stats.timeouts += 1;
-                w.asked = None;
-                w.lacked.insert(peer);
-                if let Some(a) = self.asked.get_mut(&peer) {
-                    a.blobs = a.blobs.saturating_sub(1);
-                    a.bytes = a.bytes.saturating_sub(w.r.len);
-                }
-            }
-            if w.not_before > now {
-                soon(w.not_before);
-                continue;
-            }
-            if up.is_empty() {
-                continue; // link_up marks dirty
-            }
-            if up.iter().all(|m| w.lacked.contains(m)) {
-                // A full round: the world may no longer name it (a recheck retires it), or nobody has it yet.
-                w.lacked.clear();
-                w.rounds += 1;
-                self.recheck = true;
-                if w.rounds >= p.park_rounds {
-                    w.parked = true;
-                    self.stats.parked += 1;
-                    continue;
-                }
-                w.not_before = now.plus(p.retry);
-                soon(w.not_before);
-                continue;
-            }
-            let room = |m: &PeerId| {
-                let a = self.asked.get(m).copied().unwrap_or_default();
-                a.blobs < p.ask_blobs_per_peer && (a.blobs == 0 || a.bytes + w.r.len <= p.ask_bytes_per_peer)
-            };
-            let fresh = |m: &&PeerId| !w.lacked.contains(*m);
-            let pick = w.hint.filter(|h| up.contains(h) && !w.lacked.contains(h) && room(h)).or_else(|| {
-                up.iter()
-                    .filter(fresh)
-                    .filter(|m| room(m))
-                    .min_by_key(|m| self.asked.get(*m).map_or(0, |a| a.blobs))
-                    .copied()
-            });
-            let Some(m) = pick else { continue }; // every fresh member is full: an answer marks dirty
-            let wait = p.ask_base + Duration::from_secs_f64(w.r.len as f64 / p.ask_rate.max(1) as f64);
-            let due = now.plus(wait.min(p.ask_max));
-            w.asked = Some((m, due));
-            soon(due);
-            let a = self.asked.entry(m).or_default();
-            a.blobs += 1;
-            a.bytes += w.r.len;
-            batches.entry(m).or_default().push(w.r);
+            soon(*due);
         }
         self.next_due = next;
         for (m, refs) in batches {

@@ -428,7 +428,8 @@ fn the_build_port_answers_as_the_authors_build() {
         assert_eq!((api.module, api.toolchain, api.sdk), (built.described.module, builder.ids().0, builder.ids().1));
         let mut want = built.described.components.clone();
         want.push(tag_desc(&v()));
-        assert_eq!((&api.components, api.build_ms, api.peak_bytes), (&want, built.build_ms, None));
+        assert_eq!((&api.components, api.build_ms, api.peak_bytes), (&want, built.build_ms, built.peak_bytes));
+        assert_eq!(api.peak_bytes.is_some(), cfg!(any(windows, target_os = "linux")));
         // What pe-api's `code` op registers under the commit is exactly these, and pe-world takes the commit.
         let mut w = World::new(1, BlobStore::default());
         w.set_member(keys().key(0), perm::EDIT);
@@ -534,8 +535,13 @@ fn code_check_warns_of_a_write_another_running_script_can_hide() {
                 engine.or(own).expect("a component's id").0
             })
             .collect();
-        let running =
-            pe_seams::replica::OrderScript { asset: [9; 32], born: 1, manifest: described.manifest.bytes.clone(), ids };
+        let running = pe_seams::replica::OrderScript {
+            asset: [9; 32],
+            born: 1,
+            manifest: described.manifest.bytes.clone(),
+            ids,
+            stopped: false,
+        };
         ports
             .shared
             .order_inputs(Arc::new(pe_seams::replica::OrderInputs { scripts: vec![running], ..Default::default() }));

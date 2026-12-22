@@ -1,0 +1,14 @@
+diff --git a/crates/pe-app/src/mydomain.rs b/crates/pe-app/src/mydomain.rs
+index 72429bff3891c602b744445b8a261d5edf2cab81..f1d5202c08778bee75e9c238cdffe907a13e3ead 100644
+--- a/crates/pe-app/src/mydomain.rs
++++ b/crates/pe-app/src/mydomain.rs
+@@ -1477,9 +1477,6 @@ impl Service {
+     pub(crate) fn saved_piece(&self, content: &Content, i: u32) -> Result<(String, Content), String> {
+         let name = content.item_view(i).map(|v| v.name).filter(|n| !n.is_empty());
+         let name = name.unwrap_or_else(|| "The object".into());
+-        if let Some(why) = item_refused(content, i, self.me, &name) {
+-            return Err(why);
+-        }
+         let piece = content.subtree_of(i, self.snapshot().registry());
+         piece.map(|p| (name.clone(), p)).ok_or_else(|| format!("{name}: it has no place here"))
+     }

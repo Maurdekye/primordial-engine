@@ -377,6 +377,7 @@ mod tests {
             appearance: Some(crate::scene::DEFAULT_APPEARANCE),
             light: None,
             sound: None,
+            face: None,
             radius: 0.3,
             hand_of: None,
             body_of: None,

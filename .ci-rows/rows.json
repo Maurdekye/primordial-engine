@@ -1,0 +1,319 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "c91c9d8ef62d5935d846c8fc20d3b5fe9adc0c17",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_for_row",
+    "--",
+    "a_half_deleted"
+   ],
+   "fails": [
+    "a_half_deleted_script_folder_is_cleaned_up_and_a_strangers_never"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "c91c9d8ef62d5935d846c8fc20d3b5fe9adc0c17",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "two_build_services",
+    "leaving_while",
+    "a_missing_toolchain"
+   ],
+   "fails": [
+    "two_build_services_never_share_a_folder",
+    "leaving_while_the_game_compiles_stops_the_compiler_first",
+    "a_missing_toolchain_is_said_at_once_and_only_in_the_tower_world"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "c91c9d8ef62d5935d846c8fc20d3b5fe9adc0c17",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--test",
+    "tower_install",
+    "--",
+    "the_games_own_script_has_no_time_limit"
+   ],
+   "fails": [
+    "the_games_own_script_has_no_time_limit"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "81219eebca66416e55f6fbad263f4fb0855cfc0d",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_past_the_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "cf692ab86af2bcf5807d3695e608c4fd1f0d516e",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_past_the_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "5148d53e4abeb3ffdb96f96e3a35ae05c231969c",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--lib",
+    "--",
+    "build::tests::a_build_ends_with_the_engine"
+   ],
+   "fails": [
+    "a_build_ends_with_the_engine"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "a81e921708a9c6220e14d8c09dce55920a5c2d65",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_memory"
+   ],
+   "fails": [
+    "a_build_that_prints_past_its_limit_is_ended_and_not_tried_again"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "1c14ef5be5c1f17c85e99f6ba1ca57b068b4af45",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "script"
+   ],
+   "fails": [
+    "a_full_world_refuses_a_new_script_and_takes_a_new_version",
+    "active_local_and_waiting_scripts_each_take_one_place",
+    "a_voided_first_version_gives_its_place_back",
+    "two_commits_for_the_last_place_end_alike_on_both_machines"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "1c14ef5be5c1f17c85e99f6ba1ca57b068b4af45",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--test",
+    "putback",
+    "--",
+    "a_merge_refuses"
+   ],
+   "fails": [
+    "a_merge_refuses_the_same_scripts_on_every_machine"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "1c14ef5be5c1f17c85e99f6ba1ca57b068b4af45",
+   "args": [
+    "test",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "a_new_script_in_a_full"
+   ],
+   "fails": [
+    "a_new_script_in_a_full_domain_is_refused_before_its_build"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "1c14ef5be5c1f17c85e99f6ba1ca57b068b4af45",
+   "args": [
+    "test",
+    "-p",
+    "pe-logic",
+    "--test",
+    "build_for_row",
+    "--",
+    "a_modules_size",
+    "a_script_that_takes_too_much"
+   ],
+   "fails": [
+    "a_modules_size_and_memory_are_refused_just_past_their_limits",
+    "a_script_that_takes_too_much_is_refused_when_it_is_built"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "33ba2a5bebe6254f7a2ef840090a55277bfd904e",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile"
+   ],
+   "fails": [
+    "no_processes",
+    "no_desktop",
+    "little_memory"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "33ba2a5bebe6254f7a2ef840090a55277bfd904e",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--config",
+    "target.x86_64-unknown-linux-gnu.rustflags=[\"-Ctarget-feature=+crt-static\"]"
+   ],
+   "fails": [
+    "few_processors"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "2c207d9e4e87b8203263284f0722d1a262562737",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile"
+   ],
+   "fails": [
+    "no_desktop"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2c207d9e4e87b8203263284f0722d1a262562737",
+   "args": [
+    "test",
+    "-p",
+    "pe-sandbox",
+    "--features",
+    "test-util",
+    "--lib",
+    "--test",
+    "hostile",
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--config",
+    "target.x86_64-unknown-linux-gnu.rustflags=[\"-Ctarget-feature=+crt-static\"]"
+   ],
+   "fails": [
+    "it_does_its_work"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "dd3b840c4d09d968ce3c3375222ff7b031cfa437",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "archive::"
+   ],
+   "fails": [
+    "a_saved_domain_in_an_allowed_folder_lists_its_objects_and_gives_copies"
+   ],
+   "patch": "t9.patch"
+  }
+ ]
+}

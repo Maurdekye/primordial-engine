@@ -4,6 +4,8 @@
 //! parallel, prismatic, revolute, spherical, weld, wheel, filter), each taking
 //! the matching def from [`crate::types`] (`default_revolute_joint_def`, etc.).
 //!
+//! Primordial Engine fork: `create_leg_joint`, a character's legs ([`LegJoint`]), is ours, not upstream's.
+//!
 //! Port of `joint.h` / `joint.c` (lifecycle, plumbing, and per-type solve).
 //!
 //! SPDX-FileCopyrightText: 2025 Erin Catto
@@ -12,6 +14,7 @@
 mod api;
 mod distance;
 mod draw;
+mod leg;
 mod lifecycle;
 mod motor;
 mod parallel;
@@ -28,6 +31,7 @@ mod wheel_api;
 pub use api::*;
 pub use distance::*;
 pub use draw::*;
+pub use leg::*;
 pub use lifecycle::*;
 pub use motor::*;
 pub use parallel::*;

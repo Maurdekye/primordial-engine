@@ -1,0 +1,38 @@
+diff --git a/crates/pe-logic/src/build/confine.rs b/crates/pe-logic/src/build/confine.rs
+index ad3799f0b6a75fa03a6b5552f140aca4fc54b4c6..a814bec43e4273e74805263c66784843298a7517 100644
+--- a/crates/pe-logic/src/build/confine.rs
++++ b/crates/pe-logic/src/build/confine.rs
+@@ -167,9 +167,9 @@ mod windows_group {
+     };
+     use windows_sys::Win32::System::JobObjects::{
+         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+-        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
++        JOB_OBJECT_LIMIT_JOB_MEMORY, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
++        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
++        SetInformationJobObject, TerminateJobObject,
+     };
+     use windows_sys::Win32::System::Threading::{
+         BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+@@ -202,9 +202,8 @@ mod windows_group {
+             // SAFETY: both arguments may be null: default security, no name.
+             let job = owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
+             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY
+-                | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+-                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
++            info.BasicLimitInformation.LimitFlags =
++                JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+             info.JobMemoryLimit = usize::try_from(cap).unwrap_or(usize::MAX);
+             // SAFETY: `info` is the structure this class names, and lives through the call.
+             ok(unsafe {
+@@ -315,7 +314,7 @@ mod unix_group {
+     impl Group {
+         pub fn spawn(cmd: &mut Command, _cap: u64) -> io::Result<(Child, Group)> {
+             let mut leader = Command::new("/bin/sh")
+-                .args(["-c", "read -r _; kill -KILL 0"])
++                .args(["-c", "read -r _"])
+                 .env_clear()
+                 .current_dir("/")
+                 .stdin(Stdio::piped())

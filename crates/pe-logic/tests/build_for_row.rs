@@ -4,7 +4,7 @@
 
 use pe_logic::build::{
     AUTHOR_MAX_BUILD, BuildError, CommitRefusal, FailReason, RustcMessage, RustcSpan, Toolchain, build_archive,
-    build_for_commit, build_for_row, engine_sdk, pack,
+    build_for_commit, build_for_row, check_module, engine_sdk, pack,
 };
 use pe_logic::runtime::{Script, Settings, engine};
 use std::path::{Path, PathBuf};
@@ -203,8 +203,7 @@ fn rustcs_diagnostics_come_back_parsed_with_the_scripts_own_file_names() {
 
 #[test]
 fn reading_a_file_outside_the_archive_is_refused_on_every_machine() {
-    // On a machine without the file, rustc's "couldn't read" is Refused, like the dep-info check's refusal on one
-    // that has it (logic.md 6.2b), not Compile.
+    // Refused from the source alone, whether this machine has the file or not (logic.md 6.2b), at the first attempt.
     let root = scratch("read-missing");
     let gone = root.join("no-such-file.txt").to_string_lossy().replace('\\', "/");
     let archive = lamp_with(&root, "", &format!("\npub const X: &str = include_str!(\"{gone}\");\n"));
@@ -269,6 +268,37 @@ fn a_clean_rebuild_deletes_only_what_the_service_wrote() {
     let f = for_row(&archive, &root, &tc(), pe_core::Hash::of("x", b"not it")).err().expect("a mismatch");
     assert_eq!((f.reason, f.attempts), (FailReason::Mismatch, 2));
     assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep me");
+}
+
+/// A build stopped half-way through writing or deleting its `script` folder (the game killed, a file still held by a
+/// dying compiler) leaves one without its `Cargo.toml`. The next build cleans it up; before, every later build was
+/// refused until someone deleted the folder. A folder the service didn't make is still never touched.
+#[test]
+fn a_half_deleted_script_folder_is_cleaned_up_and_a_strangers_never() {
+    let root = scratch("half-deleted");
+    let archive = pack(&lamp_dir()).unwrap();
+    let build = |work: &Path| build_archive(&tc(), &archive, &engine_sdk(), work, &root.join("t"), true);
+    let work = root.join("w");
+    let module = build(&work).unwrap_or_else(|e| panic!("{e}"));
+    let toml = work.join("script/Cargo.toml");
+    for cut_off in [false, true] {
+        std::fs::remove_file(&toml).unwrap();
+        if cut_off {
+            std::fs::write(&toml, "").unwrap();
+        }
+        assert!(work.join("script/src/lib.rs").is_file(), "the rest of the folder is still there");
+        assert!(build(&work).unwrap_or_else(|e| panic!("cut off {cut_off}: {e}")) == module, "the same module");
+    }
+    // Someone else's crate in the service's own folder, and a script folder in a work folder that isn't the service's.
+    std::fs::write(&toml, "[package]\nname = \"mine\"\n").unwrap();
+    let other = root.join("not-the-services");
+    std::fs::create_dir_all(other.join("script/src")).unwrap();
+    std::fs::write(other.join("script/src/lib.rs"), "mine").unwrap();
+    for w in [&work, &other] {
+        let e = build(w).expect_err("not the service's");
+        assert!(matches!(&e, BuildError::Io(why) if why.contains("not deleting it")), "{e}");
+        assert!(w.join("script/src/lib.rs").is_file(), "{} was left alone", w.display());
+    }
 }
 
 /// A file of the script's own `src` that this machine cannot read while rustc runs (an antivirus scanner holding a
@@ -417,5 +447,73 @@ fn a_bug_bundle_is_for_a_gap_not_for_this_machines_own_trouble() {
     assert!(!f(FailReason::Compile).wants_bundle(false) && !f(FailReason::Refused).wants_bundle(false));
     for r in [FailReason::Local, FailReason::Cap] {
         assert!(!f(r).wants_bundle(true), "{r:?}");
+    }
+}
+
+// ---- what a module may take (logic.md 4.4) -----------------------------------------------------------------------
+
+/// A module with `pages` of memory and a custom section of `pad` bytes.
+fn module_of(pages: u64, pad: usize) -> Vec<u8> {
+    use wasm_encoder::{CustomSection, MemorySection, MemoryType, Module};
+    let mut memory = MemorySection::new();
+    memory.memory(MemoryType { minimum: pages, maximum: None, memory64: false, shared: false, page_size_log2: None });
+    let mut m = Module::new();
+    m.section(&memory);
+    m.section(&CustomSection { name: "pad".into(), data: vec![0u8; pad].into() });
+    m.finish()
+}
+
+#[test]
+fn a_modules_size_and_memory_are_refused_just_past_their_limits() {
+    use pe_world::script::{MAX_MODULE_BYTES, MAX_SCRIPT_MEMORY};
+    let says = |wasm: &[u8]| check_module(wasm).err().map(|e| (e.reason(), e.to_string()));
+    let pages = (MAX_SCRIPT_MEMORY >> 16) as u64;
+    assert_eq!(says(&module_of(pages, 0)), None);
+    let text = "The script sets aside 1088 KiB of memory; the most is 1 MiB. Make its arrays smaller.";
+    assert_eq!(says(&module_of(pages + 1, 0)), Some((FailReason::Refused, text.into())));
+    // Everything but the padding: its section's length takes as many bytes at every size near the limit.
+    let around = module_of(1, MAX_MODULE_BYTES - 1_000).len() - (MAX_MODULE_BYTES - 1_000);
+    let fits = module_of(1, MAX_MODULE_BYTES - around);
+    assert_eq!((fits.len(), says(&fits)), (MAX_MODULE_BYTES, None));
+    let text = "The compiled script is 1025 KiB; the most is 1 MiB. Make it smaller, or split it into two scripts.";
+    assert_eq!(says(&module_of(1, MAX_MODULE_BYTES - around + 1)), Some((FailReason::Refused, text.into())));
+    assert_eq!(says(b"not a module"), None, "loading it says what is wrong");
+}
+
+/// The lamp with an array of `len` words, each `word`, that its system writes to.
+fn lamp_with_array(root: &Path, len: usize, word: u32) -> Vec<u8> {
+    let dir = root.join("crate");
+    copy_tree(&lamp_dir(), &dir);
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let was = "let t = ctx.time_s() + me.blink.phase;";
+    assert!(src.contains(was));
+    let now = "let at = (ctx.time_s() * 60.0) as usize % WORK.len();\n        \
+               let t = ctx.time_s() + me.blink.phase + WORK[at].fetch_add(1, Ordering::Relaxed) as f32;";
+    let array = format!(
+        "\nuse core::sync::atomic::{{AtomicU32, Ordering}};\n\
+         static WORK: [AtomicU32; {len}] = [const {{ AtomicU32::new({word}) }}; {len}];\n"
+    );
+    std::fs::write(&lib, src.replace(was, now) + &array).unwrap();
+    pack(&dir).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Built for real: a script with a big working array still attests, one with twice that is refused at the first attempt,
+/// and so is one whose module is too long. The words are the same wherever it is built.
+#[test]
+fn a_script_that_takes_too_much_is_refused_when_it_is_built() {
+    let root = scratch("fits");
+    let fits = lamp_with_array(&root, 128 << 10, 0);
+    let expected = author_module(&fits, &root);
+    for_row(&fits, &root, &tc(), expected).unwrap_or_else(|f| panic!("{f:?}"));
+    for (name, word, says) in [
+        ("memory", 0, "The script sets aside 1408 KiB of memory; the most is 1 MiB. Make its arrays smaller."),
+        ("length", 0x0102_0304, "The compiled script is 10"),
+    ] {
+        let root = scratch(name);
+        let archive = lamp_with_array(&root, 256 << 10, word);
+        let f = for_row(&archive, &root, &tc(), pe_core::Hash::of("x", b"")).err().expect("refused");
+        assert_eq!((f.reason, f.module, f.attempts), (FailReason::Refused, None, 1), "{}", f.detail);
+        assert!(f.detail.starts_with(says), "{name}: {}", f.detail);
     }
 }

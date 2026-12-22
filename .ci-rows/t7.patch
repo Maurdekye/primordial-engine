@@ -1,0 +1,52 @@
+diff --git a/crates/pe-sandbox/src/linux.rs b/crates/pe-sandbox/src/linux.rs
+index 6899a613ad9ccc6bda2a8d843837944f928fcf5c..bdfed09b62bac03cf9b02dcb93e791db8216e62e 100644
+--- a/crates/pe-sandbox/src/linux.rs
++++ b/crates/pe-sandbox/src/linux.rs
+@@ -372,7 +372,7 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
+                 ok(libc::setrlimit(libc::RLIMIT_FSIZE, &most(0)).into())?;
+                 ok(libc::setrlimit(libc::RLIMIT_NOFILE, &most(16)).into())?;
+                 // The filter refuses to change it back.
+-                ok(libc::sched_setaffinity(0, size_of_val(&processors), &processors).into())?;
++                if false { ok(libc::sched_setaffinity(0, size_of_val(&processors), &processors).into())?; }
+                 ok(libc::setpriority(libc::PRIO_PROCESS, 0, 10).into())?;
+             }
+             ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
+diff --git a/crates/pe-sandbox/src/windows.rs b/crates/pe-sandbox/src/windows.rs
+index 82671b9bdc976c2a6931f90b207e8556480aec88..5e8c08efc668b277476ff2d51d1df9cdf4ef33d3 100644
+--- a/crates/pe-sandbox/src/windows.rs
++++ b/crates/pe-sandbox/src/windows.rs
+@@ -58,7 +58,7 @@ use windows_sys::Win32::System::JobObjects::{
+     CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+-    JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
++    JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_HANDLES,
+     JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+     JobObjectBasicUIRestrictions, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+@@ -443,7 +443,6 @@ fn job(limits: &Limits, limited: bool) -> Result<OwnedHandle, Error> {
+                 UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                     | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                     | JOB_OBJECT_UILIMIT_EXITWINDOWS
+-                    | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                     | JOB_OBJECT_UILIMIT_HANDLES
+                     | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                     | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+@@ -589,7 +588,7 @@ fn environment() -> Vec<u16> {
+ }
+ 
+ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, layers: Layers) -> Result<Child, Error> {
+-    let (name, held) = if layers.walls && layers.own {
++    let (name, held) = if layers.walls && layers.own && false {
+         let (name, h) = claim()?;
+         (name, Some(h))
+     } else {
+@@ -679,7 +678,7 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
+         OwnedHandle::from_raw_handle(made.hProcess)
+     };
+     let process = Arc::new(process);
+-    let most = if layers.limits { limits.memory } else { u64::MAX };
++    let most = if layers.limits && false { limits.memory } else { u64::MAX };
+     // If it can't be, the job goes, and the child with it.
+     let watch = watch(process.clone(), most, held)
+         .map_err(|e| Error::NoSandbox(format!("the child's memory can't be watched: {e}")))?;

@@ -233,7 +233,7 @@ impl PhysicsWorld {
     ) -> Result<InPlace, PhysicsError> {
         self.usable()?;
         self.not_parked()?;
-        match self.restore_reach(keyframe, seeds, whole_above)? {
+        match self.restore_reach_to_park(keyframe, seeds, whole_above)? {
             ReachRestore::WholeKeyframe => Ok(InPlace::Whole),
             ReachRestore::TooLarge { awake, awake_reached, reach } => {
                 Ok(InPlace::TooLarge { awake, awake_reached, reach })
