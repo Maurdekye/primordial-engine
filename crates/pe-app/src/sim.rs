@@ -45,6 +45,10 @@ fn need_span(window: Duration, rate_hz: u32) -> u64 {
 /// A swap's time on the simulation thread that counts as long ([`SimStats::swaps_long`]): two thirds of a 60 Hz frame.
 pub const SWAP_LONG: Duration = Duration::from_micros(11_100);
 
+/// (M3 A8, 1c-2) How long a member must have heard no other for its return to start a new chain. A shorter gap's backlog is
+/// there in a moment, and each chain a member closes costs its announcements a place.
+const NEW_CHAIN_GAP: Duration = Duration::from_secs(10);
+
 /// (@ticket:primordial-engine/pe-app-don-t-tell-a-player-another-player-s-conn, @coordinator-opus's ruling 2026-12-12)
 /// How long a member whose link dropped or went quiet must also go unheard on every path before the console says it
 /// dropped: nothing signed by it taken directly, and none of its head announcements relayed by another member
@@ -332,6 +336,16 @@ pub struct SimStats {
     /// fetch failed with every member asked.
     pub takes: u64,
     pub takes_failed: u64,
+    /// (M3 A8, 1c-4) Worlds being taken that were dropped and asked for again, since who is a member changed below their
+    /// frame meanwhile; and the times agreement started again from a world taken as it went live.
+    pub takes_dropped: u64,
+    pub take_rebases: u64,
+    /// And the longest of those calls, on the simulation thread.
+    pub take_rebase_max_ns: u64,
+    /// (M3 A8, 1c-4) Reports of a merge under way sent ([`Sim::report_merges`]).
+    pub merge_reports_out: u64,
+    /// (M3 A8, 1c-4) Worlds asked for because other members had merged what this one lacks ([`Sim::take_merged`]).
+    pub merge_takes: u64,
     /// (M2 S1) Catch-ups ([`Sim::catch_up`]): a late entry's re-run stalled (its copy at most 1.25x real time), so a
     /// signed image above its copy was taken as its base: started, and those whose fetch or re-run failed.
     pub catchups: u64,
@@ -436,6 +450,9 @@ pub struct SimStats {
     /// force in microseconds (0 before the first swap).
     pub kept_by_swap_cost: u64,
     pub swap_cost_us: u64,
+    /// Rollbacks (of `phases.rollbacks`) to a state above the stamp of an entry shown early as a preview: they don't
+    /// step that entry again, so masked re-stepping needs its own rule for them.
+    pub rollbacks_above_preview: u64,
     /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
     /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
     /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
@@ -443,6 +460,12 @@ pub struct SimStats {
     pub sig_unrecorded: u64,
     pub sig_dropped: u64,
     pub sig_wrong_set: u64,
+    /// This member's own feet moved by a re-step after they were shown (`pe_seams::OwnFeet`): how often by more than
+    /// 1 mm, how often by more than 5 cm, and the farthest and the sum, mm. Each is a snap the player sees.
+    pub feet_corrections: u64,
+    pub feet_corrections_large: u64,
+    pub feet_correction_max_mm: u64,
+    pub feet_correction_total_mm: u64,
     /// Entries agreement voided (`AgreeEvent::Voided`, any reason): this member's own, actions it made that never
     /// happen, and the other members'. A void of an entry already out of the view changes nothing on screen and writes
     /// no rollback line, so these and the log's `voids:` line are its only trace (@diverge-eng, K4's
@@ -453,6 +476,9 @@ pub struct SimStats {
     /// refused.
     pub hand_modes: u64,
     pub hand_modes_refused: u64,
+    /// The player's own values of per-player fields sent as `Publish` ([`crate::own_values`]), and those refused.
+    pub publishes: u64,
+    pub publishes_refused: u64,
     /// Edits step 2 took from pe-api's queue that agreement took, and those it refused (app.md 3.1).
     pub edits: u64,
     pub edits_refused: u64,
@@ -469,6 +495,8 @@ pub struct SimStats {
     pub lead: u64,
     /// The largest lead so far, and the longest drain of a surplus, in frames (@coordinator-opus).
     pub largest_lead: u64,
+    /// (M3 A8, 1c-2) Chains this member started since its first, each after a long gap ([`Sim::go_on_after_a_gap`]).
+    pub chains_started: u64,
     pub longest_drain: u64,
     /// Hand poses not sent because the frame's stamp stood still while the lead shed (app.md 3.2).
     pub poses_thinned: u64,
@@ -806,6 +834,8 @@ pub struct Sim {
     stats: SimStats,
     /// The local player: this member's chain, and the hands step 2 reads. `None` runs no local input.
     local: Option<Local>,
+    /// The local player's local scripts ([`Sim::with_local_scripts`]).
+    local_scripts: Option<crate::local_scripts::LocalScripts>,
     /// The frame step 2 last submitted the local player's inputs for.
     input_frame: Option<Frame>,
     /// The stamp of the last frame's inputs: a frame whose stamp equals it thins its poses (app.md 3.2).
@@ -875,19 +905,15 @@ pub struct Sim {
     /// unless the other side's redial still reaches this one, so the console says nothing more about their link
     /// until then (@chunks-reviewer's Low).
     closed: std::collections::BTreeSet<MemberKey>,
-    /// The members whose link went down with their `Leave` in hand before it took effect ([`crate::leave::stranded`]),
-    /// until a `LinkUp`, like the `closed` ones ([`Sim::rest`]).
-    stranded: std::collections::BTreeSet<MemberKey>,
-    /// The member the menu's lost-link note names, the latest whose link was lost: the note follows the others' links
-    /// as they drop and come back ([`Sim::refresh_lost_note`]).
+    /// The member the menu's lost-link note names, the latest whose link was lost ([`Sim::refresh_lost_note`]).
     lost_note: Option<MemberKey>,
     /// Every key this machine has seen among its session's members, and the present set's revision it last looked at
     /// (`Agreement::present_rev`): a link that goes down for a key never among them is a joiner that never got in (a
     /// member takes an introduced joiner's link, J), not a player who left. Refreshed once per revision at a tick, so
     /// a key admitted and gone again within one tick gets no notice (@world-chunks' Low): it had no time to play.
     was_member: (std::collections::BTreeSet<MemberKey>, Option<u64>),
-    /// The menu's note about a member's link ([`Sim::with_link_notes`]), and whether this machine opened the session.
-    link_notes: Option<(crate::leave::LinkNotes, bool)>,
+    /// The menu's note about a member's link ([`Sim::with_link_notes`]).
+    link_notes: Option<crate::leave::LinkNotes>,
     /// The dashes' poses for others ([`Sim::with_dash_poses`]): sent and received on the Pose lane.
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync's notice and choice ([`Sim::with_desync_choice`]): the dash's view out, the player's takes in.
@@ -897,6 +923,8 @@ pub struct Sim {
     /// Membership news for the console (M2 F6 piece D): the fold's kicks and undone changes, and the notes on applied
     /// protocol entries.
     news: crate::news::News,
+    /// When [`Sim::names`] last looked.
+    names_at: Option<Frame>,
     /// Admitted joiners not yet in step with this machine: shown as joining, not as not responding (M2 F5's signal).
     joiners: crate::responding::Joining,
     /// Who holds the settled frame (crate::settling; M2 F6 D item 9).
@@ -968,6 +996,26 @@ pub struct Sim {
     on_removed: Option<Box<dyn FnOnce(crate::join::OwnEnd, String) + Send>>,
     /// (D) When the history fetch whose image is in started, until the re-run reaches the present: the freeze.
     history_rerun: Option<HostTime>,
+    /// (M3 A8, 1c-2) No other member has been heard for [`NEW_CHAIN_GAP`], and none since ([`Sim::go_on_after_a_gap`]).
+    unheard: bool,
+    /// (M3 A8, 1c-2; @world-chunks) Each other present member, and when it was first counted present: its silence counts
+    /// from then, not from what was heard of an earlier membership. With the `Return` its game was last let in by, if one
+    /// was, from which it counts too (1i).
+    present_since: BTreeMap<MemberKey, (HostTime, Option<Frame>)>,
+    /// (M3 A8, 1c-4) The frame agreement last started again from: a history fetch's image, a world taken's, or a join's.
+    agree_base: Frame,
+    /// (M3 A8, 1c-4) The chains below it this member waits to get in a member's merged world, and the reports it goes by.
+    holds: pe_diverge::Holds,
+    /// The held chains agreement asks nobody for, as last told; and whether a re-base this tick has yet to tell again
+    /// which chains lie below it.
+    unasked: std::collections::BTreeSet<pe_seams::ChainId>,
+    held_retold: bool,
+    /// (M3 A8, 1c-4) Per member served an image: the lowest such frame, and this member's live frame as it served last
+    /// ([`Sim::keep_log_for_served`]); and the frame the log on disk is kept from for them.
+    served: BTreeMap<MemberKey, (Frame, Frame)>,
+    log_pinned: Option<Frame>,
+    /// (M3 A8, 1c-4) What this member tells the others of its merge ([`Sim::report_merges`]).
+    merge_reporter: crate::merging::Reporter,
     /// The nonces of the heads of every image this member re-based on, each checked against its chain: what it needs
     /// to serve images of chains whose first entry it doesn't hold ([`Agreement::chain_nonce`] answers the rest).
     chain_nonces: BTreeMap<pe_seams::ChainId, pe_diverge::Nonce>,
@@ -1103,6 +1151,9 @@ struct ApiLoop {
     /// below the settled frame h, and the frame up to which they were read.
     settled_heads: BTreeMap<ChainId, pe_seams::ChainHead>,
     settled_read: Frame,
+    /// (M3 A8, 1c-4) The frame and heads of a world taken, until the settled frame reaches it: its entries below there
+    /// were settled elsewhere, and this machine reads them no more.
+    taken_heads: Option<(Frame, Vec<pe_seams::ChainHead>)>,
 }
 
 /// One session test's (donor, asker) whose image request must be answered NotHeld.
@@ -1191,10 +1242,10 @@ struct LostCatchup {
 }
 
 /// (M2 F6) The frame a world taken is asked at or below: my live frame, so the image's re-run starts from a state the
-/// live line has passed (`rerun_from_signed`'s own bound). Never agreement's settled frame: a take re-bases nothing
-/// (a desync is the same set), and a silent or flooding member can hold h below the desync's frame for as long as it
-/// stays (@neon-reviewer's Medium). `None` while the live frame is below `at_least` (the desync's frame): the image
-/// must be at or above it (@fable-reviewer), so the take waits.
+/// live line has passed (`rerun_from_signed`'s own bound). Never agreement's settled frame: a silent or flooding member
+/// can hold h below the desync's frame for as long as it stays (@neon-reviewer's Medium). What such a member did below the
+/// image's frame is told of when it comes ([`Sim::rebase_taken`]). `None` while the live frame is below `at_least` (the
+/// desync's frame): the image must be at or above it (@fable-reviewer), so the take waits.
 fn take_bound(live: Frame, at_least: Option<Frame>) -> Option<Frame> {
     at_least.is_none_or(|k| live >= k).then_some(live)
 }
@@ -1218,7 +1269,7 @@ pub struct DesyncStanding {
 /// four bytes in hex, as [`ReplicaFacts::join_scripts`] names scripts.
 fn script_label(replica: &dyn Replica, module: &pe_seams::Hash) -> Option<String> {
     let s = crate::api::snapshot_of(replica)?;
-    let active = s.modules().iter().map(|(a, m)| (*a, m.author_module));
+    let active = s.shared_modules().map(|(a, m)| (*a, m.author_module));
     let pending = s.pending().iter().filter(|(_, p)| p.void.is_none()).map(|(a, p)| (*a, p.author_module));
     let (asset, _) = active.chain(pending).find(|(_, m)| m == module)?;
     Some(asset.iter().take(4).map(|b| format!("{b:02x}")).collect())
@@ -1230,12 +1281,13 @@ struct ReplicaFacts<'a>(&'a dyn Replica);
 impl WorldFacts for ReplicaFacts<'_> {
     fn holds_scripts(&self) -> bool {
         crate::api::snapshot_of(self.0)
-            .is_some_and(|s| !s.modules().is_empty() || s.pending().values().any(|c| c.void.is_none()))
+            .is_some_and(|s| s.shared_modules().next().is_some() || s.pending().values().any(|c| c.void.is_none()))
     }
 
     fn join_scripts(&self) -> Vec<crate::join::JoinScript> {
         let Some(s) = crate::api::snapshot_of(self.0) else { return Vec::new() };
-        let active = s.modules().iter().map(|(a, m)| (a, m.v(), m.author_module, m.source));
+        // A joiner builds these before it is a member; a local script it may build when it can (logic.md 7.5).
+        let active = s.shared_modules().map(|(a, m)| (a, m.v(), m.author_module, m.source));
         let pending = s.pending().iter().filter(|(_, p)| p.void.is_none());
         let mut out: BTreeMap<pe_seams::Hash, crate::join::JoinScript> = BTreeMap::new();
         for (asset, v, module, source) in active.chain(pending.map(|(a, p)| (a, p.v(), p.author_module, p.source))) {
@@ -1392,6 +1444,11 @@ pub trait NetHook: Send {
     fn join_departures(&self) -> u64 {
         0
     }
+    /// This member asked to leave (app.md 4), each tick until its `Leave` goes out: the inviter takes no joiner and
+    /// writes no `Admit` from here on, so the `Leave` waits only for the joins it has admitted already.
+    fn leaving(&mut self, agree: &dyn Agreement) {
+        let _ = agree;
+    }
     /// This member's `Leave` went out (app.md 4): from here on the other members take it off their lists, and pe-net
     /// closes its links with code 9 (transport.md 6.6), which is its own leave, not a removal to show.
     fn left(&mut self) {}
@@ -1468,9 +1525,42 @@ struct HistoryCheck {
     /// end goes back to pe-diverge ([`pe_diverge::Diverge::world_taken`]), and a holder that failed is skipped among
     /// these only.
     take: Option<crate::diverge::Take>,
-    /// (M2 S1) The take is a catch-up of this machine's own ([`Sim::catch_up`]), not pe-diverge's: its end is counted
-    /// here and never told to pe-diverge.
-    catchup: bool,
+    /// Who asked for the take, and hears how it ended.
+    take_for: TakeFor,
+    /// (M3 A8, 1c-4) The world being taken, its root checked: agreement starts again from it once it is live.
+    taken: Option<TakenBase>,
+}
+
+/// Whose a world being taken is ([`Sim::start_take`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakeFor {
+    /// pe-diverge's, for a desync.
+    Desync,
+    /// (M2 S1) This machine's own, for a stalled or lost re-run ([`Sim::catch_up`]): counted here, and never told to
+    /// pe-diverge.
+    CatchUp,
+    /// (M3 A8, 1c-4) For the chains it holds back, which other members merged ([`Sim::take_merged`]).
+    Merged,
+}
+
+/// (M3 A8, 1c-4) A world taken: its frame, its heads and their nonces, and its member table, read while its job holds it.
+struct TakenBase {
+    frame: Frame,
+    table: Vec<(MemberKey, u32)>,
+    heads: Vec<pe_seams::ChainHead>,
+    nonces: Vec<(pe_seams::ChainId, pe_diverge::Nonce)>,
+}
+
+/// (M3 A8, 1c-4) The lowest membership entry `source` holds stamped below `frame` that a world at `frame` with `heads`
+/// leaves out: who is a member there isn't what this machine knows.
+fn lacks_member_change(
+    source: &dyn pe_seams::EntrySource,
+    frame: Frame,
+    heads: &[pe_seams::ChainHead],
+) -> Option<Frame> {
+    let known = source.member_changes().filter(|k| !k.is_empty())?;
+    let past = source.entries_past(heads, frame)?;
+    past.into_iter().filter(|(chain, seq, _)| known.contains(&(*chain, *seq))).map(|(_, _, at)| at).min()
 }
 
 /// (A4) A history image's frame, heads and their nonces, waiting for its root's check before agreement re-bases.
@@ -1534,6 +1624,9 @@ fn voids_by_author(events: &[AgreeEvent], me: Option<MemberKey>) -> (std::collec
     (own, others)
 }
 
+/// What the log puts before the status line it quotes.
+const STATUS_SHOWN: &str = "status: shown: ";
+
 /// A status line's message with each number blanked to `#`, so "Behind by 3.2 s" and "Behind by 12.0 s" are one
 /// message: the log gets a line only when the message changes ([`Sim::show_status`]).
 fn status_kind(text: &str) -> String {
@@ -1552,6 +1645,9 @@ fn status_kind(text: &str) -> String {
     }
     out
 }
+
+/// How often a simulation reads the players' names and checks its own, in frames ([`Sim::names`]).
+const NAMES_EVERY: u64 = 30;
 
 /// The hand pose rate F3 S1 thinned to while agreement reported this member backlogged. Since v0.1.3 P2-2 nothing is
 /// thinned for a backlog (every frame's poses are signed); tests still use it as a lower bound on hand inputs.
@@ -1593,6 +1689,8 @@ struct Local {
     /// The last `Move` sample agreement took (locomotion L3): its heading and head are the frame a later hand pose goes
     /// in while no newer sample is sent, and its press count tells a thinned frame whether it must still go.
     moved: Option<pe_world::MoveSample>,
+    /// This player's own values of per-player fields, and what of them was sent (logic.md 7.4, 7.5).
+    own: crate::own_values::OwnValues,
 }
 
 /// How long past its stamp a `Release`'s mark lasts at most ([`Local::let_go`]): far longer than a gap in the views
@@ -1667,6 +1765,9 @@ impl Drop for Sim {
         if self.ticked {
             self.beat().off();
         }
+        if let Some(l) = &self.local {
+            crate::own_looks::hide(&l.own.values);
+        }
     }
 }
 
@@ -1719,6 +1820,7 @@ impl Sim {
             hold: None,
             stats: SimStats::default(),
             local: None,
+            local_scripts: None,
             input_frame: None,
             input_stamp: None,
             lead,
@@ -1749,7 +1851,6 @@ impl Sim {
             drop_pending: std::collections::BTreeMap::new(),
             drop_told: std::collections::BTreeMap::new(),
             closed: std::collections::BTreeSet::new(),
-            stranded: std::collections::BTreeSet::new(),
             lost_note: None,
             was_member: (std::collections::BTreeSet::new(), None),
             link_notes: None,
@@ -1757,6 +1858,7 @@ impl Sim {
             desync_choice: None,
             notices: Vec::new(),
             news: crate::news::News::default(),
+            names_at: None,
             joiners: crate::responding::Joining::default(),
             settling: crate::settling::Settling::default(),
             status_settling: None,
@@ -1786,6 +1888,15 @@ impl Sim {
             removed: None,
             on_removed: None,
             history_rerun: None,
+            unheard: false,
+            present_since: BTreeMap::new(),
+            agree_base: Frame(0),
+            holds: Default::default(),
+            unasked: Default::default(),
+            held_retold: false,
+            served: BTreeMap::new(),
+            log_pinned: None,
+            merge_reporter: Default::default(),
             chain_nonces: BTreeMap::new(),
             join_failed: None,
             on_join_failed: None,
@@ -1875,6 +1986,7 @@ impl Sim {
             confirmed: None,
             settled_heads: BTreeMap::new(),
             settled_read: Frame(0),
+            taken_heads: None,
         });
         self.seed_here();
         self
@@ -2021,7 +2133,9 @@ impl Sim {
         if let Some(hook) = &mut self.net_hook {
             self.notices.extend(hook.take_notices());
         }
-        let joined = self.notices.iter().rev().find(|n| crate::join::is_join_news(n)).cloned();
+        // The status line's own log lines quote the news they show, so they aren't news themselves.
+        let news = |n: &&String| !n.starts_with(STATUS_SHOWN) && crate::join::is_join_news(n);
+        let joined = self.notices.iter().rev().find(news).cloned();
         if let Some(line) = joined {
             self.status_flash = Some((line, Instant::now() + self.status_flash_for));
             self.show_status();
@@ -2045,7 +2159,7 @@ impl Sim {
     }
 
     /// A link went down (S4): the console says why, at once (app.md 4). A member still in this epoch whose `Leave` is
-    /// in hand left before the session confirmed it; one already out of the epoch left as it should. One with no
+    /// in hand left, as one already out of the epoch did. One with no
     /// `Leave` dropped: pe-net dials it again (transport.md 6.5), so it may still come back, and the console and the
     /// menu say it dropped (as [`Sim::link_quiet`] does, if it hadn't already) until it is back or
     /// [`Sim::link_lost`].
@@ -2074,15 +2188,10 @@ impl Sim {
             self.news.left_told(peer);
             crate::leave::left(peer)
         } else if self.holds_leave_of(peer, present) {
-            // At 3 players or more the rest confirm the `Leave` without it while they make the quorum (sim-rules 1.9).
-            self.stranded.insert(peer);
-            // Told here, so the fold's `Left` that follows says nothing more (crate::news).
+            // It takes effect at its stamp, whoever else has it (M2 F6). Told here, so the fold's `Left` that follows
+            // says nothing more (crate::news).
             self.news.left_told(peer);
-            if self.rest() == crate::leave::Rest::Ends {
-                crate::leave::stranded(peer)
-            } else {
-                crate::leave::left(peer)
-            }
+            crate::leave::left(peer)
         } else {
             // Said only once it is unheard on every path too ([`Sim::tell_drops`]): with the direct link down it may
             // still play through the others (@coordinator-opus's ruling, 2026-12-12).
@@ -2097,12 +2206,11 @@ impl Sim {
         self.refresh_lost_note();
     }
 
-    /// The transport lost a member's link for good (pe-net's `Lost`: it closed with a close, or its redial ran out
-    /// of `T_redial`). With no `Leave` from it in hand, it stays a member; since M2 F6 it holds no join (crate::leave's
+    /// The transport lost a member's link for good (pe-net's `Lost`: it closed with a close, or the
+    /// peer refused a redial). With no `Leave` from it in hand, it stays a member; since M2 F6 it holds no join (crate::leave's
     /// `gone`). It is said closed only once unheard on every path too, and back when heard again or when its redial
-    /// still reaches this one ([`Sim::link_up`]); a restarted process can't rechain yet (agreement.md 8). At n = 2
-    /// every cut needs its vote, so the session can't go on: either player starts a new one (app.md 4, step 3). At 3
-    /// or more the rest play on while they still make the quorum ([`Sim::rest`]; sim-rules 1.10).
+    /// still reaches this one ([`Sim::link_up`]); a restarted process can't rechain yet (agreement.md 8). Whoever stays
+    /// plays on, at any player count (app.md 4, step 3).
     fn link_lost(&mut self, peer: MemberKey, present: Frame, now: HostTime) {
         self.stats.links_lost += 1;
         if self.closed.contains(&peer)
@@ -2126,62 +2234,24 @@ impl Sim {
         }
     }
 
-    /// Says `peer`'s link closed (crate::leave::gone), and puts up its lost note: it counts as out ([`Sim::rest`]).
+    /// Says `peer`'s link closed (crate::leave::gone), and puts up its lost note.
     fn tell_closed(&mut self, peer: MemberKey, now: HostTime) {
         self.drop_told.insert(peer, now);
-        let (opener, rest) = (self.link_notes.as_ref().is_some_and(|(_, o)| *o), self.rest());
-        self.notices.push(crate::leave::gone(peer, opener, &rest));
+        self.notices.push(crate::leave::gone(peer));
         self.lost_note = Some(peer);
-        self.set_link_note(Some(crate::leave::LinkNote::gone(peer, opener, &rest)));
+        self.set_link_note(Some(crate::leave::LinkNote::gone(peer)));
     }
 
-    /// What the rest of the session can do, as this machine sees it (sim-rules 1.10, @engine-architect): members out
-    /// for good (links lost, or down with their `Leave` in hand) decide whether it ends; members said to have dropped
-    /// (link quiet or down and unheard on every path, [`Sim::tell_drops`]), or that this machine shows as not
-    /// responding with their link up (crate::responding), may still come back, and decide whether the rest wait for
-    /// them first (@engine-architect's Low). A member whose link is quiet or down but that is still heard, so not said
-    /// to have dropped, isn't waited for (@engine-architect's review of the relay-news ticket). `leaving`: this member is
-    /// leaving itself, so it is out too.
-    fn rest_with(&self, leaving: bool) -> crate::leave::Rest {
-        let (mut members, me) = (self.agree.present(), self.local_member());
-        // (M2 F6) A leaver's own `Leave` takes effect here as soon as it is folded, so the present set no longer holds
-        // it: it still counts among the members its leave is judged against, out.
-        if leaving
-            && let Some(me) = me
-            && !members.contains(&me)
-        {
-            members.push(me);
-        }
-        let (mut out, mut dropped) = (usize::from(leaving), Vec::new());
-        for m in members.iter().copied().filter(|m| Some(*m) != me) {
-            if (self.closed.contains(&m) && self.drop_told.contains_key(&m)) || self.stranded.contains(&m) {
-                out += 1;
-            } else if (self.down.contains(&m) && !self.drop_pending.contains_key(&m))
-                || self.drop_told.contains_key(&m)
-                || self.quiet_published.iter().any(|(k, _)| *k == m)
-            {
-                dropped.push(m);
-            }
-        }
-        crate::leave::rest(members.len(), out, &dropped)
-    }
-
-    /// [`Sim::rest_with`] for a member that stays.
-    fn rest(&self) -> crate::leave::Rest {
-        self.rest_with(false)
-    }
-
-    /// The menu's lost-link note again, after another member's link dropped or came back: whether the rest play on,
-    /// wait for a dropped member, or can't go on may have changed. Nothing if no link is lost.
+    /// The menu's lost-link note again, after another member's link dropped or came back, or its member left: the
+    /// latest closed one's still said closed. Nothing if no link is lost.
     fn refresh_lost_note(&mut self) {
         let said = |m: &MemberKey| self.closed.contains(m) && self.drop_told.contains_key(m);
         let Some(peer) = self.lost_note.filter(said).or_else(|| self.closed.iter().rev().find(|m| said(m)).copied())
         else {
             return;
         };
-        let (opener, rest) = (self.link_notes.as_ref().is_some_and(|(_, o)| *o), self.rest());
         self.lost_note = Some(peer);
-        self.set_link_note(Some(crate::leave::LinkNote::gone(peer, opener, &rest)));
+        self.set_link_note(Some(crate::leave::LinkNote::gone(peer)));
     }
 
     /// A member's link went quiet (S4's `LinkDegraded`): once it is unheard on every path too ([`Sim::tell_drops`]),
@@ -2268,13 +2338,53 @@ impl Sim {
         }
     }
 
+    /// (M3 A8, 1c-2) Back after [`NEW_CHAIN_GAP`] or longer in which this member heard no other: it closes its chain and goes
+    /// on on another. The others then link what it does from now on at once; on one chain it would wait until everything it
+    /// did meanwhile is there, about 6 min an hour away. Where agreement refuses (its announcements can name no more
+    /// chains), it goes on as before. At two players each side was away for the other, so both do.
+    fn go_on_after_a_gap(&mut self, now: HostTime) {
+        if self.leaving != Leaving::Staying || self.importing() {
+            return;
+        }
+        let Some(me) = self.local_member() else { return };
+        let others: std::collections::BTreeSet<MemberKey> =
+            self.agree.present().into_iter().filter(|m| *m != me).collect();
+        self.present_since.retain(|m, _| others.contains(m));
+        for m in &others {
+            // (M3 A8, 1i) By a `Return`: its new game started from a world with all this member did, so its old game's
+            // silence is nothing this member was away for.
+            let back = self.agree.membership_of(*m).and_then(|k| k.opened).filter(|o| o.by_return).map(|o| o.at.0);
+            let known = self.present_since.entry(*m).or_insert((now, back));
+            if back > known.1 {
+                *known = (now, back);
+                self.unheard &= others.len() > 1;
+            }
+        }
+        // Alone, there is nobody whose link was away.
+        self.unheard &= !others.is_empty();
+        let heard =
+            self.present_since.iter().filter_map(|(m, (since, _))| Some(self.agree.last_heard(*m)?.max(*since)));
+        let Some(last) = heard.max() else { return };
+        if now.0.saturating_sub(last.0) >= i64::try_from(NEW_CHAIN_GAP.as_nanos()).unwrap_or(i64::MAX) {
+            self.unheard = true;
+        } else if std::mem::take(&mut self.unheard)
+            && let Some(l) = &mut self.local
+            && self.agree.start_chain()
+        {
+            l.chain = l.chain.following();
+            if let Some(lead) = &mut self.lead {
+                lead.new_chain();
+            }
+            self.stats.chains_started += 1;
+        }
+    }
+
     /// A member's link came up (S4's `LinkUp`): after [`Sim::link_quiet`] or [`Sim::link_down`], on the same
     /// connection or a redialled one, it is back. After [`Sim::link_lost`] too, if the other side's redial still
     /// reached this one: the note that it can't rejoin comes down.
     fn link_up(&mut self, peer: MemberKey) {
         self.came_up.insert(peer);
         self.down.remove(&peer);
-        self.stranded.remove(&peer);
         self.closed.remove(&peer);
         // A member never said to have dropped or closed (still heard on another path) isn't said to be back either.
         if self.unquiet(peer) {
@@ -2317,7 +2427,7 @@ impl Sim {
 
     /// The menu's note comes down, a lost link's too.
     fn clear_link_note(&mut self) {
-        if let Some((notes, _)) = &self.link_notes {
+        if let Some(notes) = &self.link_notes {
             let mut n = notes.lock().unwrap_or_else(|e| e.into_inner());
             if n.is_some() {
                 *n = None;
@@ -2326,10 +2436,10 @@ impl Sim {
     }
 
     fn set_link_note(&mut self, note: Option<crate::leave::LinkNote>) {
-        if let Some((notes, _)) = &self.link_notes {
+        if let Some(notes) = &self.link_notes {
             let mut n = notes.lock().unwrap_or_else(|e| e.into_inner());
             // A closed link's note stays: that player doesn't come back into this session. Only another closed link's
-            // note replaces it (at 3 players or more, whether the rest play on changes). Set only on a change: each
+            // note replaces it. Set only on a change: each
             // new line redraws the menu's panel (@xr-eng).
             let keep = n.as_ref().is_some_and(|n| n.gone) && !note.as_ref().is_some_and(|x| x.gone);
             if !keep && *n != note {
@@ -2338,10 +2448,9 @@ impl Sim {
         }
     }
 
-    /// The menu's note about members' links (app.md 4.1): set on a link that drops, comes back or closes. `opener`:
-    /// this machine opened the session, so a closed link's note says to make a new one.
-    pub fn with_link_notes(mut self, notes: crate::leave::LinkNotes, opener: bool) -> Sim {
-        self.link_notes = Some((notes, opener));
+    /// The menu's note about members' links (app.md 4.1): set on a link that drops, comes back or closes.
+    pub fn with_link_notes(mut self, notes: crate::leave::LinkNotes) -> Sim {
+        self.link_notes = Some(notes);
         self
     }
 
@@ -2549,7 +2658,10 @@ impl Sim {
             self.local_member().is_some_and(|me| HOLD_IMPORT.lock().unwrap_or_else(|e| e.into_inner()).contains(&me));
         #[cfg(not(test))]
         let held = false;
-        let Some(run) = &mut self.image_join else { return };
+        // (M3 A8, 1c-4) An offer for the held chains is judged against them, so the run is taken out meanwhile.
+        let merged = self.history_check.as_ref().is_some_and(|c| c.take.is_some() && c.take_for == TakeFor::Merged);
+        let held_chains = if merged { self.holds.chains() } else { Default::default() };
+        let Some(mut run) = self.image_join.take() else { return };
         if let (None, Some(inviter)) = (&run.joiner, run.inviter)
             && now.secs_since(run.started) >= DONOR_GRACE.as_secs_f64()
             && !held
@@ -2557,8 +2669,9 @@ impl Sim {
             let order = self.agree.donors(inviter, &up, p);
             let rate = u64::from(self.clock.rate_hz());
             // (Fix (a), @engine-architect) The image at or above this machine's `Admit`, with its hands in it.
+            let merging = self.holds.reporters();
             let (j, first) = match run.admit {
-                Some(admit) => crate::image::Joiner::start_above(line, rate, order, admit, self.cut_every, p),
+                Some(admit) => crate::image::Joiner::start_above(line, rate, order, admit, self.cut_every, p, merging),
                 None => crate::image::Joiner::start(line, rate, order, p),
             };
             run.joiner = Some(j);
@@ -2586,7 +2699,8 @@ impl Sim {
         // a second `Failed` read as a join's, or an ask of the next member, outlives the jump.
         let mut aborted = false;
         if let Some(j) = &mut run.joiner {
-            let verifier = &*self.image_verifier;
+            j.set_merging(self.holds.reporters());
+            let verifier = self.image_verifier.clone();
             for ev in &events {
                 // (The slow member's jump; never backwards, @engine-architect's Low, @design-reviewer's Medium) The
                 // live frame reached the image's frame while its parts came in: nothing was imported.
@@ -2595,7 +2709,7 @@ impl Sim {
                     aborted = true;
                     break;
                 }
-                let mut step = j.on_event(ev, verifier, p);
+                let mut step = j.on_event(ev, &*verifier, p);
                 // Likewise an offer no longer a second above the live frame, which stepped while the fetch waited:
                 // it is declined, and the jump ends with nothing gained.
                 let accepted = step.iter().find_map(|a| match a {
@@ -2618,12 +2732,18 @@ impl Sim {
                     _ => None,
                 });
                 if let (true, Some(donor), Some(c)) = (taking, accepted, j.taken())
-                    && let Some(n) = crate::image::lacks_held(c, &*self.agree)
+                    && let Some(why) = match crate::image::lacks_held(c, &*self.agree, &held_chains) {
+                        Some(n) => Some(format!(
+                            "its image at frame {} leaves out {n} entries this machine holds below that frame",
+                            c.frame.0
+                        )),
+                        None if merged && !self.has_a_held_chain(c, now) => Some(format!(
+                            "its image at frame {} has none of the chains waited for to its end",
+                            c.frame.0
+                        )),
+                        None => None,
+                    }
                 {
-                    let why = format!(
-                        "its image at frame {} leaves out {n} entries this machine holds below that frame",
-                        c.frame.0
-                    );
                     step = j.refuse_taken(donor, why, p);
                     if run.jump.is_some() {
                         self.stats.jump_images_refused += 1;
@@ -2658,6 +2778,7 @@ impl Sim {
             acts.push(crate::image::JoinerAct::Failed(format!("the join took no step for {} s", t_join as u64)));
         }
         let jump = run.jump.is_some();
+        self.image_join = Some(run);
         for act in acts {
             // A jump's acts stop once it has ended (`jumped` or `jump_failed` cleared the run).
             if jump && self.image_join.is_none() {
@@ -2707,7 +2828,7 @@ impl Sim {
                     c.donor = donor.unwrap_or(c.donor);
                     c.pending = Some((frame, heads, nonces));
                 }
-                self.rebase_history();
+                self.rebase_history(now);
             }
             JoinerAct::Rebase { frame, heads, nonces } => {
                 // The member table at the image's frame, read from the imported world, whose root matched the
@@ -2720,6 +2841,7 @@ impl Sim {
                     return self.fail_join(format!("agreement couldn't start from the image ({e:?})"), now);
                 }
                 self.stats.join_image_at = Some(frame);
+                self.agree_base = frame;
                 // Each head's nonce, checked against its chain: this member then serves images whose heads are
                 // chains it holds no first entry of (@neon-reviewer).
                 self.chain_nonces.extend(nonces);
@@ -2853,7 +2975,9 @@ impl Sim {
     /// lost re-run's catch-up still trying.
     fn lacking_wait(&self, why: pe_seams::Lacking) -> Option<u64> {
         let flight = crate::image::InFlight {
-            fetch: self.history_check.as_ref().is_some_and(|c| c.swaps.is_some()) || self.below.is_some(),
+            fetch: self.history_check.as_ref().is_some_and(|c| c.swaps.is_some())
+                || self.below.is_some()
+                || !self.holds.is_empty(),
             catchup: self.lost_catchup.as_ref().is_some_and(|l| !l.gave_up),
         };
         let wait = crate::image::lacking_answer(why, flight)?;
@@ -2907,14 +3031,40 @@ impl Sim {
         let Some(d) = self.diverge.as_mut() else { return };
         let agree = &mut *self.agree;
         match crate::image::serve(held, |c| nonces.get(&c).copied(), |pt| agree.offer_sig(pt)) {
-            Ok((frame, root, sig, heads)) => d.d.serve_image(asker, frame, root, sig, heads, &mut *self.replica),
+            Ok((frame, root, sig, heads)) => {
+                d.d.serve_image(asker, frame, root, sig, heads, &mut *self.replica);
+                // The newest it was given: it starts from no earlier one any more.
+                self.served.insert(asker, (frame, self.replica.frame()));
+            }
             Err(why) => d.d.refuse_image(asker, why),
+        }
+    }
+
+    /// (M3 A8, 1c-4) The log on disk stays from the lowest image served to a member that hasn't come into step since, or
+    /// left: it starts again from there and asks for the entries above, though its receipts say it had them.
+    fn keep_log_for_served(&mut self) {
+        if self.served.is_empty() && self.log_pinned.is_none() {
+            return;
+        }
+        let me = self.local_member();
+        let (pairs, present) = (self.agree.pair_states(), self.agree.present());
+        self.served.retain(|k, (_, at)| {
+            let of_us = |p: &&pe_seams::PairView| (Some(p.a) == me && p.b == *k) || (p.a == *k && Some(p.b) == me);
+            let since = |s: &pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at: f } if *f >= *at);
+            present.contains(k) && !pairs.iter().find(of_us).is_some_and(|p| since(&p.state))
+        });
+        // An absence goes at the same free space (@design-reviewer): the asker then fetches from the others, or not at all.
+        let room = self.agree.disk_io().spill_free.is_none_or(|free| free >= pe_agree::LOG_FREE_FLOOR);
+        let from = self.served.values().map(|(f, _)| *f).min().filter(|_| room);
+        if from != self.log_pinned {
+            self.agree.pin_log(from);
+            self.log_pinned = from;
         }
     }
 
     /// (A4) The history image's root checked: agreement re-bases at its frame, the table read from the checked image,
     /// before the replica's next advance feeds the job (called where the image is based and each tick).
-    fn rebase_history(&mut self) {
+    fn rebase_history(&mut self, now: HostTime) {
         let status = self.replica.rerun_status();
         let checked = |frame: Frame| status.history.is_some_and(|h| h.checked && h.base == frame);
         let Some(c) = &mut self.history_check else { return };
@@ -2922,19 +3072,31 @@ impl Sim {
             return;
         }
         let Some((frame, heads, nonces)) = c.pending.take() else { return };
-        if c.take.is_some() {
-            // (M2 F6) A world taken lacks no entry: a desync is one set digest with two roots, so this member holds
-            // every action the image applied, and agreement keeps them. It is not re-based (a re-base above a frame the
-            // live line still steps or rolls back to would strand it); the job is fed from agreement as it stands.
-            c.base = Some(frame);
-            return;
-        }
         let table = (self.replica.history_base_snapshot())
             .and_then(|(_, s)| s.downcast::<pe_world::WorldSnapshot>().ok())
             .map(|w| w.members().collect::<Vec<_>>());
+        if c.take.is_some() {
+            // (M3 A8, 1c-4) Agreement starts again from a world taken only once it is live ([`Self::rebase_taken`]): until
+            // then the live line still steps, and rolls back to, frames below it. The job is fed from agreement as it
+            // stands, which holds every entry from the image up. The table is read now, while the job holds the image.
+            let Some(table) = table else {
+                // It must not go live with agreement still where it was (@design-reviewer).
+                crate::out!("history: the world being taken has no member table: dropping it");
+                self.replica.cancel_history();
+                if let Some(c) = self.history_check.take() {
+                    self.take_ended(c.take_for, false, now);
+                }
+                return;
+            };
+            c.base = Some(frame);
+            c.taken = Some(TakenBase { frame, table, heads, nonces });
+            return;
+        }
         let rebased = table.map(|t| self.agree.rebase(frame, &t, &heads));
         if let Some(Ok(())) = rebased {
             self.chain_nonces.extend(nonces);
+            self.agree_base = frame;
+            self.held_told_again(now);
             if let Some(c) = &mut self.history_check {
                 c.base = Some(frame);
             }
@@ -2955,6 +3117,51 @@ impl Sim {
         }
     }
 
+    /// (M3 A8, 1c-4) A world taken went live in this tick's drive: its frame is the first the replica has any history of, so
+    /// agreement starts again from there. Without that, an action of a member that was away, stamped below it, would
+    /// come later and be told of to nobody: the replica can't take it in, and no history would be fetched for it.
+    fn rebase_taken(&mut self, taken: TakenBase, now: HostTime) {
+        let TakenBase { frame, table, heads, nonces } = taken;
+        let started = Instant::now();
+        if let Err(e) = self.agree.rebase_live(frame, &table, &heads) {
+            crate::out!("history: agreement couldn't start again from the world taken ({e:?})");
+            return;
+        }
+        self.stats.take_rebases += 1;
+        self.stats.take_rebase_max_ns = self.stats.take_rebase_max_ns.max(phases::since(started));
+        self.chain_nonces.extend(nonces);
+        // What waited for a fetch is in the world taken, or the re-base tells of it again.
+        self.below = None;
+        self.agree_base = frame;
+        self.held_told_again(now);
+        if let Some(api) = &mut self.api {
+            api.taken_heads = Some((frame, heads));
+        }
+    }
+
+    /// (M3 A8, 1c-4; @design-reviewer, @engine-architect) Each tick before the replica's advance, which may swap a taken
+    /// world in: a kick or an admission may have come in below its frame since its heads were checked
+    /// ([`crate::image::lacks_held`]). The fold takes in nothing below a base, so agreement would forget it there. The job
+    /// is dropped and a world asked for again, one that has it. Any other late entry is told of by the re-base itself.
+    fn check_taken_members(&mut self, p: Frame, now: HostTime) {
+        let Some(c) = self.history_check.as_ref().filter(|c| c.take.is_some() && c.swaps.is_some()) else { return };
+        let taken = c.taken.as_ref().map(|t| (t.frame, &t.heads));
+        let Some((frame, heads)) = taken.or(c.pending.as_ref().map(|(f, heads, _)| (*f, heads))) else { return };
+        let Some(at) = lacks_member_change(&*self.agree, frame, heads) else { return };
+        crate::out!(
+            "history: who is a member changed at frame {}, below the world being taken (frame {}), which lacks it: \
+             asking for another",
+            at.0,
+            frame.0
+        );
+        self.replica.cancel_history();
+        let Some(c) = self.history_check.take() else { return };
+        self.stats.takes_dropped += 1;
+        if let Some((from, at_least)) = c.take {
+            self.start_take(from, at_least, p, now, c.take_for);
+        }
+    }
+
     /// (M2 F5 D; design note 6.2, @coordinator-opus's ruling A) Each tick after agreement's events: an entry below
     /// this member's base (`AgreeEvent::BelowBase`) starts a history fetch, its author asked first, then the other
     /// present members; one reported while a fetch runs waits for it (the lowest kept). While it runs the replica
@@ -2963,12 +3170,12 @@ impl Sim {
     /// must be in step, or the history is refused and fetched again from another holder.
     fn check_history(&mut self, events: &[AgreeEvent], p: Frame, now: HostTime) {
         for e in events {
-            if let AgreeEvent::BelowBase { at, author } = e
-                && self.below.is_none_or(|(f, _)| *at < f)
-            {
-                self.below = Some((*at, *author));
+            if let AgreeEvent::BelowBase { at, author, chain } = e {
+                let rate = u64::from(self.clock.rate_hz());
+                self.holds.below_base(*chain, *author, *at, self.agree_base, rate, now);
             }
         }
+        self.hear_merges(now);
         // (A4) The job based on the history image: once it swapped, the history is in the live line (the fetch's span
         // ends there); once it failed, the history can't be had here, which is any desync (the coordinator's ruling).
         let status = self.replica.rerun_status();
@@ -2977,7 +3184,7 @@ impl Sim {
             && c.swaps.is_some()
             && status.history_mismatches > c.mismatches
         {
-            let (donor, at, author, take, catchup) = (c.donor, c.at, c.author, c.take.clone(), c.catchup);
+            let (donor, at, author, take, take_for) = (c.donor, c.at, c.author, c.take.clone(), c.take_for);
             let mut skip = c.skip.clone();
             skip.push(donor);
             crate::out!(
@@ -2988,37 +3195,41 @@ impl Sim {
             match take {
                 Some((from, at_least)) => {
                     let from = from.into_iter().filter(|k| !skip.contains(k)).collect();
-                    self.start_take(from, at_least, p, now, catchup);
+                    self.start_take(from, at_least, p, now, take_for);
                 }
                 None => self.start_history(at, author, &skip, p, now),
             }
             return;
         }
-        self.rebase_history();
+        self.rebase_history(now);
         if let Some(c) = &mut self.history_check
             && let Some(at_base) = c.swaps
         {
             if status.history_failed > c.failed {
-                let took = c.take.is_some().then_some(c.catchup);
+                let took = c.take.is_some().then_some(c.take_for);
                 self.history_check = None;
                 self.history_rerun = None;
                 crate::out!(
                     "history: the re-run from the fetched history failed: this machine's world parts from the others'"
                 );
-                if let Some(catchup) = took {
-                    self.take_ended(catchup, false, now);
+                if let Some(take_for) = took {
+                    self.take_ended(take_for, false, now);
                 }
             } else if status.history_swaps > at_base {
                 c.swaps = None;
-                let (catchup, donor) = (c.catchup, c.donor);
+                let (take_for, donor) = (c.take_for, c.donor);
+                let (base, taken) = (c.base, c.taken.take());
                 if c.take.take().is_some() {
                     // A world taken is in once its re-run swapped in: the pairs say the rest (pe-diverge). A lost
                     // re-run's catch-up waits for its first comparison with another member ([`Sim::catch_up_lost`]).
                     self.history_check = None;
-                    if let Some(l) = self.lost_catchup.as_mut().filter(|l| catchup && l.taking) {
-                        l.verify = Some((donor, p, now));
+                    if let Some(l) = self.lost_catchup.as_mut().filter(|l| take_for == TakeFor::CatchUp && l.taking) {
+                        l.verify = Some((donor, base.unwrap_or(p), now));
                     }
-                    self.take_ended(catchup, true, now);
+                    if let Some(taken) = taken {
+                        self.rebase_taken(taken, now);
+                    }
+                    self.take_ended(take_for, true, now);
                 }
             }
         }
@@ -3066,6 +3277,7 @@ impl Sim {
                 self.start_history(at, author, &skip, p, now);
             }
         }
+        self.take_merged(p, now);
         // One fetch at a time: another waits while one's job hasn't swapped (the lowest entry kept for it).
         if self.image_join.is_none()
             && self.history_check.as_ref().is_none_or(|c| c.swaps.is_none())
@@ -3075,12 +3287,152 @@ impl Sim {
         }
     }
 
+    /// An action of `author` below agreement's base, stamped `at`, waits for a history fetch: the lowest is kept.
+    fn fetch_below(&mut self, at: Frame, author: MemberKey) {
+        if self.below.is_none_or(|(f, _)| at < f) {
+            self.below = Some((at, author));
+        }
+    }
+
+    /// (M3 A8, 1c-4) Agreement started again: the next events tell which held chains still lie below its base. Until then
+    /// they stay unasked for, so none is asked for in between.
+    fn held_told_again(&mut self, now: HostTime) {
+        self.holds.rebased(now);
+        self.held_retold = true;
+    }
+
+    /// (M3 A8, 1c-4) The others' merge reports since the last tick, of present members. A membership entry one carries
+    /// counts only with its author's own signature on it, and only where this member needs a report to know of it
+    /// ([`pe_diverge::Holds::settle_members`]). From the lowest one that counts, nothing is signed or served
+    /// ([`Replica::hold_members_from`]).
+    fn hear_merges(&mut self, now: HostTime) {
+        let Some(d) = &mut self.diverge else { return };
+        for (from, mut rows) in d.d.merge_reports(now) {
+            self.holds.check(&mut rows, |e| e.verify(&*self.image_verifier));
+            self.holds.report(from, rows, now);
+        }
+        // Before its base a joiner knows no members, and asks for that base by the reports of those it links to.
+        if !self.importing() {
+            self.holds.retain(&self.agree.present());
+        }
+        if self.holds.names_members() {
+            let line = self.replica.live_line(&*self.agree);
+            let heads: BTreeMap<pe_seams::ChainId, u64> = line.into_iter().flat_map(|l| l.heads).collect();
+            let settle = pe_diverge::Settle {
+                base: (!self.importing()).then_some(self.agree_base),
+                rate_hz: u64::from(self.clock.rate_hz()),
+                now,
+            };
+            let agree = &self.agree;
+            self.holds.settle_members(
+                settle,
+                |e| heads.get(&e.entry.chain).is_some_and(|h| *h >= e.entry.seq),
+                |e, named| agree.vouched(e.entry.chain, e.entry.author, e.entry.seq, named),
+            );
+        }
+        let lowest = self.holds.reported_members().first().map(|e| e.entry.stamp);
+        self.replica.hold_members_from(lowest);
+    }
+
+    /// The members no world is taken from and whose reports don't count: those a reported kick takes out, by this
+    /// member's own table ([`pe_diverge::Holds::taken_out`]).
+    fn taken_out(&self) -> std::collections::BTreeSet<MemberKey> {
+        self.holds.taken_out(&self.agree.present_roles().into_iter().collect())
+    }
+
+    /// (M3 A8, 1c-4) What to do for the chains held back, while no fetch or take runs: go on waiting, take a merged world, or
+    /// fetch the history as for any late action.
+    fn take_merged(&mut self, p: Frame, now: HostTime) {
+        let idle = self.image_join.is_none() && self.history_check.as_ref().is_none_or(|c| c.swaps.is_none());
+        if idle && !self.importing() && !self.holds.is_empty() {
+            let me = self.local_member();
+            let present: Vec<MemberKey> = self.agree.present().into_iter().filter(|k| Some(*k) != me).collect();
+            let out = self.taken_out();
+            // As [`Self::start_take`] asks: below what agreement goes back to there is nothing to ask for.
+            let bound = self.merged_bound(Some(self.agree.kept_from()));
+            loop {
+                match self.holds.next(&present, &out, bound, now) {
+                    pe_diverge::Next::Wait => break,
+                    pe_diverge::Next::Fetch { at, author } => self.fetch_below(at, author),
+                    // A fetch goes first: it may move the base below what is held.
+                    pe_diverge::Next::Take { from, at_least } if self.below.is_none() => {
+                        self.start_take(from, at_least, p, now, TakeFor::Merged);
+                        break;
+                    }
+                    pe_diverge::Next::Take { .. } => {
+                        self.holds.take_put_off();
+                        break;
+                    }
+                }
+            }
+        }
+        if std::mem::take(&mut self.held_retold) {
+            return;
+        }
+        let held = self.holds.chains();
+        if held != self.unasked {
+            self.agree.hold_fetch(held.clone());
+            self.unasked = held;
+        }
+    }
+
+    /// (M3 A8, 1c-4) Whether the world offered as `c` has at least one held chain to its end ([`pe_diverge::Holds::wanted`]).
+    /// Its signed heads decide, never what a report said; a member that said it had a chain and doesn't isn't believed for
+    /// it until its report changes.
+    fn has_a_held_chain(&mut self, c: &crate::image::CheckedImage, now: HostTime) -> bool {
+        let heads: Vec<(pe_seams::ChainId, u64)> = c.heads.iter().map(|h| (h.chain, h.seq)).collect();
+        let behind = self.agree.behind(&heads, c.frame);
+        let out = self.taken_out();
+        let mut any = false;
+        for chain in self.holds.chains() {
+            let short = behind.iter().find(|b| b.chain == chain);
+            if short.is_none_or(|b| b.first > self.holds.wanted(chain, b.last, &out, now)) {
+                any = true;
+            } else {
+                self.holds.fell_short(c.donor, chain);
+            }
+        }
+        any
+    }
+
+    /// (M3 A8, 1c-4) Tells the other present members which chains this one's live world lacks part of, and how far it is
+    /// with them ([`crate::merging`]): a few times a second it looks, and once a second, or at once on a change, it
+    /// tells. A machine that isn't a member yet, or no more, says nothing.
+    fn report_merges(&mut self, p: Frame, now: HostTime) {
+        if self.importing() || self.diverge.is_none() || !self.merge_reporter.due(now) {
+            return;
+        }
+        let Some(me) = self.local_member() else { return };
+        let mut to: std::collections::BTreeSet<MemberKey> = self.agree.present().into_iter().collect();
+        if !to.remove(&me) {
+            return;
+        }
+        let Some(line) = self.replica.live_line(&*self.agree) else { return };
+        let rate = u64::from(self.clock.rate_hz());
+        let far = Frame(p.0.saturating_sub(crate::merging::FAR_S * rate));
+        let behind = self.agree.behind(&line.heads, far);
+        self.merge_reporter.look(&line, behind, p, rate, now);
+        if let Some(rows) = self.merge_reporter.report(&to, now)
+            && let Some(d) = &mut self.diverge
+        {
+            d.d.report_merging(self.agree.line(), p, rows);
+            self.stats.merge_reports_out += 1;
+        }
+    }
+
     /// (M2 F6) Take a world for pe-diverge ([`pe_diverge::Action::TakeWorld`]): a history fetch of a signed image from
     /// the first of `from` that serves one, at or above `at_least` when set; its image becomes a re-run job's base, so
     /// the player never freezes. One fetch at a time: while one runs, pe-diverge is told this one failed, and asks
     /// again after its settling.
-    /// A catch-up's take (`catchup`, [`Self::catch_up`]) is the same fetch, its end kept from pe-diverge.
-    fn start_take(&mut self, from: Vec<MemberKey>, at_least: Option<Frame>, p: Frame, now: HostTime, catchup: bool) {
+    /// The other takes ([`TakeFor`]) are the same fetch, their ends kept from pe-diverge.
+    fn start_take(
+        &mut self,
+        from: Vec<MemberKey>,
+        at_least: Option<Frame>,
+        p: Frame,
+        now: HostTime,
+        take_for: TakeFor,
+    ) {
         let me = self.local_member();
         // A member whose link is down, quiet or closed isn't asked; one with no link news is (a take names members that
         // signed lately).
@@ -3091,25 +3443,33 @@ impl Sim {
             || self.image_join.is_some()
             || self.history_check.as_ref().is_some_and(|c| c.swaps.is_some())
         {
-            self.take_ended(catchup, false, now);
+            self.take_ended(take_for, false, now);
             return;
         }
         let line = self.agree.line();
         let rate = u64::from(self.clock.rate_hz());
         let grid = self.cut_every;
-        let bound = if catchup { self.catchup_bound(at_least) } else { self.take_bound(at_least) };
+        // (M3 A8, 1c-4; @engine-architect) Nor below what agreement still has in memory: it starts again at the image's
+        // frame, and links from there on what it holds.
+        let lowest = self.agree.kept_from();
+        let lowest = Some(at_least.map_or(lowest, |f| f.max(lowest)));
+        let bound = match take_for {
+            TakeFor::Desync => self.take_bound(lowest),
+            TakeFor::CatchUp => self.catchup_bound(lowest),
+            TakeFor::Merged => self.merged_bound(lowest),
+        };
         let Some(bound) = bound else {
             // The rollback floor hasn't passed the desync's frame yet: asked again each tick until it has. A catch-up
             // whose settled frame isn't above the copy yet fails and backs off: the stalled gap grows a frame a frame,
             // and the settled frame keeps up with the present, so a later one gets past it.
-            if catchup {
-                self.take_ended(catchup, false, now);
+            if take_for != TakeFor::Desync {
+                self.take_ended(take_for, false, now);
             } else {
                 self.take_waiting = Some((from, at_least));
             }
             return;
         };
-        let (j, acts) = crate::image::Joiner::take(line, rate, holders, at_least, grid, bound, p);
+        let (j, acts) = crate::image::Joiner::take(line, rate, holders, lowest, grid, bound, p);
         let donor = j.asked().unwrap_or(from[0]);
         self.image_join =
             Some(ImageJoin { inviter: None, admit: None, started: now, step_at: now, joiner: Some(j), jump: None });
@@ -3126,16 +3486,27 @@ impl Sim {
             pending: None,
             told_absent: false,
             take: Some((from, at_least)),
-            catchup,
+            take_for,
+            taken: None,
         });
-        if !catchup {
-            self.stats.takes += 1;
+        match take_for {
+            TakeFor::Desync => self.stats.takes += 1,
+            TakeFor::Merged => self.stats.merge_takes += 1,
+            TakeFor::CatchUp => {}
         }
         // No fetch span (`history_rerun`): a take is no history fetch, and nothing reads one for it, so none is left
         // behind on any of its exits (@api-eng's and @neon-reviewer's Lows).
         for act in acts {
             self.join_act(act, line, now);
         }
+    }
+
+    /// (M3 A8, 1c-4) The frame a merged world is asked at or below: the settled frame with the held chains left out, less a
+    /// second for this machine's own last actions to reach the member asked. Nothing is signed or settled by it.
+    fn merged_bound(&self, at_least: Option<Frame>) -> Option<Frame> {
+        let settled = self.agree.horizon_but_held()?;
+        let bound = Frame(settled.0.saturating_sub(u64::from(self.clock.rate_hz())));
+        take_bound(self.replica.frame().min(bound), at_least)
     }
 
     /// The frame a world taken is asked at or below ([`take_bound`]).
@@ -3158,10 +3529,17 @@ impl Sim {
 
     /// A take ended: pe-diverge's goes back to it ([`Self::took`]); a catch-up's is counted, and a failed one backs
     /// off [`CATCHUP_RETRY`] before a still-stalled re-run tries again.
-    fn take_ended(&mut self, catchup: bool, ok: bool, now: HostTime) {
-        if !catchup {
-            self.took(ok, now);
-            return;
+    fn take_ended(&mut self, take_for: TakeFor, ok: bool, now: HostTime) {
+        match take_for {
+            TakeFor::Desync => return self.took(ok, now),
+            TakeFor::Merged => {
+                // Nobody has it: the history is fetched, as for any late action.
+                if let Some(pe_diverge::Next::Fetch { at, author }) = self.holds.take_ended(ok) {
+                    self.fetch_below(at, author);
+                }
+                return;
+            }
+            TakeFor::CatchUp => {}
         }
         if !ok {
             self.stats.catchups_failed += 1;
@@ -3329,13 +3707,13 @@ impl Sim {
             "re-run: a late action from frame {} couldn't be replayed here; taking another player's copy of the world",
             lost.0
         );
-        self.start_take(from, Some(at_least), p, now, true);
+        self.start_take(from, Some(at_least), p, now, TakeFor::CatchUp);
     }
 
     /// (M2 S1; the user's slow-player rulings: the world never freezes, catch-up is always automatic) A late entry's
     /// re-run whose copy can't beat real time (stalled: at most 1.25x over 5 s, replica.md P5) would chase the present
     /// for good. The others have signed states past its copy, and this machine holds every entry they applied, so it
-    /// takes a signed image above the copy as a world taken (no agreement re-base; its heads checked against the
+    /// takes a signed image above the copy as a world taken (its heads checked against the
     /// entries held here), whose job supersedes the stalled one and swaps in. Any present member may serve it. One at
     /// a time, never during a history fetch or a world pe-diverge takes; a failed one is tried again after
     /// [`CATCHUP_RETRY`] if the re-run is still stalled.
@@ -3363,7 +3741,7 @@ impl Sim {
         }
         self.stats.catchups += 1;
         crate::out!("re-run: stalled {} frames behind the present; taking a newer signed image as its base", job.gap);
-        self.start_take(from, Some(Frame(copy + 1)), p, now, true);
+        self.start_take(from, Some(Frame(copy + 1)), p, now, TakeFor::CatchUp);
     }
 
     /// (The slow member's jump; the user's ruling (b), @engine-architect's and @fable-reviewer's amendments) A member
@@ -3524,7 +3902,8 @@ impl Sim {
             pending: None,
             told_absent: false,
             take: None,
-            catchup: false,
+            take_for: TakeFor::Desync,
+            taken: None,
         });
         self.stats.history_fetches += 1;
         // (A4; C5 (b)) The world keeps reacting meanwhile: no freeze and no catching-up status. The fetch's span runs
@@ -3539,11 +3918,12 @@ impl Sim {
 
     /// The join failed, saying why: the joiner quits (app.md 4). A history fetch (D) that fails isn't a failed join,
     /// and gets no message of its own (@coordinator-opus's ruling, 2026-12-09): it is any desync. The entry stays in
-    /// this member's set but not in its world, so at the next signature frames its digest matches the others' and its
-    /// root doesn't [I]: its pairs go out of sync, and the player gets the status and remedy of an out-of-sync world
+    /// this member's set but not in its world, and giving that hole up (`Agreement::give_up_hole`) puts its pairs out of
+    /// sync by itself, with no roots compared: its signatures stay held above the hole, and above a lacked change of who is
+    /// a member (M3 A8, 1c-1; @engine-architect). The player gets the status and remedy of an out-of-sync world
     /// (crate::desync). The console says why, for developers.
     fn fail_join(&mut self, why: String, now: HostTime) {
-        if let Some(catchup) = self.history_check.as_ref().filter(|c| c.take.is_some()).map(|c| c.catchup) {
+        if let Some(take_for) = self.history_check.as_ref().filter(|c| c.take.is_some()).map(|c| c.take_for) {
             // (M2 S1) A world taken that nobody served changes nothing: this machine lacks no entry, so it is no
             // missing history (never the no-keeper desync below, which gives up from its frame for good and tells the
             // player history is missing). A catch-up's stalled job keeps chasing and another waits out the back-off;
@@ -3551,12 +3931,14 @@ impl Sim {
             self.image_join = None;
             self.history_check = None;
             self.history_rerun = None;
-            if catchup {
-                crate::out!("re-run: no member gave a newer signed image ({why}); the re-run keeps chasing");
-            } else {
-                crate::out!("desync: no member gave its world ({why})");
+            match take_for {
+                TakeFor::CatchUp => {
+                    crate::out!("re-run: no member gave a newer signed image ({why}); the re-run keeps chasing");
+                }
+                TakeFor::Desync => crate::out!("desync: no member gave its world ({why})"),
+                TakeFor::Merged => crate::out!("merge: no member gave a world with the held actions ({why})"),
             }
-            self.take_ended(catchup, false, now);
+            self.take_ended(take_for, false, now);
             return;
         }
         if self.image_join.as_ref().is_some_and(|r| r.inviter.is_none()) {
@@ -3689,6 +4071,30 @@ impl Sim {
         true
     }
 
+    /// (A1) Every [`NAMES_EVERY`]: reads the names the agreed world holds, for the pages, and puts this player's name on
+    /// its body while the live world's body has another or none. So a new body gets it, and an entry that was lost is
+    /// sent again, but one only waiting to be agreed isn't.
+    fn names(&mut self, stamp: Frame) {
+        let now = self.replica.frame();
+        if self.names_at.is_some_and(|at| now.0 >= at.0 && now.0 - at.0 < NAMES_EVERY) {
+            return;
+        }
+        let Some(world) = crate::api::agreed_of(&*self.replica) else { return };
+        self.names_at = Some(now);
+        crate::player_name::note(world.player_names(), self.present);
+        let Some(mine) = crate::player_name::mine() else { return };
+        let Some(body) = self.published.as_ref().and_then(|v| v.heads.iter().find(|h| h.own).map(|h| h.body)) else {
+            return;
+        };
+        if crate::api::snapshot_of(&*self.replica).is_none_or(|w| w.player_name(body) == Some(mine)) {
+            return;
+        }
+        let domain = self.replica.domain();
+        if let Some(l) = &mut self.local {
+            let _ = local::set_name(&mut l.chain, &mut *self.agree, domain, stamp, body, mine);
+        }
+    }
+
     /// (B2) Show itself to `p` from now on, between ticks: the slot it publishes to, the feeds it reads, the display
     /// lead, the status line, the dash's state, the mesh store and the readouts. The dash state it moves to starts
     /// empty, as a new session's does. The next tick publishes even if the replica's view hasn't moved, so the new
@@ -3713,8 +4119,7 @@ impl Sim {
         self.moves = Some(p.moves);
         self.shown = Some(p.shown);
         self.status = Some(p.status);
-        let opener = self.link_notes.as_ref().is_some_and(|(_, o)| *o);
-        self.link_notes = Some((p.link_notes, opener));
+        self.link_notes = Some(p.link_notes);
         self.dash_poses = Some(p.dash_poses);
         let local = self.desync_choice.take().map(|(_, l)| l).unwrap_or_default();
         self.desync_choice = Some((p.desync_choice, local));
@@ -3728,6 +4133,8 @@ impl Sim {
         self.resim = p.resim.map(crate::resimview::ResimSink::new);
         self.slow_frame = p.slow_frame;
         self.away_notes = Some(p.away_notes);
+        // The pages' names are this domain's from the next tick on.
+        self.names_at = None;
         self.status_away = None;
         // B8's measurement only: a connected domain's simulation keeps normal priority in the app.
         #[cfg(test)]
@@ -3735,6 +4142,9 @@ impl Sim {
             crate::world::test_background_priority(!p.present);
         }
         self.present = p.present;
+        if let Some(t) = self.local_scripts.as_ref().filter(|_| p.present) {
+            t.show();
+        }
         self.source_view = None;
         self.status_logged = None;
         self.show_status();
@@ -3938,10 +4348,11 @@ impl Sim {
         let kind = line.as_deref().map(status_kind);
         if kind != self.status_logged {
             self.notices
-                .push(line.as_ref().map_or_else(|| "status: hidden".to_string(), |t| format!("status: shown: {t}")));
+                .push(line.as_ref().map_or_else(|| "status: hidden".to_string(), |t| format!("{STATUS_SHOWN}{t}")));
             self.status_logged = kind;
         }
-        status.set(line);
+        // The log has it by key; the player reads names (crate::player_name).
+        status.set(line.map(|l| crate::player_name::dress(&l)));
     }
 
     /// Tests only: a join's line on the status line for `d` instead of [`STATUS_FLASH`].
@@ -4023,6 +4434,16 @@ impl Sim {
             AgreeEvent::Left { member, undone: false, .. } if member == me && self.leaving == Leaving::Staying => {
                 Some((crate::join::OwnEnd::Closed, e))
             }
+            // (M3 A8, 1i) The return this game came in by has no effect: the admin who wrote it had been kicked. Or
+            // another game of this player's came back in this one's place.
+            AgreeEvent::Returned { member, undone: true, .. } if member == me => {
+                Some((crate::join::OwnEnd::AdmissionVoid, e))
+            }
+            AgreeEvent::Returned { member, at, by, undone: false }
+                if member == me && self.agree.own_return() != Some((at, by)) =>
+            {
+                Some((crate::join::OwnEnd::Elsewhere, e))
+            }
             _ => None,
         });
         let Some((why, ev)) = found else { return };
@@ -4032,7 +4453,7 @@ impl Sim {
         // its cause in the next run's log.
         let ev = Some(ev);
         let by = match ev {
-            Some(AgreeEvent::Joined { by, .. }) => Some(*by),
+            Some(AgreeEvent::Joined { by, .. } | AgreeEvent::Returned { by, .. }) => Some(*by),
             _ => None,
         };
         let voided: Vec<String> = (events.iter())
@@ -4127,8 +4548,6 @@ impl Sim {
             not_heard: &not_heard,
             rate_hz: self.clock.rate_hz(),
             linked: &linked,
-            members: self.agree.present().len(),
-            started: self.link_notes.as_ref().is_some_and(|(_, o)| *o),
             join_grace_frames: crate::join::T_JOIN.as_secs() * u64::from(self.clock.rate_hz()),
             catching_up: &catching_up,
         };
@@ -4138,13 +4557,7 @@ impl Sim {
             if let Some(api) = &self.api {
                 api.ports.shared.not_responding(said.quiet.clone());
             }
-            let keys = |q: &[(MemberKey, u32)]| q.iter().map(|(k, _)| *k).collect::<Vec<_>>();
-            let changed = keys(&said.quiet) != keys(&self.quiet_published);
             self.quiet_published = said.quiet;
-            // Whether the rest play on or wait may have changed (Sim::rest_with).
-            if changed {
-                self.refresh_lost_note();
-            }
         }
         if said.status != self.status_others {
             self.status_others = said.status;
@@ -4386,6 +4799,10 @@ impl Sim {
         let sigs = self.replica.sig_counts();
         (self.stats.sig_unrecorded, self.stats.sig_dropped, self.stats.sig_wrong_set) =
             (sigs.unrecorded, sigs.dropped, sigs.wrong_set);
+        let feet = self.replica.own_feet();
+        (self.stats.feet_corrections, self.stats.feet_corrections_large) = (feet.corrections, feet.large);
+        (self.stats.feet_correction_max_mm, self.stats.feet_correction_total_mm) =
+            ((feet.max_m * 1000.0).round() as u64, (feet.total_m * 1000.0).round() as u64);
         let age_ms = reruns.job.map_or(0, |j| (j.age as f64 * 1000.0 / rate) as u64);
         self.stats.rerun_age_max_ms = self.stats.rerun_age_max_ms.max(age_ms);
         match verdict {
@@ -4439,10 +4856,15 @@ impl Sim {
         }
     }
 
-    /// P2-8 (@coordinator-opus): a late action's re-run needed history this machine no longer keeps (past the spill's
-    /// disk cap, a failed disk, or no spill), so the replica repairs from the other players. The player is told, at
-    /// most once a minute, not only the log ([`SPILL_NOTICE`]).
+    /// P2-8 (@coordinator-opus): a late action's re-run needed history this machine no longer keeps (past what the
+    /// log on disk is kept for, a failed disk, or no spill), so the replica repairs from the other players. The player
+    /// is told, at most once a minute, not only the log ([`SPILL_NOTICE`]).
     fn check_spill(&mut self, now: HostTime) {
+        let notes = self.agree.log_notes();
+        if !notes.is_empty() {
+            let admin = self.is_admin(self.local_member());
+            self.notices.extend(notes.into_iter().filter_map(|n| crate::log_notes::line(n, admin)));
+        }
         let stats = self.agree.stats();
         // v0.1.3 P2-2 (@fable-reviewer): a store for waiting entries that failed sheds everything past memory from then
         // on; said once in the log, not silently.
@@ -4666,6 +5088,7 @@ impl Sim {
     /// whose inputs step 2 submits each tick. A restart makes a new chain under the same key, which pe-agree v0 does
     /// not take yet (agreement.md 8): the first restart test against pe-agree meets it (@design-reviewer's nit).
     pub fn with_local(mut self, me: MemberKey, nonce: [u8; 32], hands: Arc<dyn HandFeed>) -> Sim {
+        self.blobs.start_from(me);
         self.local = Some(Local {
             chain: Chain::new(self.agree.line(), me, nonce),
             hands,
@@ -4673,12 +5096,31 @@ impl Sim {
             grabs: BTreeMap::new(),
             released: BTreeMap::new(),
             moved: None,
+            own: Default::default(),
         });
         self
     }
 
     pub fn stats(&self) -> &SimStats {
         &self.stats
+    }
+
+    /// Runs this machine's local scripts (logic.md 7.5) for the local player, over `inbox`'s modules. After
+    /// [`Sim::with_local`] and [`Sim::with_present`]; without a local player there is nobody to run them for.
+    pub fn with_local_scripts(mut self, inbox: &pe_replica::logic::ModuleInbox) -> Sim {
+        if let Some(l) = &self.local {
+            let values = l.own.values.clone();
+            match crate::local_scripts::LocalScripts::spawn(inbox, l.chain.me(), values, self.clock.clone()) {
+                Ok(t) => {
+                    if self.present {
+                        t.show();
+                    }
+                    self.local_scripts = Some(t);
+                }
+                Err(e) => crate::err!("pe-app: local scripts don't run: no thread for them ({e})"),
+            }
+        }
+        self
     }
 
     /// Agreement's own statistics (S3's `stats`).
@@ -4893,10 +5335,16 @@ impl Sim {
             self.leaving = Leaving::JoinCancelled { inviter };
         }
         if self.leaving == Leaving::Asked
+            && let Some(h) = &mut self.net_hook
+        {
+            h.leaving(&*self.agree);
+        }
+        if self.leaving == Leaving::Asked
             && !self.net_hook.as_ref().is_some_and(|h| h.holds_leave())
             && let Some(l) = &mut self.local
         {
-            let leave = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, pe_seams::LEAVE.to_vec());
+            let payload = pe_seams::leave_payload(&self.agree.closed_ends());
+            let leave = l.chain.entry(self.replica.domain(), stamp, Class::Protocol, payload);
             match self.agree.submit(leave) {
                 Ok(signed) => {
                     l.chain.took(&signed);
@@ -4953,6 +5401,11 @@ impl Sim {
                 Err(_) => self.stats.hook_entries_refused += 1,
             }
             hook.entry_written(written, now, &*self.agree);
+        }
+        // (A1) The players' names: this one's onto its body, which is a new one after every admission, and everyone's for
+        // the pages.
+        if !leaving {
+            self.names(stamp);
         }
         // (The Private item) Invite and Remove asks (crate::invite), taken by the present session at this frame.
         if !leaving && self.present {
@@ -5013,6 +5466,10 @@ impl Sim {
                         if script {
                             self.script_stamp = Some(stamp);
                         }
+                        // A hand edit of a per-player field is the player's own value from now on (logic.md 7.4).
+                        if let Some(w) = crate::api::snapshot_of(&*self.replica) {
+                            l.own.edited(signed.entry.author, &sub.tx, &w, now);
+                        }
                         // Indexed now, not only when a view's record names it, so `edit()` answers for this machine's
                         // own change at once (@api-eng's Low on slice 1).
                         api.ports.shared.index_edit(signed.id(), Arc::new(sub.tx), bytes);
@@ -5059,7 +5516,10 @@ impl Sim {
                 if let (Some(body), Some((st, m))) = (body, self.last_move)
                     && st == stamp
                 {
-                    let sample = local::move_sample(&m);
+                    let mut sample = local::move_sample(&m);
+                    if self.replica.physical_players() {
+                        sample = local::steadied(sample, l.moved.as_ref());
+                    }
                     let thinned = thin && l.moved.is_some_and(|last| last.jumps == sample.jumps);
                     if let Some(log) = &mut self.move_log {
                         log.record(now, stamp, !thinned, &sample);
@@ -5139,6 +5599,26 @@ impl Sim {
                 for (id, object) in sent.released {
                     l.released.insert(id, (object, stamp, false));
                 }
+                // The player's own values of per-player fields (logic.md 7.5's sample): at most one a frame, after the
+                // hands, and none at a stamp that stands still, whose frame already took its share.
+                if !thin
+                    && !pe_replica::local_values::lock(&l.own.values).is_empty()
+                    && let Some(w) = crate::api::snapshot_of(&*self.replica)
+                {
+                    if let Some(agreed) = crate::api::agreed_of(&*self.replica) {
+                        l.own.tidy(&w, &agreed);
+                    }
+                    let inputs = self.replica.script_notes().order;
+                    for (at, value) in l.own.due(now, l.chain.me(), &w, &inputs) {
+                        match local::publish(&mut l.chain, &mut *self.agree, domain, stamp, at, value.clone()) {
+                            Some(_) => {
+                                self.stats.publishes += 1;
+                                l.own.sent(at, value, now);
+                            }
+                            None => self.stats.publishes_refused += 1,
+                        }
+                    }
+                }
             }
             self.input_frame = Some(ps);
             self.input_stamp = Some(stamp);
@@ -5168,6 +5648,8 @@ impl Sim {
         if self.slow_frame.as_ref().is_some_and(|s| s.ms() != self.slow_frame_shown) {
             self.show_status();
         }
+        // Before the draft: a dry run names the chain and seq the next edit gets.
+        self.go_on_after_a_gap(now);
         if let (Some(l), Some(api)) = (&self.local, &self.api) {
             let (chain, last) = l.chain.head();
             api.ports.shared.draft(chain, last + 1);
@@ -5190,6 +5672,7 @@ impl Sim {
             }
             None => self.stats.unsent += out.len() as u64,
         }
+        self.check_taken_members(p, now);
         self.stats.phases.agree_ns += lap(&mut mark);
         self.beat().enter(stall::sim_phase::DRIVE);
         // 4. The replica, through pe-replica's driver. `present` is exclusive, so frame `p` is simulated. First the
@@ -5305,6 +5788,8 @@ impl Sim {
         self.stats.join_departures = self.net_hook.as_ref().map_or(0, |h| h.join_departures());
         self.stats.phases.events_ns += lap(&mut mark);
         self.beat().enter(stall::sim_phase::DIVERGE);
+        self.keep_log_for_served();
+        self.report_merges(p, now);
         let mut take = None;
         if let Some(d) = &mut self.diverge {
             if let Some(net) = &self.net {
@@ -5350,7 +5835,7 @@ impl Sim {
         }
         let waiting = waiting.filter(|_| wanted);
         if let Some((from, at_least)) = take.or(waiting) {
-            self.start_take(from, at_least, p, now, false);
+            self.start_take(from, at_least, p, now, TakeFor::Desync);
         }
         self.catch_up(p, now);
         self.catch_up_lost(p, now);
@@ -5393,6 +5878,14 @@ impl Sim {
             if let Some(h) = self.replica.view().final_frame {
                 let from = api.settled_read.max(self.agree.kept_from());
                 let from = if h < api.settled_read { self.agree.kept_from() } else { from };
+                if let Some((_, heads)) = api.taken_heads.take_if(|(at, _)| h >= *at) {
+                    for head in heads {
+                        let known = api.settled_heads.entry(head.chain).or_insert(head);
+                        if head.seq > known.seq {
+                            *known = head;
+                        }
+                    }
+                }
                 for f in from.0..h.0 {
                     for e in self.agree.entries_at(Frame(f)).unwrap_or(&[]) {
                         let head = api.settled_heads.entry(e.entry.chain).or_insert(pe_seams::ChainHead {
@@ -5495,10 +5988,27 @@ impl Sim {
                     if failed.is_empty() {
                         d.d.set_builds_failed(&[]);
                     } else if let Some(s) = crate::api::snapshot_of(&*self.replica) {
+                        let rows = failed.iter().filter_map(|a| s.modules().get(a));
                         let modules: Vec<pe_seams::Hash> =
-                            failed.iter().filter_map(|a| s.modules().get(a).map(|row| row.author_module)).collect();
+                            rows.filter(|row| !row.local).map(|row| row.author_module).collect();
                         d.d.set_builds_failed(&modules);
                     }
+                }
+            }
+            if ((self.present && self.local.is_some()) || self.local_scripts.is_some())
+                && let Some(s) = crate::api::snapshot_of(&*self.replica)
+            {
+                if let Some(l) = &mut self.local {
+                    l.own.follow(&s);
+                }
+                let shown = self.local.as_ref().filter(|_| self.present);
+                // What the player's own values are drawn over, in the domain shown.
+                if let Some(l) = shown {
+                    crate::own_looks::show(l.chain.me(), &l.own.values, s.per_player_shared());
+                }
+                // The newest predicted state for this machine's local scripts.
+                if let Some(t) = &self.local_scripts {
+                    t.state(s, now);
                 }
             }
             if self.net.is_some() {
@@ -5604,6 +6114,7 @@ impl Sim {
         let resims = self.replica.resim_report();
         self.stats.kept_by_swap_cost = resims.routing.kept_by_swap_cost;
         self.stats.swap_cost_us = resims.routing.swap_cost_ns / 1_000;
+        self.stats.rollbacks_above_preview = resims.routing.above_preview;
         let mut swap_max_us = 0;
         for took in &resims.swaps {
             let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
@@ -5770,7 +6281,8 @@ impl Sim {
             if self.present {
                 crate::cycles::refresh(&s, &notes.cycles);
             }
-            for line in watch.update(&s, &notes) {
+            let local = self.local_scripts.as_ref().map(|t| t.notes()).unwrap_or_default();
+            for line in watch.update(&s, &notes, &local) {
                 match line {
                     crate::scripts::Line::Out(l) => crate::out!("{l}"),
                     crate::scripts::Line::Err(l) => crate::err!("{l}"),
@@ -5894,14 +6406,14 @@ struct Shared {
     bound_ms: std::sync::atomic::AtomicU64,
     /// The other members of this member's epoch, after the latest tick.
     others: std::sync::Mutex<Vec<MemberKey>>,
-    /// Whether they go on without this leaving member, as it sees them ([`Sim::rest_with`]), after the latest tick.
-    rest: std::sync::Mutex<Option<crate::leave::Rest>>,
     /// (B2) A presentation the owner hands over, taken at the start of the loop's next pass.
     swap: std::sync::Mutex<Option<Presentation>>,
     /// How many handed-over presentations the loop has taken.
     swapped: std::sync::atomic::AtomicU64,
     /// Whether the replica still imports (a joiner's), as of the latest tick.
     importing: AtomicBool,
+    /// Whether it has yet to reach the present since its join (a joiner's), as of the latest tick.
+    catching_up: AtomicBool,
     /// (Q10) How far behind, as of the latest tick.
     behind: std::sync::Mutex<Behind>,
     /// (The slow member's jump) The player pressed "catch up": taken at the loop's next pass.
@@ -5911,11 +6423,11 @@ struct Shared {
 /// How a graceful quit ended (app.md 4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaveOutcome {
-    /// Every remaining member confirmed it, after `after`.
+    /// Every remaining member had received it, after `after`.
     Settled { after: Duration },
     /// No other member was connected.
     Alone,
-    /// The bound passed first: these members hadn't confirmed it.
+    /// The bound passed first: these members hadn't received it, as far as this machine heard.
     Unconfirmed { others: Vec<MemberKey> },
     /// The bound passed before agreement ever took the `Leave` (each try refused): the others see a dropped link.
     NotSent { others: Vec<MemberKey> },
@@ -5932,6 +6444,12 @@ impl SimThread {
     /// Whether its replica still imports (a joiner's world isn't in yet), as of its latest tick (B2: Travel waits).
     pub fn importing(&self) -> bool {
         self.shared.importing.load(Ordering::Acquire)
+    }
+
+    /// Whether a joiner's replica has yet to reach the domain's present, its world in or not, as of its latest tick
+    /// (E2: an Enter waits for it, or the player would arrive in the past and watch it catch up).
+    pub fn catching_up(&self) -> bool {
+        self.shared.catching_up.load(Ordering::Acquire)
     }
 
     /// (Q10) How far behind it runs its domain, as of its latest tick.
@@ -6052,11 +6570,7 @@ impl SimThread {
         match &outcome {
             LeaveOutcome::Settled { .. } | LeaveOutcome::Alone => say("left the session."),
             LeaveOutcome::JoinCancelled => say(crate::join::JOIN_WAS_CANCELLED),
-            LeaveOutcome::Unconfirmed { others } => {
-                let seen = self.shared.rest.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let rest = seen.unwrap_or_else(|| crate::leave::rest(others.len() + 1, 1, &[]));
-                say(&crate::leave::left_unconfirmed(others, &rest))
-            }
+            LeaveOutcome::Unconfirmed { others } => say(&crate::leave::left_unconfirmed(others)),
             LeaveOutcome::NotSent { others } => say(&crate::leave::leave_not_sent(others)),
         }
         outcome
@@ -6069,6 +6583,7 @@ pub fn spawn(sim: Sim, host: HostClock, stack: usize) -> std::io::Result<SimThre
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared::default());
     shared.importing.store(sim.importing(), Ordering::Release);
+    shared.catching_up.store(sim.catching_up, Ordering::Release);
     *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
     let (flag, inner) = (stop.clone(), shared.clone());
     let join =
@@ -6102,6 +6617,7 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         let now = host();
         let ticked = sim.tick(now).map(|(p, _)| p);
         shared.importing.store(sim.importing(), Ordering::Release);
+        shared.catching_up.store(sim.catching_up, Ordering::Release);
         *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
@@ -6113,7 +6629,6 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         shared.bound_ms.store(u64::try_from(sim.leave_bound().as_millis()).unwrap_or(u64::MAX), Ordering::Release);
         if sim.leaving != Leaving::Staying {
             *shared.others.lock().unwrap_or_else(|e| e.into_inner()) = sim.other_members();
-            *shared.rest.lock().unwrap_or_else(|e| e.into_inner()) = Some(sim.rest_with(true));
             shared.asked.store(true, Ordering::Release);
         }
         for line in sim.take_notices() {
@@ -6194,7 +6709,8 @@ pub(crate) mod tests {
             pending: Some((base, Vec::new(), Vec::new())),
             told_absent: false,
             take: None,
-            catchup: false,
+            take_for: TakeFor::Desync,
+            taken: None,
         });
         s.history_rerun = Some(HostTime(0));
         s.check_history(&[], Frame(60), HostTime(1_000_000_000));
@@ -6244,6 +6760,9 @@ pub(crate) mod tests {
             (AgreeEvent::Joined { member: me, at, undone: true, by: other, full: false }, OwnEnd::AdmissionVoid),
             (AgreeEvent::Joined { member: me, at, undone: true, by: other, full: true }, OwnEnd::Full),
             (AgreeEvent::Left { member: me, at, undone: false }, OwnEnd::Closed),
+            // (M3 A8, 1i) Another game of this player's came back in its place, and the return it came in by undone.
+            (AgreeEvent::Returned { member: me, at, by: other, undone: false }, OwnEnd::Elsewhere),
+            (AgreeEvent::Returned { member: me, at, by: other, undone: true }, OwnEnd::AdmissionVoid),
         ] {
             let (mut s, _, got) = fresh();
             s.check_own_removal(&[event.clone(), event.clone()]);
@@ -6447,7 +6966,8 @@ pub(crate) mod tests {
             pending: None,
             told_absent: false,
             take: None,
-            catchup: false,
+            take_for: TakeFor::Desync,
+            taken: None,
         });
         assert!(!s.importing(), "a history fetch holds nothing");
         let before = s.stats().inputs;
@@ -6641,6 +7161,98 @@ pub(crate) mod tests {
             blobs: vec![],
         };
         (s, ports, clock, mine, tx)
+    }
+
+    /// logic.md 7.5's sample, through step 2: the player's own value of a decoupled field, changed every frame, reaches
+    /// the world's feed as their input, at most every 100 ms and with its final value; a field no shared script reads
+    /// sends nothing; and the player's own hand edit becomes their local value and isn't sent twice.
+    #[test]
+    fn the_player_s_own_values_are_published_through_step_2() {
+        use pe_api::queue::Submission;
+        use pe_replica::local_values::Field;
+        use pe_sim::Component;
+        use pe_world::components::{Light, light_kind};
+        use pe_world::edit::{Op, Row, Scope, Target};
+        use pe_world::per_player::{FeedKey, Mode, ModeRow, Selector};
+        let (mut s, ports, clock, _w, tx) = script_window(None);
+        let me = crate::world::DEV_MEMBER;
+        // A `Light` row's bytes: kind, intensity, range, colour and the two spot angles.
+        let mut bytes = light_kind::POINT.to_le_bytes().to_vec();
+        [1.0f32, 5.0, 1.0, 1.0, 1.0, 0.0, 0.0].iter().for_each(|v| bytes.extend(v.to_le_bytes()));
+        let row = Row { component: Light::ID, instance: 0, bytes };
+        let mode = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+        let of = |ops| Submission { tx: pe_world::edit::Transaction { ops, ..tx.clone() }, base: 1 };
+        let make = Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![row] };
+        let on = |field| Op::SetFieldMode { id: Target::New(0), component: Light::ID, field, mode };
+        ports.queue.submit(of(vec![make, on(1), on(2)])).expect("room");
+        let mut f = 0u64;
+        let mut tick = |s: &mut Sim| {
+            f += 1;
+            s.tick(clock.host_time_of(Frame(f))).expect("ticked");
+        };
+        (0..4).for_each(|_| tick(&mut s));
+        let world = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a pe-world replica");
+        let w = world(&s);
+        let lamp = w.per_player().modes.keys().find_map(|k| k.object).expect("the lamp is made and decoupled");
+        let at = |field| Field { object: lamp, component: Light::ID, field };
+        let fed = |s: &Sim| {
+            let key = FeedKey { object: lamp, component: Light::ID, field: 1, member: me };
+            world(s).per_player().feed.get(&key).map(|v| f32::from_le_bytes(v.value[..].try_into().unwrap()))
+        };
+        let own = |s: &mut Sim, v: f32| {
+            let own = &s.local.as_mut().unwrap().own;
+            pe_replica::local_values::lock(&own.values).set(at(1), &v.to_le_bytes())
+        };
+        // Nobody reads the field yet: a changing value sends nothing.
+        for k in 0..20 {
+            own(&mut s, k as f32);
+            tick(&mut s);
+        }
+        assert_eq!((s.stats().publishes, fed(&s)), (0, None));
+        // A shared script that binds `Light`: from the next order on.
+        s.local.as_mut().unwrap().own = Default::default();
+        s.local.as_mut().unwrap().own.also_read.insert(Light::ID);
+        let second = u64::from(RATE.hz());
+        for k in 0..second {
+            own(&mut s, 100.0 + k as f32);
+            tick(&mut s);
+        }
+        let sent = s.stats().publishes;
+        assert!((8..=11).contains(&sent), "at most every 100 ms while it changes: {sent}");
+        (0..second / 5).for_each(|_| tick(&mut s));
+        assert_eq!(fed(&s), Some(100.0 + (second - 1) as f32), "the final value is in the feed");
+        let settled = s.stats().publishes;
+        assert!(settled <= sent + 1);
+        // A hand edit of the player's own value: local from then on, and not published again.
+        let value = 7.0f32.to_le_bytes().to_vec();
+        let edit = Op::SetFieldIn {
+            id: Target::Existing(lamp),
+            component: Light::ID,
+            instance: 0,
+            field: 1,
+            value,
+            scope: Scope::Mine,
+        };
+        ports.queue.submit(of(vec![edit])).expect("room");
+        (0..second / 2).for_each(|_| tick(&mut s));
+        assert_eq!(fed(&s), Some(7.0));
+        let values = s.local.as_ref().unwrap().own.values.clone();
+        let mine = pe_replica::local_values::lock(&values).get(&at(1)).map(<[u8]>::to_vec);
+        assert_eq!(mine, Some(7.0f32.to_le_bytes().to_vec()));
+        assert_eq!((s.stats().publishes, s.stats().publishes_refused), (settled, 0));
+        // It is what the renderer draws, and so is what a local script sets next, before any step; once the session
+        // ends, nothing of it is. Other tests' sessions show theirs in between, so this one's is looked for until seen.
+        let seen = |s: &mut Sim, tick: &mut dyn FnMut(&mut Sim)| {
+            (0..1000).find_map(|_| {
+                tick(s);
+                crate::own_looks::shown_of(&values).map(|(looks, _)| looks.get(&lamp).and_then(|l| l.light_intensity))
+            })
+        };
+        assert_eq!(seen(&mut s, &mut tick), Some(Some(7.0)));
+        own(&mut s, 3.0);
+        assert_eq!(seen(&mut s, &mut tick), Some(Some(3.0)));
+        drop(s);
+        assert!(crate::own_looks::shown_of(&values).is_none(), "gone with its session");
     }
 
     /// app.md 4, path 1 of @engine-architect's M1 on 1.6: a script commit pe-api queued before the joiner's ready
@@ -7185,6 +7797,37 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(300));
         s.tick(clock.host_time_of(Frame(3))).expect("ticked");
         assert_eq!(status.get(), None, "down after it");
+    }
+
+    /// A join's line that comes back from under another message is logged again, and that log line isn't taken for a
+    /// second join: the player would read "status: shown: X joined the session.", and longer each time.
+    #[test]
+    fn a_join_s_line_logged_again_isn_t_shown_as_news() {
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let me = crate::world::DEV_MEMBER;
+        let world = pe_world::preset::ball_pit(7, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN);
+        let replica = crate::world::ball_pit_replica_over(world, &[me], me, RATE, clock.clone(), runner(), |w| {
+            crate::fault::FaultWorld::new(w, None)
+        })
+        .expect("pit");
+        let status = Arc::new(pe_render::notices::StatusLine::default());
+        let agree = Box::new(SoloAgreement::new(LineId::origin()));
+        let mut s = Sim::new(agree, Box::new(replica), clock.clone(), Arc::new(FrameSlot::new()), Budget::new(RATE))
+            .with_local(me, [7; 32], Arc::new(StillHands([0.0, 1.0, -0.4])))
+            .with_status(status.clone())
+            .with_status_flash_for(Duration::from_secs(600));
+        let line = crate::join::joined(pe_seams::MemberKey([0x0b; 32]));
+        s.notices.push(line.clone());
+        let _ = s.take_notices();
+        let until = s.status_flash.as_ref().expect("up").1;
+        s.status_own = Some("Behind by 4.2 s".to_string());
+        s.show_status();
+        s.status_own = None;
+        s.show_status();
+        let said = s.take_notices();
+        assert!(said.contains(&format!("{STATUS_SHOWN}{line}")), "logged again as it came back: {said:?}");
+        assert_eq!(status.get().as_deref(), Some(line.as_str()), "the line as it was");
+        assert_eq!(s.status_flash.as_ref().expect("up").1, until, "and its time isn't started again");
     }
 
     /// `--slow-frame` ([`crate::slowframe`]) is on the status line while it is on, ahead of any other status, and in
@@ -9236,6 +9879,9 @@ pub(crate) mod tests {
         // poses were held, and let them go in that tick's advance. After the ratio, so a run without the coalescer
         // fails on the saving.
         assert!(on[0].coalesce.flushed >= 1, "member 0's grasp edges found nothing held: {:?}", on[0].coalesce);
+        // Whatever the coalescer lets go takes everything held with it, from the lowest frame: no rollback here goes back
+        // to above a previewed pose.
+        assert_eq!((on[0].rollbacks_above_preview, on[1].rollbacks_above_preview), (0, 0));
 
         // The v0.1.1 window (@ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-hand-poses-o): a partner
         // 55-150 ms late, with the window off, at three ticks' worth (34 ms at these 60 Hz ticks, the window before
@@ -9596,6 +10242,12 @@ pub(crate) mod tests {
         /// arrives when it ends (or later, if its delay says so), in the order sent, as pe-net's reliable streams
         /// deliver what waited once a dark path returns.
         pub(crate) dark: ByLink<(i64, i64)>,
+        /// Given, a dark window loses what is sent in it, as a real one does: only its first so many bytes a link wait for
+        /// the end, what pe-net keeps to resend ([`pe_net::core::ORPHAN_CAP`]), and no pose. The rest has to be asked for
+        /// again. Not given, all of it waits (the older rows).
+        pub(crate) dark_keeps: Arc<std::sync::Mutex<Option<usize>>>,
+        /// With `dark_keeps`, by link: the bytes waiting, and how many messages were lost.
+        pub(crate) dark_kept: ByLink<(usize, u64)>,
         /// Links kept first in, first out, as pe-net's reliable streams are, by (from, to), each with its latest arrival
         /// so far: a message on one arrives no earlier than the one sent before it. Other links deliver by arrival
         /// time, as the jittered slow-member runs want.
@@ -9619,6 +10271,8 @@ pub(crate) mod tests {
         pub(crate) spike: ByLink<(i64, i64, i64)>,
         /// Messages sent, for the jitter's sequence.
         sent: Arc<std::sync::atomic::AtomicU64>,
+        /// What each member's replica counts, by its key ([`Damaged::seen`]); a member's later game replaces the earlier.
+        seen: Arc<std::sync::Mutex<BTreeMap<MemberKey, Seen>>>,
     }
 
     impl Hub {
@@ -9680,6 +10334,15 @@ pub(crate) mod tests {
                 && now < until
                 && at >= from
             {
+                if let Some(cap) = *self.hub.dark_keeps.lock().expect("the dark windows' cap") {
+                    let mut kept = self.hub.dark_kept.lock().expect("what waits in the dark");
+                    let (bytes_kept, lost) = kept.entry((self.me, to)).or_default();
+                    if lane == Lane::Pose || *bytes_kept + bytes.len() > cap {
+                        *lost += 1;
+                        return;
+                    }
+                    *bytes_kept += bytes.len();
+                }
                 at = at.max(until);
             }
             if let Some(last) = self.hub.in_order.lock().expect("the in-order links").get_mut(&(self.me, to)) {
@@ -10108,6 +10771,12 @@ pub(crate) mod tests {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             }
+        }
+        fn take_members_from(&mut self) -> Option<Frame> {
+            self.inner.take_members_from()
+        }
+        fn member_changes(&self) -> Option<std::collections::BTreeSet<(pe_seams::ChainId, u64)>> {
+            self.inner.member_changes()
         }
         fn void_reason(&self, entry: &EntryRef) -> Option<pe_seams::VoidReason> {
             self.inner.void_reason(entry)
@@ -11871,7 +12540,8 @@ pub(crate) mod tests {
             "B's pairs end catching up, not desynced: {:?}",
             seen.b_out_pairs
         );
-        let told = seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains("no member holds it"));
+        let told =
+            seen.b_notices.iter().any(|n| n.contains("Out of sync") && n.contains(crate::join::NO_HISTORY_KEEPER));
         assert!(told, "B's player wasn't told why its world parts: {:?}", seen.b_notices);
         assert!(!seen.b_catching_up_at_end, "B's status still says it is catching up: {seen}");
     }
@@ -11970,6 +12640,25 @@ pub(crate) mod tests {
     impl JoinSet {
         /// Founder `i`, its hands sweeping, on an 8-ball pit.
         fn founder(&self, i: usize, hook: Option<Box<dyn NetHook>>) -> Sim {
+            self.founder_with(i, hook, Arc::new(SweepHands::until(HostTime(i64::MAX))), crate::world::threaded)
+        }
+
+        /// [`counted`], its counts kept at the hub too ([`Hub::seen`]).
+        fn counted(&self, me: MemberKey, inner: ReplicaImpl<crate::fault::FaultWorld>) -> Damaged {
+            let d = counted(inner);
+            let seen = d.seen.clone().expect("counted");
+            self.hub.seen.lock().expect("the counts").insert(me, seen);
+            d
+        }
+
+        /// [`JoinSet::founder`] with its hands and its re-runs as given.
+        fn founder_with(
+            &self,
+            i: usize,
+            hook: Option<Box<dyn NetHook>>,
+            hands: Arc<dyn pe_seams::HandFeed>,
+            reruns: fn(ReplicaImpl<crate::fault::FaultWorld>) -> ReplicaImpl<crate::fault::FaultWorld>,
+        ) -> Sim {
             let me = self.keys.key(i);
             let node = pe_agree::Node::new(
                 crate::genesis::world_node(self.line, self.members.clone(), self.genesis.clone()),
@@ -11979,16 +12668,17 @@ pub(crate) mod tests {
             )
             .with_spill(Box::new(spill_log()));
             let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, 8);
-            let inner = crate::world::ball_pit_threaded(world, &self.members, me, RATE, self.clock.clone(), runner())
-                .expect("a replica");
+            let inner =
+                crate::world::ball_pit_reruns(world, &self.members, me, RATE, self.clock.clone(), runner(), reruns)
+                    .expect("a replica");
             Sim::new(
                 Box::new(node),
-                Box::new(counted(inner)),
+                Box::new(self.counted(me, inner)),
                 self.clock.clone(),
                 Arc::new(FrameSlot::new()),
                 Budget::new(RATE),
             )
-            .with_local(me, self.keys.nonce(i, 0), Arc::new(SweepHands::until(HostTime(i64::MAX))))
+            .with_local(me, self.keys.nonce(i, 0), hands)
             .with_transport(Box::new(Port::new(me, self.hub.clone())), hook)
             .with_linked(self.members.iter().copied().filter(|k| *k != me).collect())
             .with_diverge(pe_diverge::Config::default(), None)
@@ -11998,14 +12688,30 @@ pub(crate) mod tests {
         /// Key `i` on a fresh machine (its chain's nonce `restart`), taking the world from a signed image after
         /// `inviter`'s `Admit` stamped at `stamp`, as net.rs's joiner does after `JoinAdmitted`.
         fn joiner(&self, i: usize, inviter: MemberKey, restart: u32, stamp: Frame, now: HostTime) -> Sim {
+            self.joiner_by(i, inviter, restart, stamp, false, now)
+        }
+
+        /// [`JoinSet::joiner`], by a `Return` if `back`.
+        fn joiner_by(
+            &self,
+            i: usize,
+            inviter: MemberKey,
+            restart: u32,
+            stamp: Frame,
+            back: bool,
+            now: HostTime,
+        ) -> Sim {
             let me = self.keys.key(i);
-            let node = pe_agree::Node::awaiting_base(
+            let mut node = pe_agree::Node::awaiting_base(
                 crate::genesis::world_node(self.line, self.members.clone(), self.genesis.clone()),
                 Box::new(self.keys.signer(i)),
                 Box::new(self.keys.clone()),
                 now,
             )
             .with_spill(Box::new(spill_log()));
+            if back {
+                node.came_back(stamp, inviter);
+            }
             let mut world = pe_world::World::new(0, pe_world::BlobStore::default());
             world.set_rate(RATE);
             let mut config = crate::genesis::replica_config(&crate::genesis::settings(), RATE, self.clock.clone());
@@ -12018,7 +12724,7 @@ pub(crate) mod tests {
             .with_runner(runner());
             let mut sim = Sim::new(
                 Box::new(node),
-                Box::new(counted(crate::world::threaded(inner))),
+                Box::new(self.counted(me, crate::world::threaded(inner))),
                 self.clock.clone(),
                 Arc::new(FrameSlot::new()),
                 Budget::new(RATE),
@@ -12075,13 +12781,466 @@ pub(crate) mod tests {
             }
         }
         let b_sim = b_sim.expect("A wrote B's Admit");
-        println!("late only donor: B in at {joined:?} of {} frames; {:?}", 40 * hz, b_sim.stats().diverge);
+        let d = b_sim.diverge_counters().expect("pe-diverge");
+        println!("late only donor: B in at {joined:?} of {} frames; {d:?}", 40 * hz);
         assert_eq!(b_sim.join_failed(), None, "B's join failed");
         assert!(joined.is_some(), "B got in");
-        assert_eq!(b_sim.stats().diverge.source_faults, 0, "the donor was never given up");
+        assert!(d.images_imported >= 1 && d.source_faults == 0, "the donor was never given up: {d:?}");
         assert!(a_sim.agree.present().contains(&b), "A counts B present");
         let pairs = a_sim.agree.pair_states();
         assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
+    }
+
+    /// B joins A, the only other player, whose game freezes for `freeze` frames (for good with `None`) in the tick after
+    /// B starts to download the world: nothing of A's runs, and what B sends waits for it. Runs until B is in and
+    /// `after` more frames, or B's join failed. Gives A, B, the frame A froze, the frame B got in and the last frame.
+    fn join_a_frozen_sender(seed: u64, freeze: Option<u64>, after: u64) -> (Sim, Sim, u64, Option<u64>, u64) {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(seed, 2);
+        let (a, b) = (keys.key(0), keys.key(1));
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for (from, to) in [(a, b), (b, a)] {
+            hub.delay.lock().expect("the delays").insert((from, to), 50_000_000);
+        }
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(HostTime(5_000_000_000), admit)].into_iter().collect();
+        let hook: Box<dyn NetHook> = Box::new(Planned { plan, written: written.clone() });
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
+        let mut a_sim = set.founder(0, Some(hook));
+        let mut b_sim: Option<Sim> = None;
+        let (mut froze, mut joined, mut end) = (None, None, 0);
+        for f in 1..=90 * hz {
+            end = f;
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            let frozen = froze.is_some_and(|at| f > at && freeze.is_none_or(|n| f <= at + n));
+            if !frozen {
+                a_sim.tick(now).expect("ticked");
+            }
+            if let Some(b_sim) = &mut b_sim {
+                let _ = b_sim.tick(now);
+                let joiner = b_sim.image_join.as_ref().and_then(|r| r.joiner.as_ref());
+                if froze.is_none() && joiner.is_some_and(|j| j.state() == crate::image::JoinerState::Importing) {
+                    froze = Some(f);
+                }
+                if joined.is_none() && !b_sim.joining() && b_sim.join_failed().is_none() {
+                    joined = Some(f);
+                }
+                if b_sim.join_failed().is_some() || joined.is_some_and(|j| f >= j + after) {
+                    break;
+                }
+            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                b_sim = Some(set.joiner(1, a, 0, stamp, now));
+            }
+        }
+        (a_sim, b_sim.expect("A wrote B's Admit"), froze.expect("B's download started"), joined, end)
+    }
+
+    /// The only player who can send the world freezes for 8 s while sending it: the joiner asks them again and gets in,
+    /// and the two are in step. Red before: the joiner gave them up after 5 s, and with nobody else to ask the join
+    /// failed ("no member could give this machine the world").
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_join_outlives_its_only_sender_s_8_s_freeze() {
+        let hz = u64::from(RATE.hz());
+        let (a_sim, b_sim, froze, joined, _) = join_a_frozen_sender(43, Some(8 * hz), 20 * hz);
+        let d = b_sim.diverge_counters().expect("pe-diverge");
+        println!("a frozen sender: froze at {froze}, B in at {joined:?}; {d:?}");
+        assert_eq!(b_sim.join_failed(), None, "B's join failed");
+        let joined = joined.expect("B got in");
+        assert!(joined > froze + 8 * hz, "B got in at {joined}, while its sender was frozen from {froze}");
+        assert!(joined < froze + 30 * hz, "B got in only at {joined}, frozen from {froze}");
+        assert!(d.image_failures >= 1, "the freeze ended the first download, or the row shows nothing: {d:?}");
+        let pairs = a_sim.agree.pair_states();
+        assert!(!pairs.is_empty(), "A compares with B");
+        assert!(pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. })), "in step: {pairs:?}");
+    }
+
+    /// The same, but the sender never comes back: the join ends, saying why, about 30 s after they went silent.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_join_whose_only_sender_never_comes_back_ends_within_30_s() {
+        let hz = u64::from(RATE.hz());
+        let (_, b_sim, froze, joined, end) = join_a_frozen_sender(44, None, 0);
+        let why = b_sim.join_failed().expect("the join ended");
+        println!("a sender gone for good: froze at {froze}, the join ended at {end}; {why}");
+        assert_eq!(joined, None);
+        // A second for the messages on their way when it froze, and the ask it is given up at.
+        assert!((25 * hz..=31 * hz).contains(&(end - froze)), "it ended {} frames after the freeze", end - froze);
+        assert!(why.contains("no member could give this machine the world"), "{why}");
+        assert!(why.contains("no answer for 30 s"), "{why}");
+    }
+
+    /// Hands that sweep until a time and then aren't tracked: their player does nothing more.
+    struct HandsGoneAt(SweepHands);
+
+    impl pe_seams::HandFeed for HandsGoneAt {
+        fn hand_at(&self, hand: pe_seams::Hand, at: HostTime) -> Option<pe_seams::HandInput> {
+            if at >= self.0.until { None } else { self.0.hand_at(hand, at) }
+        }
+    }
+
+    /// (M3 A8, 1c-1) A fourth player gets in while the others merge a long absence: B is cut off from A and C for 60 s and
+    /// plays on for 55 s of them. (What it did in the last moments before the return would still be within the live
+    /// worlds' roll-back when it comes, and go in at once above all the rest: no heads could then name what such a state
+    /// leaves out, and D would wait.) B's actions reach A and C at once, and their re-runs over them take about 9 s of
+    /// scripted time (the jobs step on the simulation thread, 8 frames a tick). A admits D a second into that. D is in
+    /// while both re-runs still run, on a state that leaves B's late actions out and says so; once they are merged,
+    /// everyone is in step, D included, later than the others: it fetches the whole minute from before its world, every
+    /// author's, at the ordinary rate. (Its replica counts each of those as below its horizon, `horizon_violations`: the
+    /// horizon stays at the first world's frame while the fetch goes back below it.) Red before 1c-1: no member offered a
+    /// state above the late actions until its re-run was in, so D waited for all of it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_fourth_player_joins_while_the_others_merge_a_long_absence() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(43, 4);
+        let ids = [keys.key(0), keys.key(1), keys.key(2), keys.key(3)];
+        let [a, c, b, d] = ids;
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in ids {
+            for to in ids.into_iter().filter(|to| *to != from) {
+                hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+            }
+        }
+        let s = |secs: i64| HostTime(secs * 1_000_000_000);
+        let (gone, back) = (s(5), s(65));
+        for (from, to) in [(a, b), (b, a), (c, b), (b, c)] {
+            hub.dark.lock().expect("the dark windows").insert((from, to), (gone.0, back.0));
+        }
+        let admit = pe_seams::Admit::new(d, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(s(66), admit)].into_iter().collect();
+        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+        let mut members = vec![a, c, b];
+        members.sort();
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let mut founders: Vec<Sim> = [0, 1, 2]
+            .map(|i| {
+                let hands: Arc<dyn pe_seams::HandFeed> = if i == 2 {
+                    Arc::new(HandsGoneAt(SweepHands::until(s(60))))
+                } else {
+                    Arc::new(SweepHands::until(HostTime(i64::MAX)))
+                };
+                set.founder_with(i, if i == 0 { hook.take() } else { None }, hands, crate::world::on_sim_thread)
+            })
+            .into();
+        let mut d_sim: Option<Sim> = None;
+        // When D was in, and whether A's and C's re-runs still ran then; when each of the two was last seen running one.
+        let mut joined: Option<(u64, [bool; 2])> = None;
+        let mut merging = [0u64; 2];
+        // Since when every pair is in step at every member, D's own included, at a frame at most 4 s back (the newest a
+        // pair can have compared is a little over 3 s back: the readmission row's bound).
+        let mut in_step: Option<u64> = None;
+        let end = 170 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for sim in &mut founders {
+                sim.tick(now).expect("ticked");
+            }
+            let running = [0, 1].map(|i| founders[i].replica.rerun_status().job.is_some());
+            for i in [0, 1] {
+                if running[i] {
+                    merging[i] = f;
+                }
+            }
+            if let Some(d_sim) = &mut d_sim {
+                let _ = d_sim.tick(now);
+                if joined.is_none() && !d_sim.joining() && d_sim.join_failed().is_none() {
+                    joined = Some((f, running));
+                }
+                // D's own jobs run on threads of their own.
+                if d_sim.replica.rerun_status().job.is_some() {
+                    pace_while_open();
+                }
+            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                d_sim = Some(set.joiner(3, a, 0, stamp, now));
+            }
+            if f.is_multiple_of(hz) && joined.is_some() {
+                let near =
+                    |s: &pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > f);
+                let all = founders.iter().chain(&d_sim).all(|s| s.agree.pair_states().iter().all(|p| near(&p.state)));
+                in_step = if all { in_step.or(Some(f)) } else { None };
+            }
+        }
+        let d_sim = d_sim.expect("A wrote D's Admit");
+        println!(
+            "fourth player: Admit {:?}; D in at {joined:?}; A and C last re-ran at {merging:?}; in step {in_step:?} of {end}; failed {:?}",
+            written.lock().expect("the written entries"),
+            d_sim.join_failed()
+        );
+        for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &founders[2]), ("D", &d_sim)] {
+            println!("{who}: re-runs {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
+        }
+        assert_eq!(d_sim.join_failed(), None, "D's join failed");
+        let (at, running) = joined.expect("D got in");
+        // With the offering half switched off D waits for a re-run's end, as on main.
+        let during = pe_replica::SERVE_OVER_LATE;
+        assert_eq!(running.iter().all(|r| *r), during, "D in at {at}, the re-runs last seen at {merging:?}");
+        for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &founders[2]), ("D", &d_sim)] {
+            assert!(sim.agree.present().contains(&d), "{who} counts D present");
+            let runs = sim.replica.rerun_status();
+            assert!(runs.job.is_none(), "{who} still re-runs at the end");
+            assert_eq!((runs.lost, runs.jobs_failed, runs.jobs_no_base), (None, 0, 0), "{who} lost a re-run");
+            let me = sim.local_member().expect("a member");
+            let faults = hub.seen.lock().expect("the counts")[&me].lock().expect("the counts").faults;
+            assert_eq!(faults, 0, "{who} counted a fault");
+            // The newest frame a pair can have compared is a little over 3 s back (the readmission row's bound).
+            let out: Vec<_> = (sim.agree.pair_states().into_iter())
+                .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end))
+                .collect();
+            assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+        }
+    }
+
+    /// A joiner's run while the others merge ([`held_join`]): who is left at the end, and what was seen on the way.
+    struct HeldJoin {
+        founders: Vec<Option<Sim>>,
+        d: Sim,
+        /// When D was in; when it first took a world for what it held back; since when every pair is in step.
+        joined: Option<u64>,
+        took: Option<u64>,
+        in_step: Option<u64>,
+        /// When A's and C's re-runs were last seen running.
+        merging: [u64; 2],
+        end: u64,
+    }
+
+    /// (M3 A8, 1c-4) A, C and B play; B is cut off from 5 s to 65 s, and does nothing in its last 5 s away. A admits D at
+    /// `admit` seconds, while A and C merge B's minute. `kick`: what B's game writes at 30 s. `each` is called before every
+    /// frame's ticks, with the hub and the three founders (A, C, B): taking one out ends that game with no word. It runs
+    /// for `end` seconds of play.
+    fn held_join(
+        seed: u64,
+        admit: i64,
+        end: u64,
+        kick: Option<fn([MemberKey; 4]) -> Vec<u8>>,
+        mut each: impl FnMut(u64, &Hub, &mut Vec<Option<Sim>>, [MemberKey; 4]),
+    ) -> HeldJoin {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(seed, 4);
+        let ids = [keys.key(0), keys.key(1), keys.key(2), keys.key(3)];
+        let [a, c, b, d] = ids;
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in ids {
+            for to in ids.into_iter().filter(|to| *to != from) {
+                hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+            }
+        }
+        let s = |secs: i64| HostTime(secs * 1_000_000_000);
+        for (from, to) in [(a, b), (b, a), (c, b), (b, c)] {
+            hub.dark.lock().expect("the dark windows").insert((from, to), (s(5).0, s(65).0));
+        }
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = |at: HostTime, payload: Vec<u8>, written: &Arc<std::sync::Mutex<Vec<(HostTime, Frame)>>>| {
+            Some(Box::new(Planned { plan: [(at, payload)].into_iter().collect(), written: written.clone() })
+                as Box<dyn NetHook>)
+        };
+        let admission = pe_seams::Admit::new(d, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let of_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut hooks = [hook(s(admit), admission, &written), None, kick.and_then(|k| hook(s(30), k(ids), &of_b))];
+        let mut members = vec![a, c, b];
+        members.sort();
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let mut founders: Vec<Option<Sim>> = [0, 1, 2]
+            .map(|i| {
+                let hands: Arc<dyn pe_seams::HandFeed> = if i == 2 {
+                    Arc::new(HandsGoneAt(SweepHands::until(s(60))))
+                } else {
+                    Arc::new(SweepHands::until(HostTime(i64::MAX)))
+                };
+                Some(set.founder_with(i, hooks[i].take(), hands, crate::world::on_sim_thread))
+            })
+            .into();
+        let mut d_sim: Option<Sim> = None;
+        let (mut joined, mut took, mut in_step, mut merging) = (None, None, None, [0u64; 2]);
+        let end = end * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            each(f, &hub, &mut founders, ids);
+            for sim in founders.iter_mut().flatten() {
+                // One taken out by a kick has no tick to report.
+                let _ = sim.tick(now);
+            }
+            for i in [0, 1] {
+                if founders[i].as_ref().is_some_and(|sim| sim.replica.rerun_status().job.is_some()) {
+                    merging[i] = f;
+                }
+            }
+            if let Some(d_sim) = &mut d_sim {
+                let _ = d_sim.tick(now);
+                if joined.is_none() && !d_sim.joining() && d_sim.join_failed().is_none() {
+                    joined = Some(f);
+                }
+                if took.is_none() && d_sim.stats().merge_takes > 0 {
+                    took = Some(f);
+                }
+                // D's own jobs run on threads of their own.
+                if d_sim.replica.rerun_status().job.is_some() {
+                    pace_while_open();
+                }
+            } else if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                d_sim = Some(set.joiner(3, a, 0, stamp, now));
+            }
+            if f.is_multiple_of(hz) && joined.is_some() {
+                let near =
+                    |s: &pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > f);
+                let mut all = founders.iter().flatten().filter(|sim| sim.removed().is_none()).chain(&d_sim);
+                let all = all.all(|s| s.agree.pair_states().iter().all(|p| near(&p.state)));
+                in_step = if all { in_step.or(Some(f)) } else { None };
+            }
+        }
+        let d = d_sim.expect("A wrote D's Admit");
+        println!("held join: D in at {joined:?}, took {took:?}, merging {merging:?}, in step {in_step:?} of {end}");
+        for (who, sim) in ["A", "C", "B"].into_iter().zip(&founders).filter_map(|(w, s)| Some((w, s.as_ref()?))) {
+            println!("{who}: {:?}; pairs {:?}", sim.replica.rerun_status(), sim.agree.pair_states());
+        }
+        let st = d.stats();
+        println!(
+            "D: merge takes {}, histories {}, takes {}; {:?}; pairs {:?}",
+            st.merge_takes,
+            st.history_fetches,
+            st.takes,
+            d.replica.rerun_status(),
+            d.agree.pair_states()
+        );
+        HeldJoin { founders, d, joined, took, in_step, merging, end }
+    }
+
+    impl HeldJoin {
+        /// D got in, took a world for what it held back, fetched no history, and everyone left is in step at the end, with
+        /// nobody ever out of sync.
+        fn assert_taken(&self) {
+            let hz = u64::from(RATE.hz());
+            assert_eq!(self.d.join_failed(), None, "D's join failed");
+            assert!(self.joined.is_some() && self.took.is_some(), "D in {:?}, took {:?}", self.joined, self.took);
+            assert_eq!(self.d.stats().history_fetches, 0, "D downloaded the history");
+            assert!(self.in_step.is_some_and(|f| f + 10 * hz <= self.end), "in step only since {:?}", self.in_step);
+            let left = self.founders.iter().flatten().filter(|sim| sim.removed().is_none());
+            for sim in left.chain([&self.d]) {
+                let st = sim.stats();
+                assert_eq!((st.desync_episodes, st.takes), (0, 0), "{:?} was out of sync", sim.local_member());
+                let runs = sim.replica.rerun_status();
+                assert!(runs.job.is_none(), "{:?} still re-runs at the end", sim.local_member());
+                assert_eq!((runs.lost, runs.lacked_from), (None, None), "{:?} lacks an action", sim.local_member());
+            }
+        }
+    }
+
+    /// (M3 A8, 1c-4; the design's row 1) D joins while A and C merge B's minute away. It waits for their reports, takes one
+    /// merged world, and fetches no history; everyone is in step within 20 s of the end of the merge, not a minute later.
+    /// Red with no report sent: D fetches everything since the absence began.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_takes_the_merged_world_and_fetches_no_history() {
+        let hz = u64::from(RATE.hz());
+        let run = held_join(61, 66, 130, None, |_, _, _, _| {});
+        run.assert_taken();
+        assert_eq!(run.d.stats().merge_takes, 1, "one world");
+        let (joined, merged) = (run.joined.unwrap_or(0), run.merging[0].max(run.merging[1]));
+        assert!(joined < merged, "D in at {joined}, after the merge's end at {merged}: the row tests nothing");
+        assert!(run.in_step.is_some_and(|f| f <= merged + 20 * hz), "in step {:?}, merged {merged}", run.in_step);
+    }
+
+    /// (The design's row 8) D's first ask goes out 3 s after its `Admit`: it asks A for a newer state than one a second past the
+    /// `Admit`, since A says it is merging, and is in long before the merge ends. Red with the ask kept to that second: A
+    /// has no such state left, and D waits for the whole merge.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_that_asks_three_seconds_late_still_gets_in_during_the_merge() {
+        let hz = u64::from(RATE.hz());
+        let run = held_join(62, 66, 140, None, |f, hub, _, [a, c, _, d]| {
+            if f == 60 * hz {
+                let window = (66_000_000_000, 69_000_000_000);
+                for (from, to) in [(a, d), (d, a), (c, d), (d, c)] {
+                    hub.dark.lock().expect("the dark windows").insert((from, to), window);
+                }
+            }
+        });
+        run.assert_taken();
+        let (joined, merged) = (run.joined.unwrap_or(0), run.merging[0].max(run.merging[1]));
+        assert!(joined >= 69 * hz && joined < merged, "D in at {joined}, the merge over at {merged}");
+    }
+
+    /// (The design's rows 2 and 12) A's and C's games end while they merge. Their reports stand still, and B, who had its own work
+    /// all along, never reported it. D asks everyone once more and takes B's world, with no history fetched. Red without
+    /// the last round: D fetches the history.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_whose_reporters_leave_takes_the_world_of_the_one_who_had_it_all() {
+        let hz = u64::from(RATE.hz());
+        let mut run = held_join(63, 66, 170, None, |f, _, founders, _| {
+            if f == 69 * hz {
+                (founders[0], founders[1]) = (None, None);
+            }
+        });
+        // A and C are silent, so their pairs stand still: only D's with B counts.
+        assert_eq!(run.d.join_failed(), None, "D's join failed");
+        let b = run.founders[2].take().expect("B plays on").local_member().expect("a member");
+        let d = run.d.local_member().expect("a member");
+        let pair = run.d.agree.pair_states().into_iter().find(|p| [(b, d), (d, b)].contains(&(p.a, p.b)));
+        let near = |s: pe_seams::PairState| matches!(s, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > run.end);
+        assert!(pair.is_some_and(|p| near(p.state)), "D and B aren't in step: {pair:?}");
+        assert!(run.took.is_some(), "D took no world");
+        assert_eq!(run.d.stats().history_fetches, 0, "D downloaded the history");
+    }
+
+    /// (The design's row 13) B is cut off again half a second after it came back, with most of its minute still unsent, and comes back
+    /// for good at 120 s. A and C merge what they got; D takes that from them after 30 s with nothing more, and the rest when
+    /// B is back. Everyone ends in step.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_takes_what_there_is_of_a_chain_left_unfinished() {
+        let hz = u64::from(RATE.hz());
+        let run = held_join(64, 66, 220, None, |f, hub, _, [a, c, b, d]| {
+            if f == 65 * hz + hz / 2 {
+                for (from, to) in [(a, b), (b, a), (c, b), (b, c), (d, b), (b, d)] {
+                    let window = (65_500_000_000, 120_000_000_000);
+                    hub.dark.lock().expect("the dark windows").insert((from, to), window);
+                }
+            }
+        });
+        assert!(run.took.is_some_and(|f| f < 120 * hz), "D took no world before B was back: {:?}", run.took);
+        run.assert_taken();
+    }
+
+    /// (The design's row 14) B, an admin, kicked C while it was away. D hears of the kick from A's report before it has the
+    /// entry: it signs nothing over it, asks C for no world, takes A's merged one, and ends without C. Nobody's world is
+    /// ever out of step with D's. Red with a reported kick left unheard: D signs states that count C as a member.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_joiner_signs_nothing_over_a_kick_it_only_knows_from_a_report() {
+        let kick = |[_, c, _, _]: [MemberKey; 4]| {
+            pe_seams::Remove { key: c, reason: pe_seams::RemoveReason::Admin }.encode().to_vec()
+        };
+        let hz = u64::from(RATE.hz());
+        let run = held_join(65, 66, 140, Some(kick), |_, _, _, _| {});
+        run.assert_taken();
+        let c = run.founders[1].as_ref().and_then(|sim| sim.local_member());
+        let present = run.d.agree.present();
+        assert!(c.is_none_or(|c| !present.contains(&c)), "D still counts C present");
+        // What D signed before it took A's world lies below the kick, or not at all.
+        let took = run.took.expect("a world taken");
+        let over = |p: &&pe_seams::SigPoint| p.frame.0 >= 30 * hz && p.frame.0 + 2 * hz < took;
+        let signed_over: Vec<Frame> = run.d.signed_points().iter().filter(over).map(|p| p.frame).collect();
+        assert!(signed_over.is_empty(), "D signed over the kick: {signed_over:?}");
     }
 
     /// (F5 owed row 4, @fable-reviewer) A kick isn't a ban (@coordinator-opus's ruling 2026-12-09, condition 2): B
@@ -12177,6 +13336,542 @@ pub(crate) mod tests {
         for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &bs)] {
             let pairs = sim.agree.pair_states();
             let out: Vec<_> = pairs.iter().filter(|p| !matches!(p.state, pe_seams::PairState::InStep { .. })).collect();
+            assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+        }
+    }
+
+    /// (M3 A8, 1c-2) A and B play; from 5 s to 45 s neither hears the other, and what they send is lost, so the return is
+    /// by range asks, as a real one mostly is. Within a second of the return each holds what the other did after it, although most of the 40 s is still on
+    /// its way. Then all of it is in both worlds, and they are in step. Each closed one chain. Red with no chain started:
+    /// what B does after the return waits behind its 40 s.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn after_a_long_gap_what_each_does_reaches_the_other_at_once() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(38, 2);
+        let k = [keys.key(0), keys.key(1)];
+        let mut members = k.to_vec();
+        members.sort();
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        let (from, until) = (5 * hz, 45 * hz);
+        for (a, b) in [(k[0], k[1]), (k[1], k[0])] {
+            hub.delay.lock().expect("the delays").insert((a, b), 25_000_000);
+            hub.in_order.lock().expect("the in-order links").insert((a, b), 0);
+        }
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let mut sims: Vec<Sim> = [0, 1].map(|i| set.founder(i, None)).into();
+        let holds = |sim: &Sim, k: MemberKey, f: u64| {
+            sim.agree.entries_at(Frame(f)).is_some_and(|es| es.iter().any(|e| e.entry.author == k))
+        };
+        let (end, after) = (75 * hz, until + hz / 2);
+        let mut first = [None; 2];
+        let mut behind = [None; 2];
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            if f == from {
+                for link in [(k[0], k[1]), (k[1], k[0])] {
+                    hub.loss_dup.lock().expect("the losses").insert(link, (1000, 0));
+                }
+            } else if f == until {
+                hub.loss_dup.lock().expect("the losses").clear();
+            }
+            for sim in &mut sims {
+                sim.tick(now).expect("ticked");
+            }
+            for (i, sim) in sims.iter().enumerate() {
+                let other = k[1 - i];
+                if first[i].is_none() && holds(sim, other, after) {
+                    first[i] = Some(f);
+                    behind[i] = sim.agree.horizon();
+                }
+            }
+        }
+        println!("an entry stamped {after}, {until} the return: held at {first:?}, h then {behind:?}");
+        for (i, sim) in sims.iter().enumerate() {
+            assert!(first[i].is_some_and(|f| f <= until + 3 * hz / 2), "member {i} held it at {:?}", first[i]);
+            assert!(behind[i].is_some_and(|h| h.0 < until), "the 40 s were there first: the row doesn't bite");
+            assert_eq!(sim.stats().chains_started, 1, "member {i}");
+            let h = sim.agree.horizon().map_or(0, |h| h.0);
+            assert!(h + 2 * hz > end, "member {i}'s settled frame {h} stands {} frames back", end - h);
+            let pairs = sim.agree.pair_states();
+            let out: Vec<_> = pairs.iter().filter(|p| !matches!(p.state, pe_seams::PairState::InStep { .. })).collect();
+            assert!(out.is_empty(), "member {i}'s pair isn't in step at the end: {out:?}");
+        }
+    }
+
+    /// (M3 A8, 1c-2; found by @world-chunks) B is away from A for 40 s and plays on, comes back, and leaves within 100 ms.
+    /// Its `Leave` is at A in a moment, with most of the 40 s still on its way. A goes on counting B present until all of it
+    /// is here, then lets it go: what B did while away is in A's world, and none of it came in below A's settled frame,
+    /// where nothing re-runs it. B's leave settles within its limit. Red with the `Leave` linked at once: B is gone, A's
+    /// settled frame passes to the present, and B's 40 s come in below it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_player_that_leaves_right_after_a_long_gap_loses_nothing_of_it() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(39, 2);
+        let k = [keys.key(0), keys.key(1)];
+        let mut members = k.to_vec();
+        members.sort();
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        let (from, until) = (5 * hz, 45 * hz);
+        let links = [(k[0], k[1]), (k[1], k[0])];
+        for link in links {
+            hub.delay.lock().expect("the delays").insert(link, 25_000_000);
+            hub.in_order.lock().expect("the in-order links").insert(link, 0);
+        }
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let [mut a, mut b] = [0, 1].map(|i| set.founder(i, None));
+        // When B's leave settled, when A last counted B present, and A's settled frame as it did.
+        let (mut settled, mut present) = (None, (0, None));
+        let end = 75 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            if f == from {
+                for link in links {
+                    hub.loss_dup.lock().expect("the losses").insert(link, (1000, 0));
+                }
+            } else if f == until {
+                hub.loss_dup.lock().expect("the losses").clear();
+            } else if f == until + hz / 10 {
+                b.leave();
+            }
+            a.tick(now).expect("ticked");
+            // B's game ends once its leave has settled, as a quit does.
+            if settled.is_none() {
+                b.tick(now).expect("ticked");
+                settled = matches!(b.leave_status(), LeaveStatus::Settled).then_some(f);
+            }
+            if a.agree.present().contains(&k[1]) {
+                present = (f, a.agree.horizon());
+            }
+            if a.replica.rerun_status().job.is_some() {
+                pace_while_open();
+            }
+        }
+        let runs = a.replica.rerun_status();
+        println!(
+            "the return at {until}; B's leave settled at {settled:?}; A last counted B present at {present:?}; {runs:?}"
+        );
+        assert_eq!(b.stats().chains_started, 1, "B closed no chain: the row tests nothing");
+        assert!(settled.is_some_and(|f| f < until + 5 * hz), "B's leave took too long: {settled:?}");
+        assert!(present.0 > until + hz / 5, "all of B's 40 s was there before its Leave: the row doesn't bite");
+        assert!(!a.agree.present().contains(&k[1]), "A still counts B present");
+        for f in (from..until).step_by(usize::try_from(hz).expect("a rate")) {
+            let at = |sim: &Sim| {
+                let es = sim
+                    .agree
+                    .entries_at(Frame(f))
+                    .map(|es| es.to_vec())
+                    .or_else(|| sim.agree.entries_spilled(Frame(f)));
+                es.map(|es| es.iter().filter(|e| e.entry.author == k[1]).map(|e| e.id()).collect::<Vec<_>>())
+            };
+            assert!(at(&b).is_some_and(|es| !es.is_empty()), "B did nothing at {f}: the row tests nothing");
+            assert_eq!(at(&a), at(&b), "what B did at {f}");
+        }
+        assert_eq!(runs.horizon_violations, 0, "B's work came in below A's settled frame");
+        assert_eq!((runs.lost, runs.jobs_failed, runs.jobs_no_base), (None, 0, 0), "A lost a re-run");
+        assert_eq!((runs.unapplied_from, runs.lacked_from), (None, None), "A's world lacks an action");
+        assert!(runs.job.is_none(), "A still re-runs at the end");
+    }
+
+    /// (M3 A8, 1c-2; found by @world-chunks) A is alone; B joins, is taken out, and joins again more than 10 s later. A
+    /// closes no chain for it: B wasn't away from A meanwhile, it wasn't a member. Red with its silence counted from what
+    /// was heard before: each rejoin costs A one of the seven chains it can close. Nor does it when B's game is killed and
+    /// a new one is let in by a `Return` 15 s later (1i): that one starts from A's world.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two ball pits on scripted time (run with --release)")]
+    fn a_rejoin_closes_no_chain_of_the_player_who_stayed() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(40, 2);
+        let (a, b) = (keys.key(0), keys.key(1));
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for link in [(a, b), (b, a)] {
+            hub.delay.lock().expect("the delays").insert(link, 25_000_000);
+            hub.in_order.lock().expect("the in-order links").insert(link, 0);
+        }
+        let s = |secs: i64| HostTime(secs * 1_000_000_000);
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let kick = pe_seams::Remove { key: b, reason: pe_seams::RemoveReason::Admin }.encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let plan = [(s(3), admit.clone()), (s(12), kick), (s(30), admit), (s(60), back)].into_iter().collect();
+        let hook = Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>;
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members: vec![a], genesis };
+        let mut a_sim = set.founder(0, Some(hook));
+        let mut b_sim: Option<Sim> = None;
+        // Which of B's three games A heard, counting B present.
+        let mut heard = [false; 3];
+        let end = 75 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            a_sim.tick(now).expect("ticked");
+            let w = written.lock().expect("the written entries").clone();
+            if let Some(b_sim) = &mut b_sim {
+                let _ = b_sim.tick(now);
+            }
+            match w.len() {
+                1 | 3 if b_sim.is_none() && f < 45 * hz => {
+                    b_sim = Some(set.joiner(1, a, u32::try_from(w.len() / 2).expect("small"), w[w.len() - 1].1, now));
+                }
+                4 if b_sim.is_none() => b_sim = Some(set.joiner_by(1, a, 2, w[3].1, true, now)),
+                // Taken out, or killed, that game is gone, and what its link still held for it.
+                2 | 3 if b_sim.is_some() && (w.len() == 2 || f >= 45 * hz) => {
+                    b_sim = None;
+                    let mut old = Port::new(b, hub.clone());
+                    while pe_seams::Transport::poll(&mut old).is_some() {}
+                }
+                _ => {}
+            }
+            let since = w.last().map_or(now, |(at, _)| *at);
+            if let Some(game) = [None, Some(0), None, Some(1), Some(2)][w.len()]
+                && a_sim.agree.present().contains(&b)
+            {
+                heard[game] |= a_sim.agree.last_heard(b).is_some_and(|t| t > since);
+            }
+        }
+        println!("A heard each of B's games: {heard:?}; chains A started {}", a_sim.stats().chains_started);
+        assert_eq!(heard, [true; 3], "B wasn't in three times: the row tests nothing");
+        assert_eq!(a_sim.stats().chains_started, 0);
+    }
+
+    /// (M3 A8, 1i) B joins A and C and plays; its game is killed at 15 s, no `Leave`; A's game lets its new one in by a
+    /// `Return` at 17 s. What the old game wrote in its last second had reached C alone: it comes to A at 19 s, after the
+    /// return, and applies at its stamp. B's old hands are gone and it has two new ones; everyone counts it present
+    /// throughout; the settled frame goes on past the return within seconds; every pair ends in step; nobody is blamed;
+    /// and A and C were told of one return and no more of who is a member. Red with a membership's opening read from the
+    /// `Admit`s alone: the settled frame stands at the old game's end.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn a_player_whose_game_was_killed_comes_back_and_plays() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(37, 3);
+        let (a, c, b) = (keys.key(0), keys.key(1), keys.key(2));
+        let mut members = vec![a, c];
+        members.sort();
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = Hub::default();
+        for from in [a, b, c] {
+            for to in [a, b, c] {
+                if from != to {
+                    hub.delay.lock().expect("the delays").insert((from, to), 25_000_000);
+                    hub.in_order.lock().expect("the in-order links").insert((from, to), 0);
+                }
+            }
+        }
+        let s = |secs: i64| HostTime(secs * 1_000_000_000);
+        hub.dark.lock().expect("the dark windows").insert((b, a), (s(14).0, s(19).0));
+        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+        let back = pe_seams::Return { key: b }.encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(s(5), admit), (s(17), back)].into_iter().collect();
+        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+        let set = JoinSet { clock: clock.clone(), keys: keys.clone(), hub: hub.clone(), line, members, genesis };
+        let mut founders: Vec<Sim> = [0, 1].map(|i| set.founder(i, if i == 0 { hook.take() } else { None })).into();
+        let hands_of = |sim: &Sim, k: MemberKey| -> std::collections::BTreeSet<pe_seams::ObjectId> {
+            sim.published().map_or_else(Default::default, |v| {
+                v.objects.iter().filter(|o| o.hand_of.is_some_and(|(m, _)| m == k)).map(|o| o.id).collect()
+            })
+        };
+        let (mut b_sim, mut second, mut old_hands): (Option<Sim>, bool, _) = (None, false, Default::default());
+        let mut past = [None; 2];
+        let end = 45 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for sim in &mut founders {
+                sim.tick(now).expect("ticked");
+            }
+            let w = written.lock().expect("the written entries").clone();
+            if f == 15 * hz {
+                old_hands = hands_of(&founders[0], b);
+                assert_eq!(old_hands.len(), 2, "B plays before its game is killed");
+                drop(b_sim.take().expect("B's game"));
+            }
+            if b_sim.is_none() && w.len() == 1 && f < 15 * hz {
+                b_sim = Some(set.joiner(2, a, 0, w[0].1, now));
+            } else if !second && w.len() == 2 {
+                // What its links still held for the killed game is dropped first.
+                let mut old = Port::new(b, hub.clone());
+                while pe_seams::Transport::poll(&mut old).is_some() {}
+                b_sim = Some(set.joiner_by(2, a, 1, w[1].1, true, now));
+                second = true;
+            }
+            if let Some(bs) = &mut b_sim {
+                let _ = bs.tick(now);
+            }
+            if second {
+                for (i, sim) in founders.iter().enumerate() {
+                    assert!(sim.agree.present().contains(&b), "founder {i} counts B present at {f}");
+                    if past[i].is_none() && sim.agree.horizon().is_some_and(|h| h > w[1].1) {
+                        past[i] = Some(f);
+                    }
+                }
+            }
+        }
+        let w = written.lock().expect("the written entries").clone();
+        println!("killed and back: entries written {w:?}; settled past the return at {past:?}");
+        let bs = b_sim.expect("B again");
+        assert_eq!((bs.join_failed(), bs.removed()), (None, None), "B's new game is in");
+        for (who, p) in [("A", past[0]), ("C", past[1])] {
+            assert!(p.is_some_and(|p| p < 25 * hz), "{who}'s settled frame passed the return at {p:?}");
+        }
+        for (who, sim) in [("A", &founders[0]), ("C", &founders[1]), ("B", &bs)] {
+            let hands = hands_of(sim, b);
+            assert_eq!((hands.len(), hands.intersection(&old_hands).count()), (2, 0), "{who}: B's two new hands");
+            let h = sim.agree.horizon().map_or(0, |h| h.0);
+            assert!(h + 2 * hz > end, "{who}'s settled frame {h} stands {} frames back", end - h);
+            let pairs = sim.agree.pair_states();
+            let out: Vec<_> = pairs.iter().filter(|p| !matches!(p.state, pe_seams::PairState::InStep { .. })).collect();
+            assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+        }
+        for (who, sim) in ["A", "C"].into_iter().zip(&mut founders) {
+            let told = sim.take_notices();
+            let back = crate::news::returned(b);
+            assert_eq!(told.iter().filter(|n| **n == back).count(), 1, "{who} is told once: {told:?}");
+            assert!(!told.iter().any(|n| n.contains("split") || n.contains("out of sync")), "{told:?}");
+        }
+    }
+
+    /// (M3 A8, 1c-4) Members whose links take 25 ms, each delivering in order.
+    fn quick_links(ids: &[MemberKey]) -> Hub {
+        let hub = Hub::default();
+        for from in ids {
+            for to in ids.iter().filter(|to| *to != from) {
+                hub.delay.lock().expect("the delays").insert((*from, *to), 25_000_000);
+                hub.in_order.lock().expect("the in-order links").insert((*from, *to), 0);
+            }
+        }
+        hub
+    }
+
+    /// (M3 A8, 1c-4) `sim` takes `from`'s world, as pe-diverge's repair has it do, unless a world, a history or a re-run
+    /// is under way.
+    fn take_a_world(sim: &mut Sim, from: MemberKey, f: u64, now: HostTime) {
+        let idle = sim.image_join.is_none() && sim.history_check.is_none() && sim.take_waiting.is_none();
+        if idle && sim.replica.rerun_status().job.is_none() {
+            sim.start_take(vec![from], None, Frame(f), now, TakeFor::Desync);
+        }
+    }
+
+    /// (M3 A8, 1c-4; found by @design-reviewer) C takes A's world while B is cut off from both, 8 s to 22 s, and plays on.
+    /// B's actions from the absence then lie below the first frame C has any history of. C is told, fetches the history
+    /// from before them, and ends in step with everyone, B's work in its world. A, which never took a world, fetches
+    /// nothing. The same for a C there from the start and one that joined at 1 s, before the absence. And with the fetch
+    /// failing: it isn't started again every tick; C reads out of sync, and pe-diverge's repair takes a world that has B's
+    /// work (@engine-architect). Red before: C's agreement still started from where it had, so nothing told of them: C
+    /// lacked B's work and never compared again.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
+    fn work_done_while_away_reaches_a_member_that_took_a_world_meanwhile() {
+        use pe_seams::test_util::TestKeys;
+        for (joined, fails) in [(false, false), (true, false), (false, true)] {
+            let hz = u64::from(RATE.hz());
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let keys = TestKeys::new(44, 3);
+            let [a, c, b] = [keys.key(0), keys.key(1), keys.key(2)];
+            let line = pe_world::preset::m1_line();
+            let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+            let hub = quick_links(&[a, b, c]);
+            let s = |secs: i64| HostTime(secs * 1_000_000_000);
+            for link in [(a, b), (b, a), (c, b), (b, c)] {
+                hub.dark.lock().expect("the dark windows").insert(link, (s(8).0, s(22).0));
+            }
+            let admit = pe_seams::Admit::new(c, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+            let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let plan = if joined { [(s(1), admit)].into_iter().collect() } else { Default::default() };
+            let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+            let mut members = if joined { vec![a, b] } else { vec![a, b, c] };
+            members.sort();
+            let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+            let mut founder = |i: usize| {
+                let hands: Arc<dyn pe_seams::HandFeed> = Arc::new(SweepHands::until(HostTime(i64::MAX)));
+                set.founder_with(i, if i == 0 { hook.take() } else { None }, hands, crate::world::on_sim_thread)
+            };
+            let (mut a_sim, mut b_sim) = (founder(0), founder(2));
+            let mut c_sim = (!joined).then(|| founder(1));
+            // When C's agreement started again from the world it took, and C's history fetches until B is back.
+            let (mut took, mut fetches, mut failed) = (None, 0, false);
+            let end = 90 * hz;
+            for f in 1..=end {
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                for sim in [&mut a_sim, &mut b_sim] {
+                    sim.tick(now).expect("ticked");
+                }
+                let Some(sim) = &mut c_sim else {
+                    if let Some((_, stamp)) = written.lock().expect("the written entries").first().copied() {
+                        c_sim = Some(set.joiner(1, a, 0, stamp, now));
+                    }
+                    continue;
+                };
+                let _ = sim.tick(now);
+                if sim.replica.rerun_status().job.is_some() {
+                    pace_while_open();
+                }
+                if took.is_none() && sim.stats.take_rebases > 0 {
+                    took = Some(f);
+                }
+                if took.is_none() && f >= 12 * hz && f < 20 * hz && f.is_multiple_of(hz) {
+                    take_a_world(sim, a, f, now);
+                }
+                if f == 22 * hz {
+                    fetches = sim.stats.history_fetches;
+                }
+                if fails && !failed && f > 22 * hz && sim.image_join.is_some() && sim.stats.history_fetches > fetches {
+                    failed = true;
+                    if let Some(d) = sim.diverge.as_mut() {
+                        d.d.cancel_image_fetch();
+                    }
+                    sim.fail_join("the test has every holder refuse".into(), now);
+                }
+            }
+            let c_sim = c_sim.expect("C is in");
+            let runs = c_sim.replica.rerun_status();
+            println!(
+                "joined {joined}, the fetch fails {fails}: re-bases {}, C took a world, live at {took:?}; history fetches {fetches} before the return, {} at \
+                 the end, {} done; the longest re-base took {} ns; {runs:?}",
+                c_sim.stats.take_rebases,
+                c_sim.stats.history_fetches,
+                c_sim.stats.history_done,
+                c_sim.stats.take_rebase_max_ns
+            );
+            for (who, sim) in [("A", &a_sim), ("B", &b_sim), ("C", &c_sim)] {
+                println!("{who}: pairs {:?}", sim.agree.pair_states());
+            }
+            assert!(took.is_some_and(|f| f < 22 * hz), "C took no world before B was back: {took:?}");
+            assert!(c_sim.stats.history_fetches > fetches, "nothing told C of B's work");
+            if fails {
+                assert!(failed, "no fetch was there to fail: the row tests nothing");
+                assert_eq!(c_sim.stats.history_fetches, fetches + 1, "the failed fetch was started again");
+                assert!(c_sim.stats.take_rebases >= 2, "no world was taken for it");
+            }
+            assert_eq!(a_sim.stats.history_fetches, 0, "A fetched a history");
+            assert_eq!(runs.lacked_from, None, "C still lacks an action");
+            for (who, sim) in [("A", &a_sim), ("B", &b_sim), ("C", &c_sim)] {
+                let runs = sim.replica.rerun_status();
+                assert_eq!((runs.lost, runs.jobs_failed, runs.jobs_no_base), (None, 0, 0), "{who} lost a re-run");
+                // The newest frame a pair can have compared is a little over 3 s back (the readmission row's bound).
+                let out: Vec<_> = (sim.agree.pair_states().into_iter())
+                    .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end))
+                    .collect();
+                assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
+            }
+        }
+    }
+
+    /// (M3 A8, 1c-4; @design-reviewer, @engine-architect) B kicks D at 10.5 s, but nothing B sends arrives from 10 s on. C
+    /// takes A's world, from after the kick's stamp, so it lacks the kick. B's messages come in once the image's job is
+    /// based, before it can go live. C drops that world, and takes one that has the kick; from the moment it knows of the
+    /// kick, C never counts D as present again. Red with no check before the swap: agreement starts again from a member
+    /// table with D in it, and the fold takes in no kick from below it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: four ball pits on scripted time (run with --release)")]
+    fn a_world_taken_that_lacks_a_late_kick_is_dropped() {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let keys = TestKeys::new(45, 4);
+        let ids = [keys.key(0), keys.key(1), keys.key(2), keys.key(3)];
+        let [a, _, b, d] = ids;
+        let line = pe_world::preset::m1_line();
+        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+        let hub = quick_links(&ids);
+        let s = |ms: i64| HostTime(ms * 1_000_000);
+        let to_others = || ids.into_iter().filter(|k| *k != b).map(|k| (b, k));
+        for link in to_others() {
+            hub.dark.lock().expect("the dark windows").insert(link, (s(10_000).0, s(40_000).0));
+        }
+        let kick = pe_seams::Remove { key: d, reason: pe_seams::RemoveReason::Admin }.encode().to_vec();
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let plan = [(s(10_500), kick)].into_iter().collect();
+        let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+        let mut members = ids.to_vec();
+        members.sort();
+        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis };
+        let mut sims: Vec<Sim> = [0, 1, 2, 3]
+            .map(|i| {
+                let hands: Arc<dyn pe_seams::HandFeed> = Arc::new(SweepHands::until(HostTime(i64::MAX)));
+                set.founder_with(i, if i == 2 { hook.take() } else { None }, hands, crate::world::on_sim_thread)
+            })
+            .into();
+        // The frame of the world under way as B's messages came in, and when; since when C knew of the kick; and the last
+        // frame it counted D present after that.
+        let (mut released, mut knew, mut again) = (None, None, None);
+        let end = 60 * hz;
+        for f in 1..=end {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (i, sim) in sims.iter_mut().enumerate() {
+                let ticked = sim.tick(now);
+                assert!(i == 3 || ticked.is_some(), "member {i} at {f}");
+            }
+            let c = &mut sims[1];
+            let d_present = c.agree.present().contains(&d);
+            if knew.is_none() && !d_present {
+                knew = Some(f);
+            } else if knew.is_some() && d_present {
+                again = Some(f);
+            }
+            if released.is_none() {
+                let under_way = c
+                    .history_check
+                    .as_ref()
+                    .and_then(|h| h.taken.as_ref().map(|t| t.frame).or(h.pending.as_ref().map(|(frame, _, _)| *frame)));
+                if let Some(g) = under_way {
+                    released = Some((g, f));
+                    // What waited in the dark arrives now, and what B sends from here on as usual.
+                    for link in to_others() {
+                        hub.dark.lock().expect("the dark windows").remove(&link);
+                        hub.in_order.lock().expect("the in-order links").insert(link, now.0);
+                        let mut boxes = hub.boxes.lock().expect("the hub");
+                        let q = boxes.entry(link.1).or_default();
+                        for m in q.iter_mut().filter(|m| m.from == b) {
+                            m.at = m.at.min(now);
+                        }
+                        q.make_contiguous().sort_by_key(|m| m.at);
+                    }
+                }
+            }
+            if c.stats.take_rebases == 0 && f >= 14 * hz && f.is_multiple_of(hz) {
+                take_a_world(c, a, f, now);
+            }
+        }
+        let kicked = written.lock().expect("the written entries").first().map(|(_, at)| *at).expect("B kicked D");
+        let c = &sims[1];
+        println!(
+            "kick at {kicked:?}; a world of (frame, tick) {released:?} under way as it came in; C knew at {knew:?}, \
+             counted D again at {again:?}; takes {}, dropped {}, re-bases {}",
+            c.stats.takes, c.stats.takes_dropped, c.stats.take_rebases
+        );
+        let (g, _) = released.expect("C took no world: the row tests nothing");
+        assert!(g > kicked, "the world is from before the kick: the row tests nothing");
+        assert!(knew.is_some(), "C never learned of the kick");
+        assert_eq!(again, None, "C counted D as present again");
+        assert_eq!(c.stats.takes_dropped, 1, "the world that lacked the kick was dropped");
+        assert_eq!(c.stats.take_rebases, 1, "and one that has it was taken");
+        for (who, sim) in [("A", &sims[0]), ("C", &sims[1]), ("B", &sims[2])] {
+            assert!(!sim.agree.present().contains(&d), "{who} counts D present");
+            let out: Vec<_> = (sim.agree.pair_states().into_iter().filter(|p| p.a != d && p.b != d))
+                .filter(|p| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end))
+                .collect();
             assert!(out.is_empty(), "{who}'s pairs not in step at the end: {out:?}");
         }
     }
@@ -12900,7 +14595,7 @@ pub(crate) mod tests {
             if case.fail_first_take
                 && failed_take.is_none()
                 && s.image_join.is_some()
-                && s.history_check.as_ref().is_some_and(|c| c.take.is_some() && !c.catchup)
+                && s.history_check.as_ref().is_some_and(|c| c.take.is_some() && c.take_for == TakeFor::Desync)
             {
                 s.fail_join("no member served it (the row's stand-in)".to_string(), now);
                 failed_take = Some(s.desync.reason().map(str::to_string));
@@ -14093,6 +15788,9 @@ pub(crate) mod tests {
     struct CliffSeen {
         /// (M2 F6) Every pair it compares by frame signatures reads in step at the end.
         in_step: bool,
+        /// The oldest frame at which one of its pairs was last compared and in step (`None` unless all are): a pair last
+        /// compared long ago reads in step too.
+        in_step_at: Option<u64>,
         /// (pe-log trim) The entries its chain log holds in memory at the end ([`pe_seams::AgreeStats::log_entries`]),
         /// and its per-entry indexes' ([`pe_seams::AgreeStats::index_entries`]).
         log_entries: usize,
@@ -14204,6 +15902,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         absence_run(&a)
@@ -14237,6 +15936,9 @@ pub(crate) mod tests {
         refuse_catchups: bool,
         /// (S1 finding 3) Given, the dark member goes dark a second time over this window, the same way.
         again: Option<(f64, f64)>,
+        /// (M3 A8, 1b; @diverge-eng) Given, the dark windows lose what is sent in them past this many bytes a link
+        /// ([`Hub::dark_keeps`]), so the return is by range asks, as a real one is. Else everything waits for the end.
+        dark_keeps: Option<usize>,
     }
 
     /// (pe-log trim; @coordinator-opus's v0.2.0 pick) A member's chain log holds about the keep window's entries,
@@ -14262,6 +15964,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_run(&a);
@@ -14299,6 +16002,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_run(&a);
@@ -14339,6 +16043,7 @@ pub(crate) mod tests {
             in_only,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_run(&a);
@@ -14354,6 +16059,80 @@ pub(crate) mod tests {
             assert!(m.diverged == 0 && m.in_step, "{seed_note}: member {i} diverged or isn't in step: {m:?}");
         }
         assert_eq!(run.members[2].damaged, 0, "{seed_note}: member 2 took a world instead of catching up by entries");
+    }
+
+    /// (M3 A8, piece 1b: the measurement owed before a redial with no end) `n` members, the last dark both ways for
+    /// `dark_min` minutes from 5 s in, still playing, then `after_s` seconds with everyone back. Prints what the return
+    /// costs each member: how long until its settled frame is back within a second of the present, the backlog still
+    /// waiting each 10 s after the return, its re-run jobs and swaps, and its longest tick. Asserts that nothing was lost:
+    /// every member settles, every pair is in step, nobody took a world or missed a base, and all hold one world
+    /// ([`CliffSeen::check_root`]), so every entry made in the dark is in it. The window loses what is sent in it past what
+    /// pe-net keeps (@diverge-eng), so most of the backlog comes by range asks. At n = 2 this is also the question of the
+    /// vote's 290 s blackout, whose backlog stayed unfinal (@shader-lang).
+    fn long_absence(n: usize, dark_min: f64, after_s: f64) {
+        let back = 5.0 + dark_min * 60.0;
+        let frames = ((back + after_s) * 60.0) as u64;
+        let run = absence_run(&Absence {
+            n,
+            keep_s: default_keep_s(),
+            dark: (5.0, back),
+            stagger_s: 0.0,
+            frames,
+            cost: None,
+            spill: vec![true; n],
+            body_bytes: None,
+            link_ms: 25,
+            in_only: false,
+            into_dark_ms: None,
+            dark_keeps: Some(pe_net::core::ORPHAN_CAP),
+            refuse_catchups: false,
+            again: None,
+        });
+        let title = format!("{n} members, {dark_min} min dark");
+        for (i, m) in run.members.iter().enumerate() {
+            let waiting: Vec<usize> = m.pending.iter().skip(back as usize).step_by(10).copied().take(60).collect();
+            println!(
+                "{title}: member {i}: settled again {:?} s after the return; longest tick {:?}; waiting each 10 s \
+                 {waiting:?}; re-run {:?}",
+                run.own_back[i].map(|f| f as f64 / 60.0),
+                m.tick_max_after,
+                m.rerun
+            );
+        }
+        for (i, m) in run.members.iter().enumerate() {
+            assert!(m.final_frame + 120 >= frames, "{title}: member {i} didn't settle to the present: {m:?}");
+            assert!(m.in_step && m.diverged == 0, "{title}: member {i} diverged or isn't in step: {m:?}");
+            assert_eq!((m.damaged, m.spill_misses, m.lost_told), (0, 0, 0), "{title}: member {i} lost some: {m:?}");
+            assert!(!m.ever_lost, "{title}: member {i}'s re-run was lost: {m:?}");
+            assert!(m.rerun.job.is_none() && m.rerun.jobs_no_base == 0, "{title}: member {i}'s re-runs: {m:?}");
+            assert_eq!(m.rung_failures, 0, "{title}: member {i}: {m:?}");
+            // Signatures are every 2 s and compared past the rollback window, so a little over 3 s back is as usual.
+            assert!(
+                m.in_step_at.is_some_and(|at| at + 4 * 60 >= frames),
+                "{title}: member {i} last compared a pair at {:?} of {frames}: {m:?}",
+                m.in_step_at
+            );
+        }
+        let roots: Vec<_> = run.members.iter().map(|m| m.check_root).collect();
+        assert!(roots[0].is_some() && roots.iter().all(|r| *r == roots[0]), "{title}: worlds differ: {roots:?}");
+    }
+
+    #[test]
+    #[ignore = "release only, measured: 15 min of three ball-pit members on scripted time"]
+    fn a_member_dark_for_ten_minutes_brings_back_everything_it_did() {
+        long_absence(3, 10.0, 300.0);
+    }
+
+    #[test]
+    #[ignore = "release only, measured: 15 min of two ball-pit members on scripted time"]
+    fn one_of_two_dark_for_ten_minutes_brings_back_everything_it_did() {
+        long_absence(2, 10.0, 300.0);
+    }
+
+    #[test]
+    #[ignore = "release only, measured: 45 min of three ball-pit members on scripted time"]
+    fn a_member_dark_for_thirty_minutes_brings_back_everything_it_did() {
+        long_absence(3, 30.0, 900.0);
     }
 
     #[test]
@@ -14389,6 +16168,7 @@ pub(crate) mod tests {
             refuse_catchups,
             into_dark_ms,
             again,
+            dark_keeps,
             ..
         } = a.clone();
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -14396,6 +16176,7 @@ pub(crate) mod tests {
         let members = keys.sorted_keys();
         let line = pe_world::preset::m1_line();
         let hub = Hub::default();
+        *hub.dark_keeps.lock().expect("the dark windows' cap") = dark_keeps;
         let k: Vec<MemberKey> = (0..n).map(|i| keys.key(i)).collect();
         for a in 0..n {
             for b in (0..n).filter(|&b| b != a) {
@@ -14501,7 +16282,7 @@ pub(crate) mod tests {
                 if refuse_catchups
                     && i == d
                     && sim.image_join.is_some()
-                    && sim.history_check.as_ref().is_some_and(|c| c.catchup && c.take.is_some())
+                    && sim.history_check.as_ref().is_some_and(|c| c.take_for == TakeFor::CatchUp && c.take.is_some())
                 {
                     sim.fail_join("no member served it (the row's stand-in)".to_string(), now);
                 }
@@ -14615,9 +16396,15 @@ pub(crate) mod tests {
                 let pairs = sim.pair_states();
                 let in_step =
                     !pairs.is_empty() && pairs.iter().all(|p| matches!(p.state, pe_seams::PairState::InStep { .. }));
+                let compared = pairs.iter().map(|p| match p.state {
+                    pe_seams::PairState::InStep { at } => Some(at.0),
+                    _ => None,
+                });
+                let in_step_at = compared.min().flatten();
                 let told =
                     log.lock().expect("the log").iter().filter(|e| matches!(e, AgreeEvent::CannotCatchUp)).count();
                 CliffSeen {
+                    in_step_at,
                     final_frame: slot.newest().and_then(|v| v.final_frame).map_or(0, |f| f.0),
                     diverged: d.desyncs,
                     damaged: d.takes,
@@ -14667,6 +16454,11 @@ pub(crate) mod tests {
              trailed at most {} frames (at frame {})",
             held.0, held.1, live_trail.0, live_trail.1
         );
+        if dark_keeps.is_some() {
+            let kept = hub.dark_kept.lock().expect("what waits in the dark");
+            let by_link: Vec<(usize, u64)> = kept.values().copied().collect();
+            println!("dark window, a link: (bytes kept to resend, messages lost) {by_link:?}");
+        }
         // pe-diverge's whole tally, by member: what each desync, rung and world taken came to.
         for (i, (sim, _, _)) in sims.iter().enumerate() {
             let d = sim.diverge_counters().cloned().unwrap_or_default();
@@ -14725,6 +16517,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         (frames, absence_reported(&a))
@@ -15037,6 +16830,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         // Long enough after the return to see the returner's own confirmations back within the bound.
@@ -15134,18 +16928,19 @@ pub(crate) mod tests {
     /// so after 120 s away, past `keep_s`, neither can re-run member 2's entries from before what it keeps. On v0.1.3
     /// no cut holding them went final and confirmations stopped for the session. On M2 member 2 holds `h` while it is
     /// silent ([`assert_the_silent_member_holds_h`]), and after the return members 0 and 1 lack history no member
-    /// keeps: that is any desync (@engine-architect's F6 ruling, "no keeper is any desync"). Each reads both its pairs
-    /// out of sync, and pe-diverge takes member 2's world for it. Every member ends in step, publishing to the present,
-    /// with nothing voided or lost; member 2, which lacks nothing, takes no world. Before the harness gave the members'
-    /// image verifier ([`absence_run`]), every image offered failed its signature check and members 0 and 1 stayed at
-    /// 179. [V, release, switch e7c5eba7b] Each of members 0 and 1: a recheck that changed nothing and a self-check
-    /// that failed (it knows it lacks entries), then three takes of member 2's world, the first two refused `NotHeld`
-    /// while member 2 was still re-running its own 120 s from its entry log (its confirmations back 2,313 frames after
-    /// the return), each followed by a standing back-off, and the third imported: rung 2's cure. In step again by
-    /// frame 11,640.
+    /// keeps. Each takes member 2's world for it, once member 2 has re-run its own 120 s and signs again. Every member ends
+    /// in step in the same world, publishing to the present, with nothing voided or lost; member 2, which lacks nothing,
+    /// takes no world.
+    ///
+    /// Which of two ways takes it is a matter of timing. The lost re-run's catch-up asks from the return on. Until M3 A8 every
+    /// ask of it was refused while member 2's 120 s were on their way, so both members compared roots first, read
+    /// both their pairs out of sync, and pe-diverge took the world: 29 s out of step. Since a returner goes on on a new chain
+    /// (1c-2), and signs its live world while a merge runs (1c-1), the catch-up's second ask mostly gets it before a root is
+    /// compared, and that member is never told it is out of sync. [V, release, linux: both members so in one run, member 1 in
+    /// another, where member 0 went by the desync; the roots equal in both.]
     #[test]
     #[ignore = "release only: 5 min of three ball-pit members"]
-    fn with_no_entry_log_on_the_on_time_members_120_s_away_is_a_desync_cured_by_the_returner_s_world() {
+    fn with_no_entry_log_on_the_on_time_members_120_s_away_each_takes_the_returner_s_world() {
         let a = Absence { spill: vec![false, false, true], ..spilled_absence(120.0, 3.0, 60.0) };
         let run = absence_reported(&a);
         assert_the_silent_member_holds_h(&run, a.dark);
@@ -15156,15 +16951,15 @@ pub(crate) mod tests {
                 "member {i}: didn't settle and publish to the present: {m:?}"
             );
             assert!(m.rerun.lost_since.is_none() && !m.rerun.under_way, "member {i}: {m:?}");
+            let caught_up = m.catchups - m.catchups_failed;
             if i < 2 {
-                assert!(
-                    m.diverged == 2 && m.cured_by_take >= 1,
-                    "member {i}: both pairs desynced, cured by a world taken: {m:?}"
-                );
+                assert!(m.cured_by_take + caught_up >= 1, "member {i}: took no world for what it lacks: {m:?}");
             } else {
-                assert!(m.damaged == 0, "member 2 lacks nothing, so it takes no world: {m:?}");
+                assert!(m.damaged == 0 && m.catchups == 0, "member 2 lacks nothing, so it takes no world: {m:?}");
             }
         }
+        let roots: Vec<_> = run.members.iter().map(|m| m.check_root).collect();
+        assert!(roots[0].is_some() && roots.iter().all(|r| *r == roots[0]), "not one world: {roots:?}");
         assert!(run.back.is_some(), "member 0's settling never came back: {run:?}");
     }
 
@@ -17240,6 +19035,7 @@ pub(crate) mod tests {
             in_only: false,
             refuse_catchups: false,
             into_dark_ms: None,
+            dark_keeps: None,
             again: None,
         };
         let run = absence_reported(&a);
@@ -17266,6 +19062,7 @@ pub(crate) mod tests {
             in_only: true,
             refuse_catchups,
             into_dark_ms: Some(into_dark_ms),
+            dark_keeps: None,
             again: None,
         };
         let run = absence_reported(&a);
@@ -17343,6 +19140,7 @@ pub(crate) mod tests {
             in_only: true,
             refuse_catchups: false,
             into_dark_ms: Some(1_700),
+            dark_keeps: None,
             again: Some((80.0, 114.0)),
         };
         let run = absence_reported(&a);
@@ -18068,6 +19866,18 @@ pub(crate) mod tests {
         hub: &Hub,
         f: impl Fn(&mut pe_agree::NodeConfig),
     ) -> Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)> {
+        agreeing_in(n, clock, hub, f, |_| {})
+    }
+
+    /// [`agreeing`] in a world every member's machine changes by `founded` before the start.
+    #[allow(clippy::type_complexity)]
+    fn agreeing_in(
+        n: usize,
+        clock: &Arc<dyn FrameClock>,
+        hub: &Hub,
+        f: impl Fn(&mut pe_agree::NodeConfig),
+        founded: impl Fn(&mut pe_world::World),
+    ) -> Vec<(Sim, Arc<FrameSlot>, MemberKey, Arc<std::sync::Mutex<Vec<NetEvent>>>)> {
         use pe_agree::Node;
         use pe_seams::Pos;
         use pe_seams::agree::{Cut, CutRef};
@@ -18083,7 +19893,8 @@ pub(crate) mod tests {
             let mut config = crate::genesis::world_node(line, members.clone(), genesis);
             f(&mut config);
             let node = Node::new(config, Box::new(keys.signer(i)), Box::new(keys.clone()), HostTime(0));
-            let world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            let mut world = pe_world::preset::ball_pit_with(5, pe_world::BlobStore::default(), Pos::ORIGIN, 8);
+            founded(&mut world);
             let replica =
                 crate::world::ball_pit(world, &members, me, RATE, clock.clone(), runner()).expect("a replica");
             let slot = Arc::new(FrameSlot::new());
@@ -18095,6 +19906,75 @@ pub(crate) mod tests {
             pair.push((sim, slot, me, events));
         }
         pair
+    }
+
+    /// Two players' own values of one decoupled field (logic.md 7.5): each changes theirs every frame at once, both
+    /// machines end with the same two published values, each player keeps their own local one, and the shared value of
+    /// the field never moves.
+    #[test]
+    fn two_players_own_values_reach_both_machines_and_neither_takes_the_other_s() {
+        use pe_replica::local_values::{Field, lock};
+        use pe_seams::{Class, Outcome, test_util};
+        use pe_sim::Component;
+        use pe_world::components::{Light, light_kind};
+        use pe_world::edit::{Actor, Op, Target, Transaction};
+        use pe_world::per_player::{Mode, ModeRow, Selector};
+        let lamp = ObjectId::from_u128(0x1a3b);
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let hub = Hub::default();
+        let founded = |w: &mut pe_world::World| {
+            let keys = test_util::TestKeys::new(11, 2);
+            let by = keys.key(0);
+            w.set_member(by, pe_world::perm::EDIT);
+            w.create(lamp, None, by, pe_world::GENESIS).expect("a lamp");
+            w.insert(lamp, Light { kind: light_kind::POINT, intensity: 1.0, range: 5.0, ..Light::default() })
+                .expect("its light");
+            let mode = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+            let op = Op::SetFieldMode { id: Target::Existing(lamp), component: Light::ID, field: 1, mode };
+            let tx = Transaction {
+                inline: vec![],
+                actor: Actor::Person,
+                label: None,
+                preconditions: vec![],
+                ops: vec![op],
+                blobs: vec![],
+            };
+            let e = test_util::EntryBuilder::new(&keys, 0).next(Class::Edit, Frame(0), tx.encode().into());
+            let (o, _) = w.apply_edit(Frame(0), &e);
+            assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+            w.set_member(by, 0);
+        };
+        let mut pair = agreeing_in(2, &clock, &hub, |_| {}, founded);
+        let at = Field { object: lamp, component: Light::ID, field: 1 };
+        for (sim, ..) in &mut pair {
+            sim.local.as_mut().expect("a player").own.also_read.insert(Light::ID);
+        }
+        let set = |sim: &Sim, v: f32| lock(&sim.local.as_ref().expect("a player").own.values).set(at, &v.to_le_bytes());
+        let last = 120u64;
+        for f in 1..=last + 120 {
+            if f <= last {
+                set(&pair[0].0, 100.0 + f as f32);
+                set(&pair[1].0, 500.0 + f as f32);
+            }
+            tick_at(&mut pair, &clock, &hub, &[0, 1], f);
+        }
+        let ends = [100.0 + last as f32, 500.0 + last as f32];
+        let (a, b) = (pair[0].2, pair[1].2);
+        let expected = std::collections::BTreeMap::from([(a, ends[0]), (b, ends[1])]);
+        for (i, (sim, ..)) in pair.iter().enumerate() {
+            let w = crate::api::snapshot_of(&*sim.replica).expect("a pe-world replica");
+            let feed: std::collections::BTreeMap<_, _> = (w.per_player().feed.iter())
+                .map(|(k, v)| (k.member, f32::from_le_bytes(v.value[..].try_into().expect("a float"))))
+                .collect();
+            assert_eq!(feed, expected, "machine {i} holds both players' final values");
+            let mine = lock(&sim.local.as_ref().expect("a player").own.values).get(&at).map(<[u8]>::to_vec);
+            assert_eq!(mine, Some(ends[i].to_le_bytes().to_vec()), "player {i} keeps their own");
+            let row = w.store().get_raw(Light::ID, lamp).expect("the lamp").to_vec();
+            assert_eq!(row[4..8], 1.0f32.to_le_bytes(), "the shared value");
+            let n = sim.stats().publishes;
+            assert!((18..=24).contains(&n), "2 s at most every 100 ms, and the final value: {n}");
+            assert_eq!(sim.stats().publishes_refused, 0);
+        }
     }
 
     /// A hook that only reports the links a test says pe-net lost (`Lost`, transport.md 6.5).
@@ -18179,8 +20059,8 @@ pub(crate) mod tests {
     /// The remaining member is told at once why the other went (app.md 4, @coordinator-opus). B signs its
     /// `Leave` and vanishes: (M2 F6) A holds it, so its fold has B out at once (no epoch waits on a confirmation), and
     /// when B's link drops A says B left, and pe-net's `Lost` adds nothing. Without a `Leave` in hand, a closed link
-    /// says B dropped, once B is unheard on every path for [`DROP_GRACE`] too, and may be back (pe-net redials it, transport.md 6.5), and only `Lost` says nobody can come back
-    /// into this session (@coordinator-opus).
+    /// says B dropped, once B is unheard on every path for [`DROP_GRACE`] too, and may be back (pe-net redials it, transport.md 6.5), and only `Lost` says its connection
+    /// closed (@coordinator-opus).
     #[test]
     fn the_remaining_member_hears_at_once_why_the_other_went() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -18220,25 +20100,24 @@ pub(crate) mod tests {
             lost.lock().expect("the lost links").push(b);
             f += 1;
             tick_at(&mut pair, &clock, &hub, &[0], f);
-            let want = if leaves { vec![] } else { vec![crate::leave::gone(b, false, &crate::leave::Rest::Ends)] };
+            let want = if leaves { vec![] } else { vec![crate::leave::gone(b)] };
             assert_eq!(pair[0].0.take_notices(), want, "lost, with a Leave in hand: {leaves}");
         }
     }
 
     /// @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess (@engine-architect's sim-rules
-    /// 1.9-1.10): at 3 players a lost link leaves the rest playing on, since 2 of 3 still make the quorum, and the
-    /// console and menu say so (since M2 F6 a closed link holds no join). Another member whose link merely dropped
-    /// makes the rest wait for it, and once it is back they play on again. A second lost link ends the session, and
-    /// only then New session comes first.
+    /// 1.9-1.10; M3 A8, 1h): at 3 players a lost link leaves the rest playing on, and the console and menu say so.
+    /// Since M2 F6 nothing waits for a vote, so the same is said whatever the others' links do: B dropping, B lost
+    /// too, C back, C silent. The menu's note names the latest closed link.
     #[test]
-    fn at_three_players_a_lost_link_lets_the_rest_play_on_and_a_second_ends_it() {
-        use crate::leave::{LinkNote, Rest};
+    fn at_three_players_play_goes_on_however_many_links_are_lost() {
+        use crate::leave::LinkNote;
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let hub = Hub::default();
         let mut trio = agreeing(3, &clock, &hub, |_| {});
         let notes: crate::leave::LinkNotes = Default::default();
         let (sim, slot, key, events) = trio.remove(0);
-        trio.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
+        trio.insert(0, (sim.with_link_notes(notes.clone()), slot, key, events));
         let note = || notes.lock().unwrap().clone();
         let mut f = 0;
         for _ in 0..120 {
@@ -18271,40 +20150,35 @@ pub(crate) mod tests {
         };
         assert_eq!(push(&mut trio, Some(NetEvent::LinkDown { peer: c }), &mut f), vec![crate::leave::dropped(c)]);
         lost.lock().expect("the lost links").push(c);
-        assert_eq!(push(&mut trio, None, &mut f), vec![crate::leave::gone(c, true, &Rest::On)], "C lost: play on");
+        assert_eq!(push(&mut trio, None, &mut f), vec![crate::leave::gone(c)], "C lost: play on");
         let mut bc = vec![b, c];
         bc.sort();
         assert_eq!(trio[0].0.other_members(), bc, "C stays a member");
-        assert_eq!(note(), Some(LinkNote::gone(c, true, &Rest::On)));
-        assert!(!note().unwrap().ends, "New session doesn't come first");
-        // B drops too: the rest wait for B, and the note says so; the console says B dropped.
+        assert_eq!(note(), Some(LinkNote::gone(c)));
+        // B drops too: the console says so, and C's note stays.
         assert_eq!(push(&mut trio, Some(NetEvent::LinkDegraded { peer: b }), &mut f), vec![crate::leave::dropped(b)]);
-        let waiting = Rest::Waiting { need: 1, dropped: vec![b] };
-        assert_eq!(note(), Some(LinkNote::gone(c, true, &waiting)));
+        assert_eq!(note(), Some(LinkNote::gone(c)));
         assert_eq!(push(&mut trio, Some(NetEvent::LinkUp { peer: b }), &mut f), vec![crate::leave::back(b)]);
-        assert_eq!(note(), Some(LinkNote::gone(c, true, &Rest::On)), "B back: play on");
-        // B lost as well: only 1 of 3 is left, short of the quorum, so this session can't go on. B, back and never
+        assert_eq!(note(), Some(LinkNote::gone(c)), "B back");
+        // B lost as well: A alone still plays on. B, back and never
         // said to have dropped since, is said closed once unheard for the grace period (the closed-news ticket); C
         // above was said to have dropped already, so its lost link was said closed at once.
         lost.lock().expect("the lost links").push(b);
         let said: Vec<String> = (0..GRACE_FRAMES).flat_map(|_| push(&mut trio, None, &mut f)).collect();
-        assert_eq!(said, vec![crate::leave::gone(b, true, &Rest::Ends)]);
-        assert_eq!(note(), Some(LinkNote::gone(b, true, &Rest::Ends)));
-        assert!(note().unwrap().ends, "now New session comes first");
-        // C's redial still reaches A: B's note stays, now that 2 of 3 play on.
+        assert_eq!(said, vec![crate::leave::gone(b)]);
+        assert_eq!(note(), Some(LinkNote::gone(b)));
+        // C's redial still reaches A: B's note stays.
         assert_eq!(push(&mut trio, Some(NetEvent::LinkUp { peer: c }), &mut f), vec![crate::leave::back(c)]);
-        assert_eq!(note(), Some(LinkNote::gone(b, true, &Rest::On)));
-        // C's link is up but C sends nothing: once A shows it as not responding, it doesn't vote either, so the rest
-        // wait for it (@engine-architect's Low; crate::responding).
+        assert_eq!(note(), Some(LinkNote::gone(b)));
+        // C's link is up but C sends nothing, so A shows it as not responding: B's note still stays.
         for _ in 0..7 * u64::from(RATE.hz()) {
             push(&mut trio, None, &mut f);
         }
-        assert_eq!(note(), Some(LinkNote::gone(b, true, &Rest::Waiting { need: 1, dropped: vec![c] })));
+        assert_eq!(note(), Some(LinkNote::gone(b)));
     }
 
     /// The same at 3 players for a member whose `Leave` A holds when its link drops (sim-rules 1.9). (M2 F6) No vote
-    /// makes it final: it takes effect at A once linked, whether or not B's link is lost, so A says C left either way,
-    /// never that changes won't be shared.
+    /// makes it final: it takes effect at A once linked, whether or not B's link is lost, so A says C left either way.
     #[test]
     fn at_three_players_a_leaver_whose_link_drops_has_left_whether_or_not_b_s_link_is_lost() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
@@ -18340,7 +20214,6 @@ pub(crate) mod tests {
             let notices: Vec<String> =
                 trio[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")).collect();
             assert!(notices.contains(&crate::leave::left(c)), "A says C left (B lost: {b_lost}): {notices:?}");
-            assert!(!notices.contains(&crate::leave::stranded(c)), "never stranded (B lost: {b_lost}): {notices:?}");
         }
     }
 
@@ -18412,12 +20285,15 @@ pub(crate) mod tests {
     /// @ticket:primordial-engine/pe-app-after-a-dead-link-outlasts-t-redial-90-s-a (@engine-architect's design read,
     /// 2026-12-12): at 3 players pe-net loses A's link to C for good (`Lost`, as after T_redial) while C is still
     /// heard (here directly; in a session, by relay). A closed link is the transport's state, not news about C: A says
-    /// nothing about C's connection, and the rest don't count C out.
+    /// nothing about C's connection, and puts up no note.
     #[test]
-    fn a_member_whose_link_is_lost_but_is_still_heard_is_not_said_closed_or_counted_out() {
+    fn a_member_whose_link_is_lost_but_is_still_heard_is_not_said_closed() {
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let hub = Hub::default();
         let mut trio = agreeing(3, &clock, &hub, |_| {});
+        let notes: crate::leave::LinkNotes = Default::default();
+        let (sim, slot, key, events) = trio.remove(0);
+        trio.insert(0, (sim.with_link_notes(notes.clone()), slot, key, events));
         let mut f = 0;
         for _ in 0..120 {
             f += 1;
@@ -18435,22 +20311,30 @@ pub(crate) mod tests {
             said.extend(trio[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")));
         }
         assert!(said.iter().all(|n| !n.contains("connection")), "A said something of C's connection: {said:?}");
-        // As A leaving sees the rest (A out): with C counted out too, 1 of 3 would be left, short of the quorum. At
-        // n = 3, `rest()` alone reads `On` either way (@neon-reviewer's Medium on 2dbdfb5d7).
-        assert_eq!(trio[0].0.rest_with(true), crate::leave::Rest::On, "C, heard, isn't counted out");
+        assert_eq!(*notes.lock().unwrap(), None, "C, heard, has no note");
+        // B's link only goes quiet, B still heard: nothing is said of B either.
+        let b = trio[1].2;
+        trio[0].3.lock().expect("the events").push(NetEvent::LinkDegraded { peer: b });
+        said.clear();
+        for _ in 0..GRACE_FRAMES + 30 {
+            f += 1;
+            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
+            said.extend(trio[0].0.take_notices().into_iter().filter(|n| !n.starts_with("status:")));
+        }
+        assert!(!said.contains(&crate::leave::dropped(b)), "B is heard: {said:?}");
+        assert_eq!(*notes.lock().unwrap(), None, "B, heard, has no note");
     }
 
     /// The same ticket's other half: A's link to C is lost and C goes unheard on every path (it stops). A says C's
     /// connection closed only after [`DROP_GRACE`], once, and that C is back once C is heard again.
     #[test]
     fn a_member_whose_link_is_lost_and_is_unheard_is_said_closed_after_the_grace_period_and_back_when_heard() {
-        use crate::leave::Rest;
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let hub = Hub::default();
         let mut trio = agreeing(3, &clock, &hub, |_| {});
         let notes: crate::leave::LinkNotes = Default::default();
         let (sim, slot, key, events) = trio.remove(0);
-        trio.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
+        trio.insert(0, (sim.with_link_notes(notes.clone()), slot, key, events));
         let note = || notes.lock().unwrap().clone();
         let mut f = 0;
         for _ in 0..120 {
@@ -18475,8 +20359,8 @@ pub(crate) mod tests {
             tick_at(&mut trio, &clock, &hub, &[0, 1], f);
             said.extend(trio[0].0.take_notices());
         }
-        assert_eq!(said.iter().filter(|n| **n == crate::leave::gone(c, true, &Rest::On)).count(), 1, "{said:?}");
-        assert_eq!(note(), Some(crate::leave::LinkNote::gone(c, true, &Rest::On)), "the lost note is up");
+        assert_eq!(said.iter().filter(|n| **n == crate::leave::gone(c)).count(), 1, "{said:?}");
+        assert_eq!(note(), Some(crate::leave::LinkNote::gone(c)), "the lost note is up");
         said.clear();
         for _ in 0..60 {
             f += 1;
@@ -18531,7 +20415,7 @@ pub(crate) mod tests {
         let mut trio = agreeing(3, &clock, &hub, |_| {});
         let notes: crate::leave::LinkNotes = Default::default();
         let (sim, slot, key, events) = trio.remove(0);
-        trio.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
+        trio.insert(0, (sim.with_link_notes(notes.clone()), slot, key, events));
         let mut f = 0;
         for _ in 0..120 {
             f += 1;
@@ -18555,37 +20439,6 @@ pub(crate) mod tests {
         assert!(said.contains(&crate::leave::left(c)), "C's leave is told: {said:?}");
         assert!(!said.contains(&crate::leave::back(c)), "C, out, isn't said to be back: {said:?}");
         assert_eq!(*notes.lock().unwrap(), None, "C's dropped note comes down (@neon-reviewer's Low on 323c8412b)");
-    }
-
-    /// The same ticket, for the rest of the session (@engine-architect's review of b91bce3ad): at 3 players C's link is
-    /// lost, and B's link goes quiet while B is still heard. B isn't said to have dropped, so what A says of the rest
-    /// doesn't wait for B either: they play on.
-    #[test]
-    fn the_rest_doesn_t_wait_for_a_member_still_heard() {
-        use crate::leave::Rest;
-        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
-        let hub = Hub::default();
-        let mut trio = agreeing(3, &clock, &hub, |_| {});
-        let mut f = 0;
-        for _ in 0..120 {
-            f += 1;
-            tick_at(&mut trio, &clock, &hub, &[0, 1, 2], f);
-        }
-        let (b, c) = (trio[1].2, trio[2].2);
-        let lost: Arc<std::sync::Mutex<Vec<MemberKey>>> = Default::default();
-        trio[0].0.set_net_hook(Box::new(LostHook(lost.clone())));
-        lost.lock().expect("the lost links").push(c);
-        f += 1;
-        tick_at(&mut trio, &clock, &hub, &[0, 1], f);
-        assert_eq!(trio[0].0.rest(), Rest::On, "C lost: play on");
-        trio[0].3.lock().expect("the events").push(NetEvent::LinkDegraded { peer: b });
-        for _ in 0..GRACE_FRAMES {
-            f += 1;
-            tick_at(&mut trio, &clock, &hub, &[0, 1], f);
-        }
-        let said = trio[0].0.take_notices();
-        assert!(!said.contains(&crate::leave::dropped(b)), "B is heard: {said:?}");
-        assert_eq!(trio[0].0.rest(), Rest::On, "the rest don't wait for B, who is heard");
     }
 
     /// The same ticket's other half: A's link to C goes down and C goes unheard on every path (it stops). A says C
@@ -18646,7 +20499,7 @@ pub(crate) mod tests {
         let mut pair = agreeing_pair(&clock, &hub);
         let notes: crate::leave::LinkNotes = Default::default();
         let (sim, slot, key, events) = pair.remove(0);
-        pair.insert(0, (sim.with_link_notes(notes.clone(), true), slot, key, events));
+        pair.insert(0, (sim.with_link_notes(notes.clone()), slot, key, events));
         let note = || notes.lock().unwrap().clone();
         let mut f = 0;
         for _ in 0..120 {
@@ -18690,15 +20543,11 @@ pub(crate) mod tests {
         // A close with no quiet before it (a stateless reset) says it dropped too.
         assert_eq!(push(&mut pair, NetEvent::LinkDown { peer: b }, &mut f), vec![dropped]);
         lost.lock().expect("the lost links").push(b);
-        let gone = crate::leave::gone(b, true, &crate::leave::Rest::Ends);
+        let gone = crate::leave::gone(b);
         assert_eq!(push(&mut pair, NetEvent::LinkDegraded { peer: b }, &mut f), vec![gone], "lost: can't rejoin");
-        assert_eq!(note(), Some(crate::leave::LinkNote::gone(b, true, &crate::leave::Rest::Ends)));
+        assert_eq!(note(), Some(crate::leave::LinkNote::gone(b)));
         assert!(push(&mut pair, NetEvent::LinkDegraded { peer: b }, &mut f).is_empty(), "nor does it drop again");
-        assert_eq!(
-            note(),
-            Some(crate::leave::LinkNote::gone(b, true, &crate::leave::Rest::Ends)),
-            "the lost link's note stays"
-        );
+        assert_eq!(note(), Some(crate::leave::LinkNote::gone(b)), "the lost link's note stays");
         assert_eq!(push(&mut pair, NetEvent::LinkUp { peer: b }, &mut f), vec![crate::leave::back(b)], "B's redial");
         assert_eq!(note(), None, "the note comes down");
     }
@@ -18825,7 +20674,7 @@ pub(crate) mod tests {
     }
 
     /// The quit on the simulation thread (app.md 4). A world alone has nobody to wait for: its `Leave` settles at once.
-    /// A member whose peer never answers waits for its bound (set short here), then says the peer hadn't confirmed it.
+    /// A member whose peer never answers waits for its bound (set short here), then says the peer hadn't received it.
     #[test]
     fn the_quit_waits_for_the_confirmation_or_its_bound() {
         let host = clock::shared();
@@ -18850,11 +20699,11 @@ pub(crate) mod tests {
         let (outcome, stats) = t.leave_and_stop(&mut |l| lines.push(l.to_string()));
         assert_eq!(outcome, LeaveOutcome::Unconfirmed { others: vec![a] });
         assert!(started.elapsed() >= Duration::from_millis(300), "{:?}", started.elapsed());
-        let unconfirmed = crate::leave::left_unconfirmed(&[a], &crate::leave::Rest::Ends);
+        let unconfirmed = crate::leave::left_unconfirmed(&[a]);
         assert_eq!(lines, ["leaving the session…".to_string(), unconfirmed]);
         stats.expect("joined");
 
-        // At 3 players the other two confirm it without the leaver and go on (sim-rules 1.9, @engine-architect).
+        // At 3 players it names both others.
         let hub = Hub::default();
         let mut trio = agreeing(3, &frames, &hub, |_| {});
         let (c, mut others) = (trio.pop().expect("C"), vec![trio[0].2, trio[1].2]);
@@ -18864,7 +20713,7 @@ pub(crate) mod tests {
         let mut lines = Vec::new();
         let (outcome, stats) = t.leave_and_stop(&mut |l| lines.push(l.to_string()));
         assert_eq!(outcome, LeaveOutcome::Unconfirmed { others: others.clone() });
-        let on = crate::leave::left_unconfirmed(&others, &crate::leave::Rest::On);
+        let on = crate::leave::left_unconfirmed(&others);
         assert_eq!(lines, ["leaving the session…".to_string(), on]);
         stats.expect("joined");
     }

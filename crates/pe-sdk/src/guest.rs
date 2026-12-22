@@ -5,12 +5,13 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::component::{Component, ObjectId};
+use crate::component::{Component, Field, ObjectId};
 use crate::layout::{
-    Access, BATCH_ALIGN, BatchHeader, COMMAND_HEADER, Command, Context, HEADER_BYTES, MAX_BOUND, status,
+    Access, BATCH_ALIGN, BatchHeader, COMMAND_HEADER, Command, Context, FieldKind, HEADER_BYTES, MAX_BOUND,
+    MAX_VALUE_BYTES, VALUES_BYTES, status,
 };
 use crate::manifest::{self, SystemInfo};
-use crate::space::Pos;
+use crate::space::{Offset, Pos};
 
 /// The batch area's size. The host splits a system's objects into batches that fit.
 pub const BATCH_BYTES: usize = 256 << 10;
@@ -59,6 +60,7 @@ impl<'a> Batch<'a> {
         if area.len() < HEADER_BYTES
             || !(area.as_ptr() as usize).is_multiple_of(BATCH_ALIGN)
             || sizes.len() != info.bound.len()
+            || sizes.len() > MAX_BOUND
         {
             return Err(status::BAD_BATCH);
         }
@@ -118,6 +120,26 @@ impl<'a> Batch<'a> {
         // 16 for the field kinds), and overlaps no other column, the ids or the commands. The host wrote valid rows
         // (it validates every row the store holds). The area is borrowed for 'a.
         Ok(unsafe { core::slice::from_raw_parts(self.area.add(off).cast::<C>(), self.n()) })
+    }
+
+    /// A pure link's input read through a reference: bound component `k`'s row, or `None` when the reference names no
+    /// object, or one without the component. (By index, since the link may bind the same component on its own object.)
+    pub fn followed<C: Component>(&self, k: usize) -> Result<Option<&'a C>, i32> {
+        let bound = self.info.bound.get(k).ok_or(status::BAD_BATCH)?;
+        let through = self.info.through.get(k).copied().flatten();
+        if *bound != (C::NAME, Access::Read) || through.is_none() || self.sizes[k] != C::SIZE || self.n() != 1 {
+            return Err(status::BAD_BATCH);
+        }
+        const { assert!(MAX_BOUND <= 16) };
+        // SAFETY: `new` checked that the ids' 16 bytes and the column's one row are inside the area, the column 16-aligned
+        // and overlapping no other region. For a link the ids' first bytes say which rows are there (k < MAX_BOUND, which
+        // is at most 16). The host wrote a valid row, or zeros, which no reference is given to when the row isn't there.
+        unsafe {
+            if *self.area.add(self.header.ids as usize + k) != 1 {
+                return Ok(None);
+            }
+            Ok(Some(&*self.area.add(self.header.columns[k] as usize).cast::<C>()))
+        }
     }
 
     /// The column of a component the system writes. Each goes out once; a second request is refused.
@@ -196,6 +218,7 @@ pub struct Near {
 const _: () = assert!(core::mem::size_of::<Near>() == crate::layout::NEAR_BYTES);
 
 /// The status a command that did not fit leaves; the call faults with it (3.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full;
 
 impl Ctx<'_, '_> {
@@ -238,6 +261,79 @@ impl Ctx<'_, '_> {
         host::get(self.other_index::<C>(), object)
     }
 
+    /// Draw this row's object at `placement` in the display frame, instead of where the simulation has it (logic.md 7.5).
+    /// The system declares `draws: true`. Only the picture moves: what the object touches, and what others see, doesn't.
+    /// What is under the object follows it. It holds for the frame, so a system that stops calling this lets it go back.
+    pub fn draw(&mut self, placement: Placement) -> Result<(), Full> {
+        let mut p = [0u8; crate::layout::DRAW_LEN];
+        p[..4].copy_from_slice(&self.row.to_le_bytes());
+        p[4..8].copy_from_slice(&placement.space.to_le_bytes());
+        p[8..24].copy_from_slice(&placement.of.0);
+        let (chunk, local) = placement.at.to_root_row();
+        put_pos(&mut p[24..72], chunk, local);
+        put_f32s(&mut p[72..84], &placement.offset);
+        put_f32s(&mut p[84..100], &placement.rotation);
+        put_f32s(&mut p[100..112], &placement.scale);
+        if self.batch.push_command(Command::Draw, &[&p]) { Ok(()) } else { Err(Full) }
+    }
+
+    /// Who is in the session, in key order (logic.md 7.5). The system declares `members: true`.
+    pub fn members(&self) -> Members {
+        Members { list: 0, next: 0 }
+    }
+
+    /// Who is here now and wasn't at the last step (a local script's: when this system last ran), in key order. A
+    /// script told only by this misses a change made while it wasn't running; [`Ctx::members`] never does.
+    pub fn joined(&self) -> Members {
+        Members { list: 1, next: 0 }
+    }
+
+    /// Who was here then and isn't now, as [`Ctx::joined`].
+    pub fn left(&self) -> Members {
+        Members { list: 2, next: 0 }
+    }
+
+    /// The player whose machine this is (a local script; logic.md 7.5). Using it makes the whole script local: it runs
+    /// on each player's own machine and writes only that player's own values.
+    pub fn local_user(&self) -> crate::component::MemberKey {
+        crate::component::MemberKey(host::local_user())
+    }
+
+    /// Seconds from the moment this system last ran for to the moment it runs for now, at most 0.25 (a local script).
+    /// It differs between players, with their displays.
+    pub fn elapsed_s(&self) -> f32 {
+        host::elapsed()
+    }
+
+    /// [`Ctx::get`], with each per-player field as a shared script reads it (the latest published value, or its
+    /// selector's), not as this player's own (a local script).
+    pub fn published<C: Component>(&self, object: ObjectId) -> Option<C> {
+        host::get_published(self.other_index::<C>(), object)
+    }
+
+    /// Runs another script's method on `object`, now, and gives its result (logic.md 3.8). [`methods_of!`] declares the
+    /// method, and the system lists it in `calls:`. It runs with that script's own rights, and what it writes lands with
+    /// this system's own writes; [`Ctx::get`] sees it at once, while `me` and [`Ctx::near`] keep what they had.
+    ///
+    /// An error isn't a fault: nothing was written, and this system goes on. The method's running time counts as this
+    /// system's.
+    ///
+    /// [`methods_of!`]: crate::methods_of!
+    pub fn call<M: Method>(&mut self, _: M, object: ObjectId, args: M::Args) -> Result<M::Out, CallError> {
+        let slot = (self.batch.info.calls.iter())
+            .position(|c| {
+                (c.alias, c.method) == (M::ALIAS, M::NAME) && (c.args, c.results) == (M::CALL.args, M::CALL.results)
+            })
+            .expect("a method must be declared in calls");
+        let (mut a, mut r) = ([0; MAX_VALUE_BYTES as usize], [0; MAX_VALUE_BYTES as usize]);
+        let (a, r) = (&mut a[..size_of_values(M::Args::KINDS)], &mut r[..size_of_values(M::Results::KINDS)]);
+        args.put(a);
+        match CallError::of(host::call(slot as u32, object, a, r)) {
+            None => Ok(M::out(M::Results::take(r).expect("the host checked the results"))),
+            Some(e) => Err(e),
+        }
+    }
+
     /// Find nearby objects with a declared component, excluding this row's object.
     /// Offsets are in this object's space. The host writes at most 256 results.
     pub fn near<'r, C: Component>(&self, radius: f32, out: &'r mut [Near]) -> &'r [Near] {
@@ -245,7 +341,16 @@ impl Ctx<'_, '_> {
         &out[..n]
     }
 
-    /// Create an object from a template component's row (3.3 step 3, the `creates` command; 3.3a (a)).
+    /// How many more objects this script could make in this step, as this system began to run (4.4): what it may make in a
+    /// step, less what it has, and no more than the world has room for. What this run itself makes isn't taken off, and
+    /// what others make before its commands apply isn't known yet. A [`Ctx::create`] or [`Ctx::copy`] past it does
+    /// nothing, without a fault, and the script's author is told. 0 for a system that doesn't declare `creates`.
+    pub fn room(&self) -> u32 {
+        host::room()
+    }
+
+    /// Create an object from a template component's row (3.3 step 3, the `creates` command; 3.3a (a)). One there is no
+    /// room for isn't made ([`Ctx::room`]).
     pub fn create<C: Component>(&mut self, row: &C) -> Result<(), Full> {
         let name = C::NAME.as_bytes();
         // SAFETY: C is a repr(C) component of plain field types; reading its bytes is reading initialized memory
@@ -270,7 +375,8 @@ impl Ctx<'_, '_> {
     /// w]`), every dynamic body of the copy starting with `linear` (m/s) and `angular` (rad/s), in the world frame
     /// (the `creates` command; world-model.md 7.9). Each body spins about its own centre of mass. The copy carries the
     /// script's tag, so the script can destroy it. For now the source must be inert (under a template folder); a
-    /// source that is gone, held or live, or a copy past the world's limits, is refused without a fault.
+    /// source that is gone, held or live, or a copy past the world's limits, is refused without a fault. So is one with more
+    /// objects than there is room for ([`Ctx::room`]).
     pub fn copy(
         &mut self,
         source: ObjectId,
@@ -312,6 +418,202 @@ impl Ctx<'_, '_> {
     }
 }
 
+/// Why a method didn't run ([`Ctx::call`]). It is the same on every machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// The object is gone, doesn't run the method's script, or lacks a component the method uses.
+    Gone,
+    /// The script isn't running in this world, or has no such method with these arguments and result.
+    NoMethod,
+    /// The script is stopped by a fault, in this call or before it.
+    Stopped,
+    /// The method writes a component of this object that this system, or one that called it, writes too.
+    Busy,
+    /// The scripts call each other in a circle.
+    Circle,
+    /// Too many scripts call each other, one inside the other.
+    TooDeep,
+}
+
+impl CallError {
+    fn of(status: i32) -> Option<CallError> {
+        use crate::layout::call;
+        Some(match status {
+            call::OK => return None,
+            call::GONE => CallError::Gone,
+            call::STOPPED => CallError::Stopped,
+            call::BUSY => CallError::Busy,
+            call::CIRCLE => CallError::Circle,
+            call::TOO_DEEP => CallError::TooDeep,
+            _ => CallError::NoMethod,
+        })
+    }
+}
+
+/// A method's arguments or results: a tuple of [`Field`]s.
+pub trait Values: Copy {
+    const KINDS: manifest::Values;
+    /// Each value's bytes in turn, into exactly the space they fill.
+    fn put(&self, out: &mut [u8]);
+    fn take(bytes: &[u8]) -> Option<Self>;
+}
+
+/// The bytes `v` fills.
+pub const fn size_of_values(v: manifest::Values) -> usize {
+    let (mut i, mut bytes) = (0, 0);
+    while i < v.len() {
+        bytes += v[i].0.size() as usize * v[i].1 as usize;
+        i += 1;
+    }
+    bytes
+}
+
+/// `v`'s kinds, once they are known to fit; otherwise the method doesn't build.
+pub const fn fitting(v: manifest::Values) -> manifest::Values {
+    assert!(
+        size_of_values(v) <= MAX_VALUE_BYTES as usize,
+        "a method's arguments, and its result, take at most 64 bytes"
+    );
+    v
+}
+
+const fn kind_of<F: Field>() -> (FieldKind, u32) {
+    assert!(size_of::<F>() == F::KIND.size() as usize * F::COUNT as usize, "a field type is exactly its values");
+    (F::KIND, F::COUNT)
+}
+
+macro_rules! values {
+    ($($t:ident $v:ident)*) => {
+        impl<$($t: Field),*> Values for ($($t,)*) {
+            const KINDS: manifest::Values = &[$(kind_of::<$t>()),*];
+
+            #[allow(unused_variables, unused_mut, unused_assignments)]
+            fn put(&self, out: &mut [u8]) {
+                let ($($v,)*) = self;
+                let mut at = 0;
+                $(
+                    let n = size_of::<$t>();
+                    $v.encode(&mut out[at..at + n]);
+                    at += n;
+                )*
+            }
+
+            #[allow(unused_variables, unused_mut, unused_assignments)]
+            fn take(bytes: &[u8]) -> Option<Self> {
+                let mut at = 0;
+                $(
+                    let $v = $t::decode(bytes.get(at..at + size_of::<$t>())?)?;
+                    at += size_of::<$t>();
+                )*
+                Some(($($v,)*))
+            }
+        }
+    };
+}
+
+values!();
+values!(A a);
+values!(A a B b);
+values!(A a B b C c);
+values!(A a B b C c D d);
+values!(A a B b C c D d E e);
+values!(A a B b C c D d E e F f);
+values!(A a B b C c D d E e F f G g);
+values!(A a B b C c D d E e F f G g H h);
+
+/// Another script's method, as [`methods_of!`](crate::methods_of!) declares it.
+pub trait Method {
+    const ALIAS: &'static str;
+    const NAME: &'static str;
+    type Args: Values;
+    type Results: Values;
+    /// What the caller gets: the one result, or nothing.
+    type Out;
+    const CALL: manifest::Call = manifest::Call {
+        alias: Self::ALIAS,
+        method: Self::NAME,
+        args: fitting(Self::Args::KINDS),
+        results: fitting(Self::Results::KINDS),
+    };
+    fn out(r: Self::Results) -> Self::Out;
+}
+
+/// Where a display frame draws an object ([`Ctx::draw`]; logic.md 7.5).
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    space: u32,
+    of: ObjectId,
+    at: Pos,
+    offset: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+}
+
+impl Placement {
+    const STILL: Placement = Placement {
+        space: crate::layout::draw_space::OWN,
+        of: ObjectId([0; 16]),
+        at: crate::space::ORIGIN,
+        offset: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+    };
+
+    /// Moved from where the frame would draw it anyway, in the object's own space.
+    pub fn own(offset: Offset<crate::space::Own>) -> Placement {
+        Placement { offset: [offset.x, offset.y, offset.z], ..Placement::STILL }
+    }
+
+    /// At a place in the world, unturned.
+    pub fn at(at: Pos) -> Placement {
+        Placement { space: crate::layout::draw_space::WORLD, at, ..Placement::STILL }
+    }
+
+    /// `offset` along the world's axes from where the frame draws `of`, whichever way that is turned.
+    pub fn following(of: ObjectId, offset: Offset<crate::space::World>) -> Placement {
+        let offset = [offset.x, offset.y, offset.z];
+        Placement { space: crate::layout::draw_space::OF_POSITION, of, offset, ..Placement::STILL }
+    }
+
+    /// Fixed to where the frame draws `of`, turning with it.
+    pub fn attached(of: ObjectId, offset: Offset<crate::space::Target>) -> Placement {
+        let offset = [offset.x, offset.y, offset.z];
+        Placement { space: crate::layout::draw_space::OF_POSE, of, offset, ..Placement::STILL }
+    }
+
+    /// [`Placement::attached`], scaled with it too.
+    pub fn attached_scaled(of: ObjectId, offset: Offset<crate::space::Target>) -> Placement {
+        Placement { space: crate::layout::draw_space::OF_SCALED, ..Placement::attached(of, offset) }
+    }
+
+    /// Turned by a quaternion `[x, y, z, w]`, in the space it is placed in.
+    pub fn turned(self, rotation: [f32; 4]) -> Placement {
+        Placement { rotation, ..self }
+    }
+
+    /// Drawn at `scale` times its own size: 0 hides it.
+    pub fn scaled(self, scale: f32) -> Placement {
+        Placement { scale: [scale; 3], ..self }
+    }
+}
+
+/// One of the member lists ([`Ctx::members`]), a key at a time.
+#[derive(Clone, Debug)]
+pub struct Members {
+    list: u32,
+    next: u32,
+}
+
+impl Iterator for Members {
+    type Item = crate::component::MemberKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = host::member(self.list, self.next)?;
+        self.next += 1;
+        Some(crate::component::MemberKey(key))
+    }
+}
+
 /// A `Pos`'s row into 48 bytes: the chunk then the local offset, little-endian.
 fn put_pos(dst: &mut [u8], chunk: [i64; 3], local: [f64; 3]) {
     for k in 0..3 {
@@ -332,6 +634,81 @@ mod host {
 
     #[cfg(target_arch = "wasm32")]
     pub fn get<C: Component>(component: u32, object: ObjectId) -> Option<C> {
+        // SAFETY: `read_with` gives a row of `len` writable bytes.
+        read_with(|ptr, len| unsafe { pe_get(component, &object, ptr, len) })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn get_published<C: Component>(component: u32, object: ObjectId) -> Option<C> {
+        // SAFETY: as `get`.
+        read_with(|ptr, len| unsafe { pe_get_published(component, &object, ptr, len) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn get_published<C: Component>(_: u32, _: ObjectId) -> Option<C> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn local_user() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        // SAFETY: the host writes exactly 32 bytes.
+        unsafe { pe_local_user(key.as_mut_ptr()) };
+        key
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_user() -> [u8; 32] {
+        [0; 32]
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn member(list: u32, index: u32) -> Option<[u8; 32]> {
+        let mut key = [0u8; 32];
+        // SAFETY: the host writes at most 32 bytes.
+        (unsafe { pe_member(list, index, key.as_mut_ptr()) } == 1).then_some(key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn member(_: u32, _: u32) -> Option<[u8; 32]> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn call(slot: u32, object: ObjectId, args: &[u8], results: &mut [u8]) -> i32 {
+        // SAFETY: the host reads the 16 bytes at `object` and `args`, and writes at most `results`.
+        unsafe { pe_call(slot, &object, args.as_ptr(), args.len(), results.as_mut_ptr(), results.len()) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn call(_: u32, _: ObjectId, _: &[u8], _: &mut [u8]) -> i32 {
+        crate::layout::call::NO_METHOD
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn room() -> u32 {
+        // SAFETY: a host function with this exact signature.
+        unsafe { pe_room() as u32 }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn room() -> u32 {
+        0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn elapsed() -> f32 {
+        // SAFETY: a host function with this exact signature.
+        unsafe { pe_elapsed() }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn elapsed() -> f32 {
+        0.0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn read_with<C: Component>(read: impl FnOnce(*mut u8, usize) -> i32) -> Option<C> {
         let mut storage = core::mem::MaybeUninit::<C>::uninit();
         let len = core::mem::size_of::<C>();
         // SAFETY: the host is given the exact capacity and only writes to this row. Decode fields
@@ -339,7 +716,7 @@ mod host {
         unsafe {
             let ptr = storage.as_mut_ptr().cast::<u8>();
             ptr.write_bytes(0, len);
-            let rc = pe_get(component, &object, ptr, len);
+            let rc = read(ptr, len);
             (rc == 1).then(|| C::decode_row(core::slice::from_raw_parts(ptr, len))).flatten()
         }
     }
@@ -366,6 +743,25 @@ mod host {
     unsafe extern "C" {
         #[link_name = "get_sized"]
         fn pe_get(component: u32, object: *const ObjectId, dst: *mut u8, cap: usize) -> i32;
+        #[link_name = "get_published"]
+        fn pe_get_published(component: u32, object: *const ObjectId, dst: *mut u8, cap: usize) -> i32;
+        #[link_name = "local_user"]
+        fn pe_local_user(dst: *mut u8);
+        #[link_name = "elapsed"]
+        fn pe_elapsed() -> f32;
+        #[link_name = "room"]
+        fn pe_room() -> i32;
+        #[link_name = "member"]
+        fn pe_member(list: u32, index: u32, dst: *mut u8) -> i32;
+        #[link_name = "call"]
+        fn pe_call(
+            slot: u32,
+            object: *const ObjectId,
+            args: *const u8,
+            args_len: usize,
+            results: *mut u8,
+            results_len: usize,
+        ) -> i32;
         #[link_name = "query_near"]
         fn pe_query_near(component: u32, centre: *const ObjectId, radius: f32, dst: *mut Near, cap: usize) -> i32;
         #[link_name = "rand"]
@@ -386,7 +782,7 @@ mod host {
 }
 
 /// `pe_manifest()`: encode into a static buffer and return its pointer (low 32 bits) and length (high 32).
-pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[System]) -> i64 {
+pub fn manifest(uses: &[manifest::Use], components: &[crate::component::ComponentInfo], systems: &[System]) -> i64 {
     // Nothing it calls is the script's, so its buffer is never borrowed twice; a system still has no use for it.
     if systems.len() > 64 || RUNNING.load(Ordering::Relaxed) {
         return 0;
@@ -402,7 +798,7 @@ pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[Syste
         buf,
         crate::ABI_VERSION as u32,
         (area, BATCH_BYTES as u32),
-        &[],
+        uses,
         components,
         &list[..systems.len()],
     ) {
@@ -443,6 +839,28 @@ fn lend(s: &System) -> i32 {
 /// The batch area handed to a system's generated runner. Only [`Batch::new`] opens it.
 pub struct BatchArea<'a>(&'a mut [u8]);
 
+impl<'a> BatchArea<'a> {
+    /// A method's area without its end, and its end: where its values are ([`VALUES_BYTES`]).
+    pub fn with_values(self) -> Option<(BatchArea<'a>, ValuesArea<'a>)> {
+        let at = self.0.len().checked_sub(VALUES_BYTES)?;
+        let (rows, values) = self.0.split_at_mut(at);
+        Some((BatchArea(rows), ValuesArea(values)))
+    }
+}
+
+/// A method's arguments, and room for its results.
+pub struct ValuesArea<'a>(&'a mut [u8]);
+
+impl ValuesArea<'_> {
+    pub fn args<V: Values>(&self) -> Option<V> {
+        V::take(self.0.get(..size_of_values(V::KINDS))?)
+    }
+
+    pub fn give<V: Values>(&mut self, results: V) {
+        results.put(&mut self.0[MAX_VALUE_BYTES as usize..][..size_of_values(V::KINDS)]);
+    }
+}
+
 /// Declares a system: its stage, the components it reads and writes on each bound object, and its body, which runs
 /// once per bound object with `ctx` ([`Ctx`]) and `me` (a row with a shared reference per read component and a
 /// mutable one per written component).
@@ -454,10 +872,16 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// step's: `read: [prev h: Health { hp }]`. A binding without a list uses its whole component. The row's type is the
 /// whole component either way.
 ///
+/// `stage: Frame` makes it a per-frame system, and the whole script a local one (logic.md 7.5): it runs once per
+/// display frame on each player's own machine, gets `ctx.elapsed_s()`, and writes only that player's own values, so a
+/// written field of the script's own components must be `#[decoupled]` or `#[desynchronized]`.
+///
 /// The optional reads list declares cross-object reads (`reads: [Door, prev Health]`). Place it after `write`.
 /// Optional, in this order after `write`: `creates: true` lets the body create, destroy and copy objects; `physics:
 /// true` lets it set velocities and place players; `emits: ["name", ...]` lists the event types it may emit (once for
-/// the world), which `ctx.emit` names by index.
+/// the world), which `ctx.emit` names by index; `members: true` lets it read who is in the session (`ctx.members()`,
+/// `ctx.joined()`, `ctx.left()`); `draws: true` lets a per-frame system place its objects in the picture (`ctx.draw`);
+/// `calls: [door::open]` lists the other scripts' methods it may call (`ctx.call`, [`methods_of!`](crate::methods_of!)).
 ///
 /// ```ignore
 /// pe_sdk::system! {
@@ -468,12 +892,12 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)? $(, calls: [$($call:ty),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($r)*]
             @write [] [$($w)*]
             @other [] [$($($o)*)?]
-            @rest { $(#[$m])* fn $name ($stage) creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] |$ctx, $me| $body }
+            @rest { $(#[$m])* fn $name ($stage) creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] calls [$($($call),*)?] |$ctx, $me| $body }
         }
     };
 }
@@ -488,6 +912,10 @@ macro_rules! system {
 /// written to it is put back in the same step. So a link that writes its object's `Transform` can't read its `Pose`,
 /// which is composed from it. A link that keeps anything between runs (a `static`) faults.
 ///
+/// `through:` reads another object's row, the one a field of the link's own row names: `b.target -> h: Health { hp }`
+/// is `me.h`, an `Option`, `None` when `target` names nothing or an object without `Health`. The link must list `target`
+/// among its inputs.
+///
 /// ```ignore
 /// pe_sdk::link! {
 ///     fn glow(read: [s: Switch { on }, d: Dial { level }], write: [l: Light { mut intensity }]) |me| {
@@ -498,13 +926,116 @@ macro_rules! system {
 /// ```
 #[macro_export]
 macro_rules! link {
-    ($(#[$m:meta])* fn $name:ident (read: [$($r:tt)*], write: [$($w:tt)*] $(,)?) |$me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (read: [$($r:tt)*], $(through: [$($t:tt)*],)? write: [$($w:tt)*] $(,)?) |$me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($r)*]
             @write [] [$($w)*]
-            @other [] []
+            @other [] [$($($t)*)?]
             @link { $(#[$m])* fn $name |$me| $body }
         }
+    };
+}
+
+/// Declares a method (logic.md 3.8, SDK 4): a function other scripts call on an object that runs this script. It reads
+/// and writes that object's components with this script's own rights, whoever calls it.
+///
+/// The arguments and the result are component field types, at most 64 bytes each way. The lists are
+/// [`system!`](crate::system)'s, and `reads: [...]`, `creates: true`, `physics: true`, `emits: [...]`, `members: true` and
+/// `calls: [...]` may follow `write:` in that order. List the method among `script!`'s `systems`.
+///
+/// The objects it creates, the ones it destroys and the bodies it moves are this script's, as for its own systems, and
+/// its caller needs no such rights. All of it happens after the caller has run, in the order of the calls. A command that
+/// doesn't fit is an error to handle (`ctx.create(&row).unwrap()` stops this script).
+///
+/// The body runs in the caller's place in the step: it has no stage and no `prev`. **The arguments come from another
+/// script, so check them:** a panic here stops this script for everyone, not the caller. One that runs too long stops the
+/// caller instead. `ctx.rand` gives the same numbers in every call on one object in one step.
+///
+/// ```ignore
+/// pe_sdk::method! {
+///     /// Pushes the door by `force`; false if it is locked.
+///     fn open(force: f32) -> bool, read: [l: Lock { shut }], write: [d: Door { mut angle }] |ctx, me| {
+///         if !me.l.shut {
+///             me.d.angle += force.clamp(0.0, 1.0);
+///         }
+///         !me.l.shut
+///     }
+/// }
+/// pe_sdk::script!(components: [Lock, Door], systems: [swing, open]);
+/// ```
+#[macro_export]
+macro_rules! method {
+    ($(#[$m:meta])* fn $name:ident ($($a:ident : $at:ty),* $(,)?) $(-> $r:ty)?, read: [$($rd:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, calls: [$($call:ty),* $(,)?])? |$ctx:ident, $me:ident| $body:block) => {
+        $crate::__pe_system! {
+            @read [] [$($rd)*]
+            @write [] [$($w)*]
+            @other [] [$($($o)*)?]
+            @method { $(#[$m])* fn $name [$(($a : $at))*] [$($r)?] creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] calls [$($($call),*)?] |$ctx, $me| $body }
+        }
+    };
+}
+
+/// Declares another script's methods, as that script gives them, for `calls:` and `ctx.call` (logic.md 3.8). `script!`'s
+/// `uses` says which script the name is.
+///
+/// ```ignore
+/// pe_sdk::methods_of! { door { fn open(force: f32) -> bool; } }
+/// pe_sdk::system! {
+///     fn press(stage: PrePhysics, read: [b: Button { door }], write: [p: Pressed], calls: [door::open]) |ctx, me| {
+///         me.p.worked = ctx.call(door::open, me.b.door, (0.5,)) == Ok(true);
+///     }
+/// }
+/// pe_sdk::script!(uses: [door = "9f2c…"], components: [Button, Pressed], systems: [press]);
+/// ```
+#[macro_export]
+macro_rules! methods_of {
+    ($($alias:ident { $($(#[$m:meta])* fn $name:ident ($($a:ident : $at:ty),* $(,)?) $(-> $r:ty)?;)* })*) => {$(
+        #[allow(non_snake_case)]
+        pub mod $alias {
+            #[allow(unused_imports)]
+            use super::*;
+            $(
+                $(#[$m])*
+                #[allow(non_camel_case_types)]
+                #[derive(Clone, Copy, Debug)]
+                pub struct $name;
+
+                impl $crate::guest::Method for $name {
+                    const ALIAS: &'static str = stringify!($alias);
+                    const NAME: &'static str = stringify!($name);
+                    type Args = ($($at,)*);
+                    type Results = ($($r,)?);
+                    type Out = $crate::__pe_out!($($r)?);
+                    fn out(r: Self::Results) -> Self::Out {
+                        $crate::__pe_out!(@one r $($r)?)
+                    }
+                }
+            )*
+        }
+    )*};
+}
+
+/// A method's result: nothing or one value, and its tuple.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_out {
+    (@one $r:ident) => {{
+        let () = $r;
+    }};
+    (@one $r:ident $t:ty) => {
+        $r.0
+    };
+    (@tuple $v:ident) => {
+        $v
+    };
+    (@tuple $v:ident $t:ty) => {
+        ($v,)
+    };
+    () => {
+        ()
+    };
+    ($t:ty) => {
+        $t
     };
 }
 
@@ -532,6 +1063,13 @@ macro_rules! __pe_system {
     (@read [$($rd:tt)*] [] @write [$($d:tt)*] [$n:ident : $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
         $crate::__pe_system! { @read [$($rd)*] [] @write [$($d)* ($n : $t [*])] [$($($x)*)?] $($rest)* }
     };
+    // `through:` entries, to `(binding field name: Type [fields])`.
+    (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [$b:ident . $g:ident -> $n:ident : $t:ty { $($f:tt)* } $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* ($b $g $n : $t [$($f)*])] [$($($x)*)?] $($rest)* }
+    };
+    (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [$b:ident . $g:ident -> $n:ident : $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
+        $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* ($b $g $n : $t [*])] [$($($x)*)?] $($rest)* }
+    };
     // `reads:` entries, to `(prev|now Type)`.
     (@read [$($rd:tt)*] [] @write [$($wd:tt)*] [] @other [$($d:tt)*] [prev $t:ty $(, $($x:tt)*)?] $($rest:tt)*) => {
         $crate::__pe_system! { @read [$($rd)*] [] @write [$($wd)*] [] @other [$($d)* (prev $t)] [$($($x)*)?] $($rest)* }
@@ -542,7 +1080,7 @@ macro_rules! __pe_system {
     // Every list is in one form: write a link's module.
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
-     @other [] []
+     @other [$(($tb:ident $tg:ident $tn:ident : $tt:ty [$($tf:tt)*]))*] []
      @link { $(#[$m:meta])* fn $name:ident |$me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
@@ -555,7 +1093,15 @@ macro_rules! __pe_system {
             pub struct Row<'r> {
                 $(pub $rn: &'r $rt,)*
                 $(pub $wn: &'r mut $wt,)*
+                $(pub $tn: Option<&'r $tt>,)*
             }
+
+            /// The object's own bindings, by name, with their fields: what a reference is looked up in.
+            #[allow(dead_code)]
+            const OWN: &[(&str, &[$crate::component::FieldDesc])] = &[
+                $((stringify!($rn), <$rt as $crate::component::Component>::FIELDS),)*
+                $((stringify!($wn), <$wt as $crate::component::Component>::FIELDS),)*
+            ];
 
             pub const SYSTEM: $crate::guest::System = $crate::guest::System {
                 info: $crate::manifest::SystemInfo {
@@ -564,21 +1110,31 @@ macro_rules! __pe_system {
                     bound: &[
                         $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                         $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
+                        $((<$tt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                     ],
                     grain: &[
                         $($crate::__pe_grain!(@read $rp $rt; $($rf)*),)*
                         $($crate::__pe_grain!(@write $wt; [] [] []; $($wf)*),)*
+                        $($crate::__pe_grain!(@read now $tt; $($tf)*),)*
+                    ],
+                    through: &[
+                        $($crate::__pe_grain!(@own $rn),)*
+                        $($crate::__pe_grain!(@own $wn),)*
+                        $(Some($crate::manifest::reference(OWN, stringify!($tb), stringify!($tg))),)*
                     ],
                     ..$crate::manifest::SystemInfo::EMPTY
                 },
                 run,
             };
 
+            // `k` counts the references, of which there may be none.
+            #[allow(unused_assignments, unused_mut, unused_variables)]
             fn run(area: $crate::guest::BatchArea<'_>) -> i32 {
                 let info = &SYSTEM.info;
                 let sizes: &[u32] = &[
                     $(<$rt as $crate::component::Component>::SIZE,)*
                     $(<$wt as $crate::component::Component>::SIZE,)*
+                    $(<$tt as $crate::component::Component>::SIZE,)*
                 ];
                 let mut batch = match $crate::guest::Batch::new(area, info, sizes) {
                     Ok(b) => b,
@@ -586,10 +1142,94 @@ macro_rules! __pe_system {
                 };
                 $(let $rn: &[$rt] = match batch.read::<$rt>() { Ok(c) => c, Err(s) => return s };)*
                 $(let $wn: &mut [$wt] = match batch.write::<$wt>() { Ok(c) => c, Err(s) => return s };)*
+                let mut k = OWN.len();
+                $(
+                    let $tn: Option<&$tt> = match batch.followed::<$tt>(k) { Ok(c) => c, Err(s) => return s };
+                    k += 1;
+                )*
                 let body = |$me: Row<'_>| $body;
                 for i in 0..batch.n() {
-                    body(Row { $($rn: &$rn[i],)* $($wn: &mut $wn[i],)* });
+                    body(Row { $($rn: &$rn[i],)* $($wn: &mut $wn[i],)* $($tn,)* });
                 }
+                $crate::layout::status::OK
+            }
+        }
+    };
+    // The same for a method's.
+    (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
+     @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
+     @other [$(($op:ident $ot:ty))*] []
+     @method { $(#[$m:meta])* fn $name:ident [$(($a:ident : $at:ty))*] [$($r:ty)?] creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
+        $(#[$m])*
+        #[allow(non_snake_case)]
+        pub mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+            use $crate::component::Component as _;
+
+            /// The object's components.
+            pub struct Row<'r> {
+                $(pub $rn: &'r $rt,)*
+                $(pub $wn: &'r mut $wt,)*
+                #[doc(hidden)]
+                pub __row: ::core::marker::PhantomData<&'r ()>,
+            }
+
+            type Args = ($($at,)*);
+            type Results = ($($r,)?);
+
+            pub const SYSTEM: $crate::guest::System = $crate::guest::System {
+                info: $crate::manifest::SystemInfo {
+                    name: stringify!($name),
+                    context: $crate::layout::Context::Method,
+                    bound: &[
+                        $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
+                        $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
+                    ],
+                    grain: &[
+                        $($crate::__pe_grain!(@read $rp $rt; $($rf)*),)*
+                        $($crate::__pe_grain!(@write $wt; [] [] []; $($wf)*),)*
+                    ],
+                    reads_other: &[$(<$ot as $crate::component::Component>::NAME,)*],
+                    prev_other: &[$($crate::__pe_grain!(@prev $op),)*],
+                    emits: &[$(($ev, false),)*],
+                    creates: false $(|| $creates)?,
+                    physics: false $(|| $physics)?,
+                    members: false $(|| $members)?,
+                    calls: &[$(<$call as $crate::guest::Method>::CALL),*],
+                    args: $crate::guest::fitting(<Args as $crate::guest::Values>::KINDS),
+                    results: $crate::guest::fitting(<Results as $crate::guest::Values>::KINDS),
+                    ..$crate::manifest::SystemInfo::EMPTY
+                },
+                run,
+            };
+
+            fn run(area: $crate::guest::BatchArea<'_>) -> i32 {
+                const BAD: i32 = $crate::layout::status::BAD_BATCH;
+                let sizes: &[u32] = &[
+                    $(<$rt as $crate::component::Component>::SIZE,)*
+                    $(<$wt as $crate::component::Component>::SIZE,)*
+                ];
+                let Some((area, mut values)) = area.with_values() else { return BAD };
+                let Some(args) = values.args::<Args>() else { return BAD };
+                let mut batch = match $crate::guest::Batch::new(area, &SYSTEM.info, sizes) {
+                    Ok(b) => b,
+                    Err(s) => return s,
+                };
+                if batch.n() != 1 {
+                    return BAD;
+                }
+                $(let $rn: &[$rt] = match batch.read::<$rt>() { Ok(c) => c, Err(s) => return s };)*
+                $(let $wn: &mut [$wt] = match batch.write::<$wt>() { Ok(c) => c, Err(s) => return s };)*
+                let row = Row {
+                    $($rn: &$rn[0],)*
+                    $($wn: &mut $wn[0],)*
+                    __row: ::core::marker::PhantomData,
+                };
+                let body = |$ctx: &mut $crate::guest::Ctx<'_, '_>, $me: Row<'_>, ($($a,)*): Args| -> $crate::__pe_out!($($r)?) { $body };
+                let out = body(&mut batch.ctx(0), row, args);
+                values.give::<Results>($crate::__pe_out!(@tuple out $($r)?));
+                batch.finish();
                 $crate::layout::status::OK
             }
         }
@@ -598,7 +1238,7 @@ macro_rules! __pe_system {
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
-     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] |$ctx:ident, $me:ident| $body:block }) => {
+     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] calls [$($call:ty),*] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -615,7 +1255,8 @@ macro_rules! __pe_system {
             pub const SYSTEM: $crate::guest::System = $crate::guest::System {
                 info: $crate::manifest::SystemInfo {
                     name: stringify!($name),
-                    stage: $crate::layout::Stage::$stage,
+                    stage: $crate::__pe_stage!(@stage $stage),
+                    context: $crate::__pe_stage!(@context $stage),
                     bound: &[
                         $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                         $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
@@ -629,10 +1270,28 @@ macro_rules! __pe_system {
                     emits: &[$(($ev, false),)*],
                     creates: false $(|| $creates)?,
                     physics: false $(|| $physics)?,
+                    members: false $(|| $members)?,
+                    draws: false $(|| $draws)?,
+                    calls: &[$(<$call as $crate::guest::Method>::CALL),*],
                     ..$crate::manifest::SystemInfo::EMPTY
                 },
                 run,
             };
+
+            // A per-frame system writes only fields that are each player's own, where the script's own components say.
+            const _: () = assert!(
+                true $(&& {
+                    // A const of its own: a field list borrows for `'static`, which an argument's temporaries don't.
+                    const GRAIN: $crate::manifest::Grain = $crate::__pe_grain!(@write $wt; [] [] []; $($wf)*);
+                    $crate::manifest::may_write_in(
+                        $crate::__pe_stage!(@context $stage),
+                        <$wt as $crate::component::Component>::NAME,
+                        <$wt as $crate::component::Component>::FIELDS,
+                        &GRAIN,
+                    )
+                })*,
+                "a per-frame system may write only #[decoupled] and #[desynchronized] fields"
+            );
 
             const SIZES: &[u32] = &[
                 $(<$rt as $crate::component::Component>::SIZE,)*
@@ -668,10 +1327,30 @@ macro_rules! __pe_system {
     };
 }
 
+/// `stage:` in `system!`: a step system's stage, or `Frame` for a per-frame system, which has none (logic.md 7.5).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_stage {
+    (@stage Frame) => {
+        $crate::layout::Stage::PrePhysics
+    };
+    (@stage $s:ident) => {
+        $crate::layout::Stage::$s
+    };
+    (@context Frame) => {
+        $crate::layout::Context::Frame
+    };
+    (@context $s:ident) => {
+        $crate::layout::Context::Step
+    };
+}
+
 /// A binding's [`Grain`](crate::manifest::Grain), from its field list.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pe_grain {
+    // A link's binding on its own object, in its `through` list.
+    (@own $n:ident) => { None };
     (@prev prev) => { true };
     (@prev now) => { false };
     // `read:`: no list (`*` here) is the whole component; a list is reads only; empty braces don't build.
@@ -720,16 +1399,37 @@ macro_rules! __pe_grain {
 
 /// The script's exports: `pe_abi_version`, `pe_manifest` and `pe_run` over the listed components and systems.
 ///
-/// List every component a system uses, the engine's too (logic.md 3.2): a system that writes `Light` needs
-/// `components: [Blink, Light]`, not `[Blink]`. A module that leaves one out builds but never binds, so it would never
+/// `systems` lists its links and methods too. List every component a system uses, the engine's too (logic.md 3.2): a
+/// system that writes `Light` needs `components: [Blink, Light]`, not `[Blink]`. A module that leaves one out builds but never binds, so it would never
 /// run; the author's check (`code_check`, and the commit) refuses it and names the fix (M1 redo F5).
 ///
 /// ```ignore
 /// pe_sdk::script!(components: [Blink, Light], systems: [blink]);
 /// ```
+///
+/// A script that uses another's components (logic.md 7.5) names that script first, by its asset id, which every version
+/// of it keeps:
+///
+/// ```ignore
+/// pe_sdk::component! { pub struct dial.Dial { angle: f32 } }
+/// pe_sdk::script!(
+///     uses: [dial = "9f2c…"], // 64 hex digits
+///     components: [Dial, Light],
+///     systems: [show],
+/// );
+/// ```
 #[macro_export]
 macro_rules! script {
-    (components: [$($c:ty),* $(,)?], systems: [$($s:ident),* $(,)?] $(,)?) => {
+    (components: $c:tt, systems: $s:tt $(,)?) => {
+        $crate::script!(uses: [], components: $c, systems: $s);
+    };
+    (
+        uses: [$($alias:ident = $asset:literal),* $(,)?],
+        components: [$($c:ty),* $(,)?],
+        systems: [$($s:ident),* $(,)?] $(,)?
+    ) => {
+        const __PE_USES: &[$crate::manifest::Use] =
+            &[$($crate::manifest::Use { alias: stringify!($alias), asset: $crate::manifest::asset_id($asset) }),*];
         const __PE_SYSTEMS: &[$crate::guest::System] = &[$($s::SYSTEM),*];
 
         #[unsafe(no_mangle)]
@@ -739,7 +1439,7 @@ macro_rules! script {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn pe_manifest() -> i64 {
-            $crate::guest::manifest(&[$($crate::component::info::<$c>()),*], __PE_SYSTEMS)
+            $crate::guest::manifest(__PE_USES, &[$($crate::component::info::<$c>()),*], __PE_SYSTEMS)
         }
 
         #[unsafe(no_mangle)]

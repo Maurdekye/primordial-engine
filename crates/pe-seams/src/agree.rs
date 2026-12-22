@@ -131,11 +131,48 @@ pub const OUTCOMES_WINDOW_S: f64 = REFORK_WINDOW_S + REFORK_MARGIN_S;
 /// [`VoidReason::LastMember`] when it would empty the epoch, and any later entry of the leaver with
 /// [`VoidReason::AfterLeave`]. It lives here so that S2 reads it without depending on S3's implementation; pe-agree
 /// re-exports it.
+///
+/// (M3 A8, 1c-2) After it, the ends of the chains the leaver closed since it became a member, if any ([`leave_payload`]).
+/// They count as the `Leave`'s predecessors: S3 links it only once they are here, so what a leaver did on a closed chain is
+/// never passed by, whoever hears of the `Leave` and when.
 pub const LEAVE: &[u8] = b"pe.agree.leave.v1";
+
+/// The most closed chains a `Leave` names: what a member's announcement can name beside its current chain.
+pub const MAX_LEAVE_ENDS: usize = 7;
+/// A closed chain's end in a `Leave`: its chain id, its last seq (little-endian) and that entry's id.
+const LEAVE_END: usize = 32 + 8 + 32;
+
+/// The payload of a `Leave` whose author closed the chains with these last entries ([`Agreement::closed_ends`]).
+pub fn leave_payload(closed: &[ChainHead]) -> Vec<u8> {
+    let mut out = LEAVE.to_vec();
+    for h in closed {
+        out.extend_from_slice(&h.chain.0.0);
+        out.extend_from_slice(&h.seq.to_le_bytes());
+        out.extend_from_slice(&h.entry.0.0);
+    }
+    out
+}
 
 /// Whether `e` is a `Leave` ([`LEAVE`]).
 pub fn is_leave(e: &SignedEntry) -> bool {
-    e.entry.class == crate::entry::Class::Protocol && e.entry.payload[..] == *LEAVE
+    e.entry.class == crate::entry::Class::Protocol
+        && (e.entry.payload.strip_prefix(LEAVE))
+            .is_some_and(|b| b.len().is_multiple_of(LEAVE_END) && b.len() / LEAVE_END <= MAX_LEAVE_ENDS)
+}
+
+/// The ends of the closed chains the `Leave` `e` names; `None` if it isn't one.
+pub fn leave_ends(e: &SignedEntry) -> Option<Vec<ChainHead>> {
+    if !is_leave(e) {
+        return None;
+    }
+    let bytes = |b: &[u8]| -> Option<Hash> { Some(Hash(b.try_into().ok()?)) };
+    let ends = e.entry.payload[LEAVE.len()..].as_chunks::<LEAVE_END>().0.iter().filter_map(|b| {
+        let (chain, rest) = b.split_at(32);
+        let (seq, entry) = rest.split_at(8);
+        let seq = u64::from_le_bytes(seq.try_into().ok()?);
+        Some(ChainHead { chain: ChainId(bytes(chain)?), author: e.entry.author, seq, entry: EntryRef(bytes(entry)?) })
+    });
+    Some(ends.collect())
 }
 
 /// Why [`Agreement::rebase`] didn't start from an image.
@@ -149,6 +186,22 @@ pub enum RebaseError {
     Heads(String),
     /// This member has already started past `frame`.
     Behind { started: Frame },
+}
+
+/// (S3 v1.33; M3 A8, 1c-4) A chain a world lacks part of ([`Agreement::behind`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainBehind {
+    pub author: MemberKey,
+    pub chain: ChainId,
+    /// The first action number the world lacks, and the last one known of.
+    pub first: u64,
+    pub last: u64,
+    /// The highest action number up to which the chain is here without a hole.
+    pub have: u64,
+    /// The stamp of the first one, or, where it isn't here, a frame at or below it.
+    pub from: Frame,
+    /// The membership entries among those lacked, as signed, lowest stamp first.
+    pub members: Vec<SignedEntry>,
 }
 
 /// One author's last entry that a cut includes.
@@ -355,17 +408,24 @@ pub enum AgreeEvent {
     /// (M2 F5 D, design note 6.2; raised by pe-agree's node from its `rebase`) This member holds an entry by
     /// `author` stamped at `at`, below its base (the frame its last `rebase` started from), so its replica can't apply
     /// it: pe-app fetches history, an image at or below `at`, and re-bases there. Raised when such an entry links
-    /// (served or held), once per (base, author, lowest stamp): a later stamp from the same author still below the
-    /// base raises nothing new, a lower one raises again. The entry is kept, not dropped, so after the re-base to
+    /// (served or held), once per (base, chain, lowest stamp): a later stamp on the same chain still below the
+    /// base raises nothing new, a lower one raises again (per chain since M3 A8, 1c-4: an author back from an absence has
+    /// several, and pe-app may wait for one of them, [`Agreement::hold_fetch`]). The entry is kept, not dropped, so after the re-base to
     /// g <= `at` it is served from its stamp like any late entry; membership entries below the base wait the same way.
     /// A genesis node (never re-based) never raises it.
-    BelowBase { at: Frame, author: MemberKey },
+    BelowBase { at: Frame, author: MemberKey, chain: ChainId },
     /// (M2 F6.) `member`'s membership opened in this member's fold at `at` (its `Admit`'s stamp), or, with `undone`,
     /// an opening reported before lost its effect (a late kick of the admin who admitted it, a fork's losing branch).
     /// `by` is the effective `Admit`'s author (with `undone`, the author of the one that lost its effect): the
     /// admitting admin, who judges a silent joiner first (join alignment, the user's C2 (a)). `full`, with `undone`:
     /// the player-cap rule voided the `Admit` (the user's C1 (a)), so the player is told the session is full.
     Joined { member: MemberKey, at: Frame, undone: bool, by: MemberKey, full: bool },
+    /// (M3 A8, 1i) `member`, present all along, came back from a new game: `by`'s `Return` at `at` closed its membership
+    /// and opened it again. With `undone`, that return lost its effect (a late kick of `by`, a fork's losing branch)
+    /// while the member stays present by its earlier membership. A return the member's own kick or departure voids is
+    /// told as that kick or departure instead. For this member's own key: another game of this player took over, unless
+    /// it is the return this game came in by (`Node::came_back`); that one `undone` ends this game's membership.
+    Returned { member: MemberKey, at: Frame, by: MemberKey, undone: bool },
     /// (M2 F6.) `member`'s membership closed at `at` by its own `Leave` (or its forged admin claim, option A), or,
     /// with `undone`, a closing reported before lost its effect.
     Left { member: MemberKey, at: Frame, undone: bool },
@@ -383,6 +443,16 @@ pub enum AgreeEvent {
     Paused { at: Frame },
     /// A peer's bad bytes.
     Fault(Fault),
+}
+
+/// (M3 A8, 1i) What an admin's game judges a member's return by ([`Agreement::membership_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownMembership {
+    /// How its membership opened; `None`: at this member's own start.
+    pub opened: Option<crate::Opening>,
+    /// The frame its game last announced it stamps nothing below, at most this member's reach: a return is stamped at or
+    /// above it, or the old game's entries could lie past the return and read as the new one's.
+    pub next: Frame,
 }
 
 /// Why an entry was voided at a cut.
@@ -561,6 +631,21 @@ impl StoreIo {
     }
 }
 
+/// (S3 v1.31; M3 A8 1f) What the driver tells the player about the entry log on this machine's disk
+/// ([`Agreement::log_notes`]). Each is about this machine's own disk alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogNote {
+    /// The log kept for `member`'s absence, past what is always kept, reached `bytes`: at 1 GiB, then at each
+    /// doubling.
+    Growing { member: MemberKey, bytes: u64 },
+    /// The drive is nearly full, and what this member did that nobody has received yet goes next.
+    OwnGoesNext,
+    /// The drive was full to the floor, so `member`'s absence went: its work can no longer merge on this machine.
+    LetGo { member: MemberKey },
+    /// This member's own work that nobody had received went with it ([`LogNote::OwnGoesNext`] came before).
+    OwnLetGo,
+}
+
 /// (S3 v1.30.) [`Agreement::disk_io`]: the spill's and the deferred store's file calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiskIo {
@@ -573,6 +658,10 @@ pub struct DiskIo {
     /// cap (the spill broke there; a slow disk, told apart from a failed call).
     pub spill_pending_bytes: u64,
     pub spill_overflows: u64,
+    /// (S3 v1.31) The spill's bytes on disk (and pending), and the free bytes on its drive as last read, if they could
+    /// be.
+    pub spill_bytes: u64,
+    pub spill_free: Option<u64>,
 }
 
 impl DiskIo {
@@ -628,6 +717,19 @@ pub trait Agreement: EntrySource + Send {
         Vec::new()
     }
 
+    /// (M3 A8, 1i) What this member knows of the membership of `key`, a present member, for its return from a new game
+    /// ([`KnownMembership`]). `None` for a key that is no member, and in a source that doesn't track it.
+    fn membership_of(&self, key: MemberKey) -> Option<KnownMembership> {
+        let _ = key;
+        None
+    }
+
+    /// (M3 A8, 1i) The return this machine's game came in by: its stamp and the admin who wrote it. `None` for a game that
+    /// joined as a new member or began the session.
+    fn own_return(&self) -> Option<(Frame, MemberKey)> {
+        None
+    }
+
     /// (Join alignment A2/A3, @engine-architect's join-alignment.md) When this member last took any message signed
     /// by `key` (an announcement of its heads included, relayed or direct), on this member's own clock: whether `key`
     /// is alive at all, for the joiner kicks (the user's C2 (a)). Local, and never part of any agreed state; not
@@ -677,6 +779,63 @@ pub trait Agreement: EntrySource + Send {
         true
     }
 
+    /// (S3 v1.32; M3 A8, 1c-2) Close this member's chain: nothing more goes on it, and the next entry submitted is the
+    /// first of a chain with a nonce of its own. For a member back after a long gap: the others link what it does from now
+    /// on at once, while what it did meanwhile, on the closed chain, is still on its way. `false`, and nothing changes,
+    /// when it has no entry yet, can't submit, or has closed as many as its announcements can name (7 since it became a
+    /// member): it goes on on the chain it has.
+    fn start_chain(&mut self) -> bool {
+        false
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) From now on, ask nobody for what is missing of `chains`, until the next call says otherwise:
+    /// another member is merging them, and this one waits to take its world. What comes of them unasked is taken in as
+    /// ever.
+    fn hold_fetch(&mut self, chains: std::collections::BTreeSet<ChainId>) {
+        let _ = chains;
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) The chains a world with `line` ([`crate::LiveLine::heads`]; a chain it doesn't name counts
+    /// from its start) lacks part of, from an action stamped below `below` on: what is here past the head, and what isn't
+    /// here yet. Not a place left out on purpose (void, or held by the member filter), and of an author who is no member
+    /// only what is here. For the report of a merge to the others. Empty by default.
+    fn behind(&self, line: &[(ChainId, u64)], below: Frame) -> Vec<ChainBehind> {
+        let _ = (line, below);
+        Vec::new()
+    }
+
+    /// (S3 v1.33; M3 A8 1f and 1c-4) Keep the entry log on disk from `from` up, whatever else it is kept for: a member is
+    /// starting again from an image served at that frame, and asks for the entries from there on. `None` ends it.
+    fn pin_log(&mut self, from: Option<Frame>) {
+        let _ = from;
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) Whether someone besides the members of `named`, who say so, tells of `author`'s action `seq` on
+    /// `chain`: its author, who is a present member, announced it, or a present member's receipts reach it that isn't the
+    /// only one of `named`. `false` where nothing is known.
+    fn vouched(
+        &self,
+        chain: ChainId,
+        author: MemberKey,
+        seq: u64,
+        named: &std::collections::BTreeSet<MemberKey>,
+    ) -> bool {
+        let _ = (chain, author, seq, named);
+        false
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) The settled frame with the held chains ([`Self::hold_fetch`]) left out: how far this member
+    /// has everything but them. Only an upper bound to ask a world at; nothing is signed or final by it.
+    fn horizon_but_held(&self) -> Option<Frame> {
+        self.horizon()
+    }
+
+    /// (S3 v1.32; M3 A8, 1c-2) The last entries of the chains this member closed ([`Self::start_chain`]), for its `Leave`
+    /// to name ([`leave_payload`]).
+    fn closed_ends(&self) -> Vec<ChainHead> {
+        Vec::new()
+    }
+
     /// (S3 v1.8; agreement.md 3, stamp-ahead.) The other members' latest reports on how late this member's current
     /// chain reaches them, one per reporter that has a full enough window, sorted by reporter. The driver stamps its
     /// own entries ahead from them when they pass the target the receivers' lag absorbs (app.md). Empty when nothing
@@ -691,6 +850,11 @@ pub trait Agreement: EntrySource + Send {
     /// trace takes its change over a tick. Zero in a source without disk stores.
     fn disk_io(&self) -> DiskIo {
         DiskIo::default()
+    }
+
+    /// (S3 v1.31) Drain what the driver tells the player about the entry log on disk. Empty in a source without one.
+    fn log_notes(&mut self) -> Vec<LogNote> {
+        Vec::new()
     }
 
     /// Drain the events since the last call.
@@ -777,6 +941,18 @@ pub trait Agreement: EntrySource + Send {
     fn rebase(&mut self, frame: Frame, table: &[(MemberKey, u32)], heads: &[ChainHead]) -> Result<(), RebaseError> {
         let _ = (frame, table, heads);
         Err(RebaseError::Unsupported)
+    }
+
+    /// (S3 v1.33; M3 A8, 1c-4) [`Agreement::rebase`] onto a world that went live a moment ago, fed from this source from `frame` to
+    /// its present: only what differs from what was served counts as changed, also when `frame` has left memory since the
+    /// world was asked for (@engine-architect).
+    fn rebase_live(
+        &mut self,
+        frame: Frame,
+        table: &[(MemberKey, u32)],
+        heads: &[ChainHead],
+    ) -> Result<(), RebaseError> {
+        self.rebase(frame, table, heads)
     }
 
     /// (M2 F5.) The nonce chain `chain`'s id derives from (its first entry's), if this member holds that entry: a

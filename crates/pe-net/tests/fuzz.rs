@@ -203,7 +203,8 @@ fn a_welcome(r: &mut Rng) -> Welcome {
 fn a_rendezvous(r: &mut Rng) -> Vec<u8> {
     let n = r.below(17);
     let addrs: Vec<SocketAddr> = (0..n).map(|_| addr(r)).collect();
-    encode_rendezvous(&key(r), &addrs)
+    let tag = [r.below(256) as u8, 1, 2, 3];
+    encode_rendezvous(&key(r), tag, &addrs)
 }
 
 /// A lane record as the Core sends it on a stream: kind, varint sequence, message.
@@ -261,10 +262,10 @@ fn fuzz_the_lifecycle_decoders() {
         }
     });
     run("rendezvous", &mut r, cases(3000), &rdvs, |b| {
-        if let Ok((k, a)) = decode_rendezvous(b) {
+        if let Ok((k, tag, a)) = decode_rendezvous(b) {
             ok[2] += 1;
             assert!(a.len() <= pe_net::lifecycle::MAX_ADDRS);
-            assert_eq!(encode_rendezvous(&k, &a), b, "a rendezvous accepted in a non-canonical encoding");
+            assert_eq!(encode_rendezvous(&k, tag, &a), b, "a rendezvous accepted in a non-canonical encoding");
         }
     });
     eprintln!(

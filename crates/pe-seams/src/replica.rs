@@ -42,7 +42,7 @@ use bytes::Bytes;
 
 use crate::agree::{ChainHead, Cut, CutRef, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
-use crate::frames::{SigCounts, SigPoint};
+use crate::frames::{OwnFeet, SigCounts, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
@@ -182,6 +182,9 @@ pub enum Reason {
     /// ([`crate::MAX_MEMBERS`]): it has no effect, as in pe-seams' membership fold, and its joiner is told the session
     /// is full.
     Full { limit: u32 },
+    /// A commit of a new script into a world that already has `limit` of them (`pe_world::script::MAX_SCRIPTS`;
+    /// logic.md 4.4). A new version of a script the world has is never refused for this.
+    TooManyScripts { limit: u32 },
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------
@@ -260,6 +263,20 @@ pub trait EntrySource {
     /// replica's frame, as the live line steps those frames with it anyway (pe-app's coalescer does); the replica's
     /// re-run reads no frame the live line hasn't stepped, so it never needs one (replica.md, "The cap").
     fn take_changed_from(&mut self) -> Option<Frame>;
+    /// (M3 A8, 1c-1) The earliest frame from which who is a member changed since the last call, if any: a membership
+    /// entry (an `Admit`, a `Leave`, a kick) the source took in or out. Read with each reported change. No state's heads
+    /// show such a change: the entries it keeps out count as held places, so a state without them names the same heads
+    /// as one that has them. So a live line that can't take it on-loop signs and serves nothing from the change on until
+    /// its re-run is in. The default, for a source that can't tell, answers the first frame: every change may be one.
+    fn take_members_from(&mut self) -> Option<Frame> {
+        Some(Frame(0))
+    }
+    /// (M3 A8, 1c-1; @engine-architect) Every membership entry this source holds, as (chain, seq), each on its chain's
+    /// path when it was taken in: what the replica picks out of the entries its world lacks. Few, whatever the length
+    /// of an absence. `None`, the default, from a source that can't tell.
+    fn member_changes(&self) -> Option<std::collections::BTreeSet<(ChainId, u64)>> {
+        None
+    }
     /// The history horizon (v0.1.3 design note 2.3), in the replica's terms, where a state at frame `k` has stepped
     /// the frames below `k`: every entry with an effect stamped below `h` is already known here, so a state at a frame
     /// at or below `h` is complete and no change can reach it. `None`, the default, is today's S3: nothing at or below
@@ -301,6 +318,13 @@ pub trait EntrySource {
     /// horizon's promise and is counted. The default keeps nothing extra.
     fn keep_from(&mut self, tail: Frame) {
         let _ = tail;
+    }
+    /// (S2 v1.38; M3 A8 1f) The lowest frame a late entry's re-run still reads, while one waits, runs or has a
+    /// follow-up waiting; `None` with none. Told each advance, before [`EntrySource::keep_from`]. It can be below the
+    /// tail told there: a history job reads up from a fetched image below it. A source with a log on disk keeps it from
+    /// here. A source that wraps another forwards it. The default keeps nothing extra.
+    fn rerun_reads_from(&mut self, from: Option<Frame>) {
+        let _ = from;
     }
     /// S3's verdict on an entry a final cut it has reported voided: [`crate::AgreeEvent::Voided`]'s reason. The
     /// replica's [`Outcome::Dropped`] record copies it, so every honest member gives one entry the same reason (S2
@@ -1082,11 +1106,39 @@ pub trait Replica: Send {
         SigCounts::default()
     }
 
+    /// (S2 v1.38) Whether the world's players are physics-based (world-model.md 6.6, config item 9), instead of walked
+    /// by the mover: the same for a world's whole life, on every machine in it. pe-app steadies such a player's head
+    /// before it sends it. Default: walked, or no players.
+    fn physical_players(&self) -> bool {
+        false
+    }
+
+    /// (S2 v1.38) How late input moved the local member's own body after it was shown ([`OwnFeet`]). Default: never (a
+    /// replica without players).
+    fn own_feet(&self) -> OwnFeet {
+        OwnFeet::default()
+    }
+
     /// (S2 v1.16, v0.1.3 P5) This machine's late-entry re-runs (replica.md, P5): the running job's progress, if one
     /// runs, and the stalls so far. This machine's own figures, never world state. Default: none (a replica without
     /// re-runs).
     fn rerun_status(&self) -> RerunStatus {
         RerunStatus::default()
+    }
+
+    /// (S2 v1.39; M3 A8, 1c-4) What the live world has of each chain, and how far the re-run is that will bring in what it
+    /// lacks. This machine's own figures, for the report of a merge to the others. `None`, the default, from a replica
+    /// that can't tell.
+    fn live_line(&self, source: &dyn EntrySource) -> Option<LiveLine> {
+        let _ = source;
+        None
+    }
+
+    /// (S2 v1.39; M3 A8, 1c-4) From now on sign nothing and serve no state at or above `from`: the driver knows of a change
+    /// of who is a member there, from another member's report, that this world lacks and whose entry isn't here. `None`:
+    /// there is none. Default: nothing (a replica that signs nothing).
+    fn hold_members_from(&mut self, from: Option<Frame>) {
+        let _ = from;
     }
 
     /// (S2 v1.32; the re-sim frame budget, replica.md 4.4) The most time a rollback may take on the driver's thread:
@@ -1188,6 +1240,9 @@ pub struct ScriptNotes {
     /// step, rollback re-steps included, and dropped once the world no longer marks it (a rollback undid it, or the
     /// script left).
     pub faults: std::collections::BTreeMap<[u8; 32], String>,
+    /// Each script that was refused a create or a copy for want of room, with the first reason (logic.md 4.4): it still
+    /// runs. From any step, and kept until the script gets another version, so its author can be told once.
+    pub no_room: std::collections::BTreeMap<[u8; 32], String>,
     /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
     pub cycles: Vec<CycleNote>,
     /// What its last live step's order was computed from, for the commit's order preview (logic.md 3.5).
@@ -1204,6 +1259,32 @@ pub struct OrderInputs {
     pub pins: Vec<OrderPin>,
     /// Active scripts it isn't running (no module, or no bind): left out of the order, so a preview can't check them.
     pub not_running: Vec<[u8; 32]>,
+    /// The fields the bound scripts' pure links drive (logic.md 3.7), oldest script first, then in manifest order: of two
+    /// links on one field of one object, the later one's value stands.
+    pub drives: Vec<Drive>,
+}
+
+impl OrderInputs {
+    /// The link that drives field `field` (its index in the description) of `component` on an object that carries the
+    /// components `has` says it does.
+    pub fn driver(&self, component: u128, field: u32, has: impl Fn(u128) -> bool) -> Option<&Drive> {
+        (self.drives.iter().rev())
+            .filter(|d| d.component == component && d.fields.as_ref().is_none_or(|l| l.contains(&field)))
+            .find(|d| d.needs.iter().all(|&c| has(c)))
+    }
+}
+
+/// Fields of one component a pure link drives, on every object that carries what the link needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    pub asset: [u8; 32],
+    /// The link's name in its script.
+    pub link: String,
+    /// What an object carries for the link to run on it: the script's tag and every component of its own row.
+    pub needs: Vec<u128>,
+    pub component: u128,
+    /// The fields, by index in the component's description; `None`: all of them.
+    pub fields: Option<Vec<u32>>,
 }
 
 /// One of the world's cycle pin rows in [`OrderInputs`] (pe-world `cycle_pins`, logic.md 3.5).
@@ -1228,6 +1309,8 @@ pub struct OrderScript {
     pub manifest: std::sync::Arc<[u8]>,
     /// Its components' ids, one per manifest component, as bound.
     pub ids: Vec<u128>,
+    /// The world has stopped it, so it has no place in the order.
+    pub stopped: bool,
 }
 
 /// One read in the order's cycles, one read the script marked `prev`, or one pin ([`ScriptNotes::cycles`]). A system
@@ -1331,6 +1414,9 @@ pub struct ResimRouting {
     /// (install plus catch-up, the 90th percentile of the newest 16, in nanoseconds; 0 with none measured).
     pub kept_by_swap_cost: u64,
     pub swap_cost_ns: u64,
+    /// Rollbacks of the live line to a state above the stamp of an entry shown early as a preview: they don't step
+    /// that entry again.
+    pub above_preview: u64,
 }
 
 /// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy
@@ -1581,6 +1667,23 @@ pub struct RootDrops {
     pub changed_below: u64,
     /// Its walk or re-step answered an error.
     pub error: u64,
+}
+
+/// (S2 v1.39) What a replica's live world has ([`Replica::live_line`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveLine {
+    /// Per chain, the highest action number up to which the world has it all, places left out on purpose aside.
+    pub heads: Vec<(ChainId, u64)>,
+    /// The chains with an action below the world's import that it lacks and no re-run brings in
+    /// ([`RerunStatus::lacked_from`]).
+    pub lacked: BTreeSet<ChainId>,
+    /// Whether a re-run, or one still to start, brings in a late action; and the frames all of them have to go.
+    pub pending: bool,
+    pub left: u64,
+    /// How often re-runs have started, or started again from further down.
+    pub restarts: u32,
+    /// A re-run was lost ([`RerunStatus::lost`]).
+    pub lost: bool,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

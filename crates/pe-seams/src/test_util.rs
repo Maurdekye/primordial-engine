@@ -118,17 +118,19 @@ impl EntryBuilder {
     }
 
     pub fn on_line(keys: &TestKeys, i: usize, line: LineId) -> EntryBuilder {
-        EntryBuilder::started(keys, i, line, 0)
+        EntryBuilder::on_chain(keys, i, line, 0)
     }
 
     /// Member `i` in a new process, on the origin line: a chain of its own, from the nonce of its `restart`th start.
     pub fn restarted(keys: &TestKeys, i: usize, restart: u32) -> EntryBuilder {
-        EntryBuilder::started(keys, i, LineId::origin(), restart)
+        EntryBuilder::on_chain(keys, i, LineId::origin(), restart)
     }
 
-    fn started(keys: &TestKeys, i: usize, line: LineId, restart: u32) -> EntryBuilder {
+    /// Member `i`'s chain number `n` on `line`: another chain under the same key for each `n` (a restart's, or a
+    /// return's).
+    pub fn on_chain(keys: &TestKeys, i: usize, line: LineId, n: u32) -> EntryBuilder {
         let signer = keys.signer(i);
-        let nonce = keys.nonce(i, restart);
+        let nonce = keys.nonce(i, n);
         let chain = ChainId::new(line, signer.key, nonce);
         EntryBuilder { signer, line, domain: DomainId(0), nonce, chain, seq: 0, prev: None }
     }

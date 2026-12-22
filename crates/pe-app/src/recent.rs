@@ -32,6 +32,8 @@ pub struct Player {
     pub key: MemberKey,
     /// The addresses its machine last advertised, newest first.
     pub addrs: Vec<SocketAddr>,
+    /// The address this machine last joined it at, if its machine doesn't advertise that one ([`keep_reached`]).
+    pub reached: Option<SocketAddr>,
     /// When this machine last learned of it in a session (Unix seconds).
     pub seen_unix: u64,
 }
@@ -58,6 +60,39 @@ pub(crate) fn unhex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Keep `addr`, where this machine joined a player, unless the player's machine `listed` it. Whether anything changed.
+/// Only an address this machine dialled itself comes here: a home router may open the port a player's own dial comes
+/// from only for a while (`pe_net::core::Lifecycle::Reached`).
+pub(crate) fn keep_reached(kept: &mut Option<SocketAddr>, listed: &[SocketAddr], addr: SocketAddr) -> bool {
+    let changed = !listed.contains(&addr) && *kept != Some(addr);
+    if changed {
+        *kept = Some(addr);
+    }
+    changed
+}
+
+/// Where to look for a player: where this machine last joined it, then the addresses its machine `listed`.
+pub(crate) fn known(reached: Option<SocketAddr>, listed: &[SocketAddr]) -> Vec<SocketAddr> {
+    reached.into_iter().chain(listed.iter().copied().filter(|a| Some(*a) != reached)).collect()
+}
+
+/// The files' line for `reached`, which builds before it skip.
+pub(crate) fn reached_line(reached: Option<SocketAddr>) -> String {
+    reached.map(|a| format!("reached = \"{a}\"\n")).unwrap_or_default()
+}
+
+impl Player {
+    /// `key`, with nothing known of it yet.
+    fn unknown(key: MemberKey) -> Player {
+        Player { key, addrs: Vec::new(), reached: None, seen_unix: 0 }
+    }
+
+    /// Every address to look for it at, the likeliest first.
+    pub fn known(&self) -> Vec<SocketAddr> {
+        known(self.reached, &self.addrs)
+    }
+}
+
 impl Recent {
     /// The file's text.
     pub fn to_text(&self) -> String {
@@ -68,6 +103,7 @@ impl Recent {
             t.push_str(&format!("key = \"{}\"\n", hex32(&p.key.0)));
             let addrs: Vec<String> = p.addrs.iter().map(SocketAddr::to_string).collect();
             t.push_str(&format!("addresses = \"{}\"\n", addrs.join(" ")));
+            t.push_str(&reached_line(p.reached));
             t.push_str(&format!("seen = {}\n", p.seen_unix));
         }
         t
@@ -76,16 +112,17 @@ impl Recent {
     /// The players a file's text holds. A table without a key or an address is dropped; at most [`MAX_RECENT`].
     pub fn from_text(text: &str) -> Recent {
         let mut list = Vec::new();
-        let mut cur: Option<(Option<MemberKey>, Vec<SocketAddr>, u64)> = None;
-        let finish = |cur: &mut Option<(Option<MemberKey>, Vec<SocketAddr>, u64)>, list: &mut Vec<Player>| {
-            if let Some((Some(key), addrs, seen_unix)) = cur.take().filter(|c| !c.1.is_empty()) {
-                list.push(Player { key, addrs, seen_unix });
+        // A player as read so far, and whether its key was.
+        let mut cur: Option<(bool, Player)> = None;
+        let finish = |cur: &mut Option<(bool, Player)>, list: &mut Vec<Player>| {
+            if let Some((true, p)) = cur.take().filter(|c| !c.1.known().is_empty()) {
+                list.push(p);
             }
         };
         for line in text.lines().map(str::trim) {
             if line == "[[player]]" {
                 finish(&mut cur, &mut list);
-                cur = Some((None, Vec::new(), 0));
+                cur = Some((false, Player::unknown(MemberKey([0; 32]))));
                 continue;
             }
             if line.starts_with('[') {
@@ -96,11 +133,16 @@ impl Recent {
             let v = v.trim();
             let text = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
             match (k.trim(), text) {
-                ("key", Some(t)) => c.0 = unhex32(t).map(MemberKey),
-                ("addresses", Some(t)) => {
-                    c.1 = t.split_whitespace().filter_map(|a| a.parse().ok()).take(MAX_ADDRS).collect();
+                ("key", Some(t)) => {
+                    let key = unhex32(t);
+                    c.0 = key.is_some();
+                    c.1.key = MemberKey(key.unwrap_or_default());
                 }
-                ("seen", None) => c.2 = v.parse().unwrap_or(0),
+                ("addresses", Some(t)) => {
+                    c.1.addrs = t.split_whitespace().filter_map(|a| a.parse().ok()).take(MAX_ADDRS).collect();
+                }
+                ("reached", Some(t)) => c.1.reached = t.parse().ok(),
+                ("seen", None) => c.1.seen_unix = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -135,7 +177,7 @@ impl Recent {
         let mut p = match at {
             Some(i) => self.list.remove(i),
             None if addrs.is_empty() => return false,
-            None => Player { key, addrs: Vec::new(), seen_unix: 0 },
+            None => Player::unknown(key),
         };
         let changed = at != Some(0) || (!addrs.is_empty() && p.addrs != addrs) || p.seen_unix != now_unix;
         if !addrs.is_empty() {
@@ -145,6 +187,17 @@ impl Recent {
         self.list.insert(0, p);
         self.list.truncate(MAX_RECENT);
         changed
+    }
+
+    /// This machine joined `key` at `addr`, in a session with it at `now_unix`: kept if its machine doesn't list it, as
+    /// one with a forwarded port usually doesn't, so it can be found there again. Whether anything changed.
+    pub fn reached(&mut self, key: MemberKey, addr: SocketAddr, now_unix: u64) -> bool {
+        if let Some(p) = self.list.iter_mut().find(|p| p.key == key) {
+            return keep_reached(&mut p.reached, &p.addrs, addr);
+        }
+        self.list.insert(0, Player { reached: Some(addr), seen_unix: now_unix, ..Player::unknown(key) });
+        self.list.truncate(MAX_RECENT);
+        true
     }
 }
 
@@ -170,6 +223,13 @@ impl Store {
     pub fn note(&mut self, key: MemberKey, addrs: &[SocketAddr], now_unix: u64) {
         if Some(key) != self.me {
             self.changed |= self.recent.note(key, addrs, now_unix);
+        }
+    }
+
+    /// [`Recent::reached`], never for this machine.
+    pub fn reached(&mut self, key: MemberKey, addr: SocketAddr, now_unix: u64) {
+        if Some(key) != self.me {
+            self.changed |= self.recent.reached(key, addr, now_unix);
         }
     }
 }
@@ -209,10 +269,39 @@ pub fn uninstall_if(store: &Arc<Mutex<Store>>) {
 /// A session's hook learned `key`'s addresses: it is a recent player now. Memory only (the simulation thread calls it);
 /// nothing without a browser.
 pub fn note(key: MemberKey, addrs: &[SocketAddr]) {
+    #[cfg(test)]
+    tap(key, |r| r.note(key, addrs, 1));
     let store = STORE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.clone());
     if let Some(s) = store {
         s.lock().unwrap_or_else(|e| e.into_inner()).note(key, addrs, crate::net::unix_now());
     }
+}
+
+/// This machine joined `key` at `addr`, and is in a session with it ([`Recent::reached`]); as [`note`], into the
+/// installed store.
+pub fn reached(key: MemberKey, addr: SocketAddr) {
+    #[cfg(test)]
+    tap(key, |r| r.reached(key, addr, 1));
+    let store = STORE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.clone());
+    if let Some(s) = store {
+        s.lock().unwrap_or_else(|e| e.into_inner()).reached(key, addr, crate::net::unix_now());
+    }
+}
+
+/// Test only: what sessions noted of each player, a list for each, since the installed store is the whole process's and
+/// parallel tests put their own in its place.
+#[cfg(test)]
+static NOTED: Mutex<std::collections::BTreeMap<MemberKey, Recent>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn tap(key: MemberKey, f: impl FnOnce(&mut Recent) -> bool) {
+    f(NOTED.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default());
+}
+
+/// Test only: the file's text for `key` alone, as sessions noted it.
+#[cfg(test)]
+pub(crate) fn noted(key: MemberKey) -> String {
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(Recent::to_text).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -223,6 +312,27 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// The address this machine joined a player at stays when its machine later lists others (as when it joins this
+    /// one), goes first among those asked, and a listed one never takes its place. A build before it skips its line.
+    #[test]
+    fn the_address_joined_at_is_kept_beside_the_listed_ones() {
+        let (k, home, open) = (MemberKey([7; 32]), at("192.168.1.20:24642"), at("203.0.113.9:24642"));
+        let mut r = Recent::default();
+        r.note(k, &[home], 1);
+        assert!(r.reached(k, open, 1) && !r.reached(k, open, 2), "changed once");
+        assert!(!r.reached(k, home, 2), "a listed one is kept already");
+        r.note(k, &[home, at("[fd7a::1]:24642")], 3);
+        assert_eq!(r.list[0].known(), vec![open, home, at("[fd7a::1]:24642")]);
+        let text = r.to_text();
+        let older: Vec<&str> = text.lines().filter(|l| !l.starts_with("reached")).collect();
+        let older = older.join("\n");
+        assert_eq!(Recent::from_text(&older).list[0].known(), vec![home, at("[fd7a::1]:24642")], "an older file");
+        // One whose machine lists nothing is kept for that address alone.
+        let mut r = Recent::default();
+        assert!(!r.note(k, &[], 1) && r.reached(k, open, 1));
+        assert_eq!(Recent::from_text(&r.to_text()), r);
+    }
+
     #[test]
     fn recent_players_round_trip_through_their_file_text() {
         let r = Recent {
@@ -230,9 +340,10 @@ mod tests {
                 Player {
                     key: MemberKey([7; 32]),
                     addrs: vec![at("192.168.1.20:24642"), at("[fd7a::1]:24642")],
+                    reached: Some(at("203.0.113.9:24642")),
                     seen_unix: 9,
                 },
-                Player { key: MemberKey([8; 32]), addrs: vec![at("198.51.100.3:24642")], seen_unix: 3 },
+                Player { key: MemberKey([8; 32]), addrs: vec![at("198.51.100.3:24642")], reached: None, seen_unix: 3 },
             ],
         };
         let text = r.to_text();
@@ -248,7 +359,10 @@ mod tests {
              seen = soon\ncolour = \"red\"\n[[player]]\nkey = \"{k}\"\n[other]\nkey = \"{k}\"\n"
         );
         let r = Recent::from_text(&text);
-        assert_eq!(r.list, vec![Player { key: MemberKey([7; 32]), addrs: vec![at("10.0.0.2:2")], seen_unix: 0 }]);
+        assert_eq!(
+            r.list,
+            vec![Player { key: MemberKey([7; 32]), addrs: vec![at("10.0.0.2:2")], reached: None, seen_unix: 0 }]
+        );
     }
 
     #[test]
