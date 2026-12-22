@@ -244,8 +244,8 @@ struct Options {
     /// `--input-delay N`: the world's input delay an opened session records, in frames (app.md 3.2), 0 to
     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
     input_delay: u8,
-    /// `--preset home|ball-pit|plane|tower`: the world an `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`,
-    /// `TOWER`). When not given: My Domain in VR or in a window (C1, @coordinator-opus), the ball pit with 500
+    /// `--preset home|ball-pit|plane|tower|gym`: the world an `--open` session starts (genesis.rs `HOME`, `PRESET`,
+    /// `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in a window (C1, @coordinator-opus), the ball pit with 500
     /// balls headless, as the scripts expect. Only the opener's choice counts: a joiner builds the world its imported record
     /// names, and says so if it was given one (@engine-architect).
     preset: Option<pe_world::preset::Preset>,
@@ -345,6 +345,7 @@ fn options() -> Options {
                     Some("plane") => pe_world::preset::Preset::Plane,
                     Some("home") => pe_world::preset::Preset::Home,
                     Some("tower") => pe_world::preset::Preset::Tower,
+                    Some("gym") => pe_world::preset::Preset::Gym,
                     _ => usage(),
                 })
             }
@@ -1355,7 +1356,7 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
 fn usage() -> ! {
     fail(
         "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
-         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower | --safe-mode] [--mcp-pipe] \
+         [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--preset home|ball-pit|plane|tower|gym | --safe-mode] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",
     )

@@ -1352,7 +1352,8 @@ the user's rulings, 11-27; @coordinator-opus).
   log has the line. So a log, which people share, holds no one's name.
 - **The default launch** (C1): with no `--preset`, a run in VR or in a window opens My Domain as its own session
   (`Start::Open` with the `home` preset), and New session, Leave and a failed join's fallback open it again. A
-  headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower` chooses.
+  headless run keeps the ball pit, as the scripts expect; `--preset home|ball-pit|plane|tower|gym` chooses (`gym` is the
+  physics-based player's test world).
 - **Safe mode** (`--safe-mode`; the user, 12-01: "a version of the default home world with nothing in it … so nothing
   is lost"): every session this run opens is the courtyard as shipped, without the player's objects, in the default avatar
   whatever avatar the player has chosen (there is only the default one today), Private, and not
