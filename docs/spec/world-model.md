@@ -866,9 +866,15 @@ Players call worlds **domains** (the user's ruling); the code keeps "world".
     migration is an edit (7.9); for an engine component, it is the conversion of a save (2.3).
   - **An engine id's description is frozen from the first release that saves it** (A9): a new layout takes a new id,
     a retired id is never given to anything else, and an enumerated value (a shape's, a body's or a sound's kind, a
-    generator's number) is only ever added at the end. A component no save holds may still change: `BodyState`, `Hand`,
-    `Player` and the settings rows `Limits`, `Access` and `Invited` live only as long as a session, whose members run
-    one build. They are frozen too once whole worlds are saved. `Node` is pe-sim's own and content leaves it out (2.5).
+    generator's number) is only ever added at the end, and a check on a saved field's value is only ever loosened (a
+    tighter one would refuse an old home whole, and no schema hash sees it). A component no save holds may still
+    change: `BodyState`, `Hand`, `Player` and the settings rows `Limits`, `Access` and `Invited` live only as long as a
+    session, whose members run one build. They are frozen too once whole worlds are saved. `Node` is pe-sim's own and
+    content leaves it out (2.5).
+  - **A release that saves something its predecessors can't read raises the content format number**: a new component, a
+    new numbered value or a wider range, as much as a new encoding. An older build knows a newer save by that number
+    alone; without it, it decodes the save and then refuses it with an error that doesn't say why. The bytes before the
+    number never change.
 - **Component ids are derived too** (@chunks-reviewer's F7). `ComponentId` widens to 128 bits. Engine components keep
   small fixed values below 2^32. A script's component gets `u128::from_le_bytes(BLAKE3("pe.component" ‖ V ‖ name ‖
   schema hash)[..16])` (the schema hash is 6.6's BLAKE3 hash of the description, which has no id in it, so the

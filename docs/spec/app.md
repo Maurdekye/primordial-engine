@@ -1345,6 +1345,13 @@ the user's rulings, 11-27; @coordinator-opus).
   player's own moves don't count as a change. While the file is there but can't be read, the map keeps what it last
   showed and says so. The pick checks
   decoding only: a save that decodes but can't be recreated fails at the session's start, as a current file does.
+- **A later version's home** (release compatibility, A9): content whose format number is above this build's isn't
+  damaged. When the pick comes to one (as `content.bin`, or as the newest older save behind a damaged or missing one),
+  the home doesn't open, the message says a newer version saved it, and nothing in its folder is written, renamed or
+  replaced. A save checks again just before it writes, since a newer version that was quitting as this one started can
+  save after this one's load: that session isn't saved, and says so. The My Domain page says the same for as long as it is so, instead of showing an empty home. The other way
+  round always works: every later version opens the homes this one saved (world-model.md 3.2; pe-world's
+  `tests/saved_layouts.rs` freezes the layouts and opens a home v0.2.0 saved).
 - **Everyone's changes count:** the home is saved as it stands, so whatever another player in it leaves, moves or
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World

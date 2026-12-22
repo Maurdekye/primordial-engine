@@ -60,6 +60,9 @@ pub mod ids {
     pub const SOUND: ComponentId = ComponentId(17);
     /// Registered when a world first has an invited list ([`Invited`](super::Invited)): a Private domain's.
     pub const INVITED: ComponentId = ComponentId(18);
+    /// Ids that named a component once and name none now. The list only grows: a retired id is never given to anything
+    /// else, since a save may still hold its rows (3.2; `tests/saved_layouts.rs` checks it).
+    pub const RETIRED: [ComponentId; 0] = [];
     /// The highest engine component id: move it when adding one.
     pub const LAST: ComponentId = INVITED;
 }

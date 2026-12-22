@@ -838,6 +838,10 @@ impl Service {
         if !c.as_ref().is_some_and(|(at, _)| at.is_some() && *at == now) {
             match self.store.peek() {
                 Ok(read) => *c = Some(read),
+                // A later version saved it (`crate::home::newer`): another try won't help.
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    why = Some(format!("My Domain can't be shown: {e}"));
+                }
                 Err(e) => why = Some(format!("My Domain couldn't be read just now: {e}")),
             }
         }
@@ -1798,6 +1802,44 @@ mod tests {
         s.forget();
         let p = s.page();
         assert_eq!((p.items, p.status), (offline_items(&starter()), None), "read again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// (Release compatibility, A9) A home a later version saved isn't shown as an empty one: the page says why, and
+    /// goes on saying it once the line of a press after that has gone (@world-model). A press can't write to it.
+    #[test]
+    fn a_newer_version_s_home_says_so_for_as_long_as_it_is_there() {
+        let dir = std::env::temp_dir().join(format!("pe-mydomain-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = crate::home::newer_home();
+        std::fs::write(dir.join(crate::home::CONTENT), &bytes).unwrap();
+        let mut w = pe_world::World::new(0, pe_world::BlobStore::default());
+        w.set_frame(pe_seams::Frame(1));
+        let facts = crate::api::Facts {
+            world_name: "Plane".into(),
+            line: pe_seams::LineId(pe_seams::Hash([1; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: None,
+        };
+        let ports = crate::api::Ports::new(w.snapshot(pe_seams::Frame(0)), facts, || {});
+        let s = Service::new(false, crate::home::Store::at(dir.clone()), ports.shared.clone(), Vec::new(), None);
+        let says = |p: Page| {
+            let line = p.status.expect("a line");
+            assert!(p.items.is_empty() && line.starts_with("My Domain can't be shown: a newer version"), "{line}");
+        };
+        says(s.page());
+        s.act(Act::AddBuiltin(0), None);
+        s.finish();
+        let line = s.page().status.expect("the press's result");
+        assert!(line.starts_with("My Domain wasn't saved: a newer version"), "{line}");
+        // The next press clears that line, and the page says it again.
+        s.act(Act::Enter, None);
+        says(s.page());
+        assert_eq!(std::fs::read(dir.join(crate::home::CONTENT)).unwrap(), bytes);
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, [crate::home::CONTENT, crate::home::LOCK], "nothing else written");
         let _ = std::fs::remove_dir_all(dir);
     }
 

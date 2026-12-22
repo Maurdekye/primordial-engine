@@ -12,6 +12,8 @@
 //! - **A damaged file never loses the home:** if `content.bin` doesn't decode, the newest older save that does is
 //!   used, and the damaged file is kept beside it as `content.bin.damaged-<unix seconds>` for a person to look at.
 //!   Only when nothing decodes does the home start over, empty.
+//! - **A newer file isn't a damaged one** (release compatibility, A9): a home a later version saved doesn't open here,
+//!   with a message that says so ([`newer`]), and nothing in its folder is written, renamed or replaced.
 //! - **One writer at a time** ([`LOCK`]): a home session's saver holds `home.lock` (an OS file lock, so a crash
 //!   releases it) while it runs, and a write away from home takes it for that write. A second pe-app instance with the
 //!   same identity then can't save over the first: its home session runs unsaved and says so, and its writes are
@@ -23,7 +25,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pe_world::content::Content;
+use pe_world::content::{Content, ContentError, VERSION};
 use pe_world::preset::courtyard::{COURT_FLOOR_Y, V0_2_0_TOP, court_y, courtyard, dawn_ambience};
 use pe_world::preset::home::has_ground;
 
@@ -227,6 +229,18 @@ enum Pick {
     Over(String),
 }
 
+/// The error for a home a later version saved (its content's format is `v`): [`Store::load`] and [`Store::peek`] give it
+/// instead of opening or showing the home, and [`Store::save`] instead of writing over it. Its kind is `Unsupported`, which no failed read has: trying again won't help.
+pub fn newer(v: u16) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "a newer version of Primordial Engine saved this home (content format {v}; this version reads up to \
+             {VERSION}), so only that version or a later one opens it"
+        ),
+    )
+}
+
 /// The home's folder on disk.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -260,9 +274,13 @@ impl Store {
     /// The home's content and settings. With no content file (the first run) it is the courtyard
     /// (`pe_world::preset::courtyard`), written at once so the home exists from now on; a home saved before the
     /// courtyard gets it added once (`COURTYARD_KEY`), and a home whose courtyard has the court floor at the origin
-    /// (saved before the origin moved to the platform's top) is lowered onto it.
+    /// (saved before the origin moved to the platform's top) is lowered onto it. An error, with nothing written, when a
+    /// later version saved it ([`newer`]).
     pub fn load(&self) -> io::Result<Loaded> {
         fs::create_dir_all(&self.dir)?;
+        // The same pick as `peek`, so what the map shows is what opens (pe-review-astra's area 07, 1). Before anything
+        // is written, the settings file too: a later version's home is left as it is.
+        let pick = self.pick()?;
         let mut settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
             Ok(t) => Settings::decode(&t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -272,10 +290,9 @@ impl Store {
             }
             Err(e) => return Err(e),
         };
-        // The same pick as `peek`, so what the map shows is what opens (pe-review-astra's area 07, 1). A damaged file
-        // is copied aside, never renamed: the replacement then goes over it atomically, so a stop or a failed write in
-        // between leaves the damaged file where it was and the next open picks the same save again.
-        let (mut content, mut note) = match self.pick()? {
+        // A damaged file is copied aside, never renamed: the replacement then goes over it atomically, so a stop or a
+        // failed write in between leaves the damaged file where it was and the next open picks the same save again.
+        let (mut content, mut note) = match pick {
             Pick::Current(c) => (c, "opened".to_string()),
             Pick::New => {
                 let c = courtyard();
@@ -310,6 +327,12 @@ impl Store {
                 )
             }
         };
+        // A settings root copied into a home before 2026-12-17: the edit path refuses its rows, and the whole home with
+        // them (A9). The next save goes without them.
+        let settings_rows = content.strip_settings();
+        if settings_rows > 0 {
+            note.push_str(&format!("; left another domain's settings out of {settings_rows} of its objects"));
+        }
         // The courtyard (v0.2.0) comes to a home once: a new home starts in it, and one saved before it gets it added,
         // its own objects kept. A home whose owner later removes it keeps it removed (and gets the plain floor back).
         // The origin moved to the platform's top (m6 rebased; the court floor at COURT_FLOOR_Y, 3.9 m below, under
@@ -366,17 +389,20 @@ impl Store {
 
     /// Which content the home opens, reading only: `content.bin` if it decodes, else the newest older save that does
     /// ([`Store::fallback`]), whether `content.bin` is damaged or missing, else a new courtyard (no file at all) or a
-    /// start over (only a damaged one). [`Store::load`] and [`Store::peek`] both go by it.
+    /// start over (only a damaged one). [`Store::load`] and [`Store::peek`] both go by it. An error ([`newer`]) when the
+    /// save it comes to is a later version's: an older save behind that one isn't this home as its player left it, and a
+    /// new home would push it out of the kept saves.
     fn pick(&self) -> io::Result<Pick> {
         let damaged = match fs::read(self.content_path()) {
             Ok(b) => match Content::decode(&b) {
                 Ok(c) => return Ok(Pick::Current(c)),
+                Err(ContentError::Newer(v)) => return Err(newer(v)),
                 Err(e) => Some(format!("{e:?}")),
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        Ok(match (self.fallback(), damaged) {
+        Ok(match (self.fallback()?, damaged) {
             (Some((name, content)), damaged) => Pick::Older { name, content, damaged },
             (None, None) => Pick::New,
             (None, Some(why)) => Pick::Over(why),
@@ -403,25 +429,31 @@ impl Store {
     }
 
     /// The newest older save that decodes, by file name: `content.bin.1` to `.5`, then the one the last home session
-    /// opened from ([`OPENED`]).
-    fn fallback(&self) -> Option<(String, Content)> {
-        let names = (1..=KEEP).map(|k| format!("{CONTENT}.{k}")).chain([OPENED.to_string()]);
-        names.into_iter().find_map(|n| {
-            let b = fs::read(self.dir.join(&n)).ok()?;
-            Content::decode(&b).ok().map(|c| (n, c))
-        })
+    /// opened from ([`OPENED`]). A later version's file on the way ends the search ([`newer`]).
+    fn fallback(&self) -> io::Result<Option<(String, Content)>> {
+        for n in (1..=KEEP).map(|k| format!("{CONTENT}.{k}")).chain([OPENED.to_string()]) {
+            let Ok(b) = fs::read(self.dir.join(&n)) else { continue };
+            match Content::decode(&b) {
+                Ok(c) => return Ok(Some((n, c))),
+                Err(ContentError::Newer(v)) => return Err(newer(v)),
+                Err(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// The saved home without writing anything (the page's read; @shader-reviewer's M2): `content.bin` if it
     /// decodes, else the newest older save that does, else an empty home. With the file's modification time, so a
     /// caller can keep it until the file changes (`None` with no file).
-    /// An error when the file is there but can't be read (another program holds it): what the home holds isn't known.
+    /// An error when the file is there but can't be read (another program holds it): what the home holds isn't known; and
+    /// when a later version saved it ([`newer`]).
     pub fn peek(&self) -> io::Result<(Option<std::time::SystemTime>, Content)> {
         let mtime = self.modified();
-        let c = match self.pick()? {
+        let mut c = match self.pick()? {
             Pick::Current(c) | Pick::Older { content: c, .. } => c,
             Pick::New | Pick::Over(_) => Content::default(),
         };
+        c.strip_settings(); // as `load` does, so an object taken out from the map isn't refused for them
         Ok((mtime, c))
     }
 
@@ -442,16 +474,33 @@ impl Store {
         }
     }
 
-    /// Writes [`OPENED`]: the content a home session opened from.
+    /// Refuses ([`newer`]) if `content.bin` is a later version's now. The load refused one, but the file can change after
+    /// it: a later version that was quitting as this one started saves once more, and one started beside this one writes
+    /// as it loads (@engine-architect).
+    fn not_newer(&self) -> io::Result<()> {
+        use std::io::Read;
+        let mut head = Vec::new();
+        match fs::File::open(self.content_path()) {
+            Ok(f) => f.take(18).read_to_end(&mut head)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        Content::newer_format(&head).map_or(Ok(()), |v| Err(newer(v)))
+    }
+
+    /// Writes [`OPENED`]: the content a home session opened from. Refused over a later version's home, so the session's
+    /// saver doesn't start ([`Saver::start`]) and the page says its changes won't be saved.
     pub fn keep_opened(&self, opened: &Content) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        self.not_newer()?;
         atomic_write(&self.dir.join(OPENED), &opened.encode())
     }
 
     /// Saves `content` as the current home: the older saves move down one (the oldest beyond [`KEEP`] goes), then the
-    /// new bytes replace `content.bin` atomically.
+    /// new bytes replace `content.bin` atomically. Refused, with nothing moved, over a later version's home.
     pub fn save(&self, content: &Content) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        self.not_newer()?;
         let cur = self.content_path();
         if cur.exists() {
             for k in (1..KEEP).rev() {
@@ -466,6 +515,7 @@ impl Store {
     }
 
     fn write_current(&self, content: &Content) -> io::Result<()> {
+        self.not_newer()?;
         atomic_write(&self.content_path(), &content.encode())
     }
 
@@ -676,6 +726,14 @@ impl Saver {
 
 fn unix_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The starter objects as a later version would save them: a content format above this build's (tests).
+#[cfg(test)]
+pub(crate) fn newer_home() -> Vec<u8> {
+    let mut b = pe_world::preset::home::starter().encode();
+    b[16..18].copy_from_slice(&(VERSION + 1).to_le_bytes());
+    b
 }
 
 #[cfg(test)]
@@ -1093,6 +1151,95 @@ mod tests {
             .filter(|n| n.contains("damaged") || n.contains("tmp"))
             .collect();
         assert_eq!(left, [format!("{CONTENT}.damaged-7")], "one copy, and no part of a file");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A home a later version saved (A9) is refused in words, and its folder stays exactly as it was: before, it was put
+    /// aside as damaged and an older save opened, or a new home. Also when it is the newest save behind a damaged or a
+    /// missing `content.bin` (@world-model).
+    #[test]
+    fn a_newer_version_s_home_is_refused_and_left_alone() {
+        let files = |dir: &Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+            let all = fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+            all.map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap())).collect()
+        };
+        let refused = |e: io::Error| {
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            let e = e.to_string();
+            assert!(e.contains("newer version") && e.contains(&format!("content format {}", VERSION + 1)), "{e}");
+        };
+        let newer_bytes = newer_home();
+        for case in ["current", "behind a damaged one", "behind a missing one"] {
+            let dir = temp(&format!("newer-{}", case.replace(' ', "-")));
+            let store = given(dir.clone());
+            for _ in 0..3 {
+                store.save(&pe_world::preset::home::starter()).unwrap();
+            }
+            if case == "current" {
+                fs::write(dir.join(CONTENT), &newer_bytes).unwrap();
+            } else {
+                fs::write(dir.join(format!("{CONTENT}.1")), &newer_bytes).unwrap();
+                fs::write(dir.join(CONTENT), b"not content").unwrap();
+            }
+            if case == "behind a missing one" {
+                fs::remove_file(dir.join(CONTENT)).unwrap();
+            }
+            let before = files(&dir);
+            refused(store.load().map(|l| l.note).expect_err(case));
+            refused(store.peek().map(|p| p.0).expect_err(case));
+            assert_eq!(files(&dir), before, "{case}: nothing written, renamed or replaced");
+            let _ = fs::remove_dir_all(dir);
+        }
+        // It comes after this version loaded the home: nothing is written over it (@engine-architect).
+        let dir = temp("newer-later");
+        let store = given(dir.clone());
+        store.save(&pe_world::preset::home::starter()).unwrap();
+        let opened = store.load().unwrap().content;
+        fs::write(dir.join(CONTENT), &newer_bytes).unwrap();
+        let before = files(&dir);
+        for wrote in [store.save(&Content::default()), store.write_current(&opened), store.keep_opened(&opened)] {
+            refused(wrote.expect_err("over a newer one"));
+        }
+        assert_eq!(files(&dir), before);
+        let _ = fs::remove_dir_all(dir);
+        // With no settings file, none is written; and an older kept save alone (no `content.bin`) doesn't start a new
+        // home, whose saves would push it out.
+        for name in [CONTENT.to_string(), format!("{CONTENT}.1")] {
+            let dir = temp("newer-bare");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(&name), &newer_bytes).unwrap();
+            refused(Store::at(dir.clone()).load().map(|l| l.note).expect_err(&name));
+            assert_eq!(files(&dir).into_keys().collect::<Vec<_>>(), [name]);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A home from a kit of before 2026-12-17 can hold a copied `World settings` (A9): its `Access` row had 4 bytes
+    /// then, and a second `Limits` row is refused at any size. Either refuses the whole home; the load takes them off,
+    /// and so does the map's read.
+    #[test]
+    fn a_home_holding_another_domain_s_settings_still_opens() {
+        use pe_world::components::ids;
+        use pe_world::preset::home::home_on;
+        let opens = |c: &Content| {
+            let line = pe_world::preset::genesis_line(b"a home's record");
+            home_on(line, 5, pe_world::BlobStore::default(), pe_seams::Pos::ORIGIN, c).map(|_| ())
+        };
+        let dir = temp("settings-row");
+        let store = given(dir.clone());
+        let starter = pe_world::preset::home::starter();
+        let mut with = starter.clone();
+        for row in [(ids::LIMITS, 520u32.to_le_bytes().to_vec()), (ids::ACCESS, 1u32.to_le_bytes().to_vec())] {
+            with.items[0].rows.push(row);
+        }
+        with.items[0].rows.sort_by_key(|r| r.0);
+        assert!(opens(&with).is_err(), "the control: as saved, the whole home is refused");
+        store.save(&with).unwrap();
+        assert_eq!(store.peek().unwrap().1, starter, "the map's read goes without the rows too");
+        let l = store.load().unwrap();
+        assert_eq!(l.content, starter, "the object stays, without the rows");
+        assert!(l.note.contains("settings out of 1 of its objects"), "{}", l.note);
+        opens(&l.content).expect("the home opens");
         let _ = fs::remove_dir_all(dir);
     }
 

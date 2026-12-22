@@ -27,7 +27,8 @@ use crate::edit::{Actor, MAX_EDIT_BYTES, MAX_ROW_BYTES, Op, Row, Target, Transac
 use crate::inline;
 use crate::world::{BlobStore, World};
 
-/// The first bytes of encoded content.
+/// The first bytes of encoded content, in every version: an older build tells a later one's save by the number after them
+/// ([`Content::newer_format`]), and would take one that starts otherwise for damaged.
 pub const MAGIC: &[u8; 16] = b"pe.content\0\0\0\0\0\0";
 /// The format version [`Content::encode`] writes. A decoder keeps every version it ever accepted (2.3).
 pub const VERSION: u16 = 1;
@@ -72,8 +73,11 @@ pub struct Shape {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentError {
-    /// The bytes are not content of a known version, or are malformed (with what was being read).
+    /// The bytes are not content, or are malformed (with what was being read).
     Malformed(&'static str),
+    /// Content of this format version, which is later than [`VERSION`]: a newer build wrote it. It isn't damaged, so
+    /// nothing may replace it (release compatibility, A9).
+    Newer(u16),
     /// The object is not in the world.
     Unknown(ObjectId),
     /// The object, or one under it, is a member's hand or body, which belongs to the member, not the domain.
@@ -98,6 +102,21 @@ impl Content {
         for (h, b) in &other.blobs {
             self.blobs.entry(*h).or_insert_with(|| b.clone());
         }
+    }
+
+    /// Takes the rows of a domain's settings root (`Limits`, `Access`, `Invited`) off every object, and gives how many
+    /// objects had one. Content never holds them now ([`World::content_roots`]), but a home saved by a build from before
+    /// 2026-12-17 can: a player could still copy another domain's `World settings`. The edit path refuses such a row, and
+    /// with it the whole home, so the home's loader calls this. The objects themselves stay.
+    pub fn strip_settings(&mut self) -> usize {
+        let settings = |c: ComponentId| ids::SETTINGS.contains(&c) || c == ids::INVITED;
+        let mut n = 0;
+        for it in &mut self.items {
+            let before = it.rows.len();
+            it.rows.retain(|r| !settings(r.0));
+            n += usize::from(it.rows.len() != before);
+        }
+        n
     }
 
     /// The top-level objects, as item indices.
@@ -346,6 +365,12 @@ impl Content {
         w
     }
 
+    /// The format version of content a later build wrote, by its first 18 bytes; `None` for any other bytes.
+    pub fn newer_format(head: &[u8]) -> Option<u16> {
+        let v = head.strip_prefix(MAGIC)?.first_chunk().map(|v| u16::from_le_bytes(*v))?;
+        (v > VERSION).then_some(v)
+    }
+
     /// Reads [`Content::encode`]'s bytes, checking every count, parent and order.
     pub fn decode(bytes: &[u8]) -> Result<Content, ContentError> {
         use ContentError::Malformed as M;
@@ -353,8 +378,10 @@ impl Content {
         if r.take(MAGIC.len()).ok_or(M("magic"))? != MAGIC {
             return Err(M("magic"));
         }
-        if r.u16().ok_or(M("version"))? != VERSION {
-            return Err(M("version"));
+        match r.u16().ok_or(M("version"))? {
+            VERSION => {}
+            v if v > VERSION => return Err(ContentError::Newer(v)),
+            _ => return Err(M("version")),
         }
         let n = r.count(MAX_OBJECTS).ok_or(M("item count"))?;
         let mut items = Vec::with_capacity(n.min(4096));
