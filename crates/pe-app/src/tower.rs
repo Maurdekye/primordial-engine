@@ -324,6 +324,7 @@ mod tests {
                 sdk: Hash([2; 32]),
                 components: vec![pe_world::script::tag_desc(&v)],
                 modes: vec![],
+                local: false,
                 systems: vec![],
                 warnings: vec![],
                 build_ms: 5,

@@ -719,7 +719,7 @@ impl Builder {
 
 impl Builds for Builder {
     /// The `order` lines for a module this builder built (crate::order_notes): its own components under the ids the
-    /// build gave them, the engine's by the world's table.
+    /// build gave them, the engine's by the world's table, another script's as the runner would bind them.
     fn order_notes(
         &self,
         built: &pe_api::builds::Built,
@@ -731,16 +731,8 @@ impl Builds for Builder {
             .find(|(h, _)| *h == built.module)
             .map(|(_, m)| m.clone());
         let Some(manifest) = manifest else { return Vec::new() };
-        let ids = (manifest.components.iter())
-            .map(|c| {
-                if c.name == pe_logic::pose::NAME {
-                    return pe_logic::pose::ID;
-                }
-                let engine = pe_world::script::ENGINE_COMPONENTS.iter().find(|e| e.name == c.name).map(|e| e.id);
-                let own = built.components.iter().find(|d| d.name() == c.name).map(|d| d.id());
-                engine.or(own).unwrap_or(pe_sim::ComponentId(0))
-            })
-            .collect();
+        let theirs = pe_replica::logic::others(&manifest, Some(snap.modules()), snap.registry());
+        let ids = crate::order_notes::ids_of(&manifest, &built.components, &theirs);
         crate::order_notes::notes(&manifest, ids, built.module, replaces, inputs, snap)
     }
 
@@ -791,6 +783,10 @@ impl Builds for Builder {
                 format!("it won't bind: {why}"),
             )]));
         }
+        // The world would refuse the commit as `Invalid`, with no reason the author could act on.
+        if let Some(why) = pe_world::per_player::too_long(&b.described.components, &b.described.modes) {
+            return Err(BuildRefused::Failed(vec![diagnostic(DiagnosticKind::Manifest, why)]));
+        }
         let (toolchain, sdk) = self.ids;
         // The version's tag with the module's own components: pe-api registers exactly these under the commit, and
         // pe-world refuses a `Register` without exactly one tag (world-model.md 7.9), so without it every live `code`
@@ -810,6 +806,7 @@ impl Builds for Builder {
             sdk,
             components,
             modes: b.described.modes,
+            local: b.described.local,
             systems: b.described.systems,
             warnings: b.warnings.iter().filter_map(rustc_diagnostic).collect(),
             build_ms: b.build_ms,
@@ -838,16 +835,17 @@ fn components_match(b: &Built, p: &PendingCommit) -> bool {
     let mut ids: Vec<_> = b.described.components.iter().map(|c| c.id()).collect();
     ids.push(tag_desc(&p.v()).id());
     ids.sort();
-    // The declared per-player modes too (logic.md 7.4): a mismatch is a description mismatch, the same reason.
-    ids == p.components && b.described.modes == p.modes
+    // The declared per-player modes too (logic.md 7.4): a mismatch is a description mismatch, the same reason. So is
+    // a local script's module, since only a shared script's commit is ever pending (7.5).
+    ids == p.components && b.described.modes == p.modes && !b.described.local
 }
 
-/// Whether `b`'s components, with the version's tag, are active version `row`'s.
+/// Whether `b`'s components, with the version's tag, are active version `row`'s, and its kind (logic.md 7.5).
 fn active_components_match(b: &Built, row: &ModuleRow) -> bool {
     let mut ids: Vec<_> = b.described.components.iter().map(|c| c.id()).collect();
     ids.push(tag_desc(&row.v()).id());
     ids.sort();
-    ids == row.components
+    ids == row.components && b.described.local == row.local
 }
 
 /// Components that differ from the commit's, with the module the author's. One module under one V declares the same
@@ -859,7 +857,8 @@ fn active_components_match(b: &Built, row: &ModuleRow) -> bool {
 /// (@engine-architect's nit on app-b-r1).
 fn components_differ(cached: bool) -> Failed {
     let mut detail =
-        "the module's components differ from the commit's, or its declared per-player modes do".to_string();
+        "the module's components differ from the commit's, or its declared per-player modes or its kind (local or shared) do"
+            .to_string();
     if cached {
         detail.push_str(
             " (the module came from this machine's build cache: nothing was built for this check, so a bug bundle's \

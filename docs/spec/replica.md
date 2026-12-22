@@ -602,7 +602,9 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     above a held-over entry of mine whose re-run hasn't started, nor from the old line's keys in a standing swap's
     replaced interval (14.3, "Replaced intervals"); a change below a state ends its validity. (v0.1.3's cliff: before this the tail rose onto a kept cut that left out a
     backlog still arriving, and the backlog's next chunk found no base.) The ring's age-based policy keeps keyframes from the tail up, so a re-run for a slightly late entry starts
-    within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`).
+    within a few frames of its stamp. The replica tells the source to keep entries from there (`keep_from`), and, while a re-run waits or runs, the lowest frame
+    it still reads (`rerun_reads_from`, S2 v1.38): the tail or the running job's feed, whichever is lower. A history job's
+    feed starts below the tail.
   - **Derived states:** a keyframe the trim lets go becomes one, at most one per `KeptPolicy` slot, unless a kept
     final cut holds the slot (a certified state replaces a derived one in its slot) or the keyframe lacks a grid
     frame's rows (E3's `stale`, whose source keyframe may be gone by a re-run). They are made above the floor too, from
@@ -1918,7 +1920,8 @@ ruling 3). The calls, and what the replica does behind each:
   budget refill of 4, with a margin for jitter), after `finalize`. The
   interval is pe-agree's `sig_every` (pe-app sets the replica's from `NodeConfig`), rounded to the cut grid by both;
   the replica's grid is fixed at its start, so after a rate change its frames are refused and counted
-  (`AgreeStats::sig_own_off_grid`). Empty by default.
+  (`AgreeStats::sig_own_off_grid`). While a late entry's re-run runs, only a state that is exactly the set its heads
+  name is returned at or above the entry (divergence.md 3.1). Empty by default.
 - **`sig_counts()`** (S2 v1.22; M2 F1) is what kept this machine's own signature frames from being signed, counted
   since its start: frames passed without a record (heads that couldn't be made absolute), records dropped for a root
   that can't be had, and set roots refused for a state that wasn't the set asked for. This machine's figures, never

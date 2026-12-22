@@ -1,0 +1,23 @@
+{
+ "rows": [
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4a8d1953f83059d2205896f63ec5509ceed5f33c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "a_member_dark_for_thirty_minutes"
+   ],
+   "patch": null
+  }
+ ]
+}

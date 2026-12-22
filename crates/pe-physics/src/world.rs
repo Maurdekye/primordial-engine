@@ -117,6 +117,8 @@ pub enum JointKind {
     Weld = 1,
     Distance = 2,
     Grab = 3,
+    /// A physics-based player's legs, made by [`PhysicsWorld::drive_player`] and never from a [`JointDesc`].
+    Leg = 4,
 }
 
 impl JointKind {
@@ -127,6 +129,7 @@ impl JointKind {
             JointKind::Weld => JointType::Weld,
             JointKind::Distance => JointType::Distance,
             JointKind::Grab => JointType::Motor,
+            JointKind::Leg => JointType::Leg,
         }
     }
 
@@ -136,6 +139,7 @@ impl JointKind {
             1 => JointKind::Weld,
             2 => JointKind::Distance,
             3 => JointKind::Grab,
+            4 => JointKind::Leg,
             _ => return None,
         })
     }
