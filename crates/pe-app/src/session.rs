@@ -350,6 +350,8 @@ pub struct Running {
     my_domain: Option<Arc<crate::mydomain::Service>>,
     /// My Domain's saver, while this session is this machine's home (crate::home).
     home: Option<crate::home::Saver>,
+    /// It is the home, but nothing saves it: another copy of the game holds it, or the saver didn't start.
+    no_saver: bool,
     /// Why it is the built-ins and not My Domain, which was asked for ([`HOME_IS_NEWER`]): the menu's line for it.
     pub home_refused: Option<&'static str>,
     /// Whether this session is this machine's home, saved or not, safe mode's courtyard in its place, or the built-ins
@@ -857,6 +859,7 @@ pub fn start_with(
         archive: None,
         my_domain: None,
         home: None,
+        no_saver: false,
         home_refused,
         // Safe mode's courtyard is the home for this run, and the built-ins that opened in place of a newer version's
         // home stand in for it here too.
@@ -943,6 +946,7 @@ pub fn start_with(
             }
             Err(e) => {
                 crate::err!("home: the saver didn't start, so this session won't be saved: {e}");
+                running.no_saver = true;
                 if let Some(md) = &running.my_domain {
                     md.warn(Some(format!("{e}: changes here won't be saved")));
                 }
@@ -1251,6 +1255,11 @@ impl Running {
             return b;
         }
         self.sim.as_ref().map(SimThread::behind).unwrap_or_default()
+    }
+
+    /// Whether it is the home and changes made in it aren't being saved.
+    fn unsaved(&self) -> bool {
+        self.no_saver || self.home.as_ref().is_some_and(crate::home::Saver::unsaved)
     }
 
     /// Whether it is the home, or what opened in the home's place.
@@ -2497,6 +2506,9 @@ fn tell_install(status: &pe_render::notices::StatusLine, view: &Mutex<View>, now
     }
 }
 
+/// What the world says while the player is in a home that isn't being saved. The Inventory page has why.
+const HOME_UNSAVED: &str = "Changes here aren't being saved. To see why, open the menu, then Inventory.";
+
 /// How long the world says that the tower game couldn't start.
 const INSTALL_FAILED: Duration = Duration::from_secs(20);
 
@@ -2507,6 +2519,8 @@ fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away:
     if view.lock().unwrap_or_else(|e| e.into_inner()).behind_s != present {
         set_view(view, |v| v.behind_s = present);
     }
+    // It lasts as long as it is true, the menu open or closed.
+    kept.status.set_warning("home unsaved", current.is_some_and(Running::unsaved).then_some(HOME_UNSAVED));
     let install = current.and_then(Running::install);
     if view.lock().unwrap_or_else(|e| e.into_inner()).install != install {
         tell_install(&kept.status, view, install.as_ref());
@@ -3409,12 +3423,27 @@ mod tests {
         assert!(page.here && !page.items.is_empty(), "its objects are there");
         let line = page.status.expect("a line");
         assert!(line.contains(crate::home::LOCKED) && line.contains("won't be saved"), "{line}");
+        // (@coordinator-opus, 2026-12-22) The world says so too, for as long as it's true, beside other lines. Red with the
+        // home's state left out.
+        // A status line of its own: the session's simulation writes `kept`'s.
+        let (view, line) = (Mutex::new(View::default()), self::kept());
+        line.status.set(Some("Resyncing…".into()));
+        for _ in 0..2 {
+            show_behind(&view, &line, Some(&s), &[]);
+            assert_eq!(line.status.get(), Some(format!("{HOME_UNSAVED} · Resyncing…")));
+            assert_eq!(line.status.warnings(), [HOME_UNSAVED], "the headset's label reads it here");
+        }
+        show_behind(&view, &line, None, &[]);
+        assert_eq!(line.status.get().as_deref(), Some("Resyncing…"), "not in another world");
+        line.status.set(None);
         s.stop(&AtomicBool::new(false));
         assert_eq!(names(), before);
         assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old);
         drop(held);
         let s = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 2).expect("the home");
         assert!(s.home.is_some() && store.dir().join(crate::home::CONTENT).exists(), "moved, and saving");
+        show_behind(&view, &line, Some(&s), &[]);
+        assert_eq!(line.status.get(), None, "a home that is saved says nothing");
         s.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::BEFORE)).unwrap(), old, "the older version's stays");
         // The older version is played again: the next home session's page says so, and the one after has nothing to say.

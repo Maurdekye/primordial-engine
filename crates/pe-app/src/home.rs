@@ -721,6 +721,8 @@ struct Job {
     page: std::sync::OnceLock<std::sync::Arc<crate::mydomain::Service>>,
     /// Whether the last save failed, so the page's line is this job's to take down.
     failing: std::sync::atomic::AtomicBool,
+    /// Whether what is in the home now failed to be saved; its settings alone don't count ([`Saver::unsaved`]).
+    unsaved: std::sync::atomic::AtomicBool,
 }
 
 /// The bytes a save is compared by with the last one: a song that only played on is no change, since saving it would
@@ -752,7 +754,10 @@ impl Job {
             Ok(c) => c,
             Err(e) => {
                 crate::err!("home: not saved ({why}): {e:?}");
-                return Err(format!("Your changes here aren't being saved: {e:?}"));
+                self.unsaved.store(true, std::sync::atomic::Ordering::Release);
+                let line = format!("Your changes here aren't being saved: {e:?}");
+                self.say(Some(line.clone()));
+                return Err(line);
             }
         };
         // Only a note on the page: a save that leaves scripts out has gone through, so the player may go on (Leave,
@@ -763,6 +768,7 @@ impl Job {
         let bytes = compared(&content);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_deref() == Some(bytes.as_slice()) {
+            self.unsaved.store(false, std::sync::atomic::Ordering::Release);
             self.say(unkept.clone());
             return unkept.map_or(Ok(()), Err);
         }
@@ -778,11 +784,13 @@ impl Job {
                 };
                 crate::out!("home: saved {} top-level object(s) ({why}){skipped}{missing}", roots.len());
                 *last = Some(bytes);
+                self.unsaved.store(false, std::sync::atomic::Ordering::Release);
                 self.say(unkept.clone());
                 unkept.map_or(Ok(()), Err)
             }
             Err(e) => {
                 crate::err!("home: not saved ({why}): {e}");
+                self.unsaved.store(true, std::sync::atomic::Ordering::Release);
                 let line = format!("Your changes here aren't being saved: {e}");
                 self.say(Some(line.clone()));
                 Err(line)
@@ -901,6 +909,7 @@ impl Saver {
             own_reach,
             page: std::sync::OnceLock::new(),
             failing: Default::default(),
+            unsaved: Default::default(),
         });
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (j, s) = (job.clone(), stop.clone());
@@ -926,6 +935,11 @@ impl Saver {
     /// From now on `page` says so while the home can't be saved.
     pub fn says_on(&self, page: std::sync::Arc<crate::mydomain::Service>) {
         let _ = self.job.page.set(page);
+    }
+
+    /// Whether changes made in the home aren't being saved now.
+    pub fn unsaved(&self) -> bool {
+        self.job.unsaved.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Saves now. An error says what isn't saved, so a caller about to close the home can keep it open instead.
@@ -992,6 +1006,7 @@ mod tests {
             own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::new(),
             failing: Default::default(),
+            unsaved: Default::default(),
         };
         let read = || store.read_settings().unwrap();
         // The carry hasn't ended (the world still says off): nothing is written.
@@ -1066,6 +1081,7 @@ mod tests {
             own_reach: std::sync::Arc::new(std::sync::Mutex::new(pe_world::components::Reach::Lan)),
             page: std::sync::OnceLock::from(page.clone()),
             failing: Default::default(),
+            unsaved: Default::default(),
         };
         (page, job)
     }
@@ -1126,11 +1142,13 @@ mod tests {
         let _ = job.save_latest("autosave");
         let line = page.page().status.expect("a line");
         assert!(line.contains("aren't being saved: a newer version"), "{line}");
+        let unsaved = || job.unsaved.load(std::sync::atomic::Ordering::Acquire);
+        assert!(unsaved(), "the world says it too (Saver::unsaved)");
         assert_eq!(fs::read(dir.join(CONTENT)).unwrap(), newer_home());
         fs::remove_file(dir.join(CONTENT)).unwrap();
         let _ = job.save_latest("autosave");
         assert_eq!(page.page().status, None);
-        assert!(dir.join(CONTENT).exists());
+        assert!(!unsaved() && dir.join(CONTENT).exists());
         // The same for a setting that can't be written (a folder in the file's place), with no object changed.
         fs::remove_file(dir.join(SETTINGS)).unwrap();
         fs::create_dir(dir.join(SETTINGS)).unwrap();
@@ -1138,6 +1156,7 @@ mod tests {
         *job.browsable.lock().unwrap() = !job.shared.wait_newer(0, std::time::Duration::ZERO).1.browsable();
         let _ = job.save_latest("autosave");
         assert!(page.page().status.is_some_and(|l| l.contains("settings aren't being saved")));
+        assert!(!unsaved(), "what was built is saved");
         fs::remove_dir(dir.join(SETTINGS)).unwrap();
         let _ = job.save_latest("autosave");
         assert_eq!(page.page().status, None);

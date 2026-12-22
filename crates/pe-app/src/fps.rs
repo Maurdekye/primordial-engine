@@ -7,8 +7,9 @@
 //! between its calls. In the window, every [`TIMING_PERIOD_S`] it writes one line of the frame timing (v0.1.1, like
 //! pe-xr's phase line in VR): the interval between frames and the UI's share, p50/p95/max.
 //!
-//! In the headset it also shows the status line's warnings ([`StatusLine::warnings`]: the home that didn't open), as a small
-//! label of their own at the upper edge of the view while the menu is closed. The window has its status line for them.
+//! In the headset it also shows the status line's warnings ([`StatusLine::warnings`]: the home that didn't open, or isn't
+//! being saved), as a small label of their own at the upper edge of the view while the menu is closed. The window has its
+//! status line for them.
 //!
 //! Under the count, while it is on, the lag readout ([`crate::lag`]): TPS, MSPT, sim busy, ticks behind, input delay and, past
 //! 2 s, the unconfirmed time, each in its traffic-light colour. Its figures also change once a second.

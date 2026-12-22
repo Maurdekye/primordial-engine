@@ -1478,6 +1478,9 @@ the user's rulings, 11-27; @coordinator-opus).
     player's setting, not the home's content.
   - **The lock comes first:** a home session takes `home.lock` before it reads the home, and its saver keeps it. While
     another instance holds it, the home opens as it is, nothing is written, and the page says the session isn't saved.
+    So do the window's status line, before its other lasting lines, and the headset's label of warnings (the default
+    launch, above), while the player is there and it is true: "Changes here aren't being saved. To see why, open the menu,
+    then Inventory." The same when the saver doesn't start, or a later save fails (a full disk), until one works again.
 - **A home another build saved** (A9): content whose format number is above this build's, or with a component it doesn't
   know or in a layout it can't read, isn't damaged. When the pick comes to one, the home doesn't open, and nothing in its
   folder is written, renamed or replaced.
