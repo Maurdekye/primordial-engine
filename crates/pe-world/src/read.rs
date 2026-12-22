@@ -77,10 +77,20 @@ impl WorldSnapshot {
         self.world.modules()
     }
 
+    /// [`World::shared_modules`] at this frame.
+    pub fn shared_modules(&self) -> impl Iterator<Item = (&crate::script::AssetId, &crate::script::ModuleRow)> {
+        self.world.shared_modules()
+    }
+
     /// The pending script commits at this frame (logic.md 6.2a), voided ones kept as their record: what a machine's
     /// build thread builds and attests (@vdw-physics).
     pub fn pending(&self) -> &BTreeMap<crate::script::AssetId, crate::script::PendingCommit> {
         self.world.pending()
+    }
+
+    /// [`World::script_fits`] at this frame.
+    pub fn script_fits(&self, a: Option<&crate::script::AssetId>) -> bool {
+        self.world.script_fits(a)
     }
 
     /// What the edit path would give `tx` from `draft` at this snapshot, changing nothing (7.6; api.md 9.2 step 3).
@@ -111,6 +121,30 @@ impl WorldSnapshot {
     /// The newest final frame known when this was published.
     pub fn final_frame(&self) -> Frame {
         self.final_frame
+    }
+
+    /// The store at this frame, with [`World::per_player_view`] and the script row checks of the same state: what this
+    /// machine's local scripts run over (logic.md 7.5).
+    pub fn store(&self) -> &SimStore {
+        &self.store
+    }
+
+    pub fn per_player_view(&self) -> Option<crate::per_player::PerPlayerView> {
+        self.world.per_player_view()
+    }
+
+    pub fn script_row_checker(&self) -> impl Fn(pe_sim::ComponentId, ObjectId, &[u8]) -> Result<(), String> + use<> {
+        self.world.script_row_checker()
+    }
+
+    /// The per-player tables at this frame (logic.md 7.4): the field modes, and each member's published values.
+    pub fn per_player(&self) -> &crate::per_player::Tables {
+        self.world.per_player()
+    }
+
+    /// [`WorldSnapshot::per_player`], to keep without the rest of the snapshot.
+    pub fn per_player_shared(&self) -> &Arc<crate::per_player::Tables> {
+        &self.world.per_player
     }
 
     pub fn exists(&self, id: ObjectId) -> bool {
@@ -187,6 +221,11 @@ impl WorldSnapshot {
         self.world.members.iter().map(|(k, p)| (*k, *p))
     }
 
+    /// [`World::member_list`] at this frame: after a frame's end, nobody has joined or left.
+    pub fn member_list(&self) -> crate::MemberList {
+        self.world.member_list()
+    }
+
     /// Who may join by address at this frame (M2, [`crate::components::Access`]).
     pub fn visibility(&self) -> crate::components::Visibility {
         self.world.visibility()
@@ -205,6 +244,16 @@ impl WorldSnapshot {
     /// The invited list at this frame (the Private item, [`crate::components::Invited`]), in the order keys were added.
     pub fn invited(&self) -> Vec<pe_core::MemberKey> {
         self.world.invited()
+    }
+
+    /// Every player here with its name, empty without one ([`crate::World::player_names`]).
+    pub fn player_names(&self) -> Vec<(pe_core::MemberKey, &str)> {
+        self.world.player_names()
+    }
+
+    /// The name of the player whose body is `body`, if it has given one ([`crate::World::player_name`]).
+    pub fn player_name(&self, body: ObjectId) -> Option<&str> {
+        self.world.player_name(body)
     }
 
     /// How far joins and browsing reach at this frame (the network access level, [`crate::components::Access`]).
@@ -324,6 +373,16 @@ impl WorldSnapshot {
         Some(decode_row(desc, row))
     }
 
+    /// An object's row of a component as the store holds it, for comparing it with one an edit would write.
+    pub fn raw_row(&self, id: ObjectId, component: ComponentId) -> Option<&[u8]> {
+        self.store.get_raw(component, id)
+    }
+
+    /// A field's per-player mode on an object, its own or its component's (logic.md 7.4); `None`: everyone shares it.
+    pub fn field_mode(&self, id: ObjectId, component: ComponentId, field: u16) -> Option<crate::per_player::ModeRow> {
+        self.world.per_player().mode_of(id, component, field)
+    }
+
     /// A row's instance tag (world-model.md 7.6), which a `RemoveRow` names; `None` if the object has no such row.
     pub fn row_tag(&self, id: ObjectId, component: &str) -> Option<u128> {
         let desc = self.component(component)?;
@@ -354,6 +413,12 @@ impl WorldSnapshot {
             return None;
         }
         Some(decode_row(desc, bytes))
+    }
+
+    /// (The domain browsing services) `id`'s `Shape` row, if it has one: what pe-app's domain index sizes an object
+    /// by and the menu's globe draws.
+    pub fn shape(&self, id: ObjectId) -> Option<crate::components::Shape> {
+        self.store.get::<crate::components::Shape>(id).copied()
     }
 
     /// The object's world transform, or `None` if it has no `Transform` or its composed position leaves the range.

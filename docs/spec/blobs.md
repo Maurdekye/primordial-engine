@@ -30,7 +30,9 @@ Each machine runs one `pe_blobs::Fetcher` (sans-IO). pe-app gives it:
   `hint` its author), and every reference of the state after an import or at startup (`refs::of_snapshot`).
 
 The fetcher keeps:
-- **known:** every reference this world has named. A machine serves only these.
+- **known:** every reference this world has named. A machine serves only these. A reference may be known and not wanted
+  (`know`, not `note`): served if held, fetched only once something here notes it, as when this machine had no room for
+  a shared file at first.
 - **wanted:** the known references the store lacks. For each, the member it asked and when the answer is due, and
   the members that lacked it.
 
@@ -40,6 +42,31 @@ store sits outside the hashed state, so the order bytes arrive in changes no roo
 
 Why pull, not push: a joiner and a member that was away need pull anyway, and pull costs one round trip more than
 push. Push from the author may come later, once measured.
+
+## 2a. Files: a manifest and its chunks
+
+A file in the world (world-model.md 3.2, `File`, `Picture` and a clip's `Sound`) is a **manifest**, a blob naming its
+**chunks**, each an ordinary blob (`pe_blobs::file`; @ticket:primordial-engine/in-world-file-sharing-with-files-shown-as-icons-i):
+
+`"PEF1" ‖ length u64 little-endian ‖ each chunk's hash, 32 bytes`
+
+- **Chunks are 1 MiB,** the last one shorter, so their lengths follow from the file's and a file has one manifest. Equal
+  files are stored once, whatever their objects are called: the name is not in it.
+- **A file of up to 7 MiB** has a manifest of at most 236 bytes, which travels in its entry (the inline class). A longer
+  one's is fetched like any display blob.
+- **What is a manifest is decided by the field that names it,** `File.content`, `Sound.asset`,
+  `Picture.content` or one of `Playlist.clips`, never by
+  the bytes. So a chunk is never read as a manifest, and nothing nests.
+- **Fetching** (`Fetcher::note_file`): the manifest is noted, and once it is here its chunks are, with the same author as the
+  hint. One whose length doesn't match its number of chunks, or of a file over the limit, is counted
+  (`Stats::bad_files`) and brings nothing more. The chunks meet the same caps as any blob.
+- **The recheck** counts a named file's chunks as named, so they are neither retired nor refused to an asker while an
+  object holds the file.
+- **Saves and copies** (`pe_world::content`) hold a file's chunks with its manifest. A home whose file is still coming in
+  saves without the bytes it lacks and says how many; its row names them still. Taking out or keeping a copy of such an
+  object is refused until they are here, and a visitor who browses without joining can't take a file's object at all,
+  since they couldn't fetch its chunks.
+- **The limit** is 16 MiB a file for now, since the store is in memory and a save holds every byte.
 
 ## 3. Messages (Bulk lane)
 
@@ -55,14 +82,25 @@ length, and a byte left over is a fault. A reference is 40 bytes: its hash, then
 ## 4. The rules
 
 - **Serving:** a `Want` is answered with the bytes of each blob that is known here and held by the store, while
-  the asker's budget lasts (a token bucket: `serve_rate` a second, up to `serve_burst`; the answer that spends the
-  last token may overshoot the burst by that one blob) and this tick's does (`tick_bytes`, below). The rest it holds
+  the asker's budget lasts and all askers' together does (token buckets: `serve_rate` a second, up to `serve_burst`, and
+  `serve_total_rate` and `serve_total_burst` for the machine; the answer that spends the last token may overshoot the
+  burst by that one blob) and this tick's does (`tick_bytes`, below). An asker's rate is at most an even share of the
+  machine's among those asking now (a `Want` within two `busy_retry`), so one that asks every tick can't take what the
+  others wait for. The machine's rate, 67 Mbit/s, is more than many home uplinks carry: it bounds the work and what a
+  changed client can draw, and doesn't keep an uplink free. pe-net's delay guard does, on each link by itself; whether
+  that is enough for several askers on one slow uplink isn't measured. The rest it holds
   are answered busy; anything else is answered lack: not held, or not named by this world. The machine's store may
   hold another world's blobs, and naming the hash isn't enough to get them.
 - **Asking:** at most `ask_blobs_per_peer` blobs, and `ask_bytes_per_peer` bytes, asked of one member and
-  unanswered (one larger blob still goes, alone). An ask is due back within `ask_base` plus its length at
-  `ask_rate`, at most `ask_max`. If it runs out, the next member is asked; an answer arriving later is still taken.
-  A lack moves the ask to the next member. A busy answer waits `busy_retry`, then asks again, the same member
+  unanswered (one larger blob still goes, alone). An ask is due back within `ask_base` plus everything
+  asked of that member and unanswered at `ask_rate`, at most `ask_max` (answers share the link, so a batch arrives near
+  its end; a full batch at `ask_rate` fits; asks made later put it off, to at most twice `ask_max` in all). If it runs
+  out, the next member is asked; an answer arriving later is still taken.
+  A lack moves the ask to the next member. While the author, or anyone else who hasn't lacked it, is full, a member
+  whose lack is `retry` old is asked again: it may hold the blob by now. (One that sent wrong bytes, or let an ask run
+  out, isn't asked again before the next round.) Members also ask from different places in the order of the hashes
+  (each from its own key up). So several that want one file at once get a good share of it from each other, not all of
+  it from its author. A busy answer waits `busy_retry`, then asks again, the same member
   included, since it holds the blob. The members asked are agreement's other members whose link is up (pe-net's
   `LinkState::Up`): a member admitted but not yet linked would drop the ask unsent.
 - **Rounds, parking and retiring:** when every member whose link is up has lacked a blob, that is one round, and the
@@ -108,10 +146,11 @@ Parameters [I, starting values to measure]:
 |---|---|
 | `max_want` | 64 |
 | `max_blob` | 16 MiB − 42 B |
-| `ask_blobs_per_peer` / `ask_bytes_per_peer` | 32 / 64 MiB |
+| `ask_blobs_per_peer` / `ask_bytes_per_peer` | 32 / 6 MiB |
 | `ask_base` / `ask_rate` / `ask_max` | 5 s / 128 KiB/s / 60 s |
 | `retry` / `park_rounds` / `busy_retry` | 10 s / 3 / 2 s |
-| `serve_rate` / `serve_burst` | 8 MiB/s / 64 MiB, per asker |
+| `serve_rate` / `serve_burst` | 8 MiB/s, or an even share of the machine's if less / 16 MiB, per asker |
+| `serve_total_rate` / `serve_total_burst` | 8 MiB/s / 64 MiB, all askers together |
 | `tick_bytes` | 8 MiB served, and 8 MiB checked, a tick |
 | `max_wanted` / `max_wanted_per_author` | 65,536 / 8,192 |
 | `author_bytes` / `machine_bytes` | 1 GiB / 4 GiB |
@@ -152,7 +191,10 @@ hold's check doesn't re-arm it, and a new member's link does; a re-armed blob th
 again after one ask; one author over its cap doesn't stop another author's blob; the bytes one author and the
 machine may make it fetch are capped; a tick serves at most its budget, and one larger blob still goes alone; a tick
 checks at most its budget of arriving bytes, and the rest wait for the next poll; an ask's wait is capped at
-`ask_max`; a `Have` already waiting isn't queued twice, and at most twice a tick's budget waits.
+`ask_max`; a `Have` already waiting isn't queued twice, and at most twice a tick's budget waits. M3 A2's: a full
+batch at `ask_rate` is waited for as a whole; an ask one member never answers runs out however much else it serves;
+members that want one file serve each other (two and four receivers on 128 KiB/s uplinks); all askers share one
+budget, and a greedy one leaves the others their share; a known blob is served, and fetched only once noted.
 [V pe-app `blobs::tests::a_recheck_keeps_what_the_agreed_state_names_while_a_prediction_overwrote_it`]: A's next
 edit overwrites an agreed material in its prediction, and a recheck between the two still serves the agreed blob.
 [V release, `the_largest_blob_s_copy_and_check_take_about_a_frame`, 2026-11-27, on the dev PC while other agents

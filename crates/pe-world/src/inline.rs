@@ -5,7 +5,7 @@
 //!
 //! A *carried* simulation blob (3.4; @coordinator-opus) rides the same way: one a `SimBlobRef` field
 //! references, 257 bytes to [`MAX_CARRIED_BLOB`], so a mesh or a hull reaches every member and every joiner. It
-//! shares the entry's inline list and its order; its bytes count against [`MAX_CARRIED_BYTES`], not the 2 KiB. A
+//! shares the entry's inline list and its order; its bytes count against [`MAX_CARRIED_BYTES`], not the 16 KiB. A
 //! display blob over 256 bytes is still by reference only.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,9 +21,9 @@ use crate::world::World;
 /// The largest inline-class blob, in bytes (3.4).
 pub const MAX_INLINE_BLOB: usize = 256;
 /// The most inline bytes one entry may carry (3.4): over it, apply refuses the transaction with `TooLarge`. pe-api
-/// refuses any edit over 1 KiB first; this hard cap is twice that, so an undo whose old values grew through a race
+/// refuses any edit over 8 KiB first; this hard cap is twice that, so an undo whose old values grew through a race
 /// still fits (@coordinator-opus).
-pub const MAX_INLINE_BYTES: usize = 2048;
+pub const MAX_INLINE_BYTES: usize = 16 * 1024;
 /// The largest carried simulation blob, in bytes (3.4): 960 KiB, so a carried blob and its edit fit in one entry's
 /// `MAX_PAYLOAD` (1 MiB + 4 KiB) with 64 KiB to spare (@coordinator-opus, option a).
 pub const MAX_CARRIED_BLOB: usize = 960 * 1024;

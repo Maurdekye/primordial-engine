@@ -23,7 +23,7 @@
 //!   already seen, from a late entry re-run in, tells nothing new. The player was told, or not, at its frame's
 //!   finality; a late line long after would read as noise.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,34 +42,80 @@ use crate::scene::{Overlay, OverlayImage};
 /// A line pe-app keeps up while a state lasts, such as "Joining: catching up…" while a joiner simulates on to the
 /// present: set from the simulation thread, read by the render thread each frame ([`crate::present::Presenter::set_status`]).
 #[derive(Debug, Default)]
-pub struct StatusLine(Mutex<(Option<String>, Option<String>)>, Mutex<Option<(String, Instant)>>);
+pub struct StatusLine {
+    /// [`StatusLine::set`]'s line.
+    line: Mutex<Option<String>>,
+    /// [`StatusLine::set_warning`]'s by their names, shown before it.
+    warnings: Mutex<BTreeMap<&'static str, String>>,
+    /// [`StatusLine::set_beside`]'s, shown after it.
+    beside: Mutex<Option<String>>,
+    /// [`StatusLine::set_override`]'s.
+    over: Mutex<Option<String>>,
+    /// [`StatusLine::note`]'s, and when it goes.
+    note: Mutex<Option<(String, Instant)>>,
+}
+
+fn put(at: &Mutex<Option<String>>, text: Option<String>) {
+    *at.lock().unwrap_or_else(|e| e.into_inner()) = text;
+}
+
+fn read(at: &Mutex<Option<String>>) -> Option<String> {
+    at.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 impl StatusLine {
     /// Put `text` up, or take the line down with `None`.
     pub fn set(&self, text: Option<String>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 = text;
+        put(&self.line, text);
+    }
+
+    /// A second line that lasts, shown after [`StatusLine::set`]'s and hiding nothing (pe-app's tower game being
+    /// prepared, which can take minutes); `None` takes it down.
+    pub fn set_beside(&self, text: Option<String>) {
+        put(&self.beside, text);
+    }
+
+    /// A warning that lasts, shown before the other lasting lines and hiding none: something is wrong and the player could
+    /// lose by not knowing. Each has a `name` of its own, by which `None` takes it down. The headset shows these too
+    /// ([`StatusLine::warnings`]).
+    pub fn set_warning(&self, name: &'static str, text: Option<&str>) {
+        let mut all = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
+        match text {
+            Some(t) if all.get(name).is_some_and(|was| was == t) => {}
+            Some(t) => drop(all.insert(name, t.to_string())),
+            None => drop(all.remove(name)),
+        }
+    }
+
+    /// The warnings up now.
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
     }
 
     /// A line that shows in place of [`StatusLine::set`]'s while it is up (pe-app's session change: its steps, over
     /// what the leaving simulation still says); `None` takes it down.
     pub fn set_override(&self, text: Option<String>) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).1 = text;
+        put(&self.over, text);
     }
 
     /// A line that shows for `life` and then goes by itself, in place of [`StatusLine::set`]'s but not of the
     /// override's: something the player should know once, such as why the window opened instead of VR.
     pub fn note(&self, text: impl Into<String>, life: Duration) {
-        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.into(), Instant::now() + life));
+        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.into(), Instant::now() + life));
     }
 
     pub fn get(&self) -> Option<String> {
-        let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let note = || {
-            let mut note = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            let mut note = self.note.lock().unwrap_or_else(|e| e.into_inner());
             note.take_if(|(_, until)| Instant::now() >= *until);
             note.as_ref().map(|(text, _)| text.clone())
         };
-        g.1.clone().or_else(note).or_else(|| g.0.clone())
+        let lasting = || {
+            let mut lines = self.warnings();
+            lines.extend([&self.line, &self.beside].into_iter().filter_map(read));
+            (!lines.is_empty()).then(|| lines.join(" · "))
+        };
+        read(&self.over).or_else(note).or_else(lasting)
     }
 }
 
@@ -523,6 +569,7 @@ fn plain_reason(r: &Reason) -> Option<&'static str> {
         Reason::TooDeep { .. } => "it would nest things too deep",
         Reason::TooLarge { .. } => "too many new things at once",
         Reason::TooManyShapes { .. } => "the world can't hold more things",
+        Reason::TooManyScripts { .. } => "the domain can't hold more scripts",
         Reason::NotYourHand => "that isn't your hand",
         _ => return None,
     })
@@ -617,7 +664,7 @@ pub fn window_overlay(cam: &Camera, window: [u32; 2], image: Arc<OverlayImage>) 
     let (per_x, per_y) = (d * (tr - tl) / ww, d * (tu - td) / wh);
     let centre = DVec3::new(d * tl + cx * per_x, d * tu - cy * per_y, -d);
     let size = [(w * per_x) as f32, (h * per_y) as f32];
-    Overlay { image, pose: cam.pose.moved(cam.pose.rot * centre), size }
+    Overlay { radius: None, image, pose: cam.pose.moved(cam.pose.rot * centre), size }
 }
 
 /// The strip's image, rebuilt only when the lines change. A fading line's alpha is rounded to 1/16, so a fade
@@ -753,7 +800,7 @@ impl Panel {
         };
         let per_px = self.settings.text_height * scale / self.settings.px.max(1.0) as f64;
         let size = [image.width as f64 * per_px, image.height as f64 * per_px].map(|v| v as f32);
-        Overlay { image, pose, size }
+        Overlay { radius: None, image, pose, size }
     }
 }
 
@@ -830,6 +877,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.09,
             hand_of: Some((member, Hand::Right)),
             body_of: None,
@@ -1256,5 +1304,11 @@ mod tests {
         line.set_override(None);
         line.note("No VR here", Duration::ZERO);
         assert_eq!(line.get().as_deref(), Some("Joining"), "its time is over");
+        line.set_beside(Some("Preparing".into()));
+        assert_eq!(line.get().as_deref(), Some("Joining · Preparing"), "neither hides the other");
+        line.set(None);
+        assert_eq!(line.get().as_deref(), Some("Preparing"));
+        line.set_beside(None);
+        assert_eq!(line.get(), None);
     }
 }
