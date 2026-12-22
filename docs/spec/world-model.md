@@ -2224,7 +2224,8 @@ orphaned. if the delete occured second, then everything is destroyed."
 - **Tombstones** make that possible. A delete leaves a tombstone for **every object of the deleted subtree**, each
   with the deleting `EntryRef`, the frame, that object's own last world transform, and its rows, versions and place
   in its parent as they were (shared copy-on-write with the snapshot before the delete, so it costs no copy). The
-  tombstone's hash covers that object's last leaf hash. So an add-on to a grandchild
+  tombstone's hash covers what it holds, not the object's last leaf hash, which includes its
+  `BodyState`. So an add-on to a grandchild
   of the deleted object is orphaned at the grandchild's last place, as the user's rule asks (@design-reviewer's
   High 1). Tombstones are a world table, so they are hashed.
   Each tombstone stores its **expiry frame**, fixed at the delete: the delete's frame plus one minute (the
