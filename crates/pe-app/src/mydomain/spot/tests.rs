@@ -5,12 +5,9 @@ use pe_world::preset::courtyard::{ARRIVAL_AT, COURT_FLOOR_Y, courtyard};
 
 use super::*;
 
+/// The value's own bytes, not through a store: a store refuses the broken ones, and a home's file can hold any.
 fn row<T: Component>(v: T) -> Row {
-    let mut store = SimStore::new(Arc::new(engine_registry()), 0);
-    let id = ObjectId::from_u128(1);
-    store.create(id).unwrap();
-    store.insert(id, v).unwrap();
-    Row { component: T::ID, instance: 0, bytes: store.get_raw(T::ID, id).unwrap().to_vec() }
+    Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
 }
 
 fn cube(half: [f32; 3], at: [f64; 3], body: Body) -> Content {
