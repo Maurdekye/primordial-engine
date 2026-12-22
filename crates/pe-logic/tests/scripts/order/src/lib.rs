@@ -27,8 +27,9 @@ pe_sdk::system! {
     }
 }
 
+// It reads the mark only to have something another script can write: `a_stopped_script_...` puts it on a cycle.
 pe_sdk::system! {
-    fn bump(stage: PrePhysics, read: [], write: [s: Source]) |_ctx, me| {
+    fn bump(stage: PrePhysics, read: [_m: Mark], write: [s: Source]) |_ctx, me| {
         me.s.n = me.s.n.wrapping_add(1);
     }
 }

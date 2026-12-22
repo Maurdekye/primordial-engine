@@ -18,16 +18,28 @@ struct Globals {
     key_dir: vec4<f32>,     // the direction the key light travels, shadow on (1) or off (0)
     key_color: vec4<f32>,
     ambient: vec4<f32>,
-    counts: vec4<u32>,      // number of lights, encode sRGB in the shader (1: the target is not an sRGB format)
-    lights: array<GpuLight, 16>,
+    counts: vec4<u32>,      // number of lights besides the key, encode sRGB in the shader (1: the target is not an sRGB format)
+    lights: array<GpuLight, 16>,        // the view's lights, when it has no grid
+    // The light grid (light_grid.rs), for a view shaded through one.
+    grid: array<vec4<f32>, 3>,          // rows over (position, 1): column x depth, row x depth, depth
+    grid_slices: vec4<f32>,             // slice = log2(depth) x (x) + (y)
+    grid_at: vec4<u32>,                 // first in many_lights, first word in light_masks, words per mask (0: no grid)
     fog: vec4<f32>,         // the sky (display colour, linear), fog density per metre
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_cmp: sampler_comparison;
+// The lights of each view with a grid, view after view, best first.
+@group(1) @binding(2) var<storage, read> many_lights: array<GpuLight>;
+// Per view: a mask of MASK_WORDS words for each grid column, row after row, then one for each depth slice.
+@group(1) @binding(3) var<storage, read> light_masks: array<u32>;
 
 const PI: f32 = 3.14159265;
+// As in lights.rs and light_grid.rs.
+const GRID_COLUMNS: u32 = 16u;
+const GRID_SLICES: u32 = 32u;
+const MASK_WORDS: u32 = 8u;
 
 fn shadow_at(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if g.key_dir.w < 0.5 {
@@ -82,6 +94,101 @@ fn tone_map(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// A light as it falls on a point.
+struct LightSample {
+    dir: vec3<f32>,         // unit, from the point toward the light
+    color: vec3<f32>,       // rgb x intensity
+    strength: f32,          // its falloff there: 0 past its range or outside its cone
+};
+
+fn sample_of(L: GpuLight, world: vec3<f32>) -> LightSample {
+    var l: vec3<f32>;
+    var att = 1.0;
+    if L.color_kind.w > 1.5 {
+        l = -normalize(L.dir_outer.xyz);
+    } else {
+        let d = L.pos_range.xyz - world;
+        let dist = length(d);
+        l = d / max(dist, 1e-4);
+        att = window(dist, L.pos_range.w) / max(dist * dist, 1e-4);
+        if L.color_kind.w > 0.5 {
+            let cd = dot(-l, normalize(L.dir_outer.xyz));
+            att *= smoothstep(L.dir_outer.w, L.inner.x, cd);
+        }
+    }
+    return LightSample(l, L.color_kind.rgb, att);
+}
+
+// What one light adds at `world`: its strength there times the surface's response.
+fn light_at(L: GpuLight, world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, base: vec3<f32>, rough: f32,
+            metal: f32) -> vec3<f32> {
+    let s = sample_of(L, world);
+    return brdf(n, v, s.dir, base, rough, metal) * s.color * s.strength;
+}
+
+// The first words of the masks of `world`'s grid column (x) and depth slice (y): the lights that may reach it are the
+// bits set in both. A position outside the grid takes the nearest part of it, as the lights' bits do.
+fn masks_at(world: vec3<f32>) -> vec2<u32> {
+    let p = vec4<f32>(world, 1.0);
+    let depth = max(dot(g.grid[2], p), 1e-30);
+    let across = vec2<f32>(dot(g.grid[0], p), dot(g.grid[1], p)) / depth;
+    let c = vec2<u32>(clamp(across, vec2<f32>(0.0), vec2<f32>(f32(GRID_COLUMNS) - 0.5)));
+    let s = u32(clamp(log2(depth) * g.grid_slices.x + g.grid_slices.y, 0.0, f32(GRID_SLICES) - 0.5));
+    return g.grid_at.y + MASK_WORDS * vec2<u32>(c.y * GRID_COLUMNS + c.x, GRID_COLUMNS * GRID_COLUMNS + s);
+}
+
+// The lights that may reach a point, for a shader with its own response to light (a toon ramp, a leaf). `shade_at` is
+// for one without. Best light first; the key light isn't among them (`key_sample`):
+//
+//     var found = lights_at(world);
+//     for (var i = next_light(&found); i >= 0; i = next_light(&found)) {
+//         let s = light_sample(i, world);     // s.dir, s.color * s.strength
+//     }
+//
+// Shaders read lights only through these and `shade_at`, never `g.lights`, `many_lights` or `light_masks`, whose layout
+// may change.
+struct LightSet {
+    masks: vec2<u32>,
+    word: u32,
+    bits: u32,
+};
+
+fn lights_at(world: vec3<f32>) -> LightSet {
+    if g.grid_at.z == 0u {
+        return LightSet(vec2<u32>(0u), 0u, (1u << g.counts.x) - 1u);
+    }
+    let masks = masks_at(world);
+    return LightSet(masks, 0u, light_masks[masks.x] & light_masks[masks.y]);
+}
+
+// The set's next light, or -1 when there are no more.
+fn next_light(found: ptr<function, LightSet>) -> i32 {
+    while (*found).bits == 0u {
+        (*found).word += 1u;
+        // Without a grid no word is in use, so a view with few lights ends here too.
+        if (*found).word >= g.grid_at.z {
+            return -1;
+        }
+        (*found).bits = light_masks[(*found).masks.x + (*found).word] & light_masks[(*found).masks.y + (*found).word];
+    }
+    let bit = firstTrailingBit((*found).bits);
+    (*found).bits &= (*found).bits - 1u;
+    return i32(32u * (*found).word + bit);
+}
+
+// Light `i` of `next_light` as it falls on `world`.
+fn light_sample(i: i32, world: vec3<f32>) -> LightSample {
+    if g.grid_at.z == 0u {
+        return sample_of(g.lights[i], world);
+    }
+    return sample_of(many_lights[g.grid_at.x + u32(i)], world);
+}
+
+// The key light as it falls on `world`, its strength the share the shadow map leaves. `n`: the surface's unit normal.
+fn key_sample(world: vec3<f32>, n: vec3<f32>) -> LightSample {
+    return LightSample(-normalize(g.key_dir.xyz), g.key_color.rgb, shadow_at(world, n));
+}
+
 // The lit colour, linear and before the tone map, of a surface at `world` (anchor-relative) seen from `eye`.
 fn shade_at(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: vec3<f32>, emissive: vec3<f32>, roughness: f32,
             metal: f32) -> vec3<f32> {
@@ -90,23 +197,25 @@ fn shade_at(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: vec3<f32>
     let rough = clamp(roughness, 0.04, 1.0);
     var c = g.ambient.rgb * base * (1.0 - 0.5 * metal);
     c += brdf(n, v, -normalize(g.key_dir.xyz), base, rough, metal) * g.key_color.rgb * shadow_at(world, n);
-    for (var k = 0u; k < g.counts.x; k++) {
-        let L = g.lights[k];
-        var l: vec3<f32>;
-        var att = 1.0;
-        if L.color_kind.w > 1.5 {
-            l = -normalize(L.dir_outer.xyz);
-        } else {
-            let d = L.pos_range.xyz - world;
-            let dist = length(d);
-            l = d / max(dist, 1e-4);
-            att = window(dist, L.pos_range.w) / max(dist * dist, 1e-4);
-            if L.color_kind.w > 0.5 {
-                let cd = dot(-l, normalize(L.dir_outer.xyz));
-                att *= smoothstep(L.dir_outer.w, L.inner.x, cd);
+    if g.grid_at.z == 0u {
+        for (var k = 0u; k < g.counts.x; k++) {
+            c += light_at(g.lights[k], world, n, v, base, rough, metal);
+        }
+    } else {
+        // Lowest bit first, so the lights add up in the same order as above.
+        let masks = masks_at(world);
+        for (var w = 0u; w < g.grid_at.z; w++) {
+            var bits = light_masks[masks.x + w] & light_masks[masks.y + w];
+            while bits != 0u {
+                let k = g.grid_at.x + 32u * w + firstTrailingBit(bits);
+                bits &= bits - 1u;
+                let s = sample_of(many_lights[k], world);
+                // Most lights that may reach a pixel's cell don't reach the pixel.
+                if s.strength > 0.0 {
+                    c += brdf(n, v, s.dir, base, rough, metal) * s.color * s.strength;
+                }
             }
         }
-        c += brdf(n, v, l, base, rough, metal) * L.color_kind.rgb * att;
     }
     return c + emissive;
 }

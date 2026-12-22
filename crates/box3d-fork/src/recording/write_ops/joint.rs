@@ -5,9 +5,9 @@
 //! SPDX-License-Identifier: MIT
 
 use crate::id::{JointId, WorldId};
-use crate::math_functions::Transform;
+use crate::math_functions::{Transform, Vec3};
 use crate::types::{
-    DistanceJointDef, FilterJointDef, MotorJointDef, ParallelJointDef, PrismaticJointDef,
+    DistanceJointDef, FilterJointDef, LegJointDef, MotorJointDef, ParallelJointDef, PrismaticJointDef,
     RevoluteJointDef, SphericalJointDef, WeldJointDef, WheelJointDef,
 };
 
@@ -54,6 +54,24 @@ impl Recording {
         self.buffer.append_world_id(world);
         self.buffer.append_filter_joint_def(def);
         self.buffer.append_joint_id(ret_id);
+        self.end_record();
+    }
+
+    /// Write framed `CreateLegJoint` op (Primordial Engine fork).
+    pub fn write_create_leg_joint(&mut self, world: WorldId, def: &LegJointDef, ret_id: JointId) {
+        self.begin_record(RecOp::CreateLegJoint as u8);
+        self.buffer.append_world_id(world);
+        self.buffer.append_leg_joint_def(def);
+        self.buffer.append_joint_id(ret_id);
+        self.end_record();
+    }
+
+    /// Write framed `LegJointSetTarget` op (Primordial Engine fork).
+    pub fn write_leg_joint_set_target(&mut self, joint: JointId, velocity: Vec3, lift: f32) {
+        self.begin_record(RecOp::LegJointSetTarget as u8);
+        self.buffer.append_joint_id(joint);
+        self.buffer.append_vec3(velocity);
+        self.buffer.append_f32(lift);
         self.end_record();
     }
 
