@@ -42,7 +42,7 @@ use bytes::Bytes;
 
 use crate::agree::{ChainHead, Cut, CutRef, VoidReason};
 use crate::entry::{DomainId, SignedEntry};
-use crate::frames::{SigCounts, SigPoint};
+use crate::frames::{OwnFeet, SigCounts, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, MemberKey, ObjectId};
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
@@ -182,6 +182,9 @@ pub enum Reason {
     /// ([`crate::MAX_MEMBERS`]): it has no effect, as in pe-seams' membership fold, and its joiner is told the session
     /// is full.
     Full { limit: u32 },
+    /// A commit of a new script into a world that already has `limit` of them (`pe_world::script::MAX_SCRIPTS`;
+    /// logic.md 4.4). A new version of a script the world has is never refused for this.
+    TooManyScripts { limit: u32 },
 }
 
 // ---- the frame -----------------------------------------------------------------------------------------------------
@@ -1103,11 +1106,39 @@ pub trait Replica: Send {
         SigCounts::default()
     }
 
+    /// (S2 v1.38) Whether the world's players are physics-based (world-model.md 6.6, config item 9), instead of walked
+    /// by the mover: the same for a world's whole life, on every machine in it. pe-app steadies such a player's head
+    /// before it sends it. Default: walked, or no players.
+    fn physical_players(&self) -> bool {
+        false
+    }
+
+    /// (S2 v1.38) How late input moved the local member's own body after it was shown ([`OwnFeet`]). Default: never (a
+    /// replica without players).
+    fn own_feet(&self) -> OwnFeet {
+        OwnFeet::default()
+    }
+
     /// (S2 v1.16, v0.1.3 P5) This machine's late-entry re-runs (replica.md, P5): the running job's progress, if one
     /// runs, and the stalls so far. This machine's own figures, never world state. Default: none (a replica without
     /// re-runs).
     fn rerun_status(&self) -> RerunStatus {
         RerunStatus::default()
+    }
+
+    /// (S2 v1.39; M3 A8, 1c-4) What the live world has of each chain, and how far the re-run is that will bring in what it
+    /// lacks. This machine's own figures, for the report of a merge to the others. `None`, the default, from a replica
+    /// that can't tell.
+    fn live_line(&self, source: &dyn EntrySource) -> Option<LiveLine> {
+        let _ = source;
+        None
+    }
+
+    /// (S2 v1.39; M3 A8, 1c-4) From now on sign nothing and serve no state at or above `from`: the driver knows of a change
+    /// of who is a member there, from another member's report, that this world lacks and whose entry isn't here. `None`:
+    /// there is none. Default: nothing (a replica that signs nothing).
+    fn hold_members_from(&mut self, from: Option<Frame>) {
+        let _ = from;
     }
 
     /// (S2 v1.32; the re-sim frame budget, replica.md 4.4) The most time a rollback may take on the driver's thread:
@@ -1209,6 +1240,9 @@ pub struct ScriptNotes {
     /// step, rollback re-steps included, and dropped once the world no longer marks it (a rollback undid it, or the
     /// script left).
     pub faults: std::collections::BTreeMap<[u8; 32], String>,
+    /// Each script that was refused a create or a copy for want of room, with the first reason (logic.md 4.4): it still
+    /// runs. From any step, and kept until the script gets another version, so its author can be told once.
+    pub no_room: std::collections::BTreeMap<[u8; 32], String>,
     /// The reads on cycles in its last live step's order, and the world's pins (logic.md 3.5), for pe-app's `cycles`.
     pub cycles: Vec<CycleNote>,
     /// What its last live step's order was computed from, for the commit's order preview (logic.md 3.5).
@@ -1355,6 +1389,44 @@ pub struct ResimReport {
     /// Each re-run job's swap installed since the last call, oldest first: its time on the driver's thread (the world
     /// and transfer restored, and C3's root taken there). At most 1024.
     pub swaps: Vec<std::time::Duration>,
+    /// The checks of masked rollbacks during play so far, and each one that found a difference since the last call.
+    pub mask_check: MaskCheck,
+    pub mask_check_failed: Vec<MaskCheckFailed>,
+}
+
+/// The checks of masked rollbacks during play since the replica started ([`ResimReport::mask_check`]). A rollback is
+/// masked when it re-steps only the objects a change can have reached. Now and then a copy steps everything since the
+/// last check again, whole, on a thread of its own, and the two states are compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaskCheck {
+    pub started: u64,
+    pub passed: u64,
+    /// Checks that found a difference. The first turns masked rollbacks off (`off`) for the replica's life.
+    pub failed: u64,
+    /// Checks that couldn't start, or ended with no answer. The masked rollbacks they were for wait for the next one.
+    pub dropped: u64,
+    /// Bases taken with masked rollbacks behind them that no check had proven: a change came below the last base, or
+    /// no check could start or end for too long.
+    pub rebased: u64,
+    /// Frames from a check's time to its start, over all and the most, while one was running or a re-run was under way.
+    pub waited: u64,
+    pub waited_max: u64,
+    pub off: bool,
+}
+
+/// A check of masked rollbacks that found a difference ([`ResimReport::mask_check_failed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskCheckFailed {
+    /// The frame the whole copy stepped from, the frame compared, and the newest frame the check was to compare.
+    pub from: Frame,
+    pub at: Frame,
+    pub to: Frame,
+    /// The physics hash and world root at `at`: the live line's, and the whole copy's.
+    pub masked: (Hash, Hash),
+    pub whole: (Hash, Hash),
+    /// How many objects differ, and the first few by id.
+    pub differ: u64,
+    pub objects: Vec<ObjectId>,
 }
 
 /// The re-sim frame budget's routing totals since the replica started ([`ResimReport::routing`]): the late changes sent
@@ -1380,6 +1452,9 @@ pub struct ResimRouting {
     /// (install plus catch-up, the 90th percentile of the newest 16, in nanoseconds; 0 with none measured).
     pub kept_by_swap_cost: u64,
     pub swap_cost_ns: u64,
+    /// Rollbacks of the live line to a state above the stamp of an entry shown early as a preview: they don't step
+    /// that entry again.
+    pub above_preview: u64,
 }
 
 /// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy
@@ -1630,6 +1705,23 @@ pub struct RootDrops {
     pub changed_below: u64,
     /// Its walk or re-step answered an error.
     pub error: u64,
+}
+
+/// (S2 v1.39) What a replica's live world has ([`Replica::live_line`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveLine {
+    /// Per chain, the highest action number up to which the world has it all, places left out on purpose aside.
+    pub heads: Vec<(ChainId, u64)>,
+    /// The chains with an action below the world's import that it lacks and no re-run brings in
+    /// ([`RerunStatus::lacked_from`]).
+    pub lacked: BTreeSet<ChainId>,
+    /// Whether a re-run, or one still to start, brings in a late action; and the frames all of them have to go.
+    pub pending: bool,
+    pub left: u64,
+    /// How often re-runs have started, or started again from further down.
+    pub restarts: u32,
+    /// A re-run was lost ([`RerunStatus::lost`]).
+    pub lost: bool,
 }
 
 /// A running re-run job ([`RerunStatus::job`]): live frames since it started, how far its copy trails the live present

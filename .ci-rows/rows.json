@@ -1,0 +1,137 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "36ec23c52747ad20b4ee22799f6d34e1b608e3b8",
+   "args": [
+    "test",
+    "-p",
+    "box3d-rust",
+    "--lib",
+    "canonical_a_destroyed_wall"
+   ],
+   "fails": [
+    "canonical_a_destroyed_wall_s_contacts_are_gone_before_what_it_touched_wakes"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "walls_random"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "pe-physics",
+    "--release",
+    "--test",
+    "walls_random"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "box3d-rust",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "box3d-rust",
+    "--lib"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "address::tests::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 8 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "23f75abc2fe50d665432dad53a32c33cddd19c00",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "address::tests::"
+   ],
+   "patch": null
+  }
+ ]
+}

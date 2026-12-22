@@ -448,6 +448,8 @@ fn ui_input(
     pe_render::menu::UiInput {
         now,
         head: pe_render::notices::head_of(cameras),
+        camera_parent: false,
+        parent: pe_render::pose::WorldPose { pos: rig.pos, rot: pe_render::pose::quat(rig.rotation) },
         scale: f64::from(rig.scale),
         rays,
         toggled: frame.menu_toggled,
@@ -849,6 +851,9 @@ pub fn start(
     let mut renderer = Renderer::new(shared(&gpu), render);
     if let Some(source) = presenter.mesh_source() {
         renderer.set_mesh_source(source);
+    }
+    if let Some(source) = presenter.face_source() {
+        renderer.set_face_source(source);
     }
     // The whole image until the render scale comes (@xr-eng's L2, with the 90 Hz pacing work).
     let mut sink = VrSink::new(slot, presenter, renderer, targets, effects, None, report);
@@ -1362,10 +1367,12 @@ mod tests {
             identity: dir.join(format!("identity-{seed}.seed")),
             seed: [seed; 32],
             preset,
+            safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
             check_replay: false,
             mcp: None,
+            agents: Default::default(),
         };
         let pit = spec(51, pe_world::preset::Preset::BallPit { balls: 8 });
         let plane = spec(51, pe_world::preset::Preset::Plane);
@@ -1377,6 +1384,7 @@ mod tests {
             moves: Arc::new(pe_render::desktop_move::DesktopMoveFeed::default()),
             display_lead: Arc::new(crate::shown::DisplayLead::default()),
             status: Arc::new(pe_render::notices::StatusLine::default()),
+            fog: Default::default(),
             captures: None,
             quit: crate::console::Quit::new(),
             replies: Arc::new(Mutex::new(None)),

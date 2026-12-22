@@ -3,7 +3,7 @@ use bytes::Bytes;
 use super::*;
 use crate::agree::LEAVE;
 use crate::entry::Class;
-use crate::gov::Voter;
+use crate::gov::{Return, Voter, lets_in};
 use crate::test_util::{EntryBuilder, TestKeys};
 
 const ADMIN: u32 = ROLE_ADMIN | 1;
@@ -15,6 +15,10 @@ fn admit(key: MemberKey, role: u32) -> Bytes {
 
 fn kick(key: MemberKey) -> Bytes {
     Remove { key, reason: RemoveReason::Admin }.encode()
+}
+
+fn back(key: MemberKey) -> Bytes {
+    Return { key }.encode()
 }
 
 fn leave() -> Bytes {
@@ -30,12 +34,12 @@ fn members(m: &Membership, f: u64) -> Vec<MemberKey> {
     m.table_at(Frame(f)).into_keys().collect()
 }
 
-/// The fold is a function of the set of entries it holds, not of their arrival order: every frame's table is the
-/// same over shuffles of a stream of admits, leaves, kicks and departures by five keys, members or not.
+/// The fold is a function of the set of entries it holds, not of their arrival order: every frame's table, and where each
+/// membership last opened, is the same over shuffles of streams of admits, leaves, kicks, departures and returns by five
+/// keys, members or not.
 #[test]
 fn any_arrival_order_gives_the_same_table_at_every_frame() {
     let keys = TestKeys::new(3, 5);
-    let mut builders: Vec<EntryBuilder> = (0..5).map(|i| EntryBuilder::new(&keys, i)).collect();
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut rnd = |n: u64| {
         x ^= x << 13;
@@ -43,37 +47,47 @@ fn any_arrival_order_gives_the_same_table_at_every_frame() {
         x ^= x << 17;
         x % n
     };
-    let mut stream = Vec::new();
-    for _ in 0..60 {
-        let author = rnd(5) as usize;
-        let target = keys.key(rnd(5) as usize);
-        let stamp = Frame(rnd(40));
-        let payload = match rnd(5) {
-            0 => leave(),
-            1 => admit(target, if rnd(2) == 0 { ADMIN } else { PLAIN }),
-            2 => kick(target),
-            3 => Remove { key: target, reason: RemoveReason::Departed }.encode(),
-            _ => Bytes::from_static(b"not a membership entry"),
+    let (mut changed, mut returned) = (0, 0);
+    // Few returns find their player and an admin still in, and stand as the last opening: so many streams.
+    for _ in 0..200 {
+        let mut builders: Vec<EntryBuilder> = (0..5).map(|i| EntryBuilder::new(&keys, i)).collect();
+        let mut stream = Vec::new();
+        for _ in 0..60 {
+            let author = rnd(5) as usize;
+            let target = keys.key(rnd(5) as usize);
+            let stamp = Frame(rnd(40));
+            let payload = match rnd(6) {
+                0 => leave(),
+                1 => admit(target, if rnd(2) == 0 { ADMIN } else { PLAIN }),
+                2 => kick(target),
+                3 => Remove { key: target, reason: RemoveReason::Departed }.encode(),
+                4 => back(target),
+                _ => Bytes::from_static(b"not a membership entry"),
+            };
+            // Stamps within one chain needn't be ordered for the fold; the builder keeps seqs distinct.
+            stream.push(builders[author].next(Class::Protocol, stamp, payload));
+        }
+        let read = |order: &[SignedEntry]| {
+            let mut m = genesis(&keys);
+            for e in order {
+                m.insert(e);
+            }
+            let openings: Vec<_> = (0..5).map(|i| m.opening(&keys.key(i))).collect();
+            ((0..=41).map(|f| m.table_at(Frame(f))).collect::<Vec<_>>(), openings)
         };
-        // Stamps within one chain needn't be ordered for the fold; the builder keeps seqs distinct.
-        stream.push(builders[author].next(Class::Protocol, stamp, payload));
-    }
-    let tables = |order: &[SignedEntry]| {
-        let mut m = genesis(&keys);
-        for e in order {
-            m.insert(e);
+        let want = read(&stream);
+        returned += usize::from(want.1.iter().any(|o| o.is_some_and(|o| o.by_return)));
+        changed += usize::from(want.0.windows(2).any(|w| w[0] != w[1]));
+        for _ in 0..10 {
+            let mut order = stream.clone();
+            for i in (1..order.len()).rev() {
+                order.swap(i, rnd(i as u64 + 1) as usize);
+            }
+            assert_eq!(read(&order), want);
         }
-        (0..=41).map(|f| m.table_at(Frame(f))).collect::<Vec<_>>()
-    };
-    let want = tables(&stream);
-    assert!(want.windows(2).any(|w| w[0] != w[1]), "the stream changes the members somewhere");
-    for _ in 0..50 {
-        let mut order = stream.clone();
-        for i in (1..order.len()).rev() {
-            order.swap(i, rnd(i as u64 + 1) as usize);
-        }
-        assert_eq!(tables(&order), want);
     }
+    assert!(changed > 150, "only {changed} of 200 streams change the members");
+    assert!(returned > 3, "a return is the last opening in only {returned} of 200 streams");
 }
 
 /// Only an admin's `Admit` has an effect, and an `Admit` of a member does nothing: of two admins admitting one key,
@@ -547,4 +561,69 @@ fn a_split_is_a_kick_from_an_admin_and_a_forged_claim_from_anyone_else() {
     let mut m = genesis(&keys);
     m.insert(&e);
     assert!(m.is_member_at(&k(0), Frame(11)) && !m.is_member_at(&k(2), Frame(11)), "A stays, B out by its claim");
+}
+
+/// (M3 A8, 1i) A `Return` by an admin for another member opens its membership again where it lies: the table stays as it
+/// was, the role too, and the opening moves. For a key kicked before it, by the key itself, or by a stranger it does
+/// nothing. A plain member's is a forged claim: its author goes, and the key's opening stays where it was
+/// (@engine-architect).
+#[test]
+fn a_return_opens_a_member_s_membership_again_and_nothing_else_does() {
+    let keys = TestKeys::new(3, 6);
+    let (a, b, plain) = (keys.key(0), keys.key(1), keys.key(2));
+    let ret = EntryBuilder::new(&keys, 0).next(Class::Protocol, Frame(9), back(plain));
+    assert_eq!((GovOp::of(&ret), lets_in(&ret)), (Some(GovOp::Return { key: plain }), Some(plain)));
+    let mut m = genesis(&keys);
+    assert_eq!(m.opening(&plain), None, "a member since genesis");
+    let before = m.table_at(Frame(40));
+    assert_eq!(m.insert(&ret), Some(Frame(9)));
+    assert_eq!(m.takes_effect(&ret), Some(true));
+    assert_eq!(m.opening(&plain), Some(Opening { at: gov_place(&ret), by_return: true }));
+    assert_eq!(m.table_at(Frame(40)), before, "the same table, its role included");
+    // Kicked before it, though the kick comes later: it does nothing, and the key stays out.
+    let late = EntryBuilder::new(&keys, 1).next(Class::Protocol, Frame(5), kick(plain));
+    m.insert(&late);
+    assert_eq!((m.takes_effect(&ret), m.opening(&plain)), (Some(false), None));
+    assert!(!m.is_member_at(&plain, Frame(40)), "kicked before its return: out");
+    m.remove(&late);
+    assert_eq!(m.opening(&plain).map(|o| o.at), Some(gov_place(&ret)), "the kick undone");
+    // By itself, by a stranger, and forged by a plain member.
+    let own = EntryBuilder::new(&keys, 1).next(Class::Protocol, Frame(12), back(b));
+    let stranger = EntryBuilder::new(&keys, 4).next(Class::Protocol, Frame(12), back(b));
+    let own_plain = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(12), back(plain));
+    let forged = EntryBuilder::new(&keys, 2).next(Class::Protocol, Frame(14), back(a));
+    for e in [&own, &stranger, &own_plain, &forged] {
+        m.insert(e);
+    }
+    for (e, why) in [(&own, "its own"), (&stranger, "a stranger's"), (&own_plain, "a plain member's own")] {
+        assert_eq!(m.takes_effect(e), Some(false), "{why}");
+    }
+    assert_eq!(m.takes_effect(&forged), Some(true), "a forged claim takes its author out");
+    assert!(!m.is_member_at(&plain, Frame(15)));
+    assert_eq!((m.opening(&a), m.opening(&b)), (None, None), "no opening is moved");
+    // Malformed: none.
+    let mut long = back(b).to_vec();
+    long.push(0);
+    assert_eq!(Return::decode(&long), Some(None));
+    let bad = EntryBuilder::new(&keys, 0).next(Class::Protocol, Frame(16), Bytes::from(long));
+    assert_eq!((GovOp::of(&bad), lets_in(&bad)), (None, None));
+}
+
+/// (M3 A8, 1i) An opening at the last frame opens nothing, and a key let in again after a kick opens at its new `Admit`.
+#[test]
+fn an_opening_is_the_newest_that_took_effect() {
+    let keys = TestKeys::new(3, 6);
+    let (joiner, other) = (keys.key(4), keys.key(5));
+    let mut a = EntryBuilder::new(&keys, 0);
+    let first = a.next(Class::Protocol, Frame(3), admit(joiner, PLAIN));
+    let out = a.next(Class::Protocol, Frame(6), kick(joiner));
+    let again = a.next(Class::Protocol, Frame(8), admit(joiner, PLAIN));
+    let noop = a.next(Class::Protocol, Frame(9), admit(joiner, ADMIN));
+    let last = a.next(Class::Protocol, Frame(u64::MAX), admit(other, PLAIN));
+    let mut m = genesis(&keys);
+    for (e, want) in [(&first, &first), (&out, &first), (&again, &again), (&noop, &again), (&last, &again)] {
+        m.insert(e);
+        assert_eq!(m.opening(&joiner), Some(Opening { at: gov_place(want), by_return: false }));
+    }
+    assert_eq!(m.opening(&other), None, "no frame follows the last one");
 }
