@@ -1702,7 +1702,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
        nothing about what the others lack, so what was known of each before it still counts (`Node::keep_through`);
     5. a frame the caller pinned (`Node::pin_log`; none by default).
 
-    A need the log no longer reaches is left out by itself; the member's others still count. A re-base brings the log's
+    A need the log no longer reaches is left out by itself; the member's others still count. Only what is still read (item 2)
+    keeps all that is left then, since it names the lowest of several reads. A re-base brings the log's
     cover down to the base again, so what relinks there is placed, and holds it until the replica says what its re-run
     reads.
 

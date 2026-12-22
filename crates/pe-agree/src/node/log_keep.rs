@@ -270,11 +270,13 @@ impl Node {
     }
 
     /// What holds the log besides the present members: the replica's tail, what a re-run still reads (a history job's
-    /// feed can be below the tail) and the caller's pin. One the log no longer reaches holds nothing.
+    /// feed can be below the tail) and the caller's pin. A tail or a pin the log no longer reaches holds nothing. What is
+    /// still read holds all that is left then (@diverge-eng): it is the lowest of several reads, and those above it still
+    /// find their frames.
     fn log_holds(&self) -> impl Iterator<Item = Frame> {
         let keep = &self.log_keep;
-        let held = [keep.tail, keep.rerun, keep.pin].map(|f| f.filter(|f| self.log_covers(*f)));
-        held.into_iter().flatten()
+        let [tail, pin] = [keep.tail, keep.pin].map(|f| f.filter(|f| self.log_covers(*f)));
+        [tail, keep.rerun, pin].into_iter().flatten()
     }
 
     /// Per present member that needs the log from below `window` ([`Node::member_needs`]): from where. Each need the
@@ -330,7 +332,8 @@ impl Node {
 
     /// At a re-base to `base`, before the fold and the signature pairs start again there: what each other member held of
     /// this node's entries. A world this node takes says nothing about what the others lack: a member that hears nothing
-    /// from here still needs the log from where that began.
+    /// from here still needs the log from where that began. For one the world's table has and this node's didn't, nothing is
+    /// known, and the base counts.
     pub(super) fn keep_through(&mut self, base: Frame) {
         if self.awaiting {
             return;
@@ -432,7 +435,7 @@ impl Node {
         }
         // What a re-run there still reads stays until it is done. (The tail alone holds nothing here: while a member is
         // away it stands at the settled frame, about where the absence starts.)
-        if waits && self.log_keep.rerun.is_some_and(|f| f < to && self.log_covers(f)) {
+        if waits && self.log_keep.rerun.is_some_and(|f| f < to) {
             return;
         }
         if let Some(spill) = &self.spill {
