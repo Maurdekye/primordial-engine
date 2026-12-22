@@ -1,0 +1,14 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 061025c1060119f4e98e158c33c9227c12b32d1d..819cfe201f639949f3d6f04d531cd2c0d4e79a2b 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -4147,7 +4147,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.ring.pin(pins.into_iter().filter(|p| *p <= from || *p >= t));
+         self.ring.drop_range(Frame(from.0 + 1), t);
+         self.live.retain(|f, _| *f <= from || *f >= t);
+-        self.held.retain(|_, s| s.frame <= from);
++        let served = &self.served;
++        self.held.retain(|r, s| s.frame <= from || served.contains(r));
+         if self.hold_job.is_some() || self.hold_answer.is_some() {
+             self.cancel_hold();
+             self.hold_answer = Some((HoldAt::Stale, self.epoch));

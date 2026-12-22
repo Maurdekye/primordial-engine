@@ -1,0 +1,16 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index e4c99c80b28465c892c0c0d9ac606ad6e6d6cd2e..d8690c88edaf00f6ac4361d18bd74ad9cbb4774f 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -1187,8 +1187,9 @@ fn carry_within(what: Carried, access: &Arc<AccessEdit>, want: bool, done: Arc<A
+                 Some(Ok(now)) if (what.read)(&now) == want => break,
+                 // Not `finish`: the world never showed it, so the file's stays.
+                 _ if access.has_ended() => return,
+-                Some(Ok(_)) if newest == mine && turn.is_some() => {
+-                    if let Some(turn) = turn.take() {
++                Some(Ok(_)) if turn.is_some() => {
++                    if turn.take().is_some() {
++                        let turn = access.turn(&[what.field]);
+                         (what.set)(&access, turn, want);
+                     }
+                 }

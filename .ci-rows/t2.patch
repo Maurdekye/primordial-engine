@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 061025c1060119f4e98e158c33c9227c12b32d1d..fdd40cadb17feb87ae2ecff14f22e5fd62b9de78 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -4141,7 +4141,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// ([`HoldAt::Stale`]). The copy's own states, T's among them, go in after this.
+     fn drop_wrong_line(&mut self, from: Frame, t: Frame) {
+         self.rerun_states.retain(|f, _| *f <= from);
+-        self.derived.retain(|f, _| *f <= from);
++        // RED: they stay.
+         self.derived_bytes = capped_bytes(self.derived.values().map(|k| &*k.image));
+         let pins = self.ring.pinned();
+         self.ring.pin(pins.into_iter().filter(|p| *p <= from || *p >= t));

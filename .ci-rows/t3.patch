@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 061025c1060119f4e98e158c33c9227c12b32d1d..13025d812cb7fc86d32ea2187eeaf33789915e18 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -2584,7 +2584,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // And a recheck's frame until it ends: the states above it may be the wrong line's, which go if it finds my state
+         // wrong ([`Self::drop_wrong_line`]), and the tail never goes back. A state at or below it is kept (`recheck`).
+         let recheck = self.recheck.as_ref().filter(|r| !r.status.done).map(|r| r.at);
+-        let waiting = [self.rerun_pending, self.rerun_followup, feeding, module, check, recheck];
++        let waiting = [self.rerun_pending, self.rerun_followup, feeding, module, check, recheck.filter(|_| false)];
+         let waiting = waiting.into_iter().flatten().min();
+         let h = waiting.map_or(h, |w| h.min(w)).min(floor);
+         // The tail's state is always a valid base for what the source holds (v0.1.3's cliff, the 40 s row's member 1;

@@ -398,6 +398,8 @@ impl World {
             None => None,
         };
         let mut base = self.clone();
+        // The rows come from the target, not from this world's last cut.
+        base.motion_at = None;
         if let Some(entries) = &target_registry {
             let mut merged: BTreeMap<ComponentId, pe_sim::ComponentDesc> =
                 self.store.registry().iter().map(|d| (d.id(), d.clone())).collect();

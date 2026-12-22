@@ -615,6 +615,120 @@ fn a_failed_automatic_take_is_retried_and_cures() {
     assert_eq!((c.take_retries, c.takes, c.takes_failed, c.cured_by_rung[1]), (1, 2, 1, 1), "{c:?}");
 }
 
+/// While I check myself, my world above the last frame in step may be the wrong one: an ask for it is told not yet, at the
+/// ask and at the answer to one that surfaced before. An ask up to that frame surfaces, and so does one once the check
+/// has ended.
+#[test]
+fn a_member_checking_itself_gives_no_world_yet() {
+    let not_yet = |r: &[pe_diverge::ImageRefusal]| matches!(r, [pe_diverge::ImageRefusal::NotYet { .. }]);
+    let (a, b, c) = (key(0), key(1), key(2));
+    let mut m = Me::new(a, &[a, b, c], Rep { trees: true, ..Rep::keeping() });
+    let (surfaced, none) = m.asked(c, 300, 240);
+    assert!(surfaced && none.is_empty(), "no desync: the driver answers");
+    let pairs = [in_step(a, b, 240), desynced(a, c), desynced(b, c)];
+    m.tick(&pairs);
+    assert!(not_yet(&m.serve(c, 300)), "the check is due");
+    m.tick(&pairs);
+    let (surfaced, refused) = m.asked(c, 300, 240);
+    assert!(!surfaced && not_yet(&refused), "the check runs: {refused:?}");
+    let (surfaced, refused) = m.asked(c, 121, 0);
+    assert!(!surfaced && not_yet(&refused), "wrong since any frame above the last in step: {refused:?}");
+    let (surfaced, none) = m.asked(b, 120, 0);
+    assert!(surfaced && none.is_empty(), "the last frame in step: {none:?}");
+    m.rep.recheck_ends(false);
+    m.tick(&pairs);
+    let (surfaced, none) = m.asked(c, 300, 240);
+    assert!(surfaced && none.is_empty(), "the check changed nothing: {none:?}");
+    assert!(m.serve(c, 300).is_empty(), "served");
+
+    // The physics self-test is a check too (one against one).
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let two = [desynced(a, b)];
+    m.tick(&two);
+    m.tick(&two);
+    m.rep.recheck_ends(false);
+    assert_eq!(Me::self_tests(&m.tick(&two)), 1);
+    assert!(not_yet(&m.asked(b, 300, 240).1), "the self-test runs");
+
+    // A check that changed my state: an ask that stood is dropped, so no hold begun before answers it, and none is
+    // taken until the pairs compare again.
+    let mut m = Me::new(a, &[a, b, c], Rep { trees: true, ..Rep::keeping() });
+    assert!(m.asked(c, 300, 240).0);
+    m.tick(&pairs);
+    m.tick(&pairs);
+    m.rep.recheck_ends(true);
+    assert!(not_yet(&m.sent()), "the ask that stood");
+    assert!(m.serve(c, 300).is_empty() && m.d.counters().images_offered == 0, "the old hold's answer goes nowhere");
+    assert!(not_yet(&m.asked(c, 300, 240).1), "settling");
+    m.tick(&[in_step(a, b, 360), in_step(a, c, 360), in_step(b, c, 360)]);
+    assert!(m.asked(c, 360, 240).0, "in step again");
+}
+
+/// Two that check themselves and ask each other are both told not yet, and both checks end all the same.
+#[test]
+fn two_that_check_themselves_wait_for_no_answer() {
+    let (a, b) = (key(0), key(1));
+    for (me, other) in [(a, b), (b, a)] {
+        let mut m = Me::new(me, &[a, b], Rep::keeping());
+        let pairs = [desynced(a, b)];
+        m.tick(&pairs);
+        m.tick(&pairs);
+        let (surfaced, refused) = m.asked(other, 300, 240);
+        assert!(!surfaced && matches!(refused[..], [pe_diverge::ImageRefusal::NotYet { .. }]), "{refused:?}");
+        m.rep.recheck_ends(true);
+        m.tick(&pairs);
+        m.tick(&[in_step(a, b, 360)]);
+        assert_eq!((m.d.counters().rechecks_changed, m.d.counters().episodes_ended), (1, 1));
+    }
+}
+
+/// A check that doesn't end keeps an asker waiting for 20 s, then its ask surfaces.
+#[test]
+fn a_check_that_never_ends_keeps_an_asker_for_20_s() {
+    let (a, b) = (key(0), key(1));
+    let mut m = Me::new(a, &[a, b], Rep::keeping());
+    let pairs = [desynced(a, b)];
+    m.tick(&pairs);
+    m.tick(&pairs);
+    let first = m.frame;
+    while !m.asked(b, 300, 240).0 {
+        assert!(m.frame < first + 25 * 60, "never");
+        m.frame += 60;
+        m.tick(&pairs);
+    }
+    assert!((19..=21).contains(&((m.frame - first) / 60)), "{} frames", m.frame - first);
+    assert!(m.d.is_repairing(), "the check still runs");
+}
+
+/// One desync after another, each with its check: an asker is told not yet for 20 s in all, then its ask surfaces, though
+/// a check runs.
+#[test]
+fn checks_one_after_another_can_t_keep_an_asker_waiting_for_good() {
+    let (a, b, c) = (key(0), key(1), key(2));
+    let mut m = Me::new(a, &[a, b, c], Rep::keeping());
+    let (split, one) = ([desynced(a, b), in_step(a, c, 240)], [in_step(a, b, 360), in_step(a, c, 360)]);
+    let first = m.frame;
+    loop {
+        m.tick(&split);
+        m.tick(&split);
+        let (surfaced, refused) = m.asked(c, 300, 0);
+        let waited = (m.frame - first) / 60;
+        if surfaced {
+            assert!((19..=22).contains(&waited), "after {waited} s");
+            break;
+        }
+        assert!(
+            matches!(refused[..], [pe_diverge::ImageRefusal::NotYet { .. }]) && waited < 25,
+            "{waited} s: {refused:?}"
+        );
+        m.frame += 60;
+        m.rep.recheck_ends(true);
+        m.tick(&split);
+        m.tick(&one);
+    }
+    assert!(m.d.counters().rechecks > 10, "{:?}", m.d.counters());
+}
+
 /// Two members taking from each other at once (both self-tests failing at n = 2, or both players choosing) refuse each
 /// other's ask while they take, so neither imports the world it's replacing (@fable-reviewer's item 5).
 #[test]

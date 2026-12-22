@@ -12,7 +12,7 @@ pub use sleep::try_sleep_island;
 pub(crate) use sleep::park_island;
 pub use transfer::{merge_solver_sets, transfer_body, transfer_joint};
 pub use wake::wake_solver_set;
-pub(crate) use wake::unpark_solver_set;
+pub(crate) use wake::{unpark_solver_set, SavedColors};
 
 use crate::body::{BodySim, BodyState};
 use crate::core::NULL_INDEX;
@@ -79,9 +79,36 @@ impl SolverSet {
     }
 }
 
+/// Primordial Engine fork: stamps a sleeping set ([`SolverSet::slept_at`]), a new one or anew, and keeps the order of
+/// the stamps (`World::sleep_order`). The only place that writes either, with [`destroy_solver_set`] and
+/// [`order_sleeping_sets`].
+pub fn set_slept_at(world: &mut World, set_index: i32, step: u64) {
+    debug_assert!(set_index >= FIRST_SLEEPING_SET);
+    let set = &mut world.solver_sets[set_index as usize];
+    world.sleep_order.remove(&(set.slept_at, set_index));
+    set.slept_at = step;
+    world.sleep_order.insert((step, set_index));
+}
+
+/// Primordial Engine fork: the order of the stamps from the sets as they are, after they were all replaced (a snapshot
+/// restore, or every stamp written at once).
+pub fn order_sleeping_sets(world: &mut World) {
+    world.sleep_order = (world.solver_sets.iter().enumerate().skip(FIRST_SLEEPING_SET as usize))
+        .filter(|(_, s)| s.set_index != NULL_INDEX)
+        .map(|(i, s)| (s.slept_at, i as i32))
+        .collect();
+}
+
+/// Primordial Engine fork: the sleeping sets stamped at `step` or later ([`SolverSet::slept_at`]), by stamp, then by set.
+/// Costs what it gives, not what sleeps.
+pub fn sets_slept_since(world: &World, step: u64) -> impl Iterator<Item = i32> + '_ {
+    world.sleep_order.range((step, i32::MIN)..).map(|&(_, set)| set)
+}
+
 /// (b3DestroySolverSet)
 pub fn destroy_solver_set(world: &mut World, set_index: i32) {
     let set = &mut world.solver_sets[set_index as usize];
+    world.sleep_order.remove(&(set.slept_at, set_index));
     *set = SolverSet::default();
     set.set_index = NULL_INDEX;
     world.solver_set_id_pool.free_id(set_index);

@@ -1,0 +1,302 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "81e75d15d0a872fc4664d4adf2cb2ba9c0dfd1c8",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_corrected_recheck_leaves_no_state_of_the_wrong_line"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "406279de56d577d8d90ab475ef7b15b565a5f36e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_corrected_recheck_leaves_no_state_of_the_wrong_line"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "3b8b60c175ec41213bca191bb179394c84ea579c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::the_tail_never_rests_on_a_state_a_recheck_may_drop"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "475fc62a6ba1c67581cc0a2984f05c9f7a83a8eb",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_with_a_late_input_on_board_leaves_none_either"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "61565a56b19decb811d078845d3d6155f17ddfb5",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_ends_the_serve_and_the_hold_of_a_wrong_state"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "15aa97fd91d1650720b5e87cffc7ff78c52925d3",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "replica::live_check::tests::"
+   ],
+   "fails": [
+    "replica::live_check::tests::a_recheck_ends_the_serve_and_the_hold_of_a_wrong_state"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0ad3ca1ec1c14ed05b06929a0a7517265ef65ca6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1e0ecc67feed3719b924b7978169a0c511b9e4f7",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "a_member_checking_itself_gives_no_world_yet",
+    "--exact"
+   ],
+   "fails": [
+    "a_member_checking_itself_gives_no_world_yet"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "044a065d554f4f5959f12d6ea60e11e575c722e9",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "a_member_checking_itself_gives_no_world_yet",
+    "--exact"
+   ],
+   "fails": [
+    "a_member_checking_itself_gives_no_world_yet"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d7081c6f7f3d4a7d0cb3b100da18a664dda9f45e",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "a_member_checking_itself_gives_no_world_yet",
+    "--exact"
+   ],
+   "fails": [
+    "a_member_checking_itself_gives_no_world_yet"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3530a097ec72fa304f7fa9cd4f05391aa91ba060",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "desync",
+    "--",
+    "checks_one_after_another_can_t_keep_an_asker_waiting_for_good",
+    "--exact"
+   ],
+   "fails": [
+    "checks_one_after_another_can_t_keep_an_asker_waiting_for_good"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "cb137fef48689a9717fab1ae16213d7ba2f9e69b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world",
+    "--exact"
+   ],
+   "fails": [
+    "sim::tests::two_wrong_alike_correct_themselves_and_the_third_keeps_its_world"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5fd594895d9251accf3abc9ad6e1dfa48de32512",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--exact",
+    "address::tests::a_choice_made_before_the_home_s_carry_reads_the_world_is_kept"
+   ],
+   "fails": [
+    "address::tests::a_choice_made_before_the_home_s_carry_reads_the_world_is_kept"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3cfbb8358b27e7501d71055dc87a2d3835a5887d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--exact",
+    "address::tests::a_change_the_world_showed_late_is_not_sent_again"
+   ],
+   "fails": [
+    "address::tests::a_change_the_world_showed_late_is_not_sent_again"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "13b7ba704de5588f80d7200e23afc26701ec44f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "address::tests::"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "13b7ba704de5588f80d7200e23afc26701ec44f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "address::tests::"
+   ],
+   "patch": null
+  }
+ ]
+}
