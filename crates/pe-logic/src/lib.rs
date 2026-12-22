@@ -36,7 +36,10 @@ pub use runtime::Settings;
 /// - 2: the colour mark (logic.md 3.2): the manifest decoder accepts a marked field byte it refused before, and binding
 ///   refuses a `pe.` component whose colour marks differ from the engine's, which it accepted before
 ///   (@engine-architect's Low 1 on colour-r0).
-pub const RESULT_VERSION: u32 = 2;
+/// - 3: SDK 4 manifests decode (contexts, methods, calls, other scripts' names; logic.md 3.2), which were refused
+///   before; what this engine can't run yet is refused at bind.
+/// - 4: pure links run (logic.md 3.7).
+pub const RESULT_VERSION: u32 = 4;
 
 /// The wasmtime release pe-logic runs on, as pinned in the workspace manifest (`=50.0.1`). A test checks it against
 /// Cargo.lock.
@@ -64,6 +67,7 @@ pub fn identity(settings: &Settings, run: &run::RunSettings) -> Vec<u8> {
     b.extend_from_slice(&(*max_memory as u64).to_le_bytes());
     let run::RunSettings { fuel_per_call, skip_unchanged: _, reset: _, order } = run;
     b.extend_from_slice(&fuel_per_call.to_le_bytes());
+    b.extend_from_slice(&run::LINK_FUEL.to_le_bytes());
     // Only the field graph adds bytes, so `KeyThenIndex` keeps the identity runners had before it (3.5).
     if *order == run::Rule::FieldGraph {
         b.extend_from_slice(b"order.field-graph");

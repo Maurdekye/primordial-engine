@@ -380,6 +380,21 @@ impl Fault {
     }
 }
 
+/// A global's bits. Reference types can't change: the validator refuses the operators that would.
+fn val_bits(v: &Val) -> u64 {
+    match *v {
+        Val::I32(x) => x as u32 as u64,
+        Val::I64(x) => x as u64,
+        Val::F32(x) => x as u64,
+        Val::F64(x) => x,
+        _ => 0,
+    }
+}
+
+/// How much memory [`Instance::is_as_instantiated`] compares at a time.
+const PAGE: usize = 4 << 10;
+static ZEROS: [u8; PAGE] = [0; PAGE];
+
 /// One live instance. Between frames, [`Instance::reset`] brings it back to its state just after instantiation.
 pub struct Instance {
     store: Store<HostState>,
@@ -390,6 +405,8 @@ pub struct Instance {
     /// The module's own mutable globals and their values after instantiation.
     globals: Vec<(Global, Val)>,
     image: Vec<u8>,
+    /// Which [`PAGE`]s of `image` are all zeros.
+    blank: Vec<bool>,
     depth_limit: u32,
 }
 
@@ -414,6 +431,7 @@ impl Instance {
             globals.push((gl, v));
         }
         let image = memory.data(&store).to_vec();
+        let blank = image.chunks(PAGE).map(|p| p == &ZEROS[..p.len()]).collect();
         Ok(Instance {
             store,
             inst,
@@ -422,6 +440,7 @@ impl Instance {
             depth,
             globals,
             image,
+            blank,
             depth_limit: script.settings.meter.depth_limit,
         })
     }
@@ -446,15 +465,7 @@ impl Instance {
     /// The bits of the module's own mutable globals, in index order: for tests and the inspector.
     pub fn global_bits(&mut self) -> Vec<u64> {
         let gs: Vec<Global> = self.globals.iter().map(|(g, _)| *g).collect();
-        gs.iter()
-            .map(|g| match g.get(&mut self.store) {
-                Val::I32(x) => x as u32 as u64,
-                Val::I64(x) => x as u64,
-                Val::F32(x) => x as u64,
-                Val::F64(x) => x,
-                _ => 0,
-            })
-            .collect()
+        gs.iter().map(|g| val_bits(&g.get(&mut self.store))).collect()
     }
 
     pub fn memory(&self) -> &[u8] {
@@ -478,6 +489,26 @@ impl Instance {
         }
         self.depth.set(&mut self.store, Val::I32(0)).expect("i32");
         true
+    }
+
+    /// Whether its memory past the first `skip` bytes and the module's own globals are as they were after instantiation:
+    /// what a pure link must leave (logic.md 3.7).
+    pub fn is_as_instantiated(&mut self, skip: usize) -> bool {
+        let now = self.memory.data(&self.store);
+        if now.len() != self.image.len() {
+            return false;
+        }
+        // Most of a module's memory starts as zeros. Comparing those pages with one page of zeros that stays in the
+        // cache, not with the image's own, reads half the memory.
+        for (k, page) in now.chunks(PAGE).enumerate().skip(skip / PAGE) {
+            let from = skip.saturating_sub(k * PAGE);
+            let was = if self.blank[k] { &ZEROS[..page.len()] } else { &self.image[k * PAGE..][..page.len()] };
+            if page[from..] != was[from..] {
+                return false;
+            }
+        }
+        let kept: Vec<u64> = self.globals.iter().map(|(_, v)| val_bits(v)).collect();
+        self.global_bits() == kept
     }
 
     /// Call an export with a fuel budget. Returns the results and the fuel used, or the fault.

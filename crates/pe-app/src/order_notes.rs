@@ -348,9 +348,7 @@ mod tests {
         let comp = |n: &str| Component { name: n.into(), size: 4, align: 4, fields: Vec::new() };
         let system = System {
             name: "spin".into(),
-            stage: Stage::PrePhysics,
-            creates: false,
-            physics: false,
+            stage: Some(Stage::PrePhysics),
             bound: vec![("Spin".into(), Access::Read), ("pe.Transform".into(), Access::Write)],
             grain: vec![
                 Grain::whole(Access::Read),
@@ -360,15 +358,14 @@ mod tests {
                     prev: pe_logic::manifest::Fields::none(),
                 },
             ],
-            reads_other: vec![],
-            prev_other: vec![],
-            emits: vec![],
+            ..System::default()
         };
         let manifest = Manifest {
             abi: 1,
             sdk: 3,
             batch_addr: 0,
             batch_cap: 0,
+            uses: vec![],
             components: vec![comp("Spin"), comp("pe.Transform")],
             systems: vec![system],
             modes: vec![],

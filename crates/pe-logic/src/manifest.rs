@@ -1,9 +1,10 @@
 //! The manifest, decoded and checked (docs/spec/logic.md 3.2). The encoding is pe-sdk's [`pe_sdk::manifest`].
 
-/// A binding's access and a system's stage, as a manifest gives them.
-pub use pe_sdk::layout::{Access, Stage};
+/// A binding's access, a system's stage and its context, as a manifest gives them.
+pub use pe_sdk::layout::{Access, Context, Stage};
 use pe_sdk::layout::{
-    BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, MAX_BOUND, split_field_byte,
+    BATCH_ALIGN, ColorSpace, FLAG_CREATES, FLAG_MEMBERS, FLAG_PHYSICS, FieldKind, MANIFEST_MAGIC, MAX_BOUND,
+    MAX_VALUE_BYTES, MAX_VALUES, split_field_byte,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,15 +25,43 @@ pub struct Component {
     pub fields: Vec<Field>,
 }
 
+/// Another script this one names (SDK 4): its alias here and its asset id, which every version of it keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Use {
+    pub alias: String,
+    pub asset: [u8; 32],
+}
+
+/// A method of another script a system calls (SDK 4), with the signature it expects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    /// Its script, by its index in [`Manifest::uses`].
+    pub uses: usize,
+    pub method: String,
+    pub args: Values,
+    pub results: Values,
+}
+
+/// A method's arguments or results: each a kind and how many of it.
+pub type Values = Vec<(FieldKind, u32)>;
+
+/// One of a script's exported functions: a step system, or (SDK 4) a pure link, a per-frame system or a method.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct System {
     pub name: String,
-    pub stage: Stage,
+    pub context: Context,
+    /// A step system's stage; none for the other contexts.
+    pub stage: Option<Stage>,
     /// It may create, destroy and copy objects.
     pub creates: bool,
     /// It may set velocities and place players (logic.md 3.2).
     pub physics: bool,
+    /// It reads the member list (SDK 4).
+    pub members: bool,
     pub bound: Vec<(String, Access)>,
+    /// For a link's input read through a reference, the binding (its index in `bound`) and the field of it that names
+    /// the object, parallel to `bound`; `None` for the bound object's own row.
+    pub through: Vec<Option<(usize, usize)>>,
     /// The fields of each bound component it reads, writes and reads as last step's, parallel to `bound` (3.5).
     /// Manifests v1 and v2 give the whole component, as its access says.
     pub grain: Vec<Grain>,
@@ -40,6 +69,10 @@ pub struct System {
     /// Which `reads_other` components it reads as last step's (`prev`), parallel to it.
     pub prev_other: Vec<bool>,
     pub emits: Vec<(String, bool)>,
+    pub calls: Vec<Call>,
+    /// A method's own arguments and results; empty for the other contexts.
+    pub args: Values,
+    pub results: Values,
 }
 
 /// Some fields of a component, by index, or all of them (manifest v3; pe-sdk's `Fields`).
@@ -101,6 +134,8 @@ pub struct Manifest {
     /// The batch area's address in the module's memory, and its size.
     pub batch_addr: u32,
     pub batch_cap: u32,
+    /// The other scripts it names (SDK 4). A component of one is `alias.Component` in the lists below.
+    pub uses: Vec<Use>,
     pub components: Vec<Component>,
     pub systems: Vec<System>,
     /// The per-player modes its components declare (logic.md 7.4), ascending by (component, field).
@@ -185,15 +220,55 @@ impl Reader<'_> {
         Ok(s.to_string())
     }
 
-    /// A component's name: an identifier (the script's own), or `pe.` and an identifier (an engine component, which
-    /// `pe_sdk::engine` declares; logic.md 3.2). A script's own name can never contain a `.`.
-    fn component_name(&mut self) -> Result<String, ManifestError> {
+    /// A component's name: an identifier (the script's own), `pe.` and an identifier (an engine component, which
+    /// `pe_sdk::engine` declares; logic.md 3.2), or another script's alias in `uses`, `.` and an identifier (that
+    /// script's component). A script's own name can never contain a `.`.
+    fn component_name(&mut self, uses: &[Use]) -> Result<String, ManifestError> {
         let n = self.count(256, "bytes in a name")? as usize;
         let s = std::str::from_utf8(self.take(n)?).map_err(|_| ManifestError("a name is not UTF-8".into()))?;
-        if !is_ident(s.strip_prefix(ENGINE_PREFIX).unwrap_or(s)) {
+        let bare = match s.split_once('.') {
+            None => s,
+            Some((of, c)) if format!("{of}.") == ENGINE_PREFIX || uses.iter().any(|u| u.alias == of) => c,
+            Some(_) => return Err(ManifestError(format!("{s:?} names no script in `uses`"))),
+        };
+        if !is_ident(bare) {
             return Err(ManifestError(format!("{s:?} is not a component name")));
         }
         Ok(s.to_string())
+    }
+
+    /// The other scripts an SDK 4 manifest names.
+    fn uses(&mut self) -> Result<Vec<Use>, ManifestError> {
+        let mut uses: Vec<Use> = Vec::new();
+        for _ in 0..self.count(64, "uses")? {
+            let alias = self.str()?;
+            let asset = self.take(32)?.try_into().expect("32 bytes");
+            if format!("{alias}.") == ENGINE_PREFIX {
+                return Err(ManifestError(format!("uses {alias}: the engine's own name")));
+            }
+            if uses.iter().any(|u| u.alias == alias) {
+                return Err(ManifestError(format!("uses {alias} twice")));
+            }
+            uses.push(Use { alias, asset });
+        }
+        Ok(uses)
+    }
+
+    /// A method's arguments or results (SDK 4), within the limits on their number and bytes.
+    fn values(&mut self, at: &str) -> Result<Values, ManifestError> {
+        let mut out = Values::new();
+        let mut bytes = 0u32;
+        for _ in 0..self.count(MAX_VALUES as u32, "values")? {
+            let kind = self.u8()?;
+            let kind = FieldKind::from_code(kind).ok_or_else(|| ManifestError(format!("{at}: unknown kind {kind}")))?;
+            let count = self.u32()?;
+            bytes = (kind.size().checked_mul(count)).and_then(|b| bytes.checked_add(b)).unwrap_or(u32::MAX);
+            if count == 0 || bytes > MAX_VALUE_BYTES {
+                return Err(ManifestError(format!("{at}: values take 1 to {MAX_VALUE_BYTES} bytes")));
+            }
+            out.push((kind, count));
+        }
+        Ok(out)
     }
 }
 
@@ -205,7 +280,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     }
     let abi = r.u32()?;
     let sdk = r.u32()?;
-    if !matches!(sdk, 1..=3) {
+    if !matches!(sdk, 1..=4) {
         return Err(ManifestError(format!("unsupported SDK version {sdk}")));
     }
     let batch_addr = r.u32()?;
@@ -213,9 +288,10 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     if !(batch_addr as usize).is_multiple_of(BATCH_ALIGN) {
         return Err(ManifestError("the batch area is not 16-aligned".into()));
     }
+    let uses = if sdk >= 4 { r.uses()? } else { Vec::new() };
     let mut components = Vec::new();
     for _ in 0..r.count(256, "components")? {
-        let name = r.component_name()?;
+        let name = r.component_name(&uses)?;
         let size = r.u32()?;
         let align = r.u32()?;
         let mut fields = Vec::new();
@@ -239,30 +315,36 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     let mut systems = Vec::new();
     for _ in 0..r.count(64, "systems")? {
         let name = r.str()?;
-        let stage = match r.u8()? {
-            1 => Stage::PrePhysics,
-            2 => Stage::PostPhysics,
-            s => return Err(ManifestError(format!("system {name}: unknown stage {s}"))),
-        };
-        // The flags byte: bit 0 `creates`, bit 1 `physics` (pe-sdk `FLAG_*`); a manifest from before `physics` has 0
-        // or 1, so it decodes as it did. Any other bit is refused.
+        let stage = r.u8()?;
+        // The flags byte: bit 0 `creates`, bit 1 `physics`, bit 2 `members` (SDK 4; pe-sdk `FLAG_*`); a manifest from
+        // before `physics` has 0 or 1, so it decodes as it did. Any other bit is refused.
         let flags = r.u8()?;
-        if flags & !(FLAG_CREATES | FLAG_PHYSICS) != 0 {
+        let known = FLAG_CREATES | FLAG_PHYSICS | if sdk >= 4 { FLAG_MEMBERS } else { 0 };
+        if flags & !known != 0 {
             return Err(ManifestError(format!("system {name}: unknown flags {flags:#04x}")));
         }
+        let context = if sdk >= 4 { r.u8()? } else { 0 };
+        let context = Context::from_code(context)
+            .ok_or_else(|| ManifestError(format!("system {name}: unknown context {context}")))?;
+        let stage = match (context, stage) {
+            (Context::Step, 1) => Some(Stage::PrePhysics),
+            (Context::Step, 2) => Some(Stage::PostPhysics),
+            (Context::Step, s) => return Err(ManifestError(format!("system {name}: unknown stage {s}"))),
+            (_, 0) => None,
+            (_, s) => return Err(ManifestError(format!("system {name}: stage {s}, but only a step system has one"))),
+        };
         let (creates, physics) = (flags & FLAG_CREATES != 0, flags & FLAG_PHYSICS != 0);
-        let mut bound = Vec::new();
+        let members = flags & FLAG_MEMBERS != 0;
+        let mut bound: Vec<(String, Access)> = Vec::new();
         let mut grain = Vec::new();
+        let mut through: Vec<Option<(usize, usize)>> = Vec::new();
         for _ in 0..r.count(MAX_BOUND as u32, "bound components")? {
-            let c = r.component_name()?;
+            let c = r.component_name(&uses)?;
             let a = match r.u8()? {
                 0 => Access::Read,
                 1 => Access::Write,
                 _ => return Err(ManifestError(format!("system {name}: bad access"))),
             };
-            if bound.iter().any(|(b, _): &(String, Access)| *b == c) {
-                return Err(ManifestError(format!("system {name} binds {c} twice")));
-            }
             let g = if sdk >= 3 {
                 let n = components.iter().find(|k: &&Component| k.name == c).map(|k| k.fields.len() as u32);
                 let at = format!("system {name}, {c}");
@@ -272,13 +354,23 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             } else {
                 Grain::whole(a)
             };
+            let t = match if sdk >= 4 { r.u8()? } else { 0 } {
+                0 => None,
+                1 => Some((r.u32()? as usize, r.u32()? as usize)),
+                t => return Err(ManifestError(format!("system {name}, {c}: bad reference byte {t}"))),
+            };
+            if bound.iter().zip(&through).any(|((b, _), x)| *b == c && *x == t) {
+                return Err(ManifestError(format!("system {name} binds {c} twice")));
+            }
             bound.push((c, a));
             grain.push(g);
+            through.push(t);
         }
+        check_references(&name, context, &components, &bound, &grain, &through)?;
         let mut reads_other = Vec::new();
         let mut prev_other = Vec::new();
         for _ in 0..r.count(64, "reads")? {
-            reads_other.push(r.component_name()?);
+            reads_other.push(r.component_name(&uses)?);
             prev_other.push(if sdk >= 3 {
                 match r.u8()? {
                     0 => false,
@@ -298,7 +390,49 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
         if systems.iter().any(|s: &System| s.name == name) {
             return Err(ManifestError(format!("system {name} declared twice")));
         }
-        systems.push(System { name, stage, creates, physics, bound, grain, reads_other, prev_other, emits });
+        let mut calls = Vec::new();
+        let (mut args, mut results) = (Values::new(), Values::new());
+        if sdk >= 4 {
+            for _ in 0..r.count(64, "calls")? {
+                let (alias, method) = (r.str()?, r.str()?);
+                let at = format!("system {name}, call of {alias}::{method}");
+                let of = (uses.iter().position(|u| u.alias == alias))
+                    .ok_or_else(|| ManifestError(format!("{at}: `uses` names no {alias}")))?;
+                let call = Call { uses: of, method, args: r.values(&at)?, results: r.values(&at)? };
+                if calls.iter().any(|c: &Call| c.uses == of && c.method == call.method) {
+                    return Err(ManifestError(format!("{at}: declared twice")));
+                }
+                calls.push(call);
+            }
+            if context == Context::Method {
+                let at = format!("method {name}");
+                (args, results) = (r.values(&at)?, r.values(&at)?);
+            }
+        }
+        let s = System {
+            name,
+            context,
+            stage,
+            creates,
+            physics,
+            members,
+            bound,
+            through,
+            grain,
+            reads_other,
+            prev_other,
+            emits,
+            calls,
+            args,
+            results,
+        };
+        check_context(&s)?;
+        systems.push(s);
+    }
+    // Per-frame code makes the whole script one player's (logic.md 7.5), and no other script can call into that.
+    let has = |c: Context| systems.iter().find(|s| s.context == c);
+    if let (Some(f), Some(m)) = (has(Context::Frame), has(Context::Method)) {
+        return Err(ManifestError(format!("method {}: a script with per-frame code ({}) has none", m.name, f.name)));
     }
     // The per-player modes, only when some field has one (pe-sdk writes no empty section).
     let mut modes: Vec<DeclaredMode> = Vec::new();
@@ -314,7 +448,7 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
             let c = (components.get(component))
                 .ok_or_else(|| ManifestError(format!("a per-player mode on component {component}, not declared")))?;
             let at = || format!("{}.{field}", c.name);
-            if c.name.starts_with(ENGINE_PREFIX) || field >= c.fields.len() {
+            if !is_own(&c.name) || field >= c.fields.len() {
                 return Err(ManifestError(format!(
                     "a per-player mode on {}: not a field of a script's component",
                     at()
@@ -337,7 +471,87 @@ pub fn decode(b: &[u8]) -> Result<Manifest, ManifestError> {
     if r.at != b.len() {
         return Err(ManifestError("trailing bytes".into()));
     }
-    Ok(Manifest { abi, sdk, batch_addr, batch_cap, components, systems, modes, bytes: b.into() })
+    Ok(Manifest { abi, sdk, batch_addr, batch_cap, uses, components, systems, modes, bytes: b.into() })
+}
+
+/// What each context may declare (SDK 4; logic.md 3.2, 7.6).
+fn check_context(s: &System) -> Result<(), ManifestError> {
+    let prev = s.grain.iter().any(|g| !g.prev.is_empty()) || s.prev_other.contains(&true);
+    let writes = s.bound.iter().any(|(_, a)| *a == Access::Write);
+    // An object's pose is composed from its own `Transform` and its ancestors'. Any field of it counts, scale too: the
+    // same link on a parent moves its children.
+    let poses_itself = s.bound.iter().zip(&s.through).any(|((c, _), t)| t.is_none() && c == crate::pose::NAME)
+        && s.bound.iter().any(|(c, a)| *a == Access::Write && c == TRANSFORM);
+    let (what, bad): (&str, &[(bool, &str)]) = match s.context {
+        Context::Step => return Ok(()),
+        // Its outputs are a function of its declared inputs and nothing else.
+        Context::Link => (
+            "pure link",
+            &[
+                (s.creates, "creates objects"),
+                (s.physics, "sets velocities"),
+                (s.members, "reads the member list"),
+                (!s.reads_other.is_empty(), "reads other objects without a reference"),
+                (!s.emits.is_empty(), "emits events"),
+                (!s.calls.is_empty(), "calls methods"),
+                (!writes, "writes nothing"),
+                (poses_itself, "reads its own object's pose and writes its Transform"),
+            ],
+        ),
+        // It writes its own player's values only, and has no step for a `prev` to look back to.
+        Context::Frame => (
+            "per-frame system",
+            &[
+                (s.creates, "creates objects"),
+                (s.physics, "sets velocities"),
+                (!s.emits.is_empty(), "emits events"),
+                (!s.calls.is_empty(), "calls methods"),
+                (prev, "reads last step's values"),
+            ],
+        ),
+        // It runs at its caller's place in the step, so `prev` would promise an order it doesn't choose.
+        Context::Method => ("method", &[(prev, "reads last step's values")]),
+    };
+    match bad.iter().find(|(b, _)| *b) {
+        Some((_, why)) => Err(ManifestError(format!("{what} {} {why}, which it can't", s.name))),
+        None => Ok(()),
+    }
+}
+
+/// A link's inputs read through a reference: each names a field its own object's row holds one object id in, and that
+/// the link reads, so what it sees is a function of its declared inputs.
+fn check_references(
+    system: &str,
+    context: Context,
+    components: &[Component],
+    bound: &[(String, Access)],
+    grain: &[Grain],
+    through: &[Option<(usize, usize)>],
+) -> Result<(), ManifestError> {
+    for ((c, a), t) in bound.iter().zip(through) {
+        let Some((of, field)) = *t else { continue };
+        let bad = |why: &str| Err(ManifestError(format!("system {system}, {c}: {why}")));
+        if context != Context::Link {
+            return bad("only a pure link reads through a reference");
+        }
+        if *a != Access::Read {
+            return bad("a link writes its own object only");
+        }
+        if through.get(of) != Some(&None) {
+            return bad("the reference isn't in a row of the link's own object");
+        }
+        if !grain[of].reads.has(field as u32) {
+            return bad("the link doesn't read the reference it goes through");
+        }
+        // A component the script doesn't list is refused at bind, by name.
+        if let Some(k) = components.iter().find(|k| k.name == bound[of].0) {
+            let f = k.fields.get(field);
+            if !f.is_some_and(|f| f.kind == FieldKind::ObjectId && f.count == 1) {
+                return bad("the reference isn't one object id");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The store's layout rules, checked here so a bad declaration is refused at submission: fields inside the row,
@@ -368,6 +582,15 @@ fn check_grain(g: &Grain, a: Access, at: &str) -> Result<(), ManifestError> {
 
 /// The prefix of an engine component's name in a manifest (`pe.Light`): `pe_sdk::engine` declares them.
 pub const ENGINE_PREFIX: &str = "pe.";
+
+/// The engine's transform, which an object's pose is composed from ([`crate::pose`]).
+const TRANSFORM: &str = "pe.Transform";
+
+/// Whether a component's name in a manifest is one the script declares itself: not the engine's (`pe.Light`), nor
+/// another script's (`door.Hinge`, SDK 4). Only these are registered with its commit and get ids from its version.
+pub fn is_own(name: &str) -> bool {
+    !name.contains('.')
+}
 
 fn is_ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')

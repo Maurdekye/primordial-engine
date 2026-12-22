@@ -97,7 +97,7 @@ fn the_manifest_carries_each_bindings_fields() {
         let s = Settings::default();
         let script = Script::load(&runtime::engine(&s).unwrap(), s, wasm()).unwrap();
         let m = run::read_manifest(&script).unwrap();
-        assert_eq!(m.sdk, 3);
+        assert_eq!(m.sdk, pe_sdk::layout::SDK_VERSION);
         let grain = |system: &str| m.systems.iter().find(|x| x.name == system).unwrap().grain.clone();
         let list = |l: &[u32]| Fields::List(l.to_vec());
         let read = |f: Fields| Grain { reads: f, writes: Fields::none(), prev: Fields::none() };

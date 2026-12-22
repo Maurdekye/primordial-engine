@@ -34,6 +34,10 @@ use crate::manifest::{self, Manifest};
 use crate::pose;
 use crate::runtime::{Fault, Instance, NoServices, Script, Services, charge};
 
+mod link;
+
+pub use link::LINK_FUEL;
+
 /// A script asset's key: its stable asset id, the same for every version (the `modules` table's row, 6.1), never a
 /// version's hash. Ties in the order within a frame go by it (3.5), a fault names the script by it, and the spawn mark
 /// names it, so a new version can still destroy what an earlier one spawned (3.3).
@@ -367,6 +371,28 @@ pub fn undeclared(manifest: &Manifest) -> Option<String> {
     Some(message)
 }
 
+/// What `manifest` declares that SDK 4 can say and this engine can't run yet, as the refusal the author reads.
+fn unbuilt(manifest: &Manifest) -> Option<String> {
+    let named = |c: &&manifest::Component| !manifest::is_own(&c.name) && !c.name.starts_with(manifest::ENGINE_PREFIX);
+    if let Some(c) = manifest.components.iter().find(named) {
+        return Some(format!("{}: this engine can't bind another script's component yet", c.name));
+    }
+    manifest.systems.iter().find_map(|s| {
+        let what = match s.context {
+            manifest::Context::Link if s.through.iter().any(Option::is_some) => {
+                "read a link's input through a reference"
+            }
+            manifest::Context::Link => return None,
+            manifest::Context::Frame => "run per-frame systems",
+            manifest::Context::Method => "run methods",
+            manifest::Context::Step if !s.calls.is_empty() => "call another script's methods",
+            manifest::Context::Step if s.members => "give a script the member list",
+            manifest::Context::Step => return None,
+        };
+        Some(format!("{}: this engine can't {what} yet", s.name))
+    })
+}
+
 /// Same size and fields (name, kind, offset, count, colour space) as the engine's description: the SDK's copy of an
 /// engine component must be byte-for-byte the engine's, and mean its floats the same way.
 fn same_layout(engine: &ComponentDesc, declared: &ComponentDesc) -> bool {
@@ -447,7 +473,10 @@ struct Bound {
 struct Plan {
     index: u32,
     name: String,
-    stage: Stage,
+    /// None for a pure link: the order places it.
+    stage: Option<Stage>,
+    /// A pure link's layout; the batch's below is a step system's.
+    link: Option<link::LinkPlan>,
     creates: bool,
     physics: bool,
     emits: usize,
@@ -486,7 +515,7 @@ pub fn nodes_of(
             // A `physics: true` system gives the physics step input by host call (velocities, placing players), so it
             // runs before PHYSICS; one declared `post_physics` can't, and its input reaches the next step (reported).
             n.feeds_physics = p.physics;
-            n.stage = Some(match p.stage {
+            n.stage = p.stage.map(|s| match s {
                 Stage::PrePhysics => Side::Pre,
                 Stage::PostPhysics => Side::Post,
             });
@@ -515,6 +544,10 @@ pub fn nodes_of(
             let (writes, reads) = (n.writes.clone(), n.reads.clone());
             n.reads.retain(|f| !writes.contains(f));
             n.prev.retain(|f| !writes.contains(f) && !reads.contains(f));
+            // What a link drives is its own: it writes after every other writer of the field (3.7).
+            if p.context == manifest::Context::Link {
+                n.last = n.writes.clone();
+            }
             n
         })
         .collect()
@@ -616,6 +649,7 @@ pub fn at_field_grain(
     for n in nodes.iter_mut() {
         widen(&mut n.reads);
         widen(&mut n.writes);
+        widen(&mut n.last);
         widen(&mut n.prev);
         let (writes, reads) = (n.writes.clone(), n.reads.clone());
         n.reads.retain(|f| !writes.contains(f));
@@ -687,6 +721,8 @@ pub struct Loaded {
     /// What the area holds from the last accepted call this stage, for the copy-in skip.
     resident: Vec<Resident>,
     resident_ids: Vec<ObjectId>,
+    /// Its pure links' instance and what each last computed (3.7).
+    links: link::Links,
     /// The frame the script's asset first activated: its age in the order (3.5). 0 until the caller sets it, which
     /// leaves the key to decide.
     born: u64,
@@ -706,7 +742,10 @@ impl Loaded {
         engine: &[EngineComponent<'_>],
         registry: &Registry,
     ) -> Result<Loaded, BindError> {
-        let own = manifest.components.iter().filter(|c| !c.name.starts_with(manifest::ENGINE_PREFIX)).count();
+        if let Some(message) = unbuilt(&manifest) {
+            return Err(BindError(message));
+        }
+        let own = manifest.components.iter().filter(|c| manifest::is_own(&c.name)).count();
         if own_ids.len() != own {
             return Err(BindError(format!("{} ids for {own} components", own_ids.len())));
         }
@@ -718,7 +757,7 @@ impl Loaded {
         let mut ids = Vec::with_capacity(manifest.components.len());
         let mut engine_ids = Vec::new();
         for c in &manifest.components {
-            if !c.name.starts_with(manifest::ENGINE_PREFIX) {
+            if manifest::is_own(&c.name) {
                 ids.push(*next_own.next().expect("counted above"));
                 continue;
             }
@@ -765,10 +804,12 @@ impl Loaded {
                 .ok_or_else(|| BindError(format!("system {system}: component {name} is not one the script declares")))
         };
         let cap = manifest.batch_cap as usize;
-        // The script's columns: every component a system binds, in the manifest's order.
+        // The script's columns: every component a step system binds, in the manifest's order. A link has its own layout.
+        let is_link = |s: &manifest::System| s.context == manifest::Context::Link;
         let used: Vec<usize> = (0..manifest.components.len())
             .filter(|&k| {
-                manifest.systems.iter().any(|s| s.bound.iter().any(|(n, _)| *n == manifest.components[k].name))
+                (manifest.systems.iter().filter(|s| !is_link(s)))
+                    .any(|s| s.bound.iter().any(|(n, _)| *n == manifest.components[k].name))
             })
             .collect();
         let sizes: Vec<usize> = used.iter().map(|&k| manifest.components[k].size as usize).collect();
@@ -803,11 +844,20 @@ impl Loaded {
                 return Err(BindError(format!("system {} binds no component", s.name)));
             }
             let reads_other = s.reads_other.iter().map(|n| resolve(&s.name, n)).collect::<Result<Vec<_>, _>>()?;
-            let columns = bound.iter().map(|b| column_of(b.id)).collect();
+            let (columns, link) = if is_link(s) {
+                let of = |(n, _): &(String, Access)| {
+                    manifest.components.iter().find(|c| c.name == *n).expect("resolved above")
+                };
+                let components: Vec<_> = s.bound.iter().map(of).collect();
+                (Vec::new(), Some(link::LinkPlan::new(s, &components, cap).map_err(BindError)?))
+            } else {
+                (bound.iter().map(|b| column_of(b.id)).collect(), None)
+            };
             plans.push(Plan {
                 index: index as u32,
                 name: s.name.clone(),
                 stage: s.stage,
+                link,
                 creates: s.creates,
                 physics: s.physics,
                 emits: s.emits.len(),
@@ -820,7 +870,13 @@ impl Loaded {
                 cmd_cap,
             });
         }
-        let inst = script.instantiate(Box::new(NoServices)).map_err(|e| BindError(format!("instantiate: {e}")))?;
+        let mut inst = script.instantiate(Box::new(NoServices)).map_err(|e| BindError(format!("instantiate: {e}")))?;
+        if manifest.systems.iter().any(is_link) {
+            let globals = inst.global_bits();
+            if !link::stack_is_first(inst.memory(), &globals, manifest.batch_addr as usize) {
+                return Err(BindError("the module's stack isn't at the bottom of its memory".into()));
+            }
+        }
         let end = (manifest.batch_addr as usize).checked_add(cap);
         if !(manifest.batch_addr as usize).is_multiple_of(BATCH_ALIGN) || end.is_none_or(|e| e > inst.memory().len()) {
             return Err(BindError("the batch area is misaligned or outside the module's memory".into()));
@@ -837,6 +893,7 @@ impl Loaded {
             inst,
             resident: Vec::new(),
             resident_ids: Vec::new(),
+            links: link::Links::default(),
             born: 0,
         })
     }
@@ -1393,13 +1450,17 @@ impl Logic {
                 // this stage: its call is skipped, never run out of place.
                 list.iter()
                     .filter_map(|(key, pi)| index(key).map(|si| (si, *pi)))
-                    .filter(|&(si, pi)| self.scripts[si].plans.get(pi).is_some_and(|p| p.stage == stage))
+                    .filter(|&(si, pi)| {
+                        self.scripts[si].plans.get(pi).is_some_and(|p| p.stage.is_none_or(|s| s == stage))
+                    })
                     .collect()
             }
             _ => (0..self.scripts.len())
                 .flat_map(|si| {
                     let plans = &self.scripts[si].plans;
-                    (0..plans.len()).filter(move |&pi| plans[pi].stage == stage).map(move |pi| (si, pi))
+                    (0..plans.len())
+                        .filter(move |&pi| plans[pi].stage.unwrap_or(Stage::PrePhysics) == stage)
+                        .map(move |pi| (si, pi))
                 })
                 .collect(),
         }
@@ -1449,6 +1510,13 @@ impl Logic {
                 // A skipped system (the script is faulted, 3.6) still reports its bound objects: whether it is
                 // faulted can differ between two histories (re-solve step 4). Its join is not a call's host work.
                 let skipped = ctx.faulted.contains(&key) || self.faulted_now.contains(&key);
+                if !skipped
+                    && plan.link.is_some()
+                    && let Some(objects) = link::settled(script, pi, store, ctx.per_player.as_ref())
+                {
+                    gather.bind(&plan, &objects, store);
+                    continue;
+                }
                 let mut no_steps = 0;
                 let steps = if skipped { &mut no_steps } else { &mut report.join_steps };
                 let objects = bound_objects(store, &script.join(&plan), steps);
@@ -1456,17 +1524,12 @@ impl Logic {
                 if skipped {
                     continue;
                 }
-                let outcome = call_system(
-                    script,
-                    &plan,
-                    &objects,
-                    store,
-                    rate_hz,
-                    settings,
-                    Checks { validate: ctx.validate, guard: ctx.guard, per_player: ctx.per_player.as_ref() },
-                    &mut report,
-                    gather,
-                );
+                let checks = Checks { validate: ctx.validate, guard: ctx.guard, per_player: ctx.per_player.as_ref() };
+                let outcome = if plan.link.is_some() {
+                    link::call(script, &plan, pi, &objects, store, checks, &mut report)
+                } else {
+                    call_system(script, &plan, &objects, store, rate_hz, settings, checks, &mut report, gather)
+                };
                 let fault = match outcome {
                     Ok((rows, cmds, held)) if rows.is_empty() && cmds.is_empty() => {
                         report.refused.extend(held.into_iter().map(|o| (o, Refused::Guarded(o))));

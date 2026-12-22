@@ -880,16 +880,22 @@ fn sdk_two_adds_field_kinds_while_sdk_one_manifests_still_decode() {
     }
 
     let mut bytes = [0; 1024];
-    let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<Keys>()], &[]).unwrap();
+    let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[], &[info::<Keys>()], &[]).unwrap();
     let decoded = manifest::decode(&bytes[..len]).unwrap();
     assert_eq!(decoded.sdk, pe_sdk::layout::SDK_VERSION);
     assert_eq!(decoded.components[0].fields[1].offset, 1);
-    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-    assert!(manifest::decode(&bytes[..len]).unwrap_err().to_string().contains("requires SDK 2"));
+    assert!(manifest::decode(&as_sdk(&bytes[..len], 1)).unwrap_err().to_string().contains("requires SDK 2"));
 
-    let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<pe_sdk::engine::Light>()], &[]).unwrap();
-    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-    assert_eq!(manifest::decode(&bytes[..len]).unwrap().sdk, 1);
+    let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[], &[info::<pe_sdk::engine::Light>()], &[]).unwrap();
+    assert_eq!(manifest::decode(&as_sdk(&bytes[..len], 1)).unwrap().sdk, 1);
+}
+
+/// An SDK 4 manifest of components only, as an older SDK wrote it: no `uses` count after the header.
+fn as_sdk(bytes: &[u8], sdk: u32) -> Vec<u8> {
+    let mut old = bytes[..20].to_vec();
+    old.extend_from_slice(&bytes[24..]);
+    old[8..12].copy_from_slice(&sdk.to_le_bytes());
+    old
 }
 
 /// Manifest v3 (SDK 3) adds three field lists after each binding's access, and a `prev` byte after each other-object
@@ -904,8 +910,9 @@ fn sdk_three_adds_field_lists_while_sdk_two_systems_bind_whole_components() {
     // other objects.
     let manifest = |sdk: u32, lists: &[u32], prev: Option<u8>| {
         let mut bytes = vec![0; 1024];
-        let len = pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[info::<pe_sdk::engine::Light>()], &[]).unwrap();
-        bytes[8..12].copy_from_slice(&sdk.to_le_bytes());
+        let len =
+            pe_sdk::manifest::encode(&mut bytes, 1, (0, 256), &[], &[info::<pe_sdk::engine::Light>()], &[]).unwrap();
+        let mut bytes = as_sdk(&bytes[..len], sdk);
         let mut tail = [0; 256];
         let mut w = Writer::new(&mut tail);
         w.u32(1);
@@ -925,7 +932,7 @@ fn sdk_three_adds_field_lists_while_sdk_two_systems_bind_whole_components() {
         }
         w.u32(0);
         let n = w.len;
-        bytes.truncate(len - 4);
+        bytes.truncate(bytes.len() - 4);
         bytes.extend_from_slice(&tail[..n]);
         manifest::decode(&bytes)
     };

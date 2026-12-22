@@ -364,18 +364,19 @@ fn the_flags_byte_decodes_both_bits_and_refuses_any_other() {
         emits: &[],
         creates: true,
         physics: true,
+        ..SystemInfo::EMPTY
     };
     let mut buf = [0u8; 256];
-    let len = encode(&mut buf, 0, (0, 16), &[], &[sys]).unwrap();
+    let len = encode(&mut buf, 0, (0, 16), &[], &[], &[sys]).unwrap();
     let m = pe_logic::manifest::decode(&buf[..len]).unwrap();
     assert!(m.systems[0].creates && m.systems[0].physics);
-    // magic, abi, sdk, addr, cap, component count, system count, then the name (u32 length and "s") and the stage.
-    let flags = 4 * 7 + 4 + 1 + 1;
+    // magic, abi, sdk, addr, cap, use count, component count, system count, then the name (u32 length and "s") and the stage.
+    let flags = 4 * 8 + 4 + 1 + 1;
     assert_eq!(buf[flags], 3);
     buf[flags] = 1;
     let m = pe_logic::manifest::decode(&buf[..len]).unwrap();
     assert!(m.systems[0].creates && !m.systems[0].physics, "a manifest from before physics decodes as it did");
-    buf[flags] = 4;
+    buf[flags] = 8;
     assert!(pe_logic::manifest::decode(&buf[..len]).is_err(), "an unknown bit refuses the manifest");
     let _ = Access::Read;
 }

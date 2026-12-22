@@ -38,7 +38,7 @@ const BATCH: (u32, u32) = (1 << 16, 1 << 12);
 
 fn bytes(components: &[pe_sdk::component::ComponentInfo]) -> Vec<u8> {
     let mut buf = vec![0u8; 4096];
-    let n = pe_sdk::manifest::encode(&mut buf, 1, BATCH, components, &[]).expect("it fits");
+    let n = pe_sdk::manifest::encode(&mut buf, 1, BATCH, &[], components, &[]).expect("it fits");
     buf.truncate(n);
     buf
 }
