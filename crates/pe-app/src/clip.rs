@@ -638,7 +638,9 @@ mod tests {
                 let mut again = vec![[0.0; 2]; whole.len() - from];
                 c.read(from as f64, 1.0, &mut again).unwrap_or_else(|e| panic!("{name} again from {from}: {e:?}"));
                 let off = again.iter().zip(&whole[from..]).map(|(a, b)| (a[0] - b[0]).abs()).fold(0f32, f32::max);
-                assert!(off < 1e-3, "{name} from {from}: off by {off}");
+                // AAC leaves some bands to the decoder to fill with noise, which is new each time.
+                let most = if name == "m4a" { 5e-3 } else { 1e-3 };
+                assert!(off < most, "{name} from {from}: off by {off}");
             }
         }
     }

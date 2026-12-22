@@ -112,21 +112,18 @@ fn hostile(what: &str, args: &[String]) -> Result<(), String> {
         // A name the test left with the desktop. The clipboard is kept there too, but that is the player's, so it is let be.
         #[cfg(windows)]
         "atom" => {
+            // Without it no name is found anywhere. Where it can't load, none is either.
+            let desktop = window_library().is_ok();
             let name: Vec<u16> = args[0].encode_utf16().chain([0]).collect();
             // SAFETY: a name that ends in 0.
             match unsafe { windows_sys::Win32::System::DataExchange::GlobalFindAtomW(name.as_ptr()) } {
-                0 => Err("no such name".into()),
+                0 => Err(format!("no such name (a desktop: {desktop})")),
                 _ => Ok(()),
             }
         }
         // The library for windows, which can't start where `win32k` doesn't answer.
         #[cfg(windows)]
-        "window" => {
-            let name: Vec<u16> = "user32.dll".encode_utf16().chain([0]).collect();
-            // SAFETY: a name that ends in 0. The library is Windows' own, and stays.
-            let h = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
-            if h.is_null() { Err(text(std::io::Error::last_os_error())) } else { Ok(()) }
-        }
+        "window" => window_library().map_err(text),
         // Threads are its own business.
         "threads" => {
             let t: Vec<_> = (0..4u64).map(|i| std::thread::Builder::new().spawn(move || i * i)).collect();
@@ -196,6 +193,15 @@ fn cores() -> usize {
         }
     }
     all
+}
+
+/// Loads Windows' library for windows. That is also what gives a program a desktop, and the names kept there.
+#[cfg(windows)]
+fn window_library() -> std::io::Result<()> {
+    let name: Vec<u16> = "user32.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a name that ends in 0. The library is Windows' own, and stays.
+    let h = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
+    if h.is_null() { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Standard input as the file it is, through a handle of its own: `ffmpeg` too makes one to read by, on Linux by the plain
@@ -456,6 +462,7 @@ fn no_desktop() {
     {
         refused(&["window"], &[WINDOWLESS]);
         use windows_sys::Win32::System::DataExchange::{GlobalAddAtomW, GlobalDeleteAtom};
+        window_library().expect("user32.dll");
         let name = format!("pe-sandbox-{}", std::process::id());
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: a name that ends in 0.
