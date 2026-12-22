@@ -68,6 +68,8 @@ pub struct DesktopConfig {
     /// The menus (render.md 8.2, `crate::menu`): aimed with the mouse, toggled with Tab. A left press that lands on a
     /// panel goes to it, not to the hand.
     pub ui: Option<Box<dyn crate::menu::Ui>>,
+    /// Whether to show [`MENU_HINT`] now; the UI's owner says when. `None`: never.
+    pub menu_hint: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The desktop's locomotion (L4b): sampled once a display frame from W A S D, Space and the look, for the
     /// simulation's move feed. `None`: nothing reads it (the demos).
     pub moves: Option<Arc<DesktopMoveFeed>>,
@@ -243,30 +245,40 @@ fn typed_keys(key: &Key, text: Option<&str>, repeat: bool, ctrl: bool, out: &mut
     }
 }
 
-/// The desktop controls (render.md 9), two lines at the bottom of the window: shown for [`HELP_S`] seconds of the
-/// world drawn with no status line up (a joiner's catch-up doesn't use them up), and whenever H is held.
+/// All the window has to say of its controls by itself (the user, 2026-12-22: "just whats needed to open the menu"), while
+/// [`DesktopConfig::menu_hint`] asks for it.
+pub const MENU_HINT: &str = "Tab: menu";
+/// The desktop controls (render.md 9), two lines at the bottom of the window while H is held.
 pub const HELP_LINES: [&str; 2] = [
     "Point: mouse  ·  Grab: hold the left button, let go to throw  ·  While holding, nearer / farther: wheel  ·  Push: Shift",
-    "Look: right-drag  ·  Move: W A S D, Space up, C down  ·  Roll: Q / E  ·  Strike: F + drag down  ·  Hold H to show these again",
+    "Look: right-drag  ·  Move: W A S D, Space up, C down  ·  Roll: Q / E  ·  Strike: F + drag down  ·  Menu: Tab",
 ];
 /// The controls' second line in a world with a body for the player (L4b): the keys walk it.
-pub const HELP_WALK: &str = "Look: right-drag  ·  Walk: W A S D  ·  Jump: Space  ·  Roll: Q / E  ·  Strike: F + drag down  ·  Hold H to show these again";
-pub const HELP_S: f64 = 30.0;
-/// The controls' fade at the end of [`HELP_S`], seconds.
-const HELP_FADE_S: f64 = 1.0;
+pub const HELP_WALK: &str =
+    "Look: right-drag  ·  Walk: W A S D  ·  Jump: Space  ·  Roll: Q / E  ·  Strike: F + drag down  ·  Menu: Tab";
 
-/// The lines the window shows over the scene, top first: the status line, the controls (walking ones when `walk`),
-/// then the notices.
-pub fn window_lines(status: Option<&str>, help_alpha: f32, walk: bool, notices: &[Line]) -> Vec<Line> {
-    let status = status.map(|t| Line { text: t.to_string(), alpha: 1.0 });
-    let lines = if walk { [HELP_LINES[0], HELP_WALK] } else { HELP_LINES };
-    let help = (help_alpha > 0.0).then(|| lines.map(|t| Line { text: t.to_string(), alpha: help_alpha }));
-    status.into_iter().chain(help.into_iter().flatten()).chain(notices.iter().cloned()).collect()
+/// What the window says of its controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Help {
+    Nothing,
+    /// [`MENU_HINT`].
+    Menu,
+    /// All of them, H being held; the walking ones when `walk`.
+    All {
+        walk: bool,
+    },
 }
 
-/// The controls' alpha after `shown_s` seconds of them shown, H held or not.
-pub fn help_alpha(shown_s: f64, held: bool) -> f32 {
-    if held { 1.0 } else { ((HELP_S - shown_s) / HELP_FADE_S).clamp(0.0, 1.0) as f32 }
+/// The lines the window shows over the scene, top first: the status line, the controls, then the notices.
+pub fn window_lines(status: Option<&str>, help: Help, notices: &[Line]) -> Vec<Line> {
+    let line = |t: &str| Line { text: t.to_string(), alpha: 1.0 };
+    let help: &[&str] = match help {
+        Help::Nothing => &[],
+        Help::Menu => &[MENU_HINT],
+        Help::All { walk: false } => &HELP_LINES,
+        Help::All { walk: true } => &[HELP_LINES[0], HELP_WALK],
+    };
+    status.into_iter().chain(help.iter().copied()).map(line).chain(notices.iter().cloned()).collect()
 }
 
 /// The text size for `lines` in a window `width` pixels wide: [`window_text_px`]'s, smaller if the widest line would
@@ -319,8 +331,6 @@ pub struct DesktopView {
     held: Option<Target>,
     /// The notices strip's image (render.md 8.1).
     strip: StripCache,
-    /// Seconds of the controls shown with no status line up ([`HELP_S`]).
-    help_shown_s: f64,
     report: DesktopReport,
     /// The demo recorder, with `PE_RECORD_DIR` set (recorder.rs).
     recorder: Option<crate::recorder::Recorder>,
@@ -470,7 +480,6 @@ impl DesktopView {
             targets: Vec::new(),
             held: None,
             strip: StripCache::default(),
-            help_shown_s: 0.0,
             report,
             recorder: crate::recorder::Recorder::from_env(),
         })
@@ -681,15 +690,14 @@ impl DesktopView {
         };
 
         let Some(mut frame) = self.cfg.presenter.frame_batch(&batch, &local, &[camera]) else { return };
-        if frame.status.is_none() {
-            self.help_shown_s += dt;
-        }
-        let lines = window_lines(
-            frame.status.as_deref(),
-            help_alpha(self.help_shown_s, self.pointer.help),
-            walking,
-            &frame.notices,
-        );
+        let help = if self.pointer.help {
+            Help::All { walk: walking }
+        } else if self.cfg.menu_hint.as_ref().is_some_and(|h| h.load(std::sync::atomic::Ordering::Relaxed)) {
+            Help::Menu
+        } else {
+            Help::Nothing
+        };
+        let lines = window_lines(frame.status.as_deref(), help, &frame.notices);
         // The menu first, then the status, help and notices strip, so an open menu never hides a notice (render.md 8.2).
         if let Some(o) = ui_out {
             frame.scene.overlays.splice(0..0, o.overlays);
@@ -988,30 +996,25 @@ mod tests {
         assert_eq!(out, want);
     }
 
+    /// (The user, 2026-12-22: "minimize it to just whats needed to open the menu") Only the menu's key shows by itself; H
+    /// shows them all, the menu's among them.
     #[test]
     fn the_window_shows_the_status_then_the_controls_then_the_notices() {
         let notice = [Line { text: "Out of reach.".into(), alpha: 0.5 }];
         let texts = |l: Vec<Line>| l.into_iter().map(|l| l.text).collect::<Vec<_>>();
-        let all = window_lines(Some("Joining: catching up…"), 1.0, false, &notice);
-        assert_eq!(texts(all), ["Joining: catching up…", HELP_LINES[0], HELP_LINES[1], "Out of reach."]);
-        assert_eq!(texts(window_lines(None, 1.0, true, &[])), [HELP_LINES[0], HELP_WALK], "walking: the walk keys");
-        assert_eq!(texts(window_lines(None, 0.0, false, &notice)), ["Out of reach."], "the controls gone");
-        assert!(window_lines(None, 0.0, true, &[]).is_empty());
-    }
-
-    #[test]
-    fn the_controls_show_for_their_time_then_fade_and_come_back_with_h() {
-        assert_eq!(help_alpha(0.0, false), 1.0);
-        assert_eq!(help_alpha(HELP_S - HELP_FADE_S, false), 1.0);
-        assert!((help_alpha(HELP_S - HELP_FADE_S / 2.0, false) - 0.5).abs() < 1e-6, "fading");
-        assert_eq!(help_alpha(HELP_S, false), 0.0);
-        assert_eq!(help_alpha(1e6, true), 1.0, "H held");
+        let hint = window_lines(Some("Joining: catching up…"), Help::Menu, &notice);
+        assert_eq!(texts(hint), ["Joining: catching up…", "Tab: menu", "Out of reach."]);
+        assert_eq!(texts(window_lines(None, Help::All { walk: false }, &[])), HELP_LINES);
+        assert_eq!(texts(window_lines(None, Help::All { walk: true }, &[])), [HELP_LINES[0], HELP_WALK], "walking");
+        assert!([HELP_LINES[1], HELP_WALK].iter().all(|l| l.ends_with("Menu: Tab")));
+        assert_eq!(texts(window_lines(None, Help::Nothing, &notice)), ["Out of reach."], "the hint gone");
+        assert!(window_lines(None, Help::Nothing, &[]).is_empty());
     }
 
     #[test]
     fn the_controls_fit_a_narrow_window() {
-        let mut lines = window_lines(None, 1.0, false, &[]);
-        lines.extend(window_lines(None, 1.0, true, &[]));
+        let mut lines = window_lines(None, Help::All { walk: false }, &[]);
+        lines.extend(window_lines(None, Help::All { walk: true }, &[]));
         let wide = [3840, 1080];
         assert_eq!(fitted_text_px(&lines, wide), window_text_px(1080), "room to spare: the usual size");
         assert_eq!(fitted_text_px(&lines, [1280, 720]), window_text_px(720), "pe-app's window: the usual size");

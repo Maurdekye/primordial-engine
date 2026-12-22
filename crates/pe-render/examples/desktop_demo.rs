@@ -146,6 +146,7 @@ fn main() {
         // An optional second argument: write the window's own frame at 5 s to this PNG.
         captures: None,
         ui: None,
+        menu_hint: None,
         moves: None,
         walk: Default::default(),
         on_frame: None,

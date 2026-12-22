@@ -90,6 +90,8 @@ const KEYS: &[(&str, Kind)] = &[
     // VR program's OpenXR manifest; empty means the PC's own default.
     (crate::launch::AGENTS, Kind::Bool(crate::launch::AGENTS_BY_DEFAULT)),
     (crate::launch::RUNTIME, Kind::Text),
+    // The player opened the menu in the window once, so it no longer says how.
+    (crate::launch::MENU_KNOWN, Kind::Bool(false)),
     // Microphone gain before the encoder, in dB.
     ("voice.mic_gain_db", Kind::Int { default: 0, min: -20, max: 20 }),
     // Automatic gain control on the mic: a quiet speaker is brought up to a common level, a loud one down.

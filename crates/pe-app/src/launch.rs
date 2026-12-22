@@ -30,6 +30,7 @@ pub const AGENTS_SAYS: &str = "Lets AI programs on this PC act in the game as yo
 /// The settings' keys.
 pub const AGENTS: &str = "game.agents";
 pub const RUNTIME: &str = "vr.runtime";
+pub const MENU_KNOWN: &str = "menu.known";
 pub const SOUND_ON: &str = "sound.on";
 pub const SOUND_VOLUME: &str = "sound.volume";
 
@@ -72,6 +73,8 @@ struct Inner {
     agents_now: AtomicBool,
     /// Frames drawn, up to [`WORKING`].
     drawn: AtomicU32,
+    /// The window says how to open the menu now ([`Launch::at_window`]).
+    menu_hint: Arc<AtomicBool>,
 }
 
 /// What a start knows that the menu shows.
@@ -102,6 +105,7 @@ impl Launch {
             headset: AtomicBool::new(false),
             agents_now,
             drawn: AtomicU32::new(0),
+            menu_hint: Default::default(),
         }))
     }
 
@@ -141,8 +145,16 @@ impl Launch {
         self.name_of(Path::new(setting)).map_or_else(|| "a program that isn't on this PC now".into(), str::to_owned)
     }
 
-    /// The headset or the desktop, and which VR program.
+    /// The headset or the desktop, and which VR program; at the window, where its keys are listed.
     pub fn display(&self) -> Group {
+        let mut g = self.displays();
+        if !self.headset() {
+            g.lines.push("Hold H to see all the keys".into());
+        }
+        g
+    }
+
+    fn displays(&self) -> Group {
         let (now, other) =
             if self.headset() { ("in the headset", "on the desktop") } else { ("on the desktop", "in VR") };
         let mut g = Group {
@@ -328,6 +340,25 @@ impl Launch {
         }
     }
 
+    /// The window's flag for its line on how to open the menu.
+    pub fn menu_hint(&self) -> Arc<AtomicBool> {
+        self.0.menu_hint.clone()
+    }
+
+    /// A frame of the window, its menu `open` or not, `by_hand` if the player has just opened it. The window says how to
+    /// open a closed menu until the player has done so once on this PC (the user, 2026-12-22). An opening in the headset
+    /// doesn't count, as it shows nobody the key.
+    pub fn at_window(&self, open: bool, by_hand: bool) {
+        let known = || self.settings().get_bool(MENU_KNOWN) == Some(true);
+        if by_hand
+            && !known()
+            && let Err(e) = self.settings().set(MENU_KNOWN, SettingValue::Bool(true))
+        {
+            crate::err!("menu: couldn't keep that it was opened once ({e})");
+        }
+        self.0.menu_hint.store(!open && !known(), Ordering::Relaxed);
+    }
+
     /// The game got past opening VR, one way or the other: the mark goes.
     pub fn opened(&self) {
         if let Some(d) = &self.0.start.dir {
@@ -447,6 +478,33 @@ mod tests {
 
     fn labels(g: &Group) -> Vec<(u32, &str, bool)> {
         g.buttons.iter().map(|b| (b.id, b.label.as_str(), b.enabled)).collect()
+    }
+
+    /// (The user, 2026-12-22: "hide it after the first time the menu's opened") The window says how to open the closed
+    /// menu until it was opened by hand once, also after a restart; not while it's open, nor for one that opened by
+    /// itself. Red with the opening not kept.
+    #[test]
+    fn the_window_says_how_to_open_the_menu_until_it_was_opened_once() {
+        let dir = temp("menu-hint");
+        let l = launch(&dir, true);
+        let hint = l.menu_hint();
+        let at = |l: &Launch, open, by_hand| {
+            l.at_window(open, by_hand);
+            l.menu_hint().load(Ordering::Relaxed)
+        };
+        assert!(!hint.load(Ordering::Relaxed), "nothing before the window's first frame");
+        assert!(at(&l, false, false));
+        assert!(!at(&l, true, false), "open by itself: a joiner's start");
+        assert!(at(&l, false, false), "which taught no key");
+        assert!(at(&launch(&dir, true), false, false), "the next start still says it");
+        assert!(!at(&l, true, true));
+        assert!(!at(&l, false, false), "opened once, then closed");
+        assert!(!hint.load(Ordering::Relaxed), "the window reads the same flag");
+        assert!(!at(&launch(&dir, true), false, false), "for good on this PC");
+        assert_eq!(l.display().lines.last().map(String::as_str), Some("Hold H to see all the keys"));
+        l.set_headset(true);
+        assert!(l.display().lines.iter().all(|x| !x.contains("Hold H")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The restart offers the other display than the one the player is at.

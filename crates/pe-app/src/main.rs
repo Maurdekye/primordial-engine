@@ -1381,6 +1381,7 @@ fn main() {
         // The menu, if VR didn't take it (a run in the window, or VR that ended), with the frame-rate counter at the top
         // of the window (pe_app::fps), menu or not.
         ui: with_fps(menu_seed.take().map(|s| s.ui(&console)), &data_dir, &status),
+        menu_hint: Some(launch.menu_hint()),
         moves: Some(desktop_moves),
         walk: Default::default(),
         on_frame: Some(pe_app::local_scripts::display_frame),

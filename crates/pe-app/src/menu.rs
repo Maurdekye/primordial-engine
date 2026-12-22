@@ -1421,6 +1421,9 @@ impl Ui for Menu {
         if input.toggled {
             self.toggle();
         }
+        if let Some(l) = self.host.launch().filter(|_| !input.draw_rays) {
+            l.at_window(self.open, input.toggled && self.open);
+        }
         // (E2) The dash closes as an Enter's fog begins to: fog doesn't hide it (render.md 6). Opened again, it offers
         // Cancel.
         let step = self.host.sessions().and_then(|v| v.step);

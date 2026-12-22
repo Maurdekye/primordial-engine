@@ -1027,8 +1027,10 @@ B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the
   of 2026-11-20: with bounding spheres and hits at 0, the floor's 2.87 m sphere held the eye at every spawn slot and
   pinned the hand 0.2 m in front of the camera; pe-render's tests/desktop_hit.rs checks it in M1's pit.]
 - **On screen** (the same session: the user couldn't tell what the controls were): two lines at the bottom of the
-  window list the controls for the first 30 s of the world drawn with no status line up, then fade; holding H shows
-  them again. Their text shrinks to fit a narrow window. Above them, pe-app's status line (`Presenter::set_status`):
+  window list the controls while H is held. By itself the window shows only "Tab: menu", while the menu is closed and
+  until the player has opened it in the window once on this PC (the user, 2026-12-22: "minimize it to just whats needed
+  to open the menu, and hide it after the first time the menu's opened"; `DesktopConfig::menu_hint`, kept as pe-app's
+  setting `menu.known`). The menu's Display page says that H shows the rest. Their text shrinks to fit a narrow window. Above them, pe-app's status line (`Presenter::set_status`):
   "Joining: catching up…" from a join's start until the joiner's replica first reaches the present. The notices stay
   below (section 8.1).
 
