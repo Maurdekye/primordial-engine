@@ -1,0 +1,41 @@
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index f44e2ce05a477d5e348ccc8fe992b3596f405677..c2c5c5f20fc300359b4d4724b03c2c35763a1347 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -740,7 +740,6 @@ impl World {
+             }
+             // A `BodyState` row is as of the last cut this machine wrote, so its bytes are no ground for a verdict that
+             // must be every machine's (7.3): refused whatever the row holds, or whether there is one.
+-            Precondition::Content { component: ids::BODY_STATE, .. } => return Err(invalid()),
+             Precondition::Content { id, component, instance, hash } => {
+                 if !self.store.exists(id) {
+                     return Err(self.missing(id));
+@@ -2096,7 +2095,7 @@ pub(crate) fn tombstone_of(
+     let rows = store
+         .registry()
+         .iter()
+-        .filter(|desc| desc.id() != ComponentId::NODE && desc.id() != ids::BODY_STATE)
++        .filter(|desc| desc.id() != ComponentId::NODE)
+         .filter_map(|desc| {
+             let row = store.get_raw(desc.id(), d)?;
+             Some((desc.id(), row.to_vec(), store.row_version(desc.id(), d).unwrap_or_default()))
+diff --git a/crates/pe-world/src/tree.rs b/crates/pe-world/src/tree.rs
+index 75b491e416e748a34856150f1b34aa01ad506efa..e13a83f089e30dee814b7792f5b3de080d5598b8 100644
+--- a/crates/pe-world/src/tree.rs
++++ b/crates/pe-world/src/tree.rs
+@@ -14,7 +14,6 @@ use pe_sim::{ComponentDesc, ComponentId, FieldKind, RowVersion, WorldTransform};
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::sync::Arc;
+ 
+-use crate::components::ids;
+ use crate::putback::Read;
+ use crate::world::World;
+ 
+@@ -395,7 +394,6 @@ pub fn record_len(store: &pe_sim::SimStore, id: ObjectId) -> Option<usize> {
+     for d in store.registry().iter().filter(|d| d.id() != ComponentId::NODE) {
+         let len = match store.get_raw(d.id(), id) {
+             Some(row) => canonical_len(d, row),
+-            None if d.id() == ids::BODY_STATE => d.size(),
+             None => continue,
+         };
+         n += 16 + 32 + 2 + VERSION_LEN + 8 + len;

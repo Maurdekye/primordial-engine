@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index b840502a30d28be8d1471a4436cb4e1ad2ef8880..272140ce3e3bd81e740b692f612eab59dd412e21 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -5770,7 +5770,7 @@ impl Node {
+             // below that base and have the game fetch the history back to the kick. Once a history fetch has based it lower,
+             // the old game's work above the new base is missing here, and it asks like any other (@design-reviewer).
+             let own = h.author == self.me;
+-            let as_admitted = self.own_return.is_none() && self.base >= self.first_base;
++            let as_admitted = self.own_return.is_none(); let _ = &self.first_base;
+             if own && (as_admitted || self.own_signed().any(|(k, _, _)| k == key))
+                 || !self.cfg.members.contains(&h.author)
+             {

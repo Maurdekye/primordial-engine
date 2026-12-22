@@ -1,0 +1,12 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 62a50dd461b8257769f41e1127d56ebe0c7761c3..aa761492cc3ddc578aaca07538f444953484fb7e 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -6458,7 +6458,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         // `at_least` is still answered below: what I lack comes in, so it's no final refusal.
+         let bound = match self.image_bound(at_or_below) {
+             Some(bound) => bound,
+-            None if least > Frame(0) => Frame(0),
+             None => return Err(HoldAt::Nothing),
+         };
+         // (design-reviewer's M1) `NotYet` first: it needs only the bound and `at_least`, not the set's fold, so an ask

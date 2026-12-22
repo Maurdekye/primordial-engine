@@ -1,0 +1,511 @@
+//! Pictures other players bring in, and the faces of the files in the world, as this machine draws them
+//! (@ticket:primordial-engine/in-world-file-sharing-with-files-shown-as-icons-i; pe-render's faces.rs). Display only:
+//! nothing here is simulated, agreed or sent.
+//!
+//! - **A thread of its own** ([`Faces`]) reads and decodes, so neither the frame nor the simulation waits for a picture.
+//! - **A hostile file costs at most its own picture:** its size is checked before anything is allocated for it, it has
+//!   [`LONGEST`] to decode, and a decoder that panics leaves a notice saying the picture can't be shown.
+//! - **The decoders are safe Rust** (the coordinator's rule, 2026-12-22: a decoder with C or `unsafe` code belongs in the
+//!   video decoder's sandbox): no `unsafe` in what reads a file's format. What is left is in arithmetic and checksums
+//!   (docs/untrusted-media.md lists them).
+//! - **Memory:** pictures are kept while something draws them, at up to [`MAX_SIDE`] a side while together they take less
+//!   than [`ROOM`], and at [`SMALL_SIDE`] past that.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use image::metadata::Orientation;
+use image::{DynamicImage, GrayImage, ImageDecoder, ImageReader, Limits, RgbImage};
+use pe_render::faces::{CardIcon, FaceImage, FaceSource, card, notice};
+use pe_seams::{BlobRef, Face, FileKind, Shows};
+use pe_world::BlobStore;
+use pe_world::file::{MAX_FILE, Manifest};
+
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+
+use crate::hidden::Hidden;
+use crate::look::MeshStore;
+
+/// The most pixels a picture may have: a 64 megapixel photograph.
+pub const MAX_PIXELS: u64 = 64_000_000;
+/// The longest side a JPEG may say it has: its format's own.
+const MOST_A_SIDE: usize = 65_535;
+/// The longest one picture may take to decode [I]: many times what the largest honest one needs.
+const LONGEST: Duration = Duration::from_secs(20);
+/// The longest side a picture is drawn with, pixels.
+pub const MAX_SIDE: u32 = 2048;
+/// The longest side while [`ROOM`] is taken.
+pub const SMALL_SIDE: u32 = 512;
+/// The memory pictures take before new ones are kept small, bytes; as much again on the graphics card.
+const ROOM: usize = 256 << 20;
+/// How often a file still arriving is looked at again.
+const AGAIN: Duration = Duration::from_millis(500);
+/// How long an image is kept that nothing asks for.
+const KEEP: Duration = Duration::from_secs(10);
+
+/// The file, as the decoders read it: past `until` every read fails, so none decodes for ever.
+struct Timed<'a> {
+    file: Cursor<&'a [u8]>,
+    until: Instant,
+}
+
+impl Timed<'_> {
+    fn check(&self) -> io::Result<()> {
+        if Instant::now() > self.until { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        self.file.read(out)
+    }
+}
+
+impl BufRead for Timed<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.check()?;
+        self.file.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.file.consume(n);
+    }
+}
+
+impl Seek for Timed<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// A picture file, ready to decode, its pixels counted first.
+enum Opened<'a> {
+    Jpeg(Box<JpegDecoder<Timed<'a>>>),
+    Other(Box<dyn ImageDecoder + 'a>),
+}
+
+impl<'a> Opened<'a> {
+    /// It, its width and height as they lie in the file, and how it is turned to be seen.
+    fn new(file: &'a [u8]) -> Result<(Opened<'a>, [u32; 2], Orientation), String> {
+        let timed = Timed { file: Cursor::new(file), until: Instant::now() + LONGEST };
+        if file.starts_with(b"\xff\xd8\xff") {
+            // JPEG by zune-jpeg itself, not through `image`: that one turns on its fast paths, which aren't safe Rust.
+            let options = DecoderOptions::default().set_strict_mode(false).set_use_unsafe(false);
+            let options = options.set_max_width(MOST_A_SIDE).set_max_height(MOST_A_SIDE);
+            let mut d = JpegDecoder::new_with_options(timed, options);
+            d.decode_headers().map_err(|e| e.to_string())?;
+            let (w, h) = d.dimensions().ok_or("it has no size")?;
+            let size = counted(w as u32, h as u32)?;
+            let turned = d.exif().and_then(|e| Orientation::from_exif_chunk(e));
+            // Grey stays grey; everything else as red, green and blue. A progressive one goes over the picture once for each
+            // of its scans, which a hostile file has many of: fewer for a larger picture.
+            let to = if d.input_colorspace() == Some(ColorSpace::Luma) { ColorSpace::Luma } else { ColorSpace::RGB };
+            let scans = (MAX_PIXELS * 10 / (w as u64 * h as u64)).clamp(10, 100) as usize;
+            d.set_options(options.jpeg_set_out_colorspace(to).jpeg_set_max_scans(scans));
+            return Ok((Opened::Jpeg(Box::new(d)), size, turned.unwrap_or(Orientation::NoTransforms)));
+        }
+        let mut r = ImageReader::new(timed).with_guessed_format().map_err(|e| e.to_string())?;
+        // For what the decoder itself allocates; the picture it gives isn't in it, and is counted below.
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(MAX_PIXELS * 6);
+        r.limits(limits);
+        let mut d = r.into_decoder().map_err(|e| e.to_string())?;
+        let (w, h) = d.dimensions();
+        let size = counted(w, h)?;
+        // At most the largest picture at four bytes a pixel: one with 16 bits a colour takes eight.
+        if d.total_bytes() > MAX_PIXELS * 4 {
+            return Err(format!("{w} x {h} pixels take too much memory"));
+        }
+        let turned = d.orientation().unwrap_or(Orientation::NoTransforms);
+        Ok((Opened::Other(Box::new(d)), size, turned))
+    }
+
+    fn decode(self, [w, h]: [u32; 2]) -> Result<DynamicImage, String> {
+        match self {
+            Opened::Jpeg(mut d) => {
+                let grey = d.options().jpeg_get_out_colorspace() == ColorSpace::Luma;
+                let px = d.decode().map_err(|e| e.to_string())?;
+                let image = if grey {
+                    GrayImage::from_raw(w, h, px).map(DynamicImage::ImageLuma8)
+                } else {
+                    RgbImage::from_raw(w, h, px).map(DynamicImage::ImageRgb8)
+                };
+                image.ok_or_else(|| "it breaks off".into())
+            }
+            Opened::Other(d) => DynamicImage::from_decoder(d).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+fn counted(w: u32, h: u32) -> Result<[u32; 2], String> {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(format!("{w} x {h} pixels, past {} megapixels", MAX_PIXELS / 1_000_000));
+    }
+    Ok([w, h])
+}
+
+/// A picture file's width and height as it is meant to be seen, or why it isn't one this build shows.
+pub fn size(file: &[u8]) -> Result<[u32; 2], String> {
+    contained(|| {
+        let (_, [w, h], turned) = Opened::new(file)?;
+        use Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
+        Ok(if matches!(turned, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH) { [h, w] } else { [w, h] })
+    })
+}
+
+/// A picture file decoded the right way up, at most `max_side` a side. Of an animation, its first frame. A colour profile in
+/// it isn't applied: the code that would do it (moxcms) isn't safe Rust, and no one has read it.
+pub fn decode(file: &[u8], max_side: u32) -> Result<FaceImage, String> {
+    contained(|| {
+        let (d, size, turned) = Opened::new(file)?;
+        let mut i = d.decode(size)?;
+        i.apply_orientation(turned);
+        let (w, h) = (i.width(), i.height());
+        FaceImage::new(w, h, i.into_rgba8().into_raw(), max_side).ok_or_else(|| "it is empty".into())
+    })
+}
+
+/// Runs a decoder on a file someone sent: a panic in it is this file's failure.
+fn contained<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("its decoder failed".into()))
+}
+
+/// The faces of the world being drawn, for the renderer: a [`FaceSource`] over the followed world's blobs.
+pub struct Faces {
+    made: Arc<Mutex<BTreeMap<Shows, Made>>>,
+    ask: Sender<Face>,
+    /// Whose are left blank.
+    hidden: Hidden,
+}
+
+struct Made {
+    image: Option<Arc<FaceImage>>,
+    /// How much of its file it was made with, bytes.
+    had: Option<u64>,
+    /// When to look at its file again; `None` while it is asked for, and once it is as it stays.
+    again: Option<Instant>,
+    asked: Instant,
+}
+
+impl Faces {
+    /// Reads from the world `store` follows, on a thread that ends with this.
+    pub fn new(store: MeshStore, hidden: Hidden) -> Faces {
+        let (ask, asks) = channel();
+        let made: Arc<Mutex<BTreeMap<Shows, Made>>> = Arc::default();
+        let m = made.clone();
+        let started = std::thread::Builder::new().name("pe-faces".into()).spawn(move || work(&store, &m, &asks));
+        if let Err(e) = started {
+            crate::err!("pictures and file cards can't be drawn: no thread for them ({e})");
+        }
+        Faces { made, ask, hidden }
+    }
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl FaceSource for Faces {
+    fn face(&self, face: &Face) -> Option<Arc<FaceImage>> {
+        if self.hidden.hides(&face.by) {
+            return None;
+        }
+        let now = Instant::now();
+        let mut made = locked(&self.made);
+        let Some(m) = made.get_mut(&face.shows) else {
+            // A card pressed to play or pause is another image: the one it had stands until the new one is made.
+            let same = std::mem::discriminant(&face.shows);
+            let old = made.iter().find(|(s, m)| {
+                m.image.is_some() && s.file() == face.shows.file() && std::mem::discriminant(*s) == same
+            });
+            let image = old.and_then(|(_, m)| m.image.clone());
+            if self.ask.send(face.clone()).is_ok() {
+                made.insert(face.shows.clone(), Made { image: image.clone(), had: None, again: None, asked: now });
+            }
+            return image;
+        };
+        m.asked = now;
+        if m.again.is_some_and(|t| now >= t) && self.ask.send(face.clone()).is_ok() {
+            m.again = None;
+        }
+        m.image.clone()
+    }
+}
+
+fn work(store: &MeshStore, made: &Mutex<BTreeMap<Shows, Made>>, asks: &Receiver<Face>) {
+    while let Ok(face) = asks.recv() {
+        let now = Instant::now();
+        let (had, taken) = {
+            let mut made = locked(made);
+            made.retain(|s, m| *s == face.shows || now.saturating_duration_since(m.asked) < KEEP);
+            let taken: usize = made.values().filter_map(|m| m.image.as_ref()).map(|i| i.bytes()).sum();
+            (made.get(&face.shows).and_then(|m| m.had), taken)
+        };
+        let max_side = if taken < ROOM { MAX_SIDE } else { SMALL_SIDE };
+        let new = store.store().map_or(Look::Same, |s| look(&face, &s, had, max_side));
+        let mut made = locked(made);
+        let Some(m) = made.get_mut(&face.shows) else { continue };
+        let again = Some(now + AGAIN);
+        match new {
+            Look::Same => m.again = again,
+            Look::Part(image, had) => (m.image, m.had, m.again) = (Some(Arc::new(image)), Some(had), again),
+            Look::Whole(image) => (m.image, m.had, m.again) = (Some(Arc::new(image)), None, None),
+        }
+    }
+}
+
+/// What a face is now.
+enum Look {
+    /// As it was: no more of its file has come.
+    Same,
+    /// Waiting for the rest of its file, of which this machine has so many bytes.
+    Part(FaceImage, u64),
+    Whole(FaceImage),
+}
+
+/// Makes `face`'s image from what `store` holds, unless it was made with the same `had` bytes of its file.
+fn look(face: &Face, store: &BlobStore, had: Option<u64>, max_side: u32) -> Look {
+    let of = |file: &BlobRef| store.get_by_hash(&file.0.0).and_then(|m| Manifest::decode(&m, MAX_FILE));
+    // How much of it is here, and how much there is, once its manifest is.
+    let (file, len) = match &face.shows {
+        Shows::Picture { file, .. } => (file, None),
+        Shows::Card { file, len, .. } => (file, Some(*len)),
+    };
+    let manifest = of(file);
+    let held = manifest.as_ref().map_or(0, |m| m.held(store));
+    let len = manifest.as_ref().map(Manifest::len).or(len);
+    let whole = len == Some(held);
+    if !whole && had == Some(held) {
+        return Look::Same;
+    }
+    let part = len.filter(|&l| l > 0).map_or(0.0, |l| (held as f64 / l as f64) as f32);
+    let image = match &face.shows {
+        Shows::Card { kind, name, len, playing, .. } => {
+            let icon = match kind {
+                FileKind::Other => CardIcon::File,
+                FileKind::Picture => CardIcon::Picture,
+                FileKind::Sound => CardIcon::Sound,
+                FileKind::Video => CardIcon::Video,
+            };
+            card(icon, name, &bytes_text(*len), (!whole).then_some(part), *playing)
+        }
+        Shows::Picture { .. } if !whole => notice(face.size, "Downloading...", Some(part)),
+        Shows::Picture { .. } => {
+            let mut bytes = Vec::with_capacity(held as usize);
+            let read = manifest.map(|m| m.write_to(store, &mut bytes));
+            let image = match read {
+                Some(Ok(())) => decode(&bytes, max_side),
+                _ => Err("its parts can't be read back".into()),
+            };
+            image.unwrap_or_else(|e| {
+                crate::out!("a picture can't be shown: {e}");
+                notice(face.size, "This picture can't be shown", None)
+            })
+        }
+    };
+    if whole { Look::Whole(image) } else { Look::Part(image, held) }
+}
+
+/// A file's size as people say it.
+fn bytes_text(len: u64) -> String {
+    const MB: f64 = (1 << 20) as f64;
+    match len {
+        0..1024 => format!("{len} bytes"),
+        1024..1_048_576 => format!("{} KB", len.div_ceil(1024)),
+        _ if len as f64 >= 100.0 * MB => format!("{:.0} MB", len as f64 / MB),
+        _ => format!("{:.1} MB", len as f64 / MB),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use pe_world::file::{CHUNK, take_in};
+
+    /// A `w` x `h` PNG, red on its left half and blue on its right.
+    pub(crate) fn png(w: u32, h: u32) -> Vec<u8> {
+        let i = image::RgbImage::from_fn(w, h, |x, _| image::Rgb(if x < w / 2 { [255, 0, 0] } else { [0, 0, 255] }));
+        let mut out = std::io::Cursor::new(Vec::new());
+        i.write_to(&mut out, image::ImageFormat::Png).expect("encoded");
+        out.into_inner()
+    }
+
+    fn pixel(i: &FaceImage, x: u32, y: u32) -> [u8; 4] {
+        let k = ((y * i.width + x) * 4) as usize;
+        i.rgba()[k..k + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn a_picture_is_read_at_its_size_and_scaled_to_fit() {
+        let f = png(300, 100);
+        assert_eq!(size(&f), Ok([300, 100]));
+        let i = decode(&f, 2048).unwrap();
+        assert_eq!((i.width, i.height), (300, 100));
+        assert_eq!((pixel(&i, 0, 50), pixel(&i, 299, 50)), ([255, 0, 0, 255], [0, 0, 255, 255]));
+        let i = decode(&f, 100).unwrap();
+        assert_eq!((i.width, i.height), (75, 25));
+    }
+
+    /// 64 x 32, red on its left half and blue on its right, and the same as a progressive file; 16 x 16 in one grey.
+    const HALVES: &[u8] = include_bytes!("../testdata/halves.jpg");
+    const PROGRESSIVE: &[u8] = include_bytes!("../testdata/halves-progressive.jpg");
+    const GREY: &[u8] = include_bytes!("../testdata/grey.jpg");
+
+    #[test]
+    fn jpegs_are_read_plain_progressive_and_grey() {
+        for f in [HALVES, PROGRESSIVE] {
+            let i = decode(f, 2048).unwrap();
+            assert_eq!((i.width, i.height), (64, 32));
+            let (l, r) = (pixel(&i, 8, 16), pixel(&i, 56, 16));
+            assert!(l[0] > 230 && l[2] < 30 && r[2] > 230 && r[0] < 30, "{l:?} {r:?}");
+        }
+        let p = pixel(&decode(GREY, 2048).unwrap(), 8, 8);
+        assert!(p[0].abs_diff(180) <= 3 && p[0] == p[1] && p[1] == p[2] && p[3] == 255, "{p:?}");
+    }
+
+    /// A file that says its colours are another space's (cICP: BT.2020 and PQ) gives them as they are: moxcms, which would
+    /// change them, isn't called.
+    #[test]
+    fn a_colour_profile_isn_t_applied() {
+        let plain = png(8, 8);
+        let mut chunk = b"cICP\x09\x10\x00\x01".to_vec();
+        let crc = crc32(&chunk);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        let mut f = plain.clone();
+        // After the signature (8 bytes) and the header chunk (25).
+        f.splice(33..33, [&4u32.to_be_bytes()[..], &chunk].concat());
+        assert_eq!(decode(&f, 64).unwrap(), decode(&plain, 64).unwrap());
+    }
+
+    /// Past its time a file gives nothing more.
+    #[test]
+    fn a_read_past_its_time_fails() {
+        let mut t = Timed { file: Cursor::new(b"abc"), until: Instant::now() - Duration::from_millis(1) };
+        assert_eq!(t.read(&mut [0; 2]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(t.fill_buf().is_err());
+    }
+
+    /// A phone's photograph lies on its side in the file and says so.
+    #[test]
+    fn a_turned_photograph_stands_up() {
+        let mut f = HALVES.to_vec();
+        // Orientation 6 in an APP1 segment after the start marker: turn it a quarter clockwise.
+        let mut tiff = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec();
+        let mut app1 = vec![0xff, 0xe1];
+        app1.extend_from_slice(&(tiff.len() as u16 + 2).to_be_bytes());
+        app1.append(&mut tiff);
+        f.splice(2..2, app1);
+        assert_eq!(size(&f), Ok([32, 64]));
+        let i = decode(&f, 2048).unwrap();
+        assert_eq!((i.width, i.height), (32, 64));
+        let (top, foot) = (pixel(&i, 16, 8), pixel(&i, 16, 56));
+        assert!(top[0] > 200 && top[2] < 60 && foot[2] > 200 && foot[0] < 60, "{top:?} {foot:?}");
+    }
+
+    #[test]
+    fn what_isn_t_a_picture_is_refused_before_it_costs_memory() {
+        assert!(size(b"hello").is_err() && size(b"").is_err());
+        let mut f = png(8, 8);
+        f.truncate(f.len() / 2);
+        assert!(decode(&f, 2048).is_err(), "half a picture");
+        // A header that claims 60000 x 60000: its length and check code redone.
+        let mut f = png(8, 8);
+        f[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        f[20..24].copy_from_slice(&60_000u32.to_be_bytes());
+        let crc = crc32(&f[12..29]);
+        f[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(size(&f).is_err_and(|e| e.contains("60000")), "{:?}", size(&f));
+        // 8000 x 8000 at 16 bits a colour, with alpha: few enough pixels, but 512 MB of them.
+        f[16..20].copy_from_slice(&8_000u32.to_be_bytes());
+        f[20..24].copy_from_slice(&8_000u32.to_be_bytes());
+        f[24..26].copy_from_slice(&[16, 6]);
+        let crc = crc32(&f[12..29]);
+        f[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(size(&f).is_err_and(|e| e.contains("memory")), "{:?}", size(&f));
+    }
+
+    fn crc32(b: &[u8]) -> u32 {
+        !b.iter().fold(!0u32, |c, &x| {
+            (0..8).fold(c ^ u32::from(x), |c, _| (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg()))
+        })
+    }
+
+    const BY: pe_seams::MemberKey = pe_seams::MemberKey([4; 32]);
+
+    fn face(shows: Shows) -> Face {
+        Face { shows, size: [0.6, 0.2], lift: 0.0, take: None, by: BY }
+    }
+
+    /// Asks as the renderer does, every few milliseconds, until `done` likes the image.
+    fn until(f: &Faces, face: &Face, done: impl Fn(&FaceImage) -> bool) -> Arc<FaceImage> {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(i) = f.face(face).filter(|i| done(i)) {
+                return i;
+            }
+            assert!(Instant::now() < end, "no such image");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_picture_shows_its_progress_and_then_itself() {
+        let (there, here) = (BlobStore::default(), BlobStore::default());
+        let f = png(300, 100);
+        let (r, _) = take_in(&mut &f[..], &there).unwrap();
+        let store = MeshStore::default();
+        store.follow(&here);
+        let hidden = Hidden::new(crate::settings::Settings::in_memory());
+        let faces = Faces::new(store, hidden.clone());
+        let shown = face(Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false });
+        let waiting = until(&faces, &shown, |_| true);
+        assert_ne!((waiting.width, waiting.height), (300, 100), "a notice until it is here");
+        for c in Manifest::of(&there, &r).unwrap().chunks() {
+            here.put(&there.get(&c).unwrap());
+        }
+        here.put(&there.get(&r).unwrap());
+        let i = until(&faces, &shown, |i| i.width == 300);
+        assert_eq!(pixel(&i, 0, 50), [255, 0, 0, 255]);
+        assert!(Arc::ptr_eq(&i, &faces.face(&shown).unwrap()), "decoded once");
+        hidden.set(&BY, true).unwrap();
+        assert!(faces.face(&shown).is_none(), "its bringer hidden");
+    }
+
+    #[test]
+    fn a_file_that_isn_t_a_picture_says_so() {
+        let store = BlobStore::default();
+        let (r, _) = take_in(&mut &b"\x89PNG\r\n\x1a\n and nonsense"[..], &store).unwrap();
+        let shows = Shows::Picture { file: BlobRef(pe_seams::Hash(r.hash)), both_sides: false };
+        let Look::Whole(i) = look(&face(shows), &store, None, 2048) else { panic!("it is all here") };
+        assert_eq!(i, notice([0.6, 0.2], "This picture can't be shown", None));
+    }
+
+    /// A card is drawn again only when more of its file has come, and is as it stays once all of it has.
+    #[test]
+    fn a_card_follows_its_file() {
+        let (there, here) = (BlobStore::default(), BlobStore::default());
+        let bytes = vec![7; CHUNK as usize + 100];
+        let (r, len) = take_in(&mut &bytes[..], &there).unwrap();
+        let file = BlobRef(pe_seams::Hash(r.hash));
+        let f = face(Shows::Card { file, kind: FileKind::Other, len, name: "notes.bin".into(), playing: None });
+        let Look::Part(none, 0) = look(&f, &here, None, 2048) else { panic!("nothing is here") };
+        here.put(&there.get(&r).unwrap());
+        assert!(matches!(look(&f, &here, Some(0), 2048), Look::Same));
+        let first = Manifest::of(&there, &r).unwrap().chunks().next().unwrap();
+        here.put(&there.get(&first).unwrap());
+        let Look::Part(most, CHUNK) = look(&f, &here, Some(0), 2048) else { panic!("a part is here") };
+        assert_ne!(none, most, "its bar moved");
+        assert!(matches!(look(&f, &there, Some(CHUNK), 2048), Look::Whole(_)));
+    }
+
+    #[test]
+    fn sizes_read_as_people_say_them() {
+        let all: Vec<_> = [0, 900, 1025, 3_565_158, 268_435_456].into_iter().map(bytes_text).collect();
+        assert_eq!(all, ["0 bytes", "900 bytes", "2 KB", "3.4 MB", "256 MB"]);
+    }
+}

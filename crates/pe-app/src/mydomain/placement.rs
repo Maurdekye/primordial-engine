@@ -14,7 +14,7 @@ const BODY_GAP: f64 = 0.40;
 
 /// Shape bounds in the content's authored orientation, with the root's position at the origin.
 /// Composition uses the same hierarchy rules as the live world, including rotated and scaled children.
-fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
+pub(super) fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
     let mut store = SimStore::new(Arc::new(engine_registry()), 0);
     let id = |i: u32| ObjectId::from_u128(u128::from(i) + 1);
     for (i, item) in content.items.iter().enumerate() {
@@ -47,7 +47,7 @@ fn shape_bounds(content: &Content) -> Option<(DVec3, DVec3)> {
     Some(if min.is_finite() && max.is_finite() { (min, max) } else { (DVec3::ZERO, DVec3::ZERO) })
 }
 
-fn shape_extent(shape: &Shape, transform: &WorldTransform) -> DVec3 {
+pub(super) fn shape_extent(shape: &Shape, transform: &WorldTransform) -> DVec3 {
     let scale = DVec3::from_array(transform.scale.map(f64::from)).abs();
     let size = DVec3::from_array(shape.size.map(f64::from)).abs();
     let rot = |axis: DVec3| DVec3::from_array(rotate(transform.rot, axis.to_array())).abs();
@@ -61,13 +61,6 @@ fn shape_extent(shape: &Shape, transform: &WorldTransform) -> DVec3 {
             rot(DVec3::X) * half.x + rot(DVec3::Y) * half.y + rot(DVec3::Z) * half.z
         }
     }
-}
-
-/// The height `content`'s top-level object stands at, resting on ground at `ground`: its shapes' lowest point on it,
-/// in their authored orientation (as [`take_out_at`] puts it down); at `ground` itself with no shape.
-pub(super) fn resting_y(content: &Content, ground: f64) -> Option<f64> {
-    let (min, _) = shape_bounds(content)?;
-    Some(ground - min.y)
 }
 
 /// Where a take-out puts `content`'s top-level object: its footprint ahead of the head, at the floor the rig gives

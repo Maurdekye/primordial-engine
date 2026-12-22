@@ -40,6 +40,9 @@ mod serialize;
 mod spill_stack;
 #[cfg(test)]
 mod deep_tree_tests;
+// Primordial Engine fork: rebuilds and refits that go over what moved alone.
+#[cfg(test)]
+mod in_place_tests;
 mod validate;
 mod view;
 
@@ -83,6 +86,10 @@ pub const EMPTY_NODE: u32 = NODE_INDEX_MASK | LEAF_NODE;
 
 /// (B3_ROOT_NODE)
 pub const ROOT_NODE: i32 = 0;
+
+/// Primordial Engine fork: a tree is refitted and rebuilt as a whole once more than one in this many of its nodes has to
+/// be gone over anyway. Which way is taken shows in the order of the nodes alone.
+pub(crate) const MANY: usize = 4;
 
 /// A node in the dynamic tree. Siblings sit together at an even index so two nodes fit in
 /// a 64 byte cache line. The root is at index zero and index one always empty.
@@ -274,6 +281,13 @@ pub struct DynamicTree {
     /// Rebuild orders the nodes so the children follow parents. Cache friendly for queries
     /// and refitting. The order can be disrupted by proxy creation.
     pub(crate) dfs_ordered: bool,
+
+    /// Primordial Engine fork: the pairs a rebuild takes apart or a refit goes over. Scratch, not saved.
+    pub(crate) pair_buffer: Vec<i32>,
+
+    /// Primordial Engine fork: the nodes that refits, rebuilds and pair searches went over since the tree was made, for
+    /// the tests that this follows what moves and not what the tree holds. Not saved.
+    pub(crate) gone_over: u64,
 }
 
 impl Default for DynamicTree {
@@ -325,6 +339,8 @@ impl DynamicTree {
             leaf_centers: Vec::new(),
             rebuild_capacity: 0,
             dfs_ordered: true,
+            pair_buffer: Vec::new(),
+            gone_over: 0,
         }
     }
 
@@ -345,6 +361,8 @@ impl DynamicTree {
             leaf_centers: Vec::new(),
             rebuild_capacity: 0,
             dfs_ordered: false,
+            pair_buffer: Vec::new(),
+            gone_over: 0,
         }
     }
 
@@ -412,6 +430,11 @@ impl DynamicTree {
     #[inline]
     pub fn needs_rebuild(&self) -> bool {
         self.nodes[ROOT_NODE as usize].is_moved() || !self.dfs_ordered
+    }
+
+    /// Primordial Engine fork: the nodes gone over by refits, rebuilds and pair searches so far.
+    pub fn gone_over(&self) -> u64 {
+        self.gone_over
     }
 
     /// A read-only view of every node below `node_end` (live nodes, the empty node beside

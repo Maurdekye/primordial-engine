@@ -1,0 +1,16 @@
+diff --git a/crates/pe-app/src/address.rs b/crates/pe-app/src/address.rs
+index 50166dbf75cad390748eb854e0912400f51e1158..f58f5d0834ed187dda7ae0692c8a48b6d8781d3f 100644
+--- a/crates/pe-app/src/address.rs
++++ b/crates/pe-app/src/address.rs
+@@ -1473,7 +1473,11 @@ impl AccessEdit {
+             }
+         }
+         let spawned = std::thread::Builder::new().name("pe-access".into()).spawn(move || {
++            let end = Instant::now() + ACCESS_RETRY;
+             let (outcome, took) = loop {
++                if Instant::now() >= end {
++                    return;
++                }
+                 let one = asking.lock().unwrap_or_else(|e| e.into_inner());
+                 let left: Vec<_> = change.values.iter().copied().filter(|(f, _)| turn.holds(*f)).collect();
+                 if left.is_empty() {
