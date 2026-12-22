@@ -4686,6 +4686,7 @@ impl Sim {
     /// whose inputs step 2 submits each tick. A restart makes a new chain under the same key, which pe-agree v0 does
     /// not take yet (agreement.md 8): the first restart test against pe-agree meets it (@design-reviewer's nit).
     pub fn with_local(mut self, me: MemberKey, nonce: [u8; 32], hands: Arc<dyn HandFeed>) -> Sim {
+        self.blobs.start_from(me);
         self.local = Some(Local {
             chain: Chain::new(self.agree.line(), me, nonce),
             hands,
