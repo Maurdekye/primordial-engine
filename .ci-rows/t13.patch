@@ -1,0 +1,15 @@
+diff --git a/crates/pe-replica/src/reach_probe.rs b/crates/pe-replica/src/reach_probe.rs
+index 16bcd5936a2122b171d932941dbdbcc4a43af008..279af60f74d2e922d749a887163698dfce72dcce 100644
+--- a/crates/pe-replica/src/reach_probe.rs
++++ b/crates/pe-replica/src/reach_probe.rs
+@@ -497,9 +497,7 @@ impl Observer {
+         if self.red != Red::NoSeeds
+             && let Some(o) = self.open.as_mut()
+         {
+-            let before = o.reach.len();
+-            o.reach.seed(f, ids);
+-            o.seeded += (o.reach.len() - before) as u64;
++            let _ = (o, f, ids);
+         }
+     }
+ 

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index b26b10dc643d501628f870209eac667df631ea99..333e4f12db0b948ec6c809d83af49dc08070cad3 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -728,7 +728,7 @@ impl PhysicsWorld {
+         if self.written.all || self.marks_ref.is_empty() {
+             return None;
+         }
+-        let mut changed: BTreeSet<ObjectId> = self.written.ids.clone();
++        let mut changed: BTreeSet<ObjectId> = BTreeSet::new();
+         let mut oldest = u64::MAX;
+         for (l, r) in self.marks_ref.iter() {
+             if image.groups.get(l).is_some_and(|g| Arc::ptr_eq(g, &r.group)) && !r.group.marked {

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/log_keep.rs b/crates/pe-agree/src/node/log_keep.rs
+index 1b38edf03878478fb73af90e9353399ec7161f89..1f3694acd683617fc8bc1e05c101a529a04ae192 100644
+--- a/crates/pe-agree/src/node/log_keep.rs
++++ b/crates/pe-agree/src/node/log_keep.rs
+@@ -417,7 +417,7 @@ impl Node {
+         let margin = SIGNED_MARGIN_S * u64::from(self.rate_hz.max(1));
+         let admitted = self.fold.opening(m).map(|o| o.at.0);
+         let before = self.log_keep.through.get(m).copied();
+-        let known = admitted.max(before).unwrap_or(self.cfg.genesis.at.frame);
++        let known = admitted.max(before).unwrap_or(Frame(0)).max(self.cfg.genesis.at.frame);
+         known.max(Frame(alike.0.saturating_sub(margin)))
+     }
+ 

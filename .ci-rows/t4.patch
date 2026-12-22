@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index b26b10dc643d501628f870209eac667df631ea99..f461d5b43257690a8c4af58dff4050bbb128e66a 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -437,7 +437,7 @@ impl PhysicsWorld {
+                 .map(|r| (Arc::clone(&r.group), r.step, r.from_restore));
+             let unwritten = !members.iter().any(|&m| written.has(m));
+             let shared =
+-                reference.filter(|(g, step, _)| unwritten && !g.marked && self.slept_since(&members, Some(*step)));
++                reference.filter(|(g, step, _)| (unwritten || g.marked && unwritten) && self.slept_since(&members, Some(*step)));
+             counts.groups += 1;
+             counts.bodies += members.len();
+             let saved = match shared {

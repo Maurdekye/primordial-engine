@@ -12,6 +12,9 @@
 //!   Transform column, which is the real cost a snapshot defers.
 //! * `deep copy`: copying every buffer (what a snapshot without copy-on-write would cost).
 //! * `restore`, `hash`, `to_bytes`, `from_bytes`.
+//!
+//! Then the end of a frame (`maintain`): in worlds of roots at rest, writing some of the transforms one by one, and the
+//! maintenance pass after it. The pass alone, and with the writes, which note what the pass has to look at.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -127,5 +130,28 @@ fn main() {
             bytes.len(),
             snap.data_bytes()
         );
+    }
+    for n in [343usize, 1012, 4048] {
+        let mut s = SimStore::new(Arc::new(Registry::new()), 7);
+        let ids: Vec<ObjectId> = (1..=n as u128).map(ObjectId::from_u128).collect();
+        for (k, &id) in ids.iter().enumerate() {
+            s.create(id).unwrap();
+            s.insert(id, Transform::local([k as f64 * 0.1, 0.0, 0.0])).unwrap();
+        }
+        s.maintain_transforms();
+        for moving in [0, 5, 75, n] {
+            let mut frame = || {
+                let (_, writes) = time(|| {
+                    for &id in ids.iter().step_by(n / moving.max(1)).take(moving) {
+                        s.get_mut::<Transform>(id).expect("it has one").pos[1] += 0.001;
+                    }
+                });
+                let (_, pass) = time(|| s.maintain_transforms());
+                (pass, writes + pass)
+            };
+            let pass = median_us(reps, || Some(frame().0));
+            let both = median_us(reps, || Some(frame().1));
+            println!("RESULT maintain objects={n} moving={moving} pass_us={pass:.2} writes_and_pass_us={both:.2}");
+        }
     }
 }

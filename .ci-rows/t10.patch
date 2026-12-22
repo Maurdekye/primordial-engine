@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/world/query.rs b/crates/box3d-fork/src/world/query.rs
+index 28dafb620ffab7010c9c0e0afa42ce2e72b67b3e..5708a762d588f8f2cbfd42a6b1e70fd8aa9e6710 100644
+--- a/crates/box3d-fork/src/world/query.rs
++++ b/crates/box3d-fork/src/world/query.rs
+@@ -575,7 +575,7 @@ pub fn world_collide_mover(
+             let shape_id = user_data as i32;
+             let shape = &world.shapes[shape_id as usize];
+ 
+-            if !should_query_collide(&shape.filter, filter) || crate::park::is_parked(world, shape.body_id) {
++            if !should_query_collide(&shape.filter, filter) {
+                 return true;
+             }
+ 

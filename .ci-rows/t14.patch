@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/log_keep.rs b/crates/pe-agree/src/node/log_keep.rs
+index 1b38edf03878478fb73af90e9353399ec7161f89..ceea1381633b3477b07676eb5676fb9c210385d7 100644
+--- a/crates/pe-agree/src/node/log_keep.rs
++++ b/crates/pe-agree/src/node/log_keep.rs
+@@ -367,7 +367,7 @@ impl Node {
+     fn log_holds(&self) -> impl Iterator<Item = Frame> {
+         let keep = &self.log_keep;
+         let [tail, pin] = [keep.tail, keep.pin].map(|f| f.filter(|f| self.log_covers(*f)));
+-        [tail, keep.rerun, pin].into_iter().flatten()
++        [tail, keep.rerun.filter(|f| self.log_covers(*f)), pin].into_iter().flatten()
+     }
+ 
+     /// Per present member that needs the log from below `window` ([`Node::member_needs`]): from where. Each need the

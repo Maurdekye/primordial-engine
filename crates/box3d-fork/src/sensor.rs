@@ -243,7 +243,9 @@ fn sensor_task(world: &mut World, start_index: usize, end_index: usize) {
         for visitor_shape_id in candidates {
             let accepted = {
                 let sensor_shape = &world.shapes[shape_id as usize];
-                sensor_accepts_visitor(world, sensor_shape, transform, visitor_shape_id)
+                // Primordial Engine fork (the step mask): a resting parked shape is still in the trees (`crate::park`), and no step sees it.
+                !crate::park::is_parked(world, world.shapes[visitor_shape_id as usize].body_id)
+                    && sensor_accepts_visitor(world, sensor_shape, transform, visitor_shape_id)
             };
             if accepted {
                 let generation = world.shapes[visitor_shape_id as usize].generation;

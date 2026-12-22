@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/park.rs b/crates/box3d-fork/src/park.rs
+index 2a7f29a9295ff8ef0dc1382b677353d5a7300143..b2e73cb1ea153aeb8954ccde0df50d6e3f3514ab 100644
+--- a/crates/box3d-fork/src/park.rs
++++ b/crates/box3d-fork/src/park.rs
+@@ -617,7 +617,7 @@ pub(crate) fn check_ghosts(world: &mut World) {
+                 }
+                 true
+             });
+-            resting_shapes(world, park, tree.aabb(proxy), u64::MAX, |other| {
++            resting_shapes(world, park, tree.aabb(proxy), 0, |other| {
+                 if passes_pair_gauntlet(world, shape, other) {
+                     found.push(WouldLink { step, kept, parked: body_of(other), kind: WouldKind::Pair });
+                 }

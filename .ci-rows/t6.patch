@@ -1,0 +1,14 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index b26b10dc643d501628f870209eac667df631ea99..4fa6b03358631e062ef2b64da3128ca9bb51c577 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -290,7 +290,8 @@ impl PhysicsWorld {
+             let moving = self.moving_bodies();
+             return Ok(Regrouped { groups: self.groups_of(&moving)?, gone: None, moving: moving.len() });
+         };
+-        let (gone, reach) = self.close_reach(prev, changed)?;
++        let (_, reach) = self.close_reach(prev, changed)?;
++        let gone = BTreeSet::new();
+         let mut moving: Vec<ObjectId> = reach.into_iter().filter(|m| self.bodies.contains_key(m)).collect();
+         moving.retain(|m| self.world.bodies[(self.bodies[m].index1 - 1) as usize].set_index != STATIC_SET);
+         let regrouped: usize = gone.iter().map(|l| prev.groups[l].members.len()).sum();

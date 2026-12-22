@@ -1,0 +1,21 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index b26b10dc643d501628f870209eac667df631ea99..bd19109c489ebdd4726d352428942fff1f11be46 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -731,14 +731,14 @@ impl PhysicsWorld {
+         let mut changed: BTreeSet<ObjectId> = self.written.ids.clone();
+         let mut oldest = u64::MAX;
+         for (l, r) in self.marks_ref.iter() {
+-            if image.groups.get(l).is_some_and(|g| Arc::ptr_eq(g, &r.group)) && !r.group.marked {
++            if image.groups.get(l).is_some_and(|g| g.members == r.group.members) && !r.group.marked {
+                 oldest = oldest.min(r.step);
+             } else {
+                 changed.extend(r.group.members.iter().copied());
+             }
+         }
+         for (l, g) in &image.groups {
+-            if self.marks_ref.get(l).is_none_or(|r| !Arc::ptr_eq(g, &r.group)) {
++            if self.marks_ref.get(l).is_none_or(|r| g.members != r.group.members) {
+                 changed.extend(g.members.iter().copied());
+             }
+         }

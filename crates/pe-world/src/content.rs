@@ -28,10 +28,12 @@ use std::collections::BTreeMap;
 use pe_core::{ObjectId, Offset, Pos};
 use pe_sim::{ComponentId, Registry, Transform};
 
-use crate::components::{BlobRef, Hand, Name, Player, ids};
+use crate::components::{BlobRef, Hand, Name, Playback, Player, ids};
 use crate::edit::{Actor, MAX_EDIT_BYTES, MAX_ROW_BYTES, Op, Row, Target, Transaction};
+use crate::file::{Manifest, holds_file};
 use crate::inline;
 use crate::saved::{content_desc, format_1_hash, is_settings, saved_desc};
+use crate::templates::playback_at;
 use crate::world::{BlobStore, World};
 
 /// The first bytes of encoded content, in every version: an older build tells a later one's save by the number after them
@@ -68,10 +70,13 @@ pub struct Item {
 pub struct Content {
     /// Parents before children; each top-level object is followed by its whole subtree, depth-first.
     pub items: Vec<Item>,
-    /// The bytes of every blob the rows reference, by hash.
+    /// The bytes of every blob the rows reference, and of every chunk of a file they name (`crate::file`), by hash.
     pub blobs: BTreeMap<[u8; 32], Vec<u8>>,
     /// Rows [`Content::from_world`] left out (script components), for the caller to report. Not encoded.
     pub skipped_rows: usize,
+    /// Display blobs and files' chunks [`Content::from_world`] left out because this machine hasn't got them yet, for
+    /// the caller to report. The rows still name them. Not encoded.
+    pub missing: usize,
 }
 
 /// (Q6) What a copy of one root's subtree would hold, without its bytes ([`Content::shape_in_world`]).
@@ -81,6 +86,8 @@ pub struct Shape {
     pub blobs: Vec<(BlobRef, bool)>,
     /// Some object in it has a `Protection` row.
     pub protected: bool,
+    /// Some row in it names a file, whose chunks `blobs` doesn't list (`crate::file`).
+    pub files: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +108,8 @@ pub enum ContentError {
     MemberObject(ObjectId),
     /// The object is not a root, so it has no world placement of its own.
     NotRoot(ObjectId),
-    /// A row references a blob whose bytes this machine lacks.
+    /// A row references a simulation blob whose bytes this machine lacks. A display blob that isn't here doesn't stop a
+    /// copy ([`Content::missing`]): it may still be on its way (blobs.md).
     MissingBlob(BlobRef),
     /// A top-level object's placement would leave the position range.
     OutOfRange,
@@ -211,21 +219,33 @@ impl Content {
                         c.skipped_rows += 1;
                         continue;
                     }
-                    let row = match (j, id == ComponentId::TRANSFORM, store.parent(root)) {
+                    let row = match (j, id, store.parent(root)) {
                         // A non-root's place is its world pose (`object_from_world`).
-                        (0, true, Some(_)) => {
+                        (0, ComponentId::TRANSFORM, Some(_)) => {
                             let wt = store.world_transform(root).ok_or(ContentError::OutOfRange)?;
                             relative(bytemuck::bytes_of(&wt.local_in(None)), origin)?
                         }
-                        (0, true, None) => relative(row, origin)?,
+                        (0, ComponentId::TRANSFORM, None) => relative(row, origin)?,
+                        // A frame of this world means nothing in another: where it has got to, from frame 0 (3.2).
+                        (_, ids::PLAYBACK, _) => {
+                            let now =
+                                playback_at(store, x, world.frame().0, world.rate().hz()).expect("it has the row");
+                            bytemuck::bytes_of(&Playback { anchor: 0, ..now }).to_vec()
+                        }
                         _ => row.to_vec(),
                     };
-                    for (r, _) in inline::row_blobs(desc, &row).unwrap_or_default() {
-                        if r.is_none() || c.blobs.contains_key(&r.hash) {
-                            continue;
+                    for (r, sim) in inline::row_blobs(desc, &row).unwrap_or_default() {
+                        let chunks = holds_file(id).then(|| Manifest::of(world.blobs(), &r)).flatten();
+                        for r in std::iter::once(r).chain(chunks.iter().flat_map(Manifest::chunks)) {
+                            if r.is_none() || c.blobs.contains_key(&r.hash) {
+                                continue;
+                            }
+                            match world.blobs().get(&r) {
+                                Some(bytes) => drop(c.blobs.insert(r.hash, bytes.to_vec())),
+                                None if sim => return Err(ContentError::MissingBlob(r)),
+                                None => c.missing += 1,
+                            }
                         }
-                        let bytes = world.blobs().get(&r).ok_or(ContentError::MissingBlob(r))?;
-                        c.blobs.insert(r.hash, bytes.to_vec());
                     }
                     rows.push((id, row));
                 }
@@ -261,6 +281,8 @@ impl Content {
                     continue;
                 }
                 shape.protected |= id == ids::PROTECTION;
+                shape.files |=
+                    holds_file(id) && inline::row_blobs(desc, row).is_some_and(|b| b.iter().any(|(r, _)| !r.is_none()));
                 for (r, sim) in inline::row_blobs(desc, row).unwrap_or_default() {
                     if !r.is_none() && seen.insert(r.hash) {
                         shape.blobs.push((r, sim));
@@ -367,17 +389,52 @@ impl Content {
         for i in top..end {
             let mut it = self.items[i as usize].clone();
             it.parent = it.parent.map(|p| p - top);
-            for (c, bytes) in &it.rows {
-                let refs = registry.get(*c).and_then(|d| inline::row_blobs(d, bytes)).unwrap_or_default();
-                for (r, _) in refs {
-                    if let Some(b) = self.blobs.get(&r.hash) {
-                        out.blobs.insert(r.hash, b.clone());
-                    }
-                }
-            }
+            self.blobs_into(&mut out, &it, registry);
             out.items.push(it);
         }
         Some(out)
+    }
+
+    /// Copies into `out` the blobs that `it`'s rows reference, a file's chunks with its manifest. A part of a file that isn't
+    /// in this content is counted there ([`Content::missing`]).
+    fn blobs_into(&self, out: &mut Content, it: &Item, registry: &Registry) {
+        for (c, bytes) in &it.rows {
+            let refs = registry.get(*c).and_then(|d| inline::row_blobs(d, bytes)).unwrap_or_default();
+            for (r, _) in refs.into_iter().filter(|(r, _)| !r.is_none()) {
+                let Some(b) = self.blobs.get(&r.hash) else {
+                    out.missing += usize::from(holds_file(*c));
+                    continue;
+                };
+                out.blobs.insert(r.hash, b.clone());
+                let file = holds_file(*c).then(|| Manifest::decode(b, crate::file::MAX_FILE)).flatten();
+                for h in file.iter().flat_map(Manifest::chunks).map(|c| c.hash) {
+                    match self.blobs.get(&h) {
+                        Some(b) => drop(out.blobs.insert(h, b.clone())),
+                        None => out.missing += 1,
+                    }
+                }
+            }
+        }
+    }
+
+    /// This content with every playing `Playback` at 0: equal for two saves of a world where only a song played on, so
+    /// such a save is no change (3.2).
+    pub fn at_rest(&self) -> Content {
+        let mut c = self.clone();
+        for (_, row) in c.items.iter_mut().flat_map(|it| &mut it.rows).filter(|r| r.0 == ids::PLAYBACK) {
+            if let Ok(p) = bytemuck::try_pod_read_unaligned::<Playback>(row)
+                && p.playing != 0
+            {
+                *row = bytemuck::bytes_of(&Playback { position: 0, ..p }).to_vec();
+            }
+        }
+        c
+    }
+
+    /// Whether any `Playback` in it is playing.
+    pub fn plays(&self) -> bool {
+        let rows = self.items.iter().flat_map(|it| &it.rows).filter(|r| r.0 == ids::PLAYBACK);
+        rows.filter_map(|r| bytemuck::try_pod_read_unaligned::<Playback>(&r.1).ok()).any(|p| p.playing != 0)
     }
 
     /// (The domain browsing services, phase 1b) Item `item`, top-level or not, with its subtree, as content of its own
@@ -400,14 +457,7 @@ impl Content {
                 it.rows.push((ComponentId::TRANSFORM, bytemuck::bytes_of(&placed).to_vec()));
                 it.rows.sort_by_key(|r| r.0);
             }
-            for (c, bytes) in &it.rows {
-                let refs = registry.get(*c).and_then(|d| inline::row_blobs(d, bytes)).unwrap_or_default();
-                for (r, _) in refs {
-                    if let Some(b) = self.blobs.get(&r.hash) {
-                        out.blobs.insert(r.hash, b.clone());
-                    }
-                }
-            }
+            self.blobs_into(&mut out, &it, registry);
             out.items.push(it);
         }
         Some(out)
@@ -606,7 +656,7 @@ impl Content {
         if !r.0.is_empty() {
             return Err(M("trailing bytes"));
         }
-        Ok(Content { items, blobs, skipped_rows: 0 })
+        Ok(Content { items, blobs, ..Content::default() })
     }
 }
 

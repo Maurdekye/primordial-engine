@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/park.rs b/crates/box3d-fork/src/park.rs
+index 2a7f29a9295ff8ef0dc1382b677353d5a7300143..138130baa924dab132704955e182bcc0b6646faa 100644
+--- a/crates/box3d-fork/src/park.rs
++++ b/crates/box3d-fork/src/park.rs
+@@ -579,7 +579,7 @@ pub fn note_ghost_reads(world: &mut World, kept: i32, aabb: Aabb, mask_bits: u64
+         hits.push(world.shapes[user_data as usize].body_id);
+         true
+     });
+-    resting_shapes(world, park, aabb, mask_bits, |shape| hits.push(world.shapes[shape as usize].body_id));
++    resting_shapes(world, park, aabb, mask_bits & 0, |shape| hits.push(world.shapes[shape as usize].body_id));
+     let step = world.step_index;
+     let park = world.park.as_deref_mut().expect("checked above");
+     park.would.extend(hits.into_iter().filter(|&p| p != kept).map(|parked| WouldLink { step, kept, parked, kind }));

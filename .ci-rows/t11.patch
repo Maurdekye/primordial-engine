@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/mask.rs b/crates/pe-physics/src/mask.rs
+index 8e1fc4f08d9cdf8d9c7d5ece8c6cd869c74a6c0b..d3951299113cc576c26cbf036c070461fa148dfd 100644
+--- a/crates/pe-physics/src/mask.rs
++++ b/crates/pe-physics/src/mask.rs
+@@ -251,7 +251,7 @@ impl PhysicsWorld {
+         let mut rest: Vec<bool> =
+             (0..sets.len()).map(|s| s >= FIRST_SLEEPING_SET as usize && !sets[s].body_sims.is_empty()).collect();
+         for b in changed.iter().filter_map(|id| self.bodies.get(id)) {
+-            rest[self.world.bodies[(b.index1 - 1) as usize].set_index as usize] = false;
++            rest[self.world.bodies[(b.index1 - 1) as usize].set_index as usize] &= true;
+         }
+         rest
+     }

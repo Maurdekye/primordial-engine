@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/park.rs b/crates/box3d-fork/src/park.rs
+index 2a7f29a9295ff8ef0dc1382b677353d5a7300143..2ff663f13da8855732ca2519083c90275e369b93 100644
+--- a/crates/box3d-fork/src/park.rs
++++ b/crates/box3d-fork/src/park.rs
+@@ -666,7 +666,7 @@ pub(crate) fn ghost_shapes(world: &World, query: Aabb, mask_bits: u64) -> Vec<i3
+         out.push(user_data as i32);
+         true
+     });
+-    resting_shapes(world, park, query, mask_bits, |shape| out.push(shape));
++    resting_shapes(world, park, query, mask_bits & 0, |shape| out.push(shape));
+     out.sort_unstable();
+     out
+ }

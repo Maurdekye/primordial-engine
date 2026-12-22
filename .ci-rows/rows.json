@@ -1,0 +1,317 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c460a6a2d03b1fe7834c4b69684a02c380c08541",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "restore_changed"
+   ],
+   "fails": [
+    "a_resting_cube_whose_pose_was_set_goes_back_to_its_place"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d85cde723977f3aa1b1d0386bb2f6e67f0603a8f",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "restore_changed"
+   ],
+   "fails": [
+    "a_cube_that_fell_asleep_since_the_keyframe_is_put_back_awake"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ba68b072493af086342d93da6b11830f5feba24b",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "restore_changed"
+   ],
+   "fails": [
+    "a_cube_saved_with_a_moved_mark_is_put_back_after_the_next_step"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "193c5ab8a0300b08d0a31855ec65f1eecd9c94bc",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "restore_changed"
+   ],
+   "fails": [
+    "a_group_saved_with_a_moved_mark_is_not_shared_by_the_next_keyframe"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0e4ab388c272ef4979ea188a91006dcc87b038bd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "restore_changed"
+   ],
+   "fails": [
+    "rollbacks_that_leave_resting_groups_alone_give_the_same_worlds"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "28d8bdf346e40ea849b55ce3a9b70c996762e358",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "restore_changed"
+   ],
+   "fails": [
+    "a_resting_pile_a_cube_comes_near_is_grouped_with_it"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "604121049eabb78445311fe75e96eb4257c1f815",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "park_resting"
+   ],
+   "fails": [
+    "a_ball_sent_at_a_resting_stack_is_reported_as_a_pair"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7aa4401cd442a0d1d01bbef0e03fb189e174a95f",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "park_resting"
+   ],
+   "fails": [
+    "a_bullet_through_a_resting_stack_is_reported_as_swept"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ff0f82998e7ecbd04ae8ba63582a27bd6f61684f",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "park_resting"
+   ],
+   "fails": [
+    "a_player_walking_into_a_resting_stack_is_reported_as_a_mover"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "031a50465d34401da22de9d3c821157738b455c5",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "park_resting"
+   ],
+   "fails": [
+    "a_player_walking_into_a_resting_stack_is_reported_as_a_mover"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "095620f2af12ade22e8e6831308c34f6352807e5",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-physics",
+    "--test",
+    "park_resting"
+   ],
+   "fails": [
+    "a_stack_touched_since_the_keyframe_is_hidden"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ba6d536ef5825eafc399a124518f93cf733cc644",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "preview",
+    "--test",
+    "preview_move"
+   ],
+   "fails": [
+    "a_rollback_above_a_previewed_pose_is_counted_and_its_release_is_not",
+    "a_rollback_above_a_previewed_move_is_counted_and_its_release_is_not"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eccef95a21e453b2761ce716b5ddb3d8aa02467e",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "preview",
+    "--test",
+    "preview_move"
+   ],
+   "fails": [
+    "a_rollback_above_a_previewed_pose_reaches_the_hand_the_preview_wrote",
+    "a_rollback_above_a_previewed_move_reaches_the_body_the_preview_wrote"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8fa99efdb511d40dc39e4ffcef8e0e5ea0175427",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::log_floor::"
+   ],
+   "fails": [
+    "a_read_from_below_what_is_left_keeps_the_rest"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "dcbfdd8231f0f255d88aa9f5d0f605407292aa9c",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::log_floor::"
+   ],
+   "fails": [
+    "what_a_member_never_got_stays_after_this_one_starts_from_a_newer_world"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c44098bb6fff11dd2cb6c8b583ae6cb5b1cba497",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::own_chain::"
+   ],
+   "fails": [
+    "a_base_the_log_no_longer_reaches"
+   ],
+   "patch": "t16.patch"
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-physics/src/grouped.rs b/crates/pe-physics/src/grouped.rs
+index b26b10dc643d501628f870209eac667df631ea99..39ef5e6f030fc45bf95e7a9cec9cea1e1cefce24 100644
+--- a/crates/pe-physics/src/grouped.rs
++++ b/crates/pe-physics/src/grouped.rs
+@@ -744,7 +744,7 @@ impl PhysicsWorld {
+         }
+         for (i, set) in self.world.solver_sets.iter().enumerate() {
+             let i = i as i32;
+-            if i == AWAKE_SET || (i >= FIRST_SLEEPING_SET && !set.body_sims.is_empty() && set.slept_at >= oldest) {
++            if i == AWAKE_SET || (i >= FIRST_SLEEPING_SET && !set.body_sims.is_empty() && set.slept_at >= oldest && oldest == 0) {
+                 changed.extend(set.body_sims.iter().filter_map(|b| self.objects.get(&(b.body_id + 1)).copied()));
+             }
+         }

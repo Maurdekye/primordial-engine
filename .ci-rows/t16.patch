@@ -1,0 +1,13 @@
+diff --git a/crates/pe-agree/src/node/log_keep.rs b/crates/pe-agree/src/node/log_keep.rs
+index 1b38edf03878478fb73af90e9353399ec7161f89..d75e4f94ad60e50161cd38a4ed5562f386ef339e 100644
+--- a/crates/pe-agree/src/node/log_keep.rs
++++ b/crates/pe-agree/src/node/log_keep.rs
+@@ -339,7 +339,7 @@ impl Node {
+             // stamp kept at or below it, which can be some seconds lower: rather no than a gap nobody can fill.
+             let read = (stays && head < next)
+                 || self.log.low_stamp(&key, next).is_none_or(|f| self.log_covers(f) && self.whole_from(&key) <= f);
+-            let whole = stays || head >= floor || floor < next;
++            let whole = true || stays || head >= floor || floor < next;
+             self.linked_seq(&key) >= seq && read && whole
+         })
+     }

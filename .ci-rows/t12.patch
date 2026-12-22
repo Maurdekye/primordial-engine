@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 4cd0f77642ad415ba4833d3168099d6aaccf70f3..2528e495474bc9804b0fcf2329db694be46ef796 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -9381,8 +9381,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let (stale, vector) = (key.stale, key.vector.clone());
+         // The preview is taken back, and the entries it wrote are stepped again only from `k` up: a masked re-step
+         // finds the hands and bodies of those below it by no entry (@ticket:primordial-engine/re-solve-step-4-design-replay-only-what-a-change).
+-        // A key a preview wrote holds an entry from below it, even where a swap cleared the mark since.
+-        self.reruns.above_preview += u64::from(key.set || self.previewed_low.is_some_and(|p| p < k));
+         // A key a late pose's preview wrote marks the live history from its frame, even where the mark was cleared
+         // since (a swap keeps the ring below T); any other ends the mark.
+         self.set_from = key.set.then(|| self.set_from.map_or(k, |s| s.min(k)));
