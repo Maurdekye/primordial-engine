@@ -12,10 +12,10 @@
 //! - **With no reading of the free space** the log's byte cap applies, as before.
 
 use pe_log::{CHECKPOINT_GAP, ChainKey};
-use pe_seams::{Cut, EntryRef, Frame, LogNote, MemberKey, SignedEntry};
+use pe_seams::{Cut, CutRef, EntryRef, Frame, LogNote, MemberKey, SignedEntry};
 use std::collections::BTreeMap;
 
-use super::Node;
+use super::{JoinBase, Node};
 
 /// (@engine-architect) How long after an image is chosen the entries above it may first be asked for, seconds: what
 /// the log keeps past `merge_window_s`, for the pull and the import.
@@ -217,11 +217,17 @@ impl Node {
         }
     }
 
-    /// (M3 A8, 1c; @diverge-eng) Whether every entry this member signed since it became a member, and no other present
-    /// member's receipt names, can still be read here, in memory or on disk. Asked before a re-base: if not, its chain
-    /// can't be made whole again by anyone, and it comes back as a new member rather than merge. With no other member
-    /// present, by every receipt it ever had.
-    pub fn own_work_held(&self) -> bool {
+    /// (M3 A8, 1c; @diverge-eng) Whether a re-base to `base` keeps every entry this member signed since it became a member
+    /// and no other present member's receipt names. Asked before the re-base: if not, its chain can't be made whole
+    /// again by anyone, and it comes back as a new member rather than merge. With no other member present, by every
+    /// receipt it ever had. Two things have to hold for a chain with such work:
+    /// - it can all be read here, in memory or on disk, so the others can still get it;
+    /// - its chain here holds together at the re-base (@engine-architect): it stays linked through the log on disk
+    ///   ([`Node::links_on_disk`], so the log has to reach back to the base), or all of it that links again from the
+    ///   base's head is in memory, or what isn't the others have.
+    pub fn own_work_held(&self, base: &JoinBase) -> bool {
+        let cut = Cut { at: CutRef { line: self.cfg.line, height: 0, frame: base.frame }, heads: base.heads.clone() };
+        let on_disk = self.links_on_disk(&cut);
         let others: Vec<MemberKey> = self.cfg.members.iter().copied().filter(|m| *m != self.me).collect();
         self.own_signed().all(|(key, seq, head)| {
             let got = if others.is_empty() {
@@ -233,10 +239,15 @@ impl Node {
             if next > seq {
                 return true;
             }
-            match self.log.low_stamp(&key, next) {
-                Some(f) => self.log_covers(f) && self.whole_from(&key) <= f,
-                None => self.linked_seq(&key) >= seq,
-            }
+            let floor = self.log.floor(&key);
+            let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map_or(0, |h| h.seq);
+            let stays = on_disk.contains_key(&key);
+            // Past the base's head all of it is stamped at the base or later, where the log is whole. Else by the
+            // stamp kept at or below it, which can be some seconds lower: rather no than a gap nobody can fill.
+            let read = (stays && head < next)
+                || self.log.low_stamp(&key, next).is_none_or(|f| self.log_covers(f) && self.whole_from(&key) <= f);
+            let whole = stays || head >= floor || floor < next;
+            self.linked_seq(&key) >= seq && read && whole
         })
     }
 

@@ -143,8 +143,13 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
       those chains, and a relink from below the floor counts as one. `LogKeep::whole_from` remembers both.
     Any other chain relinks from the base's head as above, and what this member lacks is asked of the others. What
     memory serves below a base goes to disk before a re-base forgets it, so a later re-base further back finds it.
-    `Node::own_work_held` says, before a re-base, whether this member can still read all of its own work that no other
-    present member holds; if not, nobody can fill the gap in its chain, and it has to come back as a new member.
+    `Node::own_work_held` says, before a re-base to a given base, whether this member keeps all of its own work that no
+    other present member holds: it can still be read, and the chain holds together, so the log has to reach back to the
+    base wherever part of that work has left memory. If not, nobody can fill the gap in its chain, and it has to come back
+    as a new member.
+    *Known limit:* an author that signs two branches, of which this member held the losing one when it re-based forward
+    onto a world with the other, and which then goes back below the fork. Its own branch is still in its memory and on
+    its disk there, and it links that one again.
     (Rows in `node_tests/own_chain.rs`.)
   - **Readers below the floor.** A range ask (`FetchRange`) is answered as before, from disk, by a range job: the
     spill's frames read upward from the checkpoint's stamp, skipping to the lowest stamp the first missing seq can

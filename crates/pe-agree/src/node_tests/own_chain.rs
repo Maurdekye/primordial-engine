@@ -41,11 +41,16 @@ fn present(s: &Sim) -> Frame {
     s.clock.frame_at(HostTime(s.now)).unwrap()
 }
 
+/// The world at `g`, to start again from.
+fn world_at(s: &Sim, g: Frame) -> crate::JoinBase {
+    let table = Agreement::present_roles(&s.nodes[0]);
+    crate::JoinBase { frame: g, table, heads: super::admission::heads_below(s, &[0, 1, 2], g) }
+}
+
 /// Member 2 starts again from the world at `g`, as a returning player does.
 fn rebase(s: &mut Sim, g: Frame) {
-    let table = Agreement::present_roles(&s.nodes[0]);
-    let heads = super::admission::heads_below(s, &[0, 1, 2], g);
-    s.nodes[2].rebase(crate::JoinBase { frame: g, table, heads });
+    let base = world_at(s, g);
+    s.nodes[2].rebase(base);
 }
 
 /// Member 2's chain, as member `i` links it.
@@ -67,10 +72,10 @@ fn stalls(s: &Sim) -> usize {
     s.events[2].iter().filter(stalled).count()
 }
 
-/// Member 2 re-bases 10 s back, 9 s of it out of its memory, its log on disk let go. It gets its own entries there back from the others, links
-/// to its head, and its new entries are in its own world. Meanwhile its settled frame never passes the gap. Red without
-/// its own chains in the range asks: its chain stays short for good. Red without its own horizon's wait: its settled
-/// frame is at the present right after the re-base.
+/// Member 2 re-bases 10 s back, 9 s of it out of its memory, its log on disk let go. It gets its own entries there back
+/// from the others, links to its head, and its new entries are in its own world. Meanwhile its settled frame never
+/// passes the gap. Red without its own chains in the range asks: its chain stays short for good. Red without its own
+/// horizon's wait: its settled frame is at the present right after the re-base.
 #[test]
 fn a_re_based_member_gets_its_own_gap_back_from_the_others() {
     for (seed, others_play) in [(9401u64, false), (9402, true)] {
@@ -102,9 +107,9 @@ fn a_re_based_member_gets_its_own_gap_back_from_the_others() {
 }
 
 /// Work nobody else has, and its own log let go of too: member 2 was cut off for all of it, and re-bases to where that
-/// began. Nobody can answer, so its
-/// settled frame waits below it, however long, and the stall is told once. Red without its own horizon's wait. Another
-/// re-base meanwhile forgets none of that: red without the first one's targets, the relink reads as done.
+/// began. Nobody can answer, so its settled frame waits below it, however long, and the stall is told once. Red without
+/// its own horizon's wait. Another re-base meanwhile forgets none of that: red without the first one's targets, the
+/// relink reads as done.
 #[test]
 fn a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame() {
     for again in [false, true] {
@@ -113,9 +118,10 @@ fn a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame() {
         s.partition = Some((2, 5_000, 20_000));
         s.run(20_000);
         let g = Frame(5 * 60);
-        assert!(s.nodes[2].own_work_held(), "{what}: it still has the work itself");
+        let base = world_at(&s, g);
+        assert!(s.nodes[2].own_work_held(&base), "{what}: it still has the work itself");
         let_go(&mut s);
-        assert!(!s.nodes[2].own_work_held(), "{what}: now nobody has");
+        assert!(!s.nodes[2].own_work_held(&base), "{what}: now nobody has");
         rebase(&mut s, g);
         if again {
             run_for(&mut s, 500);
@@ -129,6 +135,33 @@ fn a_gap_in_a_members_own_chain_that_nobody_can_fill_holds_its_settled_frame() {
         assert!(h.0 < 6 * 60, "{what}: its settled frame passed work nobody has: {h:?}");
         assert_eq!(stalls(&s), 1, "{what}: the stall is told once");
     }
+}
+
+/// (@engine-architect) Member 2 was cut off from 8 s to 20 s, and its log on disk has let go of the frames up to just
+/// above 1 s, so it still holds everything it did while away. For a re-base to 4 s that is enough: its chain stays
+/// linked. For one to 1 s it isn't, since the log doesn't reach back to there: the chain would come apart, and nobody
+/// else could fill it. Red with only its unshared work looked at.
+#[test]
+fn a_base_the_log_no_longer_reaches_doesn_t_keep_a_members_own_work() {
+    let mut s = sim(9407, true);
+    s.partition = Some((2, 8_000, 20_000));
+    s.run(20_000);
+    let (low, high) = (Frame(60), Frame(4 * 60));
+    assert!(s.nodes[2].own_work_held(&world_at(&s, low)), "with the whole log");
+    // A whole segment at a time, no further than it takes.
+    for to in low.0 + 1..=high.0 {
+        if s.nodes[2].entries_spilled(low).is_none() {
+            break;
+        }
+        s.nodes[2].let_go_for_test(Frame(to));
+    }
+    assert!(s.nodes[2].entries_spilled(low).is_none(), "the row needs the log to begin above 1 s");
+    assert!(s.nodes[2].entries_spilled(high).is_some(), "the row needs the log to reach 4 s");
+    assert!(!s.nodes[2].own_work_held(&world_at(&s, low)), "its chain would come apart below its own work");
+    assert!(s.nodes[2].own_work_held(&world_at(&s, high)));
+    let made = s.submitted[2].len() as u64;
+    rebase(&mut s, high);
+    assert!(linked(&s, 2) >= made, "at 4 s its own chain links {} of {made}", linked(&s, 2));
 }
 
 /// The control: a member taken out and back in, its kick undone once it has left memory, has no gap, so its own
