@@ -262,6 +262,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
 | A display mesh `BlobRef` | The mesh when its bytes are here; its bounding box until then (world-model 3.4) |
 | `Appearance` | Base colour, emissive, roughness, metalness: a small PBR-ish forward shader (Lambert plus GGX specular), one material uniform per instance |
 | `Light` | Forward-lit: up to 256 point and spot lights per view, picked by distance and intensity from those whose reach touches the view (`lights.rs`; a headset's two eyes are one view), so lamps behind the camera never put out one in front. An average pixel is shaded with at most 16 of them (`light_limit.rs`): where more overlap, the weakest fade out. A light grid gives each pixel only the lights that may reach it (`light_grid.rs`: 16 × 16 columns and 32 depth slices round the view, built on the CPU, looked up by position, one grid for both eyes); plus one directional key light from the world's environment. Only the key light casts a shadow in M1 (R3) |
+| `face`: a picture or a file's card (S5 v1.17) | A textured quad on the object, below ("Faces") |
 | Hands (`hand_of`) and the own hands | Section 8 |
 
 - **Invisible by default** (the user: "all things that do not directly render should be invisible by default, as in
@@ -317,6 +318,15 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     (1.35). The CPU takes 0.16 ms a frame with no lamp and 0.41 with 256 (0.23).
   - **Which way to shade** [V, same runs]: a light that reaches every pixel costs about 7 % more through the grid, or
     22 % if it has no end. So a view goes through it when the load is under 0.7 of its lights, or they are over 16.
+- **Faces** (`faces.rs`): a picture, or the card a file is drawn as, on an object's +Z side.
+  - It is a thing in the world, unlike an overlay: lit, fogged and depth-tested with the object, 0.5 mm off its surface.
+    A part under half opaque is cut out, not blended. A picture shows from its front, and from behind too (mirrored) if
+    the world says so; a card is on the front and the back.
+  - Images come from a `FaceSource` the app gives the renderer (pe-app `picture`), asked each frame and never blocking. A
+    file still arriving shows its progress; one that isn't a picture this build reads says so.
+  - An image has all its smaller levels, averaged in linear light. At most 4 MB are uploaded a frame, smallest level first,
+    and the face is drawn once its texture is whole. A texture is freed ~10 s after it was last drawn, like a mesh's.
+  - A face casts no shadow of its own: the object it is on does.
 
 - **Batching:** one instanced draw per (mesh, pipeline). Instances are rewritten each frame from the display layer's
   drawn poses: 500 balls is 500 × 80 bytes, trivial to upload.
@@ -344,6 +354,13 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   the reveal, ending after three time constants and rescaled to end at exactly 0 (for 4 s: a 1 s hold, tau 1 s;
   VRChat's hold and time constant, the user's choice, kept within the 4 s). It is display only: nothing simulated
   reads it, and no machine sets it for another.
+- **The fog closing in (Enter):** before this machine changes to another domain it is connected to, the same fog closes
+  in over about 1.5 s of display time (`fog::CLOSE_SECS`, eased at both ends) and goes past the void: a veil of 2 is
+  12 per metre (`SHUT_DENSITY`), which leaves under 1 % of a surface 0.2 m away, where the void leaves 85 %. The app
+  asks for it (`fog::Fog::close`) and changes domains only once a frame was drawn with it shut, or once none has been
+  drawn for 0.5 s, when nobody sees the change. It stays shut until the new world's first view, whose reveal then
+  starts from it: the fog thins to the void's over the reveal's hold, and the rest is the reveal as it always is.
+  Called off, it recedes the way it came. World sound follows it as it follows the reveal.
 - **Markers for the user:** an outline pass (for `view_capture`'s highlight, and for the correction cue, D3): the back
   faces of a shell pushed out along the normals by a width that grows with distance, alpha-blended, no stencil.
   Box faces have flat normals, so a box's outline can crack at its edges and corners [I]; smoothed shell normals fix
@@ -695,7 +712,11 @@ advice). Only the local member's own **Input-class** entries: grabs, pushes and 
     "Resyncing…" shows above the other lines, until a view says `Agreed`.
   - **pe-app's status line** (`notices::StatusLine`, `Presenter::set_status`): a line pe-app keeps up while a state
     lasts, carried as `PresentedFrame::status`. The window shows it above the controls and the notices (section 9).
-    M1's one use is a joiner's "Joining: catching up…". pe-app's VR sink places no text panel yet.
+    A second lasting line (`set_beside`: the tower game being prepared) shows after it, joined with " · ". A
+    warning (`set_warning`: something is wrong and the player could lose by not knowing) shows before it, by its name,
+    and a note (`note`) shows over them all for its time.
+    M1's one use is a joiner's "Joining: catching up…". pe-app's VR sink places no text panel yet: the headset shows the
+    warnings alone, on a label of pe-app's (app.md 4.1a).
 - **Dropped** (S2 v1.5, @coordinator-opus's ruling): an entry the replica stepped and a final cut left
   out arrives as `Outcome::Dropped { reason }` before `final_frame` passes its frame. It is told as a void, at once,
   in the void's words, and only once whether it comes as a record or as S3's `Voided`. A refusal of it already told
@@ -784,12 +805,17 @@ the buttons do and where the panels sit (app.md 4.1).
 - **Line colours** (v0.1.1, pe-app's lag readout, app.md 4.1): `MenuPanel::tones` gives each text line a `Tone`:
   `Plain` (the panel's text colour, the default and what every other panel uses), or a traffic light, `Good` green,
   `Fair` yellow, `Bad` red. They are text colours only, distinct from the inspector's purple and the agents' teal.
-- **Drawing:** each panel, ray and cursor is an `Overlay`, a textured quad posed in the world. `Scene::overlays`
+- **Drawing:** each panel, ray and cursor is an `Overlay`, a textured surface posed in the world. `Scene::overlays`
   holds any number, drawn in order after the scene's items and without the depth test, so a panel is never hidden
   inside a wall. The menus come first and the notices' strip (section 8.1) last, so an open menu never hides a
   notice (@ballpit-viz's L1 on S3). A ray is a thin quad from the hand to its hit,
   turned toward the eye as far as its direction allows; the cursor is a small disc facing the eye.
-- **Hit testing** is in the panel's own plane: the quad lies in its pose's XY plane, facing +Z, and a ray hits only
+- **Curved surfaces.** An overlay with a positive radius wraps its width as arc length around a vertical cylinder.
+  Its centre tangent is the pose's XY plane and the axis runs through local (0, 0, radius). The vertex shader
+  draws 64 strips per radian (rounded up, at most 256) in one draw with continuous texture coordinates.
+  The armillary projects a ray onto the inward face, using the exit intersection. Horizontal position is the
+  signed angle from the panel centre times the radius. Captured scroll drags keep projecting beyond the edges.
+- **Flat hit testing** is in the panel's own plane: the quad lies in its pose's XY plane, facing +Z, and a ray hits only
   from the front and within the quad (`hit_quad`); `button_at` maps the hit to a button.
 - **Placement helpers:** `place_in_front` (ahead of the head along its level forward, upright, facing it),
   `place_beside` (a side panel, turned toward the head), and `wrist_place` (the back of the left wrist, from the
@@ -856,7 +882,7 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   scripts/avatar_pea.py converts its GLB into one PEA1 blob, version 3 (`crates/pe-render/data/avatar/fox.pea`,
   compiled in; `--check` reconverts and compares). The conversion only copies bytes, so the blob is the same on every
   machine. It holds:
-  - one skinned mesh: 6,034 triangles, 68 joints, at most 4 weights per vertex. The joints carry the engine's VRM
+  - one skinned mesh: 6,034 triangles, 72 joints, at most 4 weights per vertex. The joints carry the engine's VRM
     1.0 names, mapped from the asset's by rule (`UpperArm.L` is `leftUpperArm`; the asset's thumb Proximal,
     Intermediate and Distal are VRM's Metacarpal, Proximal and Distal);
   - the clips: idle, walk (1.1 m/s), run (5.0 m/s), jump_start, jump_air and jump_land, all in place, with the walk's
@@ -865,6 +891,19 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     KHR_materials_variants (one variant per palette, one primitive per slot: fur, mantle, lining, fold, hollow, ink,
     pad, ivory, clasp, eye). Only the eyes emit, and the clasp is half metal. The GLB's KHR_materials_specular is not
     read: the scene's shading has one dielectric reflectance.
+- **Shutting the eyes** [the user, 2026-12-22: "make the geometry of the eye itself close shut"]: the opening in the
+  face closes by its own edges. scripts/fox_eyes.py prepares Fox 02's GLB for it before the conversion; it adds no
+  face and no vertex, only joints, weights and a clip, so the open fox is the asset as it was made.
+  - An eye's opening has four corners. The inner and the outer one stay; the upper and the lower one move together,
+    and the fur, the socket's walls and the eye go along. Shut, 2 mm are left between them: the socket's dark wall
+    shows there as the line of the shut eye.
+  - The joints are `EyelidUpper.L`, `EyelidLower.L`, `EyelidUpper.R` and `EyelidLower.R`, under the head.
+  - One clip moves them and nothing else: `eyes_shut`, played by position, 0 open (the rest pose exactly), 0.5 half
+    shut, 1 shut. Outside 0 to 1 it holds its ends. No other clip touches them.
+  - The facets that stretch keep their open normals, so their shade doesn't follow their tilt.
+  - A test checks that points that stand together stay together, that no fur facet folds over, that open the eye's
+    points stand where the head alone would put them, and from 25 directions round each eye that nothing of it shows
+    when shut.
 - **pe-anim** samples and blends the clips and holds the IK: analytic two-bone and aim. It is pure Rust on pe-core's
   deterministic maths, with no ozz code or port as a dependency (ozz-animation was read as a reference only). Every
   solver is total: degenerate inputs have stated tie rules and never give NaN.
@@ -912,6 +951,12 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     them (a controller, tracking lost), closes by the grip their hand entries carry (S5's `ViewObject::grip`), from
     open to fist, every finger alike [the user: "Grip-only now, recorded fingers after"]. A hand with neither keeps
     the clips' fingers. Display only, like the rest of the fox.
+  - eyes [the user: "when you arent in a world, your eyes close"; "make his eye geometry actually close shut instead
+    of changing the eye texture"]: a player who is present in another domain (S5's `HeadView::away`) has their lids shut,
+    over 0.2 s each way (`avatars::EYES_SHUT_SECS`); someone first seen away has them shut at once. The eye's own
+    geometry closes: the edges of its opening in the face follow joints under the head (`EyelidUpper.L` and so on), moved
+    only by the clip `eyes_shut`, from open (the bind pose) at its start to shut at its end. The game plays it by place (`FoxInput::eyes_shut`, 0 to 1), not by the
+    clock. A model without that clip keeps its eyes open.
   - limit (v0.2.0): the body faces where the head faces and the gait clips only go forward, so walking backwards or
     sideways moonwalks.
 - **Where the feet come from:** the body's drawn capsule (world-model.md 8.2), whose lower end is on the feet; the
@@ -982,8 +1027,10 @@ B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the
   of 2026-11-20: with bounding spheres and hits at 0, the floor's 2.87 m sphere held the eye at every spawn slot and
   pinned the hand 0.2 m in front of the camera; pe-render's tests/desktop_hit.rs checks it in M1's pit.]
 - **On screen** (the same session: the user couldn't tell what the controls were): two lines at the bottom of the
-  window list the controls for the first 30 s of the world drawn with no status line up, then fade; holding H shows
-  them again. Their text shrinks to fit a narrow window. Above them, pe-app's status line (`Presenter::set_status`):
+  window list the controls while H is held. By itself the window shows only "Tab: menu", while the menu is closed and
+  until the player has opened it in the window once on this PC (the user, 2026-12-22: "minimize it to just whats needed
+  to open the menu, and hide it after the first time the menu's opened"; `DesktopConfig::menu_hint`, kept as pe-app's
+  setting `menu.known`). The menu's Display page says that H shows the rest. Their text shrinks to fit a narrow window. Above them, pe-app's status line (`Presenter::set_status`):
   "Joining: catching up…" from a join's start until the joiner's replica first reaches the present. The notices stay
   below (section 8.1).
 

@@ -11,18 +11,18 @@
 //!   lacks), so it goes with the last of them, and the player is told [`OWN_NOTICE_S`] before.
 //! - **With no reading of the free space** the log's byte cap applies, as before.
 
-use pe_log::{CHECKPOINT_GAP, ChainKey};
-use pe_seams::{Cut, EntryRef, Frame, LogNote, MemberKey, SignedEntry};
+use pe_log::{CHECKPOINT_GAP, CHECKPOINT_SPAN, ChainKey};
+use pe_seams::{Cut, CutRef, EntryRef, Frame, LogNote, MemberKey, SignedEntry};
 use std::collections::BTreeMap;
 
-use super::Node;
+use super::{JoinBase, Node};
 
 /// (@engine-architect) How long after an image is chosen the entries above it may first be asked for, seconds: what
 /// the log keeps past `merge_window_s`, for the pull and the import.
 const LOG_MARGIN_S: f64 = 60.0;
 
 /// The free bytes on the log's drive below which absences go.
-pub(crate) const FREE_FLOOR: u64 = 5 << 30;
+pub const FREE_FLOOR: u64 = 5 << 30;
 
 /// The free bytes below which this member's own work is warned of, if it would go next.
 pub(crate) const FREE_WARN: u64 = 6 << 30;
@@ -69,6 +69,8 @@ pub(super) struct LogKeep {
     /// (M3 A8, own-log) Per chain, the frame the log holds all of it from, where a re-base left a hole below
     /// ([`Node::note_holes`]).
     whole_from: BTreeMap<ChainKey, Frame>,
+    /// Per other member, the frame it held everything through ([`Node::has_through`]) as this node last re-based.
+    through: BTreeMap<MemberKey, Frame>,
 }
 
 /// (M3 A8, own-log) A chain a re-base leaves linked through what is on disk ([`Node::links_on_disk`]).
@@ -77,6 +79,30 @@ pub(super) struct DiskLink {
     pub(super) floor: (u64, EntryRef),
     /// Its first entry above the base's head, pruned, and that one's stamp.
     pub(super) first: Option<(u64, Frame)>,
+}
+
+/// (M3 A8, 1c-4) How a chain held here goes through a base's head on it ([`Node::past_head`]).
+pub(super) enum PastHead {
+    /// The head is on this node's linked path, so nothing of that path changes.
+    On {
+        /// The stamp of its first served entry past the head, if that lies below the base: the base's world lacks it.
+        lacked: Option<Frame>,
+        /// The seq and stamp of its first entry past the head, if that has left memory.
+        read: Option<(u64, Frame)>,
+    },
+    /// This node links it only below the head: it links on from there.
+    Short,
+}
+
+/// (M3 A8, 1c-4) Why a base can't leave a chain as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Moved {
+    /// The base's head is on another branch.
+    Fork,
+    /// The chain has a hole past the head, or the head has left memory and the log on disk doesn't show it on the path.
+    Unread,
+    /// Linked short of the head, yet with entries stamped at or above the base.
+    Stamps,
 }
 
 impl Node {
@@ -157,16 +183,29 @@ impl Node {
         from: Frame,
         read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
     ) -> Option<Frame> {
+        let start = self.log.low_stamp(key, seq + 1)?.max(from);
+        self.pruned_after(key, seq, head, (start, CHECKPOINT_GAP), read).filter(|at| *at >= from)
+    }
+
+    /// [`Node::first_past`] at any stamp: among the `frames.1` frames from `frames.0` on.
+    fn pruned_after(
+        &self,
+        key: &ChainKey,
+        seq: u64,
+        head: Option<EntryRef>,
+        frames: (Frame, u64),
+        read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
+    ) -> Option<Frame> {
         let next = seq + 1;
-        let links = |e: &SignedEntry| (e.entry.prev == head && e.entry.stamp >= from).then_some(e.entry.stamp);
+        let links = |e: &SignedEntry| (e.entry.prev == head).then_some(e.entry.stamp);
         // A membership entry, on disk and held.
         match self.log.ids_at(key, next)[..] {
             [] => {}
             [id] => return self.log.get(key, &id).and_then(links),
             _ => return None,
         }
-        let start = self.log.low_stamp(key, next)?.max(from);
-        for f in (start.0..=start.0.saturating_add(CHECKPOINT_GAP)).map(Frame).take_while(|f| *f < self.kept_from) {
+        let (start, last) = (frames.0.0, frames.0.0.saturating_add(frames.1));
+        for f in (start..=last).map(Frame).take_while(|f| *f < self.kept_from) {
             let es = read.entry(f).or_insert_with(|| self.spilled_final(f).unwrap_or_default());
             let mut at = es.iter().filter(|e| e.entry.seq == next && ChainKey::of(e) == *key);
             if let Some(e) = at.next() {
@@ -174,6 +213,60 @@ impl Node {
             }
         }
         None
+    }
+
+    /// (M3 A8, 1c-4) How chain `key` goes through `base`'s head on it ([`Node::rebase_in_place`]).
+    /// `read`: the frames read off the log on disk so far.
+    pub(super) fn past_head(
+        &self,
+        base: &Cut,
+        key: &ChainKey,
+        read: &mut BTreeMap<Frame, Vec<SignedEntry>>,
+    ) -> Result<PastHead, Moved> {
+        let from = base.at.frame;
+        let head = base.heads.iter().find(|h| h.chain == key.chain && h.author == key.author);
+        let (seq, entry) = (head.map_or(0, |h| h.seq), head.map(|h| h.entry));
+        let linked = self.linked_seq(key);
+        if linked < seq {
+            let above = self.pred_high.get(key).is_some_and(|high| *high >= from);
+            return if above { Err(Moved::Stamps) } else { Ok(PastHead::Short) };
+        }
+        if self.whole_from(key) > from {
+            return Err(Moved::Unread);
+        }
+        let floor = self.log.floor(key);
+        if seq < floor {
+            // (@world-chunks) What a member did while away can have left memory at once, its stamps being old: the first
+            // entry past the head is read from disk, and its link shows that the head is on the path.
+            let next = self.first_past(key, seq, entry, from, read).or_else(|| {
+                let low = self.log.low_stamp(key, seq + 1)?;
+                self.pruned_after(key, seq, entry, (low, CHECKPOINT_SPAN), read)
+            });
+            let at = next.filter(|at| self.log_covers(*at) && self.whole_from(key) <= *at).ok_or(Moved::Unread)?;
+            return Ok(PastHead::On { lacked: (at < from).then_some(at), read: Some((seq + 1, at)) });
+        }
+        let at_head = match entry {
+            None => None,
+            Some(_) if seq == linked => self.linked_head(key),
+            Some(_) if seq == floor => self.log.floor_id(key),
+            Some(_) => match self.path_at(key, seq) {
+                pe_seams::PathAt::Entry(id) => Some(id),
+                _ => None,
+            },
+        };
+        if entry.is_some() && at_head.is_none() {
+            return Err(Moved::Unread);
+        }
+        if at_head != entry {
+            return Err(Moved::Fork);
+        }
+        // Served stamps never go down along a path; a slot's stamp is the highest through it, so a back-stamped entry,
+        // never served, is one stamped below its slot's.
+        let slots = self.path_high.get(key).into_iter().flat_map(|m| m.range(seq + 1..));
+        let below = slots.map(|(_, slot)| slot).take_while(|(_, high)| *high < from);
+        let served = |(id, high): &&(EntryRef, Frame)| self.log.get(key, id).is_some_and(|e| e.entry.stamp == *high);
+        let lacked = below.filter(served).map(|(_, high)| *high).next();
+        Ok(PastHead::On { lacked, read: None })
     }
 
     fn whole_from(&self, key: &ChainKey) -> Frame {
@@ -200,11 +293,11 @@ impl Node {
     /// (M3 A8, own-log) At a re-base to `base`, where the log on disk has a hole from now on. A chain this node held
     /// short of the base's head lacks what lies between. One that relinks from below its floor (`kept` names those that
     /// don't) counts as whole only from what is in memory now, though the rest may all come back.
-    pub(super) fn note_holes(&mut self, base: &Cut, kept: &BTreeMap<ChainKey, DiskLink>) {
+    pub(super) fn note_holes(&mut self, base: &Cut, kept: impl Fn(&ChainKey) -> bool) {
         let named = base.heads.iter().map(|h| (ChainKey { author: h.author, chain: h.chain }, h.seq));
         let mut heads: BTreeMap<ChainKey, u64> = self.log.keys().into_iter().map(|k| (k, 0)).collect();
         heads.extend(named);
-        for (key, seq) in heads.into_iter().filter(|(k, _)| !kept.contains_key(k)) {
+        for (key, seq) in heads.into_iter().filter(|(k, _)| !kept(k)) {
             let from = if self.linked_seq(&key) < seq {
                 base.at.frame
             } else if seq < self.log.floor(&key) {
@@ -217,11 +310,17 @@ impl Node {
         }
     }
 
-    /// (M3 A8, 1c; @diverge-eng) Whether every entry this member signed since it became a member, and no other present
-    /// member's receipt names, can still be read here, in memory or on disk. Asked before a re-base: if not, its chain
-    /// can't be made whole again by anyone, and it comes back as a new member rather than merge. With no other member
-    /// present, by every receipt it ever had.
-    pub fn own_work_held(&self) -> bool {
+    /// (M3 A8, 1c; @diverge-eng) Whether a re-base to `base` keeps every entry this member signed since it became a member
+    /// and no other present member's receipt names. Asked before the re-base: if not, its chain can't be made whole
+    /// again by anyone, and it comes back as a new member rather than merge. With no other member present, by every
+    /// receipt it ever had. Two things have to hold for a chain with such work:
+    /// - it can all be read here, in memory or on disk, so the others can still get it;
+    /// - its chain here holds together at the re-base (@engine-architect): it stays linked through the log on disk
+    ///   ([`Node::links_on_disk`], so the log has to reach back to the base), or all of it that links again from the
+    ///   base's head is in memory, or what isn't the others have.
+    pub fn own_work_held(&self, base: &JoinBase) -> bool {
+        let cut = Cut { at: CutRef { line: self.cfg.line, height: 0, frame: base.frame }, heads: base.heads.clone() };
+        let on_disk = self.links_on_disk(&cut);
         let others: Vec<MemberKey> = self.cfg.members.iter().copied().filter(|m| *m != self.me).collect();
         self.own_signed().all(|(key, seq, head)| {
             let got = if others.is_empty() {
@@ -233,10 +332,15 @@ impl Node {
             if next > seq {
                 return true;
             }
-            match self.log.low_stamp(&key, next) {
-                Some(f) => self.log_covers(f) && self.whole_from(&key) <= f,
-                None => self.linked_seq(&key) >= seq,
-            }
+            let floor = self.log.floor(&key);
+            let head = cut.heads.iter().find(|h| h.chain == key.chain && h.author == key.author).map_or(0, |h| h.seq);
+            let stays = on_disk.contains_key(&key);
+            // Past the base's head all of it is stamped at the base or later, where the log is whole. Else by the
+            // stamp kept at or below it, which can be some seconds lower: rather no than a gap nobody can fill.
+            let read = (stays && head < next)
+                || self.log.low_stamp(&key, next).is_none_or(|f| self.log_covers(f) && self.whole_from(&key) <= f);
+            let whole = stays || head >= floor || floor < next;
+            self.linked_seq(&key) >= seq && read && whole
         })
     }
 
@@ -245,7 +349,7 @@ impl Node {
         self.spill.as_ref()?.borrow().oldest_high()
     }
 
-    fn log_covers(&self, f: Frame) -> bool {
+    pub(super) fn log_covers(&self, f: Frame) -> bool {
         self.spill.as_ref().is_some_and(|s| s.borrow().covers(f))
     }
 
@@ -257,11 +361,13 @@ impl Node {
     }
 
     /// What holds the log besides the present members: the replica's tail, what a re-run still reads (a history job's
-    /// feed can be below the tail) and the caller's pin. One the log no longer reaches holds nothing.
+    /// feed can be below the tail) and the caller's pin. A tail or a pin the log no longer reaches holds nothing. What is
+    /// still read holds all that is left then (@diverge-eng): it is the lowest of several reads, and those above it still
+    /// find their frames.
     fn log_holds(&self) -> impl Iterator<Item = Frame> {
         let keep = &self.log_keep;
-        let held = [keep.tail, keep.rerun, keep.pin].map(|f| f.filter(|f| self.log_covers(*f)));
-        held.into_iter().flatten()
+        let [tail, pin] = [keep.tail, keep.pin].map(|f| f.filter(|f| self.log_covers(*f)));
+        [tail, keep.rerun, pin].into_iter().flatten()
     }
 
     /// Per present member that needs the log from below `window` ([`Node::member_needs`]): from where. Each need the
@@ -304,11 +410,27 @@ impl Node {
 
     /// The frame through which `m` holds every entry this member does: its admission, or later the newest frame the two
     /// signed one entry set for, less [`SIGNED_MARGIN_S`]. Its signatures alone wouldn't do: it signs up to its present
-    /// whether or not it holds this member's entries.
+    /// whether or not it holds this member's entries. Nor does a re-base of this node's ([`Node::keep_through`]), where the
+    /// fold starts again and names no admission below: what was known before it still holds. At its first base, the base.
     fn has_through(&self, m: &MemberKey) -> Frame {
         let alike = self.sigs.same_set_through(self.me, *m).unwrap_or(Frame(0));
         let margin = SIGNED_MARGIN_S * u64::from(self.rate_hz.max(1));
-        self.opened_at(m).max(Frame(alike.0.saturating_sub(margin)))
+        let admitted = self.fold.opening(m).map(|o| o.at.0);
+        let before = self.log_keep.through.get(m).copied();
+        let known = admitted.max(before).unwrap_or(self.cfg.genesis.at.frame);
+        known.max(Frame(alike.0.saturating_sub(margin)))
+    }
+
+    /// At a re-base to `base`, before the fold and the signature pairs start again there: what each other member held of
+    /// this node's entries. A world this node takes says nothing about what the others lack: a member that hears nothing
+    /// from here still needs the log from where that began. For one the world's table has and this node's didn't, nothing is
+    /// known, and the base counts.
+    pub(super) fn keep_through(&mut self, base: Frame) {
+        if self.awaiting {
+            return;
+        }
+        let others = self.cfg.members.iter().filter(|m| **m != self.me);
+        self.log_keep.through = others.map(|m| (*m, self.has_through(m).min(base))).collect();
     }
 
     /// The seq `m` holds chain `k` through, whose head here is `head` at `seq`: its receipt, or the whole chain if that
@@ -404,7 +526,7 @@ impl Node {
         }
         // What a re-run there still reads stays until it is done. (The tail alone holds nothing here: while a member is
         // away it stands at the settled frame, about where the absence starts.)
-        if waits && self.log_keep.rerun.is_some_and(|f| f < to && self.log_covers(f)) {
+        if waits && self.log_keep.rerun.is_some_and(|f| f < to) {
             return;
         }
         if let Some(spill) = &self.spill {

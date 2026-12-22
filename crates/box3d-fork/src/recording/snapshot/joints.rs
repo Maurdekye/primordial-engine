@@ -453,6 +453,8 @@ pub fn des_joint_sim(r: &mut SnapReader<'_>) -> JointSim {
             frame_b: r.transform(),
             delta_center: r.vec3(),
             angular_mass: r.matrix3(),
+            // For a step only, never in an image.
+            carry: None,
         }),
         4 => JointUnion::Prismatic(PrismaticJoint {
             perp_impulse: r.vec2(),

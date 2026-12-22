@@ -27,6 +27,11 @@ wasm-encoder = { version = "=0.261.0", default-features = false, features = ["st
 # rustc's JSON diagnostics (the build service's `BuildError::Rustc`). Pure Rust.
 serde_json.workspace = true
 
+# The build service's job object: one memory budget for a build's processes, which end with the engine
+# (src/build/confine.rs). Import stubs only; the version pe-mcp uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 # Tests only: the engine components a script may bind are checked against pe-world's own descriptions (logic.md 3.2).
 pe-world = { path = "../pe-world" }

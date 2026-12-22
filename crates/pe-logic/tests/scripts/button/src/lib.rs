@@ -38,6 +38,8 @@ pub const KNOCKS_AND_PANICS: u32 = 5;
 pub const BREAKS: u32 = 6;
 /// Opens with a force that isn't a number.
 pub const FORCES_NAN: u32 = 7;
+/// Knocks, then makes an object of its own.
+pub const KNOCKS_AND_MAKES: u32 = 8;
 
 fn why(e: CallError) -> u32 {
     match e {
@@ -55,7 +57,7 @@ fn result(r: Result<bool, CallError>) -> u32 {
 }
 
 pe_sdk::system! {
-    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock]) |ctx, me| {
+    fn press(stage: PrePhysics, read: [b: Button], write: [p: Pressed], reads: [Door], creates: true, emits: ["pressed"], calls: [door::open, door::angle, door::grow, door::knock]) |ctx, me| {
         match me.b.does & 0xff {
             OPENS | PANICS => {
                 me.p.result = result(ctx.call(door::open, me.b.door, (me.b.force,)));
@@ -65,10 +67,13 @@ pe_sdk::system! {
             }
             FORCES_NAN => me.p.result = result(ctx.call(door::open, me.b.door, (f32::NAN,))),
             GROWS => me.p.result = ctx.call(door::grow, me.b.door, (me.b.force,)).map_or_else(why, |()| 100),
-            does @ (KNOCKS | KNOCKS_AND_PANICS) => {
+            does @ (KNOCKS | KNOCKS_AND_PANICS | KNOCKS_AND_MAKES) => {
                 ctx.emit(0, &[])?;
                 me.p.result = ctx.call(door::knock, me.b.door, (me.b.does >> 8,)).map_or_else(why, |()| 100);
                 assert!(does != KNOCKS_AND_PANICS);
+                if does == KNOCKS_AND_MAKES {
+                    ctx.create(&Gauge { result: 1, angle: 0.0 })?;
+                }
             }
             _ => {}
         }
