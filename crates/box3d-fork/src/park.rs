@@ -31,14 +31,14 @@ use crate::broad_phase::{passes_pair_gauntlet, proxy_id, proxy_type};
 use crate::dynamic_tree::DynamicTree;
 use crate::types::BodyType;
 use crate::core::NULL_INDEX;
-use crate::solver_set::{park_island, unpark_solver_set, AWAKE_SET, FIRST_SLEEPING_SET, STATIC_SET};
+use crate::solver_set::{park_island, unpark_solver_set, SavedColors, AWAKE_SET, FIRST_SLEEPING_SET, STATIC_SET};
 use crate::world::World;
 
 /// What a parked world holds to put its parked bodies back.
 #[derive(Debug)]
 pub struct Park {
     /// Sets made by parking awake islands, which unpark wakes, each with its touching contacts' and joints' colours.
-    moved_sets: Vec<(i32, (Vec<(i32, i32)>, Vec<(i32, i32)>))>,
+    moved_sets: Vec<(i32, SavedColors)>,
     /// By solver set index: its bodies are parked (the moved sets and the sleeping sets left in place).
     parked_set: Vec<bool>,
     /// By body id: an awake body with no island, held in place.
