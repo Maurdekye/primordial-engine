@@ -502,7 +502,10 @@ impl PhysicsWorld {
 
     /// The statics, by name, that may not be as `was` (the marks' reference) has them: written since, or saved with a mark.
     fn statics_touched(&self, was: &Statics, written: &Written) -> BTreeSet<ObjectId> {
-        let is = |id: &ObjectId| was.contains_key(id) || self.static_body(*id).is_some();
+        // A body the reference has in a group was moving then, so only one that is new since is looked up among the statics:
+        // every moving body is written at every step it is held or pushed, and that mustn't cost more with more walls.
+        let moved = |id: ObjectId| self.marks_ref.groups.least_of(id).is_some();
+        let is = |id: &ObjectId| self.static_body(*id).is_some() || (!moved(*id) && was.contains_key(id));
         let mut out: BTreeSet<ObjectId> = written.ids.iter().copied().filter(is).collect();
         out.extend((self.anchor.is_some() != was.contains_key(&ANCHOR)).then_some(ANCHOR));
         was.visit_if(|s| s.0 > 0, |id, _| out.extend([id]));
@@ -674,6 +677,12 @@ impl PhysicsWorld {
                     refs.moved.extend(moved);
                     if refs.is_empty() {
                         refs.step = step;
+                    }
+                    // One of them that was static at the reference is so no more, and its mark is taken with the rest.
+                    if let Some(statics) = &mut refs.statics {
+                        for id in made.iter().flat_map(|g| &g.members).filter(|&&m| written.has(m)) {
+                            statics.remove(id);
+                        }
                     }
                     refs.groups.replace(&gone, made);
                 }

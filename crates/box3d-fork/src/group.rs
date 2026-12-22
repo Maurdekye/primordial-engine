@@ -303,7 +303,8 @@ pub fn save_body(world: &World, b: i32) -> Result<GroupBody, GroupError> {
 /// and joints are the other bodies' groups', and its counts of them and its lists are left out, so what it gives changes
 /// only with the body itself. A joint between two statics is in neither ([`static_joints`]).
 pub fn save_static(world: &World, b: i32) -> Result<GroupBody, GroupError> {
-    if world.bodies.get(b as usize).is_none_or(|body| body.id != b || body.set_index != STATIC_SET) {
+    let is_static = world.bodies.get(b as usize).is_some_and(|body| body.id == b && body.set_index == STATIC_SET);
+    if !is_static {
         return Err(GroupError::BadMember { body: b });
     }
     let mut out = save_body(world, b)?;

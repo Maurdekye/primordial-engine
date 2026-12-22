@@ -309,7 +309,8 @@ fn wall(pw: &mut PhysicsWorld, n: u32, at: [f64; 3], half: [f32; 3]) {
 /// no rollback has, the keyframes stay grouped, and only what the walls touch is put back.
 ///
 /// Wall 900 lands so close beside sleeping cube 5 that they pair without touching: the cube's record changes, and nothing
-/// wakes it. Wall 901 stands under cube 6, which falls when it goes. Reds: `quiet_contacts` left unread; the bodies a
+/// wakes it. It comes after the first save by group (at 4): one before shares nothing, so the cube would be saved afresh
+/// whether marked or not. Wall 901 stands under cube 6, which falls when it goes. Reds: `quiet_contacts` left unread; the bodies a
 /// removed static touched left unmarked.
 #[test]
 fn walls_come_and_go_under_rollbacks() {
@@ -327,7 +328,7 @@ fn walls_come_and_go_under_rollbacks() {
     let act = |pw: &mut PhysicsWorld, f: u32| {
         let beside = pw.pose(oid(5)).unwrap().position;
         match f {
-            3 => wall(pw, 900, [beside[0] + 0.4 + 0.1 + 0.02, 0.5, beside[2]], [0.1, 0.5, 0.5]),
+            5 => wall(pw, 900, [beside[0] + 0.4 + 0.1 + 0.02, 0.5, beside[2]], [0.1, 0.5, 0.5]),
             9 => pw.remove_body(oid(901)).unwrap(),
             17 => pw.remove_body(oid(900)).unwrap(),
             20 => wall(pw, 901, [0.0, 7.0, 0.0], [0.3; 3]),
@@ -338,10 +339,18 @@ fn walls_come_and_go_under_rollbacks() {
     };
     let mut straight = build();
     let mut hashes = vec![straight.physics_hash().unwrap()];
+    let of_five = |pw: &PhysicsWorld| {
+        let groups = pw.physics_hash_and_groups().unwrap().2;
+        groups.into_iter().find(|g| g.members.contains(&oid(5))).unwrap().hash
+    };
     for f in 0..60 {
+        let before = (f == 5).then(|| of_five(&straight));
         act(&mut straight, f);
         hashes.push(straight.physics_hash().unwrap());
-        assert!(f != 4 || !straight.is_awake(oid(5)).unwrap(), "the wall beside it wakes nothing");
+        if let Some(before) = before {
+            assert!(!straight.is_awake(oid(5)).unwrap(), "the wall beside it wakes nothing");
+            assert_ne!(before, of_five(&straight), "but the cube's record has the pair");
+        }
     }
 
     let mut pw = build();
@@ -421,15 +430,19 @@ fn awake_bodies_dont_make_a_state_copy_the_walls() {
         let k1 = pw.save_keyframe(Some(&k0), GROUPED_MIN_RESTING).unwrap().0;
         assert_eq!((grouped(&k0).groups.sum().awake, grouped(&k1).groups.sum().awake), (50, 50));
         stir(&mut pw);
+        let mut walked = pe_core::idmap::visits() - from;
         for k in [&k0, &k1] {
+            let from = pe_core::idmap::visits();
             pw.restore_keyframe(k).unwrap();
+            walked += pe_core::idmap::visits() - from;
+            // Not counted: an image's hash reads every wall's record.
             assert_eq!(Some(pw.physics_hash().unwrap()), grouped(k).physics_hash());
         }
-        pe_core::idmap::visits() - from
+        walked
     };
     let (few, many) = (cost(200), cost(2000));
     println!("{few} nodes walked with 200 walls, {many} with 2,000");
-    assert!(many < few + 8 * 6 || many < few + few / 4, "{few} nodes walked with 200 walls, {many} with 2,000");
+    assert!(many < few + 8 * 6, "{few} nodes walked with 200 walls, {many} with 2,000");
 }
 
 /// A cube on its own, at rest, is edited to a fixed one and back, or the other way round (the game rebuilds the body under
