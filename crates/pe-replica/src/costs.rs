@@ -16,7 +16,10 @@
 //!    for a physical hand, its row; the claims; each player's move input; each entry's physics effects), compared with
 //!    the replaced history's at each re-stepped frame. A replay that found every frame's digest equal was caused by
 //!    entries the physics never reads: an open hand with no body, a head's rotation or height. A scripted world's
-//!    replays always count as read (its logic stages are not in the digest).
+//!    replays always count as read (its logic stages are not in the digest). A probe made with [`probe_times`] leaves
+//!    this part out: writing down everything the physics reads took 2 to 8 % of a replay's time in the crowd test of
+//!    2026-12-22 (about 30 us a step with four players). The other parts read the clock a few dozen times a step, about
+//!    a microsecond by count [I].
 //!
 //! And the rest of the split, so the parts add up to the replay's time (the E1 harness's split; @iter-bench, spec
 //! diverge-eng/resolve-e1-harness-spec.md): the restore (the rollback itself: the keyframe's load and the history
@@ -44,7 +47,12 @@ use pe_seams::Frame;
 /// What a driver attaches, and reads: the totals one replica (or every replica given it) adds to.
 pub type CostProbe = Arc<Mutex<ReplayCosts>>;
 
-/// A new probe.
+/// A new probe that measures the times and leaves out what the physics read (module docs, 4): what the game runs with.
+pub fn probe_times() -> CostProbe {
+    Arc::new(Mutex::new(ReplayCosts { times_only: true, ..ReplayCosts::default() }))
+}
+
+/// A new probe of all four parts.
 pub fn probe() -> CostProbe {
     Arc::new(Mutex::new(ReplayCosts::default()))
 }
@@ -180,6 +188,8 @@ pub struct ReplayCosts {
     pub stages_replayed_ns: Stages,
     /// Every root's parts in first-time live steps ([`Stages`]'s root fields; the others stay 0).
     pub roots_live_parts_ns: Stages,
+    /// Whether this probe leaves out what the physics read ([`probe_times`]): `replays_compared` stays 0 then.
+    pub times_only: bool,
     /// Whether this probe compares bodies and records ring bytes ([`probe_bodies`]).
     pub track_bodies: bool,
     /// Bodies re-stepped, summed over re-stepped frames the replaced history had stepped, and of those, the ones whose
@@ -420,7 +430,7 @@ struct Open {
 pub(crate) struct StepCost {
     pub root_ns: u64,
     pub scan_ns: u64,
-    /// The digest of what the physics read ([`PhysicsReads`]); `None` for a scripted world.
+    /// The digest of what the physics read ([`PhysicsReads`]); `None` for a scripted world and with [`probe_times`].
     pub digest: Option<u64>,
     /// The step's whole time, and within it the physics step, the keyframe saved and the digest's own time.
     pub step_ns: u64,
@@ -445,18 +455,23 @@ pub(crate) struct Probe {
     /// The live history's body digests after each frame it stepped, by id ([`probe_bodies`] only).
     bodies: BTreeMap<Frame, BTreeMap<ObjectId, BodyDigest>>,
     track_bodies: bool,
+    times_only: bool,
     open: Option<Open>,
 }
 
 impl Probe {
     pub(crate) fn new(shared: CostProbe) -> Probe {
-        let track_bodies = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).track_bodies;
+        let (track_bodies, times_only) = {
+            let t = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (t.track_bodies, t.times_only)
+        };
         Probe {
             shared,
             digests: BTreeMap::new(),
             roots: BTreeMap::new(),
             bodies: BTreeMap::new(),
             track_bodies,
+            times_only,
             open: None,
         }
     }
@@ -464,6 +479,11 @@ impl Probe {
     /// Whether this probe compares bodies ([`probe_bodies`]).
     pub(crate) fn tracks_bodies(&self) -> bool {
         self.track_bodies
+    }
+
+    /// Whether each step's reads are digested (not with [`probe_times`]).
+    pub(crate) fn digests_reads(&self) -> bool {
+        !self.times_only
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut ReplayCosts) -> R) -> R {

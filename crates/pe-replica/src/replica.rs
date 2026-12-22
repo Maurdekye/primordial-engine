@@ -7778,9 +7778,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let at = if live { &mut self.refused_at } else { &mut self.scratch_refused_at };
         *at = at.filter(|&r| r > f);
         let resimulated = f < self.reached;
-        // The replay costs (crate::costs), only with a probe: what the physics reads in this step, and its timers.
+        // The replay costs (crate::costs), only with a probe: its timers, and what the physics reads in this step unless
+        // the probe leaves that out.
         let probe = self.costs.is_some();
-        let reads = probe.then(PhysicsReads::new);
+        let reads = self.costs.as_deref().filter(|p| p.digests_reads()).map(|_| PhysicsReads::new());
         let step_t = probe.then(std::time::Instant::now);
         let t_entries = probe.then(std::time::Instant::now);
         if !pe_core::fpenv::check_and_reset() {

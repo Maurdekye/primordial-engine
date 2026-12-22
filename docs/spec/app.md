@@ -260,7 +260,9 @@ grab joints' keys;
 (3) the frames re-stepped below the changed frame, from the restored keyframe;
 (4) the replays in which the physics read nothing new. That is a digest of what each step's physics reads (hand
 bodies, claims, mover inputs, entry effects) that matched the replaced history's at every re-stepped frame, for
-example an open hand with no body or a head's turn.
+example an open hand with no body or a head's turn. It is measured only with `PE_REPLAY_COSTS=all`, which tests and
+timing tools set: writing down all that the physics reads took 2 to 8 % of a rollback's time in the crowd test of
+2026-12-22. By default `replays_compared` is 0, and the times above stay: a few dozen clock readings a step.
 These are this machine's own clock readings and counts, never in a root, a vote or a view. Without a probe the replica
 times nothing.
 
