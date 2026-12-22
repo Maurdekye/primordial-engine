@@ -15,7 +15,7 @@
 //! app.md 4.1); a headless run, or one with `--alone`, runs the world alone (the headset tests need that). Machines
 //! share one world (app.md 4, "Joining from a cut"; `pe_app::net`), and joining by address is the only way in (the
 //! user, 2026-11-29): `--open` opens the world alone at once, and the domains this machine opens take joins at its
-//! address as its own last choice of who may join says (`pe_app::address`, LAN and VPN until it makes one); `--join
+//! address as its own last choice of who may join says (`pe_app::address`, Anyone until it makes one); `--join
 //! <address>` (an IP or a name, port 24642 when none is given) asks that address for its domain's status card, joins
 //! at the cut that admits it and imports the world's state there. `--listen` is the UDP address to bind
 //! (default 0.0.0.0:24642, M2's dedicated port), `--advertise` an address the welcome names (default: the bound one when it is
@@ -960,7 +960,7 @@ fn main() {
         }
         port_check(options.listen);
         // Who may join the sessions this machine opens: its own last choice, carried over every domain change (the
-        // user's bug, 11-29), LAN and VPN until it makes one. The home has a network level of its own.
+        // user's bug, 11-29), Anyone until it makes one. The home has a network level of its own.
         let dir = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
         let (reach, joinable) = pe_app::address::load_carried(&dir);
         // (Q6) Whether this machine answers browse requests, and its log of copies taken from it.

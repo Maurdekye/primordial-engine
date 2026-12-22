@@ -905,9 +905,10 @@ static ACCESS: Mutex<Option<Arc<AccessEdit>>> = Mutex::new(None);
 /// older build's single word, `closed`, `lan` or `internet`, still reads: closed is LAN and VPN, not joinable).
 pub const CARRIED_FILE: &str = "who-may-join.txt";
 
-/// The network level a new domain starts at while its player never chose one. The home has a level of its own
-/// ([`HomeReach`]).
-pub const NEW_REACH: Reach = Reach::Lan;
+/// The network level a new domain starts at while its player never chose one (the user, 2026-12-22: "Start as
+/// "Anyone"", and, having seen what a stranger who joins can do, "we'll just allow it for now without restrictions").
+/// The home has a level of its own ([`HomeReach`]).
+pub const NEW_REACH: Reach = Reach::Anyone;
 
 /// The home's own network level, which only its player's own choice there changes: `domain.toml`'s, kept by the home's
 /// saver (`crate::home`). A choice made in another domain never reaches it, so a home whose Private is switched off
@@ -1627,7 +1628,7 @@ mod tests {
     /// player chose there. So a home whose Private is switched off stays at LAN and VPN. Joinable carries over as before.
     /// Red before: the home took this machine's last choice, Anyone.
     #[test]
-    fn a_home_keeps_its_own_network_level_whatever_was_chosen_elsewhere() {
+    fn a_new_domain_starts_at_anyone_and_a_home_keeps_its_own_network_level() {
         let elsewhere = [None, Some((None, true)), Some((Some(Reach::Lan), true)), Some((Some(Reach::Anyone), true))];
         for chosen in elsewhere {
             assert_eq!(taken(chosen, Some(Reach::Lan)).0, Some(Reach::Lan), "{chosen:?}");
@@ -1638,6 +1639,16 @@ mod tests {
         assert_eq!(taken(Some((Some(Reach::Anyone), true)), None), (Some(Reach::Anyone), Some(true)));
         assert_eq!(taken(Some((None, true)), None), (Some(NEW_REACH), Some(true)));
         assert_eq!(taken(None, None), (None, None));
+        // A new domain is open to anyone until its player chooses otherwise, and a choice of LAN and VPN holds.
+        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, private: false };
+        let reach = |chosen| {
+            let tx = carry_tx(taken(Some(chosen), None), world)?;
+            let v = serde_json::to_value(&tx).expect("json");
+            let op = v["ops"].as_array()?.iter().find(|o| o["field"] == "Access.reach")?.clone();
+            Reach::of_code(u32::try_from(op["value"].as_u64()?).ok()?)
+        };
+        assert_eq!((reach((None, true)), reach((None, false))), (Some(Reach::Anyone), Some(Reach::Anyone)));
+        assert_eq!(reach((Some(Reach::Lan), true)), None, "the world's LAN and VPN stays");
         // A level chosen in the home is the home's own.
         let home: HomeReach = Arc::new(Mutex::new(Reach::Lan));
         chose(Some(&home), Some(Reach::Anyone), None);

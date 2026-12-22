@@ -1889,8 +1889,12 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
     - **Console:** `visibility private on|off`; `invite <key>` and `uninvite <key>`, the key named by at least 4 hex
       digits that match exactly one key on the invited list or among the recent players.
 
-  Every preset starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6, home and
-  tower 2, the ball pit 2, its settings root added last so no ball's id moves). Any admin changes each with an ordinary
+  Every preset's record starts at **LAN and VPN, joinable, not browsable** (the user's 2a, 11-29; C10; plane version 6,
+  home and tower 2, the ball pit 2, its settings root added last so no ball's id moves). **A new domain is at Anyone from
+  its opener's first edit** (the user, 2026-12-22: "Start as "Anyone""), unless its player chose a level ("This machine's
+  choice carries over", below). A stranger who joins one is an admin like any other joiner: guest permissions and the
+  other safeguards come before 1.0 (@ticket:primordial-engine/make-anyone-safe-before-new-domains-start-with-i). The home
+  isn't a new domain, and stays at LAN and VPN. Any admin changes each with an ordinary
   edit, and every member takes it at that edit's frame; pe-world refuses a non-admin's change, a value a field doesn't
   name, and a second Access row. A world without the row takes no join and isn't browsable. The Sessions page shows the
   three as rows with their switches, **Joinable** (Off, On), **Network** (LAN and VPN, Anyone) and **Browsable** (Off,
@@ -1907,7 +1911,7 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
 - **This machine's choice carries over** (the bug of 11-29: it reset on every domain change): each change of joinable or
   the network level that applies is this machine's own choice, kept in `who-may-join.txt` beside the identity
   (`address::load_carried`: `lan joinable`, `anyone closed`, or `unset closed` while no level was chosen; an older
-  build's single word still reads, `closed` as LAN and VPN, not joinable; LAN and VPN, joinable, until it makes one).
+  build's single word still reads, `closed` as LAN and VPN, not joinable; Anyone, joinable, until it makes one).
   **The home has a network level of its own** (`address::HomeReach`, @design-reviewer): `domain.toml`'s `network`, LAN
   and VPN until its player chooses Anyone in the home itself. A level chosen in another domain never reaches it, one
   chosen in it reaches no other, and another admin's change there holds for that session only: meanwhile the row reads
