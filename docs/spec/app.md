@@ -746,9 +746,10 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   `a_join_into_a_live_session_goes_within_the_grace_and_says_nothing` and
   `a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back`, three members with real nodes].
 
-  A's console then says "<player> couldn't join. This session can't confirm changes any more: start a new one." If
-  the cut becomes final after all, it says "<player> joined after all; changes are confirmed again." [V: pe-app's
-  `a_join_held_past_t_join_fails_and_joins_after_all_once_the_cut_is_final`.] A join that fails before its `Admit`
+  A join that fails after its `Admit` ends with the joiner's removal, which A writes: a kick, or a departure where the
+  joiner cancelled. After a kick A's console says "<player> couldn't finish joining and was removed; they can try
+  again.", after a cancel "<player> couldn't join: they cancelled the join." Everyone else plays on throughout: since
+  M2 F6 no vote waits for the joiner (crate::join's `fail_as`, `join_failed`). A join that fails before its `Admit`
   (B's link closes after the welcome, a step takes `T_join`, or the checks above) costs nothing: A closes B's link,
   sets its clock members back, says why ("<player> couldn't join: <why>."), and may take another reply. Nothing else
   undoes a failed join in M1: removing a member that never started comes with `Remove`. The fetch's time is set by
@@ -1028,52 +1029,42 @@ with @fable-reviewer's refinements, and):
      cut's frame trails the present at the end of each tick once a cut is final (not while a joiner imports), in
      frames: about how long an action taken then takes to become final.
    - When the wait ends, the console says "left the session.", or, if the bound passed first, "Left before
-     <player> confirmed it. <player> can keep playing, but their changes won't be shared from now on." At 3 players or
-     more the others confirm it without the leaver while they still make the quorum (sim-rules 1.9): then "Left before
-     <players> confirmed it. <Players> go on and confirm it without you.", with "once <player> is back" added while too
-     many of them are only dropped (the leaver's own view, as for the remaining members below).
+     <player>'s game had received it. They may see you as disconnected." (with several others, "Left before the games
+     of <players> had all received it."). Nobody has to confirm a `Leave` (M2 F6): it takes effect at its stamp on
+     each machine that receives it, and the leaver waits only to see it delivered.
 3. **The remaining member** keeps its link to the leaver after the epoch switch until the leaver disconnects or 30 s
    pass, since the leaver's `leave_settled` depends on its `Wire::EpochFinal`, sent each second while its old core is
    kept (@design-reviewer's (a)). Nothing in pe-app or pe-net drops a peer on an epoch change, and the confirmations
    keep the link from idling out [I]. When a member's link drops, its console says at once, in player words, what
    happened, with no wait for the idle close:
-   - the member had already left (E final here): "<player> left the session.";
-   - this machine holds the member's signed `Leave`, but E isn't final here: "<player> left before the session could
-     confirm it. You can keep playing, but changes from now on won't be shared, and this world ends when you quit."
-     That is the 2-player case; at 3 or more, while the rest still make the quorum without it, they confirm the
-     `Leave` themselves, and the console says "<player> left the session." (the rule below). Once every other member
+   - the member had already left, or this machine holds its signed `Leave`: "<player> left the session." Once every other member
      has left this way, its hands are no longer paced (section 3, step 2);
    - no `Leave` from it is in hand: "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect."
      pe-net dials the link again (transport.md 6.5, the redial), and "<player>'s connection is back." comes when the
      redialled link is up: neither member left, so agreement goes on over the new connection as after a short outage.
      Only once pe-net has lost the link for good (`Lost`: the peer refused a redial, or the link closed
-     with a close, such as the other machine's New session) does the console say "<player>'s connection closed, and
-     this session can't go on: press New session, and they can join you by address." (on a member that joined, "press
-     Leave this domain"; since 11-30 no member is the session's host, and invites are gone). At n = 2 nobody can come
-     back into the session then: the member is still in it, every cut needs its vote, so no `Admit` can be final, and a
-     restarted process can't rechain yet (agreement.md 8).
-     **At 3 players or more** (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess, from
-     @engine-architect's sim-rules 1.9-1.10), the lost member is back only if its redial still reaches this machine
-     or it is heard again by relay (since M2 F6 it holds no join; see "A lost link is the transport's state" below),
-     and the rest go on confirming while they still make the quorum
-     (`quorum(n)`: 2 of 3, 3 of 4, 4 of 5 or 6, 5 of 7). Each machine judges it from its own links: the members out
-     for good are those whose link was lost and those whose link dropped with their `Leave` in hand. Up to 1 may be
-     out at 3 to 5 players and up to 2 at 6 or 7: "<player>'s connection closed. The rest of you play on." Where the members whose link merely dropped, or that this machine shows as
-     not responding, would also take the rest below the quorum, it says "play on once <player> is back" instead
-     (@engine-architect).
-     One more lost link and the 2-player message above applies. A member that comes back anyway is refused, told "this
-     session can't take you back after a drop: one of you presses New session, and the other joins them by address"
-     (@coordinator-opus;
-     @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi;
-     @ticket:primordial-engine/pe-net-pe-app-redial-a-member-s-link-after-an-ou).
+     with a close, such as the other machine's New session) does the console say "<player>'s connection closed. You can
+     keep playing. If their game closed, they can't come back to this session yet." The menu's note says the same in
+     short lines.
+     **Everyone who stays plays on, at any player count** (M2 F6: nothing waits for a vote), so no line sends a player
+     off to another session, and the menu's buttons and status lines stay as they are. The lost member is back if its
+     redial still reaches this machine or it is heard again by relay (see "A lost link is the transport's state"
+     below).
+     **A member whose game closed can't come back yet:** its key is still a member's, and a restarted process can't
+     pick up its old place (agreement.md 8). The session welcomes its key as a
+     member's, its own game stops the join there, and the menu says the line of "Rejoining a session just left" (4.1).
+     No line tells an admin to remove the player and invite them again: players have no Kick (the console's is
+     for test harnesses, `--arm-kick`), and People's "Remove" only takes a player off a Private world's invited list
+     (@coordinator-opus's ruling on 1h of @ticket:primordial-engine/m3-a8-merge-beyond-today-s-limit-so-longer-absen;
+     it replaces the vote-era texts of
+     @ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess and
+     @item:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi).
 
    Before that, when a member's link goes quiet (pe-net's `LinkDegraded`, nothing heard for `T_degraded`, 1 s), the
    console says the same "<player>'s connection dropped. Play goes on, and this game keeps trying to reconnect." (it may come
    back on the same connection within `T_idle`, or on a redialled one), and "<player>'s connection is back." if it comes back, on the same
    connection or a redialled one (transport.md 6.5). The link's close in between adds nothing. The menu shows the
-   latest of these under its status (4.1), and once a link is lost and the session can't go on, the opener's New
-   session comes first. A lost link's note stays (only another lost link's note replaces it, and at 3 players or more
-   it follows the others' links: play on, waiting for a dropped member, or can't go on), and the console says nothing
+   latest of these under its status (4.1). A lost link's note stays (only another lost link's note replaces it), and the console says nothing
    more about that member's link, unless the other side's redial still reaches this one: then it is back, and the note
    comes down.
 
@@ -1093,10 +1084,10 @@ with @fable-reviewer's refinements, and):
    (@ticket:primordial-engine/pe-app-after-a-dead-link-outlasts-t-redial-90-s-a, @engine-architect's design read
    2026-12-12): after `Lost` the member has no direct path to this one, so it isn't asked for a join's image or a
    history, but whether it is still with us is `last_heard`'s, as above. A member already said to have dropped is
-   said closed at once; one still heard (by relay) only once it is also unheard for `DROP_GRACE`, and it counts as
-   out for the rest's line only once said closed. Heard again after that, it is "back", though its link stays lost
-   (pe-net redials only a silent link, for as long as the peer is a member; `Lost` is a close or a refusal,
-   transport.md 6.5). The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
+    said closed at once; one still heard (by relay) only once it is also unheard for `DROP_GRACE`. Heard again after
+    that, it is "back", though its link stays lost (pe-net redials only a silent link, for as long as the peer is a
+    member; `Lost` is a close or a refusal, transport.md 6.5).
+    The closed line no longer says nobody new can join: since M2 F6 the present set is the fold's table with every held
    membership entry applied, with no settled frame awaited (pe-agree's `refresh_present`), and a join ends once the
    joiner is in it, so an unheard member holds no join (v0.1.3's join guard, "A join waits for a silent member" above, went with the switch). "Not
    responding" is judged for every present member not said to have dropped or closed, linked or relayed, so a member
@@ -1112,11 +1103,8 @@ with @fable-reviewer's refinements, and):
    under the bound it was shown at, so a bound that rises meanwhile can't take it down. Seconds are whole, floored.
    - The status line says "Player 1a2b isn't responding (12 s)" ("Player 1a2b and player 3c4d aren't responding",
      giving the longest), after this machine's own state ("Behind by …", "Resyncing …", the re-run's "Late actions …")
-     and " · ". From 30 s it says what's true. At n = 2: "— you can keep playing; your changes reach them when
-     they're back, or press New session and they can join you by address" (Leave this domain on a member that
-     joined). At n >= 3: "— start a new session to carry on without them" (until the closed-news ticket it also said
-     nobody could join until they were back, v0.1.3's join guard; since M2 F6 a member not responding holds no join,
-     @coordinator-opus's ruling 2026-12-12).
+     and " · ". From 30 s it adds, at any player count, "— you can keep playing; your changes reach them when
+     they're back" ("when each is back" for several). It never says to start another session or to remove anyone.
    - The console and the in-world notices say "Player 1a2b isn't responding." when it starts and "Player 1a2b is
      responding again, after 12 s." when it ends. A member whose link drops or closes gets the link's lines above
      instead.
@@ -1213,8 +1201,10 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
     isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
     welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The
-    menu says "That session still counts you as a player (you left it moments ago). Wait a few seconds and join again;
-    if it happens again, one of you presses New session and the other joins them by address."
+    menu says "That session still counts you as a player. If you just left, wait a few seconds and join again. If you
+    still see this, or your game closed or crashed, you can't come back to this session yet: to play together again,
+    one of you starts a new session." One line covers them, since the game can't tell which happened (a `Leave` that
+    never arrived counts too: nothing sends it again). The page breaks it into lines that fit.
   - **The console** has `new`, `join <invite>` and `cancel`, the same requests as the menu's.
   - **`--join`** (D9): headless, the join comes first, and a failure ends the run with exit code 2, as the scripts
     expect. In VR or a window, the run opens a session of its own and then joins in-game, so the display starts at
@@ -2263,28 +2253,22 @@ user's word. The defaults are unchanged.
 - It is `hand-mode`, not `hands`: the scripted hands (T1) own `hands <routine|file|stop>`. A VR control for the user
   to switch alone waits until the headset test is planned (the ruling's option (b)).
 
-**Finality at n = 2.** The quorum of two members is both (q = 2): a cut is final only when both have voted for it.
-So finality follows the slower machine, and while either machine stalls or its link is down, nothing new becomes
-final on either, though both keep simulating their predictions.
-- **A stall shorter than pe-net's idle timeout** ends when both vote again, within the view timeout reached by then
-  (it grows by half after each view that timed out on a member's own timer, up to 10 s; a view another member's
-  timeout ended at once doesn't grow it, so at n = 2 it grows about every second timed-out view, agreement.md 7). In M1 `t_idle` is 30 s, a stated setting, so that a
-  Wi-Fi blip or a Tailscale path switch does not end the session (@coordinator-opus). The entries a
-  member made meanwhile reach the other when the link is back. Its hand entries are paced while it is backlogged
-  (section 3, step 2), and its edits are delayed, never lost, and final once a cut covers them. An entry stamped
-  below a cut that was already final when it arrived is void as late; at n = 2 that is rare, since no cut becomes
-  final while one member is cut off.
-- **A longer outage is redialled** (M2, transport.md 6.5). pe-net closes a link silent for more than `t_idle`, and
-  then both members dial each other again, at most 4 s apart for 5 min and 15 s after that, for as long as each is a member (transport.md 6.5). The hook
-  welcomes a member's new connection, and agreement goes on over it as after a short outage: each node kept its chain
-  and votes, and asks again for what was lost with the old connection (agreement.md 4, "Catching up after an
-  outage"). If the link closed with a close, it ends the session for that pair, as a process
-  that ended does, and going on takes a new session with a new invite. Tested on loopback (net.rs
-  `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark): both links close and
-  are redialled, finality resumes 1.4 s after the path's return and every entry is final 2.7 s after it.
-- **pe-agree has no return or restart** (agreement.md 8; `Leave` and `Admit` are built). Once either process ends
-  without leaving, the other never finalizes again. Restarting the ended process does not help: its key is still a
-  member, so it can't be admitted again (an `Admit` of a member is void as `NoChange`). Start a new session.
+**While a member is away** (rewritten for M2 F6, which removed the vote; the same at any player count). Nobody's play
+waits for anybody. Each machine simulates on, and an entry takes effect at its stamp on every machine that receives it,
+however late it comes (agreement.md, "No entry is late"), as far back as the entry log on disk reaches.
+- **What waits for a silent member** is only what needs the settled frame: the settling line
+  (agreement.md, piece D), the settled frame signatures, pe-api's settled outcomes, a "Catch up" past that member's
+  last settled point, and the news lines, for 2 s at most.
+- **A stall shorter than pe-net's idle timeout** (`t_idle`, 30 s, so that a Wi-Fi blip or a Tailscale path switch
+  doesn't close the link; @coordinator-opus) ends when the link is heard again, and what each side did meanwhile
+  reaches the other then. Hand entries are paced while a member is backlogged (section 3, step 2); edits are delayed,
+  never lost.
+- **A longer outage is redialled** (M2, transport.md 6.5): both members dial each other again for as long as each is a
+  member, and catch up over the new connection (agreement.md 4, "Catching up after an outage"). Tested on loopback
+  (net.rs `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final`, `t_idle` 3 s, 8 s dark).
+- **A game that closed without leaving can't come back yet** (agreement.md 8). Its key is still a member's, so it can't
+  be admitted again (an `Admit` of a member is void as `NoChange`). Whoever stays plays on; to play with that player
+  again takes a new session (section 4, step 3).
 
 ## 7. Tests for M1
 

@@ -7,10 +7,9 @@
 //!   here. It judges only by what it has heard, on its own clock: no machine decides for the session, and two
 //!   machines may disagree when only one of their links is bad.
 //! - **What players see:** the status line's part about others, after this machine's own state (`Behind by`, P5's
-//!   line), joined by " · ". After [`LONG_S`] it says what's true: at n = 2 play goes on and changes reach them when
-//!   they're back; at n >= 3 a new session carries on without them (since M2 F6 a member that isn't responding holds
-//!   no join, so the line no longer says so; @coordinator-opus on the closed-news ticket). The console and the
-//!   in-world notices say when it starts and when it ends.
+//!   line), joined by " · ". After [`LONG_S`] it says what's true, at any player count: play goes on, and changes
+//!   reach them when they're back (since M2 F6 a silent member holds up neither play nor a join). It never says to
+//!   start another session or to remove them. The console and the in-world notices say when it starts and when it ends.
 //! - **Nobody is removed.** The silence tally is off ([`crate::genesis`]), as the user ruled (Q2 b).
 //! - **The silent side** can't send anything, and its status line, which its simulation sets, can't change while that
 //!   simulation is stuck. Its frame loop says so instead ([`this_game_stuck`], in [`crate::fps`]), and the simulation
@@ -23,7 +22,7 @@ use pe_seams::{AgreeEvent, MemberKey, NotHeard, PairState, PairView};
 
 use crate::leave::{capitalized, player};
 
-/// Seconds not responding after which the line says what the player can do.
+/// Seconds not responding after which the line says that play goes on.
 pub const LONG_S: f64 = 30.0;
 
 /// What [`Responding::observe`] reads.
@@ -33,10 +32,6 @@ pub struct Reading<'a> {
     pub rate_hz: u32,
     /// Whether a member's link is up. A member whose link dropped or closed has the link's own lines (leave.rs).
     pub linked: &'a dyn Fn(MemberKey) -> bool,
-    /// The members of the session, this machine included.
-    pub members: usize,
-    /// Whether this machine started the session: its menu's button is New session, else Leave this domain.
-    pub started: bool,
     /// The bound for a member admitted and not yet heard acting ([`NotHeard::joining`]): pe-app's `T_join` in frames,
     /// since a joiner signs nothing until it has started, fetched the cut's state and simulated to the present
     /// (@fable-reviewer's M1).
@@ -104,7 +99,7 @@ impl Responding {
             }
         }
         let joining: Vec<MemberKey> = r.catching_up.iter().copied().collect();
-        said.status = compose(joining_status(&joining), status(&quiet, r.members, r.started).as_deref());
+        said.status = compose(joining_status(&joining), status(&quiet).as_deref());
         said.quiet = quiet.iter().map(|(k, s)| (*k, *s as u32)).collect();
         said
     }
@@ -170,7 +165,7 @@ impl Joining {
 }
 
 /// The status line's part about `quiet` (each member and seconds not heard), or `None` when it is empty.
-pub fn status(quiet: &[(MemberKey, f64)], members: usize, started: bool) -> Option<String> {
+pub fn status(quiet: &[(MemberKey, f64)]) -> Option<String> {
     let longest = quiet.iter().map(|(_, s)| *s).fold(None, |m: Option<f64>, s| Some(m.map_or(s, |m| m.max(s))))?;
     let keys: Vec<MemberKey> = quiet.iter().map(|(k, _)| *k).collect();
     let who = names(&keys);
@@ -179,15 +174,8 @@ pub fn status(quiet: &[(MemberKey, f64)], members: usize, started: bool) -> Opti
     if longest < LONG_S {
         return Some(line);
     }
-    Some(if members <= 2 {
-        let press = if started { "New session" } else { crate::menu::LEAVE_DOMAIN };
-        format!(
-            "{line} — you can keep playing; your changes reach them when they're back, or press {press} and they can \
-             join you by address"
-        )
-    } else {
-        format!("{line} — start a new session to carry on without them")
-    })
+    let them = if keys.len() == 1 { "they're" } else { "each is" };
+    Some(format!("{line} — you can keep playing; your changes reach them when {them} back"))
 }
 
 /// The status line's part about joiners still catching up ([`Joining`]), or `None` when there are none.
@@ -260,26 +248,17 @@ mod tests {
         NotHeard { members: members.to_vec(), bound_frames: bound, joining: Vec::new() }
     }
 
-    fn read(r: &mut Responding, nh: &NotHeard, linked: &dyn Fn(MemberKey) -> bool, members: usize) -> Said {
-        read_joining(r, nh, linked, members, &BTreeSet::new())
+    fn read(r: &mut Responding, nh: &NotHeard, linked: &dyn Fn(MemberKey) -> bool) -> Said {
+        read_joining(r, nh, linked, &BTreeSet::new())
     }
 
     fn read_joining(
         r: &mut Responding,
         nh: &NotHeard,
         linked: &dyn Fn(MemberKey) -> bool,
-        members: usize,
         catching_up: &BTreeSet<MemberKey>,
     ) -> Said {
-        let reading = Reading {
-            not_heard: nh,
-            rate_hz: 60,
-            linked,
-            members,
-            started: true,
-            join_grace_frames: 1_800,
-            catching_up,
-        };
+        let reading = Reading { not_heard: nh, rate_hz: 60, linked, join_grace_frames: 1_800, catching_up };
         r.observe(&reading)
     }
 
@@ -290,7 +269,7 @@ mod tests {
         let up = |_: MemberKey| true;
         let joining = BTreeSet::from([A]);
         let nh = NotHeard { members: vec![(A, 9_000), (B, 400)], bound_frames: 300, joining: vec![A] };
-        let s = read_joining(&mut r, &nh, &up, 3, &joining);
+        let s = read_joining(&mut r, &nh, &up, &joining);
         assert_eq!(
             s.status.as_deref(),
             Some("Player 1a1a1a1a \u{2014} Joining: catching up · Player 3c3c3c3c isn't responding (6 s)")
@@ -298,7 +277,7 @@ mod tests {
         assert_eq!(s.notices, vec!["Player 3c3c3c3c isn't responding.".to_string()], "nothing about A");
         assert_eq!(s.quiet, vec![(B, 6)], "pe-api's quiet list leaves the joiner out");
         // In step: from now on A is a member like any other, judged by the usual bound.
-        let s = read(&mut r, &NotHeard { members: vec![(A, 10)], bound_frames: 300, joining: vec![] }, &up, 3);
+        let s = read(&mut r, &NotHeard { members: vec![(A, 10)], bound_frames: 300, joining: vec![] }, &up);
         assert_eq!(s.status, None);
     }
 
@@ -357,7 +336,7 @@ mod tests {
         let mut r = Responding::default();
         let up = |_: MemberKey| true;
         let nh = NotHeard { members: vec![(B, 2_100)], bound_frames: 300, joining: vec![B] };
-        let line = read_joining(&mut r, &nh, &up, 3, &past).status.expect("judged as usual: past T_join");
+        let line = read_joining(&mut r, &nh, &up, &past).status.expect("judged as usual: past T_join");
         assert!(line.starts_with("Player 3c3c3c3c isn't responding (35 s)"), "{line}");
     }
 
@@ -367,10 +346,10 @@ mod tests {
         let mut r = Responding::default();
         let up = |_: MemberKey| true;
         let joining = |f: u64| NotHeard { members: vec![(A, f)], bound_frames: 300, joining: vec![A] };
-        assert_eq!(read(&mut r, &joining(1_200), &up, 3), Said::default(), "20 s into its join");
-        let s = read(&mut r, &joining(1_800), &up, 3);
+        assert_eq!(read(&mut r, &joining(1_200), &up), Said::default(), "20 s into its join");
+        let s = read(&mut r, &joining(1_800), &up);
         let line = s.status.expect("shown past T_join");
-        assert!(line.starts_with("Player 1a1a1a1a isn't responding (30 s) — start a new session"), "{line}");
+        assert!(line.starts_with("Player 1a1a1a1a isn't responding (30 s) — you can keep playing"), "{line}");
     }
 
     #[test]
@@ -378,17 +357,17 @@ mod tests {
         // L1: shown at a bound of 300; the bound then doubles while its silence is 400 frames: still not responding.
         let mut r = Responding::default();
         let up = |_: MemberKey| true;
-        read(&mut r, &heard(&[(A, 320)], 300), &up, 3);
-        let s = read(&mut r, &heard(&[(A, 400)], 612), &up, 3);
+        read(&mut r, &heard(&[(A, 320)], 300), &up);
+        let s = read(&mut r, &heard(&[(A, 400)], 612), &up);
         assert!(s.notices.is_empty() && s.status.is_some(), "{s:?}");
-        let s = read(&mut r, &heard(&[(A, 10)], 612), &up, 3);
+        let s = read(&mut r, &heard(&[(A, 10)], 612), &up);
         assert_eq!(s.notices, vec!["Player 1a1a1a1a is responding again, after 6 s.".to_string()]);
     }
 
     #[test]
     fn seconds_are_floored_everywhere() {
         // L2: 29.9 s reads 29, never "30 s" half a second before the advice.
-        assert_eq!(status(&[(A, 29.9)], 2, true).as_deref(), Some("Player 1a1a1a1a isn't responding (29 s)"));
+        assert_eq!(status(&[(A, 29.9)]).as_deref(), Some("Player 1a1a1a1a isn't responding (29 s)"));
         assert_eq!(responding_again(A, 12.9), "Player 1a1a1a1a is responding again, after 12 s.");
     }
 
@@ -418,15 +397,15 @@ mod tests {
     fn a_member_past_the_bound_isnt_responding_and_is_told_once_and_again_when_heard() {
         let mut r = Responding::default();
         let up = |_: MemberKey| true;
-        assert_eq!(read(&mut r, &heard(&[(A, 200)], 300), &up, 2), Said::default(), "under the bound");
-        let s = read(&mut r, &heard(&[(A, 300)], 300), &up, 2);
+        assert_eq!(read(&mut r, &heard(&[(A, 200)], 300), &up), Said::default(), "under the bound");
+        let s = read(&mut r, &heard(&[(A, 300)], 300), &up);
         assert_eq!(s.status.as_deref(), Some("Player 1a1a1a1a isn't responding (5 s)"));
         assert_eq!(s.notices, vec!["Player 1a1a1a1a isn't responding.".to_string()]);
         assert_eq!(s.quiet, vec![(A, 5)]);
-        let s = read(&mut r, &heard(&[(A, 720)], 300), &up, 2);
+        let s = read(&mut r, &heard(&[(A, 720)], 300), &up);
         assert_eq!(s.status.as_deref(), Some("Player 1a1a1a1a isn't responding (12 s)"));
         assert!(s.notices.is_empty(), "told once");
-        let s = read(&mut r, &heard(&[(A, 3)], 300), &up, 2);
+        let s = read(&mut r, &heard(&[(A, 3)], 300), &up);
         assert_eq!((s.status, s.notices), (None, vec!["Player 1a1a1a1a is responding again, after 12 s.".to_string()]));
         assert!(s.quiet.is_empty());
     }
@@ -435,35 +414,30 @@ mod tests {
     fn a_member_whose_link_is_down_has_the_link_s_lines_instead() {
         let mut r = Responding::default();
         let down = |_: MemberKey| false;
-        assert_eq!(read(&mut r, &heard(&[(A, 900)], 300), &down, 2), Said::default());
+        assert_eq!(read(&mut r, &heard(&[(A, 900)], 300), &down), Said::default());
         let up = |_: MemberKey| true;
-        read(&mut r, &heard(&[(A, 900)], 300), &up, 2);
-        let s = read(&mut r, &heard(&[(A, 960)], 300), &down, 2);
+        read(&mut r, &heard(&[(A, 900)], 300), &up);
+        let s = read(&mut r, &heard(&[(A, 960)], 300), &down);
         assert_eq!(s, Said::default(), "the link dropped: no 'responding again', the link's own line says it");
     }
 
     #[test]
-    fn after_30_s_the_line_says_what_the_player_can_do() {
+    fn after_30_s_the_line_says_play_goes_on() {
         assert_eq!(
-            status(&[(A, 45.0)], 2, true).as_deref(),
+            status(&[(A, 45.0)]).as_deref(),
             Some(
-                "Player 1a1a1a1a isn't responding (45 s) — you can keep playing; your changes reach them when \
-                 they're back, or press New session and they can join you by address"
+                "Player 1a1a1a1a isn't responding (45 s) — you can keep playing; your changes reach them when they're \
+                 back"
             )
         );
-        assert!(status(&[(A, 45.0)], 2, false).unwrap().contains(crate::menu::LEAVE_DOMAIN));
         assert_eq!(
-            status(&[(A, 45.0)], 3, true).as_deref(),
-            Some("Player 1a1a1a1a isn't responding (45 s) — start a new session to carry on without them")
-        );
-        assert_eq!(
-            status(&[(A, 12.0), (B, 31.0)], 4, true).as_deref(),
+            status(&[(A, 12.0), (B, 31.0)]).as_deref(),
             Some(
-                "Player 1a1a1a1a and player 3c3c3c3c aren't responding (31 s) — start a new session to carry on \
-                 without them"
+                "Player 1a1a1a1a and player 3c3c3c3c aren't responding (31 s) — you can keep playing; your changes \
+                 reach them when each is back"
             )
         );
-        assert_eq!(status(&[], 3, true), None);
+        assert_eq!(status(&[]), None);
     }
 
     #[test]

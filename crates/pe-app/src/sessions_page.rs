@@ -100,6 +100,25 @@ pub const PRIVATE_FIRST: &str =
 /// (Q6) What the local switch does, under it: no rule obliges a member to serve (fable-reviewer).
 pub const ANSWERS_SAYS: &str =
     "Whether this machine lists and copies for players browsing while the domain is browsable.";
+/// The most characters a line under the page's rows takes before the page cuts it with an ellipsis (pe-render's
+/// page_list: 20 px text over a 1120 px page).
+const LINE_CHARS: usize = 100;
+
+/// `text` in lines of at most `max` characters, broken between words (a longer word gets a line of its own).
+fn wrapped(text: &str, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if l.chars().count() + 1 + word.chars().count() <= max => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
 /// (Q6) The served-copy lines the page shows at most.
 pub const SERVED_ROWS: usize = 3;
 
@@ -634,7 +653,7 @@ impl SessionsPage {
         };
         let mut lines = Vec::new();
         if let Some(f) = &ctx.failure {
-            lines.push(f.clone());
+            lines.extend(wrapped(f, LINE_CHARS));
         }
         if let Some(m) = &self.message {
             lines.push(m.clone());
@@ -923,6 +942,16 @@ mod tests {
             served: (Vec::new(), 0),
             invited: Vec::new(),
         }
+    }
+
+    /// A failed join's reason shows whole: the page cuts a line that is too long, and the way on comes last (M3 A8, 1h).
+    #[test]
+    fn a_long_failure_is_broken_into_lines_that_fit() {
+        let l = Listing::default();
+        let why = format!("Couldn't join: {}", crate::join::STILL_COUNTED);
+        let s = SessionsPage::default().spec(&Ctx { failure: Some(why.clone()), ..ctx(&l) });
+        assert!(s.lines.len() > 1 && s.lines.iter().all(|l| l.chars().count() <= LINE_CHARS), "{:?}", s.lines);
+        assert_eq!(s.lines.join(" "), why, "nothing lost");
     }
 
     /// (The Private item) The Private row switches Private; under it each invited key is a row ("Player 1a2b") whose

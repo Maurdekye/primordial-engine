@@ -124,11 +124,17 @@ pub const INVITE_TAKEN: &str = "another player is using this invite: ask for a n
 /// Why a hello with this session's invite is refused once the player it bound to is a member.
 pub const INVITE_USED: &str = "this invite has been used: ask for a new one";
 
-/// Why a member's own join request is refused: one whose link dropped and that came back by its invite, a restarted
-/// process. At n = 2 it is still a member, no cut can be final without its vote, and restarting in place (`Rechain`)
-/// isn't built (agreement.md 8), so nothing lets it back in (@coordinator-opus).
-pub const BACK_AFTER_DROP: &str = "this session can't take you back after a drop: one of you presses New session, \
-     and the other joins them by address";
+/// What a player is told whose join finds its key still a member's: it left moments ago and its `Leave` isn't there yet,
+/// or never will be ([`crate::leave::leave_not_sent`]: the old game is gone, so nothing sends it again), or its game
+/// closed and came back, a restarted process that can't pick up its old place yet (agreement.md 8). Its own
+/// game says it once the welcome names it (crate::session's `counted_still`): net.rs welcomes a present member before
+/// the inviter is asked. The inviter's refusal, if it ever comes to one, carries the same words.
+pub const STILL_COUNTED: &str = "That session still counts you as a player. If you just left, wait a few seconds and \
+     join again. If you still see this, or your game closed or crashed, you can't come back to this session yet: to \
+     play together again, one of you starts a new session.";
+
+/// Why, as the member it dialled says it to its own player ([`couldnt_join`]).
+pub const BACK_AFTER_DROP: &str = "this session still counts them as a player";
 
 /// Why a joiner by address is refused when [`MAX_ADDRESS_BUILDERS`] joiners by address are building already, or
 /// [`MAX_SOURCE_BUILDERS`] from its address are: nobody is evicted for it (@coordinator-opus's ruling). It asks again by
@@ -1168,7 +1174,7 @@ impl Inviter {
             // A member's own key: it dropped and came back (a relaunch by the invite), so it says why first, whichever
             // invite it dials with.
             None if peer != self.me && peer != DEV_MEMBER && members.contains(&peer) => {
-                self.acts.push(Act::Refuse(peer, refusal(BACK_AFTER_DROP)));
+                self.acts.push(Act::Refuse(peer, refusal(STILL_COUNTED)));
                 self.notices.push(couldnt_join(peer, BACK_AFTER_DROP));
                 true
             }
@@ -3084,14 +3090,14 @@ mod tests {
     }
 
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi: B joined, its link dropped, and it
-    /// came back by the same invite (or another of A's). It is still a member, so it is told it can't be taken back and
-    /// to ask for a new invite; a third player with the invite is let in (n >= 3).
+    /// came back by the same invite (or another of A's). It is still a member, so it is told it can't come back to this
+    /// session yet; a third player with the invite is let in (n >= 3).
     #[test]
-    fn a_member_back_after_a_drop_is_told_to_ask_for_a_new_invite() {
+    fn a_member_back_after_its_game_closed_is_told_it_cant_come_back_yet() {
         for token in [[4u8; 8], [5u8; 8]] {
             let (mut inv, _) = inviter();
             assert!(inv.on_join_request(B, &token, None, &[A, B], T0), "the inviter answers it itself");
-            assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(BACK_AFTER_DROP))], "token {token:?}");
+            assert_eq!(inv.take_acts(), vec![Act::Refuse(B, refusal(STILL_COUNTED))], "token {token:?}");
             assert_eq!(inv.take_notices(), vec![couldnt_join(B, BACK_AFTER_DROP)]);
             assert_eq!(inv.join(), None);
         }

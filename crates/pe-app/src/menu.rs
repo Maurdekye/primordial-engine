@@ -896,17 +896,8 @@ impl Menu {
                 b.push(Button::new(id::NEW_SESSION, "New session"));
             }
         }
-        // A member's link (@coordinator-opus): the note under the status. Once a link closed and the session can't go
-        // on (always at n = 2; at 3 or more once the rest no longer make the quorum), the button that starts another
-        // comes first, and the status lines go (@xr-eng's Low), on every member alike.
+        // A member's link (@coordinator-opus): the note under the status. The world plays on, so nothing else changes.
         if let Some(note) = self.host.link_note() {
-            if note.ends {
-                lines.clear();
-                if let Some(i) = b.iter().position(|x| x.id == id::NEW_SESSION) {
-                    let new = b.remove(i);
-                    b.insert(0, new);
-                }
-            }
             lines.extend(note.lines);
         }
         self.confirming(&mut b, now_unix);
@@ -2652,36 +2643,27 @@ mod tests {
     }
 
     /// @ticket:primordial-engine/friend-test-rejoining-after-a-drop-is-refused-wi (@coordinator-opus): a
-    /// member's link note shows under the status; once the link closed and the session can't go on, the opener's
-    /// status lines go and the note stays. A joiner's buttons stay as they are. At 3 players or more a closed link
-    /// whose rest play on changes nothing but the note
-    /// (@ticket:primordial-engine/pe-app-can-t-go-on-and-won-t-be-shared-link-mess).
+    /// member's link note shows under the status. Whether the link dropped or closed, the world plays on, so the
+    /// buttons and the status lines stay as they were, for the opener and a joiner alike.
     #[test]
-    fn a_link_note_shows_and_a_closed_link_puts_new_session_first() {
-        let note = |ends| crate::leave::LinkNote { lines: vec![format!("note {ends}")], gone: ends, ends };
+    fn a_link_note_shows_under_the_status_and_changes_nothing_else() {
+        let m = pe_seams::MemberKey([0xab; 32]);
         let host = |n| FakeHost {
             log: Log::default(),
             paste: Err("x".into()),
             now: 1_000,
             spawns: false,
-            note: Some(n),
+            note: n,
             builtins: false,
         };
-        let role = Role::Opener;
-        let ids = |s: &PanelSpec| s.buttons.iter().map(|b| b.id).collect::<Vec<u32>>();
-        let dropped = Menu::new(role, Box::new(host(note(false)))).spec(1_000);
-        assert_eq!(ids(&dropped), [id::NEW_SESSION], "dropped: as before");
-        assert_eq!(dropped.lines, [who_may_join_line(None), "note false".into()]);
-        let gone = Menu::new(role, Box::new(host(note(true)))).spec(1_000);
-        assert_eq!(ids(&gone), [id::NEW_SESSION], "closed: New session first");
-        assert_eq!(gone.lines, ["note true"], "the status lines go");
-        let joiner = Menu::new(Role::Joiner, Box::new(host(note(true)))).spec(1_000);
-        assert_eq!(ids(&joiner), [id::LEAVE]);
-        assert_eq!(joiner.lines.last().map(String::as_str), Some("note true"));
-        let on = crate::leave::LinkNote { lines: vec!["the rest play on".into()], gone: true, ends: false };
-        let plays_on = Menu::new(role, Box::new(host(on))).spec(1_000);
-        assert_eq!(ids(&plays_on), [id::NEW_SESSION]);
-        assert_eq!(plays_on.lines, [who_may_join_line(None), "the rest play on".into()], "the status lines stay");
+        for role in [|| Role::Opener, || Role::Joiner] {
+            let plain = Menu::new(role(), Box::new(host(None))).spec(1_000);
+            for note in [crate::leave::LinkNote::dropped(m), crate::leave::LinkNote::gone(m)] {
+                let shown = Menu::new(role(), Box::new(host(Some(note.clone())))).spec(1_000);
+                assert_eq!(shown.buttons, plain.buttons, "{note:?}");
+                assert_eq!(shown.lines, [plain.lines.clone(), note.lines].concat());
+            }
+        }
     }
 
     /// In the built-ins sandbox the Sessions page names it, so a guest knows nothing there is kept (@gnosarium-ux;

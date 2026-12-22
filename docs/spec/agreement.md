@@ -2299,7 +2299,7 @@ every member reaches the same verdict at the same cut. pe-agree's `ready` module
   again. A member started from a start record signs only grid cuts after the one current at its start, so that a
   key whose old chain may still carry a `Ready` in flight never signs that `X` again with another root and becomes an
   equivocator (@chunks-reviewer's Low 2). Today that covers every restart: a restarted process can't come back under
-  its key in place (pe-app's `BACK_AFTER_DROP`; `Rechain`, section 8, isn't built), only by a new invite, which starts
+  its key in place (pe-app's `STILL_COUNTED`; `Rechain`, section 8, isn't built), only by a new invite, which starts
   it from a start record. `Rechain` must carry the same floor when it is built. `Agreement::landing` shows the open merge (its electorate, `q_E`, and the live grid cuts with the roots
   signed on each), so the driver knows where to keep digests and which `X` to catch up from.
 - **The landing queue.** Accepted merges wait in final order, and only the head is open (two returners merge one
