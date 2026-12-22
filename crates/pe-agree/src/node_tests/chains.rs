@@ -102,7 +102,7 @@ fn a_closed_chain_takes_no_more_and_the_next_starts_above_it() {
     let mut s = Sim::new(2, 9403);
     assert!(!Agreement::start_chain(&mut s.nodes[1]), "no entry yet");
     s.per_frame = vec![Some((2, 0)); 2];
-    s.run(5_000);
+    s.run(10_000);
     let (old, seq) = s.nodes[1].own_head().expect("its chain");
     let last = *s.submitted_at[1].last().unwrap();
     let mut on_the_old = s.builders[1].clone();
@@ -121,12 +121,13 @@ fn a_closed_chain_takes_no_more_and_the_next_starts_above_it() {
         matches!(s.nodes[1].submit(e), Err(pe_seams::SubmitError::BelowOwnStamp)),
         "nor the new one at its last stamp"
     );
-    // The link goes: the new chain's entries are missed at once, though it is far shorter than the old one.
+    // The link goes: the new chain's entries are missed at once, though it is still shorter than the old one. Red with
+    // pacing going on with the closed chain's numbers: its last receipt reads as holding all of the new one.
     run_on(&mut s, 2_000);
     let t = s.now / MS;
     s.partition = Some((1, t, t + 6_000));
     s.run(t + 6_000);
-    assert!(s.nodes[1].own_head().expect("the new chain").1 < seq * 2, "the row needs the new chain the shorter one");
+    assert!(s.nodes[1].own_head().expect("the new chain").1 < seq, "the row needs the new chain the shorter one");
     assert!(s.nodes[1].backlog() > 200, "6 s on the new chain unheard read as {} waiting", s.nodes[1].backlog());
     nobody_is_blamed(&s);
 }
