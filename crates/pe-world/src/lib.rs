@@ -19,6 +19,7 @@ pub mod content;
 pub mod cycle_pins;
 pub mod default_body;
 pub mod edit;
+pub mod file;
 pub mod fingers;
 mod import;
 pub mod inline;
@@ -30,6 +31,7 @@ pub mod preset;
 pub mod putback;
 mod read;
 mod replica;
+pub mod saved;
 pub mod script;
 mod source;
 pub mod templates;
@@ -53,5 +55,6 @@ pub use script::{
 };
 pub use tree::{StateDiff, WorldTree};
 pub use world::{
-    BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World, WorldError, perm,
+    BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, MemberList, TOMBSTONE_SECONDS, Tombstone, World,
+    WorldError, perm,
 };

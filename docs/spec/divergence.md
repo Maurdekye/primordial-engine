@@ -98,6 +98,32 @@ what it holds.
 - **Re-signing** [@engine-architect's conditions on Q1]: after a swap, a member re-signs a frame whose root changed
   under a higher revision (pe-replica's `sig_signed` keeps each signed digest with its root, and the thinning past 10
   frames stays). An episode never relies on re-signing to end: only a newer frame in step ends a pair.
+- **While a late entry's re-run runs** (M3 A8, 1c-1; `ReplicaImpl::exact`). The live line lacks the entry until the swap,
+  and for a long absence that is minutes. A state is still signed when it is exactly the set its heads name: for each
+  chain it applied, every unbroken run of entries lies on the source's path (each entry names the one applied before
+  it, and the run's last is the path's at its seq), and the places it didn't apply are exactly those the source doesn't
+  serve on purpose (void, or held by the member filter), each missing one and no applied one. So a late entry past its chain's head stops
+  nothing: the head there is lower and says so. A member that has the entry signs another digest, and the pair reads
+  `CatchingUp`; two members that both wait for the re-run go on comparing. Nothing is signed where the live line applied
+  a later entry of the late one's chain, a branch a fork's choice has left (also with the winning branch's next
+  entries applied on top), or an entry a late void or kick has since taken out. Nor, at or above the lowest pending
+  change, while one of them shows in no head: the replica's own (its member's code commit, a late module), a late change
+  of who is a member (a kick, say: the entries it keeps out are held places, so a state without them names the same heads
+  as one that has them; the source says so, `EntrySource::take_members_from`), or a fork's choice that took a chain off a
+  branch the live line had applied. A change of who is a member that the live line took inline, behind what a running
+  job had read, holds everything from that job's swap, whose copy lacks it, to the follow-up's. One below my import
+  holds everything from its arrival (or from an import that lacks it) until a history fetch or another import brings it
+  in (`EntrySource::member_changes` picks them out of what my world lacks), and pe-app's coalescer never holds one back.
+  One a fork's choice takes out below my import holds nothing: no entry is lacked, so nothing would ever end the wait. The fork's choice is noted as it is reported: the source names
+  the place only while it keeps it in memory, and a long re-run outlasts that. A place it no longer names passes
+  otherwise, as no fork is followed so far back (`REFORK_WINDOW_S`). Before, every
+  frame at or above a pending late entry waited for the swap.
+  **Which absences this covers.** What a returner did last before its return must come later than the live line can roll
+  back to (`on_loop_cap`, 1 s): what comes sooner goes in at once, above everything earlier of its chain that waits for
+  the re-run, and then nothing is signed or served until the swap, as before. The backlog comes oldest first, so it is
+  covered if it takes over a second to arrive: from about a minute away at 20 Mbit/s, at 2 MB a minute of play [I]. A
+  shorter one's merge takes seconds. And what the returner does after its return must not go on that chain (1c-2): until
+  then it has the same effect, however long the absence was.
 - **First-time signatures owed in bulk** [S1, @coordinator-opus's ruling, step 3]: when more than 10 frames are owed
   a first signature at once (a member back from an outage), only the newest and the multiples of 10 x N are signed,
   and the rest count as covered, as re-signs past 10 are. They still go oldest first (newest first is deferred).
@@ -155,10 +181,32 @@ flag [C].
 **Taking a world** (M2 F6). pe-diverge emits `Action::TakeWorld { from, at_least }`, the members to ask in order and
 the frame the image must be at or above (the episode's `since`, k; none after a recheck answered `NotKept`
 [@fable-reviewer]). pe-app runs it as a history fetch (4.5c, M2 A4): it asks each member in turn for an image at a
-signed frame at or below its take bound, `min(h, my live frame)`, waiting while that bound is below `at_least`. The
+signed frame at or below its take bound, my live frame, waiting while that bound is below `at_least`. The
 image is pulled as below and becomes a re-run job's base (`Replica::rerun_from_signed`), so my live world stays mine
-until the job swaps in. The swap is the take (`Diverge::world_taken`). Agreement is not re-based: a desync is the same
-set with different roots, so nothing in agreement's keeping is wrong. The episode then waits `t_settle` for my pairs to
+until the job swaps in. The swap is the take (`Diverge::world_taken`).
+
+**Agreement starts again from the world taken, in the tick it goes live** (M3 A8, 1c-4; `Sim::rebase_taken`). The image's
+frame is then the first the replica has any history of. An action stamped below it can still come, from a member that was
+away: agreement tells of it (`AgreeEvent::BelowBase`), and its history is fetched as a joiner's is (4.5c). Without the
+re-base nothing told of it, and this machine lacked that work for good.
+- *Not before the swap:* until then the live world still steps, and rolls back to, frames below the image.
+- *The image was at or above `kept_from` when it was asked for,* so what lies above it is in memory, or, after a long re-run
+  that `kept_from` has passed meanwhile, on disk (1f), and links at once.
+- *Nothing is re-run for it:* only frames whose entries differ are reported as changed, wherever `kept_from` is by then
+  (`Agreement::rebase_live`). Reported from its frame, a re-run longer than memory reaches back would start again as it
+  ends, for ever on a machine that is slow enough to need the take [@engine-architect].
+- *It takes one call on the simulation thread* (`SimStats::take_rebase_max_ns`; measured by pe-agree's
+  `measure_a_base_ahead_after_a_long_take`) [@design-reviewer].
+- *Without a member table* the job is dropped before it can go live.
+- *A kick or an admission that came in below the image after its heads were checked* would be forgotten there, since the
+  member table starts at the image. So the job is dropped, before the advance that could swap it in, and a world asked for
+  again (`Sim::check_taken_members`, `SimStats::takes_dropped`).
+- The same goes for a catch-up's take (replica.md, M2 S1), which asks below the settled frame, where nothing late comes.
+
+Tests: sim.rs `work_done_while_away_reaches_a_member_that_took_a_world_meanwhile` and
+`a_world_taken_that_lacks_a_late_kick_is_dropped`; pe-agree's node_tests/base_ahead.rs.
+
+The episode then waits `t_settle` for my pairs to
 compare in step at a newer frame: a rung-2 cure, with a bundle naming the sources. A take that fails at every member,
 or doesn't bring the pairs in step, leaves the episode standing (`TakeFailed`).
 
@@ -384,7 +432,7 @@ bundle-only diff (6) [C].
     pe-diverge asks again on each tick, as for `Pending`, and counts the cure when the holds clear. A final cut that
     agrees meanwhile moves `Cv` but neither ends the wait nor counts a cure, and one answered `NotReady` is kept for
     later as usual: neither is a fresh divergence [V, pe-diverge tests/ladder.rs]. A join's import isn't held here:
-    pe-app's held start covers it (4.5). Holds above
+    pe-app's held start covers it (app.md 4). Holds above
     `C.frame` are ordinary pending activations, not the repair's. Activation itself never waits: the module is
     active at its row's frame on every machine, and readiness changes only whether this machine may vote.
   - **A module that does not come** [C]: a repair still waiting on its holds past `T_module` restarts
@@ -459,8 +507,9 @@ the replay evidence, section 6), then decides, in this order:
    once agreement no longer shows it those entries, its hold's own check (`entries_past`) stops catching them.
    An ask whose lower bound is at or above that frame is not refused at the ask [S1, @coordinator-opus's ruling (c)]:
    it surfaces, and the driver's hold answers it (`HoldAt::Lacking`). pe-app answers `NotYet` with a fixed wait while
-   a history fetch, take or catch-up that brings the lack in is under way, since such a donor serves within seconds
-   and a `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
+   a history fetch, take or catch-up that brings the lack in is under way, since such a donor usually serves within
+   seconds (a history fetch whose holders stay silent asks them again, and can take over half a minute) and a
+   `NotHeld` would make its asker drop it for good, and `NotHeld` otherwise. Whatever the driver names,
    `serve_image` refuses a state at or above that frame (`NotHeld`).
 3. **Otherwise, the others' grouping** (from the pair states I hold) [C, after @fable-reviewer]: the
    other present members are grouped by being in step with each other at or above the latest `since` of my desynced
@@ -572,8 +621,19 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   [@neon-reviewer]. And never at or above the activation of a module it lacks, its own preview
   (`not_canonical_from`), or the lowest late change its live line lacks (a job's, a pending start's, a follow-up's,
   a lost re-run's, or a held-over entry's no job has taken yet) [I: such a state is a set's all the same, but the
-  joiner would take a state its sources step differently, or lack an entry below its import]. At most 16 states are
-  looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
+  joiner would take a state its sources step differently, or lack an entry below its import]. **One exception** (M3 A8,
+  1c-1): while a re-run for a late entry 10 s or more back runs (`OVER_LATE_S`), the live line's keyframes above the
+  entry are offered first, each only if it is exactly the set its heads name (3.1, the same check as a signature's). The
+  image then says what it leaves out, and whoever takes it notes that as lacked and gets it by its history fetch.
+  Without this, nobody could join, jump to or take a world from a donor for as long as a long absence's re-run takes.
+  **It reaches only a joiner that asks early:** these keyframes go back no further than the donor's floor, 60 frames, and
+  a joiner asks at most 1 s past its `Admit`. One whose ask comes more than about 2 s after its `Admit` (a slow link, a
+  wait, a second donor) waits for the swap as before [@design-reviewer]; 1c-4's joiner part has to lift that.
+  For a shorter one the asker waits, as before: the wait costs less than the fetch. Whoever took such an image serves
+  none above what it lacks until it has it. A joiner that took one fetches everything since the late entry, every
+  author's, at the ordinary rate: it is in step only about as long after it joins as the span it lacks. Until a joiner
+  takes the merged world in one piece instead (1c-4), no release has this exception: `SERVE_OVER_LATE` switches it off
+  [@engine-architect]. At most 16 states are looked at. A state held this way and not yet named by a serve is released by the next `hold_at` or `set_served`,
   so the driver serves each ask (`serve_image`, which names it) before it takes the next one; otherwise the earlier
   ask's root is no longer held and `serve_image` refuses it `NotHeld`, which fails safe [@fable-reviewer]. pe-app adds each head's
   chain nonce, signs the frame (pe-agree's `sign_on_demand`) and calls `Diverge::serve_image`, or `refuse_image`
@@ -589,9 +649,12 @@ the offer and the pull; pe-replica holds the donor's state and imports the joine
   `image_refused`, `images_imported` and `image_failures` count it (7).
 - **How it ends** (`Diverge::image_events`): `Imported { frame, root }`; `ImportFailed` with `RootMismatch` (the image
   isn't the signed one: the donor's fault, never re-descended, since the joiner holds nothing to trust) or a local
-  error; or `Lost`: the donor's parts stopped coming (silent past 4.2's waits, `NotHeld`, busy past `n_busy_max`, or
-  parts that failed their proofs, a physics image's check included), the donor's fault too; a line switch or a root
-  key on another line ends the pull as `Lost` as well. pe-app asks the next donor after either donor's fault. A
+  error; or `Lost { why }`: the donor's parts stopped coming. `why` is `Silent` (past 4.2's waits), `NotHeld`, `Busy`
+  (past `n_busy_max`), `BadParts` (parts that failed their proofs, a physics image's check included: the donor's fault)
+  or `Dropped` (the pull ended on the joiner's side). pe-app asks the next donor after any of them. A donor lost as
+  `Silent` or `NotHeld` may only have frozen for a while, so a join or a history fetch asks it again, the other donors
+  left first, until `T_join` (30 s) from about when it went silent: with two players the only sender's freeze of a few
+  seconds doesn't end the join. A world taken gives it up (its ladder has fallbacks of its own). A
   `PhysicsCheck` after every proof passed can also be the joiner's own: if every donor ends that way, pe-app says the
   fault may be its own rather than blaming them all [I, @fable-reviewer].
 - **Messages** (tags 15-17 within repair-lane version 3, as 4.5b's): `ImageAsk`, `ImageAt` (the signature, opaque, and
@@ -1203,11 +1266,12 @@ differently into someone's later push. That is the guarantee r5 gave too.
   whole candidate set while recording, even when it stops at the first match. Otherwise B's second claim under the
   same object would refuse the re-apply after the first was put back;
 - it also holds **the settings rows a check compares against** [I, design-reviewer]: the reach and speed limits
-  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, the tombstones table's `TooLarge`,
+  (`OutOfReach`, `TooFast`), the cooldown length, the cap values (`TooManyShapes`, `TooManyScripts`, the tombstones table's `TooLarge`,
   `TooDeep`'s depth limit), and the settings and roles rows behind `Protected` and `NoPermission`. If B changed one in the gap, a
   final verdict can differ, and only that row explains it;
-- two reads are **counts**, not objects: the world's shape count (`TooManyShapes`) and the tombstones table's size
-  (`TooLarge` when the table would grow past the record limit) [V, pe-world apply.rs; @world-model]. The read set
+- three reads are **counts**, not objects: the world's shape count (`TooManyShapes`), its number of scripts
+  (`TooManyScripts`, logic.md 4.4) and the tombstones table's size (`TooLarge` when the table would grow past the record
+  limit) [V, pe-world apply.rs; @world-model]. The read set
   names them as counts, and 9.3 treats them separately. pe-world has no per-author claim cap; one added later joins
   them;
 - an entry's **write set** is what it wrote. The report's hints use it (9.3).
@@ -1405,7 +1469,7 @@ refuses; structure is under the same rule as holds and preconditions (9.3, unwit
 
 A put-back object can land inside a body B moved there. Physics separates them in the next step.
 
-**Counts** (`TooManyShapes`, and the tombstones table's `TooLarge`) and **the existence of a W-only object** cannot be
+**Counts** (`TooManyShapes`, `TooManyScripts`, and the tombstones table's `TooLarge`) and **the existence of a W-only object** cannot be
 put back. **The verdict is imposed both ways** [C 11-28]:
 - an entry in both copies that a cap refused in `O` is refused in `W` too, even if B's deletes made room;
 - one a cap let pass in `O` passes in `W`, decided with `O`'s count, even if B's creates filled the cap.
@@ -2242,6 +2306,12 @@ pub fn merge(base: &Root, ours: &Line, theirs: &Line, rules: &Rules, replica: &m
   on the tick its episode ends withdrawn (no rung 2, the recheck still counted, and a new episode deciding afresh),
   one whose group changed on its deciding tick withdrawn and decided again, a waiting take whose group changed no
   longer wanted and withdrawn with no failed take, and a player's choice never withdrawn.
+- pe-replica `restore.rs`, over a pending re-run (M3 A8, 1c-1): signing goes on over a late chain of its own
+  (`a_late_chain_of_its_own_...`) and a donor serves its live line (`a_donor_serves_its_live_line_...`), each with the
+  roots of the set without it, also with old chains the source has pruned; nothing is signed over a late entry under its
+  chain's applied head, a branch switched below the floor (pruned since or not), an applied entry a late kick holds, a
+  late kick, one a running job read past, or one below the import (`a_late_kick_...`, `an_import_that_lacks_a_kick_...`,
+  `a_second_kick_of_one_report_...`); one taken out below the import holds nothing (`a_kick_taken_out_...`).
 - pe-replica `restore.rs`: a recheck joined by a late entry reports no change; a recheck alone folds once a tick and
   leaves no vouching gap; its `Twin` leaves the late-entry terms as they were.
 - `tests/kinds.rs` (real replicas, real frame signatures): every kind of state damaged after a frame in step is cured

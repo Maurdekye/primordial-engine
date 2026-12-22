@@ -15,13 +15,14 @@
 //!   frame with records, sorted by frame, plus a further run for each frame appended again (entries made final there
 //!   after it was spilled, rare). Frames without records take no row, so the index follows the bytes on disk, not the
 //!   session's length (@engine-architect's and @fable-reviewer's Low on 50112afd6): at most one row per record, and
-//!   about 2-6 % of the disk's bytes while frames carry a few hand entries of about 200 bytes (about 60 MB at the
-//!   1 GiB cap [I]). A frame is read with one read per run, through a handle per segment kept open.
+//!   about 2-6 % of the disk's bytes while frames carry a few hand entries of about 200 bytes (about 5 MB
+//!   an hour of play kept [I]). A frame is read with one read per run, through a handle per segment kept open.
 //! - **What it covers:** every frame from [`SpillLog::start`] (where the first trim began: `kept_from` then) up to
-//!   `kept_from`, except below `low`. A frame with no record there is covered and empty. Past the byte cap (the
-//!   user's "just as long as it doesn't break the disk"), the oldest segment goes, and `low` rises past every frame it
-//!   held, so `read` answers `None` there, never a partial frame. A late run spilled into a newer segment at a frame
-//!   below `low` is unreachable with it.
+//!   `kept_from`, except below `low`. A frame with no record there is covered and empty. The node says what isn't
+//!   needed any more ([`SpillLog::release`], [`SpillLog::let_go`]; `node/log_keep.rs`), and the byte cap applies only
+//!   while the drive's free space can't be read. A segment goes whole, and `low` rises past every frame it held, so
+//!   `read` answers `None` there, never a partial frame. A late run spilled into a newer segment at a frame below `low`
+//!   is unreachable with it.
 //! - **A failed write or read** stops the spill for good (`broken`): `read` answers `None`, which the replica treats
 //!   as its job failing (and goes to repair), never as an empty frame.
 //! - **Threaded** ([`Spill::create_threaded`], what pe-app uses; the agreement-tick stalls item): the simulation thread
@@ -44,7 +45,7 @@ use crate::store::Fs;
 
 /// The largest segment file before a new one starts (a single larger append gets a segment to itself).
 pub const SEGMENT_BYTES: u64 = 8 << 20;
-/// The default cap on the spill's bytes on disk, per node.
+/// The default cap on the spill's bytes on disk, per node, while its drive's free space can't be read.
 pub const DEFAULT_CAP_BYTES: u64 = 1 << 30;
 
 /// A record's header: the frame (8 bytes), then the entry's length (4).
@@ -72,6 +73,11 @@ pub trait SpillLog: Send {
     /// Frames from `from` on are spilled as they are trimmed. The first call (or the first append) sets where the
     /// log's cover begins, so the frames trimmed with no entries read back empty; later calls do nothing.
     fn start(&mut self, from: Frame);
+    /// (M3 A8 1f, @diverge-eng) The node starts again at `from` (a re-base), and takes in again what lies above it: the
+    /// cover goes down to `from` where it began higher, so what relinks there is placed. What the log holds stays.
+    fn cover_from(&mut self, from: Frame) {
+        let _ = from;
+    }
     /// Append the entries of `frame`; nothing for an empty list.
     fn append(&mut self, frame: Frame, entries: &[SignedEntry]);
     /// Every entry spilled at `frame`, in the order appended. `None` if the frame isn't covered (below `low`, before
@@ -86,6 +92,29 @@ pub trait SpillLog: Send {
     /// (S2 v1.28) Whether `read` covers `frame` now: not broken, and at or above `low`. A frame the trim removes that
     /// no spill covers goes to the node's hold instead (the joiner refresh item).
     fn covers(&self, frame: Frame) -> bool;
+    /// (M3 A8 1f) Nothing below `below` is needed any more: drop the oldest segments whose every frame is below it.
+    /// Whole segments only, never the one being written, so `low` rises to at most `below`.
+    fn release(&mut self, below: Frame) {
+        let _ = below;
+    }
+    /// (M3 A8 1f) The highest frame in the oldest segment, once a newer one follows it: [`SpillLog::release`] frees
+    /// something exactly when told of a frame above this. `None` with nothing it could free.
+    fn oldest_high(&self) -> Option<Frame> {
+        None
+    }
+    /// (M3 A8 1f) The free bytes on the log's drive as last read: when a segment starts, and after
+    /// [`SpillLog::let_go`]. `None` if it can't be read, or a reading from after the last `let_go` isn't in yet.
+    fn free(&self) -> Option<u64> {
+        None
+    }
+    /// (M3 A8 1f) [`SpillLog::release`] for want of space: also reads the free space again.
+    fn let_go(&mut self, below: Frame) {
+        self.release(below);
+    }
+    /// (M3 A8 1f) The bytes in segments holding a frame from `from` on: what keeping the log from there takes.
+    fn bytes_from(&self, _from: Frame) -> u64 {
+        0
+    }
     /// (S3 v1.30; a diagnostic.) The time in each kind of file call so far; zero from a log that keeps no files.
     fn io(&self) -> StoreIo {
         StoreIo::default()
@@ -121,6 +150,8 @@ pub struct Spill<F: Fs> {
     low: Option<Frame>,
     total: u64,
     broken: bool,
+    /// The drive's free bytes as last read here ([`SpillLog::free`]); a threaded spill's writer reads them instead.
+    free: Option<u64>,
     /// Held while the spill lives and dropped before its files go (pe-app's lock on the folder).
     guard: Option<Box<dyn Send>>,
     /// The time in each kind of file call ([`SpillLog::io`]; the agreement-tick stalls item).
@@ -146,8 +177,10 @@ enum Job {
     Create(u32),
     /// Append to segment `seg` (the newest), as job `job`.
     Append { seg: u32, job: u64, bytes: std::sync::Arc<[u8]> },
-    /// Remove segment `n` (shed past the cap).
+    /// Remove segment `n`.
     Remove(u32),
+    /// Read the drive's free space again (a `Create` reads it too).
+    Free,
     /// The spill is dropped: drop the guard, remove these segments and the folder, then say so.
     Shutdown { segs: Vec<u32>, dir: PathBuf, guard: Option<Box<dyn Send>> },
 }
@@ -162,9 +195,15 @@ struct Shared {
     failed: std::sync::atomic::AtomicBool,
     /// The spill is being dropped: the writer skips the appends still queued.
     closing: std::sync::atomic::AtomicBool,
+    /// The drive's free bytes as last read, [`NO_READING`] if that failed, and how many readings there have been.
+    free: std::sync::atomic::AtomicU64,
+    readings: std::sync::atomic::AtomicU64,
     /// The writer's own file calls ([`SpillLog::writer_io`]).
     io: std::sync::Mutex<StoreIo>,
 }
+
+/// [`Shared::free`] when the free space couldn't be read.
+const NO_READING: u64 = u64::MAX;
 
 /// A run appended and not yet written: its append job and its bytes.
 type Pending = (u64, std::sync::Arc<[u8]>);
@@ -183,6 +222,9 @@ struct Writer {
     cap: u64,
     /// Appends refused because the pending bytes would pass the cap (the spill broke there).
     overflows: u64,
+    /// Readings of the free space asked for, and how many must be in before one counts ([`SpillLog::let_go`]).
+    asked: u64,
+    fresh: u64,
 }
 
 impl Writer {
@@ -236,9 +278,14 @@ fn run_writer<F: Fs>(
             kind(&mut io).add(ns);
         }
     };
+    let read_free = |fs: &mut F| {
+        shared.free.store(fs.free(&dir).unwrap_or(NO_READING), Release);
+        shared.readings.fetch_add(1, Release);
+    };
     while let Ok(job) = rx.recv() {
         match job {
             Job::Create(n) => {
+                read_free(&mut fs);
                 cur = None;
                 let file = match ahead.take() {
                     Some((m, f)) if m == n => Ok(f),
@@ -278,6 +325,7 @@ fn run_writer<F: Fs>(
                 }
                 shared.written.store(job, Release);
             }
+            Job::Free => read_free(&mut fs),
             Job::Remove(n) => {
                 let t = std::time::Instant::now();
                 let removed = fs.remove(&path(n));
@@ -332,6 +380,7 @@ impl<F: Fs> Spill<F> {
             low: None,
             total: 0,
             broken: false,
+            free: None,
             guard: None,
             io: StoreIo::default(),
             writer: None,
@@ -373,6 +422,8 @@ impl<F: Fs> Spill<F> {
             pending_bytes: 0,
             cap: pending,
             overflows: 0,
+            asked: 0,
+            fresh: 0,
         });
         Ok(s)
     }
@@ -417,9 +468,11 @@ impl<F: Fs> Spill<F> {
         if no_file || self.segments.back().is_none_or(|s| s.bytes > 0 && s.bytes + len > self.seg) {
             let n = self.segments.back().map_or(0, |s| s.n + 1);
             if let Some(w) = self.writer.as_mut() {
+                w.asked += 1;
                 w.send(Job::Create(n))?;
                 self.file = None;
             } else {
+                self.free = self.fs.free(&self.dir).ok();
                 let path = self.path(n);
                 let t = std::time::Instant::now();
                 let file = self.fs.create_new(&path);
@@ -474,33 +527,49 @@ impl<F: Fs> Spill<F> {
         }
     }
 
-    /// Drop the oldest segments while over the cap (never the one being written).
+    /// The free space as last read, whether or not a newer reading is on its way.
+    fn last_free(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::Acquire;
+        let Some(w) = &self.writer else { return self.free };
+        let read = w.shared.readings.load(Acquire) > 0;
+        Some(w.shared.free.load(Acquire)).filter(|f| read && *f != NO_READING)
+    }
+
+    /// Drop the oldest segments while over the cap (never the one being written). Only while the drive's free space
+    /// can't be read: with a reading, the node keeps what is needed down to its floor (M3 A8 1f).
     fn shed(&mut self) -> std::io::Result<()> {
+        if self.last_free().is_some() {
+            return Ok(());
+        }
         while self.total > self.cap && self.segments.len() > 1 {
-            let old = self.segments.pop_front().expect("len > 1");
-            self.total -= old.bytes;
-            self.readers.remove(&old.n);
-            if let (Some(h), Some(low)) = (old.high, self.low)
-                && h >= low
-            {
-                // A segment can hold an entry stamped at the last frame (`u64::MAX`): then every frame went with it,
-                // and nothing is covered until the next append.
-                let Some(low) = h.0.checked_add(1).map(Frame) else {
-                    self.index.clear();
-                    self.more.clear();
-                    self.low = None;
-                    self.remove_segment(old.n)?;
-                    continue;
-                };
-                while self.index.front().is_some_and(|(f, _)| *f < low) {
-                    self.index.pop_front();
-                }
-                self.low = Some(low);
-                self.more = self.more.split_off(&low);
-            }
-            self.remove_segment(old.n)?;
+            self.drop_oldest()?;
         }
         Ok(())
+    }
+
+    /// Drop the oldest segment, `low` rising past every frame it held.
+    fn drop_oldest(&mut self) -> std::io::Result<()> {
+        let Some(old) = self.segments.pop_front() else { return Ok(()) };
+        self.total -= old.bytes;
+        self.readers.remove(&old.n);
+        if let (Some(h), Some(low)) = (old.high, self.low)
+            && h >= low
+        {
+            // A segment can hold an entry stamped at the last frame (`u64::MAX`): then every frame went with it, and
+            // nothing is covered until the next append.
+            let Some(low) = h.0.checked_add(1).map(Frame) else {
+                self.index.clear();
+                self.more.clear();
+                self.low = None;
+                return self.remove_segment(old.n);
+            };
+            while self.index.front().is_some_and(|(f, _)| *f < low) {
+                self.index.pop_front();
+            }
+            self.low = Some(low);
+            self.more = self.more.split_off(&low);
+        }
+        self.remove_segment(old.n)
     }
 
     /// Remove segment `n`'s file: on the writer thread for a threaded spill (its pending runs are forgotten here, and
@@ -571,6 +640,10 @@ where
         }
     }
 
+    fn cover_from(&mut self, from: Frame) {
+        self.low = self.low.map(|low| low.min(from));
+    }
+
     fn append(&mut self, frame: Frame, entries: &[SignedEntry]) {
         if self.broken() || entries.is_empty() {
             return;
@@ -624,6 +697,43 @@ where
     fn broken(&self) -> bool {
         self.broken || self.writer_failed()
     }
+
+    fn release(&mut self, below: Frame) {
+        while !self.broken() && self.oldest_high().is_some_and(|h| h < below) {
+            if self.drop_oldest().is_err() {
+                self.broken = true;
+            }
+        }
+    }
+
+    fn oldest_high(&self) -> Option<Frame> {
+        // A segment is started by an append, so each but the newest holds a record and has its high.
+        self.segments.front().filter(|_| self.segments.len() > 1).and_then(|s| s.high)
+    }
+
+    fn free(&self) -> Option<u64> {
+        let fresh = |w: &Writer| w.shared.readings.load(std::sync::atomic::Ordering::Acquire) >= w.fresh;
+        self.last_free().filter(|_| self.writer.as_ref().is_none_or(fresh))
+    }
+
+    fn let_go(&mut self, below: Frame) {
+        self.release(below);
+        match self.writer.as_mut() {
+            Some(w) => {
+                w.asked += 1;
+                w.fresh = w.asked;
+                if w.send(Job::Free).is_err() {
+                    self.broken = true;
+                }
+            }
+            None => self.free = self.fs.free(&self.dir).ok(),
+        }
+    }
+
+    fn bytes_from(&self, from: Frame) -> u64 {
+        self.segments.iter().filter(|s| s.high.is_some_and(|h| h >= from)).map(|s| s.bytes).sum()
+    }
+
     fn covers(&self, frame: Frame) -> bool {
         !self.broken() && self.low.is_some_and(|low| frame >= low)
     }
@@ -683,6 +793,75 @@ mod tests {
 
     fn ids(v: Vec<SignedEntry>) -> Vec<pe_seams::EntryRef> {
         v.iter().map(|e| e.id()).collect()
+    }
+
+    /// (M3 A8 1f) With the free space known the cap doesn't apply. `let_go` counts no reading from before it, and a
+    /// drive that stops answering leaves the last reading and holds up nobody.
+    #[test]
+    fn the_free_space_replaces_the_cap_and_is_read_again_after_a_let_go() {
+        let es = entries(40, 100);
+        let rec = (HEAD + es[0].encode().len()) as u64;
+        let drive = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 30));
+        let fs = GatedFs::new();
+        fs.inner.lock().unwrap().drive = Some(drive.clone());
+        let mut s =
+            Spill::create_threaded_with(fs.clone(), Path::new("spill"), 6 * rec, 3 * rec, PENDING_CAP_BYTES).unwrap();
+        assert_eq!(s.free(), None, "nothing read yet");
+        s.append(Frame(0), &es[..1]);
+        let read = |s: &Spill<GatedFs>| {
+            let t = std::time::Instant::now();
+            while s.free().is_none() && t.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            s.free()
+        };
+        assert_eq!(read(&s), Some(1 << 30));
+        for i in 1..30 {
+            s.append(Frame(i as u64), &es[i..i + 1]);
+        }
+        assert_eq!(s.bytes(), 30 * rec, "five times the cap, and all of it kept");
+        assert_eq!(s.bytes_from(Frame(28)), 3 * rec, "the last segment");
+        drained(&mut s);
+        fs.hold(true);
+        s.append(Frame(30), &es[30..31]);
+        drive.store(1 << 20, std::sync::atomic::Ordering::Relaxed);
+        s.let_go(Frame(15));
+        assert_eq!((s.free(), s.bytes()), (None, 16 * rec), "gone here at once, and no reading from before counts");
+        fs.hold(false);
+        assert_eq!(read(&s), Some((1 << 20) - 16 * rec));
+        assert!(!s.broken());
+    }
+
+    /// (M3 A8 1f) `release` frees whole segments below the frame it is told, never the one being written, and `low`
+    /// rises past what went and no further. Releasing the same frame again, or a lower one, does nothing.
+    #[test]
+    fn a_release_drops_whole_segments_below_the_frame() {
+        let es = entries(12, 100);
+        let rec = (HEAD + es[0].encode().len()) as u64;
+        for threaded in [false, true] {
+            let (fs, dir) = (GatedFs::new(), Path::new("spill"));
+            let mut s = if threaded {
+                Spill::create_threaded_with(fs, dir, DEFAULT_CAP_BYTES, 3 * rec + 20, PENDING_CAP_BYTES).unwrap()
+            } else {
+                Spill::create_with(fs, dir, DEFAULT_CAP_BYTES, 3 * rec + 20).unwrap()
+            };
+            for (i, e) in es.iter().enumerate() {
+                s.append(Frame(10 * i as u64), std::slice::from_ref(e));
+            }
+            assert_eq!((s.segments.len(), s.oldest_high()), (4, Some(Frame(20))));
+            s.release(Frame(20));
+            assert_eq!(s.segments.len(), 4, "frame 20 is needed, and in the first segment");
+            s.release(Frame(75));
+            assert_eq!((s.segments.len(), s.oldest_high()), (2, Some(Frame(80))), "two segments lie below 75");
+            assert!(s.read(Frame(50)).is_none() && !s.covers(Frame(50)), "the second segment's last frame is gone");
+            assert_eq!(s.read(Frame(51)), Some(vec![]), "low is just past it");
+            assert_eq!(ids(s.read(Frame(60)).unwrap()), vec![es[6].id()]);
+            s.release(Frame(30));
+            s.release(Frame(u64::MAX));
+            assert_eq!((s.segments.len(), s.oldest_high()), (1, None), "the one being written stays");
+            assert_eq!(ids(s.read(Frame(110)).unwrap()), vec![es[11].id()]);
+            assert!(!s.broken());
+        }
     }
 
     #[test]
@@ -911,6 +1090,9 @@ mod tests {
         }
         fn salt(&mut self) -> [u8; 16] {
             self.inner.lock().unwrap().salt()
+        }
+        fn free(&mut self, dir: &Path) -> std::io::Result<u64> {
+            self.inner.lock().unwrap().free(dir)
         }
     }
 

@@ -41,8 +41,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 /// (manifest v3), and a system with any `reads:` entry reads Transform. Version 3: the physics step's table names the
 /// Transform fields it writes (chunk, pos, rot), not the whole component. Version 4: a system declared `physics: true`
 /// feeds the physics step, so it runs before PHYSICS. Version 5: pins per field, a pin cuts every read of the writers
-/// it selects, the first pin to select a writer decides it, and kept pins (logic.md 3.5).
-pub const ORDER_VERSION: u32 = 5;
+/// it selects, the first pin to select a writer decides it, and kept pins (logic.md 3.5). Version 6: a script the world
+/// has stopped has no place in it.
+pub const ORDER_VERSION: u32 = 6;
 
 /// Which side of the physics step a system runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
