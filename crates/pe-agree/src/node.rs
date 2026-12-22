@@ -424,6 +424,22 @@ impl NodeConfig {
     }
 }
 
+/// Unverified entries waiting for a sender's check budget, each with when it arrived, and their bytes ([`Node::unchecked`]).
+type Unchecked = (std::collections::VecDeque<(SignedEntry, HostTime)>, usize);
+
+/// Which of two queues an entry waits in, `true` the backlog's: the one its chain already waits in, so order holds within
+/// the chain even when a later silence turns it into backlog midway, else by whether it was `missed` in an absence.
+fn queue_of(waiting: Option<&[usize; 2]>, missed: bool) -> bool {
+    match waiting {
+        Some([_, backlog]) if *backlog > 0 => true,
+        Some([new, _]) if *new > 0 => false,
+        _ => missed,
+    }
+}
+
+/// An entry waiting for a later tick's ingest: who sent it, the member it was relayed for, and when it arrived.
+type IngestWaiting = (PeerId, Option<MemberKey>, SignedEntry, HostTime);
+
 /// One author's checked entries waiting for its budget, in chain order, with who sent each and when it arrived (the
 /// host time pe-net handed to `receive`: the lateness sample is taken there, not at admission). Since v0.1.3 P2-2 an
 /// entry waits in memory up to `NodeConfig::defer_bytes`, then on disk ([`crate::defer_store`]).
@@ -432,6 +448,27 @@ struct Deferred {
     entries: BTreeMap<(ChainId, u64, EntryRef), (Waiting, PeerId, HostTime)>,
     /// Bytes of the entries waiting in memory.
     bytes: usize,
+}
+
+/// How many of an author's waiting chains are looked through for one that starts above its outage mark
+/// ([`Deferred::first_new`]): a player has one a session, and a flooder's many must not cost a walk an entry.
+const DEFER_CHAINS: usize = 16;
+
+impl Deferred {
+    /// The first waiting entry of a chain with none of an absence's backlog waiting: its lowest is stamped at `mark` or
+    /// later.
+    fn first_new(&self, mark: Frame) -> Option<(ChainId, u64, EntryRef)> {
+        let mut at = self.entries.iter().next();
+        for _ in 0..DEFER_CHAINS {
+            let (k, (w, _, _)) = at?;
+            if w.stamp() >= mark {
+                return Some(*k);
+            }
+            let end = (k.0, u64::MAX, EntryRef(Hash([0xff; 32])));
+            at = self.entries.range((std::ops::Bound::Excluded(end), std::ops::Bound::Unbounded)).next();
+        }
+        None
+    }
 }
 
 /// Where a waiting entry is.
@@ -472,6 +509,15 @@ const TRIM_PER_TICK: usize = 5_000;
 /// Seconds of an author's rate in a sender's check bucket ([`Node::may_verify`]), before doubling: forty, the old pending
 /// cap's span, so the bucket is unchanged at the defaults.
 const CHECK_BURST_S: f64 = 40.0;
+/// (M3 A8, piece 1d) An absence's backlog, the entries stamped below an outage mark, is served to an asker, and checked
+/// from a sender, at this many times one author's rate budget, as many as the absence bought ([`Node::fast_checks`]):
+/// about 4,000 entries a second at 60 Hz. One chain then comes an answer of [`MAX_FETCH`] entries a round, about 200 ms at
+/// a 100 ms round trip with the gap's wait and the read from disk: 1,250 a second. So an hour of one player's hands
+/// (432,000 entries) arrives in about 6 min at 2 players, and about 12 at 8, where seven ask for it at once. At 2 x, the
+/// ordinary check budget, it took about 13 at 2 players [I, arithmetic; @diverge-eng, @world-chunks].
+/// It costs a server about 9 Mbit/s and a receiver about a fifth of a core, which its ingest budget a tick bounds on a
+/// slow machine [I]. Local, never consensus.
+const BACKLOG_FACTOR: f64 = 16.0;
 
 /// The most bytes of unverified entries one sender may have waiting for its check budget (v0.1.3 P2-2): about twice
 /// one author's `defer_bytes`. A placeholder [I] until P2-4 measures.
@@ -548,11 +594,30 @@ pub struct Node {
     range_turn: Option<MemberKey>,
     /// Entries admitted on an outage allowance rather than a token (F3 K8). A diagnostic.
     outage_admitted: u64,
-    /// Per (sender, author): how many more entries this member will check (tokens in thousandths), and when.
-    verify_budget: BTreeMap<(PeerId, MemberKey), (u64, HostTime)>,
+    /// Per (sender, author, whether an absence's backlog): how many more entries this member will check (tokens in
+    /// thousandths), and when. A backlog has a budget of its own ([`BACKLOG_FACTOR`]), so it takes nothing from what the
+    /// same author does now (M3 A8, 1d; @diverge-eng).
+    verify_budget: BTreeMap<(PeerId, MemberKey, bool), (u64, HostTime)>,
     /// Per sender: entries past its check budget, waiting unverified to be checked as the budget refills (v0.1.3 P2-2,
     /// condition 1: they count against the sender, never the author they claim), with when each arrived, and their bytes.
-    unchecked: BTreeMap<PeerId, (std::collections::VecDeque<(SignedEntry, HostTime)>, usize)>,
+    /// (M3 A8, 1d) Two queues a sender: what is new (`false`, checked first) and an absence's backlog (`true`), so a
+    /// player back after an hour is seen acting at once, not once its backlog is through. Order holds within a chain: a new
+    /// entry of a chain with some of it waiting goes behind that, in whichever queue that is ([`Node::unchecked_chains`]).
+    unchecked: BTreeMap<(PeerId, bool), Unchecked>,
+    /// Per (sender, chain): how many of its entries wait in the sender's two queues, the new ones' and the backlog's
+    /// ([`queue_of`]).
+    unchecked_chains: BTreeMap<(PeerId, ChainKey), [usize; 2]>,
+    /// The sender whose waiting backlog, and new entries, were checked first last time: the next in key order goes first
+    /// now, so no sender's queue holds up the others' for good (@world-chunks).
+    unchecked_turn: [Option<PeerId>; 2],
+    /// (M3 A8, 1d; @world-chunks) What absences bought at the backlog's rate ([`BACKLOG_FACTOR`]): an absence buys its own
+    /// length at the author's rate, once. Per author, the entries of its that each sender may have checked at that rate in
+    /// all, and what each (sender, author) has used; past it the ordinary budget applies. Without a limit the rate would
+    /// stand for the rest of the session after any one silence, for whoever sends forged entries.
+    fast_checks: BTreeMap<MemberKey, u64>,
+    fast_checked: BTreeMap<(PeerId, MemberKey), u64>,
+    /// The same for serving: per asker, the entries it may still be served at that rate, every author's over its silence.
+    fast_serves: BTreeMap<PeerId, u64>,
     /// Entries shed past a sender's unchecked bound (unverified, so no hole is recorded: a real author's chain still
     /// shows its hole through its head announcements and the range refetch). A diagnostic.
     unchecked_shed: u64,
@@ -611,11 +676,12 @@ pub struct Node {
     range_asked: BTreeMap<ChainKey, (u64, i64, u32)>,
     /// Per requester: the entries this member will still serve it by range refetch, in thousandths, and when
     /// (@design-reviewer's Medium 2 and later Low 1; row 5's ruling, coordinator): 2 x the sum of the
-    /// present members' rate budgets, with one author's burst, so a member re-fetching history catches up.
-    serve_budget: BTreeMap<PeerId, (u64, HostTime)>,
+    /// present members' rate budgets, with one author's burst, so a member re-fetching history catches up. What one of
+    /// the two missed of the other's absence (`true`) has a budget of its own ([`BACKLOG_FACTOR`]; M3 A8, 1d).
+    serve_budget: BTreeMap<(PeerId, bool), (u64, HostTime)>,
     /// (Row 5's ruling, after @design-reviewer) The same bucket shared by every requester: a donor serves the smaller of
     /// the two, so its total upload by range refetch doesn't grow with n squared.
-    serve_total: Option<(u64, HostTime)>,
+    serve_total: BTreeMap<bool, (u64, HostTime)>,
     /// Per other member: the highest seq of this member's own chain its verified votes name as held, for pacing.
     acked: BTreeMap<MemberKey, u64>,
     /// Per other member: how long its votes take to name this member's entries (from the entry to the vote naming it),
@@ -757,7 +823,13 @@ pub struct Node {
     held_seqs: std::cell::RefCell<BTreeMap<pe_seams::ChainId, SeqRanges>>,
     /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
     /// and arrival time: taken in first at the next tick, under its budget.
-    ingest_queue: std::collections::VecDeque<(PeerId, Option<MemberKey>, SignedEntry, HostTime)>,
+    /// (M3 A8, 1d; @diverge-eng) Two of them: what is new, taken first, and an absence's backlog, so an action that comes
+    /// behind a returner's flush doesn't wait seconds for all of it. Order holds within a chain: an entry of one with some
+    /// waiting goes behind that, in whichever queue that is ([`Node::ingest_chains`]).
+    ingest_queue: std::collections::VecDeque<IngestWaiting>,
+    ingest_backlog: std::collections::VecDeque<IngestWaiting>,
+    /// Per chain: how many of its entries wait in `ingest_queue` and in `ingest_backlog` ([`queue_of`]).
+    ingest_chains: BTreeMap<ChainKey, [usize; 2]>,
     /// (S1 finding 3) Per chain, the seqs of entries waiting in `ingest_queue`, with how many copies of each wait: held
     /// for range asks (`ask_ranges`, `holes_above`), so an entry already here is never asked for again while it waits.
     /// A seq is held only as long as an entry claiming it waits; a forged one is refused, and faults its sender, when
@@ -1481,6 +1553,11 @@ impl Node {
             outage_admitted: 0,
             verify_budget: BTreeMap::new(),
             unchecked: BTreeMap::new(),
+            unchecked_chains: BTreeMap::new(),
+            unchecked_turn: [None; 2],
+            fast_checks: BTreeMap::new(),
+            fast_checked: BTreeMap::new(),
+            fast_serves: BTreeMap::new(),
             unchecked_shed: 0,
             past_forks: BTreeMap::new(),
             past_fork_copies: 0,
@@ -1502,7 +1579,7 @@ impl Node {
             own_times: std::collections::VecDeque::new(),
             range_asked: BTreeMap::new(),
             serve_budget: BTreeMap::new(),
-            serve_total: None,
+            serve_total: BTreeMap::new(),
             acked: BTreeMap::new(),
             ack_delay: BTreeMap::new(),
             final_by_frame: BTreeMap::new(),
@@ -1547,6 +1624,8 @@ impl Node {
             void_seqs: BTreeMap::new(),
             held_seqs: std::cell::RefCell::default(),
             ingest_queue: std::collections::VecDeque::new(),
+            ingest_backlog: std::collections::VecDeque::new(),
+            ingest_chains: BTreeMap::new(),
             queued_seqs: BTreeMap::new(),
             receive_times: ReceiveTimes::default(),
             relink_more: BTreeSet::new(),
@@ -1828,14 +1907,17 @@ impl Node {
         // Behind the sender's waiting unverified entries, first in first out (@fable-reviewer's F4), or past its check
         // budget: it waits unverified in the sender's queue, checked as that budget refills (v0.1.3 P2-2; never dropped
         // unchecked any more).
-        let behind = self.unchecked.get(&from).is_some_and(|q| !q.0.is_empty());
+        // An absence's backlog has a queue and a budget of its own, and what is new goes ahead of it (M3 A8, 1d).
+        let missed = self.missed(&e);
+        let backlog = queue_of(self.unchecked_chains.get(&(from, key)), missed);
+        let behind = self.unchecked.get(&(from, backlog)).is_some_and(|q| !q.0.is_empty());
         if author != self.me
             && !solicited
             && !paid
             && !self.known(&key, &id, e.entry.seq)
-            && (behind || !self.may_verify(from, author, at))
+            && (behind || !self.may_verify(from, author, missed, at))
         {
-            self.wait_unchecked(e, from, at);
+            self.wait_unchecked(e, from, backlog, at);
             return Ok(false);
         }
         let unchecked = AcceptAll;
@@ -1881,38 +1963,61 @@ impl Node {
         self.insert_checked(e, from, at, true)
     }
 
-    /// Queue an entry past `from`'s check budget, unverified, in `from`'s own queue (condition 1). Past the sender's bound
-    /// ([`UNCHECKED_BYTES`]) the newest end is shed: the arrival itself, so what waits stays a run per chain.
-    fn wait_unchecked(&mut self, e: SignedEntry, from: PeerId, at: HostTime) {
+    /// Queue an entry past `from`'s check budget, unverified, in `from`'s own queue for what is new or its backlog's
+    /// (condition 1). Past that queue's bound ([`UNCHECKED_BYTES`]) the newest end is shed: the arrival itself, so what
+    /// waits stays a run per chain.
+    fn wait_unchecked(&mut self, e: SignedEntry, from: PeerId, backlog: bool, at: HostTime) {
         let size = entry_bytes(&e);
-        let q = self.unchecked.entry(from).or_default();
+        let q = self.unchecked.entry((from, backlog)).or_default();
         if q.1 + size > UNCHECKED_BYTES {
             self.unchecked_shed += 1;
             return;
         }
+        self.unchecked_chains.entry((from, ChainKey::of(&e))).or_default()[usize::from(backlog)] += 1;
         q.1 += size;
         q.0.push_back((e, at));
     }
 
-    /// Check waiting unverified entries, each sender's in arrival order, while its check budget allows.
+    /// Check waiting unverified entries, the new ones' queues or the `backlog`s', each sender's in arrival order while its
+    /// check budget allows, the senders in turn (M3 A8, 1d; @world-chunks).
     ///
     /// (Row 5's tick budget) Under the tick's ingest budget, shared with received entries: after an entries message,
-    /// none past it; at the tick (`at_least_one`), at least one entry, so a queue always drains [V: one call took 30 ms
-    /// of a joiner's 43 ms tick in row 5's 180 s case before the budget].
-    fn check_unchecked(&mut self, at: HostTime, at_least_one: bool) {
+    /// none past it, and a backlog none past half of it ([`Node::backlog_over`]); at the tick (`at_least_one`), at least one
+    /// entry, so a queue always drains [V: one call took 30 ms of a joiner's 43 ms tick in row 5's 180 s case before the
+    /// budget].
+    fn check_unchecked(&mut self, at: HostTime, backlog: bool, at_least_one: bool) {
         let work = self.work_begin();
         let mut took = !at_least_one;
-        let senders: Vec<PeerId> = self.unchecked.iter().filter(|(_, q)| !q.0.is_empty()).map(|(s, _)| *s).collect();
+        let mut senders: Vec<PeerId> = self
+            .unchecked
+            .iter()
+            .filter(|((_, b), q)| *b == backlog && !q.0.is_empty())
+            .map(|((s, _), _)| *s)
+            .collect();
+        let turn = self.unchecked_turn[usize::from(backlog)];
+        let start = turn.map_or(0, |last| senders.partition_point(|s| *s <= last));
+        let first = if start < senders.len() { start } else { 0 };
+        senders.rotate_left(first);
+        // The turn moves on only from a sender served first: a call the budget leaves nothing for (each entries message
+        // makes one) would else pass over the same sender every tick (@world-chunks).
+        let mut turned = false;
         'senders: for from in senders {
-            while let Some(author) = self.unchecked.get(&from).and_then(|q| q.0.front()).map(|(e, _)| e.entry.author) {
-                if took && self.work_over() {
+            let queue = (from, backlog);
+            while let Some((author, stamp)) =
+                self.unchecked.get(&queue).and_then(|q| q.0.front()).map(|(e, _)| (e.entry.author, e.entry.stamp))
+            {
+                let missed = self.outage_mark.get(&author).is_some_and(|m| stamp < *m);
+                if took && (self.work_over() || !at_least_one && backlog && self.backlog_over()) {
                     break 'senders;
                 }
-                if !self.may_verify(from, author, at) {
+                if !self.may_verify(from, author, missed, at) {
                     break;
                 }
                 took = true;
-                let Some((e, arrived)) = self.unchecked.get_mut(&from).and_then(|q| {
+                if !std::mem::replace(&mut turned, true) {
+                    self.unchecked_turn[usize::from(backlog)] = Some(from);
+                }
+                let Some((e, arrived)) = self.unchecked.get_mut(&queue).and_then(|q| {
                     let x = q.0.pop_front();
                     if let Some((e, _)) = &x {
                         q.1 = q.1.saturating_sub(entry_bytes(e));
@@ -1921,6 +2026,13 @@ impl Node {
                 }) else {
                     break;
                 };
+                let chain = (from, ChainKey::of(&e));
+                if let Some(n) = self.unchecked_chains.get_mut(&chain) {
+                    n[usize::from(backlog)] = n[usize::from(backlog)].saturating_sub(1);
+                    if *n == [0, 0] {
+                        self.unchecked_chains.remove(&chain);
+                    }
+                }
                 let relay = e.clone();
                 if let Ok(true) = self.hold_with(e, from, arrived, true)
                     && from == author
@@ -1958,10 +2070,29 @@ impl Node {
         self.work_spent_ns.saturating_add(open) > self.cfg.ingest_budget_ns
     }
 
-    /// Whether `peer`'s unverified queue has room for an answer: below half its bound (a range ask goes to a target only
+    /// Whether an absence's backlog has had its share of the budget between ticks: half. What it leaves, the next tick has
+    /// for the new entries that came meanwhile: they go first there, but a budget already spent takes only one of them.
+    fn backlog_over(&self) -> bool {
+        let open = self.work_open.map_or(0, |t| nanos_since(t) as i64);
+        self.work_spent_ns.saturating_add(open) > self.cfg.ingest_budget_ns / 2
+    }
+
+    /// Whether `e` is part of an absence's backlog: stamped below its author's outage mark.
+    fn missed(&self, e: &SignedEntry) -> bool {
+        self.outage_mark.get(&e.entry.author).is_some_and(|m| e.entry.stamp < *m)
+    }
+
+    /// An absence of `author`'s, `ns` long, buys that much of its work at the backlog's rate from each sender, once.
+    fn grant_fast_checks(&mut self, author: MemberKey, ns: i64) {
+        let n = (ns.max(0) as f64 / 1e9 * self.cfg.rate_budget(self.rate_hz).per_s).ceil() as u64;
+        let g = self.fast_checks.entry(author).or_insert(0);
+        *g = g.saturating_add(n);
+    }
+
+    /// Whether `peer`'s unverified queues have room for an answer: each below half its bound (a range ask goes to a target only
     /// then, so the answer isn't shed again; @fable-reviewer's condition on item 3).
     fn unchecked_room(&self, peer: &PeerId) -> bool {
-        self.unchecked.get(peer).is_none_or(|q| q.1 * 2 < UNCHECKED_BYTES)
+        [false, true].iter().all(|b| self.unchecked.get(&(*peer, *b)).is_none_or(|q| q.1 * 2 < UNCHECKED_BYTES))
     }
 
     /// Queue a checked entry over its author's budget, with its arrival time `at`. Never refused or dropped as an action
@@ -2095,6 +2226,11 @@ impl Node {
     /// Admit waiting entries, each author's in chain order, while its budget allows; relay each one admitted that its
     /// author sent.
     ///
+    /// (M3 A8, 1d; @diverge-eng) A chain that starts after the author's last absence goes before its backlog's chains: more
+    /// of the backlog can wait here than the outage allowance takes (several absences with little delivered between them;
+    /// the allowance is the longest one's), and the chains' own order, by id, says nothing of which is newer. Order holds
+    /// within a chain, and no more is admitted for it.
+    ///
     /// (Row 5's tick budget) Under the tick's ingest budget as [`Node::check_unchecked`] is: what is left waits, in order,
     /// for the next tick.
     fn admit_deferred(&mut self, at: HostTime, at_least_one: bool) {
@@ -2108,15 +2244,20 @@ impl Node {
                     break 'authors;
                 }
                 took = true;
-                let Some((k, (w, from, arrived))) =
-                    self.deferred.get(&a).and_then(|q| q.entries.iter().next().map(|(k, v)| (*k, v.clone())))
-                else {
-                    break;
-                };
-                let held = self.by_ref.contains_key(&k.2);
-                if !held && !self.within_budget(a, false, w.stamp(), at) {
-                    break;
+                let Some(q) = self.deferred.get(&a) else { break };
+                let new = self.outage_mark.get(&a).and_then(|m| q.first_new(*m));
+                let first = q.entries.keys().next().copied();
+                // The first is tried too when the new one finds no token: a backlog's may have allowance left.
+                let mut next = None;
+                for k in [new, first.filter(|k| Some(*k) != new)].into_iter().flatten() {
+                    let Some(v) = self.deferred.get(&a).and_then(|q| q.entries.get(&k)).cloned() else { continue };
+                    let held = self.by_ref.contains_key(&k.2);
+                    if held || self.within_budget(a, false, v.0.stamp(), at) {
+                        next = Some((k, v, held));
+                        break;
+                    }
                 }
+                let Some((k, (w, from, arrived), held)) = next else { break };
                 if let Some(q) = self.deferred.get_mut(&a) {
                     q.entries.remove(&k);
                     if let Waiting::Mem(e) = &w {
@@ -2853,43 +2994,68 @@ impl Node {
 
     /// Whether this member will check one more entry `from` sends claiming `author`: twice the author's rate, with a
     /// burst of twice its pending cap plus its burst, so a flush the queue can take is checked whole, and a flood
-    /// from one sender overflows the queue (a fault) before it is dropped unchecked.
-    fn may_verify(&mut self, from: PeerId, author: MemberKey, at: HostTime) -> bool {
+    /// from one sender overflows the queue (a fault) before it is dropped unchecked. An absence's `backlog` is checked at
+    /// [`BACKLOG_FACTOR`] times the rate, apart (M3 A8, 1d): only entries stamped below a mark this member set by its own
+    /// measure of the silence, and never past its ingest budget a tick, so a sender that forges some costs it no more
+    /// than an honest return does, and each forgery is the sender's fault.
+    /// Only as many as the author's absences bought ([`Node::fast_checks`]); past that, on the ordinary budget.
+    pub(crate) fn may_verify(&mut self, from: PeerId, author: MemberKey, backlog: bool, at: HostTime) -> bool {
         if self.mutated(Mutation::RateLimitRemoved) {
             return true;
         }
+        let bought = self.fast_checks.get(&author).copied().unwrap_or(0);
+        let backlog = backlog && self.fast_checked.get(&(from, author)).copied().unwrap_or(0) < bought;
         let b = self.cfg.rate_budget(self.rate_hz);
         // Its own size since v0.1.3 P2-2 (@fable-reviewer), not the old pending cap's: twice CHECK_BURST_S of the rate
         // plus twice the burst, the same as before at the defaults.
         let cap = 2 * ((b.per_s * CHECK_BURST_S) as u64 + b.burst as u64) * 1000;
-        let rate = (2.0 * b.per_s * 1000.0).round() as u128;
-        let (tokens, last) = self.verify_budget.get(&(from, author)).copied().unwrap_or((cap, at));
+        let factor = if backlog { BACKLOG_FACTOR } else { 2.0 };
+        let rate = (factor * b.per_s * 1000.0).round() as u128;
+        let budget = (from, author, backlog);
+        let (tokens, last) = self.verify_budget.get(&budget).copied().unwrap_or((cap, at));
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
         let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
         let ok = tokens >= 1000;
-        self.verify_budget.insert((from, author), (if ok { tokens - 1000 } else { tokens }, at.max(last)));
+        self.verify_budget.insert(budget, (if ok { tokens - 1000 } else { tokens }, at.max(last)));
+        if ok && backlog {
+            *self.fast_checked.entry((from, author)).or_insert(0) += 1;
+        }
         ok
     }
 
     /// How many entries this member will serve `from` in one range answer, at most `want`, and takes them from its
     /// serving budget (one author's rate and burst per requester, whatever chains it asks for). An answer it can't
-    /// give now is simply short; the requester asks again (@design-reviewer's Medium 2).
-    pub(crate) fn may_serve(&mut self, from: PeerId, want: usize, at: HostTime) -> usize {
+    /// give now is simply short; the requester asks again (@design-reviewer's Medium 2). `missed`: the range starts in what
+    /// one of the two missed while their link was silent, which goes at [`BACKLOG_FACTOR`] times one author's rate, apart.
+    /// Only as many as that silence bought ([`Node::fast_serves`]), then at the ordinary rate.
+    pub(crate) fn may_serve(&mut self, from: PeerId, want: usize, missed: bool, at: HostTime) -> usize {
+        let bought = self.fast_serves.get(&from).copied().unwrap_or(0);
+        let missed = missed && bought > 0;
+        let want = if missed { want.min(usize::try_from(bought).unwrap_or(usize::MAX)) } else { want };
         let b = self.cfg.rate_budget(self.rate_hz);
-        let cap = b.burst as u64 * 1000;
+        // A backlog is asked for a whole answer ([`MAX_FETCH`]) a round trip: the ordinary burst is half that,
+        // and would hold it well under its rate however fast it refills [V: 2,540 entries a second of 4,080 at an ask
+        // each 50 ms].
+        let burst = if missed { b.burst.max(4 * MAX_FETCH as u32) } else { b.burst };
+        let cap = burst as u64 * 1000;
         // (Row 5's ruling) 2 x the sum of the present members' rate budgets: a re-fetch of every author's history
         // while they go on catches up. Quoted as "2x the rate budget", not production: the budget is about 4x a
         // player's hand rate at the defaults.
-        let rate = (2.0 * b.per_s * self.cfg.members.len().max(1) as f64 * 1000.0).round() as u128;
+        let ordinary = 2.0 * self.cfg.members.len().max(1) as f64;
+        let factor = if missed { BACKLOG_FACTOR.max(ordinary) } else { ordinary };
+        let rate = (factor * b.per_s * 1000.0).round() as u128;
         let refill = |(tokens, last): (u64, HostTime)| {
             let dt = at.0.saturating_sub(last.0).max(0) as u128;
             ((tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64, at.max(last))
         };
-        let (mine, last) = refill(self.serve_budget.get(&from).copied().unwrap_or((cap, at)));
-        let (all, all_last) = refill(self.serve_total.unwrap_or((cap, at)));
+        let (mine, last) = refill(self.serve_budget.get(&(from, missed)).copied().unwrap_or((cap, at)));
+        let (all, all_last) = refill(self.serve_total.get(&missed).copied().unwrap_or((cap, at)));
         let n = ((mine.min(all) / 1000) as usize).min(want);
-        self.serve_budget.insert(from, (mine - n as u64 * 1000, last));
-        self.serve_total = Some((all - n as u64 * 1000, all_last));
+        self.serve_budget.insert((from, missed), (mine - n as u64 * 1000, last));
+        self.serve_total.insert(missed, (all - n as u64 * 1000, all_last));
+        if missed {
+            self.fast_serves.insert(from, bought - n as u64);
+        }
         n
     }
 
@@ -3094,8 +3260,8 @@ impl Node {
     }
 
     /// Whether the author's budget admits one more entry; takes it if so.
-    /// `stamp`: the entry's. One stamped below the author's outage mark takes its outage allowance when the tokens are
-    /// out (F3 K8).
+    /// `stamp`: the entry's. One stamped below the author's outage mark takes its outage allowance while there is any
+    /// (F3 K8), then tokens like any other.
     fn within_budget(&mut self, author: MemberKey, solicited: bool, stamp: Frame, at: HostTime) -> bool {
         if self.mutated(Mutation::RateLimitRemoved) {
             return true;
@@ -3124,19 +3290,26 @@ impl Node {
             let gap = at.0.saturating_sub(last.0);
             let allow = (gap as f64 / 1e9 * budget.per_s - budget.burst as f64).max(0.0).ceil() as u64;
             self.set_outage_allow(author, allow);
+            self.grant_fast_checks(author, gap);
         }
         let dt = at.0.saturating_sub(last.0).max(0) as u128;
         let tokens = (tokens as u128 + rate * dt / 1_000_000_000).min(cap as u128) as u64;
+        // (M3 A8, 1d) A backlog takes its allowance first and the tokens only once that is spent, so they are there for what
+        // the author does now: taking the tokens first, a returner's new actions waited behind its own backlog. What is
+        // admitted in all is never more: a little less, as the full tokens don't refill meanwhile (@diverge-eng).
+        if !solicited
+            && self.outage_mark.get(&author).is_some_and(|m| stamp < *m)
+            && let Some(n) = self.outage_allow.get_mut(&author).filter(|n| **n > 0)
+        {
+            *n -= 1;
+            self.outage_admitted += 1;
+            self.budget.insert(author, (tokens, at.max(last)));
+            return true;
+        }
         // No pending cap (v0.1.3 P2-2): an author's entries beyond the final cut are never held back for their number,
         // so a stall never stops its inputs. Only the tokens pace admission.
         if !solicited && tokens < 1000 {
             self.budget.insert(author, (tokens, at.max(last)));
-            let backlog = self.outage_mark.get(&author).is_some_and(|m| stamp < *m);
-            if backlog && let Some(n) = self.outage_allow.get_mut(&author).filter(|n| **n > 0) {
-                *n -= 1;
-                self.outage_admitted += 1;
-                return true;
-            }
             return false;
         }
         self.budget.insert(author, (tokens.saturating_sub(1000), at.max(last)));
@@ -4176,7 +4349,7 @@ impl Node {
         let Some(((key, seq), copies)) = by_place.into_iter().find(|(_, c)| c.len() >= 2) else { return };
         let mut valid = 0;
         for e in copies.into_values().take(EQUIVOCATION_CHECKS) {
-            if !self.may_verify(from, key.author, at) {
+            if !self.may_verify(from, key.author, false, at) {
                 return;
             }
             if self.log.check(e, self.verifier.as_ref()).is_ok() {
@@ -4353,9 +4526,13 @@ impl Node {
             return;
         }
         self.importing = false;
-        for m in self.cfg.members.iter().filter(|m| **m != self.me) {
-            let mark = self.outage_mark.entry(*m).or_insert(p);
+        // (M3 A8, 1d) What the members did since the base, at the backlog's rate.
+        let ns = p.0.saturating_sub(e.0).saturating_mul(1_000_000_000) / u64::from(self.rate_hz.max(1));
+        let others: Vec<MemberKey> = self.cfg.members.iter().filter(|m| **m != self.me).copied().collect();
+        for m in others {
+            let mark = self.outage_mark.entry(m).or_insert(p);
             *mark = (*mark).max(p);
+            self.grant_fast_checks(m, i64::try_from(ns).unwrap_or(i64::MAX));
         }
     }
 
@@ -4787,14 +4964,24 @@ impl Node {
         Ok(())
     }
 
-    /// Take in received entries from `es` until this tick's ingest budget is spent; the rest stay in `es`. The first
-    /// fault, if any.
-    fn ingest(&mut self, from: PeerId, es: &mut impl Iterator<Item = SignedEntry>, at: HostTime) -> Option<Fault> {
+    /// Take in received entries, each until the budget is spent, and queue the rest ([`Node::queue_ingest`]). The first
+    /// fault, if any, of those taken in now. An entry waits behind what waits of its own kind only, new or backlog, and a
+    /// backlog takes no more than its share ([`Node::backlog_over`]).
+    fn ingest(&mut self, from: PeerId, es: Vec<SignedEntry>, at: HostTime) -> Option<Fault> {
         let work = self.work_begin();
         let mut first_err = None;
-        while !self.work_over() {
-            let Some(e) = es.next() else { break };
+        for e in es {
             let author = e.entry.author;
+            let backlog = queue_of(self.ingest_chains.get(&ChainKey::of(&e)), self.missed(&e));
+            let wait = if backlog {
+                !self.ingest_backlog.is_empty() || self.backlog_over()
+            } else {
+                !self.ingest_queue.is_empty() || self.work_over()
+            };
+            if wait {
+                self.queue_ingest((from, self.relaying, e, at), backlog);
+                continue;
+            }
             let one = std::time::Instant::now();
             match self.hold(e.clone(), from, at) {
                 Ok(true) if from == author => self.relay_entry(e, from),
@@ -4809,17 +4996,37 @@ impl Node {
         first_err
     }
 
-    /// (Row 5's tick budget) At a tick: the entries left from earlier ticks, in order, under what is left of the tick's
-    /// budget, at least one. A sender's faults among them were reported when they arrived queued, so they are only
-    /// counted here.
-    fn drain_ingest(&mut self) {
+    /// Queue an entry the budget left, behind what is new or behind the `backlog`.
+    fn queue_ingest(&mut self, w: IngestWaiting, backlog: bool) {
+        let key = ChainKey::of(&w.2);
+        *self.queued_seqs.entry(key).or_default().entry(w.2.entry.seq).or_insert(0) += 1;
+        self.ingest_chains.entry(key).or_default()[usize::from(backlog)] += 1;
+        if backlog { self.ingest_backlog.push_back(w) } else { self.ingest_queue.push_back(w) }
+    }
+
+    /// The next entry of those the budget left, new or of the `backlog`.
+    fn next_ingest(&mut self, backlog: bool) -> Option<IngestWaiting> {
+        let w = if backlog { self.ingest_backlog.pop_front() } else { self.ingest_queue.pop_front() }?;
+        let key = ChainKey::of(&w.2);
+        if let Some(n) = self.ingest_chains.get_mut(&key) {
+            n[usize::from(backlog)] = n[usize::from(backlog)].saturating_sub(1);
+            if *n == [0, 0] {
+                self.ingest_chains.remove(&key);
+            }
+        }
+        Some(w)
+    }
+
+    /// (Row 5's tick budget) At a tick: the entries left from earlier ticks, new or of the `backlog`, in order, under what
+    /// is left of the tick's budget, at least one. Their sender's faults are only counted here.
+    fn drain_ingest(&mut self, backlog: bool) {
         let work = self.work_begin();
         let mut took = false;
         loop {
             if took && self.work_over() {
                 break;
             }
-            let Some((from, relaying, e, at)) = self.ingest_queue.pop_front() else { break };
+            let Some((from, relaying, e, at)) = self.next_ingest(backlog) else { break };
             self.unqueue(&e);
             took = true;
             let author = e.entry.author;
@@ -4858,7 +5065,7 @@ impl Node {
     /// (Row 5's tick budget, tests) Entries waiting for a later tick's ingest.
     #[cfg(test)]
     pub(crate) fn ingest_queued(&self) -> usize {
-        self.ingest_queue.len()
+        self.ingest_queue.len() + self.ingest_backlog.len()
     }
 
     /// (Join alignment A1) Whether an Admit message from `from`, a sender outside the kept keys, may be taken now.
@@ -5342,6 +5549,12 @@ impl Node {
         self.by_ref.len()
     }
 
+    /// Whether this member's log holds the entry.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, id: &EntryRef) -> bool {
+        self.by_ref.contains_key(id)
+    }
+
     pub fn config(&self) -> &NodeConfig {
         &self.cfg
     }
@@ -5815,6 +6028,10 @@ impl Agreement for Node {
                 }
             }
             let b = self.cfg.rate_budget(self.rate_hz);
+            // (M3 A8, 1d) What it may be served at the backlog's rate: every member's work over the link's silence.
+            let served = ns as f64 / 1e9 * b.per_s * self.cfg.members.len().max(1) as f64;
+            let g = self.fast_serves.entry(from).or_insert(0);
+            *g = g.saturating_add(served.ceil() as u64);
             // The silence is also the author's budget's: at n >= 3 an author silent on this link but sending through a
             // relay spent its tokens meanwhile (@design-reviewer's Medium). An author with no entry
             // checked against its budget yet gets none (@world-chunks).
@@ -5825,6 +6042,7 @@ impl Agreement for Node {
             // If this silence's backlog already came by another path and set the allowance (v0.1.3 B2), the budget's
             // gap reads only the time since those entries: the allowance only rises, so it never cancels what is left.
             self.set_outage_allow(from, allow);
+            self.grant_fast_checks(from, ns);
         }
         if self.former.contains(&from) && !matches!(w, Wire::FetchEntries(_) | Wire::FetchRange { .. }) {
             return Ok(());
@@ -5874,7 +6092,16 @@ impl Agreement for Node {
                 if below && self.range_job_from(from, &key).is_some_and(|open| from_seq >= open) {
                     return Ok(());
                 }
-                let count = self.may_serve(from, count as usize, at);
+                // (M3 A8, 1d) What the range starts with, against when this link's last silence ended here: a returner
+                // asking for what the others did meanwhile, or the others asking the returner.
+                let starts = if below {
+                    self.log.low_stamp(&key, from_seq)
+                } else {
+                    let first = self.by_seq.get(&key).and_then(|m| m.range(from_seq..).next());
+                    first.and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp)
+                };
+                let missed = starts.zip(self.outage_mark.get(&from)).is_some_and(|(s, mark)| s < *mark);
+                let count = self.may_serve(from, count as usize, missed, at);
                 let es: Vec<SignedEntry> = self
                     .by_seq
                     .get(&key)
@@ -5893,19 +6120,12 @@ impl Agreement for Node {
             }
             Wire::Entries(es) => {
                 self.equivocation_below_floor(&es, from, at);
-                // (Row 5's tick budget) Behind a queue, every entry waits its turn, so arrival order holds.
-                let queued = !self.ingest_queue.is_empty();
-                let mut es = es.into_iter();
                 let intake = std::time::Instant::now();
-                let first_err = if queued { None } else { self.ingest(from, &mut es, at) };
-                let relaying = self.relaying;
-                for e in es {
-                    *self.queued_seqs.entry(ChainKey::of(&e)).or_default().entry(e.entry.seq).or_insert(0) += 1;
-                    self.ingest_queue.push_back((from, relaying, e, at));
-                }
+                let first_err = self.ingest(from, es, at);
                 self.receive_times.entries += nanos_since(intake);
                 let deferring = std::time::Instant::now();
-                self.check_unchecked(at, false);
+                self.check_unchecked(at, false, false);
+                self.check_unchecked(at, true, false);
                 self.admit_deferred(at, false);
                 self.receive_times.deferred += nanos_since(deferring);
                 first_err.map_or(Ok(()), Err)
@@ -5933,7 +6153,7 @@ impl Agreement for Node {
         self.trim_budget = self.trim_per_tick;
         self.present = clock.frame_at(now);
         self.release_ahead();
-        self.drain_ingest();
+        self.drain_ingest(false);
         // (M2 F6) No vote: memory follows the present, so the trim runs every tick.
         self.trim();
         let present = self.sig_present();
@@ -5941,8 +6161,11 @@ impl Agreement for Node {
         let (awaiting, members, fold) = (self.awaiting, &self.cfg.members, &self.fold);
         self.sigs.retain_by(members, |k, f| if awaiting { members.contains(k) } else { fold.is_member_at(k, f) });
         self.end_import();
-        self.check_unchecked(now, true);
+        self.check_unchecked(now, false, true);
         self.admit_deferred(now, true);
+        // (M3 A8, 1d; @world-chunks) The backlogs last, on what is left of the budget: they never hold up what is new.
+        self.drain_ingest(true);
+        self.check_unchecked(now, true, true);
         // (Row 5's tick budget) Chains whose linking a budget stopped go on, at least one chunk each, and so does
         // judging frames again after a fold change.
         for key in std::mem::take(&mut self.relink_more) {
