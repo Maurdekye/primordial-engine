@@ -1441,13 +1441,7 @@ impl Service {
                     |_: ObjectId, _: &str| Err("You're in My Domain: everything here is already out".to_string());
                 index::snapshot_entries(&snap, &self.exclude, Pos::ORIGIN, &Key::Live, &here)
             }
-            Source::Saved(_, content, _) => {
-                let owners = kept_from(&content, self.me);
-                let verdict = |i: u32, name: &str| {
-                    owners[i as usize].map_or(Ok(()), |o| Err(protected_line(name, o, "take out")))
-                };
-                index::content_entries(&content, &Key::Saved, &verdict)
-            }
+            Source::Saved(_, content, _) => self.saved_entries(&content),
             Source::Builtins => index::content_entries(&self.builtins, &Key::Builtin, &|_, _| Ok(())),
             Source::Away(a, _, snap) => {
                 let verdict = |o: ObjectId, name: &str| self.protected_in(&snap, o, name);
@@ -1458,6 +1452,36 @@ impl Service {
             Source::Gone(_) => index::Listed::default(),
         };
         index::View::new(d, rev, l, note)
+    }
+
+    /// The entries of a saved domain's `content`, keyed [`Key::Saved`], and which of them this player may take out.
+    pub(crate) fn saved_entries(&self, content: &Content) -> index::Listed {
+        let owners = kept_from(content, self.me);
+        let verdict =
+            |i: u32, name: &str| owners[i as usize].map_or(Ok(()), |o| Err(protected_line(name, o, "take out")));
+        index::content_entries(content, &Key::Saved, &verdict)
+    }
+
+    /// (The Archive) My Domain as it is on disk now, for a list; an error in player words in My Domain itself, and when
+    /// it can't be read.
+    pub(crate) fn saved_home(&self) -> Result<std::sync::Arc<Content>, String> {
+        if self.here {
+            return Err("You're in My Domain: everything here is already out".into());
+        }
+        let (content, _, why) = self.saved_stamped(true);
+        why.map_or(Ok(content), Err)
+    }
+
+    /// (The Archive) Object `i` of a saved domain's `content` with its subtree, and its name, to put into this domain;
+    /// refused as Take out refuses it.
+    pub(crate) fn saved_piece(&self, content: &Content, i: u32) -> Result<(String, Content), String> {
+        let name = content.item_view(i).map(|v| v.name).filter(|n| !n.is_empty());
+        let name = name.unwrap_or_else(|| "The object".into());
+        if let Some(why) = item_refused(content, i, self.me, &name) {
+            return Err(why);
+        }
+        let piece = content.subtree_of(i, self.snapshot().registry());
+        piece.map(|p| (name.clone(), p)).ok_or_else(|| format!("{name}: it has no place here"))
     }
 
     /// [`Self::view`] of domain `d` as it is now, waiting for its read.

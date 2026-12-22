@@ -19,6 +19,10 @@
 //!   writes it whole into the folder shown, or the Gnosarium folder, as a `.peobject` file: pe-world's content bytes,
 //!   the home's own format. Picking such a file puts a copy in front of the player, in any domain. Someone else's
 //!   protected object is refused both ways, as Keep and Take out refuse it.
+//! - **Saved domains** (the user, 2026-12-03: "exploring domains and saved objects"): My Domain is one of the first
+//!   screen's places, and an allowed folder that holds a saved domain, such as a copy of My Domain's folder, offers "Show
+//!   its objects". Either lists the domain's objects and what its folders hold, as the menu does ([`crate::mydomain`]'s
+//!   index), and a click takes a copy out. It is only read, never written or entered; the menu enters My Domain.
 //! - **Off the render thread:** a worker owns the browser's state, touches the disk and does the import. The panel is
 //!   what the worker last published, and a click names the panel it was made on ([`Shown::version`]), so a click on a
 //!   list that has since changed does nothing.
@@ -51,7 +55,8 @@ use pe_world::edit::Row;
 
 use crate::files::{Here, Sinks, name_of};
 use crate::folders::{Folders, Shared, Standing, shown};
-use crate::mydomain::{Service, TakeOutPose};
+use crate::mydomain::index::{Entry, Kind, Listed};
+use crate::mydomain::{Key, Service, TakeOutPose};
 
 /// The name that makes an object an Archive.
 pub const ARCHIVE_NAME: &str = pe_world::preset::home::ARCHIVE;
@@ -62,6 +67,8 @@ pub const OBJECT_EXT: &str = "peobject";
 /// The largest such file, read or written: what one change can put into a domain (its rows and the blobs it carries,
 /// pe-world's `MAX_ROW_BYTES` and `MAX_CARRIED_BYTES`) and room for the names.
 const MAX_OBJECT_BYTES: u64 = 2 << 20;
+/// The largest saved domain read from a folder: far more than a home holds, and little enough to hold in memory.
+const MAX_DOMAIN_BYTES: u64 = 256 << 20;
 /// Entries a page shows.
 pub const PAGE: usize = 8;
 /// Places the first screen shows.
@@ -90,6 +97,8 @@ const FORGET: u32 = 8;
 const SAVE: u32 = 9;
 const UNIT0: u32 = 10;
 const KIND0: u32 = 20;
+const MINE: u32 = 30;
+const OBJECTS: u32 = 31;
 const ENTRY0: u32 = 100;
 
 const KINDS: [ColliderKind; 3] = [ColliderKind::Decomposed, ColliderKind::SingleHull, ColliderKind::ExactMesh];
@@ -112,6 +121,15 @@ pub struct FileInfo {
     pub size: [f32; 3],
 }
 
+/// A saved domain as it was read, and its list: a pick names an object of this very content, whatever the disk holds by
+/// then.
+#[derive(Debug, PartialEq)]
+pub struct SavedDomain {
+    name: String,
+    content: Arc<Content>,
+    listed: Listed,
+}
+
 /// The browser's screen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Screen {
@@ -120,6 +138,14 @@ pub enum Screen {
         listing: Listing,
         page: usize,
         standing: Standing,
+        /// It holds a saved domain ([`domain_file`]).
+        domain: bool,
+    },
+    /// The objects of a saved domain.
+    Domain {
+        domain: Arc<SavedDomain>,
+        page: usize,
+        back: Box<Screen>,
     },
     /// Waiting for the player to point at the object to save, into `into` (the Gnosarium folder without one).
     Pick {
@@ -158,6 +184,11 @@ pub enum Effect {
     },
     /// Put a saved object's copy into the domain.
     Load(PathBuf),
+    /// List My Domain's objects, or those of the saved domain in this folder.
+    Mine,
+    Objects(PathBuf),
+    /// Put a copy of this entry of a saved domain's list into the domain.
+    TakeOut(Arc<SavedDomain>, usize),
     /// Give this file to the sinks.
     Hand(PathBuf),
 }
@@ -169,6 +200,16 @@ pub struct Browser {
     pub screen: Screen,
     /// The last result, or what is under way.
     pub status: String,
+}
+
+/// How an object of a saved domain is listed: its name, and that it is a folder or which one it sits in.
+fn entry_label(e: &Entry) -> String {
+    let name = if e.name.is_empty() { "(no name)" } else { &e.name };
+    match (e.kind, e.path.last()) {
+        (Kind::Folder, _) => format!("{name}  (folder)"),
+        (_, Some(f)) => format!("{name}  (in {f})"),
+        _ => name.into(),
+    }
 }
 
 fn size_line(b: u64) -> String {
@@ -197,6 +238,7 @@ impl Browser {
                 for (i, r) in roots.iter().enumerate().take(MAX_PLACES) {
                     b.push(Button::new(ENTRY0 + i as u32, r.label.clone()));
                 }
+                b.push(Button::new(MINE, "My Domain"));
                 b.push(Button::new(SAVE, "Save an object"));
             }
             Screen::Pick { into, .. } => {
@@ -206,7 +248,27 @@ impl Browser {
                 let folder = into.as_deref().map_or_else(|| crate::folders::GAME_FOLDER.into(), name_of);
                 lines.push(format!("It is saved in {folder}"));
             }
-            Screen::Folder { listing, page, standing } => {
+            Screen::Domain { domain, page, .. } => {
+                title = domain.name.clone();
+                let entries = &domain.listed.entries;
+                let pages = entries.len().div_ceil(PAGE).max(1);
+                b.push(Button::new(BACK, "Back"));
+                b.push(Button { enabled: *page > 0, ..Button::new(PREV, "Previous") });
+                b.push(Button { enabled: page + 1 < pages, ..Button::new(NEXT, "Next") });
+                for (i, e) in entries.iter().enumerate().skip(page * PAGE).take(PAGE) {
+                    b.push(Button::new(ENTRY0 + i as u32, entry_label(e)));
+                }
+                if entries.is_empty() {
+                    lines.push("It holds no objects".into());
+                } else {
+                    lines.push("Click an object to take out a copy".into());
+                    lines.push(format!("Page {} of {pages}", page + 1));
+                }
+                if domain.listed.cut > 0 {
+                    lines.push(format!("{} more objects not shown", domain.listed.cut));
+                }
+            }
+            Screen::Folder { listing, page, standing, domain } => {
                 title = name_of(&listing.dir);
                 b.push(Button::new(PLACES, "Places"));
                 b.push(Button { enabled: listing.parent.is_some(), ..Button::new(UP, "Up") });
@@ -220,6 +282,10 @@ impl Browser {
                 }
                 if matches!(standing, Standing::Inside | Standing::Allowed) {
                     b.push(Button::new(SAVE, "Save an object here"));
+                }
+                if *domain {
+                    b.push(Button::new(OBJECTS, "Show its objects"));
+                    lines.push("This folder holds a saved domain".into());
                 }
                 for (i, e) in listing.entries.iter().enumerate().skip(page * PAGE).take(PAGE) {
                     let label = match (e.kind, e.bytes) {
@@ -235,6 +301,7 @@ impl Browser {
                     None if listing.entries.is_empty() && *standing == Standing::Outside => {
                         lines.push("No folders in here".into());
                     }
+                    None if listing.entries.is_empty() && *domain => {}
                     None if listing.entries.is_empty() => lines.push("Nothing here the game can use".into()),
                     None => lines.push(format!("Page {} of {pages}", page + 1)),
                 }
@@ -287,6 +354,19 @@ impl Browser {
     pub fn press(&mut self, id: u32) -> Option<Effect> {
         match (&mut self.screen, id) {
             (_, PLACES) => return Some(Effect::Places),
+            (Screen::Places(_), MINE) => return Some(Effect::Mine),
+            (Screen::Folder { listing, domain: true, .. }, OBJECTS) => {
+                return Some(Effect::Objects(listing.dir.clone()));
+            }
+            (Screen::Domain { page, .. }, PREV) => *page = page.saturating_sub(1),
+            (Screen::Domain { domain, page, .. }, NEXT) => {
+                if (*page + 1) * PAGE < domain.listed.entries.len() {
+                    *page += 1;
+                }
+            }
+            (Screen::Domain { domain, .. }, i) if i >= ENTRY0 => {
+                return Some(Effect::TakeOut(domain.clone(), (i - ENTRY0) as usize));
+            }
             (Screen::Places(roots), i) if i >= ENTRY0 => {
                 return roots.get((i - ENTRY0) as usize).map(|r| Effect::List(r.path.clone()));
             }
@@ -335,7 +415,7 @@ impl Browser {
                 self.status.clear();
                 self.screen = Screen::Pick { into, back: Box::new(self.screen.clone()) };
             }
-            (Screen::File { back, .. } | Screen::Pick { back, .. }, BACK) => {
+            (Screen::File { back, .. } | Screen::Pick { back, .. } | Screen::Domain { back, .. }, BACK) => {
                 self.screen = (**back).clone();
                 self.status.clear();
             }
@@ -360,6 +440,11 @@ impl Browser {
             _ => None,
         }
     }
+}
+
+/// Whether the files of a folder standing so may be shown.
+fn files_shown(standing: Standing) -> bool {
+    matches!(standing, Standing::Inside | Standing::Allowed)
 }
 
 /// Whether the Archive imports files with this extension itself.
@@ -433,30 +518,67 @@ fn read_obj(folders: &Folders, path: &Path) -> Result<ObjMesh, String> {
     obj::parse(&bytes, &limits).map_err(|e| e.to_string())
 }
 
+/// The file of the saved domain that `dir` holds, if it does: My Domain's own, or the one an older version kept, by its
+/// first bytes, so another program's `content.bin` isn't one. Only in a folder the player allowed.
+fn domain_file(folders: &Folders, dir: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    [crate::home::CONTENT, crate::home::BEFORE].iter().map(|f| dir.join(f)).find(|at| {
+        let mut head = [0; pe_world::content::MAGIC.len()];
+        let read = folders.open(at).is_ok_and(|mut p| p.file.read_exact(&mut head).is_ok());
+        read && head[..] == pe_world::content::MAGIC[..]
+    })
+}
+
+/// Reads the saved domain in `dir`, only reading.
+fn read_domain(folders: &Folders, dir: &Path) -> Result<Content, String> {
+    let at = domain_file(folders, dir).ok_or("it holds no saved domain any more")?;
+    let most = MAX_DOMAIN_BYTES;
+    let too_large = || format!("it's over {}, the most the Archive reads", size_line(most));
+    let mut c = read_content(folders, &at, most, &too_large, "a saved domain")?;
+    // As the home's own read does (`crate::home::Store::peek`).
+    c.strip_settings();
+    Ok(c)
+}
+
 /// Whether a saved object of `bytes` is small enough to bring in.
 fn fits(bytes: u64) -> Result<(), String> {
-    if bytes > MAX_OBJECT_BYTES {
-        return Err(format!("it's over {}, the most one object can bring in", size_line(MAX_OBJECT_BYTES)));
+    if bytes > MAX_OBJECT_BYTES { Err(too_large()) } else { Ok(()) }
+}
+
+fn too_large() -> String {
+    format!("it's over {}, the most one object can bring in", size_line(MAX_OBJECT_BYTES))
+}
+
+/// Reads the content in the file at `path`, `what` it should hold, up to `most` bytes whatever the file's length says.
+fn read_content(
+    folders: &Folders,
+    path: &Path,
+    most: u64,
+    too_large: &dyn Fn() -> String,
+    what: &str,
+) -> Result<Content, String> {
+    use std::io::Read;
+    let picked = folders.open(path)?;
+    let mut bytes = Vec::new();
+    if picked.len <= most {
+        picked.file.take(most + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    if picked.len > most || bytes.len() as u64 > most {
+        return Err(too_large());
+    }
+    Content::decode(&bytes).map_err(|e| match e {
+        ContentError::Newer(_) => {
+            "a newer version of the game saved it. It hasn't been changed; updating the game opens it".to_string()
+        }
+        e if e.other_build() => format!("{e}. It hasn't been changed"),
+        _ => format!("it isn't {what}, or it's damaged"),
+    })
 }
 
 /// Reads a saved object: exactly one, whoever wrote the file (pe-world's decoder checks every byte, and the change that
 /// puts it in the world is checked as any edit is).
 fn read_object(folders: &Folders, path: &Path) -> Result<Content, String> {
-    use std::io::Read;
-    let picked = folders.open(path)?;
-    fits(picked.len)?;
-    let mut bytes = Vec::new();
-    picked.file.take(MAX_OBJECT_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    fits(bytes.len() as u64)?;
-    let c = Content::decode(&bytes).map_err(|e| match e {
-        ContentError::Newer(_) => {
-            "a newer version of the game saved it. It hasn't been changed; updating the game opens it".to_string()
-        }
-        e if e.other_build() => format!("{e}. It hasn't been changed"),
-        _ => "it isn't a saved object, or it's damaged".into(),
-    })?;
+    let c = read_content(folders, path, MAX_OBJECT_BYTES, &too_large, "a saved object")?;
     if c.tops().count() != 1 {
         return Err("it doesn't hold exactly one object".into());
     }
@@ -773,6 +895,18 @@ impl Worker {
                 };
                 self.say(line);
             }
+            Effect::Mine => {
+                let got = self.here.domain().saved_home();
+                self.show_domain("My Domain".into(), got);
+            }
+            Effect::Objects(dir) => {
+                let got = read_domain(&self.folders(), &dir).map(Arc::new);
+                self.show_domain(name_of(&dir), got);
+            }
+            Effect::TakeOut(domain, entry) => {
+                let line = self.take_out(&domain, entry, from).unwrap_or_else(|e| e);
+                self.say(line);
+            }
             Effect::Hand(path) => {
                 let name = name_of(&path);
                 self.say(format!("Bringing in {name}…"));
@@ -787,8 +921,9 @@ impl Worker {
         let folders = self.folders();
         folders.prepare(dir);
         let standing = folders.standing(dir);
+        let domain = files_shown(standing) && domain_file(&folders, dir).is_some();
         let sinks = &self.sinks;
-        let files = matches!(standing, Standing::Inside | Standing::Allowed);
+        let files = files_shown(standing);
         let listing = match standing {
             Standing::Never => Listing::empty(dir),
             _ => {
@@ -797,7 +932,30 @@ impl Worker {
                 l
             }
         };
-        Browser { screen: Screen::Folder { listing, page: 0, standing }, status }
+        Browser { screen: Screen::Folder { listing, page: 0, standing, domain }, status }
+    }
+
+    /// Shows the objects of the saved domain `name`, or why it can't.
+    fn show_domain(&mut self, name: String, got: Result<Arc<Content>, String>) {
+        match got {
+            Ok(content) => {
+                let listed = self.here.domain().saved_entries(&content);
+                let domain = Arc::new(SavedDomain { name, content, listed });
+                let back = Box::new(self.browser.screen.clone());
+                self.browser = Browser { screen: Screen::Domain { domain, page: 0, back }, status: String::new() };
+            }
+            Err(e) => self.browser.status = e,
+        }
+    }
+
+    /// Puts a copy of entry `entry` of a saved domain's list in front of the player.
+    fn take_out(&mut self, d: &SavedDomain, entry: usize, from: TakeOutPose) -> Result<String, String> {
+        let Some(Key::Saved(i)) = d.listed.entries.get(entry).map(|e| e.key) else {
+            return Err("That object isn't on the list any more".into());
+        };
+        let (name, piece) = self.here.domain().saved_piece(&d.content, i)?;
+        let line = self.here.insert("Taking out", &name, &piece, from)?;
+        Ok(self.queued(line, String::new()))
     }
 
     fn import(&mut self, path: &Path, unit: Unit, kind: ColliderKind, from: TakeOutPose) -> String {
@@ -965,9 +1123,10 @@ f 5 6 12 11\nf 6 1 7 12\n";
             listing: browse::list(dir, &|e| e == "obj" || e == "ogg"),
             page: 0,
             standing: Standing::Inside,
+            domain: false,
         };
         let mut b = Browser::new(vec![Root { label: "Here".into(), path: d.clone() }]);
-        assert_eq!(labels(&b.spec()), ["Here", "Save an object"]);
+        assert_eq!(labels(&b.spec()), ["Here", "My Domain", "Save an object"]);
         assert_eq!(b.press(ENTRY0), Some(Effect::List(d.clone())));
         b.screen = list(&d);
         assert_eq!(labels(&b.spec())[4..], ["Save an object here", "models/"]);
@@ -1010,7 +1169,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let models = d.join("models");
         let shown = |standing, takes: bool| {
             let mut b = Browser::new(Vec::new());
-            b.screen = Screen::Folder { listing: browse::list(&models, &|_| takes), page: 0, standing };
+            b.screen = Screen::Folder { listing: browse::list(&models, &|_| takes), page: 0, standing, domain: false };
             b
         };
         let mut out = shown(Standing::Outside, false);
@@ -1045,7 +1204,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
     fn saving_waits_for_an_object_and_goes_into_the_folder_shown() {
         let id = ObjectId::from_u128(7);
         let d = PathBuf::from("models");
-        let folder = |standing| Screen::Folder { listing: Listing::empty(&d), page: 0, standing };
+        let folder = |standing| Screen::Folder { listing: Listing::empty(&d), page: 0, standing, domain: false };
         let mut b = Browser::new(Vec::new());
         assert_eq!(b.pick(id), None, "not waiting");
         b.press(SAVE);
@@ -1141,7 +1300,11 @@ f 5 6 12 11\nf 6 1 7 12\n";
             a.shown()
         };
         let unopened = wait(&|s| s.version > 0);
-        assert_eq!(labels(&unopened.spec), ["Save an object"], "no drive is looked for until an Archive is held");
+        assert_eq!(
+            labels(&unopened.spec),
+            ["My Domain", "Save an object"],
+            "no drive is looked for until an Archive is held"
+        );
         a.open();
         let first = wait(&|s| s.version > unopened.version);
         let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
@@ -1159,6 +1322,132 @@ f 5 6 12 11\nf 6 1 7 12\n";
         assert_eq!(back.spec, first.spec);
         assert!(a.stop(Duration::from_secs(5)));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A session on the plane, `me`'s home being in `d/home`.
+    fn session(d: &Path, me: MemberKey, line: u8) -> (crate::api::Ports, Arc<Service>, Arc<crate::spawn::Spawner>) {
+        let facts = crate::api::Facts {
+            world_name: "Plane".into(),
+            line: pe_seams::LineId(pe_seams::Hash([line; 32])),
+            rate: pe_seams::SimRate::DEFAULT,
+            me: Some(me),
+        };
+        let ports = crate::api::Ports::new(crate::serve::tests::plane(), facts, || {});
+        let store = crate::home::Store::at(d.join("home"));
+        let domain = Arc::new(Service::new(false, store, ports.shared.clone(), Vec::new(), Some(me)));
+        let spawner = crate::spawn::Spawner::start(ports.api(), me).expect("started");
+        domain.use_spawner(spawner.clone());
+        (ports, domain, spawner)
+    }
+
+    /// A copy of a home's folder in an allowed folder lists its objects, and what its folders hold, and one is taken out
+    /// of it into the domain the player is in; so is one of My Domain's. What someone else protected stays, and nothing on
+    /// the disk changes. Another program's `content.bin`, a damaged copy and a folder not allowed are no domains.
+    #[test]
+    fn a_saved_domain_in_an_allowed_folder_lists_its_objects_and_gives_copies() {
+        let _slot = crate::spawn::test_slot::checks_the_slot();
+        let d = scratch("domain");
+        let me = MemberKey([1; 32]);
+        let s = session(&d, me, 1);
+        let mut folders = Folders::load(&d.join("data"));
+        folders.allow(&d.join("models")).unwrap();
+        let models = std::fs::canonicalize(d.join("models")).unwrap();
+        // "Tools" (1) is someone else's, with all it holds; the lantern (0) and the chair (5) are free.
+        let mut c = pe_world::test_util::shelves();
+        let protection = pe_world::components::Protection::ID;
+        c.items[1].rows.push((protection, vec![2; 32]));
+        let put = |at: &Path, file: &str, bytes: &[u8]| {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join(file), bytes).unwrap();
+        };
+        let (backup, older) = (models.join("Backup"), models.join("Older"));
+        put(&backup, crate::home::CONTENT, &c.encode());
+        put(&older, crate::home::BEFORE, &c.encode());
+        put(&models.join("Program"), crate::home::BEFORE, b"another program's settings");
+        put(&models.join("Damaged"), crate::home::CONTENT, &c.encode()[..200]);
+        put(&d.join("Outside"), crate::home::CONTENT, &c.encode());
+        put(&d.join("home"), crate::home::CONTENT, &c.encode());
+        let mut w = Worker {
+            api: s.0.api(),
+            member: me,
+            here: Here::new(s.1.clone(), Arc::default()),
+            folders: Arc::new(Mutex::new(folders)),
+            sinks: Vec::new(),
+            st: Arc::default(),
+            browser: Browser::new(Vec::new()),
+            parsed: None,
+            follow: None,
+        };
+        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let from = TakeOutPose { head, floor_y: None };
+        crate::mydomain::put(&s.1);
+        let offers =
+            |w: &Worker, dir: &Path| labels(&w.list(dir, String::new()).spec()).contains(&"Show its objects".into());
+        assert!(offers(&w, &backup) && offers(&w, &older));
+        assert!(!offers(&w, &models) && !offers(&w, &models.join("Program")) && !offers(&w, &d.join("Outside")));
+        assert!(read_domain(&w.folders(), &d.join("Outside")).is_err(), "asked for all the same");
+        w.carry_out(Effect::Objects(models.join("Damaged")), from);
+        assert!(w.browser.status.contains("damaged"), "{}", w.browser.status);
+
+        w.browser = w.list(&backup, String::new());
+        let folder = w.browser.screen.clone();
+        let press = |w: &mut Worker, id: u32| {
+            if let Some(e) = w.browser.press(id) {
+                w.carry_out(e, from);
+            }
+        };
+        press(&mut w, OBJECTS);
+        let listed = ["Garden lantern", "Tools  (folder)", "Brass compass  (in Tools)", "Seed bag  (folder)"];
+        assert_eq!(labels(&w.browser.spec())[3..7], listed);
+        // The copy is deleted meanwhile: what was listed is still what is taken out.
+        std::fs::remove_dir_all(&backup).unwrap();
+        press(&mut w, ENTRY0 + 2);
+        assert!(w.browser.status.contains("is protected by"), "{}", w.browser.status);
+        assert_eq!(s.2.status(), None, "nothing was queued");
+        press(&mut w, ENTRY0);
+        assert_eq!(w.browser.status, "Taking out Garden lantern…");
+        assert!(s.2.status().is_some_and(|l| l.starts_with("Taking out Garden lantern")));
+        press(&mut w, BACK);
+        assert_eq!(w.browser.screen, folder);
+
+        w.browser = Browser::new(Vec::new());
+        press(&mut w, MINE);
+        assert_eq!(labels(&w.browser.spec())[3..7], listed);
+        press(&mut w, ENTRY0 + 2);
+        assert!(w.browser.status.contains("is protected by"), "{}", w.browser.status);
+        for at in [older.join(crate::home::BEFORE), d.join("home").join(crate::home::CONTENT)] {
+            assert_eq!(std::fs::read(&at).unwrap(), c.encode());
+        }
+        assert_eq!(std::fs::read_dir(&older).unwrap().count(), 1, "nothing written beside it");
+        crate::mydomain::uninstall_if(&s.1);
+        s.0.close();
+        s.2.stop(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A long list goes a page at a time, and a pick on a later page is that page's.
+    #[test]
+    fn a_saved_domain_s_list_goes_by_pages() {
+        let mut b = pe_world::content::Builder::default();
+        for i in 0..PAGE + 3 {
+            b.top(&[row(Transform::IDENTITY)], &format!("Box {i}"));
+        }
+        let content = Arc::new(b.finish());
+        let listed = crate::mydomain::index::content_entries(&content, &Key::Saved, &|_, _| Ok(()));
+        let domain = Arc::new(SavedDomain { name: "Backup".into(), content, listed });
+        let back = Box::new(Screen::Places(Vec::new()));
+        let mut b = Browser::new(Vec::new());
+        b.screen = Screen::Domain { domain: domain.clone(), page: 0, back };
+        assert_eq!(labels(&b.spec()).len(), 3 + PAGE);
+        b.press(NEXT);
+        b.press(NEXT);
+        assert_eq!(
+            labels(&b.spec())[3..],
+            ["Box 8", "Box 9", "Box 10"],
+            "the last page, however often Next is pressed"
+        );
+        let last = b.spec().buttons.last().unwrap().id;
+        assert_eq!(b.press(last), Some(Effect::TakeOut(domain, PAGE + 2)));
     }
 
     /// Two sessions in one process: the player travels to the other while a file is being brought in. Neither domain gets
@@ -1189,21 +1478,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let _slot = crate::spawn::test_slot::checks_the_slot();
         let d = scratch("travel");
         let me = MemberKey([1; 32]);
-        let session = |line: u8| {
-            let facts = crate::api::Facts {
-                world_name: "Plane".into(),
-                line: pe_seams::LineId(pe_seams::Hash([line; 32])),
-                rate: pe_seams::SimRate::DEFAULT,
-                me: Some(me),
-            };
-            let ports = crate::api::Ports::new(crate::serve::tests::plane(), facts, || {});
-            let store = crate::home::Store::at(d.join("home"));
-            let domain = Arc::new(Service::new(false, store, ports.shared.clone(), Vec::new(), Some(me)));
-            let spawner = crate::spawn::Spawner::start(ports.api(), me).expect("started");
-            domain.use_spawner(spawner.clone());
-            (ports, domain, spawner)
-        };
-        let (a, b) = (session(1), session(2));
+        let (a, b) = (session(&d, me, 1), session(&d, me, 2));
         let mut folders = Folders::load(&d.join("data"));
         folders.allow(&d.join("models")).unwrap();
         let piece = import_content("Cube", &collider_of(CUBE, ColliderKind::SingleHull));

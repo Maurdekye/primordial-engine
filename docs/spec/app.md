@@ -1798,6 +1798,13 @@ name), one of the built-ins, as the Index is, so it is taken out or added to My 
   so later versions keep opening it (world-model.md 3.2). Someone
   else's protected object is refused both ways. Objects on the plane can't be saved yet: they sit in `/Spawned`, and a
   copy is made of a top-level object alone.
+- **Saved domains** (the user, 2026-12-03: "an ingame directory browser for exploring domains and saved objects"): "My
+  Domain" is on the first screen, and an allowed folder that holds a saved domain (a `home.bin`, or an older version's
+  `content.bin`, such as in a copy of My Domain's folder) offers "Show its objects". Both list the domain's objects and
+  what its folders hold, as 4.1g does, 8 to a page. A click puts a copy of that object, as it was when listed, in front
+  of the player, unless someone else protected it (world-model.md 7.8). The files are only read. A damaged one is
+  refused as that; My Domain's older saves are looked for only in My Domain's own folder (4.1a). My Domain itself is
+  entered from the menu. A copied folder can't be entered: the game keeps one saved domain so far.
 - **Every other file** goes to the first import sink that takes its extension (crate::files): the sink gets the opened
   file and its name, never a path. No sink is installed yet.
 - **Off the render thread:** a worker (`pe-archive`) lists folders, reads files and works out colliders; the panel is
