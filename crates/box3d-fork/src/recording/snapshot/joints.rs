@@ -1,6 +1,6 @@
 //! JointSim field-by-field snapshot ser/de.
 use crate::joint::{
-    DistanceJoint, Joint, JointEdge, JointSim, JointType, JointUnion, MotorJoint, ParallelJoint,
+    DistanceJoint, Joint, JointEdge, JointSim, JointType, JointUnion, LegJoint, MotorJoint, ParallelJoint,
     PrismaticJoint, RevoluteJoint, SphericalJoint, WeldJoint, WheelJoint,
 };
 use crate::math_functions::Vec2;
@@ -53,6 +53,26 @@ pub fn ser_joint(buf: &mut RecBuffer, j: &Joint) {
     buf.append_bool(j.collide_connected);
 }
 
+/// A joint's type. An unknown one fails the read (Primordial Engine fork; upstream reads it as a wheel).
+fn des_joint_type(r: &mut SnapReader<'_>) -> JointType {
+    match r.i32() {
+        0 => JointType::Parallel,
+        1 => JointType::Distance,
+        2 => JointType::Filter,
+        3 => JointType::Motor,
+        4 => JointType::Prismatic,
+        5 => JointType::Revolute,
+        6 => JointType::Spherical,
+        7 => JointType::Weld,
+        8 => JointType::Wheel,
+        9 => JointType::Leg,
+        _ => {
+            r.ok = false;
+            JointType::Filter
+        }
+    }
+}
+
 pub fn des_joint(r: &mut SnapReader<'_>) -> Joint {
     let _user = r.u64();
     Joint {
@@ -76,17 +96,7 @@ pub fn des_joint(r: &mut SnapReader<'_>) -> Joint {
         island_id: r.i32(),
         island_index: r.i32(),
         draw_scale: r.f32(),
-        type_: match r.i32() {
-            0 => JointType::Parallel,
-            1 => JointType::Distance,
-            2 => JointType::Filter,
-            3 => JointType::Motor,
-            4 => JointType::Prismatic,
-            5 => JointType::Revolute,
-            6 => JointType::Spherical,
-            7 => JointType::Weld,
-            _ => JointType::Wheel,
-        },
+        type_: des_joint_type(r),
         generation: r.u16(),
         collide_connected: r.bool(),
         // Not in the image: the owner sets it again after a restore.
@@ -165,6 +175,33 @@ pub fn ser_joint_sim(buf: &mut RecBuffer, s: &JointSim) {
             buf.append_transform(j.frame_b);
             buf.append_vec3(j.delta_center);
             buf.append_matrix3(j.angular_mass);
+        }
+        JointUnion::Leg(j) => {
+            buf.append_i32(s.type_ as i32);
+            buf.append_vec3(j.drive_velocity);
+            buf.append_f32(j.max_drive_force);
+            buf.append_f32(j.footing);
+            buf.append_bool(j.enable_footing);
+            buf.append_f32(j.max_push_force);
+            buf.append_f32(j.max_lift_impulse);
+            buf.append_f32(j.max_pull_force);
+            buf.append_f32(j.ride_rate);
+            buf.append_f32(j.max_rise_speed);
+            buf.append_f32(j.max_drop_speed);
+            buf.append_f32(j.rise_brake);
+            buf.append_f32(j.lift_speed);
+            buf.append_vec2(j.drive_impulse);
+            buf.append_f32(j.push_impulse);
+            buf.append_f32(j.pull_impulse);
+            buf.append_i32(j.index_a);
+            buf.append_i32(j.index_b);
+            buf.append_vec3(j.anchor_a);
+            buf.append_vec3(j.anchor_b);
+            buf.append_vec3(j.delta_center);
+            buf.append_vec3(j.axis_x);
+            buf.append_vec3(j.normal);
+            buf.append_vec3(j.axis_z);
+            buf.append_f32(j.ground_speed);
         }
         JointUnion::Parallel(j) => {
             buf.append_i32(s.type_ as i32);
@@ -339,18 +376,7 @@ pub fn des_joint_sim(r: &mut SnapReader<'_>) -> JointSim {
     let joint_id = r.i32();
     let body_id_a = r.i32();
     let body_id_b = r.i32();
-    let type_i = r.i32();
-    let type_ = match type_i {
-        0 => JointType::Parallel,
-        1 => JointType::Distance,
-        2 => JointType::Filter,
-        3 => JointType::Motor,
-        4 => JointType::Prismatic,
-        5 => JointType::Revolute,
-        6 => JointType::Spherical,
-        7 => JointType::Weld,
-        _ => JointType::Wheel,
-    };
+    let type_ = des_joint_type(r);
     let local_frame_a = r.transform();
     let local_frame_b = r.transform();
     let inv_mass_a = r.f32();
@@ -571,6 +597,32 @@ pub fn des_joint_sim(r: &mut SnapReader<'_>) -> JointSim {
             enable_steering: r.bool(),
             enable_steering_limit: r.bool(),
             enable_steering_motor: r.bool(),
+        }),
+        9 => JointUnion::Leg(LegJoint {
+            drive_velocity: r.vec3(),
+            max_drive_force: r.f32(),
+            footing: r.f32(),
+            enable_footing: r.bool(),
+            max_push_force: r.f32(),
+            max_lift_impulse: r.f32(),
+            max_pull_force: r.f32(),
+            ride_rate: r.f32(),
+            max_rise_speed: r.f32(),
+            max_drop_speed: r.f32(),
+            rise_brake: r.f32(),
+            lift_speed: r.f32(),
+            drive_impulse: r.vec2(),
+            push_impulse: r.f32(),
+            pull_impulse: r.f32(),
+            index_a: r.i32(),
+            index_b: r.i32(),
+            anchor_a: r.vec3(),
+            anchor_b: r.vec3(),
+            delta_center: r.vec3(),
+            axis_x: r.vec3(),
+            normal: r.vec3(),
+            axis_z: r.vec3(),
+            ground_speed: r.f32(),
         }),
         _ => JointUnion::Filter,
     };
