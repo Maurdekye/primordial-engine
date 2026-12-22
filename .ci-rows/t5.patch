@@ -1,0 +1,24 @@
+diff --git a/crates/pe-replica/src/replica/live_check.rs b/crates/pe-replica/src/replica/live_check.rs
+index e9d4c4373cfbfacbde0351295d35219d40c2b6e2..8b4bfa2264cb279da7dcf9947c42b2ae48556109 100644
+--- a/crates/pe-replica/src/replica/live_check.rs
++++ b/crates/pe-replica/src/replica/live_check.rs
+@@ -141,7 +141,7 @@ impl<W: WorldModel> LiveCheck<W> {
+ 
+     /// A change at `f`: a state kept above it lacks the change.
+     pub(super) fn changed(&mut self, f: Frame) {
+-        self.base = self.base.take().filter(|b| b.frame <= f);
++        let _ = f;
+         if let Some(r) = self.running.as_mut() {
+             r.next = r.next.take().filter(|b| b.frame <= f);
+         }
+@@ -404,6 +404,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// that can't re-run, or whose entries from `from` went with a base too old (`lapsed`), keeps the change as lost, so
+     /// its members see it as Desynced.
+     fn live_check_repair(&mut self, from: Frame, lapsed: bool, base: RerunState<W::Saved>, source: &dyn EntrySource) {
++        if from.0 < u64::MAX {
++            self.play.base = None;
++            return;
++        }
+         let current = self.play.base.as_ref().is_some_and(|b| b.frame == from);
+         let lost = lapsed || self.rerun_start.is_none() || self.horizon.is_none();
+         if current || lost {

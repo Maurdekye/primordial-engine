@@ -1159,7 +1159,7 @@ fn left_and_admitted_again(seed: u64) -> (Sim, Frame) {
 
 /// Member 1's key in a new process: a fresh node from an image half a second back, whose heads are `held`'s chains as a
 /// donor's log has them, and a chain of its own. It plays from now.
-fn restart_member_1(s: &mut Sim, held: &[usize], founders: &[usize]) {
+pub(super) fn restart_member_1(s: &mut Sim, held: &[usize], founders: &[usize]) {
     let present = s.clock.frame_at(HostTime(s.now)).unwrap();
     let j = Frame(present.0 - 30);
     let table = Agreement::present_roles(&s.nodes[0]);

@@ -1,0 +1,12 @@
+diff --git a/crates/pe-replica/src/replica/live_check.rs b/crates/pe-replica/src/replica/live_check.rs
+index e9d4c4373cfbfacbde0351295d35219d40c2b6e2..48aa2c2f39a9cf165af0a5f9edea541583c95d51 100644
+--- a/crates/pe-replica/src/replica/live_check.rs
++++ b/crates/pe-replica/src/replica/live_check.rs
+@@ -408,7 +408,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let lost = lapsed || self.rerun_start.is_none() || self.horizon.is_none();
+         if current || lost {
+             // While the base still holds the tail there, or the tail's own state would stay.
+-            self.drop_history_above(from, false);
+         }
+         self.play.base = None;
+         if lost {

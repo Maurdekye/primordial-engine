@@ -1149,6 +1149,7 @@ fn an_adopted_image_restores_against_the_adopting_world_s_registry() {
     let (later, _) = live.save_keyframe(None, 0.0).unwrap();
     let host = PhysicsWorld::from_keyframe_with(config, &later, &live.registry_snapshot()).unwrap();
     let image = host.adopt_image(&mut base).unwrap();
+    assert!(!image.has_marks(), "the other world's marks, which this one never takes, stay behind");
     assert!(PhysicsWorld::from_image_with(config, &image, &base.registry_snapshot()).is_err());
     let mut back = PhysicsWorld::from_image_with(config, &image, &host.registry_snapshot()).unwrap();
     assert_eq!(back.physics_hash().unwrap(), base.physics_hash().unwrap(), "at K");
@@ -1181,4 +1182,61 @@ fn an_image_saved_before_the_statics_settled_is_refused_by_a_world_stepped_since
     let before = pw.physics_hash().unwrap();
     assert!(pw.reassemble(&early).is_err(), "a world stepped since refuses it");
     assert_eq!(pw.physics_hash().unwrap(), before, "nothing changed");
+}
+
+/// A partial restore without parking (@neon-reviewer's third Low on ring-marks): the step counter goes back to the
+/// image's, and so do the references of the groups left as they are. A box asleep since before K is still shared after
+/// it. A box that a ball then wakes and pushes, and that sleeps again before the step of the last save, is saved afresh.
+/// Red (`refs_back_to` changes nothing): its reference stands at the later step, so its sleep looks older than that,
+/// and its old image is shared (debug builds panic on the difference).
+#[test]
+fn a_group_a_partial_restore_left_alone_is_saved_afresh_once_it_moved() {
+    let (ball, cube) = (ObjectId::from_u128(10), ObjectId::from_u128(11));
+    // Both asleep at K, saved there and again 600 steps later, then the ball alone restored at K.
+    let restored = || {
+        let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
+        let ground = ShapeDesc::new(Geometry::Box { half_extents: [40.0, 1.0, 40.0] });
+        pw.add_body(ObjectId::from_u128(1), &BodyDesc::new(BodyKind::Static, [0.0, -1.0, 0.0]).with_shape(ground))
+            .unwrap();
+        let sphere = ShapeDesc::new(Geometry::Sphere { center: [0.0; 3], radius: 0.4 }).with_density(1.0);
+        pw.add_body(ball, &BodyDesc::new(BodyKind::Dynamic, [-3.0, 0.4, 0.0]).with_shape(sphere)).unwrap();
+        let shape = ShapeDesc::new(Geometry::Box { half_extents: [0.4; 3] }).with_density(1.0);
+        pw.add_body(cube, &BodyDesc::new(BodyKind::Dynamic, [0.0, 0.4, 0.0]).with_shape(shape)).unwrap();
+        for _ in 0..300 {
+            pw.step(DT).unwrap();
+        }
+        let (at_k, _) = pw.save_grouped(None).unwrap();
+        assert!(at_k.groups.len() == 2 && at_k.groups.values().all(|g| g.asleep), "two groups, asleep at K");
+        for _ in 0..600 {
+            pw.step(DT).unwrap();
+        }
+        let (later, counts) = pw.save_grouped(Some(&at_k)).unwrap();
+        assert_eq!(counts.shared, 2, "both shared at the later save");
+        pw.restore_groups(&at_k, &[ball]).unwrap();
+        assert_eq!(pw.raw().step_index, at_k.step, "back at K");
+        (pw, later)
+    };
+
+    let (mut pw, later) = restored();
+    let (next, _) = pw.save_grouped(Some(&later)).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&next.groups[&cube], &later.groups[&cube]), "asleep since before K: still shared");
+
+    let (mut pw, later) = restored();
+    let was = pw.pose(cube).unwrap();
+    pw.set_velocity(ball, [6.0, 0.0, 0.0], [0.0; 3]).unwrap();
+    while !pw.is_awake(cube).unwrap() {
+        assert!(pw.raw().step_index < later.step, "the ball never reached the box");
+        pw.step(DT).unwrap();
+    }
+    for _ in 0..5 {
+        pw.step(DT).unwrap();
+    }
+    pw.remove_body(ball).unwrap();
+    while pw.is_awake(cube).unwrap() {
+        pw.step(DT).unwrap();
+        assert!(pw.raw().step_index < later.step, "asleep again before the later save's step");
+    }
+    assert_ne!(pw.pose(cube).unwrap(), was, "the ball pushed the box");
+    let (next, _) = pw.save_grouped(Some(&later)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&next.groups[&cube], &later.groups[&cube]), "it moved: saved afresh");
 }

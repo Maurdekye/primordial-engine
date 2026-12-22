@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/live_check.rs b/crates/pe-replica/src/replica/live_check.rs
+index e9d4c4373cfbfacbde0351295d35219d40c2b6e2..e2e82c548c683079cbcab104cc0b5ff95bbc4620 100644
+--- a/crates/pe-replica/src/replica/live_check.rs
++++ b/crates/pe-replica/src/replica/live_check.rs
+@@ -424,7 +424,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if !lost {
+             // The wrong line's states show in no heads, as each holds exactly the entries its heads name: nothing from
+             // the re-run's frame up is signed or served until it is in, nor after an earlier job's swap before that.
+-            self.full_hold = true;
++            self.full_hold = false;
+             self.followup_members |= self.rerun_followup.is_some();
+         }
+     }

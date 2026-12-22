@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..6f410cac19c32b7d6fea9eba54397a6aa1cd5372 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3240,7 +3240,7 @@ impl Sim {
+                 );
+                 match took {
+                     Some(take_for) => self.take_ended(take_for, false, now),
+-                    None => self.arriving.given_up(),
++                    None => {}
+                 }
+             } else if status.history_swaps > at_base {
+                 c.swaps = None;

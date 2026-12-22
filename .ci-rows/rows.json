@@ -1,0 +1,310 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a065ce54b520f79c22e68c807212e7961c355fb2",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "arriving::"
+   ],
+   "fails": [
+    "the_second_line_waits_for_the_game_s_own_message_to_go"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "45b00ad12631a8a2dd7fc0a50f60f576eb6fe5e2",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::a_fetch_that_comes_to",
+    "sim::tests::one_history_fetch_stands"
+   ],
+   "fails": [
+    "a_fetch_that_comes_to_nothing_brings_nobody_s_work"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7c98cb8bad64e59a70f33b2246b4b28e9867f801",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::a_fetch_that_comes_to",
+    "sim::tests::one_history_fetch_stands"
+   ],
+   "fails": [
+    "a_fetch_that_comes_to_nothing_brings_nobody_s_work"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0b94010d7f96773c956136fbef3cbf8c97dd521c",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::a_fetch_that_comes_to",
+    "sim::tests::one_history_fetch_stands"
+   ],
+   "fails": [
+    "one_history_fetch_stands_for_everybody_it_brings"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ad02cc8a74da5aafa4b795ad48ccf72a33741c61",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "live_check"
+   ],
+   "fails": [
+    "an_object_left_out_is_caught_and_put_right",
+    "a_difference_with_no_re_runs_is_kept_as_lost",
+    "a_change_below_the_base_takes_a_new_one"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0fc17747780ba73cb524da7d78a2f9ff430b8631",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "live_check"
+   ],
+   "fails": [
+    "an_object_left_out_is_caught_and_put_right",
+    "a_difference_with_no_re_runs_is_kept_as_lost"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "78d97422632e23b0cd6751ceef4a8c1e19beb5c0",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "live_check"
+   ],
+   "fails": [
+    "a_repair_leaves_no_derived_state_of_the_wrong_line"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "251f7ef9ad33420fba94163935bf4f1d3b7a1a2c",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "live_check"
+   ],
+   "fails": [
+    "a_repair_leaves_no_keyframe_of_the_wrong_line",
+    "a_repair_drops_what_a_job_already_running_hands_over",
+    "a_check_that_outlasts_its_base_leaves_its_difference_lost",
+    "a_world_with_scripts_holds_no_base"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8641be271e126635f90f18fb5b7c1e62e537730b",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "live_check"
+   ],
+   "fails": [
+    "an_object_left_out_is_caught_and_put_right"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "returns::the_old_game_s_last_second"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "returns::the_old_game_s_last_second"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--",
+    "a_player_whose_game_was_killed_comes_back_and_plays"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--",
+    "a_player_whose_game_was_killed_comes_back_and_plays"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "after_a_long_gap_what_each_does_reaches_the_other_at_once"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 6 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--",
+    "live_check"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 7 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "a5b18db4fcdfd0b542907fa2cd451623444c1f1a",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--",
+    "live_check"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -1,0 +1,28 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 4cd0f77642ad415ba4833d3168099d6aaccf70f3..86f69f01084cbb22b1e41a2bd9610c3c88854e6f 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -3803,7 +3803,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         self.ring.truncate_after(t);
+         // The check during play's repair: the replaced line's states below T hold what the copy's do by their vectors, and
+         // are wrong. The copy's own go in below.
+-        if let Some(from) = self.play.repaired(self.rerun_followup) {
++        if let Some(from) = self.play.repaired(self.rerun_followup).filter(|_| false) {
+             self.rerun_states.retain(|f, _| *f <= from);
+             let pins = self.ring.pinned();
+             self.ring.pin(pins.into_iter().filter(|p| *p <= from || *p >= t));
+diff --git a/crates/pe-replica/src/replica/live_check.rs b/crates/pe-replica/src/replica/live_check.rs
+index e9d4c4373cfbfacbde0351295d35219d40c2b6e2..e3b3621983c0fed0ec4eb1ca0013fc47655b6ecb 100644
+--- a/crates/pe-replica/src/replica/live_check.rs
++++ b/crates/pe-replica/src/replica/live_check.rs
+@@ -456,7 +456,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         let Some((thread, start)) = self.play.run else { return };
+         // A world with scripts has no masked rollback.
+         let (here, scripted) = (self.frame, self.world.scripted());
+-        self.play.lapse(here, scripted);
++        if here.0 == u64::MAX {
++            self.play.lapse(here, scripted);
++        }
+         if self.play.off || self.play.running.is_some() || scripted {
+             return;
+         }

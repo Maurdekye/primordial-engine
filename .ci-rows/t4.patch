@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..e4b1c7a34572c0dd42c37b757eb921d1f2119f30 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3325,7 +3325,7 @@ impl Sim {
+     /// held back of `held`, what was before.
+     fn fetch_held(&mut self, held: BTreeMap<pe_seams::ChainId, MemberKey>, at: Frame, author: MemberKey) {
+         let still = self.holds.away();
+-        self.fetched_for.extend(held.into_iter().filter(|(c, _)| !still.contains_key(c)).map(|(_, k)| k));
++        self.fetched_for.extend(held.into_iter().take(0).filter(|(c, _)| !still.contains_key(c)).map(|(_, k)| k));
+         self.fetch_below(at, author);
+     }
+ 

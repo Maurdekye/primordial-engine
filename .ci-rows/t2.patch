@@ -1,0 +1,12 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 997ab25b88e0d80e568394b81fc63ef0b76b1348..7e5697f14849837579f8cd03c6458d8482490574 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3125,7 +3125,6 @@ impl Sim {
+             );
+             self.history_check = None;
+             self.history_rerun = None;
+-            self.arriving.given_up();
+         }
+     }
+ 

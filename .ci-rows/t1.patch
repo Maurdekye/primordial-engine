@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/arriving.rs b/crates/pe-app/src/arriving.rs
+index 0fe7adcfe93ebee4d608de53750e0ea2227c539c..a2cdcdfe0dab6c21c9750e41f54987a1fd1007ad 100644
+--- a/crates/pe-app/src/arriving.rs
++++ b/crates/pe-app/src/arriving.rs
+@@ -90,7 +90,7 @@ impl Arriving {
+             !over
+         });
+         // Not seen from another domain: nothing jumps for a player who isn't here.
+-        if !r.playing {
++        if !(r.playing && r.free) {
+             self.arrived.clear();
+             return None;
+         }
