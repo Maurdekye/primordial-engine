@@ -697,7 +697,7 @@ pub fn start_with(
             (sim, Role::Joiner { opener: MemberKey(invite.key) }, true, Some(invite_now))
         }
     };
-    let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?;
+    let sim = decorate(sim, kept, ordinal, rate, matches!(role, Role::Opener { .. }))?.with_local_scripts(&inbox);
     let me = sim.local_member();
     let label = match &home {
         Some(h) => h.2.label.clone(),

@@ -850,6 +850,12 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   pe-sdk; a blob tree (`"b:…"`) for multi-file crates comes later, and the schema keeps both forms. Its
   precondition is the script's current version (the hash of its source tree): two agents committing on one base get
   one winner and one `stale_version`.
+  - **A local script** (logic.md 7.5): the build says whether the code is local, and the commit carries it. A commit
+    that would turn a shared script local is refused `invalid`, with the reason, unless the op has `"confirm_local":
+    true` (logic.md 7.1 point 5). A local version is current from its own commit, so `attach` in the same change
+    carries its tag. A `detach` after the `code` op in one change is refused `invalid`: the commit has already moved
+    the old tag's rows; before it, it works. Nobody attests the commit, but its author is told `activated` as for any
+    other, with the commit's own frame. `code_check` and the change's `diagnostics` carry a `local` note (S6 v1.20).
   - **A script's id** is an asset id, written `"a:<64 hex>"`, apart from object ids (ruling, after
     @fable-reviewer). A new script's id is never chosen by the client: its `$name` maps to `New(k)`
     as for objects, and pe-world derives the id from the creating entry (line, author, chain, seq, k) under its own
@@ -921,6 +927,8 @@ pub struct Built {
     pub toolchain: Hash,
     pub sdk: Hash,             // as CommitScript carries them
     pub components: Vec<ComponentDesc>, // as declared, under V's ids
+    pub modes: Vec<Declared>,  // their per-player modes (logic.md 7.4)
+    pub local: bool,           // a local script (logic.md 7.5): the build decides, by what the code uses
     pub systems: Vec<String>,
     pub warnings: Vec<Diagnostic>,
     pub build_ms: u32,
@@ -1422,6 +1430,9 @@ advice):
     new one named (pe-mcp reads the call's top-level keys), never ignored. What "settled" promises, and that an
     action can still arrive below it and be applied, is 5.1's. Sections 7, 9.1 and 9.4 still describe the
     vote-era final cuts behind some statuses; their F6 pass is a follow-up.
+  - **S6 v1.20** (local scripts, @step4-scripts; reviewer @api-eng): `Op::Code.confirm_local: bool`, default false
+    and left out when false, and out of the tool schema (its budget; the refusal that asks for it names it);
+    `DiagnosticKind::Local` (7).
 
 ## 12. Open points, and whose they are
 
