@@ -5,8 +5,9 @@
 //! A coupling is a pair of objects, lower id first. Static bodies (the ground, the grab anchor) are never in one.
 //! - **Links** (Box3D's coupling log, `box3d_rust::coupling`): a contact from its creation to its destruction,
 //!   touching or not; a joint; and an island link, which keeps a gone contact or joint until the split that puts its
-//!   two bodies in different islands (or until one of them goes). Each pair begins at its first link and ends at its
-//!   last. So at any moment the closure of the active pairs over a body holds its whole island.
+//!   two bodies in different islands (or until one of them goes; what it joined then gets links of its own). Each pair
+//!   begins at its first link and ends at its last. So at any moment the closure of the active pairs over a body holds
+//!   its whole island.
 //! - **Reads**, for one frame only: a player's move (its probe, plane and cast queries, its shoves and weight, and
 //!   its step out of other players) couples the player to every object its query volumes may have met: every
 //!   non-static object whose fat box meets the box around the whole move, and every other player near it [I: a

@@ -23,6 +23,21 @@ fn oid(pile: u32, n: u32) -> ObjectId {
     ObjectId::from_u128(u128::from(1000 * (pile + 1) + n))
 }
 
+/// All of a pile's bodies. A pile is several groups once parts of it have rested and split off, so a test about "the
+/// pile" seeds with all of them.
+fn all_of(pile: u32) -> Vec<ObjectId> {
+    (0..PILE).map(|n| oid(pile, n)).collect()
+}
+
+/// One body of each of a pile's groups in `kf`: a reach seeded with these takes the whole pile only by closing over
+/// the groups.
+fn one_per_group(kf: &Keyframe, pile: u32) -> Vec<ObjectId> {
+    let Keyframe::Grouped(image) = kf else { panic!("a grouped keyframe") };
+    let seeds: Vec<_> = image.groups.keys().copied().filter(|k| (oid(pile, 0)..oid(pile + 1, 0)).contains(k)).collect();
+    assert!(seeds.len() < PILE as usize, "some of the pile's groups hold several bodies");
+    seeds
+}
+
 /// The ground, then two piles 30 m apart: A (pile 0) is stirred by [`stir`], B (pile 1) falls asleep.
 fn scene() -> PhysicsWorld {
     let mut pw = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
@@ -308,7 +323,7 @@ fn a_seed_added_since_the_keyframe_is_removed_by_the_restore() {
 }
 
 /// L3: the reach closes over the live couplings as well as K's groups (@physics-2's closure). A ball added after K
-/// lands on pile A; seeded with one of A's bodies, the reach takes all of A's groups at K and the ball (coupled to A
+/// lands on pile A; seeded with one body of each of A's groups, the reach takes all of A at K and the ball (coupled to A
 /// now, absent at K, so removed); nothing of B. The world then steps as the one rebuilt from K's transfer.
 #[test]
 fn a_reach_closes_over_the_keyframe_s_groups_and_the_live_couplings() {
@@ -327,9 +342,9 @@ fn a_reach_closes_over_the_keyframe_s_groups_and_the_live_couplings() {
         }
         frame(&mut live, f);
     }
-    assert!(live.group_of(&[oid(0, 0)], false).unwrap().0.contains(&ball), "the ball is on pile A now");
-    let ReachRestore::Restored { members, gone, awake, awake_reached } =
-        live.restore_reach(&kf, &[oid(0, 0)], 1.0).unwrap()
+    let seeds = one_per_group(&kf, 0);
+    assert!(live.group_of(&seeds, false).unwrap().0.contains(&ball), "the ball is on pile A now");
+    let ReachRestore::Restored { members, gone, awake, awake_reached } = live.restore_reach(&kf, &seeds, 1.0).unwrap()
     else {
         panic!("not restored");
     };
@@ -360,7 +375,7 @@ fn a_reach_too_large_at_the_keyframe_changes_nothing() {
         frame(&mut live, f);
     }
     let before = live.physics_hash().unwrap();
-    let got = live.restore_reach(&kf, &[oid(0, 3)], 0.5).unwrap();
+    let got = live.restore_reach(&kf, &one_per_group(&kf, 0), 0.5).unwrap();
     let ReachRestore::TooLarge { awake, awake_reached, reach } = got else { panic!("A at 0.5: {got:?}") };
     assert!(awake > 0 && awake_reached == awake && reach >= PILE as usize, "{awake_reached} of {awake}, {reach}");
     assert_eq!(live.physics_hash().unwrap(), before, "nothing changed");
@@ -594,8 +609,8 @@ fn a_group_put_into_a_fresh_world_takes_its_step_and_steps_as_saved() {
     for f in 0..K {
         frame(&mut live, f);
     }
-    let a = live.group_of(&[oid(0, 0)], false).unwrap().0;
-    let b = live.group_of(&[oid(1, 0)], false).unwrap().0;
+    let a = live.group_of(&all_of(0), false).unwrap().0;
+    let b = live.group_of(&all_of(1), false).unwrap().0;
     let (group_a, group_b) = (live.save_group(&a).unwrap(), live.save_group(&b).unwrap());
     let mut fresh = PhysicsWorld::new(PhysicsConfig::engine()).unwrap();
     let ground = ShapeDesc::new(Geometry::Box { half_extents: [40.0, 1.0, 40.0] });
