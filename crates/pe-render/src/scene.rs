@@ -23,6 +23,8 @@ use pe_seams::{Appearance, FrameView, LightKind, ObjectId, Pos, Shape, ViewFlags
 use crate::camera::Camera;
 use crate::display::DisplayFrame;
 use crate::gpu::GpuContext;
+use crate::own_looks::OwnLooks;
+use crate::placements::Placements;
 use crate::pose::{WorldPose, offset_vec};
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -241,22 +243,37 @@ impl Scene {
 
     /// The view at the display layer's drawn poses, with its cues.
     pub fn displayed(view: &FrameView, frame: &DisplayFrame) -> Scene {
+        Scene::displayed_to(view, frame, &OwnLooks::new(), &Placements::default())
+    }
+
+    /// [`Scene::displayed`] as the local player sees it: with `own`, their own values of per-player fields, in place of
+    /// the shared ones. A field of a component the object lacks draws nothing.
+    ///
+    /// `placed` moves objects in this picture alone (logic.md 7.5): `frame`, which pointing and touch read, keeps where
+    /// they are.
+    pub fn displayed_to(view: &FrameView, frame: &DisplayFrame, own: &OwnLooks, placed: &Placements) -> Scene {
         let mut s = Scene::default();
+        let placed = placed.resolve(view, frame);
         for d in &frame.objects {
             let Some(o) = view.object(d.id).filter(|o| !own_body(o)) else { continue };
+            let mine = own.get(&d.id).copied().unwrap_or_default();
+            let moved = placed.get(&d.id);
+            let (pose, factor) = moved.map_or((d.pose, [1.0; 3]), |p| (p.pose, p.scale.as_vec3().to_array()));
             if let Some(l) = o.light {
-                s.lights.push(LightItem { pose: d.pose, light: l });
+                s.lights.push(LightItem { pose, light: mine.light(l) });
             }
             let Some((shape, appearance, radius)) = drawn_look(o) else { continue };
+            let appearance = if o.appearance.is_some() { mine.appearance(appearance) } else { appearance };
             let item = DrawItem {
                 id: o.id,
-                pose: d.pose,
-                scale: o.scale,
+                pose,
+                scale: std::array::from_fn(|k| (o.scale[k] * factor[k]).min(f32::MAX)),
                 shape,
                 appearance,
-                radius,
+                radius: (radius * factor.into_iter().fold(0.0, f32::max)).min(f32::MAX),
                 outline: d.cue.map(|c| [CUE_COLOR[0], CUE_COLOR[1], CUE_COLOR[2], c.outline]),
-                ghost: d.cue.filter(|c| c.ghost_alpha > 0.0).map(|c| (c.ghost, c.ghost_alpha)),
+                // A placed object wasn't drawn where the ghost would be.
+                ghost: d.cue.filter(|c| c.ghost_alpha > 0.0 && moved.is_none()).map(|c| (c.ghost, c.ghost_alpha)),
             };
             // The own hands and what they hold: never under a notice (render.md 8.1).
             if o.flags.contains(ViewFlags::OWN_HAND) || o.flags.contains(ViewFlags::HELD_LOCAL) {

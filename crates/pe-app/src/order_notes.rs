@@ -66,6 +66,28 @@ impl View for WorldSnapshot {
     }
 }
 
+/// The id of each of `manifest`'s components: the engine's by the world's table, the script's own as its build gave them
+/// (`own`), and another script's as this world has them (`theirs`, by the manifest's name for each). One the world
+/// doesn't have gets an id no component has, so it meets nothing: the script can't bind it, and nothing runs with it.
+pub fn ids_of(
+    manifest: &Manifest,
+    own: &[pe_sim::ComponentDesc],
+    theirs: &[(String, ComponentId)],
+) -> Vec<ComponentId> {
+    let engine = pe_world::script::ENGINE_COMPONENTS;
+    (manifest.components.iter().enumerate())
+        .map(|(k, c)| {
+            if c.name == pe_logic::pose::NAME {
+                return pe_logic::pose::ID;
+            }
+            (engine.iter().find(|e| e.name == c.name).map(|e| e.id))
+                .or_else(|| own.iter().find(|d| d.name() == c.name).map(|d| d.id()))
+                .or_else(|| theirs.iter().find(|(name, _)| *name == c.name).map(|(_, id)| *id))
+                .unwrap_or(ComponentId(u128::MAX - 1 - k as u128))
+        })
+        .collect()
+}
+
 /// The `order` lines for `manifest` (the candidate's, its components under `ids`), committed as the new version of
 /// `replaces` or, with `None`, as a new script keyed `fresh`.
 pub fn notes(
@@ -341,6 +363,25 @@ mod tests {
         fn registry(&self) -> &pe_sim::Registry {
             &self.1
         }
+    }
+
+    /// Another script's component goes by the id this world has for it, so its writes meet that script's, and one the
+    /// world doesn't have meets nothing, never the hierarchy's `Node`.
+    #[test]
+    fn another_script_s_component_has_its_own_id_in_the_order() {
+        let mut m = (*spin(OWN_V1).manifest).clone();
+        let mut named = |n: &str| {
+            let c = Component { name: n.into(), ..m.components[0].clone() };
+            m.components.push(c);
+        };
+        named("door.Dial");
+        named("door.Gone");
+        named("door.Lost");
+        let own = [pe_sim::ComponentDesc::new(OWN_V2, "Spin", vec![]).unwrap()];
+        let ids = ids_of(&m, &own, &[("door.Dial".into(), TAG)]);
+        assert_eq!(ids[..3], [OWN_V2, T, TAG]);
+        let known = [ComponentId::NODE, OWN_V2, T, TAG];
+        assert!(ids[3] != ids[4] && !known.contains(&ids[3]) && !known.contains(&ids[4]), "{ids:?}");
     }
 
     /// Script [1; 32] with system `spin`, binding its own `Spin` (under `own`) and writing `pe.Transform`'s pos.

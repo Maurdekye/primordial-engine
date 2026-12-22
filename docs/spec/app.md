@@ -1177,6 +1177,13 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
     **Cancel** while a join waits to be let in. Cancel stops working once this machine has told the opener it is
     ready (`JoinReady`); from then on the join ends either way. A join that fails, is cancelled or times out leaves
     this machine in a new session of its own (a fresh invite), and the reason stays on the menu until **OK**.
+  - **Your home, if it still runs in the background, is where you go back to** (`back_home`): whatever would open a
+    session of this machine's own (a visit's end by a removal, a closing or a split, Leave, New session, My Domain's
+    Enter, a join that failed or was cancelled) makes the running home present again instead. A second session of it
+    would start from the last save, and the running one holds the home's lock, so nothing done there would be saved. A
+    join that dials again from a visit puts the home back in the background first [V
+    `a_visits_end_goes_back_to_the_home_still_running_and_saving`,
+    `a_redial_from_a_visit_leaves_the_home_running_in_the_background`].
   - **Rejoining a session just left:** the session may still count this machine as a player, because the `Leave`
     isn't final there yet. The join is then refused at once, within a round trip (the welcome names this machine, the
     welcome's members aren't the card's pin, or the member it joins through refuses a pin whose players changed). The

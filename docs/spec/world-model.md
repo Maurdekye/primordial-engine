@@ -1129,9 +1129,12 @@ render.md's.
 | Kind of value | Computed | Lasts | May affect the shared world |
 |---|---|---|---|
 | **Synchronized** (the default) | every machine, on the step | saved | it is the shared world |
-| **Unsynchronized, local simulated** (2026-11-07) | one machine, on the step | remembered where marked | only as that player's detected and sent input |
-| **Unsynchronized, per frame** (a *presentation override*) | one machine, per display frame | one frame | never |
+| **Unsynchronized, local** (2026-11-07; per frame since 2026-11-28) | one machine, on the step or per display frame | the session, or remembered where marked | only as that player's detected and sent input |
+| **Unsynchronized, drawn** (a *presentation override*) | one machine, per display frame | one frame | never |
 
+- **A local value may be computed per display frame** (the user, 2026-11-28; logic.md 7.5). Each step samples the
+  latest one, and a decoupled field's reaches the shared world as its player's input. The simulation never reads it
+  directly, and a rollback doesn't reset it.
 - **A presentation override** is the value the picture uses this frame in place of a field's own value. The field
   keeps its own value, and everything but the picture reads that. An override is never remembered, never a
   collider and never a source of input; it is not a row, so it is outside every root (5.2). It reuses the
@@ -1827,9 +1830,10 @@ bytes. `H(ctx ‖ …)` and the integer conventions are 6.2's; `lp(b)` is a `u64
     `[0]` is kept for the line list `Node.born_on` indexes (2.3). It imports like any table; a record whose sealed
     rows lie outside the suffix, or that has sealed rows without key `[1]`, does not decode;
   - modules (slice D; pending commits since logic.md 6.2a): key the script asset id (32); value `flags u8` (bit 0: a
-    current row, bit 1: a pending commit; at least one), then `u32 len ‖ current row` if present, then the pending
-    commit if present. The current row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖
-    toolchain (32) ‖ sdk (32) ‖ author_module (32) ‖ component count u32 ‖ the version's component ids, u128 each,
+    current row, bit 1: a pending commit; at least one; bit 2: the current row is a local script's, 7.9, never
+    without bit 0), then `u32 len ‖ current row` if present, then the pending commit if present. The current
+    row is `version entry (32) ‖ version op u32 ‖ source (hash 32 ‖ len u64) ‖ toolchain (32) ‖ sdk (32) ‖
+    author_module (32) ‖ component count u32 ‖ the version's component ids, u128 each,
     strictly ascending (the tag among them) ‖ activate_at u64 ‖ faulted (a byte 0, or 1 ‖ frame u64 ‖ kind u8) ‖
     born u64`. V is `source.hash`, stored once (@chunks-reviewer's L1). `born` is the frame the asset first
     activated, its age in the order within a frame (logic.md 3.5): set at an activation that finds no current row
@@ -2396,7 +2400,7 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
   may be below 2^32 (`Invalid` otherwise). An id already registered with the same description and asset is a
   no-op; with another description or asset, the transaction is refused (a collision). The registry is a world
   table (5.4), rolled back like the rest; registered ids are never removed in M1.
-- **`CommitScript { script, base, source, archive, toolchain, sdk, author_module, activate_at }`** needs `EDIT`.
+- **`CommitScript { script, base, source, archive, toolchain, sdk, author_module, activate_at, local }`** needs `EDIT`.
   - **`script` is an `AssetTarget`** (@coordinator-opus, after @fable-reviewer):
     `Existing(id)`, an asset the world knows (a current row or a pending record, a voided first version's included,
     so its author can re-commit it), or `New(k)`, a new asset whose id the world derives from the creating entry,
@@ -2436,8 +2440,25 @@ an implicit **tag** component; there is no binding row and no spawn mark; compon
     reference). The check is exact and costs no history: V's tag id is registered, under another asset.
   - **V equal to the base's V** (a toolchain or SDK change only) re-keys nothing and moves no row version: the op
     only rewrites the modules row (L4).
-  - **The op writes a pending commit, not the row** (logic.md 6.2a; @coordinator-opus): version = this entry and op, the author, the source, the hashes, the component ids, `c` = this
-    frame, the deadline `D = c + attest_window(source.len, hz)`, the voters at `c` (the governance members now, in
+  - **A local script's commit** (logic.md 7.5; op tag 17, the same body as a shared one's 9; `CommitScript::local`)
+    waits for nobody. Its version replaces the current one in the entry itself, from the commit's frame on: the re-key,
+    the per-player tables, the pins, the declared modes and the row, whose `local` mark is a flag of the table's value
+    (6.6). Everything it changes comes from the entry, so no machine's build matters to it.
+    - The base, `Register`, the source and the re-key's limits are judged as for a shared commit, on the state the move
+      then runs on, so it can't be blocked later. While a commit is pending it is refused `Stale`; a voided one's record
+      goes, as when an activation replaces it. `AttestBuild` and `BuildFailed` for it are refused.
+    - Its footprint names every live row it moved, under the old component and the new one, so the record ceiling
+      counts them (6.6), and carries the re-key's report. `World::end_frame` reports the commit among the frame's
+      activated ones, so its author is told as of any other (api.md 7).
+    - With the base's own source it re-keys nothing and only the row changes: that is how a script changes kind. A
+      shared commit over a local version is an ordinary pending one, and the local version stays until it activates.
+    - Like any commit it has no inverse. The inverse of an edit that also wrote rows of the old version names
+      components that are gone, so undoing that edit is refused `Stale`.
+    - `World::shared_modules` leaves local rows out. Whatever decides something shared reads that: what a step runs,
+      which modules a machine must hold before it signs, and what a joiner builds first.
+  - **The op writes a pending commit, not the row** (logic.md 6.2a; @coordinator-opus), unless the script is
+    local: version = this entry and op, the author, the source, the hashes, the component ids, `c` = this frame, the
+    deadline `D = c + attest_window(source.len, hz)`, the voters at `c` (the governance members now, in
     key order; `q` is the quorum over their count), and the author's own attestation stamped `c` if the author is a
     voter. Nothing re-keys and nothing runs yet. A second commit to the asset while one is pending is refused
     `Stale`, with the pending commit's entry as `winner`. The re-key's limits (`MAX_REKEY_ROWS`, the loss rule) are

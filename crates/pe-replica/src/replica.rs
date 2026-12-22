@@ -7414,14 +7414,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.finish_frame(acc, live)
     }
 
-    /// The start of [`Self::step`]: `None` when the frame is not stepped (a scripted world with no runner). Row 4b's
+    /// The start of [`Self::step`]: `None` when the frame is not stepped (shared scripts and no runner). Row 4b's
     /// off-loop copy calls the three parts itself, one entry at a time, in the same order.
     pub(crate) fn begin_frame(&mut self, live: bool) -> Option<FrameStep> {
         let f = self.frame;
-        // A world with scripts needs a runner (crate::logic). Without one the frame is not stepped: nothing changes,
+        // A world with shared scripts needs a runner (crate::logic); the shared step never runs a local one, so a world
+        // with only those needs none (logic.md 7.5). Without one the frame is not stepped: nothing changes,
         // and each stop counts one fault. A frame's own entries never make a script run in it: a code commit is pending
         // until a quorum attests it, and activates at the end of a frame (logic.md 6.2a).
-        if self.runner.is_none() && self.world.scripted() {
+        if self.runner.is_none() && !self.world.script_activations().is_empty() {
             let at = if live { &mut self.refused_at } else { &mut self.scratch_refused_at };
             if *at != Some(f) {
                 *at = Some(f);

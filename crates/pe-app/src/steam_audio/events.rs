@@ -125,8 +125,14 @@ impl Publisher {
         let mut last_material = Material::Wood;
         Box::new(move |display, view, new, gap, cameras, veil| {
             let Some(listener) = center(cameras) else { return };
-            let sounding = view.objects.iter().filter_map(|o| o.sound.as_ref().map(|s| (o.id, o.pos, s)));
-            self.world.publish(sounding, listener.pos, veil);
+            // As this player hears them: their own gain, say, where it is per-player (logic.md 7.5).
+            let own = pe_app::own_looks::sounds();
+            let own = |o: &pe_seams::ViewObject| {
+                let shared = o.sound?;
+                Some((o.id, o.pos, own.get(&o.id).map_or(shared, |mine| mine.of(shared))))
+            };
+            let sounding: Vec<_> = view.objects.iter().filter_map(own).collect();
+            self.world.publish(sounding.iter().map(|(id, pos, s)| (*id, *pos, s)), listener.pos, veil);
             // Voice comes from each other player's mouth: about 8 cm ahead of and 7 cm below the head's centre.
             if let Ok(mut mouths) = self.mouths.try_lock() {
                 mouths.clear();

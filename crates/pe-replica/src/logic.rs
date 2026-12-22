@@ -21,7 +21,7 @@
 //! - **Every runner** the repo builds passes [`conformance`] (@fable-reviewer): the test fake, and
 //!   pe-logic's (`LogicRunner`, the `logic` feature).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use pe_core::{Frame, Hash, LineId, ObjectId};
@@ -33,7 +33,7 @@ use pe_world::script::AssetId;
 #[cfg(feature = "logic")]
 mod runner;
 #[cfg(feature = "logic")]
-pub use runner::{Described, LogicRunner, ModuleInbox, physics_fields};
+pub use runner::{Described, LogicRunner, ModuleInbox, local_host, others, physics_fields};
 
 /// One script a logic stage runs: its row of the world's modules table (world-model.md 5.4 and 7.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +77,15 @@ pub struct StageWorld<'a> {
     /// The world's pinned cycle breaks (logic.md 3.5; pe-world `cycle_pins`), in key order. Shared, so the runner
     /// rebuilds its own list only when the table changed (`World::cycle_pins_shared`).
     pub pins: &'a std::sync::Arc<pe_world::cycle_pins::Pins>,
+    /// The modules table, local rows too: where a script finds the other scripts whose components it names (logic.md
+    /// 7.5). None: a script that names one doesn't bind.
+    pub modules: Option<&'a Modules>,
+    /// The member list this step (`World::member_list`; logic.md 7.5).
+    pub members: &'a pe_world::MemberList,
 }
+
+/// The world's modules table (`World::modules`).
+pub type Modules = BTreeMap<AssetId, pe_world::script::ModuleRow>;
 
 /// An event a script emitted (logic.md 3.2), for the frame's effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,6 +267,8 @@ fn run_fixture_stage(
         acts: None,
         per_player: None,
         pins: &no_pins,
+        modules: None,
+        members: &Default::default(),
     };
     r.run_stage(stage, &fx.scripts, store, &world)
 }

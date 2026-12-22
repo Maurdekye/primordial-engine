@@ -1398,3 +1398,164 @@ fn a_pin_set_while_pending_wins_over_the_moved_one() {
     };
     assert_eq!(rekeyed(&end).pins, vec![dropped]);
 }
+
+// ---- a local script's commit (logic.md 7.5; 7.9) -----------------------------------------------------------------
+
+/// `t`, committing a local script's version.
+fn local(mut t: Transaction) -> Transaction {
+    let commit = t.ops.pop().expect("a commit last");
+    t.ops.push(commit.as_local());
+    t
+}
+
+/// `t` landing at frame 2, after `with_v1`'s activation at frame 1's end.
+fn run2(w: &mut World, b: &mut EntryBuilder, t: &Transaction) -> (Outcome, Footprint) {
+    let mut t = t.clone();
+    t.set_activation(Frame(2));
+    run_at(w, b, &t, 2)
+}
+
+/// The mark travels in the op's own tag, and a shared commit's bytes are what they were.
+#[test]
+fn a_local_commit_has_its_own_op_tag_and_a_shared_one_keeps_its_bytes() {
+    let shared = first(1, 1);
+    let l = local(first(1, 1));
+    let (s, b) = (shared.encode(), l.encode());
+    assert_eq!(s.len(), b.len());
+    let diff: Vec<(u8, u8)> = s.iter().zip(&b).filter(|(x, y)| x != y).map(|(x, y)| (*x, *y)).collect();
+    assert_eq!(diff, [(9, 17)], "only the tag differs");
+    assert_eq!(Transaction::decode(&b), Some(l));
+    assert_eq!(Transaction::decode(&s), Some(shared));
+}
+
+/// A local version is current from its commit's frame, with nobody's attestation: rows, tag and tombstones move in the
+/// entry itself, which names every row it moved.
+#[test]
+fn a_local_commit_takes_effect_in_its_own_entry() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let before = f.w.modules()[&asset()].clone();
+    let r = run2(&mut f.w, &mut f.a, &local(commit(asset(), Some(before.version), 2, 1)));
+    ok(&r);
+    let m = f.w.modules()[&asset()].clone();
+    assert_eq!((m.v(), m.local, m.activate_at, m.born), (v_of(2), true, Frame(2), before.born));
+    assert!(f.w.pending().is_empty(), "nothing waits for a quorum");
+    assert_eq!(f.w.shared_modules().count(), 0, "no machine must hold it");
+    assert_eq!(row(&f.w, blink(2).id()), Some(f32s(&[2.0, 0.5, 0.0])));
+    assert_eq!((row(&f.w, blink(1).id()), row(&f.w, tag(1)), row(&f.w, tag(2))), (None, None, Some(vec![])));
+    let mut named = r.1.rows.clone();
+    named.sort();
+    let mut want: Vec<_> = [blink(1).id(), blink(2).id(), tag(1), tag(2)].map(|c| (oid(LAMP), c)).into();
+    want.sort();
+    assert_eq!(named, want, "the footprint names each moved row under both components");
+    let rk = r.1.rekey.clone().expect("the entry reports its re-key");
+    assert_eq!((&rk.objects[..], rk.rows), (&[oid(LAMP)][..], 2));
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+    let end = f.w.end_frame(Frame(2));
+    assert_eq!(end.activated, vec![(asset(), m.version, Some(rk))], "its author hears of it as of any other");
+    assert!(end.voided.is_empty());
+    assert_eq!(f.w.end_frame(Frame(3)), FrameEnd::default(), "once");
+    // Nobody's build of it is anyone's business.
+    for t in
+        [attest_of(&local(commit(asset(), None, 2, 1))), failed_of(&commit(asset(), None, 2, 1), BuildFailure::Compile)]
+    {
+        refused(&run2(&mut f.w, &mut f.b, &t));
+    }
+}
+
+/// An edit that also wrote a row of the old version can't be undone (7.9): its inverse names a component that is gone,
+/// so its precondition on that row is `Stale` and it changes nothing.
+#[test]
+fn undoing_an_edit_that_wrote_an_old_row_and_committed_locally_is_stale() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let base = f.w.modules()[&asset()].version;
+    let mut t = local(commit(asset(), Some(base), 2, 1));
+    t.ops.insert(0, set(LAMP, blink(1).id(), f32s(&[3.0, 0.5])));
+    let r = run2(&mut f.w, &mut f.a, &t);
+    ok(&r);
+    assert_eq!(row(&f.w, blink(2).id()), Some(f32s(&[3.0, 0.5, 0.0])));
+    let Outcome::Applied { inverse: Some(inverse), .. } = &r.0 else { panic!("no inverse: {:?}", r.0) };
+    let inverse = Transaction::decode(inverse).expect("the inverse decodes");
+    let root = f.w.root();
+    let why = refused(&run_at(&mut f.w, &mut f.a, &inverse, 2));
+    assert!(matches!(why, Reason::Stale { .. }), "{why:?}");
+    assert_eq!(f.w.root(), root);
+}
+
+/// The likeliest change of kind: the same source, marked local. No `Register` and no re-key, only the row; and back
+/// again by the ordinary way, the local version staying current until the shared one activates.
+#[test]
+fn the_same_source_changes_kind_either_way_without_moving_a_row() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let rows = |w: &World| (row(w, tag(1)), row(w, blink(1).id()));
+    let before = rows(&f.w);
+    let again = |f: &Fx, toolchain| {
+        let mut t = commit(asset(), Some(f.w.modules()[&asset()].version), 1, toolchain);
+        t.ops.remove(0);
+        t
+    };
+    let t = local(again(&f, 1));
+    let r = run2(&mut f.w, &mut f.a, &t);
+    ok(&r);
+    assert_eq!((r.1.rekey, r.1.rows), (None, vec![]));
+    assert!(f.w.modules()[&asset()].local);
+    assert_eq!(rows(&f.w), before);
+    let t = again(&f, 1);
+    ok(&run2(&mut f.w, &mut f.a, &t));
+    assert!(f.w.modules()[&asset()].local, "still local while the shared version waits");
+    ok(&run2(&mut f.w, &mut f.b, &attest_of(&t)));
+    f.w.end_frame(Frame(2));
+    assert!(!f.w.modules()[&asset()].local);
+    assert_eq!(rows(&f.w), before);
+}
+
+/// A pending commit still goes first, and a voided one's record goes when a local version replaces it.
+#[test]
+fn a_local_commit_waits_for_a_pending_one_and_clears_a_voided_one() {
+    let mut f = fx();
+    let t = first(1, 1);
+    ok(&run2(&mut f.w, &mut f.a, &t));
+    let l = local(commit(asset(), None, 2, 1));
+    assert!(matches!(refused(&run2(&mut f.w, &mut f.a, &l)), Reason::Stale { .. }));
+    ok(&run2(&mut f.w, &mut f.b, &failed_of(&t, BuildFailure::Compile)));
+    f.w.end_frame(Frame(2));
+    assert!(f.w.pending()[&asset()].void.is_some());
+    ok(&run2(&mut f.w, &mut f.a, &l));
+    assert!(f.w.pending().is_empty() && f.w.modules()[&asset()].local);
+}
+
+/// A re-key others' protections block refuses the commit whole, as a shared commit's does.
+#[test]
+fn a_blocked_local_commit_changes_nothing() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let kb = pe_seams::test_util::TestKeys::new(1, 3).key(1);
+    f.w.set_claim(oid(LAMP), Claim { hand: oid(HAND), member: kb, since: Frame(0), until: Frame(1000) }).unwrap();
+    let base = f.w.modules()[&asset()].version;
+    let root = f.w.root();
+    let r = run2(&mut f.w, &mut f.a, &local(commit(asset(), Some(base), 4, 1)));
+    assert!(matches!(refused(&r), Reason::RekeyBlocked { .. }), "{:?}", r.0);
+    assert_eq!(f.w.root(), root);
+}
+
+/// The record ceiling (6.6) judges what a local commit's re-key made of each object, since the entry's footprint names
+/// the rows it moved. Red: the moved rows left out of the footprint.
+#[test]
+fn a_local_commit_that_grows_an_object_past_the_ceiling_is_refused() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let base = f.w.modules()[&asset()].version;
+    let now = pe_world::tree::record_len(f.w.store(), oid(LAMP)).unwrap();
+    let root = f.w.root();
+    // Version 2 adds `red`, four bytes on the lamp.
+    let grown = local(commit(asset(), Some(base), 2, 1));
+    pe_world::test_util::set_record_limit(now + 3);
+    let r = run2(&mut f.w, &mut f.a, &grown);
+    assert!(matches!(refused(&r), Reason::TooLarge { .. }), "{:?}", r.0);
+    assert_eq!(f.w.root(), root, "a refused commit changes nothing");
+    pe_world::test_util::set_record_limit(now + 4);
+    ok(&run2(&mut f.w, &mut f.a, &grown));
+    assert_eq!(pe_world::tree::record_len(f.w.store(), oid(LAMP)), Some(now + 4));
+}

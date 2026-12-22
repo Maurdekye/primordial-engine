@@ -148,6 +148,7 @@ pub fn five_kinds() -> World {
         activate_at: Frame(1),
         faulted: None,
         born: Frame(1),
+        local: false,
     };
     let pending = PendingCommit {
         version: Version { entry: EntryRef(Hash([10; 32])), op: 1 },
@@ -302,4 +303,9 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
 /// without 256 MiB of state. Each test runs on its own thread, so it leaks into no other.
 pub fn set_record_limit(bytes: usize) {
     crate::tree::RECORD_LIMIT.with(|c| c.set(bytes));
+}
+
+/// Marks `asset`'s current version local (logic.md 7.5), as if it had been committed so.
+pub fn make_local(w: &mut World, asset: crate::script::AssetId) {
+    Arc::make_mut(&mut w.modules).get_mut(&asset).expect("a script").local = true;
 }

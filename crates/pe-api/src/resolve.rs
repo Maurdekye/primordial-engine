@@ -112,6 +112,8 @@ pub enum ROp {
         /// The caller's precondition on the script's current version, else the current one.
         if_version: Option<Version>,
         source: String,
+        /// The caller agreed that the commit may turn a shared script local (logic.md 7.1 point 5).
+        confirm_local: bool,
     },
     /// Add (`on`) or remove a script's tag on one object (api.md 7's attach and detach).
     Tag {
@@ -807,7 +809,7 @@ pub fn resolve_tx(
                     c.push(i, ROp::Delete { target: o })?;
                 }
             }
-            Op::Code { id, if_version, source, attach } => {
+            Op::Code { id, if_version, source, attach, confirm_local } => {
                 // One commit per change: pe-world takes one `CommitScript` per entry (world-model.md 7.9).
                 if c.ops.iter().any(|o| matches!(o, ROp::Code { .. })) {
                     return Err(refusal(RefusalCode::Invalid, i, "A change commits at most one script; split it."));
@@ -829,7 +831,7 @@ pub fn resolve_tx(
                 };
                 let if_version = if_version.clone().filter(|v| !v.is_any());
                 c.count += 1;
-                c.push(i, ROp::Code { script, if_version, source: source.clone() })?;
+                c.push(i, ROp::Code { script, if_version, source: source.clone(), confirm_local: *confirm_local })?;
                 for r in attach {
                     let target = c.obj(i, r)?;
                     c.count += 1;

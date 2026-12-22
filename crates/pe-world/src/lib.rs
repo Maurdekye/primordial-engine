@@ -53,5 +53,6 @@ pub use script::{
 };
 pub use tree::{StateDiff, WorldTree};
 pub use world::{
-    BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, TOMBSTONE_SECONDS, Tombstone, World, WorldError, perm,
+    BlobStore, Claim, DEPTH_LIMIT, DEPTH_LIMIT_MAX, GENESIS, MemberList, TOMBSTONE_SECONDS, Tombstone, World,
+    WorldError, perm,
 };

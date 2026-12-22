@@ -10,7 +10,7 @@ use crate::layout::{
     Access, BATCH_ALIGN, BatchHeader, COMMAND_HEADER, Command, Context, HEADER_BYTES, MAX_BOUND, status,
 };
 use crate::manifest::{self, SystemInfo};
-use crate::space::Pos;
+use crate::space::{Offset, Pos};
 
 /// The batch area's size. The host splits a system's objects into batches that fit.
 pub const BATCH_BYTES: usize = 256 << 10;
@@ -238,6 +238,56 @@ impl Ctx<'_, '_> {
         host::get(self.other_index::<C>(), object)
     }
 
+    /// Draw this row's object at `placement` in the display frame, instead of where the simulation has it (logic.md 7.5).
+    /// The system declares `draws: true`. Only the picture moves: what the object touches, and what others see, doesn't.
+    /// What is under the object follows it. It holds for the frame, so a system that stops calling this lets it go back.
+    pub fn draw(&mut self, placement: Placement) -> Result<(), Full> {
+        let mut p = [0u8; crate::layout::DRAW_LEN];
+        p[..4].copy_from_slice(&self.row.to_le_bytes());
+        p[4..8].copy_from_slice(&placement.space.to_le_bytes());
+        p[8..24].copy_from_slice(&placement.of.0);
+        let (chunk, local) = placement.at.to_root_row();
+        put_pos(&mut p[24..72], chunk, local);
+        put_f32s(&mut p[72..84], &placement.offset);
+        put_f32s(&mut p[84..100], &placement.rotation);
+        put_f32s(&mut p[100..112], &placement.scale);
+        if self.batch.push_command(Command::Draw, &[&p]) { Ok(()) } else { Err(Full) }
+    }
+
+    /// Who is in the session, in key order (logic.md 7.5). The system declares `members: true`.
+    pub fn members(&self) -> Members {
+        Members { list: 0, next: 0 }
+    }
+
+    /// Who is here now and wasn't at the last step (a local script's: when this system last ran), in key order. A
+    /// script told only by this misses a change made while it wasn't running; [`Ctx::members`] never does.
+    pub fn joined(&self) -> Members {
+        Members { list: 1, next: 0 }
+    }
+
+    /// Who was here then and isn't now, as [`Ctx::joined`].
+    pub fn left(&self) -> Members {
+        Members { list: 2, next: 0 }
+    }
+
+    /// The player whose machine this is (a local script; logic.md 7.5). Using it makes the whole script local: it runs
+    /// on each player's own machine and writes only that player's own values.
+    pub fn local_user(&self) -> crate::component::MemberKey {
+        crate::component::MemberKey(host::local_user())
+    }
+
+    /// Seconds from the moment this system last ran for to the moment it runs for now, at most 0.25 (a local script).
+    /// It differs between players, with their displays.
+    pub fn elapsed_s(&self) -> f32 {
+        host::elapsed()
+    }
+
+    /// [`Ctx::get`], with each per-player field as a shared script reads it (the latest published value, or its
+    /// selector's), not as this player's own (a local script).
+    pub fn published<C: Component>(&self, object: ObjectId) -> Option<C> {
+        host::get_published(self.other_index::<C>(), object)
+    }
+
     /// Find nearby objects with a declared component, excluding this row's object.
     /// Offsets are in this object's space. The host writes at most 256 results.
     pub fn near<'r, C: Component>(&self, radius: f32, out: &'r mut [Near]) -> &'r [Near] {
@@ -312,6 +362,82 @@ impl Ctx<'_, '_> {
     }
 }
 
+/// Where a display frame draws an object ([`Ctx::draw`]; logic.md 7.5).
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    space: u32,
+    of: ObjectId,
+    at: Pos,
+    offset: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+}
+
+impl Placement {
+    const STILL: Placement = Placement {
+        space: crate::layout::draw_space::OWN,
+        of: ObjectId([0; 16]),
+        at: crate::space::ORIGIN,
+        offset: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0; 3],
+    };
+
+    /// Moved from where the frame would draw it anyway, in the object's own space.
+    pub fn own(offset: Offset<crate::space::Own>) -> Placement {
+        Placement { offset: [offset.x, offset.y, offset.z], ..Placement::STILL }
+    }
+
+    /// At a place in the world, unturned.
+    pub fn at(at: Pos) -> Placement {
+        Placement { space: crate::layout::draw_space::WORLD, at, ..Placement::STILL }
+    }
+
+    /// `offset` along the world's axes from where the frame draws `of`, whichever way that is turned.
+    pub fn following(of: ObjectId, offset: Offset<crate::space::World>) -> Placement {
+        let offset = [offset.x, offset.y, offset.z];
+        Placement { space: crate::layout::draw_space::OF_POSITION, of, offset, ..Placement::STILL }
+    }
+
+    /// Fixed to where the frame draws `of`, turning with it.
+    pub fn attached(of: ObjectId, offset: Offset<crate::space::Target>) -> Placement {
+        let offset = [offset.x, offset.y, offset.z];
+        Placement { space: crate::layout::draw_space::OF_POSE, of, offset, ..Placement::STILL }
+    }
+
+    /// [`Placement::attached`], scaled with it too.
+    pub fn attached_scaled(of: ObjectId, offset: Offset<crate::space::Target>) -> Placement {
+        Placement { space: crate::layout::draw_space::OF_SCALED, ..Placement::attached(of, offset) }
+    }
+
+    /// Turned by a quaternion `[x, y, z, w]`, in the space it is placed in.
+    pub fn turned(self, rotation: [f32; 4]) -> Placement {
+        Placement { rotation, ..self }
+    }
+
+    /// Drawn at `scale` times its own size: 0 hides it.
+    pub fn scaled(self, scale: f32) -> Placement {
+        Placement { scale: [scale; 3], ..self }
+    }
+}
+
+/// One of the member lists ([`Ctx::members`]), a key at a time.
+#[derive(Clone, Debug)]
+pub struct Members {
+    list: u32,
+    next: u32,
+}
+
+impl Iterator for Members {
+    type Item = crate::component::MemberKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = host::member(self.list, self.next)?;
+        self.next += 1;
+        Some(crate::component::MemberKey(key))
+    }
+}
+
 /// A `Pos`'s row into 48 bytes: the chunk then the local offset, little-endian.
 fn put_pos(dst: &mut [u8], chunk: [i64; 3], local: [f64; 3]) {
     for k in 0..3 {
@@ -332,6 +458,59 @@ mod host {
 
     #[cfg(target_arch = "wasm32")]
     pub fn get<C: Component>(component: u32, object: ObjectId) -> Option<C> {
+        // SAFETY: `read_with` gives a row of `len` writable bytes.
+        read_with(|ptr, len| unsafe { pe_get(component, &object, ptr, len) })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn get_published<C: Component>(component: u32, object: ObjectId) -> Option<C> {
+        // SAFETY: as `get`.
+        read_with(|ptr, len| unsafe { pe_get_published(component, &object, ptr, len) })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn get_published<C: Component>(_: u32, _: ObjectId) -> Option<C> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn local_user() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        // SAFETY: the host writes exactly 32 bytes.
+        unsafe { pe_local_user(key.as_mut_ptr()) };
+        key
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_user() -> [u8; 32] {
+        [0; 32]
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn member(list: u32, index: u32) -> Option<[u8; 32]> {
+        let mut key = [0u8; 32];
+        // SAFETY: the host writes at most 32 bytes.
+        (unsafe { pe_member(list, index, key.as_mut_ptr()) } == 1).then_some(key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn member(_: u32, _: u32) -> Option<[u8; 32]> {
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn elapsed() -> f32 {
+        // SAFETY: a host function with this exact signature.
+        unsafe { pe_elapsed() }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn elapsed() -> f32 {
+        0.0
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn read_with<C: Component>(read: impl FnOnce(*mut u8, usize) -> i32) -> Option<C> {
         let mut storage = core::mem::MaybeUninit::<C>::uninit();
         let len = core::mem::size_of::<C>();
         // SAFETY: the host is given the exact capacity and only writes to this row. Decode fields
@@ -339,7 +518,7 @@ mod host {
         unsafe {
             let ptr = storage.as_mut_ptr().cast::<u8>();
             ptr.write_bytes(0, len);
-            let rc = pe_get(component, &object, ptr, len);
+            let rc = read(ptr, len);
             (rc == 1).then(|| C::decode_row(core::slice::from_raw_parts(ptr, len))).flatten()
         }
     }
@@ -366,6 +545,14 @@ mod host {
     unsafe extern "C" {
         #[link_name = "get_sized"]
         fn pe_get(component: u32, object: *const ObjectId, dst: *mut u8, cap: usize) -> i32;
+        #[link_name = "get_published"]
+        fn pe_get_published(component: u32, object: *const ObjectId, dst: *mut u8, cap: usize) -> i32;
+        #[link_name = "local_user"]
+        fn pe_local_user(dst: *mut u8);
+        #[link_name = "elapsed"]
+        fn pe_elapsed() -> f32;
+        #[link_name = "member"]
+        fn pe_member(list: u32, index: u32, dst: *mut u8) -> i32;
         #[link_name = "query_near"]
         fn pe_query_near(component: u32, centre: *const ObjectId, radius: f32, dst: *mut Near, cap: usize) -> i32;
         #[link_name = "rand"]
@@ -386,7 +573,7 @@ mod host {
 }
 
 /// `pe_manifest()`: encode into a static buffer and return its pointer (low 32 bits) and length (high 32).
-pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[System]) -> i64 {
+pub fn manifest(uses: &[manifest::Use], components: &[crate::component::ComponentInfo], systems: &[System]) -> i64 {
     // Nothing it calls is the script's, so its buffer is never borrowed twice; a system still has no use for it.
     if systems.len() > 64 || RUNNING.load(Ordering::Relaxed) {
         return 0;
@@ -402,7 +589,7 @@ pub fn manifest(components: &[crate::component::ComponentInfo], systems: &[Syste
         buf,
         crate::ABI_VERSION as u32,
         (area, BATCH_BYTES as u32),
-        &[],
+        uses,
         components,
         &list[..systems.len()],
     ) {
@@ -454,10 +641,15 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// step's: `read: [prev h: Health { hp }]`. A binding without a list uses its whole component. The row's type is the
 /// whole component either way.
 ///
+/// `stage: Frame` makes it a per-frame system, and the whole script a local one (logic.md 7.5): it runs once per
+/// display frame on each player's own machine, gets `ctx.elapsed_s()`, and writes only that player's own values, so a
+/// written field of the script's own components must be `#[decoupled]` or `#[desynchronized]`.
+///
 /// The optional reads list declares cross-object reads (`reads: [Door, prev Health]`). Place it after `write`.
 /// Optional, in this order after `write`: `creates: true` lets the body create, destroy and copy objects; `physics:
 /// true` lets it set velocities and place players; `emits: ["name", ...]` lists the event types it may emit (once for
-/// the world), which `ctx.emit` names by index.
+/// the world), which `ctx.emit` names by index; `members: true` lets it read who is in the session (`ctx.members()`,
+/// `ctx.joined()`, `ctx.left()`); `draws: true` lets a per-frame system place its objects in the picture (`ctx.draw`).
 ///
 /// ```ignore
 /// pe_sdk::system! {
@@ -468,12 +660,12 @@ pub struct BatchArea<'a>(&'a mut [u8]);
 /// ```
 #[macro_export]
 macro_rules! system {
-    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])?) |$ctx:ident, $me:ident| $body:block) => {
+    ($(#[$m:meta])* fn $name:ident (stage: $stage:ident, read: [$($r:tt)*], write: [$($w:tt)*] $(, reads: [$($o:tt)*])? $(, creates: $creates:literal)? $(, physics: $physics:literal)? $(, emits: [$($ev:literal),* $(,)?])? $(, members: $members:literal)? $(, draws: $draws:literal)?) |$ctx:ident, $me:ident| $body:block) => {
         $crate::__pe_system! {
             @read [] [$($r)*]
             @write [] [$($w)*]
             @other [] [$($($o)*)?]
-            @rest { $(#[$m])* fn $name ($stage) creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] |$ctx, $me| $body }
+            @rest { $(#[$m])* fn $name ($stage) creates [$($creates)?] physics [$($physics)?] emits [$($($ev),*)?] members [$($members)?] draws [$($draws)?] |$ctx, $me| $body }
         }
     };
 }
@@ -598,7 +790,7 @@ macro_rules! __pe_system {
     (@read [$(($rp:ident $rn:ident : $rt:ty [$($rf:tt)*]))*] []
      @write [$(($wn:ident : $wt:ty [$($wf:tt)*]))*] []
      @other [$(($op:ident $ot:ty))*] []
-     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] |$ctx:ident, $me:ident| $body:block }) => {
+     @rest { $(#[$m:meta])* fn $name:ident ($stage:ident) creates [$($creates:literal)?] physics [$($physics:literal)?] emits [$($ev:literal),*] members [$($members:literal)?] draws [$($draws:literal)?] |$ctx:ident, $me:ident| $body:block }) => {
         $(#[$m])*
         #[allow(non_snake_case)]
         pub mod $name {
@@ -615,7 +807,8 @@ macro_rules! __pe_system {
             pub const SYSTEM: $crate::guest::System = $crate::guest::System {
                 info: $crate::manifest::SystemInfo {
                     name: stringify!($name),
-                    stage: $crate::layout::Stage::$stage,
+                    stage: $crate::__pe_stage!(@stage $stage),
+                    context: $crate::__pe_stage!(@context $stage),
                     bound: &[
                         $((<$rt as $crate::component::Component>::NAME, $crate::layout::Access::Read),)*
                         $((<$wt as $crate::component::Component>::NAME, $crate::layout::Access::Write),)*
@@ -629,10 +822,27 @@ macro_rules! __pe_system {
                     emits: &[$(($ev, false),)*],
                     creates: false $(|| $creates)?,
                     physics: false $(|| $physics)?,
+                    members: false $(|| $members)?,
+                    draws: false $(|| $draws)?,
                     ..$crate::manifest::SystemInfo::EMPTY
                 },
                 run,
             };
+
+            // A per-frame system writes only fields that are each player's own, where the script's own components say.
+            const _: () = assert!(
+                true $(&& {
+                    // A const of its own: a field list borrows for `'static`, which an argument's temporaries don't.
+                    const GRAIN: $crate::manifest::Grain = $crate::__pe_grain!(@write $wt; [] [] []; $($wf)*);
+                    $crate::manifest::may_write_in(
+                        $crate::__pe_stage!(@context $stage),
+                        <$wt as $crate::component::Component>::NAME,
+                        <$wt as $crate::component::Component>::FIELDS,
+                        &GRAIN,
+                    )
+                })*,
+                "a per-frame system may write only #[decoupled] and #[desynchronized] fields"
+            );
 
             const SIZES: &[u32] = &[
                 $(<$rt as $crate::component::Component>::SIZE,)*
@@ -665,6 +875,24 @@ macro_rules! __pe_system {
                 status
             }
         }
+    };
+}
+
+/// `stage:` in `system!`: a step system's stage, or `Frame` for a per-frame system, which has none (logic.md 7.5).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pe_stage {
+    (@stage Frame) => {
+        $crate::layout::Stage::PrePhysics
+    };
+    (@stage $s:ident) => {
+        $crate::layout::Stage::$s
+    };
+    (@context Frame) => {
+        $crate::layout::Context::Frame
+    };
+    (@context $s:ident) => {
+        $crate::layout::Context::Step
     };
 }
 
@@ -727,9 +955,30 @@ macro_rules! __pe_grain {
 /// ```ignore
 /// pe_sdk::script!(components: [Blink, Light], systems: [blink]);
 /// ```
+///
+/// A script that uses another's components (logic.md 7.5) names that script first, by its asset id, which every version
+/// of it keeps:
+///
+/// ```ignore
+/// pe_sdk::component! { pub struct dial.Dial { angle: f32 } }
+/// pe_sdk::script!(
+///     uses: [dial = "9f2c…"], // 64 hex digits
+///     components: [Dial, Light],
+///     systems: [show],
+/// );
+/// ```
 #[macro_export]
 macro_rules! script {
-    (components: [$($c:ty),* $(,)?], systems: [$($s:ident),* $(,)?] $(,)?) => {
+    (components: $c:tt, systems: $s:tt $(,)?) => {
+        $crate::script!(uses: [], components: $c, systems: $s);
+    };
+    (
+        uses: [$($alias:ident = $asset:literal),* $(,)?],
+        components: [$($c:ty),* $(,)?],
+        systems: [$($s:ident),* $(,)?] $(,)?
+    ) => {
+        const __PE_USES: &[$crate::manifest::Use] =
+            &[$($crate::manifest::Use { alias: stringify!($alias), asset: $crate::manifest::asset_id($asset) }),*];
         const __PE_SYSTEMS: &[$crate::guest::System] = &[$($s::SYSTEM),*];
 
         #[unsafe(no_mangle)]
@@ -739,7 +988,7 @@ macro_rules! script {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn pe_manifest() -> i64 {
-            $crate::guest::manifest(&[$($crate::component::info::<$c>()),*], __PE_SYSTEMS)
+            $crate::guest::manifest(__PE_USES, &[$($crate::component::info::<$c>()),*], __PE_SYSTEMS)
         }
 
         #[unsafe(no_mangle)]

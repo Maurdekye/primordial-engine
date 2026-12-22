@@ -487,8 +487,8 @@ pub trait WorldModel: Send {
 
     // the logic stages (crate::logic)
 
-    /// Whether the world has scripts: a row in its modules table (logic.md 6.1). A replica without a runner refuses
-    /// to step it. A model without scripts, the default, has none.
+    /// Whether the world has scripts, shared or local: a row in its modules table (logic.md 6.1). A masked job doesn't
+    /// cross a frame that leaves it so. A model without scripts, the default, has none.
     fn scripted(&self) -> bool {
         false
     }
@@ -499,7 +499,8 @@ pub trait WorldModel: Send {
         LogicFx::default()
     }
     /// Each row of the modules table: its asset, its module (the metered bytes' hash, `author_module`) and its
-    /// activation frame, for the replica's vote holds (S2 v1.7). A model without scripts, the default, has none.
+    /// activation frame, for the replica's vote holds (S2 v1.7). Shared scripts only: a replica without a runner refuses
+    /// to step a world that has any. A model without scripts, the default, has none.
     fn script_activations(&self) -> Vec<(AssetId, Hash, Frame)> {
         Vec::new()
     }

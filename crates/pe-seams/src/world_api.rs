@@ -759,6 +759,11 @@ pub enum Op {
         source: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attach: Vec<ObjRef>,
+        // S6 v1.20: the author knows this turns a shared script local (logic.md 7.1 point 5). Left out of the tool
+        // schema for its byte budget (api.md 6.2): the refusal that asks for it names it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[schemars(skip)]
+        confirm_local: bool,
     },
     // S6 v1.7 (api.md 7): bind an active script (`"a:<64 hex>"`) to objects by its tag; `mode` is required, M1
     // accepts only `linked`. Plain comments: the tool list's byte budget.
@@ -996,8 +1001,8 @@ pub struct ScriptVersion {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ActivationNote {
-    // Runs from `frame + 1`; `rekeyed`: the objects whose rows moved to the new version's ids, the first 64, and
-    // how many more.
+    // Runs from `frame + 1` (a local script's: `frame`, its commit's own); `rekeyed`: the objects whose rows moved to
+    // the new version's ids, the first 64, and how many more.
     Activated {
         frame: Frame,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1344,6 +1349,8 @@ pub enum DiagnosticKind {
     /// S6 v1.17 (api.md 7, logic.md 3.5): the world's order within a frame. A write another script's can hide, or a
     /// change the commit makes to the order. Never a refusal.
     Order,
+    /// S6 v1.20 (api.md 7, logic.md 7.5): the script is local, each player's own machine running it. A note.
+    Local,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
