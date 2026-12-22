@@ -6,7 +6,7 @@
 #   ./run.sh --headless ...       no window and no VR (for a check without the headset)
 #
 # Any other pe-app option passes through. Each run's logs go to ~/pe-friend-test/logs/<time>/; send them with
-# ./collect-logs.sh. Set PE_KIT_NO_VR=1 to leave out --vr.
+# ./collect-logs.sh. Set PE_KIT_NO_VR=1 to leave out VR.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 ts=$(date -u +%Y%m%dT%H%M%SZ)
@@ -105,8 +105,17 @@ export PE_STEAM_AUDIO_LOG="$logs/steam-audio.txt"
 # environment, whose toolchain would give another build id, so a kit without one builds no script rather
 # than another toolchain's (@engine-architect).
 unset CARGO
+# WiVRn registers itself as the OpenXR runtime only while a headset is connected, so with it installed a join keeps
+# trying VR (--vr): the headset may come after. Without it, no runtime registered means no VR here, and the join goes
+# to the desktop at once (--vr-auto).
+wivrn_installed() {
+  command -v wivrn-server >/dev/null && return
+  command -v flatpak >/dev/null && flatpak list --app 2>/dev/null | grep -qi wivrn
+}
+vr=--vr-auto
+wivrn_installed && vr=--vr
 args=()
-case " $* " in *" --headless "*) ;; *) [ "${PE_KIT_NO_VR:-0}" = 1 ] || args+=(--vr) ;; esac
+case " $* " in *" --headless "*) ;; *) [ "${PE_KIT_NO_VR:-0}" = 1 ] || args+=("$vr") ;; esac
 # Sound: pe-app plays it in the headset and desktop runs and writes silence in a --headless one, saying so
 # (user ruling for v0.1.1, replacing the headset-only kit contract). PE_STEAM_AUDIO_AUDIBLE=0 turns it off, =1 on.
 # A session of its own opens the friend test's plane (@coordinator-opus); pe-app's own default is the

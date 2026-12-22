@@ -24,7 +24,7 @@ use pe_xr::backend::{Backend, DepthInfo};
 use pe_xr::binding::{self, XrTargets};
 use pe_xr::guard::Guard;
 use pe_xr::hands::GraspConfig;
-use pe_xr::loader::Discovery;
+use pe_xr::loader::{Discovery, LoadError};
 use pe_xr::locomotion::MoveRing;
 use pe_xr::open::{self, NotOpened};
 use pe_xr::ring::HandRing;
@@ -757,6 +757,16 @@ pub enum NotStarted {
     Thread(std::io::Error),
 }
 
+impl NotStarted {
+    /// Whether VR is worth trying again without the player asking for it: a registered runtime may only not be ready yet
+    /// (the headset asleep, SteamVR starting). With none registered there is usually no VR on this machine. WiVRn is the
+    /// exception: it registers itself only while a headset is connected, so the kit's launcher passes `--vr`, which keeps
+    /// trying, where WiVRn is installed.
+    pub fn may_start_later(&self) -> bool {
+        !matches!(self, Self::NotOpened(NotOpened::Runtime(LoadError::NoRuntimeRegistered(_))))
+    }
+}
+
 impl fmt::Display for NotStarted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1166,6 +1176,18 @@ mod tests {
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("VR started without a runtime"),
         }
+    }
+
+    /// The 12-21 test's friend had no OpenXR runtime and sat through retries that couldn't work; the retry stays for
+    /// every state that can still change (the joiner's headset off or asleep).
+    #[test]
+    fn vr_is_worth_retrying_unless_no_runtime_is_registered() {
+        let later = |e: NotOpened| NotStarted::NotOpened(e).may_start_later();
+        assert!(!later(NotOpened::Runtime(LoadError::NoRuntimeRegistered("no active_runtime.json".into()))));
+        assert!(later(NotOpened::HeadsetAbsent));
+        assert!(later(NotOpened::Runtime(LoadError::NegotiationFailed("starting".into()))));
+        assert!(later(NotOpened::Runtime(LoadError::LibraryLoad { path: "a".into(), why: "busy".into() })));
+        assert!(NotStarted::Thread(std::io::Error::other("no thread")).may_start_later());
     }
 
     /// A capture is served from the frame that ended, once, and only when that frame was drawn: `render` notes the

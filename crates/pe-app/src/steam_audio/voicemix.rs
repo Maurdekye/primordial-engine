@@ -7,7 +7,7 @@
 //! the mouths come through the presenter tap with `try_lock`, as the listener does.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, TryLockError};
 
@@ -38,9 +38,92 @@ const CENTRED_GAIN: f32 = 0.7;
 /// Each other player's mouth in the world, from the newest view (events.rs), for the callback.
 pub(crate) type Mouths = Arc<Mutex<Vec<(MemberKey, Pos)>>>;
 
+/// A block of a speaker's voice counts as speech in [`Level`]'s means above this peak (-60 dBFS): the silence between
+/// talkspurts would only dilute them.
+const SPEECH_PEAK: f32 = 1e-3;
+
+/// One speaker's volume, and how loud they were: the voice thread sets the gain and reads the rest for its log line, the
+/// callback does the opposite. The sums only grow, and only the callback writes them.
+#[derive(Default)]
+pub(crate) struct Level {
+    /// Per-player volume times mute, as f32 bits.
+    gain: AtomicU32,
+    /// Samples of speech so far, and their summed squares (f64 bits) as decoded and as played (every volume and the
+    /// distance applied; before the binaural effect).
+    samples: AtomicU64,
+    decoded: AtomicU64,
+    played: AtomicU64,
+    /// How far away the last block was heard from, in metres (f32 bits); NaN when it played centred.
+    distance: AtomicU32,
+}
+
+/// What a [`Level`] summed up to so far.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Heard {
+    samples: u64,
+    decoded: f64,
+    played: f64,
+}
+
+impl Heard {
+    /// RMS since `before`, in dBFS: as decoded, and as played. `None` when nothing was said since.
+    pub(crate) fn since(&self, before: &Heard) -> Option<(f64, f64)> {
+        let n = self.samples.checked_sub(before.samples).filter(|&n| n > 0)? as f64;
+        let db = |sum: f64| 10.0 * (sum / n).max(1e-12).log10();
+        Some((db(self.decoded - before.decoded), db(self.played - before.played)))
+    }
+}
+
+impl Level {
+    pub(crate) fn new(gain: f32) -> Self {
+        Self { gain: AtomicU32::new(gain.to_bits()), ..Self::default() }
+    }
+
+    pub(crate) fn set_gain(&self, gain: f32) {
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn gain(&self) -> f32 {
+        f32::from_bits(self.gain.load(Ordering::Relaxed))
+    }
+
+    /// Whether what this speaker says can be heard here: not muted, and not out of earshot when last played.
+    pub(crate) fn audible(&self) -> bool {
+        self.gain() > 0.0 && self.distance_m().is_none_or(|d| proximity(d) > 0.0)
+    }
+
+    pub(crate) fn heard(&self) -> Heard {
+        Heard {
+            samples: self.samples.load(Ordering::Relaxed),
+            decoded: f64::from_bits(self.decoded.load(Ordering::Relaxed)),
+            played: f64::from_bits(self.played.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// How far away the speaker was last heard from; `None` when they played centred.
+    pub(crate) fn distance_m(&self) -> Option<f32> {
+        Some(f32::from_bits(self.distance.load(Ordering::Relaxed))).filter(|d| d.is_finite())
+    }
+
+    /// Takes a block's level: `block` as decoded, played `gain` times as loud from `distance_m` away.
+    fn note(&self, block: &[f32], gain: f32, distance_m: f32) {
+        self.distance.store(distance_m.to_bits(), Ordering::Relaxed);
+        if block.iter().all(|x| x.abs() < SPEECH_PEAK) {
+            return;
+        }
+        let sum: f64 = block.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        let add = |a: &AtomicU64, by: f64| {
+            a.store((f64::from_bits(a.load(Ordering::Relaxed)) + by).to_bits(), Ordering::Relaxed);
+        };
+        add(&self.decoded, sum);
+        add(&self.played, sum * f64::from(gain) * f64::from(gain));
+        self.samples.store(self.samples.load(Ordering::Relaxed) + block.len() as u64, Ordering::Relaxed);
+    }
+}
+
 /// From the voice thread to the callback.
 pub(crate) enum SlotMsg {
-    Assign { slot: usize, member: MemberKey, pcm: Consumer, gain: Arc<AtomicU32> },
+    Assign { slot: usize, member: MemberKey, pcm: Consumer, level: Arc<Level> },
     Release { slot: usize },
 }
 
@@ -48,8 +131,9 @@ pub(crate) enum SlotMsg {
 pub(crate) struct Slot {
     member: MemberKey,
     pcm: Consumer,
-    /// Per-player volume times mute, as f32 bits.
-    gain: Arc<AtomicU32>,
+    level: Arc<Level>,
+    /// Assigned, and its binaural effect still holds the last speaker's tail: reset before its first use.
+    fresh: bool,
 }
 
 /// The callback's side of the voice bus.
@@ -93,11 +177,20 @@ impl VoiceBus {
 
     /// Mixes one block of every assigned voice into `stereo` (planar: left then right, BLOCK each).
     pub(crate) fn render(&mut self, sdk: &Spatializer, listener: WorldPose, stereo: &mut [f32; BLOCK * 2]) {
+        self.mix(Some((sdk, listener)), stereo);
+    }
+
+    /// [`VoiceBus::render`] before any view has drawn (VR still starting): there is nowhere to hear from yet, so every
+    /// voice plays centred, as a speaker without a head does (ruling C7).
+    pub(crate) fn render_unplaced(&mut self, stereo: &mut [f32; BLOCK * 2]) {
+        self.mix(None, stereo);
+    }
+
+    fn mix(&mut self, placed: Option<(&Spatializer, WorldPose)>, stereo: &mut [f32; BLOCK * 2]) {
         for msg in self.msgs.try_iter() {
             match msg {
-                SlotMsg::Assign { slot, member, pcm, gain } if slot < VOICE_SLOTS => {
-                    sdk.reset_binaural(DIRECT + slot);
-                    if let Some(old) = self.slots[slot].replace(Slot { member, pcm, gain }) {
+                SlotMsg::Assign { slot, member, pcm, level } if slot < VOICE_SLOTS => {
+                    if let Some(old) = self.slots[slot].replace(Slot { member, pcm, level, fresh: true }) {
                         give_back(&self.returns, &mut self.leaked_slots, old);
                     }
                 }
@@ -118,8 +211,7 @@ impl VoiceBus {
             Err(TryLockError::Poisoned(_)) => {}
         }
         let bus = f32::from_bits(self.bus_gain.load(Ordering::Relaxed));
-        let inverse = listener.rot.as_quat().inverse();
-        for (index, slot) in self.slots.iter().enumerate() {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
             let Some(slot) = slot else { continue };
             let got = slot.pcm.pop(&mut self.mono);
             if got < BLOCK {
@@ -128,19 +220,24 @@ impl VoiceBus {
             if got == 0 {
                 continue;
             }
-            let gain = bus * f32::from_bits(slot.gain.load(Ordering::Relaxed));
+            let gain = bus * slot.level.gain();
             let mouth = self.local[..self.local_len].iter().find(|(m, _)| *m == slot.member).map(|(_, p)| *p);
-            match mouth {
-                Some(at) => {
+            match placed.zip(mouth) {
+                Some(((sdk, listener), at)) => {
                     let relative = offset_vec(at - listener.pos).as_vec3();
                     let g = gain * proximity(relative.length());
+                    slot.level.note(&self.mono, g, relative.length());
                     if g <= 0.0 {
                         continue;
                     }
                     for x in &mut self.mono {
                         *x *= g;
                     }
-                    let direction = (inverse * relative).try_normalize().unwrap_or(Direction::NEG_Z);
+                    if std::mem::take(&mut slot.fresh) {
+                        sdk.reset_binaural(DIRECT + index);
+                    }
+                    let direction =
+                        (listener.rot.as_quat().inverse() * relative).try_normalize().unwrap_or(Direction::NEG_Z);
                     sdk.binaural(
                         DIRECT + index,
                         Vec3::new(direction.x, direction.y, direction.z),
@@ -154,6 +251,7 @@ impl VoiceBus {
                 }
                 None => {
                     let g = gain * CENTRED_GAIN;
+                    slot.level.note(&self.mono, g, f32::NAN);
                     for (i, x) in self.mono.iter().enumerate() {
                         stereo[i] += x * g;
                         stereo[BLOCK + i] += x * g;
@@ -187,6 +285,53 @@ fn give_back(returns: &SyncSender<Slot>, leaked: &mut u64, old: Slot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    /// A bus with one speaker, 0.5 loud, at `volume`.
+    fn speaking(volume: f32) -> (VoiceBus, Arc<Level>, SyncSender<SlotMsg>, Receiver<Slot>) {
+        let (tx, rx) = sync_channel(SLOT_MSGS);
+        let (back, returned) = sync_channel(RETURNS);
+        let bus = VoiceBus::new(rx, back, Mouths::default(), Arc::new(AtomicU32::new(1f32.to_bits())));
+        let (producer, pcm) = pe_voice::ring::ring(BLOCK * 8);
+        assert_eq!(producer.push(&[0.5; BLOCK * 4]), BLOCK * 4);
+        let level = Arc::new(Level::new(volume));
+        assert!(tx.send(SlotMsg::Assign { slot: 0, member: MemberKey([7; 32]), pcm, level: level.clone() }).is_ok());
+        (bus, level, tx, returned)
+    }
+
+    /// The 12-21 test's silent first run: VR kept retrying, no view was ever drawn, and voices must be heard anyway.
+    #[test]
+    fn before_any_view_a_voice_plays_centred() {
+        let (mut bus, level, _tx, _returned) = speaking(1.0);
+        let mut out = [0.0; BLOCK * 2];
+        bus.render_unplaced(&mut out);
+        assert!(out.iter().all(|&x| (x - 0.5 * CENTRED_GAIN).abs() < 1e-6), "{:?}", &out[..4]);
+        assert_eq!(level.distance_m(), None);
+        assert!(bus.slots[0].as_ref().unwrap().fresh, "its binaural effect is still to be reset");
+    }
+
+    #[test]
+    fn a_level_tells_what_was_decoded_and_what_was_played() {
+        let (mut bus, level, _tx, _returned) = speaking(0.5);
+        let start = level.heard();
+        assert!(start.since(&start).is_none(), "nothing said yet");
+        bus.render_unplaced(&mut [0.0; BLOCK * 2]);
+        let (decoded, played) = level.heard().since(&start).unwrap();
+        assert!((decoded - -6.02).abs() < 0.01, "decoded at {decoded}");
+        let expected = 20.0 * f64::from(0.5 * 0.5 * CENTRED_GAIN).log10();
+        assert!((played - expected).abs() < 0.01, "played at {played}, not {expected}");
+        // Silence is no speech: it doesn't dilute the mean.
+        let before = level.heard();
+        level.note(&[0.0; BLOCK], 1.0, 2.0);
+        assert!(level.heard().since(&before).is_none());
+        assert_eq!(level.distance_m(), Some(2.0));
+        assert!(level.audible());
+        level.note(&[0.0; BLOCK], 0.0, CUTOFF_M);
+        assert!(!level.audible(), "out of earshot");
+        level.note(&[0.0; BLOCK], 1.0, 2.0);
+        level.set_gain(0.0);
+        assert!(!level.audible(), "muted");
+    }
 
     #[test]
     fn proximity_is_full_near_inverse_beyond_and_gone_by_forty_metres() {

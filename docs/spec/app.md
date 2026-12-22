@@ -569,7 +569,8 @@ ruling for drawing the world.
    GPU context, window or XR thread: the main thread waits in 100 ms slices until `--seconds` passes or the console
    asks to quit, then runs the quit itself, as in VR. No hands move, since the desktop hand has no window to feed it.
    Nothing draws, so there is no capture queue: view_capture answers `capture_unavailable` at once (api.md 8).
-   `--vr` and `--headless` exclude each other.
+   `--vr` and `--headless` exclude each other, as do `--vr-auto` (`--vr` that doesn't wait for a missing
+   runtime, below) and `--headless`.
 
 **Joining from a cut** (draft 7; it replaces the M1 interim's two-member genesis once
 @item:primordial-engine/pe-agree-join-admit-by-a-pure-governance-fold-pe lands; agreement.md 8, "In pe-agree,
@@ -1211,7 +1212,12 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
 - **A joiner waiting** reads the console from its start, so `quit` (and Ctrl-C, or SIGTERM) end it while it waits
   to be let in. A joiner started for VR has no XR session until it is in (the join comes first, main.rs), so the
   headset shows the runtime's own screen meanwhile. When VR then doesn't start, or its session ends, it tries again
-  every 5 s for 3 minutes, a console line each time, before the desktop (@coordinator-opus).
+  every 5 s for 3 minutes, a console line each time, before the desktop (@coordinator-opus). When no OpenXR runtime is
+  registered at all, a joiner started with `--vr-auto` goes to the desktop at once, and its window and the log say so
+  and how to start in VR (@coordinator-opus, after the 12-21 two-player test). One started with `--vr`, or whose VR ran
+  and ended, keeps trying: WiVRn registers itself only while a headset is connected, so the kit's Linux launcher passes
+  `--vr` where WiVRn is installed and `--vr-auto` elsewhere. Voices play centred until the first view is drawn, so a
+  player waiting for VR hears the others.
 - **The panel** (plain, the coordinator's working default): the title, one button per row, then status lines.
   - Every member's status says who may join, "Who may join: LAN and VPN (join at this machine's address)", any
     member's address being the domain's (since 11-29: Invite a friend, Join a session and Paste reply went with the
@@ -1405,6 +1411,12 @@ so.
   simulate ahead and the re-simulation graphs), with Back to Settings. Opening another section closes it. A page too
   tall for the room above the dial is shrunk to fit it, plain pages and custom ones alike, so none covers the dial.
 - A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
+- **Voice level.** At 100 % a voice plays at the level it was decoded at, before distance: voices skip the sounds'
+  master gain and only join them under one limiter near full scale (docs/steam-audio-trial.md).
+- **Automatic gain** (`voice.auto_gain`, on by default) brings the mic's speech to about -18 dBFS before the encoder,
+  slowly and by at most 20 dB either way, and holds a sudden shout under full scale (pe-voice's capture.rs). It never
+  rises while another player's voice is playing, which a headset's speakers may leak into the mic. `voice.mic_gain_db`
+  moves the level it aims at.
 
 ### 4.1c The outline others see of an open dash (M2, the Gnomon's slice 2)
 

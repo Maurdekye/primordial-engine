@@ -3,9 +3,10 @@
 //! (`pe_app::world`), drawn in VR, where the member's hands follow the headset's tracking, or in the window on the
 //! main thread. The network, MCP and configuration join as their crates land.
 //!
-//! `pe-app [--vr | --headless] [--seconds <n>] [--open | --join <address>] [--listen <addr>] [--advertise <addr>]...
+//! `pe-app [--vr | --vr-auto | --headless] [--seconds <n>] [--open | --join <address>] [--listen <addr>] [--advertise <addr>]...
 //! [--identity <path>]`. `--vr` turns VR on, as the configuration will (pe-xr's headset guard): VR opens first, and
-//! pe-app goes to the desktop when VR does not open or when its session ends. `--headless` opens neither a window nor
+//! pe-app goes to the desktop when VR does not open or when its session ends. `--vr-auto` (the kits' launchers, where WiVRn isn't installed) is the
+//! same, but a joiner doesn't wait for VR when no OpenXR runtime is registered. `--headless` opens neither a window nor
 //! VR: the world runs, with no hands but scripted ones (`--hands`, scripted.rs), until `--seconds` passes or the console asks to quit (tests, and machines with
 //! no display). `--seconds` ends the run after `n` seconds, in any mode; without it the window runs until it is
 //! closed.
@@ -211,6 +212,8 @@ fn headless_resolve(addr: std::net::SocketAddr) -> pe_net_crypto::identity::Invi
 /// The command line, until configuration lands (app.md 4 step 1).
 struct Options {
     vr: bool,
+    /// `--vr`, not the launchers' `--vr-auto`: a joiner keeps trying VR even while no runtime is registered.
+    vr_asked: bool,
     /// No window and no VR (app.md 4): the main thread waits for `--seconds` or the console's quit.
     headless: bool,
     run_for: Option<Duration>,
@@ -263,6 +266,7 @@ struct Options {
 fn options() -> Options {
     let mut o = Options {
         vr: false,
+        vr_asked: false,
         headless: false,
         hands: None,
         run_for: None,
@@ -289,7 +293,8 @@ fn options() -> Options {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--vr" => o.vr = true,
+            "--vr" => (o.vr, o.vr_asked) = (true, true),
+            "--vr-auto" => o.vr = true,
             "--headless" => o.headless = true,
             "--open" => o.shared = Some(Shared::Open),
             "--alone" => o.alone = true,
@@ -1055,6 +1060,8 @@ fn main() {
         // the headset off from sending the reply code (@coordinator-opus).
         let retries = if matches!(options.shared, Some(Shared::Join(_))) { VR_RETRIES } else { 0 };
         let mut tries = 0;
+        // `--vr`, or VR ran and ended: a headset that drops off WiVRn takes its registration with it, and comes back.
+        let mut keep_trying = options.vr_asked;
         loop {
             let drawing = vr::Drawing {
                 presenter: presenter(
@@ -1081,8 +1088,10 @@ fn main() {
                 // L4c: the sink's drawn rig reads the same ring the simulation does.
                 moves: Some(vr_moves.clone()),
             };
+            let mut may_start_later = true;
             let why = match vr::start(&SystemDiscovery, &guard, ring.clone(), vr_moves.clone(), slot.clone(), drawing) {
                 Ok(xr) => {
+                    keep_trying = true;
                     // TODO(pe-render): in VR mode the main thread pumps a window's events and input, the desktop
                     // window draws on the XR device while the session is idle or stopping (xr.md 3.1), and the XR
                     // thread draws the desktop mirror (app.md 1, render.md 10). Until pe-render has that window the
@@ -1107,12 +1116,22 @@ fn main() {
                     }
                     "the VR session ended".to_string()
                 }
-                Err(why) => why.to_string(),
+                Err(why) => {
+                    may_start_later = why.may_start_later();
+                    why.to_string()
+                }
             };
             vr_moves.clear();
             let over = run_for.is_some_and(|d| started.elapsed() >= d);
-            if tries >= retries || over || console.requested() {
+            if tries >= retries || !(may_start_later || keep_trying) || over || console.requested() {
                 pe_app::err!("pe-app: {why}; the desktop instead");
+                if !may_start_later {
+                    pe_app::err!(
+                        "pe-app: to play in VR, connect the headset (WiVRn: put it on and connect), then start pe-app again"
+                    );
+                    pe_app::err!("pe-app: with --vr, a joiner keeps trying VR until the headset is there");
+                    status.note("No headset found. To play in VR, connect it, then start PE again.", NO_VR_NOTE);
+                }
                 break;
             }
             tries += 1;
@@ -1200,6 +1219,8 @@ fn main() {
 /// doesn't start (no headset yet), or after its session ends (@coordinator-opus).
 const VR_RETRY_EVERY: Duration = Duration::from_secs(5);
 const VR_RETRIES: u32 = 36;
+/// How long the window says why it opened instead of VR.
+const NO_VR_NOTE: Duration = Duration::from_secs(15);
 
 /// VR's wait (app.md 4): until the session ends, `--seconds` passes or the console asks to quit, in short slices so a
 /// request is seen within one.

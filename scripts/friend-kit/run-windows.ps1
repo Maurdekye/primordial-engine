@@ -117,7 +117,7 @@ Remove-Item Env:CARGO -ErrorAction SilentlyContinue
 
 $argv = @()
 if (-not $Headless -and -not $Window) {
-    $argv += '--vr'
+    $argv += '--vr-auto'
 }
 # Sound: pe-app plays it in the headset and -Window runs and writes silence in a -Headless one, saying so (user
 # ruling for v0.1.1, replacing the headset-only kit contract). $env:PE_STEAM_AUDIO_AUDIBLE = '0' turns it off.
