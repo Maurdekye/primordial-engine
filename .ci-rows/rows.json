@@ -1,0 +1,134 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "ff64be4bd83e0d97dc7fbd800c4b839a96a4a723",
+   "args": [
+    "test",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--test",
+    "peworld",
+    "--",
+    "kept",
+    "view"
+   ],
+   "fails": [
+    "a_kept_view_shows_what_changes_above_an_object_and_beside_its_rows"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "affe35f3bdb8a7cc30b97939c8879563b39ba9a4",
+   "args": [
+    "test",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--test",
+    "peworld",
+    "--",
+    "kept",
+    "view"
+   ],
+   "fails": [
+    "kept_view::tests::an_older_list_catches_up_on_every_publication_since"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "dc04139f8fb6a0d612bbc9e7a4b7844e931959e0",
+   "args": [
+    "test",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "kept",
+    "view"
+   ],
+   "fails": [
+    "a_kept_view_shows_them_from_a_copy_of_the_last_list_too"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "3a7a434b45dd94610e365c1de46704f1921b173d",
+   "args": [
+    "test",
+    "-p",
+    "pe-sim",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3a7a434b45dd94610e365c1de46704f1921b173d",
+   "args": [
+    "test",
+    "-p",
+    "pe-sim",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "3a7a434b45dd94610e365c1de46704f1921b173d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--bins",
+    "--tests"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4 tip",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "3a7a434b45dd94610e365c1de46704f1921b173d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--bins",
+    "--tests",
+    "--",
+    "--include-ignored",
+    "--skip",
+    "sim::tests::timed::"
+   ],
+   "patch": null
+  }
+ ]
+}

@@ -1,0 +1,52 @@
+[package]
+name = "pe-sandbox"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runs a program that reads a stranger's file: no other file, no network, no other process, a limit on memory"
+
+# WS-voice (@voice-eng) owns this crate. The video decoder's child runs in it (docs/untrusted-media.md).
+[features]
+# Starts with a layer switched off, for the tests' red controls. Never in the shipped binary.
+test-util = []
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_System_Registry",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+# The test program is also the hostile child it starts, so it has a `main` of its own.
+[[test]]
+name = "hostile"
+harness = false
+required-features = ["test-util"]

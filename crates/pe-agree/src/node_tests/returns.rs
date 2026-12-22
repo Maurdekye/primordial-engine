@@ -1,0 +1,324 @@
+//! A member whose game closed comes back from a new one by an admin's `Return` (M3 A8, 1i; pe-seams membership.rs).
+
+use super::admission::{heads_below, restart_member_1};
+use super::*;
+use pe_seams::{Remove, RemoveReason, Return};
+
+/// Member `i` writes `payload` at the present; the stamp.
+fn protocol(s: &mut Sim, i: usize, payload: Bytes) -> Frame {
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    let e = s.builders[i].next_unsigned(Class::Protocol, present, payload);
+    let e = s.nodes[i].submit(e).expect("an own entry refused");
+    s.submitted[i].push(e.id());
+    s.submitted_at[i].push(present);
+    present
+}
+
+fn run_on(s: &mut Sim, ms: i64) {
+    let t = s.now / MS;
+    s.run(t + ms);
+}
+
+/// What `i` was told of who is a member, and of broken promises, in order.
+fn news(s: &Sim, i: usize) -> Vec<AgreeEvent> {
+    let told = |e: &&AgreeEvent| {
+        matches!(
+            e,
+            AgreeEvent::Joined { .. }
+                | AgreeEvent::Left { .. }
+                | AgreeEvent::Kicked { .. }
+                | AgreeEvent::Returned { .. }
+                | AgreeEvent::BrokenPromise { .. }
+        )
+    };
+    s.events[i].iter().filter(told).cloned().collect()
+}
+
+/// `n` members play for 2 s; member 1's game closes with no word (its chain stays, its messages stop), and after 1.5 s
+/// member 0's game lets its new one in. The return's stamp.
+fn closed_and_returned(s: &mut Sim) -> Frame {
+    s.run(2_000);
+    s.down_from[1] = s.now / MS;
+    s.every_ms[1] = 0;
+    run_on(s, 1_500);
+    let back = Return { key: s.keys.key(1) }.encode();
+    let at = protocol(s, 0, back);
+    run_on(s, 1_500);
+    at
+}
+
+/// Member 1's new game, let in by member 0's return at `at`: from an image above it, on a chain of its own.
+fn new_game(s: &mut Sim, at: Frame, held: &[usize]) {
+    let cut = s.cut_off;
+    let founders: Vec<usize> = (0..s.nodes.len()).filter(|i| *i != 1).collect();
+    restart_member_1(s, held, &founders);
+    s.cut_off = cut;
+    s.down_from[1] = i64::MAX;
+    s.events[1].clear();
+    let by = s.keys.key(0);
+    s.nodes[1].came_back(at, by);
+}
+
+/// The whole of it, at 2 and 3 members. The return is one piece of news, and no other; the member's silence counts from
+/// it; the new game plays on; h goes on to the present although the old chain is still in the log and nobody signs on it;
+/// nobody is blamed; and everyone serves the same entries, the old game's below the return with them. Red with the
+/// opening read from the `Admit`s alone: h stands at the old chain's end.
+#[test]
+fn a_member_back_from_a_new_game_is_one_piece_of_news_and_h_goes_on() {
+    for (n, seed) in [(2u32, 921u64), (3, 922)] {
+        let mut s = Sim::new(n, seed);
+        let at = closed_and_returned(&mut s);
+        let (k0, k1) = (s.keys.key(0), s.keys.key(1));
+        let old = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+        let old_len = s.submitted[1].len() as u64;
+        let returned = AgreeEvent::Returned { member: k1, at, by: k0, undone: false };
+        for i in (0..n as usize).filter(|i| *i != 1) {
+            assert_eq!(news(&s, i), vec![returned.clone()], "n {n}: member {i} was told");
+            assert!(Agreement::present(&s.nodes[i]).contains(&k1));
+        }
+        let silent = Agreement::not_heard(&s.nodes[0]).members.iter().find(|(k, _)| *k == k1).map(|(_, f)| *f);
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        assert!(silent.is_none_or(|f| f <= present.0 - at.0), "n {n}: silent {silent:?} frames, back at {at:?}");
+        let held: Vec<usize> = (0..n as usize).collect();
+        new_game(&mut s, at, &held);
+        run_on(&mut s, 3_000);
+        assert!(!s.submitted[1].is_empty(), "n {n}: the new game plays");
+        let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+        for i in 0..n as usize {
+            let h = s.final_frame(i);
+            assert!(h.0 + 60 > present.0, "n {n}: member {i}'s h {h:?} at {present:?}, the return at {at:?}");
+            assert_eq!(s.nodes[i].linked_seq(&old), old_len, "n {n}: member {i} has the old chain");
+            let told = news(&s, i);
+            let more: Vec<_> = told.iter().filter(|e| **e != returned).collect();
+            assert!(more.is_empty(), "n {n}: member {i} was told more: {more:?}");
+        }
+        if n == 3 {
+            s.assert_same_served_below(&[0, 2], s.final_frame(0).min(s.final_frame(2)));
+        }
+    }
+}
+
+/// (@engine-architect's second and third points) A late kick of the admin that wrote the return, stamped before it. The
+/// return has no effect: member 1 is still the member it was, by its old opening, and its new game hears that it has no
+/// membership of its own, from its own fold, though it started above the return. It keeps announcing for a while that it
+/// stamps nothing below its present, on no chain of the old game's, and nobody calls that a broken promise: its
+/// announcements name the return, which counts nowhere. Member 2, who wrote the kick, never saw the return work and is
+/// told of none. Red with the announcements taken whatever return they name: `BrokenPromise` for member 1, whom an
+/// admin's game would then split off.
+#[test]
+fn a_return_undone_by_a_late_kick_of_its_admin_ends_the_new_game_and_blames_nobody() {
+    let mut s = Sim::new(3, 923);
+    s.run(1_500);
+    let g = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
+    let (table, low) = (Agreement::present_roles(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
+    let (k0, k1) = (s.keys.key(0), s.keys.key(1));
+    s.cut_off = Some(2);
+    let kick = protocol(&mut s, 2, Remove { key: k0, reason: RemoveReason::Admin }.encode());
+    let at = closed_and_returned(&mut s);
+    assert!(kick < at);
+    assert_eq!(news(&s, 0), vec![AgreeEvent::Returned { member: k1, at, by: k0, undone: false }]);
+    new_game(&mut s, at, &[0, 1]);
+    run_on(&mut s, 500);
+    assert!(news(&s, 1).is_empty(), "the new game goes on: {:?}", news(&s, 1));
+    s.cut_off = None;
+    let below = |s: &Sim| s.events[1].iter().any(|e| matches!(e, AgreeEvent::BelowBase { .. }));
+    let end = s.now / MS + 3_000;
+    while !below(&s) && s.now / MS < end {
+        run_on(&mut s, 10);
+    }
+    assert!(below(&s), "the kick lies below the new game's base");
+    // Its history, as pe-app fetches it: from before the kick.
+    s.nodes[1].rebase(crate::JoinBase { frame: g, table, heads: low });
+    run_on(&mut s, 3_000);
+    for i in [1, 2] {
+        let mut present = Agreement::present(&s.nodes[i]);
+        present.sort();
+        let mut want = vec![k1, s.keys.key(2)];
+        want.sort();
+        assert_eq!(present, want, "member {i}'s present set");
+    }
+    let undone = AgreeEvent::Returned { member: k1, at, by: k0, undone: true };
+    assert_eq!(news(&s, 1).iter().filter(|e| **e == undone).count(), 1, "the new game is told: {:?}", news(&s, 1));
+    assert!(!news(&s, 2).iter().any(|e| matches!(e, AgreeEvent::Returned { .. })), "{:?}", news(&s, 2));
+    for i in 0..3 {
+        let broken: Vec<_> =
+            news(&s, i).into_iter().filter(|e| matches!(e, AgreeEvent::BrokenPromise { .. })).collect();
+        assert!(broken.is_empty(), "member {i} blames someone: {broken:?}");
+    }
+    // The other admin lets it in again: its next game plays on, and the settled frame moves again.
+    let k2 = s.keys.key(2);
+    s.down_from[1] = s.now / MS;
+    s.every_ms[1] = 0;
+    // Its last game's last entry lies below the new return, as pe-app's admin has it (`Inviter::take_entry`).
+    run_on(&mut s, 100);
+    let again = protocol(&mut s, 2, Return { key: k1 }.encode());
+    run_on(&mut s, 1_500);
+    s.builders[1] = EntryBuilder::new(&s.keys, 1);
+    restart_member_1(&mut s, &[0, 2], &[2]);
+    s.builders[1] = EntryBuilder::restarted(&s.keys, 1, 2);
+    s.down_from[1] = i64::MAX;
+    s.every_ms[1] = s.every_ms[2];
+    s.nodes[1].came_back(again, k2);
+    run_on(&mut s, 3_000);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    for i in [1, 2] {
+        let h = s.final_frame(i);
+        assert!(h.0 + 60 > present.0, "member {i}'s h {h:?} at {present:?}, let in again at {again:?}");
+        assert!(
+            !news(&s, i).iter().any(|e| matches!(e, AgreeEvent::BrokenPromise { .. })),
+            "member {i} blames someone"
+        );
+    }
+}
+
+/// The member itself was kicked before the return, and the kick comes late: it is out everywhere, told as the kick, not
+/// as a return undone or a join undone (`report_present` reads the newest action naming it, which is the return).
+#[test]
+fn a_late_kick_of_the_returning_member_puts_it_out_as_a_kick() {
+    let mut s = Sim::new(3, 924);
+    s.run(1_500);
+    let (k0, k1) = (s.keys.key(0), s.keys.key(1));
+    s.cut_off = Some(2);
+    let kick = protocol(&mut s, 2, Remove { key: k1, reason: RemoveReason::Admin }.encode());
+    let at = closed_and_returned(&mut s);
+    s.cut_off = None;
+    run_on(&mut s, 3_000);
+    let returned = AgreeEvent::Returned { member: k1, at, by: k0, undone: false };
+    let kicked = AgreeEvent::Kicked { member: k1, at: kick, undone: false, reason: RemoveReason::Admin };
+    assert_eq!(news(&s, 0), vec![returned, kicked.clone()], "member 0 took the kick last");
+    assert_eq!(news(&s, 2), vec![kicked], "member 2 took it first");
+    for i in [0, 2] {
+        assert!(!Agreement::present(&s.nodes[i]).contains(&k1), "member {i} still counts it");
+    }
+    s.assert_same_served_below(&[0, 2], s.final_frame(0).min(s.final_frame(2)));
+}
+
+/// Two admins let two new games of the same player in, one after the other. The later return wins: everyone is told of
+/// both, and the first game, whose own return still stands, is told that another took over. A plain `Admit` of the
+/// player by the other admin does nothing in between, and says nothing.
+#[test]
+fn a_second_return_takes_over_from_the_first_and_an_admit_changes_nothing() {
+    let mut s = Sim::new(3, 925);
+    let first = closed_and_returned(&mut s);
+    let (k0, k1, k2) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    new_game(&mut s, first, &[0, 1, 2]);
+    run_on(&mut s, 500);
+    let _ = admit(&mut s, 2, 1, pe_seams::ROLE_ADMIN);
+    run_on(&mut s, 500);
+    let returned = |at, by| AgreeEvent::Returned { member: k1, at, by, undone: false };
+    assert_eq!(news(&s, 0), vec![returned(first, k0)], "the admit is no news");
+    assert!(news(&s, 1).is_empty(), "nor to the first game: {:?}", news(&s, 1));
+    let second = protocol(&mut s, 2, Return { key: k1 }.encode());
+    run_on(&mut s, 1_000);
+    assert_eq!(news(&s, 0), vec![returned(first, k0), returned(second, k2)]);
+    assert_eq!(news(&s, 1), vec![returned(second, k2)], "the first game is told that another took over");
+}
+
+/// (@engine-architect's rows) The new game's announcement overtakes the return, to member 2, an admin, by itself and as a
+/// relayed proof against the old game's last entry. Member 2 ignores both: no fault, no news, no sign of life, its h
+/// unmoved. Once it holds the return, the next announcement counts, and h passes the return. After it, the old
+/// game's own announcement, replayed, counts for nothing. Red with the announcements taken whatever return they name:
+/// `BrokenPromise`.
+#[test]
+fn a_new_game_s_announcement_ahead_of_its_return_blames_nobody() {
+    use crate::codec::{Heads, Wire, encode, heads_signing_bytes};
+    let mut s = Sim::new(3, 926);
+    s.run(2_000);
+    let k1 = s.keys.key(1);
+    let old = Agreement::line(&s.nodes[1]);
+    let replay = s.nodes[1].announcements().into_iter().find(|h| h.author == k1).expect("member 1's own");
+    s.down_from[1] = s.now / MS;
+    s.every_ms[1] = 0;
+    run_on(&mut s, 1_500);
+    s.deaf = Some((2, s.now / MS, i64::MAX));
+    let at = protocol(&mut s, 0, Return { key: k1 }.encode());
+    run_on(&mut s, 500);
+    let announce = |s: &Sim, back: Frame| {
+        let next = s.clock.frame_at(HostTime(s.now)).unwrap();
+        let mut h = Heads { author: k1, next, back, chains: Vec::new(), sig: pe_seams::Signature([0; 64]) };
+        h.sig = pe_seams::Signer::sign(&s.keys.signer(1), &heads_signing_bytes(old, &h));
+        h
+    };
+    let hand = |s: &mut Sim, from: usize, w: Wire| {
+        let from = s.keys.key(from);
+        s.nodes[2].receive(from, Lane::Protocol, &Bytes::from(encode(&w)), HostTime(s.now)).expect("no fault");
+    };
+    let chain = pe_log::ChainKey { author: k1, chain: s.builders[1].chain() };
+    let last = s.nodes[2].entry_for_test(&chain, s.submitted[1].last().unwrap()).expect("member 2 has the old chain");
+    let (heard, h) = (Agreement::last_heard(&s.nodes[2], k1), s.final_frame(2));
+    let ahead = announce(&s, at);
+    hand(&mut s, 0, Wire::PromiseProof { heads: ahead.clone(), entry: last });
+    hand(&mut s, 0, Wire::Heads(ahead));
+    run_on(&mut s, 100);
+    assert!(news(&s, 2).is_empty(), "told {:?}", news(&s, 2));
+    assert_eq!((Agreement::last_heard(&s.nodes[2], k1), s.final_frame(2)), (heard, h), "as if it hadn't come");
+    // The return arrives.
+    s.deaf = None;
+    run_on(&mut s, 1_500);
+    let returned = AgreeEvent::Returned { member: k1, at, by: s.keys.key(0), undone: false };
+    assert_eq!(news(&s, 2), vec![returned.clone()]);
+    let now = announce(&s, at);
+    let next = now.next;
+    hand(&mut s, 0, Wire::Heads(now));
+    run_on(&mut s, 300);
+    assert!(s.final_frame(2) > at, "h {:?} passed the return at {at:?}: the announcement counts", s.final_frame(2));
+    hand(&mut s, 0, Wire::Heads(replay));
+    run_on(&mut s, 300);
+    assert!(s.nodes[2].announcements().iter().any(|h| h.author == k1 && h.next >= next), "the new one stands");
+    assert_eq!(news(&s, 2), vec![returned], "and nobody is blamed");
+}
+
+/// (@engine-architect) What the old game did in its last second reached only member 2, and the new game was let in by
+/// member 0, who doesn't hold it. Once member 2 is heard again the new game starts from below that second, as pe-app
+/// fetches it, and asks for its old game's entries like anyone's: all three serve the same, and h goes on. Red with a
+/// member's own chains left out of what it asks for: the new game never has them, and its world is another one.
+#[test]
+fn the_old_game_s_last_second_that_only_a_third_player_has_reaches_the_new_game() {
+    let mut s = Sim::new(3, 927);
+    s.run(1_500);
+    let g = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 20);
+    let (table, low) = (Agreement::present_roles(&s.nodes[1]), heads_below(&s, &[0, 1, 2], g));
+    let cut = s.now / MS;
+    let apart = |a: usize, b: usize, until: i64| [(a, b, cut, until), (b, a, cut, until)];
+    s.links_down = [apart(0, 1, 1_000_000), apart(0, 2, 1_000_000)].concat();
+    let at = closed_and_returned(&mut s);
+    let old = pe_log::ChainKey { author: s.keys.key(1), chain: s.builders[1].chain() };
+    let old_len = s.submitted[1].len() as u64;
+    assert!(s.nodes[0].linked_seq(&old) < old_len, "member 0 lacks the old game's last second");
+    assert_eq!(s.nodes[2].linked_seq(&old), old_len, "member 2 has it");
+    // Member 0's world names each chain as far as member 0 has it.
+    let all = (s.submitted[2].clone(), s.submitted_at[2].clone());
+    for i in [1, 2] {
+        let key = pe_log::ChainKey { author: s.keys.key(i), chain: s.builders[i].chain() };
+        let has = s.nodes[0].linked_seq(&key) as usize;
+        s.submitted[i].truncate(has);
+        s.submitted_at[i].truncate(has);
+    }
+    new_game(&mut s, at, &[0, 1, 2]);
+    (s.submitted[2], s.submitted_at[2]) = all;
+    let now = s.now / MS;
+    s.links_down = [apart(0, 1, now), apart(0, 2, now + 500)].concat();
+    let below = |s: &Sim| s.events[1].iter().any(|e| matches!(e, AgreeEvent::BelowBase { .. }));
+    while !below(&s) && s.now / MS < now + 3_000 {
+        run_on(&mut s, 10);
+    }
+    assert!(below(&s), "what member 2 did meanwhile lies below the new game's base");
+    s.nodes[1].rebase(crate::JoinBase { frame: g, table, heads: low });
+    run_on(&mut s, 5_000);
+    let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+    for i in 0..3 {
+        assert_eq!(s.nodes[i].linked_seq(&old), old_len, "member {i} has all of the old game's");
+        let h = s.final_frame(i);
+        assert!(h.0 + 60 > present.0, "member {i}'s h {h:?} at {present:?}, the return at {at:?}");
+        let broken = news(&s, i).into_iter().any(|e| matches!(e, AgreeEvent::BrokenPromise { .. }));
+        assert!(!broken, "member {i} blames someone: {:?}", news(&s, i));
+    }
+    let served = |i: usize, f: u64| -> Vec<EntryRef> {
+        let view = s.nodes[i].entries_at(Frame(f)).unwrap_or_else(|| panic!("member {i} serves frame {f}"));
+        view.iter().map(|e| e.id()).collect()
+    };
+    for f in g.0..at.0 {
+        assert_eq!(served(1, f), served(2, f), "frame {f}, the new game and member 2");
+        assert_eq!(served(0, f), served(2, f), "frame {f}, members 0 and 2");
+    }
+}

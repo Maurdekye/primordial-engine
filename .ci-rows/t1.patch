@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index ce26e5ffe502db0732db9a7a428f8f07420a2b1b..46cc866d368c689853827324afa9ad09c983454e 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -1098,7 +1098,7 @@ impl WorldModel for PeWorld {
+         let mut walked = BTreeSet::new();
+         while let Some(id) = below.pop() {
+             let before = below.len();
+-            below.extend(s.children(id));
++            let _ = s.children(id); // RED: what is below a changed object is left out
+             if below.len() > before && !walked.insert(id) {
+                 below.truncate(before);
+             }

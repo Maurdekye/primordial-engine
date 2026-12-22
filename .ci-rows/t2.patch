@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/kept_view.rs b/crates/pe-replica/src/kept_view.rs
+index a2711d548caf308731172fed3ab6f4da24d78724..71e4751ecc6787fd0a41c151dfadfd19e88b868c 100644
+--- a/crates/pe-replica/src/kept_view.rs
++++ b/crates/pe-replica/src/kept_view.rs
+@@ -48,7 +48,7 @@ impl KeptView {
+         {
+             // The sets of the publications after it, this one's among them.
+             let behind = (self.number + 1 - number) as usize;
+-            let mut ids: Vec<ObjectId> = self.built.iter().rev().take(behind).flatten().copied().collect();
++            let mut ids: Vec<ObjectId> = self.built.iter().rev().take(behind.min(1)).flatten().copied().collect();
+             ids.sort_unstable();
+             ids.dedup();
+             return (view.objects, ids);

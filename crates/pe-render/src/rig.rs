@@ -299,6 +299,7 @@ mod tests {
                 pos: feet.checked_add(Offset([0.0, 1.6, 0.0])).unwrap(),
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 own: true,
+                away: false,
             }];
         };
         let mut t = RigTrack::default();
@@ -365,6 +366,7 @@ mod tests {
                 pos: feet.checked_add(Offset([0.0, 1.6, 0.0])).unwrap(),
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 own: true,
+                away: false,
             }];
             t.push(&v);
         }

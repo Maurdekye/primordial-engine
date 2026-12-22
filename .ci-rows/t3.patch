@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/peworld.rs b/crates/pe-replica/src/peworld.rs
+index ce26e5ffe502db0732db9a7a428f8f07420a2b1b..6a7786237dfb5b42cb8451ddc7f06f7ab5dd1cf9 100644
+--- a/crates/pe-replica/src/peworld.rs
++++ b/crates/pe-replica/src/peworld.rs
+@@ -1112,7 +1112,7 @@ impl WorldModel for PeWorld {
+         }
+         // Where a sound has got to goes by the frame.
+         out.extend(s.iter::<Playback>().map(|(id, _)| id));
+-        out.extend_from_slice(&mark.unread);
++        let _ = &mark.unread; // RED: a name that came is not looked for
+         out.extend(self.world.claims().map(|(object, _)| object));
+         out.extend_from_slice(&mark.held);
+         out.sort_unstable();

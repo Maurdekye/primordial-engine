@@ -99,6 +99,11 @@ impl MeshStore {
     pub fn follow(&self, store: &pe_world::BlobStore) {
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
     }
+
+    /// The store followed now, if one is.
+    pub fn store(&self) -> Option<pe_world::BlobStore> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 impl MeshSource for MeshStore {
