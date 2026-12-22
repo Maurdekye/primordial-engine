@@ -117,11 +117,25 @@ pub enum NetEvent {
         peer: PeerId,
         hello: Bytes,
         from: Option<std::net::SocketAddr>,
+        /// (M3 A8, 1i) Whether it comes from the game of that member's this machine knows.
+        game: PeerGame,
     },
     /// A local queue was full: a local fault, reported, never a stall.
     QueueFull {
         lane: Lane,
     },
+}
+
+/// (M3 A8, 1i) Which game of a member's a connection comes from: its hello's session tag against the one of the game this
+/// machine knows as the member's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerGame {
+    /// The same game: its link dropped and it is back. So is one that names no tag.
+    Same,
+    /// Another game of the same player's: the old one closed, or both run.
+    Other,
+    /// This machine never had a link to a game of that member's, or the peer is no member.
+    Unknown,
 }
 
 /// S4. pe-net implements it over QUIC; the harness over its in-process network.

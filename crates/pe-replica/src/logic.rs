@@ -145,6 +145,11 @@ pub trait ScriptRunner: Send {
     fn faults(&self) -> std::collections::BTreeMap<AssetId, String> {
         std::collections::BTreeMap::new()
     }
+    /// Each script refused a create or a copy for want of room ([`pe_seams::replica::ScriptNotes::no_room`]). The default
+    /// has none.
+    fn no_room(&self) -> std::collections::BTreeMap<AssetId, String> {
+        std::collections::BTreeMap::new()
+    }
     /// What its order was computed from, for the commit's preview (logic.md 3.5). Empty by default.
     fn order_inputs(&self) -> std::sync::Arc<pe_seams::replica::OrderInputs> {
         std::sync::Arc::default()

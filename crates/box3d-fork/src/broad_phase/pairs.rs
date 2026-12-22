@@ -110,23 +110,11 @@ struct IndexPair {
 
 /// Gather the sibling pairs with a moved node. This is done serially, it is cache
 /// friendly. (static b3GatherMovedSiblings)
+///
+/// Primordial Engine fork: found from the marks above them, so the cost follows what moved and not what the tree holds.
+/// In a tree in DFS order they come as upstream's sweep over every node gives them.
 fn gather_moved_siblings(tree: &DynamicTree, pair_indices: &mut Vec<i32>) -> usize {
-    let nodes = &tree.nodes;
-    let node_end = tree.node_end;
-
-    pair_indices.clear();
-
-    // Skip the root.
-    let mut pair = 2;
-    while pair < node_end {
-        // Push when either sibling moved.
-        if (nodes[pair as usize].flag_index | nodes[pair as usize + 1].flag_index) & MOVED_NODE != 0
-        {
-            pair_indices.push(pair);
-        }
-        pair += 2;
-    }
-
+    tree.moved_pairs(pair_indices, usize::MAX);
     pair_indices.len()
 }
 
@@ -598,9 +586,17 @@ fn cross_pairs_task(
 
 /// Rebuild the collision tree for dynamic and kinematic bodies to keep their query
 /// performance good. (static b3UpdateTreesTask)
+///
+/// Primordial Engine fork: under the canonical rules a rebuild leaves the parts at rest where they are (rebuild.rs).
 fn update_trees_task(world: &mut World) {
-    world.broad_phase.trees[BodyType::Dynamic as usize].rebuild(false);
-    world.broad_phase.trees[BodyType::Kinematic as usize].rebuild(false);
+    for type_ in [BodyType::Dynamic, BodyType::Kinematic] {
+        let tree = &mut world.broad_phase.trees[type_ as usize];
+        if world.canonical_contact_order {
+            tree.rebuild_moved();
+        } else {
+            tree.rebuild(false);
+        }
+    }
 }
 
 /// Task that can be done in parallel with the narrow-phase
@@ -622,9 +618,14 @@ pub fn update_broad_phase_pairs(world: &mut World) {
     crate::coupling::note_moves(world);
     {
         let bp = &world.broad_phase;
+        // Under the canonical rules an unordered tree alone is no reason (`update_trees_task`).
+        let stale = |type_: BodyType| {
+            let tree = &bp.trees[type_ as usize];
+            if world.canonical_contact_order { tree.has_tree_moved() } else { tree.needs_rebuild() }
+        };
         let mut need_update = bp.trees[BodyType::Static as usize].has_tree_moved();
-        need_update = need_update || bp.trees[BodyType::Kinematic as usize].needs_rebuild();
-        need_update = need_update || bp.trees[BodyType::Dynamic as usize].needs_rebuild();
+        need_update = need_update || stale(BodyType::Kinematic);
+        need_update = need_update || stale(BodyType::Dynamic);
 
         if !need_update {
             return;
@@ -652,8 +653,6 @@ pub fn update_broad_phase_pairs(world: &mut World) {
 
         // Get the sibling pairs of the dynamic body tree that have moved.
         let dynamic_tree = &bp.trees[BodyType::Dynamic as usize];
-        let pair_capacity = max_int(dynamic_tree.node_end / 2, 1);
-        moved_siblings.reserve(pair_capacity as usize);
         let dynamic_move_count = gather_moved_siblings(dynamic_tree, &mut moved_siblings);
 
         // Get seeds for colliding against the static and kinematic trees.
@@ -734,6 +733,7 @@ pub fn update_broad_phase_pairs(world: &mut World) {
         }
     }
 
+    world.broad_phase.trees[BodyType::Dynamic as usize].gone_over += moved_siblings.len() as u64;
     world.broad_phase.trees[BodyType::Static as usize].clear_moved();
 
     // Update stale trees.

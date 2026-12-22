@@ -1,0 +1,14 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index d6c54ea7159e3a55a1a39495f9818979cb627ab4..91941d8d4cbe1b13ee97de3d4dfe45a567e04029 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -202,7 +202,8 @@ impl Resting {
+         if self.off() {
+             *self = Resting { misses: self.misses, ..Resting::default() };
+         }
+-        let last = std::mem::replace(&mut self.last, now.clone());
++        self.last = now.clone();
++        let last = IdMap::<KeptObject>::default();
+         now.diff(&last, |id, object, _| self.put(id, object, fit));
+         if self.last.is_empty() {
+             *self = Resting::default();

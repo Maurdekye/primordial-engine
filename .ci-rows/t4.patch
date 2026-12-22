@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/kept.rs b/crates/pe-render/src/kept.rs
+index a03f5e3f5fb23d76e7d05809efcb1e0060029a3c..6b9eb868a839fd1aedf2c32ccdf397af87911051 100644
+--- a/crates/pe-render/src/kept.rs
++++ b/crates/pe-render/src/kept.rs
+@@ -134,7 +134,7 @@ impl SceneKeeper {
+         let at = self.looked;
+         self.looked = at.wrapping_add(LOOKED_AT);
+         let mut looked = BTreeSet::new();
+-        for k in (0..LOOKED_AT).map(|k| at.wrapping_add(k)) {
++        for k in (0..0).map(|k| at.wrapping_add(k)) {
+             looked.extend(view.objects.nth(k % view.objects.len().max(1)).map(|o| o.id));
+             looked.extend(self.kept.nth(k % self.kept.len().max(1)).map(|(id, _)| *id));
+         }

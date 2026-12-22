@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/kept_view.rs b/crates/pe-replica/src/kept_view.rs
+index 239905a7bc0f758e709c95a1ad39beed22e89fda..13ef713883a2bce4a35388689a244a19e309c3f0 100644
+--- a/crates/pe-replica/src/kept_view.rs
++++ b/crates/pe-replica/src/kept_view.rs
+@@ -38,7 +38,7 @@ impl KeptView {
+         let at = self.looked;
+         self.looked = at.wrapping_add(LOOKED_AT);
+         let mut ids = Vec::with_capacity(2 * LOOKED_AT);
+-        for k in (0..LOOKED_AT).map(|k| at.wrapping_add(k)) {
++        for k in (0..0).map(|k| at.wrapping_add(k)) {
+             ids.extend(view.nth(k % len.max(1)).map(|o| o.id));
+             // Half a round ahead: together the two are round in half the time.
+             ids.extend(placed(k.wrapping_add(len / 2)));

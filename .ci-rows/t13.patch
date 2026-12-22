@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/scene.rs b/crates/pe-render/src/scene.rs
+index 8ea4418b73adee3e15bbbb12c23e0d22b762367f..c6a0ee789bec76b96954ebffb908f8f828d90937 100644
+--- a/crates/pe-render/src/scene.rs
++++ b/crates/pe-render/src/scene.rs
+@@ -614,7 +614,7 @@ impl MeshUse {
+     fn unused(&mut self, now: u64, drawn: impl Fn(&MeshKey) -> bool) -> Vec<MeshKey> {
+         use std::ops::Bound::{Excluded, Unbounded};
+         let mut stale = Vec::new();
+-        for _ in 0..self.at.len().min(MESHES_LOOKED_AT) {
++        for _ in 0..self.at.len() {
+             let after = self.last.map_or(Unbounded, Excluded);
+             let next = self.at.range((after, Unbounded)).next().or_else(|| self.at.iter().next());
+             let Some((&key, &at)) = next else { break };

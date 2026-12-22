@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/display.rs b/crates/pe-render/src/display.rs
+index 9310c0f92a624348c9b3d1022f1f14a4dadaf2dc..25a0971719d2ee7c0469ab05b10b6b652e15770d 100644
+--- a/crates/pe-render/src/display.rs
++++ b/crates/pe-render/src/display.rs
+@@ -710,7 +710,7 @@ impl DisplayLayer {
+         // rule then resolves it to its place in the view.
+         let oldest = self.taken + 1 - self.history.len() as u64;
+         self.objects.retain(|id, st| {
+-            newest.object(*id).is_some_and(|o| self.none_rest || !(st.changed <= oldest && st.rests(o)))
++            newest.object(*id).is_some_and(|o| self.none_rest || !st.rests(o))
+         });
+         let rule = self.rule();
+         let heads = newest

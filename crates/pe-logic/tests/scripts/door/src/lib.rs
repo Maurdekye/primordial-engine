@@ -57,11 +57,13 @@ pe_sdk::method! {
     fn grow(by: f32), read: [], write: [t: Transform { mut scale }] |_ctx, me| { me.t.set_scale([by; 3]); }
 }
 
-/// `knock`'s kinds: leave a `Knock`; the same and panic; destroy the door; throw it up.
+/// `knock`'s kinds: leave a `Knock`; the same and panic; destroy the door; throw it up; leave more than a script may in a
+/// step.
 pub const LEAVES: u32 = 1;
 pub const LEAVES_AND_PANICS: u32 = 2;
 pub const DESTROYS: u32 = 3;
 pub const THROWS: u32 = 4;
+pub const LEAVES_TOO_MANY: u32 = 5;
 
 pe_sdk::method! {
     /// Gives the commands a method may; each counts as an opening. The second event names the kind.
@@ -71,6 +73,7 @@ pe_sdk::method! {
         match kind {
             LEAVES | LEAVES_AND_PANICS => ctx.create(&Knock { kind }).unwrap(),
             DESTROYS => ctx.destroy(door).unwrap(),
+            LEAVES_TOO_MANY => (0..1030).for_each(|_| ctx.create(&Knock { kind }).unwrap()),
             THROWS => ctx.set_velocity(door, [0.0, 3.0, 0.0], [0.0; 3]).unwrap(),
             _ => {}
         }

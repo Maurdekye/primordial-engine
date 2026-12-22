@@ -234,6 +234,11 @@ pub struct RunReport {
     /// in-game session change): left out of every display counter above, whose ages and draws past the newest view
     /// would otherwise grow with the change's length.
     pub held_for_swap: u64,
+    /// Objects the picture kept otherwise than they should have been drawn, found by its rolling check
+    /// ([`crate::kept::SceneKeeper`]) or the renderer's ([`FrameStats::kept_wrong`]): each is a bug to report.
+    pub missed: u64,
+    /// The objects that check compared: at 0 it never ran, and `missed` says nothing.
+    pub compared: u64,
 }
 
 /// pe-render's counters for one renderer, desktop or headset.
@@ -256,6 +261,8 @@ pub struct RenderCounters {
     second_visible_max: Histogram,
     second_corrections: Histogram,
     held_for_swap: u64,
+    missed: u64,
+    compared: u64,
 }
 
 impl RenderCounters {
@@ -322,6 +329,12 @@ impl RenderCounters {
         self.held_for_swap += 1;
     }
 
+    /// The picture's rolling check compared so many more objects, and found so many wrong ([`RunReport::missed`]).
+    pub fn looked_round(&mut self, compared: u64, missed: u64) {
+        self.compared += compared;
+        self.missed += missed;
+    }
+
     /// One draw, at `quality`.
     pub fn drawn(&mut self, at: HostTime, stats: &FrameStats, quality: Quality) {
         let s = self.at(at);
@@ -379,6 +392,8 @@ impl RenderCounters {
             visible_error_max: self.second_visible_max.summary(),
             corrections_per_second: self.second_corrections.summary(),
             held_for_swap: self.held_for_swap,
+            missed: self.missed,
+            compared: self.compared,
         }
     }
 }

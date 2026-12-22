@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index d6c54ea7159e3a55a1a39495f9818979cb627ab4..d397a3177fe69da176175356a789d7d272de159a 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -231,7 +231,7 @@ impl Resting {
+     /// all of it; after a second time every picture does that ([`Resting::off`]), and there is nothing left to check.
+     /// Returns how many were wrong: each is a bug.
+     pub fn look_round(&mut self, fit: &mut dyn FnMut(&DrawItem) -> Fitted) -> u32 {
+-        if self.off() {
++        if self.off() || self.looked < usize::MAX {
+             return 0;
+         }
+         let last = self.last.clone();

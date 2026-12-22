@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/instances.rs b/crates/pe-render/src/instances.rs
+index d6c54ea7159e3a55a1a39495f9818979cb627ab4..5cf44413ed72ccb6c0544fc62f3b45c211b48c3a 100644
+--- a/crates/pe-render/src/instances.rs
++++ b/crates/pe-render/src/instances.rs
+@@ -194,7 +194,7 @@ impl Resting {
+     /// Whether the rolling check found something wrong a second time: every picture makes everything anew from there on,
+     /// until the world is empty.
+     pub fn off(&self) -> bool {
+-        self.misses > 1
++        self.misses > 1_000_000
+     }
+ 
+     /// Bring everything up to `now`. `fit` says how an item is drawn. This costs what differs from the last time.

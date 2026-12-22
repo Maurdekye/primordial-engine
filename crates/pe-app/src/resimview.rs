@@ -552,13 +552,13 @@ impl Display {
             let fh = w * f64::from(f.image.height) / f64::from(f.image.width);
             y += GAP * w + fh / 2.0;
             let at = down(label, y);
-            out.push(Overlay { image: f.image.clone(), pose: at, size: [w as f32, fh as f32] });
+            out.push(Overlay { radius: None, image: f.image.clone(), pose: at, size: [w as f32, fh as f32] });
             // The graph over its plot, a hair in front so it draws over the frame's rules.
             let [l, t, r, b] = f.plot;
             let (cx, cy) = (((l + r) / 2.0 - 0.5) * w, (0.5 - (t + b) / 2.0) * fh);
             let pose = at.moved(at.rot * DVec3::new(cx, cy, 0.0005 * scale));
             let size = [((r - l) * w) as f32, ((b - t) * fh) as f32];
-            out.push(Overlay { image: image.clone(), pose, size });
+            out.push(Overlay { radius: None, image: image.clone(), pose, size });
             y += fh / 2.0;
         }
         out

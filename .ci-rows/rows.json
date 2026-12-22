@@ -1,0 +1,286 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "07b8d68ae060929d65ecd01e6a751f5d5852173f",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "display_layer",
+    "--",
+    "what_rests_is_drawn_as_if_it_were_gone_over"
+   ],
+   "fails": [
+    "what_rests_is_drawn_as_if_it_were_gone_over"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "f40018163e265e1b02e5c553cee29e9cc7b2f4f0",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "display_layer",
+    "--",
+    "what_rests_is_drawn_as_if_it_were_gone_over"
+   ],
+   "fails": [
+    "what_rests_is_drawn_as_if_it_were_gone_over"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "44de0ca4a37c50f99c87c39fde800df6af8ff225",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "near::tests::a_search_that_follows_finds_what_a_fresh_one_does"
+   ],
+   "fails": [
+    "near::tests::a_search_that_follows_finds_what_a_fresh_one_does"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "82d06b67ad1a299f7a6cdabb74787b524e8ec52b",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "display_layer",
+    "--",
+    "a_change_the_kept_picture_missed_is_found_by_looking_round"
+   ],
+   "fails": [
+    "a_change_the_kept_picture_missed_is_found_by_looking_round"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "5541ff95b25a59145619fdff9fc92ef23eb20d08",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "display_layer",
+    "--",
+    "a_change_the_kept_picture_missed_is_found_by_looking_round"
+   ],
+   "fails": [
+    "a_change_the_kept_picture_missed_is_found_by_looking_round"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "05fb2e4c1825f65e78fddc82cad6e3d0b75aa692",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "display_layer",
+    "--",
+    "a_change_the_kept_picture_missed_is_found_by_looking_round"
+   ],
+   "fails": [
+    "a_change_the_kept_picture_missed_is_found_by_looking_round"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ec3dbea5b0aad951a74455fc710a9aa5659c5231",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_change_the_kept_view_missed_is_found_by_looking_round"
+   ],
+   "fails": [
+    "a_change_the_kept_view_missed_is_found_by_looking_round"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e50300e93905d845b8022a13df94f4804a54a6e0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_change_the_kept_view_missed_is_found_by_looking_round"
+   ],
+   "fails": [
+    "a_change_the_kept_view_missed_is_found_by_looking_round"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "603630fdb2ca7ce0ec9415c066dd11d2f615cef0",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "peworld",
+    "--",
+    "a_change_the_kept_view_missed_is_found_by_looking_round"
+   ],
+   "fails": [
+    "a_change_the_kept_view_missed_is_found_by_looking_round"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "1901c69bfb127eee740d7303e250a30ca357647e",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "instances::tests::what_went_wrong_is_found_by_looking_round"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "697da43b15b4682d69fb027c64600965db5390ae",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "instances::tests::what_went_wrong_is_found_by_looking_round"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "3ff49579f73b3f218f530d3c7d300b936c7ede0a",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "instances::tests::what_rests_elsewhere_costs_nothing"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "2b2fffc667288b998e78bb395f9e05cc77ebee8a",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib"
+   ],
+   "fails": [
+    "scene::tests::unused_mesh_files_are_forgotten_a_few_looked_at_in_a_frame"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "ed90a15f677a207fe701f85a6fc3e4f088402572",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "kept_world"
+   ],
+   "fails": [
+    "a_kept_tower_behind_the_camera_casts_its_shadow"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "windows-x64",
+   "tree": "54c6901151504d02d60b0d50fffca3cc54474b85",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--test",
+    "kept_world"
+   ],
+   "fails": [
+    "both_eyes_see_the_kept_world"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "pass 1 tip",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "bd1bbf6c82babe87b7a21bbcf086dcd6d1f6247e",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--",
+    "--nocapture"
+   ],
+   "patch": null
+  }
+ ]
+}

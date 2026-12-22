@@ -1,6 +1,7 @@
 //! The fetcher between machines in memory: asks, answers, the serving rule, faults, timeouts, links and budgets.
 
 use bytes::Bytes;
+use pe_blobs::file::{self, CHUNK, FileError, MAX_FILE, Manifest};
 use pe_blobs::{Fault, Fetcher, Msg, Params};
 use pe_seams::{HostTime, PeerId};
 use pe_world::{BlobRef, BlobStore};
@@ -823,4 +824,122 @@ fn a_have_already_waiting_isn_t_queued_twice_and_at_most_twice_a_tick_s_budget_w
     f.poll(t(2));
     assert_eq!(f.stats().fetched, 3);
     assert!(f.is_wanted(&refs[3]) && store.get(&refs[3]).is_none());
+}
+
+/// `n` bytes whose every chunk differs.
+fn long(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 31 + i / 251 + (i >> 20) * 7) as u8).collect()
+}
+
+/// A file of `n` bytes, taken in by the machine `m`.
+fn taken_in(m: &M, n: usize) -> (Vec<u8>, BlobRef) {
+    let bytes = long(n);
+    let (r, len) = file::take_in(&mut &bytes[..], &m.store).expect("taken in");
+    assert_eq!(len, n as u64);
+    (bytes, r)
+}
+
+#[test]
+fn a_manifest_has_one_encoding_and_refuses_the_rest() {
+    let store = BlobStore::default();
+    for n in [0, 1, CHUNK as usize - 1, CHUNK as usize, CHUNK as usize + 1, 3 * CHUNK as usize + 7] {
+        let bytes = long(n);
+        let (r, _) = file::take_in(&mut &bytes[..], &store).expect("taken in");
+        let raw = store.get(&r).expect("its manifest");
+        let m = Manifest::decode(&raw, MAX_FILE).expect("reads");
+        assert_eq!((m.len(), m.encode()), (n as u64, raw.to_vec()));
+        assert_eq!(m.chunks().map(|c| c.len).sum::<u64>(), n as u64);
+        assert_eq!(m.held(&store), n as u64);
+        let mut out = Vec::new();
+        m.write_to(&store, &mut out).expect("all here");
+        assert!(out == bytes, "the same bytes, {n} of them");
+        assert!(Manifest::decode(&raw[..raw.len() - 1], MAX_FILE).is_none(), "cut short");
+        assert!(Manifest::decode(&[&raw[..], &[0]].concat(), MAX_FILE).is_none(), "a byte left over");
+        assert!(Manifest::decode(&[&raw[..], &[0; 32]].concat(), MAX_FILE).is_none(), "a chunk too many");
+        assert!(n == 0 || Manifest::decode(&raw, n as u64 - 1).is_none(), "over the limit");
+    }
+    assert!(Manifest::decode(b"PEF2\0\0\0\0\0\0\0\0", MAX_FILE).is_none());
+    // A length no number of chunks could match.
+    assert!(Manifest::decode(&[&b"PEF1"[..], &[0xff; 8]].concat(), u64::MAX).is_none());
+}
+
+#[test]
+fn a_file_over_the_limit_is_not_read_to_its_end_and_leaves_nothing() {
+    struct Endless(u64);
+    impl std::io::Read for Endless {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.0 += b.len() as u64;
+            b.fill(7);
+            Ok(b.len())
+        }
+    }
+    let store = BlobStore::default();
+    let mut f = Endless(0);
+    assert!(matches!(file::take_in(&mut f, &store), Err(FileError::TooLarge(MAX_FILE))));
+    assert!(f.0 <= MAX_FILE + 2 * CHUNK, "read {}", f.0);
+    assert!(store.get(&BlobRef::of(&[7u8; CHUNK as usize])).is_none(), "nothing kept");
+}
+
+/// The manifest first, then every chunk it names, from the member that has the file.
+#[test]
+fn a_file_one_member_named_arrives_whole_at_another() {
+    let mut ms = machines(2, &Params::default());
+    let (bytes, r) = taken_in(&ms[0], 3 * CHUNK as usize + 1234);
+    for m in &mut ms {
+        let store = m.store.clone();
+        m.f.note_file(r, Some(key(1)), &store);
+    }
+    assert_eq!(run(&mut ms, t(0), None), vec![]);
+    let m = Manifest::of(&ms[1].store, &r).expect("the manifest arrived");
+    assert_eq!(m.held(&ms[1].store), bytes.len() as u64);
+    let mut out = Vec::new();
+    m.write_to(&ms[1].store, &mut out).expect("whole");
+    assert!(out == bytes);
+    assert_eq!((ms[1].f.wanted(), ms[1].f.stats().fetched), ((0, 0), 5), "the manifest and four chunks");
+}
+
+/// A manifest that came with its entry is in the store already, so its chunks are wanted at once.
+#[test]
+fn a_file_whose_manifest_is_here_wants_its_chunks_at_once() {
+    let mut ms = machines(2, &Params::default());
+    let (_, r) = taken_in(&ms[0], 2 * CHUNK as usize);
+    let raw = ms[0].store.get(&r).unwrap();
+    let store = ms[1].store.clone();
+    store.put(&raw);
+    ms[1].f.note_file(r, Some(key(1)), &store);
+    assert_eq!(ms[1].f.wanted(), (2, 2 * CHUNK));
+}
+
+/// While an object names the file, a recheck keeps its chunks wanted and served; once none does, both end.
+#[test]
+fn a_recheck_keeps_a_named_file_s_chunks() {
+    let mut ms = machines(2, &Params::default());
+    let (_, r) = taken_in(&ms[0], CHUNK as usize + 9);
+    let raw = ms[0].store.get(&r).unwrap();
+    let chunks: Vec<BlobRef> = Manifest::decode(&raw, MAX_FILE).unwrap().chunks().collect();
+    let store = ms[1].store.clone();
+    store.put(&raw);
+    ms[1].f.note_file(r, None, &store);
+    let f = &mut ms[1].f;
+    f.recheck(&[r.hash].into(), t(1));
+    assert!(chunks.iter().all(|c| f.is_wanted(c) && f.serves(c)), "still wanted");
+    assert_eq!(f.stats().retired, 0);
+    f.recheck(&Default::default(), t(2));
+    assert!(chunks.iter().all(|c| !f.is_wanted(c) && !f.serves(c)), "nothing names the file any more");
+    assert_eq!(f.stats().retired, 2);
+}
+
+/// Bytes that aren't a manifest bring nothing, and a plain blob is never read as one.
+#[test]
+fn only_a_file_s_field_makes_a_manifest() {
+    let mut ms = machines(1, &Params::default());
+    let raw = [&b"PEF1"[..], &1u64.to_le_bytes(), &[3; 32]].concat();
+    assert!(Manifest::decode(&raw, MAX_FILE).is_some());
+    let store = ms[0].store.clone();
+    let plain = store.put(&raw);
+    ms[0].f.note(plain, None, &store);
+    assert_eq!(ms[0].f.wanted(), (0, 0), "a plain blob that reads as a manifest");
+    let junk = store.put(b"PEF1 but not really a manifest");
+    ms[0].f.note_file(junk, None, &store);
+    assert_eq!((ms[0].f.wanted(), ms[0].f.stats().bad_files), ((0, 0), 1));
 }

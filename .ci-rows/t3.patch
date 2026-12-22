@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/near.rs b/crates/pe-render/src/near.rs
+index 17e6731ce7b117f2d8fb542887fb4777b1fd22b4..c4a1ec47193faf44d3ca2a9222a54bd8e4bd3cc5 100644
+--- a/crates/pe-render/src/near.rs
++++ b/crates/pe-render/src/near.rs
+@@ -74,7 +74,7 @@ impl Near {
+         } else {
+             (HUGE, [0; 3])
+         };
+-        if self.place.get(&id) == Some(&to) {
++        if self.place.contains_key(&id) {
+             return;
+         }
+         self.remove(id);

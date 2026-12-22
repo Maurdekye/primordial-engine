@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index bdc3f6ab4ee7d8d3449ab90f18e2f502d20265a9..72d3ca13c6e8660ba5ee7b3c13a6d3b805d9d9eb 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -10298,7 +10298,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         if self.counters.missed != missed {
+             // What left one wrong may have left others: nothing is kept for the next publication, which builds them all.
+             // Wrong again after that, nothing is kept any more: right counts for more than quick.
+-            mark = None;
++            let _ = &mut mark;
+             self.kept_view.misses += 1;
+             if self.kept_view.misses > 1 {
+                 self.config.keep_view = false;

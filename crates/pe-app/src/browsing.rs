@@ -152,6 +152,9 @@ pub fn installed() -> Option<Arc<Browsing>> {
     INSTALLED.get().cloned()
 }
 
+/// Why an object that names a file isn't taken out of a domain that is only browsed (@coordinator-opus's words).
+pub const JOIN_FOR_FILES: &str = "Join this domain to take out an object with files";
+
 /// A refusal in player words, of `name` (the root asked for) in `domain`.
 pub fn refused(r: Refused, domain: &str, name: &str) -> String {
     match r {
@@ -160,6 +163,7 @@ pub fn refused(r: Refused, domain: &str, name: &str) -> String {
         Refused::Unknown => format!("The {name} isn't in {domain} any more"),
         Refused::TooLarge => format!("The {name} is too large to take out"),
         Refused::Busy => format!("{domain} is too busy: try again"),
+        Refused::Files => JOIN_FOR_FILES.into(),
     }
 }
 

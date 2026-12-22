@@ -152,13 +152,23 @@ pub struct Chain {
     id: ChainId,
     next: u64,
     prev: Option<EntryRef>,
-    /// The stamp of the last entry agreement took: an entry stamped ahead never steps below it (stamp-ahead).
+    /// The stamp of the last entry agreement took: an entry stamped ahead never steps below it (stamp-ahead). Before a
+    /// following chain's first entry, the lowest stamp agreement takes there ([`Chain::following`]).
     last: Option<Frame>,
 }
 
 impl Chain {
     pub fn new(line: LineId, me: MemberKey, nonce: [u8; 32]) -> Chain {
         Chain { line, me, nonce, id: ChainId::new(line, me, nonce), next: 1, prev: None, last: None }
+    }
+
+    /// (M3 A8, 1c-2) The chain this member goes on on once agreement closed this one (`Agreement::start_chain`): its nonce
+    /// follows from this one's, so it is as unique, and its first entry goes above this one's last: agreement refuses one at
+    /// that very frame, where the lead may still hold the stamp.
+    pub fn following(&self) -> Chain {
+        let nonce = pe_seams::Hash::of("pe.app.next-chain.v1", &self.nonce).0;
+        let last = self.last.map(|f| Frame(f.0.saturating_add(1)));
+        Chain { last, ..Chain::new(self.line, self.me, nonce) }
     }
 
     pub fn me(&self) -> MemberKey {
@@ -193,7 +203,8 @@ impl Chain {
         self.last = Some(e.entry.stamp);
     }
 
-    /// The stamp of the last entry agreement took, `None` before the first.
+    /// The lowest stamp this chain's next entry may have: that of the last entry agreement took, or the frame after the
+    /// chain's before it. `None` before a member's first.
     pub fn last_stamp(&self) -> Option<Frame> {
         self.last
     }
@@ -301,6 +312,25 @@ pub fn move_sample(m: &MoveInput) -> MoveSample {
     }
 }
 
+/// How far a physics-based player's sent head may trail the tracked one, m ([`steadied`]).
+pub const HEAD_SLACK: f32 = 0.005;
+
+/// `sample` with its head trailing the real one by at most [`HEAD_SLACK`]: it stays where the `last` sample sent had it,
+/// and once the real head is farther, follows it by the excess alone. A sway of up to twice that across sends one place;
+/// a lean, however slow, moves it as smoothly as the head. A tracked head never quite rests, and each move of it steps a
+/// physics-based player's body, which wakes the pile it stands on, so without this no pile would sleep under a player.
+/// Nothing the player sees moves by it: the rig stands where the sample's head is over the feet, so the view is that
+/// place plus where the real head is now, and the hands' poses are sent relative to the same sample's head. Others see
+/// the head up to that far from where it is.
+pub fn steadied(mut sample: MoveSample, last: Option<&MoveSample>) -> MoveSample {
+    let Some(last) = last else { return sample };
+    let off = [0usize, 1, 2].map(|i| sample.head_pos[i] - last.head_pos[i]);
+    let far = off.iter().map(|c| c * c).sum::<f32>().sqrt();
+    let follow = if far > HEAD_SLACK { 1.0 - HEAD_SLACK / far } else { 0.0 };
+    sample.head_pos = [0usize, 1, 2].map(|i| last.head_pos[i] + off[i] * follow);
+    sample
+}
+
 /// A hand's pose in its body's frame (`BodyHand`): its rig-frame position less the head's offset over the floor,
 /// turned by the heading, and its rotation turned by the heading, with the grip clamped and the grasp as decided.
 /// The turn is pe-replica's ([`pe_replica::players::turned`]), the one the view's rig uses, so the hand pe-world places
@@ -385,7 +415,13 @@ pub fn submit_hands(
             out.thinned += 1;
             continue;
         }
-        let Some(hand) = view.objects.iter().find(|o| o.hand_of == Some((chain.me(), side))).map(|o| o.id) else {
+        let Some(hand) = view
+            .objects
+            .having(pe_seams::ViewHas::HAND)
+            .into_iter()
+            .find(|o| o.hand_of == Some((chain.me(), side)))
+            .map(|o| o.id)
+        else {
             continue;
         };
         // A desktop hand moves at its top speed at most (pace_desktop); VR hands as tracked.
@@ -443,8 +479,13 @@ pub fn submit_hands(
                 // The other hand, if it is closed now and stays so this tick (its sample closed and its last edge a
                 // close), at its world pose: the hand a two-hand hold passes to.
                 let other_side = if i == 0 { Hand::Right } else { Hand::Left };
-                let other =
-                    view.objects.iter().find(|o| o.hand_of == Some((chain.me(), other_side))).map(|o| o.id).zip(
+                let other = view
+                    .objects
+                    .having(pe_seams::ViewHas::HAND)
+                    .into_iter()
+                    .find(|o| o.hand_of == Some((chain.me(), other_side)))
+                    .map(|o| o.id)
+                    .zip(
                         grasp.sent[1 - i]
                             .then(|| feed.hand_at(other_side, at))
                             .flatten()
@@ -524,7 +565,13 @@ pub fn submit_hand_mode(
 ) -> ModesSent {
     let mut out = ModesSent::default();
     for side in [Hand::Left, Hand::Right] {
-        let Some(hand) = view.objects.iter().find(|o| o.hand_of == Some((chain.me(), side))).map(|o| o.id) else {
+        let Some(hand) = view
+            .objects
+            .having(pe_seams::ViewHas::HAND)
+            .into_iter()
+            .find(|o| o.hand_of == Some((chain.me(), side)))
+            .map(|o| o.id)
+        else {
             continue;
         };
         match send_input(chain, agree, domain, p, &Input::HandMode { hand, mode }) {
@@ -585,6 +632,19 @@ pub fn publish(
 ) -> Option<EntryRef> {
     let input = Input::Publish { object: at.object, component: at.component, field: at.field, value };
     send_input(chain, agree, domain, p, &input)
+}
+
+/// (A1) Sends `SetName { body, name }` at stamp `p`: this player's body goes by `name` (world-model.md 8.2). `None` if
+/// agreement didn't take it.
+pub fn set_name(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    body: ObjectId,
+    name: &str,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::SetName { body, name: name.as_bytes().to_vec() })
 }
 
 /// Submits `input` at stamp `p` on this member's chain: its entry's id if agreement took it.
@@ -724,6 +784,50 @@ mod tests {
     use super::*;
     use pe_seams::{HandSource, Pos, RigPose};
 
+    /// The sent head trails the real one by 5 mm at most: a sway of 8 mm across sends one place from wherever in it the
+    /// head was caught, and a lean of 6 cm/s, or one ten times slower, moves it by no more than the head moves a sample,
+    /// with no jerk at the start, and arrives. A jump of the head arrives too. Nothing else of the sample is held.
+    #[test]
+    fn a_swaying_head_is_held_and_a_lean_moves_it_smoothly() {
+        let head = |x: f32, jumps: u32| MoveSample {
+            stick: [0, 0],
+            stick_yaw: 0,
+            heading: 7,
+            jumps,
+            head_pos: [x, 1.6, 0.0],
+            head_rot: [0.0, 0.0, 0.0, 1.0],
+            tracked: true,
+        };
+        assert_eq!(steadied(head(0.3, 0), None), head(0.3, 0), "the first goes as it is");
+        for caught in [-0.004f32, 0.0, 0.004] {
+            let mut last = head(caught, 0);
+            let mut places = Vec::new();
+            for k in 0..600u32 {
+                // Every swing the same samples: with others, a peak a hair farther out moves the place by nanometres.
+                let sway = 0.004 * ((k % 126) as f32 * 0.05).sin();
+                last = steadied(head(sway, k), Some(&last));
+                assert_eq!(last.jumps, k, "the presses as they came");
+                places.push(last.head_pos[0]);
+            }
+            let settled = &places[200..];
+            assert!(settled.iter().all(|x| *x == settled[0]), "caught at {caught}: one place after a swing");
+        }
+        for speed in [0.06f32, 0.006] {
+            let by = speed / 60.0;
+            let mut last = head(0.0, 0);
+            for k in 1..=600 {
+                let real = by * k as f32;
+                let now = steadied(head(real, 0), Some(&last));
+                let step = now.head_pos[0] - last.head_pos[0];
+                assert!((-1.0e-6..=by + 1.0e-6).contains(&step), "{speed} m/s, sample {k}: a step of {step} m");
+                assert!((real - now.head_pos[0]).abs() <= HEAD_SLACK + 1.0e-6, "{speed} m/s, sample {k}");
+                last = now;
+            }
+        }
+        let far = steadied(head(1.0, 0), Some(&head(0.0, 0)));
+        assert!((far.head_pos[0] - 0.995).abs() < 1.0e-6, "{far:?}");
+    }
+
     fn sample(position: [f32; 3], orientation: [f32; 4]) -> HandInput {
         HandInput {
             hand: Hand::Right,
@@ -801,7 +905,7 @@ mod tests {
         use pe_world::fingers::{FINGERS_END, quantise};
         let me = MemberKey([3; 32]);
         let mut view = throw_view(0, 0.0);
-        view.objects[0].hand_of = Some((me, Hand::Right));
+        view.objects.edit(ObjectId::from_u128(1), |o| o.hand_of = Some((me, Hand::Right)));
         let mut chain = Chain::new(LineId::origin(), me, [9; 32]);
         let mut grasp = Grasp::default();
         let mut agree = crate::standin::SoloAgreement::new(LineId::origin());
@@ -863,6 +967,7 @@ mod tests {
             appearance: None,
             light: None,
             sound: None,
+            face: None,
             radius: 0.1,
             hand_of: None,
             body_of: None,
@@ -883,7 +988,7 @@ mod tests {
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 scale: 1.0,
             },
-            objects: vec![obj(1), obj(2)],
+            objects: vec![obj(1), obj(2)].into(),
             effects: vec![],
             retracted: vec![],
             counters: pe_seams::ViewCounters::default(),
@@ -1023,6 +1128,24 @@ mod tests {
         c.took(&signed);
         let second = c.entry(DomainId(0), Frame(5), Class::Input, vec![2]);
         assert_eq!((second.seq, second.prev, second.nonce), (2, Some(signed.id()), None));
+    }
+
+    /// (M3 A8, 1c-2) The chain a member goes on on counts from 1 with a nonce of its own, and its entries are stamped above
+    /// the closed one's last, even while the lead would hold the stamp there: agreement refuses one at that frame. Red
+    /// with the closed chain's last stamp as the floor.
+    #[test]
+    fn a_following_chain_starts_above_the_closed_one_s_last_stamp() {
+        let me = MemberKey([3; 32]);
+        let mut c = Chain::new(LineId::origin(), me, [9; 32]);
+        assert_eq!(c.following().last_stamp(), None, "nothing stamped yet");
+        let first = c.entry(DomainId(0), Frame(40), Class::Input, vec![1]);
+        c.took(&SignedEntry { entry: first, sig: pe_seams::Signature([0; 64]) });
+        let next = c.following();
+        assert_eq!((next.head().1, next.last_stamp()), (0, Some(Frame(41))));
+        let e = next.entry(DomainId(0), Frame(41), Class::Input, vec![2]);
+        assert_eq!((e.seq, e.prev), (1, None));
+        assert_eq!(e.chain, ChainId::new(LineId::origin(), me, e.nonce.expect("a first entry's nonce")));
+        assert!(e.chain != c.head().0 && next.following().head().0 != e.chain, "each chain has its own id");
     }
 
     /// A key's new chain never reuses a chain id (M2 design note 2.2, F4 P5): after a `Leave` and a rejoin, or any

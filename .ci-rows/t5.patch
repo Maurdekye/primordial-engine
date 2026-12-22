@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/kept.rs b/crates/pe-render/src/kept.rs
+index a03f5e3f5fb23d76e7d05809efcb1e0060029a3c..a8034597082400a10ce10e51438c5694bba85fc0 100644
+--- a/crates/pe-render/src/kept.rs
++++ b/crates/pe-render/src/kept.rs
+@@ -145,7 +145,7 @@ impl SceneKeeper {
+             self.missed += looked.len() as u64;
+             self.misses += 1;
+             // What left one wrong may have left others.
+-            self.anew = true;
++            self.anew = false;
+         }
+         ids.extend(looked);
+         let mut scene = Scene::default();

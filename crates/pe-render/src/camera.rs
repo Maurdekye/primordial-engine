@@ -185,6 +185,22 @@ impl ViewVolume {
         }
         self.sides.iter().all(|n| n.dot(c) >= -r)
     }
+
+    /// Whether an upright cube with this middle and half its width may touch the volume: yes for every one that does,
+    /// and for a few beside its edges that don't.
+    pub fn touches_cube(&self, middle: Pos, half: f64) -> bool {
+        let c = self.inv_rot * offset_vec(middle - self.camera);
+        if !c.is_finite() || !half.is_finite() {
+            return true;
+        }
+        // How far the cube reaches along a direction of the camera's frame.
+        let out = self.inv_rot.inverse();
+        let reach = |n: DVec3| half * (out * n).abs().element_sum();
+        let ahead = reach(DVec3::Z);
+        -c.z + ahead >= self.near
+            && self.far.is_none_or(|f| -c.z - ahead <= f)
+            && self.sides.iter().all(|n| n.dot(c) >= -reach(*n))
+    }
 }
 
 #[cfg(test)]

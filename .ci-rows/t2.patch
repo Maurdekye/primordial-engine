@@ -1,0 +1,14 @@
+diff --git a/crates/pe-render/src/kept.rs b/crates/pe-render/src/kept.rs
+index a03f5e3f5fb23d76e7d05809efcb1e0060029a3c..deff02b9e82c21ccd32a8bd10f07c86f51f4aa57 100644
+--- a/crates/pe-render/src/kept.rs
++++ b/crates/pe-render/src/kept.rs
+@@ -117,7 +117,8 @@ impl SceneKeeper {
+             (self.kept, self.view) = (IdMap::new(), ViewObjects::new());
+             self.again.clear();
+         }
+-        let mut ids = std::mem::take(&mut self.again);
++        self.again.clear();
++        let mut ids = BTreeSet::new();
+         view.objects.diff(&self.view, |d| {
+             ids.insert(d.id);
+         });

@@ -1,0 +1,13 @@
+diff --git a/crates/pe-render/src/kept.rs b/crates/pe-render/src/kept.rs
+index a03f5e3f5fb23d76e7d05809efcb1e0060029a3c..d1ff15fad8e4557bb13b4b7273022c06ae38fe3d 100644
+--- a/crates/pe-render/src/kept.rs
++++ b/crates/pe-render/src/kept.rs
+@@ -74,7 +74,7 @@ const LOOKED_AT: usize = 4;
+ impl SceneKeeper {
+     /// Whether the rolling check found objects wrong a second time: every picture is drawn anew from there on.
+     pub fn off(&self) -> bool {
+-        self.misses > 1
++        self.misses > 9
+     }
+ 
+     /// Whether `id`, which nothing says has changed, is kept as it is drawn now.

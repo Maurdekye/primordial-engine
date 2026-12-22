@@ -758,6 +758,7 @@ impl Agreement for LockstepAgreement {
             spill_misses: 0,
             defer_store_broken: false,
             defer_files_leaked: 0,
+            rebased: Default::default(),
             range_answers_above: 0,
             sig_own_off_grid: 0,
             ..AgreeStats::default()
