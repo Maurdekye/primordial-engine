@@ -27,7 +27,13 @@ The game starts in your home. The test course (which has the spawn panel) and th
 the page that lists domains: press **Open** beside one, then press it again. Each starts fresh every time, and nothing
 you do there is saved. Your home is saved first, and is as you left it when you go back.
 **To play with a friend,** meet in the test course. To have them in your home, go there, switch **Private** off (menu,
-**Domains**, **Access**), let them join, and switch it on again. They stay invited.
+**Domains**, **Access**), let them join, and switch it on again. They stay invited. Your home
+takes only players on your own networks (Tailscale counts), unless you set **Network** to Anyone there.
+
+**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under Settings (Configuration in
+the new menu), then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
+identity file, for programs on this machine only. Other players can name objects in ways your agent might read as
+instructions, so turn it on only while you use it.
 
 ## Joining the session
 

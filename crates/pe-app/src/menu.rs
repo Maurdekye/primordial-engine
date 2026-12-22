@@ -114,6 +114,8 @@ pub fn who_may_join_line(v: Option<pe_world::components::Visibility>) -> String 
 pub enum Relaunch {
     /// A new session of its own.
     NewSession,
+    /// The game again, in the headset (`true`) or at the window: always a restart, since the display is made once.
+    Display(bool),
 }
 
 /// What the menu's buttons act through: pe-app's, or a test's.
@@ -238,6 +240,11 @@ pub trait MenuHost: Send {
     fn hidden(&self) -> Option<crate::hidden::Hidden> {
         None
     }
+    /// How the game starts and what of it can be changed (crate::launch): the headset or the desktop, the VR program, the
+    /// game's sound, the logs folder and agent access. `None`: nothing of it to change here.
+    fn launch(&self) -> Option<crate::launch::Launch> {
+        None
+    }
     /// The dashes' poses for others (crate::dash_pose): the menu sets this player's open dash and draws the blank
     /// outline of each other player's. `None`: a session no one else sees.
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
@@ -290,6 +297,18 @@ pub mod id {
     pub const SECTION: u32 = 40;
     pub const MIC: u32 = 49;
     pub const WRIST: u32 = 100;
+    /// How the game starts (crate::launch): restart on the other display, the game's sound, the logs folder and agent
+    /// access.
+    pub const RESTART: u32 = 110;
+    pub const SOUND_DOWN: u32 = 111;
+    pub const SOUND_UP: u32 = 112;
+    pub const SOUND_SWITCH: u32 = 113;
+    pub const LOGS: u32 = 114;
+    pub const AGENTS: u32 = 115;
+    /// Settings: open the page with these controls.
+    pub const START: u32 = 116;
+    /// The VR program: the system's default, then one for each on this PC (`launch::MAX_PROGRAMS`).
+    pub const RUNTIME: u32 = 120;
 }
 
 /// The menu: whether it is open, its panels, and its last message.
@@ -303,6 +322,8 @@ pub struct Menu {
     section: Section,
     /// Settings shows its Debug views page (the debug switches) instead of its own.
     debug_page: bool,
+    /// Settings shows its Start and sound page (crate::launch) instead of its own.
+    start_page: bool,
     /// Where the player last put the dash, from their head ([`Gnomon::rel_of`]); `None`: the arrangement's default.
     rel: Option<DVec3>,
     /// A pointer holding the gnomon's tip, and how far along its ray it took it.
@@ -480,6 +501,14 @@ fn button_name(b: u32) -> String {
         id::VOICE_DOWN => "Voices quieter".into(),
         id::VOICE_UP => "Voices louder".into(),
         id::DEBUG => "Debug views".into(),
+        id::START => "Start and sound".into(),
+        id::RESTART => "Restart on the other display".into(),
+        id::SOUND_DOWN => "Game sound quieter".into(),
+        id::SOUND_UP => "Game sound louder".into(),
+        id::SOUND_SWITCH => "Game sound".into(),
+        id::LOGS => "Open the logs folder".into(),
+        id::AGENTS => "Agent access".into(),
+        b if crate::launch::is_runtime(b) => format!("VR program {}", b - id::RUNTIME),
         id::SETTINGS_BACK => "Back to Settings".into(),
         b if (id::RESIM..id::RESIM + crate::resimview::Part::ALL.len() as u32).contains(&b) => {
             crate::resimview::Part::ALL[(b - id::RESIM) as usize].name().into()
@@ -503,6 +532,7 @@ impl Menu {
             dash: None,
             section: Section::Sessions,
             debug_page: false,
+            start_page: false,
             rel: None,
             drag: None,
             wrist: None,
@@ -811,15 +841,29 @@ impl Menu {
                         Button::new(id::RESIM + i as u32, format!("{}: {state}", p.name()))
                     }));
                     buttons.push(Button::new(id::SETTINGS_BACK, "Back to Settings"));
+                } else if let Some(l) = self.host.launch().filter(|_| self.start_page) {
+                    buttons.clear();
+                    lines.clear();
+                    for g in [l.display(), l.sound(), l.system()] {
+                        lines.extend(g.lines);
+                        buttons.extend(g.buttons);
+                    }
+                    buttons.push(Button::new(id::SETTINGS_BACK, "Back to Settings"));
                 } else {
+                    if self.host.launch().is_some() {
+                        buttons.push(Button::new(id::START, "Start and sound"));
+                    }
                     buttons.push(Button::new(id::DEBUG, "Debug views"));
                     lines.push("Settings will be here: comfort, controls, graphics".into());
                 }
                 PanelSpec { left: false, title: None, buttons, lines }
             }
         };
-        spec.title =
-            Some(if s == Section::Settings && self.debug_page { "Debug views".into() } else { s.name().into() });
+        spec.title = Some(match s {
+            Section::Settings if self.debug_page => "Debug views".into(),
+            Section::Settings if self.start_page => "Start and sound".into(),
+            _ => s.name().into(),
+        });
         self.confirming(&mut spec.buttons, now_unix);
         if self.leaving {
             spec.buttons.iter_mut().for_each(|x| x.enabled = false);
@@ -836,7 +880,11 @@ impl Menu {
             && now_unix <= until
             && let Some(x) = b.iter_mut().find(|x| x.id == c)
         {
-            x.label = if c == id::QUIT { "Press again to quit".into() } else { "Press again to join".into() };
+            x.label = match c {
+                id::QUIT => "Press again to quit".into(),
+                id::RESTART => "Press again to restart".into(),
+                _ => "Press again to join".into(),
+            };
         }
     }
 
@@ -1095,14 +1143,31 @@ impl Menu {
                 let part = crate::resimview::Part::ALL[(b - id::RESIM) as usize];
                 Some(crate::resimview::set_shown(part, !crate::resimview::shown(part)))
             }
-            id::DEBUG | id::SETTINGS_BACK => {
+            id::RESTART => self.host.launch().map(|l| {
+                let to = !l.headset();
+                let place = if to { "in VR" } else { "on the desktop" };
+                if confirmed {
+                    self.leaving = true;
+                    self.host.relaunch(Relaunch::Display(to));
+                    format!("Restarting {place}…")
+                } else {
+                    self.confirm = Some((b, now + CONFIRM_S));
+                    format!("Restart the game {place}? You leave this domain.")
+                }
+            }),
+            b if (id::SOUND_DOWN..=id::AGENTS).contains(&b) || crate::launch::is_runtime(b) => {
+                self.host.launch().and_then(|l| l.press(b))
+            }
+            id::DEBUG | id::START | id::SETTINGS_BACK => {
                 self.debug_page = b == id::DEBUG;
+                self.start_page = b == id::START;
                 self.message = None;
                 None
             }
             b if (id::SECTION..id::SECTION + Section::ALL.len() as u32).contains(&b) => {
                 self.section = Section::ALL[(b - id::SECTION) as usize];
                 self.debug_page = false;
+                self.start_page = false;
                 self.message = None;
                 self.people_page.clear();
                 None
@@ -1182,6 +1247,9 @@ impl Menu {
 
 impl Ui for Menu {
     fn frame(&mut self, input: &UiInput) -> UiOutput {
+        if let Some(l) = self.host.launch() {
+            l.drew();
+        }
         if input.toggled {
             self.toggle();
         }
@@ -1475,6 +1543,8 @@ pub struct AppHost {
     settings: Option<crate::settings::Settings>,
     /// Whose pictures, sounds and files this player hides (crate::hidden).
     hidden: Option<crate::hidden::Hidden>,
+    /// How the game starts (crate::launch).
+    launch: Option<crate::launch::Launch>,
     /// The dashes' poses for others (crate::dash_pose).
     dash_poses: Option<crate::dash_pose::DashPoses>,
     /// A standing desync (crate::desync_choice).
@@ -1491,6 +1561,7 @@ impl AppHost {
             browser: None,
             settings: None,
             hidden: None,
+            launch: None,
             dash_poses: None,
             desync_choice: None,
         }
@@ -1526,6 +1597,12 @@ impl AppHost {
     /// People hides a person's pictures, sounds and files through `hidden`, which what draws and plays them reads.
     pub fn with_hidden(mut self, hidden: crate::hidden::Hidden) -> AppHost {
         self.hidden = Some(hidden);
+        self
+    }
+
+    /// Settings has the start controls, on `launch`.
+    pub fn with_launch(mut self, launch: crate::launch::Launch) -> AppHost {
+        self.launch = Some(launch);
         self
     }
 
@@ -1574,16 +1651,13 @@ impl MenuHost for AppHost {
     }
 
     fn relaunch(&mut self, r: Relaunch) {
-        if let Some(asker) = &self.sessions {
-            let want = match r {
-                Relaunch::NewSession => crate::session::Want::New,
-            };
-            if !asker.ask(want) {
+        if let (Some(asker), Relaunch::NewSession) = (&self.sessions, &r) {
+            if !asker.ask(crate::session::Want::New) {
                 crate::err!("menu: the session manager has ended");
             }
             return;
         }
-        ask_relaunch(&r);
+        ask_relaunch(&r, self.launch.as_ref().is_none_or(|l| !l.agents_off()));
         self.quit.request_from_app("the menu: restarting");
     }
 
@@ -1601,6 +1675,10 @@ impl MenuHost for AppHost {
 
     fn hidden(&self) -> Option<crate::hidden::Hidden> {
         self.hidden.clone()
+    }
+
+    fn launch(&self) -> Option<crate::launch::Launch> {
+        self.launch.clone()
     }
 
     fn dash_poses(&self) -> Option<crate::dash_pose::DashPoses> {
@@ -1756,17 +1834,19 @@ static RELAUNCH: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(N
 pub const RELAUNCHED: &str = "PE_RELAUNCHED";
 pub const RELAUNCH_PORT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Remember to start pe-app again as `r` asks, once this run has ended.
-pub fn ask_relaunch(r: &Relaunch) {
+/// Remember to start pe-app again as `r` asks, once this run has ended; without its agent options unless `agents`.
+pub fn ask_relaunch(r: &Relaunch, agents: bool) {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let args = relaunch_args(std::env::args().skip(1), r, stamp);
+    let args = relaunch_args(std::env::args().skip(1), r, agents, stamp);
     *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(args);
 }
 
 /// This run's arguments for the next: the session flags (`--open`, `--alone`, `--join <address>`) replaced by `r`'s,
 /// and `--log`'s file renamed with `-r<stamp>` (a log is never overwritten). The rest is kept. Everything from
-/// `--agent` on is the agent's command (@api-eng's 1), so it is copied through as it was, after the session flags.
-pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u64) -> Vec<String> {
+/// `--agent` on is the agent's command (@api-eng's 1), so it is copied through as it was, after the session flags. A
+/// change of display replaces the display's flags too, by `--vr-auto` or `--window`. Without `agents` (the player turned
+/// agent access off, crate::launch) the options that let agents in are left out, the agent's command with them.
+pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, agents: bool, stamp: u64) -> Vec<String> {
     let mut out = Vec::new();
     let mut agent = Vec::new();
     let mut it = args;
@@ -1775,8 +1855,16 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u6
             "--agent" => {
                 agent.push(a);
                 agent.extend(it.by_ref());
+                if !agents {
+                    agent.clear();
+                }
             }
             "--open" | "--alone" => {}
+            "--mcp-http" | "--mcp-pipe" if !agents => {}
+            "--agent-name" if !agents => {
+                it.next();
+            }
+            "--vr" | "--vr-auto" | "--window" if matches!(r, Relaunch::Display(_)) => {}
             "--join" => {
                 it.next();
             }
@@ -1791,6 +1879,10 @@ pub fn relaunch_args(args: impl Iterator<Item = String>, r: &Relaunch, stamp: u6
     }
     match r {
         Relaunch::NewSession => out.push("--open".into()),
+        Relaunch::Display(vr) => {
+            out.push(if *vr { "--vr-auto" } else { "--window" }.into());
+            out.push("--open".into());
+        }
     }
     out.extend(agent);
     out
@@ -2100,6 +2192,59 @@ mod tests {
         m.press(Section::People.node());
         m.press(Section::Settings.node());
         assert_eq!(ids(&m), main, "a section change closes Debug views");
+    }
+
+    /// Restart asks first, then ends this run for one on the other display: the display's options change, the rest of the
+    /// line stays. A host with nothing to change shows no page for it.
+    #[test]
+    fn restart_asks_first_and_starts_on_the_other_display() {
+        struct Starts(std::sync::mpsc::Sender<Relaunch>, crate::launch::Launch);
+        impl MenuHost for Starts {
+            fn paste_in(&mut self, _: &str) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn relaunch(&mut self, r: Relaunch) {
+                let _ = self.0.send(r);
+            }
+            fn quit(&mut self) {}
+            fn log(&mut self, _: &str) {}
+            fn unix_now(&self) -> u64 {
+                1_000
+            }
+            fn launch(&self) -> Option<crate::launch::Launch> {
+                Some(self.1.clone())
+            }
+        }
+        let launch = crate::launch::Launch::new(crate::launch::Started {
+            settings: crate::settings::Settings::in_memory(),
+            dir: None,
+            programs: Vec::new(),
+            default: None,
+            named: None,
+            agents: true,
+            access: Default::default(),
+            sound: true,
+        });
+        launch.set_headset(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Menu::new(Role::Opener, Box::new(Starts(tx, launch)));
+        m.press(Section::Settings.node());
+        m.press(id::START);
+        let restart = |m: &Menu| m.page(1_000).buttons.iter().find(|b| b.id == id::RESTART).unwrap().label.clone();
+        assert_eq!(restart(&m), "Restart on the desktop");
+        m.press(id::RESTART);
+        assert_eq!(restart(&m), "Press again to restart");
+        assert!(rx.try_recv().is_err(), "it asks first");
+        m.press(id::RESTART);
+        assert_eq!(rx.try_recv(), Ok(Relaunch::Display(false)));
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let was = args(&["--vr", "--listen", "127.0.0.1:1", "--join", "192.0.2.1"]);
+        let line = relaunch_args(was.into_iter(), &Relaunch::Display(false), true, 7);
+        assert_eq!(line, args(&["--listen", "127.0.0.1:1", "--window", "--open"]));
+        let back = relaunch_args(line.into_iter(), &Relaunch::Display(true), true, 7);
+        assert_eq!(back, args(&["--listen", "127.0.0.1:1", "--vr-auto", "--open"]));
+        let (m, _) = opener(Ok(String::new()), true);
+        assert!(m.page_of(Section::Settings, 1_000).buttons.iter().all(|b| b.id != id::START));
     }
 
     /// The Settings page's switch for the lag readout (crate::lag): each press flips it, and its label and the
@@ -2711,14 +2856,24 @@ mod tests {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let was = args(&["--vr", "--preset", "plane", "--join", "192.168.1.20", "--log", "/l/run.log", "--alone"]);
         assert_eq!(
-            relaunch_args(was.clone().into_iter(), &Relaunch::NewSession, 7),
+            relaunch_args(was.clone().into_iter(), &Relaunch::NewSession, true, 7),
             args(&["--vr", "--preset", "plane", "--log", "/l/run-r7.log", "--open"])
         );
         // The agent's command is its own (@api-eng's 1): copied through, after the session flags.
         let with_agent = args(&["--vr", "--join", "10.0.0.2", "--agent", "python", "x.py", "--log", "a", "--open"]);
         assert_eq!(
-            relaunch_args(with_agent.into_iter(), &Relaunch::NewSession, 7),
+            relaunch_args(with_agent.into_iter(), &Relaunch::NewSession, true, 7),
             args(&["--vr", "--open", "--agent", "python", "x.py", "--log", "a", "--open"])
+        );
+        // Access the player turned off stays off (@design-reviewer): no option lets an agent in again.
+        let served = args(&["--mcp-http", "--vr", "--mcp-pipe", "--agent-name", "a", "--agent", "python", "x.py"]);
+        assert_eq!(
+            relaunch_args(served.clone().into_iter(), &Relaunch::Display(false), false, 7),
+            args(&["--window", "--open"])
+        );
+        assert_eq!(
+            relaunch_args(served.into_iter(), &Relaunch::Display(false), true, 7),
+            args(&["--mcp-http", "--mcp-pipe", "--agent-name", "a", "--window", "--open", "--agent", "python", "x.py"])
         );
         assert_eq!(renamed("trace", 9), "trace-r9");
         assert_eq!(renamed("/a/b/cuts.txt", 9), "/a/b/cuts-r9.txt");

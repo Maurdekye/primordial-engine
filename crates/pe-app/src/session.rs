@@ -26,7 +26,7 @@ use pe_replica::ScriptRunner;
 use pe_replica::logic::LogicRunner;
 use pe_seams::{FrameClock, LineId, MemberKey, MoveFeed, SimRate};
 
-use crate::api::{self, McpThread, Ports};
+use crate::api::{self, Ports};
 use crate::builds::{self, AttesterThread, Builder};
 use crate::clock::{HostClock, LocalClock};
 use crate::console::Quit;
@@ -114,6 +114,8 @@ pub struct Spec {
     pub check_replay: bool,
     /// MCP's options for this machine's member, if a transport is asked for (D4: restarted with each session).
     pub mcp: Option<McpOpts>,
+    /// The run's agent access, which starts and stops the MCP threads ([`crate::agents`]).
+    pub agents: crate::agents::Agents,
 }
 
 /// MCP's options for a member: the transports, the agent's command line and its grant.
@@ -337,7 +339,7 @@ pub struct Running {
     /// (A7; C3 (b)) The address this session joined, offered again if that domain removes this machine.
     asked: Option<(crate::address::Target, Option<MemberKey>)>,
     ports: Option<Ports>,
-    mcp: Option<McpThread>,
+    mcp: crate::agents::Slot,
     attester: Option<AttesterThread>,
     builder: Option<Arc<Builder>>,
     spawner: Option<Arc<crate::spawn::Spawner>>,
@@ -845,7 +847,7 @@ pub fn start_with(
         replies,
         asked: None,
         ports: None,
-        mcp: None,
+        mcp: Default::default(),
         attester: None,
         builder: None,
         spawner: None,
@@ -994,8 +996,8 @@ pub fn start_with(
         }
     }
     if let (Some(opts), Some(me)) = (&spec.mcp, me) {
-        match api::spawn_mcp(ports.api(), opts(me)) {
-            Ok(t) => running.mcp = Some(t),
+        match spec.agents.run(|| api::spawn_mcp(ports.api(), opts(me))) {
+            Ok(slot) => running.mcp = slot,
             Err(e) => crate::err!("pe-app: the MCP thread did not start: {e}"),
         }
     }
@@ -1412,7 +1414,8 @@ impl Running {
                 report.left_behind.push("pe-archive");
             }
         }
-        if let Some(m) = self.mcp.take() {
+        let mcp = self.mcp.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(m) = mcp {
             match m.stop_within(MCP_STOP) {
                 Some(Ok(exited)) => crate::out!("mcp: stopped; the agent {exited:?}"),
                 Some(Err(e)) => crate::err!("mcp: {e}"),
@@ -3051,6 +3054,7 @@ mod tests {
             input_delay: 0,
             check_replay: false,
             mcp: None,
+            agents: Default::default(),
         }
     }
 
@@ -3451,6 +3455,14 @@ mod tests {
         let b = start(&spec, &kept, &Start::Open, &AtomicBool::new(false), 1).expect("the game starts all the same");
         assert_eq!(b.label, crate::mydomain::COURTYARD);
         assert!(b.home.is_none() && b.is_home && b.serve.is_none(), "unsaved, unbrowsed, in the home's place");
+        let world = b.ports.as_ref().expect("its ports").shared.wait_newer(0, Duration::ZERO).1;
+        assert!(world.private(), "nobody joins it uninvited");
+        let level = b.access.as_ref().expect("its access").own_reach();
+        assert_eq!(
+            level,
+            Some(pe_world::components::Reach::Lan),
+            "nor from the Internet, whatever was chosen elsewhere"
+        );
         let page = b.my_domain.clone().expect("My Domain's service");
         assert!(!page.page().in_safe && !page.is_home(), "Enter is on: it tries the home again");
         assert_eq!(page.act(crate::mydomain::Act::AddBuiltin(0), None), crate::mydomain::COURTYARD_NO_WRITES);

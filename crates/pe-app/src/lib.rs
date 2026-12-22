@@ -21,6 +21,7 @@
 pub mod address;
 #[cfg(test)]
 mod agent_demo;
+pub mod agents;
 pub mod ambience;
 pub mod api;
 pub mod archive;
@@ -56,6 +57,7 @@ pub mod invite;
 pub mod join;
 pub mod kick;
 pub mod lag;
+pub mod launch;
 pub mod leave;
 pub mod local;
 pub mod local_scripts;

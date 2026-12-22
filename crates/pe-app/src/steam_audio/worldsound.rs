@@ -122,17 +122,35 @@ impl Tap {
 pub(crate) struct WorldBus {
     pcm: Consumer,
     veil: Arc<AtomicU32>,
-    /// The `sound.volume` setting, as f32 bits.
+    /// The game's sound level (`pe_app::launch::sound_gain`), as f32 bits.
     volume: Arc<AtomicU32>,
     buf: [f32; BLOCK * 2],
     /// The gain the last block ended at, so a change ramps over a block instead of clicking.
     gain: f32,
+    /// The level the last block of the other sounds ended at ([`WorldBus::level`]).
+    others: f32,
     /// Blocks the ring came up short, once it first delivered (the thread logs them: a crackle's reason).
     underflow_blocks: Arc<AtomicU64>,
     started: bool,
 }
 
 impl WorldBus {
+    /// Brings the block's other game sounds (the collisions) to the game's sound level, before this bus adds its own at
+    /// that level. A change ramps over the block, as this bus's does.
+    pub(crate) fn level(&mut self, stereo: &mut [f32; BLOCK * 2]) {
+        let target = f32::from_bits(self.volume.load(Ordering::Relaxed));
+        let (from, step) = (self.others, (target - self.others) / BLOCK as f32);
+        self.others = target;
+        if from == 1.0 && target == 1.0 {
+            return;
+        }
+        for i in 0..BLOCK {
+            let g = from + step * (i + 1) as f32;
+            stereo[i] *= g;
+            stereo[BLOCK + i] *= g;
+        }
+    }
+
     /// Adds one block into `stereo` (planar: left then right, BLOCK each). The ring's samples are at their mixed
     /// level; the bus puts them after the master gain (coordinator ruling e), times the reveal and the volume.
     pub(crate) fn render(&mut self, stereo: &mut [f32; BLOCK * 2]) {
@@ -205,6 +223,7 @@ pub(crate) fn bus(tap: Tap, listener: Listener) -> (WorldBus, WorldSink) {
         volume: volume.clone(),
         buf: [0.0; BLOCK * 2],
         gain: 0.0,
+        others: 1.0,
         underflow_blocks: underflow_blocks.clone(),
         started: false,
     };
@@ -337,8 +356,7 @@ impl Renderer {
             let generation = s.generation();
             if generation != self.seen {
                 self.seen = generation;
-                let v = s.get_int("sound.volume").unwrap_or(100) as f32 / 100.0;
-                self.sink.volume.store(v.to_bits(), Ordering::Relaxed);
+                self.sink.volume.store(pe_app::launch::sound_gain(s).to_bits(), Ordering::Relaxed);
             }
         }
         if let Ok(list) = self.sink.tap.sources.lock() {
@@ -549,6 +567,26 @@ mod tests {
         }
         r.tick();
         assert!(r.voices.is_empty());
+    }
+
+    /// The game's sound setting covers the other game sounds too: off brings a block down to silence without a step, and
+    /// the next is silent; at 100 % they are untouched.
+    #[test]
+    fn turning_the_games_sound_off_silences_the_other_sounds() {
+        let (mut bus, sink) = bus(Tap::default(), Listener::default());
+        let settings = Settings::in_memory();
+        let mut r = Renderer::new(sink, Some(settings.clone()), no_blobs());
+        r.tick();
+        let mut stereo = [0.5; BLOCK * 2];
+        bus.level(&mut stereo);
+        assert!(stereo.iter().all(|&x| x == 0.5));
+        settings.set(pe_app::launch::SOUND_ON, pe_app::settings::SettingValue::Bool(false)).unwrap();
+        r.tick();
+        bus.level(&mut stereo);
+        assert!(stereo[0] > 0.49 && stereo[BLOCK - 1].abs() < 1e-6 && stereo[2 * BLOCK - 1].abs() < 1e-6, "ramped");
+        stereo = [0.5; BLOCK * 2];
+        bus.level(&mut stereo);
+        assert!(stereo.iter().all(|&x| x == 0.0));
     }
 
     /// A source beyond 1.5 times its radius is skipped, not rendered, and fades in from silence when the listener

@@ -69,7 +69,7 @@ use pe_render::window::{DesktopConfig, DesktopReport, EffectSink, run_desktop};
 use pe_seams::world_api::{MemberId, Producer, ProducerKind};
 use pe_seams::{Frame, MemberKey, RigPose, SimRate};
 use pe_xr::guard::Guard;
-use pe_xr::loader::SystemDiscovery;
+use pe_xr::loader::{Discovery, FixedManifest, SystemDiscovery};
 use pe_xr::locomotion::MoveRing;
 use pe_xr::ring::{DEFAULT_WINDOW_NS, HandRing};
 
@@ -104,6 +104,8 @@ struct MenuSeed {
     /// listed on the LAN.
     data_dir: std::path::PathBuf,
     me: pe_seams::MemberKey,
+    /// How the game starts, for Settings (pe_app::launch).
+    launch: pe_app::launch::Launch,
     /// The local settings store while voice runs: the dash's mic switch, People and voice volume write it.
     settings: Option<pe_app::settings::Settings>,
 }
@@ -115,7 +117,8 @@ impl MenuSeed {
             .with_link_notes(self.link_notes)
             .with_hidden(hidden())
             .with_dash_poses(self.dash_poses)
-            .with_desync_choice(self.desync_choice);
+            .with_desync_choice(self.desync_choice)
+            .with_launch(self.launch);
         let host = match self.settings {
             Some(s) => host.with_settings(s),
             None => host,
@@ -227,6 +230,8 @@ struct Options {
     vr: bool,
     /// `--vr`, not the launchers' `--vr-auto`: a joiner keeps trying VR even while no runtime is registered.
     vr_asked: bool,
+    /// `--window`: the desktop, without looking for a headset, which a player's run does first (pe_app::launch).
+    window: bool,
     /// No window and no VR (app.md 4): the main thread waits for `--seconds` or the console's quit.
     headless: bool,
     run_for: Option<Duration>,
@@ -284,6 +289,7 @@ fn options() -> Options {
     let mut o = Options {
         vr: false,
         vr_asked: false,
+        window: false,
         headless: false,
         hands: None,
         run_for: None,
@@ -313,6 +319,7 @@ fn options() -> Options {
         match a.as_str() {
             "--vr" => (o.vr, o.vr_asked) = (true, true),
             "--vr-auto" => o.vr = true,
+            "--window" => o.window = true,
             "--headless" => o.headless = true,
             "--open" => o.shared = Some(Shared::Open),
             "--alone" => o.alone = true,
@@ -447,7 +454,13 @@ fn presenter(
 /// A debug build also takes `panic`, which panics this thread: the test of `--log`'s panic path (tests/console_log.rs).
 /// The console's lines, on a thread of its own, for the whole run. A reply code goes to the current opener session's
 /// admission (the hidden fallback); `new`, `join <address>`, `enter <address>` and `cancel` ask the session manager (D6), once it runs.
-fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::Asker>>, data: std::path::PathBuf) {
+fn read_console(
+    replay: bool,
+    quit: Arc<Quit>,
+    sessions: Arc<OnceLock<session::Asker>>,
+    launch: pe_app::launch::Launch,
+    data: std::path::PathBuf,
+) {
     let read = move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let line = line.trim();
@@ -464,7 +477,7 @@ fn read_console(replay: bool, quit: Arc<Quit>, sessions: Arc<OnceLock<session::A
             // Undocumented: the menu's New session from the console, for the no-orphan check of a relaunch and a
             // relaunch of a relaunch without a menu press (@coordinator-opus; app.md 4.1).
             if line == "relaunch" {
-                pe_app::menu::ask_relaunch(&pe_app::menu::Relaunch::NewSession);
+                pe_app::menu::ask_relaunch(&pe_app::menu::Relaunch::NewSession, !launch.agents_off());
                 quit.request_from_app("the console: restarting");
                 continue;
             }
@@ -714,8 +727,8 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// The player's local settings (pe_app::settings), one store for the run: voice, the dash's voice controls, world sound,
-/// and whose media is hidden.
+/// The player's local settings (pe_app::settings), one store for the run: how the game starts
+/// (pe_app::launch), voice, the dash's voice controls, world sound, and whose media is hidden.
 fn settings() -> &'static pe_app::settings::Settings {
     static SETTINGS: OnceLock<pe_app::settings::Settings> = OnceLock::new();
     SETTINGS.get_or_init(load_settings)
@@ -758,6 +771,17 @@ fn main() {
     if options.shared.is_none() && !options.alone && !options.headless {
         options.shared = Some(Shared::Open);
     }
+    if options.window && (options.vr || options.headless) {
+        fail("--window excludes --vr, --vr-auto and --headless");
+    }
+    // A player's run, not a test's or a tool's: it uses a headset if one is ready, keeps a log, and takes the menu's
+    // choices (pe_app::launch).
+    let player = !options.headless && !options.alone;
+    options.vr |= player && !options.window;
+    // `PE_XR_REAL=0` keeps our own tools and test runs out of the headset of a PC someone may be using: the window
+    // opens at once and says why, and nothing is tried again (pe-xr's guard; @coordinator-opus).
+    let vr_refused = if options.vr { Guard::from_env(true).check().err() } else { None };
+    options.vr &= vr_refused.is_none();
     // The run's log (`--log`, pe-app's `log`), before anything else prints: it never overwrites a file. pe-xr's,
     // pe-mcp's and Box3D's lines come through it too, with or without a log. Neither starts a thread.
     if let Some(path) = &options.log {
@@ -770,6 +794,12 @@ fn main() {
             fail(&format!("the log {} can't be opened: {why}", path.display()));
         }
         pe_app::log::install_panic_hook();
+    } else if player {
+        let data = pe_app::settings::default_settings_path();
+        match data.and_then(|p| pe_app::launch::open_own_log(p.parent().unwrap_or(&p))) {
+            Ok(()) => pe_app::log::install_panic_hook(),
+            Err(e) => pe_app::err!("pe-app: this run keeps no log: {e}"),
+        }
     }
     pe_xr::diag::set_sink(pe_app::log::err_line);
     pe_mcp::host::set_line_sink(pe_app::log::err_line);
@@ -860,6 +890,9 @@ fn main() {
     let rate = SimRate::DEFAULT;
     let host = clock::shared();
     let slot = Arc::new(FrameSlot::new());
+    if player && !options.mcp_pipe {
+        options.mcp_http |= settings().get_bool(pe_app::launch::AGENTS).unwrap_or(pe_app::launch::AGENTS_BY_DEFAULT);
+    }
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
     let mut audio_trial = steam_audio::AudioTrial::from_env(headless);
     #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -889,6 +922,24 @@ fn main() {
     });
     #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
     let voice_attach = None;
+    #[cfg(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let sound = _world_sound.is_some();
+    #[cfg(not(all(feature = "steam-audio-trial", target_arch = "x86_64", any(windows, target_os = "linux"))))]
+    let sound = false;
+    let agents = pe_app::agents::Agents::default();
+    // The VR programs on this PC, for the menu's choice: read, none opened.
+    let vr_programs = if player { pe_xr::loader::installed() } else { Default::default() };
+    let program = |m: pe_xr::loader::Manifest| pe_app::launch::Program { name: m.name, manifest: m.path };
+    let launch = pe_app::launch::Launch::new(pe_app::launch::Started {
+        dir: pe_app::settings::default_settings_path().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)),
+        programs: vr_programs.runtimes.into_iter().take(pe_app::launch::MAX_PROGRAMS).map(program).collect(),
+        default: vr_programs.default,
+        named: std::env::var_os("XR_RUNTIME_JSON").map(Into::into),
+        agents: options.mcp_pipe || options.mcp_http,
+        access: agents.clone(),
+        sound,
+        settings: settings().clone(),
+    });
     // The local player's hands (app.md 3, step 2): VR's ring while an XR session runs, the desktop hand otherwise.
     let ring = Arc::new(HandRing::new(DEFAULT_WINDOW_NS, VR_PERIOD_NS));
     // The simulation reads hands only up to the newest sample (shown.rs), so pe-xr extrapolates past it for at most
@@ -915,6 +966,10 @@ fn main() {
     let display_lead = Arc::new(pe_app::shown::DisplayLead::default());
     // The window's status line (render.md 8.1): a joiner's "Joining: catching up…", and a swap's steps.
     let status = Arc::new(StatusLine::default());
+    if let Some(r) = vr_refused {
+        pe_app::err!("pe-app: {r}; the desktop instead");
+        status.note(r.reason, NO_VR_NOTE);
+    }
     let fog = Arc::new(pe_render::fog::Fog::default());
     // pe-api's ports (app.md 3.1) whenever the replica is pe-world's and this machine has a member: the build thread
     // submits its attestations through their edit queue (@engine-architect). The MCP thread only when a
@@ -1001,6 +1056,7 @@ fn main() {
         input_delay: options.input_delay,
         check_replay: options.check_replay,
         mcp,
+        agents: agents.clone(),
     };
     let replies: session::Replies = Arc::new(Mutex::new(None));
     // The menu's note about a member's link (app.md 4.1): it dropped, or it closed and New session makes a new invite.
@@ -1034,7 +1090,7 @@ fn main() {
     // The console from now (@coordinator-opus): `quit` ends a joiner that is still waiting.
     let sessions: Arc<OnceLock<session::Asker>> = Arc::new(OnceLock::new());
     let data = identity.parent().map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
-    read_console(options.check_replay, console.clone(), sessions.clone(), data);
+    read_console(options.check_replay, console.clone(), sessions.clone(), launch.clone(), data);
     // The first session (D9, @coordinator-opus): a headless `--join` joins before anything else, and a
     // failure ends the run with exit code 2, as the scripts expect. In VR or a window, `--join` opens a session of
     // this machine's own first and joins in-game, so the display starts at once and the menu shows the join.
@@ -1083,6 +1139,7 @@ fn main() {
         desync_choice: desync_choice.clone(),
         data_dir: data_dir.clone(),
         me: pe_seams::MemberKey(pe_net_crypto::identity::Identity::from_seed(&seed).public()),
+        launch: launch.clone(),
         settings: voice_settings.clone(),
     });
 
@@ -1153,6 +1210,14 @@ fn main() {
         let mut tries = 0;
         // `--vr`, or VR ran and ended: a headset that drops off WiVRn takes its registration with it, and comes back.
         let mut keep_trying = options.vr_asked;
+        // The VR program the player chose goes first; if it doesn't open, the PC's own default is tried as if nothing
+        // had been chosen (pe_app::launch). One that only found no headset is tried again first at a joiner's next round.
+        let mut default_next = false;
+        let (mut chosen, dropped) = launch.take_chosen();
+        if let Some(line) = dropped {
+            pe_app::err!("vr: {line}");
+            status.note(line, NO_VR_NOTE);
+        }
         loop {
             let drawing = vr::Drawing {
                 presenter: presenter(
@@ -1181,8 +1246,18 @@ fn main() {
                 moves: Some(vr_moves.clone()),
             };
             let mut may_start_later = true;
-            let why = match vr::start(&SystemDiscovery, &guard, ring.clone(), vr_moves.clone(), slot.clone(), drawing) {
+            let using = chosen.clone().filter(|_| !std::mem::take(&mut default_next));
+            if using.is_some() {
+                launch.trying();
+            }
+            let discovery: Box<dyn Discovery> = match &using {
+                Some(m) => Box::new(FixedManifest(m.clone())),
+                None => Box::new(SystemDiscovery),
+            };
+            let opened = vr::start(&*discovery, &guard, ring.clone(), vr_moves.clone(), slot.clone(), drawing);
+            let why = match opened {
                 Ok(xr) => {
+                    launch.set_headset(true);
                     keep_trying = true;
                     // TODO(pe-render): in VR mode the main thread pumps a window's events and input, the desktop
                     // window draws on the XR device while the session is idle or stopping (xr.md 3.1), and the XR
@@ -1191,6 +1266,8 @@ fn main() {
                     // retry below is the friend test's stand-in).
                     let waited = wait_vr(&xr, run_for.map(|d| started + d), &console);
                     pe_app::out!("vr: {waited:?}; at its end {:?}", xr.stop());
+                    launch.set_headset(false);
+                    launch.opened();
                     match report.lock().ok().and_then(|mut r| r.take()) {
                         Some(r) => {
                             pe_app::out!("vr display lead (ms): {:?}", r.lead_ms);
@@ -1209,6 +1286,20 @@ fn main() {
                     "the VR session ended".to_string()
                 }
                 Err(why) => {
+                    if let Some(m) = using {
+                        let absent = matches!(why, vr::NotStarted::NotOpened(pe_xr::open::NotOpened::HeadsetAbsent));
+                        default_next = !pe_xr::loader::is_default(&m);
+                        let line = launch.chosen_failed(&m, absent, default_next);
+                        pe_app::err!("vr: {line} ({why})");
+                        status.note(line, NO_VR_NOTE);
+                        if !absent {
+                            chosen = None;
+                        }
+                        if default_next {
+                            continue;
+                        }
+                    }
+                    launch.opened();
                     may_start_later = why.may_start_later();
                     why.to_string()
                 }
@@ -1420,7 +1511,7 @@ fn preset_refusal(preset: Option<pe_world::preset::Preset>, headless: bool) -> O
 
 fn usage() -> ! {
     fail(
-        "usage: pe-app [--vr | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
+        "usage: pe-app [--vr | --window | --headless] [--seconds <n>] [--open | --join <invite>] [--listen <addr>] \
          [--alone] [--advertise <addr>]... [--identity <path>] [--drawn-time present:<ms>|a:<ms>|b:<ms>] [--simulate-ahead on|off] [--display-delay <ms>] [--input-delay <0-5>] [--safe-mode] [--mcp-pipe] \
          [--mcp-http] [--arm-fault | --inject-fault-at <frame>] [--slow-frame <ms>] [--check-replay] [--hands <routine|file>] [--log <file>] \
          [--agent-name <name>] [--agent <command> <args>...]",

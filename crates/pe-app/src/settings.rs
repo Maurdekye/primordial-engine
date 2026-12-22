@@ -84,6 +84,12 @@ const KEYS: &[(&str, Kind)] = &[
     // The world's sounds (world-model.md 3.2 `Sound`: the home's dawn ambience among them), in percent: this player's
     // own level, never the world's mute.
     ("sound.volume", Kind::Int { default: 100, min: 0, max: 200 }),
+    // The game's own sounds, off and on (crate::launch): the volume is kept while they are off.
+    (crate::launch::SOUND_ON, Kind::Bool(true)),
+    // How the game starts (crate::launch), read at the next start: whether an AI agent on this PC may connect, and the
+    // VR program's OpenXR manifest; empty means the PC's own default.
+    (crate::launch::AGENTS, Kind::Bool(crate::launch::AGENTS_BY_DEFAULT)),
+    (crate::launch::RUNTIME, Kind::Text),
     // Microphone gain before the encoder, in dB.
     ("voice.mic_gain_db", Kind::Int { default: 0, min: -20, max: 20 }),
     // Automatic gain control on the mic: a quiet speaker is brought up to a common level, a loud one down.

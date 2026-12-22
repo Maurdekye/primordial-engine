@@ -42,7 +42,8 @@ the session." in this window and in VR. In the test course, the spawn panel
 beside the menu makes boxes, spheres, capsules and stacks.
 
 To have a friend in your home, go there, switch **Private** off (menu, **Domains**, **Access**), let them join, and switch
-it on again. They stay invited.
+it on again. They stay invited. Your home
+takes only players on your own networks (Tailscale counts), unless you set **Network** to Anyone there.
 
 > **New domains are open to anyone on the internet.** The test course, the tower game and any other domain you open can
 > be joined by anyone who can reach this PC's address, without asking you. A visitor has the same rights as you there.
@@ -72,6 +73,14 @@ window stays until the last run ends.
 
 Other ways: `-Window` (the desktop window, no VR), `-Headless` (no window, a check), `-Join <address>` (join
 someone else's session at that address, an IP or a name). Any other pe-app option passes through.
+
+The same menu page restarts the game in VR or on the desktop, picks the VR program (SteamVR, Virtual Desktop and so
+on) for the next start, sets the game's sound, and opens the logs folder.
+
+**An AI agent in the game:** agent access starts switched off. Turn it on in the menu, under Settings (Configuration in
+the new menu), then start the game again. The endpoint and its token are then in `friend-test/mcp.json` beside the
+identity file, for programs on this machine only. Other players can name objects in ways your agent might read as
+instructions, so turn it on only while you use it.
 
 ## Known limits
 

@@ -2338,6 +2338,28 @@ signature frames …", or the first signature frame whose root differs, or why i
   input, or from the menu's Paste reply (4.1).
 - B: `pe-app --join <invite> --advertise <B's address>:4433`. It prints its reply code for A, then joins.
 
+**How a player's run starts** (crate::launch; the user, 2026-12-22: "All five in v0.3.0"). A player's run is one without
+`--headless` or `--alone`. The menu changes what follows, on Settings' Start and sound page:
+- **Display:** it opens VR if a headset is ready, else the window; `--window` goes to the window at once. The menu's
+  Restart ends the run and starts it on the other display (`Relaunch::Display`), asking first.
+- **The VR program** (`vr.runtime`, an OpenXR manifest; empty is the PC's own default). The menu lists the runtimes that
+  are there (pe-xr's `loader::installed`). The chosen one is opened first at the next start; if it doesn't open, the
+  default is tried as if nothing had been chosen, then the window, and the status line says so. The file
+  `vr-program.trying` beside the settings stands from before it opens until a few frames are drawn, or until the
+  default's try after it has ended too: if it is still there at a start, the game ended or was ended meanwhile, and the
+  choice goes back to the default. `XR_RUNTIME_JSON` beats the setting.
+- **The game's sound** (`sound.volume`, `sound.on`): the world's sounds and the collisions, not the voices, at once.
+- **Logs:** without `--log`, a player's run keeps one in `logs/` in the data folder, the newest 30. The menu opens the
+  folder this run's log is in.
+- **Agent access** (`game.agents`, off by default; crate::agents): on, the next start serves MCP over loopback HTTP, as
+  `--mcp-http` does. Off counts at once, however it was turned on: every session's MCP thread ends, its tokens are
+  revoked, nothing listens, and no later session of the run starts one. An edit an agent sent before that may still
+  land: it is an input like any other by then. A restart from the menu then leaves out `--mcp-http`, `--mcp-pipe` and
+  `--agent` with its command, so access stays off.
+
+`PE_XR_REAL=0` keeps any start out of VR, the menu's restart too, for our own tools (xr.md 10.3): the window opens at
+once and says why.
+
 In VR or in a window, `--open` is the default (option D, 4.1): `pe-app --vr` opens a session of its own. A headless
 run stays alone, and `--alone` keeps any run alone; `--alone` excludes `--open` and `--join`. A second pe-app on the
 same machine finds UDP 4433 taken and stops at once, saying so and naming `--listen`.

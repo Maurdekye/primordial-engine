@@ -1370,6 +1370,7 @@ mod tests {
             input_delay: 0,
             check_replay: false,
             mcp: None,
+            agents: Default::default(),
         };
         let pit = spec(51, pe_world::preset::Preset::BallPit { balls: 8 });
         let plane = spec(51, pe_world::preset::Preset::Plane);
