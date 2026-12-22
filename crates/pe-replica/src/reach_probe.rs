@@ -492,6 +492,17 @@ impl Observer {
         self.check
     }
 
+    /// A preview wrote `ids`, by no entry: the running replay, if any, takes them as seeds from `f` on.
+    pub(crate) fn previewed(&mut self, f: Frame, ids: impl IntoIterator<Item = ObjectId>) {
+        if self.red != Red::NoSeeds
+            && let Some(o) = self.open.as_mut()
+        {
+            let before = o.reach.len();
+            o.reach.seed(f, ids);
+            o.seeded += (o.reach.len() - before) as u64;
+        }
+    }
+
     /// A live step.
     pub(crate) fn stepped(&mut self, mut s: Step) {
         let f = s.frame;

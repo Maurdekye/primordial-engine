@@ -1650,6 +1650,11 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// The lowest stamp of the entries whose preview `set_from` marks: a rollback to a key above it never steps them
     /// ([`RerunCounts::above_preview`]). `None` where `set_from` is.
     previewed_low: Option<Frame>,
+    /// The hands and bodies previews wrote in the live history or in a kept key: a replay of only what a change reaches
+    /// takes them as seeds, since a preview differs from a re-step and is no entry of either
+    /// (@ticket:primordial-engine/re-solve-step-4-design-replay-only-what-a-change). Emptied only once no state holds a
+    /// preview ([`Self::end_previewed_ids`]); one id too many only makes a reach larger.
+    previewed_ids: BTreeSet<ObjectId>,
     /// Advances that previewed a late pose ([`Self::preview_late_poses`]).
     previewed: u64,
     /// The hands a preview wrote, each with its newest pose's stamp, the frame its span and coast end, its place, and
@@ -2293,6 +2298,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             stale_rows: None,
             set_from: None,
             previewed_low: None,
+            previewed_ids: BTreeSet::new(),
             previewed: 0,
             body_targets: BTreeMap::new(),
             root_split: [0; 3],
@@ -3719,6 +3725,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.live_transfers.retain(|f, _| *f < s);
             self.ring.drop_if(s, t, |k| k.set);
         }
+        self.end_previewed_ids();
         // (M2 F6) A recheck's job: its outcome is whether the copy's roots differ from those the live line recorded.
         let rechecking = self.recheck.as_ref().is_some_and(|r| r.armed && !r.status.done);
         // A recheck alone compares every root the copy passed and the live root at T. One whose job also carries a late
@@ -6129,6 +6136,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.derived_bytes = 0;
         self.ring.insert(c, key);
         self.ring.pin([c]);
+        self.end_previewed_ids();
         self.forget_after(c);
         // (Spread notes, @neon-reviewer's Medium) Swap records still queued are the replaced history's: below `c`
         // nothing is this member's to tell any more (`notes_from`), and above it the import's line steps again. None is
@@ -9400,9 +9408,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let states = self.observed_states();
             if let Some(o) = self.reach.as_deref_mut() {
                 o.rolled_back(k, reached, active, start, replaced_end);
+                o.previewed(k, self.previewed_ids.iter().copied());
                 o.restored(k, states);
             }
         }
+        self.end_previewed_ids();
         // The cap at a roll-back (@fable-reviewer): a running job may have read frames at or past k, which the live
         // line no longer has stepped, so a change there may now be withheld. As for a change reported at k: re-fed from
         // k, the job forgetting what it was fed there (@neon-reviewer: else it steps those sets and parks a stale swap),
@@ -9553,6 +9563,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let next = self.frame;
         let from = held.max(self.floor_frame());
         let mut low: Option<Frame> = None;
+        let mut wrote = BTreeSet::new();
         for f in from.0..next.0 {
             let f = Frame(f);
             let Some(all) = source.entries_at(f) else { continue };
@@ -9561,17 +9572,36 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 if stepped.is_some_and(|ids| ids.contains(&e.id())) {
                     continue;
                 }
-                if self.world.preview_move(f, next, e).is_some() {
+                if let Some(body) = self.world.preview_move(f, next, e) {
                     low = Some(low.map_or(f, |l| l.min(f)));
+                    wrote.insert(body);
                 }
             }
         }
-        self.note_preview(next, low);
+        self.note_preview(next, low, &wrote);
     }
 
-    /// An advance's preview wrote entries stamped from `low` up at `next` (`None`: it wrote none).
-    fn note_preview(&mut self, next: Frame, low: Option<Frame>) {
+    /// Empties [`Self::previewed_ids`] once neither the live history nor a kept key holds a preview. A key can outlive
+    /// the mark: a swap ends it and drops the marked keys below T, but not a pinned one.
+    fn end_previewed_ids(&mut self) {
+        if self.set_from.is_none() && !self.ring.keys().any(|k| k.set) {
+            self.previewed_ids.clear();
+        }
+    }
+
+    /// The hands and bodies a preview wrote in a state still held.
+    pub fn previewed_ids(&self) -> &BTreeSet<ObjectId> {
+        &self.previewed_ids
+    }
+
+    /// An advance's preview wrote the rows of `wrote` at `next`, by entries stamped from `low` up (`None`: it wrote
+    /// none). A replay still running takes them as seeds too: the history it replaces didn't have this preview there.
+    fn note_preview(&mut self, next: Frame, low: Option<Frame>, wrote: &BTreeSet<ObjectId>) {
         let Some(low) = low else { return };
+        self.previewed_ids.extend(wrote);
+        if let Some(o) = self.reach.as_deref_mut() {
+            o.previewed(next, wrote.iter().copied());
+        }
         self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
         self.previewed_low = Some(self.previewed_low.map_or(low, |l| l.min(low)));
         self.previewed += 1;
@@ -9603,6 +9633,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut written: BTreeMap<ObjectId, Vec<(Frame, u32, Pos)>> = BTreeMap::new();
         // The mark follows every write, listed hand or not (@fable-reviewer's G1).
         let mut low: Option<Frame> = None;
+        let mut wrote = BTreeSet::new();
         for f in from.0..next.0 {
             let f = Frame(f);
             let Some(all) = source.entries_at(f) else { continue };
@@ -9613,6 +9644,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 }
                 let Some(hand) = self.world.preview_pose(f, next, e) else { continue };
                 low = Some(low.map_or(f, |l| l.min(f)));
+                wrote.insert(hand);
                 if let Some(h) = self.world.hands().iter().find(|h| h.hand == hand) {
                     written.entry(hand).or_default().push(row(h));
                 }
@@ -9636,7 +9668,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let end = Frame(stamp.0 + u64::from(span) + coast);
             self.body_targets.insert(*hand, (stamp, end, at, d));
         }
-        self.note_preview(next, low);
+        self.note_preview(next, low, &wrote);
     }
 
     /// Whether the live history ran my own predicted code commit at or below `at` (logic.md 6.2a's option (i)), from
