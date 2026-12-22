@@ -2415,9 +2415,17 @@ impl MemberHook {
         let late: Vec<MemberKey> =
             self.held.iter().filter(|(_, (at, _))| now >= at.plus(HOLD)).map(|(k, _)| *k).collect();
         // A member's new game whose return doesn't come is refused as late: its game dials again (its mesh's rounds), and
-        // pe-net dials it once the return is folded.
+        // pe-net dials it once the return is folded. But where this member's fold starts above the member's opening, the
+        // return may lie below that start, and no fold here will ever tell of it: the game is taken for the member's
+        // (@engine-architect). Were it another one, agreement would still not take its announcements for the member's
+        // (`Heads::back`).
         let back: Vec<MemberKey> =
             self.returning.iter().filter(|(_, (at, _))| now >= at.plus(HOLD)).map(|(k, _)| *k).collect();
+        let below_base = |k: &MemberKey| agree.membership_of(*k).is_some_and(|m| m.opened.is_none());
+        let (taken, back): (Vec<MemberKey>, Vec<MemberKey>) = back.into_iter().partition(below_base);
+        for peer in taken {
+            self.adopt_game(peer, &members);
+        }
         for peer in late.into_iter().chain(back) {
             self.held.remove(&peer);
             self.returning.remove(&peer);
@@ -3792,6 +3800,63 @@ mod tests {
         assert!(!connects(true, true, true, false), "a later empty fold cannot restore the exception");
         assert!(!connects(true, true, false, true), "the join failed or was cancelled");
         assert!(connects(true, true, false, false), "both ends up before image import");
+    }
+
+    /// (M3 A8, 1i; found by @engine-architect) D knows B's old game. B came back by a `Return`, and D took a world from after
+    /// it, so D's fold never tells of it. B's new game dials D: its link is taken once the wait for the return is over. Red
+    /// before: D refused it then, and at every later dial, so the two never linked.
+    #[test]
+    fn a_new_game_whose_return_lies_below_the_base_gets_its_link() {
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        let (mut d, mut b, mut hook, mut node) = awaiting_donor(true);
+        let table = [(d.me, pe_seams::ROLE_ADMIN | 1), (b.me, 1)];
+        Agreement::rebase(&mut node, pe_seams::Frame(600), &table, &[]).expect("a base");
+        assert!(node.membership_of(b.me).is_some_and(|m| m.opened.is_none()), "the fold starts above B's opening");
+        b.command(Command::Connect { peer: d.me, addrs: d.addrs.clone() }).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut waited = false;
+        loop {
+            for e in b.handle.events() {
+                if let NetEvent::JoinRequest { peer, .. } = e {
+                    b.command(Command::Admit { peer, welcome: hook.welcome.clone() }).unwrap();
+                }
+            }
+            for e in d.handle.events() {
+                if matches!(e, NetEvent::LinkUp { peer } if peer == b.me) {
+                    assert!(waited, "taken before the wait for the return was over");
+                    return;
+                }
+                // As pe-net says where the game it knows as B's is the old one.
+                let e = match e {
+                    NetEvent::JoinRequest { peer, hello, from, .. } => {
+                        NetEvent::JoinRequest { peer, hello, from, game: pe_seams::PeerGame::Other }
+                    }
+                    e => e,
+                };
+                hook.on_event(&e, &mut node, &Empty);
+                if hook.returning.contains_key(&b.me) {
+                    hook.tick_joiners(Vec::new(), &node);
+                    assert!(hook.returning.contains_key(&b.me), "its return may still come");
+                    // Past the wait without sleeping through it.
+                    hook.now = hook.now.plus(HOLD);
+                    hook.tick_joiners(Vec::new(), &node);
+                    waited = true;
+                }
+            }
+            while let Some(event) = hook.control.poll_lifecycle() {
+                assert!(!matches!(event, Lifecycle::Refused { by_me: true, .. }), "D refused B: {event:?}");
+            }
+            assert!(Instant::now() < until, "no link between D and B; waited {waited}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// B's checks on a welcome into a running session (app.md 4): each altered part is refused, naming it, before B

@@ -1070,7 +1070,9 @@ with @fable-reviewer's refinements, and):
      - *Telling a new game from a reconnect.* pe-net says which game a hello comes from by its session tag
        (`NetEvent::JoinRequest`'s `game`, transport.md 6.5). The same game is welcomed as a member's reconnect. Another
        one's join (with a token) goes to the inviter; another one's dial to the other members (without) is held, as a
-       newcomer's is, until this member's fold has the return, so nobody is told "connection is back" too early. Where no
+       newcomer's is, until this member's fold has the return, so nobody is told "connection is back" too early. A member
+       whose world starts above the other's opening never hears of the return: it takes the held link once the wait is over
+       [I, not run yet: net.rs `a_new_game_whose_return_lies_below_the_base_gets_its_link`]. Where no
        tag is known, a join counts as another game's and a dial as a reconnect.
      - *The join* is an ordinary one: the welcome names the others, the scripts are built, and at the ready the admin's
        game writes one `Return` in place of the `Admit` (agreement.md 8), stamped at or above what the old game last
