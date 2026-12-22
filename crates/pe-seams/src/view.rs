@@ -496,7 +496,8 @@ pub struct ActivationKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Activation {
     pub key: ActivationKey,
-    /// The frame at whose end it happened: an activated version runs from `frame + 1`.
+    /// The frame at whose end it happened: an activated version runs from `frame + 1`. A local script's version
+    /// (logic.md 7.5) is current from its commit's own frame, and this is that frame.
     pub frame: Frame,
     pub outcome: ActivationOutcome,
 }

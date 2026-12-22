@@ -200,6 +200,33 @@ pub struct World {
     /// of the root is sound only because a save is a whole `World` clone at a frame boundary (`PeWorld::save`) and an
     /// imported world's (0, 0) behaves like any earlier frame; a save made field by field must keep it.
     pub(crate) input_seq: (Frame, u32),
+    /// The members as they were before this frame's first join or leave from the agreed log, for the scripts' member
+    /// list (logic.md 7.5); `None` when nobody has joined or left in this frame. Not state, as `input_seq` isn't: a
+    /// frame's end clears it, so it is `None` in every save and import.
+    pub(crate) members_before: Option<Arc<BTreeMap<MemberKey, u32>>>,
+    /// The local scripts' commits this frame applied (logic.md 7.5), in applied order, for [`crate::FrameEnd`]'s
+    /// report. Not state, as `members_before` isn't.
+    pub(crate) local_commits: Vec<(crate::script::AssetId, Version, Option<crate::script::RekeyReport>)>,
+}
+
+/// The member list a script reads (logic.md 7.5), each part in key order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberList {
+    pub present: Vec<MemberKey>,
+    /// Present now and not at the last step (a local script's: when the system last ran).
+    pub joined: Vec<MemberKey>,
+    /// Present then and not now.
+    pub left: Vec<MemberKey>,
+}
+
+impl MemberList {
+    /// `present` against who was there `before`, both in key order. A key that left and came back in between is in
+    /// neither change.
+    pub fn since(before: &[MemberKey], present: Vec<MemberKey>) -> MemberList {
+        let joined = present.iter().copied().filter(|m| before.binary_search(m).is_err()).collect();
+        let left = before.iter().copied().filter(|m| present.binary_search(m).is_err()).collect();
+        MemberList { present, joined, left }
+    }
 }
 
 impl World {
@@ -233,6 +260,8 @@ impl World {
             cycle_pins: Arc::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
+            members_before: None,
+            local_commits: Vec::new(),
         }
     }
 
@@ -280,6 +309,21 @@ impl World {
         } else {
             m.insert(key, perms);
         }
+    }
+
+    /// The member list as this frame's scripts read it (logic.md 7.5). World logic's key is never in it.
+    pub fn member_list(&self) -> MemberList {
+        let keys = |m: &BTreeMap<MemberKey, u32>| m.keys().copied().filter(|k| *k != MemberKey::LOGIC).collect();
+        let present: Vec<MemberKey> = keys(&self.members);
+        match &self.members_before {
+            Some(b) => MemberList::since(&keys(b), present),
+            None => MemberList { present, ..MemberList::default() },
+        }
+    }
+
+    /// Notes that a join or a leave from the agreed log changed the members, which were `before`.
+    pub(crate) fn members_changed_from(&mut self, before: Arc<BTreeMap<MemberKey, u32>>) {
+        self.members_before.get_or_insert(before);
     }
 
     /// (M2, join alignment C1) How many members the governance table holds: the player cap's count. Notes every row as

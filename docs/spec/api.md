@@ -541,7 +541,7 @@ what each holds, so an agent can make "a box" without knowing every component a 
 new objects: how My Domain's "Take out" brings an object into the domain you are in (design domain-eng d1, C8).
 
 - `insert` is accepted from any caller but left out of the MCP tool schema; 6.2 says why and when that changes.
-- `content` is the `pe1c:` text of exactly one top-level object with its subtree; anything else is refused `invalid`.
+- `content` is the `pe2c:` text of exactly one top-level object with its subtree; anything else is refused `invalid`.
   Each of its objects becomes one pe-world `Create` with the content's rows, the top under `parent`, the rest under
   their own parents, so the outcome's `count` is the subtree's size and `as` names the top.
 - Where the top goes is always named, as a create's `parent` is: exactly one of `parent` (an object) and `"root":
@@ -794,7 +794,7 @@ Tool names use underscores: the Anthropic API accepts only `[a-zA-Z0-9_-]` in to
   (names, descriptions, argument schemas) stays **under 5,000 tokens**, measured with Claude Code's tokenizer and
   recorded here; a test fails if the serialized list grows past the budget's byte proxy (gnosarium-ux 3.9).
   - **`insert` (5.3.1a) is left out of the tool schema but accepted** (@coordinator-opus, 11-28): with it the list
-    was 235 bytes past the 20,000-byte proxy, and no tool hands an agent content's `pe1c:` text, so an agent has
+    was 235 bytes past the 20,000-byte proxy, and no tool hands an agent content's `pe2c:` text, so an agent has
     nothing to insert; My Domain's take-out in pe-app is its caller. pe-mcp's
     `the_tool_list_stays_within_its_budget` holds the list under 20,000 bytes. When a tool that gives agents content
     is added, raise the budget and put `insert` in the schema.
@@ -850,6 +850,12 @@ WS-logic (@iter-bench) owns what a script is, how it compiles and how it runs (`
   pe-sdk; a blob tree (`"b:…"`) for multi-file crates comes later, and the schema keeps both forms. Its
   precondition is the script's current version (the hash of its source tree): two agents committing on one base get
   one winner and one `stale_version`.
+  - **A local script** (logic.md 7.5): the build says whether the code is local, and the commit carries it. A commit
+    that would turn a shared script local is refused `invalid`, with the reason, unless the op has `"confirm_local":
+    true` (logic.md 7.1 point 5). A local version is current from its own commit, so `attach` in the same change
+    carries its tag. A `detach` after the `code` op in one change is refused `invalid`: the commit has already moved
+    the old tag's rows; before it, it works. Nobody attests the commit, but its author is told `activated` as for any
+    other, with the commit's own frame. `code_check` and the change's `diagnostics` carry a `local` note (S6 v1.20).
   - **A script's id** is an asset id, written `"a:<64 hex>"`, apart from object ids (ruling, after
     @fable-reviewer). A new script's id is never chosen by the client: its `$name` maps to `New(k)`
     as for objects, and pe-world derives the id from the creating entry (line, author, chain, seq, k) under its own
@@ -921,6 +927,8 @@ pub struct Built {
     pub toolchain: Hash,
     pub sdk: Hash,             // as CommitScript carries them
     pub components: Vec<ComponentDesc>, // as declared, under V's ids
+    pub modes: Vec<Declared>,  // their per-player modes (logic.md 7.4)
+    pub local: bool,           // a local script (logic.md 7.5): the build decides, by what the code uses
     pub systems: Vec<String>,
     pub warnings: Vec<Diagnostic>,
     pub build_ms: u32,
@@ -1398,7 +1406,7 @@ advice):
     list's entries for the scripts attached to the object, left out when empty (5.1). With S2 v1.12: the replica's
     `script_notes()` (`ScriptNotes { not_run, faults }`, empty by default) gives pe-app the runner's reasons.
   - **S6 v1.13** (My Domain's take-out, @domain-eng; @coordinator-opus, C8): `Op::Insert { as, parent, root,
-    content, components }`, new objects from pe-world's content in its `pe1c:` text form (5.3.1a); exactly one of
+    content, components }`, new objects from pe-world's content in its `pe2c:` text form (5.3.1a); exactly one of
     `parent` and `root: true`.
   - **S6 v1.14** (physics on by default, the coordinator's rulings): `ComponentValues` is
     `BTreeMap<String, Option<BTreeMap<String, Json>>>`, so a `create`'s `components` may give `"Body": null` (5.3).
@@ -1422,6 +1430,9 @@ advice):
     new one named (pe-mcp reads the call's top-level keys), never ignored. What "settled" promises, and that an
     action can still arrive below it and be applied, is 5.1's. Sections 7, 9.1 and 9.4 still describe the
     vote-era final cuts behind some statuses; their F6 pass is a follow-up.
+  - **S6 v1.20** (local scripts, @step4-scripts; reviewer @api-eng): `Op::Code.confirm_local: bool`, default false
+    and left out when false, and out of the tool schema (its budget; the refusal that asks for it names it);
+    `DiagnosticKind::Local` (7).
 
 ## 12. Open points, and whose they are
 

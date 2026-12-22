@@ -77,6 +77,11 @@ impl WorldSnapshot {
         self.world.modules()
     }
 
+    /// [`World::shared_modules`] at this frame.
+    pub fn shared_modules(&self) -> impl Iterator<Item = (&crate::script::AssetId, &crate::script::ModuleRow)> {
+        self.world.shared_modules()
+    }
+
     /// The pending script commits at this frame (logic.md 6.2a), voided ones kept as their record: what a machine's
     /// build thread builds and attests (@vdw-physics).
     pub fn pending(&self) -> &BTreeMap<crate::script::AssetId, crate::script::PendingCommit> {
@@ -111,6 +116,30 @@ impl WorldSnapshot {
     /// The newest final frame known when this was published.
     pub fn final_frame(&self) -> Frame {
         self.final_frame
+    }
+
+    /// The store at this frame, with [`World::per_player_view`] and the script row checks of the same state: what this
+    /// machine's local scripts run over (logic.md 7.5).
+    pub fn store(&self) -> &SimStore {
+        &self.store
+    }
+
+    pub fn per_player_view(&self) -> Option<crate::per_player::PerPlayerView> {
+        self.world.per_player_view()
+    }
+
+    pub fn script_row_checker(&self) -> impl Fn(pe_sim::ComponentId, ObjectId, &[u8]) -> Result<(), String> + use<> {
+        self.world.script_row_checker()
+    }
+
+    /// The per-player tables at this frame (logic.md 7.4): the field modes, and each member's published values.
+    pub fn per_player(&self) -> &crate::per_player::Tables {
+        self.world.per_player()
+    }
+
+    /// [`WorldSnapshot::per_player`], to keep without the rest of the snapshot.
+    pub fn per_player_shared(&self) -> &Arc<crate::per_player::Tables> {
+        &self.world.per_player
     }
 
     pub fn exists(&self, id: ObjectId) -> bool {
@@ -185,6 +214,11 @@ impl WorldSnapshot {
     /// the edit path checks at this frame. Roles are not stored, only their bits.
     pub fn members(&self) -> impl Iterator<Item = (pe_core::MemberKey, u32)> + '_ {
         self.world.members.iter().map(|(k, p)| (*k, *p))
+    }
+
+    /// [`World::member_list`] at this frame: after a frame's end, nobody has joined or left.
+    pub fn member_list(&self) -> crate::MemberList {
+        self.world.member_list()
     }
 
     /// Who may join by address at this frame (M2, [`crate::components::Access`]).

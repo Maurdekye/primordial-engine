@@ -486,6 +486,8 @@ impl FrameSink for VrSink {
         self.follow_ahead();
         let now = crate::clock::now();
         let local = local_presentation(frame, self.present.then_some(now));
+        // This machine's local scripts run once per display frame, beside it (logic.md 7.5).
+        crate::local_scripts::display_frame(now, frame.timing.predicted_display_time);
         // The rig at this frame's drawn time, turned by the local heading's lead (render.md 7; locomotion L4c): the eye
         // cameras, the menu and the own hands all go through it, so a walk doesn't judder and a turn shows at once.
         let walk = self.moves.as_ref().and_then(|m| m.move_at(frame.timing.predicted_display_time));

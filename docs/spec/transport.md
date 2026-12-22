@@ -256,7 +256,7 @@ Rules for all lanes [I]:
 - **On a link going down** (v0.1.3 transport audit, L1 and L2), the caller gets `LinkDown`. If the link is
   redialled (6.5), the messages it still owed (Protocol and Action not yet acknowledged, stream messages not yet
   handed to QUIC, lane streams opened and not yet acknowledged whole) and every message sent to the peer while it
-  is down are kept, up to `ORPHAN_CAP` (64 MiB) per peer. They go into the link of the connection that takes the
+  is down are kept, up to `ORPHAN_CAP` (8 MiB) per peer. They go into the link of the connection that takes the
   peer's place, ahead of anything sent after it, in order, and leave once it opens [V `pe-net/tests/core.rs`
   `what_a_redialled_link_owed_and_what_was_sent_while_down_arrive_on_the_new_one`]. One the peer got, its
   acknowledgement lost, arrives twice; pe-agree ignores duplicates. Otherwise (no redial, a redial that ends
@@ -1000,19 +1000,26 @@ its frame this way (seam S3).
     member, and it closed for silence: QUIC's idle timeout or a stateless reset, or a peer's `duplicate connection`
     close of the only connection (the peer holds another, which comes up or is lost in turn). Any other close (`Left`
     from a peer that stopped, a refusal, a fault) means it, and is never redialled. pe-net reports
-    `Lifecycle::Redialling { peer, until }`.
+    `Lifecycle::Redialling { peer, until }`, `until` being none by default.
   - **How:** both sides dial the peer's last addresses (those its hello listed, and where its packets came from) with
-    no token, at once and then `T_redial_first` doubling up to `T_redial_max` apart (0.5, 1, 2, 4, 4 s...). Each
+    no token, at once and then `T_redial_first` doubling up to `T_redial_max` apart (0.5, 1, 2, 4, 4 s...),
+    and from `T_redial_slow_after` (5 min) on up to `T_redial_slow` (15 s): no longer, since routers often forget a UDP
+    mapping after about 30 s and two members behind them meet only while both dial [I]. Each
     attempt still connecting when the next is due is closed, so a handshake's own Initial backoff into a dead path never
     sets the pace. While a connection to the peer is confirmed and awaiting its welcome, no new attempt starts. Both
     sides dialling is also the simultaneous open (2.4); the duplicate rule (6.2) keeps one of the connections.
+  - **Back at another address** (M3 A8, 1b; @shader-lang): a machine that slept or changed networks. The first member it
+    reaches introduces it to the others (6.7), and a redial of it takes the record's addresses, ahead of the old ones, at
+    most 16 in all, with its next attempt at once, though at most one such in `T_redial_first` [V
+    `a_redial_takes_the_address_a_member_introduces_the_peer_at`].
   - **The other end:** both are members, so each raises `JoinRequest` and each admits the other (6.4's two members);
     pe-app's hook welcomes a member's new connection (app.md 4). One side may still hold the old link, quiet, when the
     other's attempt arrives: its first packet on the old connection reaches a side that no longer knows it, which
     answers with a stateless reset, so it closes at once rather than at its own `T_idle` [V `pe-net/tests/core.rs`
     `a_one_way_outage_past_t_idle_comes_back_within_a_second`: up within 0.1-0.2 s of the return, for either side].
-  - **Its end:** a `LinkUp` to the peer ends it. Past `T_redial` (90 s) it ends, reported `Lifecycle::Lost { peer }`,
-    as is a member's link that closed any other way. So is a redial the peer refuses (a close that isn't a duplicate):
+  - **Its end:** a `LinkUp` to the peer ends it. Otherwise it goes on for as long as the app names the peer a member (M3 A8,
+    piece 1b), so a kick or a leave ends it. A test may set `T_redial`, past which it ends, reported
+    `Lifecycle::Lost { peer }`, as is a member's link that closed any other way. So is a redial the peer refuses (a close that isn't a duplicate):
     its app no longer takes this key. Not `Overloaded`: the peer's app didn't decide within `T_welcome`, as when it is
     busy catching up after the outage, so the redial carries on at its next gap (@chunks-reviewer's Low on 540eaacf;
     `a_redial_carries_on_past_the_peer_s_overloaded_close`). With several addresses, one attempt's refusal ends it
@@ -1020,15 +1027,18 @@ its frame this way (seam S3).
     endpoint that stops ends them all. Ending one closes its attempts still connecting.
   - **What it costs:** a handful of Initial packets per attempt, about 3 kB/s per side and peer address [V, the test
     below: 42.5 kB from both sides in 7 s of redial at the test's 2 s cap], against about 25 kB/s for a link inside `T_idle` with
-    hands moving (above). Once the path is back, the next attempt is at most `T_redial_max` away, then a round trip
+    hands moving (above). From 5 min on it is about 0.9 kB/s per side and address [V,
+    `a_member_dark_for_ten_minutes_is_still_redialled_and_comes_back`]: with four addresses a peer, about 4 kB/s for one
+    dark member, and 26 kB/s for the last of eight, dialling seven [I, arithmetic]. Once the path is back, the next attempt is at most `T_redial_max` away (after 5 min, `T_redial_slow`), then a round trip
     and the welcomes [V, the test below: up 0.58 s after the return].
   - **How long, measured** [V, pe-app's `a_blackout_past_t_idle_is_redialled_and_every_entry_becomes_final` on
     loopback, release, `t_idle` 3 s, both machines' hands moving (120 entries a second each), its measurement mode
     `PE_REDIAL_BLACKOUT_S` for the longer ones]. Finality resumed 1.1-1.9 s after the path's return at every length.
     The whole backlog became final 2.7 s after an 8 s blackout, 7.9 s after 30 s, 15.1 s after 60 s and 29.2 s after
     120 s. After 290 s it hadn't, 400 s after the return: the redial and the new cuts work, but some of the
-    outage's entries stay unfinal, for a reason in agreement or the replica not yet found. So `T_redial` is 90 s:
-    with `T_idle`, 2 min dark in all, the longest measured to recover whole. Past 120 s of this test's entries
+    outage's entries stay unfinal, for a reason in agreement or the replica not yet found. So `T_redial` was 90 s,
+    2 min dark in all. Those figures are the vote's, which M2 F6 removed; the redial has had no end since M3 A8 (1b),
+    on the drain measured again at 10 and 30 min dark (pe-app's sim.rs, `long_absence`). Past 120 s of this test's entries
     pe-api no longer remembers an edit's fate (its `CAPACITY`, 10,000 entries), though the edit is final.
   - **Not covered:** a process that restarted (`Rechain`, agreement.md 8): its peers' attempts reach a new session or
     nothing. At n >= 3 a member away longer than the others' kept window (256 blocks, about 25 s of cuts) needs an
@@ -1563,8 +1573,9 @@ Every one is a starting value to measure against [I], in seconds or bytes.
 | `T_trip` | max(0.3 s, 3 × srtt) | No acknowledgement with packets in flight before the outage probe opens the window (6.5) |
 | `T_degraded` | 1 s | Nothing heard before Degraded |
 | `T_idle` | 30 s | QUIC idle timeout: Down. The longest outage a link survives on one connection (6.5) |
-| `T_redial` | 90 s | How long after a member's link closed for silence pe-net dials it again; with `T_idle`, 2 min dark in all (6.5) |
+| `T_redial` | none | How long after a member's link closed for silence pe-net dials it again: as long as it is a member (6.5) |
 | `T_redial_first` / `T_redial_max` | 0.5 s / 4 s | First gap between redial attempts, doubling up to the last (6.5) |
+| `T_redial_slow_after` / `T_redial_slow` | 5 min / 15 s | From then on the gap doubles up to this (6.5) |
 | `T_queue` | 1 s | Outgoing queue capacity, in traffic time |
 | `L_status_query` / `L_card` | 1,200 B / 1,100 B | A status query's least size / a status card's most (6.8) |
 | `R_status_src` / `R_status` / `T_status` | 16 / 64 / 1 s | Status replies to one source prefix / in all, per window (6.8) |

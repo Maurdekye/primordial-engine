@@ -12,6 +12,12 @@
 //! - **Engine components only, in v1.** Rows of script components (ids from [`ComponentId::FIRST_USER`]) need their
 //!   module and registration carried too; [`Content::from_world`] leaves them out and counts them
 //!   ([`Content::skipped_rows`]). `Pos` fields inside rows and object references are copied unchanged, as `Copy` does.
+//! - **It names its rows' layouts** (format 2; release compatibility, A9): a table of the components it uses, each with
+//!   its schema hash, so a row is never read as another layout. Format 1 named none and is read for good, as the layouts
+//!   it always had ([`crate::saved::FORMAT_1`]).
+//! - **It carries a hash of its bytes** (format 2; @world-model): so damage is told apart from another build's content. A
+//!   flipped bit in the component table would otherwise read as a component this build doesn't know, and one in a row as
+//!   another value.
 //! - **Swappable.** The byte format ([`Content::encode`]) is versioned and small. @fable-reviewer's git layout (M3+)
 //!   replaces the home's single file; the rows stay the same.
 //!
@@ -25,15 +31,21 @@ use pe_sim::{ComponentId, Registry, Transform};
 use crate::components::{BlobRef, Hand, Name, Player, ids};
 use crate::edit::{Actor, MAX_EDIT_BYTES, MAX_ROW_BYTES, Op, Row, Target, Transaction};
 use crate::inline;
+use crate::saved::{content_desc, format_1_hash, is_settings, saved_desc};
 use crate::world::{BlobStore, World};
 
 /// The first bytes of encoded content, in every version: an older build tells a later one's save by the number after them
 /// ([`Content::newer_format`]), and would take one that starts otherwise for damaged.
 pub const MAGIC: &[u8; 16] = b"pe.content\0\0\0\0\0\0";
-/// The format version [`Content::encode`] writes. A decoder keeps every version it ever accepted (2.3).
-pub const VERSION: u16 = 1;
+/// The format version [`Content::encode`] writes. A decoder keeps every version it ever accepted (2.3): 1, without the
+/// component table, is v0.2.0's.
+pub const VERSION: u16 = 2;
 /// The prefix of content's text form ([`Content::to_text`]).
-pub const TEXT_PREFIX: &str = "pe1c:";
+pub const TEXT_PREFIX: &str = "pe2c:";
+/// The prefix format 1's text form had. [`Content::from_text`] reads either; the bytes say which format they are.
+pub const TEXT_PREFIX_1: &str = "pe1c:";
+/// Where the bytes start that encoded content's hash covers: after the magic, the version and the hash itself.
+const HASHED_FROM: usize = MAGIC.len() + 2 + 32;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 /// The most objects one content may hold.
 pub const MAX_OBJECTS: usize = 1 << 20;
@@ -78,6 +90,11 @@ pub enum ContentError {
     /// Content of this format version, which is later than [`VERSION`]: a newer build wrote it. It isn't damaged, so
     /// nothing may replace it (release compatibility, A9).
     Newer(u16),
+    /// It holds a component this build doesn't know: another build wrote it (a test kit, or a later release that didn't
+    /// raise the format). Not damaged, as with [`ContentError::Newer`].
+    Component(ComponentId),
+    /// It holds this component in a layout this build can't read. Not damaged either.
+    Layout(&'static str),
     /// The object is not in the world.
     Unknown(ObjectId),
     /// The object, or one under it, is a member's hand or body, which belongs to the member, not the domain.
@@ -90,6 +107,30 @@ pub enum ContentError {
     OutOfRange,
     /// One top-level object's subtree is too large for one transaction.
     TooLarge { item: u32 },
+}
+
+impl ContentError {
+    /// Whether another build wrote the content, one this build can't read: it isn't damaged, so nothing may replace it.
+    pub fn other_build(&self) -> bool {
+        matches!(self, ContentError::Newer(_) | ContentError::Component(_) | ContentError::Layout(_))
+    }
+}
+
+/// For a player: why content that came from somewhere (a file, another player, a tool) can't be read.
+impl std::fmt::Display for ContentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ContentError::Newer(v) => write!(f, "a newer version of the game made it (content format {v})"),
+            ContentError::Component(c) => {
+                write!(f, "another version of the game made it, with a kind of data this one doesn't know ({})", c.0)
+            }
+            ContentError::Layout(name) => {
+                write!(f, "another version of the game made it, with {name} data this one can't read")
+            }
+            ContentError::Malformed(what) => write!(f, "its bytes are damaged ({what})"),
+            e => write!(f, "{e:?}"),
+        }
+    }
 }
 
 impl Content {
@@ -109,11 +150,10 @@ impl Content {
     /// 2026-12-17 can: a player could still copy another domain's `World settings`. The edit path refuses such a row, and
     /// with it the whole home, so the home's loader calls this. The objects themselves stay.
     pub fn strip_settings(&mut self) -> usize {
-        let settings = |c: ComponentId| ids::SETTINGS.contains(&c) || c == ids::INVITED;
         let mut n = 0;
         for it in &mut self.items {
             let before = it.rows.len();
-            it.rows.retain(|r| !settings(r.0));
+            it.rows.retain(|r| !is_settings(r.0));
             n += usize::from(it.rows.len() != before);
         }
         n
@@ -328,7 +368,8 @@ impl Content {
 
     /// Reads [`Content::to_text`]'s form.
     pub fn from_text(text: &str) -> Result<Content, ContentError> {
-        let hex = text.strip_prefix(TEXT_PREFIX).ok_or(ContentError::Malformed("text prefix"))?.as_bytes();
+        let hex = text.strip_prefix(TEXT_PREFIX).or_else(|| text.strip_prefix(TEXT_PREFIX_1));
+        let hex = hex.ok_or(ContentError::Malformed("text prefix"))?.as_bytes();
         if hex.len() % 2 != 0 {
             return Err(ContentError::Malformed("hex"));
         }
@@ -342,16 +383,33 @@ impl Content {
         Content::decode(&bytes.ok_or(ContentError::Malformed("hex"))?)
     }
 
-    /// The canonical bytes: [`MAGIC`], [`VERSION`], the items, then the blobs in ascending order of hash.
+    /// The canonical bytes: [`MAGIC`], [`VERSION`], the BLAKE3 hash of everything after it, the component table (each
+    /// component the rows use, once, in ascending order, with its schema hash), the items, then the blobs in ascending
+    /// order of hash. A row of a component this build has no description of can't be labelled, so it is left out; none is
+    /// ever there (`tests/saved_layouts.rs`).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Vec::new();
         w.extend_from_slice(MAGIC);
         w.extend_from_slice(&VERSION.to_le_bytes());
+        w.extend_from_slice(&[0; 32]);
+        let table: BTreeMap<ComponentId, u64> = (self.items.iter().flat_map(|it| &it.rows))
+            .filter_map(|r| {
+                let desc = content_desc(r.0);
+                debug_assert!(desc.is_some(), "component {} is in no list of `saved`", r.0.0);
+                Some((r.0, desc?.schema_hash()))
+            })
+            .collect();
+        w.extend_from_slice(&(table.len() as u64).to_le_bytes());
+        for (c, hash) in &table {
+            w.extend_from_slice(&c.0.to_le_bytes());
+            w.extend_from_slice(&hash.to_le_bytes());
+        }
         w.extend_from_slice(&(self.items.len() as u64).to_le_bytes());
         for it in &self.items {
+            let rows = || it.rows.iter().filter(|r| table.contains_key(&r.0));
             w.extend_from_slice(&it.parent.unwrap_or(u32::MAX).to_le_bytes());
-            w.extend_from_slice(&(it.rows.len() as u32).to_le_bytes());
-            for (c, bytes) in &it.rows {
+            w.extend_from_slice(&(rows().count() as u32).to_le_bytes());
+            for (c, bytes) in rows() {
                 w.extend_from_slice(&c.0.to_le_bytes());
                 w.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
                 w.extend_from_slice(bytes);
@@ -362,6 +420,8 @@ impl Content {
             w.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             w.extend_from_slice(bytes);
         }
+        let hash = BlobRef::of(&w[HASHED_FROM..]).hash;
+        w[HASHED_FROM - 32..HASHED_FROM].copy_from_slice(&hash);
         w
     }
 
@@ -371,18 +431,29 @@ impl Content {
         (v > VERSION).then_some(v)
     }
 
-    /// Reads [`Content::encode`]'s bytes, checking every count, parent and order.
+    /// Reads [`Content::encode`]'s bytes, checking their hash, every count, parent and order, and that this build reads each
+    /// component's rows as they were written; or format 1's, which have no hash and no component table.
     pub fn decode(bytes: &[u8]) -> Result<Content, ContentError> {
         use ContentError::Malformed as M;
         let mut r = Rd(bytes);
         if r.take(MAGIC.len()).ok_or(M("magic"))? != MAGIC {
             return Err(M("magic"));
         }
-        match r.u16().ok_or(M("version"))? {
-            VERSION => {}
+        let table = match r.u16().ok_or(M("version"))? {
+            1 => None,
+            VERSION => {
+                // Before the table is read: an unknown component in sound bytes is another build's, in damaged ones it is
+                // damage, and the home's older saves are tried.
+                let hash = r.take(32).ok_or(M("hash"))?;
+                if BlobRef::of(r.0).hash != hash {
+                    return Err(M("hash"));
+                }
+                Some(r.table()?)
+            }
             v if v > VERSION => return Err(ContentError::Newer(v)),
             _ => return Err(M("version")),
-        }
+        };
+        let mut used = std::collections::BTreeSet::new();
         let n = r.count(MAX_OBJECTS).ok_or(M("item count"))?;
         let mut items = Vec::with_capacity(n.min(4096));
         // Each top-level item is followed by its whole subtree: a parent is never before the latest top.
@@ -406,10 +477,28 @@ impl Content {
                 if c == ComponentId::NODE || c == ids::BODY_STATE || rows.last().is_some_and(|l| l.0 >= c) {
                     return Err(M("component"));
                 }
+                if used.insert(c) {
+                    match &table {
+                        Some(t) if !t.contains(&c) => return Err(M("component table")),
+                        // Format 1 homes from before 2026-12-17 can hold settings rows, in layouts nothing reads: the
+                        // home's loader takes them off ([`Content::strip_settings`]).
+                        None if !is_settings(c) => {
+                            readable(c, format_1_hash(c).ok_or(ContentError::Component(c))?)?;
+                        }
+                        _ => {}
+                    }
+                }
                 let len = r.count(MAX_ROW_BYTES).ok_or(M("row"))?;
+                // A settings row can be in a layout nothing describes any more.
+                if saved_desc(c).is_some_and(|d| d.size() != len) {
+                    return Err(M("row size"));
+                }
                 rows.push((c, r.take(len).ok_or(M("row"))?.to_vec()));
             }
             items.push(Item { parent, rows });
+        }
+        if table.is_some_and(|t| t.len() != used.len()) {
+            return Err(M("component table"));
         }
         let nb = r.count(MAX_OBJECTS).ok_or(M("blob count"))?;
         let mut blobs = BTreeMap::new();
@@ -429,6 +518,12 @@ impl Content {
         }
         Ok(Content { items, blobs, skipped_rows: 0 })
     }
+}
+
+/// Whether this build reads rows of component `c` that were written in the layout `hash` names.
+fn readable(c: ComponentId, hash: u64) -> Result<(), ContentError> {
+    let d = saved_desc(c).ok_or(ContentError::Component(c))?;
+    if d.schema_hash() == hash { Ok(()) } else { Err(ContentError::Layout(d.name())) }
 }
 
 /// Builds content object by object, each with a `Name` and its blob (the starter set, other presets' objects).
@@ -651,6 +746,26 @@ impl<'a> Rd<'a> {
     }
     fn u128(&mut self) -> Option<u128> {
         Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
+    }
+    /// Format 2's component table: the components it names, each one this build reads as written.
+    fn table(&mut self) -> Result<std::collections::BTreeSet<ComponentId>, ContentError> {
+        const M: ContentError = ContentError::Malformed("component table");
+        let n = self.count(MAX_ROWS).ok_or(M)?;
+        let mut t = std::collections::BTreeSet::new();
+        for _ in 0..n {
+            let c = ComponentId(self.u128().ok_or(M)?);
+            let hash = u64::from_le_bytes(self.take(8).and_then(|b| b.try_into().ok()).ok_or(M)?);
+            if t.last().is_some_and(|l| *l >= c) {
+                return Err(M);
+            }
+            // No save holds a settings row, so its layout isn't frozen: content that was handed one still decodes after a
+            // release changes it (@engine-architect).
+            if !is_settings(c) {
+                readable(c, hash)?;
+            }
+            t.insert(c);
+        }
+        Ok(t)
     }
     /// A u64 count, at most `max`.
     fn count(&mut self, max: usize) -> Option<usize> {

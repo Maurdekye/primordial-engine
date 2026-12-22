@@ -1659,9 +1659,10 @@ fn redialling(window_ms: u64) -> impl Fn(&mut Config) {
     move |c: &mut Config| {
         c.t_idle = T_IDLE_TEST;
         c.redial = Some(RedialParams {
-            window: std::time::Duration::from_millis(window_ms),
+            window: Some(std::time::Duration::from_millis(window_ms)),
             first: std::time::Duration::from_millis(500),
             max: std::time::Duration::from_secs(2),
+            ..RedialParams::default()
         });
     }
 }
@@ -1915,6 +1916,108 @@ fn a_redial_gives_up_after_its_window_and_reports_the_link_lost() {
         assert!(!net.up(i, peer), "nothing dials once it gave up: {:?}", net.nodes[i].events);
         assert!(net.nodes[i].core.peers().is_empty());
     }
+}
+
+/// (M3 A8, piece 1b) At the default settings a member dark for 10 min comes back by itself: both ends still dial, at most
+/// `T_redial_slow` (15 s) apart by then, and neither said the link was lost. Red while `T_redial` was 90 s: `Lost` at
+/// 2 min, and nothing dialled again. The cost of dialling into the dark stays small.
+#[test]
+fn a_member_dark_for_ten_minutes_is_still_redialled_and_comes_back() {
+    let (mut net, a, b) = members_with(|_| {});
+    let (ka, kb) = (net.nodes[a].key, net.nodes[b].key);
+    net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+    net.run(300_000);
+    let at_5_min = net.swallowed;
+    net.run(300_000);
+    let slow = net.swallowed - at_5_min;
+    for (i, peer) in [(a, kb), (b, ka)] {
+        assert!(net.nodes[i].events.contains(&NetEvent::LinkDown { peer }), "{:?}", net.nodes[i].events);
+        assert!(!lost(&net.nodes[i], peer), "given up: {:?}", net.nodes[i].life);
+    }
+    eprintln!("10 min dark: {at_5_min} bytes sent into it in the first 5 min, {slow} in the next 5");
+    // Fewer attempts, but each goes on 15 s, not 4, and QUIC's own backoff sends more in that time: about 0.6 of the
+    // bytes for a quarter of the attempts. What matters is that it stays under 1 KiB/s an end for each address dialled:
+    // these hellos list none, so there is one, and a real redial dials every address the peer has.
+    assert!(slow * 3 < at_5_min * 2, "the attempts thin out: {at_5_min} then {slow} bytes");
+    assert!(slow < 2 * 300 * 1024, "{slow} bytes in 5 min from two ends");
+    net.dead.clear();
+    for n in &mut net.nodes {
+        n.events.clear();
+    }
+    let (back, mut up_at) = (net.now, None);
+    for _ in 0..2_000 {
+        run_admitting(&mut net, a, b, 10);
+        if net.up(a, kb) && net.up(b, ka) {
+            up_at = Some((net.now.0 - back.0) / 1_000_000);
+            break;
+        }
+    }
+    eprintln!("both up {up_at:?} ms after the path's return");
+    assert!(up_at.is_some_and(|t| t <= 16_000), "up {up_at:?} ms after the return");
+    assert_eq!(net.nodes[a].core.peers().len(), 1, "one connection per pair");
+}
+
+/// (@shader-lang) A member away long enough to come back at another address, as a machine that slept or changed networks
+/// does. It reaches B, which introduces it to C; C is still redialling it, and takes the new address from the record. C's
+/// router lets in only replies, so A's own dials to C can't do it: C has to dial A where it is now.
+#[test]
+fn a_redial_takes_the_address_a_member_introduces_the_peer_at() {
+    let mut net = Net::new();
+    let idle = |c: &mut Config| c.t_idle = T_IDLE_TEST;
+    let a = net.add_with(1, "10.0.0.1:4433", true, "pe 0.1", idle);
+    let b = net.add_with(2, "10.0.0.2:4433", true, "pe 0.1", idle);
+    let c = net.add_with(3, "10.0.0.3:4433", true, "pe 0.1", idle);
+    let all = [a, b, c];
+    let key = all.map(|i| net.nodes[i].key);
+    let admitting = |net: &mut Net, ms: u32| {
+        for _ in 0..ms / 10 {
+            net.run(10);
+            all.iter().for_each(|i| net.admit_all(*i));
+        }
+    };
+    let (inv, now) = (net.invite(a), net.now);
+    net.nodes[b].core.dial(now, &inv);
+    net.nodes[c].core.dial(now, &inv);
+    admitting(&mut net, 1_000);
+    for i in all {
+        let others: Vec<PeerId> = key.iter().copied().filter(|k| *k != net.nodes[i].key).collect();
+        assert!(others.iter().all(|k| net.up(i, *k)), "{i}: {:?}", net.nodes[i].events);
+        net.nodes[i].core.set_clock_members(others);
+    }
+    // A is dark, then somewhere else. Nothing from its old place arrives any more, nor anything from the new one at C
+    // until C has sent something there.
+    let (old, new): (SocketAddr, SocketAddr) = (net.nodes[a].addr, "192.0.2.9:4433".parse().unwrap());
+    let at_c = net.nodes[c].addr;
+    let open = std::cell::Cell::new(false);
+    const NEVER: i64 = 10_000_000;
+    net.extra = Some(Box::new(move |_, from, to, _| {
+        if (from, to) == (at_c, new) {
+            open.set(true);
+        }
+        if from == old || (from, to) == (new, at_c) && !open.get() { NEVER } else { 0 }
+    }));
+    net.dead = vec![old];
+    admitting(&mut net, 15_000);
+    assert!(net.nodes[c].events.contains(&NetEvent::LinkDown { peer: key[0] }), "{:?}", net.nodes[c].events);
+    all.iter().for_each(|i| net.nodes[*i].events.clear());
+    net.nodes[a].addr = new;
+    admitting(&mut net, 20_000);
+    assert!(net.up(b, key[0]), "A reached B: {:?}", net.nodes[b].life);
+    assert!(net.up(c, key[0]) && net.up(a, key[2]), "C never dialled A at its new address: {:?}", net.nodes[c].life);
+}
+
+/// A redial with no end stops when the app's member list drops the peer (a kick, a leave): nothing more is dialled.
+#[test]
+fn a_redial_with_no_end_stops_once_the_peer_is_no_member() {
+    let (mut net, a, b) = members_with(|_| {});
+    net.dead = vec![net.nodes[a].addr, net.nodes[b].addr];
+    net.run(200_000);
+    net.nodes[a].core.set_clock_members(vec![]);
+    net.nodes[b].core.set_clock_members(vec![]);
+    net.run(20_000);
+    let before = net.swallowed;
+    net.run(60_000);
+    assert_eq!(net.swallowed, before, "still dialling a key that is no member");
 }
 
 #[test]

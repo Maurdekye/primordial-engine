@@ -152,35 +152,68 @@ impl Config {
 /// The redial's settings (transport.md 6.5, 10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RedialParams {
-    /// `T_redial`: how long after the close pe-net keeps dialling, before it reports the link lost.
-    pub window: Duration,
+    /// `T_redial`: how long after the close pe-net keeps dialling, before it reports the link lost. `None`: for as long
+    /// as the app names the peer a member.
+    pub window: Option<Duration>,
     /// `T_redial_first` and `T_redial_max`: the first gap between attempts, doubling up to the last. An attempt still
     /// connecting when the next is due is closed, so a handshake's own backoff into a dead path never sets the pace.
     pub first: Duration,
     pub max: Duration,
+    /// `T_redial_slow_after` and `T_redial_slow`: this long after the close, the gap doubles on, up to this.
+    pub slow_after: Duration,
+    pub slow: Duration,
 }
 
 impl Default for RedialParams {
     fn default() -> Self {
-        // 90 s, so with `T_idle` (30 s) a member may be dark for 2 min in all: the longest outage after which the
-        // whole backlog was measured to become final again (pe-app's blackout test: 120 s dark, every entry final
-        // 29 s after the return; 290 s dark resumed finality but left part of the backlog unfinal 400 s later;
-        // transport.md 6.5). 4 s apart at most: once the path is back, the next attempt reaches it within about 4 s
-        // plus a round trip.
-        Self { window: Duration::from_secs(90), first: Duration::from_millis(500), max: Duration::from_secs(4) }
+        // No end (M3 A8, piece 1b): a member dark for an hour with its game open comes back by itself. It was 90 s, 2 min
+        // dark in all, the longest outage whose whole backlog was measured to become final under the vote, which M2 F6
+        // removed. 4 s apart at most for the first 5 min: once the path is back, the next attempt reaches it within
+        // about 4 s plus a round trip. Then 15 s, and no longer: routers often forget a UDP mapping after about 30 s, and
+        // two members behind such routers meet only if both keep dialling within that (@shader-lang) [I].
+        Self {
+            window: None,
+            first: Duration::from_millis(500),
+            max: Duration::from_secs(4),
+            slow_after: Duration::from_secs(300),
+            slow: Duration::from_secs(15),
+        }
     }
 }
 
 /// A member's link being redialled (6.5).
 #[derive(Debug)]
 struct Redial {
-    /// Its last addresses: the ones its hello listed, and where its packets came from.
+    /// Its last addresses: the ones its hello listed, and where its packets came from; and, first, those a member it has
+    /// come back to introduces it at since ([`Redial::told`]).
     addrs: Vec<SocketAddr>,
-    /// `T_redial` after the close.
-    until: HostTime,
+    /// `T_redial` after the close, if it ends.
+    until: Option<HostTime>,
+    /// `T_redial_slow_after` after the close.
+    slow_from: HostTime,
     /// The next attempt, and the gap after it.
     next: HostTime,
     gap: Duration,
+    /// When an introduction last brought an attempt forward (the close, before the first).
+    told: HostTime,
+}
+
+impl Redial {
+    /// A member introduces the peer: it is back, and perhaps elsewhere, as a machine that slept or changed networks is
+    /// (@shader-lang). Its addresses come first from now on, and the next attempt is due at once, at most once in `gap`,
+    /// so records never set the pace.
+    fn told(&mut self, now: HostTime, addrs: Vec<SocketAddr>, gap: Duration) {
+        let old = std::mem::take(&mut self.addrs);
+        for a in addrs.into_iter().chain(old) {
+            if self.addrs.len() < crate::lifecycle::MAX_ADDRS && !self.addrs.contains(&a) {
+                self.addrs.push(a);
+            }
+        }
+        if now >= self.told.plus(gap) {
+            self.told = now;
+            self.next = self.next.min(now);
+        }
+    }
 }
 
 /// A packet to send.
@@ -205,10 +238,11 @@ pub enum Lifecycle {
     /// A clock fault (5.6).
     ClockFault(ClockFault),
     /// A member's link closed for silence (`T_idle`, or a stateless reset), with no close from either side: pe-net
-    /// dials it again until `until` (6.5). A `LinkUp` ends it.
-    Redialling { peer: PeerId, until: HostTime },
-    /// A member's link is down and pe-net won't dial it again (6.5): it closed with a close, its redial ran out of
-    /// `T_redial`, or the peer refused a redial.
+    /// dials it again until `until`, or with no end (6.5). A `LinkUp` ends it, and so does the app's member list without
+    /// the peer.
+    Redialling { peer: PeerId, until: Option<HostTime> },
+    /// A member's link is down and pe-net won't dial it again (6.5): it closed with a close, the peer refused a
+    /// redial, or its redial ran out of `T_redial`, if it has one.
     Lost { peer: PeerId },
     /// On a member: member `by` introduced `peer`, a key the app's member list doesn't name, with a rendezvous (6.7).
     /// It is a joiner its inviter let in: the app may admit its connection (transport.md 6.7, "A joiner's other
@@ -396,9 +430,12 @@ pub struct VoiceReceived {
     pub at: HostTime,
 }
 
-/// The most lane bytes kept for one peer while it is redialled (L2): ten minutes of one author's hands is ~19 MB
-/// [I], so a long outage keeps most of it; past this, a message is dropped and counted (pe-agree's fetch fills it).
-pub const ORPHAN_CAP: usize = 64 << 20;
+/// The most bytes of lane messages kept for one peer being redialled (L2), its own share whoever else is dark. About 4 min
+/// of one player's entries, so an outage of a few minutes is resent whole, and seven dark peers hold 56 MiB between
+/// them. Past it a message is dropped and counted: agreement's range asks fetch the entries again, pe-diverge asks its
+/// repairs again and pe-blobs its blobs, each once the link is back, so nothing here has to be delivered (M3 A8, 1b;
+/// @shader-lang and @diverge-eng). It was 64 MiB, for a redial of 90 s.
+pub const ORPHAN_CAP: usize = 8 << 20;
 
 /// Voice packets held for the voice end: about 1.3 s of 8 speakers. Past it the oldest is dropped and counted.
 pub const VOICE_IN_CAP: usize = 512;
@@ -1308,7 +1345,7 @@ impl Core {
         let quinn = self.conns.values_mut().filter_map(|c| c.q.poll_timeout()).min().map(|t| self.host(t));
         let lanes = self.conns.values().filter(|c| c.open_send).filter_map(|c| c.link.next_timeout()).min();
         let dial = self.dials.iter().map(|d| d.0).min();
-        let redial = self.redials.values().map(|r| r.next.min(r.until)).min();
+        let redial = self.redials.values().map(|r| r.until.map_or(r.next, |u| r.next.min(u))).min();
         let ping = (!self.conns.is_empty()).then_some(self.next_ping);
         let t_degraded = self.cfg.t_degraded;
         let degraded =
@@ -1753,14 +1790,15 @@ impl Core {
         }
     }
 
-    /// The redials (6.5). A link up again ends its redial. Past `T_redial` it ends, reported `Lost`. Otherwise, when an
-    /// attempt is due, the one still connecting is closed and every address is dialled again, the gap doubling up to
-    /// `T_redial_max`; while a connection to the peer is confirmed and awaiting its welcome, no new attempt starts.
+    /// The redials (6.5). A link up again ends its redial. Past `T_redial`, if there is one, it ends, reported `Lost`.
+    /// Otherwise, when an attempt is due, the one still connecting is closed and every address is dialled again, the gap
+    /// doubling up to `T_redial_max`, and past `T_redial_slow_after` up to `T_redial_slow`; while a connection to the peer
+    /// is confirmed and awaiting its welcome, no new attempt starts.
     fn redial(&mut self, now: HostTime, t: Instant) {
         if self.redials.is_empty() {
             return;
         }
-        let max = self.cfg.redial.map_or(Duration::ZERO, |p| p.max);
+        let (max, slow) = self.cfg.redial.map_or((Duration::ZERO, Duration::ZERO), |p| (p.max, p.slow.max(p.max)));
         let keys: Vec<PeerId> = self.redials.keys().copied().collect();
         for k in keys {
             let held = self.peers.get(&k).and_then(|h| self.conns.get(h)).filter(|c| !c.closed).map(|c| c.state);
@@ -1769,7 +1807,7 @@ impl Core {
                 continue;
             }
             let Some(r) = self.redials.get_mut(&k) else { continue };
-            let ended = now >= r.until;
+            let ended = r.until.is_some_and(|u| now >= u);
             if !ended && now < r.next {
                 continue;
             }
@@ -1782,7 +1820,7 @@ impl Core {
                 self.lifecycle.push_back(Lifecycle::Lost { peer: k });
                 continue;
             }
-            r.gap = (r.gap * 2).min(max);
+            r.gap = (r.gap * 2).min(if now >= r.slow_from { slow } else { max });
             let addrs = r.addrs.clone();
             self.drop_attempts(t, k);
             self.dials.extend(addrs.into_iter().map(|a| (now, a, k, Vec::new())));
@@ -2362,6 +2400,12 @@ impl Core {
                 if self.cfg.member && key != me && !self.members.contains(&key) {
                     self.lifecycle.push_back(Lifecycle::Introduced { by: peer, peer: key });
                 }
+                // A member I'm redialling, back at another member: the redial takes the addresses it is at now (6.5).
+                if let Some(r) = self.redials.get_mut(&key) {
+                    r.told(now, addrs, self.cfg.redial.map_or(Duration::ZERO, |p| p.first));
+                    self.dirty = true;
+                    return;
+                }
                 // One set of dials per key: a key I'm connected to or already dialling is skipped (two members may
                 // both introduce the same pair, so it isn't a fault). At most `MAX_RDV_DIALS` dials wait at once.
                 if key == me || self.peers.contains_key(&key) || self.dialling(&key) || self.presence.is_removed(&key) {
@@ -2523,7 +2567,14 @@ impl Core {
             let silent = duplicate || matches!(reason, ConnectionError::TimedOut | ConnectionError::Reset);
             match self.cfg.redial.filter(|_| silent && self.cfg.member) {
                 Some(p) => {
-                    let r = Redial { addrs, until: now.plus(p.window), next: now, gap: p.first };
+                    let r = Redial {
+                        addrs,
+                        until: p.window.map(|w| now.plus(w)),
+                        slow_from: now.plus(p.slow_after),
+                        next: now,
+                        gap: p.first,
+                        told: now,
+                    };
                     self.lifecycle.push_back(Lifecycle::Redialling { peer, until: r.until });
                     self.redials.insert(peer, r);
                     self.dirty = true;

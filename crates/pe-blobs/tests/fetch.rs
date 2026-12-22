@@ -171,6 +171,230 @@ fn an_ask_that_runs_out_goes_to_the_next_member() {
     assert_eq!(ms[1].f.stats().timeouts, 1);
 }
 
+/// (M3 A2, @voice-eng's files) Six 1 MiB chunks, a full batch, asked of one member at once share its link, so at the
+/// slowest rate allowed for (`ask_rate`, 128 KiB/s) they all arrive near the 48th second. None is taken for lost: each
+/// ask's wait counts all that member was asked for. Counting only its own length (13 s), all six ran out, and at two
+/// players, with nobody else to ask, were parked in the end.
+#[test]
+fn a_batch_of_chunks_on_a_slow_link_is_waited_for_as_a_whole() {
+    let mut ms = machines(2, &Params::default());
+    let (a, store_b) = (ms[0].key, ms[1].store.clone());
+    let chunks: Vec<Vec<u8>> = (0..6).map(|n| blob(1 << 20, n)).collect();
+    let refs: Vec<BlobRef> = chunks.iter().map(|c| BlobRef::of(c)).collect();
+    refs.iter().for_each(|r| ms[1].f.note(*r, Some(a), &store_b));
+    let asks = ms[1].f.poll(t(0));
+    let asked = |asks: &[(PeerId, Bytes)]| -> usize {
+        asks.iter().map(|(_, b)| if let Ok(Msg::Want(w)) = Msg::decode(b) { w.len() } else { 0 }).sum()
+    };
+    assert_eq!(asked(&asks), 6, "the whole batch goes at once");
+    assert_eq!(6 << 20, Params::default().ask_bytes_per_peer, "a full batch");
+    for s in 1..48 {
+        assert_eq!(asked(&ms[1].f.poll(t(s * 1_000))), 0, "asked again at {s} s");
+    }
+    for (r, c) in refs.iter().zip(&chunks) {
+        let have = Msg::Have { r: *r, bytes: Bytes::from(c.clone()) }.encode();
+        assert_eq!(ms[1].f.receive(a, &have, &store_b, t(48_000)), Ok(()));
+        ms[1].f.poll(t(48_000));
+    }
+    assert!(refs.iter().all(|r| store_b.get(r).is_some()));
+    assert_eq!((ms[1].f.stats().timeouts, ms[1].f.stats().duplicates), (0, 0));
+}
+
+/// A member that keeps answering some asks but never one of them can't hold that one for good: later asks put it off to
+/// at most twice `ask_max`.
+#[test]
+fn an_ask_one_member_never_answers_runs_out_however_much_else_it_serves() {
+    // Each later ask of 40,000 B puts `r` off by up to 45 s.
+    let mut ms = machines(3, &Params { ask_rate: 1024, ..Params::default() });
+    let (a, store_b) = (ms[0].key, ms[1].store.clone());
+    let held = blob(1000, 1);
+    let r = BlobRef::of(&held);
+    ms[2].store.put(&held);
+    let store_c = ms[2].store.clone();
+    ms[2].f.note(r, None, &store_c);
+    ms[1].f.note(r, Some(a), &store_b);
+    let mut moved_at = None;
+    for s in 0..200i64 {
+        let next = Bytes::from(blob(40_000, s as u8 ^ 0x55));
+        let n = BlobRef::of(&next);
+        ms[1].f.note(n, Some(a), &store_b);
+        for (to, b) in ms[1].f.poll(t(s * 1_000)) {
+            let Ok(Msg::Want(w)) = Msg::decode(&b) else { continue };
+            if to == ms_key(2) && w.contains(&r) && moved_at.is_none() {
+                moved_at = Some(s);
+            }
+        }
+        // A answers everything but `r`.
+        let _ = ms[1].f.receive(a, &Msg::Have { r: n, bytes: next }.encode(), &store_b, t(s * 1_000));
+    }
+    assert!(moved_at.is_some_and(|s| (100..=121).contains(&s)), "asked of C at {moved_at:?} s");
+}
+
+/// Two members that want the same eight chunks of an author's at the same time ask for different ones first, so each soon
+/// holds what the other lacks. From the lowest hash, both would ask for the same ones.
+#[test]
+fn members_that_want_the_same_chunks_start_at_different_ones() {
+    let first = |start: [u8; 32]| -> BlobRef {
+        let p = Params { ask_blobs_per_peer: 1, ..Params::default() };
+        let mut f = Fetcher::new(p);
+        f.start_from(start);
+        f.link_up(key(1));
+        let store = BlobStore::default();
+        (0..8).for_each(|n| f.note(BlobRef::of(&blob(1000, n)), Some(key(1)), &store));
+        let asks = f.poll(t(0));
+        let Ok(Msg::Want(w)) = Msg::decode(&asks[0].1) else { panic!("a want") };
+        w[0]
+    };
+    let mut hashes: Vec<[u8; 32]> = (0..8).map(|n| BlobRef::of(&blob(1000, n)).hash).collect();
+    hashes.sort();
+    assert_eq!(first([0; 32]).hash, hashes[0]);
+    assert_eq!(first(hashes[4]).hash, hashes[4], "from its own start up");
+    assert_eq!(first([0xff; 32]).hash, hashes[0], "and around");
+}
+
+/// All askers share one serving budget, whatever each has left of its own: a machine's links share one uplink.
+#[test]
+fn every_asker_together_is_served_within_one_budget() {
+    let p = Params { serve_total_rate: 1 << 20, serve_total_burst: 2 << 20, tick_bytes: 64 << 20, ..Params::default() };
+    let mut ms = machines(5, &p);
+    let bytes = blob(1 << 20, 3);
+    let r = ms[0].store.put(&bytes);
+    let store = ms[0].store.clone();
+    ms[0].f.note(r, None, &store);
+    let want = Msg::Want(vec![r]).encode();
+    let served = |ms: &mut Vec<M>, now: i64| -> usize {
+        for k in 1..5 {
+            ms[0].f.receive(ms_key(k), &want, &store, t(now)).unwrap();
+        }
+        let out = ms[0].f.poll(t(now));
+        out.iter().filter(|(_, b)| matches!(Msg::decode(b), Ok(Msg::Have { .. }))).count()
+    };
+    assert_eq!(served(&mut ms, 0), 2, "the burst, over four askers");
+    assert_eq!(served(&mut ms, 1_000), 1, "a second's worth");
+}
+
+/// One asker that asks for everything every tick can't use up the machine's budget: another, asking as a member does, once
+/// each `busy_retry`, still gets about its share. With each allowed the machine's whole rate, the first took every
+/// refill and the other got nothing.
+#[test]
+fn a_greedy_asker_leaves_the_others_their_share() {
+    let mib = 1u64 << 20;
+    let p = Params {
+        serve_rate: mib,
+        serve_burst: mib,
+        serve_total_rate: mib,
+        serve_total_burst: mib,
+        ..Params::default()
+    };
+    let mut ms = machines(3, &p);
+    let store = ms[0].store.clone();
+    let refs: Vec<BlobRef> = (0..32).map(|n| store.put(&blob(128 * 1024, n))).collect();
+    refs.iter().for_each(|r| ms[0].f.note(*r, None, &store));
+    let (greedy, all) = (ms_key(1), Msg::Want(refs.clone()).encode());
+    // Eight blobs each 2 s: its half of the machine's 1 MiB/s.
+    let (fair, some) = (ms_key(2), Msg::Want(refs[..8].to_vec()).encode());
+    let mut got = std::collections::BTreeMap::<PeerId, usize>::new();
+    for tick in 0..600i64 {
+        let now = t(tick * 100);
+        ms[0].f.receive(greedy, &all, &store, now).unwrap();
+        if tick % 20 == 0 {
+            ms[0].f.receive(fair, &some, &store, now).unwrap();
+        }
+        for (to, b) in ms[0].f.poll(now) {
+            if let Ok(Msg::Have { .. }) = Msg::decode(&b) {
+                *got.entry(to).or_default() += 1;
+            }
+        }
+    }
+    let (g, f) = (got[&greedy], got.get(&fair).copied().unwrap_or(0));
+    eprintln!("served in 60 s: {g} blobs to the greedy asker, {f} to the other, which asked for 240");
+    assert!(f * 5 >= 240 * 4, "the other got {f} of the 240 it asked for, the greedy one {g}");
+}
+
+/// `n` machines on links of 128 KiB/s up, each machine's shared by all it serves, and one file of 100 chunks of 64 KiB
+/// that the first holds and every other wants at once. Runs until all hold it: how many chunks the author served of all
+/// that were, and the seconds it took. Limits are the defaults over 16, the chunk's size against a real 1 MiB one.
+fn swarm(n: u8) -> (u64, u64, f64) {
+    const CHUNK: usize = 64 * 1024;
+    const STEP_MS: i64 = 100;
+    let d = Params::default();
+    let p = Params { ask_bytes_per_peer: d.ask_bytes_per_peer / 16, ask_rate: d.ask_rate / 16, ..d };
+    let mut ms = machines(n, &p);
+    let chunks: Vec<Bytes> = (0..100u8).map(|k| Bytes::from(blob(CHUNK, k))).collect();
+    let refs: Vec<BlobRef> = chunks.iter().map(|c| BlobRef::of(c)).collect();
+    let author = ms[0].key;
+    for (i, m) in ms.iter_mut().enumerate() {
+        m.f.start_from([(i * 255 / n as usize) as u8; 32]);
+        if i == 0 {
+            for c in &chunks {
+                m.store.put(c);
+            }
+        }
+        refs.iter().for_each(|r| m.f.note(*r, Some(author), &m.store));
+    }
+    // Each machine's `Have`s wait their turn on its uplink; the small messages arrive a step later.
+    let mut up: Vec<std::collections::VecDeque<(PeerId, Bytes)>> = vec![Default::default(); n as usize];
+    let mut credit = vec![0i64; n as usize];
+    let mut small: Vec<(PeerId, PeerId, Bytes)> = Vec::new();
+    for step in 0..6_000i64 {
+        let now = t(step * STEP_MS);
+        let mut arrive = std::mem::take(&mut small);
+        for (i, q) in up.iter_mut().enumerate() {
+            credit[i] = if q.is_empty() { 0 } else { credit[i] + 128 * 1024 * STEP_MS / 1000 };
+            while q.front().is_some_and(|(_, b)| credit[i] >= b.len() as i64) {
+                let (to, b) = q.pop_front().expect("present");
+                credit[i] -= b.len() as i64;
+                arrive.push((ms_key(i), to, b));
+            }
+        }
+        for (from, to, b) in arrive {
+            let m = ms.iter_mut().find(|m| m.key == to).expect("a machine");
+            assert_eq!(m.f.receive(from, &b, &m.store, now), Ok(()));
+        }
+        for (i, m) in ms.iter_mut().enumerate() {
+            for (to, b) in m.f.poll(now) {
+                if b.len() > CHUNK { up[i].push_back((to, b)) } else { small.push((m.key, to, b)) }
+            }
+        }
+        if ms.iter().all(|m| m.f.wanted().0 == 0) {
+            assert!(ms.iter().all(|m| refs.iter().all(|r| m.store.get(r).is_some())), "a chunk was given up");
+            let served = ms.iter().map(|m| m.f.stats().served).sum();
+            return (ms[0].f.stats().served, served, (step * STEP_MS) as f64 / 1000.0);
+        }
+    }
+    panic!("not everyone held the file after 600 s: {:?}", ms.iter().map(|m| m.f.wanted()).collect::<Vec<_>>());
+}
+
+/// (M3 A2; @design-reviewer) Members that want one file at once get a good share of it from each other, not all of it from
+/// its author. A member that lacked a chunk early on is asked again, since by then it may have it: ruled out for the
+/// whole round, the author served nearly every copy (100 s for two, 200 s for four, at its link's rate).
+#[test]
+fn members_that_want_one_file_serve_each_other() {
+    let two = swarm(3);
+    let four = swarm(5);
+    eprintln!("author's chunks, all served, seconds: two receivers {two:?}, four {four:?}");
+    assert!(two.0 * 4 <= two.1 * 3 && two.2 < 80.0, "two receivers: {two:?}");
+    assert!(four.0 * 5 <= four.1 * 3 && four.2 < 120.0, "four receivers: {four:?}");
+}
+
+/// A reference the world only knows (this machine had no room for it) is served if held, and never asked for until it is
+/// noted.
+#[test]
+fn a_known_blob_is_served_but_not_fetched_until_it_is_noted() {
+    let mut ms = machines(2, &Params::default());
+    let bytes = blob(5000, 7);
+    let r = ms[0].store.put(&bytes);
+    let (a, store_b) = (ms[0].key, ms[1].store.clone());
+    ms[0].f.know(r);
+    ms[1].f.know(r);
+    assert!(ms[1].f.serves(&r) && !ms[1].f.is_wanted(&r));
+    assert_eq!(run(&mut ms, t(0), None), vec![]);
+    assert!(store_b.get(&r).is_none(), "known, not fetched");
+    ms[1].f.note(r, Some(a), &store_b);
+    assert_eq!(run(&mut ms, t(1_000), None), vec![]);
+    assert!(store_b.get(&r).is_some(), "fetched once noted, from a member that only knows it");
+}
+
 #[test]
 fn a_link_going_down_moves_its_asks_to_another_member() {
     let mut ms = machines(3, &Params::default());

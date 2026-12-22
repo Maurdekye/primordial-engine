@@ -416,8 +416,10 @@ world-model.md 3.7. File 21's restrictions are named DR1 to DR12 here and in log
 open points R1 to R12 (section 15).
 
 - **The rule, reworded (decision 11, adopted):** engine state updates on a fixed timestep, and
-  anything drawn per rendered frame never feeds the simulation. The invariant: for a fixed input log, every
-  simulation result is the same whether draw rules run, fail, are slow or are absent.
+  anything drawn per rendered frame never feeds the simulation. A local script's per-frame code may also write its
+  own player's local values, and those can enter the simulation as that player's input, sampled at a step (the user,
+  2026-11-28; logic.md 7.5). The invariant: for a fixed input log, every simulation result is the same whether draw
+  rules run, fail, are slow or are absent.
 - **Built in:** attachment to a player's head, hand or view at an offset, evaluated at the last moment from
   tracking. UI is personal by default (`Local` objects, world-model.md 3.1).
 - **DR3, pointing and touch never read script output.** Every pick, ray, hover, grab and hit is tested against an

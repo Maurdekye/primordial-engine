@@ -574,6 +574,19 @@ pub fn invite(
     send_input(chain, agree, domain, p, &input)
 }
 
+/// Sends the player's own value of a per-player field (logic.md 7.4). Its entry's id if agreement took it.
+pub fn publish(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    at: pe_replica::local_values::Field,
+    value: Vec<u8>,
+) -> Option<EntryRef> {
+    let input = Input::Publish { object: at.object, component: at.component, field: at.field, value };
+    send_input(chain, agree, domain, p, &input)
+}
+
 /// Submits `input` at stamp `p` on this member's chain: its entry's id if agreement took it.
 fn send_input(
     chain: &mut Chain,

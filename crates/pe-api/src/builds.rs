@@ -48,6 +48,9 @@ pub struct Built {
     pub components: Vec<ComponentDesc>,
     /// The per-player modes they declare (logic.md 7.4), which the commit's `Register` carries beside them.
     pub modes: Vec<pe_world::per_player::Declared>,
+    /// It is a local script (logic.md 7.5): each player's own machine runs it for that player. The build decides, by
+    /// what the code uses.
+    pub local: bool,
     pub systems: Vec<String>,
     pub warnings: Vec<Diagnostic>,
     /// The build itself at the pinned job count (logic.md 6.2b), never the time in the queue.
@@ -112,11 +115,27 @@ pub fn margin_diagnostic(which: Margin, measured: u64) -> Diagnostic {
     }
 }
 
+/// The note on a local script's build (logic.md 7.5): its author may not know that what the code uses made it one.
+pub fn local_note(b: &Built) -> Option<Diagnostic> {
+    b.local.then(|| Diagnostic {
+        kind: DiagnosticKind::Local,
+        severity: Severity::Note,
+        message: "This script is local: it uses local_user, elapsed_s, published or a Frame system, so each player's \
+                  own machine runs it, for that player only, and it can write only that player's own values. It is \
+                  current from its commit's own frame; nobody attests it."
+            .into(),
+        file: None,
+        line: None,
+        column: None,
+        code: None,
+    })
+}
+
 /// A passed build as `code_check` answers it.
 pub fn diagnostics_of(b: &Built) -> Diagnostics {
     Diagnostics {
         ok: true,
-        diagnostics: b.warnings.clone(),
+        diagnostics: b.warnings.iter().cloned().chain(local_note(b)).collect(),
         module: Some(b.module.to_string()),
         systems: b.systems.clone(),
         // The version's tag is the engine's bookkeeping, never a component an agent writes (api.md 4.3).
