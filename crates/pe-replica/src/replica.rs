@@ -1647,6 +1647,9 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// no cut's, as under my own predicted code (C4), until a rollback, swap or import replaces it from a state that
     /// never had the preview.
     set_from: Option<Frame>,
+    /// The lowest stamp of the entries whose preview `set_from` marks: a rollback to a key above it never steps them
+    /// ([`RerunCounts::above_preview`]). `None` where `set_from` is.
+    previewed_low: Option<Frame>,
     /// Advances that previewed a late pose ([`Self::preview_late_poses`]).
     previewed: u64,
     /// The hands a preview wrote, each with its newest pose's stamp, the frame its span and coast end, its place, and
@@ -2289,6 +2292,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             live_transfers: BTreeMap::new(),
             stale_rows: None,
             set_from: None,
+            previewed_low: None,
             previewed: 0,
             body_targets: BTreeMap::new(),
             root_split: [0; 3],
@@ -3709,6 +3713,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // keys (@fable-reviewer's G3). A cut there re-steps from a key below the mark. Cleared only once the swap
         // holds: a refusal puts the old state back, mark and all.
         self.body_targets.clear();
+        self.previewed_low = None;
         if let Some(s) = self.set_from.take() {
             self.live.retain(|f, _| *f < s);
             self.live_transfers.retain(|f, _| *f < s);
@@ -6093,7 +6098,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.frame = c;
         // (M2 F6, replica.md 14.2) An import starts a new history: the time floor goes to its frame.
         self.time_floor = c;
-        self.set_from = None;
+        (self.set_from, self.previewed_low) = (None, None);
         self.body_targets.clear();
         self.reached = self.reached.max(c);
         self.vector = Vector::based_on(root);
@@ -9363,9 +9368,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         world.restore(&key.world);
         let (stale, vector) = (key.stale, key.vector.clone());
+        // The preview is taken back, and the entries it wrote are stepped again only from `k` up: a masked re-step
+        // finds the hands and bodies of those below it by no entry (@ticket:primordial-engine/re-solve-step-4-design-replay-only-what-a-change).
+        // A key a preview wrote holds an entry from below it, even where a swap cleared the mark since.
+        self.reruns.above_preview += u64::from(key.set || self.previewed_low.is_some_and(|p| p < k));
         // A key a late pose's preview wrote marks the live history from its frame, even where the mark was cleared
         // since (a swap keeps the ring below T); any other ends the mark.
         self.set_from = key.set.then(|| self.set_from.map_or(k, |s| s.min(k)));
+        self.previewed_low = self.previewed_low.filter(|_| self.set_from.is_some());
         self.body_targets.clear();
         self.frame = k;
         // R2: restored at or below a deferred change, the live line steps it again.
@@ -9542,7 +9552,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn preview_late_moves(&mut self, held: Frame, source: &dyn EntrySource) {
         let next = self.frame;
         let from = held.max(self.floor_frame());
-        let mut wrote = false;
+        let mut low: Option<Frame> = None;
         for f in from.0..next.0 {
             let f = Frame(f);
             let Some(all) = source.entries_at(f) else { continue };
@@ -9551,13 +9561,20 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 if stepped.is_some_and(|ids| ids.contains(&e.id())) {
                     continue;
                 }
-                wrote |= self.world.preview_move(f, next, e).is_some();
+                if self.world.preview_move(f, next, e).is_some() {
+                    low = Some(low.map_or(f, |l| l.min(f)));
+                }
             }
         }
-        if wrote {
-            self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
-            self.previewed += 1;
-        }
+        self.note_preview(next, low);
+    }
+
+    /// An advance's preview wrote entries stamped from `low` up at `next` (`None`: it wrote none).
+    fn note_preview(&mut self, next: Frame, low: Option<Frame>) {
+        let Some(low) = low else { return };
+        self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
+        self.previewed_low = Some(self.previewed_low.map_or(low, |l| l.min(low)));
+        self.previewed += 1;
     }
 
     /// The late poses pe-app's coalescer holds back from `held` (coalesce.rs, [`EntrySource::held_from`]), previewed on
@@ -9585,7 +9602,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.world.hands().iter().map(|h| (h.hand, row(h))).collect();
         let mut written: BTreeMap<ObjectId, Vec<(Frame, u32, Pos)>> = BTreeMap::new();
         // The mark follows every write, listed hand or not (@fable-reviewer's G1).
-        let mut wrote = false;
+        let mut low: Option<Frame> = None;
         for f in from.0..next.0 {
             let f = Frame(f);
             let Some(all) = source.entries_at(f) else { continue };
@@ -9595,7 +9612,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                     continue;
                 }
                 let Some(hand) = self.world.preview_pose(f, next, e) else { continue };
-                wrote = true;
+                low = Some(low.map_or(f, |l| l.min(f)));
                 if let Some(h) = self.world.hands().iter().find(|h| h.hand == hand) {
                     written.entry(hand).or_default().push(row(h));
                 }
@@ -9619,10 +9636,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             let end = Frame(stamp.0 + u64::from(span) + coast);
             self.body_targets.insert(*hand, (stamp, end, at, d));
         }
-        if wrote {
-            self.set_from = Some(self.set_from.map_or(next, |s| s.min(next)));
-            self.previewed += 1;
-        }
+        self.note_preview(next, low);
     }
 
     /// Whether the live history ran my own predicted code commit at or below `at` (logic.md 6.2a's option (i)), from
@@ -10329,6 +10343,7 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
             kept_other_within: c.kept_other_within,
             below_swap_frames: c.below_swap_frames,
             kept_by_swap_cost: c.kept_by_swap_cost,
+            above_preview: c.above_preview,
             swap_cost_ns: self.resims.swap_cost().map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)),
         };
         report

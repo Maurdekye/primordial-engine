@@ -1399,6 +1399,9 @@ pub struct ResimRouting {
     /// (install plus catch-up, the 90th percentile of the newest 16, in nanoseconds; 0 with none measured).
     pub kept_by_swap_cost: u64,
     pub swap_cost_ns: u64,
+    /// Rollbacks of the live line to a state above the stamp of an entry shown early as a preview: they don't step
+    /// that entry again.
+    pub above_preview: u64,
 }
 
 /// One re-simulation ([`ResimReport::ended`]): a rollback re-stepped on the driver's thread, or a re-run job's copy

@@ -446,6 +446,9 @@ pub struct SimStats {
     /// force in microseconds (0 before the first swap).
     pub kept_by_swap_cost: u64,
     pub swap_cost_us: u64,
+    /// Rollbacks (of `phases.rollbacks`) to a state above the stamp of an entry shown early as a preview: they don't
+    /// step that entry again, so masked re-stepping needs its own rule for them.
+    pub rollbacks_above_preview: u64,
     /// (M2 F1) Frame signatures this member passed to agreement, and what kept its own signature frames from being
     /// signed (S2 v1.22's `sig_counts`): frames passed without a record, records dropped for a root that can't be had,
     /// set roots refused. The three counts are 0 in an ordinary session; a nonzero one is a finding to report.
@@ -5863,6 +5866,7 @@ impl Sim {
         let resims = self.replica.resim_report();
         self.stats.kept_by_swap_cost = resims.routing.kept_by_swap_cost;
         self.stats.swap_cost_us = resims.routing.swap_cost_ns / 1_000;
+        self.stats.rollbacks_above_preview = resims.routing.above_preview;
         let mut swap_max_us = 0;
         for took in &resims.swaps {
             let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
@@ -9627,6 +9631,9 @@ pub(crate) mod tests {
         // poses were held, and let them go in that tick's advance. After the ratio, so a run without the coalescer
         // fails on the saving.
         assert!(on[0].coalesce.flushed >= 1, "member 0's grasp edges found nothing held: {:?}", on[0].coalesce);
+        // Whatever the coalescer lets go takes everything held with it, from the lowest frame: no rollback here goes back
+        // to above a previewed pose.
+        assert_eq!((on[0].rollbacks_above_preview, on[1].rollbacks_above_preview), (0, 0));
 
         // The v0.1.1 window (@ticket:primordial-engine/v0-1-1-batch-the-other-player-s-late-hand-poses-o): a partner
         // 55-150 ms late, with the window off, at three ticks' worth (34 ms at these 60 Hz ticks, the window before

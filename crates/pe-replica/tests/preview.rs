@@ -219,6 +219,47 @@ fn the_rollback_that_steps_the_previewed_poses_ends_the_preview() {
     assert_eq!(mine, plain.root_of_cut(&cut, &s_plain).expect("plain's root"));
 }
 
+/// `RerunCounts::above_preview`: B's poses for frames 26 to 30 are held back and previewed from frame 34, and one for
+/// frame 35 comes late on its own. The rollback for it takes the preview back to a state above 26, and so doesn't step
+/// the held ones: counted. pe-app's coalescer would have let them go with it, from 26, as the release at the end does:
+/// that rollback steps them, and isn't counted.
+#[test]
+fn a_rollback_above_a_previewed_pose_is_counted_and_its_release_is_not() {
+    let keys = keys();
+    let mut b = EntryBuilder::new(&keys, 1);
+    let mut r = replica(world());
+    let mut s = Source::default();
+    for f in 1..=33u64 {
+        if f < 26 {
+            s.add(pose(&mut b, f));
+        }
+        r.advance(Frame(f), &mut s);
+    }
+    for f in 26..=30 {
+        s.put(pose(&mut b, f));
+    }
+    s.held = Some(Frame(26));
+    for f in 34..=37 {
+        r.advance(Frame(f), &mut s);
+    }
+    assert!(r.previewed_poses().1.is_some());
+    assert_eq!(r.reruns().above_preview, 0, "no rollback yet");
+
+    let f = 35;
+    s.add(pose(&mut b, f));
+    let k = r.advance(Frame(38), &mut s).rolled_back_to.expect("the late one rolls back");
+    assert!(k > Frame(26), "the case: a state above the held ones, not {k:?}");
+    assert_eq!(r.reruns().above_preview, 1);
+
+    s.held = None;
+    s.changed = Some(Frame(26));
+    let k = r.advance(Frame(39), &mut s).rolled_back_to.expect("the release rolls back");
+    assert!(k <= Frame(26), "{k:?}");
+    r.advance(Frame(40), &mut s);
+    assert_eq!(r.previewed_poses().1, None);
+    assert_eq!(r.reruns().above_preview, 1, "the release steps what the preview wrote");
+}
+
 /// A closed hand's pose (its body is physical) at `p`, one frame and no hold, as pe-app sends them.
 fn closed(b: &mut EntryBuilder, f: u64, p: [f64; 3]) -> SignedEntry {
     let pos = Pos::ORIGIN.checked_add(Offset(p)).expect("in range");

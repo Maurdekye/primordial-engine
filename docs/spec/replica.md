@@ -1140,6 +1140,12 @@ live thread too.
   tells "not needed" from "refused" ("over" there means the routing would have deferred it). pe-app sets the budget, half
   a frame period, in sessions only, through one constructor (`Sim::with_session_routing`); its tests keep every
   rollback inline unless a row turns the routing on, as the prediction is the machine's own measured costs.
+- **Rollbacks above a preview are counted** (`above_preview`; pe-app's stats `rollbacks_above_preview`): those that
+  restore a state above the stamp of an entry a late pose's or move's preview wrote. The entry isn't stepped again with
+  them, so nothing the re-step runs names the hand or body the preview wrote, which a masked re-step has to add. pe-app's
+  coalescer lets everything it holds go with any change it passes on, from the lowest frame of them all, so a change
+  alone makes none; a floor, a module's arrival or the end of my own prediction can. [V `preview.rs`'s
+  `a_rollback_above_a_previewed_pose_is_counted_and_its_release_is_not`]
 - **Rule (a): defer only when inline costs more than a swap** (the release swap loop, 2026-12-18; @coordinator-opus's
   ruling with @engine-architect's, @design-reviewer's and @fable-reviewer's conditions) [V `resim.rs`'s rows,
   `restore.rs`'s `defer_rule` rows, pe-app's `under_the_session_s_routing_...`]. Both a deferral and an inline rollback
