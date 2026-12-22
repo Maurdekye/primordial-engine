@@ -10,7 +10,8 @@
 # workspace members (by folder, so a path in pe-net-crypto isn't pe-net's) less the skipped packages, every
 # member for a path on an 'all' line, and nothing to run when none is left; a landing that drops a member while
 # changing its files fails (one that removes the member with its folder doesn't); and a landing whose own table
-# is malformed (one that adds an exemption: there is no such keyword) fails, listing too.
+# is malformed (one that adds an exemption: there is no such keyword) fails, listing too. And for a run split between
+# two jobs (PE_TIER1_SPLIT), that the two sides together run every check and package once.
 # It runs no cargo, so it needs no build slot.
 #
 #   bash scripts/test_tier1.sh [<rev>]          (default HEAD; <rev> must have scripts/tier1.sh)
@@ -158,6 +159,24 @@ expect dependents-run-on-a-touched-fork "$dfork" "$dbase" run 0 "expanded:-p pe-
 expect dependents-not-for-other-members "$dleaf" "$dbase" run 0 "expanded:-p pe-net-crypto:$" "!depend on" marker
 expect dependents-of-a-touched-world "$dworld" "$dbase" run 0 "expanded:-p pe-world .*-p pe-replica .*:$" \
   "!expanded:.*-p pe-physics" marker
+# A run split between two jobs: one list, and a side each. A listed package runs on `only` and the check's other
+# packages on `less`; a listed check runs whole on `only`; and a check the list doesn't name runs on `less`.
+PE_TIER1_SPLIT='crates=pe-core other' PE_TIER1_SIDE=only expect split-only-takes-the-listed-package "$ctwo" "$cbase" \
+  run 0 "expanded:-p pe-core:$" "pe-world is the other side's" marker
+PE_TIER1_SPLIT='crates=pe-core other' PE_TIER1_SIDE=less expect split-less-takes-the-other-packages "$ctwo" "$cbase" \
+  run 0 "expanded:-p pe-world:$" "pe-core is the other side's" marker
+PE_TIER1_SPLIT='crates=pe-xr' PE_TIER1_SIDE=only expect split-only-with-its-package-untouched "$ctwo" "$cbase" \
+  run 0 "crates: nothing to run" nomarker
+PE_TIER1_SPLIT='crates' PE_TIER1_SIDE=only expect split-only-takes-a-whole-check "$ctwo" "$cbase" \
+  run 0 "expanded:-p pe-core -p pe-world:$" marker
+PE_TIER1_SPLIT='crates' PE_TIER1_SIDE=less expect split-less-leaves-a-whole-check "$ctwo" "$cbase" \
+  run 0 "crates: the other side's" "0 check\(s\) triggered" nomarker
+PE_TIER1_SPLIT='other' PE_TIER1_SIDE=only expect split-only-leaves-an-unlisted-check "$ctwo" "$cbase" \
+  run 0 "crates: the other side's" nomarker
+PE_TIER1_SPLIT='other' PE_TIER1_SIDE=less expect split-less-takes-an-unlisted-check "$ctwo" "$cbase" \
+  run 0 "expanded:-p pe-core -p pe-world:$" marker
+PE_TIER1_SIDE=less expect split-needs-a-list "$ctwo" "$cbase" list 2 "PE_TIER1_SIDE needs PE_TIER1_SPLIT"
+PE_TIER1_SPLIT='crates' expect split-needs-a-side "$ctwo" "$cbase" list 2 "PE_TIER1_SPLIT needs PE_TIER1_SIDE"
 # --run with the checkout elsewhere: tier1.sh refuses rather than test the wrong tree.
 g checkout -q -f --detach "$base"
 (cd "$R" && bash scripts/tier1.sh --base "$base" --run "$touches") > "$tmp/out.log" 2>&1; rc=$?

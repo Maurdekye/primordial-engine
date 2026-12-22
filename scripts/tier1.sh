@@ -24,6 +24,10 @@
 # whose table is malformed fails, since that table would stop every landing after it.
 # Environment: PE_TIER1_WRAP, a command line to run each command under, such as the org's build-slot wrapper
 # (read with eval, so quote paths in it as in a shell).
+# PE_TIER1_SPLIT and PE_TIER1_SIDE share one run between two jobs (scripts/candidate_checks.sh). PE_TIER1_SPLIT lists
+# checks (`<check>`) and packages of a {crates} check (`<check>=<package>`), separated by spaces. The side `only` runs
+# what the list names and the side `less` runs everything else, so whatever the list misses still runs, on `less`.
+# Both jobs give the same list. A base whose copy of this script doesn't know them runs everything on both sides.
 # Exit 0 if every triggered check passes (without --run: after listing), 1 if one fails or the landing's own
 # table is refused (in both modes), 2 on an error.
 set -u
@@ -40,6 +44,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 rev=${rev:-HEAD}
+side=${PE_TIER1_SIDE:-} split=" ${PE_TIER1_SPLIT:-} "
+case "$side" in
+  '') [ -z "${split// /}" ] || die "PE_TIER1_SPLIT needs PE_TIER1_SIDE (only or less)" ;;
+  only|less) [ -n "${split// /}" ] || die "PE_TIER1_SIDE needs PE_TIER1_SPLIT" ;;
+  *) die "PE_TIER1_SIDE takes only or less, not $side" ;;
+esac
 bsha=$(git rev-parse -q --verify "$base^{commit}") || die "$base is not a commit"
 sha=$(git rev-parse -q --verify "$rev^{commit}") || die "$rev is not a commit"
 short() { git rev-parse --short=10 "$1"; }
@@ -212,6 +222,27 @@ read_deps() {
   done
 }
 
+# On which side of PE_TIER1_SPLIT things run. check_here <check>: false when the whole check is the other side's (a
+# check with packages on the list is shared, so it's true on both). package_here <check> <package>: likewise for one
+# package of a {crates} check.
+check_here() {
+  case "$side:$split" in
+    :*) return 0 ;;
+    only:*" $1 "*|only:*" $1="*) return 0 ;;
+    less:*" $1 "*|only:*) return 1 ;;
+  esac
+  return 0
+}
+package_here() {
+  case "$side:$split" in
+    :*) return 0 ;;
+    *" $1 "*) return 0 ;;  # the whole check is this side's: check_here let it through
+    only:*" $1=$2 "*) return 0 ;;
+    less:*" $1=$2 "*|only:*) return 1 ;;
+  esac
+  return 0
+}
+
 # expand <check index> <its triggering paths>: sets crates to the check's -p list, notes to how it was chosen
 # and the packages it leaves out, and orphans to the triggering paths that the landing still has in a folder
 # that is a member at the base but not in the landing (it changes a crate it drops from the workspace, so no
@@ -260,6 +291,7 @@ expand() {
     p=${mpkgs[k]}
     [ "${picked[k]}" = 1 ] || continue
     case " ${skips[i]} " in *" $p "*) notes="$notes; $p skipped"; continue ;; esac
+    package_here "${names[i]}" "$p" || { notes="$notes; $p is the other side's"; continue; }
     crates="$crates -p $p"
   done
   orphans=
@@ -292,6 +324,7 @@ fi
 wrap=(); if [ -n "${PE_TIER1_WRAP:-}" ]; then eval "wrap=($PE_TIER1_WRAP)"; fi
 
 echo "tier1: $(short "$sha") against $(short "$bsha"): ${#names[@]} check(s) in the table"
+[ -z "$side" ] || echo "tier1: this run takes side '$side' of the split:$split"
 refused=0
 if [ -n "$lerr" ]; then
   echo "tier1: FAIL: the landing's own $table has an error, which would stop every landing after it: $lerr"
@@ -299,6 +332,7 @@ if [ -n "$lerr" ]; then
 fi
 hit=0 passed=0 failed=0 empty=0
 for i in ${names[@]+"${!names[@]}"}; do
+  if ! check_here "${names[i]}"; then echo "tier1: ${names[i]}: the other side's"; continue; fi
   specs=()
   set -f
   for g in ${whens[i]}; do specs+=(":(glob)$g"); done
