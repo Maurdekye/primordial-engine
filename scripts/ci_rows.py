@@ -326,10 +326,12 @@ ANSI = re.compile(rb"\x1b\[[0-9;]*m")
 FAILED = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. FAILED")
 SECTION = re.compile(r"^---- (\S+) stdout ----$")
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed;")
+NO_RENDERER = "but PE_RENDER_EXPECT lists"  # what pe_render::testing's skip says when it refuses
 
 
 def judge(row, rc, lines):
-    """(did the row do what it must, what to say). A red that doesn't compile, or fails by another test, didn't."""
+    """(did the row do what it must, what to say). A red that doesn't compile, fails by another test, or fails only
+    because the machine lacks the renderer (pe_render::testing), didn't."""
     if row["kind"] == "check":
         return rc == 0, "compiles" if rc == 0 else f"doesn't compile (exit {rc})"
     failed, ran = [], 0
@@ -352,6 +354,8 @@ def judge(row, rc, lines):
         return False, f"must fail, but passed ({ran} tests ran)"
     if not failed:
         return False, f"must fail by a test, but failed with none (exit {rc}): it may not compile"
+    if any(NO_RENDERER in line for line in lines):
+        return False, "a test failed for want of a renderer (PE_RENDER_EXPECT), so this shows nothing about its fault"
     hit = {w: [f for f in failed if f == w or f.endswith("::" + w)] for w in row["fails"]}
     missing = [w for w in row["fails"] if not hit[w]]
     other = [f for f in failed if not any(f in h for h in hit.values())]

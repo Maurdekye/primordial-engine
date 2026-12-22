@@ -103,6 +103,14 @@ class Judging(unittest.TestCase):
         self.assertFalse(self.ok({"kind": "red", "fails": ["another"]}, 101, self.FAIL), "another test failed")
         self.assertFalse(self.ok({"kind": "red", "fails": ["uard"]}, 101, self.FAIL), "a part of a word is no name")
 
+    def test_a_red_without_its_renderer_shows_nothing(self):
+        want = "SKIPPED: m::t::guard (a.rs:1): no software adapter (x), but PE_RENDER_EXPECT lists Adapter"
+        ok, say = R.judge(self.RED, 101, [*self.FAIL, want])
+        self.assertFalse(ok)
+        self.assertIn("want of a renderer", say)
+        with open(os.path.join(os.path.dirname(R.__file__), "..", "crates/pe-render/src/testing.rs"), encoding="utf-8") as f:
+            self.assertIn('but {EXPECT} lists {need:?}', f.read(), "the words judge looks for are skip's")
+
     def test_more_failures_are_told(self):
         ok, say = R.judge(self.RED, 101, [*self.FAIL, "---- m::t::extra stdout ----"])
         self.assertTrue(ok)

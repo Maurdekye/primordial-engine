@@ -31,7 +31,8 @@
 #     trial         sim::tests::physics_workers_trial alone, in release
 #     timed         sim::tests::timed::, the rows that bound ticks in wall time, one at a time
 # Each failed step is an error annotation naming its failing tests and their panics (GitHub's public API serves
-# annotations; logs need a login), and every step's result and time go to the job summary.
+# annotations; logs need a login), and every step's result and time go to the job summary, with the names of the tests
+# that skipped themselves for want of a renderer.
 # GPU/VR runs, two-machine runs and the landing itself (the gate, the fast-forward and main's hook) stay local.
 # Exit 0 if every step passes, 1 if one fails, 2 on an error.
 set -u
@@ -107,6 +108,18 @@ step() {  # name, then the command; its output is shown and kept in <out>/<name>
     fails+=("$name")
     annotate "$name" "$rc" "$out/$name.log"
   fi
+}
+
+# The tests that skipped themselves for want of a renderer, by name, from every step's log (pe_render::testing prints
+# the lines; where the renderer is supposed to be there, scripts/ci_render_driver.sh, such a test fails instead).
+list_skips() {
+  local s n
+  s=$(cat "$out"/*.log 2> /dev/null | tr -d "$cr" | grep -oE 'SKIPPED: .+ \([^ ()]+:[0-9]+\): .*' | sort -u)
+  [ -n "$s" ] || return 0
+  n=$(printf '%s\n' "$s" | wc -l)
+  echo "candidate: $n renderer tests skipped themselves and count as passed:"; printf '%s\n' "$s"
+  { printf '\n**%s renderer tests skipped themselves and count as passed:**\n\n' "$n"
+    printf '%s\n' "$s" | sed 's/^SKIPPED: /- /'; } >> "$summary"
 }
 
 touched() {  # path prefixes: true when the diff base..HEAD touches one of them
@@ -198,6 +211,7 @@ if [ "$pass" = ignored ]; then
     --include-ignored --test-threads=1
   # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
   step timed cargo test -p pe-app --release --locked --lib -- sim::tests::timed:: --include-ignored --test-threads=1
+  list_skips
   if [ ${#fails[@]} -gt 0 ]; then
     echo "candidate: FAIL, the ignored pass on $where: ${fails[*]}"
     exit 1
@@ -291,6 +305,7 @@ if in_part sim && touched crates; then
   step timed "${pe_app[@]}" "${timed_args[@]}"
 fi
 
+list_skips
 if [ ${#fails[@]} -gt 0 ]; then
   echo "candidate: FAIL on $where: ${fails[*]}"
   exit 1

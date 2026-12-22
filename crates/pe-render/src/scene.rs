@@ -2291,6 +2291,7 @@ fn shade_by_iterator(world: vec3<f32>, normal: vec3<f32>, eye: vec3<f32>, base: 
         Camera::placed(pose, Fov::symmetric(1.2, 16.0 / 9.0), DepthRange::DESKTOP)
     }
 
+    #[track_caller]
     fn software_renderer() -> Option<crate::testing::TestRenderer> {
         crate::testing::TestRenderer::new(crate::gpu::AdapterChoice::SoftwareOnly, RenderSettings::default())
     }

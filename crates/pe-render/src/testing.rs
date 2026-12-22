@@ -7,9 +7,16 @@
 //! creation lock ([`crate::gpu::creation_lock`]) doesn't cover it: the crash comes while devices draw or are
 //! dropped, not while they are made. So a test holds [`TestRenderer`], which holds the process's headless-device
 //! lock from before its device is made until after it is dropped, and the tests that draw run one at a time.
+//!
+//! A machine without a software adapter, or whose adapter lacks a feature, can't run some tests. Every such test
+//! leaves through [`skip`], which names it in the run's output. Where the renderer is supposed to be there
+//! (`PE_RENDER_EXPECT`, set by scripts/ci_render_driver.sh on hosted runners), `skip` fails the test instead.
 
 use std::cell::Cell;
+use std::fmt::Display;
+use std::io::Write;
 use std::ops::{Deref, DerefMut};
+use std::panic::Location;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::gpu::{AdapterChoice, GpuContext};
@@ -47,6 +54,82 @@ pub fn one_device_at_a_time() -> DeviceTurn {
     DeviceTurn { _lock: lock }
 }
 
+/// What a test can need of the machine's software adapter. The words are `PE_RENDER_EXPECT`'s.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Need {
+    /// `adapter`: that there is one.
+    Adapter,
+    /// `timestamps`: timestamp queries.
+    Timestamps,
+    /// `multiview`: one pass that draws both eyes, with MSAA.
+    Multiview,
+}
+
+/// The variable that lists, separated by spaces, what this machine's software adapter is supposed to have.
+const EXPECT: &str = "PE_RENDER_EXPECT";
+
+/// Reads [`EXPECT`]'s value. An unknown word is an error: a typo would otherwise switch the check off unseen.
+fn expected(words: &str) -> Result<Vec<Need>, String> {
+    words
+        .split_whitespace()
+        .map(|w| match w {
+            "adapter" => Ok(Need::Adapter),
+            "timestamps" => Ok(Need::Timestamps),
+            "multiview" => Ok(Need::Multiview),
+            _ => Err(format!("{EXPECT} has an unknown word, {w:?}: it takes adapter, timestamps and multiview")),
+        })
+        .collect()
+}
+
+/// [`expected`] of this process's environment; panics on an unknown word.
+fn expected_here() -> Vec<Need> {
+    match std::env::var(EXPECT) {
+        Ok(words) => expected(&words).unwrap_or_else(|e| panic!("{e}")),
+        Err(std::env::VarError::NotPresent) => Vec::new(),
+        Err(e) => panic!("{EXPECT}: {e}"),
+    }
+}
+
+/// The line that says a test skipped itself. The test is named by its thread, and by the place of the call, since
+/// under `--test-threads=1` every test runs on a thread called `main`.
+fn skipped_line(thread: Option<&str>, at: &Location<'_>, why: &dyn Display) -> String {
+    let test = thread.filter(|&t| t != "main").unwrap_or("a test");
+    format!("SKIPPED: {test} ({}:{}): {why}", at.file().replace('\\', "/"), at.line())
+}
+
+/// Why a test may not skip itself for want of `need`, when this machine is supposed to have it.
+fn refusal(line: &str, need: Need, expected: &[Need]) -> Option<String> {
+    expected.contains(&need).then(|| format!("{line}, but {EXPECT} lists {need:?}"))
+}
+
+/// A test that can't run here for want of `need` calls this, then returns. It writes a `SKIPPED:` line past the test
+/// harness's capture, so that the line shows although the test passes (scripts/candidate_checks.sh lists them in a
+/// run's summary). Where [`EXPECT`] lists `need`, it panics with that line instead. A function that calls this for a
+/// test is `#[track_caller]` too, so the line names the test's place and not its own.
+#[track_caller]
+pub fn skip(need: Need, why: impl Display) {
+    let line = skipped_line(std::thread::current().name(), Location::caller(), &why);
+    if let Some(refused) = refusal(&line, need, &expected_here()) {
+        panic!("{refused}");
+    }
+    // `eprintln!` would be captured. One write, so that two tests' lines don't mix.
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Whether this machine has a software adapter, for a test whose device is made elsewhere; [`skip`]s where it hasn't.
+/// The caller holds [`one_device_at_a_time`]'s turn: this makes a device and drops it.
+#[track_caller]
+pub fn has_software_adapter() -> bool {
+    expected_here();
+    match GpuContext::headless(AdapterChoice::SoftwareOnly) {
+        Ok(_) => true,
+        Err(e) => {
+            skip(Need::Adapter, format_args!("no software adapter ({e})"));
+            false
+        }
+    }
+}
+
 /// A [`Renderer`] on a headless device, holding the process's headless-device lock while it lives.
 pub struct TestRenderer {
     // Declared first, so dropped first: the renderer and its device go before the lock is let go.
@@ -56,8 +139,10 @@ pub struct TestRenderer {
 
 impl TestRenderer {
     /// A renderer on a headless device of `choice`, after waiting for any other test's device to go. It prints the
-    /// adapter, or `SKIPPED: no software adapter (...)` and returns `None` where there's none (tests then pass).
+    /// adapter, or [`skip`]s and returns `None` where there's none.
+    #[track_caller]
     pub fn new(choice: AdapterChoice, settings: RenderSettings) -> Option<TestRenderer> {
+        expected_here();
         let one = one_device_at_a_time();
         match GpuContext::headless(choice) {
             Ok(ctx) => {
@@ -65,7 +150,7 @@ impl TestRenderer {
                 Some(TestRenderer { renderer: Renderer::new(ctx, settings), _one: one })
             }
             Err(e) => {
-                eprintln!("SKIPPED: no software adapter ({e})");
+                skip(Need::Adapter, format_args!("no software adapter ({e})"));
                 None
             }
         }
@@ -102,5 +187,81 @@ mod tests {
         assert!(msg.contains("two headless devices at once"), "{msg}");
         drop(first);
         drop(one_device_at_a_time());
+    }
+
+    #[test]
+    fn expected_takes_its_three_words_and_refuses_any_other() {
+        assert_eq!(expected(""), Ok(vec![]));
+        assert_eq!(expected(" adapter  multiview\n"), Ok(vec![Need::Adapter, Need::Multiview]));
+        assert_eq!(expected("timestamps"), Ok(vec![Need::Timestamps]));
+        for typo in ["adaptor", "adapter,multiview", "Adapter", "adapter multiveiw"] {
+            assert!(expected(typo).is_err(), "{typo}");
+        }
+    }
+
+    #[test]
+    fn a_skip_is_refused_only_for_what_the_machine_should_have() {
+        let line = "SKIPPED: a test (a.rs:1): why";
+        for need in [Need::Adapter, Need::Timestamps, Need::Multiview] {
+            assert_eq!(refusal(line, need, &[]), None, "nothing is expected here");
+            let refused = refusal(line, need, &[need]).expect("refused where it's expected");
+            assert!(refused.starts_with(line) && refused.contains(&format!("{need:?}")), "{refused}");
+        }
+        assert_eq!(refusal(line, Need::Multiview, &[Need::Adapter, Need::Timestamps]), None);
+    }
+
+    #[test]
+    fn a_skip_names_its_test_by_thread_and_place() {
+        let here = Location::caller();
+        let place = format!("testing.rs:{}): why", here.line());
+        let named = skipped_line(Some("tests::draws"), here, &"why");
+        assert!(named.starts_with("SKIPPED: tests::draws (") && named.ends_with(&place), "{named}");
+        let alone = skipped_line(Some("main"), here, &"why");
+        assert!(alone.starts_with("SKIPPED: a test (") && alone.ends_with(&place), "{alone}");
+    }
+
+    /// What in a source file skips a renderer test past [`skip`]: a printed line that starts with "skipped", in a file
+    /// that uses headless devices, or a software device made by hand to see whether there is one.
+    fn by_hand(source: &str) -> Vec<&'static str> {
+        let flat: String = source.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+        let mut found = Vec::new();
+        let devices = ["testrenderer", "one_device_at_a_time", "gpucontext::headless"].iter().any(|d| flat.contains(d));
+        if devices && ["print!(\"skip", "println!(\"skip"].iter().any(|p| flat.contains(p)) {
+            found.push("prints that it skips: call pe_render::testing::skip");
+        }
+        let made = flat.split("gpucontext::headless(").skip(1);
+        if made.filter_map(|rest| rest.split(')').next()).any(|arg| arg.ends_with("adapterchoice::softwareonly")) {
+            found.push("makes a software device: use TestRenderer or has_software_adapter");
+        }
+        found
+    }
+
+    /// Every skip for want of a renderer goes through [`skip`], so that none passes unseen. Examples aren't tests.
+    #[test]
+    fn no_test_skips_by_hand_for_want_of_a_renderer() {
+        assert_eq!(by_hand("fn renderer() -> TestRenderer { x }\n eprintln!(\n  \"SKIPPED: none\");").len(), 1);
+        assert_eq!(by_hand("if let Err(e) = GpuContext::headless(\n AdapterChoice::SoftwareOnly) {}").len(), 1);
+        assert_eq!(by_hand("eprintln!(\"skipped: no console\");").len(), 0, "a file without headless devices");
+        assert_eq!(by_hand("GpuContext::headless(AdapterChoice::Any)?;").len(), 0);
+
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let (mut dirs, mut read, mut found) = (vec![crates.to_path_buf()], 0, Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if !["examples", "target", "box3d-fork"].contains(&&*name) {
+                        dirs.push(path);
+                    }
+                } else if name.ends_with(".rs") && !path.ends_with("pe-render/src/testing.rs") {
+                    read += 1;
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    found.extend(by_hand(&source).into_iter().map(|f| format!("{} {f}", path.display())));
+                }
+            }
+        }
+        assert!(read > 100, "only {read} source files read");
+        assert!(found.is_empty(), "{found:#?}");
     }
 }

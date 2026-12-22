@@ -21,6 +21,7 @@ use pe_seams::{ObjectId, Offset, Pos, Shape};
 
 const SIZE: [u32; 2] = [256, 144];
 
+#[track_caller]
 fn renderer() -> Option<TestRenderer> {
     TestRenderer::new(AdapterChoice::SoftwareOnly, RenderSettings::default())
 }
