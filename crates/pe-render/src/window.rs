@@ -629,6 +629,12 @@ impl DesktopView {
             ui.frame(&crate::menu::UiInput {
                 now,
                 head: camera.pose,
+                camera_parent: !walking,
+                parent: if walking {
+                    crate::pose::WorldPose { pos: rig.pos, rot: crate::pose::quat(rig.rotation) }
+                } else {
+                    camera.pose
+                },
                 scale: f64::from(rig.scale),
                 rays: vec![crate::menu::UiRay {
                     pointer: 2,

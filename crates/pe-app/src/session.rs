@@ -357,6 +357,8 @@ pub struct Running {
     is_home: bool,
     /// The domain's name as players see it: the home's label, else the preset's world.
     pub label: String,
+    /// Set only for a fresh local start, never inferred from another player's label.
+    pub shipped: Option<Shipped>,
     /// The port its endpoint listens on, if networked: the machine's one socket's (one endpoint).
     pub port: Option<u16>,
     /// (One endpoint) Its tag on the machine's socket, if networked.
@@ -860,6 +862,7 @@ pub fn start_with(
         // home stand in for it here too.
         is_home: home.is_some() || safe || home_refused.is_some(),
         label,
+        shipped,
         port,
         tag,
         mux,
@@ -1589,6 +1592,10 @@ impl Step {
 /// the player dismisses it (D3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct View {
+    /// The running local starter, if any. A visitor cannot start it over for someone else.
+    pub shipped: Option<Shipped>,
+    /// Current display name, replaced alongside the role on arrival.
+    pub label: String,
     pub role: Option<Role>,
     pub step: Option<Step>,
     pub failure: Option<String>,
@@ -1624,6 +1631,8 @@ fn connect_refusal(connected: usize) -> Option<String> {
 /// A domain this machine is connected to in the background, as the menu shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connected {
+    /// The installed home can stay connected while visiting another domain.
+    pub home: bool,
     /// Names it for [`Want::Disconnect`]: the session's ordinal, never reused in a run.
     pub id: u32,
     /// The domain's name as players see it.
@@ -1735,6 +1744,8 @@ impl Manager {
     pub fn spawn(spec: Spec, kept: Kept, first: Running) -> std::io::Result<Manager> {
         let (tx, rx) = std::sync::mpsc::channel();
         let view = Arc::new(Mutex::new(View {
+            label: first.label.clone(),
+            shipped: first.shipped,
             role: Some(first.role.clone()),
             line: first.line,
             failure: first.home_refused.map(String::from),
@@ -1804,6 +1815,8 @@ fn set_view(view: &Mutex<View>, f: impl FnOnce(&mut View)) {
 /// The menu shows `r` as the present domain, and no longer among the connected ones, in one change.
 fn show_present(v: &mut View, r: &Running) {
     (v.role, v.line) = (Some(r.role.clone()), r.line);
+    v.label.clone_from(&r.label);
+    v.shipped = r.shipped;
     v.connected.retain(|c| c.id != r.ordinal);
 }
 
@@ -2407,6 +2420,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
         .collect();
     *kept.away_worlds.lock().unwrap_or_else(|e| e.into_inner()) = worlds;
     let joining = joins.iter().map(|p| Connected {
+        home: false,
         id: p.id,
         label: p.label.clone(),
         role: p.role.clone(),
@@ -2420,6 +2434,7 @@ fn show_away(view: &Mutex<View>, kept: &Kept, away: &[(u32, Running)], joins: &[
     let list = away
         .iter()
         .map(|(id, r)| Connected {
+            home: r.my_domain.as_ref().is_some_and(|s| s.is_home()),
             id: *id,
             label: r.label.clone(),
             role: r.role.clone(),
@@ -2818,6 +2833,8 @@ fn swap_in(
     set_view(view, |v| {
         v.step = Some(step);
         v.role = None;
+        v.label.clear();
+        v.shipped = None;
     });
     // This session's id is its ordinal: its ends name it, whichever domain is present when they come.
     let id = *ordinal;
@@ -4456,6 +4473,7 @@ mod tests {
         let b = start(&spec_b, &kept_b, &Start::Open, &AtomicBool::new(false), 1).expect("B's own session");
         let m = Manager::spawn(spec_b, kept_b.clone(), b).expect("B's manager");
         let ask = m.asker();
+        let start_label = ask.view().label;
         assert!(matches!(ask.view().role, Some(Role::Opener { .. })));
         assert!(ask.ask(Want::Connect(at_a.into(), Some(a_key))));
         assert!(
@@ -4492,6 +4510,7 @@ mod tests {
             (Some(Role::Joiner { opener: a_key }), None),
             "B is in A's domain"
         );
+        assert_eq!(v.label, there.label, "Present follows the destination");
         assert_eq!(v.connected.len(), 1, "{:?}", v.connected);
         assert!(
             matches!(v.connected[0].role, Role::Opener { .. }),
@@ -4515,6 +4534,7 @@ mod tests {
             ask.view()
         );
         let v = ask.view();
+        assert_eq!(v.label, start_label, "Present follows the return");
         assert_eq!(v.failure, None);
         assert_eq!(v.connected.iter().map(|c| c.role.clone()).collect::<Vec<_>>(), [Role::Joiner { opener: a_key }]);
         assert_eq!(kept_b.slot.world(), 3, "B's own world is back in its frame slot");
@@ -5173,6 +5193,11 @@ mod tests {
         assert!(ask.ask(Want::Enter(there)));
         let in_a = Role::Joiner { opener: a_key };
         assert!(present_as(&ask, &in_a), "B travelled to A's domain: {:?}", ask.view());
+        assert!(
+            until(LIVENESS, || ask.view().connected.iter().any(|c| c.home)),
+            "the home stays in Present while connected: {:?}",
+            ask.view()
+        );
         let saved = || std::fs::read(store.dir().join(crate::home::CONTENT)).ok();
         let before = saved().expect("the home was saved as it opened");
         // The arrival marker moved, as My Domain's map moves a thing.

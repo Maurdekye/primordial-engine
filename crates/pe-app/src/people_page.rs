@@ -47,7 +47,10 @@ const INVITE: u32 = 4;
 const HIDE: u32 = 5;
 /// The most slots before the page starts over.
 const SLOTS: u32 = 0x1000;
-const LAST: u32 = BASE + SLOTS * PER;
+const PREVIOUS: u32 = BASE + SLOTS * PER;
+const NEXT: u32 = PREVIOUS + 1;
+const SELECT: u32 = NEXT + 1;
+const LAST: u32 = SELECT + SLOTS;
 /// A press of Quieter or Louder, in percent (10 % steps, agreed with @voice-eng).
 pub const STEP: i64 = 10;
 /// The store's range for a player's volume.
@@ -60,7 +63,7 @@ pub fn owns(id: u32) -> bool {
 
 /// Whether `id` is a row's Take their world (held, not pressed: menu.rs).
 pub fn is_take(id: u32) -> bool {
-    owns(id) && (id - BASE) % PER == TAKE
+    (BASE..PREVIOUS).contains(&id) && (id - BASE) % PER == TAKE
 }
 
 /// A player by key, as every line the game makes names one; the page's rows are drawn with names
@@ -88,6 +91,9 @@ pub fn player(s: &Settings, k: &MemberKey) -> (i64, bool) {
 
 /// The page (module doc).
 pub struct PeoplePage {
+    selected: Option<MemberKey>,
+    pub(crate) directory: Vec<Button>,
+    pub(crate) pager: crate::menu::Pager,
     shared: Arc<Mutex<ListPage>>,
     /// Each player's slot, for the page's life.
     slots: BTreeMap<MemberKey, u32>,
@@ -106,6 +112,9 @@ pub struct PeoplePage {
 impl Default for PeoplePage {
     fn default() -> Self {
         PeoplePage {
+            selected: None,
+            directory: Vec::new(),
+            pager: Default::default(),
             shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
             slots: BTreeMap::new(),
             message: None,
@@ -135,17 +144,35 @@ impl PageView for Shared {
 impl PeoplePage {
     /// The page for the Gnomon: `others` are the other players here, `settings` the store (`None` without voice).
     pub fn view(&mut self, others: &[MemberKey], settings: Option<&Settings>) -> Box<dyn PageView> {
-        let spec = self.spec(others, settings);
+        // Reserve space for the whole frame before assigning either panel. Recycling mid-list
+        // could give two names the same id, or redirect a still-visible Invite to a newcomer.
+        let new = others
+            .iter()
+            .chain(self.split.iter().map(|r| &r.who))
+            .chain(self.media.iter().flat_map(|(_, keys)| keys))
+            .filter(|k| !self.slots.contains_key(*k))
+            .count();
+        if self.slots.len() + new > SLOTS as usize {
+            self.slots.clear();
+            self.fill = None;
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).invalidate_hits();
+        }
+        let selected = self.selected.filter(|k| others.contains(k)).or_else(|| others.first().copied());
+        self.selected = selected;
+        self.directory = others
+            .iter()
+            .map(|k| Button {
+                id: SELECT + self.slot(k),
+                label: crate::player_name::dress(&name(k)),
+                enabled: Some(*k) != selected,
+            })
+            .collect();
+        let spec = self.spec(selected.as_slice(), settings);
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).set(spec);
         Box::new(Shared(self.shared.clone()))
     }
 
     fn slot(&mut self, k: &MemberKey) -> u32 {
-        if self.slots.len() as u32 >= SLOTS && !self.slots.contains_key(k) {
-            // A page open for very long (4,096 players in one run): start over. A press of an old slot then names
-            // whoever took that slot since.
-            self.slots.clear();
-        }
         let next = self.slots.len() as u32;
         *self.slots.entry(*k).or_insert(next)
     }
@@ -188,7 +215,7 @@ impl PeoplePage {
             .map(|r| {
                 let id = BASE + self.slot(&r.who) * PER + TAKE;
                 let buttons = if r.take { vec![Button::new(id, "Take their world")] } else { Vec::new() };
-                Row { text: name(&r.who), detail: r.detail.clone(), dim: false, buttons }
+                Row { text: name(&r.who), detail: r.detail.clone(), marks: None, dim: false, buttons }
             })
             .collect();
         let invited = self.invited.clone();
@@ -201,13 +228,20 @@ impl PeoplePage {
                 let id = BASE + self.slot(k) * PER;
                 let Some(s) = settings else {
                     let buttons = invite(id, k).into_iter().collect();
-                    return Row { text: name(k), detail: "Voice isn't running".into(), dim: true, buttons };
+                    return Row {
+                        text: name(k),
+                        detail: "Voice isn't running".into(),
+                        marks: None,
+                        dim: true,
+                        buttons,
+                    };
                 };
                 let (volume, muted) = player(s, k);
                 let detail = if muted { format!("Muted (voice {volume}%)") } else { format!("Voice {volume}%") };
                 Row {
                     text: name(k),
                     detail,
+                    marks: None,
                     dim: muted,
                     buttons: vec![
                         Button { id: id + QUIETER, label: "Quieter".into(), enabled: volume > 0 },
@@ -239,17 +273,41 @@ impl PeoplePage {
                 let id = BASE + self.slot(k) * PER + HIDE;
                 let off = hidden.hides(k);
                 let (detail, label) = if off { ("Hidden, for you only", "Show") } else { ("Shown", "Hide") };
-                Row { text: name(k), detail: detail.into(), dim: off, buttons: vec![Button::new(id, label)] }
+                Row {
+                    marks: None,
+                    text: name(k),
+                    detail: detail.into(),
+                    dim: off,
+                    buttons: vec![Button::new(id, label)],
+                }
             };
             let rows = people.iter().map(row).collect();
             sections.push(Section { heading: "Pictures, sounds and files".into(), rows, empty: String::new() });
         }
-        let spec = ListSpec { title: "People".into(), sections, field: None, keypad: false, lines, fill: self.fill };
-        crate::player_name::dress_list(spec)
+        let paged = self.pager.apply(&mut sections, PREVIOUS, NEXT);
+        crate::player_name::dress_list(ListSpec {
+            paged,
+            tabs: Vec::new(),
+            title: "Kin".into(),
+            sections,
+            field: None,
+            keypad: false,
+            lines,
+            fill: self.fill,
+        })
     }
 
     /// A press of `id` ([`owns`]): changes the store and says what changed, or `None` if the press names no one.
     pub fn press(&mut self, id: u32, settings: Option<&Settings>) -> Option<String> {
+        if (SELECT..LAST).contains(&id) {
+            self.selected = self.slots.iter().find_map(|(k, s)| (*s == id - SELECT).then_some(*k));
+            self.pager = Default::default();
+            return None;
+        }
+        if matches!(id, PREVIOUS | NEXT) {
+            self.pager.turn(id == NEXT);
+            return None;
+        }
         let (slot, action) = ((id - BASE) / PER, (id - BASE) % PER);
         let k = *self.slots.iter().find(|(_, s)| **s == slot)?.0;
         // (The Private item) The present session writes it at its next frame (crate::invite).
@@ -294,6 +352,8 @@ impl PeoplePage {
 
     /// Takes the last result down (the section changed).
     pub fn clear(&mut self) {
+        self.selected = None;
+        self.pager = Default::default();
         self.message = None;
     }
 }
@@ -307,6 +367,49 @@ mod tests {
 
     fn ids(spec: &ListSpec, row: usize) -> Vec<(u32, String, bool)> {
         spec.sections[0].rows[row].buttons.iter().map(|b| (b.id, b.label.clone(), b.enabled)).collect()
+    }
+
+    #[test]
+    fn kin_recycles_slots_between_frames_and_suspends_the_old_invite() {
+        let mut p = PeoplePage::default();
+        p.set_invited(Some(vec![]));
+        let mut old = p.view(&[A], None);
+        let image = old.image(None, false);
+        let invite = Some(PageHit::Button(BASE + INVITE));
+        let uv = (0..100)
+            .flat_map(|y| (0..100).map(move |x| [x as f64 / 100., y as f64 / 100.]))
+            .find(|&uv| old.hit(uv) == invite)
+            .expect("drawn Invite");
+        for n in 1..SLOTS {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&n.to_le_bytes());
+            p.slot(&MemberKey(key));
+        }
+        let mut next = p.view(&[A, B], None);
+        assert_eq!(next.hit(uv), None, "do not reuse the drawn Invite for a different player");
+        assert_eq!(p.directory[0].id, SELECT + p.slots[&A]);
+        assert_ne!(p.directory[0].id, p.directory[1].id);
+        assert!(Arc::ptr_eq(&image, &next.image(None, false)));
+        p.shared.lock().unwrap().settle();
+        next.image(None, false);
+        assert_eq!(next.hit(uv), invite);
+    }
+
+    #[test]
+    fn kin_has_a_bounded_page_and_keeps_each_players_button_ids() {
+        let mut p = PeoplePage::default();
+        let members: Vec<_> = (0..18).map(|i| MemberKey([i; 32])).collect();
+        p.set_invited(Some(vec![]));
+        let first = p.spec(&members, None);
+        let rows: Vec<_> = first.sections.iter().flat_map(|s| &s.rows).collect();
+        assert!(rows.len() <= 7);
+        let next = rows.iter().flat_map(|r| &r.buttons).find(|b| b.label == "Next").unwrap();
+        p.press(next.id, None);
+        let page = p.spec(&members, None);
+        let target = page.sections.iter().flat_map(|s| &s.rows).find(|r| r.text == name(&members[6])).unwrap();
+        assert_eq!(target.buttons[0].id, BASE + 6 * PER + INVITE);
+        p.clear();
+        assert_eq!(p.spec(&members, None), first);
     }
 
     /// (The Private item) While the domain has an Access row, each player's row offers Invite, or Remove once invited,

@@ -146,6 +146,8 @@ fn main() {
     let worker = Index::start(api, me).expect("the Index's worker");
     let mut ui = IndexUi::staged(None, worker, [index_id].into_iter().collect::<HashSet<_>>());
     let input = UiInput {
+        camera_parent: false,
+        parent: head,
         now: HostTime(2_000_000_000),
         head,
         scale: 1.0,

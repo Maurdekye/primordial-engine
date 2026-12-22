@@ -103,9 +103,10 @@ fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
 }
 
 // The overlay (render.md 8.1): a textured quad, the notices strip, drawn after the scene's items without the depth
-// test. Its model matrix carries its size; the quad is the unit square in the model's XY plane.
+// test. Flat overlays use a unit quad. Curved ones map horizontal UV to an angle about local Y.
 struct OverlayU {
     model: mat4x4<f32>,
+    arc: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> ov: OverlayU;
@@ -124,10 +125,16 @@ fn vs_overlay(@builtin(vertex_index) k: u32/*VIEW*/) -> OOut {
         vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, -0.5), vec2<f32>(0.5, 0.5),
         vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, 0.5), vec2<f32>(-0.5, 0.5),
     );
-    let c = corners[k];
+    let c = corners[k % 6u];
+    let u = (f32(k / 6u) + (c.x + 0.5)) / ov.arc.y;
+    var p = vec3<f32>(c, 0.0);
+    if ov.arc.x > 0.0 {
+        let angle = (u - 0.5) * ov.arc.x;
+        p = vec3<f32>(sin(angle), c.y, 1.0 - cos(angle));
+    }
     var o: OOut;
-    o.clip = g.view_proj[vi] * (ov.model * vec4<f32>(c, 0.0, 1.0));
-    o.uv = vec2<f32>(c.x + 0.5, 0.5 - c.y);
+    o.clip = g.view_proj[vi] * (ov.model * vec4<f32>(p, 1.0));
+    o.uv = vec2<f32>(u, 0.5 - c.y);
     return o;
 }
 

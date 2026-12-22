@@ -745,13 +745,13 @@ stalls far behind rebases on a newer signed image (S1, after the rekey; @item:pr
 A4 scope).
 
 **The jump to the present** [the user's ruling (b), 2026-12-18 13:03Z: the view skips forward at about 10 s behind,
-and a "catch up" button is always there; plan reviewed by @engine-architect and @fable-reviewer;
+with a manual control now shown only while behind per the 2026-12-19 dash ruling, app.md 4.1f,
 @ticket:primordial-engine/slow-member-s-jump-to-the-present-a-machine-that]. Since F6 a slow member holds no one else,
 but nothing brought it back while it stayed slow: the M1 laptop's recording was 250 s behind. pe-app's
 `Sim::jump_check` runs each tick:
 
 - **When.** The live frame is `JUMP_LAG` (10 s) behind the present, counted again from the last jump, or the player
-  pressed "catch up" (`Sim::catch_up_now`; the Sessions page's button, app.md 4.1f, which answers every press).
+  pressed "catch up" (`Sim::catch_up_now`; the fixed dash control, app.md 4.1f, which answers every press).
   Never while leaving, while joining, beside a history fetch, a take, a waiting take or another image fetch. A failed
   or empty one is tried again after `JUMP_RETRY` (5 s).
 - **What.** A signed image of the others' world (4.5c's fetch, `Joiner::take`), asked of the present members in turn,

@@ -151,14 +151,17 @@ pub struct OverlayImage {
     pub rgba: Vec<u8>,
 }
 
-/// A textured quad in the world (render.md 8.1). The renderer uploads `image` again only when the `Arc` changes.
+/// A textured surface in the world (render.md 8.1). The renderer uploads `image` again only when the `Arc` changes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Overlay {
     pub image: Arc<OverlayImage>,
-    /// Its centre. The quad lies in the pose's XY plane, X to the right and Y up, its face toward +Z.
+    /// The centre tangent is the pose's XY plane, X to the right and Y up, front toward +Z.
     pub pose: WorldPose,
-    /// Width and height, metres.
+    /// Width (arc length on a curved surface) and height, in metres.
     pub size: [f32; 2],
+    /// A positive radius curves the surface around a vertical axis this far along local +Z.
+    /// The pose remains the centre tangent. None keeps the original flat quad.
+    pub radius: Option<f32>,
 }
 
 /// Another player's head (locomotion L4b): a sphere of this radius at the view's head pose, m [I, tuning].
@@ -574,6 +577,8 @@ struct Pipelines {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct OverlayUniform {
     model: [[f32; 4]; 4],
+    // Total angle, strip count and padding for the uniform's 16-byte alignment.
+    arc: [f32; 4],
 }
 
 /// The overlays' GPU side: the layout and the sampler, and a slot per overlay drawn (the most in one frame so far).
@@ -588,6 +593,7 @@ struct OverlayGpu {
 
 /// One overlay's uniform, and the image it shows with its texture and bind group.
 struct OverlaySlot {
+    vertices: u32,
     uniform: wgpu::Buffer,
     current: Option<SlotImage>,
 }
@@ -1743,7 +1749,7 @@ impl Renderer {
                 rp.set_pipeline(&pl.overlay);
             }
             rp.set_bind_group(2, bg, &[]);
-            rp.draw(0..6, 0..1);
+            rp.draw(0..self.overlay.slots[k].vertices, 0..1);
             draws += 1;
         }
         draws
@@ -1816,11 +1822,25 @@ impl Renderer {
         self.overlay.order.clear();
         for (ov, k) in valid.iter().zip(assigned) {
             let k = k.expect("every overlay was given a slot");
-            let model = anchored_model(anchor, &ov.pose, [ov.size[0], ov.size[1], 1.0]);
+            // Tessellate the same image in one draw. At 64 strips per radian, the
+            // largest chord departs from a metre-radius cylinder by about 31 micrometres.
+            let [w, h] = ov.size;
+            let (scale, angle, strips) = match ov.radius {
+                Some(r) if r.is_finite() && r > 0. => {
+                    let angle = w / r;
+                    ([r, h, r], angle, (angle * 64.).ceil().clamp(1., 256.) as u32)
+                }
+                _ => ([w, h, 1.], 0., 1),
+            };
+            self.overlay.slots[k].vertices = strips * 6;
+            let model = anchored_model(anchor, &ov.pose, scale);
             self.ctx.queue.write_buffer(
                 &self.overlay.slots[k].uniform,
                 0,
-                bytemuck::bytes_of(&OverlayUniform { model: model.to_cols_array_2d() }),
+                bytemuck::bytes_of(&OverlayUniform {
+                    model: model.to_cols_array_2d(),
+                    arc: [angle, strips as f32, 0., 0.],
+                }),
             );
             self.overlay.order.push(k);
         }
@@ -2074,7 +2094,7 @@ impl OverlayGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        OverlaySlot { uniform, current: None }
+        OverlaySlot { uniform, current: None, vertices: 6 }
     }
 
     fn upload(

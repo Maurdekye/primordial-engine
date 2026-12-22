@@ -329,6 +329,8 @@ mod tests {
         objects.sort_by_key(|o| o.id);
         v.objects = objects;
         UiInput {
+            camera_parent: false,
+            parent: WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY },
             now: HostTime(0),
             head: WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY },
             scale: 1.0,

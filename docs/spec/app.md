@@ -1281,10 +1281,18 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   and ended, keeps trying: WiVRn registers itself only while a headset is connected, so the kit's Linux launcher passes
   `--vr` where WiVRn is installed and `--vr-auto` elsewhere. Voices play centred until the first view is drawn, so a
   player waiting for VR hears the others.
-- **The panel** (plain, the coordinator's working default): the title, one button per row, then status lines.
+- **The armillary dash (v0.3.0).** The stations span the front 135 degrees. Configuration sits on the left,
+  Domains in the centre and Kin on the right. They stay in order while the band turns. The left panel lists
+  choices. The right panel shows the selected item's details and actions. Only three-dimensional illustrations
+  go in the sphere. Inventory opens My Domain from the home entry. Configuration opens Leave and Quit.
+  A selected domain has a row for its name and status, then its actions and the connection notes.
+  The letters have a dark contour and heavier strokes so a light wall can show through the open frame.
+  The gold rules and labels cast a slight shadow with a clear gap between strokes. It changes no hit areas.
+  A diamond grip above the instrument moves the entire dash. The existing wrist, mouse and ray controls remain.
+  The plain fallback has a title, one button per row and status lines.
   - Every member's status says who may join, "Who may join: LAN and VPN (join at this machine's address)", any
     member's address being the domain's (since 11-29: Invite a friend, Join a session and Paste reply went with the
-    friend codes, 4.3; joining is on the Sessions page, 4.4). No line says whose session it is: no member is its host
+    friend codes, 4.3; joining is under Domains, Find, 4.4). No line says whose session it is: no member is its host
     (the user, 11-30).
   - The machine that started the session: **New session** (and the built-ins note in the sandbox).
   - A member that joined: **Leave this domain**, which starts a session of its own.
@@ -1317,8 +1325,12 @@ from a menu instead of the console (crate::menu, on pe-render's panels, render.m
   codes; the Sessions page's address field has its own Paste button.]
 - **Opening and closing:** a controller's menu button (xr.md 5.7), the wrist button, or the window's Tab key toggles
   it. Opening places it again ahead of the head along its level forward and a little below, facing the head (times
-  the rig's scale); it stays there until closed, or until the head is more than 1 m from where it was at the
-  placing, when it is placed again (a first frame located before the head was tracked; @design-reviewer's L3).
+  the rig's scale). Store its position and yaw relative to the rig used to draw this frame. Stick movement
+  and turns carry it rigidly. Before the first ray touches it, a head displacement over one metre in the
+  playspace corrects a first frame without tracking. After that physical steps, leaning and looking around leave
+  it in place. Close and reopen to bring it back. Moving the diamond updates the attachment. Switching between
+  headset and window places it again, as does a change between the desktop camera and a body at the feet.
+  In the bodyless desktop view, use camera position and yaw instead.
   **The wrist button** ("Menu") sits on the back of
   the left wrist while that hand is tracked, and only the right hand's pointer can click it.
 - **Aiming:** each hand's pointer in VR, the mouse ray in the window. A ray hits the nearest panel from its front;
@@ -1416,7 +1428,10 @@ the user's rulings, 11-27; @coordinator-opus).
   game (`tower`) are rows in the Domains list, always, offline too. Open asks first, then leaves this domain and starts
   the world as a session of this machine's own (`Start::Shipped`), which others join as any other. It starts fresh
   each time, and nothing there is saved. The home is saved before it closes; if that fails, the player stays there and
-  the menu says why. New session and Leave go back to the home.
+  the menu says why. New session and Leave go back to the home. When the home is saved but disconnected,
+  its row offers Enter before Inventory, using the same return as Enter in Inventory.
+  While playing a locally opened course or tower, the current row replaces its starter and offers Start over
+  with the same confirmation. A visited domain with the same name is a separate place.
 - **Its files** (crate::home): `domains/home/` beside the identity file. `home.bin` is pe-world's encoded content
   (world-model.md 2.5), `domain.toml` its label ("My Domain") and settings (`browsable`, off by default, C10; other
   modules' keys, such as the visibility, are kept as written). The first run writes an empty home: the player
@@ -1532,25 +1547,52 @@ the user's rulings, 11-27; @coordinator-opus).
   same reason (@shader-reviewer's L4).
 - **The session's label** is the home's, else the world's name, for pe-api's `session` and the status card.
 
-### 4.1b The dash's voice controls (M2, the Gnomon's slice 2)
+The local presentation clock in `pe_render::gnomon::motion` drives the projected circles, tilted band and catch.
+A turn starts at the displayed angle and takes the short path. The catch seats over 85 ms around the end of a
+730 ms index. The linked rotations use ratios 1, -1.5 and 2 with an eight-second idle cycle. A new input redirects
+motion without waiting for it to finish. Picking and drawing share the same transforms. A press acts on that
+frame and gives the instrument a small recoil. Both transparent panels use straight guides, square corners
+and separately outlined text. The rings spin into place and the panels expand from points. Closing releases
+input immediately and draws only the retreating instrument for up to 680 ms. A click never tilts the page.
+Moving the dash or changing between window and headset preserves the current motion.
+
+At rest both panels and their rails share the cylinder through the globe centre (render.md 8). Its radius at
+unit scale is 0.856 m in VR and 1.376 m in the window. The axis starts at the player's opening position and
+travels with the dash. A head turn brings each whole page into view in VR. The top and side rules extend
+past the corners towards the compass arcs around the globe. The extensions take no input.
+
+Long panels have an independent graduated rail on their outer edge. Select the rail and drag its diamond.
+The initiating pointer belongs to the rail through release, even if the ray crosses a switch. The other
+pointer remains independent. Losing tracking ends capture. Walking and turning keep their normal bindings.
+A changed list of names cannot be pressed until drawn. Kin reserves both panels' player slots before assigning
+any that frame. Reusing numbers suspends hits on the old detail image until its replacement appears.
+Configuration shows three straight rules with diamond sliders. Hover adds a continuous gold ring.
+The Kin alert takes precedence and uses a broken red ring so its shape alone distinguishes it.
+The instrument has no simulation state. A domain wireframe, object search and portal crossing need separate
+services and are outside this change.
+
+### 4.1b The dash's voice controls
 
 The dash writes the player's local settings store (`crate::settings`, @voice-eng's), the same store the voice thread
 reads when its generation changes. Settings are local: never sent and never shown to anyone else. The controls exist
 only while voice runs (a build with Steam Audio, voice started); otherwise `MenuHost::settings` is `None` and they say
 so.
 
-- **The mic switch** (the dial's left end) turns `voice.mic` off and on. The dial reads "Mic on" or "Mic off" with the
+- **The mic switch** (above the globe) turns `voice.mic` off and on. The dial reads "Mic on" or "Mic off" with the
   matching glyph, and the page says which ("Mic off: no one hears you"). The world mic is open by default (Q14).
-- **People** (`crate::people_page`, a pe-render list page) lists the other players in the shown frame: those with a
+- **Kin** (`crate::people_page`, a pe-render list page) lists the other players in the shown frame: those with a
   body (`FrameView::heads`, not `own`) and the owners of the hands that aren't this player's, so a world without
-  bodies lists them too. Each shows as "Player" and the first 4 bytes of their key until contacts give names. Each row
+  bodies lists them too. Each shows as "Player" and the first 4 bytes of their key until contacts give names. The selected player's right panel
   has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
   the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
-  names the player who was shown. The list is read only while People shows.
-- **Settings** has Voices quieter and Voices louder (`voice.volume`, 10 % steps) with the current value,
-  and Debug views, which opens a page of its own for the debug switches (the lag readout, group tint, debug markers,
-  simulate ahead and the re-simulation graphs), with Back to Settings. Opening another section closes it. A page too
-  tall for the room above the dial is shrunk to fit it, plain pages and custom ones alike, so none covers the dial.
+  names the player who was shown. The list is read only while Kin shows.
+- **Configuration** lists Display, Sound, System, Debug views and Leave and Quit on the left.
+  The fallback without launch settings lists Voice, Debug views and Leave and Quit.
+  Sound has Voices quieter and Voices louder
+  (`voice.volume`, 10 % steps) with the current value. Debug views holds the lag readout, group tint, debug markers,
+  simulate ahead and the re-simulation graphs. Selecting a debug switch changes the rotating model in the globe.
+  The graph icons are illustrations, independent of the measured graphs and their scales. Switching categories
+  restores the category model. Long button lists scroll, and the visible portion fits within the panel height.
 - A value the store set but couldn't save to its file takes effect for the run, and the page says it wasn't saved.
 - **Voice level.** At 100 % a voice plays at the level it was decoded at, before distance: voices skip the sounds'
   master gain and only join them under one limiter near full scale (docs/steam-audio-trial.md).
@@ -1559,13 +1601,12 @@ so.
   rises while another player's voice is playing, which a headset's speakers may leak into the mic. `voice.mic_gain_db`
   moves the level it aims at.
 
-### 4.1c The outline others see of an open dash (M2, the Gnomon's slice 2)
+### 4.1c The outline others see of an open dash
 
-The user's pick D gives other players "a blank outline" of an open dash (`pe_render::gnomon::outline_overlays`): the
-dial's rim and diameter and the gnomon's edges, faint, with no sections, labels, page or grip. They see that a player
-is in their dash and where it stands, and nothing of what the player does in it.
+Other players see two faint hoops for the globe and band at the same anchor (`pe_render::gnomon::outline_overlays`).
+There are no labels, section marks, page, grip, selected station or input motion on this outline.
 
-- **What goes out** (`crate::dash_pose`): only where the dash stands in the world (the gnomon's foot, its heading,
+- **What goes out** (`crate::dash_pose`): only where the dash stands in the world (the anchor, heading,
   and the VR or window arrangement), or that it closed. Never the section, page, hover or presses. It's the world
   place, not one relative to the head: an open dash stays put while its player looks around, and a place that turned
   with the head would swing for everyone else between messages (@fable-reviewer). It tells others nothing they
@@ -1685,13 +1726,12 @@ with its 2-player delta; version A, an admin's game signs. (crates/pe-app/src/sp
 
 ### 4.1f Catch up (the slow member's jump)
 
-The user's ruling (b), 2026-12-18: a slow machine's view skips forward to where the others are at about 10 s behind,
-and "a catch up button is always there" (divergence.md, the jump to the present).
+The automatic jump at about 10 s behind follows the 2026-12-18 ruling. The 2026-12-19 menu ruling changes
+the manual control's placement and visibility.
 
-- **Where:** the Sessions page's own row for this domain, beside New session (a member that started it) or Leave this
-  domain (one that joined), in every session the manager runs, behind or not. That row already says "N s behind"
-  while the indicator's rule shows it. The world alone (`--alone`) has no one to catch up with and offers none. It is
-  a UI affordance, as the ruling asked, not a world object.
+- **Where it appears.** A fixed control near the grip, independent of the open page, while the session manager
+  reports a lag (`behind_s`). It disappears during a swap or departure, and in the world alone. The domain
+  entry still shows the number of seconds behind.
 - **The press:** the menu asks the manager (`Want::CatchUp`), which hands it to the present session's simulation
   (`SimThread::catch_up_now`, then `Sim::catch_up_now` at the loop's next pass), and the page says "Catching up…". The
   jump asks the present members in turn, as the automatic one does; nobody decides for anyone else.
@@ -2022,15 +2062,28 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   visibility read when its hello arrives, not on the card's last tick. At Internet a connection whose address moved
   since its handshake is still taken (the address doesn't matter there); at LAN and VPN it is refused.
 
-### 4.4 The Sessions page: favourites and the LAN (M2)
+### 4.4 Domains, favourites and the LAN
 
-The Gnomon's Sessions section (@gnosarium-ux's dash, the user's pick D) becomes the domain browser
-(U4: manual IP, favourites and LAN; @ticket:primordial-engine/m2-tracks-e-f-status-query-join-by-address-visib). The
-page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, in the dash's gold-line look), fed by
-`crate::browse` and `crate::sessions_page`; gnomon.rs is untouched.
-- **This domain:** who may join (Closed · LAN · Internet, the current one marked; a press is an admin's edit,
-  4.3, and its result shows under it), then the plain page's own buttons and lines (New session, Cancel during a
-  swap, and the status lines with who may join), three to a row.
+The Domains atlas (`crate::sessions_page`, `crate::browse`, pe-render `page_list`) replaces the single Sessions
+list. References to the Sessions page below refer to this atlas.
+
+- **List** opens with the current domain selected. Each domain appears once on the left. Its actions and
+  status appear on the right. Three fixed columns show independent icons for Saved locally
+  (square), Joined (diamond, barred for a read-only join) and Open by a friend (four-point star).
+  A key above the rows explains the facts available on the page. An unknown fact leaves its cell blank.
+  A faint dot means a confirmed no. The plain diamond confirms membership alone. The bar requires an
+  explicit read-only status. Here marks the player's location.
+  The list includes the local home (also the inventory), the current domain and background connections. It shows
+  Connecting until a background world arrives. Friendship and read-only membership still need explicit data.
+  A favourite address alone establishes no domain identity, and browsing without joining is not a read-only join.
+- New session keeps its existing restart meaning. A player visiting a domain can Leave this domain. Cancel and
+  recovery controls stay available when browsing another pane.
+- **Access** holds the current domain's join, network, browsing and privacy controls when available.
+- **Find** keeps the address field and the discovery lists below.
+- **Long lists** scroll through a six-row window. Find, Access and Kin also offer Previous and Next
+  on overflow. The address field and status lines stay outside the scrolling rows. Scrolling Find releases
+  keyboard focus and clears pending confirmation. If rows disappear the window clamps to the remaining list.
+
 - **Players you've been with** (the domain browser's minimum for the v0.1.2 kit, so two players never get stranded in
   separate domains; the user's U3 (a), 2026-11-30; `crate::recent`): every player this machine has been in a session
   with, kept on this machine in `recent.toml` beside the identity (at most 32, the most recently seen first, each with
@@ -2068,7 +2121,7 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
   been with, Favourites, On this network) and the typed address also offer Connect beside Join. Connect joins that
   domain in the background and keeps the player where they are (`Want::Connect`), at one press, since nothing is left.
   It is off while a swap runs, for a domain that can't be joined, and once the player is in `session::MAX_DOMAINS`
-  domains. While the player is connected to other domains, a **Connected** section after This domain lists each by
+  domains. While the player is connected to other domains, the left panel shows each by
   its label, with Disconnect (`Want::Disconnect`), which asks first ("Press again to disconnect: you leave <domain>")
   and names that domain by its id even if the list moved. Each also offers **Enter** (`Want::Enter`, one press).
   One still coming in is entered once it is ready, and offers Stay here until then.
@@ -2155,9 +2208,10 @@ page draws itself through the Gnomon's `PageView` hook (pe-render `page_list`, i
     answer stands), joinable first; several are timelines, and none is picked. A full one stays, saying so. A card
     naming no id (an older build's) isn't listed, nor is one of a domain that can only be browsed (`Row::browse_only`).
 - **Cost on the frame thread** (@shader-reviewer's M1 on f4ac4171): the page's image is made once per content, hover and
-  press (pe-render's cache, kept across frames since the page is shared with the Gnomon), and only the first is drawn
+  press (pe-render's cache, kept across frames since the page is shared with the dash), and only the first is drawn
   on the frame thread: any other is drawn on a thread of its own while the page keeps showing the image it showed, with
-  that image's layout for hits and size, so what is hit is what is drawn. Pings in buckets keep a 3 s round from
+  that image's layout for hits and size. When the address and key slots fill up, the page cancels confirmations
+  and ignores hits until the new slot assignments appear. Pings in buckets keep a 3 s round from
   changing the content. Who may join is read from pe-api at most every 0.5 s. Saving favourites writes a small file on
   the frame thread (a press) or the poller's (a first-use pin).
 
@@ -2347,7 +2401,9 @@ signature frames …", or the first signature frame whose root differs, or why i
 - B: `pe-app --join <invite> --advertise <B's address>:4433`. It prints its reply code for A, then joins.
 
 **How a player's run starts** (crate::launch; the user, 2026-12-22: "All five in v0.3.0"). A player's run is one without
-`--headless` or `--alone`. The menu changes what follows, on Settings' Start and sound page:
+`--headless` or `--alone`. Configuration lists Display, Sound and System on the left. The right panel
+shows the selected controls. Display carries the restart and the runtime choice, Sound both the game and voice
+levels, and System the log folder and agent access. The access explanation wraps beside the switch.
 - **Display:** it opens VR if a headset is ready, else the window; `--window` goes to the window at once. The menu's
   Restart ends the run and starts it on the other display (`Relaunch::Display`), asking first.
 - **The VR program** (`vr.runtime`, an OpenXR manifest; empty is the PC's own default). The menu lists the runtimes that

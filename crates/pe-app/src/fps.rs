@@ -278,6 +278,8 @@ mod tests {
 
     fn input(wrist: Option<WorldPose>, draw_rays: bool, now: HostTime) -> UiInput {
         UiInput {
+            camera_parent: false,
+            parent: WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY },
             now,
             head: WorldPose { pos: Pos::ORIGIN.checked_add(Offset([0.0, 1.6, 0.0])).unwrap(), rot: DQuat::IDENTITY },
             scale: 1.0,

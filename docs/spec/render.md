@@ -803,12 +803,17 @@ the buttons do and where the panels sit (app.md 4.1).
 - **Line colours** (v0.1.1, pe-app's lag readout, app.md 4.1): `MenuPanel::tones` gives each text line a `Tone`:
   `Plain` (the panel's text colour, the default and what every other panel uses), or a traffic light, `Good` green,
   `Fair` yellow, `Bad` red. They are text colours only, distinct from the inspector's purple and the agents' teal.
-- **Drawing:** each panel, ray and cursor is an `Overlay`, a textured quad posed in the world. `Scene::overlays`
+- **Drawing:** each panel, ray and cursor is an `Overlay`, a textured surface posed in the world. `Scene::overlays`
   holds any number, drawn in order after the scene's items and without the depth test, so a panel is never hidden
   inside a wall. The menus come first and the notices' strip (section 8.1) last, so an open menu never hides a
   notice (@ballpit-viz's L1 on S3). A ray is a thin quad from the hand to its hit,
   turned toward the eye as far as its direction allows; the cursor is a small disc facing the eye.
-- **Hit testing** is in the panel's own plane: the quad lies in its pose's XY plane, facing +Z, and a ray hits only
+- **Curved surfaces.** An overlay with a positive radius wraps its width as arc length around a vertical cylinder.
+  Its centre tangent is the pose's XY plane and the axis runs through local (0, 0, radius). The vertex shader
+  draws 64 strips per radian (rounded up, at most 256) in one draw with continuous texture coordinates.
+  The armillary projects a ray onto the inward face, using the exit intersection. Horizontal position is the
+  signed angle from the panel centre times the radius. Captured scroll drags keep projecting beyond the edges.
+- **Flat hit testing** is in the panel's own plane: the quad lies in its pose's XY plane, facing +Z, and a ray hits only
   from the front and within the quad (`hit_quad`); `button_at` maps the hit to a button.
 - **Placement helpers:** `place_in_front` (ahead of the head along its level forward, upright, facing it),
   `place_beside` (a side panel, turned toward the head), and `wrist_place` (the back of the left wrist, from the

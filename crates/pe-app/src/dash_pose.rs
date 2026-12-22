@@ -48,8 +48,8 @@ const WINDOW: u8 = 2;
 
 /// The farthest from its owner's head or a hand, as a receiver shows them, that it draws a dash, in metres at scale 1
 /// (crate::menu's `OTHERS_SCALE`; it follows the player's shown scale once rigs get one): an honest dash stands under
-/// a metre ahead and is placed again once the head has moved a metre (crate::menu's `REPLACE_M`), and the player
-/// shown and the Pose lane arrive with different delays.
+/// a metre ahead at opening. A physical step can leave the dash behind. Suppress remote outlines outside
+/// this reach even for a large playspace. The pose and the owner's body can arrive with different delays.
 pub const MAX_FROM_PLAYER: f64 = 3.0;
 
 /// How often an open dash's pose goes out.

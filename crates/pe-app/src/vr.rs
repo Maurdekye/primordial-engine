@@ -448,6 +448,8 @@ fn ui_input(
     pe_render::menu::UiInput {
         now,
         head: pe_render::notices::head_of(cameras),
+        camera_parent: false,
+        parent: pe_render::pose::WorldPose { pos: rig.pos, rot: pe_render::pose::quat(rig.rotation) },
         scale: f64::from(rig.scale),
         rays,
         toggled: frame.menu_toggled,

@@ -644,7 +644,7 @@ pub fn window_overlay(cam: &Camera, window: [u32; 2], image: Arc<OverlayImage>) 
     let (per_x, per_y) = (d * (tr - tl) / ww, d * (tu - td) / wh);
     let centre = DVec3::new(d * tl + cx * per_x, d * tu - cy * per_y, -d);
     let size = [(w * per_x) as f32, (h * per_y) as f32];
-    Overlay { image, pose: cam.pose.moved(cam.pose.rot * centre), size }
+    Overlay { radius: None, image, pose: cam.pose.moved(cam.pose.rot * centre), size }
 }
 
 /// The strip's image, rebuilt only when the lines change. A fading line's alpha is rounded to 1/16, so a fade
@@ -780,7 +780,7 @@ impl Panel {
         };
         let per_px = self.settings.text_height * scale / self.settings.px.max(1.0) as f64;
         let size = [image.width as f64 * per_px, image.height as f64 * per_px].map(|v| v as f32);
-        Overlay { image, pose, size }
+        Overlay { radius: None, image, pose, size }
     }
 }
 
