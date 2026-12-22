@@ -55,6 +55,11 @@ impl BodyGroup {
         })
     }
 
+    /// Whether a shape's broad-phase leaf carried the moved mark when saved.
+    pub(crate) fn any_moved(&self) -> bool {
+        self.image.bodies.iter().any(|b| b.shapes.iter().any(|s| s.moved))
+    }
+
     /// Its size in memory, in bytes ([`GroupImage::bytes`] and the object tables).
     pub fn bytes(&self) -> usize {
         use std::mem::size_of;

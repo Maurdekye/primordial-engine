@@ -295,6 +295,8 @@ pub struct PhysicsWorld {
     /// What the marks are relative to, by group (its least member): the group's image when its members' marks were
     /// last taken ([`crate::grouped`]'s module docs). Local, in no image.
     pub(crate) marks_ref: std::sync::Arc<BTreeMap<ObjectId, crate::grouped::MarksRef>>,
+    /// What the last restore of a grouped keyframe left in place ([`Self::last_restore`]). Local.
+    pub(crate) last_restore: crate::grouped::RestoreCounts,
     /// This world's identity for the marks an image carries ([`crate::grouped::Marks`]): a fresh generation. Local.
     pub(crate) world_gen: u64,
     /// A new generation ([`fresh_gen`]) whenever a static body may have been added or removed (statics can't move):
@@ -575,6 +577,7 @@ impl PhysicsWorld {
             bodies_gen: fresh_gen(),
             written: crate::grouped::Written { all: true, ..Default::default() },
             marks_ref: Default::default(),
+            last_restore: Default::default(),
             world_gen: fresh_gen(),
             statics_gen: fresh_gen(),
             parked_adds: 0,
@@ -742,6 +745,7 @@ impl PhysicsWorld {
         if is_static {
             self.statics_gen = fresh_gen();
         }
+        let jointed = self.world.bodies[(body.index1 - 1) as usize].joint_count > 0;
         destroy_body(&mut self.world, body);
         // A removal row for a body the log carries boxes of (never a static's).
         if self.world.moves.is_some() && !is_static {
@@ -751,8 +755,10 @@ impl PhysicsWorld {
         self.drain_couplings();
         self.objects.remove(&body.index1);
         // Box3D destroyed the attached joints; forget their keys.
-        let world = &self.world;
-        self.joints.retain(|_, joint| joint_is_valid(world, joint.id));
+        if jointed {
+            let world = &self.world;
+            self.joints.retain(|_, joint| joint_is_valid(world, joint.id));
+        }
         Ok(())
     }
 

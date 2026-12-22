@@ -58,7 +58,8 @@ pub use digest::BodyDigest;
 pub use error::PhysicsError;
 pub use group::{BodyGroup, LiveGroup};
 pub use grouped::{
-    GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, ReachDecision, ReachRestore, SavedGroup, Written,
+    GROUPED_MIN_RESTING, GroupedCounts, GroupedImage, Keyframe, ReachDecision, ReachRestore, RestoreCounts, SavedGroup,
+    Written,
 };
 pub use groups_digest::{Digest, GroupDigest, compose_physics_hash};
 pub use idfree::id_free_differences;
