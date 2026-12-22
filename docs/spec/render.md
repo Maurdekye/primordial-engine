@@ -873,7 +873,7 @@ seven palettes. Display only: nothing here changes what the simulation computes.
   scripts/avatar_pea.py converts its GLB into one PEA1 blob, version 3 (`crates/pe-render/data/avatar/fox.pea`,
   compiled in; `--check` reconverts and compares). The conversion only copies bytes, so the blob is the same on every
   machine. It holds:
-  - one skinned mesh: 6,034 triangles, 68 joints, at most 4 weights per vertex. The joints carry the engine's VRM
+  - one skinned mesh: 6,034 triangles, 72 joints, at most 4 weights per vertex. The joints carry the engine's VRM
     1.0 names, mapped from the asset's by rule (`UpperArm.L` is `leftUpperArm`; the asset's thumb Proximal,
     Intermediate and Distal are VRM's Metacarpal, Proximal and Distal);
   - the clips: idle, walk (1.1 m/s), run (5.0 m/s), jump_start, jump_air and jump_land, all in place, with the walk's
@@ -882,6 +882,19 @@ seven palettes. Display only: nothing here changes what the simulation computes.
     KHR_materials_variants (one variant per palette, one primitive per slot: fur, mantle, lining, fold, hollow, ink,
     pad, ivory, clasp, eye). Only the eyes emit, and the clasp is half metal. The GLB's KHR_materials_specular is not
     read: the scene's shading has one dielectric reflectance.
+- **Shutting the eyes** [the user, 2026-12-22: "make the geometry of the eye itself close shut"]: the opening in the
+  face closes by its own edges. scripts/fox_eyes.py prepares Fox 02's GLB for it before the conversion; it adds no
+  face and no vertex, only joints, weights and a clip, so the open fox is the asset as it was made.
+  - An eye's opening has four corners. The inner and the outer one stay; the upper and the lower one move together,
+    and the fur, the socket's walls and the eye go along. Shut, 2 mm are left between them: the socket's dark wall
+    shows there as the line of the shut eye.
+  - The joints are `EyelidUpper.L`, `EyelidLower.L`, `EyelidUpper.R` and `EyelidLower.R`, under the head.
+  - One clip moves them and nothing else: `eyes_shut`, played by position, 0 open (the rest pose exactly), 0.5 half
+    shut, 1 shut. Outside 0 to 1 it holds its ends. No other clip touches them.
+  - The facets that stretch keep their open normals, so their shade doesn't follow their tilt.
+  - A test checks that points that stand together stay together, that no fur facet folds over, that open the eye's
+    points stand where the head alone would put them, and from 25 directions round each eye that nothing of it shows
+    when shut.
 - **pe-anim** samples and blends the clips and holds the IK: analytic two-bone and aim. It is pure Rust on pe-core's
   deterministic maths, with no ozz code or port as a dependency (ozz-animation was read as a reference only). Every
   solver is total: degenerate inputs have stated tie rules and never give NaN.
